@@ -6496,7 +6496,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         const { peerId } = await resolveBoundedCuratorSyncPeer(this, this.preferredSyncPeers, localCgId, { signal });
         if (peerId === undefined || peerId === this.peerId) return undefined;
         return await connectNamedOwner({
-          peerId, owners: this.graphOwnerPeers(), signal,
+          agent: this, peerId, signal,
           isConnected: () => connectedPeerIds(this.node).includes(peerId),
           connect: () => this.ensurePeerConnected(peerId, { signal }),
           connectedLate: () => this.scheduleVmRecoveryForResolvedCurators([localCgId]),

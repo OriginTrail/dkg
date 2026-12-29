@@ -4,7 +4,8 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { contextGraphDataGraphUri, contextGraphMetaGraphUri, DKG_ONTOLOGY } from '@origintrail-official/dkg-core';
-import { NAMED_OWNER_CONNECT_WAIT_MS } from '../src/vm-recovery-named-owner.js';
+import { connectToGraphOwner } from '../src/swm/relay-only-share-routes.js';
+import { connectNamedOwner, NAMED_OWNER_CONNECT_WAIT_MS, NAMED_OWNER_DIAL_PAUSE_MS } from '../src/vm-recovery-named-owner.js';
 import { createVmRecoveryHostHarness } from './_helpers/vm-recovery-host.js';
 
 const WALLET = '0x00000000000000000000000000000000000000ab';
@@ -189,4 +190,100 @@ describe('the owner of a private graph that a new member has just joined', () =>
     await vi.waitFor(() => expect(askAnew).toHaveBeenCalledExactlyOnceWith([CG]));
     expect(m.h.agent.graphOwnerPeers().mayConnect(OWNER)).toBe(true);
   }, 15_000);
+
+  it.each([
+    ['stands for a moment', undefined, 1],
+    ['is refused', new Error('not of this network'), 0],
+  ])('is dialled once a minute when a slow connection %s', async (_what, refusal, passesAnew) => {
+    const other = '12D3KooWBOtherMember';
+    const connected = [other];
+    const m = await member({ connected, holders: [], assets: 2 });
+    m.h.internals.node.libp2p.getConnections = () => connected.map((peerId) => ({ remotePeer: { toString: () => peerId } }));
+    const askAnew = vi.spyOn(m.h.agent, 'scheduleVmRecoveryForResolvedCurators').mockReturnValue(undefined);
+    let dials = 0;
+    let end!: () => void;
+    m.h.internals.ensurePeerConnected = (peerId) => {
+      if (peerId !== OWNER) return Promise.resolve();
+      dials += 1;
+      return new Promise((resolve, reject) => {
+        end = () => { connected.push(OWNER); if (refusal === undefined) resolve(); else reject(refusal); };
+      });
+    };
+    await m.pass();
+    end();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    connected.splice(connected.indexOf(OWNER), 1);
+    m.h.internals.clearVmReconcileActiveFetchCooldown(CG);
+    // A dial would start before the first wait of this pass ends.
+    await m.pass();
+    expect(dials).toBe(1);
+    expect(askAnew).toHaveBeenCalledTimes(passesAnew);
+  }, 15_000);
+
+  it('is dialled by a search for the owner right after a dial here that had no address', async () => {
+    const m = await member({ offline: [OWNER], holders: [] });
+    await m.pass();
+    expect(m.dialled).toEqual([OWNER]);
+    const connect = vi.fn(async () => true);
+    const reached = await connectToGraphOwner(
+      { ...m.h.agent.graphOwnerConnectionPortsV1(), ownerPeerIds: async () => [OWNER], isConnected: () => false, connect }, CG,
+    );
+    expect(connect).toHaveBeenCalledOnce();
+    expect(reached).toEqual([OWNER]);
+  });
+});
+
+describe('the dial to the owner\'s node', () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  function dialler(dialMs: number) {
+    const agent = {};
+    let connected = false;
+    const connect = vi.fn(() => new Promise<void>((resolve) => { setTimeout(() => { connected = true; resolve(); }, dialMs); }));
+    const late = vi.fn();
+    const ask = (graph: string) => connectNamedOwner({
+      agent, peerId: OWNER, isConnected: () => connected, connect, connectedLate: () => late(graph),
+    });
+    return { ask, connect, late, drop: () => { connected = false; } };
+  }
+
+  it('serves all graphs of the owner that ask while it runs', async () => {
+    const d = dialler(1_000);
+    const first = d.ask('one');
+    await vi.advanceTimersByTimeAsync(200);
+    const second = d.ask('two');
+    await vi.advanceTimersByTimeAsync(800);
+    expect(await Promise.all([first, second])).toEqual([true, true]);
+    expect(d.connect).toHaveBeenCalledOnce();
+  });
+
+  it('tells every graph that waited when it takes longer, and holds nobody up after the wait', async () => {
+    const d = dialler(5_000);
+    const first = d.ask('one');
+    await vi.advanceTimersByTimeAsync(2_000);
+    const second = d.ask('two');
+    await vi.advanceTimersByTimeAsync(NAMED_OWNER_CONNECT_WAIT_MS - 2_000);
+    expect(await Promise.all([first, second])).toEqual([false, false]);
+    expect(await d.ask('three')).toBe(false);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(d.late.mock.calls).toEqual([['one'], ['two']]);
+    expect(d.connect).toHaveBeenCalledOnce();
+  });
+
+  it('is made again a minute after the last one began', async () => {
+    const d = dialler(100);
+    const first = d.ask('one');
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await first).toBe(true);
+    d.drop();
+    await vi.advanceTimersByTimeAsync(NAMED_OWNER_DIAL_PAUSE_MS - 101);
+    expect(await d.ask('one')).toBe(false);
+    expect(d.connect).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    const again = d.ask('one');
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await again).toBe(true);
+    expect(d.connect).toHaveBeenCalledTimes(2);
+  });
 });
