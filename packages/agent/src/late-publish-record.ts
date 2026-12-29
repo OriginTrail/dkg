@@ -15,7 +15,7 @@
  * none of a member's, `late-chain-recorded-publish.ts` does that.
  */
 
-import { createRpcTimeoutError, type CanonicalFinalizationReceipt, type OnChainPublishResult } from '@origintrail-official/dkg-chain';
+import { createRpcTimeoutError, type OnChainPublishResult } from '@origintrail-official/dkg-chain';
 import {
   assertionLifecycleUri, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext, knowledgeAssetLayerGraphUri, MemoryLayer,
   ASYNC_PUBLISH_FOREIGN_AUTHOR_CODE, type AssertionSeal,
@@ -23,7 +23,7 @@ import {
 import {
   VM_CURRENT_ASSERTION_PRED, assertionLifecycleWriteLockKey, computePrivateRootV10, isDefinitivePreAcceptanceSendFailure,
   readConfirmedGraphKnowledgeAssetMetadataEnvelope, replaceLocallyTrustedKnowledgeAssetControlEnvelope, withKeyedLocks,
-  type AsyncKnowledgeAssetVmPublishRecoveryInput, type DKGPublisher, type KnowledgeAssetVmPublishRequest, type PhaseCallback,
+  type DKGPublisher, type KnowledgeAssetVmPublishRequest, type PhaseCallback,
 } from '@origintrail-official/dkg-publisher';
 import { GraphManager, PrivateContentStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
@@ -31,11 +31,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { ConfirmedCatalogObligationErrorV1 } from './confirmed-catalog-obligation-error.js';
 import { resolveConfirmedGraphScopedVm } from './confirmed-graph-scoped-vm-resolver.js';
 import type { DKGAgent } from './dkg-agent.js';
-import { WALLET_ID_WITHOUT_JOB, clearSharedCopyAfterConfirmedUpdate } from './queued-publish-finalization.js';
+import { clearSharedCopyAfterConfirmedUpdate } from './queued-publish-finalization.js';
 import { isSameCall, materializeDirectUpdate, signerOf, type DirectUpdateRequest } from './late-direct-update.js';
 import { isChainRecorded, recordFromChain, type ChainRecordedRequest } from './late-chain-recorded-publish.js';
 import { bareRoot, dropFromMemory, forgetTransaction, hasUnconfirmedPublish, keepTransaction, keepTransactionInMemory, readRecords, type ShareGraph, type UnconfirmedPublish } from './late-publish-store.js';
 import type { FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
+import { recoveryInput } from './internal/late-record-recovery-input.js';
 import { succeedsWithin } from './internal/succeeds-within.js';
 import { RunningPublishes } from './running-publishes.js';
 
@@ -774,31 +775,4 @@ async function recordAsPublished(agent: DKGAgent, request: KnowledgeAssetVmPubli
   });
   // As after a publish in time. A share of newer content stays. Outside the lock, which this takes itself.
   if (shareIsUsedUp) await agent.publisher.clearSwmShareComplete(contextGraphId, name, owner, subGraphName);
-}
-
-function recoveryInput(
-  txHash: string, request: KnowledgeAssetVmPublishRequest, receipt: CanonicalFinalizationReceipt, signal?: AbortSignal,
-): AsyncKnowledgeAssetVmPublishRecoveryInput {
-  // The recovery refuses every value here that does not match the request's seal and reserved asset id.
-  const operationKind = request.vmCurrentAssertion === undefined ? 'create' : 'update';
-  const evidence = {
-    walletId: WALLET_ID_WITHOUT_JOB,
-    request,
-    job: { jobId: `named-publish-${txHash}`, status: 'broadcast' },
-    lookup: { operationKind, txHash },
-    recovery: {
-      inclusion: { txHash: receipt.txHash, blockNumber: receipt.blockNumber, blockHash: receipt.blockHash },
-      finalization: {
-        mode: 'published', txHash: receipt.txHash, ual: request.kaUal, batchId: `${receipt.batchId}`,
-        startKAId: `${receipt.startKAId}`, endKAId: `${receipt.endKAId}`, publisherAddress: receipt.publisherAddress,
-      },
-      publishProof: {
-        merkleRoot: ethers.hexlify(receipt.merkleRoot), authorAddress: receipt.authorAddress ?? '',
-        txIndex: receipt.txIndex, operationKind,
-        ...(receipt.assertionVersion === undefined ? {} : { merkleRootCount: `${receipt.assertionVersion}` }),
-      },
-    },
-    signal,
-  };
-  return evidence as unknown as AsyncKnowledgeAssetVmPublishRecoveryInput;
 }
