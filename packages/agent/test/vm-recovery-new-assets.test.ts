@@ -317,6 +317,23 @@ describe('a new asset', () => {
     expect([...net.arrivedAt]).toEqual([[1, 3 * MINUTE + 7 * SECOND]]);
   });
 
+  it('is asked for at once when the chain reports another version, also after a pass that found many others missing', async () => {
+    // The node hears of the others later, so they are not new.
+    const others = Array.from({ length: 6 }, () => ({ confirmedAt: 10 * SECOND, eventAfter: 60 * MINUTE, heldAt: NEVER }));
+    const net = await graph([
+      { confirmedAt: 10 * SECOND, heldAt: NEVER, updatedAt: 75 * SECOND, updateEvent: true }, ...others,
+    ], { turnMs: 70 * SECOND });
+    // One pass finds more missing assets than this node remembers.
+    const { newAssets } = (net.h.agent as any).vmReconcileRotationPolicy;
+    newAssets.options = { ...newAssets.options, maxEntries: 3 };
+    await net.runUntil(74 * SECOND);
+    // Its next round comes at 80 s. The pass at 70 s found all of them missing, it first.
+    expect(net.questionsFor(0).at(-1)!.at).toBe(40 * SECOND);
+    expect(net.looked.filter(({ at }) => at === 70 * SECOND).map(({ ordinal }) => ordinal).slice(0, 7)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    await net.runUntil(2 * MINUTE);
+    expect([...net.arrivedAt]).toEqual([[0, 75 * SECOND]]);
+  });
+
   it.each<[string, Partial<Asset>, GraphOptions]>([
     ['no peer has it', {}, {}],
     ['no peer says whether it has it', { unanswered: true }, {}],
