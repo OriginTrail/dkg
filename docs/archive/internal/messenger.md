@@ -251,7 +251,7 @@ sequenceDiagram
     and Inbound from receiver (rc.8 #536 + #537)
         RLib->>R3: receiver opens connection to sender via R3
         R3->>SLib: inbound circuit connection arrives
-        Note over SLib: rc.8 PR #536 enriches peerStore with reverse path;<br/>rc.8 PR #537 fast-path reuses existing conn for outbound stream
+        Note over SLib: rc.8 PR #536 enriches peerStore with reverse path#59;<br/>rc.8 PR #537 fast-path reuses existing conn for outbound stream
     end
 
     Note over SLib,SMS: Connection event triggers opportunistic flush
