@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { qaPass } from '../qa-why.js';
 import { CoalescingRecurringTask } from '../coalescing-recurring-task.js';
 import { RFC64_CATALOG_AUTHORITY_REFRESH_POLICY_V1 } from
   './catalog-authority-config-v1.js';
@@ -307,6 +308,8 @@ class Rfc64CatalogAuthorityRefreshLaneV1 {
     return this.#task.closed;
   }
 
+  get qaRevision(): string | undefined { return this.#acceptedRevision; }
+
   request(
     revision: string | null,
     force: boolean,
@@ -580,6 +583,7 @@ implements Rfc64CatalogRefreshableWorkloadOwnerV1 {
         this.#lanes.set(contextGraphId, lane);
       }
       const revision = revisions.get(contextGraphId) ?? null;
+      qaPass(contextGraphId, `why=${initial ? 'initial' : safety ? 'safety' : retryContextGraphIds !== null ? 'retry' : lane.qaRevision === undefined ? 'first' : revision === null ? 'no-revision' : 'changed'} pass=${this.#pass} old=${lane.qaRevision} new=${revision}`);
       if (lane.request(
         revision,
         initial || safety,

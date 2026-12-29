@@ -35,6 +35,7 @@ import {
   type NetworkIdV1,
 } from '@origintrail-official/dkg-core';
 
+import { qaAuth, qaWhy } from '../qa-why.js';
 import { isOwnMembershipKnownInExchangeV1, noteOwnMembershipInExchangeV1 } from './catalog-exchange-v1.js';
 import { classifyRfc64PolicyCellV1 } from './policy-cell-v1.js';
 
@@ -449,10 +450,11 @@ export class Rfc64CatalogAccessPolicyRegistryV1 {
     if (remoteMember === undefined) return null;
     const ownMembershipKnown = scopedGeneration === held || isOwnMembershipKnownInExchangeV1(held);
     const askedAt = performance.now();
-    const localAgentAddress = await this.#resolveLocalMemberAddress(
+    qaAuth(boundary.contextGraphId, boundary.operation, boundary.remotePeerId, ownMembershipKnown);
+    const localAgentAddress = await qaWhy.run(`auth:${boundary.operation}:${boundary.remotePeerId.slice(-6)}`, () => this.#resolveLocalMemberAddress(
       boundary.contextGraphId,
       ownMembershipKnown ? localAuthorizationScope(held) : undefined,
-    );
+    ));
     if (localAgentAddress === null) return null;
     // A future verified transition path may replace the held snapshot while
     // either authenticated identity binding is being resolved. Never authorize

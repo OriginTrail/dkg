@@ -1,3 +1,4 @@
+import { qaLook, qaRosterRead } from './qa-why.js';
 import { captureCatalogSelection } from './internal/catalog-selection-transition.js';
 import type { Rfc64CatalogSelectionV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
 export type { Rfc64CatalogSelectionV1, Rfc64CatalogConnectionReplayStatusV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
@@ -1513,10 +1514,10 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           );
           return merged?.filter((address) => named.has(address.toLowerCase())) ?? null;
         })().catch(() => null)
-      : await withRpcUsageSite(
+      : await qaRosterRead(contextGraphId, () => withRpcUsageSite(
           CG_AUTH_RPC_SITES.rfc64Roster,
           () => this.getMemberRecoveryRosterSource(contextGraphId),
-        ).catch(() => null);
+        )).catch(() => null);
     if (gate === null || gate.length === 0) return null;
     const members = new Set<EvmAddressV1>();
     for (const candidate of gate) {
@@ -2245,7 +2246,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           // Subscription/lifecycle nudges can arrive once per restored graph.
           // They own responsibility selection only; one coalesced refresh pass
           // owns registered authority evidence for the selected inventory.
-          this.rfc64PublicCatalogOwnerV1.requestAuthorityRefresh();
+          qaLook(contextGraphId, 'refresh'); this.rfc64PublicCatalogOwnerV1.requestAuthorityRefresh();
           return next;
         }
         if (
@@ -2261,7 +2262,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           // receiver the moment `_meta` arrives. Keep the accepted authority
           // and let the refresh owner revalidate against the finalized index
           // with the request kind it derives from that index.
-          this.rfc64PublicCatalogOwnerV1.requestAuthorityRefresh();
+          qaLook(contextGraphId, 'refresh'); this.rfc64PublicCatalogOwnerV1.requestAuthorityRefresh();
           return next;
         }
         const reconciliation = this.reconcileRfc64CatalogAccessAuthorityV1(
@@ -2333,6 +2334,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     contextGraphId: string,
     options: { coalesceExisting?: boolean } = {},
   ): boolean {
+    qaLook(contextGraphId, options.coalesceExisting ? 'follow-coalesce' : 'follow');
     const state = rfc64ScheduledResponsibilityStateForV1(this);
     const targets = state.targets;
     // Retry nudges do not invalidate evidence already being read. Real lifecycle
@@ -4541,6 +4543,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     signal?: AbortSignal,
   ): Promise<Readonly<{ requested: number; failed: number }>> {
     signal?.throwIfAborted();
+    qaLook(contextGraphId, `round-${request.kind}`);
     const service = this.rfc64PublicCatalogServiceV1;
     const networkId = (
       this.config.rfc64CatalogDeploymentProfile?.networkId
