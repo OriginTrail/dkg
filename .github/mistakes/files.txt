@@ -1,0 +1,5 @@
+packages/cli test/zz-real-files.test.ts
+packages/cli test/oxigraph-former-release.test.ts
+packages/cli test/oxigraph-binary.test.ts
+packages/cli test/oxigraph-managed.test.ts
+packages/publisher test/term-canon-oracle.test.ts
