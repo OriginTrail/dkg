@@ -28,11 +28,12 @@ import { workspaceOperationSubject } from './workspace-metadata-subjects.js';
 export const SHARE_AUTHOR_PREDICATE = 'http://www.w3.org/ns/prov#wasAttributedTo';
 export const SHARE_CLAIMED_AUTHOR_PREDICATE = 'http://dkg.io/ontology/claimedAuthor';
 /**
- * What proved the author of a share that came here itself, not with a sync, and that its author did not sign: `"seal"`
- * when the asset's seal alone did, `"none"` when nothing did. Each node notes it for itself: a synced record has no such row.
+ * What proved the author of a share that came here itself, not with a sync, when its author did not sign the envelope:
+ * `"signed"` when the author signed the statement in the share, `"seal"` when the asset's seal alone did, `"none"` when
+ * nothing did. Each node notes it for itself: a synced record has no such row.
  */
 const SHARE_AUTHOR_PROOF_PREDICATE = 'http://dkg.io/ontology/authorProof';
-export type ShareAuthorProof = 'seal' | 'none';
+export type ShareAuthorProof = 'signed' | 'seal' | 'none';
 
 /** A synced copy whose time lies further ahead of this node's clock states a time that cannot be true. */
 const SHARE_TIME_LEAD_LIMIT_MS = 10 * 60_000;
@@ -57,7 +58,7 @@ export function shareAuthorRow(subject: string, names: ShareAuthorNames, graph: 
     : { subject, predicate: SHARE_AUTHOR_PREDICATE, object: publisherLiteral, graph };
 }
 
-/** The row beside {@link shareAuthorRow} for a share whose author only the seal proves, or nothing. */
+/** The row beside {@link shareAuthorRow} for a share whose author did not sign the envelope. */
 export function shareAuthorProofRow(contextGraphId: string, shareOperationId: string, proof: ShareAuthorProof, graph: string): Quad {
   return { subject: workspaceOperationSubject(contextGraphId, shareOperationId), predicate: SHARE_AUTHOR_PROOF_PREDICATE, object: `"${proof}"`, graph };
 }
@@ -74,12 +75,12 @@ export function receivedShareAuthorRows(rows: readonly Quad[]): Quad[] {
   });
 }
 
-/** The author signed the stored share after all, so what else proved it, or that nothing did, no longer counts. */
+/** The author signed the stored share after all, so that only the seal proved it, or nothing did, no longer counts. */
 export async function dropShareAuthorProof(
   store: Pick<TripleStore, 'query' | 'deleteByPattern'>, metaGraph: string, contextGraphId: string, shareOperationId: string,
 ): Promise<void> {
   const row = { graph: metaGraph, subject: workspaceOperationSubject(contextGraphId, shareOperationId), predicate: SHARE_AUTHOR_PROOF_PREDICATE };
-  const noted = await store.query(`ASK { GRAPH <${row.graph}> { <${row.subject}> <${row.predicate}> ?proof } }`, { source: 'publisher.swm.shareAuthorProof' });
+  const noted = await store.query(`ASK { GRAPH <${row.graph}> { <${row.subject}> <${row.predicate}> ?proof . FILTER(?proof != "signed") } }`, { source: 'publisher.swm.shareAuthorProof' });
   if (noted.type === 'boolean' && noted.value) await store.deleteByPattern(row);
 }
 
@@ -164,8 +165,9 @@ export async function shareGivesWay(
     if (!sameContent) return true;
   }
   if (followsKnown) return true;
-  const bySeal = new Set(proofs.map((row) => row['operation']));
-  return sameContent && !names.some((row) => (
-    row['name'] === SHARE_AUTHOR_PREDICATE && row['value'] === toAgentDid(author) && !bySeal.has(row['operation'])
-  ));
+  const proofOf = new Map(proofs.map((row) => [row['operation'], row['value']]));
+  return sameContent && !names.some((row) => {
+    const proof = proofOf.get(row['operation']);
+    return row['name'] === SHARE_AUTHOR_PREDICATE && (proof === undefined ? row['value'] === toAgentDid(author) : proof === '"signed"');
+  });
 }
