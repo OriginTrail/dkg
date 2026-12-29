@@ -6,7 +6,6 @@ import {
   messageIndicatesPublishAuthorNotCustodial,
 } from '@origintrail-official/dkg-core';
 import type { PublishResult } from './publisher.js';
-import { jobFailureReason } from './job-failure-reason.js';
 import { isQuorumUnmetError } from './ack-errors.js';
 import {
   isTimeoutLiftJobFailure,
@@ -119,7 +118,6 @@ export function mapPublishResultToLiftJobSuccess(params: {
           startKAId: onChain.startKAId?.toString() as `${bigint}` | undefined,
           endKAId: onChain.endKAId?.toString() as `${bigint}` | undefined,
           publisherAddress: onChain.publisherAddress as `0x${string}`,
-          ...(publishResult.sharedMemoryClearError ? { sharedMemoryClearError: jobFailureReason(publishResult.sharedMemoryClearError) } : {}),
         },
       };
     default:

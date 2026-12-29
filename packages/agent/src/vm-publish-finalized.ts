@@ -19,7 +19,7 @@ import { clearSharesOfGraph } from './internal/clear-shares-beside-publish.js';
 import { stampPublishedVersion } from './named-ka-vm-lifecycle.js';
 import { keepCatalogShareAuthorSeal } from './catalog-share-author-seal.js';
 
-type FinalizedVmPublishResult = PublishResult & { assertionUri: string; seal: AssertionSeal };
+type FinalizedVmPublishResult = PublishResult & { assertionUri: string; seal: AssertionSeal; sharedMemoryClearError?: string };
 
 export class FinalizedVmPublishMethods extends DKGAgentBase {
   /** Mark an asset, by default one of the default agent, as published when the chain confirmed it and only that step is missing. */

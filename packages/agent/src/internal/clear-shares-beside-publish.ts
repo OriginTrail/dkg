@@ -3,7 +3,8 @@
 /**
  * A publish can ask that every share of its graph is cleared after it (`clearAfter`). The shared copy of an asset whose
  * publish is still open is needed to record that publish once its transaction is mined, so while there is another open
- * publish of the graph, all of its shares stay. The publish that asked is complete either way: it is told why.
+ * publish of the graph, all of its shares stay. The publish that asked is complete either way. A direct one is told why;
+ * for one of the queue only the log says it, since releases before this one can't read a job with a field they don't know.
  */
 
 import type { OperationContext } from '@origintrail-official/dkg-core';

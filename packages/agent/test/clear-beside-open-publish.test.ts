@@ -3,7 +3,7 @@
 /**
  * The publish of B asks that all shares of the graph are cleared after it (`clearAfter`). A, another asset of the graph,
  * is shared there too. While a publish of A is open its shared copy is needed to record it, so every share stays, and
- * the publish of B is complete all the same: it says why.
+ * the publish of B is complete all the same. A direct publish says why, a job leaves that to the log.
  */
 import { MockChainAdapter, createRpcTimeoutError, type CanonicalFinalizationReceipt, type PublishTransactionResolution } from '@origintrail-official/dkg-chain';
 import {
@@ -25,8 +25,8 @@ const wallet = new ethers.Wallet(`0x${'42'.repeat(32)}`);
 const txOf = { A: `0x${'aa'.repeat(32)}`, B: `0x${'bb'.repeat(32)}` } as const;
 type Name = 'A' | 'B' | 'C';
 const MINUTE = 60_000;
-const OPEN = expect.stringMatching(/^No share was cleared: another publish of the graph is still open .*"clearAfter"/);
-const UNREADABLE = expect.stringMatching(/^No share was cleared: this node could not read .*"clearAfter".* Cause: /);
+const OPEN = expect.stringMatching(/No share was cleared: another publish of the graph is still open .*"clearAfter"/);
+const UNREADABLE = expect.stringMatching(/No share was cleared: this node could not read .*"clearAfter".* Cause: /);
 
 class Chain extends MockChainAdapter {
   answer: PublishTransactionResolution = { status: 'pending-mempool' };
@@ -226,18 +226,26 @@ describe('a clear of the shares of a graph', () => {
       return { queue, jobs: await Promise.all(ids.map((id) => queue.getStatus(id))) as LiftJobFinalized[] };
     }
     const CLEAR = { clearSharedMemoryAfter: true };
+    /** The job is complete, and as releases before this rule know it: they can't read one with a field more. The log says why the shares are there. */
+    async function expectComplete(job: LiftJobFinalized | undefined, why?: unknown) {
+      expect(job).toMatchObject({ status: 'finalized', finalization: { mode: 'published', txHash: txOf.B } });
+      const stored = await store.query(`SELECT ?payload WHERE { GRAPH ?g { ?job <urn:dkg:publisher:payload> ?payload } FILTER(CONTAINS(?payload, ${JSON.stringify(job!.jobId)})) }`);
+      const payload = stored.type === 'bindings' ? JSON.parse(JSON.parse(stored.bindings[0]!['payload']!)) : undefined;
+      expect(Object.keys(payload.finalization).sort()).toEqual(['batchId', 'endKAId', 'mode', 'publisherAddress', 'startKAId', 'txHash', 'ual']);
+      const logged = vi.mocked(agent['log'].info).mock.calls.map(([, text]) => text).filter((text) => text.includes('No share was cleared'));
+      expect(logged).toEqual(why ? [why] : []);
+    }
 
     it('takes every share when nothing else is open', async () => {
       const { jobs: [job] } = await enqueue(['B', CLEAR]);
-      expect(job).toMatchObject({ status: 'finalized', finalization: { mode: 'published', txHash: txOf.B } });
-      expect(job!.finalization).not.toHaveProperty('sharedMemoryClearError');
+      await expectComplete(job);
       expect(await isShared(a)).toBe(false);
     });
 
-    it('takes none while a transaction without a job has no result, and the job is complete and says so', async () => {
+    it('takes none while a transaction without a job has no result, and the job is complete', async () => {
       await timesOut(publish('A'));
       const { queue, jobs: [job] } = await enqueue(['B', CLEAR]);
-      expect(job).toMatchObject({ status: 'finalized', finalization: { mode: 'published', txHash: txOf.B, sharedMemoryClearError: OPEN } });
+      await expectComplete(job, OPEN);
       expect((await queue.list({ contextGraphId }))[0]).toEqual(job);
       await expectARecordedOnceMined();
     });
@@ -245,7 +253,7 @@ describe('a clear of the shares of a graph', () => {
     it('takes none while the transaction of another job has no result, for at most 15 minutes', async () => {
       const { jobs: [other, job] } = await enqueue(['A'], ['B', CLEAR]);
       expect(other).toMatchObject({ status: 'broadcast', broadcast: { txHash: txOf.A } });
-      expect(job).toMatchObject({ status: 'finalized', finalization: { sharedMemoryClearError: OPEN } });
+      await expectComplete(job, OPEN);
       expect(await isShared(a)).toBe(true);
 
       b = await share('C');
@@ -275,7 +283,7 @@ describe('a clear of the shares of a graph', () => {
     it.each(UNREADABLE_ANSWERS)('takes none when the read of what is open %s, and the job is complete', async (_what, answer) => {
       openIsUnreadable(answer);
       const { jobs: [job] } = await enqueue(['B', CLEAR]);
-      expect(job).toMatchObject({ status: 'finalized', finalization: { sharedMemoryClearError: UNREADABLE } });
+      await expectComplete(job, UNREADABLE);
       expect(await isShared(a)).toBe(true);
     });
   });

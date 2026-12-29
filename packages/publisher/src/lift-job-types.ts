@@ -346,12 +346,13 @@ export interface LiftJobFinalizationMetadata {
   readonly endKAId?: LiftJobBigInt;
   readonly opaqueIdentifiers?: LiftJobOpaqueFinalizationIdentifiers;
   readonly publisherAddress?: LiftJobHex;
-  /** Why the shares that the request wanted cleared after the publish are still there. */
-  readonly sharedMemoryClearError?: string;
 }
 
 /** Adapter-facing finalization input; canonical LiftJob output separates opaque identifiers. */
-export type LiftJobFinalizationInput = Omit<LiftJobFinalizationMetadata, 'batchId' | 'startKAId' | 'endKAId'> & {
+export type LiftJobFinalizationInput = Omit<
+  LiftJobFinalizationMetadata,
+  'batchId' | 'startKAId' | 'endKAId'
+> & {
   readonly batchId?: string;
   readonly startKAId?: string;
   readonly endKAId?: string;
