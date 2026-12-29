@@ -1,5 +1,5 @@
 import { StoreResponseTooLargeError } from '@origintrail-official/dkg-storage';
-import { SYNC_BYTE_BUDGET_RESPONSE_BYTES, SYNC_REQUEST_SAFE_PAGE_SIZE } from '../../dkg-agent-constants.js';
+import { SYNC_BYTE_BUDGET_RESPONSE_BYTES } from '../../dkg-agent-constants.js';
 import type { ExactAssetExportCache, ExactAssetExportLease } from './exact-asset-export-cache.js';
 import type { SyncRow } from './snapshot-cache.js';
 import { SyncRowSnapshotBudgetError } from './snapshot-budget.js';
@@ -21,6 +21,8 @@ export interface ExactPageReadRequest {
 export interface ExactPageStoreSource {
   readonly totalRows: number;
   readRows(offset: number, limit: number, maxResponseBytes: number, signal?: AbortSignal): Promise<SyncRow[]>;
+  /** The `limit` that one read from `offset` on may have at most. */
+  mostRowsPerRead(offset: number, signal?: AbortSignal): Promise<number>;
   /** Only the store reader records keyset boundaries for a byte-truncated prefix. */
   rememberReturnedPrefix(offset: number, rows: readonly SyncRow[]): void;
 }
@@ -100,39 +102,49 @@ class ExportExactPageReader implements ExactPageReaderOwner {
   }
 }
 
+/**
+ * The store sorts a whole graph again for every read. So a read asks for all
+ * rows that the page still needs, if it may.
+ */
 class StoreExactPageReader implements ExactPageReaderOwner {
+  /** Known only once an answer was too large. It holds for the next pages, too. */
+  private rowsThatFit = Infinity;
+
   constructor(private readonly source: ExactPageStoreSource) {}
 
   async read(request: ExactPageReadRequest): Promise<ExactPageReadResult> {
     const rows: SyncRow[] = [];
     let bytes = 0;
-    let storePageRows = SYNC_REQUEST_SAFE_PAGE_SIZE;
     const offset = Math.max(0, Math.floor(request.offset));
     const limit = Math.max(0, Math.floor(request.limit));
+    const maxResponseBytes = Math.min(request.maxBytes * 2, SYNC_BYTE_BUDGET_RESPONSE_BYTES * 2);
     while (rows.length < limit && offset + rows.length < this.source.totalRows) {
       request.signal?.throwIfAborted();
-      const pageRows = Math.min(storePageRows, limit - rows.length);
+      const next = offset + rows.length;
+      const pageRows = Math.min(this.rowsThatFit, limit - rows.length, await this.source.mostRowsPerRead(next, request.signal));
       let chunk: SyncRow[];
       try {
-        chunk = await this.source.readRows(offset + rows.length, pageRows,
-          Math.min(request.maxBytes * 2, SYNC_BYTE_BUDGET_RESPONSE_BYTES * 2), request.signal);
+        chunk = await this.source.readRows(next, pageRows, maxResponseBytes, request.signal);
       } catch (error) {
         if (!(error instanceof StoreResponseTooLargeError) || pageRows <= 1) throw error;
-        storePageRows = Math.max(1, Math.floor(pageRows / 2));
+        this.rowsThatFit = Math.floor(pageRows / 2);
         continue;
       }
+      const bytesBefore = bytes;
       for (const row of chunk) {
-        const next = serializedResponderRowByteLength(row) + (rows.length > 0 ? 1 : 0);
-        if (rows.length > 0 && bytes + next > request.maxBytes) {
+        const length = serializedResponderRowByteLength(row) + (rows.length > 0 ? 1 : 0);
+        if (rows.length > 0 && bytes + length > request.maxBytes) {
           this.source.rememberReturnedPrefix(offset, rows);
           return { rows };
         }
-        if (next > request.maxBytes) throw new SyncRowSnapshotBudgetError({
+        if (length > request.maxBytes) throw new SyncRowSnapshotBudgetError({
           key: 'exact-data-page', reason: 'snapshot_bytes', rows: 1,
-          bytesEstimate: next, limit: request.maxBytes,
+          bytesEstimate: length, limit: request.maxBytes,
         });
-        rows.push(row); bytes += next;
+        rows.push(row); bytes += length;
       }
+      // Once the long rows are over, more fit again: twice as many short ones as these.
+      if ((bytes - bytesBefore) * 4 <= maxResponseBytes) this.rowsThatFit *= 2;
       if (bytes >= request.maxBytes) break;
     }
     this.source.rememberReturnedPrefix(offset, rows);
