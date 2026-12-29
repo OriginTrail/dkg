@@ -127,7 +127,7 @@ export async function removeExpiredSwmOperations(
     for (const part of slices(gone, ROOTS_PER_REQUEST)) await deleteSubjects(store, metaGraph, part, WORKSPACE_OWNER_PREDICATE);
     await markKept(scope, stays.map(operation => operation.subject));
     // Last: until its metadata is gone, a run that was cut short finds the operation again.
-    await deleteOperationMetadata(scope, goes.map(operation => operation.subject));
+    await deleteOperationMetadata(scope, goes);
     const owned = scope.ownedEntities.get(sharedMemoryOwnershipKeyFromGraph(scope.contextGraphId, dataGraph) ?? '');
     for (const root of gone) owned?.delete(root);
     kept += stays.length;
@@ -396,24 +396,31 @@ async function passHeadOn({ store, metaGraph }: SwmExpiryScope, headSubject: str
 }
 
 /** The operations' own rows, then this core's signed-ACK records of them. */
-async function deleteOperationMetadata(scope: SwmExpiryScope, subjects: readonly string[]): Promise<void> {
+async function deleteOperationMetadata(scope: SwmExpiryScope, operations: readonly ExpiredOperation[]): Promise<void> {
   const { store, metaGraph, cutoff } = scope;
-  // An operation stored anew since it was selected keeps its rows and its record.
+  const subjects = operations.map(operation => operation.subject);
+  // An operation stored anew since it was selected keeps its rows and its record. With its old time, only the head
+  // tells that: none named it any more when its copy went. The next round finds it again, whole.
+  const heads = operations.map(operation => {
+    const kaUal = lockedAsset(operation);
+    return `(${sparqlIri(operation.subject)} ${sparqlIri(kaUal ? `${kaUal}#dkg-swm-head` : operation.subject + '#none')} ${sparqlString(operation.shareOperationIds[0] ?? '')})`;
+  });
   await deleteSubjects(store, metaGraph, subjects, undefined,
-    `GRAPH <${metaGraph}> { ?s <${DKG}publishedAt> ?ts } FILTER(?ts < "${cutoff}"^^<${XSD_DATE_TIME}>)`);
+    `GRAPH <${metaGraph}> { ?s <${DKG}publishedAt> ?ts } FILTER(?ts < "${cutoff}"^^<${XSD_DATE_TIME}>)
+    FILTER NOT EXISTS { GRAPH <${metaGraph}> { ?head <${DKG}shareOperationId> ?id } }`, `(?s ?head ?id) { ${heads.join(' ')} }`);
   await deleteSubjects(store, STORAGE_ACK_LEDGER_GRAPH, subjects, undefined,
     `FILTER NOT EXISTS { GRAPH <${metaGraph}> { ?s <${DKG}publishedAt> ?ts } }`);
 }
 
 /** Delete the rows of whole subjects, or of one predicate, in one request; one by one on a store without updates. */
 async function deleteSubjects(
-  store: TripleStore, graph: string, subjects: readonly string[], predicate?: string, condition = '',
+  store: TripleStore, graph: string, subjects: readonly string[], predicate?: string, condition = '', values = `?s { ${iris(subjects)} }`,
 ): Promise<void> {
   if (subjects.length === 0) return;
   const rows = `GRAPH <${graph}> { ?s ${predicate ? `<${predicate}>` : '?p'} ?o }`;
   const updated = await tryUpdateWithTouchedGraphs(
     store,
-    `DELETE { ${rows} } WHERE { VALUES ?s { ${iris(subjects)} } ${rows} ${condition} }`,
+    `DELETE { ${rows} } WHERE { VALUES ${values} ${rows} ${condition} }`,
     [graph],
     { source: 'agent.swmCleanup.metadata', writtenGraphs: [graph] },
   );

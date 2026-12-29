@@ -435,4 +435,28 @@ describe('an expired share that a publish needs', () => {
     await expect(run()).resolves.toBe(1);
     expect(await left()).toEqual([0, 0, 1]);
   });
+
+  it('stays whole when it is stored again with its old time after its copy had gone', async () => {
+    const store = await open();
+    const asset = await share(store, 17);
+    const gone = await share(store, 18);
+    const before = await rowsOf(store, asset);
+    const update = store.update!.bind(store);
+    let again = false;
+    store.update = async (sparql, options) => {
+      if (options?.source === 'agent.swmCleanup.metadata' && !again) {
+        again = true;
+        expect((await rowsOf(store, asset))[2]).toBe(0);
+        await share(store, 17);
+      }
+      return update(sparql, options);
+    };
+    const { run } = host(store);
+
+    await expect(run()).resolves.toBe(1);
+    expect([again, await rowsOf(store, asset), await rowsOf(store, gone)]).toEqual([true, before, [0, 0, 0]]);
+
+    await expect(run()).resolves.toBe(1);
+    expect(await rowsOf(store, asset)).toEqual([0, 0, 0]);
+  });
 });
