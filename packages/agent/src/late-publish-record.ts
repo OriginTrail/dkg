@@ -32,7 +32,7 @@ import { resolveConfirmedGraphScopedVm } from './confirmed-graph-scoped-vm-resol
 import type { DKGAgent } from './dkg-agent.js';
 import { isSameCall, materializeDirectUpdate, signerOf, type DirectUpdateRequest } from './late-direct-update.js';
 import { isChainRecorded, recordFromChain, type ChainRecordedRequest } from './late-chain-recorded-publish.js';
-import { dropFromMemory, forgetRecord, forgetTransaction, hasUnconfirmedPublish, keepTransaction, keepTransactionInMemory, openKeyOf, readRecords, recordsInMemory, type ShareGraph, type UnconfirmedPublish } from './late-publish-store.js';
+import { dropFromMemory, forgetRecord, forgetTransaction, hasUnconfirmedPublish, keepTransaction, keepTransactionInMemory, openKeyOf, readAllRecords, readRecords, recordsInMemory, type ShareGraph, type UnconfirmedPublish } from './late-publish-store.js';
 import { clearSharedCopy, keepAccessSettings } from './internal/after-late-record.js';
 import { bareRoot } from './internal/bare-root.js';
 import type { FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
@@ -315,7 +315,7 @@ export async function publishKeepingTransactions<T>(
     if (!input.direct) keepInMemory(chainRecorded());
     const again = first
       .catch(async () => { await delay(KEEP_RETRY_DELAY_MS); await write(txHash, signedAtMs); })
-      .then(() => dropFromMemory(agent.store, txHash))
+      .then(() => dropFromMemory(agent.store, txHash, signedAtMs))
       .catch(async (error: unknown) => {
         const known = await intent;
         const isSent = known && bareRoot(known.sealMerkleRoot) === bareRoot(ethers.hexlify(merkleRoot));
@@ -543,7 +543,7 @@ export async function settleUnconfirmedPublishes(agent: DKGAgent, signal?: Abort
   try {
     // Set before the read: a record written meanwhile sets it back.
     runtime.storeIsEmpty = true;
-    const records = await readRecords(agent.store);
+    const records = await readAllRecords(agent.store);
     if (records.length > 0) runtime.storeIsEmpty = false;
     const kept = new Set(records.map(openKeyOf));
     for (const [key, state] of runtime.released) if (!kept.has(key) && !isOver(state)) runtime.released.delete(key);

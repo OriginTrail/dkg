@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { expect, it, vi } from 'vitest';
-import { forgetRecord, keepTransaction, keepTransactionInMemory, readRecords, type UnconfirmedPublish } from '../src/late-publish-store.js';
+import { forgetRecord, keepAnew, keepTransaction, keepTransactionInMemory, readAllRecords, readRecords, type UnconfirmedPublish } from '../src/late-publish-store.js';
 
 const kaUal = 'did:dkg:mock:31337/0x1111111111111111111111111111111111111111/1';
 const sent = (txHash: string, signedAtMs: number) => ({ txHash, signedAtMs, request: { kaUal, name: 'asset' } }) as UnconfirmedPublish;
@@ -14,7 +14,7 @@ it('forgets one transaction of an asset, and not one that was signed again under
   await keepTransaction(store, again);
 
   await forgetRecord(store, failed);
-  expect(await readRecords(store, kaUal)).toEqual(expect.arrayContaining([again, other]));
+  expect(await readRecords(store, kaUal)).toEqual([again, other]);
 
   await forgetRecord(store, again);
   expect(await readRecords(store, kaUal)).toEqual([other]);
@@ -82,5 +82,48 @@ it('keeps one that is signed again under the same hash just when the earlier one
   await signing;
   expect(steps).toEqual(['the earlier one is found', 'the earlier one is gone', 'it begins to be stored']);
   expect(await readRecords(store, kaUal)).toEqual([again]);
+  await store.close();
+});
+
+it('counts one that has to be kept anew as kept while the store fails, and stores it later', async () => {
+  const store = new OxigraphStore();
+  const [record, other] = [sent('0xaa', 2), sent('0xbb', 1)];
+  await keepTransaction(store, other);
+  const inserts = vi.spyOn(store, 'insert').mockRejectedValue(new Error('the disk is full'));
+  const rows = () => store.countQuads('urn:dkg:local:unconfirmed-publishes');
+  await expect(keepAnew(store, record)).rejects.toThrow('the disk is full');
+  expect(await readRecords(store, kaUal)).toEqual([record, other]);
+  expect(await readRecords(store, 'did:dkg:mock:31337/0x1111111111111111111111111111111111111111/2')).toEqual([]);
+  expect(await readAllRecords(store), 'the store still fails').toEqual([record, other]);
+  expect(await rows()).toBe(2);
+
+  inserts.mockRestore();
+  expect(await readAllRecords(store)).toEqual([record, other]);
+  expect(await rows()).toBe(4);
+  // It is in the store alone now, and forgotten like any other.
+  await store.deleteByPattern({ graph: 'urn:dkg:local:unconfirmed-publishes' });
+  expect(await readRecords(store)).toEqual([]);
+  await store.close();
+});
+
+it('counts one only once that the store still has and does not take again', async () => {
+  const store = new OxigraphStore();
+  const record = sent('0xaa', 1);
+  await keepTransaction(store, record);
+  vi.spyOn(store, 'insert').mockRejectedValueOnce(new Error('the disk is full'));
+  await expect(keepAnew(store, record)).rejects.toThrow('the disk is full');
+  expect(await readRecords(store, kaUal)).toEqual([record]);
+  await forgetRecord(store, record);
+  expect(await readAllRecords(store)).toEqual([]);
+  await store.close();
+});
+
+it('forgets one that the store has never taken', async () => {
+  const store = new OxigraphStore();
+  const record = sent('0xaa', 1);
+  vi.spyOn(store, 'insert').mockRejectedValueOnce(new Error('the disk is full'));
+  await expect(keepAnew(store, record)).rejects.toThrow('the disk is full');
+  await forgetRecord(store, record);
+  expect(await readAllRecords(store)).toEqual([]);
   await store.close();
 });

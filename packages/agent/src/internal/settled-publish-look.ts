@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { DKGAgent } from '../dkg-agent.js';
-import { forgetRecord, keepTransaction, keepTransactionInMemory, openKeyOf, type UnconfirmedPublish } from '../late-publish-store.js';
+import { forgetRecord, keepAnew, openKeyOf, type UnconfirmedPublish } from '../late-publish-store.js';
 
 /** What is left to do about a kept transaction that new content no longer waits for. One that it waits for has no such state. */
 export type ReleasedState =
@@ -18,8 +18,8 @@ export const isOver = (state: ReleasedState | undefined): boolean => state === '
 
 /**
  * What the last answer of the chain means for a kept transaction; no `state` when new content waits for it. One that is
- * not over after all is kept anew, because its clean-up can be deleting it: this comes after that. In memory when the
- * store does not take it. Not when the asset is recorded with it.
+ * not over after all is kept anew, because its clean-up can be deleting it: this comes after that. Not when the asset is
+ * recorded with it.
  *
  * Whoever has read the record can hear that long after it is deleted. So that one was over stays noted until the next
  * start: one short entry for each transaction that failed or was replaced.
@@ -33,8 +33,8 @@ export async function noteState(
   if (state === undefined) runtime.released.delete(key);
   else runtime.released.set(key, state);
   if (!wasOver || isOver(state) || isRecorded) return;
-  await keepTransaction(store, record).catch(() => keepTransactionInMemory(store, record));
-  runtime.storeIsEmpty = false;
+  runtime.storeIsEmpty = false; // First: when the store fails, the timer has to come back to it.
+  await keepAnew(store, record);
 }
 
 /**

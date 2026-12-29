@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /** Where the transactions of `late-publish-record.ts` are kept: in the node's store, and in memory while that does not take one. */
-import { deleteByPatternWithoutCount, type TripleStore } from '@origintrail-official/dkg-storage';
+import { deleteByPatternWithoutCount, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { withKeyedLocks, type KnowledgeAssetVmPublishRequest } from '@origintrail-official/dkg-publisher';
 import type { DirectUpdateRequest } from './late-direct-update.js';
 import type { ChainRecordedRequest } from './late-chain-recorded-publish.js';
@@ -32,10 +32,14 @@ export interface UnconfirmedPublish {
 /** It says what the private part is, and who may read it. */
 export type DescribedRequest = Exclude<UnconfirmedPublish['request'], ChainRecordedRequest>;
 
-type Store = Pick<TripleStore, 'insert' | 'query' | 'deleteByPattern'>;
+type Store = Pick<TripleStore, 'insert' | 'query' | 'delete' | 'deleteByPattern'>;
 
-/** By store and transaction: those that the store did not take. They are gone after a restart. */
-const inMemory = new WeakMap<object, Map<string, UnconfirmedPublish>>();
+/**
+ * By store and signing: those that the store did not take. They are gone after a restart. `isOwed`: {@link readAllRecords}
+ * stores it. The publish that signs one tries that itself, and has only a part of the record at first.
+ */
+const inMemory = new WeakMap<object, Map<string, { readonly record: UnconfirmedPublish; readonly isOwed: boolean }>>();
+const memoryKeyOf = (txHash: string, signedAtMs: number): string => `${txHash.toLowerCase()} ${signedAtMs}`;
 
 const subjectOf = (txHash: string): string => `${GRAPH}:${txHash.toLowerCase()}`;
 
@@ -50,24 +54,42 @@ function withRecordLock(store: object, txHash: string, task: () => Promise<void>
   return withKeyedLocks(locks, [subjectOf(txHash)], task);
 }
 
+const recordQuad = (record: UnconfirmedPublish): Quad => ({
+  graph: GRAPH, subject: subjectOf(record.txHash),
+  predicate: 'recordedFromChain' in record.request ? CHAIN_RECORDED : record.request.name === undefined ? DIRECT_RECORD : RECORD,
+  // base64url: the request holds user text, and this needs no literal escaping.
+  object: `"${Buffer.from(JSON.stringify(record), 'utf8').toString('base64url')}"`,
+});
+
 export async function keepTransaction(store: Store, record: UnconfirmedPublish): Promise<void> {
   const subject = subjectOf(record.txHash);
-  // base64url: the request holds user text, and this needs no literal escaping.
-  const encoded = Buffer.from(JSON.stringify(record), 'utf8').toString('base64url');
-  const predicate = 'recordedFromChain' in record.request ? CHAIN_RECORDED : record.request.name === undefined ? DIRECT_RECORD : RECORD;
   await withRecordLock(store, record.txHash, () => store.insert([
-    { graph: GRAPH, subject, predicate: UAL, object: `"${record.request.kaUal}"` },
-    { graph: GRAPH, subject, predicate, object: `"${encoded}"` },
+    { graph: GRAPH, subject, predicate: UAL, object: `"${record.request.kaUal}"` }, recordQuad(record),
   ]));
+  dropFromMemory(store, record.txHash, record.signedAtMs);
 }
 
-export function keepTransactionInMemory(store: object, record: UnconfirmedPublish): void {
-  const records = inMemory.get(store) ?? new Map<string, UnconfirmedPublish>();
-  inMemory.set(store, records.set(record.txHash.toLowerCase(), record));
+/**
+ * Keep one that can be deleted by now. When the store fails, this rejects, but the transaction counts as kept for every
+ * reader here, and {@link readAllRecords} stores it.
+ */
+export async function keepAnew(store: Store, record: UnconfirmedPublish): Promise<void> {
+  keepTransactionInMemory(store, record, true);
+  await keepTransaction(store, record);
 }
 
-/** The store has it by now. */
-export const dropFromMemory = (store: object, txHash: string): void => { inMemory.get(store)?.delete(txHash.toLowerCase()); };
+export function keepTransactionInMemory(store: object, record: UnconfirmedPublish, isOwed = false): void {
+  const records = inMemory.get(store) ?? new Map<string, { record: UnconfirmedPublish; isOwed: boolean }>();
+  inMemory.set(store, records.set(memoryKeyOf(record.txHash, record.signedAtMs), { record, isOwed }));
+}
+
+/** The store has it by now, or it is forgotten: one signing, or all of the hash. */
+export function dropFromMemory(store: object, txHash: string, signedAtMs?: number): void {
+  const records = inMemory.get(store);
+  for (const [key, { record }] of records ?? []) {
+    if (key === memoryKeyOf(txHash, signedAtMs ?? record.signedAtMs)) records!.delete(key);
+  }
+}
 
 export async function forgetTransaction(store: Store, txHash: string): Promise<void> {
   dropFromMemory(store, txHash);
@@ -75,15 +97,19 @@ export async function forgetTransaction(store: Store, txHash: string): Promise<v
 }
 
 /**
- * Forget this one, unless a publish that was signed again meanwhile is kept under the same hash. `isStillOver` is asked
- * right before the delete, which waits for the lock and for the store.
+ * Forget this one, and not a publish that was signed again meanwhile under the same hash. `isStillOver` is asked right
+ * before the delete, which waits for the lock and for the store.
  */
-export async function forgetRecord(
-  store: Store, { txHash, signedAtMs, request }: UnconfirmedPublish, isStillOver: () => boolean = () => true,
-): Promise<void> {
+export async function forgetRecord(store: Store, record: UnconfirmedPublish, isStillOver: () => boolean = () => true): Promise<void> {
+  const { txHash, signedAtMs, request } = record;
   await withRecordLock(store, txHash, async () => {
-    const kept = (await readRecords(store, request.kaUal)).find((record) => record.txHash === txHash);
-    if (kept?.signedAtMs === signedAtMs && isStillOver()) await forgetTransaction(store, txHash);
+    const kept = (await readRecords(store, request.kaUal)).filter((one) => one.txHash === txHash);
+    // One signing can have two records, when its first write gave an error and was done all the same.
+    const goes = kept.filter((one) => one.signedAtMs === signedAtMs);
+    if (goes.length === 0 || !isStillOver()) return;
+    if (goes.length === kept.length) return forgetTransaction(store, txHash);
+    dropFromMemory(store, txHash, signedAtMs);
+    await store.delete(goes.map(recordQuad));
   });
 }
 
@@ -95,7 +121,7 @@ export const recordOf = (binding: string): UnconfirmedPublish =>
   JSON.parse(Buffer.from(binding.split('"')[1]!, 'base64url').toString('utf8')) as UnconfirmedPublish;
 
 export const recordsInMemory = (store: object, kaUal?: string): UnconfirmedPublish[] =>
-  [...inMemory.get(store)?.values() ?? []].filter(({ request }) => kaUal === undefined || request.kaUal === kaUal);
+  [...inMemory.get(store)?.values() ?? []].map(({ record }) => record).filter(({ request }) => kaUal === undefined || request.kaUal === kaUal);
 
 /** Newest first. */
 export async function readRecords(store: Store, kaUal?: string): Promise<UnconfirmedPublish[]> {
@@ -104,6 +130,14 @@ export async function readRecords(store: Store, kaUal?: string): Promise<Unconfi
   // One can be in both when the store took it although it gave an error.
   const others = recordsInMemory(store, kaUal).filter(({ txHash, signedAtMs }) => !stored.some((record) => record.txHash === txHash && record.signedAtMs === signedAtMs));
   return [...stored, ...others].sort((a, b) => b.signedAtMs - a.signedAtMs);
+}
+
+/** The same for all assets, after another try to store what {@link keepAnew} could not. */
+export async function readAllRecords(store: Store): Promise<UnconfirmedPublish[]> {
+  for (const { record, isOwed } of [...inMemory.get(store)?.values() ?? []]) {
+    if (isOwed) await keepTransaction(store, record).catch(() => undefined);
+  }
+  return readRecords(store);
 }
 
 /** Whether any transaction of the asset is kept, also one that is over and only waits to be forgotten. */

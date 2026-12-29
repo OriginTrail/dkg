@@ -24,18 +24,20 @@ it.each<[before: ReleasedState | undefined, now: ReleasedState | undefined, isRe
   await store.close();
 });
 
+it('a transaction that cannot be stored again is still kept, and the timer has to look', async () => {
+  const store = new OxigraphStore();
+  vi.spyOn(store, 'insert').mockRejectedValueOnce(new Error('the disk is full'));
+  const runtime = { released: new Map([[key, 'forgettable' as const]]), storeIsEmpty: true };
+  await expect(noteState(store, runtime, record, 'retry')).rejects.toThrow('the disk is full');
+  expect(await readRecords(store)).toEqual([record]);
+  expect(runtime.storeIsEmpty).toBe(false);
+  await store.close();
+});
+
 it('a transaction that is still in the store is there once', async () => {
   const store = new OxigraphStore();
   await keepTransaction(store, record);
   await noteState(store, { released: new Map([[key, 'forgettable' as const]]), storeIsEmpty: false }, record, undefined);
-  expect(await readRecords(store)).toEqual([record]);
-  await store.close();
-});
-
-it('a transaction that is not over after all is kept in memory when the store does not take it', async () => {
-  const store = new OxigraphStore();
-  vi.spyOn(store, 'insert').mockRejectedValueOnce(new Error('the store is busy'));
-  await noteState(store, { released: new Map([[key, 'forgettable' as const]]), storeIsEmpty: true }, record, undefined);
   expect(await readRecords(store)).toEqual([record]);
   await store.close();
 });
