@@ -6261,6 +6261,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
               result.insertedTriples = recovered.insertedDataQuads + recovered.insertedMetaQuads;
               result.droppedDataTriples = recovered.droppedDataTriples;
               result.alreadyHeldAssets = recovered.alreadyHeldGraphs ?? 0;
+              result.supersededUnprovenAssets = recovered.leftForPublish ?? 0;
               // An incomplete recovery can retain whole verified KAs, but must
               // remain retryable. A local admission yield is not a peer failure.
               if (recovered.completed) {

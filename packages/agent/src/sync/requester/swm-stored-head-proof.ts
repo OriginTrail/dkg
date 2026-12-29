@@ -16,6 +16,10 @@
  * free again, and before the first publish its next share is version 1 like the
  * old one, which a member with a longer time limit still serves. The later
  * share is the newer one then, as long as its content is in the store.
+ *
+ * While this node publishes what it stores, even a newer one that a peer serves
+ * waits: only the content that the transaction carries can be recorded once it
+ * is mined (`publishKeepsStoredHead`). The next sync brings the newer one.
  */
 import { assertSafeIri, isSafeIri } from '@origintrail-official/dkg-core';
 import {
@@ -27,7 +31,7 @@ import {
 } from '@origintrail-official/dkg-publisher';
 import { GraphManager, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { GraphScopedSwmRecoveryDescriptor } from '../graph-scoped-swm-recovery.js';
-import type { StoredWorkspaceHeadState } from './swm-snapshot-materializer.js';
+import type { SharedMemorySnapshotMaterializer, StoredWorkspaceHeadState } from './swm-snapshot-materializer.js';
 
 const DKG = 'http://dkg.io/ontology/';
 
@@ -62,6 +66,15 @@ export async function laterShareOfSameVersionIsHeld(
   // Without an operation id the head names several, such as the share and the copy that a Core signed of it.
   return stored.version === descriptor.assertionVersion
     && stored.shareOperationId !== descriptor.shareOperationId && await isNewerHeld();
+}
+
+/** For a descriptor with other content than the stored head. No answer counts as open. */
+export async function publishKeepsStoredHead(
+  materializer: Pick<SharedMemorySnapshotMaterializer, 'isPublishOpen'>, contextGraphId: string,
+  stored: StoredHeadIdentity, { kaUal, shareOperationId }: GraphScopedSwmRecoveryDescriptor,
+): Promise<boolean> {
+  return stored.version !== null && stored.shareOperationId !== shareOperationId
+    && await materializer.isPublishOpen?.(contextGraphId, kaUal).catch(() => true) === true;
 }
 
 /** What a share contains, the same on every node and in every copy of it. */

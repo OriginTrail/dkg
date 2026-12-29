@@ -251,11 +251,10 @@ export interface SharedMemorySnapshotMaterializer {
     | { outcome: 'preserved'; withholdRows: readonly Quad[] }
     | { outcome: 'replace' }
   >;
-  /**
-   * True only when the stored head is newer than the descriptor and its own
-   * committed content is in the store. Keeping a newer head is not holding it.
-   */
+  /** Newer than the descriptor, and with its own committed content in the store. Keeping a newer head is not holding it. */
   isNewerStoredHeadMaterialized(contextGraphId: string, descriptor: GraphScopedSwmRecoveryDescriptor): Promise<boolean>;
+  /** The node publishes what it stores of the asset, so other content waits for the result. Missing where a node never publishes. */
+  isPublishOpen?(contextGraphId: string, kaUal: string): Promise<boolean>;
   /**
    * Canonical graph-asset meta replacement (delete head + kaUal-owned linked
    * operation subjects) over THIS materializer's store — the one cleanup

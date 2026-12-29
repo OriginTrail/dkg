@@ -61,6 +61,8 @@ export interface SwmTargetExecutorPortsV1 {
   /** Mutations own their projection invalidation at the supplied store boundary. */
   readonly store: TripleStore;
   readonly writeLocks: Map<string, Promise<void>>;
+  /** Whether a publish of the asset runs on this node, or has sent a transaction whose result is not known. */
+  readonly isPublishOpen?: SharedMemorySnapshotMaterializer['isPublishOpen'];
   readonly listSubGraphs: (
     contextGraphId: string,
   ) => Promise<Array<{ name: string; uri?: string }>>;
@@ -171,11 +173,14 @@ export class SwmTargetExecutorV1 {
     this.#privateRecoveryBudgetMs = normalizePrivateSwmRecoveryBudgetMs(
       ports.privateRecoveryBudgetMs,
     );
-    this.#snapshotMaterializer = createSharedMemorySnapshotMaterializer({
-      store: ports.store,
-      writeLocks: ports.writeLocks,
-      invalidateListContextGraphsCache: ports.invalidateListContextGraphsCache,
-    });
+    this.#snapshotMaterializer = {
+      ...createSharedMemorySnapshotMaterializer({
+        store: ports.store,
+        writeLocks: ports.writeLocks,
+        invalidateListContextGraphsCache: ports.invalidateListContextGraphsCache,
+      }),
+      isPublishOpen: ports.isPublishOpen,
+    };
     this.#recoveryMutation = ports.recoveryMutation;
     this.#syncedSubGraphs = new SyncedSubGraphRegistration({
       store: ports.store,
