@@ -375,7 +375,7 @@ describe('RFC-64 D26 catalog access authorization', () => {
       policyVersion: '0',
       administrativeDelegationDigest: null,
       rosterVersion: '0',
-      memberAddresses: [LOCAL, REMOTE],
+      memberAddresses: [LOCAL],
     });
     expect(Object.isFrozen(scopes[1])).toBe(true);
     expect(Object.isFrozen(scopes[1]!.memberAddresses)).toBe(true);
@@ -411,7 +411,7 @@ describe('RFC-64 D26 catalog access authorization', () => {
 
     expect(scopes).toHaveLength(2);
     expect(scopes[0]).toBeUndefined();
-    expect(scopes[1]?.memberAddresses).toEqual([LOCAL, REMOTE]);
+    expect(scopes[1]?.memberAddresses).toEqual([LOCAL]);
   });
 
   it('rechecks local and remote identity bindings on a scoped post-await check', async () => {
@@ -719,6 +719,21 @@ describe('RFC-64 D26 catalog access authorization', () => {
         expect(state.reads).toBe(3);
       });
     });
+
+    it.each([['within an exchange', true], ['on its own', false]])(
+      'goes by the named agent also when a transfer %s is checked after its work', async (_when, inExchange) => {
+        const { state, accept, allowed } = node();
+        state.ownAgents = [LOCAL, NEW_MEMBER];
+        accept('1', LOCAL, REMOTE, NEW_MEMBER);
+        const transfer = async (operation: Rfc64CatalogAccessOperationV1) => withCurrentRfc64CatalogPolicyV1(
+          async () => { if (!await allowed(operation)) throw new Error('refused'); },
+          async () => 'transferred',
+        ).catch((error: Error) => error.message);
+        const all = async () => [await transfer('fetch-outbound'), await transfer('ka-bundle-fetch-outbound'), await transfer('fetch-inbound')];
+        expect(await (inExchange ? withCatalogExchange(all) : all())).toEqual(['transferred', 'transferred', 'transferred']);
+        expect(state.reads).toBe(inExchange ? 2 : 3);
+      },
+    );
 
     it('asks the chain afresh for everything that a peer wants', async () => {
       const { state, allowed } = node();

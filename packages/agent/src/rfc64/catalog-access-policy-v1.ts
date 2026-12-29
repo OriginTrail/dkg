@@ -217,11 +217,17 @@ interface HeldCatalogAccessSnapshotV1 extends AcceptedRfc64CatalogAccessSnapshot
   readonly members: ReadonlyMap<EvmAddressV1, Readonly<MemberRosterEntryV1>> | null;
 }
 
+/** What the first check of a transfer went by: the accepted state, and this node's agent that is a member. */
+interface ScopedAuthorizationV1 {
+  readonly held: HeldCatalogAccessSnapshotV1;
+  readonly member: EvmAddressV1;
+}
+
 interface Rfc64CatalogAuthorizationScopeStoreV1 {
   active: boolean;
   readonly generations: WeakMap<
     Rfc64CatalogAccessPolicyRegistryV1,
-    Map<string, HeldCatalogAccessSnapshotV1>
+    Map<string, ScopedAuthorizationV1>
   >;
 }
 
@@ -438,8 +444,8 @@ export class Rfc64CatalogAccessPolicyRegistryV1 {
 
     const scopedGenerations = scopedAuthorizationGenerations(this);
     const scopeKey = authorizationScopeKey(boundary);
-    const scopedGeneration = scopedGenerations?.get(scopeKey);
-    if (scopedGeneration !== undefined && scopedGeneration !== held) return null;
+    const scoped = scopedGenerations?.get(scopeKey);
+    if (scoped !== undefined && scoped.held !== held) return null;
 
     // The peer first: for one that is no member, the chain isn't asked which
     // of this node's own agents is one. For the others it is asked for every
@@ -452,17 +458,17 @@ export class Rfc64CatalogAccessPolicyRegistryV1 {
       ? undefined
       : held.members.get(remoteAgentAddress);
     if (remoteMember === undefined) return null;
-    const named = OPERATIONS[boundary.operation].startedBy === 'this-node' ? ownMemberInExchange(held) : undefined;
-    const known = scopedGeneration === held ? [...held.members.keys()] : named && [named];
+    const known = scoped?.member
+      ?? (OPERATIONS[boundary.operation].startedBy === 'this-node' ? ownMemberInExchange(held) : undefined);
     let localAgentAddress = known === undefined ? null
-      : await this.#resolveLocalMemberAddress(boundary.contextGraphId, localAuthorizationScope(held, known));
-    if (localAgentAddress === null && scopedGeneration !== held) {
+      : await this.#resolveLocalMemberAddress(boundary.contextGraphId, localAuthorizationScope(held, [known]));
+    if (localAgentAddress === null && scoped === undefined) {
       const askedAt = performance.now();
       localAgentAddress = await this.#resolveLocalMemberAddress(boundary.contextGraphId);
       noteOwnMemberInExchange(held, askedAt, localAgentAddress !== null && held.members.has(localAgentAddress) ? localAgentAddress : undefined);
     }
     const localMember = localAgentAddress === null ? undefined : held.members.get(localAgentAddress);
-    if (localMember === undefined) return null;
+    if (localAgentAddress === null || localMember === undefined) return null;
     // A future verified transition path may replace the held snapshot while
     // either authenticated identity binding is being resolved. Never authorize
     // against a snapshot that stopped being current during those awaits.
@@ -472,7 +478,7 @@ export class Rfc64CatalogAccessPolicyRegistryV1 {
       ? localMember
       : remoteMember;
     if (!servingMember.roles.includes('provider')) return null;
-    scopedGenerations?.set(scopeKey, held);
+    scopedGenerations?.set(scopeKey, { held, member: localAgentAddress });
     return authorization(held);
   };
 
@@ -672,7 +678,7 @@ function localAuthorizationScope(
 
 function scopedAuthorizationGenerations(
   registry: Rfc64CatalogAccessPolicyRegistryV1,
-): Map<string, HeldCatalogAccessSnapshotV1> | null {
+): Map<string, ScopedAuthorizationV1> | null {
   const store = rfc64CatalogAuthorizationScopeV1.getStore();
   if (store?.active !== true) return null;
   let generations = store.generations.get(registry);
