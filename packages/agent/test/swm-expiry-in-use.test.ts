@@ -150,7 +150,8 @@ describe('an expired share that a publish needs', () => {
     let happened = false;
     store.query = async (sparql, options) => {
       const result = await query(sparql, options);
-      if (options?.source === `agent.swmCleanup.${moment}` && !happened) {
+      // Where the shares are asked for one by one: right after the question about this one.
+      if (options?.source === `agent.swmCleanup.${moment}` && (moment === 'graphScopedMetadata' || sparql.includes(asset.op)) && !happened) {
         happened = true;
         await happen(store, asset, agent);
       }
