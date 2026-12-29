@@ -12,8 +12,17 @@ import { EXTERNAL_STATEMENT_PAUSE_MS, signShareStatement } from './share-stateme
 import { runSyncSingleFlight } from './sync-single-flight.js';
 import { createContextGraphSyncDeadline } from './sync/requester/durable-sync-budget.js';
 import { takeMemberProvenShares, type MemberProvenSharesResult } from './sync/requester/member-proven-shares.js';
+import { MemberShareList } from './sync/requester/member-share-list.js';
 import { MemberSharePlaces } from './sync/requester/member-share-places.js';
 import { createPrivateSwmRecoveryWindow, resolvePrivateSwmRecoveryBudgetMs } from './sync/requester/private-swm-recovery-budget.js';
+
+/** What may cost a request to the chain: the graph's members, and its peers where this node's own approval names them. */
+interface AskedMembers {
+  readonly gate: readonly string[];
+  readonly allowedPeers: string[] | undefined;
+  /** The state of the graph's own settings here that the answer goes with. */
+  readonly revision: string;
+}
 
 const placesOf = new WeakMap<DKGAgent, MemberSharePlaces>();
 
@@ -51,13 +60,29 @@ export class ProvenShareMethods extends DKGAgentBase {
     }
   }
 
+  /** The graph's members and peers as the chain has them now. Nothing while they can't be told, or keep changing here meanwhile. */
+  async askMembersOf(this: DKGAgent, contextGraphId: string): Promise<AskedMembers | undefined> {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const revision = this.contextGraphMetaProjection.readContextGraphAuthorityFactsRevision(contextGraphId);
+      const gate = await this.getMemberRecoveryGate(contextGraphId);
+      if (gate === null) return undefined;
+      let allowedPeers: string[] | undefined;
+      try {
+        allowedPeers = await this.resolveApprovedPrivateReplicaSwmAllowedPeersOverride(contextGraphId);
+      } catch {
+        return undefined;
+      }
+      if (this.contextGraphMetaProjection.readContextGraphAuthorityFactsRevision(contextGraphId) === revision) return { gate, allowedPeers, revision };
+    }
+    return undefined;
+  }
+
   /**
-   * The graph's members but for those that this node has removed: none when no agent of this node is among them, and nothing
-   * while the list can't be told.
+   * The members of that answer but for those that this node has removed since: none when no agent of this node is among them,
+   * and nothing when the graph's own settings here have changed. Makes no request.
    */
-  async membersWithThisNode(this: DKGAgent, contextGraphId: string): Promise<string[] | undefined> {
-    const gate = await this.getMemberRecoveryGate(contextGraphId);
-    if (gate === null) return undefined;
+  async membersWithThisNode(this: DKGAgent, contextGraphId: string, { gate, revision }: AskedMembers): Promise<string[] | undefined> {
+    if (this.contextGraphMetaProjection.readContextGraphAuthorityFactsRevision(contextGraphId) !== revision) return undefined;
     const removed = new Set((await this.getCgMeta(contextGraphId)).revokedAgents.map((agent) => agent.toLowerCase()));
     const members = gate.map((member) => member.toLowerCase()).filter((member) => !removed.has(member));
     return [...this.localAgents.keys()].some((agent) => members.includes(agent.toLowerCase())) ? members : [];
@@ -78,13 +103,21 @@ export class ProvenShareMethods extends DKGAgentBase {
         const handler = this.getOrCreateSharedMemoryHandler();
         const places = placesOf.get(this) ?? new MemberSharePlaces();
         placesOf.set(this, places);
+        const list = new MemberShareList<AskedMembers>({
+          ask: () => this.askMembersOf(contextGraphId), membersNow: (asked) => this.membersWithThisNode(contextGraphId, asked),
+        });
+        /** The settings here as of now, with the peers of the last answer. */
+        const settings = async () => {
+          const [meta, allowedPeers] = [await this.getCgMeta(contextGraphId), list.answer?.allowedPeers];
+          return allowedPeers === undefined ? meta : { ...meta, allowedPeers };
+        };
         const { place, ...result } = await takeMemberProvenShares({
           ctx,
           place: places.take(key),
           remotePeerId: peerId,
           contextGraphId,
           deploymentId: this.chain?.deploymentId,
-          members: () => this.membersWithThisNode(contextGraphId),
+          members: (startOfPart) => list.members(startOfPart),
           ttlMs: this.config.sharedMemoryTtlMs ?? DEFAULT_SWM_TTL_MS,
           includeRootScope: this.rfc64LegacySwmGossipAllowedForContextGraph(contextGraphId)
             || await this.rfc64PrivateRootSwmOnLegacyLaneV1(contextGraphId),
@@ -93,7 +126,7 @@ export class ProvenShareMethods extends DKGAgentBase {
           fetchSyncPages: this.fetchSyncPages.bind(this),
           deleteCheckpoint: (checkpoint) => this.syncCheckpoints.delete(checkpoint),
           store: this.store,
-          apply: (terms, statement, quads) => handler.applyStatedShare(terms, statement, quads, peerId),
+          apply: (terms, statement, quads) => handler.applyStatedShare(terms, statement, quads, peerId, settings),
         });
         if (place) places.keep(key, place);
         this.log.info(ctx, `Shares of "${contextGraphId}" from member ${peerId.slice(-8)}: ${result.takenShares} taken, `

@@ -1197,13 +1197,13 @@ export class SharedMemoryHandler {
 
   /**
    * Take a share that `fromPeerId` keeps a record of, as if its author had sent it here: when the author states exactly
-   * this share, with this content, and may write here as of now. It is not sent on, and its sender gets no receipt.
+   * this share, with this content, and may write here by the graph's `settings`, which are read if not given. It is not sent on, and its sender gets no receipt.
    */
-  async applyStatedShare(terms: ShareStatementTerms, statement: Uint8Array, quads: readonly Quad[], fromPeerId: string): Promise<SharedMemoryApplyOutcome> {
+  async applyStatedShare(terms: ShareStatementTerms, statement: Uint8Array, quads: readonly Quad[], fromPeerId: string, settings?: ContextGraphMetaOracleRead): Promise<SharedMemoryApplyOutcome> {
     const [ctx, contextGraphId, encodedSubGraphName] = [createOperationContext('share'), terms.contextGraphId, terms.subGraphName ?? null];
     try {
       const declined = await this.declineUnlessLegacyApplies(contextGraphId, encodedSubGraphName, ctx)
-        ?? refuseStatedShare(terms, await this.readAdmissionMetadata(contextGraphId), (message) => this.log.warn(ctx, message));
+        ?? refuseStatedShare(terms, await this.readAdmissionMetadata(contextGraphId, settings), (message) => this.log.warn(ctx, message));
       return declined ?? await this.applyWorkspaceRequest(statedShareMessage(terms, statement, quads), {
         contextGraphId, encodedSubGraphName, fromPeerId, ctx, signedPayload: new Uint8Array(), allowedPeers: null, trustedReplay: true, rostered: true, byStatementOnly: true,
       });
@@ -2302,8 +2302,7 @@ export class SharedMemoryHandler {
   }
 
   /** The revocations and peer allowlist of the metadata as it is now, from one projected read. */
-  private async readAdmissionMetadata(contextGraphId: string): Promise<AdmissionMetadata> {
-    const read = this.createContextGraphMetaOracleRead(contextGraphId);
+  private async readAdmissionMetadata(contextGraphId: string, read = this.createContextGraphMetaOracleRead(contextGraphId)): Promise<AdmissionMetadata> {
     const revokedAgents = await this.getContextGraphRevokedAgents(contextGraphId, await read?.());
     return { revokedAgents, allowedPeers: await this.getContextGraphAllowedPeers(contextGraphId, read) };
   }

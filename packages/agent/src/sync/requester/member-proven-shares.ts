@@ -46,9 +46,9 @@ export interface MemberProvenSharesInput {
   readonly deploymentId: string | undefined;
   /**
    * The agents on this node's own list of the graph's members, as of now: none when no agent of this node is one, and nothing
-   * while that can't be told. Asked again for each share, since a call can take minutes.
+   * while that can't be told. Asked again at the start of each part and before each share, since a call can take minutes.
    */
-  readonly members: () => Promise<readonly string[] | undefined>;
+  readonly members: (startOfPart: boolean) => Promise<readonly string[] | undefined>;
   /** How long this node keeps a share; 0 for ever. */
   readonly ttlMs: number;
   /** False where the graph's own scope comes from a catalog and only its sub-graphs from shares. */
@@ -147,7 +147,7 @@ export async function takeMemberProvenShares(input: MemberProvenSharesInput): Pr
     if ((part.rawResumedFromOffset ?? 0) !== place.offset) place = new MemberSharePlace(place.checkpoints);
     parts += 1;
     fetchedMetaTriples += part.quads.length;
-    const members = await currentMembers(input, tally);
+    const members = await currentMembers(input, tally, true);
     if (members === undefined) break;
     [place.offset, place.ended, place.failed] = [part.nextOffset, part.completed, false];
     // What came before the time ran out is as good as the rest: each share is proven by itself.
@@ -163,8 +163,8 @@ export async function takeMemberProvenShares(input: MemberProvenSharesInput): Pr
 }
 
 /** The members in lower case. Nothing, and the reason in the tally, when no share may be taken now. */
-async function currentMembers(input: MemberProvenSharesInput, tally: Tally): Promise<ReadonlySet<string> | undefined> {
-  const members = await input.members();
+async function currentMembers(input: MemberProvenSharesInput, tally: Tally, startOfPart: boolean): Promise<ReadonlySet<string> | undefined> {
+  const members = await input.members(startOfPart);
   if (members !== undefined && members.length > 0) return new Set(members.map((member) => member.toLowerCase()));
   tally.over = members !== undefined;
   tally.error = members === undefined ? 'the members of the context graph can\'t be told now' : 'no agent of this node is a member of the context graph';
@@ -196,7 +196,7 @@ async function takeWaiting(input: MemberProvenSharesInput, place: MemberSharePla
         continue;
       }
       tally.fetchedDataTriples += content.length;
-      const members = await currentMembers(input, tally);
+      const members = await currentMembers(input, tally, false);
       if (members === undefined) {
         place.waiting = [...open.slice(index), ...later];
         return false;

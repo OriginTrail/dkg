@@ -23,7 +23,7 @@ const QUADS: Quad[] = [{ subject: 'urn:report:1', predicate: 'http://schema.org/
 type Options = NonNullable<ConstructorParameters<typeof SharedMemoryHandler>[2]>;
 
 /** What becomes of the share at a node with these settings, sent here by its author and passed on by a member. */
-async function bothWays(options: Options, meta: Record<string, unknown> = {}, subGraphName?: string) {
+async function bothWays(options: Options, meta: Record<string, unknown> = {}, subGraphName?: string, settings?: Record<string, unknown>) {
   const terms: ShareStatementTerms = {
     contextGraphId: CG, subGraphName, kaUal: `did:dkg:evm:31337/${AUTHOR.address.toLowerCase()}/1`, assertionVersion: '1',
     publicDigest: workspacePublicQuadsDigest(QUADS), publicTripleCount: 1, privateTripleCount: 0, timestampMs: Date.now() - 1_000,
@@ -43,7 +43,7 @@ async function bothWays(options: Options, meta: Record<string, unknown> = {}, su
     });
     const outcome = way === 'live'
       ? await handler.handle(await signedWorkspaceShare(message, AUTHOR), PEER)
-      : await handler.applyStatedShare(terms, statement, QUADS, 'member-peer');
+      : await handler.applyStatedShare(terms, statement, QUADS, 'member-peer', settings && (async () => settings));
     const rowsIn = async (graph: string) => {
       const result = await store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${graph}> { ?s ?p ?o } }`);
       return result.type === 'bindings' ? result.bindings.length : -1;
@@ -71,6 +71,14 @@ describe('a share on its author\'s statement', () => {
     expect(stated).toEqual({ outcome: expect.objectContaining({ applied: false, reason: expect.stringMatching(reason), retryable }), metaRows: 0, records: 0 });
     expect([live.outcome.applied, live.metaRows, live.records]).toEqual([false, 0, 0]);
     expect(stated.outcome).toMatchObject({ reason: (live.outcome as { reason: string }).reason });
+  });
+
+  it('goes by the settings that the caller has read, and reads none then', async () => {
+    const noneRead = { contextGraphMetaOracle: async () => { throw new Error('settings not read'); } };
+    const given = async (settings: Record<string, unknown>) => (await bothWays(noneRead, {}, undefined, { revokedAgents: [], allowedPeers: [], ...settings })).stated;
+    expect(await given({ allowedPeers: [PEER] })).toMatchObject({ outcome: { applied: true } });
+    expect(await given({ revokedAgents: [AUTHOR.address] })).toMatchObject({ outcome: { applied: false, retryable: false }, records: 0 });
+    expect(await given({ allowedPeers: ['another-peer'] })).toMatchObject({ outcome: { applied: false, retryable: false }, records: 0 });
   });
 
   it('is put off when the settings of the graph can\'t be read', async () => {
