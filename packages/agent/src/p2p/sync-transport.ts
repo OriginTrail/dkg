@@ -143,6 +143,8 @@ interface SyncSendParams {
    * bounded backoff path as transport failures.
    */
   validateResponse?: (responseBytes: Uint8Array) => void | Promise<void>;
+  /** Whether every further attempt would meet this failure again. The request then ends at once. */
+  failsAgain?: (error: unknown) => boolean;
   protocolId: string;
   onRetry: (attempt: number, delay: number, err: unknown) => void;
   /**
@@ -196,6 +198,7 @@ export async function sendSyncRequest(params: SyncSendParams): Promise<Uint8Arra
         && !(error instanceof SyncWorkAdmissionExhaustedError)
         && !(error instanceof SyncNotSentError)
         && readSyncNotServableReply(error) === null
+        && params.failsAgain?.(error) !== true
         && !(isSyncLocalRequestFailure(error) && activeRpcRequestAbortSignal()?.aborted === true)
         && workAdmission.canAdmitWork(),
       onRetry: params.onRetry,

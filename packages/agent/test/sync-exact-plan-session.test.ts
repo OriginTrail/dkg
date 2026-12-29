@@ -81,6 +81,67 @@ describe('page-only exact plan ownership and bounds', () => {
     expect(new Set(tokens).size).toBe(3);
   });
 
+  it.each([
+    'Shared memory data sync session snapshot expired before page completion',
+    'Durable data sync session was superseded before page completion',
+  ])('asks once for a later page of a session that the peer has dropped, and starts afresh next time: %s', async (dropped) => {
+    const asked: Array<{ offset: number; token: string }> = [];
+    let has: string | undefined;
+    const params: Parameters<typeof fetchSyncPages>[0] = {
+      ctx: { kind: 'system', id: 'dropped-session', startedAt: Date.now() } as never,
+      remotePeerId: 'dropped-session-peer', contextGraphId: 'dropped-session-cg',
+      includeSharedMemory: true, phase: 'data', graphUri: 'urn:dropped-session',
+      deadline: Date.now() + 5000, syncPageTimeoutMs: 1000,
+      syncRouterAttempts: 1, syncPageRetryAttempts: 3, syncPageSize: 1,
+      syncDeniedResponse: '#DENIED', debugSyncProgress: false, protocolSync: '/test/sync',
+      checkpointStore: new MemorySyncCheckpointStore(), forceFreshSession: false,
+      buildSyncRequest: async (_cg, offset, _limit, _swm, _peer, _phase, _ref, _batch, token) => {
+        asked.push({ offset, token: token! });
+        return new TextEncoder().encode(String(offset));
+      },
+      parseAndFilter: async (body) => (body ? { quads: [], totalQuads: 1 } : { quads: [], totalQuads: 0 }),
+      send: async (_peer, _protocol, request) => {
+        const offset = Number(new TextDecoder().decode(request));
+        const { token } = asked.at(-1)!;
+        if (offset === 0) has = token;
+        else if (asked.length === 3) has = undefined;
+        if (has !== token) throw new Error(dropped);
+        return new TextEncoder().encode(offset < 3 ? 'row' : '');
+      },
+      logWarn: () => {}, logInfo: () => {}, logDebug: () => {},
+    };
+    await expect(fetchSyncPages(params)).rejects.toThrow(dropped);
+    expect(asked.map(({ offset }) => offset)).toEqual([0, 1, 2]);
+    await fetchSyncPages(params);
+    expect(asked.slice(3).map(({ offset }) => offset)).toEqual([0, 1, 2, 3]);
+    expect(asked[3]!.token).not.toBe(asked[2]!.token);
+  });
+
+  it('asks again with a new session when the peer cannot begin with the first one', async () => {
+    const tokens: string[] = [];
+    const page = await fetchSyncPages({
+      ctx: { kind: 'system', id: 'first-page', startedAt: Date.now() } as never,
+      remotePeerId: 'first-page-peer', contextGraphId: 'first-page-cg',
+      includeSharedMemory: false, phase: 'data', graphUri: 'urn:first-page',
+      deadline: Date.now() + 10_000, syncPageTimeoutMs: 1000,
+      syncRouterAttempts: 1, syncPageRetryAttempts: 3, syncPageSize: 1,
+      syncDeniedResponse: '#DENIED', debugSyncProgress: false, protocolSync: '/test/sync',
+      checkpointStore: new MemorySyncCheckpointStore(), forceFreshSession: false,
+      buildSyncRequest: async (_cg, _offset, _limit, _swm, _peer, _phase, _ref, _batch, token) => {
+        tokens.push(token!);
+        return new Uint8Array();
+      },
+      parseAndFilter: async () => ({ quads: [], totalQuads: 0 }),
+      send: async () => {
+        if (tokens.length === 1) throw new Error('Sync session exact-graph plan expired: store revision is unstable');
+        return new Uint8Array();
+      },
+      logWarn: () => {}, logInfo: () => {}, logDebug: () => {},
+    });
+    expect(page.completed).toBe(true);
+    expect(new Set(tokens).size).toBe(2);
+  });
+
   it('physically drains an aborted load and never admits its late result', async () => {
     const retained = budget();
     const memo = createResponderPageOnlyExactGraphPlanMemo(1000, 2, retained);

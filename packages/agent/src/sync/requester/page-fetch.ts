@@ -918,6 +918,9 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
           throw makeLegacySyncBusyError(remotePeerId, contextGraphId, phase);
         }
       },
+      // Past the first page the peer only goes on with a session it still has.
+      // Once it has dropped this one, a new session has to start at the first row.
+      failsAgain: (error) => requestOffset > 0 && isSyncResponderSessionInvalidError(error),
       onRetry,
     });
     const bytes = await sendPage().catch(error => {
