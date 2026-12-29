@@ -692,33 +692,31 @@ export function receivedDuring({ received, life, held }) {
  * while it stood still (`left`, the graph's assetsMissing once the reports are
  * judged, says which: the transfer has brought nothing since such a receipt),
  * one without that evidence, or one whose readings cannot be placed leaves the
- * case not exercised and fails. Two exceptions, once a promotion arrived
- * during the transfer with that evidence (`deliveredDuring`): another
- * delivery that contended with the transfer may land after its end, and one
- * that lands during it needs no such evidence, since the transfer leaves the
- * slot while the Edge stores what came. By itself neither shows anything: the
- * late one could also come from an Edge that serves no other graph until the
- * transfer is through, and the other one never met it.
+ * case not exercised and fails. Once a promotion arrived during the transfer
+ * with that evidence (`deliveredDuring`), every other one is an ordinary
+ * delivery: the curator promotes them over a longer time than the transfer may
+ * take, so some land before it began, between two of its admissions or after
+ * its end. By itself none of these shows anything: a late one could also come
+ * from an Edge that serves no other graph until the transfer is through.
  * A result that failed, or a pair that was never received, is returned as it is.
  */
 export function busyReceiptOutcome(result, { received, life, held, left = null, delivery = false, deliveredDuring = false }) {
   if (result.outcome !== 'pass' || received === null || received === undefined) return result;
-  if (!life || received > life.to) {
-    if (delivery && deliveredDuring && held?.held && left?.missing === 0) {
-      return { outcome: 'pass', text: `${result.text}, after contending with the transfer for the general slot; the transfer had ended by then, and a promotion had arrived during it` };
-    }
+  const when = !life || received > life.to ? 'after' : received < life.from ? 'before' : 'during';
+  if (when !== 'after' && held?.held) {
+    const how = delivery && held.how !== 'through' ? 'after contending with the transfer for the general slot' : 'while an admission of the transfer held the general slot';
+    return { outcome: 'pass', text: `${result.text}, ${how}` };
+  }
+  if (delivery && deliveredDuring && (when !== 'after' || left?.missing === 0)) {
+    const where = { before: 'before the transfer began', during: 'between two admissions of the transfer', after: 'after the transfer had ended' }[when];
+    return { outcome: 'pass', text: `${result.text}, ${where}; another promotion met the transfer in the general slot and arrived during it` };
+  }
+  if (when === 'after') {
     const why = life && left?.missing > 0 ? `stood still by then, with ${left.missing} of its ${left.of} assets missing` : 'had ended by then';
     return { outcome: 'fail', text: `${result.text}; not exercised: the transfer of the large graph ${why}` };
   }
-  if (!held?.held) {
-    if (delivery && deliveredDuring) {
-      return { outcome: 'pass', text: `${result.text}, during the transfer; it met no admission of the transfer in the general slot, but a promotion did` };
-    }
-    const missing = delivery ? 'the transfer never held the general slot between the promotion and the delivery' : 'no reading shows the transfer holding the general slot throughout the moments the report can have arrived';
-    return { outcome: 'fail', text: `${result.text}; not exercised: ${missing} (${held?.why ?? 'no reading'})` };
-  }
-  const how = delivery && held.how !== 'through' ? 'after contending with the transfer for the general slot' : 'while an admission of the transfer held the general slot';
-  return { outcome: 'pass', text: `${result.text}, ${how}` };
+  const missing = delivery ? 'the transfer never held the general slot between the promotion and the delivery' : 'no reading shows the transfer holding the general slot throughout the moments the report can have arrived';
+  return { outcome: 'fail', text: `${result.text}; not exercised: ${missing} (${held?.why ?? 'no reading'})` };
 }
 
 /**
