@@ -83,14 +83,15 @@ function ledgeredAndOwed(input: RetentionConditionInput): string {
 /**
  * SPARQL group-body conditions that hold when `?<opVar>` is a ledgered copy
  * still owed to VM whose target on chain is known, or that was seen registered
- * there: retained with no ceiling. Callers splice them into the group that
- * binds (or, inside EXISTS, substitutes) the variable. Plain row patterns only:
- * no aggregates.
+ * there: retained with no ceiling. A known target counts only on a node that
+ * asks the chain about its copies: nothing else finds that a publish never
+ * landed. Callers splice them into the group that binds (or, inside EXISTS,
+ * substitutes) the variable. Plain row patterns only: no aggregates.
  */
-export function storageAckRetainedAtAnyAge(input: RetentionConditionInput): string {
+export function storageAckRetainedAtAnyAge(input: RetentionConditionInput & Readonly<{ asksTheChain: boolean }>): string {
   return `${ledgeredAndOwed(input)}
     GRAPH <${STORAGE_ACK_LEDGER_GRAPH}> {
-      ${input.opVar} <${LEDGER.contextGraphId}>|<${LEDGER.registeredAt}> ?storageAckOnChain${input.suffix}
+      ${input.opVar} ${input.asksTheChain ? `<${LEDGER.contextGraphId}>|` : ''}<${LEDGER.registeredAt}> ?storageAckOnChain${input.suffix}
     }`;
 }
 
@@ -140,10 +141,12 @@ export function storageAckNotRetainedFilters(input: Readonly<{
   retentionCutoffIso: string;
   suffix: string;
   ledgerReady: boolean;
+  /** Whether this node asks the chain what became of its copies. */
+  asksTheChain: boolean;
 }>): string {
   const { rootMetaGraph, metaGraph, opVar, tsVar, retentionCutoffIso, suffix } = input;
   return [
-    storageAckRetainedAtAnyAge({ rootMetaGraph, opVar, suffix: `${suffix}OnChain` }),
+    storageAckRetainedAtAnyAge({ rootMetaGraph, opVar, suffix: `${suffix}OnChain`, asksTheChain: input.asksTheChain }),
     storageAckRetainedByAge({ rootMetaGraph, opVar, tsVar, retentionCutoffIso, suffix: `${suffix}Age` }),
     `GRAPH <${STORAGE_ACK_LEDGER_GRAPH}> { ${opVar} <${SWM_EXPIRY_KEPT_AT}> ?swmExpiryKeptAt${suffix} }`,
     ...(input.ledgerReady ? [] : [storageAckRetainedByPrefix({

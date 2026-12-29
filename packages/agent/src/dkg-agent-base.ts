@@ -1004,9 +1004,10 @@ export class DKGAgentBase {
   /**
    * Hard ceiling on how long the SWM TTL cleanup keeps a StorageACK copy
    * whose Knowledge Asset never reached this core's VM (default 90 days,
-   * three mainnet epochs) when its ledger record names no target on chain.
-   * Any other copy stays until the KA is confirmed here, overtaken, or found
-   * absent on chain twice. ACK signatures carry no chain deadline.
+   * three mainnet epochs) when its ledger record names no target on chain, or
+   * this node does not ask the chain about its copies. Any other copy stays
+   * until the KA is confirmed here, overtaken, or found absent on chain twice.
+   * ACK signatures carry no chain deadline.
    */
   static readonly STORAGE_ACK_RETENTION_MAX_MS = readPositiveSafeIntegerEnv(
     'DKG_STORAGE_ACK_RETENTION_MAX_MS',

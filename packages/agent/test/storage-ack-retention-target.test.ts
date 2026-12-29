@@ -48,9 +48,9 @@ async function copy(store: TripleStore, n: number, ageMs: number, record: Record
 }
 type Copy = Awaited<ReturnType<typeof copy>>;
 
-function cleanUp(store: TripleStore, limitDays: number, ledgerReady = true): Promise<number> {
+function cleanUp(store: TripleStore, limitDays: number, ledgerReady = true, config: object = {}): Promise<number> {
   const agent = {
-    store, config: { nodeRole: 'core', sharedMemoryTtlMs: limitDays * DAY }, log: { info() {}, warn() {} }, swmCleanupInFlight: null,
+    store, config: { nodeRole: 'core', sharedMemoryTtlMs: limitDays * DAY, ...config }, log: { info() {}, warn() {} }, swmCleanupInFlight: null,
     writeLocks: new Map(), workspaceOwnedEntities: new Map(),
     ensureStorageAckLedgerReady: async () => ledgerReady, listStorageAckLedgerNamespaces: async () => [CG],
   };
@@ -126,5 +126,20 @@ describe('a copy that a core signed for', () => {
     await store.insert(rows(signed));
     await expect(cleanUp(store, 30)).resolves.toBe(1);
     expect(await isHere(store, signed)).toBe(false);
+  });
+
+  it.each<[string, object]>([
+    ['runs as an Edge', { nodeRole: 'edge' }],
+    ['has the VM reconciler switched off', { vmReconcilerEnabled: false }],
+  ])('has the ceiling with a known target, too, on a node that %s: nothing there asks the chain about it', async (_what, config) => {
+    const store = await open();
+    const old = await copy(store, 4, 91 * DAY, 'with a target');
+    const younger = await copy(store, 5, 31 * DAY, 'with a target');
+    const registered = await copy(store, 6, 400 * DAY, 'with a target');
+    await store.insert([quad(STORAGE_ACK_LEDGER_GRAPH, registered.op, LEDGER.registeredAt, xsdDateTimeLiteral(new Date()))]);
+
+    await expect(cleanUp(store, 30, true, config)).resolves.toBe(1);
+
+    expect([await isHere(store, old), await isHere(store, younger), await isHere(store, registered)]).toEqual([false, true, true]);
   });
 });

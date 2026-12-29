@@ -9498,7 +9498,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       if (ttl <= 0) return 0;
 
       return runSwmCleanupRound({
-        agent: this, log: this.log, isCore: this.config.nodeRole === 'core', writeLocks: this.writeLocks, ownedEntities: this.workspaceOwnedEntities,
+        agent: this, log: this.log, isCore: this.config.nodeRole === 'core', vmReconcilerEnabled: this.config.vmReconcilerEnabled, writeLocks: this.writeLocks, ownedEntities: this.workspaceOwnedEntities,
         ttlMs: ttl, ackRetentionMs: DKGAgentBase.STORAGE_ACK_RETENTION_MAX_MS, batchSize: DKGAgentBase.SWM_CLEANUP_BATCH_SIZE,
       });
     })();

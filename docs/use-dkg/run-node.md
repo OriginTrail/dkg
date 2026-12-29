@@ -336,7 +336,13 @@ applies, when:
 - it is older than 90 days (`DKG_STORAGE_ACK_RETENTION_MAX_MS`), its record
   does not name the Context Graph on chain (a copy stored before the ledger),
   and it was never seen registered on chain. Any other copy is kept, whatever
-  its age, until one of the points above holds.
+  its age, until one of the points above holds. On a node that runs no audit (an
+  Edge that was a Core before, or a Core with `vmReconcilerEnabled` off), the 90
+  days hold for a copy with a named Context Graph as well.
+
+The audit asks the chain about at most 32 copies every 15 minutes, about 3,000 a
+day, and needs two looks at a copy that never landed. A Core with a long backlog
+of such copies releases them over several days.
 
 An expired share, signed for or not, also stays while this node publishes the
 asset, while a queued publish of the share is unfinished, and while a

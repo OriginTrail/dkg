@@ -18,6 +18,7 @@ import type { DKGAgent } from './dkg-agent.js';
 import { runningPublishesOf } from './late-publish-record.js';
 import { expiredOperationsInUse, readOpenPublishes, type OpenPublishes } from './open-publish-retention.js';
 import { storageAckNotRetainedFilters } from './storage-ack-retention.js';
+import { resolveVmReconcilerEnabled } from './sync/sync-switches.js';
 import { SWM_CLEANUP_RUN_LIMIT, removeExpiredSwmOperations, type SwmExpiryScope } from './swm-expiry.js';
 
 /** So many graphs that fail one after the other end the round. */
@@ -30,11 +31,13 @@ export interface SwmCleanupInput {
   readonly agent: DKGAgent;
   readonly log: Pick<Logger, 'info' | 'warn'>;
   readonly isCore: boolean;
+  /** As configured. A Core without it does not ask the chain about the copies it signed for. */
+  readonly vmReconcilerEnabled: boolean | undefined;
   readonly writeLocks: Map<string, Promise<void>>;
   readonly ownedEntities: SwmExpiryScope['ownedEntities'];
   /** How long a share lives. */
   readonly ttlMs: number;
-  /** How long a copy this core signed for is kept when its target on chain is not known. */
+  /** How long a copy this core signed for is kept when nothing can tell that its publish never landed. */
   readonly ackRetentionMs: number;
   /** Operations listed in one request. */
   readonly batchSize: number;
@@ -149,6 +152,7 @@ async function cleanMetaGraph(round: Round, contextGraphId: string, metaGraph: s
     // Graph-scoped KAs are confirmed in the root `_meta`, sub-graphs included.
     rootMetaGraph: contextGraphMetaUri(contextGraphId), metaGraph,
     binding, opVar, tsVar, suffix, retentionCutoffIso, ledgerReady,
+    asksTheChain: round.isCore && resolveVmReconcilerEnabled(round.vmReconcilerEnabled),
   });
   const scope: SwmExpiryScope = {
     store: agent.store, writeLocks: round.writeLocks, ownedEntities: round.ownedEntities,
