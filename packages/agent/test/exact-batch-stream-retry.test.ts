@@ -417,10 +417,15 @@ describe('experimental exact batch same-peer stream retry', () => {
     it('is not stored any more when the fetch is cancelled meanwhile', async () => {
       const f = fixture(3);
       const held = holdStoring(f, 1);
+      const owner = new AbortController();
       scriptExchanges(f, [{ items: [0, 1], ending: 'missing', afterAcks: 1, atBreak: () => {
-        setTimeout(() => { f.controller.abort(new Error('Fixture cancellation')); held.release(); }, 20);
+        setTimeout(() => {
+          // The owner's cancellation reaches the stream's session as well.
+          for (const cancelled of [owner, f.controller]) cancelled.abort(new Error('Fixture cancellation'));
+          held.release();
+        }, 20);
       } }]);
-      expect(await f.run(f.selection, 'stream-required')).toMatchObject({ exactFetchDisposition: 'incomplete',
+      expect(await f.run(f.selection, 'stream-required', { signal: owner.signal })).toMatchObject({ exactFetchDisposition: 'incomplete',
         committedExactAssetUals: f.selection.assetUals.slice(0, 1) });
       expect(await storedRows(f.store, f.items[1]!.graph)).toBe(0);
       expect(requesterLogs(f, 'failure')).toEqual([expect.stringMatching(/ committedAssets=1 origin=cancelled /)]);
