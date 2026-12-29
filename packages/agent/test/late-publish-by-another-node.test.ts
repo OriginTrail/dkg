@@ -342,9 +342,10 @@ describe('a version that another node publishes while this node waits for its ow
       });
 
     it.each([
-      ['looks for it in the store', 'confirmed'], ['looks for it in the store', 'pending-mempool'],
-      ['deletes it', 'confirmed'], ['deletes it', 'pending-mempool'],
-    ] as const)('keeps the transaction that no node has known for a week, when the timer finds it while its clean-up %s: %s', async (step, status) => {
+      ['the timer', 'looks for it in the store', 'confirmed'], ['the timer', 'looks for it in the store', 'pending-mempool'],
+      ['the timer', 'deletes it', 'confirmed'], ['the timer', 'deletes it', 'pending-mempool'],
+      ['a sync', 'looks for it in the store', 'confirmed'], ['a sync', 'deletes it', 'confirmed'], ['a sync', 'deletes it', 'pending-mempool'],
+    ] as const)('keeps the transaction that no node has known for a week, when %s finds it while its clean-up %s: %s', async (who, step, status) => {
       const { sealed, confirmed, ...node } = await letGo('it stays open');
       later(8 * 24 * 60 * MINUTE);
       chain.answers.set(txHash, { status: 'not-found' });
@@ -375,9 +376,9 @@ describe('a version that another node publishes while this node waits for its ow
       await isThere;
 
       chain.answers.set(txHash, status === 'confirmed' ? confirmed : { status });
-      // The last question before the timer knows: with a confirmed one, whether a newer version is the reason that it can't be recorded.
-      const last = status === 'confirmed' ? vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot') : vi.spyOn(chain, 'resolvePublishTransaction');
-      const found = tenTurns();
+      // The last question before that is known. For a confirmed one the timer asks whether a newer version is why it can't be recorded.
+      const last = who === 'the timer' && status === 'confirmed' ? vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot') : vi.spyOn(chain, 'resolvePublishTransaction');
+      const found = who === 'the timer' ? tenTurns() : reconcile(node, sealed);
       await vi.waitFor(() => expect(last).toHaveBeenCalled());
       await new Promise((resolve) => { setImmediate(resolve); });
       goOn();
@@ -389,6 +390,22 @@ describe('a version that another node publishes while this node waits for its ow
       await setPrivatePart('hidden');
       await tenTurns();
       await node.agent['workLifetime'].drain();
+      await expectRecorded(node, sealed);
+    });
+
+    it('is recorded, and nothing kept, when the transaction that no node has known for a week is mined before its clean-up succeeds', async () => {
+      const { sealed, confirmed, ...node } = await letGo('it stays open');
+      later(8 * 24 * 60 * MINUTE);
+      chain.answers.set(txHash, { status: 'not-found' });
+      const look = vi.spyOn(node.agent, 'recordVersionConfirmed').mockResolvedValue(false);
+      const tenTurns = async () => { for (let turn = 0; turn < 10; turn++) await timerTurn(node.agent); };
+      await tenTurns();
+      expect(look).toHaveBeenCalled();
+      expect(await records()).toHaveLength(1);
+
+      chain.answers.set(txHash, confirmed);
+      await setPrivatePart('hidden');
+      await tenTurns();
       await expectRecorded(node, sealed);
     });
 
