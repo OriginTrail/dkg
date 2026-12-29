@@ -10,6 +10,8 @@ export default defineConfig({
       'test/storage-ack-copy-cleanup-writer.test.ts',
       'test/swm-expiry-in-use.test.ts',
       'test/storage-ack-retention-target.test.ts',
+      'test/share-beside-open-publish.test.ts',
+      'test/clear-beside-open-publish.test.ts',
     ],
     env: { DKG_REQUIRE_BLAZEGRAPH: '1' },
     testTimeout: 30_000,
