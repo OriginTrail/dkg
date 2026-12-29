@@ -64,7 +64,7 @@ export const SYNC_BYTE_BUDGET_EXACT_MAX_ROWS = 512;
  */
 export const SYNC_REQUEST_INITIAL_PAGE_SIZE = 512;
 /** Target serialized body. Six MiB of the 10 MiB router cap remains as headroom. */
-export const SYNC_BYTE_BUDGET_RESPONSE_BYTES = DEFAULT_MAX_READ_BYTES - SYNC_RESPONSE_FRAME_HEADROOM_BYTES;
+export const SYNC_BYTE_BUDGET_RESPONSE_BYTES = 700;
 /** Maximum throughput-oriented row hint; the signed legacy limit remains 500. */
 export const SYNC_REQUEST_PAGE_SIZE = SYNC_BYTE_BUDGET_MAX_ROWS;
 /** Successful pages required before the requester doubles its learned size. */
