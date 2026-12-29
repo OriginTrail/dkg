@@ -157,7 +157,7 @@
     "release:publish-prepared": "node scripts/release-packages.mjs publish-prepared"
   },
   "devDependencies": {
-    "@mermaid-lint/cli": "0.86.3",
+    "@mermaid-lint/cli": "0.88.0",
     "@noble/hashes": "2.2.0",
     "@origintrail-official/dkg": "workspace:*",
     "@origintrail-official/dkg-core": "workspace:*",
