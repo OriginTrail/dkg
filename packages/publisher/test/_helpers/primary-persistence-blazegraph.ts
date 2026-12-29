@@ -231,9 +231,13 @@ export function registerPrimaryPersistenceBlazegraphCases({
 
     // Another status, and then another claim: these writes were held up on their way.
     await expect(persistLiftJobRecord(store!, graph, renewed(9_001), 'broadcast')).rejects.toThrow(/was not written/);
+    await persistLiftJobRecord(store!, graph, renewed(9_001), 'any');
+    expect(await publisher.getStatus(id)).toEqual(renewed(9_001));
     await persistLiftJobRecord(store!, graph, nextAttempt);
     const next = await rows(store!, graph);
-    await expect(persistLiftJobRecord(store!, graph, renewed(9_002), 'validated')).rejects.toThrow(/was not written/);
+    for (const over of ['validated', 'any'] as const) {
+      await expect(persistLiftJobRecord(store!, graph, renewed(9_002), over)).rejects.toThrow(/was not written/);
+    }
     expect(await rows(store!, graph)).toEqual(next);
   });
 

@@ -25,7 +25,7 @@ import { StaleLiftJobClaimError } from './async-lift-publisher-types.js';
 import { assertLiftJobTransition } from './lift-job-states.js';
 import { withKeyedLocks } from './keyed-lock.js';
 import { requireActiveLiftJobClaim, type CommittedLiftJob } from './lift-job-committed.js';
-import type { ReplacedLiftJobStatus } from './job-record-atomic-write.js';
+import type { ReplacedLiftJobRecord } from './job-record-atomic-write.js';
 import {
   CONTROL_CLAIM_TOKEN,
   CONTROL_LOCKED_JOB,
@@ -109,7 +109,7 @@ export interface AsyncLiftClaimCoordinatorDependencies {
     section: JournalSection,
     job: T,
     kind: JournalKind,
-    over?: ReplacedLiftJobStatus,
+    over?: ReplacedLiftJobRecord,
   ) => Promise<CommittedLiftJob<T>>;
   readonly deleteJob: (jobId: string) => Promise<void>;
   readonly assertJobMatchesStatus: (job: LiftJob) => void;
@@ -336,8 +336,10 @@ export class AsyncLiftClaimCoordinator {
     }
     const next = this.renewActiveOwnership(candidate);
     this.dependencies.assertJobMatchesStatus(next);
-    // Before the send both of these can lead to a next attempt, so they must not land over its record.
-    const over = current.status === 'validated' && (preSend || next.status === 'failed') ? 'validated' : undefined;
+    // Before the send both of these can lead to a next attempt, so they must not land over its record. The failure
+    // names any record of its claim: the one with the hash may have landed since the job was read, and it was not sent.
+    const over = current.status !== 'validated' ? undefined
+      : preSend ? 'validated' : next.status === 'failed' ? 'any' : undefined;
     const committed = await this.dependencies.writeJob(section, next, kind, over);
     logCommittedLiftJobFailure(committed, failureDetail);
     // A finish is the entry into a terminal state; repeating an update of a finalized or failed job is not one.

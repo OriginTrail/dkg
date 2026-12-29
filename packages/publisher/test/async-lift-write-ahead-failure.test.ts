@@ -16,7 +16,7 @@
  */
 import { beforeEach, describe, expect, it } from 'vitest';
 import { StoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
-import type { AsyncLiftChainProofResolution, LiftJobHex } from '../src/index.js';
+import type { AsyncLiftChainProofResolution, LiftJobHex, PublishOptions } from '../src/index.js';
 import { DEFAULT_WALLET_LOCK_GRAPH_URI } from '../src/async-lift-control-plane.js';
 import { isHeldForChainProof } from '../src/async-lift-retry-disposition.js';
 import { kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
@@ -25,7 +25,7 @@ import { seedLegacyRawLiftTestJob } from './_helpers/legacy-raw-lift.js';
 import { interceptJobWrites } from './_helpers/lift-job-writes.js';
 import { RETRY_LANE, adapterRewrap, createStoreRejectionFixtures, rawLiftRequest, schedulerBusy, type FlushableStore } from './_helpers/store-rejection-2940.js';
 
-type Kind = 'create' | 'update';
+type Kind = 'create' | 'update' | 'raw lift';
 type Verdict = Extract<AsyncLiftChainProofResolution, { status: 'not-found' | 'inconclusive' }>['status'];
 
 /** The store gave up waiting for a write it had already started, so the outcome is unknown. */
@@ -102,37 +102,44 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
   } = {}) {
     const seen = { attempts: 0, sent: [] as LiftJobHex[] };
     const { verdict } = options;
+    const execute = async ({ publishOptions }: { publishOptions: Pick<PublishOptions, 'onBeforeBroadcast'> }) => {
+      const attempt = seen.attempts += 1;
+      const txHash = attemptHash(attempt);
+      await options.beforeRecord?.(attempt);
+      try {
+        await publishOptions.onBeforeBroadcast?.({ txHash, nonce: 7, operationKind: kind === 'update' ? 'update' : 'create' });
+      } catch (hookError) {
+        throw adapterRewrap(hookError);
+      }
+      seen.sent.push(txHash);
+      await options.afterSend?.(attempt);
+      const result = confirmedPublishResult();
+      return { ...result, onChainResult: { ...result.onChainResult!, txHash } };
+    };
     const publisher = h.createPublisher({
       ...RETRY_LANE,
       ...(verdict === undefined ? {} : {
         chainProofResolver: async () => ({ status: verdict }),
         knowledgeAssetVmPublishRecoveryResolver: async () => null,
       }),
-      knowledgeAssetVmPublishHandler: {
-        execute: async (input) => {
-          const attempt = seen.attempts += 1;
-          const txHash = attemptHash(attempt);
-          await options.beforeRecord?.(attempt);
-          try {
-            await input.publishOptions.onBeforeBroadcast?.({ txHash, nonce: 7, operationKind: kind });
-          } catch (hookError) {
-            throw adapterRewrap(hookError);
-          }
-          seen.sent.push(txHash);
-          await options.afterSend?.(attempt);
-          const result = confirmedPublishResult();
-          return { ...result, onChainResult: { ...result.onChainResult!, txHash } };
-        },
-        finalizeRecovered: async () => undefined,
-      },
+      publishExecutor: execute,
+      knowledgeAssetVmPublishHandler: { execute, finalizeRecovered: async () => undefined },
     });
     return { publisher, seen };
   }
 
   async function enqueue(publisher: ReturnType<typeof publisherOf>['publisher'], kind: Kind = 'create') {
     await stage();
-    return publisher.enqueueKnowledgeAssetVmPublish(requestOf(kind));
+    return kind === 'raw lift'
+      ? seedLegacyRawLiftTestJob(h.store, rawLiftRequest(), { now: () => 1_000, idGenerator: () => 'raw-job-1' })
+      : publisher.enqueueKnowledgeAssetVmPublish(requestOf(kind));
   }
+
+  /** Another job, to see whether the wallet is free. */
+  const enqueueAnother = (publisher: ReturnType<typeof publisherOf>['publisher']) =>
+    publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({
+      name: 'album-2', shareOperationId: 'share-op-2', intentKey: `sha256:${'2'.repeat(64)}`,
+    }));
 
   describe('A. the record could be taken back', () => {
     it.each((['create', 'update'] as const).flatMap((kind) =>
@@ -199,7 +206,7 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
       expect(publisher.describeConfiguredRetryState(failed)).toMatchObject({ autoRetryEligible: false, waitingReason: 'operator' });
     }
 
-    it.each(['create', 'update'] as const)('stays stopped when the record of the %s never reached a store that runs updates side by side, until an operator retries it', async (kind) => {
+    it.each(['create', 'update', 'raw lift'] as const)('stays stopped when the record of the %s never reached a store that runs updates side by side, until an operator retries it', async (kind) => {
       runUpdatesSideBySide();
       failFirstRecord('lost', 'lost');
       const { publisher, seen } = publisherOf(kind);
@@ -215,32 +222,6 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
       expect(await publisher.retry()).toBe(1);
       expect(await publisher.processNext('wallet-1')).toMatchObject({ jobId, status: 'finalized' });
       expect(seen.sent).toEqual([attemptHash(2)]);
-    });
-
-    it('stays stopped for a raw lift as well', async () => {
-      runUpdatesSideBySide();
-      failFirstRecord('lost', 'lost');
-      let attempts = 0;
-      const publisher = h.createPublisher({
-        ...RETRY_LANE,
-        publishExecutor: async (input) => {
-          attempts += 1;
-          try {
-            await input.publishOptions.onBeforeBroadcast?.({ txHash: attemptHash(attempts), nonce: 7, operationKind: 'create' });
-          } catch (hookError) {
-            throw adapterRewrap(hookError);
-          }
-          return confirmedPublishResult();
-        },
-      });
-      await stage();
-      await seedLegacyRawLiftTestJob(h.store, rawLiftRequest(), { now: () => 1_000, idGenerator: () => 'raw-job-1' });
-
-      expectStopped(publisher, expectFailed(await publisher.processNext('wallet-1')));
-
-      h.advance(600_000);
-      expect(await publisher.processNext('wallet-1')).toBeNull();
-      expect(attempts).toBe(1);
     });
 
     it.each(['lost', 'busy'] as const)('tries again when the record never reached a store that checks what a write replaces (roll-back: %s)', async (rollback) => {
@@ -274,9 +255,7 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
       expect(isHeldForChainProof(failed)).toBe(true);
       expect(publisher.describeConfiguredRetryState(failed).autoRetryEligible).toBe(false);
       // The wallet stays bound to the hash, so its next job waits. Another wallet is free.
-      const other = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({
-        name: 'album-2', shareOperationId: 'share-op-2', intentKey: `sha256:${'2'.repeat(64)}`,
-      }));
+      const other = await enqueueAnother(publisher);
       h.advance(600_000);
       expect(await publisher.claimNext('wallet-1')).toBeNull();
       expect((await publisher.claimNext('wallet-2'))?.jobId).toBe(other);
@@ -360,29 +339,59 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
       expect(seen.sent).toEqual([attemptHash(2)]);
     });
 
-    // The first record can still land before the failure is recorded: the job is the one it expects until then.
-    it.each([
-      ['before the job is read again', 'after "validated"'],
-      ['between that read and the record of the failure, which then changes nothing', 'before "failed"'],
-    ] as const)('the record, overtaken by the write that takes it back, %s: its hash is seen and asked for on chain', async (_name, moment) => {
+    // The first record can also be overtaken by the write that takes it back, and land right after it.
+    it('the record, before the job is read again: its hash is seen and asked for on chain', async () => {
       const land = failFirstRecord('late');
       let open = false;
       interceptJobWrites(h.store, async (status, write) => {
-        if (open && moment === `before "${status}"`) { open = false; await land(); }
         if (status === 'broadcast' && seen.attempts === 1) open = true;
         await write();
-        if (open && moment === `after "${status}"`) { open = false; await land(); }
+        if (open && status === 'validated') { open = false; await land(); }
       });
       const { publisher, seen } = publisherOf('create', { verdict: 'not-found' });
       const jobId = await enqueue(publisher);
 
-      await publisher.processNext('wallet-1').catch(() => undefined);
+      const failed = expectFailed(await publisher.processNext('wallet-1'));
 
       expect(open).toBe(false);
-      expect(await publisher.getStatus(jobId)).toMatchObject({ broadcast: { txHash: attemptHash(1) } });
+      expect(failed.broadcast?.txHash).toBe(attemptHash(1));
+      expect(isHeldForChainProof(failed)).toBe(true);
       expect(await publisher.processNext('wallet-2')).toBeNull();
       h.advance(600_000);
       await publisher.recover();
+      expect(await publisher.processNext('wallet-2')).toMatchObject({ jobId, status: 'finalized' });
+      expect(seen).toEqual({ attempts: 2, sent: [attemptHash(2)] });
+    });
+
+    // Or it lands after that read. Nobody may be left with a live job that names a transaction nobody sent.
+    it.each([
+      ['create', 'inconclusive'],
+      ['create', 'not-found'],
+      ['update', 'not-found'],
+      ['raw lift', 'inconclusive'],
+      ['raw lift', undefined],
+    ] as const)('the record of a %s, just before the failure is recorded (chain proof: %s): the failure replaces it, and the wallet is free', async (kind, verdict) => {
+      const land = failFirstRecord('late');
+      let landed: Awaited<ReturnType<typeof publisher.getStatus>> | undefined;
+      interceptJobWrites(h.store, async (status, write) => {
+        if (status === 'failed' && !landed) {
+          await land();
+          landed = await publisher.getStatus(jobId);
+        }
+        await write();
+      });
+      const { publisher, seen } = publisherOf(kind, { verdict });
+      const jobId = await enqueue(publisher, kind);
+
+      const failed = expectFailed(await publisher.processNext('wallet-1'));
+
+      expect(landed).toMatchObject({ status: 'broadcast', broadcast: { txHash: attemptHash(1) } });
+      expectRecordedAsPreDispatchStoreRejection(failed, storeDeadline());
+      expect(failed.broadcast).toBeUndefined();
+      expect(await publisher.getStatus(jobId)).toEqual(failed);
+      const other = await enqueueAnother(publisher);
+      expect((await publisher.claimNext('wallet-1'))?.jobId).toBe(other);
+      h.advance(100);
       expect(await publisher.processNext('wallet-2')).toMatchObject({ jobId, status: 'finalized' });
       expect(seen).toEqual({ attempts: 2, sent: [attemptHash(2)] });
     });

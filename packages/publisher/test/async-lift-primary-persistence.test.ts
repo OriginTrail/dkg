@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { OVERSIZED_RDF_LITERAL_ERROR_CODE } from '@origintrail-official/dkg-core';
 import { OxigraphStore, UnsupportedTripleStoreCapabilityError, controlStoreOptions, type Quad, type QueryOptions, type TripleStore } from '@origintrail-official/dkg-storage';
 import { persistLiftJobRecord } from '../src/job-record-atomic-write.js';
 import { TripleStoreAsyncLiftPublisher } from '../src/async-lift-publisher-impl.js';
@@ -135,6 +136,22 @@ describe('async-lift primary request/job persistence', () => {
       expect(separateRequestInserts).toEqual([]);
     },
   );
+
+  it.each([undefined, 'validated'] as const)('refuses a payload above the literal limit of every backend before a write (record to replace: %s)', async (over) => {
+    const { inner, publisher } = fixture();
+    const jobId = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
+    await publisher.claimNext('wallet-1');
+    await publisher.update(jobId, 'validated', { validation: KA_VM_VALIDATION });
+    const job = (await publisher.getStatus(jobId))!;
+    const oversized = { ...job, padding: 'x'.repeat(66_000) };
+    const update = vi.spyOn(inner, 'update');
+
+    await expect(persistLiftJobRecord(inner, DEFAULT_CONTROL_GRAPH_URI, oversized, over))
+      .rejects.toMatchObject({ code: OVERSIZED_RDF_LITERAL_ERROR_CODE });
+
+    expect(update).not.toHaveBeenCalled();
+    expect(await publisher.getStatus(jobId)).toEqual(job);
+  });
 
   it('declares the whole change of an update that names the record it replaces', async () => {
     const { inner, publisher } = fixture();
