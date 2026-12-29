@@ -193,7 +193,8 @@ async function consumeExactBatchWithProgress(session: ExactBatchAgentSession, op
     while (!stopped) {
       let incoming: ExactBatchFrame | undefined;
       try { incoming = await session.next(); } catch (cause) { endStream(new ExactBatchStreamFailure(cause)); }
-      if (stopped) return;
+      // Once the stream has ended, nothing counts that it still brings.
+      if (stopped || progress.streamEnd) return;
       if (!incoming) { endStream(new ExactBatchStreamFailure(new Error('Exact batch ended without explicit completion'))); return; }
       window.accept(incoming);
       if (incoming.kind === K.REFUSE) { endStream(new ExactBatchRefusalError(window.refusal!, window.startedCount, window.atAssetBoundary)); return; }
@@ -209,11 +210,10 @@ async function consumeExactBatchWithProgress(session: ExactBatchAgentSession, op
       else if (progress.streamEnd) break;
       else await new Promise<void>(resolve => { wake = resolve; });
     }
-    // The reader may still wait for a stream on which only the sending has failed.
-    if (progress.streamEnd) throw progress.streamEnd.reason;
   })();
   try {
-    await Promise.all([reader, committer]);
+    // The reader may still wait for a stream on which only the sending has failed.
+    await Promise.all([Promise.race([reader, streamEnd]), committer]);
     if (progress.streamEnd) throw progress.streamEnd.reason;
     if (!batchEnded || !window.complete) throw new Error('Exact batch did not reach verified completion');
     return Object.freeze({ complete: true, committedAssetUals: committedPrefix(progress) });

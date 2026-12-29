@@ -60,8 +60,8 @@ function scriptExchanges(f: ReturnType<typeof fixture>, scripts: ReadonlyArray<{
   readonly breaksLater?: boolean;
   /** The connection takes the acknowledgements, but never finishes sending them. */
   readonly ackStays?: boolean;
-  /** The peer answers BUSY right after the acknowledgement that could not be sent. */
-  readonly refusesAfter?: boolean;
+  /** What the peer still answers after the acknowledgement that could not be sent. `seen` runs once that was read. */
+  readonly afterFailedAck?: Readonly<{ answer: () => ExactBatchFrame; seen: () => void }>;
   /** Ends this exchange only. Otherwise the fixture's controller does. */
   readonly signal?: AbortSignal;
 }>) {
@@ -104,10 +104,11 @@ function scriptExchanges(f: ReturnType<typeof fixture>, scripts: ReadonlyArray<{
           if (script.ending === 'read-rejects') throw new Error('Fixture stream reset');
           if (script.ending === 'ends-early') return undefined;
           // The ACK is what fails.
-          if (!script.refusesAfter) return new Promise<never>(() => {});
+          if (!script.afterFailedAck) return new Promise<never>(() => {});
           await failedAck;
           await new Promise<void>(resolve => { setImmediate(resolve); });
-          return busyRefusal();
+          setImmediate(script.afterFailedAck.seen);
+          return script.afterFailedAck.answer();
         },
         send: async () => {
           if (script.ending === 'ack-rejects' && acks >= breakAfterAcks) { ackFailed(); throw new Error('Fixture stream closed under the ACK'); }
@@ -452,15 +453,23 @@ describe('experimental exact batch same-peer stream retry', () => {
       expect(requesterLogs(f, 'failure')).toEqual([expect.stringMatching(/ committedAssets=1 origin=stream /)]);
     });
 
-    it('leaves the broken stream as the reason when the peer refuses after it', async () => {
+    it.each([
+      ['refuses', busyRefusal],
+      ['sends a frame that is out of place', () => ({ kind: K.DATA, assetIndex: 0, sequence: 5, payload: new Uint8Array([1]) })],
+      ['breaks the stream, too', () => { throw new Error('Fixture stream reset'); }],
+    ] as const)('is stored after an acknowledgement that cannot be sent, which stays the reason when the peer then %s', async (_case, answer) => {
       const f = fixture(3);
+      // The second asset is still being stored when that arrives.
+      const held = holdStoring(f, 1);
       scriptExchanges(f, [
-        { items: [0, 1], ending: 'ack-rejects', refusesAfter: true },
+        { items: [0, 1], ending: 'ack-rejects', afterFailedAck: { answer, seen: held.release } },
         { items: [2], ending: 'complete' },
       ]);
       expect(await f.run(f.selection, 'stream-required', { maxBusyRetries: 0 })).toMatchObject({ exactFetchDisposition: 'found',
         committedExactAssetUals: f.selection.assetUals });
+      expect(requestedExchanges(f).map(({ assetUals }) => assetUals)).toEqual([f.selection.assetUals, f.selection.assetUals.slice(2)]);
       expect(requesterLogs(f, 'retry')).toEqual([expect.stringMatching(/ reason=stream-interrupted committedAssets=2 /)]);
+      expect(requesterLogs(f, 'failure')).toEqual([expect.stringMatching(/ origin=stream .*Fixture stream closed under the ACK(?!.* late=)/)]);
     });
 
     it('leaves the refusal as the reason when the time of the exchange runs out meanwhile', async () => {
