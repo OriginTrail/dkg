@@ -47,7 +47,7 @@
   "dependencies": {
     "force-graph": "^1.51.0",
     "n3": "^1.22.3",
-    "oxigraph": "^0.5.4"
+    "oxigraph": "0.5.14"
   },
   "optionalDependencies": {
     "jsonld": "^8.3.3"

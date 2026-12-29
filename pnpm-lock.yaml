@@ -1224,7 +1224,7 @@ importers:
         specifier: ^1.22.3
         version: 1.26.0
       oxigraph:
-        specifier: ^0.5.4
+        specifier: 0.5.14
         version: 0.5.14
       react:
         specifier: '>=18.0.0'
@@ -1743,7 +1743,7 @@ importers:
         specifier: workspace:*
         version: link:../rdf-utils
       oxigraph:
-        specifier: ^0.5
+        specifier: 0.5.14
         version: 0.5.14
     devDependencies:
       '@opentelemetry/api':

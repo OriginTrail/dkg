@@ -29,7 +29,7 @@
     "@origintrail-official/dkg-http-utils": "workspace:*",
     "@origintrail-official/dkg-core": "workspace:*",
     "@origintrail-official/dkg-rdf-utils": "workspace:*",
-    "oxigraph": "^0.5"
+    "oxigraph": "0.5.14"
   },
   "devDependencies": {
     "@opentelemetry/api": "^1.9.1",
