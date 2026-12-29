@@ -114,3 +114,27 @@ export async function admitContextGraphFollow(
     return 'unavailable';
   }
 }
+
+/**
+ * Whether an unsubscribe by `caller` also counts as the user leaving the graph.
+ * That is kept for the whole node and withdraws the join requests that it sends
+ * again, of any of its agents. So it takes the node operator, an agent with an
+ * open or approved request of its own, or one that the subscribe route would
+ * admit. For anybody else, and when that can't be read, an unsubscribe only
+ * stops the subscription. A graph without such requests is left by anyone.
+ */
+export async function mayLeaveContextGraph(
+  agent: DKGAgent,
+  contextGraphId: string,
+  caller: ContextGraphFollowCaller,
+): Promise<boolean> {
+  if (caller.isNodeAdmin) return true;
+  const wireId = agent.wireIdOfGraph(contextGraphId);
+  if (wireId === undefined || !agent.canHaveRepeatedJoinRequest(contextGraphId, wireId)) return true;
+  const callerAgentAddress = caller.agentAddress ?? agent.getDefaultAgentAddress();
+  const own = callerAgentAddress === undefined
+    ? null
+    : await agent.readRequesterJoinRequestState(contextGraphId, callerAgentAddress).catch(() => null);
+  return (own !== null && own.status !== 'rejected')
+    || await admitContextGraphFollow(agent, contextGraphId, caller) === 'allowed';
+}

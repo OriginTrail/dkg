@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * The hash of a graph's name is public on chain. Who unsubscribes by it and may not
- * read the graph changes nothing about a join that somebody else of this node waits
- * for (#2862): the user has not left the graph with that, also not after a restart.
+ * An agent of this node that has nothing to do with a graph can know its name, and the
+ * name's hash is public on chain. An unsubscribe by such an agent changes nothing about
+ * a join that somebody else of this node waits for (#2862): the user has not left the
+ * graph with that, also not after a restart.
  */
 import { describe, expect, it, vi } from 'vitest';
 
@@ -17,15 +18,20 @@ stopNodesAfterEach();
 
 const STRANGER = '0x00000000000000000000000000000000000000a2';
 
-describe('an unsubscribe by the hash of the name of a graph that a user asked to join', () => {
+describe('an unsubscribe of a graph that a user asked to join', () => {
   it.each([
-    ['a stranger', 'that the node has resolved', { leaves: false }],
-    ['a stranger', 'of a subscribed graph that the node has not resolved it to', { leaves: false }],
-    ['a stranger', 'after the restart that ended the subscription', { leaves: false }],
-    ['the operator', 'that the node has resolved', { leaves: true }],
-    ['the operator', 'after the restart that ended the subscription', { leaves: true }],
-  ] as const)('by %s, %s', async (by, when, { leaves }) => {
-    const resolves = when === 'that the node has resolved';
+    ['a stranger', 'hash', 'which the node has resolved', { leaves: false }],
+    ['a stranger', 'hash', 'which the node has not resolved, while the graph is subscribed', { leaves: false }],
+    ['a stranger', 'hash', 'after the restart that ended the subscription', { leaves: false }],
+    ['a stranger', 'name', 'while the graph is subscribed', { leaves: false }],
+    ['a stranger', 'name', 'after the restart that ended the subscription', { leaves: false }],
+    ['the agent that asked', 'name', 'while the graph is subscribed', { leaves: true }],
+    ['the agent that asked', 'name', 'after the restart that ended the subscription', { leaves: true }],
+    ['the operator', 'hash', 'which the node has resolved', { leaves: true }],
+    ['the operator', 'hash', 'after the restart that ended the subscription', { leaves: true }],
+    ['the operator', 'name', 'after the restart that ended the subscription', { leaves: true }],
+  ] as const)('by %s, by its %s, %s', async (by, reference, when, { leaves }) => {
+    const resolves = when === 'which the node has resolved';
     const chain = sharedChain();
     const curator = await startNode('Curator', chain);
     const saved = savedRows();
@@ -47,13 +53,17 @@ describe('an unsubscribe by the hash of the name of a graph that a user asked to
     expect(isSubscribed()).toBe(!hasRestarted);
 
     expect(member.agent.resolveContextGraphIdAlias(hash)).toBe(resolves ? contextGraphId : null);
-    const answer = await callContextGraphRoute(member.agent, 'unsubscribe', { contextGraphId: hash }, { by: by === 'the operator' ? by : STRANGER });
+    const id = reference === 'hash' ? hash : contextGraphId;
+    const answer = await callContextGraphRoute(member.agent, 'unsubscribe', { contextGraphId: id }, {
+      by: by === 'the operator' ? by : by === 'a stranger' ? STRANGER : member.address as `0x${string}`,
+    });
     await queuedWrites(member.agent);
     expect(answer).toEqual({
       status: 200,
-      body: { unsubscribed: hash, subscribed: false, coreHosted: false, ...(resolves && leaves ? { unsubscribed: contextGraphId, requestedContextGraphId: hash } : {}) },
+      body: { unsubscribed: id, subscribed: false, coreHosted: false, ...(resolves && leaves ? { unsubscribed: contextGraphId, requestedContextGraphId: hash } : {}) },
     });
-    expect(isSubscribed()).toBe(!hasRestarted && !leaves);
+    // By the name the subscription itself stops for anyone, as it always did.
+    expect(isSubscribed()).toBe(!hasRestarted && !leaves && reference === 'hash');
 
     member = await restartNode(member, chain, saved);
     await connect(member.agent, curator.agent);

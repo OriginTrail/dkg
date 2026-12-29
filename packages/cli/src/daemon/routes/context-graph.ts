@@ -195,9 +195,10 @@ import {
 import { startContextGraphCatchupJob, createSyntheticCatchupJob } from '../context-graph-catchup-job.js';
 import { followContextGraphCatchupJob } from '../context-graph-readiness-repeat.js';
 import { createStoreQueryRequestLifecycle } from '../store-query-lifecycle.js';
-import { mayFollowOnChainIdToRow } from '../context-graph-on-chain-id-gate.js';
+import { mayFollowOnChainIdToRow, onChainFollowTarget } from '../context-graph-on-chain-id-gate.js';
 import {
   admitContextGraphFollow,
+  mayLeaveContextGraph,
   readContextGraphSubscriptionAdmission,
 } from '../context-graph-subscription-admission.js';
 import {
@@ -2278,10 +2279,9 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     const onChainLookup = agent.lookupContextGraphOnChainIdReference?.(requestedContextGraphId)
       ?? { kind: 'as-given' as const };
     let contextGraphId: string = requestedContextGraphId;
-    // The agent also keeps that the user left a graph which has no subscription here, and it knows a graph by its
-    // hash as well. So a caller that may not follow the hash doesn't get that far, or they would withdraw the
-    // pending join of another user.
-    let mayLeave = true;
+    const caller = { isNodeAdmin: isNodeAdminCaller(), agentAddress: requestAgentAddress };
+    let isRefused = false;
+    let isAdmitted = false;
     if (onChainLookup.kind === 'as-given') {
       // A name hash this node resolved no longer keys any row: its subscription
       // moved to the verified cleartext id, which is what must be stopped. The
@@ -2295,24 +2295,16 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       // the graph syncing behind a success.
       const alias = agent.resolveContextGraphIdAlias?.(requestedContextGraphId) ?? null;
       if (alias !== null && alias !== requestedContextGraphId) {
-        const follow = await admitContextGraphFollow(agent, alias, {
-          isNodeAdmin: isNodeAdminCaller(),
-          agentAddress: requestAgentAddress,
-        });
+        const follow = await admitContextGraphFollow(agent, alias, caller);
         if (follow === 'unavailable') return authorityUnavailableResponse(res);
-        if (follow === 'allowed') contextGraphId = alias;
-        else mayLeave = false;
-      } else if (/^0x[0-9a-f]{64}$/i.test(requestedContextGraphId)) {
-        // This node can't tell yet which graph it names, so nobody but the operator can be admitted to that.
-        mayLeave = isNodeAdminCaller() || agent.getSubscribedContextGraphs()?.get(requestedContextGraphId)?.subscribed === true;
+        isAdmitted = follow === 'allowed';
+        isRefused = !isAdmitted;
+        if (isAdmitted) contextGraphId = alias;
       }
     } else {
       const stoppable = onChainLookup.kind === 'held'
         && agent.getSubscribedContextGraphs()?.get(onChainLookup.contextGraphId)?.subscribed === true
-        && await mayFollowOnChainIdToRow(agent, onChainLookup, {
-          isNodeAdmin: isNodeAdminCaller(),
-          agentAddress: requestAgentAddress,
-        });
+        && await mayFollowOnChainIdToRow(agent, onChainLookup, caller);
       if (!stoppable) {
         return jsonResponse(res, 404, {
           error: `On-chain Context Graph #${onChainLookup.onChainId} is not subscribed on this node.`,
@@ -2320,8 +2312,14 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
         });
       }
       contextGraphId = onChainLookup.contextGraphId;
+      isAdmitted = onChainFollowTarget(onChainLookup) !== null;
     }
-    if (mayLeave) agent.unsubscribeFromContextGraph(contextGraphId);
+    // The agent also keeps that the user has left the graph, which withdraws a pending join, also without a
+    // subscription. A caller that may not do that only stops the subscription. A refused one gets no further at all.
+    if (!isRefused) {
+      if (isAdmitted || await mayLeaveContextGraph(agent, contextGraphId, caller)) agent.unsubscribeFromContextGraph(contextGraphId);
+      else agent.endContextGraphSubscription(contextGraphId);
+    }
     const sub = agent.getSubscribedContextGraphs()?.get(contextGraphId);
     return jsonResponse(res, 200, {
       unsubscribed: contextGraphId,

@@ -15,6 +15,8 @@ import { requestAuthentication } from './_helpers/request-authentication.js';
 
 const NAME_HASH = '0x6de1d646b47ee4e0a97e330df174332739f6c1419885ebc559e9852be0e143f7';
 const CLEARTEXT = 'acme-fun-facts';
+/** A name with its curator's wallet, as every graph has whose join requests the node may send again. */
+const CURATED = '0x00000000000000000000000000000000000000c1/acme';
 const HASH_ONLY_MESSAGE = 'Context Graph 0x6de1d646…43f7 is known only by its on-chain name hash; '
   + 'waiting for a peer to reveal the cleartext id, or subscribe with the cleartext id.';
 const RESOLVED_MESSAGE = `Context Graph 0x6de1d646…43f7 resolves to "${CLEARTEXT}" (verified against the on-chain name hash); it syncs under that id.`;
@@ -74,6 +76,8 @@ interface NameHashAgentOptions {
   subscriptions?: Map<string, { subscribed: boolean; synced: boolean; coreHosted?: boolean }>;
   /** The subscribe-path read authority for a graph (allowed unless a case says otherwise). */
   authority?: (contextGraphId: string) => Promise<AuthorityDecision>;
+  /** The caller's own join request on record (none unless a case has one). */
+  ownRequest?: (contextGraphId: string, agentAddress: string) => Promise<{ status: string } | null>;
 }
 
 function nameHashAgent(options: NameHashAgentOptions = {}) {
@@ -84,9 +88,14 @@ function nameHashAgent(options: NameHashAgentOptions = {}) {
     authorityOptions: [] as unknown[],
     subscribe: [] as string[],
     unsubscribe: [] as string[],
+    stop: [] as string[],
     graphSync: [] as string[],
     metadataBootstrap: [] as Array<{ id: string; proof: unknown }>,
     markState: 0,
+  };
+  const stopRow = (contextGraphId: string) => {
+    const row = subscriptions.get(contextGraphId);
+    if (row) subscriptions.set(contextGraphId, { ...row, subscribed: false });
   };
   const agent = {
     calls,
@@ -115,9 +124,16 @@ function nameHashAgent(options: NameHashAgentOptions = {}) {
     // Like the agent: a literal row lookup, a no-op for an id no row is keyed by.
     unsubscribeFromContextGraph: (contextGraphId: string) => {
       calls.unsubscribe.push(contextGraphId);
-      const row = subscriptions.get(contextGraphId);
-      if (row) subscriptions.set(contextGraphId, { ...row, subscribed: false });
+      stopRow(contextGraphId);
     },
+    // The same without the user leaving the graph.
+    endContextGraphSubscription: (contextGraphId: string) => {
+      calls.stop.push(contextGraphId);
+      stopRow(contextGraphId);
+    },
+    wireIdOfGraph: (id: string) => (id === NAME_HASH ? id : `hash of ${id}`),
+    canHaveRepeatedJoinRequest: (id: string) => id === NAME_HASH || id === CURATED,
+    readRequesterJoinRequestState: options.ownRequest ?? (async () => null),
     getRfc64SelectedSwmGraphSyncStatus: (contextGraphId: string) => {
       calls.graphSync.push(contextGraphId);
       return undefined;
@@ -408,26 +424,53 @@ describe('managing a subscription made by name hash', () => {
     expect(JSON.stringify(response.body)).not.toContain(CLEARTEXT);
     expect(agent.calls.authority).toEqual([CLEARTEXT]);
     // Not even under the hash, which the agent knows the graph by.
-    expect(agent.calls.unsubscribe).toEqual([]);
+    expect(agent.calls).toMatchObject({ unsubscribe: [], stop: [] });
     expect(subscriptions.get(CLEARTEXT)).toMatchObject({ subscribed: true });
   });
 
-  it.each([
-    ['an agent-scoped token', 'keys nothing', undefined, false],
-    ['an agent-scoped token', 'keys a row that is not subscribed', { subscribed: false, synced: false }, false],
-    ['an agent-scoped token', 'keys a subscription', { subscribed: true, synced: false }, true],
-    ['the node operator', 'keys nothing', undefined, true],
-  ] as const)('takes %s that names an unresolved hash as leaving the graph only when they may: it %s', async (who, _keys, row, leaves) => {
-    const agent = nameHashAgent({ subscriptions: new Map(row === undefined ? [] : [[NAME_HASH, row]]) });
-    const route = await startRoute(agent, requestAuthentication(
-      who === 'the node operator' ? { kind: 'nodeOperator' } : { kind: 'agent', agentAddress: OTHER_AGENT_ADDRESS },
-    ));
+  describe.each([
+    ['its name', CURATED, CURATED],
+    ['an unresolved hash of its name', NAME_HASH, NAME_HASH],
+    ['its on-chain id, which leads to a row under the hash', '#33', NAME_HASH],
+  ])('an unsubscribe of a graph by %s', (_by, id, key) => {
+    const denied = async () => ({ ...ALLOWED, outcome: 'denied', reason: 'not-a-member', onChainId: undefined }) as AuthorityDecision;
+    const request = (status: string) => async () => ({ status });
+    it.each<[string, NameHashAgentOptions, { leaves: boolean; asks: boolean; operator?: true }]>([
+      ['the node operator', { authority: denied }, { leaves: true, asks: false, operator: true }],
+      ['an agent that subscribe would admit', {}, { leaves: true, asks: true }],
+      ['an agent with a pending request of its own', { authority: denied, ownRequest: request('pending') }, { leaves: true, asks: false }],
+      ['an agent with an approved request of its own', { authority: denied, ownRequest: request('approved') }, { leaves: true, asks: false }],
+      ['an agent whose request was rejected', { authority: denied, ownRequest: request('rejected') }, { leaves: false, asks: true }],
+      ['an agent that has nothing to do with it', { authority: denied }, { leaves: false, asks: true }],
+      ['an agent whose request cannot be read', { authority: denied, ownRequest: async () => { throw new Error('store'); } }, { leaves: false, asks: true }],
+      ['an agent whose admission cannot be read', { authority: async () => { throw new Error('chain'); } }, { leaves: false, asks: true }],
+    ])('by %s stops the subscription, and is the user leaving the graph only when they may', async (_who, options, { leaves, asks, operator }) => {
+      const subscriptions = new Map([[key, { subscribed: true, synced: false }]]);
+      const agent = {
+        ...nameHashAgent({ ...options, subscriptions }),
+        lookupContextGraphOnChainIdReference: (asked: string) => (asked === '#33'
+          ? { kind: 'held' as const, onChainId: '33', contextGraphId: NAME_HASH, nameHash: NAME_HASH }
+          : { kind: 'as-given' as const }),
+      };
+      const route = await startRoute(agent, requestAuthentication(
+        operator ? { kind: 'nodeOperator' } : { kind: 'agent', agentAddress: OTHER_AGENT_ADDRESS },
+      ));
 
-    expect(await route.unsubscribe(NAME_HASH)).toEqual({
-      status: 200,
-      body: { unsubscribed: NAME_HASH, subscribed: false, coreHosted: false },
+      expect(await route.unsubscribe(id)).toEqual({
+        status: 200,
+        body: { unsubscribed: key, ...(id === key ? {} : { requestedContextGraphId: id }), subscribed: false, coreHosted: false },
+      });
+      expect(subscriptions.get(key)).toMatchObject({ subscribed: false });
+      expect({ left: agent.calls.unsubscribe, stopped: agent.calls.stop }).toEqual(leaves ? { left: [key], stopped: [] } : { left: [], stopped: [key] });
+      expect(agent.calls.authority).toEqual(asks ? [key] : []);
     });
-    expect(agent.calls.unsubscribe).toEqual(leaves ? [NAME_HASH] : []);
+  });
+
+  it('lets anyone leave a graph for which the node sends no join request again', async () => {
+    const agent = nameHashAgent({ authority: async () => { throw new Error('not asked'); } });
+    const route = await startRoute(agent, requestAuthentication({ kind: 'agent', agentAddress: OTHER_AGENT_ADDRESS }));
+    expect((await route.unsubscribe('acme-other')).status).toBe(200);
+    expect(agent.calls).toMatchObject({ unsubscribe: ['acme-other'], stop: [], authority: [] });
   });
 
   it('answers a retryable 503, not a success it did not perform, when the admission read cannot complete', async () => {
