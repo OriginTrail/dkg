@@ -115,6 +115,8 @@ function observe(store: OxigraphStore, payloadGraphs: readonly string[]) {
   return { manifestSources, payloadQueries, get payloadSnapshots() { return payloadSnapshots; } };
 }
 
+const limitsOf = (reads: ReadonlyArray<{ readonly query: string }>) => reads.map(read => Number(/\bLIMIT (\d+)/.exec(read.query)![1]));
+
 afterEach(() => vi.restoreAllMocks());
 
 describe('bounded exact DATA serving recovery', () => {
@@ -135,17 +137,14 @@ describe('bounded exact DATA serving recovery', () => {
       expect(new Set(pages.flat()).size).toBe(fixture.payload.length);
       expect(reads.manifestSources).toEqual([...MANIFEST_SOURCES]);
       expect(reads.payloadSnapshots).toBe(0);
-      expect(reads.payloadQueries).toHaveLength(Math.ceil(1_200 / SYNC_REQUEST_SAFE_PAGE_SIZE));
+      // One read of the store for each page. The last one asks for a row more, to see that there is none.
+      expect(limitsOf(reads.payloadQueries)).toEqual([512, 512, 177]);
       expect(reads.payloadQueries[0]!.query).toContain('OFFSET 0');
       for (const page of reads.payloadQueries.slice(1)) {
         expect(page.query).toContain('FILTER(');
         expect(page.query).not.toMatch(/\bOFFSET\b/);
       }
-      for (const page of reads.payloadQueries) {
-        expect(Number(/\bLIMIT (\d+)/.exec(page.query)![1]))
-          .toBeLessThanOrEqual(SYNC_REQUEST_SAFE_PAGE_SIZE + 1);
-        expect(page.maxResponseBytes).toBeLessThanOrEqual(STORE_PAGE_BYTES);
-      }
+      for (const page of reads.payloadQueries) expect(page.maxResponseBytes).toBeLessThanOrEqual(STORE_PAGE_BYTES);
       // A transport page is not a complete Merkle-bound KA. Neither page-sized
       // prefix can become verified durable data before the entire KA arrives.
       expect(verifySyncedData(fixture.payload.slice(0, 512), fixture.meta).data).toHaveLength(0);
@@ -213,13 +212,34 @@ describe('bounded exact DATA serving recovery', () => {
       const base = request(fixture);
       const first = linesFromNquads(await cap.invoke(base));
       expect(first).toHaveLength(EXACT_PAGE_ROWS);
-      expect(rejectedLimits[0]).toBe(SYNC_REQUEST_SAFE_PAGE_SIZE);
       const second = linesFromNquads(await cap.invoke({ ...base, offset: first.length }));
       expect(second).toHaveLength(188);
+      // Later it is asked for more again, because the rows are short and this store goes by their number.
+      expect(rejectedLimits.slice(0, 4)).toEqual([512, 256, 128, 64]);
       expect([...first, ...second]).toEqual(expectedLines(fixture.payload));
       expect(reads.manifestSources).toEqual([...MANIFEST_SOURCES]);
       expect(reads.payloadSnapshots).toBe(0);
       expect(reads.payloadQueries.at(-1)!.query).toContain('FILTER(');
+    } finally { await store.close(); }
+  });
+
+  it('reads few rows at a time from an embedded store when the asset is too large for one answer', async () => {
+    const store = new OxigraphStore();
+    try {
+      const fixture = asset('exact-serving-beyond-one-answer', 16, 150, { literal: 'x'.repeat(60_000) });
+      await store.insert([...fixture.meta, ...fixture.payload]);
+      const reads = observe(store, [fixture.graph]);
+      const cap = registerTestSyncHandler(store, { syncPageSize: SYNC_PAGE_SIZE });
+      const base = request(fixture);
+      const delivered: string[] = [];
+      while (delivered.length < fixture.payload.length) {
+        const lines = linesFromNquads(await cap.invoke({ ...base, offset: delivered.length }));
+        expect(lines.length).toBeGreaterThan(0);
+        delivered.push(...lines);
+      }
+      expect(delivered).toEqual(expectedLines(fixture.payload));
+      expect(reads.payloadSnapshots).toBe(0);
+      expect(Math.max(...limitsOf(reads.payloadQueries))).toBe(SYNC_REQUEST_SAFE_PAGE_SIZE);
     } finally { await store.close(); }
   });
 
@@ -357,7 +377,7 @@ describe('bounded exact DATA serving recovery', () => {
       expect(linesFromNquads(await cap.invoke(base))).toHaveLength(512);
       allowed = false;
       expect(await cap.invoke({ ...base, offset: 512 })).toBe(TEST_SYNC_DENIED);
-      expect(reads.payloadQueries).toHaveLength(EXACT_PAGE_ROWS / SYNC_REQUEST_SAFE_PAGE_SIZE);
+      expect(reads.payloadQueries).toHaveLength(1);
       allowed = true;
       expect(linesFromNquads(await cap.invoke({ ...base, offset: 512 })))
         .toEqual(expectedLines(fixture.payload.slice(512)));
@@ -477,7 +497,8 @@ describe('adaptive exact DATA wire continuations', () => {
       }
       expect(reads.manifestSources).toEqual([...MANIFEST_SOURCES]);
       expect(reads.payloadSnapshots).toBe(0);
-      expect(reads.payloadQueries.every(read => Number(/LIMIT (\d+)/.exec(read.query)?.[1]) <= 65)).toBe(true);
+      // One read for each page: what is left of the last one and a row more. Nothing is read for the request after it.
+      expect(limitsOf(reads.payloadQueries)).toEqual([...requestedSizes.slice(0, 24), 4_000 - 3_584 + 1]);
       if (wire === 'JSON') {
         expect(signedLimits).toEqual(requestedSizes.map(rows => Math.min(rows, SYNC_PAGE_SIZE)));
         expect(rawRequests.every(raw => raw.startsWith('{'))).toBe(true);
