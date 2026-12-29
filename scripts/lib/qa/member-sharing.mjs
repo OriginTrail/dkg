@@ -211,21 +211,21 @@ export function judgeTopology({ observations, links, members, known }) {
     const mine = seen.connections.filter(c => c.peerId === to.peerId);
     return { readable: true, total: mine.length, relayed: mine.filter(c => c.transport === 'relayed').length };
   };
-  const judged = links.map(([one, other, expect]) => [[one, other], [other, one]]
-    .map(([from, to]) => judgeLink(between(from, to), expect, from.label, to.label)));
-  const strangers = members.flatMap(member => {
+  const problems = [];
+  let oneEnded = 0; // links that one end lacks and the other lists as it should be: one problem each
+  for (const [one, other, expect] of links) {
+    const [there, back] = [[one, other], [other, one]].map(([from, to]) => judgeLink(between(from, to), expect, from.label, to.label));
+    problems.push(...[there.problem, back.problem].filter(Boolean));
+    if (['missing ok', 'ok missing'].includes(`${there.verdict} ${back.verdict}`)) oneEnded += 1;
+  }
+  problems.push(...members.flatMap(member => {
     const seen = observations.get(member.number);
     if (!seen?.readable) return []; // reported by the link checks
     const ids = [...new Set(seen.connections.map(c => c.peerId).filter(id => typeof id === 'string' && !known.has(id)))];
     if (ids.length === 0) return [];
     return [`${member.label} is connected to ${ids.length} peer(s) that are no node of this devnet (${ids.map(id => id.slice(-8)).join(', ')}): they could carry the graph`];
-  });
-  const wrong = judged.filter(ends => ends.some(({ problem }) => problem));
-  const oneEndLacksIt = ends => ['missing', 'ok'].every(wanted => ends.some(({ verdict }) => verdict === wanted));
-  return {
-    problems: [...wrong.flat().map(({ problem }) => problem).filter(Boolean), ...strangers],
-    settling: strangers.length === 0 && wrong.length > 0 && wrong.every(oneEndLacksIt),
-  };
+  }));
+  return { problems, settling: oneEnded > 0 && oneEnded === problems.length };
 }
 
 /** Where a write went, and the write as the report names it. */

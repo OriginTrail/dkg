@@ -534,12 +534,14 @@ test('the topology is read again while only one side of a link lists it, and rep
   edges.allocate({ relay1: 'r1', relay2: 'r2' });
   for (const node of edges.nodes) node.peerId = `peer-${node.number}`;
   const relayed = numbers => ({ connections: numbers.map(number => ({ peerId: `peer-${number}`, transport: 'relayed' })) });
-  let readings;
-  let asked;
   devnet.nodeNumbers = () => [];
-  devnet.api = async node => ({ status: 200, json: relayed(readings[Math.min(asked[node.number]++, readings.length - 1)][node.number]), text: '' });
+  // Each node answers the lists in turn, and the last one from then on.
   const read = async (...lists) => {
-    [readings, asked] = [lists, { 7: 0, 8: 0, 9: 0 }];
+    const asked = {};
+    devnet.api = async ({ number }) => {
+      asked[number] = (asked[number] ?? 0) + 1;
+      return { status: 200, json: relayed(lists[Math.min(asked[number], lists.length) - 1][number]), text: '' };
+    };
     return { problems: await edges.topologyProblems(), times: asked[7] };
   };
   const whole = { 7: [8, 9], 8: [7], 9: [7] };
