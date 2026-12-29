@@ -227,6 +227,32 @@ describe('a peer that asks for the shared memory of a context graph', () => {
     expect(pages).toHaveLength(3);
   });
 
+  it.each([
+    ...BOTH_WAYS.map(([way, snapshotBudget]) => [way, snapshotBudget, 60, [500, 101, 7], 0] as const),
+    // On every store more rows than a share may have to be read whole for each page. So the store sorts them.
+    ['a large share, read page by page', TOO_MANY, 240, [1_000, 101], 10] as const,
+  ])('gets numbers that count as equal, such as 1, 1.0 and 01 (%s)', async (_, snapshotBudget, entities, limits, sortedReads) => {
+    // Sorted by value, none of them has a place of its own.
+    const types = ['integer', 'int', 'long', 'short', 'byte', 'nonNegativeInteger', 'positiveInteger', 'unsignedInt', 'unsignedLong'];
+    const numbers = [1, 2].flatMap(n => [
+      ...types.map(type => `"${n}"^^<${XSD}${type}>`), `"0${n}"^^<${XSD}integer>`, `"${n}.0"^^<${XSD}decimal>`,
+      `"${n}.5"^^<${XSD}decimal>`, `"${n}.0E0"^^<${XSD}double>`, `"${n}.0E0"^^<${XSD}float>`,
+    ]);
+    await keep([newShare(1, Array.from({ length: entities }, (_, i) => numbers.map(object => ({
+      graph: '', subject: `urn:entity:${String(i).padStart(3, '0')}`, predicate: 'urn:number', object,
+    }))).flat())]);
+    // Every store keeps 1 and 01 as one row, and Oxigraph the whole numbers of all types.
+    const held = await store.countQuads(ownGraph(1));
+    expect(held).toBeGreaterThanOrEqual(entities * 10);
+    const asked = watchStore();
+    for (const limit of limits) {
+      const rows = (await pull({ limit, session: `pages of ${limit}`, snapshotBudget })).flat();
+      expect(rows, `pages of ${limit}`).toHaveLength(held);
+      expect(new Set(rows).size, `different rows in pages of ${limit}`).toBe(held);
+    }
+    expect(asked.filter(({ sparql }) => sparql.includes('ORDER BY')).length).toBeGreaterThanOrEqual(sortedReads);
+  });
+
   it.each([['with a session', 'one'], ['without a session', '']])('gets shares that are too many to be kept page by page, for a few questions each (%s)', async (_, session) => {
     const shares = many(200);
     await keep(shares);
