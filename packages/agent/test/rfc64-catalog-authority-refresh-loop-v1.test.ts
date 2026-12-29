@@ -719,6 +719,212 @@ describe('RFC-64 catalog authority refresh loop', () => {
     await loop.close();
   });
 
+  /** Two graphs with revisions, whose refreshes and revision reads are written down. */
+  function indexedLoop(options: Partial<ConstructorParameters<typeof Rfc64CatalogAuthorityRefreshLoopV1>[0]> = {}) {
+    const { scheduled, scheduler } = createSchedulerHarness();
+    const node = {
+      revisions: new Map([['cg-a', 'a-1'], ['cg-b', 'b-1']]),
+      attempts: [] as string[], reads: [] as string[], refresh: async () => undefined as void,
+    };
+    const loop = new Rfc64CatalogAuthorityRefreshLoopV1({
+      readActiveContextGraphIds: () => ['cg-a', 'cg-b'],
+      onActiveContextGraphIdsReadFailure: () => undefined,
+      authorityRevisionSource: revisionSource(async (contextGraphIds) => {
+        node.reads.push(contextGraphIds.join());
+        return completeRevisionRead(node.revisions);
+      }),
+      refreshContextGraph: async (contextGraphId) => {
+        node.attempts.push(contextGraphId);
+        await node.refresh();
+        return COMMITTED;
+      },
+      onRefreshFailure: () => undefined,
+      scheduler,
+      ...options,
+    });
+    /** What was refreshed since the last call, once everything asked for has ended. */
+    const refreshed = async () => {
+      await loop.whenIdle();
+      return node.attempts.splice(0);
+    };
+    return { loop, node, refreshed, interval: () => scheduled[0]!.callback() };
+  }
+
+  it('revalidates unchanged graphs by the timer alone, however often a pass is asked for', async () => {
+    const { loop, node, refreshed, interval } = indexedLoop();
+    loop.start();
+    expect(await refreshed()).toEqual(['cg-a', 'cg-b']);
+    const nudges = async () => {
+      const seen: string[] = [];
+      for (let nudge = 0; nudge < 7; nudge += 1) {
+        loop.trigger();
+        seen.push(...await refreshed());
+      }
+      return seen;
+    };
+    for (const intervals of [1, 2]) {
+      expect(await nudges(), `before interval ${intervals}`).toEqual([]);
+      interval();
+      expect(await refreshed(), `interval ${intervals}`).toEqual([]);
+    }
+    // A change on chain does not wait for the timer.
+    node.revisions = new Map([['cg-a', 'a-2'], ['cg-b', 'b-1']]);
+    expect(await nudges()).toEqual(['cg-a']);
+    interval();
+    expect(await refreshed()).toEqual(['cg-a', 'cg-b']);
+    expect(await nudges()).toEqual([]);
+    await loop.close();
+  });
+
+  it('revalidates every graph after three intervals also when their passes fell together', async () => {
+    const { loop, node, refreshed, interval } = indexedLoop();
+    loop.start();
+    await refreshed();
+    let release!: () => void;
+    node.refresh = () => new Promise<void>((resolve) => { release = resolve; });
+    node.revisions = new Map([['cg-a', 'a-2'], ['cg-b', 'b-1']]);
+    interval();
+    await vi.waitFor(() => expect(node.attempts).toEqual(['cg-a']));
+    interval();
+    interval();
+    node.refresh = async () => undefined;
+    release();
+    expect((await refreshed()).slice(1).sort()).toEqual(['cg-a', 'cg-b']);
+    await loop.close();
+  });
+
+  it('refreshes at once the one graph whose facts on this node changed, though its revision did not', async () => {
+    const { loop, node, refreshed, interval } = indexedLoop();
+    loop.start();
+    await refreshed();
+    node.reads.length = 0;
+    loop.trigger('cg-b');
+    expect(await refreshed()).toEqual(['cg-b']);
+    expect(node.reads).toEqual(['cg-b']);
+    // Nothing is left of it for later passes, nor for a graph that is not followed.
+    loop.trigger('cg-unknown');
+    loop.trigger();
+    interval();
+    expect(await refreshed()).toEqual([]);
+    // Together with a pass over all graphs it is still the only one that is refreshed.
+    loop.trigger('cg-a');
+    loop.trigger();
+    expect(await refreshed()).toEqual(['cg-a']);
+    await loop.close();
+  });
+
+  it('refreshes a changed graph once more when a refresh was already running', async () => {
+    const { loop, node, refreshed } = indexedLoop();
+    let release!: () => void;
+    loop.start();
+    await refreshed();
+    node.refresh = () => new Promise<void>((resolve) => { release = resolve; });
+    loop.trigger('cg-a');
+    await vi.waitFor(() => expect(node.attempts).toEqual(['cg-a']));
+    loop.trigger('cg-a');
+    await settleEventLoopTurns();
+    node.refresh = async () => undefined;
+    release();
+    expect(await refreshed()).toEqual(['cg-a', 'cg-a']);
+    await loop.close();
+  });
+
+  it('refreshes a changed graph also while the chain\'s index cannot be read', async () => {
+    let readable = true;
+    const { loop, refreshed } = indexedLoop({
+      authorityRevisionSource: revisionSource(async () => {
+        if (!readable) throw new Error('shared index unavailable');
+        return completeRevisionRead(new Map([['cg-a', 'a-1'], ['cg-b', 'b-1']]));
+      }),
+    });
+    loop.start();
+    await refreshed();
+    readable = false;
+    loop.trigger('cg-a');
+    expect(await refreshed()).toEqual(['cg-a']);
+    // Together with a pass over all graphs, of which the others cannot be told apart.
+    loop.trigger();
+    loop.trigger('cg-b');
+    expect(await refreshed()).toEqual(['cg-b']);
+    readable = true;
+    loop.trigger();
+    expect(await refreshed()).toEqual([]);
+    await loop.close();
+  });
+
+  it('leaves to the next pass what one that ended early did not refresh', async () => {
+    let fails = false;
+    const { loop, refreshed, interval } = indexedLoop({
+      onAuthorityRevisionsReadFailure: () => undefined,
+      createRefreshRequests: async (contextGraphIds) => {
+        if (fails) throw new Error('no requests this time');
+        return finalizedAbsenceFor(contextGraphIds);
+      },
+    });
+    loop.start();
+    await refreshed();
+    fails = true;
+    loop.trigger('cg-b');
+    expect(await refreshed()).toEqual([]);
+    fails = false;
+    loop.trigger();
+    expect(await refreshed()).toEqual(['cg-b']);
+    loop.trigger();
+    expect(await refreshed()).toEqual([]);
+
+    // The same for the pass over every graph. One for a single graph does not take its place.
+    fails = true;
+    for (let time = 0; time < 3; time += 1) interval();
+    expect(await refreshed()).toEqual([]);
+    fails = false;
+    loop.trigger('cg-a');
+    expect(await refreshed()).toEqual(['cg-a']);
+    loop.trigger();
+    expect(await refreshed()).toEqual(['cg-a', 'cg-b']);
+    loop.trigger();
+    expect(await refreshed()).toEqual([]);
+    await loop.close();
+  });
+
+  it('counts an interval that ends while every graph is being revalidated', async () => {
+    let ended = false;
+    const { loop, refreshed, interval } = indexedLoop({
+      createRefreshRequests: async (contextGraphIds) => {
+        if (!ended) interval();
+        ended = true;
+        return finalizedAbsenceFor(contextGraphIds);
+      },
+    });
+    loop.start();
+    expect(await refreshed()).toEqual(['cg-a', 'cg-b']);
+    interval();
+    expect(await refreshed()).toEqual([]);
+    interval();
+    expect(await refreshed()).toEqual(['cg-a', 'cg-b']);
+    await loop.close();
+  });
+
+  it('refreshes a changed graph again with the next pass when its refresh was superseded', async () => {
+    let result: typeof COMMITTED | typeof SUPERSEDED = COMMITTED;
+    const refreshes: string[] = [];
+    const { loop } = indexedLoop({
+      refreshContextGraph: async (contextGraphId) => { refreshes.push(contextGraphId); return result; },
+    });
+    loop.start();
+    await loop.whenIdle();
+    refreshes.length = 0;
+    result = SUPERSEDED;
+    loop.trigger('cg-a');
+    await loop.whenIdle();
+    result = COMMITTED;
+    for (let pass = 0; pass < 2; pass += 1) {
+      loop.trigger();
+      await loop.whenIdle();
+    }
+    expect(refreshes).toEqual(['cg-a', 'cg-a']);
+    await loop.close();
+  });
+
   it('keeps unindexed responsibilities on the legacy every-pass path', async () => {
     const { scheduled, scheduler } = createSchedulerHarness();
     const attempts: string[] = [];
