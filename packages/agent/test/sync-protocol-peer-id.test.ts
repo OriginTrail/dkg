@@ -22,6 +22,7 @@ import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
 import { toLibp2pPeerId } from '../src/p2p/peer-id.js';
 import { MemorySyncCheckpointStore } from '../src/sync/checkpoint/state.js';
 import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
+import { DurableRecoveryRunner } from '../src/sync/durable-recovery-runner.js';
 
 /** A valid Ed25519 peer ID that the node's peer store records as a sync server. */
 const SYNC_PEER_ID = '12D3KooWQz2bQbQueABKRSjV9koF8VYsXk5TdCsUmPf5zAEZg3q6';
@@ -175,6 +176,7 @@ describe('durable recovery on the real libp2p peer store', () => {
         },
       },
       syncCheckpoints: new MemorySyncCheckpointStore(),
+      durableRecovery: new DurableRecoveryRunner(),
       log: { debug: () => undefined, info: () => undefined, warn: () => undefined },
       networkAdmissionCoordinator: { ensureAdmitted: async () => true, isProbeBackedOff: () => false },
       resolvePreferredSyncPeerId: async () => undefined,

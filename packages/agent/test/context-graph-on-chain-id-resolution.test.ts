@@ -567,6 +567,13 @@ describe('a subscription keyed by the number, left by the pre-fix subscribe path
     await expect(agent.resolveContextGraphOnChainIdReference('32')).resolves.not.toHaveProperty('retiredNumericSubscription');
   });
 
+  it('leaves the sync scope also when the number stands only there, without a subscription', async () => {
+    const agent = await startAgent(await chainWithGraph32(), { syncContextGraphs: ['32', 'other'] });
+    expect(rowIds(agent)).not.toContain('32');
+    await expect(agent.resolveContextGraphOnChainIdReference('32')).resolves.not.toHaveProperty('retiredNumericSubscription');
+    expect(internals(agent).config.syncContextGraphs).toEqual(['other']);
+  });
+
   it('is retired even when the graph turned out not to be subscribable, but a Core-hosted row is left alone', async () => {
     const agent = await startAgent(await chainWithGraph32({ active: false }));
     subscribeTheNumber(agent, 'on-demand');

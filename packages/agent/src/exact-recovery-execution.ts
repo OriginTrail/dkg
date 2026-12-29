@@ -3,6 +3,7 @@ import type { DurableRecoveryHost } from './durable-recovery-host.js';
 import { type DurableRecoveryAuthority } from './durable-recovery-authority.js';
 import { type OperationContext } from '@origintrail-official/dkg-core';
 import type { ExactAssetFetchSessionPolicy } from './sync/requester/exact-durable-fetch.js';
+import type { DurableSyncAdmissionBoundary } from './sync/requester/admission-boundary.js';
 import { VM_RECOVERY_SYNC_PRIORITY } from './sync/catchup-policy.js';
 import type { ExactRecoveryOptions, ExactKnowledgeAssetSyncResult } from './durable-recovery-types.js';
 import { runDurableRecovery } from './durable-recovery-execution.js';
@@ -16,13 +17,15 @@ export interface ExactRecoveryRequest {
   readonly contextGraphId: string;
   readonly policy: ExactAssetFetchSessionPolicy;
   readonly options: ExactRecoveryOptions;
+  /** The caller's own boundary for this one request: it says how far admission let it go, also when it throws. */
+  readonly admission?: DurableSyncAdmissionBoundary;
 }
 
 export async function runExactRecovery(request: ExactRecoveryRequest): Promise<ExactKnowledgeAssetSyncResult> {
-  const { host, authority, ctx, remotePeerId, contextGraphId, policy, options } = request;
+  const { host, authority, ctx, remotePeerId, contextGraphId, policy, options, admission } = request;
 
   const run = () => runDurableRecovery({
-    host, authority, ctx, remotePeerId, contextGraphIds: [contextGraphId],
+    host, authority, ctx, remotePeerId, contextGraphIds: [contextGraphId], admission,
     options: {
       ...options,
       exactAssetFetchPolicy: policy,
@@ -31,7 +34,6 @@ export async function runExactRecovery(request: ExactRecoveryRequest): Promise<E
       stopOnBackoffWorthyFailure: true,
       priority: VM_RECOVERY_SYNC_PRIORITY,
       source: 'vm-recovery',
-      onWorkStarted: options.onWorkStarted,
       signal: options.signal,
       isCurrent: options.isCurrent,
     },
