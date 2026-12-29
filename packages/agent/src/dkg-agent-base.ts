@@ -1602,7 +1602,7 @@ export class DKGAgentBase {
       writes, { recordDrops: (drops, seam) => this.oversizeTombstoneLog.record(drops, seam) }, 'durable-sync',
     ), { ...options, syncPage: true });
     if (inserted.length > 0) {
-      try { await compactSyncedPrivateRosterGenerations(this.store, inserted, options); await settlePeerMetadata(this.store, admitted); }
+      try { await compactSyncedPrivateRosterGenerations(this.store, inserted, options); await settlePeerMetadata(this.store, admitted, (id) => this.contextGraphMetaProjection.markDirty(id)); }
       finally { this.invalidateListContextGraphsCache(); }
     }
     if (publishedElsewhere.length > 0) await (this as unknown as DKGAgent).recordPublishesElsewhere(publishedElsewhere);
