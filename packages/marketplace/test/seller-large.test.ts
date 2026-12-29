@@ -220,6 +220,31 @@ describe('a backend too busy for a large call', () => {
     }
   });
 
+  it('gets for each try what is left of the 250 s, none with less than 60 s, and never ends after them', async () => {
+    /** Each try takes `takes` seconds, or all of its limit when that is less; `busy` of them say the backend is busy. */
+    const runOf = async (takes: number[], busy: number) => {
+      const start = Date.now();
+      const tries: Array<{ at: number; limit: number }> = [];
+      const done = large.complete(placed(), 270_000, async (limit) => {
+        const n = tries.push({ at: (Date.now() - start) / 1_000, limit: limit / 1_000 });
+        if (takes[n - 1]) await new Promise((resolve) => setTimeout(resolve, Math.min(takes[n - 1]! * 1_000, limit)));
+        if (n <= busy) throw new UpstreamError('busy', 429);
+        return 'served';
+      }).then((r) => r, () => 'refused').then((result) => ({ result, end: (Date.now() - start) / 1_000, tries }));
+      await vi.advanceTimersByTimeAsync(300_000);
+      return done;
+    };
+    // Busy at once, three times: 70 s of waiting, and the last try has the 180 s left.
+    expect(await runOf([0, 0, 0, 500], 3)).toEqual({
+      result: 'served', end: 250, tries: [{ at: 0, limit: 210 }, { at: 10, limit: 210 }, { at: 30, limit: 210 }, { at: 70, limit: 180 }],
+    });
+    // A backend slow to say so: the fourth try would start at 220 s with 30 s left, so there is none.
+    large = new LargeCalls([{ serviceId: SERVICE, contextTokens: 200_000 }], undefined, new LargeRoom(2));
+    expect(await runOf([50, 50, 50, 50], 4)).toEqual({
+      result: 'refused', end: 180, tries: [{ at: 0, limit: 210 }, { at: 60, limit: 190 }, { at: 130, limit: 120 }],
+    });
+  });
+
   it('is not asked again with less than a minute left for it', async () => {
     const run = vi.fn(async () => { throw new UpstreamError('busy', 429); });
     await expect(large.complete(placed(), 85_000, run)).rejects.toThrow('busy');
