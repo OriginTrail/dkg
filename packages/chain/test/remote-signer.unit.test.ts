@@ -638,8 +638,11 @@ describe('signer connections', () => {
     const signing = client(signer);
     cleanups.push(async () => signing.destroy());
     await withTrustedCertificate(LOCALHOST_CERT, async () => {
-      // Requests that follow each other share a connection.
-      for (let request = 0; request < 3; request += 1) await signing.listAccounts();
+      // Requests that follow each other share a connection, also with half a second in between.
+      for (const pauseMs of [0, 0, 500]) {
+        await new Promise((resolve) => { setTimeout(resolve, pauseMs); });
+        await signing.listAccounts();
+      }
       expect(signer.acceptedConnections()).toBe(1);
       // The signer itself would keep it open for five seconds.
       await vi.waitFor(async () => expect(await signer.openConnections()).toBe(0), { timeout: 3_000, interval: 50 });
