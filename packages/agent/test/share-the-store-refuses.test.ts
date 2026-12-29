@@ -212,6 +212,19 @@ describe.each(Object.entries(CATCH_UP_LANES))('an entity share of the older kind
     expect(await textsOf(store, entity)).toEqual(['"held"']);
     expect(await count(store, { graph: TRIAL })).toBe(0);
   });
+
+  it('with half an escape pair takes the place of the held copy, or leaves it here, as the trial write says', async () => {
+    const store = openStore(), { contextGraphId, entity, round } = offerOf(HALF_A_PAIR);
+    await store.insert([{ ...entity, object: '"held"' }]);
+    // The trial is an update and the rows go in by an insert. Blazegraph reads the two in different ways.
+    const taken = await tryToWrite(store, [HALF_A_PAIR]).then(() => true, () => false);
+    const end = await catchUp(store, contextGraphId, round).then(({ incomplete }) => incomplete, String);
+    const texts = await textsOf(store, entity);
+    expect(texts, `neither copy is here; the trial write was ${taken ? 'taken' : 'refused'}, and the round ended with ${end}`).not.toEqual([]);
+    // The catch-up of shared memory adds rows and takes none away.
+    const replaced = lane === 'recovery of a private graph' ? [HALF_A_PAIR] : ['"held"', HALF_A_PAIR];
+    expect({ taken, texts }).toEqual({ taken, texts: taken ? replaced : ['"held"'] });
+  });
 });
 
 it('ends the recovery round as before when the store does not answer at all', async () => {
