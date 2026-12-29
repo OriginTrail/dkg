@@ -10,7 +10,7 @@ import { SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_BYTES_ESTIMATE, SYNC_RESPONDER_SNAPSH
 import { SyncRowSnapshotBudgetError } from './snapshot-budget.js';
 import { estimateStringRowHeapBytes } from '../memory-telemetry.js';
 import { loadExactGraphPayload, type ExactGraphPayload } from './exact-graph-payload.js';
-import { exactGraphCursorFilter, hasUnsupportedExactGraphCursorTerm } from './exact-graph-cursor-filter.js';
+import { EXACT_GRAPH_ORDER, exactGraphCursorFilter, hasUnsupportedExactGraphCursorTerm } from './exact-graph-cursor-filter.js';
 import { throwIfAborted, type RowListCache } from './responder-row-page.js';
 import { exactGraphSnapshotBatchWidth, readExactGraphSnapshotBatch } from './exact-graph-snapshot-batch.js';
 const DKG = 'http://dkg.io/ontology/';
@@ -630,7 +630,7 @@ export async function readRowsPageFromExactGraphPlan(
         SELECT ?s ?p ?o WHERE {
           ${graphPattern}
         }
-        ORDER BY ?s ?p ?o
+        ${EXACT_GRAPH_ORDER}
         ${offsetClause}
         LIMIT ${expectedRows + (isFinalGraphPage ? 1 : 0)}
       `, {

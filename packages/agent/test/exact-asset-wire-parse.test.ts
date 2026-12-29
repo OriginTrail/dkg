@@ -252,7 +252,7 @@ describe('exact-asset wire parsing (parseSyncRequest)', () => {
       options?: Parameters<OxigraphStore['query']>[1],
     ) => {
       const result = await originalQuery(sparql, options);
-      const isPagedPayloadRead = sparql.includes('ORDER BY ?s ?p ?o') &&
+      const isPagedPayloadRead = sparql.includes('ORDER BY ?s ?p') &&
         payloadGraphs.some((graph) => sparql.includes(`<${graph}>`));
       if (isPagedPayloadRead) {
         const limit = /\bLIMIT\s+(\d+)/i.exec(sparql);
@@ -428,7 +428,7 @@ describe('exact-asset wire parsing (parseSyncRequest)', () => {
     ) => {
       const result = await originalQuery(sparql, options);
       const isPayloadRead = sparql.includes(`GRAPH <${graph}> { ?s ?p ?o }`);
-      if (isPayloadRead && sparql.includes('ORDER BY ?s ?p ?o')) {
+      if (isPayloadRead && sparql.includes('ORDER BY ?s ?p')) {
         const limit = /\bLIMIT\s+(\d+)/i.exec(sparql);
         if (limit) payloadReadLimits.push(Number(limit[1]));
         if (result.type === 'bindings') {

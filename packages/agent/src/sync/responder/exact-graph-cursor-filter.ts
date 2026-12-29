@@ -39,64 +39,39 @@ const SPARQL_VALUE_ORDERED_DATATYPES = [
   'http://www.w3.org/2001/XMLSchema#yearMonthDuration',
 ] as const;
 
-const SPARQL_VALUE_ORDERED_DATATYPE_VALUES = SPARQL_VALUE_ORDERED_DATATYPES
-  .map((datatype) => `<${datatype}>`)
-  .join(', ');
-
 function hasValueOrderedDatatype(term: string): boolean {
   return SPARQL_VALUE_ORDERED_DATATYPES
     .some((datatype) => term.endsWith(`^^<${datatype}>`));
 }
 
 export function hasUnsupportedExactGraphCursorTerm(cursor: ExactGraphCursorTerms): boolean {
-  // SPARQL exposes no portable ordering relation for blank-node identifiers.
-  // Ordered XSD values also cannot be continued portably with `>`: float and
-  // double admit NaN, duration comparison can be partial, and distinct lexical
-  // forms can denote the same date/time or numeric value. ORDER BY can still
-  // place those terms after the cursor even when `>` is false. Falling back
-  // preserves the pre-existing deterministic path for each unsafe boundary.
+  // Blank node identity is local to the store. Keep numeric and date
+  // boundaries on OFFSET too: serializing a cursor may change their spelling.
   return [cursor.s, cursor.p, cursor.o].some((term) => (
     term.startsWith('_:') || hasValueOrderedDatatype(term)
   ));
 }
 
-/**
- * Build a SPARQL predicate for one term being strictly after a cursor term in
- * the backend's `ORDER BY` order. IRI rank is explicit, while
- * literal values use value comparison for ordered XSD datatypes and lexical
- * comparison otherwise.  The datatype/language tie-break mirrors Oxigraph's
- * RDF-term ordering and is covered by the mixed-term regression fixture.
- */
+// Sort literals by their RDF term components, never by their SPARQL
+// value. A number, a date and a string may be incomparable or tie. Blank
+// nodes and IRIs keep their native order ahead of literals.
+export const EXACT_GRAPH_ORDER = `ORDER BY ?s ?p (isLiteral(?o))
+  (IF(isLiteral(?o), STR(?o), ?o))
+  (IF(isLiteral(?o), STR(DATATYPE(?o)), ""))
+  (IF(isLiteral(?o), LANG(?o), ""))`;
+
 function termAfterExactGraphCursor(variable: string, cursorTerm: string): string {
   const formatted = formatTerm(cursorTerm);
   if (!cursorTerm.startsWith('"')) {
     return `(isLiteral(${variable}) || (isIRI(${variable}) && STR(${variable}) > STR(${formatted})))`;
   }
-  return `(
-    isLiteral(${variable}) && (
-      (
-        STR(${variable}) > STR(${formatted})
-        && !(
-          DATATYPE(${variable}) = DATATYPE(${formatted})
-          && DATATYPE(${variable}) IN (${SPARQL_VALUE_ORDERED_DATATYPE_VALUES})
-        )
-      )
-      || (
-        STR(${variable}) = STR(${formatted}) && (
-          STR(DATATYPE(${variable})) > STR(DATATYPE(${formatted}))
-          || (
-            DATATYPE(${variable}) = DATATYPE(${formatted})
-            && LANG(${variable}) > LANG(${formatted})
-          )
-        )
-      )
-      || (
-        DATATYPE(${variable}) = DATATYPE(${formatted})
-        && DATATYPE(${variable}) IN (${SPARQL_VALUE_ORDERED_DATATYPE_VALUES})
-        && ${variable} > ${formatted}
-      )
-    )
-  )`;
+  return `(isLiteral(${variable}) && (
+    STR(${variable}) > STR(${formatted})
+    || (STR(${variable}) = STR(${formatted}) && (
+      STR(DATATYPE(${variable})) > STR(DATATYPE(${formatted}))
+      || (DATATYPE(${variable}) = DATATYPE(${formatted}) && LANG(${variable}) > LANG(${formatted}))
+    ))
+  ))`;
 }
 
 export function exactGraphCursorFilter(cursor: ExactGraphCursorTerms): string {

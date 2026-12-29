@@ -373,7 +373,7 @@ describe('oversized responder fallback is store-bounded and set-equivalent', () 
       const normalized = sparql.replace(/\s+/g, ' ').trim();
       if (
         normalized.includes(`GRAPH <${graph}>`)
-        && normalized.includes('ORDER BY ?s ?p ?o')
+        && normalized.includes('ORDER BY ?s ?p')
         && normalized.includes('SELECT ?s ?p ?o WHERE')
         && normalized.includes('LIMIT')
       ) {
@@ -413,13 +413,40 @@ describe('oversized responder fallback is store-bounded and set-equivalent', () 
       g: graph,
     })));
 
-    expect(actual).toEqual(expected.split('\n'));
+    expect([...actual].sort()).toEqual(expected.split('\n').sort());
     expect(actual).toHaveLength(rows.length);
     expect(new Set(actual)).toHaveLength(rows.length);
     // The first page retains the compatibility OFFSET 0 query. Every later
     // page seeks from the session cursor and therefore has no growing OFFSET.
     expect(pageQueryOffsets).toEqual([0]);
     expect(seekPageQueries).toBeGreaterThan(1);
+  });
+
+  it('serves every term exactly once at every mixed-property boundary', async () => {
+    const cgId = 'mixed-term-cursor';
+    const graph = `did:dkg:context-graph:${cgId}/context/1`;
+    const xsd = 'http://www.w3.org/2001/XMLSchema#';
+    const objects = ['urn:value', '"urn:value"', '"1"', '"1"@fr', '"1"@en', '"1"^^<urn:opaque>',
+      `"1"^^<${xsd}integer>`, `"1.0"^^<${xsd}decimal>`, `"1.0E0"^^<${xsd}double>`,
+      `"2026-01-01"^^<${xsd}date>`, '"2026-01-01"', '"tail"'];
+    const store = new OxigraphStore();
+    try {
+      await store.insert(objects.map(object => ({ graph, subject: 'urn:s', predicate: 'urn:p', object })));
+      const cap = registerTestSyncHandler(store, {
+        syncPageSize: 64, snapshotBudget: { maxRows: 100, maxBytesEstimate: 100_000,
+          maxSnapshotRows: 1, maxSnapshotBytesEstimate: 100_000 },
+      });
+      const base = { contextGraphId: cgId, includeSharedMemory: false, phase: 'data' as const };
+      const expected = linesFromNquads(await cap.invoke({ ...base, offset: 0, limit: 64, syncSessionId: 'all' }));
+      expect(new Set(expected).size).toBe(objects.length);
+      for (let limit = 1; limit < objects.length; limit++) {
+        const rows: string[] = [];
+        for (let offset = 0; offset < objects.length; offset += limit) {
+          rows.push(...linesFromNquads(await cap.invoke({ ...base, offset, limit, syncSessionId: `mixed-${limit}` })));
+        }
+        expect(rows).toEqual(expected);
+      }
+    } finally { await store.close(); }
   });
 
   it('uses OFFSET compatibility paging when a cursor contains a blank node', async () => {
@@ -443,7 +470,7 @@ describe('oversized responder fallback is store-bounded and set-equivalent', () 
     const originalQuery = store.query.bind(store);
     store.query = (async (sparql: string, options?: Parameters<OxigraphStore['query']>[1]) => {
       const normalized = sparql.replace(/\s+/g, ' ').trim();
-      if (normalized.includes(`GRAPH <${graph}>`) && normalized.includes('ORDER BY ?s ?p ?o')) {
+      if (normalized.includes(`GRAPH <${graph}>`) && normalized.includes('ORDER BY ?s ?p')) {
         const match = normalized.match(/OFFSET (\d+)/);
         if (match) offsets.push(Number(match[1]));
       }
@@ -493,7 +520,7 @@ describe('oversized responder fallback is store-bounded and set-equivalent', () 
     const originalQuery = store.query.bind(store);
     store.query = (async (sparql: string, options?: Parameters<OxigraphStore['query']>[1]) => {
       const normalized = sparql.replace(/\s+/g, ' ').trim();
-      if (normalized.includes(`GRAPH <${graph}>`) && normalized.includes('ORDER BY ?s ?p ?o')) {
+      if (normalized.includes(`GRAPH <${graph}>`) && normalized.includes('ORDER BY ?s ?p')) {
         const match = normalized.match(/OFFSET (\d+)/);
         if (match) offsets.push(Number(match[1]));
         else if (normalized.includes('FILTER(')) seekPageQueries += 1;
@@ -552,7 +579,7 @@ describe('oversized responder fallback is store-bounded and set-equivalent', () 
     const originalQuery = store.query.bind(store);
     store.query = (async (sparql: string, options?: Parameters<OxigraphStore['query']>[1]) => {
       const normalized = sparql.replace(/\s+/g, ' ').trim();
-      if (normalized.includes(`GRAPH <${graph}>`) && normalized.includes('ORDER BY ?s ?p ?o')) {
+      if (normalized.includes(`GRAPH <${graph}>`) && normalized.includes('ORDER BY ?s ?p')) {
         const match = normalized.match(/OFFSET (\d+)/);
         if (match) offsets.push(Number(match[1]));
         else if (normalized.includes('FILTER(')) seekPageQueries += 1;
@@ -614,7 +641,7 @@ describe('oversized responder fallback is store-bounded and set-equivalent', () 
     const originalQuery = store.query.bind(store);
     store.query = (async (sparql: string, options?: Parameters<OxigraphStore['query']>[1]) => {
       const normalized = sparql.replace(/\s+/g, ' ').trim();
-      if (normalized.includes(`GRAPH <${graph}>`) && normalized.includes('ORDER BY ?s ?p ?o')) {
+      if (normalized.includes(`GRAPH <${graph}>`) && normalized.includes('ORDER BY ?s ?p')) {
         const match = normalized.match(/OFFSET (\d+)/);
         if (match) offsets.push(Number(match[1]));
         else if (normalized.includes('FILTER(')) seekPageQueries += 1;
@@ -831,7 +858,7 @@ function watchBoundedDataPageQuery(store: OxigraphStore, graph: string) {
     if (
       /^SELECT \?s \?p \?o WHERE \{/.test(normalized) &&
       normalized.includes(`GRAPH <${graph}>`) &&
-      normalized.includes('ORDER BY ?s ?p ?o') &&
+      normalized.includes('ORDER BY ?s ?p') &&
       /OFFSET \d+/.test(normalized) &&
       /LIMIT \d+/.test(normalized)
     ) {
@@ -881,7 +908,7 @@ function watchBoundedSwmDataPageQuery(store: OxigraphStore) {
       /^SELECT DISTINCT \?s \?p \?o WHERE \{/.test(normalized) &&
       normalized.includes('VALUES ?root') &&
       normalized.includes('GRAPH <') &&
-      normalized.includes('ORDER BY ?s ?p ?o') &&
+      normalized.includes('ORDER BY ?s ?p') &&
       /OFFSET \d+/.test(normalized) &&
       /LIMIT \d+/.test(normalized)
     ) {

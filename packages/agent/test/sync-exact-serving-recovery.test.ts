@@ -106,7 +106,7 @@ function observe(store: OxigraphStore, payloadGraphs: readonly string[]) {
     const normalized = sparql.replace(/\s+/g, ' ').trim();
     if (payloadGraphs.some((graph) => normalized.includes(`GRAPH <${graph}>`))
       && normalized.startsWith('SELECT ?s ?p ?o WHERE')) {
-      if (normalized.includes('ORDER BY ?s ?p ?o')) {
+      if (normalized.includes('ORDER BY ?s ?p')) {
         payloadQueries.push({ query: normalized, maxResponseBytes: options?.maxResponseBytes });
       } else payloadSnapshots += 1;
     }
@@ -388,7 +388,7 @@ describe('bounded exact DATA serving recovery', () => {
 
 
 describe('adaptive exact DATA wire continuations', () => {
-  it.each(['JSON', 'pipe'] as const)('keeps one plan and numeric row order across learned 64 to 512 pages for %s requests', async wire => {
+  it.each(['JSON', 'pipe'] as const)('keeps one plan and lexical term order across learned 64 to 512 pages for %s requests', async wire => {
     const store = new OxigraphStore();
     try {
       const fixture = asset(`adaptive-exact-${wire.toLowerCase()}`, 15, 4_000, { integerObjects: true });
@@ -464,9 +464,10 @@ describe('adaptive exact DATA wire continuations', () => {
       expect(parsedRequests[24]).toMatchObject({ offset: 3_584, limit: 500, pageRowsHint: 512 });
       expect(parsedRequests.map(request => request.pageRowsHint)).toEqual(requestedSizes);
       expect(new Set(parsedRequests.map(request => request.syncSessionId)).size).toBe(1);
-      expect(delivered).toEqual(expectedLines(fixture.payload));
+      const ordered = [...fixture.payload].sort((a, b) => a.object < b.object ? -1 : a.object > b.object ? 1 : 0);
+      expect(delivered).toEqual(expectedLines(ordered));
       expect(new Set(delivered).size).toBe(4_000);
-      expect(verifySyncedData(fetched.quads, fixture.meta).data).toEqual(fixture.payload);
+      expect(verifySyncedData(fetched.quads, fixture.meta).data).toEqual(ordered);
       // The frozen previous-version parser still sees the same signed limit,
       // exact selection and token while ignoring the additive small-row hint.
       for (const [index, raw] of rawRequests.entries()) {
