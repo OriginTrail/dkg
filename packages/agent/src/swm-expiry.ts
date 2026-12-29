@@ -24,6 +24,7 @@ import {
 } from '@origintrail-official/dkg-publisher';
 import { stripLiteral } from './dkg-agent-utils.js';
 import { unsettledTransactionPattern } from './open-publish-retention.js';
+import type { RunningPublishes } from './running-publishes.js';
 import { SWM_EXPIRY_KEPT_AT } from './storage-ack-retention.js';
 import { sharedMemoryOwnershipKeyFromGraph } from './sync/shared-memory-graphs.js';
 
@@ -55,7 +56,7 @@ export interface SwmExpiryScope {
   /** The filters that keep StorageACK copies this core still owes. */
   readonly storageAckNotRetained: (binding: string, opVar: string, tsVar: string, suffix: string) => string;
   /** The assets that this node publishes at this moment. */
-  readonly publishingNow: () => readonly string[];
+  readonly running: RunningPublishes<unknown>;
 }
 
 interface ExpiredOperation {
@@ -259,7 +260,7 @@ async function deleteGraphScopedCopy(scope: SwmExpiryScope, operation: ExpiredOp
     const headSubject = `${kaUal}#dkg-swm-head`;
     // Checked and torn down under the per-KA write lock, so an ACK or share
     // that repoints the head in between is never deleted with the operation.
-    const goes = await withKeyedLocks(scope.writeLocks, [swmKaWriteLockKey(scope.contextGraphId, scope.subGraphName, kaUal)], async () => {
+    const goes = await withKeyedLocks(scope.writeLocks, [swmKaWriteLockKey(scope.contextGraphId, scope.subGraphName, kaUal)], () => scope.running.watch(kaUal, async (hasRun) => {
       // Both dkg:shareOperationId literals are written by the same serializer.
       // The timestamp is checked again: the same operation can be stored anew
       // while this run is on its way. So is what keeps an expired operation. An
@@ -286,15 +287,16 @@ async function deleteGraphScopedCopy(scope: SwmExpiryScope, operation: ExpiredOp
       if (found.bindings.some(row => row['unsettled'] || row['shareInUse'])) return false;
       const { opId, assertionGraph } = found.bindings.find(row => row['opId']) ?? {};
       const heir = opId ? await operationThatNeedsTheCopy(scope, { subject, kaUal, headSubject }) : undefined;
-      // Last, with no wait in between: a publish that starts from here on finds no share.
-      if (scope.publishingNow().includes(kaUal)) return false;
+      // Last, with no wait in between: a publish that starts from here on finds no share. One that has ended
+      // since the question may have sent a transaction that the answer does not have.
+      if (hasRun()) return false;
       if (heir !== undefined) await passHeadOn(scope, headSubject, opId!, heir);
       else if (opId) {
         if (assertionGraph && isSafeIri(assertionGraph)) await store.dropGraph(assertionGraph);
         await deleteByPatternWithoutCount(store, { graph: metaGraph, subject: headSubject });
       }
       return true;
-    });
+    }));
     if (!goes) return false;
   }
   if (snapshotGraph && isSafeIri(snapshotGraph)) await store.dropGraph(snapshotGraph);

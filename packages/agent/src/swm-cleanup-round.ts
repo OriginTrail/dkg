@@ -15,7 +15,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import { GraphManager, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { DKGAgent } from './dkg-agent.js';
-import { assetsPublishingNow } from './late-publish-record.js';
+import { runningPublishesOf } from './late-publish-record.js';
 import { expiredOperationsInUse, readOpenPublishes, type OpenPublishes } from './open-publish-retention.js';
 import { storageAckNotRetainedFilters } from './storage-ack-retention.js';
 import { SWM_CLEANUP_RUN_LIMIT, removeExpiredSwmOperations, type SwmExpiryScope } from './swm-expiry.js';
@@ -144,7 +144,7 @@ async function cleanMetaGraph(round: Round, contextGraphId: string, metaGraph: s
   const namespacePrefix = `did:dkg:context-graph:${contextGraphId}/`;
   const metaRest = metaGraph.startsWith(namespacePrefix) ? metaGraph.slice(namespacePrefix.length) : '_shared_memory_meta';
   const subGraphName = metaRest === '_shared_memory_meta' ? undefined : metaRest.slice(0, -'/_shared_memory_meta'.length);
-  const publishingNow = () => assetsPublishingNow(agent);
+  const running = runningPublishesOf(agent);
   const storageAckNotRetained: SwmExpiryScope['storageAckNotRetained'] = (binding, opVar, tsVar, suffix) => storageAckNotRetainedFilters({
     // Graph-scoped KAs are confirmed in the root `_meta`, sub-graphs included.
     rootMetaGraph: contextGraphMetaUri(contextGraphId), metaGraph,
@@ -152,7 +152,7 @@ async function cleanMetaGraph(round: Round, contextGraphId: string, metaGraph: s
   });
   const scope: SwmExpiryScope = {
     store: agent.store, writeLocks: round.writeLocks, ownedEntities: round.ownedEntities,
-    contextGraphId, subGraphName, metaGraph, cutoff, storageAckNotRetained, publishingNow,
+    contextGraphId, subGraphName, metaGraph, cutoff, storageAckNotRetained, running,
   };
   // Operations this run has tried to remove here, and those the store listed again.
   const tried = new Set<string>();
@@ -180,7 +180,7 @@ async function cleanMetaGraph(round: Round, contextGraphId: string, metaGraph: s
     if (expiredOps.type !== 'bindings' || expiredOps.bindings.length === 0) return;
     if (inUse === undefined) {
       const { shareOperationIds, assets } = round.open!;
-      inUse = new Set(await expiredOperationsInUse(agent.store, metaGraph, cutoff, { shareOperationIds, assets: [...assets, ...publishingNow()] }));
+      inUse = new Set(await expiredOperationsInUse(agent.store, metaGraph, cutoff, { shareOperationIds, assets: [...assets, ...running.keys()] }));
     }
     const needed = inUse;
     const listed = expiredOps.bindings.flatMap(({ op }) => (op && !needed.has(op) ? [op] : []));

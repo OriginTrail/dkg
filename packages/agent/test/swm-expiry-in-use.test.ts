@@ -136,6 +136,8 @@ describe('an expired share that a publish needs', () => {
     ['a publish was queued', 'graphScopedMetadata', (store, asset) => enqueue(store, asset)],
     ['a publish began', 'graphScopedMetadata', async (_store, asset, agent) => { void runQueuedPublish(agent, asset.kaUal, () => new Promise(() => {})); }],
     ['a publish began', 'headOperations', async (_store, asset, agent) => { void runQueuedPublish(agent, asset.kaUal, () => new Promise(() => {})); }],
+    ['a publish began and left a transaction', 'currentHeadOwner', (store, asset, agent) => runQueuedPublish(agent, asset.kaUal, () => store.insert(unsettled(asset)))],
+    ['a publish began and left a transaction', 'headOperations', (store, asset, agent) => runQueuedPublish(agent, asset.kaUal, () => store.insert(unsettled(asset)))],
   ])('stays when %s after the run had listed it (%s)', async (_what, moment, happen) => {
     const store = await open();
     const asset = await share(store, 4);
@@ -159,6 +161,30 @@ describe('an expired share that a publish needs', () => {
     expect(await rowsOf(store, asset)).toEqual(before);
     expect(await rowsOf(store, other)).toEqual([0, 0, 0]);
     expect(lines).toEqual([`SWM cleanup for "${CG}": evicted 1 expired operation(s)`]);
+  });
+
+  it('stays when a publish that was running leaves a transaction between the two last looks', async () => {
+    const store = await open();
+    const asset = await share(store, 14);
+    const before = await rowsOf(store, asset);
+    const { agent, run } = host(store);
+    const query = store.query.bind(store);
+    let publish: Promise<unknown> | undefined;
+    let end = () => {};
+    store.query = async (sparql, options) => {
+      const result = await query(sparql, options);
+      if (options?.source === 'agent.swmCleanup.graphScopedMetadata') {
+        publish ??= runQueuedPublish(agent, asset.kaUal, () => new Promise<void>(resolve => { end = resolve; }).then(() => store.insert(unsettled(asset))));
+      }
+      if (options?.source === 'agent.swmCleanup.currentHeadOwner') {
+        end();
+        await publish;
+      }
+      return result;
+    };
+
+    await expect(run()).resolves.toBe(0);
+    expect(await rowsOf(store, asset)).toEqual(before);
   });
 
   it('leaves a share alone for the rest of the run when its publish is over before the next listing', async () => {

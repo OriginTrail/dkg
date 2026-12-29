@@ -7,11 +7,10 @@
  * The named publish waits for its transaction in the request. When that wait
  * ends early, the transaction can still be mined and paid for. So the node
  * keeps each signed transaction hash together with the exact publish it carries,
- * written before the send, and asks the chain about it later: on the VM
- * reconcile timer, and first of all when the user publishes the asset again.
- * Only a final, canonical receipt for the same root, author and asset id
- * records the asset as published; the queued lane's recovery does that check
- * and the writes.
+ * written before the send, and asks the chain about it later: on the VM reconcile
+ * timer, and first of all when the user publishes the asset again. Only a final,
+ * canonical receipt for the same root, author and asset id records the asset as
+ * published; the queued lane's recovery does that check and the writes.
  */
 
 import { createRpcTimeoutError, type CanonicalFinalizationReceipt, type OnChainPublishResult } from '@origintrail-official/dkg-chain';
@@ -34,6 +33,7 @@ import { WALLET_ID_WITHOUT_JOB, clearSharedCopyAfterConfirmedUpdate } from './qu
 import { isSameCall, materializeDirectUpdate, signerOf, type DirectUpdateRequest } from './late-direct-update.js';
 import type { FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { succeedsWithin } from './internal/succeeds-within.js';
+import { RunningPublishes } from './running-publishes.js';
 
 /** Node-local: `urn:dkg:local:*` graphs are never served or synced. */
 const GRAPH = 'urn:dkg:local:unconfirmed-publishes';
@@ -86,7 +86,7 @@ interface Runtime {
   /** How many of this node's own requests publish the asset right now. */
   readonly publishing: Map<string, number>;
   /** By asset: the publish that runs now, see {@link onePublishAtATime}. */
-  readonly running: Map<string, {
+  readonly running: RunningPublishes<{
     /** The root of what it publishes, where that is known. */
     readonly root?: string;
     /** Only a publish without a job has these: a second request for the same can take its result. */
@@ -105,13 +105,13 @@ const runtimeByAgent = new WeakMap<DKGAgent, Runtime>();
 function runtimeOf(agent: DKGAgent): Runtime {
   let runtime = runtimeByAgent.get(agent);
   if (!runtime) {
-    runtime = { publishing: new Map(), running: new Map(), lastDirect: new Map(), storeIsEmpty: false, settling: false, turns: 0, oldSeenUpToMs: 0 };
+    runtime = { publishing: new Map(), running: new RunningPublishes(), lastDirect: new Map(), storeIsEmpty: false, settling: false, turns: 0, oldSeenUpToMs: 0 };
     runtimeByAgent.set(agent, runtime);
   }
   return runtime;
 }
 
-export const assetsPublishingNow = (agent: DKGAgent): string[] => [...runtimeOf(agent).running.keys()];
+export const runningPublishesOf = (agent: DKGAgent): RunningPublishes<unknown> => runtimeOf(agent).running;
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
 export const bareRoot = (root?: string | null): string | undefined => root?.toLowerCase().replace(/^0x/, '') || undefined;
 const subjectOf = (txHash: string): string => `${GRAPH}:${txHash.toLowerCase()}`;
