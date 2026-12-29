@@ -336,14 +336,30 @@ describe('a published asset held only as an old share', () => {
     else await expectMissing(handler());
   });
 
-  it('promotes a matching named share even when the default graph holds the same rows', async () => {
+  it('uses a legacy name only as a read hint until independent namespace evidence exists', async () => {
     const name = 'requested';
     await listInOlderLayout();
     await insert(contextGraphDataUri(CG), ROWS);
     await seedOldShare(ROWS, contextGraphLayerUri(CG, MemoryLayer.SharedWorkingMemory, AUTHOR, NUMBER, name));
     await store.insert([{ subject: UAL, predicate: DKG + 'subGraphName', object: '"requested"', graph: contextGraphMetaUri(CG) }]);
-    await expect(reconcile(handler())).resolves.toBe('promoted');
     const graph = contextGraphLayerUri(CG, MemoryLayer.VerifiableMemory, AUTHOR, NUMBER, name);
+    const meta = contextGraphMetaUri(CG);
+    const authenticated = () => store.query(`ASK { GRAPH <${meta}> {
+      <${UAL}> <${DKG}authenticatedSubGraphName> ?route
+    } }`);
+    const target = handler();
+    await expect(reconcile(target)).resolves.toBe('no-swm');
+    expect(await store.countQuads(graph)).toBe(0);
+    expect(await store.countQuads(PUBLISHED)).toBe(0);
+    expect(await authenticated()).toEqual({ type: 'boolean', value: false });
+
+    // The local lifecycle independently establishes the name.
+    await store.insert([
+      { subject: 'urn:own', predicate: DKG + 'reservedUal', object: `"${UAL}"`, graph: meta },
+      { subject: 'urn:own', predicate: DKG + 'subGraphName', object: '"requested"', graph: meta },
+    ]);
+    await expect(reconcile(target)).resolves.toBe('promoted');
+    expect(await authenticated()).toEqual({ type: 'boolean', value: true });
     expect(await store.countQuads(graph)).toBe(ROWS.length);
     expect(await store.countQuads(PUBLISHED)).toBe(0);
   });

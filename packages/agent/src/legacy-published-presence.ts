@@ -14,11 +14,10 @@ export function publishedContentFilter(predicate: `?${string}`): string {
   return `FILTER(${predicate} NOT IN (<${TRUST_LEVEL_PREDICATE}>,
     <${LEGACY_TRUST_LEVEL_PREDICATE}>, <${WORKSPACE_OWNER_PREDICATE}>))`;
 }
-type Presence = { status: 'unknown' } | {
-  status: 'unmarked' | 'present' | 'missing';
-  publishedGraphs: readonly string[];
-  subGraphName: string | undefined;
-};
+type Presence =
+  | { status: 'unknown' }
+  | { status: 'unmarked' | 'missing'; subGraphName: string | undefined }
+  | { status: 'present'; subGraphName: string | undefined; publishedGraphs: readonly string[] };
 
 /** UALs without an author and number have no per-asset layer graph. */
 export function legacyLayerGraphs({ contextGraphId, ual, subGraphName }: {
@@ -61,7 +60,7 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
     const marked = await store.query(`ASK { ${union(meta, `<${ual}> <${DKG}status> "confirmed"`)} }`,
       { source: 'agent.finalization.alreadyConfirmed' });
     if (marked.type !== 'boolean') return { status: 'unknown' };
-    if (!marked.value) return { status: 'unmarked', publishedGraphs: [], subGraphName: asset.subGraphName };
+    if (!marked.value) return { status: 'unmarked', subGraphName: asset.subGraphName };
     // This fallback is only for an already marked legacy asset. A UAL
     // label cannot establish an authenticated graph-scoped namespace.
     let subGraphName = asset.subGraphName;
@@ -94,7 +93,7 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
     // for full verification against the chain before requesting peers.
     return complete.value
       ? { status: 'present', publishedGraphs: data, subGraphName }
-      : { status: 'missing', publishedGraphs: [], subGraphName };
+      : { status: 'missing', subGraphName };
   } catch {
     return { status: 'unknown' };
   }

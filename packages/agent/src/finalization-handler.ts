@@ -2499,8 +2499,14 @@ export class FinalizationHandler {
     const { ual } = exact.input;
     const presence = await legacyPublishedPresence(this.store, exact.input);
     if (presence.status === 'unknown') return 'unverified';
-    const { status: legacy, publishedGraphs, subGraphName } = presence;
-    const input = { ...exact.input, subGraphName };
+    const input = exact.input;
+    // A legacy label tells us where to read a replica. Only the exact
+    // resolver can supply a namespace for a materialization that persists
+    // an authenticated route. A matching chain root proves content alone.
+    if (presence.subGraphName !== input.subGraphName) {
+      return presence.status === 'present' ? 'already-confirmed' : 'no-swm';
+    }
+    const publishedGraphs = presence.status === 'present' ? presence.publishedGraphs : [];
     const share = await findPublishedContentInOldShare(this.store, this.chain, { ...input, publishedGraphs }, this.unmatchedOldShares);
     if (share.status === 'unknown') {
       this.log.info(ctx, `Chain-reconcile: old share of ${ual} not checked, next pass tries again: ${share.reason}`);
@@ -2511,8 +2517,8 @@ export class FinalizationHandler {
       if (stored === 'promoted') return giveUpOldShare(ual, () => this.reconcileConfirmedGraphScopedVmWithoutWorkspaceHead(input, ctx), (why) => this.log.info(ctx, why));
       if (stored !== 'verified-vm-metadata-pending') return stored;
     }
-    if (legacy === 'present') return 'already-confirmed';
-    if (legacy === 'missing') {
+    if (presence.status === 'present') return 'already-confirmed';
+    if (presence.status === 'missing') {
       this.log.info(ctx, `Chain-reconcile: legacy ${ual} has a confirmed marker without published data; requesting recovery`);
       return 'no-swm';
     }
