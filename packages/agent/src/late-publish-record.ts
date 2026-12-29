@@ -32,7 +32,7 @@ import { resolveConfirmedGraphScopedVm } from './confirmed-graph-scoped-vm-resol
 import type { DKGAgent } from './dkg-agent.js';
 import { isSameCall, materializeDirectUpdate, signerOf, type DirectUpdateRequest } from './late-direct-update.js';
 import { isChainRecorded, recordFromChain, type ChainRecordedRequest } from './late-chain-recorded-publish.js';
-import { dropFromMemory, forgetRecord, forgetTransaction, hasUnconfirmedPublish, keepTransaction, keepTransactionInMemory, openKeyOf, readAllRecords, readRecords, recordsInMemory, type ShareGraph, type UnconfirmedPublish } from './late-publish-store.js';
+import { dropFromMemory, forgetRecord, forgetTransaction, hasUnconfirmedPublish, keepTransaction, keepTransactionInMemory, openKeyOf, readAllRecords, readRecords, readRecordsIfAllAreKnown, recordsInMemory, type ShareGraph, type UnconfirmedPublish } from './late-publish-store.js';
 import { clearSharedCopy, keepAccessSettings } from './internal/after-late-record.js';
 import { bareRoot } from './internal/bare-root.js';
 import type { FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
@@ -43,7 +43,7 @@ import type { ChainSays } from './finish-confirmed-publish.js';
 import { assertPrivatePartIsHere, isPrivatePartHere } from './internal/private-part-of-record.js';
 import { succeedsWithin } from './internal/succeeds-within.js';
 import { lookBesideOtherWork } from './internal/published-elsewhere-queue.js';
-import { askAndNote, isOver, noteMined, recordElsewhereThenForget, type ReleasedState } from './internal/settled-publish-look.js';
+import { askAndNote, isAsked, isOver, noteMined, recordElsewhereThenForget, type ReleasedState } from './internal/settled-publish-look.js';
 import { RunningPublishes } from './running-publishes.js';
 
 export { bareRoot, type UnconfirmedPublish };
@@ -581,35 +581,40 @@ export async function forgetUnconfirmedPublishes(agent: DKGAgent, kaUal: string,
 
 /** Whether a kept transaction of the asset is not over, as far as the chain has been asked since the start. Reads only, also under the asset's lock. */
 export async function hasOpenPublish(agent: DKGAgent, kaUal: string): Promise<boolean> {
-  return (await keptAndOver(agent, kaUal)).includes(false);
+  // Memory before the store: a record can go from here into the store between the two.
+  const inMemory = recordsInMemory(agent.store, kaUal);
+  return [...inMemory, ...await readRecords(agent.store, kaUal)].some((record) => !isOver(runtimeOf(agent).released.get(openKeyOf(record))));
 }
 
 /**
  * Whether transactions of the asset are kept, and all are over: then its expired share is not needed for them. One that
- * this version cannot read, or that has just been forgotten, is no proof of that.
+ * this version cannot read, that has just been forgotten, or that the chain is asked about, is no proof of that.
  */
 export async function hasOnlyEndedPublishes(agent: DKGAgent, kaUal: string): Promise<boolean> {
-  const areOver = await keptAndOver(agent, kaUal);
-  return areOver.length > 0 && !areOver.includes(false);
-}
-
-/** Of each kept transaction of the asset, whether it is over. */
-async function keptAndOver(agent: DKGAgent, kaUal: string): Promise<boolean[]> {
-  // Memory before the store: a record can go from here into the store between the two.
+  const runtime = runtimeOf(agent);
   const inMemory = recordsInMemory(agent.store, kaUal);
-  return [...inMemory, ...await readRecords(agent.store, kaUal)].map((record) => isOver(runtimeOf(agent).released.get(openKeyOf(record))));
+  const kept = await readRecordsIfAllAreKnown(agent.store, kaUal);
+  const all = kept ? [...inMemory, ...kept] : [];
+  return all.length > 0 && all.every((record) => isOver(runtime.released.get(openKeyOf(record))) && !isAsked(runtime, record));
 }
 
 /** Once new content no longer waits for it, another one may have published the asset. The timer doesn't wait until that is recorded. */
 async function settle(agent: DKGAgent, record: UnconfirmedPublish, timer?: { readonly signal?: AbortSignal }): Promise<Settlement> {
   const runtime = runtimeOf(agent);
-  const { answer: settlement, state } = await askAndNote(agent.store, runtime, record, async (): Promise<Settlement> => {
-    const answer = await settleTransaction(agent, record, timer?.signal);
+  const key = openKeyOf(record);
+  const { answer: settlement, state } = await askAndNote(agent.store, runtime, record, async (): Promise<Settlement | { readonly state: 'failed'; readonly error: unknown }> => {
+    let isMined = false;
+    const answer = await settleTransaction(agent, record, () => { isMined = true; }, timer?.signal).catch((error: unknown) => {
+      // It is not over, whatever fails after that. One that a newer version had replaced stays so, unless it is recorded.
+      const isReplaced = runtime.released.get(key) === 'replaced' && !(error instanceof ConfirmedCatalogObligationErrorV1);
+      if (isMined && !isReplaced) return { state: 'failed' as const, error };
+      throw error;
+    });
     const isUnknown = answer.state === 'gone' && answer.left === 'retry' && Date.now() - record.signedAtMs >= HOLD_BACK_PENDING_MS;
     return isUnknown ? { state: 'gone', left: 'unknown' } : answer;
   });
+  if (settlement.state === 'failed') throw settlement.error;
   if (state === undefined) return settlement;
-  const key = openKeyOf(record);
   const look = () => recordElsewhereThenForget(agent, record, () => runtime.released.get(key), agent['workLifetime'].signal);
   if (!timer) await look();
   // One that is still kept is settled again.
@@ -619,7 +624,8 @@ async function settle(agent: DKGAgent, record: UnconfirmedPublish, timer?: { rea
   return settlement;
 }
 
-async function settleTransaction(agent: DKGAgent, record: UnconfirmedPublish, signal?: AbortSignal): Promise<Settlement> {
+/** `onMined`: the chain has the transaction. What is asked and done after that can still fail. */
+async function settleTransaction(agent: DKGAgent, record: UnconfirmedPublish, onMined: () => void, signal?: AbortSignal): Promise<Settlement> {
   const { txHash, signedAtMs } = record;
   let { request } = record;
   const resolution = await agent['chain'].resolvePublishTransaction?.(txHash, { signal }) ?? { status: 'not-found' as const };
@@ -634,6 +640,7 @@ async function settleTransaction(agent: DKGAgent, record: UnconfirmedPublish, si
     }
     return { state: 'gone', left: resolution.status === 'reverted' || Date.now() - signedAtMs > FORGET_UNKNOWN_AFTER_MS ? 'forgettable' : 'retry' };
   }
+  onMined();
   let receipt = resolution.status === 'confirmed' ? resolution.canonicalReceipt : undefined;
   if (!receipt) {
     const canonical = await agent['chain'].resolveCanonicalFinalizationReceipt?.(txHash, { signal, includeKnowledgeAssetUpdates: isUpdate });

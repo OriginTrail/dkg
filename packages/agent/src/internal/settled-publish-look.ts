@@ -26,6 +26,9 @@ function markOpen(runtime: Runtime, key: string): void {
   for (const question of askedByRuntime.get(runtime)?.get(key) ?? []) question.seenOpen = true;
 }
 
+/** Whether an answer about the transaction is still to come. It can find one open that counts as over by now. */
+export const isAsked = (runtime: Runtime, record: UnconfirmedPublish): boolean => askedByRuntime.get(runtime)?.has(openKeyOf(record)) ?? false;
+
 /**
  * Ask what became of a kept transaction, and note what is left to do about it: `left` when it is gone, and "retry" when
  * new content waits for a pending one no longer. The timer and whoever replaces the content can ask at the same time,

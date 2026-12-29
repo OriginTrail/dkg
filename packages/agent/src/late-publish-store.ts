@@ -126,7 +126,21 @@ export const recordsInMemory = (store: object, kaUal?: string): UnconfirmedPubli
 /** Newest first. */
 export async function readRecords(store: Store, kaUal?: string): Promise<UnconfirmedPublish[]> {
   const found = await store.query(`SELECT ?record WHERE { ${recordsPattern(kaUal)} }`, { source: 'agent.latePublish.records' });
-  const stored = found.type !== 'bindings' ? [] : found.bindings.map((row) => recordOf(row['record']!));
+  return withThoseInMemory(store, found.type !== 'bindings' ? [] : found.bindings, kaUal);
+}
+
+/** The same for an asset; `undefined` when one of its transactions is kept in a form that this version does not know. */
+export async function readRecordsIfAllAreKnown(store: Store, kaUal: string): Promise<UnconfirmedPublish[] | undefined> {
+  const found = await store.query(
+    `SELECT ?kind ?record WHERE { GRAPH <${GRAPH}> { ?tx <${UAL}> "${kaUal}" OPTIONAL { ?tx ?kind ?record FILTER(?kind != <${UAL}>) } } }`,
+    { source: 'agent.latePublish.allRecords' },
+  );
+  const isKnown = ({ kind }: Record<string, string>): boolean => kind === RECORD || kind === DIRECT_RECORD || kind === CHAIN_RECORDED;
+  return found.type === 'bindings' && found.bindings.every(isKnown) ? withThoseInMemory(store, found.bindings, kaUal) : undefined;
+}
+
+function withThoseInMemory(store: Store, rows: readonly Record<string, string>[], kaUal?: string): UnconfirmedPublish[] {
+  const stored = rows.map((row) => recordOf(row['record']!));
   // One can be in both when the store took it although it gave an error.
   const others = recordsInMemory(store, kaUal).filter(({ txHash, signedAtMs }) => !stored.some((record) => record.txHash === txHash && record.signedAtMs === signedAtMs));
   return [...stored, ...others].sort((a, b) => b.signedAtMs - a.signedAtMs);

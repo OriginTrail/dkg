@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { expect, it, vi } from 'vitest';
-import { forgetRecord, keepAnew, keepTransaction, keepTransactionInMemory, readAllRecords, readRecords, type UnconfirmedPublish } from '../src/late-publish-store.js';
+import { forgetRecord, keepAnew, keepTransaction, keepTransactionInMemory, readAllRecords, readRecords, readRecordsIfAllAreKnown, type UnconfirmedPublish } from '../src/late-publish-store.js';
 import { openLaneStore } from './_helpers/lane-store.js';
 
 const kaUal = 'did:dkg:mock:31337/0x1111111111111111111111111111111111111111/1';
@@ -161,4 +161,33 @@ it('does not store one again that is forgotten while another is stored', async (
   });
   expect(await readAllRecords(store)).toEqual([first]);
   await store.close();
+});
+
+it('tells when one of an asset is kept in a form that this version does not know', async () => {
+  const { store, close } = await openLaneStore();
+  const graph = 'urn:dkg:local:unconfirmed-publishes';
+  const rows = (hash: string, kind?: string) => [
+    { graph, subject: `${graph}:${hash}`, predicate: `${graph}:ual`, object: `"${kaUal}"` },
+    ...kind ? [{ graph, subject: `${graph}:${hash}`, predicate: `${graph}:${kind}`, object: '"e30"' }] : [],
+  ];
+  try {
+    expect(await readRecordsIfAllAreKnown(store, kaUal)).toEqual([]);
+    const known = [sent('0xaa', 3), { ...sent('0xaa', 2), request: { kaUal } } as UnconfirmedPublish,
+      { ...sent('0xbb', 1), request: { kaUal, name: 'asset', recordedFromChain: true } } as UnconfirmedPublish];
+    for (const record of known) await keepTransaction(store, record);
+    await keepTransaction(store, { ...sent('0xdd', 4), request: { kaUal: `${kaUal}2`, name: 'other' } } as UnconfirmedPublish);
+    expect(await readRecordsIfAllAreKnown(store, kaUal)).toEqual(known);
+    for (const unknown of [rows('0xcc', 'later-record'), rows('0xaa', 'later-record'), rows('0xcc')]) {
+      await store.insert(unknown);
+      expect(await readRecordsIfAllAreKnown(store, kaUal)).toBeUndefined();
+      expect(await readRecords(store, kaUal)).toEqual(known);
+      await store.delete(unknown.slice(-1));
+      if (unknown[0]!.subject.endsWith('cc')) await store.deleteByPattern({ graph, subject: `${graph}:0xcc` });
+    }
+    expect(await readRecordsIfAllAreKnown(store, kaUal)).toEqual(known);
+    keepTransactionInMemory(store, sent('0xee', 5));
+    expect(await readRecordsIfAllAreKnown(store, kaUal)).toEqual([sent('0xee', 5), ...known]);
+  } finally {
+    await close();
+  }
 });

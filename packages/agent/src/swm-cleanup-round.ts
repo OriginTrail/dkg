@@ -134,7 +134,7 @@ export async function runSwmCleanupRound(input: SwmCleanupInput): Promise<number
 async function cleanContextGraph(round: Round, contextGraphId: string): Promise<void> {
   const { agent, log, ctx } = round;
   const before = round.removed;
-  round.open ??= await readOpenPublishes(agent.store, kaUal => hasOnlyEndedPublishes(agent, kaUal));
+  round.open ??= await readOpenPublishes(agent.store, kaUal => hasOnlyEndedPublishes(agent, kaUal), message => log.warn(ctx, message));
   // Graph-scoped V2 operations and heads for sub-graph shares live in
   // per-subgraph `…/{subGraph}/_shared_memory_meta` graphs (see
   // GraphManager.sharedMemoryMetaUri), not only in the root
