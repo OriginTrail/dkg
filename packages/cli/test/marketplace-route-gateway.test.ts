@@ -7,6 +7,8 @@
  * `Retry-After`, at once.
  */
 import { EventEmitter } from 'node:events';
+import { createServer, request as httpRequest } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -46,12 +48,12 @@ let sends: number;
 let gate: Promise<void> | undefined;
 
 /** A request through the route, and its response as a client would see it; `res` closes as a client that goes away. */
-function request(body: unknown) {
+function request(body: unknown, raw = JSON.stringify(body)) {
   const res: any = Object.assign(new EventEmitter(), { statusCode: 0, body: '', writableEnded: false, destroyed: false });
   res.writeHead = (status: number, headers?: Record<string, string>) => { res.statusCode = status; res.headers = headers; };
   res.setHeader = () => undefined;
   res.end = (text: string) => { res.body = text; res.writableEnded = true; };
-  const req: any = Object.assign(new EventEmitter(), { method: 'POST', url: PATH, __dkgPrebufferedBody: Buffer.from(JSON.stringify(body)) });
+  const req: any = Object.assign(new EventEmitter(), { method: 'POST', url: PATH, __dkgPrebufferedBody: Buffer.from(raw) });
   const url = new URL(`http://127.0.0.1${PATH}`);
   const done = handleMarketplaceRoutes({
     req, res, url, path: url.pathname, marketplaceGateway: gateway,
@@ -146,6 +148,63 @@ describe('replaying a paid answer over SSE', () => {
     await done;
     expect(res).toMatchObject({ statusCode: 400, headers: { 'Content-Type': 'application/json' } });
     expect(JSON.parse(res.body).error.code).toBe('bad_request');
+    expect(sends).toBe(0);
+  });
+});
+
+describe("the chat route's body", () => {
+  const LIMIT = 512 * 1024;
+  /** The chat call, padded with blanks, which JSON allows, to a body of `bytes`. */
+  const sized = (bytes: number) => JSON.stringify(CHAT).padEnd(bytes, ' ');
+
+  it('answers 413 to a body over the limit while the client is still sending it', async () => {
+    await setUp();
+    const url = new URL(`http://127.0.0.1${PATH}`);
+    const server = createServer((req, res) => void handleMarketplaceRoutes({
+      req, res, url, path: url.pathname, marketplaceGateway: gateway,
+      actor: { authentication: requestAuthentication({ kind: 'anonymous', mode: 'public', presentedToken: secret }) },
+    } as unknown as RequestContext));
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    // Over the limit, and never ended: the answer comes while the body is still open.
+    const client = httpRequest({ host: '127.0.0.1', port: (server.address() as AddressInfo).port, method: 'POST', path: PATH });
+    try {
+      const answer = new Promise<{ status?: number; body: string }>((resolve, reject) => {
+        client.on('error', reject);
+        client.on('response', res => {
+          let body = '';
+          res.on('data', chunk => { body += chunk; });
+          res.on('end', () => resolve({ status: res.statusCode, body }));
+        });
+      });
+      client.write(sized(LIMIT + 1));
+      const { status, body } = await answer;
+      expect(status).toBe(413);
+      expect(JSON.parse(body).error).toEqual({
+        code: 'request_too_large', type: 'marketplace',
+        message: 'the body is larger than 512 KiB: send a shorter conversation, or shorter inputs to a call service',
+      });
+      expect(sends).toBe(0);
+    } finally {
+      client.destroy();
+      server.closeAllConnections();
+      server.close();
+    }
+  });
+
+  it('takes a body of exactly the limit', async () => {
+    await setUp();
+    const { res, done } = request(undefined, sized(LIMIT));
+    await done;
+    expect(res.statusCode).toBe(200);
+    expect(sends).toBe(1);
+  });
+
+  it('answers 400 to a body that is not JSON', async () => {
+    await setUp();
+    const { res, done } = request(undefined, '{"model":');
+    await done;
+    expect(res.statusCode).toBe(400);
+    expect(JSON.parse(res.body).error).toEqual({ code: 'bad_request', type: 'marketplace', message: 'the body must be JSON' });
     expect(sends).toBe(0);
   });
 });
