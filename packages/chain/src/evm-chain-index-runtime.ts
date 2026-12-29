@@ -111,6 +111,8 @@ export interface EvmChainIndexRuntimeOptions {
   readonly readTipProvider: EvmChainIndexReadProvider;
   readonly onResult?: (result: ChainIndexTickResult) => void;
   readonly onError?: (error: unknown) => void;
+  /** Told every chain head the tick reads. */
+  readonly onHead?: (blockNumber: number) => void;
   /** Injected wall clock; late-bound so a faked `Date` is honoured. */
   readonly now?: () => number;
   /** Scheduler-only hooks for deterministic composition-level tests. */
@@ -340,6 +342,7 @@ export function createEvmChainIndexRuntime(
         if (block === null || block.hash === null) {
           throw new Error('chain index head is unavailable');
         }
+        options.onHead?.(block.number);
         return {
           number: block.number,
           hash: block.hash,

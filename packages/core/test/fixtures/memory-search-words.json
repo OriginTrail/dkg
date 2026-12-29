@@ -1,0 +1,21 @@
+[
+  ["What do you know about harbourlantern?", ["what", "do", "you", "know", "about", "harbourlantern"]],
+  ["(harbourlantern), [quay]; {berth}.", ["harbourlantern", "quay", "berth"]],
+  ["“harbourlantern” ‘quay’ «berth»…", ["harbourlantern", "quay", "berth"]],
+  ["¿Dónde está harbourlantern?", ["dónde", "está", "harbourlantern"]],
+  ["港口灯笼？ 灯塔。 harbourlantern؟", ["港口灯笼", "灯塔", "harbourlantern"]],
+  ["**harbourlantern** — #berth <quay>!", ["harbourlantern", "berth", "quay"]],
+  ["release 10.2.7, foo_bar.", ["release", "10.2.7", "foo_bar"]],
+  ["who is did:dkg:agent:0xAb12?", ["who", "is", "did:dkg:agent:0xab12"]],
+  ["mail ops@example.org!", ["mail", "ops@example.org"]],
+  ["see <https://example.org/a?b=1#c>.", ["see", "https://example.org/a?b=1#c"]],
+  ["C++, C# and (F#)?", ["c++", "c#", "and", "f#"]],
+  ["Lantern? lantern!", ["lantern"]],
+  ["price $100 🚀 today", ["price", "100", "today"]],
+  ["a x. lantern", ["lantern"]],
+  ["say \"hi\\there\"\r\nnow\\", ["say", "hi\\there", "now"]],
+  ["five\"o c:\\dir\\ \")||true||(\"", ["five\"o", "c:\\dir", "true"]],
+  ["?! ...", ["?!", "..."]],
+  ["a?", ["a?"]],
+  ["a b", []]
+]

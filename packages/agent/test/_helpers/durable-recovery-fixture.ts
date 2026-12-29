@@ -38,11 +38,11 @@ export interface AssetFixture {
   readonly rootHex: string;
 }
 
-export function asset(kaNumber: number, version = '1', privateOnly = false): AssetFixture {
+export function asset(kaNumber: number, version = '1', privateOnly = false, rows = 4 + kaNumber): AssetFixture {
   const ual = `did:dkg:hardhat:31337/0x00000000000000000000000000000000000000ef/${kaNumber}`;
   const graph = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, version));
   const privateRoot = privateOnly ? new Uint8Array(32).fill(0x66) : undefined;
-  const payload = Array.from({ length: privateOnly ? 0 : 4 + kaNumber }, (_, index): Quad => ({
+  const payload = Array.from({ length: privateOnly ? 0 : rows }, (_, index): Quad => ({
     subject: `urn:held-restart:${kaNumber}:${index}`,
     predicate: 'urn:held-restart:value',
     object: `"v${version}-${index}"`,
@@ -154,6 +154,8 @@ export interface RecoveryFixtureOptions {
     readonly afterAssetStore?: () => Promise<void>;
   };
   readonly noChain?: boolean;
+  /** Leave a copy that is already exact as it is, as recovery does in the node. */
+  readonly keepHeldCopy?: boolean;
 }
 
 /** Shared physical store, peer transport and materialization ports; no recovery executor. */
@@ -238,7 +240,8 @@ export function createRecoveryFixture(serving: RecoveryPeers, options: RecoveryF
           confirmation: { kind: 'finalized-materialization' },
         },
       );
-      const result = await materializeVerifiedGraphScopedAsset({ store, asset: { ...verified, metadataQuads } });
+      const result = await materializeVerifiedGraphScopedAsset({ store, asset: { ...verified, metadataQuads },
+        keepHeldCopy: options.keepHeldCopy });
       await options.mutations?.afterAssetStore?.();
       return result;
     },

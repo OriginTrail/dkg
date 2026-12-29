@@ -225,6 +225,22 @@ it('runs one live pass of a registered graph after its subscription, and none fo
   expect(run.mock.calls).toEqual([['registered', 'live']]);
 });
 
+it('runs one pass for a new asset that is due, under the same conditions, and never throws', async () => {
+  const { agent, internals, triggerLive } = await fixture(0);
+  const continueLive = vi.spyOn(internals.vmReconcileScheduling, 'continueLive');
+  internals.subscribedContextGraphs.set('registered', { subscribed: true, onChainId: '7' });
+  internals.subscribedContextGraphs.set('not-registered', { subscribed: true });
+  expect(agent.requestVmReconcilePassForNewAsset('registered')).toBe(true);
+  expect(agent.requestVmReconcilePassForNewAsset('not-registered')).toBe(false);
+  // No news of the graph: the pass may take the asset count that the node knows.
+  expect(triggerLive).not.toHaveBeenCalled();
+  expect(continueLive.mock.calls).toEqual([['registered', 'new-asset']]);
+
+  vi.spyOn(internals.log, 'warn');
+  vi.spyOn(agent, 'vmReconcileEnabled').mockImplementationOnce(() => { throw new Error('no settings'); });
+  expect(agent.requestVmReconcilePassForNewAsset('registered')).toBe(false);
+});
+
 it('queues no pass after a subscription while the VM reconciler is off', async () => {
   const { agent, internals, order, triggerLive } = await fixture(0);
   internals.subscribedContextGraphs.set('registered', { subscribed: true, onChainId: '7' });

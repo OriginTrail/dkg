@@ -650,6 +650,7 @@ describe('cold current-state Context Graph name binding', () => {
       accessPolicy: 1 as const,
     }));
     fixture.agent.onChainParticipantAgentsCache = new Map();
+    fixture.agent.getCgMeta = vi.fn(async () => ({ ownRegistration: { curators: [] } }));
     fixture.agent.log = { info: vi.fn(), warn: vi.fn() };
     fixture.agent.contextGraphBindingState.bindReverseCandidate(
       LOCAL_ID,

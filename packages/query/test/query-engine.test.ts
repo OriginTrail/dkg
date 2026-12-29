@@ -2531,12 +2531,12 @@ describe('DKGQueryEngine', () => {
     expect(discoveryCalls).toBe(2);
 
     secondDiscovery.resolve({ snapshot: { inventory: ['urn:graph:fresh'], partitions: [] }, byteCount: 32 });
-    await expect(afterWrite).resolves.toEqual({ inventory: ['urn:graph:fresh'], partitions: [] });
+    await expect(afterWrite).resolves.toEqual({ inventory: ['urn:graph:fresh'], partitions: [], childContextGraphs: new Set() });
     firstDiscovery.resolve({ snapshot: { inventory: ['urn:graph:stale'], partitions: [] }, byteCount: 32 });
     await expect(beforeWrite).resolves.toEqual({ inventory: ['urn:graph:stale'], partitions: [] });
 
     await expect(target.resolveScopedContentGraphDiscovery(CONTEXT_GRAPH, reads))
-      .resolves.toEqual({ inventory: ['urn:graph:fresh'], partitions: [] });
+      .resolves.toEqual({ inventory: ['urn:graph:fresh'], partitions: [], childContextGraphs: new Set() });
     expect(discoveryCalls).toBe(2);
   });
 

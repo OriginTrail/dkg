@@ -151,7 +151,9 @@ let created = 0;
 
 async function nodeWithGraph(
   chain: MockChainAdapter, id: string, accessPolicy: 0 | 1,
-  options: { private?: boolean; allowedAgents?: string[]; callerAgentAddress?: string } = {},
+  { prepare, ...options }: {
+    private?: boolean; allowedAgents?: string[]; callerAgentAddress?: string; prepare?: (agent: any) => void;
+  } = {},
 ): Promise<any> {
   created += 1;
   const agent = await DKGAgent.create({ name: `first-publish-${created}`, chainAdapter: chain }) as any;
@@ -159,6 +161,7 @@ async function nodeWithGraph(
   agent.gossip = {
     subscribe: vi.fn(), unsubscribe: vi.fn(), onMessage: vi.fn(), offMessage: vi.fn(), publish: vi.fn(async () => undefined),
   };
+  prepare?.(agent);
   await agent.createContextGraph({ id, name: id, callerAgentAddress: chain.signerAddress, accessPolicy, ...options });
   return agent;
 }
@@ -177,8 +180,10 @@ describe('first publish into a graph another node of the same owner registered',
     expect(registrations).toHaveBeenCalledTimes(1);
 
     // A lookup without an answer is no proof that the name is free.
-    const lookup = vi.spyOn(chain, 'resolveContextGraphIdByNameHash')
-      .mockRejectedValueOnce(new Error('no answer from the chain'));
+    // A private graph has no number before its registration, so only the lookup of the registration itself asks.
+    const lookup = kind === 'public'
+      ? vi.spyOn(chain, 'resolveContextGraphIdByNameHash') : vi.spyOn(chain, 'resolveContextGraphIdsByNameHashes');
+    lookup.mockRejectedValueOnce(new Error('no answer from the chain'));
     await expect(here.ensureRegisteredForPublish(id, { callerAgentAddress: owner })).rejects.toThrow('no answer from the chain');
     expect(registrations).toHaveBeenCalledTimes(1);
 
@@ -366,7 +371,7 @@ describe('registering a graph whose name is on chain', () => {
       };
       const outcome = findOwnContextGraphRegistration(busy, {
         contextGraphId: 'busy', nameHash: ethers.id('busy'), curator: CURATOR, wallet: undefined, accessPolicy: 0,
-        namedCurators: async () => [], localMembers: async () => [], timeoutMs: 20,
+        namedCurators: async () => [], publishAuthorities: async () => [], localMembers: async () => [], timeoutMs: 20,
       }).catch((error: unknown) => error);
       await vi.advanceTimersByTimeAsync(14_000);
 
@@ -630,7 +635,10 @@ describe('registering a graph whose name is on chain', () => {
     expect(await status(here, id)).toBe('unregistered');
 
     // A number that a chain event has bound gets the same check.
-    here.bindOnChainContextGraphIdFromNameHash(ethers.id(id), theirs);
+    here.applyOnChainContextGraphObservation({
+      contextGraphId: theirs, owner, accessPolicy: 1, publishPolicy: 0, nameHash: ethers.id(id), observedAtBlock: 1,
+    }, { source: 'event' });
+    expect(here.subscribedContextGraphs.get(id)?.onChainId).toBe(theirs);
     await expect(here.registerContextGraph(id, { callerAgentAddress: owner })).rejects.toMatchObject(refused);
     expect(await status(here, id)).toBe('unregistered');
 
@@ -653,8 +661,8 @@ describe('registering a graph whose name is on chain', () => {
     const members = [CURATOR, OTHER_CURATOR];
     const here = await nodeWithGraph(chain, id, accessPolicy, {
       callerAgentAddress: CURATOR, ...(accessPolicy === 1 ? { allowedAgents: members } : {}),
+      prepare: (agent) => { agent.defaultAgentAddress = CURATOR; },
     });
-    here.defaultAgentAddress = CURATOR;
     const theirs = await registerAs(chain, chain.signerAddress, id, accessPolicy, accessPolicy === 1 ? members : []);
     return { here, theirs, registrations: vi.spyOn(chain, 'createOnChainContextGraph') };
   }
@@ -838,7 +846,7 @@ describe('registering a graph whose name is on chain', () => {
     };
     const claim = {
       contextGraphId: 'silent', nameHash: ethers.id('silent'), curator: CURATOR, wallet: undefined, accessPolicy: 0,
-      namedCurators: async () => [], localMembers: async () => [], timeoutMs: 20,
+      namedCurators: async () => [], publishAuthorities: async () => [], localMembers: async () => [], timeoutMs: 20,
     };
 
     await expect(findOwnContextGraphRegistration(silent, claim, 20)).rejects.toMatchObject({

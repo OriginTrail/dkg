@@ -646,6 +646,11 @@ export function SwmAttributionLegend({ palette, conflicts }: { palette: AgentPal
         <div key={p.agent} className="v10-swm-legend-row" title={p.agent}>
           <AgentDot uri={p.agent} label={p.label} color={p.color} size={16} title={p.agent} />
           <span className="v10-swm-legend-label">{p.label}</span>
+          {p.claimedCount > 0 && (
+            <Badge size="sm" tone="neutral" title={`For ${p.claimedCount} of ${p.entityCount}, the share names this agent, but this node has no signature that proves it.`}>
+              Not proven
+            </Badge>
+          )}
           <span className="v10-swm-legend-metric">{p.entityCount}</span>
         </div>
       ))}

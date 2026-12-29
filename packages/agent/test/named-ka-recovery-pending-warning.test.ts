@@ -40,7 +40,7 @@ function recoveryFinalizer(chain: unknown) {
   const clock = { now: 1_000_000 };
   const warned: string[] = [];
   const host = {
-    chain,
+    chain, publisher: {},
     log: { warn: (_ctx: unknown, line: string) => { warned.push(line); }, info: () => {} },
     namedKaRecoveryPendingLog: new NamedKaRecoveryPendingLog({ now: () => clock.now }),
     // The step after the version read. An agent without the graph's on-chain id defers there.

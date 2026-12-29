@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { EVM_TEST_SCOPES, EVM_REPO_ROOT } from './ci/evm-test-scopes.mjs';
 import { inspectJunitResults } from './lib/junit-results.mjs';
 import { EVM_SCOPES } from './lib/ci-delta.mjs';
+import { startedDirectly } from './lib/started-directly.mjs';
 
 export function runEvmIntegration(scope = 'all', { run = spawnSync, repoRoot = EVM_REPO_ROOT, checkReport = (file) => inspectJunitResults(fs.readFileSync(file, 'utf8')) } = {}) {
   if (scope !== 'all' && !EVM_SCOPES.includes(scope)) throw new Error(`Unknown EVM scope: ${scope}`);
@@ -37,7 +37,7 @@ export function runEvmIntegration(scope = 'all', { run = spawnSync, repoRoot = E
   return exitCode;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (startedDirectly(import.meta.url)) {
   try {
     process.exitCode = runEvmIntegration(process.argv[2]);
   } catch (error) {

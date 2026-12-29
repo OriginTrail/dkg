@@ -1,0 +1,457 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * Another node, such as the curator, publishes an asset that this node has shared. This node hears of it from the chain
+ * or from a member, and its own record has to follow, whatever the author has done with the asset since.
+ *
+ * Hermetic: the real agent facade, publisher, finalization handler and synced-page step over an in-memory store. The
+ * chain is a stand-in that names the published version.
+ */
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  MemoryLayer, TypedEventBus, assertionLifecycleUri, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext,
+  generateEd25519Keypair, knowledgeAssetLayerGraphUri,
+} from '@origintrail-official/dkg-core';
+import { DKGPublisher, assertionLifecycleWriteLockKey, whileVmPublishRuns, withKeyedLocks } from '@origintrail-official/dkg-publisher';
+import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { ethers } from 'ethers';
+import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
+import { DKGAgent } from '../src/dkg-agent.js';
+import type { DurableRecoveryHost } from '../src/durable-recovery-host.js';
+import { createAgentStoreComposition } from '../src/internal/agent-store-composition.js';
+import { runQueuedPublish } from '../src/late-publish-record.js';
+import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
+import { createGraphScopedDurableManifestPlan } from '../src/sync/durable-integrity.js';
+import { stubAgent } from './_helpers/foreign-author-resolution-fixtures.js';
+import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
+import { storeKnowledgeAssetThroughSync } from './_helpers/synced-knowledge-asset.js';
+
+const CG = 'shared-with-a-curator';
+const NAME = 'weekly-report';
+const DKG = 'http://dkg.io/ontology/';
+const META = contextGraphMetaUri(CG);
+const WALLET = new ethers.Wallet(`0x${'59'.repeat(32)}`);
+const AUTHOR = WALLET.address;
+const CURATOR = `0x${'22'.repeat(20)}`;
+const REPORT = (text: string): Quad => ({ subject: 'urn:report', predicate: 'urn:text', object: `"${text}"`, graph: '' });
+const root = (seal: Seal) => ethers.hexlify(seal.merkleRoot).slice(2);
+
+type Seal = { assertionVersion: string; kaUal: string; reservedKaId: bigint; merkleRoot: Uint8Array };
+
+describe('an own asset that another node publishes', () => {
+  const stores: OxigraphStore[] = [];
+  afterEach(async () => { await Promise.all(stores.splice(0).map(store => store.close())); });
+
+  async function open() {
+    const raw = new OxigraphStore();
+    stores.push(raw);
+    // As the agent composes it: held content is watched while a sync proves it.
+    const { store, heldContent, publishedLifecycleWriter } = createAgentStoreComposition(raw, () => {}, { begin: () => () => {} });
+    let published: Seal | undefined;
+    const chain = {
+      chainId: 'mock:31337', getEvmChainId: async () => 31337n, hasContractCode: async () => false,
+      getKnowledgeAssetsLifecycleAddress: async () => `0x${'11'.repeat(20)}`,
+      getKAContextGraphId: async () => 42n, isContextGraphActiveOnChain: async () => true, getContextGraphAccessPolicy: async () => 0,
+      getMerkleRootCount: async () => BigInt(published!.assertionVersion), getLatestMerkleRoot: async () => published!.merkleRoot,
+      getLatestMerkleRootAuthor: async () => AUTHOR,
+    };
+    const agent = stubAgent(store, AUTHOR);
+    const publisher = new DKGPublisher({
+      store, chain: chain as never, eventBus: new TypedEventBus(), keypair: await generateEd25519Keypair(),
+    });
+    const warnings: string[] = [];
+    Object.assign(agent, {
+      node: { peerId: agent.peerId }, chain, publisher, writeLocks: publisher.writeLocks, workspaceOwnedEntities: new Map(),
+      eventBus: new TypedEventBus(), workLifetime: new AgentWorkLifetime(), kaNumberAllocator: makeTestKaNumberAllocator(),
+      reconciledKaAuthors: new Set<string>(), invalidateListContextGraphsCache: () => {}, retireLegacySwmAfterVerifiedVmTwin: async () => {},
+      publishedNamedKaVmLifecycleWriter: publishedLifecycleWriter, heldStoreContentFence: heldContent,
+    });
+    agent.log.warn = (_ctx: unknown, message: string) => { warnings.push(message); };
+    const seal = async (text: string) => {
+      await agent.assertion.write(CG, NAME, [REPORT(text)]);
+      return await agent.assertion.finalize(CG, NAME, {
+        authorAgentAddress: AUTHOR,
+        authorSignTypedData: async (data: any) => {
+          const signature = ethers.Signature.from(await WALLET.signTypedData(data.domain, data.types, data.message));
+          return { r: ethers.getBytes(signature.r), vs: ethers.getBytes(signature.yParityAndS) };
+        },
+      }) as Seal;
+    };
+    const share = async (text: string) => {
+      const sealed = await seal(text);
+      await publisher.assertionPromote(CG, NAME, AUTHOR, {});
+      return sealed;
+    };
+    const graphOf = (version: Seal, layer: MemoryLayer) =>
+      knowledgeAssetLayerGraphUri(CG, layer, createGraphKnowledgeAssetScope(version.kaUal, version.assertionVersion));
+    /** The look at the chain, once another node has published `version`. */
+    const look = async (version: Seal, background: 'finished' | 'started' = 'finished') => {
+      published = version;
+      const outcome = await agent.getOrCreateFinalizationHandler().handleChainReconciledKC({
+        contextGraphId: CG, onChainCgId: '42', ual: version.kaUal, merkleRoot: version.merkleRoot, publisherAddress: CURATOR,
+        kaId: version.reservedKaId, batchId: version.reservedKaId, versionBlock: 500,
+      }, createOperationContext('system'));
+      if (background === 'finished') await agent.workLifetime.drain();
+      return outcome;
+    };
+    const lifecycle = assertionLifecycleUri(CG, AUTHOR, NAME);
+    const quads = async (graph: string, subject = '?s'): Promise<Quad[]> => {
+      const result = await store.query(`CONSTRUCT { ${subject} ?p ?o } WHERE { GRAPH <${graph}> { ${subject} ?p ?o } }`);
+      return result.type === 'quads' ? result.quads.map(quad => ({ ...quad, graph })) : [];
+    };
+    const recovery = () => (DKGAgent as any).createDurableRecoveryCapabilities(agent) as DurableRecoveryHost;
+    /** A sync that brings `version`, with the content `text`, from a member. */
+    const syncNew = async (version: Seal, text: string) => {
+      const scope = createGraphKnowledgeAssetScope(version.kaUal, version.assertionVersion);
+      expect(await storeKnowledgeAssetThroughSync({ store, contextGraphId: CG, scope, triples: [REPORT(text)] })).toEqual(version.merkleRoot);
+      await recovery().reconcile({
+        contextGraphId: CG, ual: version.kaUal, metadataQuads: await quads(META, `<${version.kaUal}>`),
+        dataQuads: await quads(graphOf(version, MemoryLayer.VerifiableMemory)),
+      } as never, createOperationContext('sync'));
+      await agent.workLifetime.drain();
+    };
+    /** A sync for which this node already holds `version` from an earlier one. No member serves the author's record with it. */
+    const syncHeld = async (version: Seal) => {
+      const { descriptors } = createGraphScopedDurableManifestPlan(await quads(META, `<${version.kaUal}>`), CG)!;
+      const proof = (await recovery().heldStore!.prove({ contextGraphId: CG, descriptors }))!;
+      try {
+        expect(proof.held.has(version.kaUal)).toBe(true);
+        await proof.reconcile!(createOperationContext('sync'));
+        await agent.workLifetime.drain();
+        // The author's record is no content of the asset: a write to it must not end the sync.
+        proof.assertCurrent();
+      } finally { proof.close(); }
+    };
+    return {
+      store, agent, publisher, warnings, seal, share, look, graphOf, lifecycle, syncNew, syncHeld,
+      create: () => agent.assertion.create(CG, NAME), reopen: (layer: 'swm' | 'vm') => agent.assertion.pullFrom(CG, NAME, layer),
+      history: () => agent.assertion.history(CG, NAME, { agentAddress: AUTHOR }),
+      record: async (): Promise<string[]> => {
+        const result = await store.query(`SELECT ?p ?o WHERE { GRAPH <${META}> { <${lifecycle}> ?p ?o } }`);
+        return result.type === 'bindings' ? result.bindings.map(row => `${row['p']!.replace(DKG, '')} ${row['o']}`).sort() : [];
+      },
+      content: async (graph: string): Promise<string[]> => {
+        const result = await store.query(`SELECT ?o WHERE { GRAPH <${graph}> { ?s <urn:text> ?o } }`);
+        return result.type === 'bindings' ? result.bindings.map(row => row['o']!) : [];
+      },
+      /** The record of `version` as the node that published it serves it. */
+      servedBy: (version: Seal): Quad[] => [
+        { graph: META, subject: lifecycle, predicate: `${DKG}state`, object: '"published"' },
+        { graph: META, subject: lifecycle, predicate: `${DKG}memoryLayer`, object: '"VM"' },
+        { graph: META, subject: lifecycle, predicate: `${DKG}vmCurrentAssertion`, object: `"${root(version)}"` },
+      ],
+    };
+  }
+
+  type Node = Awaited<ReturnType<typeof open>>;
+
+  async function shared(): Promise<{ node: Node; first: Seal }> {
+    const node = await open();
+    await node.create();
+    return { node, first: await node.share('first') };
+  }
+
+  it('counts as published as soon as the chain shows it', async () => {
+    const { node, first } = await shared();
+
+    expect(await node.look(first)).toBe('promoted');
+
+    expect(await node.content(node.graphOf(first, MemoryLayer.SharedWorkingMemory))).toEqual([]);
+    expect(await node.history()).toMatchObject({
+      state: 'published', memoryLayer: 'VM', status: 'vm-confirmed', publishedUal: first.kaUal, vmCurrentAssertion: root(first),
+    });
+    expect((await node.record()).filter(row => /^(state|memoryLayer|swmShareComplete) /.test(row))).toEqual(['memoryLayer "VM"', 'state "published"']);
+    // The same look again changes nothing.
+    const record = await node.record();
+    expect(await node.look(first)).toBe('already-confirmed');
+    expect(await node.record()).toEqual(record);
+    expect(node.warnings).toEqual([]);
+  });
+
+  it('keeps the draft that its author has opened since, and the next version follows on the published one', async () => {
+    const { node, first } = await shared();
+    await node.reopen('swm');
+
+    await node.look(first);
+
+    expect(await node.history()).toMatchObject({ state: 'created', memoryLayer: 'WM', vmCurrentAssertion: root(first), publishedUal: first.kaUal });
+    expect(await node.share('second')).toMatchObject({ kaUal: first.kaUal, assertionVersion: '2' });
+    expect(await node.history()).toMatchObject({ state: 'promoted', memoryLayer: 'SWM', vmCurrentAssertion: root(first) });
+  });
+
+  it('keeps a finalized draft too, also when its content is what was published', async () => {
+    const { node, first } = await shared();
+    await node.reopen('swm');
+    expect(root(await node.seal('first'))).toBe(root(first));
+    const { state } = await node.history();
+
+    await node.look(first);
+
+    expect(state).not.toBe('promoted');
+    expect(await node.history()).toMatchObject({ state, memoryLayer: 'WM', vmCurrentAssertion: root(first) });
+  });
+
+  it('keeps the share that its author has made since', async () => {
+    const { node, first } = await shared();
+    await node.reopen('swm');
+    const other = await node.share('other');
+    expect(other.assertionVersion).toBe('1');
+    // The content that was shared first is published, and comes back with a sync.
+    await storeKnowledgeAssetThroughSync({
+      store: node.store, contextGraphId: CG, scope: createGraphKnowledgeAssetScope(first.kaUal, 1), triples: [REPORT('first')],
+    });
+
+    await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
+
+    expect(await node.history()).toMatchObject({ state: 'promoted', memoryLayer: 'SWM', vmCurrentAssertion: root(first) });
+    expect(await node.content(node.graphOf(other, MemoryLayer.SharedWorkingMemory))).toContain('"other"');
+    await node.reopen('swm');
+    expect((await node.share('next')).assertionVersion).toBe('2');
+  });
+
+  it('follows each version, and names the one before', async () => {
+    const { node, first } = await shared();
+    await node.look(first);
+    await node.reopen('vm');
+    const second = await node.share('second');
+    await node.reopen('swm');
+
+    await node.look(second);
+
+    expect(await node.history()).toMatchObject({ state: 'created', vmCurrentAssertion: root(second) });
+    expect(await node.record()).toContain(`http://www.w3.org/ns/prov#wasRevisionOf ${node.lifecycle}#assertion-${root(first)}`);
+    expect((await node.share('third')).assertionVersion).toBe('3');
+  });
+
+  it('is learned from a member too when the author has opened a draft since', async () => {
+    const { node, first } = await shared();
+    await node.reopen('swm');
+    const hearing = vi.spyOn(node.agent, 'onVersionConfirmed').mockImplementation(() => {});
+    await node.look(first);
+    expect(hearing).toHaveBeenCalled();
+    expect((await node.history()).vmCurrentAssertion).toBeUndefined();
+
+    await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
+
+    expect(await node.history()).toMatchObject({ state: 'created', memoryLayer: 'WM', vmCurrentAssertion: root(first) });
+    expect((await node.share('second')).assertionVersion).toBe('2');
+  });
+
+  it('never goes back to an older version that is still the confirmed one here', async () => {
+    const { node, first } = await shared();
+    await node.syncNew(first, 'first');
+    await node.reopen('vm');
+    const second = await node.share('second');
+    // Recorded as published, while the store still has the version before.
+    await applyPublishedNamedKaVmLifecycle(node.store, {
+      contextGraphId: CG, agentAddress: AUTHOR, name: NAME, publishedUal: second.kaUal, merkleRoot: root(second),
+      packedKaId: second.reservedKaId, priorAssertion: root(first),
+    });
+    const record = await node.record();
+
+    await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
+    await node.syncHeld(first);
+
+    expect(await node.record()).toEqual(record);
+    expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: root(second) });
+  });
+
+  it('follows a later version that has the content of an earlier one again', async () => {
+    const { node, first } = await shared();
+    await node.look(first);
+    await node.reopen('vm');
+    await node.look(await node.share('second'));
+    await storeKnowledgeAssetThroughSync({
+      store: node.store, contextGraphId: CG, scope: createGraphKnowledgeAssetScope(first.kaUal, 3), triples: [REPORT('first')],
+    });
+
+    await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
+
+    expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: root(first) });
+    await node.reopen('vm');
+    expect((await node.share('fourth')).assertionVersion).toBe('4');
+  });
+
+  it('is left to a publish of this node that runs, which records its own result', async () => {
+    const { node, first } = await shared();
+    const before = await node.record();
+
+    await whileVmPublishRuns(node.publisher, assertionLifecycleWriteLockKey(CG, NAME, AUTHOR), () => node.look(first));
+
+    expect(await node.record()).toEqual(before);
+    // If that publish fails, a member still tells.
+    await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
+    expect(await node.history()).toMatchObject({ state: 'published' });
+  });
+
+  it('is left to a queued publish or a direct update of this node as well', async () => {
+    const { node, first } = await shared();
+    const before = await node.record();
+
+    await runQueuedPublish(node.agent, first.kaUal, () => node.look(first));
+
+    expect(await node.record()).toEqual(before);
+    await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
+    expect(await node.history()).toMatchObject({ state: 'published' });
+  });
+
+  it('does not hold up a sync while a publish of this node has the asset', async () => {
+    const { node, first } = await shared();
+    const key = assertionLifecycleWriteLockKey(CG, NAME, AUTHOR);
+    let release!: () => void;
+    const publish = whileVmPublishRuns(node.publisher, key, () =>
+      withKeyedLocks(node.agent.writeLocks, [key], () => new Promise<void>(resolve => { release = resolve; })));
+
+    // Would time out if it waited.
+    await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
+
+    release();
+    await publish;
+  });
+
+  it('is left to a publish of this node that begins while this waits for its turn', async () => {
+    const { node, first } = await shared();
+    const before = await node.record();
+    const key = assertionLifecycleWriteLockKey(CG, NAME, AUTHOR);
+    let release!: () => void;
+    const held = withKeyedLocks(node.agent.writeLocks, [key], () => new Promise<void>(resolve => { release = resolve; }));
+    // The look itself does not wait for the lock.
+    await node.look(first, 'started');
+
+    await whileVmPublishRuns(node.publisher, key, async () => {
+      release();
+      await held;
+      await node.agent.workLifetime.drain();
+    });
+
+    expect(await node.record()).toEqual(before);
+  });
+
+  it('is left to the recovery of a publish job, which tries only once for the lock of the asset', async () => {
+    const { node, first } = await shared();
+    const before = await node.record();
+    let recorded: string[] | undefined;
+    Object.assign(node.agent, {
+      namedKaRecoveryPendingLog: { deferred: () => {}, finalized: () => {} },
+      _finalizeRecoveredQueuedKnowledgeAssetVmPublish: async () => {
+        await node.look(first);
+        recorded = await node.record();
+      },
+    });
+
+    await node.agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish({ request: { contextGraphId: CG, name: NAME, agentAddress: AUTHOR }, job: { jobId: 'job' } });
+
+    expect(recorded).toEqual(before);
+    await node.agent.recordPublishesElsewhere([{ contextGraphId: CG, agentAddress: AUTHOR, name: NAME }]);
+    expect(await node.history()).toMatchObject({ state: 'published' });
+  });
+
+  it('is recorded with the next sync when the store fails', async () => {
+    const { node, first } = await shared();
+    const write = node.agent.publishedNamedKaVmLifecycleWriter;
+    node.agent.publishedNamedKaVmLifecycleWriter = async () => { throw new Error('store is busy'); };
+
+    expect(await node.look(first)).toBe('promoted');
+    expect(await node.history()).toMatchObject({ state: 'promoted' });
+    expect(node.warnings).toEqual([`"${NAME}" is not recorded as published yet: store is busy`]);
+
+    node.agent.publishedNamedKaVmLifecycleWriter = write;
+    await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
+    expect(await node.history()).toMatchObject({ state: 'published' });
+  });
+
+  it('is recorded although its author has shared the next one, when the record names no version', async () => {
+    const { node, first } = await shared();
+    await node.look(first);
+    await node.reopen('vm');
+    expect((await node.share('second')).assertionVersion).toBe('2');
+    await node.store.deleteByPattern({ graph: META, subject: node.lifecycle, predicate: `${DKG}vmCurrentAssertion` });
+
+    await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
+
+    expect(await node.history()).toMatchObject({ state: 'promoted', memoryLayer: 'SWM', vmCurrentAssertion: root(first) });
+  });
+
+  it.each(['is still shared', 'is a draft', 'is half recorded'])(
+    'is recorded by a sync that finds the version here, when the first write failed and the asset %s', async (own) => {
+      const { node, first } = await shared();
+      if (own === 'is a draft') await node.reopen('swm');
+      const write = node.agent.publishedNamedKaVmLifecycleWriter;
+      node.agent.publishedNamedKaVmLifecycleWriter = async () => {
+        // A store without updates takes the rows one by one, and the version comes before the state.
+        if (own === 'is half recorded') {
+          await node.store.insert([{ graph: META, subject: node.lifecycle, predicate: `${DKG}vmCurrentAssertion`, object: `"${root(first)}"` }]);
+        }
+        throw new Error('store is busy');
+      };
+      await node.syncNew(first, 'first');
+      expect(node.warnings).toEqual([`"${NAME}" is not recorded as published yet: store is busy`]);
+      expect((await node.history()).state).not.toBe('published');
+
+      const writer = vi.fn(write);
+      node.agent.publishedNamedKaVmLifecycleWriter = writer;
+      await node.syncHeld(first);
+
+      expect(node.warnings).toHaveLength(1);
+      expect(await node.history()).toMatchObject({ state: own === 'is a draft' ? 'created' : 'published', vmCurrentAssertion: root(first) });
+      expect(writer).toHaveBeenCalledOnce();
+    });
+
+  it('costs a sync that finds the version here one query once it is recorded', async () => {
+    const { node, first } = await shared();
+    await node.syncNew(first, 'first');
+    const record = await node.record();
+    const asked = vi.spyOn(node.store, 'query');
+    const looked = vi.spyOn(node.agent, 'recordPublishesElsewhere');
+
+    await node.syncHeld(first);
+
+    expect(asked.mock.calls.filter(([, options]) => options?.source === 'agent.ownAssetRecords.byUal')).toHaveLength(1);
+    expect(looked).not.toHaveBeenCalled();
+    expect(await node.record()).toEqual(record);
+  });
+
+  it('is recorded with the next sync when the store does not even answer whose asset it is', async () => {
+    const { node, first } = await shared();
+    const query = node.store.query.bind(node.store);
+    const busy = vi.spyOn(node.store, 'query').mockImplementation(async (sparql, options) => {
+      if (options?.source === 'agent.ownAssetRecords.byUal') throw new Error('store is busy');
+      return query(sparql, options);
+    });
+
+    expect(await node.look(first)).toBe('promoted');
+    // Whoever settles an own transaction waits for this, and must not fail with it.
+    await expect(node.agent.recordVersionConfirmed({ contextGraphId: CG, ual: first.kaUal })).resolves.toBeUndefined();
+    const warning = `"${first.kaUal}" is not recorded as published yet: store is busy`;
+    expect(node.warnings).toEqual([warning, warning]);
+
+    busy.mockRestore();
+    await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
+    expect(await node.history()).toMatchObject({ state: 'published' });
+  });
+
+  it('of another author is none of its business, and costs no query', async () => {
+    const node = await open();
+    await node.create();
+    const first = await node.share('first');
+    Object.assign(node.agent, { defaultAgentAddress: CURATOR, localAgents: new Map([[CURATOR, {}]]) });
+    const before = await node.record();
+    const query = vi.spyOn(node.store, 'query');
+
+    expect(await node.look(first)).toBe('promoted');
+    await node.syncNew(first, 'first');
+    await node.syncHeld(first);
+
+    expect(query.mock.calls.map(([, options]) => options?.source)).not.toContain('agent.ownAssetRecords.byUal');
+    expect(await node.record()).toEqual(before);
+  });
+
+  it('is recorded as well when a sync brings the published version', async () => {
+    const { node, first } = await shared();
+
+    await node.syncNew(first, 'first');
+
+    expect(await node.content(node.graphOf(first, MemoryLayer.SharedWorkingMemory))).toEqual([]);
+    expect(node.warnings).toEqual([]);
+    expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: root(first) });
+  });
+});

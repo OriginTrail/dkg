@@ -72,7 +72,8 @@ describe.sequential('installing a starter ontology through the node routes', { t
         if (!res.writableEnded) await handleKnowledgeAssetsRoutes(ctx);
         if (!res.writableEnded) { res.writeHead(404); res.end('{"error":"no route"}'); }
       } catch (error) {
-        res.writeHead(500); res.end(JSON.stringify({ error: String(error) }));
+        console.error(error);
+        res.writeHead(500, { 'Content-Type': 'application/json' }); res.end('{"error":"the route failed"}');
       }
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));

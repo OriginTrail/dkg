@@ -40,6 +40,7 @@ import {
 } from '../status-store-quads-wire.js';
 import { parsePositiveIntegerOption, parsePositiveMsOption } from '../cli-option-parsers.js';
 import { promptStoreBackend, applyStoreFlagsToConfig } from '../store-wizard.js';
+import { embeddedStoreNote } from '../embedded-store-note.js';
 import { runConfiguredSourceWorker } from '../source-worker-runner.js';
 import { batchEntityQuads } from '../batching.js';
 import {
@@ -461,6 +462,8 @@ program
         console.log(`  Store:     ${backend} (${s.storeUrl}) — ${formatStoreState(s, storeReachability)}`);
       } else {
         console.log(`  Store:     ${backend}`);
+        const note = embeddedStoreNote(backend);
+        if (note) console.log(`             ${note}`);
       }
       if ((s.contextGraphIdentity?.nameHashOnly ?? 0) > 0 && s.contextGraphIdentity?.message) {
         console.log(`  Graphs:    ${s.contextGraphIdentity.message}`);

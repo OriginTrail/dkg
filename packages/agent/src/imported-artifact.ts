@@ -6,11 +6,14 @@ import {
   isSafeIri,
   isDkgContentHash,
   PROTOCOL_GET_ASSERTION_ARTIFACT,
+  readImportedFileRecords,
   resolveImportedArtifactMetadata,
   validateContextGraphId,
   validateSubGraphName,
   verifyDkgContentHash,
 } from '@origintrail-official/dkg-core';
+import { keptForeignSubGraphOwner } from './context-graph-names.js';
+import { agentSigner } from './author-signer.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import { buildSyncRequestEnvelope, type SyncRequestEnvelope } from './sync/auth/request-build.js';
@@ -425,7 +428,7 @@ async function resolveImportedArtifactReadSubject(
   agent: DKGAgent,
   req: ImportedArtifactRequest,
   syncReq: SyncRequestEnvelope,
-): Promise<{ assertionUri: string; subGraphName?: string } | null> {
+): Promise<{ assertionUri: string; subGraphName?: string; reader: 'author' | 'other' } | null> {
   const parsedAssertion = parseImportedAssertionUri(
     req.assertionUri,
     req.contextGraphId,
@@ -433,38 +436,21 @@ async function resolveImportedArtifactReadSubject(
   );
   if (!parsedAssertion) return null;
   if (req.subGraphName && req.subGraphName !== parsedAssertion.subGraphName) return null;
+  // A sub-graph name that another kept context graph owns is read under that graph's id only.
+  if (keptForeignSubGraphOwner(agent, req.contextGraphId, parsedAssertion.subGraphName) !== undefined) return null;
 
-  if (!parsedAssertion.legacy && await isPublicOpenContextGraph(agent, req.contextGraphId)) {
-    return {
-      assertionUri: canonicalImportedAssertionUri(req.contextGraphId, parsedAssertion),
-      ...(parsedAssertion.subGraphName ? { subGraphName: parsedAssertion.subGraphName } : {}),
-    };
-  }
-
-  const requesterProof = hasSelectorBoundRequesterProof(agent, syncReq);
-  const ownerAllowed = Boolean(
-    syncReq.requesterAgentAddress &&
-    isSameAgentAddress(parsedAssertion.assertionAgentAddress, syncReq.requesterAgentAddress) &&
-    requesterProof,
-  );
-  if (ownerAllowed) {
-    return {
-      assertionUri: canonicalImportedAssertionUri(req.contextGraphId, parsedAssertion),
-      ...(parsedAssertion.subGraphName ? { subGraphName: parsedAssertion.subGraphName } : {}),
-    };
-  }
-
-  if (!syncReq.requesterAgentAddress || !requesterProof || parsedAssertion.legacy) return null;
-  const requesterIsAuthorizedReadAgent = await isContextGraphAuthorizedReadAgent(
-    agent,
-    req.contextGraphId,
-    syncReq.requesterAgentAddress,
-  );
-  if (!requesterIsAuthorizedReadAgent) return null;
-  return {
+  const subject = {
     assertionUri: canonicalImportedAssertionUri(req.contextGraphId, parsedAssertion),
     ...(parsedAssertion.subGraphName ? { subGraphName: parsedAssertion.subGraphName } : {}),
   };
+  const requesterProof = hasSelectorBoundRequesterProof(agent, syncReq);
+  if (requesterProof && syncReq.requesterAgentAddress
+    && isSameAgentAddress(parsedAssertion.assertionAgentAddress, syncReq.requesterAgentAddress)) return { ...subject, reader: 'author' };
+  if (parsedAssertion.legacy) return null;
+  // Everybody but the importing agent reads what that agent has shared or published.
+  const admitted = await isPublicOpenContextGraph(agent, req.contextGraphId)
+    || (requesterProof && await isContextGraphAuthorizedReadAgent(agent, req.contextGraphId, syncReq.requesterAgentAddress));
+  return admitted ? { ...subject, reader: 'other' } : null;
 }
 
 async function resolveLinkedArtifact(agent: DKGAgent, args: {
@@ -473,7 +459,9 @@ async function resolveLinkedArtifact(agent: DKGAgent, args: {
   kind: AssertionArtifactKind;
   hash?: string;
   subGraphName?: string;
+  reader?: 'author' | 'other';
 }): Promise<{ hash: string; contentType?: string } | null | 'hash_mismatch'> {
+  const query = (sparql: string) => agent.store.query(sparql) as Promise<{ type?: string; bindings?: Array<Record<string, unknown>> }>;
   let metadata: Awaited<ReturnType<typeof resolveImportedArtifactMetadata>>;
   try {
     metadata = await resolveImportedArtifactMetadata({
@@ -481,7 +469,10 @@ async function resolveLinkedArtifact(agent: DKGAgent, args: {
       assertionUri: args.assertionUri,
       ...(args.subGraphName ? { subGraphName: args.subGraphName } : {}),
       allowSharedMemoryFallback: true,
-      query: (sparql: string) => agent.store.query(sparql) as Promise<{ type?: string; bindings?: Array<Record<string, unknown>> }>,
+      ...(args.reader === 'other' ? { acceptDurable: async ({ sourceFileHash }) =>
+        (await readImportedFileRecords({ hash: sourceFileHash, query })).records.some((record) =>
+          record.shared && record.assertionUri === args.assertionUri) } : {}),
+      query,
     });
   } catch (err) {
     if (err instanceof ImportedArtifactMetadataError) return null;
@@ -493,6 +484,14 @@ async function resolveLinkedArtifact(agent: DKGAgent, args: {
     : metadata.sourceFileHash;
   if (!linkedHash) return null;
   if (args.hash && args.hash !== linkedHash) return 'hash_mismatch';
+  if (metadata.source === 'shared-memory') {
+    // Shared content only names the file. An import that this node knows of decides who may read it;
+    // without one, content opens a file to everybody who may read it but its own author.
+    const owner = parseImportedAssertionUri(args.assertionUri, args.contextGraphId)?.assertionAgentAddress;
+    const { records } = await readImportedFileRecords({ hash: linkedHash, query });
+    if (records.length === 0 ? args.reader === 'author' : !records.some((record) => (args.reader !== 'other' && owner !== undefined && isSameAgentAddress(record.agentAddress, owner))
+      || (record.shared && record.contextGraphId === args.contextGraphId))) return null;
+  }
   return {
     hash: linkedHash,
     contentType: args.kind === 'markdown' ? 'text/markdown' : metadata.sourceContentType,
@@ -576,6 +575,7 @@ export class ImportedArtifactMethods extends DKGAgentBase {
       kind: req.kind,
       hash: req.hash,
       subGraphName: readSubject.subGraphName,
+      reader: readSubject.reader,
     });
     if (linked === 'hash_mismatch') {
       return encodeResponse({ ...responseBase(req), hashMismatch: true });
@@ -629,12 +629,16 @@ export class ImportedArtifactMethods extends DKGAgentBase {
       maxBytes: range.maxBytes,
       subGraphName: params.subGraphName,
     });
-    const needsAuth = !await isPublicOpenContextGraph(this, params.contextGraphId);
     const assertionOwnerAddress = params.requestingAgentAddress ?? parsedAssertion?.assertionAgentAddress;
-    const claimedAgentAddress = needsAuth
-      ? findLocalAgentSigningAddress(this.localAgents, assertionOwnerAddress)
-      : undefined;
-    const claimedAgent = claimedAgentAddress ? this.localAgents.get(claimedAgentAddress) : undefined;
+    // The importing agent signs on public + open graphs, too: only it reads what it has not shared.
+    const localOwnerAddress = findLocalAgentSigningAddress(this.localAgents, assertionOwnerAddress);
+    const localOwner = localOwnerAddress ? this.localAgents.get(localOwnerAddress) : undefined;
+    const signsOwnImport = async () => localOwnerAddress !== undefined && parsedAssertion !== null
+      && isSameAgentAddress(localOwnerAddress, parsedAssertion.assertionAgentAddress)
+      && await agentSigner(this.config?.authorSigners, localOwnerAddress, localOwner?.privateKey).catch(() => undefined) !== undefined;
+    const needsAuth = !await isPublicOpenContextGraph(this, params.contextGraphId) || await signsOwnImport();
+    const claimedAgentAddress = needsAuth ? localOwnerAddress : undefined;
+    const claimedAgent = needsAuth ? localOwner : undefined;
     const auth = needsAuth
       ? await buildSyncRequestEnvelope({
           contextGraphId: params.contextGraphId,

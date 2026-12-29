@@ -156,9 +156,9 @@ const SPARQL_DROP_ALL = 'DROP ALL';
 // reset (stale old-chain tx hashes in the journal would otherwise read as phantom
 // submissions on the new chain), so wipe the whole prefix in one disjunct.
 const PUBLISHER_GRAPH_PREFIX = 'urn:dkg:publisher:';
-// The agent's records of sent registrations and publishes go for the same reason, and so do its marks of listed peers.
+// The agent's records of sent registrations and publishes go for the same reason, and so do its marks of listed peers and of what peers stated.
 // By name: every other `urn:dkg:local:*` graph is spared on purpose.
-const LOCAL_CHAIN_GRAPHS = '<urn:dkg:local:sent-registrations>, <urn:dkg:local:unconfirmed-publishes>, <urn:dkg:local:listed-owner-peers>';
+const LOCAL_CHAIN_GRAPHS = '<urn:dkg:local:sent-registrations>, <urn:dkg:local:unconfirmed-publishes>, <urn:dkg:local:listed-owner-peers>, <urn:dkg:local:peer-stated-registrations>';
 // Also clears the OT-RFC-59 changelog graph, a reserved `urn:` graph outside the CG
 // prefix: stale markers referencing now-deleted CG graphs must not survive.
 const SPARQL_SCOPED_DELETE =

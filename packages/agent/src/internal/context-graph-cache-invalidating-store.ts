@@ -218,7 +218,7 @@ export function createMutationObservedStore(
       return invalidateAfterMutation(
         () => innerStore.deleteBySubjectPrefix(graphUri, prefix, options),
         removed => removed > 0,
-        { everything: true },
+        { everything: true, writtenGraphs: [graphUri] },
         'deleteBySubjectPrefix',
       );
     },
@@ -234,7 +234,7 @@ export function createMutationObservedStore(
       ? (sparql, options) => invalidateAfterMutation(
         () => innerStore.update!(sparql, options),
         () => true,
-        { everything: true },
+        { everything: true, writtenGraphs: options?.writtenGraphs },
         'update',
       )
       : undefined,
