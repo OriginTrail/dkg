@@ -255,7 +255,7 @@ import {
 } from './requester-join-state-record.js';
 import {
   automaticJoinRequest, automaticJoinRequestResult, manualJoinRequest, manualJoinRequestResult, mayDecideJoinRequest,
-  type AutomaticJoinRequest, type AutomaticJoinRequestDropped, type AutomaticJoinRequestResult, type JoinRequestRule,
+  requestAfterFailedSend, type AutomaticJoinRequest, type AutomaticJoinRequestDropped, type AutomaticJoinRequestResult, type JoinRequestRule,
   type JoinRequestDelivery, type JoinRequestReplyOutcome, type RequesterJoinDecision,
 } from './requester-join-policy.js';
 import type { UserGraphRequest } from './dkg-agent-requester-join-intent.js';
@@ -1531,7 +1531,7 @@ export class JoinRequestMethods extends DKGAgentBase {
         return false;
       }
       if (previous) {
-        await this.writeRequesterJoinRequestState(contextGraphId, agentAddress, previous);
+        await this.writeRequesterJoinRequestState(contextGraphId, agentAddress, requestAfterFailedSend(previous, current));
       } else {
         await this.clearRequesterJoinRequestState(contextGraphId, agentAddress);
       }
@@ -3278,7 +3278,8 @@ export class JoinRequestMethods extends DKGAgentBase {
 
   /**
    * Send a request that is on record. One that is not accepted leaves the state
-   * from before it was, unless the curator's answer is that it has rejected it.
+   * from before it was (`requestAfterFailedSend`), unless the curator's answer
+   * is that it has rejected it.
    * `isWanted` is asked right before it goes out.
    */
   private async deliverJoinRequest(this: DKGAgent,

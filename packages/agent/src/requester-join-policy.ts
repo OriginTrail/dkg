@@ -253,6 +253,18 @@ export type JoinRequestRule<Dropped extends AutomaticJoinRequestDropped> = (
   hasLeft: boolean | undefined,
 ) => PendingJoinRequest | Dropped;
 
+/**
+ * What is on record again after `current` was not accepted: the state from before. Only once the node has begun to send
+ * a request of the user's again, its approval goes by whether they have left the graph (`manual-retry`), however and
+ * whenever that attempt ends. The peer it was meant for may not decide it, nor does it get more time.
+ */
+export function requestAfterFailedSend(
+  previous: RequesterJoinRequestState, { origin, wantedSince }: Pick<RequesterJoinRequestState, 'origin' | 'wantedSince'>,
+): RequesterJoinRequestState {
+  if (origin !== 'manual-retry') return previous;
+  return { ...previous, origin, ...(wantedSince === undefined ? {} : { wantedSince }) };
+}
+
 /** The user's own request replaces anything, and is their last choice of agent. */
 export const manualJoinRequest: JoinRequestRule<never> = (request, _previous, requests) => (
   { kind: 'pending', state: { ...request, status: 'pending', origin: 'manual', choice: nextUserChoice(requests) } }

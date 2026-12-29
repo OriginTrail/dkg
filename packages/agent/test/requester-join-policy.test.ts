@@ -3,7 +3,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { joinRequestRefusal, type JoinRequestRefusal, type JoinRequestReply } from '../src/join-request-reply.js';
 import {
-  automaticJoinRequest, automaticJoinRequestResult, manualJoinRequest, manualJoinRequestResult,
+  automaticJoinRequest, automaticJoinRequestResult, manualJoinRequest, manualJoinRequestResult, requestAfterFailedSend,
   type AutomaticJoinRequestResult, type JoinRequestDelivery, type PendingJoinRequest,
 } from '../src/requester-join-policy.js';
 import { requesterJoinRequestSummary, type RequesterJoinRequestState } from '../src/requester-join-state-record.js';
@@ -59,6 +59,21 @@ describe('what goes on record for a join request', () => {
       expect(automatic(false)(REQUEST, open({ origin }), REQUESTS, true)).toEqual({ kind: 'superseded' });
     }
     expect(automatic()(REQUEST, open(), REQUESTS, true)).toMatchObject({ kind: 'pending', state: { origin: 'automatic' } });
+  });
+
+  it.each<[string, RequesterJoinRequestState, Partial<RequesterJoinRequestState>]>([
+    ['its own', open(), {}],
+    ['the user\'s', open({ origin: 'manual', choice: 2 }), RETRY],
+    ['the user\'s, from before their last clear', open({ origin: 'manual', wantedSince: 'an earlier clear' }), { origin: 'manual-retry' }],
+    ['the user\'s once more', open({ ...RETRY, wantedSince: 'an earlier clear', sentToPeerIds: ['a', 'c'] }), {}],
+    ['one that an earlier version sent again', open({ origin: 'manual-retry' }), RETRY],
+  ])('leaves it as it was when the node could not send %s, but keeps that a leave counts', (_what, previous, kept) => {
+    const sent = automatic()(REQUEST, previous, REQUESTS, false);
+    if (sent.kind !== 'pending') throw new Error(sent.kind);
+    expect(sent.state).toMatchObject({ sentToPeerIds: expect.arrayContaining(['b']), sentAt: 2_000 });
+    expect(requestAfterFailedSend(previous, sent.state)).toStrictEqual({ ...previous, ...kept });
+    // One that the user made in its place brings it back just as it was.
+    expect(requestAfterFailedSend(previous, manualJoinRequest(REQUEST, previous, REQUESTS, false).state)).toBe(previous);
   });
 
   it('the node drops one that was decided, then one that no longer comes next, then one in place of an open request', () => {

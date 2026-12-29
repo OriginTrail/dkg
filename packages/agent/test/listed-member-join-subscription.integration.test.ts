@@ -240,7 +240,8 @@ describe("the user's subscription, across a join the node does by itself", () =>
         .toContainEqual(expect.stringContaining('its user has left it since'));
     }
     expect(requests()).toHaveLength(before);
-    expect(await joinState(agent, contextGraphId, address)).toEqual(asked);
+    // Once the node has begun to send it again, an approval of it goes by that leave.
+    expect(await joinState(agent, contextGraphId, address)).toEqual(leaves === 'while it dials' ? { ...asked, origin: 'manual-retry' } : asked);
 
     agent.subscribeToContextGraph(contextGraphId, { onChainId });
     comeBack();

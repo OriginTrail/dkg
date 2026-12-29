@@ -13,7 +13,7 @@ import {
   requesterJoinGraphSubject, REQUESTER_JOIN_STATE_GRAPH, REQUESTER_JOIN_STATE_LAST_CLEAR, REQUESTER_JOIN_STATE_WANTED_SINCE,
 } from '../src/requester-join-state-record.js';
 import {
-  encoded, joinState, messengerOf, restartNode, savedRows, sharedChain, startAutomatic, startNode, stopNodesAfterEach, unconditionally,
+  connect, dialsBeforeSending, encoded, joinState, messengerOf, restartNode, savedRows, sharedChain, startAutomatic, startNode, stopNodesAfterEach, unconditionally,
 } from './_helpers/listed-member-nodes.js';
 
 stopNodesAfterEach();
@@ -452,6 +452,53 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     await expect(none.keep()).resolves.toBeUndefined();
     expect(() => none.takeBack()).not.toThrow();
   }, 60_000);
+
+  it.each([
+    ['while the node dials to send it again', 'withdrawn'], ['once the node has failed to send it again', 'withdrawn'], ['before the node sends it again', 'approved'],
+  ] as const)('a late approval of the user\'s request, by the curator\'s node that has it, goes by one rule: they leave %s', async (when, kind) => {
+    const chain = sharedChain();
+    const saved = savedRows();
+    let member = await startNode('Member', chain, saved);
+    const { address } = member;
+    const other = await startNode('Another node of the curator', chain);
+    await connect(member.agent, other.agent);
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    const send = vi.spyOn(messengerOf(member.agent), 'sendReliable').mockResolvedValueOnce({ delivered: true, response: encoded({ ok: true, status: 'pending' }) });
+    member.agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
+    await member.agent.forwardJoinRequest(graph, await member.agent.signJoinRequest(graph, address), undefined, 'curator');
+    const asked = (await joinState(member.agent, graph, address))!;
+    expect(asked).toMatchObject({ status: 'pending', origin: 'manual', curatorPeerId: 'curator' });
+    const leave = () => member.agent.unsubscribeFromContextGraph(graph);
+    const sendAgain = () => member.agent.forwardAutomaticJoinRequest(graph, address, other.agent.peerId, unconditionally);
+    if (when === 'while the node dials to send it again') {
+      const { isDialling, goOn } = dialsBeforeSending(member.agent, other.agent);
+      const sending = sendAgain();
+      await isDialling;
+      expect(await joinState(member.agent, graph, address)).toMatchObject({ origin: 'manual-retry', sentToPeerIds: ['curator', other.agent.peerId] });
+      leave();
+      goOn();
+      expect(await sending).toEqual({ kind: 'left' });
+      expect(send).toHaveBeenCalledOnce();
+    } else if (when === 'once the node has failed to send it again') {
+      send.mockRejectedValueOnce(new Error('out of order'));
+      expect(await sendAgain()).toEqual({ kind: 'failed', reason: expect.stringContaining('out of order') });
+      leave();
+    } else {
+      leave();
+      expect(await sendAgain()).toEqual({ kind: 'left' });
+    }
+    const approve = (by: string) => member.agent.decideRequesterJoinRequest(graph, address, asked.requestGeneration, 'approved', by);
+    for (const again of [false, true]) {
+      if (again) member = await restartNode(member, chain, saved);
+      // The time it was sent, and who may decide it, are those of the user's.
+      expect(await joinState(member.agent, graph, address)).toEqual(kind === 'withdrawn' ? { ...asked, origin: 'manual-retry' } : asked);
+      expect(await approve(other.agent.peerId)).toEqual({ kind: 'stale' });
+      if (kind === 'withdrawn') expect(await approve('curator')).toEqual({ kind });
+    }
+    // Nobody but the user sent it, or they want the graph again.
+    if (kind === 'withdrawn') member.agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
+    expect(await approve('curator')).toMatchObject({ kind: 'approved', subscription: { syncMode: 'always-on' } });
+  }, 90_000);
 
   it('never sends a request again for a graph whose name has no wallet, so the approval of the user\'s own counts as before', async () => {
     const chain = sharedChain();

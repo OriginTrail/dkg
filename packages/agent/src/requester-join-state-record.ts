@@ -14,7 +14,7 @@ export type RequesterJoinRequestStatus = 'pending' | 'approved' | 'rejected';
  * - `automatic`: the node did both, for a subscription (#2862). Its approval
  *   must not go beyond that subscription.
  * - `manual-retry`: the node sent a pending request of the user's again, for a
- *   subscription. The agent stays the user's choice, and the approval
+ *   subscription, or tried to. The agent stays the user's choice, and the approval
  *   subscribes the graph as the approval of theirs would, unless they have left
  *   it by then (`noteUserGraphChange`).
  */

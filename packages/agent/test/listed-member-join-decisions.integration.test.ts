@@ -657,10 +657,19 @@ describe('the requests of a join the node does by itself, and the decisions on t
       type: 'join-approved', contextGraphId: graph, agentAddress: address, requestGeneration: first.requestGeneration,
     }));
     let approval!: ReturnType<typeof approve>;
+    // The curator's node sends the approval again that was not taken. For the node's request, which is the same one over
+    // again, that is an approval once more, so it is held up until what is on record by then has been looked at.
+    const { promise: mayDecideAgain, resolve: decideAgain } = Promise.withResolvers<void>();
+    const decide = agent.decideRequesterJoinRequest.bind(agent);
+    const decided = vi.spyOn(agent, 'decideRequesterJoinRequest').mockImplementation(async (...args) => {
+      if (options === undefined && decided.mock.calls.length > 1) await mayDecideAgain;
+      return decide(...args);
+    });
     sent.mockClear();
     sent.mockImplementationOnce(async () => {
       fail(new Error('the disk is full'));
       if (options !== undefined) await approval;
+      else await vi.waitFor(() => expect(decided).toHaveBeenCalledTimes(2), { timeout: 20_000 });
       return { delivered: true, response: encoded({ ok: false, error: 'not now' }) };
     });
     if (when === 'anew while the approval is being stored') {
@@ -684,9 +693,14 @@ describe('the requests of a join the node does by itself, and the decisions on t
     expect(await asking).toEqual(options === undefined ? { kind: 'failed', reason: 'not now' }
       : { delivered: 0, errors: [expect.stringContaining('not now')], refusal: 'not now' });
     expect(sent).toHaveBeenCalledOnce();
+    // The first request is open as before, and its approval counts when it is sent again.
+    if (options === undefined) {
+      expect(await joinState(agent, graph, address)).toEqual(first);
+      expect(storing).toHaveBeenCalledOnce();
+      decideAgain();
+    }
     expect(await approval).toMatchObject({ delivered: true });
     if (options !== undefined) {
-      // The first request is open as before, and its approval counts when it is sent again.
       expect(await joinState(agent, graph, address)).toEqual(first);
       storing.mockRestore();
       expect(await approve()).toMatchObject({ delivered: true });
