@@ -126,32 +126,40 @@ export async function withoutOwnAssetRecords(
 
 /**
  * The own asset of this node that a confirmed version belongs to. None for an asset of another author, and none when its
- * record is up to date already: it names the root as published, and the asset does not count as shared. `orBySeal`: the
- * seal names the asset too, where the record does not name its UAL.
+ * record is up to date already: it names the root as published, and the asset does not count as shared.
  */
 export async function findOwnAsset(
-  store: TripleStore, { contextGraphId, ual, merkleRoot }: ConfirmedVersionRef, ownAuthors: () => Iterable<string | undefined>, orBySeal = false,
+  store: TripleStore, { contextGraphId, ual, merkleRoot }: ConfirmedVersionRef, ownAuthors: () => Iterable<string | undefined>,
 ): Promise<OwnAsset | undefined> {
   const authors = addressesOf(ownAuthors());
   // Most of what is confirmed here belongs to others, and that needs no look at the store.
   if (!authors.has(parseDeterministicKnowledgeAssetUal(ual).agentAddress.toLowerCase())) return undefined;
   const graph = contextGraphMetaUri(contextGraphId);
-  const byRecord = `?record <${RESERVED_UAL_PRED}> ${sparqlString(ual)}`;
-  const names = orBySeal ? `{ ${byRecord} } UNION { ?record <${ASSERTION_SEAL_PREDICATES.KA_UAL}> ${sparqlIri(ual)} }` : `${byRecord} .`;
   const result = await store.query(
-    `SELECT ?record ?state ?published WHERE { GRAPH ${sparqlIri(graph)} { ${names}
+    `SELECT ?record ?state ?published WHERE { GRAPH ${sparqlIri(graph)} { ?record <${RESERVED_UAL_PRED}> ${sparqlString(ual)} .
       OPTIONAL { ?record <${DKG}state> ?state } OPTIONAL { ?record <${VM_CURRENT_ASSERTION_PRED}> ?published } } }`,
     { priority: 'background', source: 'agent.ownAssetRecords.byUal' },
   );
   if (result.type !== 'bindings') throw new Error('Cannot read the record of the own asset');
   if (merkleRoot !== undefined && result.bindings.every(({ state, published }) =>
     published !== undefined && bareRoot(published) === bareRoot(merkleRoot) && state?.replace(/^"|"$/g, '') !== 'promoted')) return undefined;
-  const records = new Set(result.bindings.map(({ record }) => record ?? ''));
-  const assets = new Map([...records].flatMap(subject => {
+  const assets = assetsOfRecords(contextGraphId, result.bindings.map(({ record }) => record), authors);
+  return assets.length === 1 ? assets[0] : undefined;
+}
+
+/** Binds `?asset` to the record and the seal of an asset. Of another author's asset a node can have the seal only. */
+export const recordAndSealPattern = (contextGraphId: string, ual: string): string => `GRAPH ${sparqlIri(contextGraphMetaUri(contextGraphId))} {
+  { ?asset <${RESERVED_UAL_PRED}> ${sparqlString(ual)} } UNION { ?asset <${ASSERTION_SEAL_PREDICATES.KA_UAL}> ${sparqlIri(ual)} } }`;
+
+/** The assets of these authors that the records and seals belong to. */
+export function assetsOfRecords(contextGraphId: string, records: Iterable<string | undefined>, ofAuthors: Iterable<string>): OwnAsset[] {
+  const graph = contextGraphMetaUri(contextGraphId);
+  const authors = addressesOf(ofAuthors);
+  const assets = new Map([...new Set(records)].flatMap((subject = '') => {
     const rows = ownRows({ graph, subject }, authors);
     return rows?.asset ? [[rows.lifecycle.toLowerCase(), rows.asset] as const] : [];
   }));
-  return assets.size === 1 ? [...assets.values()][0] : undefined;
+  return [...assets.values()];
 }
 
 const addressesOf = (authors: Iterable<string | undefined>) => new Set([...authors].flatMap(author => author ? [author.toLowerCase()] : []));

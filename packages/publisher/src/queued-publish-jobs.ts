@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { TripleStore } from '@origintrail-official/dkg-storage';
-import { DEFAULT_CONTROL_GRAPH_URI, knowledgeAssetVmPublishLifecycleKey } from './async-lift-control-plane.js';
+import { CONTROL_STATUS, DEFAULT_CONTROL_GRAPH_URI, knowledgeAssetVmPublishLifecycleKey, literal } from './async-lift-control-plane.js';
 import { LiftJobPendingChainProofError } from './async-lift-publisher-types.js';
 import { hasAutomaticRecoveryExit, isHeldForChainProof } from './async-lift-retry-disposition.js';
 import { isFailedJob, isKnowledgeAssetVmPublishJobRequest } from './async-lift-publisher-utils.js';
@@ -20,6 +20,13 @@ export async function readPublishJobs(store: TripleStore, asset: PublishedName, 
 /** Has this job a transaction out whose fate the queue does not know? */
 const hasOpenTransaction = (job: PersistedLiftJob): boolean =>
   isFailedJob(job) ? isHeldForChainProof(job) : job.status === 'broadcast' || job.status === 'included';
+
+/**
+ * Binds `?job` to one job that can have such a transaction, whatever it publishes, for a read that asks for more at once.
+ * Most nodes have none, and then no job has to be looked for by the name of an asset.
+ */
+export const ANY_JOB_WITH_TRANSACTION = `{ SELECT ?job WHERE { GRAPH <${DEFAULT_CONTROL_GRAPH_URI}> {
+  VALUES ?status { ${['broadcast', 'included', 'failed'].map(literal).join(' ')} } ?job <${CONTROL_STATUS}> ?status . } } LIMIT 1 }`;
 
 /** The queued publishes of the asset that have such a transaction, with what they carry and when it was sent. */
 export async function readOpenQueuedTransactions(

@@ -132,8 +132,20 @@ describe('a share of a version that this node publishes', () => {
   }
   const timesOut = (publish: Promise<unknown>) => expect(publish).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash });
 
-  it('takes its place when nothing is open', async () => {
-    await expectCTaken(await nodeWithB());
+  /** The same node after a restart: nothing but the store is left. */
+  const restarted = (node: Node): Node => ({ ...node, agent: Object.assign(Object.create(Object.getPrototypeOf(node.agent)), node.agent, {
+    sharedMemoryHandler: undefined, writeLocks: new Map() }) as DKGAgent });
+
+  it('takes its place when nothing is open, which one read of the store says', async () => {
+    const node = await nodeWithB();
+    const asking = vi.spyOn(node.agent, 'isAnyPublishOpen');
+    await expectCTaken(node);
+    expect(await cArrives(node, { version: '2' })).toMatchObject(TAKEN);
+    expect(asking).toHaveBeenCalledTimes(2);
+
+    const query = vi.spyOn(store, 'query');
+    expect(await node.agent.isAnyPublishOpen(contextGraphId, node.sealed.kaUal)).toBe(false);
+    expect(query).toHaveBeenCalledOnce();
   });
 
   it('waits while the publish runs, and before its transaction is sent', async () => {
@@ -167,25 +179,20 @@ describe('a share of a version that this node publishes', () => {
     await expectBRecorded(node);
   });
 
-  it('waits also as the next version, when it comes from another publisher', async () => {
+  // `peer` is where B comes from.
+  it.each(['another', 'the same'])('waits also as the next version of %s publisher, also when the transaction is mined and not recorded yet', async (which) => {
     const node = await nodeWithB();
+    const next = { version: '2', from: which === 'another' ? 'peer-two' : 'peer' };
     await timesOut(node.publish());
-
-    expect(await cArrives(node, { version: '2' })).toMatchObject(WAITS);
-    expect(await shared(node)).toBe('"B"');
+    expect(await cArrives(node, next)).toMatchObject(WAITS);
 
     chain.mine(node.sealed);
+    expect(await cArrives(node, next)).toMatchObject(WAITS);
+    expect(await shared(node)).toBe('"B"');
+
     await settleUnconfirmedPublishes(node.agent);
     await expectBRecorded(node);
-    expect(await cArrives(node, { version: '2' })).toMatchObject(TAKEN);
-    expect(await shared(node)).toBe('"C"');
-  });
-
-  it('takes its place as the next version of the same publisher', async () => {
-    const node = await nodeWithB();
-    await timesOut(node.publish());
-
-    expect(await cArrives(node, { version: '2', from: 'peer' })).toMatchObject(TAKEN);
+    expect(await cArrives(node, next)).toMatchObject(TAKEN);
     expect(await shared(node)).toBe('"C"');
   });
 
@@ -200,13 +207,13 @@ describe('a share of a version that this node publishes', () => {
     await expectCTaken(node);
   });
 
-  it('waits when the store does not say whether a transaction is open', async () => {
+  it.each([
+    ['fails', async (): Promise<never> => { throw new Error('no answer'); }],
+    ['gives no list', async () => ({ type: 'boolean', value: false }) as const],
+  ])('waits when the read of what is open %s', async (_what, answer) => {
     const node = await nodeWithB();
     const query = store.query.bind(store);
-    const failing = vi.spyOn(store, 'query').mockImplementation(async (text, options) => {
-      if (text.includes(RECORDS)) throw new Error('no answer');
-      return query(text, options);
-    });
+    const failing = vi.spyOn(store, 'query').mockImplementation(async (text, options) => text.includes(RECORDS) ? answer() : query(text, options));
     await expectCWaits(node);
     failing.mockRestore();
     await expectCTaken(node);
@@ -248,6 +255,35 @@ describe('a share of a version that this node publishes', () => {
         },
       } as never);
       await expectBRecorded(node);
+    });
+
+    it('waits right after a start for the transaction of a job from before that', async () => {
+      const { node } = await sentJob();
+      await expectCWaits(restarted(node));
+    });
+
+    it('waits when the read of the jobs fails', async () => {
+      const { node } = await sentJob();
+      const query = store.query.bind(store);
+      vi.spyOn(store, 'query').mockImplementation(async (text, options) => {
+        if (options?.source === 'publisher.newContent.queuedJobs') throw new Error('no answer');
+        return query(text, options);
+      });
+      await expectCWaits(node);
+    });
+
+    it('takes its place while the job has sent nothing', async () => {
+      const node = await nodeWithB();
+      const queue = new TripleStoreAsyncLiftPublisher(store);
+      await queue.enqueueKnowledgeAssetVmPublish(await node.agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name));
+      await expectCTaken(node);
+    });
+
+    it('holds back that asset only', async () => {
+      const { node } = await sentJob();
+      const ual = node.sealed.kaUal;
+      expect(await node.agent.isAnyPublishOpen(contextGraphId, ual)).toBe(true);
+      expect(await node.agent.isAnyPublishOpen(contextGraphId, ual.replace(/\d+$/, '99'))).toBe(false);
     });
 
     it('waits for the transaction when only the seal says which asset the job is for', async () => {
@@ -334,17 +370,11 @@ describe('a share of a version that this node publishes', () => {
       await store.delete(lifecycle.filter(({ predicate }) => !/\/(swmShareComplete|kaId|assertionName)$/.test(predicate)));
       return node;
     }
-    /** The same node after a restart: nothing but the store is left. */
-    async function restarted(node: Node): Promise<Node> {
-      return { ...node, agent: Object.assign(Object.create(Object.getPrototypeOf(node.agent)), node.agent, {
-        sharedMemoryHandler: undefined, writeLocks: new Map() }) as DKGAgent };
-    }
-
     it('waits after the publish has ended without a result, also over a restart, until B is recorded from the chain', async () => {
       const node = await curatorWithB();
       await timesOut(node.publish());
       await expectCWaits(node);
-      const again = await restarted(node);
+      const again = restarted(node);
       await expectCWaits(again);
 
       chain.mine(node.sealed);
@@ -358,7 +388,7 @@ describe('a share of a version that this node publishes', () => {
     it('takes its place after a restart once the chain has refused the transaction', async () => {
       const node = await curatorWithB();
       await timesOut(node.publish());
-      const again = await restarted(node);
+      const again = restarted(node);
       await expectCWaits(again);
 
       chain.answer = { status: 'reverted' };

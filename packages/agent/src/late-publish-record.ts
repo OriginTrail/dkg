@@ -202,11 +202,11 @@ export async function isPublishOpen(agent: DKGAgent, kaUal: string, exceptTxHash
   return isRunning || sent.some(({ txHash, signedAtMs }) => txHash !== exceptTxHash && Date.now() - signedAtMs < HOLD_BACK_PENDING_MS);
 }
 
-/** Whether a share of the asset has to wait: `sent` without the transactions that nothing is to be expected of any more. */
-export async function isTransactionAwaited(agent: DKGAgent, kaUal: string): Promise<boolean> {
-  const { isRunning, sent } = await readOtherPublishes(agent, kaUal);
-  return isRunning || sent.some((record) => !runtimeOf(agent).unknown.has(record.txHash) && !holdsNobodyBack(record));
-}
+export const isPublishRunning = (agent: DKGAgent, kaUal: string): boolean => runtimeOf(agent).running.has(kaUal);
+
+/** Whether a share of the asset has to wait for this transaction: not when nothing is to be expected of it any more. */
+export const isTransactionAwaited = (agent: DKGAgent, record: UnconfirmedPublish): boolean =>
+  !runtimeOf(agent).unknown.has(record.txHash) && !holdsNobodyBack(record);
 
 /** Ask the chain about such a transaction, and record what is confirmed: does new content still have to wait for it? Never throws. */
 export async function holdsBackNewContent(agent: DKGAgent, record: UnconfirmedPublish, onlyWithoutResult = false): Promise<boolean> {

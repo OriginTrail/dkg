@@ -54,17 +54,22 @@ export async function forgetTransaction(store: Store, txHash: string): Promise<v
   await deleteByPatternWithoutCount(store, { graph: GRAPH, subject: subjectOf(txHash) });
 }
 
+/** Binds `?record` to each kept transaction, of one asset or of all. */
+export const recordsPattern = (kaUal?: string): string =>
+  `GRAPH <${GRAPH}> { ?tx <${RECORD}>|<${DIRECT_RECORD}>|<${CHAIN_RECORDED}> ?record ; <${UAL}> ${kaUal ? `"${kaUal}"` : '?ual'} }`;
+
+export const recordOf = (binding: string): UnconfirmedPublish =>
+  JSON.parse(Buffer.from(binding.split('"')[1]!, 'base64url').toString('utf8')) as UnconfirmedPublish;
+
+export const recordsInMemory = (store: object, kaUal?: string): UnconfirmedPublish[] =>
+  [...inMemory.get(store)?.values() ?? []].filter(({ request }) => kaUal === undefined || request.kaUal === kaUal);
+
 /** Newest first. */
 export async function readRecords(store: Store, kaUal?: string): Promise<UnconfirmedPublish[]> {
-  const found = await store.query(
-    `SELECT ?record WHERE { GRAPH <${GRAPH}> { ?tx <${RECORD}>|<${DIRECT_RECORD}>|<${CHAIN_RECORDED}> ?record ; <${UAL}> ${kaUal ? `"${kaUal}"` : '?ual'} } }`,
-    { source: 'agent.latePublish.records' },
-  );
-  const stored = found.type !== 'bindings' ? [] : found.bindings
-    .map((row) => JSON.parse(Buffer.from(row['record']!.split('"')[1]!, 'base64url').toString('utf8')) as UnconfirmedPublish);
+  const found = await store.query(`SELECT ?record WHERE { ${recordsPattern(kaUal)} }`, { source: 'agent.latePublish.records' });
+  const stored = found.type !== 'bindings' ? [] : found.bindings.map((row) => recordOf(row['record']!));
   // One can be in both when the store took it although it gave an error.
-  const others = [...inMemory.get(store)?.values() ?? []].filter(({ txHash, request }) =>
-    (kaUal === undefined || request.kaUal === kaUal) && !stored.some((record) => record.txHash === txHash));
+  const others = recordsInMemory(store, kaUal).filter(({ txHash }) => !stored.some((record) => record.txHash === txHash));
   return [...stored, ...others].sort((a, b) => b.signedAtMs - a.signedAtMs);
 }
 
