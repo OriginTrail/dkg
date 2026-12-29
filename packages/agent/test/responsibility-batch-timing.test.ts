@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/** The line about one scheduled batch of catalog responsibilities. */
+/**
+ * The line about one scheduled batch of catalog responsibilities. That a node
+ * writes it for its batches is shown in `catchup-lane-lease-kept.test.ts`.
+ */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ResponsibilityBatchTiming } from '../src/internal/responsibility-batch-timing.js';

@@ -6,6 +6,9 @@
  * of selections. The lease of the catch-up that then runs stays valid through
  * the batch, the refresh of the authority and the job's own last selection.
  *
+ * That a job makes this selection is shown in the CLI's
+ * `context-graph-catchup-lane-activation.test.ts`; here the test makes it.
+ *
  * These run the production selection, batch, authority refresh and lease of a
  * started agent. Stand-ins: the chain's answer that the name is not
  * registered, and the settings of the owner, signed here.

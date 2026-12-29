@@ -117,6 +117,8 @@ interface NodeOptions {
   readonly dialMs?: number;
   /** The settings cannot be stored. */
   readonly storeFails?: true;
+  /** How long the read of the agent registry takes. */
+  readonly registryMs?: number;
 }
 
 async function subscribingNode(options: NodeOptions) {
@@ -202,6 +204,11 @@ async function subscribingNode(options: NodeOptions) {
     },
   }) as DKGAgent;
   Object.defineProperty(agent, 'rfc64PublicCatalogServiceV1', { value: service });
+  const readRegistry = agent.discovery.findCurrentAgentPeerIds.bind(agent.discovery);
+  vi.spyOn(agent.discovery, 'findCurrentAgentPeerIds').mockImplementation(async (...args) => {
+    if (options.registryMs !== undefined) await wait(options.registryMs);
+    return readRegistry(...args);
+  });
 
   /** Runs the fetch while time passes in steps of 50 ms. */
   const run = async (connectToOwner: boolean, signal?: AbortSignal) => {
@@ -333,6 +340,45 @@ describe('the search for the settings of a public graph that is not registered o
     expect((await node.backgroundRead()).outcome).toBe('not-found');
     expect(node.dialled).toEqual([]);
     expect(node.askedOnce().sort()).toEqual([...cores].sort());
+  });
+
+  it('takes the answer of a connected Core without waiting for a slow agent registry', async () => {
+    const node = await subscribingNode({
+      connected: all(cores, holder()), reachable: { [ownerNode]: holder() }, registry: [ownerEntry(ownerNode)], registryMs: 30_000,
+    });
+
+    const { outcome, ms } = await node.subscribe();
+    expect(outcome).toBe('fetched');
+    expect(ms).toBeLessThan(1_000);
+    expect(node.stored).toEqual([seed]);
+    expect(node.dialled).toEqual([]);
+  });
+
+  it.each([
+    { name: 'a connected node of the owner', connected: true, dials: 0 },
+    { name: 'a node of the owner that is not connected', connected: false, dials: 1 },
+  ])('asks $name once a slow agent registry has answered, beside the round', async ({ connected, dials }) => {
+    const node = await subscribingNode({
+      connected: { ...all(cores, silent), ...all(edges, silent), ...(connected ? { [ownerNode]: holder() } : {}) },
+      reachable: { [ownerNode]: holder() }, registry: [ownerEntry(ownerNode)], registryMs: 3_000,
+    });
+
+    const { outcome, ms } = await node.subscribe();
+    expect(outcome).toBe('fetched');
+    expect(node.firstAsked(cores[0]!)).toBeLessThan(1_000);
+    expect(node.firstAsked(ownerNode)).toBeGreaterThanOrEqual(3_000);
+    expect(ms).toBeLessThan(4_500);
+    expect(node.attempts.filter(({ peerId }) => peerId === ownerNode)).toHaveLength(1);
+    expect(node.dialled).toHaveLength(dials);
+  });
+
+  it('ends with the caller while the agent registry has not answered', async () => {
+    const node = await subscribingNode({ connected: all(cores, silent), registry: [ownerEntry(ownerNode)], registryMs: 60_000 });
+    const caller = new AbortController();
+    setTimeout(() => caller.abort(new Error('the caller left')), 2_000);
+
+    await expect(node.subscribe(caller.signal)).rejects.toThrow('the caller left');
+    expect(node.firstAsked(cores[0]!)).toBeLessThan(1_000);
   });
 
   it('takes settings only with the owner\'s signature, also from the node listed for the owner', async () => {
