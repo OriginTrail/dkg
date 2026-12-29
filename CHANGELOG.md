@@ -32,6 +32,9 @@ All notable changes to the DKG V10 node are documented here. The format is based
   limit, when a call's body is too large.
 - When an asset is shared again before it is published, every node keeps the later
   share, in whichever order the two arrive. (#2964)
+- Once an asset is published, its shared memory stays clear: a late share or a
+  sync from another node no longer brings the published version, or an older one,
+  back. A change that you share next appears as before.
 
 ### Fixed
 
