@@ -90,8 +90,9 @@ so retained files cannot starve later candidates. This cursor is process-local;
 a restarted store begins with the oldest files again. The bound covers candidate
 reference checks; the existing filesystem directory/stat scan is unchanged.
 A write that would reach into the hard reserve does not stop at this limit: it
-is refused only after every candidate was looked at, and for the next ten
-seconds such writes are refused without looking again.
+looks for files that can go for up to 20 seconds. If it is refused before every
+candidate was looked at, the next such write goes on from there. Once all were
+looked at, such writes are refused for ten seconds without looking again.
 After the bounded pass, write admission still reads free space again and only
 accepts a write that fits above the hard reserve.
 

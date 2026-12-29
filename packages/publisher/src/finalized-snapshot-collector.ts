@@ -1,6 +1,7 @@
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
+import type { SnapshotReserveRound } from './workspace-snapshot-gc-config.js';
 import { snapshotHash, checkSnapshotReferenceWithDeadline, type DirectorySnapshotLifecycleGate } from './workspace-snapshot-lifecycle.js';
 
 export const SNAPSHOT_RETIREMENT_PATTERN = /^([a-f0-9]{64})\.retired$/i;
@@ -27,8 +28,8 @@ export interface FinalizedCollectionOptions {
    */
   readonly pressure?: {
     readonly bytesNeeded: number;
-    /** Asked at the limit of a pass, whether it goes on with the next records. Without it the pass ends there. */
-    readonly goOn?: () => Promise<boolean>;
+    /** Without it the collection ends at the limit of a pass. */
+    readonly round?: SnapshotReserveRound;
   };
 }
 
@@ -128,22 +129,26 @@ export class FinalizedSnapshotCollector {
     // Rotate past retained/error candidates so one busy hash cannot starve the queue.
     const ordered = [...candidates.filter(f => compareHashes(f.hash, this.retirementCursor) > 0),
       ...candidates.filter(f => compareHashes(f.hash, this.retirementCursor) <= 0)];
-    let deadline = Date.now() + COLLECTION_TIME_BUDGET_MS;
+    const { bytesNeeded = 0, round } = options.pressure ?? {};
+    const passEndsAt = () => Math.min(Date.now() + COLLECTION_TIME_BUDGET_MS, round?.endsAtMs ?? Infinity);
+    let deadline = passEndsAt();
     let examined = 0;
     let previous: CandidateOutcome | undefined;
     for (const candidate of ordered) {
+      if (round?.lookedAt.has(candidate.path)) continue;
       if (!mayExamineNext({
         examined, previous, timeLeft: Date.now() < deadline, bytesReclaimed: result.bytes, pressure: options.pressure,
       })) {
-        const { bytesNeeded = 0, goOn } = options.pressure ?? {};
         const unanswered = previous?.kind === 'failed' && previous.unanswered;
-        if (result.bytes >= bytesNeeded || unanswered || !await goOn?.()) { this.lookedAtAll = false; break; }
+        if (result.bytes >= bytesNeeded || unanswered || !await round?.goOn()) { this.lookedAtAll = false; break; }
         examined = 0;
-        deadline = Date.now() + COLLECTION_TIME_BUDGET_MS;
+        deadline = passEndsAt();
       }
       examined += 1;
+      if (round) round.started = true;
       this.retirementCursor = candidate.hash;
       previous = await this.collectCandidate(candidate, options);
+      if (previous.kind !== 'busy' && !(previous.kind === 'failed' && previous.unanswered)) round?.lookedAt.add(candidate.path);
       result.deleted += previous.deleted;
       result.bytes += previous.bytes;
       if (previous.kind === 'retained' && previous.referenced) result.referenced += 1;

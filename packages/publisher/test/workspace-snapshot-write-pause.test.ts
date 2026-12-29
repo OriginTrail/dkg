@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FileWorkspacePublicSnapshotStore, workspacePublicQuadsDigest } from '../src/workspace-snapshot-store.js';
-import { SNAPSHOT_GC_WRITE_PAUSE_AT_LIMIT_MS, SNAPSHOT_GC_WRITE_PAUSE_MS } from '../src/workspace-snapshot-gc-config.js';
+import { SNAPSHOT_GC_RESERVE_ROUND_MS, SNAPSHOT_GC_WRITE_PAUSE_AT_LIMIT_MS, SNAPSHOT_GC_WRITE_PAUSE_MS } from '../src/workspace-snapshot-gc-config.js';
 import { makeQuads, snapshotPath } from './_helpers/workspace-snapshot-store.js';
 
 const reads = vi.hoisted(() => ({ directories: 0, files: 0 }));
@@ -45,21 +45,23 @@ async function shortOfSpace(options: { isSnapshotReferenced?: (ref: string) => P
  * `used` old snapshots that are in use, and after them one that can go and stands for 4 GiB.
  * They are written with room on the disk.
  */
-async function behindUsed(used: number) {
+async function behindUsed(used: number, gc?: { finalizedCleanupEnabled: boolean }) {
   let spare = { digest: '', path: '' };
   const inUse = vi.fn(async (ref: string) => ref !== spare.digest);
-  const f = await shortOfSpace({ isSnapshotReferenced: inUse });
+  const f = await shortOfSpace({ isSnapshotReferenced: inUse, gc });
   f.at.free = 100 * GIB;
-  for (let i = 0; i <= used; i += 1) { spare = await f.write(); await utimes(spare.path, i + 1, i + 1); }
+  const old: string[] = [];
+  for (let i = 0; i <= used; i += 1) { spare = await f.write(); old.push(spare.digest); await utimes(spare.path, i + 1, i + 1); }
   const isThere = () => existsSync(spare.path);
   const { at } = f;
   let free = 10 * GIB;
   Object.defineProperty(at, 'free', { get: () => free + (isThere() ? 0 : 4 * GIB), set: (bytes: number) => { free = bytes; } });
-  return { ...f, inUse, isThere };
+  return { ...f, inUse, isThere, old };
 }
 const answerOf = (write: Promise<unknown>) => write.then(() => 'taken', (error: { code?: string }) => error.code);
 
 afterEach(async () => {
+  vi.useRealTimers();
   for (const { directory } of opened.splice(0)) await rm(directory, { recursive: true, force: true });
 });
 
@@ -204,5 +206,63 @@ describe('writes on a disk that is short of space', () => {
       expect(await answerOf(write())).toBe('taken');
     } finally { release(); }
     expect(await large).toBe('SNAPSHOT_STORAGE_CAPACITY');
+  });
+
+  describe('at the reserve, when each question to the store takes a second', () => {
+    /** Writes until one is taken. The clock moves only while the store is asked. */
+    async function untilTaken(f: Awaited<ReturnType<typeof behindUsed>>, questionMs: number) {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      const asked: string[] = [];
+      const check = f.inUse.getMockImplementation()!;
+      f.inUse.mockImplementation(async (ref) => { asked.push(ref); vi.setSystemTime(Date.now() + questionMs); return check(ref); });
+      f.at.free = 5 * GIB;
+      const writes: { answer: unknown; ms: number; asked: number }[] = [];
+      do {
+        const start = Date.now();
+        const before = asked.length;
+        const answer = await answerOf(f.write());
+        writes.push({ answer, ms: Date.now() - start, asked: asked.length - before });
+      } while (writes.at(-1)!.answer !== 'taken' && writes.length < 10);
+      return { writes, asked };
+    }
+    const refused = { answer: 'SNAPSHOT_STORAGE_CAPACITY', ms: SNAPSHOT_GC_RESERVE_ROUND_MS, asked: 20 };
+
+    it('a write is refused after 20 seconds and the next ones go on from there', async () => {
+      const f = await behindUsed(50);
+      const { writes, asked } = await untilTaken(f, 1_000);
+      expect(writes.slice(0, 2)).toEqual([refused, refused]);
+      expect(writes).toHaveLength(3);
+      expect(writes[2]!.answer).toBe('taken');
+      expect(asked.slice(0, 51)).toEqual(f.old);
+    });
+
+    it('published files and others share the 20 seconds, and all are asked about once before one is again', async () => {
+      const f = await behindUsed(50, { finalizedCleanupEnabled: true });
+      await f.store.lifecycle.markPublished(f.old.slice(0, 25));
+      const { writes, asked } = await untilTaken(f, 1_000);
+      expect(writes.slice(0, 2)).toEqual([refused, refused]);
+      expect(writes).toHaveLength(3);
+      expect(writes[2]!.answer).toBe('taken');
+      expect(new Set(asked.slice(0, 25))).toEqual(new Set(f.old.slice(0, 25)));
+      expect(asked.slice(25, 51)).toEqual(f.old.slice(25));
+    });
+
+    it('writes that wait together are refused together', async () => {
+      const f = await behindUsed(50);
+      vi.useFakeTimers({ toFake: ['Date'] });
+      f.inUse.mockImplementation(async () => { vi.setSystemTime(Date.now() + 1_000); return true; });
+      f.at.free = 5 * GIB;
+      f.inUse.mockClear();
+      expect(await Promise.all([answerOf(f.write()), answerOf(f.write()), answerOf(f.write())]))
+        .toEqual(Array(3).fill('SNAPSHOT_STORAGE_CAPACITY'));
+      expect(f.inUse).toHaveBeenCalledTimes(20);
+    });
+
+    it('with quick answers the first write gets through', async () => {
+      const f = await behindUsed(50);
+      const { writes, asked } = await untilTaken(f, 10);
+      expect(writes).toEqual([{ answer: 'taken', ms: 510, asked: 51 }]);
+      expect(asked).toEqual(f.old);
+    });
   });
 });

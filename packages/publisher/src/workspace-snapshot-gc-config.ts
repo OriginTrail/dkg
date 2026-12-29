@@ -136,6 +136,22 @@ function snapshotGcInteger(
 export const SNAPSHOT_GC_WRITE_PAUSE_MS = 10_000;
 /** The same after a pass that did not get to every file: the next one goes on with the others. */
 export const SNAPSHOT_GC_WRITE_PAUSE_AT_LIMIT_MS = 2_000;
+/** The longest a write that does not fit above the hard reserve looks for files that can go. */
+export const SNAPSHOT_GC_RESERVE_ROUND_MS = 20_000;
+
+/** How a collection for a write at the hard reserve goes past the limits of one pass. */
+export interface SnapshotReserveRound {
+  /** Asked at the limit of a pass, whether it goes on: the write still does not fit, and there is time left. */
+  readonly goOn: () => Promise<boolean>;
+  readonly endsAtMs: number;
+  /** It looked at one file at least, however long it took to list them. */
+  started: boolean;
+  /**
+   * Paths that were looked at, by this round or by one before it that ran out of time. They are
+   * left out until every other file was looked at too.
+   */
+  readonly lookedAt: Set<string>;
+}
 
 /**
  * When a write starts a collection. A pass reads the whole snapshot directory. While the disk is

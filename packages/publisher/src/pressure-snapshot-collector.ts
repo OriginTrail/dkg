@@ -1,4 +1,5 @@
 import { unlink } from 'node:fs/promises';
+import type { SnapshotReserveRound } from './workspace-snapshot-gc-config.js';
 import { checkSnapshotReferenceWithDeadline, type DirectorySnapshotLifecycleGate } from './workspace-snapshot-lifecycle.js';
 
 const REFERENCE_PASS_MS = 5_000;
@@ -27,8 +28,8 @@ export class PressureSnapshotCollector {
     private readonly options: PressureCollectorOptions,
   ) {}
 
-  /** `goOn`: asked at the limit of a pass, whether it goes on with the next files. Without it the pass ends there. */
-  async collect(candidates: readonly PressureCandidate[], bytesNeeded: number, goOn?: () => Promise<boolean>): Promise<{
+  /** Without `round` it ends at the limit of a pass. */
+  async collect(candidates: readonly PressureCandidate[], bytesNeeded: number, round?: SnapshotReserveRound): Promise<{
     deleted: number; bytes: number; referenced: number; busy: number; failed: number; derivedStateFailed: boolean; lookedAtAll: boolean;
   }> {
     const effects = { deleted: 0, bytes: 0, referenced: 0, busy: 0, failed: 0 };
@@ -37,21 +38,26 @@ export class PressureSnapshotCollector {
     const cursor = this.cursor;
     const resume = cursor ? sorted.findIndex(file => compareAge(file, cursor) > 0) : 0;
     const ordered = resume > 0 ? [...sorted.slice(resume), ...sorted.slice(0, resume)] : sorted;
-    let deadline = Date.now() + REFERENCE_PASS_MS;
+    const passEndsAt = () => Math.min(Date.now() + REFERENCE_PASS_MS, round?.endsAtMs ?? Infinity);
+    let deadline = passEndsAt();
     let examined = 0;
     let lookedAtAll = true;
     for (const file of ordered) {
       if (effects.bytes >= bytesNeeded) { lookedAtAll = false; break; }
       if (this.options.isSnapshotReferenced) {
+        if (round?.lookedAt.has(file.path)) continue;
         if (examined >= REFERENCE_PASS_CANDIDATES || Date.now() >= deadline) {
-          if (!await goOn?.()) { lookedAtAll = false; break; }
+          if (!await round?.goOn()) { lookedAtAll = false; break; }
           examined = 0;
-          deadline = Date.now() + REFERENCE_PASS_MS;
+          deadline = passEndsAt();
         }
         examined += 1;
+        if (round) round.started = true;
         this.cursor = { mtimeMs: file.mtimeMs, path: file.path };
       }
       const outcome = await this.examine(file);
+      // One in use by a reader or without an answer is looked at again.
+      if (outcome.kind !== 'busy' && outcome.kind !== 'reference-failed') round?.lookedAt.add(file.path);
       if (outcome.kind === 'busy') effects.busy += 1;
       else if (outcome.kind === 'referenced') effects.referenced += 1;
       else if (outcome.kind === 'reference-failed' || outcome.kind === 'delete-failed') {
