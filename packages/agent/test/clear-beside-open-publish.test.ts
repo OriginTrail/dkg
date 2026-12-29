@@ -216,6 +216,22 @@ describe('a clear of the shares of a graph', () => {
       expect(await isShared(c)).toBe(false);
     });
 
+    it('waits also after 7 days for a publish whose shared copy is still here, when it could only not be recorded for a moment', async () => {
+      await timesOut(publish('A'));
+      const later = Date.now() + 8 * 24 * 60 * MINUTE;
+      vi.spyOn(Date, 'now').mockImplementation(() => later);
+      chain.mine(a);
+      const noAnswer = vi.spyOn(chain, 'getKAContextGraphId').mockRejectedValue(new Error('no answer'));
+      await settleUnconfirmedPublishes(agent);
+      expect(noAnswer).toHaveBeenCalled();
+      expect(await publish('B', true)).toMatchObject({ status: 'confirmed', sharedMemoryClearError: OPEN });
+      expect(await isShared(a)).toBe(true);
+      chain.mine(a);
+      // An old one is not looked at in every turn.
+      for (let turn = 0; turn < 12; turn++) await settleUnconfirmedPublishes(agent);
+      await expectARecordedOnceMined();
+    });
+
     it('waits for however long while the transaction is only not mined yet', async () => {
       await timesOut(publish('A'));
       const later = Date.now() + 8 * 24 * 60 * MINUTE;

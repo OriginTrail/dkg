@@ -597,6 +597,18 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
       expect(await records()).toEqual([]);
     });
 
+    it('keeps its shared copy when the shares of its graph are cleared right after a start 8 days later', async () => {
+      const { first, second } = await timedOutDirectUpdate();
+      later(8 * 24 * 60 * MINUTE);
+      const node = await startNode();
+      expect(await clearSharesOfGraph(node.agent, node.publisher, { contextGraphId }, 'did:dkg:mock:31337/other/1', createOperationContext('publishFromSWM')))
+        .toEqual({ sharedMemoryClearError: expect.stringContaining('is still open') });
+      chain.mine(second);
+      await settleUnconfirmedPublishes(node.agent);
+      expect(await published({ first })).toEqual(holds('2', 'direct'));
+      expect(await records()).toEqual([]);
+    });
+
     it('is not sent again by a repeat: that waits, then gets its result, also once more after the timer recorded it', async () => {
       const { second, ...node } = await timedOutDirectUpdate();
       chain.answers.set(hashOf(1), { status: 'pending-mempool' });

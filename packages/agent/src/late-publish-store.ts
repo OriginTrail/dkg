@@ -79,16 +79,6 @@ export async function readRecords(store: Store, kaUal?: string): Promise<Unconfi
   return [...stored, ...others].sort((a, b) => b.signedAtMs - a.signedAtMs);
 }
 
-/** By store: mined transactions that this node could not record when it last tried, as when it no longer has their content. */
-const minedWithoutContent = new WeakMap<object, Set<string>>();
-
-export function noteMinedWithoutContent(store: object, txHash: string, isSo: boolean): void {
-  const noted = minedWithoutContent.get(store) ?? new Set<string>();
-  minedWithoutContent.set(store, noted);
-  noted[isSo ? 'add' : 'delete'](txHash);
-}
-export const isMinedWithoutContent = (store: object, txHash: string): boolean => minedWithoutContent.get(store)?.has(txHash) === true;
-
 /** Whether a transaction of the asset is kept because its fate is not settled yet. Reads only, also under the asset's lock. */
 export async function hasUnconfirmedPublish(store: Store, kaUal: string): Promise<boolean> {
   return (await readRecords(store, kaUal)).length > 0;

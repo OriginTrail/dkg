@@ -34,7 +34,7 @@ import type { DKGAgent } from './dkg-agent.js';
 import { WALLET_ID_WITHOUT_JOB, clearSharedCopyAfterConfirmedUpdate } from './queued-publish-finalization.js';
 import { isSameCall, materializeDirectUpdate, signerOf, type DirectUpdateRequest } from './late-direct-update.js';
 import { isChainRecorded, recordFromChain, type ChainRecordedRequest } from './late-chain-recorded-publish.js';
-import { bareRoot, dropFromMemory, forgetTransaction, hasUnconfirmedPublish, keepTransaction, keepTransactionInMemory, noteMinedWithoutContent, readRecords, type ShareGraph, type UnconfirmedPublish } from './late-publish-store.js';
+import { bareRoot, dropFromMemory, forgetTransaction, hasUnconfirmedPublish, keepTransaction, keepTransactionInMemory, readRecords, type ShareGraph, type UnconfirmedPublish } from './late-publish-store.js';
 import type { FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { succeedsWithin } from './internal/succeeds-within.js';
 
@@ -208,9 +208,12 @@ export async function isPublishOpen(agent: DKGAgent, kaUal: string, exceptTxHash
 export const runningPublishes = (agent: DKGAgent): Runtime['running'] => runtimeOf(agent).running;
 export const isPublishRunning = (agent: DKGAgent, kaUal: string): boolean => runningPublishes(agent).has(kaUal);
 
+/** No endpoint knew this transaction when it was last asked about. */
+export const isUnknownTransaction = (agent: DKGAgent, { txHash }: UnconfirmedPublish): boolean => runtimeOf(agent).unknown.has(txHash);
+
 /** Whether a share of the asset has to wait for this transaction: not when nothing is to be expected of it any more. */
 export const isTransactionAwaited = (agent: DKGAgent, record: UnconfirmedPublish): boolean =>
-  !runtimeOf(agent).unknown.has(record.txHash) && !holdsNobodyBack(record);
+  !isUnknownTransaction(agent, record) && !holdsNobodyBack(record);
 
 /** Ask the chain about such a transaction, and record what is confirmed: does new content still have to wait for it? Never throws. */
 export async function holdsBackNewContent(agent: DKGAgent, record: UnconfirmedPublish, onlyWithoutResult = false): Promise<boolean> {
@@ -545,7 +548,6 @@ async function settle(agent: DKGAgent, record: UnconfirmedPublish, signal?: Abor
   const isAwaited = settlement.state === 'pending' ? settlement.retryAtMs > Date.now() : settlement.state !== 'gone';
   const isUnknown = settlement.state === 'gone' && Date.now() - record.signedAtMs >= HOLD_BACK_PENDING_MS;
   runtimeOf(agent).unknown[isUnknown ? 'add' : 'delete'](record.txHash);
-  noteMinedWithoutContent(agent.store, record.txHash, settlement.state === 'confirmed-only');
   if (!isAwaited) await agent.recordVersionConfirmed({ ...record.request, ual: record.request.kaUal! }, record.txHash);
   return settlement;
 }
