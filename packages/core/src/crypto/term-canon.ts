@@ -439,9 +439,8 @@ function canonGYearMonth(lex: string): string {
   return `${fmtYear(y)}-${pad2(Number(mm))}`;
 }
 
-// gMonthDay day bounds. oxigraph 0.5.5 validates --MM-DD against a NON-leap
-// reference year, so --02-29 is rejected (kept verbatim) — February's max is 28
-// here, unlike a real leap date which needs the year context of xsd:date.
+// gMonthDay day bounds. February's max is 28 here, unlike a real leap date, which
+// needs the year context of xsd:date: --02-29 is handled on its own below.
 const MONTH_MAX_DAY = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 // OT-RFC-57: gMonthDay / gMonth / gDay have no year/date context to convert a
 // timezone into UTC. We therefore fold ONLY a UTC-equivalent zone (Z / +00:00 /
@@ -458,6 +457,11 @@ function bareGregorian(lex: string, re: RegExp, validate: (m: RegExpExecArray) =
   return offsetMin === 0 ? body : lex; // fold UTC-equivalent zone only; else verbatim
 }
 function canonGMonthDay(lex: string): string {
+  // Oxigraph's versions differ on --02-29: up to 0.5.13 it stays as written, and from
+  // 0.5.14 on it is a valid day whose UTC-equivalent zone is written as Z. So
+  // +00:00 and -00:00 become Z here. The Z is not dropped as for the other days:
+  // --02-29 and --02-29Z keep the leaves they have always had.
+  if (/^--02-29[+-]00:00$/.test(lex)) return '--02-29Z';
   return bareGregorian(lex, /^--(\d{2})-(\d{2})$/, (m) => {
     const moN = +m[1];
     const ddN = +m[2];
