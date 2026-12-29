@@ -14,7 +14,7 @@ import { MINUTE, RECORDS, contextGraphId, latePublishFixture, name, replacedBy, 
 describe('a version that another node publishes while this node waits for its own transaction', () => {
   const late = latePublishFixture();
   const {
-    later, records, META, ownSettings, reopen, edit, reconcile, expectNextPublishIsUpdate, sharedAsset, timedOutPublish, expectRecorded,
+    later, records, META, ownSettings, reopen, edit, reconcile, expectNextPublishIsUpdate, sharedAsset, startNode, timedOutPublish, expectRecorded,
   } = late;
   let { store, chain } = late;
   beforeEach(() => { ({ store, chain } = late); });
@@ -165,6 +165,59 @@ describe('a version that another node publishes while this node waits for its ow
     await settleUnconfirmedPublishes(node.agent);
     await expectRecorded(node, sealed);
     expect(await ownSettings(sealed.kaUal)).toEqual({ accessPolicy: 'public', publisherPeerId: 'peer', allowedPeers: [] });
+  });
+
+  /** What the private part of the asset says now. Another value than "hidden" is that of other content. */
+  const setPrivatePart = (value: string) => store.update!(
+    `DELETE { GRAPH ?g { ?s <urn:secret> ?o } } INSERT { GRAPH ?g { ?s <urn:secret> "${value}" } } WHERE { GRAPH ?g { ?s <urn:secret> ?o } }`);
+
+  it.each([
+    ['', false], [', also when the node has restarted since', true],
+  ])('is not recorded by a sync while the private part of its confirmed transaction is missing, however long ago that was%s', async (_when, isRestarted) => {
+    const { sealed, ...first } = await timedOutPublish();
+    await setPrivatePart('other');
+    chain.confirm(sealed);
+    later(16 * MINUTE);
+    const node = isRestarted ? await startNode() : first;
+    if (!isRestarted) await settleUnconfirmedPublishes(node.agent);
+    // The sync brings the public part. Had it recorded the version, the timer would no longer look for the private one.
+    await reconcile(node, sealed);
+    for (const turn of ['the next one', 'another one']) {
+      await settleUnconfirmedPublishes(node.agent);
+      await node.agent.recordVersionConfirmed({ contextGraphId, ual: sealed.kaUal });
+      expect(await node.history(), turn).toMatchObject({ state: 'promoted' });
+      expect(await node.history(), turn).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
+      expect(await records(), turn).toHaveLength(1);
+    }
+    await expect(node.publish()).rejects.toThrow('no longer holds the private part of the published version');
+
+    await setPrivatePart('hidden');
+    await settleUnconfirmedPublishes(node.agent);
+    await expectRecorded(node, sealed);
+  });
+
+  it('is recorded by a sync a quarter of an hour after its transaction, when the private part of that is here', async () => {
+    const { sealed, ...node } = await timedOutPublish();
+    chain.confirm(sealed);
+    chain.answers.set(txHash, { status: 'pending-mempool' });
+    later(16 * MINUTE);
+    await reconcile(node, sealed);
+    expect(await node.history()).toMatchObject({ state: 'published' });
+    expect(await records()).toHaveLength(1);
+  });
+
+  it('is recorded without the private part once the chain tells that its own transaction is still open after a quarter of an hour', async () => {
+    const { sealed, ...node } = await timedOutPublish();
+    await setPrivatePart('other');
+    chain.confirm(sealed);
+    chain.answers.set(txHash, { status: 'pending-mempool' });
+    later(16 * MINUTE);
+    await reconcile(node, sealed);
+    expect(await node.history()).toMatchObject({ state: 'promoted' });
+
+    // So it was another node that has published the version.
+    await settleUnconfirmedPublishes(node.agent);
+    expect(await node.history()).toMatchObject({ state: 'published' });
   });
 
   it('is not recorded while a second transaction for it is open, although the first one has failed', async () => {

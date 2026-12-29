@@ -198,8 +198,10 @@ export async function readOtherPublishes(
 
 /**
  * Whether this node can still record a publish of the asset by itself: one runs, or a transaction was sent that new
- * content still waits for. One that the chain wasn't asked about yet counts for as long as a pending one can. Reads
- * only, also under the asset's lock. `whenRunning` is called while the publish that runs cannot end yet.
+ * content still waits for. One that the chain wasn't asked about yet, or that is confirmed and not recorded, counts for
+ * as long as a pending one can, and then only while the private part of what it published is missing here: once the
+ * asset is recorded, {@link assertPrivatePartIsHere} no longer finds that out. Reads only, also under the asset's lock.
+ * `whenRunning` is called while the publish that runs cannot end yet.
  */
 export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning: () => void): Promise<boolean> {
   const { released, running } = runtimeOf(agent);
@@ -208,7 +210,11 @@ export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning:
     return true;
   }
   const { sent } = await readOtherPublishes(agent, kaUal);
-  return sent.some((record) => !released.has(openKeyOf(record)) && Date.now() - record.signedAtMs < HOLD_BACK_PENDING_MS);
+  for (const record of sent) {
+    if (released.has(openKeyOf(record))) continue;
+    if (Date.now() - record.signedAtMs < HOLD_BACK_PENDING_MS || !await isPrivatePartHere(agent, record.request)) return true;
+  }
+  return false;
 }
 
 /** Ask the chain about such a transaction, and record what is confirmed: does new content still have to wait for it? Never throws. */
@@ -694,20 +700,22 @@ async function keepAccessSettings(agent: DKGAgent, request: UnconfirmedPublish['
  * replaced the private part of this version; the asset must not be recorded with that one.
  */
 async function assertPrivatePartIsHere(agent: DKGAgent, request: UnconfirmedPublish['request']): Promise<void> {
+  if (!await isPrivatePartHere(agent, request)) throw new Error('this node no longer holds the private part of the published version');
+}
+
+async function isPrivatePartHere(agent: DKGAgent, request: UnconfirmedPublish['request']): Promise<boolean> {
   const { contextGraphId, name, subGraphName, agentAddress } = request;
   if (name !== undefined) {
     const root = bareRoot(request.sealMerkleRoot);
     // Recorded already: a draft of the next version may have replaced it since.
     const history = await agent.assertion.history(contextGraphId, name, { agentAddress, subGraphName });
-    if (bareRoot(history?.vmCurrentAssertion) === root && bareRoot(request.vmCurrentAssertion) !== root) return;
+    if (bareRoot(history?.vmCurrentAssertion) === root && bareRoot(request.vmCurrentAssertion) !== root) return true;
   }
   const privateQuads = await new PrivateContentStore(agent.store, new GraphManager(agent.store))
     .getKnowledgeAssetPrivateTriples(contextGraphId, createGraphKnowledgeAssetScope(request.kaUal, request.assertionVersion!), subGraphName);
   const privateRoot = computePrivateRootV10(privateQuads);
-  if (privateQuads.length !== (request.privateTripleCount ?? 0)
-    || bareRoot(privateRoot && ethers.hexlify(privateRoot)) !== bareRoot(request.privateMerkleRoot)) {
-    throw new Error('this node no longer holds the private part of the published version');
-  }
+  return privateQuads.length === (request.privateTripleCount ?? 0)
+    && bareRoot(privateRoot && ethers.hexlify(privateRoot)) === bareRoot(request.privateMerkleRoot);
 }
 
 /**

@@ -179,12 +179,17 @@ describe('a first publish whose transaction is mined after the wait for it ended
     chain.confirm(sealed);
     await reconcile(node, sealed);
     // The transaction itself is not found for a while, so the edited content is shared without waiting for it. That the
-    // version is here already is not recorded, as when the store is busy.
+    // version is here already is not recorded, because the store is busy. That does not fail the share.
     chain.answers.delete(txHash);
     later(3 * MINUTE);
-    const record = vi.spyOn(node.agent, 'recordVersionConfirmed').mockResolvedValue();
-    await sealAndShare(node);
-    record.mockRestore();
+    const written = vi.spyOn(node.agent, 'publishedNamedKaVmLifecycleWriter').mockRejectedValue(new Error('the store is busy'));
+    const warned = vi.spyOn(node.agent['log'], 'warn');
+    const edited = await sealAndShare(node);
+    expect(written).toHaveBeenCalled();
+    expect(warned).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('is not recorded as published yet: the store is busy'));
+    written.mockRestore();
+    expect(await node.history()).toMatchObject({ state: 'promoted', swmCurrentAssertion: ethers.hexlify(edited.merkleRoot).slice(2) });
+    expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
     chain.confirm(sealed);
     if (catalogFails) failCatalogUpdateOnce(node);
 
