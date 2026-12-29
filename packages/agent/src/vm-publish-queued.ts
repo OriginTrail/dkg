@@ -3,7 +3,7 @@ import { runQueuedPublish } from './late-publish-record.js';
 import { beforeFirstPublish, contextGraphNotRegisteredError, isNameWithSeveralNumbers } from './internal/registration-for-publish.js';
 import type { QueuedKnowledgeAssetVmPublishExecutionOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import type { DKGAgent } from './dkg-agent.js';
-import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from './vm-publish-workflow.js';
+import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment, vmPublishAssetId } from './vm-publish-workflow.js';
 import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publication-admission.js';
 import { finalizeQueuedKnowledgeAssetVmPublish } from './queued-publish-finalization.js';
 import { planKnowledgeAssetVmPublication, assertionSealFromQueuedKnowledgeAssetVmPublishRequest } from './internal/knowledge-asset-vm-publish-request.js';
@@ -138,31 +138,7 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
     });
     const stampedNumberStr = request.kaNumber ?? stripLit(pointerRow?.['kaNum']);
 
-    // A mint assigns the UAL to its author. After a transfer the UAL
-    // stays with the original issuer; update() validates the signed
-    // attestation against the current on-chain owner before staging.
-    if (operationPlan.kind === 'initial' && graphScope.agentAddress.toLowerCase() !== seal.authorAddress.toLowerCase()) {
-      throw new Error(
-        `Queued graph-scoped seal author ${seal.authorAddress} does not match UAL author ${graphScope.agentAddress}`,
-      );
-    }
-    if (
-      stampedNumberStr !== undefined
-      && stampedNumberStr !== ''
-      && BigInt(stampedNumberStr) !== BigInt(graphScope.kaNumber)
-    ) {
-      throw new Error(
-        `Queued lifecycle kaId number ${stampedNumberStr} does not match UAL number ${graphScope.kaNumber}`,
-      );
-    }
-    const packedKaId =
-      (BigInt(graphScope.agentAddress) << 96n)
-      | BigInt(graphScope.kaNumber);
-    if (seal.reservedKaId !== undefined && seal.reservedKaId !== packedKaId) {
-      throw new Error(
-        `Queued seal reservedKaId ${seal.reservedKaId} does not match UAL-derived kaId ${packedKaId}`,
-      );
-    }
+    const packedKaId = vmPublishAssetId('queued', operationPlan.kind, graphScope, seal, stampedNumberStr);
     let result: PublishResult;
     const onChainCapable =
       typeof this.chain.getEvmChainId === 'function' &&

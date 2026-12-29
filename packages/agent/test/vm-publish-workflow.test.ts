@@ -10,7 +10,7 @@ import { createOperationContext, GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, as
   contextGraphAssertionUri, contextGraphLayerUri, contextGraphMetaUri, knowledgeAssetLayerGraphUri, type AssertionSeal } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
-import { assertValidPrecomputedUpdateAttestation, TripleStoreAsyncLiftPublisher, VM_CURRENT_ASSERTION_PRED, computeFlatKCRootV10, computePrivateRootV10, generateGraphKnowledgeAssetMetadata, type KnowledgeAssetVmPublishRequest,
+import { TripleStoreAsyncLiftPublisher, VM_CURRENT_ASSERTION_PRED, computeFlatKCRootV10, computePrivateRootV10, generateGraphKnowledgeAssetMetadata, type KnowledgeAssetVmPublishRequest,
   type PublishOptions, type PublishResult } from '@origintrail-official/dkg-publisher';
 import type { DKGAgent } from '../src/dkg-agent.js';
 import { resolveCuratedV2CatalogCapability, PublishMethods } from '../src/dkg-agent-publish.js';
@@ -150,30 +150,39 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
     const signer = ethers.Wallet.createRandom();
     const address = signer.address;
     const chain = {
-      getEvmChainId: async () => 31337n, getKnowledgeAssetsLifecycleAddress: async () => author,
+      chainId: 'evm:31337', getEvmChainId: async () => 31337n, getKnowledgeAssetsLifecycleAddress: async () => author,
       getKnowledgeAssetOwner: vi.fn(async () => scenario === 'other' ? author : address),
     } as unknown as DKGAgent['chain'];
-    // Exercise the actual seal signer and the publisher's update authorization
-    // boundary, stopping before broadcasting anything to the chain.
+    // Both routes enter PublishMethods.update. Observe staging and stop
+    // just before the publisher would submit the verified version.
     const accepted = new Error('authorized before broadcast');
-    const update = vi.fn(async (id: bigint, _cg: string, _public: Quad[], _private: Quad[], options: {
-      precomputedUpdateAttestation: Parameters<typeof assertValidPrecomputedUpdateAttestation>[3]; kaUal: string;
-    }) => {
-      expect(options.kaUal).toBe(ual);
-      await assertValidPrecomputedUpdateAttestation(chain, id, root, options.precomputedUpdateAttestation);
-      throw accepted;
-    });
+    const submit = vi.fn().mockRejectedValue(accepted);
+    const stage = vi.fn(async () => ({}));
+    const privateWrite = vi.spyOn(PrivateContentStore.prototype, 'replaceKnowledgeAssetPrivateTriples');
     const host = Object.setPrototypeOf({
-      store, chain, peerId: 'peer', defaultAgentAddress: address, localAgents: new Map(),
-      config: confirmedPublicationCatalogConfigV1(false), log: { warn: vi.fn(), info: vi.fn() },
-      publisher: { hasSwmShareComplete: async () => true },
+      store, chain, peerId: 'peer', defaultAgentAddress: address, localAgents: new Map(), writeLocks: new Map(),
+      node: { peerId: { toString: () => 'peer' } },
+      getContextGraphOnChainId: async () => null, createV10UpdateACKProvider: () => undefined,
+      _resolveInlineEncryption: async () => ({}),
+      config: confirmedPublicationCatalogConfigV1(false), log: { warn: vi.fn(), info: vi.fn(), debug: vi.fn(), error: vi.fn() },
+      publisher: { hasSwmShareComplete: async () => true, stageKnowledgeAssetSharedWorkingMemoryV1: stage,
+        updateKnowledgeAssetFromStagedSharedWorkingMemoryV1: submit },
       resolveFinalizedAssertionPublishAuthor: async () => address,
       _loadSelectedSWMQuads: async () => quads,
-      _resolveUpdateAttestationSigner: async () => ({ kind: 'author', signer }), update,
+      _resolveUpdateAttestationSigner: async () => ({ kind: 'author', signer }),
     }, PublishMethods.prototype) as unknown as DKGAgent;
     try {
       const metaGraph = contextGraphMetaUri(contextGraphId);
       const current = scenario === 'mint' ? undefined : prior;
+      const integer = (value: number | bigint) => `"${value}"^^<http://www.w3.org/2001/XMLSchema#integer>`;
+      if (current) {
+        const graph = knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, 1));
+        const rows = Object.entries({
+          contentScopeVersion: integer(GRAPH_KA_CONTENT_SCOPE_VERSION), kaUal: ual, assertionVersion: integer(1),
+          batchId: integer(kaId), status: '"confirmed"', contextGraph: 'did:dkg:context-graph:' + contextGraphId, assertionGraph: graph,
+        }).map(([key, object]) => ({ subject: ual, predicate: 'http://dkg.io/ontology/' + key, object, graph: metaGraph }));
+        await store.insert([...rows, { ...quads[0]!, object: '"old"', graph }]);
+      }
       await store.insert([
         ...buildAssertionSealQuads({ ...seal, authorAddress: address,
           assertionUri: contextGraphAssertionUri(contextGraphId, address, name), metaGraph }),
@@ -188,13 +197,20 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
         }, { contextGraphId, quads: quads.map(q => ({ ...q, graph: 'urn:swm' })) } as PublishOptions);
       if (scenario === 'mint') {
         await expect(output).rejects.toThrow('does not match UAL author');
-        expect(update).not.toHaveBeenCalled();
+        expect(chain.getKnowledgeAssetOwner).not.toHaveBeenCalled();
       } else {
-        if (scenario === 'owner') await expect(output).rejects.toBe(accepted);
-        else await expect(output).rejects.toMatchObject({ code: 'KA_UPDATE_AUTHOR_NOT_OWNER' });
+        if (scenario === 'owner') {
+          await expect(output).rejects.toBe(accepted);
+          expect(submit).toHaveBeenCalledExactlyOnceWith(kaId, expect.objectContaining({ kaUal: ual }));
+        } else await expect(output).rejects.toMatchObject({ code: 'KA_UPDATE_AUTHOR_NOT_OWNER' });
         expect(chain.getKnowledgeAssetOwner).toHaveBeenCalledExactlyOnceWith(kaId);
       }
-    } finally { await store.close(); }
+      if (scenario !== 'owner') {
+        expect(stage).not.toHaveBeenCalled();
+        expect(privateWrite).not.toHaveBeenCalled();
+        expect(submit).not.toHaveBeenCalled();
+      }
+    } finally { privateWrite.mockRestore(); await store.close(); }
   });
 });
 

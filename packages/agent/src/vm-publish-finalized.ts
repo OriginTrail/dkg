@@ -1,7 +1,7 @@
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { notFullShareError } from './vm-publish-workflow-helpers.js';
 import type { DKGAgent } from './dkg-agent.js';
-import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from './vm-publish-workflow.js';
+import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment, vmPublishAssetId } from './vm-publish-workflow.js';
 import { clearSharedCopyAfterConfirmedUpdate } from './queued-publish-finalization.js';
 import { planKnowledgeAssetVmPublication, type FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
@@ -260,33 +260,9 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     });
     const stampedNumberStr = stripLit(pointerRow?.['kaNum']);
 
-    // A mint assigns the UAL to its author. After a transfer the UAL
-    // stays with the original issuer; update() validates the signed
-    // attestation against the current on-chain owner before staging.
-    if (operationPlan.kind === 'initial' && graphScope.agentAddress.toLowerCase() !== seal.authorAddress.toLowerCase()) {
-      throw new Error(
-        `Graph-scoped seal author ${seal.authorAddress} does not match UAL author ${graphScope.agentAddress}`,
-      );
-    }
-    const packedKaId =
-      (BigInt(graphScope.agentAddress) << 96n)
-      | BigInt(graphScope.kaNumber);
-    if (
-      stampedNumberStr !== undefined
-      && stampedNumberStr !== ''
-      && BigInt(stampedNumberStr) !== BigInt(graphScope.kaNumber)
-    ) {
-      throw new Error(
-        `Lifecycle kaId number ${stampedNumberStr} does not match graph-scoped UAL number ${graphScope.kaNumber}`,
-      );
-    }
+    const packedKaId = vmPublishAssetId('direct', operationPlan.kind, graphScope, seal, stampedNumberStr);
     const newMerkleHexBare = ethers.hexlify(seal.merkleRoot).slice(2);
     const recoveredReservedKaId = seal.reservedKaId ?? packedKaId;
-    if (recoveredReservedKaId !== packedKaId) {
-      throw new Error(
-        `Graph-scoped seal reservedKaId ${recoveredReservedKaId} does not match UAL-derived kaId ${packedKaId}`,
-      );
-    }
     const sharedMemoryScope: SharedMemoryGraphScope = {
       kind: 'named-lifecycle',
       identity: {

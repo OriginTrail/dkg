@@ -8,6 +8,29 @@ import type { Quad } from '@origintrail-official/dkg-storage';
 import { GRAPH_KA_CONTENT_SCOPE_VERSION } from '@origintrail-official/dkg-core';
 import { INTERNAL_ROOTLESS_UPDATE_ORIGIN, INTERNAL_QUEUED_UPDATE_OPERATION } from './internal/vm-update-markers.js';
 
+import { packKnowledgeAssetIdFromIdentity, type KnowledgeAssetIdentity } from './ka-identity.js';
+
+/** A mint binds the UAL to the seal author. For a transfer the UAL stays
+ * with the issuer and update() checks the signer against the current owner. */
+export function vmPublishAssetId(
+  route: 'direct' | 'queued', kind: 'initial' | 'update', scope: KnowledgeAssetIdentity,
+  seal: AssertionSeal, stampedNumber?: string,
+): bigint {
+  const queued = route === 'queued';
+  if (kind === 'initial' && scope.agentAddress.toLowerCase() !== seal.authorAddress.toLowerCase()) {
+    throw new Error(`${queued ? 'Queued graph-scoped' : 'Graph-scoped'} seal author ${seal.authorAddress} does not match UAL author ${scope.agentAddress}`);
+  }
+  if (stampedNumber !== undefined && stampedNumber !== '' && BigInt(stampedNumber) !== BigInt(scope.kaNumber)) {
+    const label = queued ? 'Queued lifecycle' : 'Lifecycle';
+    throw new Error(`${label} kaId number ${stampedNumber} does not match ${queued ? '' : 'graph-scoped '}UAL number ${scope.kaNumber}`);
+  }
+  const id = packKnowledgeAssetIdFromIdentity(scope);
+  if (seal.reservedKaId !== undefined && seal.reservedKaId !== id) {
+    throw new Error(`${queued ? 'Queued' : 'Graph-scoped'} seal reservedKaId ${seal.reservedKaId} does not match UAL-derived kaId ${id}`);
+  }
+  return id;
+}
+
 export interface SealedVmUpdateOptions extends PublishLifecycleHooks {
   operationCtx?: OperationContext;
   subGraphName?: string;
