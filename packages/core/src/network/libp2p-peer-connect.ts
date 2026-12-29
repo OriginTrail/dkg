@@ -3,7 +3,7 @@ import type { PeerId } from '@libp2p/interface';
 import { multiaddr, type Component, type Multiaddr } from '@multiformats/multiaddr';
 import { isPublicLikeAddress, isUnspecifiedAddress } from './address-policy.js';
 import type { Address, NodeIdentity, PeerConnectOpts, PeerRecoveryStageOpts } from './network.js';
-import { PeerConnectionUnresolvedError } from './network.js';
+import { DialHistory, PeerConnectionUnresolvedError } from './network.js';
 import { canonicalPeerIdString, type CanonicalPeerId } from './peer-id.js';
 import type { ConfiguredRelayTarget } from './relay-target.js';
 import { startRequestAbortLifecycle } from '../request-abort-lifecycle.js';
@@ -11,31 +11,11 @@ import { resolveWithinAbort } from '../abort-boundary.js';
 
 // A connection includes both the initial dial and a possible route refresh.
 // The final peer-id suffix is optional on direct multiaddrs.
-export class Libp2pDialHistory {
-  private readonly tried = new Set<Address>();
-  private readonly reserved = new Set<Address>();
-  private readonly suffix: string;
-  constructor(peerId: NodeIdentity) { this.suffix = `/p2p/${peerId}`; }
-
-  private key(address: Address): string {
-    if (address.includes('/p2p-circuit/')) return address;
-    return address.endsWith(this.suffix) ? address.slice(0, -this.suffix.length) : address;
-  }
-
-  has(address: Address): boolean { return this.tried.has(this.key(address)); }
-  add(address: Address): void { this.tried.add(this.key(address)); }
-  // A fallback slot belongs to the first walk even if its budget ran out
-  // before the slot was dialed. Keep this distinct from attempted routes.
-  reserve(address: Address): void { this.reserved.add(this.key(address)); }
-  isReserved(address: Address): boolean { return this.reserved.has(this.key(address)); }
-  fresh(routes: readonly Address[]): Address[] {
-    const seen = new Set([...this.tried, ...this.reserved]);
-    return routes.filter(address => {
-      const key = this.key(address);
-      if (!key || seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
+export class Libp2pDialHistory extends DialHistory {
+  constructor(peerId: NodeIdentity) {
+    const suffix = `/p2p/${peerId}`;
+    super(address => address.includes('/p2p-circuit/') || !address.endsWith(suffix)
+      ? address : address.slice(0, -suffix.length));
   }
 }
 
@@ -409,8 +389,8 @@ export async function connectLibp2pPeer(
   for (const [index, candidate] of candidates.entries()) {
     throwIfAborted(options.signal);
     // A fresh peer lookup must not restart the configured-relay walk.
-    if (context?.has(candidate.address)) continue;
-    if (fallbackPolicy === 'none' && context?.isReserved(candidate.address)) continue;
+    // A short hint timeout is not a full attempt at the resolver's budget.
+    if (fallbackPolicy === 'none' && (context?.has(candidate.address) || context?.isReserved(candidate.address))) continue;
     const relayFallback = index >= relayFallbackFrom;
     if (relayFallback && relayFallbackBudgetMs <= 0) break;
     context?.add(candidate.address);

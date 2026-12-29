@@ -36,7 +36,7 @@ describe('PeerResolver recovery', () => {
     };
     net.connectPeer = async (peerId, addresses, options) => {
       stages.push('connect');
-      expect(options?.skipIdentityFallback).toBe(true);
+      expect(options?.fallback).toBe('relays');
       expect(options?.allowResolvedPrivateDirect).toBe(true);
       expect(addresses).toEqual(['/ip4/178.104.54.178/tcp/9090']);
       net.__conns.set(peerId, [{ remoteAddr: { toString: () => addresses[0]! } }]);
@@ -63,7 +63,7 @@ describe('PeerResolver recovery', () => {
     };
     net.connectPeer = async (peerId, addresses, options) => {
       stages.push('connect');
-      expect(options?.skipIdentityFallback).toBe(true);
+      expect(options?.fallback).toBe('relays');
       expect(options?.allowResolvedPrivateDirect).toBe(true);
       expect(addresses).toEqual([privateRoute]);
       expect(net.__addedAddresses).toContainEqual({ peerId, addrs: [privateRoute] });

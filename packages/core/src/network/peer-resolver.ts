@@ -46,7 +46,7 @@ import type {
   PeerConnectOpts,
 } from './network.js';
 import { createBoundedKeyedLimiter } from '../bounded-denial-logger.js';
-import { PeerConnectionUnresolvedError, type PeerDialHistory } from './network.js';
+import { DialHistory, PeerConnectionUnresolvedError, type PeerDialHistory } from './network.js';
 import { startRequestAbortLifecycle } from '../request-abort-lifecycle.js';
 import { resolveWithinAbort } from '../abort-boundary.js';
 import type { NetworkStateRegistry } from './network-state-registry.js';
@@ -466,7 +466,7 @@ export class PeerResolver {
     network: PeerConnectionNetwork | undefined,
   ): Promise<PeerConnectionOutcome> {
     const recoveryNetwork = network?.tryConnectRecoveryStage;
-    const history = network?.createDialHistory?.(peerId);
+    const history = network?.createDialHistory?.(peerId) ?? new DialHistory();
     if (network && recoveryNetwork) {
       if (opts.signal?.aborted) throw new DOMException('Peer connection aborted', 'AbortError');
       if (this.network.getConnections(peerId).length > 0) {
@@ -505,7 +505,7 @@ export class PeerResolver {
       const outcome = await this.resolveAndConnect(
         peerId, opts, network, lifecycle.signal,
         recoveryNetwork
-          ? { skipIdentityFallback: true, allowResolvedPrivateDirect: true }
+          ? { fallback: 'relays', allowResolvedPrivateDirect: true }
           : {}, history,
       );
       if (lifecycle.signal.aborted) throw lifecycle.signal.reason;
@@ -576,21 +576,13 @@ export class PeerResolver {
     opts: ConnectOpts,
     network: PeerConnectionNetwork | undefined,
     signal?: AbortSignal,
-    transportOptions: Pick<PeerConnectOpts, 'skipIdentityFallback' | 'allowResolvedPrivateDirect'> = {},
+    transportOptions: Pick<PeerConnectOpts, 'fallback' | 'allowResolvedPrivateDirect'> = {},
     history = network?.createDialHistory?.(peerId),
   ): Promise<PeerConnectionOutcome> {
     const addresses = await this.resolve(peerId, { ...opts, signal });
     if (signal?.aborted) throw new DOMException('Peer connection aborted', 'AbortError');
     if (!network) throw new Error('Network transport does not implement the peer-connection capability');
-    const seen = new Set<Address>();
-    const reserved = new Set<Address>();
-    const dialContext: PeerDialHistory = history ?? {
-      has: route => seen.has(route),
-      reserve: route => { reserved.add(route); },
-      isReserved: route => reserved.has(route),
-      add: (route: Address) => { seen.add(route); },
-      fresh: (routes: readonly Address[]) => [...new Set(routes)].filter(route => !!route && !seen.has(route) && !reserved.has(route)),
-    };
+    const dialContext = history ?? new DialHistory();
     const dial = async (routes: Address[], refresh: boolean): Promise<PeerConnectionOutcome> => {
       await network.connectPeer(peerId, routes, {
         signal, candidateTimeoutMs: opts.candidateTimeoutMs, log: opts.log, dialContext,

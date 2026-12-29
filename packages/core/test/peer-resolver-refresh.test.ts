@@ -207,22 +207,25 @@ describe('stale address recovery', () => {
       status: 'unresolved', resolvedAddresses: [],
     });
     expect(dial).toHaveBeenCalledTimes(2);
+    expect(dial.mock.calls.map(([, , opts]) => opts?.fallback)).toEqual(['relays', 'none']);
     for (const [, , options] of dial.mock.calls) expect(options).toMatchObject({
-      signal: dial.mock.calls[0]![2]!.signal, candidateTimeoutMs: 456, log, skipIdentityFallback: true,
+      signal: dial.mock.calls[0]![2]!.signal, candidateTimeoutMs: 456, log,
       allowResolvedPrivateDirect: true,
     });
   });
 
-  it('does not redial a failed verified hint returned by the uncached lookup', async () => {
+  it.each([true, false])('keeps a short hint distinct from a full attempt (ordinary route=%s)', async ordinary => {
     const { net, resolver } = fixture();
     const calls: string[] = [];
     const hint = old + '/p2p/' + peer;
+    const working = ordinary ? old : moved;
     const host = {
-      getConnections: () => calls.includes(moved) ? [{ remotePeer: { toString: () => peer } }] : [],
+      getConnections: () => calls.includes(working) ? [{ remotePeer: { toString: () => peer } }] : [],
       dial: async (target: { toString(): string }) => {
         calls.push(target.toString());
-        if (target.toString() !== moved) throw new Error('offline');
-        net.__conns.set(peer, [{ remoteAddr: { toString: () => moved } }]);
+        if (target.toString() === hint) throw new DOMException('hint timed out', 'TimeoutError');
+        if (target.toString() !== working) throw new Error('offline');
+        net.__conns.set(peer, [{ remoteAddr: { toString: () => working } }]);
       },
       peerStore: { merge: vi.fn(async () => undefined) },
     };
@@ -230,10 +233,10 @@ describe('stale address recovery', () => {
     net.createDialHistory = adapter.createDialHistory.bind(adapter);
     net.connectPeer = adapter.connectPeer.bind(adapter);
     net.tryConnectRecoveryStage = adapter.tryConnectRecoveryStage.bind(adapter);
-    net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [old, moved] : [];
+    net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [old, moved] : ordinary ? [old] : [];
     await expect(resolver.connect(peer, { recovery: { verifiedInitialAddress: hint } }))
-      .resolves.toEqual({ status: 'connected', resolvedAddresses: [moved] });
-    expect(calls).toEqual([hint, peer, moved]);
+      .resolves.toEqual({ status: 'connected', resolvedAddresses: [working] });
+    expect(calls).toEqual([hint, peer, working]);
   });
 
   it.each([true, false])('limits the adapter refresh to new routes (public first=%s)', async publicFirst => {
