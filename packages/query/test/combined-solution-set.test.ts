@@ -149,6 +149,33 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await page('LIMIT 1 OFFSET 1')).toEqual([{ s: 'urn:item:f' }]);
   });
 
+  it('keeps sibling SELECT joins local when sorting and slicing their combined answers', async () => {
+    const siblings = `SELECT ?a ?c WHERE {
+      { SELECT ?a ?b WHERE { ?a <${NEXT}> ?b } }
+      { SELECT ?b ?c WHERE { ?b <${NOTE}> ?c } }
+    }`;
+    expect(await rows(siblings)).toEqual([]);
+    expect(await rows(siblings + ' ORDER BY ?a')).toEqual([]);
+    expect(await rows(siblings + ' ORDER BY ?a LIMIT 1')).toEqual([]);
+    expect(await rows(siblings.replace('SELECT ?a ?b', 'SELECT *') + ' ORDER BY ?a')).toEqual([]);
+    const joined = `SELECT * WHERE {
+      { SELECT * WHERE { ?s <${NAME}> ?name } }
+      { SELECT DISTINCT ?s ?kind WHERE { ?s <${KIND}> ?kind } }
+    } ORDER BY ?name LIMIT 2`;
+    expect(await rows(joined)).toEqual([
+      { s: 'urn:item:a', name: 'a', kind: 'urn:kind:x' },
+      { s: 'urn:item:b', name: 'b', kind: 'urn:kind:x' },
+    ]);
+  });
+
+  it('constructs only the requested page over the two layers', async () => {
+    const built = await query(`CONSTRUCT { ?s <urn:result> ?name } WHERE { ?s <${NAME}> ?name }
+      ORDER BY ?name LIMIT 2 OFFSET 1`);
+    expect(built.quads?.map(({ subject, predicate, object }) => [subject, predicate, object]).sort()).toEqual([
+      ['urn:item:b', 'urn:result', '"b"'], ['urn:item:c', 'urn:result', '"c"'],
+    ]);
+  });
+
   it('covers a UNION and a nested page over both parts', async () => {
     expect(await names(`SELECT ?name WHERE { { ?s <${NAME}> ?name } UNION { ?s <urn:missing> ?name } }
       ORDER BY DESC(?name) LIMIT 2 OFFSET 1`)).toEqual(['e', 'd']);

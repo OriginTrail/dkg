@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { transitionGraphScope } from './sparql-query-transition.js';
-import { solutionModifierAt, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
+import { scopedSolutionModifiers, isSparqlKeyword, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
 
 const AGGREGATES = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'SAMPLE', 'GROUP_CONCAT']);
 
@@ -31,25 +31,13 @@ function hasAggregation(scope: PreparedSparqlQuery): boolean {
  * Existing aggregate answers already use one read and remain unchanged. */
 export function combinedSolutionScope(scope: PreparedSparqlQuery): PreparedSparqlQuery | undefined {
   if (hasAggregation(scope)) return scope;
-  const { prepared, source, structure } = scope;
+  const { prepared, source } = scope;
   const { tokens } = prepared;
-  const selectAtDepth = new Map<number, number>();
   const projections = new Set<number>();
-  const outer = prepared.prologue.endTokenIndex;
-  if (scope.operation === 'SELECT') selectAtDepth.set(0, outer);
-  for (const [index, token] of tokens.entries()) {
-    const depth = structure.braces.depthBefore[index]!;
-    if (token.kind === 'symbol' && token.logicalValue === '{') {
-      const next = tokens[index + 1];
-      if (next?.kind === 'word' && next.upper === 'SELECT') selectAtDepth.set(depth + 1, index + 1);
-      else selectAtDepth.delete(depth + 1);
-    }
-    const modifier = solutionModifierAt(prepared, index);
-    if (!modifier) continue;
+  for (const { modifier, selectIndex } of scopedSolutionModifiers(scope)) {
     if (scope.operation !== 'SELECT') return scope;
-    projections.add(outer);
-    const owner = selectAtDepth.get(depth);
-    if (owner !== undefined && modifier !== 'ORDER BY') projections.add(owner);
+    projections.add(prepared.prologue.endTokenIndex);
+    if (selectIndex !== undefined && modifier !== 'ORDER BY') projections.add(selectIndex);
   }
   if (!projections.size) return;
   // Insert from right to left so each coordinate still names the raw token.
@@ -61,4 +49,30 @@ export function combinedSolutionScope(scope: PreparedSparqlQuery): PreparedSparq
     rewritten = rewritten.slice(0, select.end) + ' DISTINCT ' + rewritten.slice(end);
   }
   return rewritten === source ? scope : transitionGraphScope(scope, rewritten);
+}
+
+/** Keep the active graph in sibling joins, hidden from the final projection.
+ * A subquery with its own page must still slice across the whole graph set. */
+export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string): string | undefined {
+  if (!scope.where || hasAggregation(scope)) return;
+  const { tokens, prologue } = scope.prepared;
+  const sliced = new Set<number>();
+  for (const { modifier, selectIndex } of scopedSolutionModifiers(scope)) {
+    if (selectIndex !== undefined && modifier !== 'ORDER BY') sliced.add(selectIndex);
+  }
+  const { openEnd, close, openingTokenIndex, closingTokenIndex } = scope.where;
+  let pattern = scope.source.slice(openEnd, close);
+  let changed = false;
+  for (let index = closingTokenIndex - 1; index > openingTokenIndex; index--) {
+    if (index === prologue.endTokenIndex || sliced.has(index) || !isSparqlKeyword(tokens, index, 'SELECT')) continue;
+    const start = index + (isSparqlKeyword(tokens, index + 1, 'DISTINCT')
+      || isSparqlKeyword(tokens, index + 1, 'REDUCED') ? 2 : 1);
+    const first = tokens[start]!;
+    const star = first.kind === 'symbol' && first.logicalValue === '*';
+    const before = first.start - openEnd;
+    const visible = star ? scope.whereVariables.map(variable => variable.source).join(' ') : '';
+    pattern = pattern.slice(0, before) + graph + ' ' + visible + ' ' + pattern.slice(star ? first.end - openEnd : before);
+    changed = true;
+  }
+  return changed ? `GRAPH ${graph} { ${pattern} }` : undefined;
 }

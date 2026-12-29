@@ -10,11 +10,26 @@ export interface SparqlSolutionModifiers {
   readonly insertionOffset: number;
 }
 
-export function solutionModifierAt({ tokens }: ValidPreparedSparql, index: number) {
+function solutionModifierAt({ tokens }: ValidPreparedSparql, index: number) {
   const token = tokens[index], next = tokens[index + 1];
   if (token?.kind !== 'word' || isSparqlWordPayload(tokens, index)) return;
   if (token.upper === 'LIMIT' || token.upper === 'OFFSET') return token.upper;
   if (token.upper === 'ORDER' && next?.kind === 'word' && next.upper === 'BY') return 'ORDER BY';
+}
+
+/** Match a modifier to the SELECT at its own brace depth. */
+export function* scopedSolutionModifiers({ prepared, structure }: PreparedSparqlQuery) {
+  const { tokens } = prepared;
+  const owners = new Map<number, number>();
+  for (const [index, token] of tokens.entries()) {
+    const depth = structure.braces.depthBefore[index]!;
+    if (token.kind === 'symbol' && token.logicalValue === '{') owners.delete(depth + 1);
+    if (token.kind === 'word' && token.upper === 'SELECT' && !isSparqlWordPayload(tokens, index)) {
+      owners.set(depth, index);
+    }
+    const modifier = solutionModifierAt(prepared, index);
+    if (modifier) yield { modifier, depth, selectIndex: owners.get(depth) };
+  }
 }
 
 /** Syntax facts only; request ceilings and complete/page policy belong to callers. */

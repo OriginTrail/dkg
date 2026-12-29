@@ -15,6 +15,7 @@ import {
 import { ScopedQueryViolationError } from './scoped-query-error.js';
 import { applyGraphDataset, applyEmptyGraphDataset, hasAlternatives, hasNestedSelect, hasRepeatedCompoundPath, hasRepeatedPathStep, hasUnion, withDatasetClauses, graphDatasetRewriteReady, type GraphDatasetRewriteResult } from './sparql-graph-dataset.js';
 import { MAX_CALLER_GRAPH_BRANCHES } from './sparql-caller-graph-read.js';
+import { localSubqueryPattern } from './sparql-solution-set-modifiers.js';
 import { graphSubselectLimit } from './sparql-subselect-limit.js';
 import { equalRowsAreOneMatch, numberUnionBranches } from './sparql-dedup-pattern.js';
 import { buildDeduplicatedGraphPattern, projectsEveryVariable } from './sparql-dedup-graph-pattern.js';
@@ -306,6 +307,11 @@ export function rewriteGraphSet(
     }
     if (policy === 'deduplicated-values-union' || policy === 'distinct-values-union') {
       strategies.unshift((input, graphs) => wrapWithDeduplicatedGraphSelection(input, graphs, access, allocate));
+    }
+    if (policy === 'distinct-values-union' && hasNestedSelect(scope)) {
+      const pattern = localSubqueryPattern(scope, allocate('__dkgJoinGraph'));
+      if (pattern) strategies.unshift((input, graphs) =>
+        wrapWithProjectedGraphSubselect(input, graphs, () => ({ pattern })));
     }
     let last = unsupported('strategy-rejected');
     for (const strategy of strategies) {
