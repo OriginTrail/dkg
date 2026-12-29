@@ -841,6 +841,43 @@ describe('an own asset that another node publishes', () => {
       await node.agent.workLifetime.drain();
       expect(await node.history()).toMatchObject({ state: 'published' });
     });
+
+    // That publish did not send this version, which was here before it began. Its result comes with the lock, so after this.
+    it.each([running[0]!, running[2]!].flatMap(([kind, run]) => [[kind, 'succeeds', run], [kind, 'fails', run]] as const))(
+      'is recorded before the result of %s of this node that begins after the last look for one, also when that %s', async (_kind, result, run) => {
+      const { node, first } = await shared();
+      await node.reopen('swm');
+      const one = await node.publishElsewhere(first, 1, 'elsewhere');
+      const second: Seal = { ...first, assertionVersion: '2', merkleRoot: new Uint8Array(32).fill(7) };
+      const query = node.store.query.bind(node.store);
+      const reads = node.chainReads();
+      let publish: Promise<unknown> | undefined;
+      let recorded: string | null | undefined;
+      vi.spyOn(node.store, 'query').mockImplementation(async (text, ...options) => {
+        if (!publish && reads.mock.calls.length > 0 && options[0]?.source === 'agent.ownAssetRecords.byUal') {
+          publish = run(node, first, async () => {
+            if (result === 'fails') throw new Error('no node takes the transaction');
+            await withKeyedLocks(node.agent.writeLocks, [key], async () => {
+              recorded = (await node.history())?.vmCurrentAssertion;
+              await node.agent._stampQueuedKnowledgeAssetVmPublishedLifecycle(
+                { contextGraphId: CG, name: NAME, agentAddress: AUTHOR, sealMerkleRoot: ethers.hexlify(second.merkleRoot) } as never,
+                second.kaUal, { packedKaId: second.reservedKaId, priorAssertion: root(one) });
+            });
+          }).catch((error: unknown) => error);
+          await new Promise(resolve => { setTimeout(resolve, 50); }); // It would be done by now if it did not have to wait.
+        }
+        return query(text, ...options);
+      });
+
+      await node.look(one);
+      const ended = await publish;
+      await node.agent.workLifetime.drain();
+
+      if (result === 'fails') expect(ended).toMatchObject({ message: 'no node takes the transaction' });
+      else expect(recorded).toBe(root(one));
+      expect(await node.history()).toMatchObject({ vmCurrentAssertion: root(result === 'fails' ? one : second) });
+      expect(node.warnings).toEqual([]);
+    });
   });
 
   it('is recorded with the next sync when the store fails', async () => {

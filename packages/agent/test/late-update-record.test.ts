@@ -593,7 +593,7 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
 
     it.each([
       ['a moment', 0], ['a quarter of an hour', 16],
-    ])('lets the version of another node be recorded once it has failed, without another sync: that came %s after it', async (_when, minutes) => {
+    ])('lets the version of another node be recorded once it has failed or is no longer waited for, without another sync: that came %s after it', async (_when, minutes) => {
       const { first: { kaUal, reservedKaId }, first, ...node } = await timedOutDirectUpdate();
       const { agent } = node;
       await agent.assertion.pullFrom(contextGraphId, name, 'vm', { onConflict: 'replace' });
@@ -606,15 +606,14 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
       agent.onVersionConfirmed({ contextGraphId, ual: kaUal, merkleRoot: ethers.hexlify(merkleRoot) });
       await agent['workLifetime'].drain();
       await settleUnconfirmedPublishes(agent);
-      const { state, vmCurrentAssertion } = (await node.history())!;
-      expect(state).toBe('created');
-      // Until then it can still be mined, and new content waits for it.
-      if (minutes === 0) expect(vmCurrentAssertion).toBe(bare(first));
+      const elsewhere = ethers.hexlify(merkleRoot).slice(2);
+      // For a quarter of an hour the update can still be mined, and new content waits for it. After that nothing does.
+      expect(await node.history()).toMatchObject({ state: 'created', vmCurrentAssertion: minutes === 0 ? bare(first) : elsewhere });
       expect(await records()).toHaveLength(1);
 
       chain.answers.set(hashOf(1), { status: 'reverted' });
       await settleUnconfirmedPublishes(agent);
-      expect(await node.history()).toMatchObject({ state: 'created', memoryLayer: 'WM', vmCurrentAssertion: ethers.hexlify(merkleRoot).slice(2) });
+      expect(await node.history()).toMatchObject({ state: 'created', memoryLayer: 'WM', vmCurrentAssertion: elsewhere });
       expect(JSON.stringify(await agent.assertion.query(contextGraphId, name))).toContain('of the draft');
       expect(await records()).toEqual([]);
     });

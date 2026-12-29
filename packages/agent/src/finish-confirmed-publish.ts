@@ -69,7 +69,9 @@ export async function finishConfirmedPublish(
  * transaction, whoever finds out comes back here. What is kept of it stays.
  *
  * The chain is asked without the lock. Its answer can take long, and meanwhile the author can change the asset, and a
- * publish that begins only now can record its result. So all is looked at anew once the answer is there.
+ * publish that begins only now can record its result. So all is looked at anew once the answer is there. A publish that
+ * begins after the last look, while this has the lock, did not send this version: it was here before. Its result waits
+ * for the lock, and so comes after this.
  */
 export async function recordPublishElsewhere(host: ElsewhereHost, asset: NamedAsset): Promise<void> {
   const key = lifecycleKey(asset);
