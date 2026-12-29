@@ -18,6 +18,8 @@ import {
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 
+import { CatalogRepairIntegrityErrorV1 } from './rfc64/catalog-repair-diagnostics-v1.js';
+
 export interface ResolveDurableGraphScopedAuthorSealCandidateParamsV1 {
   readonly store: TripleStore;
   readonly contextGraphId: ContextGraphIdV1;
@@ -74,7 +76,7 @@ async function resolveDurableSeal<T extends { seal: AssertionSeal }>(
     return candidate === undefined ? [] : [candidate];
   });
   if (candidates.length > 1) {
-    throw new Error('durable assertion has ambiguous author seal subjects');
+    throw new CatalogRepairIntegrityErrorV1('durable assertion has ambiguous author seal subjects');
   }
   const active = candidates[0];
   if (params.sealDigest === undefined) return active;
@@ -123,7 +125,7 @@ async function resolveArchivedSeal<T extends { seal: AssertionSeal }>(
     return candidate === undefined ? [] : [candidate];
   });
   if (candidates.length > 1) {
-    throw new Error('durable assertion has ambiguous archived author seal subjects');
+    throw new CatalogRepairIntegrityErrorV1('durable assertion has ambiguous archived author seal subjects');
   }
   return candidates[0];
 }

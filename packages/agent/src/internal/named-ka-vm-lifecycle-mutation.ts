@@ -12,12 +12,15 @@ import {
 import {
   type Quad,
 } from '@origintrail-official/dkg-storage';
-import { VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
+import { PROV_WAS_REVISION_OF, VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 
 const MEMORY_LAYER_PRED = 'http://dkg.io/ontology/memoryLayer';
 const STATE_PRED = 'http://dkg.io/ontology/state';
 const PUBLISHED_UAL_PRED = 'http://dkg.io/ontology/publishedUal';
 const ASSERTION_GRAPH_PRED = 'http://dkg.io/ontology/assertionGraph';
+
+/** An earlier version of an asset, which its record names with `PROV_WAS_REVISION_OF`. `root`: lowercase hex digits without 0x. */
+export const assertionRevisionUri = (lifecycleUri: string, root: string): string => `${lifecycleUri}#assertion-${root}`;
 
 export interface PublishedNamedKaVmLifecycleInput {
   readonly contextGraphId: string;
@@ -101,8 +104,8 @@ export function buildNamedKaVmLifecycleMutation(input: PublishedNamedKaVmLifecyc
   if (input.priorAssertion !== undefined) {
     const prior = input.priorAssertion.toLowerCase().replace(/^0x/, '');
     if (!/^[0-9a-f]{64}$/.test(prior)) throw new Error('Invalid prior assertion for named KA VM lifecycle');
-    const priorUri = `${lifecycleUri}#assertion-${prior}`;
-    appendOnly.push(replacement(lifecycleUri, 'http://www.w3.org/ns/prov#wasRevisionOf', priorUri),
+    const priorUri = assertionRevisionUri(lifecycleUri, prior);
+    appendOnly.push(replacement(lifecycleUri, PROV_WAS_REVISION_OF, priorUri),
       replacement(priorUri, VM_CURRENT_ASSERTION_PRED, sparqlString(prior)));
     if (!input.besideNewerContent) deletions.push({ graph: metaGraph, subject: lifecycleUri, predicate: WM_CURRENT_ASSERTION_PRED });
   }

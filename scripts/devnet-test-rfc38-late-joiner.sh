@@ -427,8 +427,8 @@ if [ "$ONLY_B" = 1 ]; then
   done
   if [ "$N_B" != 7 ]; then
     # Whether the member would serve the third member is worth knowing here: this
-    # route asks exactly the peer it is given.
-    RECOVERY_B=$(api_call_agent "$THIRD_MEMBER_NODE" POST /api/context-graph/recover-shared-memory "{ \"contextGraphId\": \"$CG_B\", \"remotePeerId\": \"$MEMBER_PEER\" }") || true
+    # route asks exactly the peer it is given. It takes the node's own token.
+    RECOVERY_B=$(api_call "$THIRD_MEMBER_NODE" POST /api/context-graph/recover-shared-memory "{ \"contextGraphId\": \"$CG_B\", \"remotePeerId\": \"$MEMBER_PEER\" }") || true
     warn "  recover-shared-memory from the same member: $RECOVERY_B"
     fail "SCENARIO B: third member has ${N_B:-an unknown number} of 7 triples after its catch-up from the other member while the curator was offline (peersAttempted=$(parse_json "$CATCHUP_B" '.peersAttempted'), inserted=$INSERTED_B); asked through recover-shared-memory, the same member brought $(query_count "$THIRD_MEMBER_NODE" "$CG_B") of 7"
   fi

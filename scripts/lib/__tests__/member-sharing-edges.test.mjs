@@ -528,6 +528,42 @@ test('a node that cannot be reached says why: gone before the request, or gone d
   assert.equal(before.text, 'fetch failed (ECONNREFUSED)');
 });
 
+test('the topology is read again while only one side of a link lists it, and reported at once otherwise', async t => {
+  const devnet = fakeDevnet(t);
+  const edges = new TemporaryEdges(devnet, { stamp: 'S', log: { say() {}, note() {} } });
+  edges.allocate({ relay1: 'r1', relay2: 'r2' });
+  for (const node of edges.nodes) node.peerId = `peer-${node.number}`;
+  const relayed = numbers => ({ connections: numbers.map(number => ({ peerId: `peer-${number}`, transport: 'relayed' })) });
+  let readings;
+  let asked;
+  devnet.nodeNumbers = () => [];
+  devnet.api = async node => ({ status: 200, json: relayed(readings[Math.min(asked[node.number]++, readings.length - 1)][node.number]), text: '' });
+  const read = async (...lists) => {
+    [readings, asked] = [lists, { 7: 0, 8: 0, 9: 0 }];
+    return { problems: await edges.topologyProblems(), times: asked[7] };
+  };
+  const whole = { 7: [8, 9], 8: [7], 9: [7] };
+  assert.deepEqual(await read(whole), { problems: [], times: 1 });
+  // The owner (node 7) lists member 2 (node 9) a little later than member 2 lists the owner.
+  assert.deepEqual(await read({ ...whole, 7: [8] }, { ...whole, 7: [8] }, whole), { problems: [], times: 3 });
+  // The connection was closing instead: neither side lists it the next time.
+  const gone = ['node9 (member2) holds no connection to node7 (owner)', 'node7 (owner) holds no connection to node9 (member2)'];
+  assert.deepEqual(await read({ ...whole, 7: [8] }, { ...whole, 7: [8], 9: [] }), { problems: gone, times: 2 });
+  assert.deepEqual(await read({ ...whole, 7: [8], 9: [] }, whole), { problems: gone, times: 1 });
+  // The same goes for the other member, and for the two members, who must not reach each other.
+  const other = ['node8 (member1) holds no connection to node7 (owner)', 'node7 (owner) holds no connection to node8 (member1)'];
+  assert.deepEqual(await read({ ...whole, 7: [9], 8: [] }, whole), { problems: other, times: 1 });
+  const reached = ['node8 (member1) holds 1 connection(s) to node9 (member2)', 'node9 (member2) holds 1 connection(s) to node8 (member1)'];
+  assert.deepEqual(await read({ ...whole, 8: [7, 9], 9: [7, 8] }, whole), { problems: reached, times: 1 });
+  // A side that never lists it is a problem after five seconds.
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  let done;
+  const never = read({ ...whole, 7: [8] }).finally(() => { done = Date.now(); });
+  for (; done === undefined && Date.now() < 60_000; t.mock.timers.tick(100)) await new Promise(setImmediate);
+  assert.deepEqual(await never, { problems: gone.slice(1), times: 51 });
+  assert.equal(done, 5_000);
+});
+
 test('case 6: a given-up feeder that cannot be stopped stays for the stop after case 6', async t => {
   let refuse = true;
   const { edges, ctx, audits } = largeGraphFixture(t, { refuses: author => author.role === 'feeder', stopStatus: () => (refuse ? 1 : 0) });

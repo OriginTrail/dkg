@@ -429,7 +429,7 @@ export function resolveHeldJobSettlementCapability(wiring: {
  * stamp is denied instead, which is the conservative answer and the one this doc has always
  * claimed.
  */
-function ownsLiftJobAdmissionLane(job: PersistedLiftJob, agentAddress: string | undefined): boolean {
+export function ownsLiftJobAdmissionLane(job: PersistedLiftJob, agentAddress: string | undefined): boolean {
   if (!agentAddress) return false;
   const admittedBy = job.admission?.byAgentAddress;
   if (typeof admittedBy !== 'string' || admittedBy.length === 0) return false;

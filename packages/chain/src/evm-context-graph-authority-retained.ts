@@ -86,6 +86,8 @@ export async function contextGraphFinalizedNameAbsenceAnchorHoldsV1(
     contractAddress: string;
     /** The cache still answers complete reads from this projection. */
     withinTick?: boolean;
+    /** Whether the chain confirms in one round trip that the projection still has every name. */
+    nothingRegisteredSince?: () => Promise<boolean>;
     readCurrentFinalized: () => Promise<Readonly<{ number: number; hash: string }>>;
   }>,
 ): Promise<boolean> {
@@ -100,6 +102,7 @@ export async function contextGraphFinalizedNameAbsenceAnchorHoldsV1(
     if (provenByLog === true) return true;
     if (input.withinTick === true && cached.origin.kind === 'scan') return true;
   }
+  if (await input.nothingRegisteredSince?.() === true) return true;
   const current = await input.readCurrentFinalized();
   options.signal?.throwIfAborted();
   return cached.finalized.number === current.number

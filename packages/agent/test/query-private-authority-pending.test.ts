@@ -429,10 +429,13 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     }]);
     const execute = DKGQueryEngine.prototype.query;
     queryExecution.mockImplementationOnce(async (sparql, options) => {
-      await agent.createContextGraph({
-        id: alias, name: 'Private alias of an existing graph URI', accessPolicy: 1,
-        callerAgentAddress: OWNER,
-      });
+      // The parent stores data under this name, so creating the alias is refused; its stored state is written here.
+      await agent.store.insert([
+        [DKG_ONTOLOGY.RDF_TYPE, DKG_ONTOLOGY.DKG_CONTEXT_GRAPH],
+        [DKG_ONTOLOGY.DKG_ACCESS_POLICY, '"private"'],
+        [DKG_ONTOLOGY.DKG_CURATOR, `did:dkg:agent:${OWNER}`],
+      ].map(([predicate, object]) => ({ subject: graph, predicate, object, graph: `${graph}/_meta` })));
+      agent.setContextGraphSubscription(alias, { name: 'Private alias', subscribed: true, synced: true, metaSynced: true });
       registrations.set(alias, { onChainId: 7n, accessPolicy: 1, participantAgents: [OWNER] });
       const marker = {
         subject: PRIVATE_MARKER, predicate: DKG_ONTOLOGY.RDF_TYPE, object: MARKER_CLASS, graph,
@@ -747,14 +750,33 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     expect(queryExecution).toHaveBeenCalledOnce();
   });
 
+  /** What a chain event says about the public registration of the private graph. */
+  const registeredBy = (agent: DKGAgent, owner: string) => agent.applyOnChainContextGraphObservation({
+    contextGraphId: '7', owner, accessPolicy: 0, publishPolicy: 0, nameHash: agent.contextGraphNameCommitment(PRIVATE_CG), observedAtBlock: 1,
+  }, { source: 'event' });
+
   it('preserves registered-public authority over stale local private metadata', async () => {
     const { agent, registrations, queryExecution } = await fixture({ publicGraph: false });
     registrations.get(PRIVATE_CG)!.accessPolicy = 0;
+    // The owner is an agent of this node, as the creator of a graph always is.
+    Object.assign(agent, { defaultAgentAddress: OWNER });
+    registeredBy(agent, OWNER);
     await expect(agent.isPrivateContextGraph(PRIVATE_CG)).resolves.toBe(true);
     const result = await agent.query(markerQuery(privatePrefix), { callerAgentAddress: OUTSIDER });
     expect(result.bindings).toHaveLength(2);
     expect(queryExecution).toHaveBeenCalledOnce();
   });
+
+  it.each([['of another wallet', OUTSIDER], ['whose owner cannot be read', null]])(
+    'reads a graph that its own metadata calls private under that policy beside a public registration %s', async (_label, owner) => {
+      const { agent, registrations, queryExecution } = await fixture({ publicGraph: false });
+      registrations.get(PRIVATE_CG)!.accessPolicy = 0;
+      if (owner !== null) registeredBy(agent, owner);
+      await expect(agent.query(markerQuery(privatePrefix), { callerAgentAddress: OUTSIDER }))
+        .rejects.toMatchObject(AUTHORITY_UNAVAILABLE);
+      expect(queryExecution).not.toHaveBeenCalled();
+    },
+  );
 
   it('asks to retry unscoped reads when another possible metadata owner is unavailable but preserves scoped public reads', async () => {
     const { agent, chain, queryExecution } = await fixture({ privateGraph: false });

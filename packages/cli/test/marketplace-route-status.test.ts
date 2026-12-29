@@ -48,7 +48,8 @@ interface Node {
   /** Each graph's admission of the node's default agent, by id; refused when not named. */
   admission?: Record<string, Admission>;
   method?: string;
-  admin?: boolean;
+  /** An agent's token asks; the node operator does otherwise. */
+  byAgent?: boolean;
 }
 
 let authority: ReturnType<typeof vi.fn>;
@@ -84,7 +85,7 @@ async function status(node: Node = {}): Promise<{ status: number; body: any }> {
     marketplace: node.buyer,
     marketplaceSeller: node.selling ? {} : undefined,
     opWallets: { wallets: (node.wallets ?? [SIGNER.address, SECOND]).map((address) => ({ address })) },
-    actor: { authentication: node.admin ? requestAuthentication({ kind: 'nodeOperator' }) : requestAuthentication({ kind: 'agent', agentAddress: AGENT }) },
+    actor: { authentication: node.byAgent ? requestAuthentication({ kind: 'agent', agentAddress: AGENT }) : requestAuthentication({ kind: 'nodeOperator' }) },
   } as unknown as RequestContext);
   return { status: res.statusCode, body: res.body ? JSON.parse(res.body) : undefined };
 }
@@ -98,7 +99,7 @@ beforeEach(async () => {
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe('GET /api/marketplace/status', () => {
-  it('answers while buying and selling are off, for any valid token, from the chain and the settings', async () => {
+  it('answers while buying and selling are off, from the chain and the settings', async () => {
     const times = await chain.getEpochTimes();
     const answer = await status({
       config: { nodeRole: 'core', marketplace: { buyerWallet: SECOND.toLowerCase(), fx: { tracUsd: 0.5, asOf: 1_700_000_000 } } },
@@ -122,6 +123,13 @@ describe('GET /api/marketplace/status', () => {
         fx: { tracUsd: 0.5, source: 'config', asOf: 1_700_000_000 },
       },
     });
+  });
+
+  it("answers an agent's token the same without the buyer wallet's address", async () => {
+    const config = { nodeRole: 'core', marketplace: { buyerWallet: SECOND } };
+    const forOperator = await status({ config });
+    expect(forOperator.body.buyerWallet).toBe(SECOND);
+    expect(await status({ config, byAgent: true })).toEqual({ status: 200, body: { ...forOperator.body, buyerWallet: null, addressesRedacted: true } });
   });
 
   it('says which parts run, and the running buyer pays from its own wallet', async () => {
@@ -209,11 +217,11 @@ describe('GET /api/marketplace/status', () => {
   });
 
   it('is a read only: any other method meets the routes as before', async () => {
-    expect((await status({ method: 'POST', admin: true })).body).toMatchObject({ code: 'MarketplaceOff' });
+    expect((await status({ method: 'POST' })).body).toMatchObject({ code: 'MarketplaceOff' });
     const buyer = new Buyer({
       chain, store: new BuyerStore('/nonexistent'), config: { enabled: true, buyerWallet: SIGNER.address, prefundLeadSeconds: 7_200, tickSeconds: 300 },
     });
-    expect(await status({ method: 'POST', admin: true, buyer })).toEqual({ status: 404, body: { error: 'Not found' } });
+    expect(await status({ method: 'POST', buyer })).toEqual({ status: 404, body: { error: 'Not found' } });
   });
 });
 

@@ -13,6 +13,8 @@ export interface ScopedContentGraphDiscoveryMemoOptions {
 export interface ScopedContentGraphDiscoverySnapshot {
   readonly inventory: readonly string[];
   readonly partitions: readonly ContentPartition[];
+  /** The data graph IRIs of the context graphs declared under this one. */
+  readonly childContextGraphs?: ReadonlySet<string>;
 }
 
 export interface ScopedContentGraphDiscoveryRequest {
@@ -69,6 +71,7 @@ export class ScopedContentGraphDiscoveryMemo {
           snapshot: Object.freeze({
             inventory: Object.freeze([...value.snapshot.inventory]),
             partitions: Object.freeze(value.snapshot.partitions.map(partition => Object.freeze({ ...partition }))),
+            childContextGraphs: new Set(value.snapshot.childContextGraphs),
           }),
         });
         this.completed.set(completedKey, immutable);

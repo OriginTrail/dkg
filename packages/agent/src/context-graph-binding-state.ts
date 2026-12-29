@@ -43,12 +43,14 @@ export type ContextGraphBindingTarget = ContextGraphBinding & {
 
 export type ContextGraphBindingTransition = {
   previous: ContextGraphBinding | undefined;
-  current: ContextGraphBinding;
+  /** Absent only while the graph's bindings are withheld. */
+  current: ContextGraphBinding | undefined;
   changed: boolean;
   onChainIdChanged: boolean;
 };
 
 export type AuthoritativeBindingTransition = ContextGraphBindingTransition & {
+  readonly current: AuthoritativeContextGraphBinding;
   readonly progress: 'retain' | 'clear-cursor' | 'restart';
   readonly hadWatermark: boolean;
 };
@@ -162,13 +164,44 @@ export class ContextGraphBindingState {
     ChainAttestedResolutionEntry
   >();
 
+  /** The generation step in which the chain confirmed the id a reverse candidate already named. */
+  private readonly confirmations = new Map<string, { readonly from: number; readonly to: number }>();
+
   /** Never reset: a deleted and recreated local id must not reuse an old fence. */
   private nextGeneration = 0;
+
+  /** Private graphs created here whose registration isn't recorded, each with the wallets that may own it. */
+  private readonly withheld = new Map<string, readonly string[]>();
+
+  /**
+   * Let no number bind this graph until {@link release}. A registration carries
+   * only the hash of a name, so a number found by the name counts for a private
+   * graph only once its registration is known to belong to one of `owners`.
+   */
+  withhold(localCgId: string, owners: readonly string[]): void {
+    this.withheld.set(localCgId, owners);
+    this.invalidate(localCgId);
+  }
+
+  /** The graph's own registration is known, so its number may bind. */
+  release(localCgId: string): void {
+    if (this.withheld.delete(localCgId)) this.bump(localCgId);
+  }
+
+  isWithheld(localCgId: string): boolean {
+    return this.withheld.has(localCgId);
+  }
+
+  /** The wallets whose registration a withheld graph may use. */
+  withheldOwners(localCgId: string): readonly string[] {
+    return this.withheld.get(localCgId) ?? [];
+  }
 
   currentBindingFor(
     localCgId: string,
     subscription: ContextGraphBindingSubscription | undefined,
   ): ContextGraphBinding | undefined {
+    if (this.withheld.has(localCgId)) return undefined;
     if (subscription?.onChainId !== undefined) {
       if (!isCanonicalAuthoritativeContextGraphId(subscription.onChainId)) return undefined;
       return {
@@ -273,7 +306,11 @@ export class ContextGraphBindingState {
     this.reverseCandidates.delete(localCgId);
     if (transition.changed) {
       this.forgetChainAttestedResolutionsForLocalId(localCgId);
-      this.bump(localCgId);
+      const from = this.capture(localCgId);
+      const to = this.bump(localCgId);
+      if (transition.previous?.bindingKind === 'reverse-name-hash' && transition.progress === 'retain') {
+        this.confirmations.set(localCgId, { from, to });
+      }
     }
   }
 
@@ -284,6 +321,9 @@ export class ContextGraphBindingState {
     nameHash: string,
   ): ContextGraphBindingTransition {
     const canonicalOnChainId = requireCanonicalAuthoritativeContextGraphId(newOnChainId);
+    if (this.withheld.has(localCgId)) {
+      return { previous: undefined, current: undefined, changed: false, onChainIdChanged: false };
+    }
     const previous = this.currentBindingFor(localCgId, subscription);
     if (subscription.onChainId !== undefined) {
       requireCanonicalAuthoritativeContextGraphId(subscription.onChainId);
@@ -334,6 +374,7 @@ export class ContextGraphBindingState {
   delete(localCgId: string): void {
     this.reverseCandidates.delete(localCgId);
     this.generations.delete(localCgId);
+    this.confirmations.delete(localCgId);
     this.forgetChainAttestedResolutionsForLocalId(localCgId);
   }
 
@@ -359,6 +400,24 @@ export class ContextGraphBindingState {
     const current = this.currentBindingFor(localCgId, subscription);
     return bindingsEqual(current, target)
       && this.isGenerationCurrent(localCgId, target.bindingGeneration);
+  }
+
+  /**
+   * Whether all that happened to the binding of a target resolved by name hash
+   * is that the chain confirmed the same on-chain id.
+   */
+  targetConfirmed(
+    localCgId: string,
+    subscription: ContextGraphBindingSubscription | undefined,
+    target: ContextGraphBindingTarget,
+  ): boolean {
+    const current = this.currentBindingFor(localCgId, subscription);
+    const confirmation = this.confirmations.get(localCgId);
+    return target.bindingKind === 'reverse-name-hash'
+      && current?.bindingKind === 'authoritative'
+      && current.onChainId === target.onChainId
+      && confirmation?.from === target.bindingGeneration
+      && this.isGenerationCurrent(localCgId, confirmation.to);
   }
 
   getChainAttestedResolution(

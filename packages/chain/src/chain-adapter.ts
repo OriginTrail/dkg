@@ -23,8 +23,8 @@ import type { RpcRequestClass } from './rpc-request-transport.js';
 import type { RpcUsageWindow } from './rpc-usage.js';
 import type { MarketplaceCapability } from './marketplace.js';
 import type { ContextGraphAuthorityIndexSnapshots } from './context-graph-authority-index-snapshot.js';
-import type { ContextGraphAuthorityProjectionServedEvidence } from
-  './context-graph-authority-index-projection.js';
+import type { ContextGraphAuthorityProjectionServedEvidence } from './context-graph-authority-index-projection.js';
+import type { ReceiptFoundEarly } from './receipt-wait.js';
 export type { ContextGraphAuthorityIndexId } from
   './context-graph-authority-index-id.js';
 /**
@@ -266,7 +266,7 @@ export function buildKnowledgeAssetUal(
   return `did:dkg:${chainId}/${knowledgeAssetsContract.toLowerCase()}/${kaId.toString()}`;
 }
 
-export interface OnChainPublishResult {
+export interface OnChainPublishResult extends ReceiptFoundEarly {
   batchId: bigint;
   /** Greenfield: equals `batchId` when tokenId == kaId. */
   kaId?: bigint;
@@ -440,7 +440,7 @@ export interface ExtendStorageParams {
   tokenAmount: bigint;
 }
 
-export interface TxResult {
+export interface TxResult extends ReceiptFoundEarly {
   hash: string;
   blockNumber: number;
   /**
@@ -488,8 +488,8 @@ export interface FinalizedChainProofSnapshot {
 export interface KAUpdateVerification {
   knowledgeAssetsContract?: string; // Storage which emitted the verified V10 event.
   verified: boolean;
-  /** The merkle root stored on-chain for this batch (from KnowledgeBatchUpdated event). */
-  onChainMerkleRoot?: Uint8Array;
+  receiptPending?: boolean; // Only beside `verified: false`: no endpoint shows this transaction's receipt, or its block, yet.
+  onChainMerkleRoot?: Uint8Array; // The root stored on-chain for this batch (from KnowledgeBatchUpdated event).
   /** The block number and the canonical block hash of the on-chain update transaction. */
   blockNumber?: number;
   blockHash?: string;
@@ -2005,19 +2005,19 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
    * helper returns `true` and let the on-chain verifier be the source of
    * truth. Optional: adapters without a chain (mock / no-chain) leave this
    * undefined and the EOA path remains in effect (no regression — those
-   * paths never reach the on-chain contract anyway).
+   * paths never reach the on-chain contract anyway). A failed read is `false`, or an error with `strict`.
    */
-  hasContractCode?(address: string): Promise<boolean>;
+  hasContractCode?(address: string, options?: { strict?: boolean }): Promise<boolean>;
 
   /**
    * Verify an EIP-1271 signature for a contract-backed author. Update
    * preparation uses this before durable staging; omitting the capability for
    * an address with code makes that preparation fail closed.
+   * A chain that does not answer reads as `false`, or as an error with `strict`.
    */
   verifyContractSignature?(
-    address: string,
-    digest: string,
-    signature: string,
+    address: string, digest: string, signature: string,
+    options?: { strict?: boolean },
   ): Promise<boolean>;
 
   // On-Chain Context Graphs (ContextGraphs contract)
