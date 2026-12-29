@@ -187,10 +187,11 @@ export async function resolveStoredHead(
  * digest. The descriptor's own commitment cannot vouch for another version's
  * bytes, and an unparseable or ambiguous head does not resolve at all.
  *
- * A head can name the descriptor's rows by the digest that this node wrote for
- * them under another system language. It is compared under the descriptor's
- * digest then, and the same content is not newer: the caller goes on to look at
- * the asset, which takes over the digest and keeps the operation.
+ * A head can name the descriptor's rows by another digest: one that this node
+ * wrote under another system language, or that of the text which another store
+ * gives for letters such as é. It is compared under the descriptor's digest
+ * then, and the same content is not newer: the caller goes on to look at the
+ * asset, which takes over the digest and keeps the operation.
  */
 export async function newerStoredHeadIsMaterialized(
   store: TripleStore,
@@ -198,10 +199,11 @@ export async function newerStoredHeadIsMaterialized(
   descriptor: GraphScopedSwmRecoveryDescriptor,
 ): Promise<boolean> {
   let head = await resolveStoredHead(store, contextGraphId, descriptor);
+  let held: Quad[] | null | undefined;
   if (head !== undefined && takesOverDigestOf(descriptor) && head.assertionVersion === descriptor.assertionVersion
-    && head.publicQuadsDigest !== descriptor.publicQuadsDigest) {
-    const held = await readContent(store, head.assertionGraph, head);
-    if (held !== null && workspacePublicQuadsDigest(held) === descriptor.publicQuadsDigest) {
+    && head.publicTripleCount === descriptor.publicQuadsCount && head.publicQuadsDigest !== descriptor.publicQuadsDigest) {
+    held = await readContent(store, head.assertionGraph, head);
+    if (held !== null && workspacePublicQuadsDigest(held, descriptor.publicQuadsDigest) === descriptor.publicQuadsDigest) {
       head = { ...head, publicQuadsDigest: descriptor.publicQuadsDigest };
       if (contentOf(head) === contentOf(descriptor)) return false;
     }
@@ -214,7 +216,7 @@ export async function newerStoredHeadIsMaterialized(
         : !isSafeIri(snapshotLocator.graph) || !await graphHoldsContent(store, snapshotLocator.graph, head)) return false;
     }
   }
-  return graphHoldsContent(store, head.assertionGraph, head);
+  return held === undefined ? graphHoldsContent(store, head.assertionGraph, head) : held !== null;
 }
 
 type ContentIdentity = Pick<KnowledgeAssetWorkspaceHead, 'publicTripleCount' | 'publicQuadsDigest'>;

@@ -22,6 +22,7 @@ export default defineConfig({
       'test/sealed-create-retry.test.ts',
       'test/workspace-snapshot-source.test.ts',
       'test/share-digest-language.test.ts',
+      'test/share-text-forms.test.ts',
       'test/workspace-snapshot-page-index.test.ts',
       'test/graph-publish-envelope.test.ts',
       'test/confirmed-metadata-parser.test.ts',

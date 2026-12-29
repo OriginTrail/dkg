@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { assertSafeIri, sparqlString } from '@origintrail-official/dkg-core';
-import { systemHasItsOwnOrder, workspacePublicQuadsDigestAsStored } from '@origintrail-official/dkg-publisher';
+import { canHaveAnotherDigest, workspacePublicQuadsDigestAsStored } from '@origintrail-official/dkg-publisher';
 import { tryUpdateWithTouchedGraphs, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { GraphScopedSwmRecoveryDescriptor } from '../graph-scoped-swm-recovery.js';
 import { stripMetadataLiteral } from '../metadata-literal.js';
@@ -9,19 +9,21 @@ import type { SharedMemorySnapshotMaterializer } from './swm-snapshot-materializ
 
 const DKG = 'http://dkg.io/ontology/';
 
-/** Whether this node would take over the digest of `descriptor`: only with another system language, and for a digest that names a file. */
+/** Whether this node would take over the digest of `descriptor` for the same content: only one that names a file. */
 export function takesOverDigestOf(descriptor: GraphScopedSwmRecoveryDescriptor): boolean {
-  if (!systemHasItsOwnOrder()) return false;
   const { snapshotSource: { locator }, publicQuadsDigest } = descriptor;
   return locator.kind === 'store' && locator.ref === publicQuadsDigest;
 }
 
 /**
- * A node with another system language than most wrote the digests of its shares
- * in its own order up to 10.2.8. When a peer serves the same content, its record
- * carries the digest that every node writes now. Beside it the earlier digest
- * would make two contents of one: two digests on one operation, or two
- * operations of which the one a queued publish waits for gives way.
+ * One content can have two digests. A node with another system language than most
+ * wrote those of its shares in its own order up to 10.2.8. And the author of a
+ * share with letters such as é, or an emoji, records the digest of the text that
+ * its store gives for them, which is another one from Blazegraph; a node that
+ * receives the share records that of the letters. When a peer serves the same
+ * content under the other digest, the one on record here would make two contents
+ * of one beside it: two digests on one operation, or two operations of which the
+ * one a queued publish waits for gives way.
  *
  * So once `held`, the content of the asset's shared graph, turned out to be the
  * content of `descriptor`, the operations with that content take over its digest:
@@ -37,7 +39,7 @@ export async function takeOverDigestOfDescriptor(
   descriptor: GraphScopedSwmRecoveryDescriptor,
   held: readonly Quad[],
 ): Promise<void> {
-  if (!takesOverDigestOf(descriptor)) return;
+  if (!takesOverDigestOf(descriptor) || !canHaveAnotherDigest(held)) return;
   const metaGraph = assertSafeIri(descriptor.metaGraph);
   // The digest is asked for in each branch: after the UNION, Oxigraph reads it for every operation of the graph.
   const digestOfOperation = `?op <${DKG}publicQuadsDigest> ?digest`;
@@ -68,18 +70,12 @@ export async function takeOverDigestOfDescriptor(
   );
 }
 
-/**
- * `isGraphAssetMaterialized` for a caller without the asset's write lock. Only
- * a node with another system language can write digests there (above), so only
- * such a node takes the lock for it.
- */
+/** `isGraphAssetMaterialized` for a caller without the asset's write lock, which a digest that is taken over (above) needs. */
 export function isGraphAssetHeld(
   materializer: Pick<SharedMemorySnapshotMaterializer, 'isGraphAssetMaterialized' | 'withKaWriteLock'>,
   contextGraphId: string,
   descriptor: GraphScopedSwmRecoveryDescriptor,
 ): Promise<boolean> {
-  const look = () => materializer.isGraphAssetMaterialized(descriptor);
-  return systemHasItsOwnOrder()
-    ? materializer.withKaWriteLock(contextGraphId, descriptor.subGraphName, descriptor.kaUal, look)
-    : look();
+  return materializer.withKaWriteLock(contextGraphId, descriptor.subGraphName, descriptor.kaUal,
+    () => materializer.isGraphAssetMaterialized(descriptor));
 }
