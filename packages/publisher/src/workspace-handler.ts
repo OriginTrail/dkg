@@ -2,7 +2,7 @@ import { refuseRepeatFromOtherPeer, type SharedMemoryApplyOutcome, type Workspac
 import type { TripleStore, Quad } from '@origintrail-official/dkg-storage';
 import { deleteByPatternWithoutCount, GraphManager, PrivateContentStore, invalidateSwmMaterializationWitness } from '@origintrail-official/dkg-storage';
 import type { EventBus } from '@origintrail-official/dkg-core';
-import { DKGEvent, Logger, createOperationContext, logKaLifecycleEvent, contextGraphDataUri, contextGraphMetaUri, DKG_ONTOLOGY, SYSTEM_CONTEXT_GRAPHS, DKG_ENTITY, DKG_ROOT_ENTITY_LEGACY, ENTITY_PRED_ALT, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope, knowledgeAssetAgentAddressesEqual, knowledgeAssetLayerGraphUri, MemoryLayer, isSparqlTermValidationError } from '@origintrail-official/dkg-core';
+import { DKGEvent, Logger, createOperationContext, logKaLifecycleEvent, contextGraphDataUri, contextGraphMetaUri, DKG_ONTOLOGY, SYSTEM_CONTEXT_GRAPHS, DKG_ENTITY, DKG_ROOT_ENTITY_LEGACY, ENTITY_PRED_ALT, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope, knowledgeAssetAgentAddressesEqual, knowledgeAssetLayerGraphUri, MemoryLayer, isRfc64LegacySwmBoundaryRetirementInProgressError, isSparqlTermValidationError } from '@origintrail-official/dkg-core';
 import type { PhaseCallback } from './publisher.js';
 import { tryReplaceGraphWithDurableRootCompanionAtomically, type DurableRootAtomicCompanionResolver } from './durable-root-atomic-companion.js';
 import {
@@ -1229,7 +1229,7 @@ export class SharedMemoryHandler {
     this.log.error(ctx, `SWM handle failed: ${reason}`);
     return isSparqlTermValidationError(err)
       ? rejectedSharedMemoryOutcome(fields, reason, false, true)
-      : failedSharedMemoryOutcome(fields, reason);
+      : { ...failedSharedMemoryOutcome(fields, reason), ...(isRfc64LegacySwmBoundaryRetirementInProgressError(err) ? { fenced: true } : {}) };
   }
 
   private async applyWorkspaceRequest(request: WorkspacePublishRequestMsg, context: WorkspaceRequestApplyContext): Promise<SharedMemoryApplyOutcome> {

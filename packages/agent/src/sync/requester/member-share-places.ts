@@ -4,7 +4,18 @@
 
 import { MemorySyncCheckpointStore } from '../checkpoint/state.js';
 import { DURABLE_DATA_SYNC_SESSION_TTL_MS } from '../durable-session.js';
+import type { ShareStatementTerms } from '@origintrail-official/dkg-publisher';
 import { MemberShareWalk, type MemberShareCandidate } from './member-share-walk.js';
+
+/** A share whose author states it, and that this node could not store at the time. */
+export interface PutOffShare {
+  readonly candidate: MemberShareCandidate;
+  readonly terms: ShareStatementTerms;
+  readonly statement: Uint8Array;
+  readonly snapshotRef: string;
+  /** Why, in the words of the last answer. */
+  readonly reason: string;
+}
 
 /** One walk over a member's records, which may take several calls. */
 export class MemberSharePlace {
@@ -17,6 +28,8 @@ export class MemberSharePlace {
   failed = false;
   /** Shares whose records have been read, and which have not been looked at. */
   waiting: MemberShareCandidate[] = [];
+  /** Shares that this node could not store yet. They are tried once more after the last share of a call. */
+  putOff: PutOffShare[] = [];
   /** Shares of members that are not here and that no statement of their author proves. */
   withoutProof = 0;
   /** Whether a proven share could not be taken. */

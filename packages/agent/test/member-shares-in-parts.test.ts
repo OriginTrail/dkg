@@ -276,7 +276,7 @@ describe('a member\'s records that are read in parts', () => {
     let contents = 0;
     const node = {
       chain: { deploymentId: DEPLOYMENT }, config: {}, store: here.store, syncCheckpoints: new MemorySyncCheckpointStore(),
-      log: { info: vi.fn(), warn: vi.fn() }, askMembersOf: async () => ({}), membersWithThisNode: async () => MEMBERS, getCgMeta: async () => ({ revokedAgents: [], allowedPeers: [] }), rfc64LegacySwmGossipAllowedForContextGraph: () => true,
+      node: {}, log: { info: vi.fn(), warn: vi.fn() }, askMembersOf: async () => ({}), membersWithThisNode: async () => MEMBERS, getCgMeta: async () => ({ revokedAgents: [], allowedPeers: [] }), rfc64LegacySwmGossipAllowedForContextGraph: () => true,
       getOrCreateSharedMemoryHandler: () => here.handler, runContextGraphSyncWithBackpressure: async (...[, , , , work]: [unknown, unknown, unknown, unknown, () => Promise<unknown>]) => work(),
       fetchSyncPages: (async (...args) => {
         if (args[4] === 'snapshot' && (contents += 1) <= MAX_FAILED_CONTENTS) throw new Error('no answer');

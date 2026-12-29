@@ -104,6 +104,8 @@ export type SharedMemoryApplyOutcome =
       applied: false;
       reason: string;
       retryable: boolean;
+      /** The scope is held for a moment by the change to its catalog, which ends by itself. */
+      fenced?: true;
       assetUal?: string;
       cgId?: string;
       shareOperationId?: string;

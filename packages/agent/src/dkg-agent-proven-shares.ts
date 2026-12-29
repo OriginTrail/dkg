@@ -126,6 +126,7 @@ export class ProvenShareMethods extends DKGAgentBase {
           fetchSyncPages: this.fetchSyncPages.bind(this),
           deleteCheckpoint: (checkpoint) => this.syncCheckpoints.delete(checkpoint),
           store: this.store,
+          signal: this.node.stopSignal ?? undefined,
           apply: (terms, statement, quads) => handler.applyStatedShare(terms, statement, quads, peerId, settings),
         });
         if (place) places.keep(key, place);

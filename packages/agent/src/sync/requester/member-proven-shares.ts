@@ -15,6 +15,7 @@
  * the one that is stored. What the member says beside the statements counts for nothing.
  */
 
+import { setTimeout as delay } from 'node:timers/promises';
 import { contextGraphMetaUri, contextGraphSharedMemoryMetaUri, type OperationContext } from '@origintrail-official/dkg-core';
 import { isShareStatementOf, shareStatementAuthor, workspacePublicQuadsDigest, type ShareStatementTerms, type SharedMemoryApplyOutcome } from '@origintrail-official/dkg-publisher';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
@@ -22,7 +23,7 @@ import { createMainThreadTimeSlice } from '../../main-thread-time-slice.js';
 import { stripMetadataLiteral } from '../metadata-literal.js';
 import type { SyncWorkAdmission } from '../work-admission.js';
 import type { SyncPhase } from '../auth/request-build.js';
-import { MemberSharePlace } from './member-share-places.js';
+import { MemberSharePlace, type PutOffShare } from './member-share-places.js';
 import type { MemberShareCandidate, MemberShareScope } from './member-share-walk.js';
 import { isSyncResponderSessionInvalidError, type SyncPageFetchOptions, type SyncPageResult } from './page-fetch.js';
 
@@ -37,6 +38,12 @@ const LOOK_UP_BATCH = 200;
 export const MAX_FAILED_STATEMENTS = 1_000;
 /** Contents that the member didn't give, or not as stated, before it is asked for no more. */
 export const MAX_FAILED_CONTENTS = 5;
+
+/** How long one share, and all of a call, are waited for while this node can't store them, and the pauses between two tries. */
+export const MAX_WAIT_PER_SHARE_MS = 5_000;
+export const MAX_WAIT_PER_CALL_MS = 30_000;
+const FIRST_PAUSE_MS = 200;
+const LONGEST_PAUSE_MS = 1_000;
 
 export interface MemberProvenSharesInput {
   readonly ctx: OperationContext;
@@ -63,6 +70,10 @@ export interface MemberProvenSharesInput {
   readonly store: Pick<TripleStore, 'query'>;
   readonly apply: (terms: ShareStatementTerms, statement: Uint8Array, quads: readonly Quad[]) => Promise<SharedMemoryApplyOutcome>;
   readonly now?: () => number;
+  /** Ends the call, also while it waits. */
+  readonly signal?: AbortSignal;
+  /** Waits, but not longer than the signal lets it. */
+  readonly pause?: (ms: number, signal: AbortSignal | undefined) => Promise<void>;
   /** Where an earlier call for this peer and graph stopped. */
   readonly place?: MemberSharePlace;
   /** Overrides {@link MEMBER_RECORD_PART_HEAP_BYTES}. */
@@ -97,6 +108,10 @@ interface Tally {
   error?: string;
   /** This node is no member any more. */
   over: boolean;
+  /** The members could not be told, or this node is none: no share may be taken in this call any more. */
+  unlisted: boolean;
+  /** Milliseconds for which the call has waited to store shares. */
+  waited: number;
 }
 
 const messageOf = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
@@ -113,7 +128,7 @@ export async function takeMemberProvenShares(input: MemberProvenSharesInput): Pr
     oldest: input.ttlMs > 0 ? (input.now ?? Date.now)() - input.ttlMs : -Infinity,
   };
   const partBytes = input.partHeapBytes ?? MEMBER_RECORD_PART_HEAP_BYTES;
-  const tally: Tally = { insertedTriples: 0, fetchedDataTriples: 0, takenShares: 0, failedStatements: 0, failedContents: 0, over: false };
+  const tally: Tally = { insertedTriples: 0, fetchedDataTriples: 0, takenShares: 0, failedStatements: 0, failedContents: 0, over: false, unlisted: false, waited: 0 };
   let place = input.place ?? new MemberSharePlace();
   /** The time for records alone, as for those of an ordinary sync; that for contents doesn't count. */
   let timeLeft = Math.max(0, input.createDeadline() - Date.now());
@@ -154,11 +169,12 @@ export async function takeMemberProvenShares(input: MemberProvenSharesInput): Pr
     place.waiting = await place.walk.read(part.quads, part.completed, { ...scope, members }, slice);
     goesOn = cut && timeLeft > 0;
   }
+  await takePutOff(input, place, tally);
   const over = place.ended && place.waiting.length === 0;
   const { insertedTriples, fetchedDataTriples, takenShares, error } = tally;
   return {
     insertedTriples, fetchedMetaTriples, fetchedDataTriples, takenShares, withoutProof: place.withoutProof, notLookedAt: place.left,
-    completed: over && !place.missed, ...(error === undefined ? {} : { error }), ...(over || lost || tally.over || place.offset === 0 ? {} : { place }),
+    completed: over && !place.missed && place.putOff.length === 0, ...(error === undefined ? {} : { error }), ...(over || lost || tally.over || place.offset === 0 ? {} : { place }),
   };
 }
 
@@ -166,10 +182,14 @@ export async function takeMemberProvenShares(input: MemberProvenSharesInput): Pr
 async function currentMembers(input: MemberProvenSharesInput, tally: Tally, startOfPart: boolean): Promise<ReadonlySet<string> | undefined> {
   const members = await input.members(startOfPart);
   if (members !== undefined && members.length > 0) return new Set(members.map((member) => member.toLowerCase()));
+  tally.unlisted = true;
   tally.over = members !== undefined;
   tally.error = members === undefined ? 'the members of the context graph can\'t be told now' : 'no agent of this node is a member of the context graph';
   return undefined;
 }
+
+/** Whether the call may do more: the node runs, and there is time. */
+const mayGoOn = (input: MemberProvenSharesInput): boolean => input.signal?.aborted !== true && input.admit(input.createDeadline()).canAdmitWork();
 
 /** Take what is proven of the shares that wait. False when it stops before the last one, which then waits for the next call. */
 async function takeWaiting(input: MemberProvenSharesInput, place: MemberSharePlace, tally: Tally, slice: () => Promise<void> | undefined): Promise<boolean> {
@@ -182,37 +202,78 @@ async function takeWaiting(input: MemberProvenSharesInput, place: MemberSharePla
         place.withoutProof += 1;
         continue;
       }
-      if (tally.failedContents >= MAX_FAILED_CONTENTS || !input.admit(input.createDeadline()).canAdmitWork()) {
+      const end = await takeShare(input, place, tally, { candidate, ...proven, reason: '' });
+      if (end === 'stop') {
         place.waiting = [...open.slice(index), ...later];
         return false;
       }
-      let content: readonly Quad[];
-      try {
-        content = await fetchContent(input, proven.terms, proven.snapshotRef);
-      } catch (cause) {
-        tally.error = messageOf(cause);
-        tally.failedContents += 1;
-        place.missed = true;
-        continue;
-      }
-      tally.fetchedDataTriples += content.length;
-      const members = await currentMembers(input, tally, false);
-      if (members === undefined) {
-        place.waiting = [...open.slice(index), ...later];
-        return false;
-      }
-      if (!members.has(shareStatementAuthor(proven.terms))) continue;
-      const outcome = await input.apply(proven.terms, proven.statement, content);
-      if (outcome.applied) {
-        tally.takenShares += 1;
-        tally.insertedTriples += content.length;
-      } else if (outcome.retryable) {
-        place.missed = true;
-      }
+      if (end !== 'done') place.putOff.push(end);
     }
     place.waiting = later;
   }
   return true;
+}
+
+/** Go once more over the shares that could not be stored. What still can't, or isn't reached, stays put off. */
+async function takePutOff(input: MemberProvenSharesInput, place: MemberSharePlace, tally: Tally): Promise<void> {
+  const again = place.putOff;
+  if (again.length === 0 || tally.unlisted || !mayGoOn(input)) return;
+  const open = new Set(await notHeldYet(input, again.map(({ candidate }) => candidate)));
+  place.putOff = [];
+  for (const [index, share] of again.entries()) {
+    if (!open.has(share.candidate)) continue;
+    const end = await takeShare(input, place, tally, share);
+    if (end === 'stop') {
+      place.putOff.push(...again.slice(index));
+      return;
+    }
+    if (end !== 'done') place.putOff.push(end);
+  }
+}
+
+/**
+ * Take one proven share. While this node can't store it, it is tried again for a short time: as long as the catalog holds the
+ * scope, and once for any other reason, since that may last. The answer is the share when it is put off, and `stop` when the call
+ * may do no more.
+ */
+async function takeShare(input: MemberProvenSharesInput, place: MemberSharePlace, tally: Tally, share: PutOffShare): Promise<'done' | 'stop' | PutOffShare> {
+  if (tally.failedContents >= MAX_FAILED_CONTENTS || !mayGoOn(input)) return 'stop';
+  let content: readonly Quad[];
+  try {
+    content = await fetchContent(input, share.terms, share.snapshotRef);
+  } catch (cause) {
+    tally.error = messageOf(cause);
+    tally.failedContents += 1;
+    place.missed = true;
+    return 'done';
+  }
+  tally.fetchedDataTriples += content.length;
+  let { reason } = share;
+  for (let [waited, pause] = [0, FIRST_PAUSE_MS]; ; pause = Math.min(2 * pause, LONGEST_PAUSE_MS)) {
+    const members = await currentMembers(input, tally, false);
+    if (members === undefined) return 'stop';
+    if (!members.has(shareStatementAuthor(share.terms))) return 'done';
+    const outcome = await input.apply(share.terms, share.statement, content);
+    if (outcome.applied) {
+      tally.takenShares += 1;
+      tally.insertedTriples += content.length;
+      return 'done';
+    }
+    if (!outcome.retryable) return 'done';
+    const lasts = outcome.fenced !== true && outcome.reason === reason;
+    ({ reason } = outcome);
+    const wait = Math.min(pause, MAX_WAIT_PER_SHARE_MS - waited, MAX_WAIT_PER_CALL_MS - tally.waited);
+    if (lasts || wait <= 0) return { ...share, reason };
+    waited += wait;
+    tally.waited += wait;
+    await (input.pause ?? pauseFor)(input.admit(input.createDeadline()).capTimeout(wait), input.signal);
+    if (!mayGoOn(input)) return 'stop';
+  }
+}
+
+/** Ends at once when the signal does. */
+export async function pauseFor(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  await delay(ms, undefined, { signal }).catch(() => {});
 }
 
 /** The first of the share's records that its author states. */

@@ -4,7 +4,7 @@
 import { ethers } from 'ethers';
 import { describe, expect, it } from 'vitest';
 import {
-  GRAPH_KA_CONTENT_SCOPE_VERSION, TypedEventBus, contextGraphDataUri, contextGraphMetaUri, contextGraphSharedMemoryMetaUri, encodeWorkspacePublishRequest,
+  GRAPH_KA_CONTENT_SCOPE_VERSION, RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE, TypedEventBus, contextGraphDataUri, contextGraphMetaUri, contextGraphSharedMemoryMetaUri, encodeWorkspacePublishRequest,
 } from '@origintrail-official/dkg-core';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { compactShareStatement, shareStatementText, type ShareStatementTerms } from '../src/share-author-statement.js';
@@ -79,6 +79,13 @@ describe('a share on its author\'s statement', () => {
     expect(await given({ allowedPeers: [PEER] })).toMatchObject({ outcome: { applied: true } });
     expect(await given({ revokedAgents: [AUTHOR.address] })).toMatchObject({ outcome: { applied: false, retryable: false }, records: 0 });
     expect(await given({ allowedPeers: ['another-peer'] })).toMatchObject({ outcome: { applied: false, retryable: false }, records: 0 });
+  });
+
+  it('is told apart when it is the change to the catalog that holds the scope', async () => {
+    const failing = async (error: Error) => (await bothWays({ contextGraphMetaOracle: async () => { throw error; } })).stated.outcome;
+    const held = Object.assign(new Error('held'), { code: RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE });
+    expect(await failing(held)).toMatchObject({ applied: false, retryable: true, fenced: true });
+    expect(await failing(new Error('held'))).not.toHaveProperty('fenced');
   });
 
   it('is put off when the settings of the graph can\'t be read', async () => {
