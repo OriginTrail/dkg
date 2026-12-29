@@ -39,7 +39,7 @@ import { NOW, at, createRetentionTemplates, fin, seedKeyed } from './lift-retent
 export type PublisherStack = 'atomic' | 'fallback';
 
 /** Taking these away is what a store without the atomic capabilities looks like to the writers. */
-export const FALLBACK_HIDDEN: readonly string[] = ['replaceSubjectAndInsert', 'replaceSubject'];
+export const FALLBACK_HIDDEN: readonly string[] = ['replaceSubjectAndInsert', 'replaceSubject', 'update'];
 
 /** The data-plane probe the worker handler makes (worker verification reads go through the same store object). */
 export const WORKER_PROBE_SOURCES = ['test.worker.preflight', 'test.worker.execute'] as const;

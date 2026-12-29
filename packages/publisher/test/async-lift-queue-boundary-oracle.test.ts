@@ -47,6 +47,8 @@ const CONTROL_SOURCES = PUBLISHER_TAGGING_ROWS.filter((row) => row.lane === 'con
 
 /** The one source only the fallback path of the job-record writer makes. */
 const FALLBACK_ONLY_SOURCE = 'publisher.asyncLift.writeJobRequest';
+/** The one source only a store that can check what a write replaces has: the read after such a write. */
+const ATOMIC_ONLY_SOURCE = 'publisher.asyncLift.verifyJob';
 /** The sources of the bounded page and COUNT reads (P9a). The scripted workload is the AC2 base and has none; their scenario is below. */
 const BOUNDED_READ_SOURCES = ['publisher.asyncLift.listPage', 'publisher.asyncLift.stats', 'publisher.asyncLift.hasIncludedJobs'];
 /**
@@ -160,7 +162,8 @@ describe.each(STACKS)('publisher queue boundary oracle: %s stack', (stack) => {
     expect(audit.violations).toEqual([]);
     expect(audit.queueCalls).toBeGreaterThan(100);
     const driven = ALL_SOURCES.filter((source) => !PAGE_ONLY_SOURCES.includes(source));
-    const expected = stack === 'atomic' ? driven.filter((source) => source !== FALLBACK_ONLY_SOURCE) : driven;
+    const otherStack = stack === 'atomic' ? FALLBACK_ONLY_SOURCE : ATOMIC_ONLY_SOURCE;
+    const expected = driven.filter((source) => source !== otherStack);
     expect([...audit.sourcesSeen].sort()).toEqual([...expected].sort());
   });
 
@@ -170,7 +173,7 @@ describe.each(STACKS)('publisher queue boundary oracle: %s stack', (stack) => {
     const methods = new Set(writeJob.map((call) => call.method));
     expect(writeJob.length).toBeGreaterThan(10);
     if (stack === 'atomic') {
-      expect([...methods]).toEqual(['replaceSubjectAndInsert']);
+      expect([...methods].sort()).toEqual(['replaceSubjectAndInsert', 'update']);
       expect(run.calls.some((call) => call.source === FALLBACK_ONLY_SOURCE)).toBe(false);
       expect(run.calls.filter((call) => call.source === 'publisher.asyncLift.walletLock.write').map((call) => call.method))
         .toContain('replaceSubject');

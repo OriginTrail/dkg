@@ -25,6 +25,7 @@ import { StaleLiftJobClaimError } from './async-lift-publisher-types.js';
 import { assertLiftJobTransition } from './lift-job-states.js';
 import { withKeyedLocks } from './keyed-lock.js';
 import { requireActiveLiftJobClaim, type CommittedLiftJob } from './lift-job-committed.js';
+import type { ReplacedLiftJobRecord } from './job-record-atomic-write.js';
 import {
   CONTROL_CLAIM_TOKEN,
   CONTROL_LOCKED_JOB,
@@ -108,6 +109,7 @@ export interface AsyncLiftClaimCoordinatorDependencies {
     section: JournalSection,
     job: T,
     kind: JournalKind,
+    over?: ReplacedLiftJobRecord,
   ) => Promise<CommittedLiftJob<T>>;
   readonly deleteJob: (jobId: string) => Promise<void>;
   readonly assertJobMatchesStatus: (job: LiftJob) => void;
@@ -326,6 +328,7 @@ export class AsyncLiftClaimCoordinator {
     candidate: LiftJob,
     kind: JournalKind,
     failureDetail?: string,
+    over?: ReplacedLiftJobRecord,
   ): Promise<LiftJob> {
     this.assertSameJob(current, candidate);
     if (current.status !== candidate.status) {
@@ -333,7 +336,10 @@ export class AsyncLiftClaimCoordinator {
     }
     const next = this.renewActiveOwnership(candidate);
     this.dependencies.assertJobMatchesStatus(next);
-    const committed = await this.dependencies.writeJob(section, next, kind);
+    // A failure before the send can lead to a next attempt, so it must not land over its record. It names any record of
+    // its claim: one with a hash may have landed since the job was read, and the queue's own worker has not sent it.
+    if (current.status === 'validated' && next.status === 'failed') over = 'any';
+    const committed = await this.dependencies.writeJob(section, next, kind, over);
     logCommittedLiftJobFailure(committed, failureDetail);
     // A finish is the entry into a terminal state; repeating an update of a finalized or failed job is not one.
     // It is counted as soon as the write commits: the wallet cleanup below can still reject, and the retry
@@ -547,17 +553,17 @@ export class AsyncLiftClaimCoordinator {
     return owner.runCanonical((section) => this.withOwnedTransition(section, claim, transition));
   }
 
-  /** Only pre-send work can restore its exact captured validated record after a durability failure. */
+  /** Only pre-send work can commit over its captured validated record, and restore it after a durability failure. */
   private runPreSendTransaction<T>(
     owner: JournalOperation,
     claim: ActiveLiftJobClaim,
-    transition: (current: LiftJob, scope: LiftJobTransitionScope, restoreValidated: () => Promise<void>) => Promise<T>,
+    transition: (current: LiftJob, commitBroadcast: (next: LiftJob) => Promise<LiftJob>, restoreValidated: () => Promise<void>) => Promise<T>,
   ): Promise<T> {
-    return owner.runCanonical((section) => this.withOwnedTransition(section, claim, (current, scope) =>
-      transition(current, scope, async () => {
+    return owner.runCanonical((section) => this.withOwnedTransition(section, claim, (current) =>
+      transition(current, (next) => this.commitTransition(section, current, next, 'broadcast', undefined, 'validated'), async () => {
         section.assertOpen();
         if (current.status !== 'validated') throw new Error('Pre-send rollback requires captured validated state');
-        await this.dependencies.writeJob(section, current, 'rollback-noop');
+        await this.dependencies.writeJob(section, current, 'rollback-noop', 'broadcast');
       })));
   }
 

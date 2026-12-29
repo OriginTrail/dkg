@@ -48,7 +48,7 @@ const STORE_METHODS = new Set([
 ]);
 const STORE_HELPERS = new Set([
   'deleteByPatternWithoutCount', 'tryReplaceSubjectAtomically', 'tryReplaceSubjectAndInsertAtomically',
-  'replaceSubjectAtomicallyOrFallback',
+  'replaceSubjectAtomicallyOrFallback', 'tryUpdateWithTouchedGraphs',
 ]);
 
 interface FileFacts {
@@ -198,9 +198,9 @@ const QUEUE_FILES: Readonly<Record<string, QueueFile>> = {
   },
   'packages/publisher/src/job-record-atomic-write.ts': {
     role: 'sites',
-    labels: [L('writeJob'), L('writeJobRequest')].sort(),
-    storeCalls: ['tryReplaceSubjectAndInsertAtomically', 'insert', 'replaceSubjectAtomicallyOrFallback'].sort(),
-    note: 'one options object serves the atomic write and the fallback\'s delete and insert',
+    labels: [L('writeJob'), L('writeJobRequest'), L('verifyJob')].sort(),
+    storeCalls: ['tryReplaceSubjectAndInsertAtomically', 'insert', 'replaceSubjectAtomicallyOrFallback', 'tryUpdateWithTouchedGraphs', 'query'].sort(),
+    note: 'one options object serves the atomic write, the update that names the record it replaces, and the fallback\'s delete and insert',
   },
   'packages/publisher/src/async-lift-wallet-persistence.ts': {
     role: 'sites',
@@ -342,10 +342,12 @@ describe('publisher queue graph references (observed)', () => {
     expect(QUEUE_FILES['packages/publisher/src/async-lift-publisher-impl.ts']!.storeCalls.filter((m) => m === 'createGraph')).toHaveLength(3);
   });
 
-  it('observes the fallback-only site only on the stack without the atomic capabilities', async () => {
+  it('observes the site that only one stack has on that stack alone', async () => {
     const atomic = await runPublisherWorkload('atomic');
     const fallback = await runPublisherWorkload('fallback');
     expect(atomic.calls.some((call) => call.source === L('writeJobRequest'))).toBe(false);
     expect(fallback.calls.some((call) => call.source === L('writeJobRequest'))).toBe(true);
+    expect(atomic.calls.some((call) => call.source === L('verifyJob'))).toBe(true);
+    expect(fallback.calls.some((call) => call.source === L('verifyJob'))).toBe(false);
   });
 });
