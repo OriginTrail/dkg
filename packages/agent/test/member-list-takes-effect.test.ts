@@ -134,7 +134,7 @@ describe('a changed member list of a private graph that is not registered', () =
  * The member's node after the graph was registered on chain. `chain.members` is the list the contract answers with,
  * `chain.final` the one in the node's index. `chain.read` is called before each answer of the contract.
  */
-async function registeredMember(others: string[] = []) {
+async function registeredMember(others: string[] = [], named = true) {
   const chain = {
     members: [] as string[], final: [] as string[], revision: 'one' as string | null, reads: 0, read: () => undefined as void,
   };
@@ -164,7 +164,9 @@ async function registeredMember(others: string[] = []) {
   const receivePage = (quads: Quad[]) => Reflect.get(agent, 'insertSyncedQuadsAndInvalidateListCache')
     .call(agent, quads, { fromPeerId: CURATOR_PEER });
   const receive = (rows: [string, string][]) => receivePage(node.rootFacts(rows));
-  await receive(others.map((address) => [D.DKG_ALLOWED_AGENT, `"${address}"`]));
+  // Which registration is the graph's own says the owner's metadata.
+  const registration = [[CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE, '"9"'], [D.DKG_REGISTRATION_STATUS, '"registered"']] as [string, string][];
+  await receive([...(named ? registration : []), ...others.map((address): [string, string] => [D.DKG_ALLOWED_AGENT, `"${address}"`])]);
   const follow = () => {
     Reflect.get(agent, 'subscribedContextGraphs').set(GRAPH, {
       subscribed: true, metaSynced: true, synced: false, syncMode: 'always-on', onChainId: '9', onChainHash: snapshot().nameHash,
@@ -192,12 +194,12 @@ async function registeredMember(others: string[] = []) {
     for (const record of (Reflect.get(agent, 'localAgents') as Map<string, { mode: string }>).values()) record.mode = 'custodial';
     Reflect.get(agent, 'localApprovedAgentByCG').delete(GRAPH);
   };
-  return { ...node, chain, members, receivePage, receive, reads, follow, nextPass, followed, registerHere, allKeysHere };
+  return { ...node, chain, registration, members, receivePage, receive, reads, follow, nextPass, followed, registerHere, allKeysHere };
 }
 
 /** The same once it has accepted the member list and nothing is looked at any more. */
-async function settledRegisteredMember(others: string[] = []) {
-  const node = await registeredMember(others);
+async function settledRegisteredMember(others: string[] = [], named = true) {
+  const node = await registeredMember(others, named);
   node.follow();
   await vi.waitFor(() => expect(node.members()).toEqual(expect.arrayContaining([node.member, ...others])), 20_000);
   await vi.waitFor(async () => expect(await node.reads()).toBe(0), 20_000);
@@ -222,7 +224,7 @@ describe('a changed member list of a private graph that is registered', () => {
   });
 
   it('takes effect at once when the owner\'s metadata names the registration', async () => {
-    const node = await settledRegisteredMember();
+    const node = await settledRegisteredMember([], false);
     // The registration has a member that the owner's list doesn't have yet.
     node.chain.members = node.chain.final = [OWNER, node.member, LATER];
     node.chain.revision = 'two';
@@ -230,7 +232,7 @@ describe('a changed member list of a private graph that is registered', () => {
     await node.reads();
     expect(node.members()).not.toContain(LATER);
 
-    await node.receive([[CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE, '"9"'], [D.DKG_REGISTRATION_STATUS, '"registered"']]);
+    await node.receive(node.registration);
     await vi.waitFor(() => expect(node.members()).toContain(LATER), soon);
   });
 
