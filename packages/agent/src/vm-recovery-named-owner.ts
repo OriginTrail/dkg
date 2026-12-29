@@ -31,8 +31,10 @@ export async function connectNamedOwner(options: {
   const dials = dialsOf.get(agent) ?? new Map<string, { readonly at: number; readonly dial: Promise<void> }>();
   dialsOf.set(agent, dials);
   let last = dials.get(peerId);
-  if (last === undefined || Date.now() - last.at >= NAMED_OWNER_DIAL_PAUSE_MS) {
+  // An entry from the future is one from before the clock was set back.
+  if (last === undefined || last.at > Date.now() || Date.now() - last.at >= NAMED_OWNER_DIAL_PAUSE_MS) {
     last = { at: Date.now(), dial: options.connect() };
+    last.dial.catch(() => undefined); // Also when nobody waits for it below.
     rememberBounded(dials, peerId, last, MAX_DIALS);
   }
   const timeoutMs = last.at + NAMED_OWNER_CONNECT_WAIT_MS - Date.now();

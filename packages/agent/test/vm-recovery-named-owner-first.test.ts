@@ -286,4 +286,40 @@ describe('the dial to the owner\'s node', () => {
     expect(await again).toBe(true);
     expect(d.connect).toHaveBeenCalledTimes(2);
   });
+
+  it('is made again at once when the clock was set back after the last one', async () => {
+    const d = dialler(100);
+    const first = d.ask('one');
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await first).toBe(true);
+    d.drop();
+    vi.setSystemTime(Date.now() - 60 * 60_000);
+    const again = d.ask('one');
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await again).toBe(true);
+    expect(d.connect).toHaveBeenCalledTimes(2);
+  });
+
+  it('leaves no unhandled rejection when it fails after the clock jumped past the wait', async () => {
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+    try {
+      // Not a vi.fn(): that one handles the rejection itself.
+      let dials = 0;
+      const jump = () => {
+        dials += 1;
+        vi.setSystemTime(Date.now() + NAMED_OWNER_CONNECT_WAIT_MS);
+        return Promise.reject(new Error('out of reach'));
+      };
+      expect(await connectNamedOwner({
+        agent: {}, peerId: OWNER, isConnected: () => false, connect: jump, connectedLate: vi.fn(),
+      })).toBe(false);
+      vi.useRealTimers();
+      await new Promise((resolve) => { setTimeout(resolve, 20); });
+      expect(dials).toBe(1);
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off('unhandledRejection', unhandled);
+    }
+  });
 });
