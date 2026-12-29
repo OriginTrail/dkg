@@ -985,6 +985,9 @@ describe('/api/status store reachability check', () => {
         storeQuadsStatus: 'not-requested',
       });
       expect(queries).toEqual([namedGraphProbe]);
+      // Independently pin the named graph and identity pattern as well as
+      // checking that the route and startup share one query.
+      expect(queries[0]).toMatch(/GRAPH\s+<urn:dkg:store-meta>\s*\{\s*<urn:dkg:store-tag>\s+<urn:dkg:storeTaggedFor>\s+\?name\s*\}\s*\}\s*LIMIT\s+1\s*$/i);
     } finally {
       await closeServer(server);
     }

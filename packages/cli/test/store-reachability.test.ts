@@ -163,7 +163,7 @@ describe('probeExternalStore', () => {
     try {
       const options = { waitMs: 15, backend: 'blazegraph' };
       expect(await Promise.all([
-        probeExternalStore(agent, 100), probeExternalStore(agent, options), probeExternalStore(agent, options),
+        probeExternalStore(agent, { waitMs: 100 }), probeExternalStore(agent, options), probeExternalStore(agent, options),
       ])).toEqual(['reachable', 'no-answer', 'no-answer']);
       expect(calls).toHaveLength(2);
       expect(calls.filter(call => call.sparql.startsWith('SELECT'))).toHaveLength(1);
@@ -174,7 +174,7 @@ describe('probeExternalStore', () => {
     const answer = deferred<unknown>();
     const { agent, calls } = agentAnswering(() => answer.promise);
 
-    await expect(probeExternalStore(agent, 10)).resolves.toBe('no-answer');
+    await expect(probeExternalStore(agent, { waitMs: 10 })).resolves.toBe('no-answer');
     await expect(probeExternalStore(agent, { waitMs: 10 })).resolves.toBe('no-answer');
     expect(calls).toHaveLength(1);
 

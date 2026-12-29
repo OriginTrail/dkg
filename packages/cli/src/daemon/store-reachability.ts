@@ -53,10 +53,8 @@ function runProbe(agent: DKGAgent, query: string): Promise<StoreReachability> {
  */
 export async function probeExternalStore(
   agent: DKGAgent,
-  options: number | { waitMs?: number; backend?: string } = {},
+  { waitMs = STORE_PROBE_WAIT_MS, backend }: { waitMs?: number; backend?: string } = {},
 ): Promise<StoreReachability> {
-  // The queue contention harness and older callers pass a numeric deadline.
-  const { waitMs = STORE_PROBE_WAIT_MS, backend } = typeof options === 'number' ? { waitMs: options } : options;
   const { query, pending: runningProbes } = backend === 'blazegraph' ? namedGraph : ordinary;
   const store = agent.store;
   let probe = runningProbes.get(store);
