@@ -463,7 +463,7 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
       const secrets = new PrivateContentStore(store, new GraphManager(store));
       const [own] = await secrets.getKnowledgeAssetPrivateTriples(contextGraphId, scope);
       await secrets.replaceKnowledgeAssetPrivateTriples(contextGraphId, scope, [{ ...own!, object: '"of another draft"' }]);
-      const isOpen = () => isPublishOpen(node.agent, second.kaUal, () => {}, (_about, ask) => ask());
+      const isOpen = () => isPublishOpen(node.agent, second.kaUal, () => {}, (_about, ask) => ask(new AbortController().signal));
       expect(await isOpen()).toBe(false);
       chain.mine(second);
       const receipt = chain.receipts.get(hashOf(1))!;
@@ -482,6 +482,31 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
       expect(await isOpen()).toBe(true);
       await secrets.replaceKnowledgeAssetPrivateTriples(contextGraphId, scope, [own!]);
       expect(await isOpen()).toBe(false);
+    });
+
+    it('is not recorded by the sync that brings its version while its private part is missing, but by the timer once that is back', async () => {
+      const { first, second, ...node } = await timedOutUpdate();
+      later(3 * MINUTE);
+      await timerTurn(node.agent); // No node knows the transaction, so new content no longer waits for it.
+      const scope = createGraphKnowledgeAssetScope(second.kaUal, 2);
+      const secrets = new PrivateContentStore(store, new GraphManager(store));
+      const [own] = await secrets.getKnowledgeAssetPrivateTriples(contextGraphId, scope);
+      await secrets.replaceKnowledgeAssetPrivateTriples(contextGraphId, scope, [{ ...own!, object: '"of another draft"' }]);
+      chain.mine(second);
+      await holdFromElsewhere(second.kaUal, second.reservedKaId!, 2, second.merkleRoot, 'second');
+      await store.dropGraph(knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.SharedWorkingMemory, scope)); // Used up, as after a publish.
+      const receipts = vi.spyOn(chain, 'resolveCanonicalFinalizationReceipt');
+
+      node.agent.onVersionConfirmed({ contextGraphId, ual: second.kaUal, merkleRoot: ethers.hexlify(second.merkleRoot) });
+      await node.agent['workLifetime'].drain();
+
+      expect(receipts.mock.calls).toEqual([[hashOf(1), { signal: expect.any(AbortSignal), includeKnowledgeAssetUpdates: true }]]);
+      expect(await node.history()).toMatchObject({ state: 'promoted', vmCurrentAssertion: bare(first) });
+      expect(await records()).toHaveLength(1);
+
+      await secrets.replaceKnowledgeAssetPrivateTriples(contextGraphId, scope, [own!]);
+      await timerTurn(node.agent);
+      await expectRecorded(node, first, second);
     });
   }
 

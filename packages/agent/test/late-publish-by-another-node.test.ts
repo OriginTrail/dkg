@@ -649,8 +649,13 @@ describe('a version that another node publishes while this node waits for its ow
     expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: ethers.hexlify(sealed.merkleRoot).slice(2) });
   });
 
+  /** What an endpoint tells that is behind, or on another fork. */
+  const outdatedViews: Record<string, { rootCount: bigint; latestRoot: string }> = {
+    'the chain does not have it yet': { rootCount: 0n, latestRoot: ethers.ZeroHash },
+    'the chain has other content under its number': { rootCount: 1n, latestRoot: `0x${'77'.repeat(32)}` },
+  };
   it.each([
-    'the chain does not answer', 'the record of the asset cannot be read', 'the record of the asset cannot be written',
+    'the chain does not answer', 'the record of the asset cannot be read', 'the record of the asset cannot be written', ...Object.keys(outdatedViews),
   ])('is recorded by the next turn of the timer, without another sync, when at the first one %s', async (failure) => {
     const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
     chain.confirm(sealed);
@@ -658,7 +663,9 @@ describe('a version that another node publishes while this node waits for its ow
     await reconcile(node, sealed);
     chain.answers.set(txHash, { status: 'reverted' });
     const failed = vi.fn(() => { throw new Error('busy'); });
-    if (failure === 'the chain does not answer') vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(async () => failed());
+    const view = outdatedViews[failure];
+    if (view) failed.mockReturnValueOnce({ latestAuthor: wallet.address, latestPublisher: wallet.address, blockNumber: 5, ...view } as never);
+    if (failure.startsWith('the chain')) vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(async () => failed());
     else if (failure.endsWith('written')) vi.spyOn(node.agent, 'publishedNamedKaVmLifecycleWriter').mockImplementationOnce(async () => failed());
     else {
       const query = store.query.bind(store);
@@ -674,6 +681,31 @@ describe('a version that another node publishes while this node waits for its ow
 
     await timerTurn(node.agent);
     await expectRecorded(node, sealed);
+  });
+
+  it('is not recorded, and its failed transaction forgotten, when the chain already has a later version, which is recorded once a sync brings it', async () => {
+    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
+    chain.confirm(sealed);
+    chain.answers.set(txHash, { status: 'pending-mempool' });
+    await reconcile(node, sealed);
+    chain.answers.set(txHash, { status: 'reverted' });
+    let latestRoot = `0x${'77'.repeat(32)}`;
+    chain.readKnowledgeAssetVersionSnapshot = async () => ({
+      latestRoot, rootCount: 2n, latestAuthor: wallet.address, latestPublisher: wallet.address, blockNumber: 9,
+    });
+    const warn = vi.spyOn(node.agent['log'], 'warn');
+    await timerTurn(node.agent);
+    expect(await records()).toEqual([]);
+    expect(await node.history()).toMatchObject({ state: 'promoted' });
+    expect(warn).not.toHaveBeenCalled();
+
+    latestRoot = ethers.hexlify(await storeKnowledgeAssetThroughSync({
+      store, contextGraphId, scope: createGraphKnowledgeAssetScope(sealed.kaUal, 2),
+      triples: [{ subject: 'urn:asset', predicate: 'urn:label', object: '"elsewhere"', graph: '' }],
+    }));
+    node.agent.onVersionConfirmed({ contextGraphId, ual: sealed.kaUal, merkleRoot: latestRoot });
+    await node.agent['workLifetime'].drain();
+    expect(await node.history()).toMatchObject({ vmCurrentAssertion: latestRoot.slice(2) });
   });
 
   it('is recorded after a restart with a chain adapter that can tell which version is the current one, without another sync', async () => {

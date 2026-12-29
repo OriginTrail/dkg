@@ -417,6 +417,10 @@ describe('an own asset that another node publishes', () => {
     reads.mockResolvedValueOnce(null);
     expect(await recorded(next)).toMatchObject({ version: root(one) });
     expect(node.warnings.splice(0)).toEqual([`"${NAME}" is not recorded as published yet: the chain did not tell which version is the current one`]);
+    // An endpoint that is behind still has the version before it.
+    reads.mockResolvedValueOnce({ knowledgeAssetId: first.reservedKaId, latestRoot: ethers.hexlify(one.merkleRoot), rootCount: 1n });
+    expect(await recorded(next)).toMatchObject({ version: root(one) });
+    expect(node.warnings.splice(0)).toEqual([`"${NAME}" is not recorded as published yet: the chain does not have version 2 with this content yet`]);
     // An endpoint that does not answer is waited for only for a limited time.
     const limit = new AbortController();
     const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(limit.signal);
@@ -607,11 +611,13 @@ describe('an own asset that another node publishes', () => {
     const third = { ...first, assertionVersion: '3' };
     const record = await node.record();
     // The last one is what a node sees when the chain has replaced the block of the version that is here.
-    for (const onChain of [third, { ...second, assertionVersion: '1' }]) {
+    const forked = `"${NAME}" is not recorded as published yet: the chain does not have version 1 with this content yet`;
+    for (const [onChain, warnings] of [[third, []], [{ ...second, assertionVersion: '1' }, [forked, forked]]] as const) {
       node.publishedOnChain(onChain);
       await node.syncPage(node.servedBy(first));
       await node.syncHeld(first);
       expect(await node.record(), 'only the first version is here').toEqual(record);
+      expect(node.warnings.splice(0)).toEqual(warnings);
     }
 
     await node.syncNew(third, 'first');
