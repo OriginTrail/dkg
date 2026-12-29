@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { transitionGraphScope } from './sparql-query-transition.js';
-import { scopedSolutionModifiers, isSparqlKeyword, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
+import { createBlankNodeRenamer } from './sparql-rewrite-names.js';
+import { scopedSolutionModifiers, isSparqlKeyword, readSparqlQueryBoundaries, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
 
 const AGGREGATES = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'SAMPLE', 'GROUP_CONCAT']);
 
@@ -26,6 +27,16 @@ function hasAggregation(scope: PreparedSparqlQuery): boolean {
   });
 }
 
+function projectionPlan(scope: PreparedSparqlQuery) {
+  let modified = false;
+  const sliced = new Set<number>();
+  for (const { modifier, selectIndex } of scopedSolutionModifiers(scope)) {
+    modified = true;
+    if (modifier !== 'ORDER BY' && selectIndex !== undefined) sliced.add(selectIndex);
+  }
+  return { modified, sliced };
+}
+
 /** Preserve the combined route's binding deduplication before slicing.
  * DISTINCT is applied to the caller's projection, not to the graph input.
  * Existing aggregate answers already use one read and remain unchanged. */
@@ -33,13 +44,10 @@ export function combinedSolutionScope(scope: PreparedSparqlQuery): PreparedSparq
   if (hasAggregation(scope)) return scope;
   const { prepared, source } = scope;
   const { tokens } = prepared;
-  const projections = new Set<number>();
-  for (const { modifier, selectIndex } of scopedSolutionModifiers(scope)) {
-    if (scope.operation !== 'SELECT') return scope;
-    projections.add(prepared.prologue.endTokenIndex);
-    if (selectIndex !== undefined && modifier !== 'ORDER BY') projections.add(selectIndex);
-  }
-  if (!projections.size) return;
+  const { modified, sliced: projections } = projectionPlan(scope);
+  if (!modified) return;
+  if (scope.operation !== 'SELECT') return scope;
+  projections.add(prepared.prologue.endTokenIndex);
   // Insert from right to left so each coordinate still names the raw token.
   let rewritten = source;
   for (const index of [...projections].sort((a, b) => b - a)) {
@@ -51,28 +59,53 @@ export function combinedSolutionScope(scope: PreparedSparqlQuery): PreparedSparq
   return rewritten === source ? scope : transitionGraphScope(scope, rewritten);
 }
 
-/** Keep the active graph in sibling joins, hidden from the final projection.
- * A subquery with its own page must still slice across the whole graph set. */
+// The projection of a wildcard ends at its own closing brace. In particular
+// a later outer BIND is allowed to introduce a new name.
+function starVariables(scope: PreparedSparqlQuery, start: number, end: number): string {
+  const variables = new Map<string, string>();
+  for (const token of scope.prepared.tokens.slice(start, end)) {
+    if (token.kind === 'variable') variables.set(token.logicalValue.slice(1), token.raw);
+  }
+  return [...variables.values()].join(' ');
+}
+
+/** Keep the active graph in sibling joins, hidden from the final projection. */
 export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string): string | undefined {
   if (!scope.where || hasAggregation(scope)) return;
-  const { tokens, prologue } = scope.prepared;
-  const sliced = new Set<number>();
-  for (const { modifier, selectIndex } of scopedSolutionModifiers(scope)) {
-    if (selectIndex !== undefined && modifier !== 'ORDER BY') sliced.add(selectIndex);
-  }
+  const { tokens } = scope.prepared;
+  const { sliced } = projectionPlan(scope);
   const { openEnd, close, openingTokenIndex, closingTokenIndex } = scope.where;
+  const selects = [];
+  for (let i = openingTokenIndex + 1; i < closingTokenIndex; i++) {
+    if (isSparqlKeyword(tokens, i, 'SELECT')) selects.push(i);
+  }
+  if (!selects.length || (selects.length === 1 && sliced.has(selects[0]!))) return;
+  const replaySource = createBlankNodeRenamer(scope);
   let pattern = scope.source.slice(openEnd, close);
-  let changed = false;
-  for (let index = closingTokenIndex - 1; index > openingTokenIndex; index--) {
-    if (index === prologue.endTokenIndex || sliced.has(index) || !isSparqlKeyword(tokens, index, 'SELECT')) continue;
+  for (const index of selects.reverse()) {
     const start = index + (isSparqlKeyword(tokens, index + 1, 'DISTINCT')
       || isSparqlKeyword(tokens, index + 1, 'REDUCED') ? 2 : 1);
     const first = tokens[start]!;
     const star = first.kind === 'symbol' && first.logicalValue === '*';
+    const end = scope.structure.braces.matchingTokenIndexes[index - 1]!;
+    if (end === undefined || end < start) continue;
     const before = first.start - openEnd;
-    const visible = star ? scope.whereVariables.map(variable => variable.source).join(' ') : '';
-    pattern = pattern.slice(0, before) + graph + ' ' + visible + ' ' + pattern.slice(star ? first.end - openEnd : before);
-    changed = true;
+    const visible = star ? starVariables(scope, start, end) : '';
+    const projection = graph + ' ' + visible + ' ';
+    if (sliced.has(index)) {
+      // Slice the original projection once. Rejoin its matches to recover
+      // their graph identities without charging duplicates against LIMIT.
+      const { where } = readSparqlQueryBoundaries(scope.prepared, scope.structure, {
+        operationTokenIndex: index, endTokenIndex: end,
+      });
+      if (!where) continue;
+      const startAt = tokens[index]!.start - openEnd, endAt = tokens[end]!.start - openEnd;
+      const replay = scope.source.slice(tokens[index]!.start, first.start) + projection
+        + replaySource(star ? first.end : first.start, tokens[where.closingTokenIndex]!.end);
+      pattern = pattern.slice(0, startAt) + `{ ${pattern.slice(startAt, endAt)} } { ${replay} }` + pattern.slice(endAt);
+    } else {
+      pattern = pattern.slice(0, before) + projection + pattern.slice(star ? first.end - openEnd : before);
+    }
   }
-  return changed ? `GRAPH ${graph} { ${pattern} }` : undefined;
+  return pattern;
 }

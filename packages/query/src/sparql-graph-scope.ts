@@ -309,9 +309,10 @@ export function rewriteGraphSet(
       strategies.unshift((input, graphs) => wrapWithDeduplicatedGraphSelection(input, graphs, access, allocate));
     }
     if (policy === 'distinct-values-union' && hasNestedSelect(scope)) {
-      const pattern = localSubqueryPattern(scope, allocate('__dkgJoinGraph'));
-      if (pattern) strategies.unshift((input, graphs) =>
-        wrapWithProjectedGraphSubselect(input, graphs, () => ({ pattern })));
+      const graph = allocate('__dkgJoinGraph');
+      const inner = localSubqueryPattern(scope, graph);
+      if (inner) strategies.unshift((input, graphs) =>
+        wrapWithProjectedGraphSubselect(input, graphs, () => ({ pattern: access.candidate(inner, graph) })));
     }
     let last = unsupported('strategy-rejected');
     for (const strategy of strategies) {

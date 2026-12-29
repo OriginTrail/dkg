@@ -168,6 +168,25 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     ]);
   });
 
+  it('keeps a nested wildcard local so the outer BIND can introduce its own variable', async () => {
+    expect(await rows(`SELECT ?name ?tag WHERE {
+      { SELECT * WHERE { ?s <${NAME}> ?name } }
+      BIND("outer" AS ?tag)
+    } ORDER BY ?name LIMIT 1`)).toEqual([{ name: 'a', tag: 'outer' }]);
+  });
+
+  it.each([true, false])('keeps a single global winner local to its sibling (first=%s)', async first => {
+    const join = (page: string, other: string) => rows(`SELECT ?s WHERE {
+      ${first ? page + other : other + page}
+    } ORDER BY ?s`);
+    const split = `{ SELECT ?s ?b WHERE { ?s <${NEXT}> ?b } ORDER BY ?s LIMIT 1 }`;
+    expect(await join(split, `{ SELECT REDUCED * WHERE { ?b <${NOTE}> ?c } }`)).toEqual([]);
+    const page = `{ SELECT ?s WHERE { ?s <${NAME}> ?name } ORDER BY ?s LIMIT 1 OFFSET 1 }`;
+    const kind = `{ SELECT REDUCED * WHERE { ?s <${KIND}> ?kind } }`;
+    expect(await join(page, kind)).toEqual([{ s: 'urn:item:b' }]);
+    expect(await join(page.replace('OFFSET 1', 'OFFSET 5'), kind)).toEqual([{ s: 'urn:item:f' }]);
+  });
+
   it('constructs only the requested page over the two layers', async () => {
     const built = await query(`CONSTRUCT { ?s <urn:result> ?name } WHERE { ?s <${NAME}> ?name }
       ORDER BY ?name LIMIT 2 OFFSET 1`);
