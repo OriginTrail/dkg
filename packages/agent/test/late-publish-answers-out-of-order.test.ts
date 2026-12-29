@@ -158,6 +158,7 @@ describe('an answer of the chain that comes after a newer one', () => {
 
     // Once the sync knows that the version is the current one, it looks at the transactions for the last time.
     const current = vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot');
+    const looksItself = vi.spyOn(node.agent, 'recordVersionConfirmed').mockResolvedValue(false); // The timer: this is about the sync.
     const readPart = PrivateContentStore.prototype.getKnowledgeAssetPrivateTriples;
     const found = vi.fn();
     let reads = 0;
@@ -173,6 +174,7 @@ describe('an answer of the chain that comes after a newer one', () => {
       await reconcile(node, sealed);
     } finally {
       reading.mockRestore();
+      looksItself.mockRestore();
     }
     expect(found).toHaveBeenCalledOnce();
     expect(await node.history()).toMatchObject({ state: minutes < 15 ? 'promoted' : 'published' });
