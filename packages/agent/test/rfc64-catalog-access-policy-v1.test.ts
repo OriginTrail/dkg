@@ -531,7 +531,7 @@ describe('RFC-64 D26 catalog access authorization', () => {
     });
 
     const authorization = subject.authorize(authInput('fetch-inbound', initialDigest));
-    expect(finishLocalResolution).toBeTypeOf('function');
+    await vi.waitFor(() => expect(finishLocalResolution).toBeTypeOf('function'));
     const successorPolicy = {
       ...policy(1, 1),
       version: '1',
@@ -612,6 +612,31 @@ describe('RFC-64 D26 catalog access authorization', () => {
     unresolved.accept({ policy: acceptedPolicy, policyDigest, roster: roster(policyDigest) });
     await expect(unresolved.authorize(authInput('fetch-inbound', policyDigest)))
       .resolves.toBeNull();
+  });
+
+  it('asks which of its own agents is a member only for a peer that is one', async () => {
+    const acceptedPolicy = policy(1, 1);
+    const policyDigest = digestFor(acceptedPolicy);
+    const resolveLocalAgentAddress = vi.fn(async () => LOCAL);
+    let peer: EvmAddressV1 | null = null;
+    const subject = new Rfc64CatalogAccessPolicyRegistryV1({
+      resolveLocalAgentAddress,
+      resolveRemoteAgentAddress: async () => peer,
+    });
+    subject.accept({ policy: acceptedPolicy, policyDigest, roster: roster(policyDigest) });
+
+    for (const stranger of [null, OUTSIDER]) {
+      peer = stranger;
+      for (const operation of ['announce-outbound', 'announce-inbound', 'head-replay-outbound', 'fetch-inbound'] as const) {
+        await expect(subject.authorize(authInput(operation, policyDigest))).resolves.toBeNull();
+      }
+    }
+    expect(resolveLocalAgentAddress).not.toHaveBeenCalled();
+
+    peer = REMOTE;
+    await expect(subject.authorize(authInput('fetch-inbound', policyDigest)))
+      .resolves.toEqual({ accessPolicy: 1, policyDigest });
+    expect(resolveLocalAgentAddress).toHaveBeenCalledTimes(1);
   });
 
   it('fails closed for malformed runtime operations and peer identifiers', async () => {
