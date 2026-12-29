@@ -38,6 +38,7 @@ import { join, resolve } from 'node:path';
 import { ethers } from 'ethers';
 import { runKaPublishLifecycle } from '../_bootstrap/harness.js';
 import { devnetRpc } from '../_bootstrap/devnet-rpc.js';
+import { devnetProvider } from '../_bootstrap/gas-margin-provider.js';
 
 // ───────────────────────────── constants ─────────────────────────────────
 const REPO_ROOT = resolve(__dirname, '../..');
@@ -174,7 +175,7 @@ describe('V10 RS prune keeper — flood → expire → prune → reconciler-safe
     if (!existsSync(DEVNET_DIR)) {
       throw new Error('No .devnet/ — start a devnet first: ./scripts/devnet.sh start 6');
     }
-    const provider = new ethers.JsonRpcProvider(RPC, undefined, { staticNetwork: true });
+    const provider = devnetProvider(RPC);
     const contractsPath = join(REPO_ROOT, 'packages/evm-module/deployments/localhost_contracts.json');
     // The deploy writes { contracts: { Hub: { evmAddress } } } (schema since the
     // localhost_contracts.json consolidation) — read through the wrapper.
