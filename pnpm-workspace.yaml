@@ -50,3 +50,4 @@ packages:
   - "devnet/marketplace-flows"
   - "devnet/publish-under-trouble"
   - "devnet/absent-member"
+  - "devnet/large-asset"

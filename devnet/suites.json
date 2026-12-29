@@ -13,6 +13,7 @@
   ],
   "all": [
     "absent-member",
+    "large-asset",
     "ack-candidate-isolation",
     "agent-provenance",
     "agent-restart-gossip",
@@ -207,6 +208,7 @@
       "about": "Old shares leave every node on every kind of store, published assets stay. Adds a node 7 with the embedded store, and removes the old shares of all nodes" },
     { "id": "absent-member", "minutes": 8,
       "about": "Members of a private graph who were away get the shares, approvals and updates they missed, nobody is told that the graph is empty while a node starts, and a removed member gets nothing new. Adds a node 7" },
+    { "id": "large-asset", "minutes": 4, "about": "An asset of 20,000 triples" },
     { "id": "public-cg-sync-proof", "script": "devnet/public-cg-sync-proof/proof.mjs",
       "env": { "DEVNET_DIR": "${DEVNET_DIR}", "API_PORT_BASE": "${API_PORT_BASE}", "LIBP2P_PORT_BASE": "10001", "NUM_NODES": "6", "RESILIENCE": "1" }, "minutes": 3,
       "about": "Who subscribes a public graph gets its shares and published assets, before and after they were made, with the author offline, and after a time away. Stops and restarts nodes 1 and 6" },
