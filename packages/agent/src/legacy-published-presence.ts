@@ -209,7 +209,7 @@ function verifyPrivateMembers(rows: readonly Record<string, string>[], expected?
   }
   if (!members.size || !privateRoots.size) return false;
   if (!expected && anchors.size !== 1) return;
-  if (members.size > 1 && (tokenLayout || paired.size)) {
+  if (tokenLayout || paired.size) {
     // Distinct tokens can carry the same commitment. The publisher keeps
     // their associations even though the collection counts that root once.
     for (const subject of members) {

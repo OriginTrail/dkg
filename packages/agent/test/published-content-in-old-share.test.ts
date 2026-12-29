@@ -438,7 +438,7 @@ describe('a published asset held only as an old share', () => {
     await expect(reconcile(target)).resolves.toBe('no-swm');
   }, 30_000);
 
-  it('requires both token associations when two private members share one commitment', async () => {
+  it.each([1, 2])('requires every token association for %i private members with one commitment', async count => {
     const graph = contextGraphMetaUri(CG);
     const root = new Uint8Array(32).fill(12);
     chain.root = computeFlatKCRootV10([], [root]);
@@ -449,7 +449,7 @@ describe('a published asset held only as an old share', () => {
       { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
       { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(chain.root)}"`, graph },
       commitment(UAL),
-      ...ROWS.slice(0, 2).flatMap(({ subject: member }, i) => {
+      ...ROWS.slice(0, count).flatMap(({ subject: member }, i) => {
         const subject = UAL + '/' + (i + 1);
         return [
           { subject, predicate: DKG + 'partOf', object: UAL, graph },
@@ -460,8 +460,13 @@ describe('a published asset held only as an old share', () => {
     ]);
     const target = handler();
     await expectLegacyCopy(target);
-    await store.delete([commitment(UAL + '/2')]);
-    await expectMissing(target);
+    for (let i = 1; i <= count; i++) {
+      const link = commitment(UAL + '/' + i);
+      await store.delete([link]);
+      await expectMissing(target);
+      await store.insert([link]);
+      await expectLegacyCopy(target);
+    }
   });
 
   it('rejects only the extra row of an otherwise verifiable private snapshot', async () => {
