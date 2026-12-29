@@ -7,23 +7,18 @@
  * that the holder's store gives. Runs on Blazegraph itself as well.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { OperationContext } from '@origintrail-official/dkg-core';
 import { resolveKnowledgeAssetWorkspaceHead, rowsForEveryStore, workspacePublicQuadsDigest } from '@origintrail-official/dkg-publisher';
-import { GraphManager, OxigraphStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { GraphManager, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { digestInOrderOf, useSystemLanguage } from '../../../scripts/testing/system-language.js';
 import { parseGraphScopedSwmRecoveryDescriptors } from '../src/sync/graph-scoped-swm-recovery.js';
-import { recoverContextGraphSwm } from '../src/sync/requester/swm-recovery.js';
 import { newerStoredHeadIsMaterialized } from '../src/sync/requester/swm-stored-head-proof.js';
-import { asBlazegraphAnswers, BlazegraphTextStore, ROWS_WITH_LETTERS as ROWS } from './_helpers/blazegraph-text-store.js';
+import { asBlazegraphAnswers, BlazegraphTextStore, LettersStore, ROWS_WITH_LETTERS as ROWS } from './_helpers/blazegraph-text-store.js';
+import { CATCH_UP_LANES, type ServedShares } from './_helpers/catch-up-lanes.js';
 import { openLaneStore } from './_helpers/lane-store.js';
-import { MemoryWorkspaceSnapshotStore } from './_helpers/memory-workspace-snapshot-store.js';
-import { completeRecoveryApplyDeps, recoveryPage } from './_helpers/swm-recovery-fixture.js';
-import { makeSwmSyncHarness } from './_helpers/swm-sync-harness.js';
 import { swmFixtures, type SwmShare } from './swm-descriptor-fixtures.js';
 
 const CG = 'shares-and-letters';
 const UAL = 'did:dkg:otp:20430/0x1111111111111111111111111111111111111111/7';
-const ctx = { operationId: 'test', operationName: 'sync' } as unknown as OperationContext;
 const fx = swmFixtures(CG);
 const [EARLIER, SHARED_AT, LATER] = ['2026-11-30', '2026-12-01', '2026-12-02'].map((day) => new Date(`${day}T12:00:00.000Z`)) as [Date, Date, Date];
 
@@ -37,31 +32,16 @@ const descriptorOf = (share: SwmShare) => parseGraphScopedSwmRecoveryDescriptors
 const closing: Array<() => Promise<unknown>> = [];
 afterEach(async () => { await Promise.all(closing.splice(0).map((close) => close())); });
 const stores: Record<string, () => Promise<TripleStore>> = {
-  'that gives letters': async () => { const store = new OxigraphStore(); closing.push(() => store.close()); return store; },
+  'that gives letters': async () => { const store = new LettersStore(); closing.push(() => store.close()); return store; },
   'that gives ASCII': async () => { const store = new BlazegraphTextStore(); closing.push(() => store.close()); return store; },
   'of this test run': async () => { const { store, close } = await openLaneStore(); closing.push(close); return store; },
 };
 
-const lanes = {
-  'catch-up of shared memory': async (store: TripleStore, served: SwmShare) => {
-    const summary = await makeSwmSyncHarness({ ctx, contextGraphId: CG, store, served }).run();
-    return { incomplete: summary.snapshotPlaneIncomplete ?? 0 };
-  },
-  'recovery of a private graph': async (store: TripleStore, served: SwmShare) => {
-    const publicSnapshotStore = new MemoryWorkspaceSnapshotStore();
-    await publicSnapshotStore.putSnapshot({ digest: served.digest, quads: served.payload });
-    await recoverContextGraphSwm({
-      ctx, remotePeerId: 'peer-curator', contextGraphId: CG, deadline: Number.MAX_SAFE_INTEGER,
-      fetchSyncPages: async (...[, , , , phase]: unknown[]) => recoveryPage(phase === 'meta' ? [...served.meta] : []),
-      processSharedMemoryBatch: async (dataQuads: Quad[], metaQuads: Quad[]) => ({
-        verifiedData: dataQuads, verifiedMeta: metaQuads, entityCreators: [], droppedDataTriples: 0,
-      }),
-      ...completeRecoveryApplyDeps(store as OxigraphStore),
-      store, publicSnapshotStore, ensureContextGraph: async () => {}, setCheckpoint: () => {}, deleteCheckpoint: () => {},
-    });
-    return { incomplete: 0 };
-  },
-};
+const oneShare = (share: SwmShare): ServedShares => ({ meta: share.meta, files: new Map([[share.digest, share.payload]]) });
+const lanes = Object.entries(CATCH_UP_LANES).map(([lane, round]) => [lane, async (store: TripleStore, served: SwmShare) => {
+  const { incomplete } = await round(store, CG, oneShare(served));
+  return { incomplete };
+}] as const);
 
 const everyPair = (['letters', 'ASCII'] as const).flatMap((held) => (['letters', 'ASCII'] as const).map((served) => ({ held, served })));
 
@@ -83,7 +63,7 @@ describe.each(Object.entries(stores))('a node with a store %s', (_store, open) =
   };
   const content = (rows: Quad[]) => digestInOrderOf('en-US', rows);
 
-  describe.each(Object.entries(lanes))('%s', (_lane, sync) => {
+  describe.each(lanes)('%s', (_lane, sync) => {
     it.each(everyPair)('knows a share again that it has under the digest of the $held when a peer serves that of the $served', async ({ held, served }) => {
       const { store, rewrites } = await nodeWith(shareBy(held, 'queued-share'));
       const offered = shareBy(served, 'queued-share');
@@ -137,7 +117,7 @@ describe.each(Object.entries(stores))('a node with a store %s', (_store, open) =
       const own = shareBy('ASCII', 'queued-share');
       const earlier = digestInOrderOf('da-DK', own.payload);
       const { store, rewrites } = await nodeWith({ ...own, meta: own.meta.map((row) => (row.object === `"${own.digest}"` ? { ...row, object: `"${earlier}"` } : row)) });
-      await lanes['catch-up of shared memory'](store, shareBy('letters', 'queued-share'));
+      await lanes[0]![1](store, shareBy('letters', 'queued-share'));
       expect(await shareIn(store)).toMatchObject({ operations: ['queued-share'], digest: content(ROWS) });
       expect(rewrites()).toBe(0);
     } finally { system.end(); }

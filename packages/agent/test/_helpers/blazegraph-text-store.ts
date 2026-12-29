@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { rowsForEveryStore } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore, type Quad, type QueryOptions, type QueryResult } from '@origintrail-official/dkg-storage';
 
 /** Rows whose text depends on the store: letters outside ASCII, one of them in an IRI, an emoji, and control characters. */
@@ -19,5 +20,13 @@ export class BlazegraphTextStore extends OxigraphStore {
   override async query(sparql: string, options?: QueryOptions): Promise<QueryResult> {
     const result = await super.query(sparql, options);
     return result.type === 'quads' ? { ...result, quads: asBlazegraphAnswers(result.quads) } : result;
+  }
+}
+
+/** A store that gives the rows of a CONSTRUCT with their letters, also in the test run on Blazegraph. */
+export class LettersStore extends OxigraphStore {
+  override async query(sparql: string, options?: QueryOptions): Promise<QueryResult> {
+    const result = await super.query(sparql, options);
+    return result.type === 'quads' ? { ...result, quads: rowsForEveryStore(result.quads) } : result;
   }
 }

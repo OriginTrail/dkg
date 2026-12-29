@@ -40,6 +40,7 @@ import {
 import type { SyncPhase } from '../auth/request-build.js';
 import { isSyncPermanentRejection } from '../error-tags.js';
 import { recordSharedMemorySyncError } from './shared-memory-error-accounting.js';
+import { noteShareLeftOut } from './shares-left-out.js';
 import {
   isNamedSubgraphSharedMemoryDataGraph,
   isNamedSubgraphSharedMemoryMetaGraph,
@@ -965,8 +966,8 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
           // commit point can be reached.
           recoveryBoundary.assertCurrent();
           materializationFailures += 1;
-          logWarn(ctx, `SWM sync for "${pid}": graph-backed root boundary backfill failed for `
-            + `${descriptor.kaUal}: ${err instanceof Error ? err.message : String(err)}`);
+          snapshotCommit.suppressRows(descriptor.metadataQuads);
+          noteShareLeftOut((message) => logWarn(ctx, message), pid, descriptor, err);
         }
       }
       const materializeReadySnapshot = async (snapshotRef: string): Promise<void> => {
@@ -1300,10 +1301,9 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
               // cannot lose refs we already know failed to write.
               unresolvedRefSampleForCg.push(boundSampledRef(snapshotRef));
             }
-            // Mirrored outside the `try` so a later throw cannot lose it.
             materializedFailuresForCg = materializationFailures;
-            logWarn(ctx, `SWM sync failed to materialize snapshot ${snapshotRef} for "${pid}": `
-              + `${err instanceof Error ? err.message : String(err)}`);
+            snapshotCommit.suppressRows(descriptor.metadataQuads);
+            noteShareLeftOut((message) => logWarn(ctx, message), pid, descriptor, err);
           }
         }
         // Resolved means LOCALLY MATERIALIZED — every descriptor for this ref
@@ -1417,8 +1417,7 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
         && descriptorsAuthoritativeForCg
         && snapshotEvidenceAccepted;
       if (materializationFailures > 0) {
-        logWarn(ctx, `SWM sync for "${pid}": ${materializationFailures} snapshot(s) verified but `
-          + `not materialized — holding the phase incomplete so metadata cannot certify them`);
+        logWarn(ctx, `SWM sync for "${pid}": ${materializationFailures} snapshot(s) verified but not materialized — holding the phase incomplete`);
       }
       if (!descriptorsAuthoritativeForCg) {
         logWarn(ctx, `SWM sync for "${pid}": snapshot descriptors could not be parsed — holding `
@@ -1447,15 +1446,16 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
       const storeStartedAt = Date.now();
       let metaForBulkInsert: Quad[] = [];
       let newlyCountedMeta = 0;
-      if (snapshotPhaseUsable && verifiedMetaForInsert.length > 0) {
-        // Per-KA metadata was already counted under its lock. Only rows
-        // never committed by that path remain for this append and its counter.
+      // Everything but the shares that failed above, whose rows are suppressed, still arrives.
+      const onlySharesLeftOut = !snapshotPhaseUsable && snapshotSync.completed && descriptorsAuthoritativeForCg && snapshotEvidenceAccepted;
+      if ((snapshotPhaseUsable || onlySharesLeftOut) && verifiedMetaForInsert.length > 0) {
+        // Per-KA metadata was counted under its lock. This append takes the other rows.
         metaForBulkInsert = snapshotCommit.bulkRows(verifiedMetaForInsert);
         newlyCountedMeta = metaForBulkInsert.length;
       }
 
-      const entityRecoveryPhase: EntityRecoveryPhaseOutcome = snapshotPhaseUsable
-        ? { kind: 'usable', metadataRows: metaForBulkInsert, newlyCountedMetadataRows: newlyCountedMeta }
+      const entityRecoveryPhase: EntityRecoveryPhaseOutcome = snapshotPhaseUsable || onlySharesLeftOut
+        ? { kind: onlySharesLeftOut ? 'shares-left-out' : 'usable', metadataRows: metaForBulkInsert, newlyCountedMetadataRows: newlyCountedMeta }
         : !snapshotEvidenceAccepted
           ? { kind: 'evidence-rejected' }
           : !descriptorsAuthoritativeForCg

@@ -39,7 +39,7 @@ export async function takeOverDigestOfDescriptor(
   descriptor: GraphScopedSwmRecoveryDescriptor,
   held: readonly Quad[],
 ): Promise<void> {
-  if (!takesOverDigestOf(descriptor) || !canHaveAnotherDigest(held)) return;
+  if (!canHaveAnotherDigest(held) || !takesOverDigestOf(descriptor)) return;
   const metaGraph = assertSafeIri(descriptor.metaGraph);
   // The digest is asked for in each branch: after the UNION, Oxigraph reads it for every operation of the graph.
   const digestOfOperation = `?op <${DKG}publicQuadsDigest> ?digest`;
