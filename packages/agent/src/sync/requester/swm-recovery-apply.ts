@@ -320,7 +320,13 @@ export interface VerifiedSwmRecoveryGraphAssetApplyResult {
   readonly leftForPublish?: true;
   /** Published here with this content, or in a later version, so none of its rows is stored. */
   readonly publishedHere?: true;
+  /** The head names an operation that this node had stored for the same share. */
+  readonly keptIdentity?: true;
 }
+
+/** Whether the asset's rows, all but the withheld ones, went into the store under the asset's lock. Else its head is another share's. */
+export const wroteGraphAssetRows = ({ withholdRows, keptIdentity }: VerifiedSwmRecoveryGraphAssetApplyResult): boolean =>
+  withholdRows.length === 0 || keptIdentity === true;
 
 const SKOLEM_CHILD_INFIX = '/.well-known/genid/';
 
@@ -385,6 +391,8 @@ export async function applyVerifiedSwmRecoveryGraphAsset(params: Readonly<{
     | 'snapshotMaterializer'
     | 'resolveRootAtomicCompanion'
   >;
+  /** The verified ones among the asset's rows. Without them all of its rows are verified. */
+  metadata?: readonly Quad[];
 }>): Promise<VerifiedSwmRecoveryGraphAssetApplyResult> {
   const { asset, ports } = params;
   const { descriptor } = asset;
@@ -396,6 +404,9 @@ export async function applyVerifiedSwmRecoveryGraphAsset(params: Readonly<{
   const publishedHere = (): VerifiedSwmRecoveryGraphAssetApplyResult => ({ publishedHere: true, insertedGraphQuads: 0, withholdRows: descriptor.metadataQuads });
   if (asset.kind === 'left-for-publish') return left();
   if (asset.kind === 'published-here') return publishedHere();
+  // The rows go in under the lock as well: a live share that lands after it brings its own.
+  const headRows = canonicalizeGraphScopedSwmHeadRows({ metaQuads: params.metadata ?? descriptor.metadataQuads, descriptors: [descriptor] });
+  const insertRows = async (rows: readonly Quad[]): Promise<void> => { if (rows.length > 0) await ports.store.insert([...rows]); };
   return ports.snapshotMaterializer.withKaWriteLock(
     params.contextGraphId,
     descriptor.subGraphName,
@@ -550,7 +561,10 @@ export async function applyVerifiedSwmRecoveryGraphAsset(params: Readonly<{
               descriptor,
               selected.winnerShareOperationId,
             );
+            const withheld = new Set(selected.withholdRows.map(canonicalQuadKey));
+            await insertRows(headRows.filter((row) => !withheld.has(canonicalQuadKey(row))));
             return {
+              keptIdentity: true,
               insertedGraphQuads: descriptor.publicQuadsCount,
               withholdRows: selected.withholdRows,
             };
@@ -560,7 +574,11 @@ export async function applyVerifiedSwmRecoveryGraphAsset(params: Readonly<{
         }
       }
 
-      await ports.replaceMetaForGraphAssets([descriptor]);
+      if (asset.kind === 'replace' || storedHead.needsRepair || storedHead.version !== descriptor.assertionVersion
+        || storedHead.shareOperationId !== descriptor.shareOperationId || !await ports.snapshotMaterializer.holdsHeadRows(descriptor, headRows)) {
+        await ports.replaceMetaForGraphAssets([descriptor]);
+        await insertRows(headRows);
+      }
       return {
         insertedGraphQuads: asset.kind === 'replace'
           ? asset.replacementQuads.length
@@ -604,12 +622,17 @@ export async function applyVerifiedSwmRecoveryPlan(params: Readonly<{
     const leftGraphs: GraphScopedSwmRecoveryDescriptor[] = [];
     let insertedGraphQuads = 0;
     const preservedWithholdRows: Quad[] = [];
+    const verifiedKeys = new Set(plan.verifiedMeta.map(canonicalQuadKey));
+    const writtenKeys = new Set<string>();
     for (const asset of plan.graphAssets) {
+      const metadata = asset.descriptor.metadataQuads.filter((row) => verifiedKeys.has(canonicalQuadKey(row)));
       const applied = await applyVerifiedSwmRecoveryGraphAsset({
         contextGraphId: plan.contextGraphId,
         asset,
         ports,
+        metadata,
       });
+      if (wroteGraphAssetRows(applied)) for (const row of metadata) writtenKeys.add(canonicalQuadKey(row));
       if (applied.leftForPublish) leftGraphs.push(asset.descriptor);
       else if (applied.keptLaterShare || applied.publishedHere) keptGraphs.push(asset.descriptor);
       else replacedGraphs += 1;
@@ -638,9 +661,8 @@ export async function applyVerifiedSwmRecoveryPlan(params: Readonly<{
         : canonicalMeta.filter(
           (quad) => !preservedHeadIdRowKeys.has(canonicalQuadKey(quad)),
         );
-      if (insertableMeta.length > 0) {
-        await ports.store.insert([...insertableMeta]);
-      }
+      const unwrittenMeta = insertableMeta.filter((row) => !writtenKeys.has(canonicalQuadKey(row)));
+      if (unwrittenMeta.length > 0) await ports.store.insert(unwrittenMeta);
       insertedMetaQuads = insertableMeta.length;
     }
 
