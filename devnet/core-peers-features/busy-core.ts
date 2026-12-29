@@ -214,6 +214,15 @@ function timerStarts(core: number): number[] {
   });
 }
 
+/** What a Core says of the catalog of one graph, as far as it matters here. */
+interface CatalogRow {
+  readonly contextGraphId: string;
+  readonly authorityState: string;
+  readonly phase: string;
+  readonly stableReason?: string | null;
+  readonly providerHealth?: { readonly unresolvedReplayPeers?: number | null };
+}
+
 /**
  * Whether the Core has asked its connected peers for the graph's catalog, and isn't asking them now. A round in which a
  * peer failed, or promised a list that the Core couldn't take yet, is left incomplete: in a public graph the next one
@@ -221,7 +230,7 @@ function timerStarts(core: number): number[] {
  */
 async function hasAskedPeers(core: DevnetNode, graph: string): Promise<{ done: boolean; state: string }> {
   const { status, json } = await getJson(core, '/api/status');
-  const row = (json?.rfc64Catalog?.contextGraphs as any[] | undefined)?.find(({ contextGraphId }) => contextGraphId === graph);
+  const row = (json?.rfc64Catalog?.contextGraphs as CatalogRow[] | undefined)?.find(({ contextGraphId }) => contextGraphId === graph);
   if (status !== 200 || row === undefined) return { done: false, state: `node${core.num} doesn't name the graph (HTTP ${status})` };
   // The number of peers without an answer is empty until the Core has begun to ask.
   const unanswered = row.providerHealth?.unresolvedReplayPeers;

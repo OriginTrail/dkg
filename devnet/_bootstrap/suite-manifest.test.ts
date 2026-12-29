@@ -3,9 +3,14 @@
 // catching the classic failure mode where a new suite is added under devnet/ but
 // forgotten in the sweep list / pnpm-workspace / package.json (otReviewAgent #1397).
 import { describe, it, expect } from 'vitest';
+import { once } from 'node:events';
 import { readdirSync, readFileSync, existsSync, statSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { relative, resolve } from 'node:path';
+import { json } from 'node:stream/consumers';
 import { isDevnetScript, isHarness, placementProblems, startablePrograms, uncheckedTsconfigs, type SuitePlaces } from '../../scripts/lib/qa/suite-places.mjs';
+import { devnetProvider } from './gas-margin-provider.js';
 
 const DEVNET = resolve(import.meta.dirname, '..');
 const ROOT = resolve(DEVNET, '..');
@@ -115,6 +120,25 @@ describe('devnet suite manifest (suites.json) — drift guard', () => {
     expect(connections.map(({ file }) => relative(DEVNET, file)).sort(), 'use devnetProvider() from _bootstrap/gas-margin-provider.ts')
       .toEqual(['_bootstrap/bootstrap.cjs', '_bootstrap/gas-margin-provider.ts']);
     expect(connections.filter(({ code }) => !code.includes('cacheTimeout: -1'))).toEqual([]);
+  });
+
+  it('devnetProvider() asks the chain again for what it has just been told', async () => {
+    let block = 0;
+    const answer = ({ id, method }: { id: number; method: string }) =>
+      ({ jsonrpc: '2.0', id, result: method === 'eth_blockNumber' ? `0x${(block += 1).toString(16)}` : '0x7a69' });
+    const chain = createServer(async (request, response) => {
+      const asked = await json(request) as Parameters<typeof answer>[0] | Parameters<typeof answer>[0][];
+      response.end(JSON.stringify(Array.isArray(asked) ? asked.map(answer) : answer(asked)));
+    }).listen(0, '127.0.0.1');
+    await once(chain, 'listening');
+    const provider = devnetProvider(`http://127.0.0.1:${(chain.address() as AddressInfo).port}`);
+    try {
+      expect([await provider.getBlockNumber(), await provider.getBlockNumber()]).toEqual([1, 2]);
+    } finally {
+      provider.destroy();
+      chain.closeAllConnections();
+      chain.close();
+    }
   });
 
   // Harnesses that nobody type-checks go out of date in the same way.

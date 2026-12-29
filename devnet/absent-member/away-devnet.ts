@@ -279,9 +279,9 @@ export const staysRead = (node: DevnetNode, assets: Asset[], readings: Reading[]
  * over what a node says. It names the assets: while a node catches up, shared
  * memory can show a published asset again for a moment.
  */
-export const asking = (assets: Asset[], { name, options }: Reading): Ask => ({
+export const asking = (assets: Asset[], { name, options, distinct }: Reading): Ask => ({
   name, options, contextGraphId: assets[0]!.graph.id,
-  sparql: `SELECT DISTINCT ?s ?o WHERE { VALUES ?s { ${assets.map((asset) => `<${asset.subject}>`).join(' ')} } ?s <${PREDICATE}> ?o }`,
+  sparql: `SELECT ${distinct ? 'DISTINCT ' : ''}?s ?o WHERE { VALUES ?s { ${assets.map((asset) => `<${asset.subject}>`).join(' ')} } ?s <${PREDICATE}> ?o }`,
   right: assets.map((asset) => ({ s: asset.subject, o: asset.value })),
 });
 
