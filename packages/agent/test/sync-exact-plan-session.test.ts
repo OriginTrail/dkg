@@ -304,7 +304,7 @@ describe('exact DATA session pagination order', () => {
         .toHaveLength(1);
       expect(f.query.mock.calls.some(([, options]) => options?.source === 'sync.responder.readExactGraphRowsPage')).toBe(false);
       // This adapter has no write revisions, so each page revalidates a fresh export.
-      expect(f.cache.stats()).toMatchObject({ exports: 5, cacheHits: 0, fallbacks: {} });
+      expect(f.cache.stats()).toEqual(expect.objectContaining({ exports: 5, cacheHits: 0, fallbacks: {} }));
     } finally { await f.close(); }
   });
 
@@ -485,7 +485,7 @@ describe('exact DATA session pagination order', () => {
       f.assertComplete(rows);
       expect(await f.read(rows.length, 'truncated-' + mode, 8_192, [f.assetUal], { maxPageBytes })).toEqual([]);
       if (mode === 'export') {
-        expect(f.cache.stats()).toMatchObject({ exports: pages, cacheHits: 0, fallbacks: {} });
+        expect(f.cache.stats()).toEqual(expect.objectContaining({ exports: pages, cacheHits: 0, fallbacks: {} }));
       } else {
         expect(f.acquire).toHaveBeenCalledOnce();
       }

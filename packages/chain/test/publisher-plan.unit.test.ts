@@ -63,8 +63,8 @@ describe('publisher candidate pricing boundaries', () => {
       publishEpochs: 24,
       tokenAmount: 24n,
       pca: { accountId: 42n, lockDurationEpochs: 24, coverage: 'verified' },
-      diagnostics: {},
     });
+    expect(pricing.diagnostics).toEqual({});
     expect(quote).toHaveBeenCalledTimes(1);
     expect(quote).toHaveBeenCalledWith(24, 'pca');
     expect(canCover).toHaveBeenCalledWith(42n, 24n);

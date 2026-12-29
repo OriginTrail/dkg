@@ -1989,7 +1989,7 @@ describe('DkgChannelPlugin', () => {
         deliver: expect.any(Function),
         onError: expect.any(Function),
       }),
-      replyOptions: {},
+      replyOptions: { sourceReplyDeliveryMode: 'automatic' },
     });
     expect(recordInboundSession.calls[0][0]).toEqual(expect.objectContaining({
       storePath: '/tmp/store',
@@ -2789,7 +2789,7 @@ describe('DkgChannelPlugin', () => {
     expect(dispatchCalls[0].params).toMatchObject({
       ctx: expect.objectContaining({ BodyForAgent: 'Hello', SessionKey: 'session-1' }),
       cfg: mockCfg,
-      replyOptions: {},
+      replyOptions: { sourceReplyDeliveryMode: 'automatic' },
     });
   });
 

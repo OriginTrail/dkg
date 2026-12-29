@@ -631,7 +631,8 @@ describe('durable sync lifecycle chain binding', () => {
         );
       }
       const forwarded = entry === 'durable' ? execute.mock.calls.at(-1)![0].options : graphExecute.mock.calls.at(-1)![0].options;
-      expect(forwarded).toMatchObject({ signal, exactAssetFetchPolicy: expected });
+      expect(forwarded.signal).toBe(signal);
+      expect(forwarded).toMatchObject({ exactAssetFetchPolicy: expected });
       expect(forwarded).not.toHaveProperty('exactAssetSelection');
       expect(forwarded).not.toHaveProperty('forceFreshExactSession');
       expect(forwarded).not.toHaveProperty('registeredPublicEvidence');
@@ -659,7 +660,8 @@ describe('durable sync lifecycle chain binding', () => {
     expect(execute.mock.calls[0][0].authority).toBe(ordinaryAuthority);
     expect(execute.mock.calls[1][0].authority).toBe(snapshotAuthority);
     for (const call of execute.mock.calls) {
-      expect(call[0].options).toMatchObject({ signal, source: 'vm-recovery', priority: 1_000 });
+      expect(call[0].options.signal).toBe(signal);
+      expect(call[0].options).toMatchObject({ source: 'vm-recovery', priority: 1_000 });
       expect(call[0].options).not.toHaveProperty('registeredPublicEvidence');
     }
     expect(reenterPublic).not.toHaveBeenCalled();
@@ -681,11 +683,12 @@ describe('durable sync lifecycle chain binding', () => {
         { exactRecoveryTransportMode, signal, onWorkStarted, isCurrent },
       );
       expect(runDurableSyncWithAuthority.mock.calls[0]?.[0].options).toMatchObject({
-        exactRecoveryTransportMode, signal, isCurrent,
+        exactRecoveryTransportMode, isCurrent,
         exactAssetFetchPolicy: { kind: 'durable-materialization', selection: { kind: 'ual-only', assetUals: [ual] }, forceFreshSession: false, allowDurableCheckpoints: true },
       });
       // Inside the agent only the boundary made of the caller's callback goes on.
       const { admission, options } = runDurableSyncWithAuthority.mock.calls[0]![0];
+      expect(options.signal).toBe(signal);
       expect(options).not.toHaveProperty('onWorkStarted');
       expect(onWorkStarted).not.toHaveBeenCalled();
       admission!.startWork();
@@ -721,8 +724,8 @@ describe('durable sync lifecycle chain binding', () => {
       // the whole point of the label. Without this line, deleting it from the
       // call site keeps every test green and only the Grafana attribution rots.
       source: 'vm-recovery',
-      signal: controller.signal,
     });
+    expect(runDurableSyncWithAuthority.mock.calls[0]?.[0].options.signal).toBe(controller.signal);
     expect(runDurableSyncWithAuthority.mock.calls[0]?.[0].options).not.toHaveProperty('totalTimeoutMs');
     expect(detailed).toEqual({ result: physicalResult, disposition: 'clean-absent' });
   });
@@ -1224,9 +1227,7 @@ describe('durable sync lifecycle chain binding', () => {
     );
     expect(runChangelogLane).toHaveBeenCalledTimes(2);
     expect(runLegacyDurableSync).toHaveBeenCalledTimes(3);
-    expect(runLegacyDurableSync.mock.calls.at(-1)?.[6]).toMatchObject({
-      signal: controller.signal,
-    });
+    expect(runLegacyDurableSync.mock.calls.at(-1)?.[6].signal).toBe(controller.signal);
   });
 
   it('filters catalog-authoritative CGs before direct durable requester admission', async () => {

@@ -118,7 +118,7 @@ describe('a share that came through its author\'s list alone', () => {
     const [head] = inventory.listAppliedCatalogHeadsV1();
     inventory.deleteAppliedCatalogHeadV1({ ...head!, expectedCurrentCatalogHeadDigest: head!.currentCatalogHeadDigest });
     await node.cleanUp();
-    expect(node.kept()).toMatchObject({ heads: {}, endedAt: expect.any(Number) });
+    expect(node.kept()).toEqual(expect.objectContaining({ heads: {}, endedAt: expect.any(Number) }));
 
     await stop(node);
     const restarted = await startAgain(from.agent, node);

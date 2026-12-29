@@ -104,10 +104,8 @@ describe('SwmTargetExecutorV1 private recovery wiring', () => {
 
     expect(fetchSyncPages).toHaveBeenCalled();
     for (const call of fetchSyncPages.mock.calls) {
-      expect(call[7]).toMatchObject({
-        recovery: true,
-        signal: controller.signal,
-      });
+      expect(call[7]?.recovery).toBe(true);
+      expect(call[7]?.signal).toBe(controller.signal);
       // The composed capability owns both bounds at the transport boundary.
       expect(call[7]?.workAdmission?.capTimeout(1_000)).toBe(50);
     }

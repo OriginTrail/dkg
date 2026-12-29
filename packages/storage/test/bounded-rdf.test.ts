@@ -478,7 +478,8 @@ describe('storage-owned exact graph profiles', () => {
       EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES, 64 * 1024,
     ]);
     for (const [, options] of query.mock.calls) {
-      expect(options).toMatchObject({ source: 'test.exact-profile', priority: 'background', signal });
+      expect(options).toMatchObject({ source: 'test.exact-profile', priority: 'background' });
+      expect(options?.signal).toBe(signal);
     }
   });
 

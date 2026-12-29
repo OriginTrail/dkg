@@ -15,9 +15,11 @@ it('separates caller-result hydration from bounded metadata reads while preservi
   expect(reads.shared.replay(discovery)).toEqual({ type: 'bindings', bindings: [] });
   expect(discovery.byteCount).toBe(0); // A registry or authority answer is not charged to the caller.
   const calls = query.mock.calls as unknown as Array<[string, Record<string, unknown>]>;
-  expect(calls[0][1]).toMatchObject({ maxResponseBytes: 256 * 1024, maxLiteralHydrationBytes: 16_384, signal: controller.signal });
+  expect(calls[0][1]).toMatchObject({ maxResponseBytes: 256 * 1024, maxLiteralHydrationBytes: 16_384 });
+  expect(calls[0][1].signal).toBe(controller.signal);
   expect(calls[1][1]).toMatchObject({ maxResponseBytes: QUERY_CATALOG_MAX_RESPONSE_BYTES,
-    maxLiteralHydrationBytes: QUERY_CATALOG_MAX_RESPONSE_BYTES, signal: controller.signal, priority: 'background', source: 'entities' });
+    maxLiteralHydrationBytes: QUERY_CATALOG_MAX_RESPONSE_BYTES, priority: 'background', source: 'entities' });
+  expect(calls[1][1].signal).toBe(controller.signal);
   expect(calls[2][1]).toMatchObject({ maxResponseBytes: QUERY_CATALOG_MAX_RESPONSE_BYTES,
     maxLiteralHydrationBytes: QUERY_CATALOG_MAX_RESPONSE_BYTES, priority: 'background', source: 'entities' });
   expect(calls[2][1].signal).toBeUndefined(); // Shared refresh retains its independent lifetime.
