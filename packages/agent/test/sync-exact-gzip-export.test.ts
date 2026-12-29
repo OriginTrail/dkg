@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { MemoryLayer, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
 import { BlazegraphStore, OxigraphStore, type Quad, type QueryOptions } from '@origintrail-official/dkg-storage';
 import { computeFlatKCRootV10, generateGraphKnowledgeAssetMetadata } from '@origintrail-official/dkg-publisher';
-import { SYNC_BYTE_BUDGET_PAGE_MODE, SYNC_PAGE_SIZE } from '../src/dkg-agent-constants.js';
+import { SYNC_BYTE_BUDGET_PAGE_MODE, SYNC_BYTE_BUDGET_RESPONSE_BYTES, SYNC_PAGE_SIZE } from '../src/dkg-agent-constants.js';
 import { buildSyncRequestEnvelope, type SyncRequestEnvelope } from '../src/sync/auth/request-build.js';
 import { MemorySyncCheckpointStore } from '../src/sync/checkpoint/state.js';
 import { fetchSyncPages } from '../src/sync/requester/page-fetch.js';
@@ -154,6 +154,7 @@ describe('native exact compressed export integration', () => {
       expect(f.physicalReads.filter((read) => read.source === 'sync.responder.exactAssetExport.payload')).toHaveLength(0);
       const reads = f.physicalReads.filter((read) => read.source === 'sync.responder.readExactGraphRowsPage');
       expect(reads).toHaveLength(1);
+      expect(reads[0]!.options?.maxResponseBytes).toBe(2 * SYNC_BYTE_BUDGET_RESPONSE_BYTES);
       expect(reads.every((read) => Number(/LIMIT\s+(\d+)/i.exec(read.query)?.[1]) <= 512)).toBe(true);
       expect(f.authorize).toHaveBeenCalledOnce();
     } finally { await f.close(); }

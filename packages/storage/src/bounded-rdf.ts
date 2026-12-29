@@ -453,6 +453,7 @@ async function readExactGraphPagedInternal(
   for (;;) {
     const remainingWithOverflowSentinel = expectedQuadCount - quads.length + 1;
     const pageLimit = Math.min(pageSize, remainingWithOverflowSentinel);
+    // sparql-scan-allow: R3 -- fallback for a single exact graph with a preflight row cap, 256-row pages and postflight count check
     const result = await store.query(
       `SELECT ?s ?p ?o WHERE {
         GRAPH <${graph}> { ?s ?p ?o }
