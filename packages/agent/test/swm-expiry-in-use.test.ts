@@ -14,7 +14,7 @@ import {
   TripleStoreAsyncLiftPublisher, generateKnowledgeAssetShareMetadata, storeKnowledgeAssetWorkspaceHead, xsdDateTimeLiteral,
 } from '@origintrail-official/dkg-publisher';
 import {
-  BlazegraphNamespaceManager, BlazegraphStore, GraphManager, OxigraphStore, blazegraphNamespaceApiUrlFromSparqlEndpoint, type Quad, type TripleStore,
+  BlazegraphNamespaceManager, BlazegraphStore, GraphManager, OxigraphStore, blazegraphNamespaceApiUrlFromSparqlEndpoint, type Quad, type QueryResult, type TripleStore,
 } from '@origintrail-official/dkg-storage';
 import { kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
 import { DKGAgent } from '../src/index.js';
@@ -385,5 +385,54 @@ describe('an expired share that a publish needs', () => {
     await expect(host(store).run()).resolves.toBe(2);
 
     expect([turns, await rowsOf(store, asset), await size(store, META, op)]).toEqual([2, [0, 0, 0], 0]);
+  });
+
+  it.each<[string, string, (answer: QueryResult) => QueryResult]>([
+    ['another kind', 'graphScopedMetadata', () => ({ type: 'boolean', value: false })],
+    ['no rows', 'graphScopedMetadata', () => ({ type: 'bindings', bindings: [] })],
+    ['another kind', 'currentHeadOwner', () => ({ type: 'boolean', value: false })],
+    ['another kind', 'headOperations', () => ({ type: 'boolean', value: false })],
+  ])('stays whole after an answer with %s about it (%s), and goes later', async (_what, question, wrong) => {
+    const store = await open();
+    const asset = await share(store, 16);
+    const before = await rowsOf(store, asset);
+    const { run } = host(store);
+    const query = store.query.bind(store);
+    let isWrong = true;
+    store.query = async (sparql, options) => {
+      const result = await query(sparql, options);
+      return isWrong && options?.source === `agent.swmCleanup.${question}` ? wrong(result) : result;
+    };
+
+    await expect(run()).resolves.toBe(0);
+    expect(await rowsOf(store, asset)).toEqual(before);
+
+    isWrong = false;
+    await expect(run()).resolves.toBe(1);
+    expect(await rowsOf(store, asset)).toEqual([0, 0, 0]);
+  });
+
+  it.each(['rootGraphs', 'otherOperations'])('leaves the entities of older shares in place after an answer of another kind (%s)', async (question) => {
+    const store = await open();
+    const data = `did:dkg:context-graph:${CG}/_shared_memory`;
+    const older = (id: string, ageMs: number, ...entities: string[]) => [
+      quad(META, `urn:dkg:share:${CG}:${id}`, 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', `${DKG}WorkspaceOperation`),
+      quad(META, `urn:dkg:share:${CG}:${id}`, `${DKG}publishedAt`, xsdDateTimeLiteral(new Date(Date.now() - ageMs))),
+      ...entities.map(entity => quad(META, `urn:dkg:share:${CG}:${id}`, `${DKG}rootEntity`, entity)),
+    ];
+    await store.insert([...older('expired', HOUR, 'urn:own', 'urn:both'), ...older('young', 0, 'urn:both'), quad(data, 'urn:own'), quad(data, 'urn:both')]);
+    const query = store.query.bind(store);
+    let isWrong = true;
+    store.query = async (sparql, options) => isWrong && options?.source === `agent.swmCleanup.${question}`
+      ? { type: 'boolean', value: false } : query(sparql, options);
+    const { run } = host(store);
+    const left = async () => [await size(store, META, `urn:dkg:share:${CG}:expired`), await size(store, data, 'urn:own'), await size(store, data, 'urn:both')];
+
+    await expect(run()).resolves.toBe(0);
+    expect(await left()).toEqual([4, 1, 1]);
+
+    isWrong = false;
+    await expect(run()).resolves.toBe(1);
+    expect(await left()).toEqual([0, 0, 1]);
   });
 });

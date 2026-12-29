@@ -17,7 +17,7 @@
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION, Logger, WORKSPACE_OWNER_PREDICATE, createOperationContext, isSafeIri, sparqlIri, sparqlString,
 } from '@origintrail-official/dkg-core';
-import { deleteByPatternWithoutCount, tryUpdateWithTouchedGraphs, type TripleStore } from '@origintrail-official/dkg-storage';
+import { deleteByPatternWithoutCount, tryUpdateWithTouchedGraphs, type QueryResult, type TripleStore } from '@origintrail-official/dkg-storage';
 import {
   STORAGE_ACK_LEDGER_GRAPH, STORAGE_ACK_LEDGER_PREDICATES, deletePublishedRootData, readUnfinishedPublishShares, swmKaWriteLockKey,
   unfinishedPublishPattern, withKeyedLocks, xsdDateTimeLiteral,
@@ -72,6 +72,12 @@ function* slices<T>(values: readonly T[], size: number): Generator<T[]> {
   for (let at = 0; at < values.length; at += size) yield values.slice(at, at + size);
 }
 
+/** The rows of an answer. One of another kind says nothing about what is stored, and nothing is removed on it. */
+function rowsOf(answer: QueryResult): Array<Record<string, string>> {
+  if (answer.type !== 'bindings') throw new Error('The store gave no rows for a question about expired shares');
+  return answer.bindings;
+}
+
 const iris = (values: readonly string[]): string => values.map(sparqlIri).join(' ');
 
 /**
@@ -90,13 +96,14 @@ export async function removeExpiredSwmOperations(
   let kept = 0;
   for (const subjects of slices(operations, OPERATIONS_PER_STEP)) {
     const expired = await readOperations(scope, subjects.filter(isSafeIri));
+    const unread = subjects.filter(subject => isSafeIri(subject) && !expired.some(operation => operation.subject === subject));
     // An entity that cannot be written as an IRI cannot be a subject in the store.
     const rootsOf = (part: readonly ExpiredOperation[]) => [...new Set(part.flatMap(operation => operation.roots))].filter(isSafeIri);
     const { inSharedGraph, inAssetGraph } = await findRoots(scope, rootsOf(expired));
     const stays = expired.filter(operation => operation.roots.some(root => inAssetGraph.has(root)));
     const free = expired.filter(operation => !stays.includes(operation));
     const goes: ExpiredOperation[] = [];
-    const used: string[] = [];
+    const used: string[] = [...unread];
     // First: only here is it certain that a share can go. One of an asset is asked for under the lock of that asset.
     for (const operation of free.filter(lockedAsset)) {
       if (await deleteGraphScopedCopy(scope, operation, goes)) goes.push(operation);
@@ -143,9 +150,10 @@ const lockedAsset = ({ scopeVersion, kaUal }: ExpiredOperation): string | undefi
 /** `…/_shared_memory_meta` describes `…/_shared_memory` and the per-asset graphs below it. */
 const dataGraphOf = (scope: SwmExpiryScope): string => scope.metaGraph.slice(0, -'_meta'.length);
 
+/** What each operation is and holds. One without any row is not in the answer: it stays, as nothing says what belongs to it. */
 async function readOperations(scope: SwmExpiryScope, subjects: readonly string[]): Promise<ExpiredOperation[]> {
-  const operations = new Map(subjects.map((subject): [string, ExpiredOperation] => [subject, { subject, roots: [], shareOperationIds: [] }]));
-  if (operations.size === 0) return [];
+  if (subjects.length === 0) return [];
+  const operations = new Map<string, ExpiredOperation>();
   // The predicates are a FILTER: with a VALUES of their own, which shares no variable
   // with the first, Oxigraph goes through the whole graph.
   // sparql-scan-allow: R4 -- exact meta graph; at most 50 operations are bound by VALUES, so only their rows are read
@@ -153,13 +161,14 @@ async function readOperations(scope: SwmExpiryScope, subjects: readonly string[]
     `SELECT ?op ?p ?o WHERE {
       VALUES ?op { ${iris(subjects)} }
       GRAPH <${scope.metaGraph}> { ?op ?p ?o }
-      FILTER(?p IN (<${DKG}rootEntity>, <${DKG}contentScopeVersion>, <${DKG}kaUal>, <${DKG}shareOperationId>, <${DKG}publicSnapshotGraph>))
+      FILTER(?p IN (<${DKG}rootEntity>, <${DKG}contentScopeVersion>, <${DKG}kaUal>, <${DKG}shareOperationId>, <${DKG}publicSnapshotGraph>, <${DKG}publishedAt>))
     }`,
     { source: 'agent.swmCleanup.graphScopedMetadata' },
   );
-  for (const { op, p, o } of result.type === 'bindings' ? result.bindings : []) {
-    const operation = operations.get(op ?? '');
-    if (!operation || !o) continue;
+  for (const { op, p, o } of rowsOf(result)) {
+    if (!op || !o) continue;
+    const operation = operations.get(op) ?? { subject: op, roots: [], shareOperationIds: [] };
+    operations.set(op, operation);
     if (p === `${DKG}rootEntity`) operation.roots.push(o);
     else if (p === `${DKG}contentScopeVersion`) operation.scopeVersion ??= Number(stripLiteral(o));
     else if (p === `${DKG}kaUal`) operation.kaUal ??= o;
@@ -189,7 +198,7 @@ async function findRoots(scope: SwmExpiryScope, roots: readonly string[]): Promi
       `SELECT DISTINCT ?re ?g WHERE { VALUES ?re { ${iris(part)} } GRAPH ?g { ?re ?p ?o } }`,
       { source: 'agent.swmCleanup.rootGraphs' },
     );
-    for (const { re, g } of found.type === 'bindings' ? found.bindings : []) {
+    for (const { re, g } of rowsOf(found)) {
       if (!re || !g || !isSafeIri(g)) continue;
       if (g === dataGraph) inSharedGraph.add(re);
       if (!g.startsWith(`${dataGraph}/`) || !ASSET_GRAPH.test(g)) continue;
@@ -206,7 +215,7 @@ async function findRoots(scope: SwmExpiryScope, roots: readonly string[]): Promi
       }`,
       { source: 'agent.swmCleanup.currentCopies' },
     );
-    for (const { g } of current.type === 'bindings' ? current.bindings : []) rootsByGraph.delete(g ?? '');
+    for (const { g } of rowsOf(current)) rootsByGraph.delete(g ?? '');
   }
   return { inSharedGraph, inAssetGraph: new Set([...rootsByGraph.values()].flat()) };
 }
@@ -224,7 +233,7 @@ async function namedByOthers(
       }`,
       { source: 'agent.swmCleanup.otherOperations' },
     );
-    for (const { re } of found.type === 'bindings' ? found.bindings : []) if (re) named.add(re);
+    for (const { re } of rowsOf(found)) if (re) named.add(re);
   }
   return named;
 }
@@ -284,9 +293,9 @@ async function deleteGraphScopedCopy(scope: SwmExpiryScope, operation: ExpiredOp
         }`,
         { source: 'agent.swmCleanup.currentHeadOwner' },
       );
-      if (found.type !== 'bindings' || found.bindings.length === 0) return false;
-      if (found.bindings.some(row => row['unsettled'] || row['shareInUse'])) return false;
-      const { opId, assertionGraph } = found.bindings.find(row => row['opId']) ?? {};
+      const rows = rowsOf(found);
+      if (rows.length === 0 || rows.some(row => row['unsettled'] || row['shareInUse'])) return false;
+      const { opId, assertionGraph } = rows.find(row => row['opId']) ?? {};
       const heir = opId ? await operationThatNeedsTheCopy(scope, { subject, kaUal, headSubject }, going.map(operation => operation.subject)) : undefined;
       // Last, with no wait in between: a publish that starts from here on finds no share. One that has ended
       // since the question may have sent a transaction that the answer does not have.
@@ -344,7 +353,7 @@ async function operationThatNeedsTheCopy(
       }`,
       { source },
     );
-    const rows = found.type === 'bindings' ? found.bindings : [];
+    const rows = rowsOf(found);
     const inUse = new Set(rows.flatMap(({ shareInUse }) => (shareInUse ? [stripLiteral(shareInUse)] : [])));
     return rows.filter(({ aliasOp, aliasOpId }) => aliasOp && !inUse.has(stripLiteral(aliasOpId!))).map(({ aliasOp, aliasOpId, aliasTs, onHead }) => ({
       operation: aliasOp!, id: aliasOpId!, time: Date.parse(stripLiteral(aliasTs!)), onHead: Boolean(onHead),

@@ -177,7 +177,8 @@ async function cleanMetaGraph(round: Round, contextGraphId: string, metaGraph: s
       } LIMIT ${limit}`,
       { source: 'agent.swmCleanup.expiredOperations' },
     );
-    if (expiredOps.type !== 'bindings' || expiredOps.bindings.length === 0) return;
+    if (expiredOps.type !== 'bindings') throw new Error(`The expired shares of <${metaGraph}> cannot be listed`);
+    if (expiredOps.bindings.length === 0) return;
     if (inUse === undefined) {
       const { shareOperationIds, assets } = round.open!;
       inUse = new Set(await expiredOperationsInUse(agent.store, metaGraph, cutoff, { shareOperationIds, assets: [...assets, ...running.keys()] }));
