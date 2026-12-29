@@ -81,10 +81,10 @@ const STATUS: Readonly<Record<string, number>> = {
   QueryInferenceNotActive: 503,
 };
 
-function refuse(ctx: RequestContext, code: string, error: string, more: { args?: readonly string[]; quote?: unknown } = {}): void {
+function refuse(ctx: RequestContext, code: string, error: string, more: { args?: readonly string[]; quote?: unknown; fields?: Record<string, unknown> } = {}): void {
   const status = STATUS[code] ?? 409;
   jsonResponse(ctx.res, status, {
-    error, code, ...(more.args?.length ? { args: more.args } : {}), retryable: status === 503, ...(more.quote ? { quote: more.quote } : {}),
+    error, code, ...(more.args?.length ? { args: more.args } : {}), retryable: status === 503, ...(more.quote ? { quote: more.quote } : {}), ...more.fields,
   });
 }
 
@@ -122,7 +122,7 @@ async function chat(ctx: RequestContext, gateway: Gateway, settings: AgentSettin
   const read = await readChatBody(req, gateway.largeRoom, '{}');
   if (!read.ok) {
     if (read.status === 400) throw new PlanError(read.message);
-    return refuse(ctx, read.code, read.message);
+    return refuse(ctx, read.code, read.message, { fields: read.more });
   }
   const client = clientSignal(req, res);
   try {

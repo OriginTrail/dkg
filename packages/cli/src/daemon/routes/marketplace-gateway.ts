@@ -61,7 +61,7 @@ export async function handleMarketplaceGatewayRoutes(ctx: RequestContext): Promi
   if (path === MARKETPLACE_GATEWAY_ROUTES.runCall.path) return runCallRoute(ctx, gateway, checked.caller);
   const read = await readChatBody(req, gateway.largeRoom);
   if (!read.ok) {
-    return jsonResponse(res, read.status, refuse(read.code, read.message), undefined, read.status === 503 ? { 'Retry-After': '15' } : undefined);
+    return jsonResponse(res, read.status, { ...refuse(read.code, read.message), ...read.more }, undefined, read.status === 503 ? { 'Retry-After': '15' } : undefined);
   }
   const client = clientSignal(req, res);
   try {

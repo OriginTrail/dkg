@@ -186,7 +186,7 @@ export class Seller {
   /** The chain's time as the last tick read it, and when, by this host's clock. */
   private lastTimes: { times: EpochTimes; at: number } | undefined;
   /** request digest => the refusal of a call whose backend ran but gave nothing to sign, oldest first. */
-  private readonly failed = new Map<string, ServeRefusal>();
+  private readonly failed = new Map<string, { refused: ServeRefusal; peerId?: string; subscriptionId?: string }>();
   private readonly subscriptions = new Map<string, SubscriptionEntry>();
   /** peer => the reads of subscriptions not kept it may still start, and when that was counted. */
   private readonly newReads = new Map<string, { left: number; at: number }>();
@@ -409,6 +409,7 @@ export class Seller {
       isCurrent: (entry) => this.isCurrent(entry),
       budgetsOf: (entry, serviceId) => this.budgetsOf(entry, serviceId),
       unlanded: (id, index) => this.ledger.unlanded(id, index),
+      isKept: (digest, id) => [this.ledger.served(digest), this.failed.get(digest)].some((c) => c?.peerId === from && c.subscriptionId === id),
     };
   }
 
@@ -448,9 +449,12 @@ export class Seller {
     const domain = this.domain;
     const requestDigest = hashServiceRequest(domain, request);
     const repeat = this.repeatOf(domain, request, requestDigest, call.signature, from, call.body, startedAt);
-    if (repeat) return repeat;
+    if (repeat) {
+      if (large) this.large.answered(from, requestDigest);
+      return repeat;
+    }
     const place = large ? this.large.take(from, {
-      subscriptionId: request.subscriptionId, serviceId: request.serviceId, messages: (call.body as InferenceBody).messages?.length ?? 0,
+      digest: requestDigest, subscriptionId: request.subscriptionId, serviceId: request.serviceId, messages: (call.body as InferenceBody).messages?.length ?? 0,
     }) : undefined;
     if (large && !place) return refusal('Unavailable');
 
@@ -506,6 +510,8 @@ export class Seller {
       const end = await chain.grantEnd(subscription.accountId, subscription.buyer, subscription.grantNonce);
       if (request.issuedAt >= end) return refusal('GrantEnded');
     }
+    // From here the place served its purpose: the call is its subscription's own.
+    if (place) place.used = true;
     // One call at a time per subscription: its nonces are one set, whatever the budget.
     return this.lock.run(request.subscriptionId, async () => {
       // A repeat that came while the call it repeats was served gets its answer too.
@@ -544,6 +550,7 @@ export class Seller {
     at: { domain: MarketplaceDomain; requestDigest: string; budgetIndex: number; buyer: string; epoch: number; unitCap: bigint; room: bigint; from: string; place: LargePlace | undefined },
   ): Promise<ServeResponse> {
     const { requestDigest, unitCap } = at;
+    const failedOnce = (refused: ServeRefusal) => this.failedOnce(requestDigest, refused, { peerId: at.from, subscriptionId: request.subscriptionId });
     const minimum = service.connector.minOutputTokens ?? 1;
     if (call.body.max_tokens < minimum) return refusal('BadRequest', `this service needs at least ${minimum} output tokens`);
     if (at.room < BigInt(minimum)) return refusal('UnitsTooFew');
@@ -564,19 +571,19 @@ export class Seller {
       this.deps.log?.(`[marketplace] the backend of ${service.model} failed: ${err instanceof UpstreamError ? err.message : String(err)}`);
       const status = err instanceof UpstreamError ? err.status : undefined;
       // No answer, or one about the seller's key, quota or load: the call may be served later.
-      if (status === undefined || !CALL_REFUSED.has(status)) return this.failedOnce(requestDigest, refusal('UpstreamError'));
-      return this.failedOnce(requestDigest, refusal('BadRequest', `the service's backend refused the call (${status})`));
+      if (status === undefined || !CALL_REFUSED.has(status)) return failedOnce(refusal('UpstreamError'));
+      return failedOnce(refusal('BadRequest', `the service's backend refused the call (${status})`));
     }
     try {
       const input = BigInt(completion.promptTokens);
       if (input >= unitCap) {
         if (at.place) this.large.tooLong(at.place, service.model, completion.promptTokens);
-        return this.failedOnce(requestDigest, refusal('UnitsTooFew'));
+        return failedOnce(refusal('UnitsTooFew'));
       }
       // The chain's own time for the receipt, read once the backend has served a call its subscription signed.
       const completedAt = Math.max((await this.deps.chain.getEpochTimes()).now, request.issuedAt);
       // The chain refuses a receipt completed after its request's expiry: no receipt, and no answer.
-      if (completedAt > request.expiry) return this.failedOnce(requestDigest, refusal('Expired'));
+      if (completedAt > request.expiry) return failedOnce(refusal('Expired'));
       const output = minBig(BigInt(completion.completionTokens), unitCap - input);
       const result = resultOf(completion, Number(output));
       const units = input + output;
@@ -606,7 +613,7 @@ export class Seller {
       return answerOf(served);
     } catch (err) {
       this.deps.log?.(`[marketplace] a call could not be served: ${messageOf(err)}`);
-      return this.failedOnce(requestDigest, refusal('Unavailable'));
+      return failedOnce(refusal('Unavailable'));
     }
   }
 
@@ -636,7 +643,7 @@ export class Seller {
       if (served.call) return this.calls.repeat(served, body as { inputs: unknown }, this.timesNow()?.now, startedAt);
       return answerOf(served as ServedCall & { result: ServeResult });
     }
-    return this.failed.get(requestDigest);
+    return this.failed.get(requestDigest)?.refused;
   }
 
   /** The chain's time now: the last tick's read, moved on by this host's clock since. `undefined` before the first tick. */
@@ -741,9 +748,9 @@ export class Seller {
   }
 
   /** Keep a call whose backend ran but gave nothing to sign, and its refusal: the newest `FAILED_CALLS_KEPT`. */
-  private failedOnce(requestDigest: string, refused: ServeRefusal): ServeRefusal {
+  private failedOnce(requestDigest: string, refused: ServeRefusal, by?: { peerId: string; subscriptionId: string }): ServeRefusal {
     this.failed.delete(requestDigest);
-    this.failed.set(requestDigest, refused);
+    this.failed.set(requestDigest, { refused, ...by });
     if (this.failed.size > FAILED_CALLS_KEPT) this.failed.delete(this.failed.keys().next().value!);
     return refused;
   }

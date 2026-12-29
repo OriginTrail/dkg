@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { requestDomain } from '@origintrail-official/dkg-chain';
 import {
-  ANSWER_MS, LARGE_CALLS, LargeCalls, LargeRoom, MAX_CONTEXT_TOKENS, PEER_LIMITS, PLACE_MS, READ_MS, REPEAT_MS, STRANGER_BYTES, UNUSED_WAIT_MS, UpstreamError,
+  ANSWER_MS, LARGE_CALLS, LargeCalls, LargeRoom, MAX_CONTEXT_TOKENS, PEER_LIMITS, PLACE_MS, READ_MS, STRANGER_BYTES, UNUSED_WAIT_MS, UpstreamError,
   inputUnitsUnder, largeCallsAtOnce, largeTermsOf, resolveSellerConfig, signAsk, type AskReads, type AskTerms, type LargeAsk, type LargeCallAsked, type MarketplaceConfig,
 } from '../src/index.js';
 import { SellerTurns } from '../src/gateway-large.js';
@@ -18,7 +18,9 @@ const TERMS = largeTermsOf(200_000);
 const asked = (peerId = 'p1', subscriptionId = '0x01', more: Partial<LargeCallAsked> = {}): LargeCallAsked => ({
   peerId, subscriptionId, serviceId: SERVICE, signer: 's', bytes: 900_000, messages: 3, maxUnits: '100', ...more,
 });
-const CALL = { subscriptionId: '0x01', serviceId: SERVICE, messages: 3 };
+/** The request digests of two calls. */
+const [D1, D2] = [`0x${'d1'.repeat(32)}`, `0x${'d2'.repeat(32)}`];
+const CALL = { digest: D1, subscriptionId: '0x01', serviceId: SERVICE, messages: 3 };
 
 let room: LargeRoom;
 let large: LargeCalls;
@@ -42,7 +44,7 @@ describe('a place', () => {
   it('that no call comes to is free after 30 s, however often it is asked for, and its subscription waits 5 minutes', () => {
     large.give(asked(), TERMS);
     vi.advanceTimersByTime(PLACE_MS - 1_000);
-    expect(large.give(asked(), TERMS)).toBe(true);
+    expect(large.giveAgain(asked('p1', '0x01', { call: D1 }))).toBe(true);
     vi.advanceTimersByTime(1_000);
     expect(room.free).toBe(2);
     expect(large.give(asked(), TERMS)).toBe(false);
@@ -75,28 +77,75 @@ describe('a place', () => {
     for (let ms = 0; ms <= LARGE_CALLS.answeredByMs; ms += 20_000) {
       large.grants('p1', vi.fn()).release?.();
       vi.advanceTimersByTime(20_000);
-      large.give(asked(), TERMS);
+      large.giveAgain(asked('p1', '0x01', { call: D1 }));
     }
     expect(large.grants('p1', vi.fn()).maxBytes).toBe(STRANGER_BYTES);
     vi.advanceTimersByTime(PLACE_MS);
     expect(room.free).toBe(2);
   });
 
-  it('serves its call once, is held while it runs, and is given again for a repeat, for five minutes', () => {
+  it('serves its call once, and is held while it runs', () => {
     large.give(asked(), TERMS);
     const stream = large.grants('p1', vi.fn());
     expect(large.take('p1', { ...CALL, serviceId: '0x02' })).toBeUndefined();
     expect(large.take('p1', { ...CALL, messages: 4 })).toBeUndefined();
-    expect(large.take('p1', CALL)).toMatchObject({ terms: TERMS });
+    const place = large.take('p1', CALL)!;
+    expect(place).toMatchObject({ terms: TERMS, call: D1 });
+    place.used = true;
     expect(large.take('p1', CALL)).toBeUndefined();
     expect(room.free).toBe(1);
     stream.release!();
     expect(room.free).toBe(2);
-    expect(large.isRepeat(asked())).toBe(true);
-    expect(large.isRepeat(asked('p1', '0x01', { bytes: 1 }))).toBe(false);
-    expect(large.isRepeat(asked('p2'))).toBe(false);
-    vi.advanceTimersByTime(REPEAT_MS);
-    expect(large.isRepeat(asked())).toBe(false);
+    expect(large.give(asked(), TERMS)).toBe(true);
+  });
+
+  it('is given again to the call it belongs to alone: the one named for it, or the one that took it', () => {
+    const again = (call?: string, more: Partial<LargeCallAsked> = {}) => large.giveAgain(asked('p1', '0x01', { ...(call ? { call } : {}), ...more }));
+    large.give(asked(), TERMS);
+    expect(again()).toBe(false);
+    expect(again(D1, { bytes: 1 })).toBe(false);
+    expect(again(D1)).toBe(true);
+    expect(again(D2)).toBe(false);
+    const stream = large.grants('p1', vi.fn());
+    expect(large.take('p1', { ...CALL, digest: D2 })).toBeUndefined();
+    expect(large.take('p1', CALL)).toBeDefined();
+    expect([again(), again(D1), again(D2)]).toEqual([false, true, false]);
+    stream.release!();
+  });
+
+  it('outlives the first stream of a call asked for again while it ran, for its next one', () => {
+    large.give(asked(), TERMS);
+    const first = large.grants('p1', vi.fn());
+    large.take('p1', CALL)!.used = true;
+    expect(large.giveAgain(asked('p1', '0x01', { call: D1 }))).toBe(true);
+    first.release!();
+    const second = large.grants('p1', vi.fn());
+    expect(second.maxBytes).toBeGreaterThan(STRANGER_BYTES);
+    large.answered('p1', D1);
+    second.release!();
+    expect(room.free).toBe(2);
+    expect(large.mayGive('p1', '0x01')).toBe(true);
+  });
+
+  it('whose call was not its subscription’s own is followed by the same wait as one no call came to', () => {
+    large.give(asked(), TERMS);
+    const stream = large.grants('p1', vi.fn());
+    large.take('p1', CALL);
+    stream.release!();
+    expect(room.free).toBe(2);
+    expect(large.give(asked(), TERMS)).toBe(false);
+    vi.advanceTimersByTime(UNUSED_WAIT_MS);
+    expect(large.give(asked(), TERMS)).toBe(true);
+  });
+
+  it('is no reason to stop large calls when a call is counted past its cap but not past the context', () => {
+    large.give(asked(), TERMS);
+    large.grants('p1', vi.fn());
+    const place = large.take('p1', CALL)!;
+    large.tooLong(place, 'm', TERMS.maxInputUnits);
+    expect(large.termsOf(SERVICE)).toEqual(TERMS);
+    large.tooLong(place, 'm', TERMS.maxInputUnits + 1);
+    expect(large.termsOf(SERVICE)).toBeUndefined();
   });
 
   it("gives the backend what is left of the call's time, and nothing with too little left", () => {
@@ -127,7 +176,7 @@ describe('a question before a large call', () => {
   const reads = (over: Partial<AskReads> = {}, subscription: object = {}): AskReads => ({
     from: 'p1', domain, seller: 7n, times: { epoch: 4, now: NOW } as never,
     chain: { grantEnd: async () => NOW + 1, budgetLeft: async () => 10_000_000n },
-    mayRead: () => true, isCurrent: () => true, unlanded: () => 0n,
+    mayRead: () => true, isCurrent: () => true, unlanded: () => 0n, isKept: () => false,
     entryOf: () => ({ read: Promise.resolve({ epoch: 4, sessionKey: session.address, accountId: 1n, buyer: 'b', grantNonce: 0n, ...subscription }) }) as never,
     budgetsOf: async () => [{ serviceId: SERVICE, maxPricePerUnit: 100n }] as never,
     ...over,
@@ -145,6 +194,7 @@ describe('a question before a large call', () => {
     ['another seller', question({ seller: 8n }), reads()],
     ['another service', question({ serviceId: `0x${'0b'.repeat(32)}` }), reads()],
     ['another size than it signed', { ...question(), bytes: 800_000 }, reads()],
+    ['a call it did not sign for', { ...question(), call: D1 }, reads({ isKept: () => true })],
     ['a signature nobody made', { ...question(), signature: `0x${'00'.repeat(65)}` }, reads()],
     ['an old question', question({ askedAt: NOW - 121 }), reads()],
     ['another epoch’s subscription', question(), reads({}, { epoch: 3 })],
@@ -175,14 +225,45 @@ describe('a question before a large call', () => {
     expect(await ask(question(), left(6_000_000n))).toBe('ready');
   });
 
-  it('for a call served lately needs no budget: it is that call sent again', async () => {
+  /** A budget with nothing left, at a seller that keeps the answer of the call `D1`. */
+  const spent = () => reads({
+    chain: { grantEnd: async () => NOW + 1, budgetLeft: async () => 0n },
+    isKept: (digest, subscriptionId) => digest === D1 && subscriptionId === question().subscriptionId,
+  });
+
+  it('that names no call is for a new one: busy beside a call with the same numbers, and its budget is checked', async () => {
     expect(await ask(question())).toBe('ready');
+    expect(await ask(question())).toBe('busy');
     const stream = large.grants('p1', vi.fn());
-    large.take('p1', { subscriptionId: question().subscriptionId, serviceId: SERVICE, messages: 3 });
+    large.take('p1', { ...CALL, subscriptionId: question().subscriptionId })!.used = true;
+    expect(await ask(question())).toBe('busy');
     stream.release!();
-    const spent = reads({ chain: { grantEnd: async () => NOW + 1, budgetLeft: async () => 0n } });
-    expect(await ask(question({ askedAt: NOW + 5 }), spent)).toBe('ready');
-    expect(await ask(question({ bytes: 900_001 }), spent)).toBe('busy');
+    expect(await ask(question(), spent())).toBe('no_budget');
+  });
+
+  it('for a call the seller keeps the answer of needs no budget, and any other digest does', async () => {
+    expect(await ask(question({ call: D2 }), spent())).toBe('no_budget');
+    expect(await ask(question({ call: D1 }), spent())).toBe('ready');
+    // The place is that call's: no other is taken in it, and its answer uses it.
+    const stream = large.grants('p1', vi.fn());
+    expect(large.take('p1', { ...CALL, digest: D2, subscriptionId: question().subscriptionId })).toBeUndefined();
+    large.answered('p1', D1);
+    stream.release!();
+    expect(await ask(question({ call: D1 }), spent())).toBe('ready');
+    // One it was given and did not use has its subscription wait, too.
+    vi.advanceTimersByTime(PLACE_MS);
+    expect(room.free).toBe(2);
+    expect(await ask(question({ call: D1 }), spent())).toBe('busy');
+    vi.advanceTimersByTime(UNUSED_WAIT_MS);
+    expect(await ask(question({ call: D1 }), spent())).toBe('ready');
+  });
+
+  it('that names a call has its budget checked for a call the seller never had, and the place is that call’s', async () => {
+    expect(await ask(question({ call: D2 }))).toBe('ready');
+    large.grants('p1', vi.fn());
+    const at = { ...CALL, subscriptionId: question().subscriptionId };
+    expect(large.take('p1', at)).toBeUndefined();
+    expect(large.take('p1', { ...at, digest: D2 })).toBeDefined();
   });
 });
 

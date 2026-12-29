@@ -91,7 +91,7 @@ import { CallerGone, Turns, TurnsFull, type TurnLimits } from './gateway-turns.j
 import type { AccessKeys } from './keys.js';
 import { serviceIdOf } from './offers.js';
 import { chatShape, type GatewayChatAnswer } from './gateway-chat.js';
-import { SellerTurns, askForPlace, largeSizeAt, noRoute, sellerTurn, sendLargeCall, serveMessage, within } from './gateway-large.js';
+import { SellerTurns, askForPlace, largeSizeAt, noRoute, sellerTurn, sendLargeCall, serveMessage } from './gateway-large.js';
 import {
   epochEnding, fail, gone, tooLarge,
   type CallOptions, type CallShape, type GatewayAnswer, type GatewayCaller, type PaidAnswer, type PreparedCall,
@@ -131,8 +131,6 @@ const REQUEST_LIFETIME_SECONDS = 600;
 export const MIN_REQUEST_SECONDS = Math.ceil(PEER_LIMITS.serveTimeoutMs / 1_000) + 30;
 /** The same for a large call, which is given longer. */
 export const MIN_LARGE_REQUEST_SECONDS = Math.ceil(LARGE_CALLS.serveTimeoutMs / 1_000) + 30;
-/** How long listing the models waits for sellers to say what they take. */
-const MODEL_QUOTES_MS = 3_000;
 /** How long a caller refused for want of room is asked to wait. */
 const BUSY_RETRY_AFTER_SECONDS = 5;
 /** How far a request's `issuedAt` is before the chain's time as read: a seller whose head is behind takes it. */
@@ -394,7 +392,7 @@ export class Gateway {
     const budgets = (await this.deps.chain.subscriptionExists(id)) ? await this.deps.chain.getBudgets(id) : [];
     const data = await Promise.all(budgets.filter((budget) => budget.serviceClass === SERVICE_CLASS_INFERENCE).map(async (b) => {
       const serviceId = b.serviceId.toLowerCase();
-      const large = this.deps.large && await within(MODEL_QUOTES_MS, this.deps.router.largestOf(serviceId, epoch, b.maxPricePerUnit));
+      const large = this.deps.large && await this.deps.router.largestOf(serviceId, epoch, b.maxPricePerUnit);
       return {
         id: (await this.deps.modelOf?.(serviceId, epoch)) ?? serviceId, object: 'model', owned_by: 'dkg-marketplace', service_id: serviceId,
         max_request_bytes: largestBodyFor(large), ...(large ? { context_length: large.contextTokens } : {}),
@@ -552,7 +550,8 @@ export class Gateway {
       const chainNow = () => c.times.now + Math.floor((this.clock() - c.readAt) / 1_000);
       if (chainNow() > c.stopAt - needsSeconds) return epochEnding(c.times.endsAt, chainNow());
       // A large call is signed only once its seller keeps a place for it: a signed one counts, whatever comes back.
-      const ask = () => askForPlace(this.deps.router, route, sessionKey, domain, this.deps.large!.peerId, c, { ...size!, maxUnits: maxUnits.toString(), askedAt: chainNow() });
+      const ask = (call?: string) => askForPlace(this.deps.router, route, sessionKey, domain, this.deps.large!.peerId, c,
+        { ...size!, maxUnits: maxUnits.toString(), askedAt: chainNow(), ...(call ? { call } : {}) });
       const notReady = large && await ask();
       if (notReady) return notReady;
       const now = chainNow();
@@ -580,7 +579,7 @@ export class Gateway {
       sent = true;
       const over = this.deps.large;
       const sendLarge = large && over && (() => sendLargeCall(
-        (id, timeoutMs) => over.send(route.peerId, message, id, timeoutMs), async () => !(await ask()), callId, LARGE_CALLS.serveTimeoutMs,
+        (id, timeoutMs) => over.send(route.peerId, message, id, timeoutMs), async () => !(await ask(callId)), callId, LARGE_CALLS.serveTimeoutMs,
       ));
       return await this.sendAndKeep(c, route, domain, request, message, kept, used, sendLarge);
     } finally {

@@ -112,8 +112,9 @@ const SERVICE_A = ethers.id(MODEL_A).toLowerCase();
 const SERVICE_B = ethers.id(MODEL_B).toLowerCase();
 const SERVICE_C = ethers.id(MODEL_C).toLowerCase();
 const BACKEND_KEY_B = `devnet-backend-key-${STAMP}`;
-/** The context the seller states for A, in tokens: A takes calls of up to 5 bytes for each. */
-const CONTEXT_A = 1_000_000;
+/** The context the seller states for A, in tokens, the most a setting may: A takes the largest calls there are, 5 MiB. */
+const CONTEXT_A = 1_048_576;
+const LARGEST_BODY_A = 5 * CONTEXT_A - 8_192;
 /** Wei per token: what the seller asks, and the most the buyers pay. */
 const PRICE = 1_000_000_000_000n;
 const MAX_PRICE = 2n * PRICE;
@@ -556,9 +557,9 @@ describe.sequential('the marketplace on devnet nodes', () => {
     expect(BigInt(view.ledger.heldValue), 'the seller holds a receipt of each call').toBe(valueOf('wallet') + valueOf('account'));
   }, 180_000);
 
-  step('3a2. a call of 3 MB reaches A, which states its context, and pays for the tokens the backend counted; one past what A takes is refused unsent', async () => {
+  step('3a2. calls of 3 MB and of the largest body A states reach it and pay for the tokens the backend counted; one past what A takes is refused unsent', async () => {
     const models = ok(await api(buyer, 'GET', `${M}/v1/models`, undefined, accessKey.secret), 'models').data;
-    expect(models.find((m: any) => m.service_id === SERVICE_A)).toMatchObject({ max_request_bytes: 5 * CONTEXT_A - 8_192, context_length: CONTEXT_A });
+    expect(models.find((m: any) => m.service_id === SERVICE_A)).toMatchObject({ max_request_bytes: LARGEST_BODY_A, context_length: CONTEXT_A });
     expect(models.find((m: any) => m.service_id === SERVICE_B)).toMatchObject({ max_request_bytes: 516_096 });
 
     const content = 'A synthetic line of devnet text. '.repeat(91_000);
@@ -569,11 +570,22 @@ describe.sequential('the marketplace on devnet nodes', () => {
     expect(taken, 'the backend answered it once').toHaveLength(1);
     expect((taken[0]!.body.messages as Array<{ content: string }>)[0]!.content.length, 'it got the whole text').toBe(content.length);
 
-    const messages = [{ role: 'user', content: 'x'.repeat(5 * CONTEXT_A + 1) }];
-    expect(await chat(buyer, accessKey.secret, MODEL_A, { messages }), 'a call past what A takes')
-      .toMatchObject({ status: 413, json: { error: { code: 'request_too_large' }, max_request_bytes: 5 * CONTEXT_A - 8_192 } });
-    expect(stub.answeredFor('echo-a')).toHaveLength(answered + 1);
-  }, 180_000);
+    // The largest body, to the byte: past the 4 MiB that stream buffers often stop at.
+    const filled = (bytes: number) => ({ messages: [{ role: 'user', content: 'x'.repeat(bytes) }], max_tokens: 16 });
+    const most = LARGEST_BODY_A - JSON.stringify({ model: MODEL_A, ...filled(0) }).length;
+    const largest = await servedCall(buyer, accessKey, MODEL_A, 'wallet', filled(most));
+    expect(Number(largest.marketplace.units)).toBe(UNITS_PER_CALL);
+    const all = stub.answeredFor('echo-a').slice(answered);
+    expect(all, 'the backend answered each once').toHaveLength(2);
+    expect((all[1]!.body.messages as Array<{ content: string }>)[0]!.content.length, 'it got all of the largest').toBe(most);
+
+    // One the route still reads and the gateway refuses, and one the route does not read.
+    for (const bytes of [most + 8_192, 5 * CONTEXT_A + 1]) {
+      expect(await chat(buyer, accessKey.secret, MODEL_A, filled(bytes)), 'a call past what A takes')
+        .toMatchObject({ status: 413, json: { error: { code: 'request_too_large' }, max_request_bytes: LARGEST_BODY_A } });
+    }
+    expect(stub.answeredFor('echo-a')).toHaveLength(answered + 2);
+  }, 240_000);
 
   step("3b. a call with tools reaches C, which the seller calls through its backend's Responses API; the tool's result goes back in the next call", async () => {
     const sent = stub.calls.length;

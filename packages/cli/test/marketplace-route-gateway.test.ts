@@ -179,9 +179,10 @@ describe("the chat route's body", () => {
       client.write(sized(LIMIT + 1));
       const { status, body } = await answer;
       expect(status).toBe(413);
-      expect(JSON.parse(body).error).toEqual({
-        code: 'request_too_large', type: 'marketplace',
-        message: 'the body is larger than 5242880 bytes: send a shorter conversation',
+      // With the largest body any seller takes, where the gateway's own refusal has it.
+      expect(JSON.parse(body)).toEqual({
+        error: { code: 'request_too_large', type: 'marketplace', message: 'the body is larger than 5242880 bytes: send a shorter conversation' },
+        max_request_bytes: 5_234_688,
       });
       expect(sends).toBe(0);
     } finally {

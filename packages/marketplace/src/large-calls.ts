@@ -13,8 +13,10 @@
  * - **Asked for first.** A signed call counts at its most value until its epoch ends, whatever comes back. So the buyer
  *   first asks, in a quote, whether the seller takes this call now: a question signed by the session key as text, which
  *   no contract takes for a request. It names its purpose, the chain, the seller, the peer that asks, the subscription,
- *   the service, the call's size, messages and most units, and the time. The seller answers `ready`, true once it keeps
- *   a place for that peer (seller-large.ts), or false and why. The buyer signs its request only after a true one.
+ *   the service, the call's size, messages and most units, the time, and `call: none`. The seller answers `ready`, true
+ *   once it keeps a place for that peer (seller-large.ts), or false and why. The buyer signs its request only after a
+ *   true one. When it sends a call it has signed once more, its question names that call by the request's digest, so
+ *   the seller never takes a new call for one it has.
  * - **Its units.** A model's input is never more than its context, so a large call sets aside the smaller of its bytes
  *   and the seller's `maxInputUnits`, never less than `serve`'s size in bytes. Up to that size it is the bytes, as for
  *   every other call. Seller and buyer both count by the terms the seller gave with the place.
@@ -105,6 +107,7 @@ export function askText(domain: MarketplaceDomain, ask: AskTerms): string {
     `bytes: ${ask.bytes}`,
     `messages: ${ask.messages}`,
     `units: ${ask.maxUnits}`,
+    `call: ${ask.call ?? 'none'}`,
     `at: ${ask.askedAt}`,
   ].join('\n');
 }

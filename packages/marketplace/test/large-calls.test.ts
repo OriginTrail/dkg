@@ -34,6 +34,8 @@ let gateway: Gateway;
 let deps: GatewayDeps;
 let caller: { key: AccessKey };
 let sellerRoom: LargeRoom;
+/** A new seller over the same files, in place of the one before. */
+let restartSeller: () => Promise<void>;
 /** What went over the wire, in order. */
 let sent: Array<{ kind: 'serve' | 'serve-large'; id: string; bytes: number; request: { maxUnits: string; nonce: string } }>;
 let asked: LargeAsk[];
@@ -80,7 +82,7 @@ async function setUp(over: { contextTokens?: number; models?: string[]; value?: 
     epoch, source: { kind: 'wallet' },
     services: models.map((m) => ({ serviceId: serviceIdOf(m), serviceClass: 1, value: over.value ?? 10n ** 9n, maxPricePerUnit: 100n })),
   });
-  seller = new Seller({
+  const newSeller = () => new Seller({
     chain, dir: join(dir, 'seller'), signer: NODE.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300, largeRoom: sellerRoom,
     services: models.map((m) => ({
       model: m, serviceId: serviceIdOf(m), pricePerUnit: PRICE, capacity: null, provenance: 'upstream-claimed' as const,
@@ -95,8 +97,12 @@ async function setUp(over: { contextTokens?: number; models?: string[]; value?: 
       },
     })),
   });
-  await seller.load();
-  await seller.tick();
+  restartSeller = async () => {
+    seller = newSeller();
+    await seller.load();
+    await seller.tick();
+  };
+  await restartSeller();
   const domain = (await chain.getMarketplaceContracts()).requestDomain;
   const offers: ServiceOffer[] = await Promise.all(models.map((m) => signServiceOffer(chain, NODE.address, domain, {
     seller: seller.gate.identityId, serviceId: serviceIdOf(m), serviceClass: 1, unit: 'token', model: m, provenance: 'upstream-claimed',
@@ -372,6 +378,29 @@ describe('a large call that goes wrong after it was signed', () => {
     expect(backend.calls).toHaveLength(1);
   });
 
+  it('is given its stored answer by a seller that restarted, though its budget holds no second call', async () => {
+    // Room for one call at its most, 5,242,880 wei and its answer, and not for two.
+    await setUp({ value: 8_000_000n });
+    onLarge = async (_id, answer) => {
+      const bytes = await answer();
+      if (sent.length > 1) return bytes;
+      await restartSeller();
+      throw new Error('the stream broke');
+    };
+    backend.next = async () => ({ content: 'a long answer', promptTokens: 400_000, completionTokens: 8 });
+    expect((await call(chat(textOf(900_000)))).status).toBe(200);
+    expect(backend.calls).toHaveLength(1);
+    expect(asked.map((a) => a.call)).toEqual([undefined, expect.stringMatching(/^0x[0-9a-f]{64}$/)]);
+  });
+
+  it('whose backend adds much to a small text is not charged, and the service goes on taking large calls', async () => {
+    await setUp();
+    backend.next = async () => ({ content: 'x', promptTokens: 30_000, completionTokens: 8 });
+    expect((await call({ model: MODEL, messages: messagesOf(300), max_tokens: 20 })).status).toBe(502);
+    expect(seller.ledger.inState('served')).toEqual([]);
+    expect((await call(chat(textOf(900_000)))).status).toBe(200);
+  });
+
   it('whose backend counts more than the cap is not charged, and the service takes no more until a restart', async () => {
     await setUp();
     backend.next = async () => ({ content: 'x', promptTokens: 600_000, completionTokens: 8 });
@@ -391,6 +420,36 @@ describe('a large call that goes wrong after it was signed', () => {
       return encodeMessage({ ...a, receipt: { ...a.receipt, units: '900000', valueWei: '9000000' } });
     };
     expect(await call(chat(textOf(900_000)))).toMatchObject({ status: 502, body: { error: { code: 'bad_receipt' } } });
+  });
+});
+
+describe('a buyer that restarts while its large call runs', () => {
+  it.each([['the same call', 900_000], ['another call', 800_000]])('and is sent %s: nothing is signed while the first runs', async (_name, bytes) => {
+    await setUp();
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => { open = resolve; });
+    const answer = backend.next;
+    backend.next = async (c) => {
+      if (backend.calls.length === 1) await gate;
+      return answer(c);
+    };
+    const first = call(chat(textOf(900_000)));
+    await until(() => backend.calls.length === 1);
+    const before = gateway;
+    gateway = new Gateway({ ...deps, store: new BuyerStore(join(dir, 'buyer')), keys: new AccessKeys(join(dir, 'buyer')) });
+    await gateway.load();
+    expect(await call(chat(textOf(bytes)))).toMatchObject({ status: 503, body: { error: { code: 'large_calls_busy' } } });
+    expect(sent).toHaveLength(1);
+    expect(await ledger('nonce')).toHaveLength(1);
+    expect(asked.map((a) => a.call)).toEqual([undefined, undefined]);
+    open();
+    expect((await first).status).toBe(200);
+    expect(gateway).not.toBe(before);
+    // Once it is served, the same call is a call of its own.
+    await until(() => sellerRoom.free === 4);
+    expect((await call(chat(textOf(900_000)))).status).toBe(200);
+    expect(backend.calls).toHaveLength(2);
+    expect(sent.map((s) => s.request.nonce)).toEqual(['0', '1']);
   });
 });
 
@@ -439,6 +498,18 @@ describe('a large call beside others of its subscription', () => {
 });
 
 describe('the seller on `serve-large`', () => {
+  it('gives a subscription no new place for five minutes after a call in its place that it had not signed', async () => {
+    await setUp();
+    expect((await call(chat(textOf(900_000)))).status).toBe(200);
+    const question = { services: [serviceIdOf(MODEL)], large: asked[0]! };
+    const ready = async () => (await seller.quote(question, BUYER_PEER)).offers[0]!.large!.ready;
+    expect(await ready()).toBe(true);
+    const forged = { request: { ...sent[0]!.request, nonce: '7' }, signature: `0x${'11'.repeat(64)}`, body: { messages: messagesOf(1), max_tokens: 20 } };
+    expect(decodeMessage(await serveLarge(encodeMessage(forged)))).toMatchObject({ ok: false, code: 'BadSignature' });
+    expect(sellerRoom.free).toBe(4);
+    expect(await ready()).toBe(false);
+  });
+
   it('reads next to nothing from a peer without a place, and serves it nothing', async () => {
     await setUp();
     expect(seller.large.grants('stranger', () => undefined).maxBytes).toBe(STRANGER_BYTES);
