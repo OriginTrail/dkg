@@ -37,6 +37,29 @@ describe('ChainEventPoller lifecycle', () => {
     await expect(stopped).resolves.toBeUndefined();
   });
 
+  it('asks the chain no more once it was stopped, also when stopped twice and after a new start', async () => {
+    let asked = 0;
+    const { adapter } = makeChain({ head: 100, events: [], onHead: () => { asked += 1; } });
+    const poller = new ChainEventPoller({
+      chain: adapter,
+      publishHandler: makeHandler(),
+      intervalMs: 5,
+      onContextGraphCreated: async () => { /* activate one polling lane */ },
+    });
+
+    for (let round = 0; round < 2; round += 1) {
+      const before = asked;
+      await poller.start();
+      // The first poll follows the start at once, the next ones the timer.
+      await vi.waitFor(() => expect(asked).toBeGreaterThan(before + 2));
+      await poller.stop();
+      await poller.stop();
+      const stoppedAt = asked;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(asked).toBe(stoppedAt);
+    }
+  });
+
   it('does not install a timer or initial poll when stopped during async startup restore', async () => {
     const { adapter, filters } = makeChain({ head: 100, events: [] });
     const handler = makeHandler();
