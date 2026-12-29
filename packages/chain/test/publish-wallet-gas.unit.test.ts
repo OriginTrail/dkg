@@ -201,13 +201,24 @@ describe('a wallet that a publish left before the signature', () => {
     node.allowAll();
     node.chain.blockMs = 5_000;
     const address = node.wallets[0]!.address;
-    const both = Promise.all([
-      node.publish({ publisherAddress: address, publisherAddressIsSuggestion: true }), node.write(0),
-    ]);
-    both.catch(() => {});
+    let behind: Promise<unknown> | undefined;
+    let inLane = 0;
+    const prepare = node.adapter.prepareV10WithAllowanceRecovery.bind(node.adapter);
+    node.adapter.prepareV10WithAllowanceRecovery = (...args: unknown[]) => {
+      // The publish holds the lane of the first wallet here, so this write has to wait for it.
+      if (!behind) {
+        behind = node.write(0);
+        behind.catch(() => {});
+        inLane = node.adapter.signerTxSerializer.depth(address);
+      }
+      return prepare(...args);
+    };
+    const publish = node.publish({ publisherAddress: address, publisherAddressIsSuggestion: true });
+    publish.catch(() => {});
     await vi.advanceTimersByTimeAsync(1_000);
+    expect(inLane).toBe(2);
     expect(node.sent().sort()).toEqual(['0 other 7', '1 publish 7']);
-    expect((await settled(both)).error).toBeUndefined();
+    expect((await settled(Promise.all([publish, behind]))).error).toBeUndefined();
   });
 
   it('gives way for two publishes at once, each sent exactly once', async () => {
