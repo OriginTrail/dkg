@@ -58,7 +58,8 @@ export interface ExpiredShare {
  *
  * The age does not count when a version with the number of the share, or a later
  * one, was published without the asset's name: by an update through the API, or
- * by another node. That also empties shared memory and leaves the record behind.
+ * by another node. That also empties shared memory and leaves the record behind,
+ * which can name that version already.
  *
  * Read under the lifecycle write lock. Undefined means: leave the name as it is.
  */
@@ -96,7 +97,10 @@ export async function readExpiredShare(input: ExpiredShareInput): Promise<Expire
     ended ||= numbers.every(number => published.number >= BigInt(number));
   } else if (!ended && published !== 'none' && recorded.length === 1 && isNumber(recorded[0]!)) {
     // Cut short later, it has written the published version into the record, and the asset still counts as shared.
-    ended = published.number >= BigInt(recorded[0]!) && await readSealedVersion(store, metaGraph, input) === 'none';
+    // Or another version has taken the place of the share, and the record was brought up to date with that one only.
+    const share = await readSealedVersion(store, metaGraph, input);
+    ended = published.number >= BigInt(recorded[0]!) && (share === 'none' || (share !== 'unclear'
+      && (published.number > share.number || (published.number === share.number && published.root !== share.root))));
   }
   if (!ended) return undefined;
 

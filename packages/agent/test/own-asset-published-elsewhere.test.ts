@@ -173,6 +173,26 @@ describe('an own asset that another node publishes', () => {
     return { node, first: await node.share('first') };
   }
 
+  it.each([
+    ['is created anew', (node: Node) => node.create()],
+    ['is discarded first', async (node: Node) => { await node.agent.assertion.discard(CG, NAME); await node.create(); }],
+  ])('can be used again when its share was published before the chain told that here, and then another node updated it: it %s', async (_how, goOn) => {
+    const { node, first } = await shared();
+    node.chainReads().mockResolvedValueOnce(null);
+    expect(await node.look(first)).toBe('promoted');
+    expect(await node.history()).toMatchObject({ state: 'promoted' });
+    expect(await node.content(node.graphOf(first, MemoryLayer.SharedWorkingMemory))).toEqual([]);
+
+    const second = await node.publishElsewhere(first, 2, 'of another node');
+    await node.syncPage(node.servedBy(second));
+    expect(await node.history()).toMatchObject({ vmCurrentAssertion: root(second) });
+
+    await goOn(node);
+    expect(await node.history()).toMatchObject({ state: 'created', memoryLayer: 'WM', vmCurrentAssertion: root(second) });
+    expect(await node.share('third')).toMatchObject({ kaUal: first.kaUal, assertionVersion: '3' });
+    expect(await node.history()).toMatchObject({ state: 'promoted', memoryLayer: 'SWM', vmCurrentAssertion: root(second) });
+  });
+
   it('counts as published as soon as the chain shows it', async () => {
     const { node, first } = await shared();
 
