@@ -504,12 +504,13 @@ describe('an own asset that another node publishes', () => {
       await node.agent.workLifetime.drain();
     });
 
-    it.each<How>(['in one page', 'as versions that are confirmed here'])('is left to the next sync if it has not begun when the node stops, having come %s', async (how) => {
+    it.each<How>(['in one page', 'as versions that are confirmed here'])('is left to the next sync if it still waits when the node stops, having come %s, whatever the chain says after that', async (how) => {
       const { node, page, reads, answer, states } = await sixPublished(how);
       node.agent.workLifetime.close();
       answer();
       await node.agent.workLifetime.drain();
-      expect((await states()).filter(state => state === 'published')).toHaveLength(4);
+      // Neither the four that wait for the chain nor the two that have not begun.
+      expect(await states()).toEqual(names.map(() => 'promoted'));
       expect(reads).toHaveBeenCalledTimes(4);
 
       node.agent.workLifetime.open();

@@ -22,18 +22,24 @@ interface PublishHost {
   store: TripleStore; writeLocks: Map<string, Promise<void>>; stampPublishedLifecycle: PublishedNamedKaVmLifecycleWriter;
 }
 
+type AskChain = (signal: AbortSignal) => Promise<boolean>;
 /** What the chain answers to `ask`. `about` tells the questions apart: the same one is asked only once. */
-export type ChainSays = (about: string, ask: () => Promise<boolean>) => Promise<boolean>;
+export type ChainSays = (about: string, ask: AskChain) => Promise<boolean>;
 
 interface ElsewhereHost extends PublishHost {
   readonly publisher: object; readonly chain: Pick<ChainAdapter, 'readKnowledgeAssetVersionSnapshot'>;
   leaveToPublish(runsUnder: string): void; ownAuthors(): Iterable<string | undefined>;
   isPublishOpen(kaUal: string, whenRunning: () => void, chainSays: ChainSays): Promise<boolean>;
+  /** Ends a question to the chain, because the node stops. The asset stays as it is then. */
+  readonly signal: AbortSignal;
 }
+
+/** Who settles a transaction waits for the answer to each question. */
+const CHAIN_ANSWER_TIMEOUT_MS = 10_000;
 
 /** Leaves the lock of the asset with a question for the chain. */
 class ChainQuestion extends Error {
-  constructor(readonly about: string, readonly ask: () => Promise<boolean>) { super(`the chain was not asked about ${about}`); }
+  constructor(readonly about: string, readonly ask: AskChain) { super(`the chain was not asked about ${about}`); }
 }
 
 const lifecycleKey = ({ contextGraphId, name, agentAddress, subGraphName }: NamedAsset) =>
@@ -92,7 +98,9 @@ export async function recordPublishElsewhere(host: ElsewhereHost, asset: NamedAs
       return;
     } catch (error) {
       if (!(error instanceof ChainQuestion)) throw error;
-      answers.set(error.about, await error.ask());
+      const answer = await error.ask(AbortSignal.any([host.signal, AbortSignal.timeout(CHAIN_ANSWER_TIMEOUT_MS)]));
+      host.signal.throwIfAborted(); // What a read says that was ended is no answer.
+      answers.set(error.about, answer);
     }
   }
 }
@@ -106,7 +114,7 @@ async function recordConfirmed(host: ElsewhereHost, asset: NamedAsset, chainSays
   // An answer says nothing about a version that came here after the question, nor about one that the record has named since.
   const asOf = `${version.publishedUal}/${version.scope.assertionVersion}, ${version.merkleRoot}, after ${record.publishedRoots.join()}`;
   const ofVersion: ChainSays = (about, ask) => chainSays(`${about} of ${asOf}`, ask);
-  const isCurrent = () => ofVersion('current version', () => isNewest(host.chain, version));
+  const isCurrent = () => ofVersion('current version', signal => isNewest(host.chain, version, signal));
   // In this order: a transaction that isn't mined once the chain has the version did not bring it.
   const isMined: ChainSays = async (txHash, ask) => await isCurrent() && await ofVersion(txHash, ask);
   if (await host.isPublishOpen(version.publishedUal, () => host.leaveToPublish(version.publishedUal), isMined)) return;
@@ -116,9 +124,6 @@ async function recordConfirmed(host: ElsewhereHost, asset: NamedAsset, chainSays
   else await host.stampPublishedLifecycle({ ...version, besideNewerContent: true });
 }
 
-/** Who settles a transaction waits for the answer, and so does a stop of the node. */
-const CURRENT_VERSION_TIMEOUT_MS = 10_000;
-
 /**
  * Whether the chain has this version as the current one. The store can still have a version from before the one that the
  * record names, and the record names only its root, not its number. When it names none, that is no proof that there was
@@ -127,10 +132,10 @@ const CURRENT_VERSION_TIMEOUT_MS = 10_000;
  * view: a later version can have the content of an earlier one again.
  */
 async function isNewest(
-  chain: Pick<ChainAdapter, 'readKnowledgeAssetVersionSnapshot'>, { packedKaId, merkleRoot, scope }: ConfirmedVersion,
+  chain: Pick<ChainAdapter, 'readKnowledgeAssetVersionSnapshot'>, { packedKaId, merkleRoot, scope }: ConfirmedVersion, signal: AbortSignal,
 ): Promise<boolean> {
   if (!chain.readKnowledgeAssetVersionSnapshot) return false;
-  const current = await chain.readKnowledgeAssetVersionSnapshot(packedKaId, { signal: AbortSignal.timeout(CURRENT_VERSION_TIMEOUT_MS) });
+  const current = await chain.readKnowledgeAssetVersionSnapshot(packedKaId, { signal });
   if (!current) throw new Error('the chain did not tell which version is the current one');
   return current.rootCount === BigInt(scope.assertionVersion) && bareRoot(current.latestRoot) === bareRoot(merkleRoot);
 }

@@ -37,25 +37,25 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
 
   /**
    * Bring this node's record of an own asset up to date with what another node has published. What this node publishes
-   * right now is looked at again after that, and what fails now is done with the next sync. Never throws.
+   * right now is looked at again after that, and what fails now, or `signal` ends, is done with the next sync. Never throws.
    */
-  private async recordPublishElsewhere(this: DKGAgent, asset: OwnAsset): Promise<void> {
+  private async recordPublishElsewhere(this: DKGAgent, asset: OwnAsset, signal: AbortSignal): Promise<void> {
     await recordPublishElsewhere({
       ...this.confirmedPublishHost(), publisher: this.publisher, chain: this.chain, ownAuthors: () => this.ownAuthors(),
       isPublishOpen: (kaUal, whenRunning, chainSays) => isPublishOpen(this, kaUal, whenRunning, chainSays),
-      leaveToPublish: runsUnder => leaveToOwnPublish(this, runsUnder, asset),
-    }, asset).catch((error: unknown) => this.warnNotRecorded(asset.name, error));
+      leaveToPublish: runsUnder => leaveToOwnPublish(this, runsUnder, asset), signal,
+    }, asset).catch((error: unknown) => { if (!signal.aborted) this.warnNotRecorded(asset.name, error); });
   }
 
   /**
    * The same for assets that others may have published, without keeping the caller waiting for the chain: a few at a time
-   * in the whole node. What has not begun when the node stops is left to the next sync, because the stop waits for the rest.
+   * in the whole node. What has not begun when the node stops, or still waits for the chain, is left to the next sync.
    */
   recordPublishesElsewhere(this: DKGAgent, assets: readonly OwnAsset[]): void {
     const { signal } = this.workLifetime;
     for (const asset of assets) {
       lookBesideOtherWork(this, assertionLifecycleWriteLockKey(asset.contextGraphId, asset.name, asset.agentAddress, asset.subGraphName),
-        async () => { if (!signal.aborted) await this.recordPublishElsewhere(asset); });
+        async () => { if (!signal.aborted) await this.recordPublishElsewhere(asset, signal); });
     }
   }
 
@@ -70,11 +70,12 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
 
   /**
    * Record the version of an own asset that is confirmed in this node's store, if there is one, for a caller that needs
-   * the result: it does not queue behind what the syncs bring. Never throws.
+   * the result: it does not queue behind what the syncs bring. Asks the chain until `signal` ends that, by default when
+   * the node stops. Never throws.
    */
-  async recordVersionConfirmed(this: DKGAgent, version: ConfirmedVersionRef): Promise<void> {
+  async recordVersionConfirmed(this: DKGAgent, version: ConfirmedVersionRef, signal = this.workLifetime.signal): Promise<void> {
     const asset = await this.findConfirmed(version);
-    if (asset) await this.recordPublishElsewhere(asset);
+    if (asset) await this.recordPublishElsewhere(asset, signal);
   }
 
   private async findConfirmed(this: DKGAgent, version: ConfirmedVersionRef): Promise<OwnAsset | undefined> {

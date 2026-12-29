@@ -217,7 +217,7 @@ export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning:
     const isReleased = released.has(openKeyOf(record));
     if (!isReleased && Date.now() - record.signedAtMs < HOLD_BACK_PENDING_MS) return true;
     if (await isPrivatePartHere(agent, record.request)) continue;
-    if (!isReleased || await chainSays(record.txHash, () => canBeMinedByNow(agent['chain'], record.txHash))) return true;
+    if (!isReleased || await chainSays(record.txHash, signal => canBeMinedByNow(agent['chain'], record.txHash, signal))) return true;
   }
   return false;
 }
@@ -544,7 +544,7 @@ async function settle(agent: DKGAgent, record: UnconfirmedPublish, signal?: Abor
   } else {
     released.add(openKeyOf(record));
     // Whichever version is confirmed here, if any: this transaction says nothing about that.
-    await agent.recordVersionConfirmed({ contextGraphId: record.request.contextGraphId, ual: record.request.kaUal });
+    await agent.recordVersionConfirmed({ contextGraphId: record.request.contextGraphId, ual: record.request.kaUal }, signal);
   }
   return settlement;
 }

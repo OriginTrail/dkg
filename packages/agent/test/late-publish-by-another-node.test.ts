@@ -345,6 +345,73 @@ describe('a version that another node publishes while this node waits for its ow
     expect(await node.history()).toMatchObject({ state: 'published' });
   });
 
+  it.each(['reverted', 'not-found'] as const)('is recorded by the time that who replaces the content learns that no transaction of this node has published it: %s', async (status) => {
+    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
+    chain.confirm(sealed);
+    chain.answers.set(txHash, { status: 'pending-mempool' });
+    await reconcile(node, sealed);
+    expect(await node.history()).toMatchObject({ state: 'promoted' });
+    chain.answers.set(txHash, { status });
+    later(3 * MINUTE);
+    // Long enough for whoever doesn't wait for the chain to read the asset as it was.
+    const read = chain.readKnowledgeAssetVersionSnapshot.bind(chain);
+    const reads = vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementation(async (...args) => {
+      await new Promise(resolve => { setTimeout(resolve, 100); });
+      return read(...args);
+    });
+
+    expect(await node.agent.settleOpenPublish(sealed.kaUal)).toBe(false);
+
+    // It looks at the asset again right away, without another sync, and must not take it for one that is only shared.
+    expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: ethers.hexlify(sealed.merkleRoot).slice(2) });
+    expect(reads).toHaveBeenCalledOnce();
+  });
+
+  describe.each(['which version is the current one', 'whether its transaction is mined'])('while the chain does not tell %s', (question) => {
+    it.each(['a turn of the timer', 'who replaces the content'])('does not keep %s waiting when the node stops, and is recorded later', async (who) => {
+      const { sealed, ...node } = await timedOutPublish();
+      // Without it here, the chain is asked about the transaction as well.
+      if (question === 'whether its transaction is mined') await setPrivatePart('other');
+      chain.confirm(sealed);
+      chain.answers.set(txHash, { status: 'pending-mempool' });
+      await reconcile(node, sealed);
+      chain.answers.set(txHash, { status: 'not-found' });
+      later(3 * MINUTE);
+      const lifetime = node.agent['workLifetime'];
+      const timer = new AbortController();
+      const settling = () => (who === 'a turn of the timer'
+        ? settleUnconfirmedPublishes(node.agent, timer.signal) : node.agent.settleOpenPublish(sealed.kaUal));
+      const warn = vi.spyOn(node.agent['log'], 'warn');
+      const limit = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(new AbortController().signal); // It would end the wait too.
+      const asked = vi.fn();
+      const noAnswer = (signal?: AbortSignal) => new Promise<never>((_, reject) => {
+        asked();
+        signal!.addEventListener('abort', () => reject(signal!.reason));
+      });
+      if (question === 'which version is the current one') {
+        vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce((_id, options) => noAnswer(options?.signal));
+      } else {
+        // The first answer is that new content no longer waits for the transaction.
+        vi.spyOn(chain, 'resolvePublishTransaction').mockResolvedValueOnce({ status: 'not-found' })
+          .mockImplementationOnce((_hash: string, options?: { signal?: AbortSignal }) => noAnswer(options?.signal));
+      }
+
+      const settled = settling();
+      await vi.waitFor(() => expect(asked).toHaveBeenCalledOnce());
+      if (who === 'a turn of the timer') timer.abort(new Error('the node stops'));
+      else lifetime.close(new Error('the node stops'));
+      expect(await settled).toBe(who === 'a turn of the timer' ? undefined : false);
+      expect(await node.history()).toMatchObject({ state: 'promoted' });
+      expect(await records()).toHaveLength(1);
+      expect(warn).not.toHaveBeenCalled();
+
+      limit.mockRestore();
+      lifetime.open();
+      await settleUnconfirmedPublishes(node.agent);
+      expect(await node.history()).toMatchObject({ state: 'published' });
+    });
+  });
+
   it('is not recorded while a second transaction for it is open, although the first one has failed', async () => {
     const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
     chain.answers.set(txHash, { status: 'pending-mempool' });
