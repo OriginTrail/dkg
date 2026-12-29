@@ -90,6 +90,25 @@ describe('a version that another node publishes while this node waits for its ow
     await expectNextPublishIsUpdate(node, elsewhere);
   });
 
+  it('is recorded without another sync when it is a later version, and the private part of the one that this node published is gone', async () => {
+    const { sealed, ...node } = await timedOutPublish();
+    await setPrivatePart('other');
+    const scope = createGraphKnowledgeAssetScope(sealed.kaUal, 2);
+    const later = await storeKnowledgeAssetThroughSync({
+      store, contextGraphId, scope, triples: [{ subject: 'urn:asset', predicate: 'urn:label', object: '"elsewhere"', graph: '' }],
+    });
+    chain.confirm(sealed);
+    chain.readKnowledgeAssetVersionSnapshot = async () => ({
+      latestRoot: ethers.hexlify(later), rootCount: 2n, latestAuthor: wallet.address, latestPublisher: wallet.address, blockNumber: 9,
+    });
+
+    await timerTurn(node.agent);
+
+    // Its own transaction is mined, but nothing comes of it any more, so it holds nothing back.
+    expect(await records()).toEqual([]);
+    expect(await node.history()).toMatchObject({ vmCurrentAssertion: ethers.hexlify(later).slice(2) });
+  });
+
   it('is recorded once the publish of this node has failed before it signed anything', async () => {
     const { sealed, ...node } = await sharedAsset({ withPrivatePart: false });
     node.send.mockImplementationOnce(async () => {
@@ -274,6 +293,52 @@ describe('a version that another node publishes while this node waits for its ow
       await expectRecorded(node, sealed);
     });
 
+    it('keeps the transaction that no node has known for a week, when it is mined while the timer looks at the version of the other node', async () => {
+      const { sealed, confirmed, ...node } = await letGo('it stays open');
+      await reconcile(node, sealed);
+      later(8 * 24 * 60 * MINUTE);
+      chain.answers.set(txHash, { status: 'not-found' });
+      const answer = chain.readKnowledgeAssetVersionSnapshot.bind(chain);
+      const looked = vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(async (...question) => {
+        chain.answers.set(txHash, confirmed);
+        return answer(...question);
+      });
+      const restarted = await startNode();
+      await timerTurn(restarted.agent);
+      expect(looked).toHaveBeenCalledOnce();
+      expect(await restarted.history()).toMatchObject({ state: 'promoted' });
+      expect(await records()).toHaveLength(1);
+
+      await setPrivatePart('hidden');
+      for (let turn = 0; turn < 10; turn++) await timerTurn(restarted.agent); // It asks about old ones only every tenth time.
+      await expectRecorded(restarted, sealed);
+      expect(await ownSettings(sealed.kaUal)).toMatchObject({ accessPolicy: 'ownerOnly', publisherPeerId: 'peer' });
+    });
+
+    it.each(['confirmed', 'pending-mempool'] as const)(
+      'keeps the transaction that no node has known for a week, when the timer finds it before its earlier look at the asset has ended: %s', async (status) => {
+        const { sealed, confirmed, ...node } = await letGo('it stays open');
+        later(8 * 24 * 60 * MINUTE);
+        chain.answers.set(txHash, { status: 'not-found' });
+        const { promise: looked, resolve: goOn } = Promise.withResolvers<boolean>();
+        const look = vi.spyOn(node.agent, 'recordVersionConfirmed').mockImplementationOnce(() => looked);
+        /** It asks about old ones only every tenth time. */
+        const tenTurns = async () => { for (let turn = 0; turn < 10; turn++) await settleUnconfirmedPublishes(node.agent); };
+        await tenTurns();
+        await vi.waitFor(() => expect(look).toHaveBeenCalledOnce());
+        chain.answers.set(txHash, status === 'confirmed' ? confirmed : { status });
+        await tenTurns();
+        goOn(true);
+        await node.agent['workLifetime'].drain();
+        expect(await records()).toHaveLength(1);
+
+        chain.answers.set(txHash, confirmed);
+        await setPrivatePart('hidden');
+        await tenTurns();
+        await node.agent['workLifetime'].drain();
+        await expectRecorded(node, sealed);
+      });
+
     it.each(['reverted', 'unrecognized', 'not-found'] as const)('is recorded by a sync when the chain says that it is %s', async (status) => {
       const { sealed, ...node } = await letGo('no node knows it');
       chain.answers.set(txHash, { status });
@@ -383,10 +448,10 @@ describe('a version that another node publishes while this node waits for its ow
         ? settleUnconfirmedPublishes(node.agent, lifetime.signal) : node.agent.settleOpenPublish(sealed.kaUal));
       const warn = vi.spyOn(node.agent['log'], 'warn');
       const limit = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(new AbortController().signal); // It would end the wait too.
-      const asked = vi.fn();
+      const [asked, ended] = [vi.fn(), vi.fn()];
       const noAnswer = (signal?: AbortSignal) => new Promise<never>((_, reject) => {
         asked();
-        signal!.addEventListener('abort', () => reject(signal!.reason));
+        signal!.addEventListener('abort', () => { ended(); reject(signal!.reason); });
       });
       if (question === 'which version is the current one') {
         vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce((_id, options) => noAnswer(options?.signal));
@@ -402,6 +467,7 @@ describe('a version that another node publishes while this node waits for its ow
       lifetime.close(new Error('the node stops'));
       expect(await settled).toBe(who === 'a turn of the timer' ? undefined : false);
       await lifetime.drain();
+      expect(ended, 'the adapter is told').toHaveBeenCalledOnce();
       expect(await node.history()).toMatchObject({ state: 'promoted' });
       expect(await records()).toHaveLength(1);
       expect(warn).not.toHaveBeenCalled();

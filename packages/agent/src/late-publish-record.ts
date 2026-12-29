@@ -76,7 +76,8 @@ type Settlement =
   /** Confirmed, but the chain has a newer version, which this node does not hold yet: this one is never recorded. */
   | { readonly state: 'overtaken'; readonly newestRoot: string; readonly error: Error }
   /** Nothing to wait for: never mined, or a newer version has replaced this one. `isOver`: nor to ask about ever again. */
-  | { readonly state: 'gone'; readonly isOver: boolean };
+  | { readonly state: 'gone'; readonly isOver: IsOver };
+type IsOver = boolean | 'replaced';
 
 /** The transaction is confirmed, and its content is not recorded as published yet. */
 type ConfirmedOnlyError = Error & { readonly confirmedOnly: true };
@@ -99,7 +100,7 @@ interface Runtime {
    * `isOver`: settled for good, and kept only until the version of another node is recorded. `isUnknown`: that, or open
    * for long enough when no endpoint knew it. A share does not wait for such a one.
    */
-  readonly released: Map<string, { readonly isOver: boolean; readonly isUnknown: boolean }>;
+  readonly released: Map<string, { readonly isOver: IsOver; readonly isUnknown: boolean }>;
   storeIsEmpty: boolean;
   settling: boolean;
   turns: number;
@@ -217,8 +218,8 @@ export async function readOtherPublishes(
  * content still waits for. One that the chain wasn't asked about yet, or that is confirmed and not recorded, counts for
  * as long as a pending one can, and then only while the private part of what it published is missing here: once the
  * asset is recorded, {@link assertPrivatePartIsHere} no longer finds that out. So then `chainSays` is also asked again
- * about one that new content no longer waits for. Reads only, also under the asset's lock. `whenRunning` is called
- * while the publish that runs cannot end yet.
+ * about one that new content no longer waits for, unless a newer version has replaced it. Reads only, also under the
+ * asset's lock. `whenRunning` is called while the publish that runs cannot end yet.
  */
 export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning: () => void, chainSays: ChainSays): Promise<boolean> {
   const { released, running } = runtimeOf(agent);
@@ -228,12 +229,15 @@ export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning:
   }
   const { sent } = await readOtherPublishes(agent, kaUal);
   for (const record of sent) {
-    const release = released.get(openKeyOf(record));
-    if (release?.isOver) continue;
+    const key = openKeyOf(record);
+    const release = released.get(key);
     if (!release && Date.now() - record.signedAtMs < HOLD_BACK_PENDING_MS) return true;
-    // One that the chain's version records needs no private part.
-    if (isChainRecorded(record.request) || await isPrivatePartHere(agent, record.request)) continue;
-    if (!release || await chainSays(record.txHash, signal => canBeMinedByNow(agent['chain'], record.txHash, signal))) return true;
+    // One that a newer version has replaced, or that the chain's version records, needs no private part.
+    if (release?.isOver === 'replaced' || isChainRecorded(record.request) || await isPrivatePartHere(agent, record.request)) continue;
+    if (!release) return true;
+    if (!await chainSays(record.txHash, signal => canBeMinedByNow(agent['chain'], record.txHash, signal))) continue;
+    released.set(key, { isOver: false, isUnknown: false }); // An endpoint knows it after all.
+    return true;
   }
   return false;
 }
@@ -579,20 +583,20 @@ export async function forgetUnconfirmedPublishes(agent: DKGAgent, kaUal: string,
 
 /** Once new content no longer waits for it, another one may have published the asset. The timer doesn't wait until that is recorded. */
 async function settle(agent: DKGAgent, record: UnconfirmedPublish, timer?: { readonly signal?: AbortSignal }): Promise<Settlement> {
-  const { signal } = agent['workLifetime'];
   const settlement = await settleTransaction(agent, record, timer?.signal);
   const isAwaited = settlement.state === 'pending' ? settlement.retryAtMs > Date.now() : settlement.state !== 'gone';
   const { released } = runtimeOf(agent);
+  const key = openKeyOf(record);
   if (isAwaited) {
-    released.delete(openKeyOf(record));
+    released.delete(key);
     return settlement;
   }
   const isOver = settlement.state === 'gone' && settlement.isOver;
-  released.set(openKeyOf(record), { isOver, isUnknown: isOver || (settlement.state === 'gone' && Date.now() - record.signedAtMs >= HOLD_BACK_PENDING_MS) });
-  const look = () => recordElsewhereThenForget(agent, record, isOver, signal);
+  released.set(key, { isOver, isUnknown: !!isOver || (settlement.state === 'gone' && Date.now() - record.signedAtMs >= HOLD_BACK_PENDING_MS) });
+  const look = () => recordElsewhereThenForget(agent, record, () => !!released.get(key)?.isOver, agent['workLifetime'].signal);
   if (!timer) await look();
   // One that is still kept is settled again.
-  else lookBesideOtherWork(agent, openKeyOf(record), () => look().catch((error: unknown) => {
+  else lookBesideOtherWork(agent, key, () => look().catch((error: unknown) => {
     agent['log'].debug(createOperationContext('publishFromSWM'), `Publish transaction ${record.txHash} is asked about again: ${errorText(error)}`);
   }));
   return settlement;
@@ -633,7 +637,7 @@ async function settleTransaction(agent: DKGAgent, record: UnconfirmedPublish, si
     if (await isReplacedByNewerVersion(agent, request, receipt.kaId, signal)) {
       agent['log'].info(createOperationContext('publishFromSWM'),
         `Publish transaction ${txHash} is no longer kept: a newer version of ${request.kaUal} is published`);
-      return { state: 'gone', isOver: true };
+      return { state: 'gone', isOver: 'replaced' };
     }
     if (!isChainRecorded(record.request)) await assertPrivatePartIsHere(agent, record.request);
     if (isChainRecorded(request)) {
@@ -662,7 +666,7 @@ async function settleTransaction(agent: DKGAgent, record: UnconfirmedPublish, si
     if (newest && newest.rootCount > BigInt(request.assertionVersion!)) {
       const isHere = await holdsVersion(agent, request, newest);
       if (!isHere && Date.now() - signedAtMs > FORGET_UNKNOWN_AFTER_MS) await forgetTransaction(agent.store, txHash);
-      return isHere ? { state: 'gone', isOver: true } : { state: 'overtaken', newestRoot: newest.latestRoot, error: staleError(
+      return isHere ? { state: 'gone', isOver: 'replaced' } : { state: 'overtaken', newestRoot: newest.latestRoot, error: staleError(
         `Version ${request.assertionVersion} of ${request.kaUal} is confirmed with transaction ${txHash}, but the chain already `
           + `has version ${newest.rootCount}, which this node does not hold yet. Nothing was sent. Once the node has that version, `
           + (request.name === undefined ? 'send your content as the next one.' : 'finalize, share and publish your content as the next one.')) };
