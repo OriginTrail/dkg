@@ -844,6 +844,10 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
       does: 'leaves it, right before a request by hand goes on record, and subscribes it while that is being written',
       steps: [], beforeRecord: ['leave'], whileWritten: ['subscribe'], ends: 'approved',
     },
+    {
+      does: 'clears all subscriptions and subscribes it, while a request by hand is being written',
+      steps: [], whileWritten: ['clear all', 'subscribe'], ends: 'approved',
+    },
   ];
 
   it.each(scenarios)('does not take a subscription that the node starts for the choice of a user who $does', async ({
