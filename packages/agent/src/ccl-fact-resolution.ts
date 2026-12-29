@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { DKG_ONTOLOGY, contextGraphDataUri, contextGraphSharedMemoryUri, contextGraphDataGraphUri, contextGraphWorkspaceGraphUri, sparqlString } from '@origintrail-official/dkg-core';
+import { DKG_ONTOLOGY, compareInOneLanguage, contextGraphDataUri, contextGraphSharedMemoryUri, contextGraphDataGraphUri, contextGraphWorkspaceGraphUri, sparqlString } from '@origintrail-official/dkg-core';
 import { DKG_ENDORSES } from './endorse.js';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import { rdfLiteralBody } from '@origintrail-official/dkg-rdf-utils';
@@ -204,7 +204,7 @@ function hashString(value: string): string {
 }
 
 function compareTuples(left: unknown[], right: unknown[]): number {
-  return JSON.stringify(left).localeCompare(JSON.stringify(right));
+  return compareInOneLanguage(JSON.stringify(left), JSON.stringify(right));
 }
 
 function strip(value: string): string {

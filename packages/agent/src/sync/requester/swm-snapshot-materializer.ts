@@ -16,7 +16,7 @@ import { deleteSwmOperationMetadata } from '../swm-operation-published-at.js';
  */
 import { assertSafeIri, isSafeIri } from '@origintrail-official/dkg-core';
 import {
-  swmKaWriteLockKey,
+  isDecodableWorkspaceOperationRows, swmKaWriteLockKey,
   tryReplaceGraphWithDurableRootCompanionAtomically,
   withKeyedLocks,
   workspacePublicQuadsDigest,
@@ -35,7 +35,7 @@ import { createSwmMaterializationMemo } from './swm-materialization-memo.js';
 import { contentIsPublished, newerStoredHeadIsMaterialized } from './swm-stored-head-proof.js';
 import { readStoredWorkspaceHead, type StoredWorkspaceHeadState } from './swm-stored-head-read.js';
 export type { StoredWorkspaceHeadState } from './swm-stored-head-read.js';
-import { isDecodableWorkspaceOperationRows } from '@origintrail-official/dkg-publisher';
+import { takeOverDigestOfDescriptor } from './swm-earlier-digest.js';
 
 const DKG = 'http://dkg.io/ontology/';
 const RDF_TYPE_IRI = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
@@ -353,7 +353,7 @@ export function createSharedMemorySnapshotMaterializer(deps: {
       predicate: row['p'] ?? '',
       object: row['o'] ?? '',
       graph: '',
-    })));
+    })), descriptor.publicQuadsDigest);
     return digest === descriptor.publicQuadsDigest;
   };
 
@@ -648,8 +648,9 @@ export function createSharedMemorySnapshotMaterializer(deps: {
       // Fail closed if an adapter violates that contract.
       if (contentResult.type !== 'quads') return false;
       const stored = contentResult.quads.map((quad) => ({ ...quad, graph: '' }));
-      const matches = workspacePublicQuadsDigest(stored) === descriptor.publicQuadsDigest;
+      const matches = workspacePublicQuadsDigest(stored, descriptor.publicQuadsDigest) === descriptor.publicQuadsDigest;
       const currentRevision = materializationMemo.readRevision(descriptor.assertionGraph);
+      if (matches) await takeOverDigestOfDescriptor(deps.store, descriptor, stored);
       if (matches && witnessUsable) {
         // Written HERE — from the branch that just computed the digest over
         // this node's own store content and matched it — and nowhere else.
@@ -664,7 +665,6 @@ export function createSharedMemorySnapshotMaterializer(deps: {
           deps.store,
           descriptor.assertionGraph,
           descriptor.publicQuadsDigest,
-
           { priority: 'background', source: 'agent.sharedMemorySync.snapshotMaterializer.witnessWrite' },
         ).catch(() => false);
       }
@@ -691,7 +691,7 @@ export function createSharedMemorySnapshotMaterializer(deps: {
       );
       if (contentResult.type !== 'quads') return null;
       const neutral = contentResult.quads.map((quad) => ({ ...quad, graph: '' }));
-      if (workspacePublicQuadsDigest(neutral) !== descriptor.publicQuadsDigest) return null;
+      if (workspacePublicQuadsDigest(neutral, descriptor.publicQuadsDigest) !== descriptor.publicQuadsDigest) return null;
       return neutral.map((quad) => ({ ...quad, graph: descriptor.assertionGraph }));
     },
 

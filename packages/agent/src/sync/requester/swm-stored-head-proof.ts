@@ -217,5 +217,6 @@ async function readContent(store: TripleStore, graph: string, expected: ContentI
   );
   if (content.type !== 'quads' || content.quads.length !== expected.publicTripleCount) return null;
   const quads = content.quads.map((quad) => ({ ...quad, graph: '' }));
-  return workspacePublicQuadsDigest(quads) === expected.publicQuadsDigest.toLowerCase() ? quads : null;
+  const digest = expected.publicQuadsDigest.toLowerCase();
+  return workspacePublicQuadsDigest(quads, digest) === digest ? quads : null;
 }

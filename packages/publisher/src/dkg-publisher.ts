@@ -133,7 +133,7 @@ import {
   type StageKnowledgeAssetSharedWorkingMemoryInputV1,
   type StagedKnowledgeAssetSharedWorkingMemoryV1,
 } from './knowledge-asset-swm-staging.js';
-import type { WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
+import { workspacePublicQuadsDigestAsStored, type WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
 import { assertUpdateAccess, PrivateContentAccessRecords, type PrivateContentAccess, type PrivateContentVersion, type StartsAnew } from './private-content-access.js';
 import { verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { snapshotAssertionPullOptions, verifyExactAssertionDraft, draftRecoveryError, rethrowDraftSourceFailure, rethrowDraftVerificationFailure, type AssertionPullFromOptions, type AssertionPullFromResult } from './assertion-draft-recovery.js';
@@ -4432,7 +4432,7 @@ export class DKGPublisher implements Publisher {
         : { publicSnapshotStore: this.publicSnapshotStore }),
     });
     const quads = snapshot.quads.filter((quad) => !isSwmMerkleExcludedQuad(quad));
-    if (snapshot.publicQuadsDigest !== stagedOperation.publicQuadsDigest) {
+    if (workspacePublicQuadsDigestAsStored(snapshot.quads, snapshot.publicQuadsDigest, stagedOperation.publicQuadsDigest) !== stagedOperation.publicQuadsDigest) {
       throw new Error('Staged SWM operation snapshot differs from its immutable reference');
     }
     if (quads.length !== stagedOperation.tripleCount) {

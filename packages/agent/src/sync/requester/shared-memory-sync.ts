@@ -1811,7 +1811,7 @@ export async function syncPublicSnapshotsInScope(params: {
         hasIndependentShortfall = true;
         continue;
       }
-      const actualDigest = workspacePublicQuadsDigest(snapshotQuads);
+      const actualDigest = workspacePublicQuadsDigest(snapshotQuads, snapshot.digest);
       if (actualDigest !== snapshot.digest || snapshotQuads.length !== snapshot.count) {
         throw new Error(
           `Shared-memory public snapshot ${snapshot.ref} failed digest/count validation ` +
@@ -1968,5 +1968,5 @@ async function hasValidSnapshot(
     return false;
   }
   if (!quads) return false;
-  return quads.length === snapshot.count && workspacePublicQuadsDigest(quads) === snapshot.digest;
+  return quads.length === snapshot.count && workspacePublicQuadsDigest(quads, snapshot.digest) === snapshot.digest;
 }

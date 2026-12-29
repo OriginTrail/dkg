@@ -908,7 +908,7 @@ type StoreKnowledgeAssetOperationPublicQuadsParams = {
   shareOperationId: string;
   kaUal: string;
   assertionVersion: string | number | bigint;
-  quads: readonly Quad[];
+  quads: readonly Quad[]; /** The form its digest takes. */ digestAs?: string;
   privateMerkleRoot?: Uint8Array;
   privateTripleCount?: number;
   publisherPeerId?: string;
@@ -934,7 +934,7 @@ export const storeKnowledgeAssetOperationPublicQuads = snapshotOperation<StoreKn
   const publisherPeerId = params.publisherPeerId?.trim() || 'unknown';
   const timestamp = params.timestamp ?? new Date();
   const normalizedQuads = params.quads.map((quad) => ({ ...quad, graph: '' }));
-  const digest = workspacePublicQuadsDigest(normalizedQuads);
+  const digest = workspacePublicQuadsDigest(normalizedQuads, params.digestAs);
   let snapshotGraph: string | undefined;
   if (params.publicSnapshotStore) {
     await params.publicSnapshotStore.putSnapshot({ digest, quads: normalizedQuads });
@@ -1127,7 +1127,7 @@ export async function resolveKnowledgeAssetOperationPublicQuads(params: {
   }
   if (
     quads.length !== expectedCount ||
-    workspacePublicQuadsDigest(quads) !== expectedDigest
+    workspacePublicQuadsDigest(quads, expectedDigest) !== expectedDigest
   ) {
     throw new WorkspaceSnapshotIntegrityError(
       `Immutable graph-scoped public snapshot is missing or corrupt for ` +
@@ -1516,7 +1516,7 @@ async function resolveCompactWorkspaceOperationPublicQuads(params: {
       missingRoots.push(root);
       continue;
     }
-    const snapshotDigest = workspacePublicQuadsDigest(snapshotQuads);
+    const snapshotDigest = workspacePublicQuadsDigest(snapshotQuads, expectedDigest);
     if (snapshotDigest !== expectedDigest || snapshotQuads.length !== expectedCount) {
       staleRoots.push(root);
       continue;

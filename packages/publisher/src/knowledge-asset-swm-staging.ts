@@ -29,7 +29,7 @@ import {
   tryResolveKnowledgeAssetWorkspaceHead,
   type KnowledgeAssetWorkspaceHead,
 } from './workspace-resolution.js';
-import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
+import { workspacePublicQuadsDigest, workspacePublicQuadsDigestAsStored } from './workspace-public-quads-digest.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
 import type { WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
 
@@ -196,6 +196,7 @@ const normalizePeers = (peers: readonly string[] = []): string => JSON.stringify
 async function headOfOwnShare(
   input: StageKnowledgeAssetSharedWorkingMemoryStorageInputV1,
   kaUal: string,
+  publicQuads: readonly Quad[],
   staged: Pick<KnowledgeAssetWorkspaceHead, 'assertionVersion' | 'publicQuadsDigest' | 'publicTripleCount'>,
 ): Promise<KnowledgeAssetWorkspaceHead | undefined> {
   const { store, graphManager, contextGraphId, subGraphName, privateMerkleRoot } = input;
@@ -205,7 +206,7 @@ async function headOfOwnShare(
   if (resolution.status !== 'resolved') return undefined;
   const { head } = resolution;
   return head.assertionVersion === staged.assertionVersion
-    && head.publicQuadsDigest === staged.publicQuadsDigest
+    && head.publicQuadsDigest === workspacePublicQuadsDigestAsStored(publicQuads, staged.publicQuadsDigest, head.publicQuadsDigest)
     && head.publicTripleCount === staged.publicTripleCount
     && head.privateTripleCount === (input.privateTripleCount ?? 0)
     && head.privateMerkleRoot?.toLowerCase()
@@ -240,7 +241,7 @@ async function stageUnderWriteLock(
       },
     };
     const swmGraph = canonicalSharedMemoryScopeWriteGraph(swmBucket, sharedMemoryScope);
-    const publicQuadsDigest = workspacePublicQuadsDigest(publicQuads);
+    let publicQuadsDigest = workspacePublicQuadsDigest(publicQuads);
     if (input.reuseExistingOperation) {
       // A queued UPDATE already owns durable operation bytes and an access
       // envelope. Rewriting either would invalidate its retry intent or restore
@@ -253,6 +254,7 @@ async function stageUnderWriteLock(
         kaUal: scope.ual,
         subGraphName: input.subGraphName,
       });
+      publicQuadsDigest = workspacePublicQuadsDigestAsStored(publicQuads, publicQuadsDigest, head?.publicQuadsDigest);
       const privateMerkleRoot = input.privateMerkleRoot === undefined
         ? undefined
         : `0x${toHex(input.privateMerkleRoot)}`;
@@ -336,12 +338,14 @@ async function stageUnderWriteLock(
         publicQuadsDigest,
       });
     }
-    const ownShare = await headOfOwnShare(input, scope.ual, {
+    const ownShare = await headOfOwnShare(input, scope.ual, publicQuads, {
       assertionVersion: scope.assertionVersion,
       publicQuadsDigest,
       publicTripleCount: publicQuads.length,
     });
-    // An update that names no settings gets those of the share: it takes the share's place when that expires.
+    // The update takes the share's place when that expires. It is found by the digest, so it has the share's form of it.
+    publicQuadsDigest = ownShare?.publicQuadsDigest ?? publicQuadsDigest;
+    // For the same reason an update that names no settings gets those of the share.
     const { accessPolicy, allowedPeers } = input.accessPolicy === undefined && ownShare?.access.kind === 'persisted'
       ? ownShare.access : input;
     const priorSwmGraphs = await resolveSharedMemoryScopeGraphs(
@@ -382,7 +386,7 @@ async function stageUnderWriteLock(
       shareOperationId: input.shareOperationId,
       kaUal: scope.ual,
       assertionVersion: scope.assertionVersion,
-      quads: publicQuads,
+      quads: publicQuads, digestAs: publicQuadsDigest,
       ...(input.privateMerkleRoot === undefined
         ? {}
         : { privateMerkleRoot: input.privateMerkleRoot }),

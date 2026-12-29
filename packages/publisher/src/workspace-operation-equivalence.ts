@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { compareInOneLanguage } from '@origintrail-official/dkg-core';
 import type {
   GraphKnowledgeAssetAccessEnvelope,
 } from '@origintrail-official/dkg-core';
@@ -98,7 +99,7 @@ export function selectEquivalentWorkspaceOperation<
   const ordered = [...candidates].sort((left, right) => (
     (right.provenance.publishedAtMs ?? Number.NEGATIVE_INFINITY)
       - (left.provenance.publishedAtMs ?? Number.NEGATIVE_INFINITY)
-    || right.provenance.shareOperationId.localeCompare(left.provenance.shareOperationId)
+    || compareInOneLanguage(right.provenance.shareOperationId, left.provenance.shareOperationId)
   ));
   return Object.freeze([ordered[0]!, ...ordered.slice(1)]);
 }

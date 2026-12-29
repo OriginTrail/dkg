@@ -20,6 +20,7 @@ import {
   computeSwmSenderKeyMembershipHash,
   encodeWorkspaceEncryptionKey,
   decodeWorkspaceEncryptionKey,
+  compareInOneLanguage,
 } from '@origintrail-official/dkg-core';
 import type {
   LocalSwmSenderKeySendState,
@@ -83,10 +84,10 @@ export function computeSwmSenderKeyRecipientRouteHash(input: {
     uniqueRoutes.set(JSON.stringify(route), route);
   }
   const routes = [...uniqueRoutes.values()].sort((left, right) => {
-    const byAgent = left[0].localeCompare(right[0]);
+    const byAgent = compareInOneLanguage(left[0], right[0]);
     if (byAgent !== 0) return byAgent;
-    const byKey = left[1].localeCompare(right[1]);
-    return byKey !== 0 ? byKey : left[2].localeCompare(right[2]);
+    const byKey = compareInOneLanguage(left[1], right[1]);
+    return byKey !== 0 ? byKey : compareInOneLanguage(left[2], right[2]);
   });
   const digest = createHash('sha256')
     .update(JSON.stringify({

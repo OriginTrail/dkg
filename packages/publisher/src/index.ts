@@ -560,6 +560,7 @@ export {
 export { SharedMemoryHandler, WorkspaceHandler } from './workspace-handler.js';
 export type { SharedMemoryApplyOutcome, WorkspaceSenderKeyReceiver } from './workspace-sender-key-receive.js';
 export type { SwmAgentGateRefreshOracle, SwmAgentGateRefreshResult } from './swm-write-gate-refresh.js';
+export { systemHasItsOwnOrder, workspacePublicQuadsDigestAsStored } from './workspace-public-quads-digest.js';
 export {
   FileWorkspacePublicSnapshotStore,
   SnapshotStorageCapacityError,

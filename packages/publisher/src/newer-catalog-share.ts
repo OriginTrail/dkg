@@ -118,7 +118,7 @@ export async function isLaterShareOfVersion(
   const privateRoot = head.privateMerkleRoot?.toLowerCase();
   if (privateRoot === (confirmed.privateMerkleRoot && ethers.hexlify(confirmed.privateMerkleRoot))) {
     const publicQuads = confirmed.publicQuads.filter((quad) => !isSwmMerkleExcludedQuad(quad));
-    if (head.publicQuadsDigest === workspacePublicQuadsDigest(publicQuads)) return false;
+    if (head.publicQuadsDigest === workspacePublicQuadsDigest(publicQuads, head.publicQuadsDigest)) return false;
     // A digest is over the terms as they were written, and a store may hold them in another form.
     // The Merkle root is the same for both.
     const held = await heldPublicQuads(store, asset);

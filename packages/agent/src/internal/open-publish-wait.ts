@@ -122,7 +122,7 @@ export async function assertShareIsStored(agent: DKGAgent, request: KnowledgeAss
   if (head && BigInt(head.assertionVersion) === BigInt(assertionVersion!)) {
     if (head.shareOperationIds.includes(shareOperationId)) return;
     if (bareRoot(head.privateMerkleRoot) === bareRoot(privateMerkleRoot)
-      && head.publicQuadsDigest === workspacePublicQuadsDigest(publicQuads.map((quad) => ({ ...quad, graph: '' })))) return;
+      && head.publicQuadsDigest === workspacePublicQuadsDigest(publicQuads, head.publicQuadsDigest)) return;
   }
   throw Object.assign(new Error(`The share of ${kaUal} that this publish was queued for is gone: it was cleared, or a later share has taken its place. Nothing was sent.`),
     { code: 'PUBLISH_INTENT_STALE' as const });

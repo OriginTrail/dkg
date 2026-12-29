@@ -95,13 +95,13 @@ export async function verifyExactGraphContent(
   let equivalentOperationDigest: string | undefined;
   if (
     input.expectedPublicQuadsDigest !== undefined
-    && workspacePublicQuadsDigest(quads) !== input.expectedPublicQuadsDigest
+    && workspacePublicQuadsDigest(quads, input.expectedPublicQuadsDigest) !== input.expectedPublicQuadsDigest
   ) {
     // A store may return decoded Unicode where the original operation used escapes.
     // The chain root alone also equates some *different* RDF literals (e.g. 01 and 1).
     const original = input.operationQuads;
     if (!original || original.length !== input.publicTripleCount
-      || workspacePublicQuadsDigest(original) !== input.expectedPublicQuadsDigest
+      || workspacePublicQuadsDigest(original, input.expectedPublicQuadsDigest) !== input.expectedPublicQuadsDigest
       || !samePublicRdfTriples(original, quads)
       || !equalBytes(computeFlatKCRootV10(original, input.privateMerkleRoot ? [input.privateMerkleRoot] : []), merkleRoot)
     ) {

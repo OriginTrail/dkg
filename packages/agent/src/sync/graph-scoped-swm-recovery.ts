@@ -123,7 +123,7 @@ export async function materializeGraphScopedSwmRecoveryAsset(params: {
     throw new Error(`Graph-scoped SWM snapshot is missing for ${descriptor.kaUal}`);
   }
   const normalized = raw.map((quad) => ({ ...quad, graph: '' }));
-  const actualDigest = workspacePublicQuadsDigest(normalized);
+  const actualDigest = workspacePublicQuadsDigest(normalized, descriptor.publicQuadsDigest);
   if (
     normalized.length !== descriptor.publicQuadsCount
     || actualDigest !== descriptor.publicQuadsDigest
