@@ -28,8 +28,10 @@ export interface ExactExportSource {
  * metadata is the same, which is read afresh here, and while the graph is public. The
  * write counters cannot decide it: they also move when the node publishes another asset
  * or signs a confirmation. They tell when to ask about the graph again, and whether both
- * answers belong together: after a write between them, both are asked for once more. For
- * an asset without access settings of its own, the graph is asked about every time.
+ * answers belong together: after a write between them, both are asked for once more. While
+ * a write goes on they cannot tell that, so then the metadata is read again after the answer
+ * about the graph. For an asset without access settings of its own, the graph is asked about
+ * every time.
  */
 export function captureExactExportSource(revisions: GraphWriteRevisionSource | null, asset: {
   readonly graph: string;
@@ -64,11 +66,15 @@ export function captureExactExportSource(revisions: GraphWriteRevisionSource | n
     }
     for (let look = 0; look <= CURRENT_CHECK_PAUSES_MS.length; look += 1) {
       if (look > 0) await pause(CURRENT_CHECK_PAUSES_MS[look - 1]!, asset.signal);
-      const start = now().key;
+      const start = now();
       await checkMetadata();
-      if ((asset.onlyGraphSaysPublic || start !== found.key) && (await checkGraphPublic()) !== true) throw changed();
+      if (asset.onlyGraphSaysPublic || start.key !== found.key) {
+        if ((await checkGraphPublic()) !== true) throw changed();
+        // A write can show in the store before it is reported as finished, and no counter moves then.
+        if (!start.reusable) await checkMetadata();
+      }
       asset.signal?.throwIfAborted();
-      if (now().key === start) return;
+      if (now().key === start.key) return;
     }
     throw changed();
   };

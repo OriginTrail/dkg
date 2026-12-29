@@ -199,6 +199,23 @@ describe('a prepared copy while the node writes other things', () => {
       copy.release();
     });
 
+  it.each(['still goes on', 'ended without an answer from the store'] as const)(
+    'reads the metadata again after the answer about the graph when a write %s', async state => {
+      let whileAsked = () => {};
+      const f = writing(30, async () => { whileAsked(); return true; }), copy = (await f.cache.acquireEncoded(f.request))!;
+      const write = f.writes.beginWrite({ kind: 'graphs', graphs: [f.metaGraph] });
+      if (state !== 'still goes on') write.indeterminate();
+      f.reads.length = 0;
+      await copy.assertCurrent(); // The write was about another asset.
+      expect(f.reads).toHaveLength(2);
+      expect(f.asked).toHaveBeenCalledOnce();
+      // Now it is about this one. The store has the change already, and no counter moves.
+      whileAsked = () => { f.meta.find(quad => quad.predicate === ACCESS_POLICY)!.object = '"private"'; };
+      await expect(copy.assertCurrent()).rejects.toMatchObject(CHANGED);
+      expect(pauses.ms).toEqual([]);
+      copy.release();
+    });
+
   it.each(['has', 'has none'] as const)(
     'ends when the graph stops being public while an asset that %s access settings of its own is looked at', async own => {
       let state = true;

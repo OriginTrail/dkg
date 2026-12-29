@@ -57,9 +57,12 @@ in the graph, or a confirmation signed for another node. When they moved, the
 responder reads the asset's metadata and then asks again whether the graph is
 public. When something is written during that, it does both once more after a
 pause, so that the two answers belong together. The pauses grow from 10 to 640
-milliseconds, and after eight looks the transfer ends. For an asset without access
-settings of its own the responder asks every time. A caller that cannot ask about
-the graph keeps the strict rule, where any such write ends the transfer.
+milliseconds, and after eight looks the transfer ends. A write that still goes on
+can show in the store without moving a revision. Then the responder does not wait
+for its end, but reads the metadata again after the answer about the graph. For an
+asset without access settings of its own the responder asks every time. A caller
+that cannot ask about the graph keeps the strict rule, where any such write ends
+the transfer.
 
 Process-local write-generation numbers are deliberately absent from disk keys:
 a restart can reuse a previously verified immutable assertion selected by the
