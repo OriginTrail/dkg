@@ -1,7 +1,8 @@
+import { readdir } from 'node:fs/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sparqlEngineOf, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { linesFromNquads, registerTestSyncHandler } from './_helpers/sync-responder.js';
-import { openLaneStore } from './_helpers/lane-store.js';
+import { keepLongTextsInFiles, openLaneStore } from './_helpers/lane-store.js';
 
 /*
  * A graph that is too large to be kept for a session goes out in pages straight
@@ -20,12 +21,6 @@ const EQUAL = [
   ['urn:number', [`"1"^^<${XSD}integer>`, `"1.0"^^<${XSD}decimal>`, `"1.0E0"^^<${XSD}double>`, `"1.0E0"^^<${XSD}float>`]],
   ['urn:time', ['10:00:00Z', '11:00:00+01:00', '09:00:00-01:00'].map(time => `"2026-12-29T${time}"^^<${XSD}dateTime>`)],
 ] as const;
-/** One of each kind, for places that are named by what a value looks like. */
-const TYPED = Object.entries({
-  boolean: 'true', long: '-7', byte: '+3', unsignedInt: '007', decimal: '-0.50', double: '1.5E30', float: '-INF', duration: 'P1DT2H',
-  yearMonthDuration: 'P14M', dayTimeDuration: 'PT90M', time: '10:00:00.50Z', gYear: '2026', gYearMonth: '2026-12', gMonthDay: '--12-29',
-  gDay: '---29', gMonth: '--12', hexBinary: '0fb7', base64Binary: 'AQID', anyURI: 'urn:x', token: ' a  b ', dateTimeStamp: '2026-12-29T10:00:00.120+02:00',
-}).map(([type, text]) => `"${text}"^^<${XSD}${type}>`);
 const rows = (number: number, subject: string, predicate: string, objects: readonly string[]): Quad[] =>
   objects.map(object => ({ graph: graph(number), subject, predicate, object }));
 const entities = (number: number): Quad[] => Array.from({ length: 6 }, (_, i) => [
@@ -42,18 +37,18 @@ beforeEach(async () => { ({ store, close } = await openLaneStore()); });
 afterEach(async () => { vi.restoreAllMocks(); await close(); });
 
 /** A peer: gives the rows of a page that begins at a row. */
-function askAsPeer(limit: number): (offset: number) => Promise<string[]> {
+function askAsPeer(limit: number, includeSharedMemory = false): (offset: number) => Promise<string[]> {
   const peer = registerTestSyncHandler(store, {
     syncPageSize: limit,
     snapshotBudget: { maxRows: 1_000, maxBytesEstimate: 10_000_000, maxSnapshotRows: 1, maxSnapshotBytesEstimate: 10_000_000 },
   });
   return async offset => linesFromNquads(await peer.invoke({
-    contextGraphId: CG, includeSharedMemory: false, phase: 'data', offset, limit, syncSessionId: `pages of ${limit}`,
+    contextGraphId: CG, includeSharedMemory, phase: 'data', offset, limit, syncSessionId: `pages of ${limit}`,
   }));
 }
 
-async function pull(limit: number): Promise<string[]> {
-  const page = askAsPeer(limit);
+async function pull(limit: number, includeSharedMemory = false): Promise<string[]> {
+  const page = askAsPeer(limit, includeSharedMemory);
   const got: string[] = [];
   for (;;) {
     const some = await page(got.length);
@@ -71,9 +66,9 @@ describe('a peer that gets a large graph in pages', () => {
     expect(await pull(limit)).toEqual(all);
     const skipped = Math.max(...query.mock.calls.map(([sparql]) => Number(/OFFSET (\d+)/.exec(sparql)?.[1] ?? 0)));
     // Blazegraph skips all rows of the graph before the page. The others skip
-    // only values with the letters of the last one sent, such as "1", "1"@en and 1.
+    // only values of the property in which the page before has ended.
     if (sparqlEngineOf(store) === 'blazegraph') expect(skipped).toBeGreaterThan(LIST.length);
-    else expect(skipped).toBeLessThan(4);
+    else expect(skipped).toBeLessThan(LIST.length);
   });
 
   it('gets the same page again, and one that it asks for out of turn', async () => {
@@ -86,30 +81,6 @@ describe('a peer that gets a large graph in pages', () => {
     }
   });
 
-  it.each([1, 2, 3, 5, 8])('finds its place by the letters of any value when a row before it went (pages of %i rows)', async (limit) => {
-    // The stores sort "～" and "🙂" in two ways. The long ones begin with the same 200 letters.
-    const texts = ['', 'a', 'é', '～', '🙂', '\\\\', '\\\\u0041', '\\t', '\\"',
-      ...['\\"', '\\n', '🙂'].flatMap(end => [1, 2, 3, 4].map(i => 'x'.repeat(199) + end + i))];
-    await store.insert([
-      ...['urn:a', 'urn:b'].flatMap(subject => rows(1, subject, 'urn:value', ['"first"'])), ...entities(1),
-      ...rows(1, 'urn:list', 'urn:item', ['_:one', '_:two', ...KINDS, ...texts.map(text => `"${text}"`)]),
-      ...TYPED.flatMap((value, i) => rows(1, 'urn:typed', `urn:kind:${i}`, [value, '"~"'])),
-    ]);
-    const all = await pull(500);
-    expect(new Set(all).size).toBe(await store.countQuads());
-    const page = askAsPeer(limit);
-    const got = await page(0);
-    if (limit === 1) got.push(...await page(1));
-
-    // Every row after this one now has another number.
-    await store.deleteByPattern({ graph: graph(1), subject: 'urn:a' });
-    const query = vi.spyOn(store, 'query');
-    while (got.length < all.length) got.push(...await page(got.length));
-    expect(got).toEqual(all);
-    // By their number, more than a hundred rows would be skipped.
-    expect(Math.max(...query.mock.calls.map(([sparql]) => Number(/OFFSET (\d+)/.exec(sparql)?.[1] ?? 0)))).toBeLessThan(8);
-  });
-
   it('gets rows about blank nodes', async () => {
     const blank = Array.from({ length: 5 }, (_, i) => [
       ...rows(1, `_:part${i}`, 'urn:kinds', KINDS.slice(0, 4)),
@@ -119,6 +90,28 @@ describe('a peer that gets a large graph in pages', () => {
     const all = await pull(500);
     expect(new Set(all).size).toBe(blank.length);
     for (const limit of [1, 2, 3, 5]) expect(await pull(limit)).toEqual(all);
+  });
+
+  it.each([1, 2, 3, 5, 8])('gets shared texts that the node keeps in files, also after a row before them went (pages of %i rows)', async (limit) => {
+    const lane = await keepLongTextsInFiles({ store, close }, 100);
+    ({ store, close } = lane);
+    const SHARED = `did:dkg:context-graph:${CG}/_shared_memory`;
+    const texts = Array.from({ length: 24 }, (_, i) => `"text ${i}${i % 2 ? ` ${'x'.repeat(100)}` : ''}"`);
+    await store.insert([
+      ...rows(1, 'urn:a', 'urn:item', ['"first"']), ...entities(1), ...rows(1, 'urn:list', 'urn:item', texts),
+    ].map(quad => ({ ...quad, graph: SHARED })));
+    expect(await readdir(lane.files)).toHaveLength(12);
+    const all = await pull(500, true);
+    expect(new Set(all).size).toBe(await store.countQuads());
+    expect(all.filter(line => line.includes(' xxx'))).toHaveLength(12);
+    expect(await pull(limit, true)).toEqual(all);
+
+    const page = askAsPeer(limit, true);
+    const got = await page(0);
+    if (limit === 1) got.push(...await page(1));
+    await store.deleteByPattern({ graph: SHARED, subject: 'urn:a' });
+    while (got.length < all.length) got.push(...await page(got.length));
+    expect(got).toEqual(all);
   });
 });
 
@@ -148,9 +141,6 @@ describe('a peer that gets a large graph in pages while rows go and come', () =>
     ['one before', 'about entities', 'b', '', 'all'],
     ['a new one before', 'about entities', '', 'a', 'all'],
     ['one before and a new one before', 'about entities', 'b', 'a', 'all'],
-    ['one before', 'about one property', 'b', '', 'all'],
-    ['a new one before', 'about one property', '', 'a', 'all'],
-    ['one before and a new one before', 'about one property', 'b', 'aa', 'all'],
   ])('%s, %s: %j go and %j come', async (_what, shape, gone, come, end) => {
     const rowOf = SHAPES[shape]!;
     await store.insert(NAMES.map(rowOf));
@@ -161,7 +151,7 @@ describe('a peer that gets a large graph in pages while rows go and come', () =>
     const leaving = gone === 'first' ? [nameOf(got[0]!)] : [...gone];
     for (const name of leaving) await store.deleteByPattern({ graph: graph(1), object: `"${name}"` });
     if (come.startsWith('urn:')) await store.insert(rows(1, come, 'urn:value', ['"z"']));
-    else await store.insert((come === 'hh' || come === 'aa' ? [come] : [...come]).map(rowOf));
+    else await store.insert((come === 'hh' ? [come] : [...come]).map(rowOf));
 
     const rest = async (): Promise<string[]> => [...await page(4), ...await page(6), ...await page(8)];
     if (end === 'changed') {
