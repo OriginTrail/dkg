@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { noteState, type ReleasedState } from '../src/internal/settled-publish-look.js';
 import { keepTransaction, openKeyOf, readRecords, type UnconfirmedPublish } from '../src/internal/unconfirmed-publish-records.js';
 
@@ -21,6 +21,16 @@ it.each<[before: ReleasedState | undefined, now: ReleasedState | undefined, isRe
   expect(runtime.released.get(key)).toBe(now);
   expect(await readRecords(store)).toEqual(isKept ? [record] : []);
   expect(runtime.storeIsEmpty).toBe(!isKept);
+  await store.close();
+});
+
+it('a transaction that cannot be stored again is still kept, and the timer has to look', async () => {
+  const store = new OxigraphStore();
+  vi.spyOn(store, 'insert').mockRejectedValueOnce(new Error('the disk is full'));
+  const runtime = { released: new Map([[key, 'forgettable' as const]]), storeIsEmpty: true };
+  await expect(noteState(store, runtime, record, 'retry')).rejects.toThrow('the disk is full');
+  expect(await readRecords(store)).toEqual([record]);
+  expect(runtime.storeIsEmpty).toBe(false);
   await store.close();
 });
 

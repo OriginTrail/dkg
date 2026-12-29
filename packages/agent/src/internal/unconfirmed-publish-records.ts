@@ -3,7 +3,7 @@
 /** The signed publish transactions whose fate is not settled yet, as `late-publish-record.ts` keeps them in the store. */
 
 import { withKeyedLocks, type KnowledgeAssetVmPublishRequest } from '@origintrail-official/dkg-publisher';
-import { deleteByPatternWithoutCount, type TripleStore } from '@origintrail-official/dkg-storage';
+import { deleteByPatternWithoutCount, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { DirectUpdateRequest } from '../late-direct-update.js';
 
 /** Node-local: `urn:dkg:local:*` graphs are never served or synced. */
@@ -33,17 +33,37 @@ function withRecordLock(store: TripleStore, txHash: string, task: () => Promise<
   return withKeyedLocks(locks, [subjectOf(txHash)], task);
 }
 
+/** By store and transaction: those of {@link keepAnew} that the store has not taken yet. */
+const owedByStore = new WeakMap<TripleStore, Map<string, UnconfirmedPublish>>();
+const owedOf = (store: TripleStore): UnconfirmedPublish[] => [...owedByStore.get(store)?.values() ?? []];
+
+const recordQuad = (record: UnconfirmedPublish): Quad => ({
+  graph: GRAPH, subject: subjectOf(record.txHash), predicate: record.request.name === undefined ? DIRECT_RECORD : RECORD,
+  // base64url: the request holds user text, and this needs no literal escaping.
+  object: `"${Buffer.from(JSON.stringify(record), 'utf8').toString('base64url')}"`,
+});
+
 export async function keepTransaction(store: TripleStore, record: UnconfirmedPublish): Promise<void> {
   const subject = subjectOf(record.txHash);
-  // base64url: the request holds user text, and this needs no literal escaping.
-  const encoded = Buffer.from(JSON.stringify(record), 'utf8').toString('base64url');
   await withRecordLock(store, record.txHash, () => store.insert([
-    { graph: GRAPH, subject, predicate: UAL, object: `"${record.request.kaUal}"` },
-    { graph: GRAPH, subject, predicate: record.request.name === undefined ? DIRECT_RECORD : RECORD, object: `"${encoded}"` },
+    { graph: GRAPH, subject, predicate: UAL, object: `"${record.request.kaUal}"` }, recordQuad(record),
   ]));
+  owedByStore.get(store)?.delete(subject);
+}
+
+/**
+ * Keep one that can be deleted by now. When the store fails, this rejects, but the transaction counts as kept for every
+ * reader here, and {@link readAllRecords} stores it.
+ */
+export async function keepAnew(store: TripleStore, record: UnconfirmedPublish): Promise<void> {
+  const owed = owedByStore.get(store) ?? new Map<string, UnconfirmedPublish>();
+  owedByStore.set(store, owed);
+  owed.set(subjectOf(record.txHash), record);
+  await keepTransaction(store, record);
 }
 
 export async function forgetTransaction(store: TripleStore, txHash: string): Promise<void> {
+  owedByStore.get(store)?.delete(subjectOf(txHash));
   await deleteByPatternWithoutCount(store, { graph: GRAPH, subject: subjectOf(txHash) });
 }
 
@@ -53,15 +73,16 @@ export async function hasUnconfirmedPublish(store: TripleStore, kaUal: string): 
 }
 
 /**
- * Forget this one, unless a publish that was signed again meanwhile is kept under the same hash. `isStillOver` is asked
- * right before the delete, which waits for the lock and for the store.
+ * Forget this one, and not a publish that was signed again meanwhile under the same hash. `isStillOver` is asked right
+ * before the delete, which waits for the lock and for the store.
  */
-export async function forgetRecord(
-  store: TripleStore, { txHash, signedAtMs, request }: UnconfirmedPublish, isStillOver: () => boolean = () => true,
-): Promise<void> {
+export async function forgetRecord(store: TripleStore, record: UnconfirmedPublish, isStillOver: () => boolean = () => true): Promise<void> {
+  const { txHash, request } = record;
   await withRecordLock(store, txHash, async () => {
-    const kept = (await readRecords(store, request.kaUal)).find((record) => record.txHash === txHash);
-    if (kept?.signedAtMs === signedAtMs && isStillOver()) await forgetTransaction(store, txHash);
+    const kept = (await readRecords(store, request.kaUal)).filter((one) => one.txHash === txHash);
+    if (!kept.some((one) => openKeyOf(one) === openKeyOf(record)) || !isStillOver()) return;
+    if (kept.length === 1) await forgetTransaction(store, txHash);
+    else await store.delete([recordQuad(record)]);
   });
 }
 
@@ -71,8 +92,15 @@ export async function readRecords(store: TripleStore, kaUal?: string): Promise<U
     `SELECT ?record WHERE { GRAPH <${GRAPH}> { ?tx <${RECORD}>|<${DIRECT_RECORD}> ?record ; <${UAL}> ${kaUal ? `"${kaUal}"` : '?ual'} } }`,
     { source: 'agent.latePublish.records' },
   );
-  if (found.type !== 'bindings') return [];
-  return found.bindings
-    .map((row) => JSON.parse(Buffer.from(row['record']!.split('"')[1]!, 'base64url').toString('utf8')) as UnconfirmedPublish)
-    .sort((a, b) => b.signedAtMs - a.signedAtMs);
+  const records = (found.type === 'bindings' ? found.bindings : [])
+    .map((row) => JSON.parse(Buffer.from(row['record']!.split('"')[1]!, 'base64url').toString('utf8')) as UnconfirmedPublish);
+  const stored = new Set(records.map(openKeyOf));
+  records.push(...owedOf(store).filter((record) => (!kaUal || record.request.kaUal === kaUal) && !stored.has(openKeyOf(record))));
+  return records.sort((a, b) => b.signedAtMs - a.signedAtMs);
+}
+
+/** The same for all assets, after another try to store what the store has not taken. */
+export async function readAllRecords(store: TripleStore): Promise<UnconfirmedPublish[]> {
+  for (const record of owedOf(store)) await keepTransaction(store, record).catch(() => undefined);
+  return readRecords(store);
 }

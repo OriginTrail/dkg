@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { DKGAgent } from '../dkg-agent.js';
-import { forgetRecord, keepTransaction, openKeyOf, type UnconfirmedPublish } from './unconfirmed-publish-records.js';
+import { forgetRecord, keepAnew, openKeyOf, type UnconfirmedPublish } from './unconfirmed-publish-records.js';
 
 /** What is left to do about a kept transaction that new content no longer waits for. One that it waits for has no such state. */
 export type ReleasedState =
@@ -31,8 +31,8 @@ export async function noteState(
   if (state === undefined) runtime.released.delete(key);
   else runtime.released.set(key, state);
   if (!wasOver || isOver(state) || isRecorded) return;
-  await keepTransaction(store, record);
-  runtime.storeIsEmpty = false;
+  runtime.storeIsEmpty = false; // First: when the store fails, the timer has to come back to it.
+  await keepAnew(store, record);
 }
 
 /**
