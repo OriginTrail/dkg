@@ -1,3 +1,4 @@
+import { syncProgressUsage } from '@origintrail-official/dkg-core';
 import { isStoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
 
 /**
@@ -39,7 +40,10 @@ export class ChainEventLaneScanFailures {
     const previous = this.streaks.get(lane);
     const count = previous?.fromBlock === fromBlock ? previous.count + 1 : 1;
     this.streaks.set(lane, { fromBlock, count });
-    if (storeBusy) this.storeBusyTotals.set(lane, this.storeBusyScans(lane) + 1);
+    if (storeBusy) {
+      this.storeBusyTotals.set(lane, this.storeBusyScans(lane) + 1);
+      syncProgressUsage.recordStoreBusyScan(lane);
+    }
     return count;
   }
 

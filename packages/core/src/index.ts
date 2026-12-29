@@ -577,6 +577,7 @@ export * from './bulk-graph-transport.js';
 export { ProtocolReadLimitError, type InboundReadGrant, type InboundReadGrants } from './bounded-stream-read.js';
 
 export * from './async-admission-usage.js';
+export * from './sync-progress-usage.js';
 export * from './async-admission-diagnostic-context.js';
 export * from './write-answer-deadline.js';
 

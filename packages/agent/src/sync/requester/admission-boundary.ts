@@ -24,3 +24,8 @@ export class DurableSyncAdmissionBoundary {
     return this.outcome;
   }
 }
+
+/** The boundary for a caller that wants to hear when its work starts. Without a listener there is none, so equal operations can still share one run. */
+export function callerAdmissionBoundary(onWorkStarted: (() => void) | undefined): DurableSyncAdmissionBoundary | undefined {
+  return onWorkStarted && new DurableSyncAdmissionBoundary(onWorkStarted);
+}

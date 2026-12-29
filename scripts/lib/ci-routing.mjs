@@ -455,6 +455,12 @@ export const PATH_TRIGGERS = Object.freeze([
     evmScopes: [],
     reason: 'the CLI admission usage-log tests assert the usage-line field reference',
   },
+  {
+    patterns: [/^docs\/use-dkg\/backpressure-observability\.md$/],
+    lanes: ['bura_cli'],
+    evmScopes: [],
+    reason: 'the CLI sync progress-log tests assert the fields that the operator guide describes',
+  },
   // Files other packages load by relative path, outside their declared
   // dependencies.
   {

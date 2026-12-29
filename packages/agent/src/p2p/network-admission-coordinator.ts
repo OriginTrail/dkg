@@ -4,6 +4,7 @@ import {
   createBoundedKeyedLimiter,
   createOperationContext,
   isTransportTimeoutError,
+  syncProgressUsage,
   type DkgNetworkIdentity,
   type OperationContext,
 } from '@origintrail-official/dkg-core';
@@ -453,6 +454,7 @@ export class NetworkAdmissionCoordinator {
   private warnRetryableProbe(
     peer: CanonicalPeerId, ctx: OperationContext, reason: 'transport' | 'empty' | 'unreadable', detail: string,
   ): void {
+    syncProgressUsage.recordProbeFailure(peer);
     const suppressed = this.retryWarnings(`${reason}:${peer}`);
     if (suppressed === undefined) return;
     const summary = suppressed ? ` (suppressed=${suppressed})` : '';
@@ -568,6 +570,7 @@ export class NetworkAdmissionCoordinator {
         return 'cache-only';
       }
     }
+    syncProgressUsage.recordProbeFailure(remotePeer);
     await this.rejectPeer(remotePeer, ctx, `network identity proof rejected: ${verdict.reason ?? 'unknown reason'}`);
     return 'rejected';
   }

@@ -6,7 +6,9 @@ import { hasRfc64LegacySwmBoundaryMarkerV1 } from './rfc64/legacy-swm-boundary-v
 import type { DurableRecoveryHost, RecoveryAdmissionRequest } from './durable-recovery-host.js';
 import { createRecoveryAuthority } from './durable-recovery-authority.js';
 import { RecoveryMaterializationOwner } from './durable-recovery-materialization.js';
-import { deleteSyncPageCheckpoint } from './sync/requester/page-fetch.js';
+import { DurableRecoveryProgress } from './sync/durable-recovery-progress.js';
+import { DurableRecoveryRunner } from './sync/durable-recovery-runner.js';
+import { AgentConfigOwner } from './agent-config-owner.js';
 import { createDurableHeldStore } from './durable-recovery-held-store.js';
 import { AgentWorkLifetime } from './agent-work-lifetime.js';
 import { applyStorageAckLedgerTimestamp, type StorageAckLedgerTimestampWriter } from './internal/storage-ack-ledger-timestamp-writer.js';
@@ -330,7 +332,7 @@ import {
 import { waitForPeerProtocol } from './p2p/protocol-readiness.js';
 import { orderCatchupPeers } from './p2p/peer-selection.js';
 import { reconcileWarmCoreConnections, type WarmCoreAgent } from './p2p/warm-core-connections.js';
-import { fetchSyncPages, type SyncPageResult } from './sync/requester/page-fetch.js';
+import { deleteSyncPageCheckpoint, fetchSyncPages, type SyncPageResult } from './sync/requester/page-fetch.js';
 import { insertWithOversizeGuard } from './sync/oversize-filter.js';
 import { storeAgentProfileQuads } from './agent-profile-updates.js';
 import { admitPeerPage, askCuratorsForMembers, settlePeerMetadata, type PeerMetadataHost } from './private-graph-member-proof.js';
@@ -454,31 +456,20 @@ import {
   type PendingSenderKeyEntry,
   type ACKSignerResolution,
   type SyncRequestEnvelope,
-  type CclPublishedResultEntry,
-  type CclPublishedEvaluationRecord,
-  type PublishOpts,
-  type PublishAsyncOpts,
-  type PublishAsyncQuadEnvelope,
-  type PublishAsyncContent,
+  type CclPublishedResultEntry, type CclPublishedEvaluationRecord,
+  type PublishOpts, type PublishAsyncOpts, type PublishAsyncQuadEnvelope, type PublishAsyncContent,
   type PeerHealth,
-  type PeerConnectionSnapshot,
-  type PeerDiagnostics,
+  type PeerConnectionSnapshot, type PeerDiagnostics,
   type ChatSendResult,
   type ContextGraphSubscriptionRecord,
   type ContextGraphSubscriptionRehydrationInternalStatus,
   type ContextGraphSubscriptionStore,
   type SelectedVmReconcileCursorRecord,
-  type ContextGraphMemberPrincipalType,
-  type ContextGraphMemberStatus,
-  type ContextGraphMembershipRecord,
-  type ContextGraphMembershipStore,
-  type DurableSyncDiagnostics,
-  type SharedMemorySyncDiagnostics,
-  type CatchupSyncDiagnostics,
-  type DurableSyncResult,
-  type SharedMemorySyncResult,
-  type ResolvedDKGAgentConfig,
-  type ReplicationEvent,
+  type ContextGraphMemberPrincipalType, type ContextGraphMemberStatus,
+  type ContextGraphMembershipRecord, type ContextGraphMembershipStore,
+  type DurableSyncDiagnostics, type SharedMemorySyncDiagnostics, type CatchupSyncDiagnostics,
+  type DurableSyncResult, type SharedMemorySyncResult,
+  type ResolvedDKGAgentConfig, type ReplicationEvent,
 } from './dkg-agent-types.js';
 import type { SyncCheckpointStore, ChangelogCursorStore } from './sync/checkpoint/state.js';
 import { readNonNegativeNumberEnv, readPositiveSafeIntegerEnv, readNonNegativeIntegerEnv,
@@ -591,7 +582,7 @@ export class DKGAgentBase {
       bindSubscription: (id, subscription, onChainId) => agent.bindSubscriptionOnChainId(id, subscription, onChainId),
       logTiming: (ctx, message) => agent.log.debug(ctx, message),
       recordDrops: (drops, seam) => agent.oversizeTombstoneLog.record(drops, seam),
-      reconcile,
+      reconcile, assetStored: id => agent.durableRecoveryProgress.assetStored(id),
     });
     return {
       owner: agent,
@@ -1422,7 +1413,13 @@ export class DKGAgentBase {
   // re-submitting `ensureProfile()` while a prior one may still be settling on
   // chain — which would risk a duplicate profile / double-stake.
   protected profileProvisioningInFlight = false;
+  /** The only way to change what the node syncs. */
+  protected readonly configOwner: AgentConfigOwner;
+  /** The view of its owner, to read. */
   protected readonly config: ResolvedDKGAgentConfig;
+  /** The runner reports its attempts here and the store step what it stored; `sync_progress` reads it. */
+  protected readonly durableRecoveryProgress: DurableRecoveryProgress;
+  protected readonly durableRecovery: DurableRecoveryRunner;
   protected started = false;
   /**
    * Lazily resolved so partial test hosts built on the prototype (and any
@@ -2090,7 +2087,10 @@ export class DKGAgentBase {
     readonly storageAckCopyCleanup: StorageAckCopyCleanupWriter = input => clearDischargedStorageAckCopies(store, input),
     private readonly heldStoreContentFence?: StoreContentFence,
   ) {
-    this.config = config;
+    this.configOwner = new AgentConfigOwner(config);
+    this.config = this.configOwner.view;
+    this.durableRecoveryProgress = new DurableRecoveryProgress(this.configOwner.syncScope);
+    this.durableRecovery = new DurableRecoveryRunner({ observer: this.durableRecoveryProgress });
     this.wallet = wallet;
     this.node = node;
     this.store = store;
