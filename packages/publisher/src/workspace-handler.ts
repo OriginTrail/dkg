@@ -1,18 +1,10 @@
 import { refuseRepeatFromOtherPeer, type SharedMemoryApplyOutcome, type WorkspaceSenderKeyReceiver, type WorkspaceSenderKeyDecryptor } from './workspace-sender-key-receive.js';
 import type { TripleStore, Quad } from '@origintrail-official/dkg-storage';
-import {
-  deleteByPatternWithoutCount,
-  GraphManager,
-  PrivateContentStore,
-  invalidateSwmMaterializationWitness,
-} from '@origintrail-official/dkg-storage';
+import { deleteByPatternWithoutCount, GraphManager, PrivateContentStore, invalidateSwmMaterializationWitness } from '@origintrail-official/dkg-storage';
 import type { EventBus } from '@origintrail-official/dkg-core';
 import { DKGEvent, Logger, createOperationContext, logKaLifecycleEvent, contextGraphDataUri, contextGraphMetaUri, DKG_ONTOLOGY, SYSTEM_CONTEXT_GRAPHS, DKG_ENTITY, DKG_ROOT_ENTITY_LEGACY, ENTITY_PRED_ALT, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope, knowledgeAssetAgentAddressesEqual, knowledgeAssetLayerGraphUri, MemoryLayer, isSparqlTermValidationError } from '@origintrail-official/dkg-core';
 import type { PhaseCallback } from './publisher.js';
-import {
-  tryReplaceGraphWithDurableRootCompanionAtomically,
-  type DurableRootAtomicCompanionResolver,
-} from './durable-root-atomic-companion.js';
+import { tryReplaceGraphWithDurableRootCompanionAtomically, type DurableRootAtomicCompanionResolver } from './durable-root-atomic-companion.js';
 import {
   decodeGossipEnvelope,
   decodeEncryptedWorkspacePayload,
@@ -38,20 +30,11 @@ import { PrivateContentAccessRecords } from './private-content-access.js';
 import { assertNoReceivedProtocolMetadata } from './protocol-metadata.js';
 import { acceptIncomingPublicQuads } from './incoming-public-copy.js';
 import { withKeyedLocks, swmKaWriteLockKey } from './keyed-lock.js';
-import {
-  hasLocalControlEntry,
-  readLocalControlEntry,
-  replaceLocallyTrustedKnowledgeAssetControlEnvelope,
-} from './metadata.js';
+import { hasLocalControlEntry, readLocalControlEntry, replaceLocallyTrustedKnowledgeAssetControlEnvelope } from './metadata.js';
 import { ensureSubGraphRegistration } from './sub-graph-registration.js';
 import { parseSimpleNQuads } from './publish-handler.js';
-import {
-  storeKnowledgeAssetOperationPublicQuads,
-  storeKnowledgeAssetWorkspaceHead,
-  tryResolveKnowledgeAssetWorkspaceHead,
-} from './workspace-resolution.js';
-import type { WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
-import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
+import { storeKnowledgeAssetOperationPublicQuads, storeKnowledgeAssetWorkspaceHead, tryResolveKnowledgeAssetWorkspaceHead } from './workspace-resolution.js';
+import { workspacePublicQuadsDigest, type WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
 import { resolveWorkspaceEncryptionRequirement } from './workspace-encryption-policy.js';
 import { legacyApplyDeclineReason, type LegacyApplyDecision } from './legacy-apply-decision.js';
 import { AGENT_ENVELOPE_INVALID, admitAgentSigner, retryAgentEnvelopeWithRefreshedGate } from './swm-write-gate-refresh.js';
@@ -60,13 +43,10 @@ import { computeFlatKCRootV10 } from './merkle.js';
 import { isOwnerTieOfferRequest } from './owner-tie-offer-request.js';
 import { SharedMemoryAuthorSealKeeper } from './shared-memory-author-seal.js';
 import { proveShareAuthor, type ContractAuthorSealOracle } from './share-author-proof.js';
-import { dropShareAuthorProof, shareAuthorProofRow, shareGivesWay } from './share-author-record.js';
+import { dropShareAuthorProof, shareGivesWay } from './share-author-record.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
 import { storageAckOwedCopiesByScopeQuery } from './storage-ack-ledger.js';
-import {
-  CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES,
-  withRpcUsageSite,
-} from '@origintrail-official/dkg-chain';
+import { CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES, withRpcUsageSite } from '@origintrail-official/dkg-chain';
 
 interface WorkspaceGossipDecodeResult {
   request?: WorkspacePublishRequestMsg;
@@ -236,6 +216,7 @@ export class SharedMemoryHandler {
   private readonly localAgentAddresses?: () => readonly string[] | Promise<readonly string[]>;
   private readonly authorSeals: SharedMemoryAuthorSealKeeper;
   private readonly contractAuthorSeal?: ContractAuthorSealOracle;
+  private readonly deploymentId?: () => string | undefined;
   private readonly contextGraphMetaOracle?: (
     contextGraphId: string,
   ) => Promise<ContextGraphMetaOracleRecord | null>;
@@ -395,6 +376,8 @@ export class SharedMemoryHandler {
       localAgentAddresses?: () => readonly string[] | Promise<readonly string[]>;
       keepsAuthorSeals?: (contextGraphId: string) => boolean | Promise<boolean>;
       contractAuthorSeal?: ContractAuthorSealOracle;
+      /** The deployment of this node's chain, over which authors state their shares. */
+      deploymentId?: () => string | undefined;
       contextGraphMetaOracle?: (
         contextGraphId: string,
       ) => Promise<ContextGraphMetaOracleRecord | null>;
@@ -490,6 +473,7 @@ export class SharedMemoryHandler {
     this.localAgentAddresses = options?.localAgentAddresses;
     this.authorSeals = new SharedMemoryAuthorSealKeeper(store, this.log, options);
     this.contractAuthorSeal = options?.contractAuthorSeal;
+    this.deploymentId = options?.deploymentId;
     this.contextGraphMetaOracle = options?.contextGraphMetaOracle;
     this.agentGateRefreshOracle = options?.agentGateRefreshOracle;
     this.publicAccessPolicyOracle = options?.publicAccessPolicyOracle
@@ -1442,7 +1426,7 @@ export class SharedMemoryHandler {
       onPhase?.('decode', 'end');
 
       const author = await proveShareAuthor({ share: request, scope: contentScope, quads, delivery: { envelope, signedPayload },
-        rostered, envelopeVerified: rostered || trustedReplay, sender: publisherPeerId, contractAuthorSeal: this.contractAuthorSeal });
+        rostered, envelopeVerified: rostered || trustedReplay, sender: publisherPeerId, contractAuthorSeal: this.contractAuthorSeal, deploymentId: this.deploymentId?.() });
       if (!author.accepted) {
         this.log.warn(ctx, `SWM write rejected: neither the envelope nor the seal of ${contentScope.ual} proves its author`);
         return rejectOutcome('agent envelope verification failed', author.retryable);
@@ -1757,12 +1741,12 @@ export class SharedMemoryHandler {
           allowedPeers: graphAllowedPeers,
           // An agent address, so that the name survives peer-key rotation (GH #748).
           agentAddress: author.agentAddress, claimedAgentAddress: author.claimedAgentAddress,
+          authorStatement: request.authorStatement,
+          authorProof: author.provenByStatement ? 'signed' : author.provenBySeal ? 'seal' : author.claimedAgentAddress ? 'none' : undefined,
           subGraphName,
-          timestamp: operationTimestamp, authorStatement: request.authorStatement,
+          timestamp: operationTimestamp,
           publicSnapshotStore: this.publicSnapshotStore,
         });
-        const proof = author.provenBySeal ? 'seal' : author.claimedAgentAddress && 'none';
-        if (proof) await this.store.insert([shareAuthorProofRow(contextGraphId, shareOperationId, proof, metaGraph)]);
         await storeKnowledgeAssetWorkspaceHead({
           store: this.store,
           graphManager: this.graphManager,

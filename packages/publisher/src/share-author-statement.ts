@@ -18,10 +18,12 @@
  *    node can't use in time, and a contract wallet, state nothing.
  */
 
-import { createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
+import { createGraphKnowledgeAssetScope, type GraphKnowledgeAssetScope, type WorkspacePublishRequestMsg } from '@origintrail-official/dkg-core';
+import { canonicalizeRdfObjectTerm } from '@origintrail-official/dkg-rdf-utils';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { workspaceOperationSubject } from './workspace-metadata-subjects.js';
+import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
 
 const STATEMENT_KIND = 'dkg-share-statement/1';
 /** The signature as an EIP-2098 compact one, in base64url. A record of a share can hold several after a sync. */
@@ -114,6 +116,34 @@ export function isShareStatementOf(
   } catch {
     return false; // Terms that no share can have.
   }
+}
+
+/** The fields of a received share message that its statement covers, beside the content. */
+export type StatedShare = Pick<WorkspacePublishRequestMsg,
+  'contextGraphId' | 'subGraphName' | 'privateMerkleRoot' | 'privateTripleCount' | 'timestampMs' | 'publisherPeerId' | 'shareOperationId'
+  | 'accessPolicy' | 'allowedPeers' | 'authorStatement'>;
+
+/** Whether the author states exactly the share that a message brings. */
+export function statesReceivedShare(
+  deploymentId: string | undefined, share: StatedShare, scope: Pick<GraphKnowledgeAssetScope, 'ual' | 'assertionVersion'>, quads: readonly Quad[],
+): boolean {
+  if (!deploymentId || share.authorStatement?.length !== STATEMENT_BYTES || !share.accessPolicy) return false;
+  return isShareStatementOf(deploymentId, {
+    contextGraphId: share.contextGraphId,
+    subGraphName: share.subGraphName || undefined,
+    kaUal: scope.ual,
+    assertionVersion: scope.assertionVersion,
+    // The digest is over the terms as a store returns them.
+    publicDigest: workspacePublicQuadsDigest(quads.map((quad) => ({ ...quad, object: canonicalizeRdfObjectTerm(quad.object) }))),
+    publicTripleCount: quads.length,
+    privateMerkleRoot: share.privateMerkleRoot,
+    privateTripleCount: share.privateTripleCount ?? 0,
+    timestampMs: Number(share.timestampMs),
+    publisherPeerId: share.publisherPeerId,
+    shareOperationId: share.shareOperationId.trim(),
+    accessPolicy: share.accessPolicy,
+    allowedPeers: share.allowedPeers ?? [],
+  }, share.authorStatement);
 }
 
 /** The row that keeps a share's statement in its record, unchecked; none for a share without one. */

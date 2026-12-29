@@ -118,8 +118,8 @@ async function finalizedDraft(options: { subGraphName?: string; privatePart?: bo
   await publisher.assertionCreate(CG, NAME, agentAddress, options.subGraphName);
   await publisher.assertionWrite(CG, NAME, agentAddress, [
     { subject: 'urn:report:1', predicate: 'http://schema.org/name', object: '"One"' },
-    // A store gives this number back in another spelling.
-    { subject: 'urn:report:1', predicate: 'http://schema.org/position', object: '"01"^^<http://www.w3.org/2001/XMLSchema#integer>' },
+    // A store gives this one back in another spelling.
+    { subject: 'urn:report:1', predicate: 'http://schema.org/alternateName', object: '"Eins"^^<http://www.w3.org/2001/XMLSchema#string>' },
   ], options.subGraphName);
   if (options.privatePart) {
     await publisher.assertionWritePrivate(CG, NAME, agentAddress, [
