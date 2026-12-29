@@ -13,7 +13,7 @@ import { ethers } from 'ethers';
 import type { EpochTimes, MarketplaceDomain, ServiceRequest } from '@origintrail-official/dkg-chain';
 import { CallerGone } from './gateway-turns.js';
 import { fail, largeBusy, tooLarge, type CallShape, type Refusal } from './gateway-types.js';
-import { isLargeCall, signAsk, type CallSize } from './large-calls.js';
+import { LARGE_CALLS, isLargeCall, signAsk, type CallSize } from './large-calls.js';
 import type { Route, RouteNeeds, RoutePick, Router } from './router.js';
 import { CALL_MESSAGES, requestToWire, type LargeTerms } from './wire.js';
 
@@ -21,8 +21,6 @@ import { CALL_MESSAGES, requestToWire, type LargeTerms } from './wire.js';
 export const ASK_AGAIN_MS = 5_000;
 /** With less than this left, a call whose answer was lost is not sent again. */
 const LEAST_SEND_MS = 10_000;
-/** How long it asks: a seller that still runs the call answers at once, one that restarts takes a while. */
-const ASK_AGAIN_FOR_MS = 60_000;
 
 /** How long a seller with no place for a large call goes to the back of the order. */
 const NO_PLACE_MS = 30_000;
@@ -251,7 +249,7 @@ export async function sendLargeCall(
       if (broke) throw err;
       broke = true;
     }
-    const askUntil = Math.min(until - LEAST_SEND_MS, Date.now() + ASK_AGAIN_FOR_MS);
+    const askUntil = Math.min(until - LEAST_SEND_MS, Date.now() + LARGE_CALLS.askAgainForMs);
     while (!(await again())) {
       if (Date.now() + ASK_AGAIN_MS > askUntil) throw new Error('the seller did not answer');
       await wait(ASK_AGAIN_MS);

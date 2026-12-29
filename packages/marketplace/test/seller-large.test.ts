@@ -80,8 +80,21 @@ describe('a place', () => {
       large.giveAgain(asked('p1', '0x01', { call: D1 }));
     }
     expect(large.grants('p1', vi.fn()).maxBytes).toBe(STRANGER_BYTES);
-    vi.advanceTimersByTime(PLACE_MS);
+    vi.advanceTimersByTime(75_000);
     expect(room.free).toBe(2);
+  });
+
+  it('waits for a call that broke off for as long as its buyer asks again, and is free after that', () => {
+    large.give(asked(), TERMS);
+    large.grants('p1', vi.fn()).release!();
+    // The buyer's last question, and its answer on the way.
+    vi.advanceTimersByTime(LARGE_CALLS.askAgainForMs + PEER_LIMITS.quoteTimeoutMs);
+    expect(large.giveAgain(asked('p1', '0x01', { call: D1 }))).toBe(true);
+    vi.advanceTimersByTime(LARGE_CALLS.brokenOffMs - 1);
+    expect(room.free).toBe(1);
+    vi.advanceTimersByTime(1);
+    expect(room.free).toBe(2);
+    expect(large.give(asked(), TERMS)).toBe(false);
   });
 
   it('serves its call once, and is held while it runs', () => {
