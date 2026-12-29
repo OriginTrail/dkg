@@ -10,9 +10,15 @@ vi.mock('@origintrail-official/dkg-agent', () => import('../../agent/src/index.j
 
 import type { DKGAgent } from '../../agent/src/index.js';
 import {
-  answerOf, connect, joinMessagesOf, joinState, privateGraph, savedRows, sharedChain, startNode, stopNodesAfterEach, unconditionally,
+  aMinuteLater, answerOf, connect, eventually, joinMessagesOf, joinState, privateGraph, restartNode, savedRows, sharedChain, startNode,
+  stopNodesAfterEach, unconditionally, withoutChain,
 } from '../../agent/test/_helpers/listed-member-nodes.js';
+import { CONTEXT_GRAPH_READINESS_VERSION } from '../src/context-graph-readiness.js';
 import { bootstrapConfiguredContextGraphs } from '../src/daemon/lifecycle.js';
+import { daemonState } from '../src/daemon/state.js';
+import type { CatchupJob } from '../src/daemon/types.js';
+import { callContextGraphRoute } from './_helpers/context-graph-route-call.js';
+import { emptyCatchupTracker } from './_helpers/readiness-subscribe-routes.js';
 
 stopNodesAfterEach();
 
@@ -52,11 +58,10 @@ describe('a graph that the user has left, at the next start of the daemon', () =
     expect(left()).toEqual([false, false, false]);
   }, 60_000);
 
-  it.each<[string, { leaves: boolean; comesBack?: true; joins: boolean }]>([
+  it.each<[string, { leaves: boolean; joins: boolean }]>([
     ['neither sends their request again nor joins with its late approval', { leaves: true, joins: false }],
-    ['does both once they subscribe the graph again', { leaves: true, comesBack: true, joins: true }],
     ['does both when they never left it', { leaves: false, joins: true }],
-  ])('%s', async (_what, { leaves, comesBack, joins }) => {
+  ])('%s', async (_what, { leaves, joins }) => {
     const chain = sharedChain();
     const curator = await startNode('Curator', chain);
     const saved = savedRows();
@@ -74,7 +79,6 @@ describe('a graph that the user has left, at the next start of the daemon', () =
     const { agent, address } = await startNode('Member', chain, { wallet: before.wallet, dataDir: before.dataDir, ...saved });
     await subscribeAtStart(agent, { configured: [contextGraphId] });
     expect(agent.subscribedContextGraphs.get(contextGraphId)).toMatchObject({ subscribed: true, syncMode: 'always-on' });
-    if (comesBack) agent.subscribeToContextGraph(contextGraphId, { onChainId, syncMode: 'on-demand' });
     await connect(agent, curator.agent);
     expect(await agent.forwardAutomaticJoinRequest(contextGraphId, address, curatorPeer, unconditionally)).toEqual({ kind: joins ? 'sent' : 'left' });
 
@@ -86,4 +90,70 @@ describe('a graph that the user has left, at the next start of the daemon', () =
     expect(await joinState(agent, contextGraphId, address)).toMatchObject({ status: joins ? 'approved' : 'pending' });
     expect((await agent.readGraphWish(contextGraphId)).hasLeft({ wantedSince: 'never' })).toBe(!joins);
   }, 120_000);
+
+  // The route begins a catch-up, hands back the one that runs, or has nothing to do.
+  it.each(['queued', 'running', 'done'] as const)(
+    'sends their request again and joins with its late approval once they subscribe it through the daemon, whose catch-up is then %s',
+    async (catchup) => {
+      const chain = sharedChain();
+      const curator = await startNode('Curator', chain);
+      const saved = savedRows();
+      let member = await startNode('Member', chain, saved);
+      await connect(member.agent, curator.agent);
+      const { contextGraphId, onChainId } = await privateGraph(curator.agent, curator.address, { allowedAgents: [member.address] });
+      withoutChain(curator.agent); // So its user has to approve.
+      const curatorPeer = curator.agent.peerId;
+      await member.agent.forwardJoinRequest(contextGraphId, await member.agent.signJoinRequest(contextGraphId), 'member', curatorPeer);
+      member.agent.subscribeToContextGraph(contextGraphId, { onChainId, syncMode: 'on-demand' });
+      expect(await member.agent.forwardAutomaticJoinRequest(contextGraphId, member.address, curatorPeer, unconditionally)).toEqual({ kind: 'sent' });
+      member.agent.unsubscribeFromContextGraph(contextGraphId);
+      const asked = await joinState(member.agent, contextGraphId, member.address);
+
+      member = await restartNode(member, chain, saved);
+      const { agent, address } = member;
+      await connect(agent, curator.agent);
+      aMinuteLater();
+      const forwarded = vi.spyOn(agent, 'forwardAutomaticJoinRequest');
+      await subscribeAtStart(agent, { configured: [contextGraphId] });
+      agent.bindSubscriptionOnChainId(contextGraphId, agent.subscribedContextGraphs.get(contextGraphId)!, onChainId);
+      expect(await answerOf(forwarded)).toEqual({ kind: 'left' });
+
+      const catchupTracker = emptyCatchupTracker();
+      if (catchup === 'running') {
+        catchupTracker.jobs.set('running', { jobId: 'running', contextGraphId, status: 'running', includeWorkspace: true } as CatchupJob);
+        catchupTracker.latestByContextGraph.set(contextGraphId, 'running');
+      }
+      if (catchup === 'done') {
+        agent.setContextGraphSubscription(contextGraphId, {
+          ...agent.subscribedContextGraphs.get(contextGraphId)!, synced: true, sharedMemorySynced: true, metaSynced: true,
+        });
+        vi.spyOn(agent, 'hasConfirmedMetaState').mockResolvedValue(true);
+      }
+      daemonState.catchupRunner = { run: () => new Promise(() => {}), close: async () => {} };
+      const subscribes = vi.spyOn(agent, 'subscribeToContextGraph');
+      expect(await callContextGraphRoute(agent, 'subscribe', { contextGraphId }, {
+        by: address as `0x${string}`,
+        catchupTracker,
+        dashDb: {
+          getContextGraphReadinessProvenance: () => (catchup !== 'done' ? null : {
+            version: CONTEXT_GRAPH_READINESS_VERSION, durableVerified: true, sharedMemoryVerified: true, updatedAt: 0,
+          }),
+        },
+      })).toMatchObject({ status: 200, body: { subscribed: contextGraphId, syncMode: 'always-on', catchup: { status: catchup } } });
+      expect(subscribes).toHaveBeenCalledTimes(catchup === 'queued' ? 1 : 0);
+
+      // The node looks at the graph again by itself, unless it has its metadata already.
+      if (catchup === 'done') await agent.forwardAutomaticJoinRequest(contextGraphId, address, curatorPeer, unconditionally);
+      const again = await eventually(() => forwarded.mock.settledResults[1], (result) => (result?.type ?? 'incomplete') !== 'incomplete');
+      expect(again).toEqual({ type: 'fulfilled', value: { kind: 'sent' } });
+
+      const decided = vi.spyOn(agent, 'decideRequesterJoinRequest');
+      await curator.agent.approveJoinRequest(contextGraphId, address, curator.address);
+      expect(await answerOf(decided)).toMatchObject({ kind: 'approved' });
+      expect(await eventually(() => joinState(agent, contextGraphId, address), (state) => state?.status === 'approved'))
+        .toMatchObject({ status: 'approved', requestGeneration: asked!.requestGeneration });
+      expect((await agent.readGraphWish(contextGraphId)).hasLeft({ wantedSince: 'never' })).toBe(false);
+    },
+    120_000,
+  );
 });

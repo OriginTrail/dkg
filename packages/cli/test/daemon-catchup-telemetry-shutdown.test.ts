@@ -225,6 +225,7 @@ async function createHarness(opts: HarnessOptions = {}) {
     id: string;
     syncMode: 'on-demand' | 'always-on';
   }> = [];
+  const confirmCalls: string[] = [];
 
   const agent = {
     resolveContextGraphSubscriptionBootstrapAuthority: async () => {
@@ -267,6 +268,7 @@ async function createHarness(opts: HarnessOptions = {}) {
       subscriptions.set(id, applied);
       return applied;
     },
+    confirmContextGraphSubscription: (id: string) => { confirmCalls.push(id); },
     markContextGraphSubscriptionState: (id: string, patch: Record<string, unknown>) => {
       subscriptions.set(id, { ...subscriptions.get(id), ...patch });
     },
@@ -343,6 +345,7 @@ async function createHarness(opts: HarnessOptions = {}) {
   return {
     catchupTracker,
     subscribeCalls,
+    confirmCalls,
     subscriptions,
     async subscribe(body: Record<string, unknown>) {
       const response = await fetch(`http://127.0.0.1:${port}/api/context-graph/subscribe`, {
@@ -757,6 +760,7 @@ describe('A21 — a subscribe crossing shutdown never names a job that does not 
 
       expect(deduped.status).toBe(200);
       expect(deduped.body.catchup.jobId).toBe(queued.body.catchup.jobId);
+      expect(harness.confirmCalls).toEqual(['cg-running']);
       expect(metrics.results()).toEqual(['queued', 'deduped']);
     } finally {
       await harness.close();
@@ -851,6 +855,7 @@ describe('A21 — a subscribe crossing shutdown never names a job that does not 
       expect(harness.subscribeCalls).toEqual([
         { id: 'cg-running', syncMode: 'on-demand' },
       ]);
+      expect(harness.confirmCalls).toEqual([]);
       expect(harness.subscriptions.get('cg-running')?.syncMode).toBe('on-demand');
       expect(metrics.results()).toEqual(['queued', 'shutting_down']);
     } finally {

@@ -95,6 +95,15 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     return subscription;
   }
 
+  /**
+   * The user subscribes a graph that is subscribed already in the way they ask for, which the node may have done by
+   * itself. The subscription stays as it is, and the user wants the graph from now on.
+   */
+  confirmContextGraphSubscription(this: DKGAgent, contextGraphId: string): void {
+    void this.noteUserGraphChange(contextGraphId, 'subscribed');
+    this.requestListedMemberJoin(contextGraphId);
+  }
+
   /** The user leaves the graph. What the node does by itself goes through `endContextGraphSubscription`. */
   unsubscribeFromContextGraph(this: DKGAgent, contextGraphId: string, options?: ContextGraphUnsubscribeOptions): void {
     this.endContextGraphSubscription(contextGraphId, options);

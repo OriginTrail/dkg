@@ -551,11 +551,14 @@ function applySubscriptionMutationAfterAdmission(input: Readonly<{
   plan: SubscribeLifetimePlan;
   acceptingJobs: boolean;
   subscribe: () => ContextGraphSyncMode;
+  /** The caller gets the subscription that is there, and the agent still has to know that the user wants it. */
+  confirm: () => void;
 }>): Readonly<
   | { accepted: false }
   | { accepted: true; syncMode: ContextGraphSyncMode }
 > {
   if (!input.plan.changesLifetime) {
+    input.confirm();
     return { accepted: true, syncMode: input.plan.effectiveSyncMode };
   }
   if (!input.acceptingJobs) return { accepted: false };
@@ -2089,6 +2092,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
             syncMode: requestedSyncMode,
             ...(admittedOnChainId === undefined ? {} : { onChainId: admittedOnChainId }),
           }).syncMode,
+          confirm: () => agent.confirmContextGraphSubscription(contextGraphId),
         });
         if (!lifetimeMutation.accepted) {
           return catchupShuttingDownResponse(res, shouldSyncSharedMemory);
@@ -2142,6 +2146,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
             syncMode: requestedSyncMode,
             ...(admittedOnChainId === undefined ? {} : { onChainId: admittedOnChainId }),
           }).syncMode,
+          confirm: () => agent.confirmContextGraphSubscription(contextGraphId),
         });
         if (!lifetimeMutation.accepted) {
           return catchupShuttingDownResponse(res, shouldSyncSharedMemory);
