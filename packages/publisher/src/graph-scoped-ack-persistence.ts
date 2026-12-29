@@ -506,17 +506,17 @@ export class GraphScopedACKPersistence {
     const incomingVersion = BigInt(input.scope.assertionVersion);
     const currentVersion = BigInt(head.assertionVersion);
     const owedRows = await this.owedHeadOperations(input.swmGraphId, head, input.subGraphName, input.signal);
-    if (owedRows.length === 0) {
-      // Only the content that a transaction carries can be recorded once it is mined. No answer counts as open.
-      const isPublished = input.context.kind === 'remote' && await this.runWhileLive(
-        async () => this.config.isPublishOpen?.(input.swmGraphId, input.scope.ual).catch(() => true), input.signal);
-      if (!isPublished) return replace;
+    /** Only the content that a transaction carries can be recorded once it is mined. No answer counts as open. */
+    const declineWhilePublished = async (): Promise<AckCopyHeadVerdict | undefined> => {
+      if (input.context.kind !== 'remote' || !await this.runWhileLive(
+        async () => this.config.isPublishOpen?.(input.swmGraphId, input.scope.ual).catch(() => true), input.signal)) return undefined;
       return {
         kind: 'decline',
         decline: this.encodeDecline(input.cgId, STORAGE_ACK_DECLINE_CODES.CORE_TEMPORARILY_UNAVAILABLE,
           `this core publishes version ${currentVersion} of this Knowledge Asset itself, and the result is not known yet`),
       };
-    }
+    };
+    if (owedRows.length === 0) return await declineWhilePublished() ?? replace;
     const owed = owedRows.map((row) => row.op);
     if (incomingVersion < currentVersion) {
       return {
@@ -556,7 +556,7 @@ export class GraphScopedACKPersistence {
           ),
         };
       }
-      return { kind: 'replace-head', supersede: owed };
+      return await declineWhilePublished() ?? { kind: 'replace-head', supersede: owed };
     }
     // An update replaces the per-KA SWM graph, which is not versioned. Only do
     // that once the older version is in this namespace's VM, so an update
@@ -575,7 +575,9 @@ export class GraphScopedACKPersistence {
     // root), so release it instead of waiting on a promotion that fails.
     const chain = await this.readRootCountOrDecline(input.cgId, input.scope.ual, input.signal);
     if ('decline' in chain) return { kind: 'decline', decline: chain.decline };
-    if (chain.count !== undefined && chain.count > currentVersion) return { kind: 'replace-head', supersede: owed };
+    if (chain.count !== undefined && chain.count > currentVersion) {
+      return await declineWhilePublished() ?? { kind: 'replace-head', supersede: owed };
+    }
     this.notifyPriorVersionAwaitingPromotion({
       contextGraphId: input.cgId,
       swmGraphId: input.swmGraphId,

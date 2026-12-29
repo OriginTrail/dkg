@@ -526,6 +526,47 @@ describe('StorageACK VM-promotion finality gate', () => {
         expect(await swmValues(h.store)).toEqual(['"of-another-publisher"']);
       });
 
+      describe('after it has signed for that publish', () => {
+        /** The core holds the copy that it has signed for its own publish. */
+        async function signedForItself(isPublishOpen: () => Promise<boolean>, rootCount: bigint) {
+          const h = harness(async () => OK, { rootCount: async () => rootCount, isPublishOpen });
+          expect(isStorageACKDecline(decodeStorageACK(await h.handler.localHandler(publishIntent('published-here').bytes, PEER)))).toBe(false);
+          h.signMessage.mockClear();
+          return h;
+        }
+        async function expectKeptUntilKnown(h: Harness, version: number, resultIsKnown: () => void) {
+          const declined = await ask(h, 'of-another-publisher', version);
+          expect(declined).toMatchObject({ declineCode: STORAGE_ACK_DECLINE_CODES.CORE_TEMPORARILY_UNAVAILABLE,
+            declineMessage: expect.stringContaining('this core publishes version 1') });
+          expect(h.signMessage).not.toHaveBeenCalled();
+          expect(await swmValues(h.store)).toEqual(['"published-here"']);
+          expect(await supersededRows(h.store)).toEqual([]);
+
+          resultIsKnown();
+          expect(isStorageACKDecline(await ask(h, 'of-another-publisher', version))).toBe(false);
+          expect(await swmValues(h.store)).toEqual(['"of-another-publisher"']);
+          expect(await supersededRows(h.store)).toHaveLength(1);
+        }
+
+        it.each([['the publish is open', async () => true], ['there is no answer', async () => { throw new Error('no answer'); }]])(
+          'keeps the copy when it is old enough to be replaced and %s', async (_what, answer) => {
+            let isPublishOpen: () => Promise<boolean> = answer;
+            const h = await signedForItself(() => isPublishOpen(), 0n);
+            const later = Date.now() + 6 * 60_000;
+            const now = vi.spyOn(Date, 'now').mockImplementation(() => later);
+            try {
+              await expectKeptUntilKnown(h, 1, () => { isPublishOpen = async () => false; });
+            } finally {
+              now.mockRestore();
+            }
+          });
+
+        it('keeps the copy when the chain has moved past its version', async () => {
+          let isOpen = true;
+          await expectKeptUntilKnown(await signedForItself(async () => isOpen, 2n), 2, () => { isOpen = false; });
+        });
+      });
+
       it('signs the same content for another publisher, and its own publish, without asking', async () => {
         const h = await publishing(async () => true);
         expect(isStorageACKDecline(await ask(h, 'published-here'))).toBe(false);
