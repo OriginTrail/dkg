@@ -38,6 +38,8 @@ import { lookAgainAfter } from './internal/left-to-own-publish.js';
 import { canBeMinedByNow } from './internal/mined-by-now.js';
 import type { ChainSays } from './finish-confirmed-publish.js';
 import { succeedsWithin } from './internal/succeeds-within.js';
+import { lookBesideOtherWork } from './internal/published-elsewhere-queue.js';
+import { recordElsewhereThenForget } from './internal/settled-publish-look.js';
 import { forgetTransaction, keepTransaction, readRecords, type UnconfirmedPublish } from './internal/unconfirmed-publish-records.js';
 
 /** The same direct update again is a repeat for this long after a late record: its caller may not know of that. */
@@ -67,8 +69,8 @@ type Settlement =
   | { readonly state: 'confirmed-only'; readonly error: ConfirmedOnlyError }
   /** Confirmed, but the chain has a newer version, which this node does not hold yet: this one is never recorded. */
   | { readonly state: 'overtaken'; readonly newestRoot: string; readonly error: Error }
-  /** Nothing to wait for: never mined, or a newer version has replaced this one. */
-  | { readonly state: 'gone' };
+  /** Nothing to wait for: never mined, or a newer version has replaced this one. `isOver`: nor to ask about ever again. */
+  | { readonly state: 'gone'; readonly isOver: boolean };
 
 /** The transaction is confirmed, and its content is not recorded as published yet. */
 type ConfirmedOnlyError = Error & { readonly confirmedOnly: true };
@@ -534,19 +536,20 @@ export async function hasUnconfirmedPublish(store: DKGAgent['store'], kaUal: str
   return (await readRecords(store, kaUal)).length > 0;
 }
 
-/** When new content no longer waits for it, another transaction may have published the asset: that is recorded, and the timer goes on meanwhile. */
+/** Once new content no longer waits for it, another one may have published the asset. The timer doesn't wait until that is recorded. */
 async function settle(agent: DKGAgent, record: UnconfirmedPublish, timer?: { readonly signal?: AbortSignal }): Promise<Settlement> {
+  const { signal } = agent['workLifetime'];
   const settlement = await settleTransaction(agent, record, timer?.signal);
   const isAwaited = settlement.state === 'pending' ? settlement.retryAtMs > Date.now() : settlement.state !== 'gone';
   const { released } = runtimeOf(agent);
   if (isAwaited) {
     released.delete(openKeyOf(record));
-  } else {
-    released.add(openKeyOf(record));
-    const version = { contextGraphId: record.request.contextGraphId, ual: record.request.kaUal }; // Whichever is confirmed here, if any.
-    if (timer) agent.onVersionConfirmed(version);
-    else await agent.recordVersionConfirmed(version);
+    return settlement;
   }
+  released.add(openKeyOf(record));
+  const look = () => recordElsewhereThenForget(agent, record, settlement.state === 'gone' && settlement.isOver, signal);
+  if (timer) lookBesideOtherWork(agent, openKeyOf(record), () => look().catch(() => undefined)); // One that is still kept is settled again.
+  else await look();
   return settlement;
 }
 
@@ -563,10 +566,7 @@ async function settleTransaction(agent: DKGAgent, record: UnconfirmedPublish, si
     if (resolution.status === 'not-found' && Date.now() - signedAtMs < HOLD_BACK_NOT_FOUND_MS) {
       return { state: 'pending', retryAtMs: signedAtMs + HOLD_BACK_NOT_FOUND_MS };
     }
-    if (resolution.status === 'reverted' || Date.now() - signedAtMs > FORGET_UNKNOWN_AFTER_MS) {
-      await forgetTransaction(agent.store, txHash);
-    }
-    return { state: 'gone' };
+    return { state: 'gone', isOver: resolution.status === 'reverted' || Date.now() - signedAtMs > FORGET_UNKNOWN_AFTER_MS };
   }
   let receipt = resolution.status === 'confirmed' ? resolution.canonicalReceipt : undefined;
   if (!receipt) {
@@ -574,8 +574,7 @@ async function settleTransaction(agent: DKGAgent, record: UnconfirmedPublish, si
     if (minedUpdate && canonical?.status === 'rejected' && Date.now() >= pending.retryAtMs) {
       // The endpoint that answered has no state of that block, so it cannot prove which version the update wrote. Such
       // an answer does not move on to the next endpoint: hold nothing back for that.
-      if (Date.now() - signedAtMs > FORGET_UNKNOWN_AFTER_MS) await forgetTransaction(agent.store, txHash);
-      return { state: 'gone' };
+      return { state: 'gone', isOver: Date.now() - signedAtMs > FORGET_UNKNOWN_AFTER_MS };
     }
     if (canonical?.status !== 'confirmed') return pending;
     receipt = canonical.receipt;
@@ -587,10 +586,9 @@ async function settleTransaction(agent: DKGAgent, record: UnconfirmedPublish, si
   let openObligation: ConfirmedCatalogObligationErrorV1 | undefined;
   try {
     if (await isReplacedByNewerVersion(agent, request, receipt.kaId, signal)) {
-      await forgetTransaction(agent.store, txHash);
       agent['log'].info(createOperationContext('publishFromSWM'),
         `Publish transaction ${txHash} is no longer kept: a newer version of ${request.kaUal} is published`);
-      return { state: 'gone' };
+      return { state: 'gone', isOver: true };
     }
     await assertPrivatePartIsHere(agent, record.request);
     if (request.name === undefined) {
@@ -615,8 +613,8 @@ async function settleTransaction(agent: DKGAgent, record: UnconfirmedPublish, si
     const newest = await agent['chain'].readKnowledgeAssetVersionSnapshot?.(receipt.kaId, { signal }).catch(() => null);
     if (newest && newest.rootCount > BigInt(request.assertionVersion!)) {
       const isHere = await holdsVersion(agent, request, newest);
-      if (isHere || Date.now() - signedAtMs > FORGET_UNKNOWN_AFTER_MS) await forgetTransaction(agent.store, txHash);
-      return isHere ? { state: 'gone' } : { state: 'overtaken', newestRoot: newest.latestRoot, error: staleError(
+      if (!isHere && Date.now() - signedAtMs > FORGET_UNKNOWN_AFTER_MS) await forgetTransaction(agent.store, txHash);
+      return isHere ? { state: 'gone', isOver: true } : { state: 'overtaken', newestRoot: newest.latestRoot, error: staleError(
         `Version ${request.assertionVersion} of ${request.kaUal} is confirmed with transaction ${txHash}, but the chain already `
           + `has version ${newest.rootCount}, which this node does not hold yet. Nothing was sent. Once the node has that version, `
           + (request.name === undefined ? 'send your content as the next one.' : 'finalize, share and publish your content as the next one.')) };

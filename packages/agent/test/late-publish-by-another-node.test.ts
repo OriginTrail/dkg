@@ -342,7 +342,9 @@ describe('a version that another node publishes while this node waits for its ow
     expect(await node.history()).toMatchObject({ state: 'published' });
   });
 
-  it.each(['reverted', 'not-found'] as const)('is recorded by the time that who replaces the content learns that no transaction of this node has published it: %s', async (status) => {
+  it.each([
+    ['reverted', 'nobody'], ['not-found', 'nobody'], ['reverted', 'the timer'], ['not-found', 'the timer'],
+  ] as const)('is recorded by the time that who replaces the content learns that no transaction of this node has published it: %s, and %s has found that out before', async (status, before) => {
     const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
     chain.confirm(sealed);
     chain.answers.set(txHash, { status: 'pending-mempool' });
@@ -357,11 +359,12 @@ describe('a version that another node publishes while this node waits for its ow
       return read(...args);
     });
 
+    if (before === 'the timer') await settleUnconfirmedPublishes(node.agent); // What it looks at beside other work is not done yet.
     expect(await node.agent.settleOpenPublish(sealed.kaUal)).toBe(false);
 
     // It looks at the asset again right away, without another sync, and must not take it for one that is only shared.
     expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: ethers.hexlify(sealed.merkleRoot).slice(2) });
-    expect(reads).toHaveBeenCalledOnce();
+    expect(reads).toHaveBeenCalledTimes(before === 'the timer' ? 2 : 1);
   });
 
   describe.each(['which version is the current one', 'whether its transaction is mined'])('while the chain does not tell %s', (question) => {
@@ -438,6 +441,43 @@ describe('a version that another node publishes while this node waits for its ow
     await expectRecorded(node, sealed);
   });
 
+  it('is recorded, and its own transaction forgotten, when no node has known that for a week', async () => {
+    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
+    chain.confirm(sealed);
+    chain.answers.set(txHash, { status: 'pending-mempool' });
+    await reconcile(node, sealed);
+    chain.answers.set(txHash, { status: 'not-found' });
+    later(6 * 24 * 60 * MINUTE);
+    await timerTurn(node.agent);
+    expect(await records()).toHaveLength(1);
+    later(2 * 24 * 60 * MINUTE);
+    const restarted = await startNode();
+    await timerTurn(restarted.agent);
+    await expectRecorded(restarted, sealed);
+  });
+
+  it('is still recorded after a restart, when the node stopped after the timer had learned that its transaction failed', async () => {
+    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
+    chain.confirm(sealed);
+    chain.answers.set(txHash, { status: 'pending-mempool' });
+    await reconcile(node, sealed);
+    chain.answers.set(txHash, { status: 'reverted' });
+    const asked = vi.fn();
+    vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce((_id, options) => new Promise((_, reject) => {
+      asked();
+      options!.signal!.addEventListener('abort', () => reject(options!.signal!.reason));
+    }));
+    await settleUnconfirmedPublishes(node.agent);
+    await vi.waitFor(() => expect(asked).toHaveBeenCalledOnce());
+    node.agent['workLifetime'].close();
+    await node.agent['workLifetime'].drain();
+    expect(await node.history()).toMatchObject({ state: 'promoted' });
+
+    const restarted = await startNode();
+    await timerTurn(restarted.agent);
+    await expectRecorded(restarted, sealed);
+  });
+
   it('does not keep the timer from the transaction of another asset while the chain does not tell which version is the current one', async () => {
     const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
     chain.confirm(sealed);
@@ -469,9 +509,9 @@ describe('a version that another node publishes while this node waits for its ow
     let turns = 0;
     const turn = settleUnconfirmedPublishes(node.agent).then(() => { turns++; });
     try {
-      await vi.waitFor(() => expect(turns).toBe(1));
+      await vi.waitFor(() => expect(turns).toBe(1), { timeout: 10_000 });
       expect(await node.history('other')).toMatchObject({ state: 'published', vmCurrentAssertion: ethers.hexlify(other.merkleRoot).slice(2) });
-      expect(asked).toHaveBeenCalledOnce();
+      await vi.waitFor(() => expect(asked).toHaveBeenCalledOnce());
       expect(await node.history()).toMatchObject({ state: 'promoted' });
     } finally {
       answer();

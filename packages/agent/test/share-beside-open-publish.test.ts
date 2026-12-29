@@ -14,12 +14,12 @@ import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DKGAgent } from '../src/dkg-agent.js';
-import { settleUnconfirmedPublishes } from '../src/late-publish-record.js';
 import { NamedKaRecoveryPendingLog } from '../src/named-ka-recovery-pending-log.js';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
 import { signedWorkspaceShare } from '../../publisher/test/_helpers/rootless-workspace.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
 import { createPromotionAgentForTest } from './_helpers/promotion-agent.js';
+import { timerTurn } from './_helpers/timer-turn.js';
 
 const contextGraphId = 'share-beside-open-publish';
 const name = 'asset';
@@ -148,7 +148,7 @@ describe('a share of a version that this node publishes', () => {
     send();
     await publishing;
     chain.mine(node.sealed);
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     await expectBRecorded(node);
   });
 
@@ -163,7 +163,7 @@ describe('a share of a version that this node publishes', () => {
     vi.mocked(Date.now).mockRestore();
 
     chain.mine(node.sealed);
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     await expectBRecorded(node);
   });
 
@@ -175,7 +175,7 @@ describe('a share of a version that this node publishes', () => {
     expect(await shared(node)).toBe('"B"');
 
     chain.mine(node.sealed);
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     await expectBRecorded(node);
     expect(await cArrives(node, { version: '2' })).toMatchObject(TAKEN);
     expect(await shared(node)).toBe('"C"');
@@ -195,7 +195,7 @@ describe('a share of a version that this node publishes', () => {
     await expectCWaits(node);
 
     chain.answer = { status: 'reverted' };
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
 
     await expectCTaken(node);
   });

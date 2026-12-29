@@ -36,6 +36,12 @@ export async function forgetTransaction(store: TripleStore, txHash: string): Pro
   await deleteByPatternWithoutCount(store, { graph: GRAPH, subject: subjectOf(txHash) });
 }
 
+/** Forget this one, unless a publish that was signed again meanwhile is kept under the same hash. */
+export async function forgetRecord(store: TripleStore, { txHash, signedAtMs, request }: UnconfirmedPublish): Promise<void> {
+  const kept = (await readRecords(store, request.kaUal)).find((record) => record.txHash === txHash);
+  if (kept?.signedAtMs === signedAtMs) await forgetTransaction(store, txHash);
+}
+
 /** Newest first. */
 export async function readRecords(store: TripleStore, kaUal?: string): Promise<UnconfirmedPublish[]> {
   const found = await store.query(

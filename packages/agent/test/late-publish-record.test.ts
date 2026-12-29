@@ -4,9 +4,9 @@ import { ethers } from 'ethers';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { DKGAgent } from '../src/dkg-agent.js';
 import { ConfirmedCatalogObligationErrorV1 } from '../src/confirmed-catalog-obligation-error.js';
-import { settleUnconfirmedPublishes } from '../src/late-publish-record.js';
 import { openPublishWait } from '../src/internal/open-publish-wait.js';
 import { MINUTE, RECORDS, contextGraphId, kav10Address, latePublishFixture, name, replacedBy, txHash, wallet } from './_helpers/late-publish.js';
+import { timerTurn } from './_helpers/timer-turn.js';
 
 describe('a first publish whose transaction is mined after the wait for it ended', () => {
   const late = latePublishFixture();
@@ -23,11 +23,11 @@ describe('a first publish whose transaction is mined after the wait for it ended
     expect(recordsAtSend).toEqual([1]);
     const restarted = await startNode();
     chain.answers.set(txHash, { status: 'pending-mempool' });
-    await settleUnconfirmedPublishes(restarted.agent);
+    await timerTurn(restarted.agent);
     expect(await restarted.history()).not.toMatchObject({ state: 'published' });
 
     chain.confirm(sealed);
-    await settleUnconfirmedPublishes(restarted.agent);
+    await timerTurn(restarted.agent);
     await expectRecorded(restarted, sealed);
     // Its access settings are among the node's own, as after a publish in time.
     expect(await ownSettings(sealed.kaUal)).toEqual({ accessPolicy: 'ownerOnly', publisherPeerId: 'peer', allowedPeers: [] });
@@ -46,7 +46,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
       return outcome;
     });
     chain.confirm(sealed);
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     expect(written).toHaveBeenCalledOnce();
     await expectRecorded(node, sealed);
     expect(await ownSettings(sealed.kaUal)).toEqual({ accessPolicy: 'ownerOnly', publisherPeerId: 'peer', allowedPeers: [] });
@@ -79,7 +79,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
   it('is not recorded when the transaction carries other content', async () => {
     const { sealed, ...node } = await timedOutPublish();
     chain.confirm(sealed, new Uint8Array(32).fill(9));
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     await expect(node.publish()).rejects.toThrow('does not match queued seal');
     expect(await node.history()).not.toMatchObject({ state: 'published' });
     expect(await node.publisher.hasSwmShareComplete(contextGraphId, name, wallet.address)).toBe(true);
@@ -166,7 +166,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
     await reopen(node);
     await edit(node);
     chain.confirm(sealed);
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     expect(await node.history()).toMatchObject({ vmCurrentAssertion: ethers.hexlify(sealed.merkleRoot).slice(2) });
     expect(await records()).toEqual([]);
     await expectNextPublishIsUpdate(node, sealed);
@@ -198,7 +198,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
     expect(await node.history()).toMatchObject({ vmCurrentAssertion: ethers.hexlify(sealed.merkleRoot).slice(2) });
     expect(await node.publisher.hasSwmShareComplete(contextGraphId, name, wallet.address)).toBe(true);
     expect(await records()).toHaveLength(catalogFails ? 1 : 0);
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     expect(await records()).toEqual([]);
     await reopen(node);
     await expectNextPublishIsUpdate(node, sealed);
@@ -216,7 +216,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
     await expect(node.publish()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash });
 
     chain.confirm(sealed);
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     await expect(node.publish()).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE',
       message: expect.stringContaining('you need your own copy of that content') });
     expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
@@ -235,7 +235,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
     later(3 * MINUTE);
     await seal(node);
     chain.confirm(sealed);
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
     expect(await records()).toHaveLength(1);
 
@@ -274,9 +274,9 @@ describe('a first publish whose transaction is mined after the wait for it ended
     }));
     const ask = vi.spyOn(chain, 'resolvePublishTransaction');
     const asked = () => new Set(ask.mock.calls.map(([hash]) => hash));
-    await settleUnconfirmedPublishes(agent);
+    await timerTurn(agent);
     expect(asked()).toEqual(new Set(hashes.slice(0, 20)));
-    for (let turn = 1; turn <= 20; turn++) await settleUnconfirmedPublishes(agent);
+    for (let turn = 1; turn <= 20; turn++) await timerTurn(agent);
     expect(asked()).toEqual(new Set([txHash, ...hashes]));
   });
 
@@ -299,7 +299,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
     expect(recordsAtSend).toEqual([failures === 1 ? 1 : 0]);
     await vi.waitFor(async () => expect(await records()).toHaveLength(1), { timeout: 4_000 });
     chain.confirm(sealed);
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     await expectRecorded(node, sealed);
   });
 
@@ -348,10 +348,10 @@ describe('a first publish whose transaction is mined after the wait for it ended
   it('is asked about once when a timer turn starts before the last one ended', async () => {
     const { agent } = await timedOutPublish();
     const ask = vi.spyOn(chain, 'resolvePublishTransaction').mockImplementationOnce(async () => {
-      await settleUnconfirmedPublishes(agent);
+      await timerTurn(agent);
       return { status: 'pending-mempool' };
     });
-    await settleUnconfirmedPublishes(agent);
+    await timerTurn(agent);
     expect(ask).toHaveBeenCalledOnce();
   });
 
@@ -365,11 +365,11 @@ describe('a first publish whose transaction is mined after the wait for it ended
     const publish = node.publish().catch((error: Error) => error.message);
     await vi.waitFor(() => expect(node.send).toHaveBeenCalledTimes(2));
     const ask = vi.spyOn(chain, 'resolvePublishTransaction');
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     expect(ask).not.toHaveBeenCalled();
     end();
     expect(await publish).toBe('ended');
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     expect(ask).toHaveBeenCalledOnce();
   });
 
@@ -448,11 +448,11 @@ describe('a first publish whose transaction is mined after the wait for it ended
     node.send.mockImplementationOnce(async (_graph, _selection, options) => {
       await options!.onPhase?.(`chain:txreplaced:tx-${txHash}`, 'start');
       chain.confirm(sealed);
-      await settleUnconfirmedPublishes(node.agent);
+      await timerTurn(node.agent);
       throw new Error((await node.history())!.state);
     });
     await expect(node.publish()).rejects.not.toThrow('published');
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     await expectRecorded(node, sealed);
   });
 
@@ -617,7 +617,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
       await expect(node.agent.settleOpenPublish(sealed.kaUal)).resolves.toBe(true);
       expect(await node.history()).toMatchObject({ state: 'published' });
       expect(await records()).toHaveLength(1);
-      await settleUnconfirmedPublishes(node.agent);
+      await timerTurn(node.agent);
       await expectRecorded(node, sealed);
     });
 
@@ -626,7 +626,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
       await store.dropGraph(RECORDS);
       const ask = vi.spyOn(chain, 'resolvePublishTransaction');
       await expect(node.agent.settleOpenPublish(sealed.kaUal)).resolves.toBe(false);
-      await settleUnconfirmedPublishes(node.agent);
+      await timerTurn(node.agent);
       const query = vi.spyOn(store, 'query');
       await expect(node.agent.settleOpenPublish(sealed.kaUal)).resolves.toBe(false);
       expect(query).not.toHaveBeenCalled();
@@ -643,7 +643,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
         await during;
         return query(...args);
       });
-      await settleUnconfirmedPublishes(node.agent);
+      await timerTurn(node.agent);
       expect(await during).toBe('RPC_TIMEOUT');
     });
   });
@@ -701,10 +701,10 @@ describe('a first publish whose transaction is mined after the wait for it ended
     it('drops a record that stayed once a newer version is published, with one line in the log', async () => {
       const { agent, history, dropped, second } = await replacedWithRecordLeft();
       const finalize = vi.spyOn(agent, 'finalizeRecoveredQueuedKnowledgeAssetVmPublish');
-      await settleUnconfirmedPublishes(agent);
+      await timerTurn(agent);
       expect(await records()).toEqual([]);
       expect(finalize).not.toHaveBeenCalled();
-      await settleUnconfirmedPublishes(agent);
+      await timerTurn(agent);
       expect(dropped()).toHaveLength(1);
       expect(await history()).toMatchObject({ state: 'published', vmCurrentAssertion: ethers.hexlify(second.merkleRoot).slice(2) });
     });
@@ -716,7 +716,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
     ])('keeps the record while the chain %s', async (_case, answer) => {
       const { agent, dropped, onChain } = await replacedWithRecordLeft();
       onChain(answer);
-      await settleUnconfirmedPublishes(agent);
+      await timerTurn(agent);
       expect(await records()).toHaveLength(1);
       expect(dropped()).toEqual([]);
     });
@@ -724,7 +724,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
     it('keeps the record while the node names other content without a newer version of its own', async () => {
       const { agent, dropped, sealed } = await replacedWithRecordLeft();
       await store.deleteByPattern({ subject: sealed.kaUal, predicate: 'http://dkg.io/ontology/assertionVersion' });
-      await settleUnconfirmedPublishes(agent);
+      await timerTurn(agent);
       expect(await records()).toHaveLength(1);
       expect(dropped()).toEqual([]);
     });
