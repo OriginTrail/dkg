@@ -771,6 +771,7 @@ async function recoverContextGraphSwmUnlocked(
   // invocation must never be accounted as a completed recovery target.
   boundary.assertCurrent();
   for (const { metaGraph, assertionGraph } of applied.keptGraphs) heldGraphKeys.add(`${metaGraph}\u0000${assertionGraph}`);
+  for (const { metaGraph, assertionGraph } of applied.leftGraphs ?? []) heldGraphKeys.delete(`${metaGraph}\u0000${assertionGraph}`);
 
   if (processed.droppedDataTriples > 0) {
     deps.logWarn?.(deps.ctx, `SWM recovery for "${deps.contextGraphId}" dropped ${processed.droppedDataTriples} triples with invalid subjects`);

@@ -119,8 +119,11 @@ export interface SharedMemorySnapshotMaterializer {
    * waited.
    */
   readStoredHead(descriptor: GraphScopedSwmRecoveryDescriptor): Promise<StoredWorkspaceHeadState>;
-  /** Whether these quads are the published version (`contentIsPublished`). Asks the store only when a version with this number is published here. */
-  isPublishedContent(stored: StoredWorkspaceHeadState, descriptor: GraphScopedSwmRecoveryDescriptor, publicQuads: readonly Quad[]): Promise<boolean>;
+  /**
+   * Whether these quads are the published version (`contentIsPublished`); without them, whether the descriptor's content is.
+   * Asks the store only when a version with this number is published here.
+   */
+  isPublishedContent(stored: StoredWorkspaceHeadState, descriptor: GraphScopedSwmRecoveryDescriptor, publicQuads?: readonly Quad[]): Promise<boolean>;
   /**
    * True only when the KA's assertion graph CONTENT equals the descriptor's:
    * same quad count AND same public-quads digest. A marker-only predicate

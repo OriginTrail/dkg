@@ -26,7 +26,7 @@
  * Other content with the same number does: its author can have shared it while
  * the publication waited for the chain.
  */
-import { assertSafeIri, isSafeIri } from '@origintrail-official/dkg-core';
+import { assertSafeIri, createGraphKnowledgeAssetScope, isSafeIri, knowledgeAssetLayerGraphUri, MemoryLayer } from '@origintrail-official/dkg-core';
 import {
   earliestWorkspaceOperationTimestamp,
   isKnowledgeAssetWorkspaceHeadCorruptError,
@@ -104,17 +104,24 @@ export const laterVersionIsPublished = (
 /**
  * What the peer serves is the published version that this node holds, and nothing of the asset is left in shared
  * memory but at most a whole head of that version. A head in part, or an older one, is written over as before: the
- * proof after the write then clears it away with the copy.
+ * proof after the write then clears it away with the copy. Without `publicQuads` the caller has the peer's digest only,
+ * and the content that Verified Memory holds must have it.
  */
 export async function contentIsPublished(
   store: TripleStore, { published, version, needsRepair }: StoredWorkspaceHeadState,
-  descriptor: GraphScopedSwmRecoveryDescriptor, publicQuads: readonly Quad[],
+  descriptor: GraphScopedSwmRecoveryDescriptor, publicQuads?: readonly Quad[],
 ): Promise<boolean> {
   if (published === undefined || needsRepair || (version !== null && !headCertifiesDescriptor(version, descriptor.assertionVersion))) return false;
-  const { subGraphName, kaUal, assertionVersion, privateMerkleRoot } = descriptor;
+  const { subGraphName, kaUal, assertionVersion, privateMerkleRoot, publicQuadsCount } = descriptor;
+  const contextGraphId = contextGraphIdOf(descriptor);
+  if (publicQuads === undefined && published.version !== BigInt(assertionVersion)) return false;
+  const quads = publicQuads ?? (publicQuadsCount === 0 ? [] : await readContent(store,
+    knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(kaUal, assertionVersion), subGraphName),
+    { publicTripleCount: publicQuadsCount, publicQuadsDigest: descriptor.publicQuadsDigest }));
+  if (quads === null) return false;
   return await isPublishedContentHere(store, published, {
-    contextGraphId: contextGraphIdOf(descriptor), subGraphName, kaUal, assertionVersion, publicTriples: publicQuads.length,
-    merkleRoot: () => shareContentRoot(publicQuads, privateMerkleRoot === undefined ? undefined : ethers.getBytes(normalizeHex32(privateMerkleRoot))),
+    contextGraphId, subGraphName, kaUal, assertionVersion, publicTriples: quads.length,
+    merkleRoot: () => shareContentRoot(quads, privateMerkleRoot === undefined ? undefined : ethers.getBytes(normalizeHex32(privateMerkleRoot))),
     ...(version === null ? { noHead: descriptor } : {}),
   }, 'agent.sharedMemorySync.publishedContent');
 }
@@ -196,13 +203,19 @@ export async function newerStoredHeadIsMaterialized(
   return graphHoldsContent(store, head.assertionGraph, head);
 }
 
-export async function graphHoldsContent(store: TripleStore, graph: string, head: KnowledgeAssetWorkspaceHead): Promise<boolean> {
+type ContentIdentity = Pick<KnowledgeAssetWorkspaceHead, 'publicTripleCount' | 'publicQuadsDigest'>;
+
+export const graphHoldsContent = async (store: TripleStore, graph: string, content: ContentIdentity): Promise<boolean> =>
+  await readContent(store, graph, content) !== null;
+
+/** The graph's content, or null when it is not the expected one. */
+async function readContent(store: TripleStore, graph: string, expected: ContentIdentity): Promise<Quad[] | null> {
   // Bounded by one KA's graph: the same read `isGraphAssetMaterialized` makes.
   const content = await store.query(
     `CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } }`,
     { priority: 'background', source: 'agent.sharedMemorySync.storedHeadProof.readGraph' },
   );
-  if (content.type !== 'quads' || content.quads.length !== head.publicTripleCount) return false;
-  const digest = workspacePublicQuadsDigest(content.quads.map((quad) => ({ ...quad, graph: '' })));
-  return digest === head.publicQuadsDigest.toLowerCase();
+  if (content.type !== 'quads' || content.quads.length !== expected.publicTripleCount) return null;
+  const quads = content.quads.map((quad) => ({ ...quad, graph: '' }));
+  return workspacePublicQuadsDigest(quads) === expected.publicQuadsDigest.toLowerCase() ? quads : null;
 }

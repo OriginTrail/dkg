@@ -127,6 +127,7 @@ export default defineConfig({
       "test/rfc64-full-inventory-sweep.test.ts",
       "test/own-asset-records.test.ts",
       "test/swm-target-executor.test.ts",
+      "test/private-swm-recovery-rounds.test.ts",
       "test/swm-target-executor-read-graph-pass.test.ts",
       "test/finalized-swm-twin-memo.test.ts",
       "test/swm-sync-sub-graph-registration.test.ts",

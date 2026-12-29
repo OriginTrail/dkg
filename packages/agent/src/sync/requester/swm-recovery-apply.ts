@@ -285,8 +285,10 @@ export interface VerifiedSwmRecoveryApplyResult {
   readonly replacedGraphs: number;
   /** Assets of which the store holds a later share of the same version, or the published version. */
   readonly keptGraphs: readonly GraphScopedSwmRecoveryDescriptor[];
-  /** How many assets are missing here because this node publishes the share that it stores. */
+  /** How many assets are missing here because this node publishes the share that it stores, or because they went meanwhile. */
   readonly leftForPublish: number;
+  /** Those assets, when there are any. */
+  readonly leftGraphs?: readonly GraphScopedSwmRecoveryDescriptor[];
   readonly insertedRootQuads: number;
   readonly insertedGraphQuads: number;
   readonly insertedMetaQuads: number;
@@ -314,7 +316,7 @@ export interface VerifiedSwmRecoveryGraphAssetApplyResult {
   readonly withholdRows: readonly Quad[];
   /** The store holds a later share of the same version, so nothing was replaced. */
   readonly keptLaterShare?: true;
-  /** This node publishes the share that it stores, so nothing was replaced. */
+  /** Missing here: this node publishes the share that it stores, or what an earlier step found here is gone. */
   readonly leftForPublish?: true;
   /** Published here with this content, or in a later version, so none of its rows is stored. */
   readonly publishedHere?: true;
@@ -451,6 +453,16 @@ export async function applyVerifiedSwmRecoveryGraphAsset(params: Readonly<{
       if (laterVersionIsPublished(storedHead, descriptor)
         || (asset.kind === 'replace' && storedHead.published
           && await ports.snapshotMaterializer.isPublishedContent(storedHead, descriptor, asset.replacementQuads))) return publishedHere();
+
+      // An earlier step took the asset as here: this round, or one before it, which can also have left it out. Nothing is
+      // written for one that is not. The head tells of most, but a publication can clear the content and leave the head.
+      // One without a head and without a publication is taken as it was found: its rows are still to be written.
+      if (asset.kind !== 'replace'
+        && (storedHead.published?.version === BigInt(descriptor.assertionVersion)
+          || (storedHead.version !== null && storedHead.shareOperationId !== descriptor.shareOperationId))
+        && !await ports.snapshotMaterializer.isGraphAssetMaterialized(descriptor)) {
+        return storedHead.published && await ports.snapshotMaterializer.isPublishedContent(storedHead, descriptor) ? publishedHere() : left();
+      }
 
       if (asset.kind === 'replace') {
         if (await publishKeepsStoredHead(ports.snapshotMaterializer, params.contextGraphId, storedHead, descriptor)) return left();
@@ -589,7 +601,7 @@ export async function applyVerifiedSwmRecoveryPlan(params: Readonly<{
 
     let replacedGraphs = 0;
     const keptGraphs: GraphScopedSwmRecoveryDescriptor[] = [];
-    let leftForPublish = 0;
+    const leftGraphs: GraphScopedSwmRecoveryDescriptor[] = [];
     let insertedGraphQuads = 0;
     const preservedWithholdRows: Quad[] = [];
     for (const asset of plan.graphAssets) {
@@ -598,7 +610,7 @@ export async function applyVerifiedSwmRecoveryPlan(params: Readonly<{
         asset,
         ports,
       });
-      if (applied.leftForPublish) leftForPublish += 1;
+      if (applied.leftForPublish) leftGraphs.push(asset.descriptor);
       else if (applied.keptLaterShare || applied.publishedHere) keptGraphs.push(asset.descriptor);
       else replacedGraphs += 1;
       insertedGraphQuads += applied.insertedGraphQuads;
@@ -646,7 +658,8 @@ export async function applyVerifiedSwmRecoveryPlan(params: Readonly<{
       replacedRoots: roots.replacedRoots,
       replacedGraphs,
       keptGraphs,
-      leftForPublish,
+      leftForPublish: leftGraphs.length,
+      ...(leftGraphs.length === 0 ? {} : { leftGraphs }),
       insertedRootQuads: roots.insertedQuads,
       insertedGraphQuads,
       insertedMetaQuads,
