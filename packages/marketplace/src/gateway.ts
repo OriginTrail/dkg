@@ -191,7 +191,7 @@ export interface CallView {
   units: number;
   value: string;
   valueTrac: string;
-  state: 'held' | 'landed' | 'missed';
+  state: 'held' | 'landed' | 'missed' | 'refused';
   outcome: CallOutcome;
   /**
    * Set on a call with no receipt the node relies on: its seller's refusal code, `unanswered`, `sent` (the node
@@ -286,8 +286,8 @@ export class Gateway {
   /**
    * An epoch's calls (`Call`), newest first, at most `ACTIVITY_LIMIT`, or one
    * access key's: held while the chain shows its nonce unused, landed once it
-   * shows it used, and missed once the epoch ended without it, or once another
-   * call under its nonce landed. A call with no receipt the node relies on is
+   * shows it used, and missed once the epoch ended without it. A call its seller
+   * refused stays refused once another call under its nonce landed. A call with no receipt the node relies on is
    * listed at its most value, from when it was issued, with its `problem`. An
    * epoch made final keeps its reconciliation, not its calls.
    */
@@ -296,10 +296,10 @@ export class Gateway {
     const asked = epoch ?? times.epoch;
     const kept = this.ledger.callsOf(asked).filter((r) => keyId === undefined || r.keyId === keyId);
     const used = await usedOf(this.deps.chain, kept);
-    // Of the calls under one nonce, one landed at most.
-    const counted = new Set(byNonce(kept).map((same) => nonceCost(same).call.callId));
+    // Of the calls under one nonce, one landed at most: the one not refused, which is the last, if there is one.
+    const counted = new Set(byNonce(kept).map((same) => (same.find((r) => callOutcome(r) !== 'seller_refused') ?? nonceCost(same).call).callId));
     const calls: CallView[] = kept.map((r) => {
-      const state = used.has(r.callId) ? (counted.has(r.callId) ? 'landed' : 'missed') : asked < times.epoch ? 'missed' : 'held';
+      const state = used.has(r.callId) ? (counted.has(r.callId) ? 'landed' : 'refused') : asked < times.epoch ? 'missed' : 'held';
       const of = { callId: r.callId, serviceId: r.request.serviceId, seller: Number(r.seller), keyId: r.keyId, state } as const;
       if (isKept(r)) return { ...of, outcome: 'answered', at: r.receipt.completedAt, units: Number(r.receipt.units), ...amount('value', BigInt(r.receipt.valueWei)) };
       return {

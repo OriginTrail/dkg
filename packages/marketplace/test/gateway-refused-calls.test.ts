@@ -20,7 +20,7 @@ import {
 import {
   AccessKeys, BUYER_LEDGER_FILE, Buyer, BuyerStore, Gateway, Router, SERVE_ERRORS, Seller, UpstreamError,
   decodeMessage, encodeMessage, requestFromWire, serviceIdOf, signServiceOffer,
-  type AccessKey, type Completion, type GatewayAnswer, type GatewayDeps, type OpenReceipt, type ServeErrorCode, type ServeResponse, type ServiceOffer,
+  type AccessKey, type CallView, type Completion, type GatewayAnswer, type GatewayDeps, type OpenReceipt, type ServeErrorCode, type ServeResponse, type ServiceOffer,
   type ServiceRequestWire,
 } from '../src/index.js';
 import { nonceToTake } from '../src/nonce-costs.js';
@@ -182,7 +182,7 @@ describe('the call after a refused one', () => {
     await land();
     expect([held(), reserved(), await spentOf()]).toEqual([0n, 0n, COST]);
     expect(await chain.budgetUsed(subscriptionIdOf(NODE.address, epoch), 0)).toBe(COST);
-    expect((await gateway.activity()).calls.map((c) => [c.outcome, c.state]).sort()).toEqual([['answered', 'landed'], ['seller_refused', 'missed']]);
+    expect((await gateway.activity()).calls.map((c) => [c.outcome, c.state]).sort()).toEqual([['answered', 'landed'], ['seller_refused', 'refused']]);
     expect((await gateway.reconciliation()).rows).toMatchObject([{ held: { count: 0 }, landed: { count: 1, matched: 1, value: String(COST) } }]);
     // The next call takes a new nonce.
     expect((await call(20)).status).toBe(200);
@@ -289,19 +289,24 @@ describe('a nonce ends', () => {
     await setUp();
     await refused(500);
     line = async (answer) => { await answer(); throw new Error('the answer was lost'); };
-    expect(codeOf(await call(600))).toBe('seller_unreachable');
+    expect(codeOf(await call(300))).toBe('seller_unreachable');
     line = (answer) => answer();
     expect(nonces()).toEqual(['0', '0']);
-    // The larger of the two, once.
-    expect([held(), reserved()]).toEqual([mostOf(600), mostOf(600)]);
+    // The larger of the two, once: the refused one's.
+    expect([held(), reserved()]).toEqual([mostOf(500), mostOf(500)]);
     skew += 11 * 60_000;
     expect((await call(20)).status).toBe(200);
     expect(nonces()).toEqual(['0', '0', '1']);
-    expect(held()).toBe(mostOf(600) + COST);
+    expect(held()).toBe(mostOf(500) + COST);
     // The seller lands both: all is free.
     await land();
-    expect([held(), reserved()]).toEqual([0n, mostOf(600)]);
+    expect([held(), reserved()]).toEqual([0n, mostOf(500)]);
     await expectNext('2');
+    // In the list the unanswered call is the one that landed, though the refused one could have cost more.
+    const states = (calls: CallView[]) => calls.map((c) => [c.outcome, c.state]).sort();
+    expect(states((await gateway.activity()).calls)).toEqual([
+      ['answered', 'held'], ['answered', 'landed'], ['seller_refused', 'refused'], ['unanswered', 'landed'],
+    ]);
   });
 
   it('with a call still on its way when the node stopped', async () => {
