@@ -231,7 +231,11 @@ describe('writes on a disk that is short of space', () => {
     const pause = SNAPSHOT_GC_WRITE_PAUSE_MS / 1_000;
 
     it('a file held by a reader does not keep it from going after the pause', async () => {
-      expect(await refusedAfterwards(async (f) => { await f.store.lifecycle.operationLease!(f.old[10]!); return undefined; })).toBeLessThan(pause);
+      let release!: () => void;
+      // Let go afterwards: the locks know a folder by its number on the disk, and Linux gives that number to the next test's folder.
+      try {
+        expect(await refusedAfterwards(async (f) => { release = await f.store.lifecycle.operationLease!(f.old[10]!); return undefined; })).toBeLessThan(pause);
+      } finally { release(); }
     });
 
     it('a file without an answer does not keep it from going after the pause', async () => {
