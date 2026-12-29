@@ -10,7 +10,7 @@ import { SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_BYTES_ESTIMATE, SYNC_RESPONDER_SNAPSH
 import { SyncRowSnapshotBudgetError } from './snapshot-budget.js';
 import { estimateStringRowHeapBytes } from '../memory-telemetry.js';
 import { loadExactGraphPayload, readCountedGraphRows, type ExactGraphPayload } from './exact-graph-payload.js';
-import { cursorAt, isRowOf, readGraphRowsAfter, seeksFrom, type ExactGraphPageCursor, type MovedRows } from './exact-graph-cursor-filter.js';
+import { cursorAt, firstLetters, isRowOf, readGraphRowsAfter, seeksFrom, type ExactGraphPageCursor, type MovedRows } from './exact-graph-cursor-filter.js';
 import { responderRowsWithinByteBudget } from './row-serialization.js';
 import { throwIfAborted, type RowListCache } from './responder-row-page.js';
 import { SyncPlanChangedError } from './changed-plan.js';
@@ -409,7 +409,7 @@ export function exactGraphPlanScalarBytes(plan: ExactGraphPagePlan): number {
 }
 
 function exactGraphCursorBytes(cursor: ExactGraphPageCursor | null): number {
-  return cursor ? 128 + (cursor.graph.length + cursor.s.length + cursor.p.length + cursor.oDigest.length) * 2 : 32;
+  return cursor ? 128 + (cursor.graph.length + cursor.s.length + cursor.p.length + cursor.oDigest.length + (cursor.letters?.length ?? 0)) * 2 : 32;
 }
 
 /** Remember where the page after `rows` begins. They were read from `offset` on, and `graphOffset` counts the rows of their last graph. */
@@ -420,18 +420,20 @@ function rememberExactGraphPageCursor(
   graphOffset: number,
 ): void {
   const last = rows[rows.length - 1]!;
-  const { g: graph, s, p } = last;
+  const { g: graph, s, p } = last, letters = firstLetters(last.o);
   let seen: number | undefined = 1;
   for (; seen < rows.length; seen += 1) {
     const row = rows[rows.length - 1 - seen]!;
-    if (row.s !== s || row.p !== p || row.g !== graph) break;
+    if (row.s !== s || row.p !== p || row.g !== graph || firstLetters(row.o) !== letters) break;
   }
   if (seen === rows.length && seen < graphOffset) {
     // The pages before may have had some of them, too. Without knowing how
     // many, the next page skips all rows before it by their number.
     const before = plan.cursors.get(offset);
     if (before?.graph !== graph) seen = undefined;
-    else if (before.s === s && before.p === p) seen = before.seen === undefined ? undefined : seen + before.seen;
+    else if (before.s === s && before.p === p && before.letters === letters) {
+      seen = before.seen === undefined ? undefined : seen + before.seen;
+    }
   }
   rememberExactGraphCursor(plan, offset + rows.length, cursorAt(last, graphOffset, seen));
 }
