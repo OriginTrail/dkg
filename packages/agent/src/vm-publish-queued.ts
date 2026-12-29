@@ -138,7 +138,10 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
     });
     const stampedNumberStr = request.kaNumber ?? stripLit(pointerRow?.['kaNum']);
 
-    if (graphScope.agentAddress.toLowerCase() !== seal.authorAddress.toLowerCase()) {
+    // A mint assigns the UAL to its author. After a transfer the UAL
+    // stays with the original issuer; update() validates the signed
+    // attestation against the current on-chain owner before staging.
+    if (operationPlan.kind === 'initial' && graphScope.agentAddress.toLowerCase() !== seal.authorAddress.toLowerCase()) {
       throw new Error(
         `Queued graph-scoped seal author ${seal.authorAddress} does not match UAL author ${graphScope.agentAddress}`,
       );
