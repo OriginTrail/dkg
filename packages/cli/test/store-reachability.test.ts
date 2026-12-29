@@ -137,6 +137,25 @@ describe('probeExternalStore', () => {
     },
   );
 
+  it('stops waiting for a named read at exactly five seconds by default', async () => {
+    vi.useFakeTimers();
+    const answer = deferred<unknown>();
+    try {
+      const { agent, calls } = agentAnswering(() => answer.promise);
+      const settled = vi.fn();
+      const probe = probeExternalStore(agent, { backend: 'blazegraph' }).then(settled);
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(calls).toHaveLength(1);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toHaveBeenCalledExactlyOnceWith('no-answer');
+      await probe;
+    } finally {
+      answer.resolve({ type: 'bindings', bindings: [] });
+      vi.useRealTimers();
+    }
+  });
+
   it('shares like probes without letting a bare ASK mask a stalled named read on the same store', async () => {
     const named = deferred<unknown>();
     const { agent, calls } = agentAnswering(async text =>
