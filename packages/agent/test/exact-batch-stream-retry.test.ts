@@ -100,6 +100,7 @@ function scriptExchanges(f: ReturnType<typeof fixture>, scripts: ReadonlyArray<{
           // The ACK is what fails.
           if (!script.refusesAfter) return new Promise<never>(() => {});
           await failedAck;
+          await new Promise<void>(resolve => { setImmediate(resolve); });
           return busyRefusal();
         },
         send: async () => {
