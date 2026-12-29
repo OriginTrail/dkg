@@ -106,6 +106,27 @@ describe.each([['the root graph', undefined], ['a sub-graph', 'reports']])('the 
     await store.close();
   });
 
+  it.each([['a new asset', false], ['an asset that was here', true]])('leave no record beside the missing content when the clean-up removes %s before the end of the round', async (_name, held) => {
+    const [store, writeLocks] = [new OxigraphStore(), new Map<string, Promise<void>>()];
+    const theirs = await shareOf(1, 'theirs', sub);
+    if (held) await store.insert(theirs.stored);
+    const mutation = createSwmRecoveryMutationRuntimeV1({ store, recordDrops: () => undefined, invalidateListContextGraphsCache: () => undefined });
+    let cleaned = false;
+    const session = recoverySession(store, [theirs], sub, { writeLocks, recoveryMutation: { ...mutation, ensureContextGraph: async (id) => {
+      await mutation.ensureContextGraph(id);
+      if (cleaned || (await shownShare(store, theirs)).length === 0) return;
+      cleaned = true;
+      await withKeyedLocks(writeLocks, [swmKaWriteLockKey(CG, sub, theirs.ual)], async () => {
+        await store.dropGraph(theirs.swm);
+        for (const subject of new Set(theirs.meta.map(row => row.subject))) await store.deleteByPattern({ graph: theirs.metaGraph, subject });
+      });
+    } } });
+    expect(await session.recoverPrivateTarget({ remotePeerId: 'peer-source', contextGraphId: CG })).toMatchObject({ completed: true });
+    expect(cleaned).toBe(true);
+    expect(await rowsOf(store, theirs)).toEqual([]);
+    await store.close();
+  });
+
   it('are written once, and not again while they are all here', async () => {
     const store = new OxigraphStore();
     const theirs = await shareOf(1, 'theirs', sub, '2026-12-27T00:00:00.120Z');
