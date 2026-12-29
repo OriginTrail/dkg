@@ -396,8 +396,9 @@ export interface StartManagedOxigraphOptions {
  * Start the managed server if configured. Returns null when the node uses
  * a different backend (so callers can `const m = await start(...); if (m)
  * { config.store = m.storeConfig; ... }`). Throws if the binary can't be
- * fetched/verified or the server never becomes ready — boot should treat
- * that as fatal (a misconfigured store is not safe to run half-up).
+ * fetched/verified and the release pinned before can't stand in for it, or if
+ * the server never becomes ready — boot should treat that as fatal (a
+ * misconfigured store is not safe to run half-up).
  *
  * A start never adopts or reuses a server that is already running: it stops
  * an earlier one the orphan reclaim recognises, fails while the store's LOCK
