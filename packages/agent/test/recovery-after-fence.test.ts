@@ -42,7 +42,7 @@ async function rest(): Promise<void> {
   for (let turns = 0; turns < 300; turns += 1) await new Promise<void>((resolve) => { setImmediate(resolve); });
 }
 
-async function member(lane: Lane) {
+async function member(lane: Lane, assets = 1) {
   const store = new OxigraphStore();
   const agent = await DKGAgent.create({
     name: 'RecoveryAfterFence', dataDir: await secureDir(), listenPort: 0, listenHost: '127.0.0.1', store, chainAdapter: new NoChainAdapter(),
@@ -50,7 +50,7 @@ async function member(lane: Lane) {
   });
   cleanups.push(async () => { await agent.stop().catch(() => undefined); await store.close(); });
   await initializeRfc64LegacySwmBoundaryV1(agent, await secureDir(), store);
-  const share = await shareOf(1, 'theirs');
+  const shares = await Promise.all(Array.from({ length: assets }, (_, index) => shareOf(index + 1, 'theirs')));
   const internals = agent as any;
   internals.subscribedContextGraphs.set(CG, { subscribed: true, synced: false });
   const peers = [OWNER, OTHER];
@@ -66,20 +66,21 @@ async function member(lane: Lane) {
   });
   /** The requests that reach a peer: whom, and for what. */
   const requests: string[] = [];
-  const during = { request: async (): Promise<void> => undefined };
+  const during = { request: async (_count: number): Promise<void> => undefined };
   vi.spyOn(internals, 'fetchSyncPages').mockImplementation(async (...args: unknown[]) => {
-    const [, peerId, , , phase] = args as [unknown, string, string, boolean, string];
+    const [, peerId, , , phase, , , options] = args as [unknown, string, string, boolean, string, string, number, { snapshotRef?: string }?];
     requests.push(`${peerId.slice(-8)} ${phase}`);
-    await during.request();
-    const quads = phase === 'meta' ? share.meta : phase === 'snapshot' ? share.quads : [];
+    await during.request(requests.length);
+    const quads = phase === 'meta' ? shares.flatMap(({ meta }) => meta)
+      : phase === 'snapshot' ? shares.find(({ digest }) => digest === options?.snapshotRef)!.quads : [];
     return { quads, bytesReceived: 0, timedOut: false, resumedFromOffset: 0, nextOffset: quads.length, checkpointKey: phase, completed: true };
   });
   return {
     agent, requests, peers, during,
-    recover: (peerId = OWNER) => agent.syncSharedMemoryFromPeerDetailed(peerId, [CG]),
+    recover: (peerId = OWNER, options = {}) => agent.syncSharedMemoryFromPeerDetailed(peerId, [CG], options),
     /** Raises the fence as a receiver does while it takes an author's list. */
     fence: () => acquireRfc64LegacySwmBoundaryReceiverLeaseV1(agent, SCOPE),
-    shown: () => shownShare(store, share),
+    shown: async () => (await Promise.all(shares.map((share) => shownShare(store, share)))).flat(),
     leave: () => { internals.subscribedContextGraphs.delete(CG); },
   };
 }
@@ -107,6 +108,40 @@ describe.each<Lane>(['ordinary-private', 'selected-public'])('a recovery that a 
     await rest();
     // Once more what one round asks; content that arrived before is still here.
     expect(requests).toEqual([...asked, ...asked.filter((request) => !request.endsWith('snapshot'))]);
+  });
+
+  it.each([['goes on with its other assets', false], ['ends in an error', true]])('waits for the end of the refused round when that %s, and asks for no content twice', async (_what, fails) => {
+    const { agent, recover, fence, during, requests, shown } = await member(lane, 3);
+    const rounds = vi.spyOn(agent, 'syncSharedMemoryFromPeerDetailed');
+    const lease = await fence();
+    // The fence goes down while the round that it refused is still asking for content.
+    let goOn!: () => void;
+    const held = new Promise<void>((resolve) => { goOn = resolve; });
+    during.request = async (count) => {
+      if (lane === 'ordinary-private' || count !== 3) return;
+      lease.release();
+      await held;
+      if (fails) throw new Error('the peer broke off');
+    };
+    // The options of another caller: no flight of this round takes the retry in.
+    const round = recover(OWNER, { stopOnBackoffWorthyFailure: true });
+    await vi.waitFor(() => { expect(requests.length).toBeGreaterThanOrEqual(lane === 'selected-public' ? 3 : 2); });
+    await rest();
+    if (lane === 'selected-public') {
+      expect(rounds).toHaveBeenCalledTimes(1);
+      expect(requests).toHaveLength(3);
+    } else {
+      // A private round ends with the first refusal, while the fence is still up.
+      expect(await shown()).toEqual([]);
+      lease.release();
+    }
+    goOn();
+    await round;
+    await vi.waitFor(async () => { expect(await shown()).toEqual([1, 2, 3].flatMap((n) => [`theirs ${n}`, `theirs-${n}`])); });
+    await rest();
+    expect(rounds).toHaveBeenCalledTimes(2);
+    // One snapshot each, and once more the one that the peer broke off.
+    expect(requests.filter((request) => request.endsWith('snapshot'))).toHaveLength(fails && lane === 'selected-public' ? 4 : 3);
   });
 
   it('is one retry for all that were refused in the graph, also when the retry is refused itself', async () => {
