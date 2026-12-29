@@ -17,6 +17,7 @@ import { DKGPublisher, TripleStoreAsyncLiftPublisher, assertionLifecycleWriteLoc
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { KA_VM_BROADCAST_TX, KA_VM_INCLUSION, KA_VM_VALIDATION, kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
+import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
 import { expiredInventoryRowsV1 } from '../src/internal/expired-inventory-row.js';
 import { applyPublishedNamedKaVmLifecycle, type PublishedNamedKaVmLifecycleInput } from '../src/named-ka-vm-lifecycle.js';
 import { selectVerifiedDurableSyncQuads } from '../src/sync/durable-integrity.js';
@@ -70,7 +71,7 @@ describe('the name of an expired share', () => {
     Object.assign(agent, {
       node: { peerId: agent.peerId }, chain, publisher, writeLocks: publisher.writeLocks, workspaceOwnedEntities: new Map(), localAgents: new Map(),
       kaNumberAllocator: makeTestKaNumberAllocator(), reconciledKaAuthors: new Set<string>(),
-      invalidateListContextGraphsCache: () => {},
+      invalidateListContextGraphsCache: () => {}, workLifetime: new AgentWorkLifetime(),
       publishedNamedKaVmLifecycleWriter: (input: PublishedNamedKaVmLifecycleInput) => applyPublishedNamedKaVmLifecycle(store, input),
     });
     const opts = { subGraphName };
@@ -104,8 +105,10 @@ describe('the name of an expired share', () => {
       contextGraphId: CG, agentAddress: AUTHOR, name: NAME, subGraphName, publishedUal: seal.kaUal,
       merkleRoot: ethers.hexlify(seal.merkleRoot), packedKaId: seal.reservedKaId,
     });
-    /** The confirmed version of `seal` on a node, whoever published it. */
+    /** The confirmed version of `seal` on a node, whoever published it. It is the current one on the chain. */
     const confirm = async (seal: Seal) => {
+      Object.assign(chain, { readKnowledgeAssetVersionSnapshot: async () => (
+        { latestRoot: ethers.hexlify(seal.merkleRoot), rootCount: BigInt(seal.assertionVersion), blockNumber: 1 }) });
       const shared = layerGraph(seal, MemoryLayer.SharedWorkingMemory);
       const result = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${shared}> { ?s ?p ?o } }`);
       const vm = layerGraph(seal, MemoryLayer.VerifiableMemory);
@@ -690,7 +693,10 @@ describe('the name of an expired share', () => {
     await sync(node.store, quads => curator.insert(quads));
     await applyPublishedNamedKaVmLifecycle(curator, node.publishedAs(first));
     const shared = await node.record();
-    const syncWithCurator = () => sync(curator, quads => node.agent.insertSyncedQuadsAndInvalidateListCache(quads));
+    const syncWithCurator = async () => {
+      await sync(curator, quads => node.agent.insertSyncedQuadsAndInvalidateListCache(quads));
+      await node.agent.workLifetime.drain();
+    };
 
     // The member's word alone is not enough.
     await syncWithCurator();
@@ -718,7 +724,10 @@ describe('the name of an expired share', () => {
     await sync(node.store, quads => curator.insert(quads));
     await applyPublishedNamedKaVmLifecycle(curator, node.publishedAs(first));
     await node.confirm(first);
-    const syncWithCurator = () => sync(curator, quads => node.agent.insertSyncedQuadsAndInvalidateListCache(quads));
+    const syncWithCurator = async () => {
+      await sync(curator, quads => node.agent.insertSyncedQuadsAndInvalidateListCache(quads));
+      await node.agent.workLifetime.drain();
+    };
 
     const failing = vi.spyOn(node.agent, 'publishedNamedKaVmLifecycleWriter').mockRejectedValueOnce(new Error('store is busy'));
     await syncWithCurator();

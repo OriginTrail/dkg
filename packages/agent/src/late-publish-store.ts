@@ -26,15 +26,17 @@ export interface UnconfirmedPublish {
   readonly txHash: string;
   readonly signedAtMs: number;
   /** One without a name is a direct update. */
-  readonly request: KnowledgeAssetVmPublishRequest | DirectUpdateRequest | ChainRecordedRequest;
+  readonly request: (KnowledgeAssetVmPublishRequest | DirectUpdateRequest | ChainRecordedRequest) & { readonly kaUal: string };
 }
+
+/** It says what the private part is, and who may read it. */
+export type DescribedRequest = Exclude<UnconfirmedPublish['request'], ChainRecordedRequest>;
 
 type Store = Pick<TripleStore, 'insert' | 'query' | 'deleteByPattern'>;
 
 /** By store and transaction: those that the store did not take. They are gone after a restart. */
 const inMemory = new WeakMap<object, Map<string, UnconfirmedPublish>>();
 
-export const bareRoot = (root?: string | null): string | undefined => root?.toLowerCase().replace(/^0x/, '') || undefined;
 const subjectOf = (txHash: string): string => `${GRAPH}:${txHash.toLowerCase()}`;
 
 export async function keepTransaction(store: Store, record: UnconfirmedPublish): Promise<void> {
@@ -61,6 +63,12 @@ export async function forgetTransaction(store: Store, txHash: string): Promise<v
   await deleteByPatternWithoutCount(store, { graph: GRAPH, subject: subjectOf(txHash) });
 }
 
+/** Forget this one, unless a publish that was signed again meanwhile is kept under the same hash. */
+export async function forgetRecord(store: Store, { txHash, signedAtMs, request }: UnconfirmedPublish): Promise<void> {
+  const kept = (await readRecords(store, request.kaUal)).find((record) => record.txHash === txHash);
+  if (kept?.signedAtMs === signedAtMs) await forgetTransaction(store, txHash);
+}
+
 /** Binds `?record` to each kept transaction, of one asset or of all. */
 export const recordsPattern = (kaUal?: string): string =>
   `GRAPH <${GRAPH}> { ?tx <${RECORD}>|<${DIRECT_RECORD}>|<${CHAIN_RECORDED}> ?record ; <${UAL}> ${kaUal ? `"${kaUal}"` : '?ual'} }`;
@@ -76,7 +84,7 @@ export async function readRecords(store: Store, kaUal?: string): Promise<Unconfi
   const found = await store.query(`SELECT ?record WHERE { ${recordsPattern(kaUal)} }`, { source: 'agent.latePublish.records' });
   const stored = found.type !== 'bindings' ? [] : found.bindings.map((row) => recordOf(row['record']!));
   // One can be in both when the store took it although it gave an error.
-  const others = recordsInMemory(store, kaUal).filter(({ txHash }) => !stored.some((record) => record.txHash === txHash));
+  const others = recordsInMemory(store, kaUal).filter(({ txHash, signedAtMs }) => !stored.some((record) => record.txHash === txHash && record.signedAtMs === signedAtMs));
   return [...stored, ...others].sort((a, b) => b.signedAtMs - a.signedAtMs);
 }
 

@@ -1,22 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { MemoryLayer, assertionLifecycleUri, contextGraphMetaUri } from '@origintrail-official/dkg-core';
-import { deleteByPatternWithoutCount, tryUpdateWithTouchedGraphs, type TripleStore } from '@origintrail-official/dkg-storage';
+import { deleteByPatternWithoutCount, tryUpdateWithTouchedGraphs, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { buildNamedKaVmLifecycleMutation, type PublishedNamedKaVmLifecycleInput } from './internal/named-ka-vm-lifecycle-mutation.js';
 import type { ObservedStoreMutation } from './internal/observed-store-mutation.js';
 
 export type { PublishedNamedKaVmLifecycleInput } from './internal/named-ka-vm-lifecycle-mutation.js';
 export type PublishedNamedKaVmLifecycleWriter = (input: PublishedNamedKaVmLifecycleInput) => Promise<void>;
 
+/**
+ * For a store that cannot do it in one step, which can fail after any row. What a retry goes by is written last: the
+ * version, then the state. While the record does not name the version, or still has the asset as shared, it is written again.
+ */
 async function applyOrderedReplacements(store: TripleStore, plan: ReturnType<typeof buildNamedKaVmLifecycleMutation>): Promise<void> {
-  for (const quad of plan.replacements) {
-    await deleteByPatternWithoutCount(store, {
-      subject: quad.subject, predicate: quad.predicate, graph: quad.graph,
-    });
+  const { first, version, state } = plan.replacements;
+  const replace = async (quad: Quad) => {
+    await deleteByPatternWithoutCount(store, { subject: quad.subject, predicate: quad.predicate, graph: quad.graph });
     await store.insert([quad]);
-  }
+  };
+  for (const quad of first) await replace(quad);
   for (const removal of plan.deletions) await deleteByPatternWithoutCount(store, removal);
   if (plan.appendOnly.length) await store.insert([...plan.appendOnly]);
+  if (version) await replace(version);
+  if (state) await replaceState(store, state);
+}
+
+/** The new state first, and then the old one goes: a record without any state could be a draft just as well, and nothing here would complete it. */
+async function replaceState(store: TripleStore, state: Quad): Promise<void> {
+  const before = await store.query(
+    `SELECT ?state WHERE { GRAPH <${state.graph}> { <${state.subject}> <${state.predicate}> ?state } }`, { source: 'agent.publish.earlierState' },
+  );
+  if (before.type !== 'bindings') throw new Error('Cannot read the state of the published asset');
+  await store.insert([state]);
+  const outdated = before.bindings.flatMap(({ state: object }) => (object && object !== state.object ? [{ ...state, object }] : []));
+  if (outdated.length > 0) await store.delete(outdated);
 }
 
 /** Explicit compatibility writer; no store-identity discovery or wrapper traversal. */

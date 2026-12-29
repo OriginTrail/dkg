@@ -1605,7 +1605,7 @@ export class DKGAgentBase {
       try { await compactSyncedPrivateRosterGenerations(this.store, inserted, options); await settlePeerMetadata(this.store, admitted, (id) => this.contextGraphMetaProjection.markDirty(id)); }
       finally { this.invalidateListContextGraphsCache(); }
     }
-    if (publishedElsewhere.length > 0) await (this as unknown as DKGAgent).recordPublishesElsewhere(publishedElsewhere);
+    if (publishedElsewhere.length > 0) (this as unknown as DKGAgent).recordPublishesElsewhere(publishedElsewhere);
     askCuratorsForMembers(this as unknown as PeerMetadataHost, admitted.askCurator);
   }
   protected ownAuthors(): (string | undefined)[] { return [...this.localAgents.keys(), this.defaultAgentAddress, this.node.peerId]; }
