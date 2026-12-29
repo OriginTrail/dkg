@@ -27,7 +27,7 @@ const MEMBER_LIST_SETTLE_MS = 50;
 
 interface MemberListWatch {
   written(contextGraphId: string): void;
-  begin(contextGraphId: string): void;
+  begin(contextGraphId: string, unwatchedBefore: boolean): void;
   forget(contextGraphId: string): void;
 }
 
@@ -58,8 +58,12 @@ export function watchMemberLists(agent: object, ports: MemberListWatchPorts): (c
       written.add(contextGraphId);
       read(contextGraphId);
     },
-    begin: (contextGraphId) => {
-      if (!last.has(contextGraphId) && ports.watches(contextGraphId)) read(contextGraphId);
+    begin: (contextGraphId, unwatchedBefore) => {
+      const known = last.has(contextGraphId);
+      if ((known && !unwatchedBefore) || !ports.watches(contextGraphId)) return;
+      // Whatever was written while the graph was not watched went by unseen.
+      if (known) written.add(contextGraphId);
+      read(contextGraphId);
     },
     forget: (contextGraphId) => {
       last.delete(contextGraphId);
@@ -70,11 +74,12 @@ export function watchMemberLists(agent: object, ports: MemberListWatchPorts): (c
 }
 
 /**
- * This node now follows the graph as a member, and its authority is about to be
+ * This node follows the graph as a member, and its authority is about to be
  * read: remember the facts, so that the first write is compared like any other.
+ * `unwatchedBefore`: it did not follow the graph until now, or not for a moment.
  */
-export function beginMemberListWatch(agent: object, contextGraphId: string): void {
-  watchByAgent.get(agent)?.begin(contextGraphId);
+export function beginMemberListWatch(agent: object, contextGraphId: string, unwatchedBefore: boolean): void {
+  watchByAgent.get(agent)?.begin(contextGraphId, unwatchedBefore);
 }
 
 /** This node no longer follows the graph. */

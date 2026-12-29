@@ -229,6 +229,12 @@ export interface Rfc64CatalogAuthorityRefreshLoopOptionsV1 {
     request: Rfc64CatalogAuthorityRefreshRequestV1,
   ) => Promise<Rfc64CatalogAuthorityRefreshResultV1>;
   readonly onRefreshFailure: (contextGraphId: string, error: unknown) => void;
+  /**
+   * Whether the graph has no accepted authority and nobody is refreshing it: its
+   * last refresh came to nothing, whoever had asked for it. The next pass then
+   * refreshes the graph, also when its revision did not change.
+   */
+  readonly isUnsettled?: (contextGraphId: string) => boolean;
   readonly scheduler?: Rfc64CatalogAuthorityRefreshSchedulerV1;
 }
 
@@ -245,7 +251,9 @@ Rfc64CatalogAuthorityRevisionSourceV1 = Object.freeze({
 /** One graph's physical worker and all revision state it owns. */
 class Rfc64CatalogAuthorityRefreshLaneV1 {
   readonly #task: CoalescingRecurringTask;
+  /** The revision of the last refresh that was accepted, and whether one has come to nothing since. */
   #acceptedRevision: string | undefined;
+  #unsettled = false;
   #failureRetry: { attempts: number; timer: ReturnType<typeof setTimeout> | null } | undefined;
   #target: Readonly<{
     revision: string | null;
@@ -283,15 +291,16 @@ class Rfc64CatalogAuthorityRefreshLaneV1 {
           );
           if (signal.aborted) return;
           if (result === 'superseded') {
-            if (target.force) this.#acceptedRevision = undefined;
+            this.#unsettled = true;
             this.armFailureRetry();
             return;
           }
+          this.#unsettled = false;
           if (target.revision !== null) this.#acceptedRevision = target.revision;
           this.#clearFailureRetry();
         } catch (error) {
           if (signal.aborted) return;
-          if (target.force) this.#acceptedRevision = undefined;
+          this.#unsettled = true;
           onFailure(this.contextGraphId, error);
           if (this.retry.isActive()) this.#failureRetry ??= { attempts: 0, timer: null };
           this.armFailureRetry();
@@ -322,7 +331,7 @@ class Rfc64CatalogAuthorityRefreshLaneV1 {
   /** `changed`: a refresh that is running may have read this node's facts before they changed. */
   needsRequest(revision: string | null, force: boolean, changed: boolean): boolean {
     if (changed) return true;
-    if (!force && revision !== null && this.#acceptedRevision === revision) return false;
+    if (!force && !this.#unsettled && revision !== null && this.#acceptedRevision === revision) return false;
     return !(
       this.#task.running
       && this.#target?.revision === revision
@@ -563,6 +572,9 @@ implements Rfc64CatalogRefreshableWorkloadOwnerV1 {
       }
     }
     signal.throwIfAborted();
+    const force = (contextGraphId: string): boolean => (
+      everyGraph || this.options.isUnsettled?.(contextGraphId) === true
+    );
     const selectedContextGraphIds = candidateContextGraphIds.filter((contextGraphId) => (
       ordinaryFailureFallbackContextGraphIds === undefined
       || ordinaryFailureFallbackContextGraphIds.has(contextGraphId)
@@ -572,7 +584,7 @@ implements Rfc64CatalogRefreshableWorkloadOwnerV1 {
         || lane.closed
         || lane.needsRequest(
           revisions.get(contextGraphId) ?? null,
-          everyGraph,
+          force(contextGraphId),
           changedContextGraphIds.has(contextGraphId),
         );
     });
@@ -609,7 +621,7 @@ implements Rfc64CatalogRefreshableWorkloadOwnerV1 {
       const revision = revisions.get(contextGraphId) ?? null;
       if (lane.request(
         revision,
-        everyGraph,
+        force(contextGraphId),
         changedContextGraphIds.has(contextGraphId),
         refreshRequests.get(contextGraphId)!,
         admissionGeneration,
