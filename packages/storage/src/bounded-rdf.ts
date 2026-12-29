@@ -242,6 +242,16 @@ function mayHoldLargeAnswers(store: TripleStore, size?: GraphSize): boolean {
     || (size !== undefined && size.rows < Infinity && size.characters <= EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES);
 }
 
+/** The same for a caller that reads the graph in pages of its own. Only a store that cannot limit its answers is asked. */
+export async function mayReadExactGraphInLargeAnswers(
+  store: TripleStore,
+  graphIri: string,
+  queryOptions?: QueryOptions,
+): Promise<boolean> {
+  return mayHoldLargeAnswers(store, supportsBoundedExactGraphExport(store)
+    ? undefined : await askGraphSize(store, assertSafeIri(graphIri), { queryOptions }));
+}
+
 /** For a graph that fits, as far as the store or its caller knows. */
 async function readExactGraphInOneAnswer(
   store: TripleStore,

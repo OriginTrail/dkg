@@ -322,9 +322,9 @@ describe('exact-asset wire parsing (parseSyncRequest)', () => {
     // Large literals fill the byte budget before the larger row ceiling; the
     // requester advances by the prefix actually returned, including across KAs.
     expect(requestedOffsets.length).toBeLessThan(Math.ceil(totalRows / SYNC_REQUEST_SAFE_PAGE_SIZE) + 1);
-    expect(payloadReadLimits.length).toBeGreaterThan(0);
-    expect(Math.max(...payloadReadLimits)).toBeLessThanOrEqual(SYNC_REQUEST_SAFE_PAGE_SIZE);
-    expect(maxPayloadBindings).toBeLessThanOrEqual(SYNC_REQUEST_SAFE_PAGE_SIZE);
+    // One read has one asset at most, and asks for a row more to see that there is none.
+    expect(Math.max(...payloadReadLimits)).toBe(rowsPerKa + 1);
+    expect(maxPayloadBindings).toBe(rowsPerKa);
 
     await store.close();
   }, 60_000);
@@ -434,7 +434,7 @@ describe('exact-asset wire parsing (parseSyncRequest)', () => {
         if (result.type === 'bindings') {
           maxPayloadBindings = Math.max(maxPayloadBindings, result.bindings.length);
         }
-      } else if (isPayloadRead) {
+      } else if (isPayloadRead && options?.source !== 'sync.responder.readExactGraphSize') {
         payloadSnapshotQueries += 1;
       }
       return result;
@@ -462,9 +462,8 @@ describe('exact-asset wire parsing (parseSyncRequest)', () => {
     expect(linesFromNquads(response)).toHaveLength(SYNC_BYTE_BUDGET_EXACT_MAX_ROWS);
     expect(new TextEncoder().encode(response).byteLength)
       .toBeLessThanOrEqual(SYNC_BYTE_BUDGET_RESPONSE_BYTES);
-    expect(payloadReadLimits.length).toBeGreaterThan(0);
-    expect(Math.max(...payloadReadLimits)).toBeLessThanOrEqual(SYNC_REQUEST_SAFE_PAGE_SIZE + 1);
-    expect(maxPayloadBindings).toBeLessThanOrEqual(SYNC_REQUEST_SAFE_PAGE_SIZE + 1);
+    expect(payloadReadLimits).toEqual([SYNC_BYTE_BUDGET_EXACT_MAX_ROWS]);
+    expect(maxPayloadBindings).toBe(SYNC_BYTE_BUDGET_EXACT_MAX_ROWS);
     expect(payloadSnapshotQueries).toBe(0);
 
     await store.close();
