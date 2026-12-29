@@ -306,7 +306,10 @@ describe('exact DATA session pagination order', () => {
       f.assertComplete([...first, ...last]);
       expect(f.acquire).toHaveBeenCalledOnce();
       const storeReads = f.query.mock.calls.filter(([, options]) => options?.source === 'sync.responder.readExactGraphRowsPage');
-      expect(storeReads.every(([sparql]) => Number(/LIMIT\s+(\d+)/.exec(sparql)?.[1]) <= 65)).toBe(true);
+      // This HTTP store limits response bytes itself. Request at most one
+      // 512-row exact window plus the final overflow sentinel per read.
+      expect(storeReads).toHaveLength(Math.ceil(8193 / 512));
+      expect(storeReads.every(([sparql]) => Number(/LIMIT\s+(\d+)/.exec(sparql)?.[1]) <= 513)).toBe(true);
     } finally { await f.close(); }
   });
 

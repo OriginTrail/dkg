@@ -91,7 +91,7 @@ export async function readBoundedGraphPayload(
   graphIri: string,
   options: ReadBoundedGraphPayloadOptions,
 ): Promise<BoundedGraphPayloadResult> {
-  return readGraphPayload(store, graphIri, options, supportsBoundedExactGraphExport(store));
+  return readGraphPayload(store, graphIri, options, { mayAsk: supportsBoundedExactGraphExport(store) });
 }
 
 /** `mayAsk`: the store limits its answers itself, or its answer is known to be small enough. */
@@ -99,8 +99,7 @@ async function readGraphPayload(
   store: TripleStore,
   graphIri: string,
   options: ReadBoundedGraphPayloadOptions,
-  mayAsk: boolean,
-  ordered = false,
+  { mayAsk, ordered = false }: { mayAsk: boolean; ordered?: boolean },
 ): Promise<BoundedGraphPayloadResult> {
   const graph = assertSafeIri(graphIri);
   const expected = nonNegativeSafeInteger(options.expectedQuadCount, 'expectedQuadCount');
@@ -257,7 +256,7 @@ async function readExactGraphSingleResult(
 async function readExactGraphInOneAnswer(
   store: TripleStore,
   graphIri: string,
-  options: ReadExactGraphPagedOptions & Pick<ReadExactGraphOptions, 'ordered'>,
+  options: ReadExactGraphOptions,
 ): Promise<Quad[] | null> {
   const { graph, expectedQuadCount, maxQuadCount, maxNQuadsBytes } = exactGraphReadLimits(graphIri, options);
   // The bounded SELECT validates the exact row count with an overflow sentinel.
@@ -271,7 +270,7 @@ async function readExactGraphInOneAnswer(
       maxNQuadsBytes, maxHeapBytes: EXACT_GRAPH_EXPORT_MAX_HEAP_BYTES,
       rowOverheadBytes: 256, heapAccounting: 'canonical-lines',
     },
-  }, true, options.ordered);
+  }, { mayAsk: true, ordered: options.ordered });
   if (payload.status === 'refused') return null;
   await verifyExactGraphCount(store, graph, expectedQuadCount, maxQuadCount, exactGraphCountOptions(options));
   return payload.quads;

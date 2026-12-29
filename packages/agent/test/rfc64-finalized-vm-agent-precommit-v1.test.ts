@@ -6,7 +6,7 @@ import {
   type MemberRosterV1,
 } from '@origintrail-official/dkg-core';
 import {
-  readExactGraphPaged,
+  readExactGraphPaged, quadsToNQuads,
   type Quad,
 } from '@origintrail-official/dkg-storage';
 import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
@@ -199,6 +199,42 @@ describe('RFC-64 finalized VM agent precommit', () => {
     expect(warmTransaction.materializationReceipts).toEqual([]);
     warmTransaction.commit();
     await expect(store.hasGraph(vmGraph)).resolves.toBe(true);
+  });
+
+  it('hashes the actual VM receipt in paged store order even with reversed unordered bindings', async () => {
+    const rows = ['b', 'a', 'c'].map(id => ({
+      subject: 'urn:receipt:' + id, predicate: 'urn:value', object: '"value"', graph: '',
+    }));
+    const assertionRoot = ethers.hexlify(computeFlatKCRootV10(rows, [])).toLowerCase() as Digest32V1;
+    const placement = await createRfc64FinalizedVmPlacementFixture({ assertionRoot, publicTripleCount: rows.length });
+    const options = baseOptions();
+    const { store } = options;
+    const swm = contextGraphLayerUri(RFC64_VM_CONTEXT_GRAPH_NAME, MemoryLayer.SharedWorkingMemory, RFC64_VM_AUTHOR, 1);
+    const vm = contextGraphLayerUri(RFC64_VM_CONTEXT_GRAPH_NAME, MemoryLayer.VerifiableMemory, RFC64_VM_AUTHOR, 1);
+    await store.insert(rows.map(q => ({ ...q, graph: swm })));
+    const query = store.query.bind(store);
+    const observed: string[] = [];
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
+      const result = await query(sparql, opts);
+      if (opts?.source === 'rfc64-finalized-vm-post-read' && result.type === 'bindings' && sparql.includes('SELECT ?s ?p ?o')) {
+        observed.push(sparql);
+        if (!sparql.includes('ORDER BY')) result.bindings.sort((a, b) => b.s!.localeCompare(a.s!));
+      }
+      return result;
+    });
+    const handler = createRfc64FinalizedVmAgentPrecommitV1({
+      ...options, acceptedPolicySnapshotForCatalogScope: () => privateFinalizedSnapshot(),
+      rpcEndpoints: [await liveRpcEndpoint(assertionRoot)],
+    });
+    const tx = await handler(Object.freeze({ ...plan(), rows: Object.freeze([placement]) }), new AbortController().signal);
+    try {
+      const paged = await readExactGraphPaged(store, vm, { expectedQuadCount: rows.length, pageSize: 1, outputGraph: '' });
+      expect(observed).toHaveLength(1);
+      expect(observed[0]).not.toContain('OFFSET');
+      expect(tx?.materializationReceipts[0]?.postReadDigest).toBe(ethers.keccak256(ethers.concat([
+        ethers.toUtf8Bytes('OT-RFC-64:finalized-vm-post-read:v1\0'), ethers.toUtf8Bytes(quadsToNQuads(paged)),
+      ])));
+    } finally { await tx?.commit(); }
   });
 
   it('leaves finalized SWM retirement to the catalog applied-head coordinator', async () => {
