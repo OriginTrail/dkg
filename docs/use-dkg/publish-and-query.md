@@ -76,7 +76,7 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json
 
 `0`, in either place, switches the clean-up off. A change through the API is saved, and the clean-up follows it without a restart. What the node sends to nodes that catch up from it follows the new limit after its next restart.
 
-A publish with the option `clearAfter: true` also removes every other share of its graph from this node. While another publish of the graph is open, the shares stay, also after a queued publish, and the next publish with `clearAfter` clears them.
+A publish with the option `clearAfter: true` also removes every other share of its graph from this node. While another publish of the graph is open, the shares stay, also after a queued publish, and the next publish with `clearAfter` clears them. Should a publish stay open for good, a newer published version of its asset ends the wait.
 
 Some shares stay longer than the limit:
 

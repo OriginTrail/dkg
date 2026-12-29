@@ -10,16 +10,19 @@ All notable changes to the DKG V10 node are documented here. The format is based
   after the first one, up to ten travel together, with far fewer requests to the
   owner's node.
 - A new member of a private context graph gets its first assets sooner. The node
-  no longer reads the member list again for every page of a download.
+  no longer reads the member list again for every page of a download, and it looks
+  at a private graph in which nothing changes every 15 minutes, as documented.
+  (#4578)
 - Updates to an asset reach other nodes sooner: a node now notices them in its
   own chain log within seconds instead of once a minute, at no extra chain
-  requests. (#4567)
+  requests. An asset that is updated all the time is still refreshed about once
+  a minute. (#4567)
 - Subscribing to a public context graph that is not registered on chain is
   faster: the node asks the owner's node beside its other peers and starts the
   graph's shared-memory sync at once. (#4570)
-- While the store is overloaded, the node waits longer between its tries to
-  write the local records of a publish that is already confirmed on chain (from
-  5 seconds up to 2 minutes). It tries again within seconds when new content or
+- While the store is overloaded or the chain endpoints do not answer, the node
+  waits longer between its tries to write the local records of a publish that is
+  already confirmed on chain (from 5 seconds up to 2 minutes). It tries again within seconds when new content or
   another publish of the same asset waits for it, and within about 35 seconds
   for a client that reads the job by its id.
 - Sharing stays fast on a node that is short of disk space, however many shares
