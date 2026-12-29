@@ -334,6 +334,25 @@ async function resolveSystemOxigraphOnPath(
   return null;
 }
 
+/** One request for the release: its bytes, or why there are none and whether the same request may work later. */
+async function requestBinary(
+  url: string, fetchFrom: OxigraphBinaryIo['fetch'], signal: AbortSignal,
+): Promise<Uint8Array | { readonly failure: unknown; readonly mayPass: boolean }> {
+  let res: Response;
+  try {
+    res = await fetchFrom(url, { redirect: 'follow', signal });
+    if (res.ok) return new Uint8Array(await res.arrayBuffer());
+  } catch (failure) {
+    return { failure, mayPass: true };
+  }
+  // Nobody reads the page that comes with a failure: free the connection.
+  await res.body?.cancel().catch(() => undefined);
+  return {
+    failure: new Error(`Failed to download Oxigraph binary from ${url}: HTTP ${res.status} ${res.statusText}`),
+    mayPass: res.status >= 500 || res.status === 429,
+  };
+}
+
 /**
  * Download a pinned release. A node that has none yet cannot start without it,
  * so a server that is busy or a connection that breaks off is asked again. An
@@ -347,18 +366,13 @@ async function downloadBinary(
   },
 ): Promise<Uint8Array> {
   for (let tries = 0; ; tries += 1) {
+    const answer = await requestBinary(url, fetchFrom, signal);
+    if (answer instanceof Uint8Array) return answer;
+    const { failure, mayPass } = answer;
     const pauseMs = retryPausesMs[tries];
-    let mayPass = true;
-    try {
-      const res = await fetchFrom(url, { redirect: 'follow', signal });
-      if (res.ok) return new Uint8Array(await res.arrayBuffer());
-      mayPass = res.status >= 500 || res.status === 429;
-      throw new Error(`Failed to download Oxigraph binary from ${url}: HTTP ${res.status} ${res.statusText}`);
-    } catch (failure) {
-      if (!mayPass || pauseMs === undefined || signal.aborted) throw failure;
-      log(`${failure instanceof Error ? failure.message : String(failure)}; trying again in ${pauseMs / 1_000} s…`);
-      await sleep(pauseMs, undefined, { signal }).catch(() => { throw failure; });
-    }
+    if (!mayPass || pauseMs === undefined || signal.aborted) throw failure;
+    log(`${failure instanceof Error ? failure.message : String(failure)}; trying again in ${pauseMs / 1_000} s…`);
+    await sleep(pauseMs, undefined, { signal }).catch(() => { throw failure; });
   }
 }
 
