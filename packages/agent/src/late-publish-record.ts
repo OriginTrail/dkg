@@ -35,6 +35,7 @@ import { isSameCall, materializeDirectUpdate, signerOf, type DirectUpdateRequest
 import { bareRoot } from './internal/bare-root.js';
 import type { FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { lookAgainAfter } from './internal/left-to-own-publish.js';
+import { isMinedByNow } from './internal/mined-by-now.js';
 import { succeedsWithin } from './internal/succeeds-within.js';
 import { forgetTransaction, keepTransaction, readRecords, type UnconfirmedPublish } from './internal/unconfirmed-publish-records.js';
 
@@ -48,8 +49,6 @@ const FORGET_UNKNOWN_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 export const HOLD_BACK_PENDING_MS = 15 * 60 * 1000;
 /** An endpoint can lag: "not found" says nothing about a transaction this young. */
 const HOLD_BACK_NOT_FOUND_MS = 2 * 60 * 1000;
-/** Whoever wants to change the asset waits for its lock meanwhile. */
-const MINED_BY_NOW_TIMEOUT_MS = 10_000;
 /** The send waits this long for the record, then goes on. */
 const KEEP_WAIT_MS = 5_000;
 const KEEP_RETRY_DELAY_MS = 1_000;
@@ -217,20 +216,9 @@ export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning:
     const isReleased = released.has(openKeyOf(record));
     if (!isReleased && Date.now() - record.signedAtMs < HOLD_BACK_PENDING_MS) return true;
     if (await isPrivatePartHere(agent, record.request)) continue;
-    if (!isReleased || await isMinedByNow(agent, record)) return true;
+    if (!isReleased || await isMinedByNow(agent['chain'], record.txHash)) return true;
   }
   return false;
-}
-
-/** Whether a transaction that was unknown or open is mined after all. {@link settleTransaction} finds out what came of it. */
-async function isMinedByNow(agent: DKGAgent, { txHash }: UnconfirmedPublish): Promise<boolean> {
-  const signal = AbortSignal.timeout(MINED_BY_NOW_TIMEOUT_MS);
-  const status = (await agent['chain'].resolvePublishTransaction?.(txHash, { signal }))?.status;
-  if (status === 'confirmed' || status === 'pending-awaiting-confirmation') return true;
-  // Also the answer for an update, whose receipt tells.
-  if (status !== 'unrecognized') return false;
-  const canonical = await agent['chain'].resolveCanonicalFinalizationReceipt?.(txHash, { signal, includeKnowledgeAssetUpdates: true });
-  return canonical?.status === 'confirmed';
 }
 
 /** Ask the chain about such a transaction, and record what is confirmed: does new content still have to wait for it? Never throws. */
