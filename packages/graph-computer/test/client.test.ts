@@ -351,7 +351,7 @@ describe('Program client', () => {
         if (requests === 1) { req.socket.destroy(); return; }
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify(executions.get(input.invocationId)));
-      } catch (error) { handlerErrors.push(error); res.writeHead(500); res.end(JSON.stringify({ error: String(error) })); }
+      } catch (error) { handlerErrors.push(error); res.writeHead(500); res.end('{"error":"the handler failed"}'); }
     });
     servers.push(server);
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
