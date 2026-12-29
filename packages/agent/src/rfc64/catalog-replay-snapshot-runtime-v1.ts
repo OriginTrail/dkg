@@ -10,7 +10,7 @@ import {
   type SignedControlEnvelopeV1,
 } from '@origintrail-official/dkg-core';
 
-import { withRfc64CatalogExchangeV1 } from './catalog-exchange-v1.js';
+import { withCatalogExchange } from '../internal/catalog-exchange.js';
 import {
   rfc64CatalogMutationScopeKeyV1,
   type Rfc64CatalogMutationCoordinatorV1,
@@ -146,7 +146,7 @@ export class Rfc64CatalogReplaySnapshotRuntimeV1 {
           return input.prepare(entries);
         },
       );
-      const result = await withRfc64CatalogExchangeV1(() => input.deliver(prepared));
+      const result = await withCatalogExchange(() => input.deliver(prepared));
       if (this.#readInventoryToken() !== inventoryToken) {
         throw new Rfc64CatalogReplaySnapshotChangedErrorV1('durable', 'during replay');
       }
@@ -178,7 +178,7 @@ export class Rfc64CatalogReplaySnapshotRuntimeV1 {
         prepared: await input.prepare(entries),
       };
     });
-    const result = await withRfc64CatalogExchangeV1(() => input.deliver(snapshot.prepared));
+    const result = await withCatalogExchange(() => input.deliver(snapshot.prepared));
     const currentEntries = (await this.#readIndex()).get(replayScopeKey) ?? [];
     if (
       rfc64CatalogReplayEntriesFingerprintV1(currentEntries) !== snapshot.entriesFingerprint

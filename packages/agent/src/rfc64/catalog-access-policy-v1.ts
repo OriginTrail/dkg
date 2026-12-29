@@ -36,7 +36,7 @@ import {
 } from '@origintrail-official/dkg-core';
 
 import { qaAuth, qaWhy } from '../qa-why.js';
-import { isOwnMembershipKnownInExchangeV1, noteOwnMembershipInExchangeV1 } from './catalog-exchange-v1.js';
+import { isOwnMembershipKnownInExchange, noteOwnMembershipInExchange } from '../internal/catalog-exchange.js';
 import { classifyRfc64PolicyCellV1 } from './policy-cell-v1.js';
 
 export type Rfc64CatalogAccessOperationV1 =
@@ -448,7 +448,7 @@ export class Rfc64CatalogAccessPolicyRegistryV1 {
       ? undefined
       : held.members.get(remoteAgentAddress);
     if (remoteMember === undefined) return null;
-    const ownMembershipKnown = scopedGeneration === held || isOwnMembershipKnownInExchangeV1(held);
+    const ownMembershipKnown = scopedGeneration === held || isOwnMembershipKnownInExchange(held);
     const askedAt = performance.now();
     qaAuth(boundary.contextGraphId, boundary.operation, boundary.remotePeerId, ownMembershipKnown);
     const localAgentAddress = await qaWhy.run(`auth:${boundary.operation}:${boundary.remotePeerId.slice(-6)}`, () => this.#resolveLocalMemberAddress(
@@ -462,7 +462,7 @@ export class Rfc64CatalogAccessPolicyRegistryV1 {
     if (this.#byKey.get(key) !== held) return null;
     const localMember = held.members.get(localAgentAddress);
     if (localMember === undefined) return null;
-    if (!ownMembershipKnown) noteOwnMembershipInExchangeV1(held, askedAt);
+    if (!ownMembershipKnown) noteOwnMembershipInExchange(held, askedAt);
 
     const servingMember = servingSide(boundary.operation) === 'local'
       ? localMember

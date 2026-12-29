@@ -69,7 +69,7 @@
 
 import { AsyncResource } from 'node:async_hooks';
 
-import { withRfc64CatalogExchangeV1 } from './catalog-exchange-v1.js';
+import { withCatalogExchange } from '../internal/catalog-exchange.js';
 import { RFC64_CATALOG_HEAD_LINEAGE_WINDOW_V1 } from './catalog-head-lineage-v1.js';
 import {
   RFC64_PUBLIC_CATALOG_ANNOUNCE_MAX_PEERS_V1,
@@ -289,7 +289,7 @@ export class Rfc64CatalogHeadDeliveryV1 {
   ): Promise<AnnounceRfc64PublicCatalogHeadResultV1> {
     const remotePeers = this.#remotePeers(peers);
     const session = this.#fanout.begin(signal);
-    const sending = withRfc64CatalogExchangeV1(
+    const sending = withCatalogExchange(
       () => this.#fanout.sendAll(session, announcement, remotePeers),
     ).finally(session.end);
     this.#announces.add(sending);
@@ -454,7 +454,7 @@ export class Rfc64CatalogHeadDeliveryV1 {
         };
         try {
           if (head !== undefined) {
-            await this.#runFanout(() => withRfc64CatalogExchangeV1(
+            await this.#runFanout(() => withCatalogExchange(
               () => this.#deliverHead(head, counts, releaseTurn, report),
             ));
           }
