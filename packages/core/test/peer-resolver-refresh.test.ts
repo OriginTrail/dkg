@@ -131,17 +131,37 @@ describe('stale address recovery', () => {
 
   it('bounds a stalled fresh lookup even if the transport ignores cancellation', async () => {
     const { net, resolver } = fixture();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException('Timed out', 'TimeoutError')), ms);
+      return controller.signal;
+    });
     const started = vi.fn();
     net.__findPeerImpl = async (_, opts) => {
       if (opts?.useCache !== false) return [old];
-      started();
+      started(opts.signal);
       return new Promise<string[]>(() => {});
     };
     const error = new Error('unreachable');
     const dial = vi.spyOn(net, 'connectPeer').mockRejectedValue(error);
-    await expect(resolver.connect(peer, { perStepTimeoutMs: 50 })).rejects.toBe(error);
-    expect(started).toHaveBeenCalledOnce();
-    expect(dial).toHaveBeenCalledOnce();
+    vi.useFakeTimers();
+    try {
+      const settled = vi.fn();
+      const result = resolver.connect(peer, { perStepTimeoutMs: 50 }).finally(settled);
+      const failure = expect(result).rejects.toBe(error);
+      await vi.advanceTimersByTimeAsync(49);
+      expect(started).toHaveBeenCalledExactlyOnceWith(expect.any(AbortSignal));
+      const signal = started.mock.calls[0]![0] as AbortSignal;
+      expect(signal.aborted).toBe(false);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(signal.aborted).toBe(true);
+      await failure;
+      expect(dial).toHaveBeenCalledOnce();
+    } finally {
+      timeout.mockRestore();
+      vi.useRealTimers();
+    }
   }, 2_000);
 
   it('filters the implicit configured relay and carries dial history into the fresh attempt', async () => {
@@ -258,9 +278,9 @@ describe('stale address recovery', () => {
       peerStore: { merge: vi.fn(async () => undefined) },
       dial: async (target: { toString(): string }) => {
         const address = target.toString();
+        calls.push(address);
         if (address === peer) throw Object.assign(new Error('no addresses'), { name: 'NoValidAddressesError' });
         if (relays.some(r => r.addresses[0] === address)) return; // successful relay preconnection
-        calls.push(address);
         if (address === moved) return;
         if (address !== old) vi.advanceTimersByTime(50);
         throw offline;
@@ -281,7 +301,8 @@ describe('stale address recovery', () => {
       if (publicFirst) await expect(connection).rejects.toBe(offline);
       else await expect(connection).resolves.toEqual({ status: 'connected', resolvedAddresses: [moved] });
       expect(lookups).toEqual([peer]);
-      expect(calls).toEqual(publicFirst ? [old] : [...circuits.slice(0, 4), moved]);
+      const relayWalk = relays.slice(0, 4).flatMap((relay, i) => [relay.addresses[0], circuits[i]]);
+      expect(calls).toEqual(publicFirst ? [old, peer] : [...relayWalk, peer, moved]);
     } finally { vi.useRealTimers(); }
   });
 

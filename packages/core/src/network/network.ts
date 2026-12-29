@@ -52,9 +52,8 @@ export interface FindPeerOptions {
 }
 
 export interface PeerDialHistory {
-  has(address: Address): boolean;
+  canRefresh(address: Address): boolean;
   reserve(address: Address): void;
-  isReserved(address: Address): boolean;
   add(address: Address): void;
   fresh(routes: readonly Address[]): Address[];
 }
@@ -69,12 +68,15 @@ export class DialHistory implements PeerDialHistory {
   // A fallback slot belongs to the first walk even if its budget ran out
   // before the slot was dialed. Keep this distinct from attempted routes.
   reserve(address: Address): void { this.reserved.add(this.key(address)); }
-  isReserved(address: Address): boolean { return this.reserved.has(this.key(address)); }
+  canRefresh(address: Address): boolean {
+    const key = this.key(address);
+    return !!key && !this.tried.has(key) && !this.reserved.has(key);
+  }
   fresh(routes: readonly Address[]): Address[] {
-    const seen = new Set([...this.tried, ...this.reserved]);
+    const seen = new Set<Address>();
     return routes.filter(address => {
       const key = this.key(address);
-      if (!key || seen.has(key)) return false;
+      if (seen.has(key) || !this.canRefresh(address)) return false;
       seen.add(key);
       return true;
     });
@@ -93,7 +95,7 @@ export interface PeerConnectOpts {
   candidateTimeoutMs?: number;
   /** Optional diagnostic sink for the transport's candidate walk. */
   log?: (message: string) => void;
-  /** Recovery already tried the cached peer-ID route before resolution. */
+  /** @deprecated Use fallback: 'relays' if recovery already tried the cached peer ID. */
   skipIdentityFallback?: boolean;
   /** Explicitly try resolved, terminal target-bound private direct routes. */
   allowResolvedPrivateDirect?: boolean;

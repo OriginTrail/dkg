@@ -583,15 +583,15 @@ export class PeerResolver {
     if (signal?.aborted) throw new DOMException('Peer connection aborted', 'AbortError');
     if (!network) throw new Error('Network transport does not implement the peer-connection capability');
     const dialContext = history ?? new DialHistory();
-    const dial = async (routes: Address[], refresh: boolean): Promise<PeerConnectionOutcome> => {
+    const dial = async (routes: Address[], fallback: PeerConnectOpts['fallback']): Promise<PeerConnectionOutcome> => {
       await network.connectPeer(peerId, routes, {
         signal, candidateTimeoutMs: opts.candidateTimeoutMs, log: opts.log, dialContext,
-        ...transportOptions, ...(refresh ? { fallback: 'none' as const } : {}),
+        allowResolvedPrivateDirect: transportOptions.allowResolvedPrivateDirect, fallback,
       });
       return { status: 'connected', resolvedAddresses: routes };
     };
     try {
-      return await dial(addresses, false);
+      return await dial(addresses, transportOptions.fallback ?? 'all');
     } catch (error) {
       if (signal?.aborted) throw error;
       // Transports can also report implicit attempts (configured relays).
@@ -599,7 +599,7 @@ export class PeerResolver {
       const fresh = await this.freshRoutes(peerId, dialContext, opts, signal);
       signal?.throwIfAborted();
       if (fresh.length) {
-        try { return await dial(fresh, true); }
+        try { return await dial(fresh, 'none'); }
         catch (retry) {
           // Filtered or already-tried routes do not replace the original
           // transport error, including an honest empty-resolution outcome.

@@ -390,7 +390,7 @@ export async function connectLibp2pPeer(
     throwIfAborted(options.signal);
     // A fresh peer lookup must not restart the configured-relay walk.
     // A short hint timeout is not a full attempt at the resolver's budget.
-    if (fallbackPolicy === 'none' && (context?.has(candidate.address) || context?.isReserved(candidate.address))) continue;
+    if (fallbackPolicy === 'none' && context && !context.canRefresh(candidate.address)) continue;
     const relayFallback = index >= relayFallbackFrom;
     if (relayFallback && relayFallbackBudgetMs <= 0) break;
     context?.add(candidate.address);

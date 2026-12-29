@@ -413,7 +413,7 @@ describe('connectLibp2pPeer', () => {
 
     await connectLibp2pPeer(host, TARGET, [], {
       configuredRelayTargets: CONFIGURED_RELAYS.slice(0, 2),
-      skipIdentityFallback: true,
+      fallback: 'relays',
       log,
     });
 
@@ -443,7 +443,7 @@ describe('connectLibp2pPeer', () => {
 
     await expect(connectLibp2pPeer(host, TARGET, [], {
       configuredRelayTargets: CONFIGURED_RELAYS.slice(0, 2),
-      skipIdentityFallback: true,
+      fallback: 'relays',
       log,
     })).rejects.toBe(failures.get(CIRCUIT_B));
     expect(host.peerStore.merge).not.toHaveBeenCalled();
@@ -474,7 +474,7 @@ describe('connectLibp2pPeer', () => {
 
     await connectLibp2pPeer(host, TARGET, [], {
       configuredRelayTargets: SEVEN_CONFIGURED_RELAYS,
-      skipIdentityFallback: true,
+      fallback: 'relays',
     });
 
     expect(calls).toEqual(SEVEN_CONFIGURED_RELAYS.flatMap(
@@ -510,7 +510,7 @@ describe('connectLibp2pPeer', () => {
       const outcome = connectLibp2pPeer(host, TARGET, [], {
         configuredRelayTargets: SEVEN_CONFIGURED_RELAYS,
         candidateTimeoutMs: 50,
-        skipIdentityFallback: true,
+        fallback: 'relays',
       }).then(() => 'connected', (error: unknown) => { endedAt = Date.now(); return error; });
       await vi.advanceTimersByTimeAsync(1_000);
 
@@ -548,7 +548,7 @@ describe('connectLibp2pPeer', () => {
       const outcome = connectLibp2pPeer(host, TARGET, [], {
         configuredRelayTargets: SEVEN_CONFIGURED_RELAYS,
         candidateTimeoutMs: 50,
-        skipIdentityFallback: true,
+        fallback: 'relays',
       }).then(() => 'connected', (error: unknown) => error);
       await vi.advanceTimersByTimeAsync(1_000);
 
@@ -582,7 +582,7 @@ describe('connectLibp2pPeer', () => {
       const outcome = connectLibp2pPeer(host, TARGET, [resolved], {
         configuredRelayTargets: CONFIGURED_RELAYS,
         candidateTimeoutMs: 50,
-        skipIdentityFallback: true,
+        fallback: 'relays',
       }).then(() => 'connected', (error: unknown) => error);
       await vi.advanceTimersByTimeAsync(1_000);
 
@@ -628,7 +628,7 @@ describe('connectLibp2pPeer', () => {
       peerStore: { merge: vi.fn(async () => undefined) },
     };
     await expect(connectLibp2pPeer(host, TARGET, [], {
-      skipIdentityFallback: true,
+      fallback: 'relays',
     })).rejects.toMatchObject({ code: 'PEER_CONNECTION_UNRESOLVED' });
     expect(host.dial).not.toHaveBeenCalled();
   });
@@ -643,7 +643,7 @@ describe('connectLibp2pPeer', () => {
         peerStore: { merge: vi.fn(async () => undefined) },
       };
       const history = new Libp2pDialHistory(TARGET);
-      const options = { dialContext: history, configuredRelayTargets: relays, candidateTimeoutMs: 50, skipIdentityFallback: true };
+      const options = { dialContext: history, configuredRelayTargets: relays, candidateTimeoutMs: 50, fallback: 'relays' as const };
       await expect(connectLibp2pPeer(host, TARGET, [], options)).rejects.toThrow();
       expect(host.dial).toHaveBeenCalledTimes(4);
       await expect(connectLibp2pPeer(host, TARGET, ['/ip4/192.168.1.20/tcp/9091'], { dialContext: options.dialContext, configuredRelayTargets: options.configuredRelayTargets, fallback: 'none' }))
@@ -653,8 +653,8 @@ describe('connectLibp2pPeer', () => {
       const untried = circuitThrough(relays[4]!);
       await expect(connectLibp2pPeer(host, TARGET, [untried, TARGETLESS_DIRECT], {
         ...options, fallback: 'none', dialContext: {
-          add: route => history.add(route), has: route => history.has(route),
-          reserve: route => history.reserve(route), isReserved: route => history.isReserved(route),
+          add: route => history.add(route), canRefresh: route => history.canRefresh(route),
+          reserve: route => history.reserve(route),
           fresh: routes => history.fresh(routes),
         },
       })).rejects.toThrow();
@@ -670,7 +670,7 @@ describe('connectLibp2pPeer', () => {
       dial: vi.fn(async () => { throw new Error('relay offline'); }),
       peerStore: { merge: vi.fn(async () => undefined) },
     };
-    const options = { dialContext: new Libp2pDialHistory(TARGET), configuredRelayTargets: [CONFIGURED_RELAYS[0]!], skipIdentityFallback: true };
+    const options = { dialContext: new Libp2pDialHistory(TARGET), configuredRelayTargets: [CONFIGURED_RELAYS[0]!], fallback: 'relays' as const };
     await expect(connectLibp2pPeer(host, TARGET, [], options)).rejects.toThrow('relay offline');
     const calls = host.dial.mock.calls.length;
     expect(calls).toBeGreaterThan(0);
@@ -691,7 +691,7 @@ describe('connectLibp2pPeer', () => {
     };
 
     await connectLibp2pPeer(host, TARGET, [privateRoute], {
-      skipIdentityFallback: true,
+      fallback: 'relays',
       allowResolvedPrivateDirect: true,
       configuredRelayTargets: [CONFIGURED_RELAYS[0]!],
     });
@@ -711,7 +711,7 @@ describe('connectLibp2pPeer', () => {
     };
 
     await connectLibp2pPeer(host, TARGET, [privateRoute], {
-      skipIdentityFallback: true,
+      fallback: 'relays',
       allowResolvedPrivateDirect: true,
       configuredRelayTargets: [CONFIGURED_RELAYS[0]!],
     });
@@ -726,7 +726,7 @@ describe('connectLibp2pPeer', () => {
       peerStore: { merge: vi.fn(async () => undefined) },
     };
     await expect(connectLibp2pPeer(host, TARGET, [privateRoute], {
-      skipIdentityFallback: true,
+      fallback: 'relays',
     })).rejects.toMatchObject({ code: 'PEER_CONNECTION_UNRESOLVED' });
     expect(host.dial).not.toHaveBeenCalled();
 
@@ -751,7 +751,7 @@ describe('connectLibp2pPeer', () => {
       `/ip6/::/tcp/9091/p2p/${TARGET}`,
     ]) {
       await expect(connectLibp2pPeer(host, TARGET, [route], {
-        skipIdentityFallback: true,
+        fallback: 'relays',
         allowResolvedPrivateDirect: true,
       })).rejects.toMatchObject({ code: 'PEER_CONNECTION_UNRESOLVED' });
     }
