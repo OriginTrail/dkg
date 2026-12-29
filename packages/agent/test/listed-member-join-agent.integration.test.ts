@@ -18,7 +18,7 @@ import {
 } from '../src/requester-join-state-record.js';
 import {
   always, connect, eventually, intentsOf, isApproved, joinMessagesOf, joinState, messengerOf, privateGraph, received,
-  share, sharedChain, shareKeyWith, sleep, startAutomatic, startNode, stopNodesAfterEach, unconditionally,
+  share, sharedChain, shareKeyWith, sleep, startAutomatic, startNode, stopNodesAfterEach, storedJoinState, unconditionally,
 } from './_helpers/listed-member-nodes.js';
 import { nextRequestOf } from './_helpers/graph-lock-watch.js';
 
@@ -172,9 +172,11 @@ describe('the agent\'s side of a listed member\'s join', () => {
   }, 60_000);
 
   // The names and values that 10.2.5 stores, spelled out: these rows outlive an update of the node.
-  it.each(['pending', 'rejected'] as const)('goes by a %s request that an earlier version stored', async (status) => {
+  it.each([
+    ['pending', 'its name'], ['rejected', 'its name'], ['pending', 'the hash of its name, with capitals'], ['rejected', 'the hash of its name, with capitals'],
+  ] as const)('goes by a %s request that an earlier version stored for the graph by %s', async (status, by) => {
     const { agent, address } = await startNode('Member', sharedChain());
-    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    const graph = by === 'its name' ? `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign` : `0x${'AB'.repeat(32)}`;
     const generation = `0x${'a'.repeat(64)}`;
     const digest = createHash('sha256').update(`${graph}\u0000${address.toLowerCase()}`).digest('hex');
     const store = Reflect.get(agent, 'store') as { insert(quads: unknown[]): Promise<void> };
@@ -184,6 +186,8 @@ describe('the agent\'s side of a listed member\'s join', () => {
     ));
     expect(await joinState(agent, graph, address))
       .toEqual({ status, requestGeneration: generation, curatorPeerId: 'curator', origin: 'manual' });
+    agent.requesterJoinStateCache().clear();
+    expect(await agent.readRequesterJoinRequestSummaries(graph)).toEqual([{ agentAddress: address, status, agentChosenByUser: true }]);
     if (status === 'rejected') {
       expect(await startAutomatic(agent, graph, address, `0x${'b'.repeat(64)}`, 'curator'))
         .toEqual({ kind: 'decided', status });
@@ -191,7 +195,26 @@ describe('the agent\'s side of a listed member\'s join', () => {
       // Nothing is subscribed: only the approval of a request the user sent holds then.
       expect(await agent.decideRequesterJoinRequest(graph, address, generation, 'approved', 'curator'))
         .toMatchObject({ kind: 'approved', subscription: { syncMode: 'always-on' } });
+      expect(await storedJoinState(agent, graph, address)).toMatchObject({ status: 'approved' });
     }
+    await agent.clearRequesterJoinRequestState(graph, address);
+    expect(await storedJoinState(agent, graph, address)).toBeNull();
+  }, 60_000);
+
+  it('has one request of an agent for a graph, however the hash of its name is written', async () => {
+    const { agent, address } = await startNode('Member', sharedChain());
+    const [capitals, hash] = [`0x${'AB'.repeat(32)}`, `0x${'ab'.repeat(32)}`];
+    const generation = `0x${'a'.repeat(64)}`;
+    await agent.setRequesterJoinRequestPending(capitals, address, generation, 'curator');
+    expect(await storedJoinState(agent, hash, address)).toMatchObject({ status: 'pending', requestGeneration: generation });
+    agent.requesterJoinStateCache().clear();
+    expect(await agent.readRequesterJoinRequestSummaries(hash)).toMatchObject([{ agentAddress: address, status: 'pending' }]);
+    expect(await agent.decideRequesterJoinRequest(hash, address, generation, 'approved', 'curator')).toMatchObject({ kind: 'approved' });
+    expect(await storedJoinState(agent, capitals, address)).toMatchObject({ status: 'approved' });
+    // Two names that differ in that are two graphs.
+    const wallet = ethers.Wallet.createRandom().address.toLowerCase();
+    await agent.setRequesterJoinRequestPending(`${wallet}/Notes`, address, generation, 'curator');
+    expect(await storedJoinState(agent, `${wallet}/notes`, address)).toBeNull();
   }, 60_000);
 
   it('stores who sent a request and who chose its agent, also when the node sends it again', async () => {

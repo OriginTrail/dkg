@@ -122,15 +122,24 @@ export const REQUESTER_JOIN_ALL_GRAPHS = 'urn:dkg:local:requester-join-state:all
 /** In place of that id when the user has never cleared them. */
 export const NEVER_CLEARED = 'never';
 
+const NAME_HASH_RE = /^0x[0-9a-f]{64}$/i;
+const joinStateKeyAsGiven = (contextGraphId: string, agentAddress: string) => `${contextGraphId}\u0000${agentAddress.toLowerCase()}`;
+const joinStateSubject = (key: string) => `urn:dkg:local:requester-join-state:${createHash('sha256').update(key).digest('hex')}`;
+
+/** Of one agent for one graph. The hash of a graph's name is the same id with capitals, as it is for `contextGraphWireId`. */
 export function requesterJoinStateKey(contextGraphId: string, agentAddress: string): string {
-  return `${contextGraphId}\u0000${agentAddress.toLowerCase()}`;
+  return joinStateKeyAsGiven(NAME_HASH_RE.test(contextGraphId) ? contextGraphId.toLowerCase() : contextGraphId, agentAddress);
 }
 
 export function requesterJoinStateSubject(contextGraphId: string, agentAddress: string): string {
-  const digest = createHash('sha256')
-    .update(requesterJoinStateKey(contextGraphId, agentAddress))
-    .digest('hex');
-  return `urn:dkg:local:requester-join-state:${digest}`;
+  return joinStateSubject(requesterJoinStateKey(contextGraphId, agentAddress));
+}
+
+/** That one first, and then where an earlier version has it for a hash with capitals. Only the same spelling finds that. */
+export function requesterJoinStateSubjects(contextGraphId: string, agentAddress: string): string[] {
+  return [...new Set([
+    requesterJoinStateSubject(contextGraphId, agentAddress), joinStateSubject(joinStateKeyAsGiven(contextGraphId, agentAddress)),
+  ])];
 }
 
 /**

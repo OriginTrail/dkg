@@ -474,21 +474,23 @@ describe('managing a subscription made by name hash', () => {
     const both = (...reads: Array<ReturnType<typeof own>>) => async (asked: string) => (await Promise.all(reads.map((read) => read(asked)))).flat();
     /** A hash doesn't tell which other agents have asked by the name. */
     const isName = key === CURATED;
-    it.each<[string, NameHashAgentOptions, { leaves: boolean; asks: boolean; operator?: true }]>([
+    /** The hash of the graph, by which an agent can have asked too. */
+    const hash = nameHashAgent().wireIdOfGraph(key);
+    it.each<[string, NameHashAgentOptions, { leaves: boolean; asks: boolean; operator?: true; onRecord?: number }]>([
       ['the node operator', { authority: denied }, { leaves: true, asks: false, operator: true }],
       ['an agent that subscribe would admit', {}, { leaves: true, asks: true }],
-      ['the only agent with a request, which is pending', { authority: denied, requests: own('pending', key) }, { leaves: isName, asks: !isName }],
-      ['the only agent with a request, which is approved', { authority: denied, requests: own('approved', key) }, { leaves: isName, asks: !isName }],
-      ['the only agent with a request, which it made by the hash', { authority: denied, requests: own('pending', `hash of ${key}`) }, { leaves: isName, asks: !isName }],
-      ['the only agent whose request was not rejected', { authority: denied, requests: both(own('pending', key), another('rejected', key)) }, { leaves: isName, asks: !isName }],
-      ['one of two agents with a request', { authority: denied, requests: both(own('pending', key), another('pending', key)) }, { leaves: false, asks: true }],
-      ['one of two agents with a request, the other by the hash', { authority: denied, requests: both(own('pending', key), another('pending', `hash of ${key}`)) }, { leaves: false, asks: true }],
-      ['one of two agents with a request, a member', { requests: both(own('approved', key), another('pending', key)) }, { leaves: true, asks: true }],
-      ['an agent whose request was rejected', { authority: denied, requests: own('rejected', key) }, { leaves: false, asks: true }],
+      ['the only agent with a request, which is pending', { authority: denied, requests: own('pending', key) }, { leaves: isName, asks: !isName, onRecord: 1 }],
+      ['the only agent with a request, which is approved', { authority: denied, requests: own('approved', key) }, { leaves: isName, asks: !isName, onRecord: 1 }],
+      ['the only agent with a request, which it made by the hash', { authority: denied, requests: own('pending', hash) }, { leaves: isName, asks: !isName, onRecord: 1 }],
+      ['the only agent whose request was not rejected', { authority: denied, requests: both(own('pending', key), another('rejected', key)) }, { leaves: isName, asks: !isName, onRecord: 2 }],
+      ['one of two agents with a request', { authority: denied, requests: both(own('pending', key), another('pending', key)) }, { leaves: false, asks: true, onRecord: 2 }],
+      ['one of two agents with a request, the other by the hash', { authority: denied, requests: both(own('pending', key), another('pending', hash)) }, { leaves: false, asks: true, onRecord: 2 }],
+      ['one of two agents with a request, a member', { requests: both(own('approved', key), another('pending', key)) }, { leaves: true, asks: true, onRecord: 2 }],
+      ['an agent whose request was rejected', { authority: denied, requests: own('rejected', key) }, { leaves: false, asks: true, onRecord: 1 }],
       ['an agent that has nothing to do with it', { authority: denied }, { leaves: false, asks: true }],
       ['an agent whose request cannot be read', { authority: denied, requests: async () => { throw new Error('store'); } }, { leaves: false, asks: true }],
       ['an agent whose admission cannot be read', { authority: async () => { throw new Error('chain'); } }, { leaves: false, asks: true }],
-    ])('by %s stops the subscription, and is the user leaving the graph only when they may', async (_who, options, { leaves, asks, operator }) => {
+    ])('by %s stops the subscription, and is the user leaving the graph only when they may', async (_who, options, { leaves, asks, operator, onRecord }) => {
       const subscriptions = new Map([[key, { subscribed: true, synced: false }]]);
       const agent = {
         ...nameHashAgent({ ...options, subscriptions }),
@@ -496,6 +498,10 @@ describe('managing a subscription made by name hash', () => {
           ? { kind: 'held' as const, onChainId: '33', contextGraphId: NAME_HASH, nameHash: NAME_HASH }
           : { kind: 'as-given' as const }),
       };
+      if (onRecord !== undefined) {
+        const found = await Promise.all([...new Set([key, agent.wireIdOfGraph(key)])].map((asked) => agent.readRequesterJoinRequestSummaries(asked)));
+        expect(found.flat(), 'the requests for this graph').toHaveLength(onRecord);
+      }
       const route = await startRoute(agent, requestAuthentication(
         operator ? { kind: 'nodeOperator' } : { kind: 'agent', agentAddress: OTHER_AGENT_ADDRESS },
       ));

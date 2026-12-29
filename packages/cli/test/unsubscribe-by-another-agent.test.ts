@@ -12,7 +12,7 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('@origintrail-official/dkg-agent', () => import('../../agent/src/index.js'));
 
 import {
-  connect, joinState, privateGraph, queuedWrites, restartNode, savedRows, sharedChain, startNode, stopNodesAfterEach, unconditionally,
+  connect, joinState, privateGraph, queuedWrites, restartNode, savedRows, sharedChain, startAutomatic, startNode, stopNodesAfterEach, unconditionally,
 } from '../../agent/test/_helpers/listed-member-nodes.js';
 import { callContextGraphRoute } from './_helpers/context-graph-route-call.js';
 
@@ -98,7 +98,7 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
     const chain = sharedChain();
     const curator = await startNode('Curator', chain);
     const saved = savedRows();
-    const member = await startNode('Member', chain, saved);
+    let member = await startNode('Member', chain, saved);
     const { contextGraphId, onChainId } = await privateGraph(curator.agent, curator.address, {});
     // The node's user has the graph, and no request for it.
     const hash = member.agent.contextGraphWireId(contextGraphId);
@@ -132,6 +132,36 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
     expect(isSubscribed()).toBe(true);
     await queuedWrites(member.agent);
     expect(saved.subscriptions.get(contextGraphId), 'what the next start goes by').toEqual(stored);
+
+    const hasLeft = async () => (await member.agent.readGraphWish(contextGraphId)).hasLeft({});
+    expect(await hasLeft()).toBe(true);
+    member = await restartNode(member, chain, saved);
+    expect(await hasLeft(), 'only the store tells that now').toBe(true);
+    expect(saved.subscriptions.get(contextGraphId)).toEqual(stored);
+  }, 60_000);
+
+  it('by the name of the graph leaves the request alone that another agent made by the hash of it, with capitals', async () => {
+    const chain = sharedChain();
+    const curator = await startNode('Curator', chain);
+    const saved = savedRows();
+    let member = await startNode('Member', chain, saved);
+    const { contextGraphId } = await privateGraph(curator.agent, curator.address, {});
+    const capitals = `0x${member.agent.contextGraphWireId(contextGraphId).slice(2).toUpperCase()}`;
+    const curatorPeer = curator.agent.peerId;
+    const generation = `0x${'1'.repeat(64)}`;
+    // The user asked, and the node has sent that again.
+    await member.agent.setRequesterJoinRequestPending(capitals, member.address, generation, curatorPeer);
+    expect(await startAutomatic(member.agent, capitals, member.address, generation, curatorPeer)).toMatchObject({ kind: 'started' });
+    expect(await joinState(member.agent, capitals, member.address)).toMatchObject({ status: 'pending', origin: 'manual-retry' });
+    const { agentAddress: caller } = await member.agent.registerAgent('stranger', { framework: 'test' });
+    await member.agent.forwardJoinRequest(contextGraphId, await member.agent.signJoinRequest(contextGraphId, caller), 'stranger', NOBODY).catch(() => undefined);
+    expect(await joinState(member.agent, contextGraphId, caller)).toMatchObject({ status: 'pending' });
+
+    expect(await callContextGraphRoute(member.agent, 'unsubscribe', { contextGraphId }, { by: caller as `0x${string}` }))
+      .toMatchObject({ status: 200, body: { unsubscribed: contextGraphId, subscribed: false } });
+
+    member = await restartNode(member, chain, saved);
+    expect(await member.agent.decideRequesterJoinRequest(capitals, member.address, generation, 'approved', curatorPeer)).toMatchObject({ kind: 'approved' });
   }, 60_000);
 
   it('is reported as done only once it is stored, and can be repeated after a write that failed', async () => {

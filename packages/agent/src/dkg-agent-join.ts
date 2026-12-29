@@ -251,7 +251,7 @@ import {
 } from './curator-dial-address.js';
 import {
   isJoinRequestGeneration, requesterJoinRequestSummary, requesterJoinStateFromRow, requesterJoinStateKey, requesterJoinStateQuery,
-  requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH, curatorBindingOfRequest,
+  requesterJoinStateRows, requesterJoinStateSubject, requesterJoinStateSubjects, REQUESTER_JOIN_STATE_GRAPH, curatorBindingOfRequest,
   type RequesterJoinRequestState, type RequesterJoinRequestStatus, type RequesterJoinRequestSummary,
 } from './requester-join-state-record.js';
 import {
@@ -1153,11 +1153,11 @@ export class JoinRequestMethods extends DKGAgentBase {
     const cached = this.requesterJoinStateCache().get(key);
     if (cached) return cached;
 
-    const subject = requesterJoinStateSubject(contextGraphId, agentAddress);
-    const result = await this.store.query(requesterJoinStateQuery([subject]), options);
-    const state = result.type === 'bindings' && result.bindings[0] !== undefined
-      ? requesterJoinStateFromRow(result.bindings[0])
-      : null;
+    const subjects = requesterJoinStateSubjects(contextGraphId, agentAddress);
+    const result = await this.store.query(requesterJoinStateQuery(subjects), options);
+    const rows = result.type === 'bindings' ? result.bindings : [];
+    const row = subjects.flatMap((subject) => rows.filter(({ request }) => request === subject))[0];
+    const state = row === undefined ? null : requesterJoinStateFromRow(row);
     if (state === null) return null;
     this.requesterJoinStateCache().set(key, state);
     return state;
@@ -1177,7 +1177,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     const cache = this.requesterJoinStateCache();
     const cached = (agentAddress: string) => cache.get(requesterJoinStateKey(contextGraphId, agentAddress));
     const unread = agentAddresses.filter((agentAddress) => cached(agentAddress) === undefined)
-      .map((agentAddress) => requesterJoinStateSubject(contextGraphId, agentAddress));
+      .flatMap((agentAddress) => requesterJoinStateSubjects(contextGraphId, agentAddress));
     const stored = new Map<string, RequesterJoinRequestState | null>();
     for (let start = 0; start < unread.length; start += REQUESTER_JOIN_STATE_READ_BATCH) {
       const result = await this.store.query(
@@ -1187,7 +1187,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       for (const row of result.bindings) stored.set(row['request'] ?? '', requesterJoinStateFromRow(row));
     }
     return agentAddresses.flatMap((agentAddress) => {
-      const state = cached(agentAddress) ?? stored.get(requesterJoinStateSubject(contextGraphId, agentAddress));
+      const state = cached(agentAddress) ?? requesterJoinStateSubjects(contextGraphId, agentAddress).map((subject) => stored.get(subject)).find(Boolean);
       if (!state) return [];
       return [requesterJoinRequestSummary(agentAddress, state)];
     });
@@ -1283,10 +1283,9 @@ export class JoinRequestMethods extends DKGAgentBase {
     const key = requesterJoinStateKey(contextGraphId, agentAddress);
     const cache = this.requesterJoinStateCache();
     try {
-      await deleteByPatternWithoutCount(this.store, {
-        graph: REQUESTER_JOIN_STATE_GRAPH,
-        subject: requesterJoinStateSubject(contextGraphId, agentAddress),
-      });
+      for (const subject of requesterJoinStateSubjects(contextGraphId, agentAddress)) {
+        await deleteByPatternWithoutCount(this.store, { graph: REQUESTER_JOIN_STATE_GRAPH, subject });
+      }
       await this.store.flush?.();
       cache.delete(key);
     } catch (error) {
