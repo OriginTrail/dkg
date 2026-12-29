@@ -45,6 +45,24 @@ export class ListsBesideOpenPublishV1 {
     return [...this.#left.values()].some((left) => left.head === head);
   }
 
+  /**
+   * Runs a round for a list, and calls `tell` when it changed shared copies: also when it failed but took the other
+   * assets of the list, and when it brought what a list still missed.
+   */
+  async tellingOfChanges<T extends { readonly appliedHeadStatus: string; readonly activatedTripleCount: number }>(
+    head: string, tell: () => void, round: () => Promise<T>,
+  ): Promise<T> {
+    const wasIncomplete = this.isIncomplete(head);
+    try {
+      const taken = await round();
+      if ((taken.appliedHeadStatus === 'applied' || wasIncomplete) && taken.activatedTripleCount > 0) tell();
+      return taken;
+    } catch (error) {
+      if (!wasIncomplete && this.isIncomplete(head)) tell();
+      throw error;
+    }
+  }
+
   /** `rows` of the list before, with the ended ones that it has left. */
   withLeftRows(scopeDigest: string, rows: readonly Row[]): readonly Row[] {
     const ended = this.#left.get(scopeDigest)?.ended.filter(({ kaId }) => !rows.some((row) => row.kaId === kaId)) ?? [];

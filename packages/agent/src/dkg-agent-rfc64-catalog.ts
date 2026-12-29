@@ -5110,21 +5110,11 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
             trustedCatalogScope,
             deployment,
             signal,
-          ) => {
             // Tells the dashboard. The list's own regular pass keeps the graph complete, so this asks for no extra pulls.
-            const tellOfChange = () => this.eventBus.emit(DKGEvent.MEMORY_GRAPH_CHANGED, { contextGraphId: trustedCatalogScope.contextGraphId, layers: ['swm'], activity: false });
-            const wasIncomplete = openPublishes.isIncomplete(announcement.catalogHeadObjectDigest);
-            const evidence = await nativeReceiver.synchronizeBoundedPublicRootCatalog(
-              remotePeerId,
-              announcement,
-              trustedCatalogScope,
-              deployment,
-              signal,
-            ).catch((error: unknown) => {
-              // The round has failed, but it took the other assets of the list.
-              if (!wasIncomplete && openPublishes.isIncomplete(announcement.catalogHeadObjectDigest)) tellOfChange();
-              throw error;
-            });
+          ) => openPublishes.tellingOfChanges(announcement.catalogHeadObjectDigest, () => this.eventBus.emit(DKGEvent.MEMORY_GRAPH_CHANGED, {
+            contextGraphId: trustedCatalogScope.contextGraphId, layers: ['swm'], activity: false,
+          }), async () => {
+            const evidence = await nativeReceiver.synchronizeBoundedPublicRootCatalog(remotePeerId, announcement, trustedCatalogScope, deployment, signal);
             const current = snapshotRfc64CatalogSynchronizationEvidenceV1(evidence);
             const previous = this.rfc64PublicCatalogSynchronizationEvidenceV1.get(
               evidence.catalogHeadDigest,
@@ -5136,9 +5126,8 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
               evidence.catalogHeadDigest,
               observed,
             );
-            if ((evidence.appliedHeadStatus === 'applied' || wasIncomplete) && evidence.activatedTripleCount > 0) tellOfChange();
             return evidence;
-          };
+          });
         const nativeReceiverClient: Rfc64BoundedPublicRootCatalogNativeReceiverClientV1 =
           Object.freeze({
             synchronizeBoundedPublicRootCatalog,
