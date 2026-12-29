@@ -89,6 +89,10 @@ export interface RecentSharedMemoryPullRuntime {
   close(): Promise<void>;
 }
 
+type RecentSharedMemoryPullSwitches = Pick<
+  DKGAgentConfig, 'nodeRole' | 'syncOnConnectEnabled' | 'durableSyncEnabled' | 'syncSharedMemoryOnConnect'
+>;
+
 /**
  * On for Edges whose sync of shared memory is on: sync on connect, durable
  * sync and shared memory on connect. The periodic peer reconciler is not one
@@ -99,7 +103,7 @@ export interface RecentSharedMemoryPullRuntime {
  * hosts, so they do not run it.
  * Env DKG_RECENT_SHARED_MEMORY_PULL_ENABLED=0 turns it off.
  */
-export function recentSharedMemoryPullsEnabled(config: DKGAgentConfig): boolean {
+export function recentSharedMemoryPullsEnabled(config: RecentSharedMemoryPullSwitches): boolean {
   return (config.nodeRole ?? 'edge') === 'edge'
     && syncOnConnectEnabled(config)
     && durableSyncEnabled(config)
@@ -118,7 +122,7 @@ function errorMessage(error: unknown): string {
  * Returns null when it does not run.
  */
 export function startRecentSharedMemoryPullsIfEnabled(
-  config: DKGAgentConfig, agent: RecentSharedMemoryPullAgent, signal?: AbortSignal,
+  config: RecentSharedMemoryPullSwitches, agent: RecentSharedMemoryPullAgent, signal?: AbortSignal,
 ): RecentSharedMemoryPullRuntime | null {
   if (!recentSharedMemoryPullsEnabled(config)) return null;
   return startRecentSharedMemoryPulls(agent, { signal });

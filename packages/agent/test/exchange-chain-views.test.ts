@@ -14,7 +14,7 @@ import { packKnowledgeAssetIdFromIdentity } from '../src/ka-identity.js';
 import { createUalOnlyExactAssetSelection } from '../src/sync/exact-assets.js';
 import { createExchangeChainViews, EXCHANGE_CHAIN_VIEWS_MAX_AGE_MS } from '../src/sync/requester/exchange-chain-views.js';
 import { exactAssetFetchSessionPolicy } from '../src/sync/requester/exact-durable-fetch.js';
-import { materializeVerifiedGraphScopedAsset, type VerifiedGraphScopedAsset } from '../src/sync/requester/graph-scoped-materialization.js';
+import { materializeVerifiedGraphScopedAsset, recoverVerifiedGraphScopedAsset, type VerifiedGraphScopedAsset } from '../src/sync/requester/graph-scoped-materialization.js';
 import { forgetVmRecoverySize } from '../src/vm-recovery-size-memory.js';
 
 const DKG = 'http://dkg.io/ontology/';
@@ -134,9 +134,9 @@ describe('chain views shared by the assets of one exchange', () => {
   it('never replaces a newer version the node got meanwhile with an older one that matches the shared views', async () => {
     const node = chainWith(2);
     const store = new OxigraphStore();
-    const write = async (asset: VerifiedGraphScopedAsset) => materializeVerifiedGraphScopedAsset({
-      store, asset: (await node.authority.authenticate(asset, deadline())).asset, keepHeldCopy: true,
-    });
+    const write = async (asset: VerifiedGraphScopedAsset) => (await recoverVerifiedGraphScopedAsset({
+      store, asset: (await node.authority.authenticate(asset, deadline())).asset,
+    })).outcome;
     const values = async () => {
       const found = await store.query(`SELECT ?value WHERE { GRAPH <${assetOf(2).assertionGraph}> { ?s <urn:value> ?value } }`);
       return found.type === 'bindings' ? found.bindings.map(({ value }) => value) : [];

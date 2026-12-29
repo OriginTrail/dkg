@@ -69,7 +69,8 @@ function runner(peers: string[], slices: Record<string, Slice[]>, store = new Me
     isPrivateContextGraph: async () => false,
     orderPeerIds: (peerIds) => [...peerIds],
     isSyncCapable: async () => true,
-    executeSlice: async (peerId, recovery) => {
+    executeSlice: async (peerId, recovery, admission) => {
+      admission.startWork();
       recoveryInputs.push(recovery);
       const { meta: continuation, boundary } = recovery;
       seedVerifiedDurableBoundary(store, dataKey(peerId), boundary);
