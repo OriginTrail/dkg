@@ -80,7 +80,7 @@ function spend(budgetIndex: number, count: number, each: bigint, from: number, t
     const issuedAt = from + Math.floor((i * (to - from)) / count);
     node.calls.push({
       callId: `${budgetIndex}-${node.calls.length}`, epoch, subscriptionId: id, budgetIndex, seller: '1', keyId: 'k',
-      request: { issuedAt, maxValueWei: each.toString() }, signature: '0x', state: 'open',
+      request: { nonce: String(node.calls.length), issuedAt, maxValueWei: each.toString() }, signature: '0x', state: 'open',
     } as unknown as HeldReceipt);
   }
 }
@@ -150,6 +150,25 @@ describe('automatic top-ups', () => {
     await buyerWith().tick();
     expect(send).toHaveBeenCalledTimes(1);
     expect(alerts).toEqual([]);
+  });
+
+  it('adds nothing for refused calls under one nonce, which cost no more than one of them', async () => {
+    const buyer = buyerWith();
+    await store.writePlan(parsePlan(planWire()));
+    await buyer.tick();
+    const now = await at(18 * DAY);
+    const { startsAt } = await chain.getEpochTimes();
+    // Three calls of up to 30 TRAC, spread over the epoch so far.
+    spend(0, 3, 30n * TRAC, startsAt, now);
+    const send = vi.spyOn(chain, 'topUpFromWallet');
+    const apart = node.calls;
+    node.calls = apart.map((c) => ({ ...c, problem: 'BadRequest', request: { ...c.request, nonce: '0' } }));
+    await buyer.tick();
+    expect(send).not.toHaveBeenCalled();
+    // Each under a nonce of its own, they hold 90 of the budget's 95, and it is topped up.
+    node.calls = apart;
+    await buyer.tick();
+    expect(send).toHaveBeenCalledTimes(1);
   });
 
   it('counts a call that landed once, whether or not the gateway has seen it land', async () => {

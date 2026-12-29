@@ -10,7 +10,7 @@
  *   count. A seller whose quote has no `large` is sent `serve`'s sizes alone.
  * - **On a protocol of their own.** `serve-large` is answered only by a seller that takes large calls, so an older node
  *   is never sent one. `serve` stays as it is.
- * - **Asked for first.** A signed call counts at its most value until its epoch ends, whatever comes back. So the buyer
+ * - **Asked for first.** A signed call counts at its most value until its nonce lands, whatever comes back. So the buyer
  *   first asks, in a quote, whether the seller takes this call now: a question signed by the session key as text, which
  *   no contract takes for a request. It names its purpose, the chain, the seller, the peer that asks, the subscription,
  *   the service, the call's size, messages and most units, the time, and `call: none`. The seller answers `ready`, true
@@ -55,8 +55,8 @@ export const LARGE_CALLS = Object.freeze({
 });
 
 /**
- * The most a setting may state as a model's context, in tokens. A large call holds its most units until it lands or its
- * epoch ends, about twice what a call of `serve`'s size may; a longer context would hold more.
+ * The most a setting may state as a model's context, in tokens. A large call holds its most units until its nonce lands
+ * or its epoch ends, about twice what a call of `serve`'s size may; a longer context would hold more.
  */
 export const MAX_CONTEXT_TOKENS = 1_048_576;
 
