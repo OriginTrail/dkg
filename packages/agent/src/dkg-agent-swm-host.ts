@@ -654,10 +654,8 @@ type VmReconcileExecution = {
   refusedReads?: VmReconcileRefusedSliceReads;
   /** Lets the chain index answer for the count. Without it the chain is asked. */
   liveCounts?: VmReconcileLiveCounts;
-  /** An operator asks: assets that wait for their next round are tried too. */
-  everyAsset?: boolean;
-  /** A new asset is due: nothing older is fetched along with it. */
-  newAssetsOnly?: boolean;
+  /** An operator's pass also tries assets that wait for their next round, and one for a new asset fetches nothing older. */
+  source?: VmReconcileSource;
 };
 
 type VmReconcileOrdinalOptions = {
@@ -4399,7 +4397,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
               identityCursor: target.cursor,
               persistWatermark: (_lcg, watermark) => { pendingWatermark = watermark; },
               observePassTimings: (timings) => { engineTimings = timings; },
-              refusedReads, everyAsset: source === 'manual', newAssetsOnly: source === 'new-asset',
+              refusedReads, source,
               liveCounts: this.vmReconcileScheduling?.liveCounts,
             },
           ),
@@ -4526,7 +4524,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         // The scan can stand past new assets that are due, also when their timer asked for this very pass.
         // A pass for them follows, and goes on as long as it can ask somebody.
         if ((source !== 'new-asset' || result.recoveryAttempted === true)
-          && this.vmReconcileRotationPolicy.newAssets.isDue(localCgId)) goOn('new-asset');
+          && this.vmReconcileRotationPolicy.newAssets.isDue({ localCgId, onChainCgId: target.onChainCgId.toString() })) goOn('new-asset');
       }
       if (isTargetCurrent() && target.kind === 'subscription' && source !== 'new-asset') {
         // A mixed slice can lack a short retry while still missing a read.
@@ -5024,8 +5022,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
     return {
       getKCCount: passHead.getKCCount,
       getHeadBlock: passHead.getHeadBlock,
-      restingOrdinals: (lcg, ocg) => execution?.everyAsset ? this.vmReconcileRotationPolicy.startAgain(lcg)
-        : execution?.newAssetsOnly ? this.vmReconcileRotationPolicy.restingForNewAssets(lcg, ocg)
+      restingOrdinals: (lcg, ocg) => execution?.source === 'manual' ? this.vmReconcileRotationPolicy.startAgain(lcg)
+        : execution?.source === 'new-asset' ? this.vmReconcileRotationPolicy.restingForNewAssets(lcg, ocg)
         : this.vmReconcileRotationPolicy.resting(lcg, ocg, connectedPeerIds(this.node), this.vmReconcileObservedCandidatePeerIds(lcg)),
       reconcileOrdinal: async (lcg, ocg, ordinal, headBlock, context) => {
         return this.reconcileChainOrdinal(lcg, ocg, ordinal, passHead.forOrdinals(headBlock), {
