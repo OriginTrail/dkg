@@ -70,9 +70,9 @@ describe('the queued publishes that are not finished', () => {
     expect(`${job.status} ${'failure' in job && job.failure ? job.failure.code : ''}`.trim()).toContain(state);
 
     const expected = unfinished ? ['the-share'] : [];
-    expect(await readUnfinishedPublishShares(store, 'test')).toEqual(expected);
-    expect(await readUnfinishedPublishShares(store, 'test', ['the-share', 'another-share'])).toEqual(expected);
-    expect(await readUnfinishedPublishShares(store, 'test', ['another-share'])).toEqual([]);
+    expect(await readUnfinishedPublishShares(store)).toEqual(expected);
+    expect(await readUnfinishedPublishShares(store, ['the-share', 'another-share'])).toEqual(expected);
+    expect(await readUnfinishedPublishShares(store, ['another-share'])).toEqual([]);
     // The rule for one asset by its name gives the same answer.
     expect(await remainsOfShare(store, {
       contextGraphId: request.contextGraphId, name: request.name, agentAddress: request.agentAddress, kaUal: request.kaUal!, sharedMemoryGraph: 'urn:none',
@@ -86,7 +86,7 @@ describe('the queued publishes that are not finished', () => {
     await goTo(queue, id, 'validated');
     await queue.update(id, 'finalized', { finalization: { mode: 'local' } });
 
-    expect(await readUnfinishedPublishShares(store, 'test')).toEqual([]);
+    expect(await readUnfinishedPublishShares(store)).toEqual([]);
     expect(await store.query(`ASK { GRAPH <${DEFAULT_CONTROL_GRAPH_URI}> { <${jobSubject(id)}> <${CONTROL_FAILURE_CODE}> ?code } }`))
       .toEqual({ type: 'boolean', value: false });
   });
@@ -99,10 +99,10 @@ describe('the queued publishes that are not finished', () => {
       await queue.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({ name, shareOperationId }));
     }
 
-    expect((await readUnfinishedPublishShares(store, 'test')).sort()).toEqual([odd, 'plain'].sort());
-    expect(await readUnfinishedPublishShares(store, 'test', [odd])).toEqual([odd]);
+    expect((await readUnfinishedPublishShares(store)).sort()).toEqual([odd, 'plain'].sort());
+    expect(await readUnfinishedPublishShares(store, [odd])).toEqual([odd]);
     const query = vi.spyOn(store, 'query');
-    expect(await readUnfinishedPublishShares(store, 'test', [])).toEqual([]);
+    expect(await readUnfinishedPublishShares(store, [])).toEqual([]);
     expect(query).not.toHaveBeenCalled();
   });
 });

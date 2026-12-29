@@ -31,7 +31,7 @@ export interface OpenPublishes {
 
 /** All of this node. Rejects when one of the two cannot be read. */
 export async function readOpenPublishes(store: TripleStore): Promise<OpenPublishes> {
-  const shareOperationIds = await readUnfinishedPublishShares(store, 'agent.openPublishes.jobs');
+  const shareOperationIds = await readUnfinishedPublishShares(store);
   const unsettled = await store.query(
     `SELECT DISTINCT ?ual WHERE { GRAPH <${UNCONFIRMED_PUBLISHES_GRAPH}> { ?tx <${UNCONFIRMED_PUBLISH_UAL}> ?ual } }`,
     { source: 'agent.openPublishes.transactions' },

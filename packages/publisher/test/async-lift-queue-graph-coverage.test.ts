@@ -25,7 +25,7 @@ import {
   auditPublisherCalls,
   type RecordedStoreCall,
 } from './_helpers/queue-boundary-oracle.js';
-import { runPublisherPagingScenario, runPublisherRetentionScenario, runPublisherWorkload, type PublisherStack } from './_helpers/publisher-queue-scenarios.js';
+import { runPublisherPagingScenario, runPublisherRetentionScenario, runPublisherWorkload, runUnfinishedSharesScenario, type PublisherStack } from './_helpers/publisher-queue-scenarios.js';
 
 const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
 const PACKAGES = join(REPO_ROOT, 'packages');
@@ -233,6 +233,13 @@ const QUEUE_FILES: Readonly<Record<string, QueueFile>> = {
     storeCalls: [],
     note: 'reads the publish jobs of one asset through the selectors, under the label and in the lane of the caller',
   },
+  'packages/publisher/src/unfinished-publishes.ts': {
+    role: 'sites',
+    labels: [L('unfinishedShares')],
+    storeCalls: ['query'],
+    note: 'the shares that queued publishes still need, in the lane of the caller. The two patterns it gives out become part of the questions of the clean-up '
+      + 'of shared memory, under the labels there',
+  },
   'packages/cli/src/daemon/chain-reset-wipe.ts': {
     role: 'wipe',
     labels: [],
@@ -320,7 +327,7 @@ describe('publisher queue graph references (observed)', () => {
       // The paging scenario is separate from the workload the AC2 lane trace compares with the base SHA, which has no page read.
       for (const run of [
         await runPublisherWorkload(stack), await runPublisherPagingScenario(stack),
-        await runPublisherRetentionScenario(stack, { mode: 'delete' }),
+        await runPublisherRetentionScenario(stack, { mode: 'delete' }), await runUnfinishedSharesScenario(stack),
       ]) {
         expect(auditPublisherCalls(run.calls, { pathOn: true }).violations).toEqual([]);
         calls.push(...run.calls);

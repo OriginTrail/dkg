@@ -271,7 +271,9 @@ describe('an expired share that a publish needs', () => {
     expect(left.type === 'bindings' ? left.bindings.length : -1).toBe(inUse);
   }, 30_000);
 
-  it.each(['jobs', 'transactions', 'expiredShares'])('removes nothing while the open publishes cannot be read (%s)', async (part) => {
+  it.each([
+    'publisher.asyncLift.unfinishedShares', 'agent.openPublishes.transactions', 'agent.openPublishes.expiredShares',
+  ])('removes nothing while the open publishes cannot be read (%s)', async (source) => {
     const store = await open();
     const asset = await share(store, 10);
     const before = await rowsOf(store, asset);
@@ -281,7 +283,7 @@ describe('an expired share that a publish needs', () => {
     const query = store.query.bind(store);
     let busy = true;
     store.query = async (sparql, options) => {
-      if (busy && options?.source === `agent.openPublishes.${part}`) throw new Error('the store is busy');
+      if (busy && options?.source === source) throw new Error('the store is busy');
       return query(sparql, options);
     };
 
@@ -303,8 +305,8 @@ describe('an expired share that a publish needs', () => {
 
     await expect(host(store).run()).resolves.toBe(0);
 
-    expect(asked.filter(source => /^agent\.(swmCleanup|openPublishes)\./.test(source)))
-      .toEqual(['agent.openPublishes.jobs', 'agent.openPublishes.transactions', 'agent.swmCleanup.expiredOperations']);
+    expect(asked.filter(source => /^(agent\.(swmCleanup|openPublishes)|publisher\.asyncLift)\./.test(source)))
+      .toEqual(['publisher.asyncLift.unfinishedShares', 'agent.openPublishes.transactions', 'agent.swmCleanup.expiredOperations']);
   });
 
   it('keeps an expired share without a record of its own that a queued publish names', async () => {
