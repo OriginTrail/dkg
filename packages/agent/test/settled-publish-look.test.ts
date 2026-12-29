@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
-import { expect, it, vi } from 'vitest';
-import { noteState, type ReleasedState } from '../src/internal/settled-publish-look.js';
+import { describe, expect, it, vi } from 'vitest';
+import { askAndNote, dropNotes, noteMined, noteState, watchOpen, type ConfirmedOnlyError, type ReleasedState, type Settlement } from '../src/internal/settled-publish-look.js';
 import { keepTransaction, openKeyOf, readRecords, type UnconfirmedPublish } from '../src/late-publish-store.js';
 
 const record = { txHash: '0xaa', signedAtMs: 1, request: { kaUal: 'did:dkg:mock:31337/0x1111111111111111111111111111111111111111/1', name: 'asset' } } as UnconfirmedPublish;
@@ -24,6 +24,16 @@ it.each<[before: ReleasedState | undefined, now: ReleasedState | undefined, isRe
   await store.close();
 });
 
+it('a transaction that cannot be stored again is still kept, and the timer has to look', async () => {
+  const store = new OxigraphStore();
+  vi.spyOn(store, 'insert').mockRejectedValueOnce(new Error('the disk is full'));
+  const runtime = { released: new Map([[key, 'forgettable' as const]]), storeIsEmpty: true };
+  await expect(noteState(store, runtime, record, 'retry')).rejects.toThrow('the disk is full');
+  expect(await readRecords(store)).toEqual([record]);
+  expect(runtime.storeIsEmpty).toBe(false);
+  await store.close();
+});
+
 it('a transaction that is still in the store is there once', async () => {
   const store = new OxigraphStore();
   await keepTransaction(store, record);
@@ -32,10 +42,103 @@ it('a transaction that is still in the store is there once', async () => {
   await store.close();
 });
 
-it('a transaction that is not over after all is kept in memory when the store does not take it', async () => {
-  const store = new OxigraphStore();
-  vi.spyOn(store, 'insert').mockRejectedValueOnce(new Error('the store is busy'));
-  await noteState(store, { released: new Map([[key, 'forgettable' as const]]), storeIsEmpty: true }, record, undefined);
-  expect(await readRecords(store)).toEqual([record]);
-  await store.close();
+describe('two questions about a transaction at the same time', () => {
+  const gone: Settlement = { state: 'gone', left: 'forgettable' };
+  const pending: Settlement = { state: 'pending', retryAtMs: 0 };
+  const confirmed: Settlement = { state: 'confirmed-only', error: new Error('its content is not here') as ConfirmedOnlyError };
+  const other = { ...record, txHash: '0xbb' };
+
+  function setUp() {
+    const store = new OxigraphStore();
+    const runtime = { released: new Map<string, ReleasedState>(), storeIsEmpty: false };
+    /** A question whose answers come when the test says so. */
+    const question = (about = record) => {
+      const waiting: { resolve: (answer: Settlement) => void; reject: (error: Error) => void }[] = [];
+      const ask = vi.fn(() => new Promise<Settlement>((resolve, reject) => { waiting.push({ resolve, reject }); }));
+      const result = askAndNote(store, runtime, about, ask);
+      result.catch(() => {}); // Each test looks at it itself.
+      return { ask, result, answer: (answer: Settlement) => waiting.at(-1)!.resolve(answer), fail: (error: Error) => waiting.at(-1)!.reject(error) };
+    };
+    return { store, runtime, question };
+  }
+
+  it.each<[string, Settlement | 'mined', again: Settlement, ReleasedState | undefined]>([
+    ['pending', pending, pending, 'retry'], ['pending, and awaited by new content', { state: 'pending', retryAtMs: Infinity }, pending, 'retry'],
+    ['confirmed', confirmed, confirmed, undefined], ['mined', 'mined', pending, 'retry'],
+    ['pending, and it is gone now', pending, gone, 'forgettable'],
+  ])('asks again when "gone" comes after another one has found it %s', async (_what, found, again, state) => {
+    const { store, runtime, question } = setUp();
+    const older = question();
+    if (found === 'mined') await noteMined(store, runtime, record);
+    else {
+      const newer = question();
+      newer.answer(found);
+      await newer.result;
+    }
+    older.answer(gone);
+    await vi.waitFor(() => expect(older.ask).toHaveBeenCalledTimes(2));
+    expect(runtime.released.get(key)).not.toBe('forgettable');
+    older.answer(again);
+    expect(await older.result).toEqual({ answer: again, state });
+    expect(runtime.released.get(key)).toBe(state);
+    expect(older.ask).toHaveBeenCalledTimes(2);
+    await store.close();
+  });
+
+  it('takes "gone" at once when the other one was over before, has failed, says the same or is about another transaction', async () => {
+    const { store, runtime, question } = setUp();
+    const before = question();
+    before.answer(pending);
+    await before.result;
+
+    const last = question();
+    const [failed, same, another] = [question(), question(), question(other)];
+    failed.fail(new Error('the chain is not reachable'));
+    await expect(failed.result).rejects.toThrow('the chain is not reachable');
+    same.answer({ state: 'gone', left: 'retry' });
+    another.answer(pending);
+    await Promise.all([same.result, another.result]);
+    last.answer(gone);
+    expect(await last.result).toEqual({ answer: gone, state: 'forgettable' });
+    expect(last.ask).toHaveBeenCalledOnce();
+    expect(runtime.released).toEqual(new Map([[key, 'forgettable'], [openKeyOf(other), 'retry']]));
+    await store.close();
+  });
+
+  it('asks again also when one that says "gone" has ended before another one finds it open', async () => {
+    const { store, question } = setUp();
+    const [older, same] = [question(), question()];
+    same.answer(gone);
+    await same.result;
+    const newer = question();
+    newer.answer(pending);
+    await newer.result;
+    older.answer(gone);
+    await vi.waitFor(() => expect(older.ask).toHaveBeenCalledTimes(2));
+    older.answer(pending);
+    expect((await older.result).state).toBe('retry');
+    await store.close();
+  });
+
+  it('no longer counts "gone" when its note was dropped meanwhile, and counts it for one that is still kept', async () => {
+    const { store, runtime } = setUp();
+    const [stillCounts, ofOther] = [watchOpen(runtime, record), watchOpen(runtime, other)];
+    dropNotes(runtime, new Set([key]));
+    expect([stillCounts(), ofOther()]).toEqual([true, false]);
+    await store.close();
+  });
+
+  it('notes an open one also after "gone", and stores it anew', async () => {
+    const { store, question } = setUp();
+    const [oldest, older, newer] = [question(), question(), question()];
+    newer.answer(gone);
+    await newer.result;
+    for (const late of [older, oldest]) {
+      late.answer(pending);
+      expect(await late.result).toEqual({ answer: pending, state: 'retry' });
+      expect(late.ask).toHaveBeenCalledOnce();
+    }
+    expect(await readRecords(store)).toEqual([record]);
+    await store.close();
+  });
 });

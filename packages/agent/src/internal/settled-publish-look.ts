@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+import type { OnChainPublishResult } from '@origintrail-official/dkg-chain';
 import type { DKGAgent } from '../dkg-agent.js';
-import { forgetRecord, keepTransaction, keepTransactionInMemory, openKeyOf, type UnconfirmedPublish } from '../late-publish-store.js';
+import { forgetRecord, keepAnew, openKeyOf, type UnconfirmedPublish } from '../late-publish-store.js';
 
 /** What is left to do about a kept transaction that new content no longer waits for. One that it waits for has no such state. */
 export type ReleasedState =
@@ -16,25 +17,128 @@ export type ReleasedState =
 /** Nothing of the transaction can be recorded any more: it only waits to be forgotten. */
 export const isOver = (state: ReleasedState | undefined): boolean => state === 'forgettable' || state === 'replaced';
 
+/** What became of a kept transaction. */
+export type Settlement =
+  | { readonly state: 'recorded'; readonly publish: OnChainPublishResult }
+  | { readonly state: 'pending'; readonly retryAtMs: number }
+  | { readonly state: 'confirmed-only'; readonly error: ConfirmedOnlyError }
+  /** Confirmed, but the chain has a newer version, which this node does not hold yet: this one is never recorded. */
+  | { readonly state: 'overtaken'; readonly newestRoot: string; readonly error: Error }
+  /** Nothing to wait for: never mined, or a newer version has replaced this one. */
+  | { readonly state: 'gone'; readonly left: ReleasedState };
+
+/** The transaction is confirmed, and its content is not recorded as published yet. */
+export type ConfirmedOnlyError = Error & { readonly confirmedOnly: true };
+
+/** The chain has the transaction, and what was asked or done after that has failed. */
+export type FailedOnceMined = { readonly state: 'failed'; readonly error: unknown };
+
+type Runtime = { readonly released: Map<string, ReleasedState>; storeIsEmpty: boolean };
+
+/** By {@link openKeyOf}: another object each time that someone finds the transaction open. */
+const lastOpenByRuntime = new WeakMap<Runtime, Map<string, object>>();
+function lastOpenOf(runtime: Runtime): Map<string, object> {
+  const lastOpen = lastOpenByRuntime.get(runtime) ?? new Map<string, object>();
+  lastOpenByRuntime.set(runtime, lastOpen);
+  return lastOpen;
+}
+
+/** The chain has the transaction, or a node still waits to mine it. */
+const markOpen = (runtime: Runtime, record: UnconfirmedPublish): void => { lastOpenOf(runtime).set(openKeyOf(record), {}); };
+
+/**
+ * To be called before the chain is asked about a transaction. An answer that it is gone counts for as long as the result
+ * says so: until someone else has found it open. That can be the newer answer, also when it was there first.
+ */
+export function watchOpen(runtime: Runtime, record: UnconfirmedPublish): () => boolean {
+  const lastOpen = lastOpenOf(runtime);
+  const key = openKeyOf(record);
+  const before = lastOpen.get(key) ?? {};
+  lastOpen.set(key, before); // So that one which is dropped meanwhile differs too.
+  return () => lastOpen.get(key) === before;
+}
+
+/** What is left to do about the transaction, if new content no longer waits for it. */
+function leftOf(settlement: Settlement | FailedOnceMined): ReleasedState | undefined {
+  switch (settlement.state) {
+    case 'gone': return settlement.left;
+    case 'pending': return settlement.retryAtMs <= Date.now() ? 'retry' : undefined;
+    case 'recorded': case 'confirmed-only': case 'overtaken': case 'failed': return undefined;
+    default: return settlement satisfies never;
+  }
+}
+
+/** How many questions about each kept transaction wait for their answer, by {@link openKeyOf}. */
+const askedByRuntime = new WeakMap<Runtime, Map<string, number>>();
+
+/** Whether an answer about the transaction is still to come. It can find one open that counts as over by now. */
+export const isAsked = (runtime: Runtime, record: UnconfirmedPublish): boolean => askedByRuntime.get(runtime)?.has(openKeyOf(record)) ?? false;
+
+/** Do `ask`, a question to the chain about the transaction and what is noted of its answer: until it ends, {@link isAsked} is true. */
+export async function whileAsked<T>(runtime: Runtime, record: UnconfirmedPublish, ask: () => Promise<T>): Promise<T> {
+  const asked = askedByRuntime.get(runtime) ?? new Map<string, number>();
+  askedByRuntime.set(runtime, asked);
+  const key = openKeyOf(record);
+  asked.set(key, (asked.get(key) ?? 0) + 1);
+  try {
+    return await ask();
+  } finally {
+    const others = asked.get(key)! - 1;
+    if (others > 0) asked.set(key, others);
+    else asked.delete(key);
+  }
+}
+
+/**
+ * Ask what became of a kept transaction, and note what is left to do about it. The timer and whoever replaces the
+ * content can ask at the same time, and the older answer can come last. So when "gone" no longer counts
+ * ({@link watchOpen}), the chain is asked again. An open one always counts.
+ */
+export async function askAndNote<Answer extends Settlement | FailedOnceMined>(
+  store: DKGAgent['store'], runtime: Runtime, record: UnconfirmedPublish, ask: () => Promise<Answer>,
+): Promise<{ readonly answer: Answer; readonly state: ReleasedState | undefined }> {
+  for (;;) {
+    const stillCounts = watchOpen(runtime, record);
+    const answer = await ask();
+    if (answer.state === 'gone' && !stillCounts()) continue;
+    if (answer.state !== 'gone') markOpen(runtime, record);
+    const state = leftOf(answer);
+    await noteState(store, runtime, record, state, answer.state === 'recorded');
+    return { answer, state };
+  }
+}
+
+/** The transaction is mined, and new content no longer waits for it. Its clean-up may have deleted it. */
+export function noteMined(store: DKGAgent['store'], runtime: Runtime, record: UnconfirmedPublish): Promise<void> {
+  markOpen(runtime, record);
+  return noteState(store, runtime, record, 'retry');
+}
+
+/** Only the transactions with these keys are kept: drop the notes about others, except that one was over, see {@link noteState}. */
+export function dropNotes(runtime: Runtime, kept: ReadonlySet<string>): void {
+  for (const [key, state] of runtime.released) if (!kept.has(key) && !isOver(state)) runtime.released.delete(key);
+  const lastOpen = lastOpenOf(runtime);
+  for (const key of lastOpen.keys()) if (!kept.has(key)) lastOpen.delete(key);
+}
+
 /**
  * What the last answer of the chain means for a kept transaction; no `state` when new content waits for it. One that is
- * not over after all is kept anew, because its clean-up can be deleting it: this comes after that. In memory when the
- * store does not take it. Not when the asset is recorded with it.
+ * not over after all is kept anew, because its clean-up can be deleting it: this comes after that. Not when the asset is
+ * recorded with it.
  *
  * Whoever has read the record can hear that long after it is deleted. So that one was over stays noted until the next
  * start: one short entry for each transaction that failed or was replaced.
  */
 export async function noteState(
-  store: DKGAgent['store'], runtime: { readonly released: Map<string, ReleasedState>; storeIsEmpty: boolean },
-  record: UnconfirmedPublish, state: ReleasedState | undefined, isRecorded = false,
+  store: DKGAgent['store'], runtime: Runtime, record: UnconfirmedPublish, state: ReleasedState | undefined, isRecorded = false,
 ): Promise<void> {
   const key = openKeyOf(record);
   const wasOver = isOver(runtime.released.get(key));
   if (state === undefined) runtime.released.delete(key);
   else runtime.released.set(key, state);
   if (!wasOver || isOver(state) || isRecorded) return;
-  await keepTransaction(store, record).catch(() => keepTransactionInMemory(store, record));
-  runtime.storeIsEmpty = false;
+  runtime.storeIsEmpty = false; // First: when the store fails, the timer has to come back to it.
+  await keepAnew(store, record);
 }
 
 /**

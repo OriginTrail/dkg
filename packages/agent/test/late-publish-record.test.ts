@@ -748,3 +748,52 @@ describe('a first publish whose transaction is mined after the wait for it ended
     });
   });
 });
+
+describe('a publish transaction that an earlier release has kept', () => {
+  const late = latePublishFixture();
+
+  it('is recorded and forgotten after the update of the node', async () => {
+    // What release 10.2.7 has written, field by field. It must not come from the code that writes these records now.
+    const kept = {
+      txHash: '0xabababababababababababababababababababababababababababababababab', signedAtMs: 1798580100495,
+      request: {
+        contextGraphId: 'late', name: 'asset', agentAddress: '0x17c5185167401eD00cF5F5b2fc97D9BBfDb7D025',
+        shareOperationId: 'my985jep-wnurj3', catalogObligationRequired: false, roots: [], contentScopeVersion: 2,
+        kaUal: 'did:dkg:mock:31337/0x17c5185167401ed00cf5f5b2fc97d9bbfdb7d025/0', assertionVersion: '1',
+        publicTripleCount: 1,
+        privateMerkleRoot: '0xb7d2411c73e119cffba70a7b9e826e0caaf99a7019d235f40469f480c6612ff1',
+        privateTripleCount: 1, accessPolicy: 'public',
+        seal: {
+          merkleRoot: '0x68400fe01a2112cb27b7b91c1245ecd88f13a438366ae846b476dfc03855261d',
+          authorAddress: '0x17c5185167401eD00cF5F5b2fc97D9BBfDb7D025',
+          signature: {
+            r: '0x5d428329bf6a3d6d776033cab06eb3ec2d3bbd83cb686910eb07d0800b65ad80',
+            vs: '0x7c4113aed39c0f0d46808bcbcb905086b329baac191de70f09dd710e160f285d',
+          },
+          schemeVersion: 1,
+          reservedKaId: '10751432225718015287121902759675273838245973881466961449695858025722133086208',
+        },
+        sealChainId: '31337', sealKav10Address: '0x1111111111111111111111111111111111111111',
+        sealFinalizedAtIso: '2026-12-29T21:35:00.475Z',
+        sealMerkleRoot: '0x68400fe01a2112cb27b7b91c1245ecd88f13a438366ae846b476dfc03855261d',
+        wmCurrentAssertion: '68400fe01a2112cb27b7b91c1245ecd88f13a438366ae846b476dfc03855261d',
+        swmCurrentAssertion: '68400fe01a2112cb27b7b91c1245ecd88f13a438366ae846b476dfc03855261d', kaNumber: '0',
+        reservedUal: 'did:dkg:mock:31337/0x17c5185167401ed00cf5f5b2fc97d9bbfdb7d025/0',
+        intentKey: 'sha256:1366a867fd66d85f8f5f8e730adfc055cd2ec7a474becdcc8980e41b66a8f913',
+      },
+    };
+    const { sealed } = await late.sharedAsset();
+    expect(sealed).toMatchObject({ kaUal: kept.request.kaUal, merkleRoot: ethers.getBytes(kept.request.sealMerkleRoot) });
+    const row = { graph: 'urn:dkg:local:unconfirmed-publishes', subject: `urn:dkg:local:unconfirmed-publishes:${kept.txHash}` };
+    await late.store.insert([
+      { ...row, predicate: 'urn:dkg:local:unconfirmed-publishes:ual', object: `"${kept.request.kaUal}"` },
+      { ...row, predicate: 'urn:dkg:local:unconfirmed-publishes:record', object: `"${Buffer.from(JSON.stringify(kept)).toString('base64url')}"` },
+    ]);
+
+    const updated = await late.startNode();
+    late.chain.confirm(sealed);
+    await timerTurn(updated.agent);
+    await late.expectRecorded(updated, sealed);
+    expect(await late.store.query(`SELECT ?s WHERE { GRAPH <${row.graph}> { ?s ?p ?o } }`)).toMatchObject({ bindings: [] });
+  });
+});

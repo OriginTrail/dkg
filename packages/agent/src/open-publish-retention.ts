@@ -30,8 +30,13 @@ export interface OpenPublishes {
   readonly assets: readonly string[];
 }
 
-/** All of this node, without the assets of which `hasOnlyEndedPublishes` tells that their transactions are over. Rejects when one of the two cannot be read. */
-export async function readOpenPublishes(store: TripleStore, hasOnlyEndedPublishes: (kaUal: string) => Promise<boolean>): Promise<OpenPublishes> {
+/**
+ * All of this node, without the assets of which `hasOnlyEndedPublishes` tells that their transactions are over. When it
+ * cannot tell, that asset keeps its shares, and `warn` gets one line for all of them. Rejects when one of the two lists cannot be read.
+ */
+export async function readOpenPublishes(
+  store: TripleStore, hasOnlyEndedPublishes: (kaUal: string) => Promise<boolean>, warn: (message: string) => void,
+): Promise<OpenPublishes> {
   const shareOperationIds = await readUnfinishedPublishShares(store);
   const unsettled = await store.query(
     `SELECT DISTINCT ?ual WHERE { GRAPH <${UNCONFIRMED_PUBLISHES_GRAPH}> { ?tx <${UNCONFIRMED_PUBLISH_UAL}> ?ual } }`,
@@ -39,9 +44,17 @@ export async function readOpenPublishes(store: TripleStore, hasOnlyEndedPublishe
   );
   if (unsettled.type !== 'bindings') throw new Error('The transactions that are not settled cannot be read');
   const assets: string[] = [];
+  const failed: string[] = [];
   for (const row of unsettled.bindings) {
     const kaUal = stripLiteral(row['ual']!);
-    if (!await hasOnlyEndedPublishes(kaUal)) assets.push(kaUal);
+    const isEnded = await hasOnlyEndedPublishes(kaUal).catch((error: unknown) => {
+      failed.push(`${kaUal}: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    });
+    if (!isEnded) assets.push(kaUal);
+  }
+  if (failed.length > 0) {
+    warn(`SWM cleanup keeps the expired shares of ${failed.length} asset(s) whose publish transactions cannot be read, first of ${failed[0]}`);
   }
   return { shareOperationIds, assets };
 }

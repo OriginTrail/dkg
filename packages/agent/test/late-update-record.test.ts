@@ -465,7 +465,7 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
       const secrets = new PrivateContentStore(store, new GraphManager(store));
       const [own] = await secrets.getKnowledgeAssetPrivateTriples(contextGraphId, scope);
       await secrets.replaceKnowledgeAssetPrivateTriples(contextGraphId, scope, [{ ...own!, object: '"of another draft"' }]);
-      const isOpen = () => isPublishOpen(node.agent, second.kaUal, () => {}, (_about, ask) => ask(new AbortController().signal));
+      const isOpen = () => isPublishOpen(node.agent, second.kaUal, () => {}, async (_about, ask) => (await ask(new AbortController().signal))()!);
       expect(await isOpen()).toBe(false);
       chain.mine(second);
       const receipt = chain.receipts.get(hashOf(1))!;

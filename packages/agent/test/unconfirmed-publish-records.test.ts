@@ -1,10 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { expect, it, vi } from 'vitest';
-import { forgetRecord, keepTransaction, keepTransactionInMemory, readRecords, type UnconfirmedPublish } from '../src/late-publish-store.js';
+import { forgetRecord, keepAnew, keepTransaction, keepTransactionInMemory, readAllRecords, readRecords, readRecordsIfAllAreKnown, type UnconfirmedPublish } from '../src/late-publish-store.js';
+import { openLaneStore } from './_helpers/lane-store.js';
 
 const kaUal = 'did:dkg:mock:31337/0x1111111111111111111111111111111111111111/1';
 const sent = (txHash: string, signedAtMs: number) => ({ txHash, signedAtMs, request: { kaUal, name: 'asset' } }) as UnconfirmedPublish;
+
+it.each([['a publish', 'record', { kaUal, name: 'asset' }], ['a direct update', 'direct-record', { kaUal }]])('reads and forgets %s as earlier releases have stored it', async (_what, kind, request) => {
+  const store = new OxigraphStore();
+  const graph = 'urn:dkg:local:unconfirmed-publishes'; // As text: the names in the code can change with the code.
+  const record = { txHash: '0xaa', signedAtMs: 1, request };
+  await store.insert([
+    { graph, subject: `${graph}:0xaa`, predicate: `${graph}:ual`, object: `"${kaUal}"` },
+    { graph, subject: `${graph}:0xaa`, predicate: `${graph}:${kind}`, object: `"${Buffer.from(JSON.stringify(record)).toString('base64url')}"` },
+  ]);
+  expect(await readRecords(store, kaUal)).toEqual([record]);
+  expect(await readAllRecords(store)).toEqual([record]);
+  await forgetRecord(store, record as UnconfirmedPublish);
+  expect(await store.query(`SELECT ?s WHERE { GRAPH <${graph}> { ?s ?p ?o } }`)).toMatchObject({ bindings: [] });
+  await store.close();
+});
 
 it('forgets one transaction of an asset, and not one that was signed again under its hash', async () => {
   const store = new OxigraphStore();
@@ -14,7 +30,7 @@ it('forgets one transaction of an asset, and not one that was signed again under
   await keepTransaction(store, again);
 
   await forgetRecord(store, failed);
-  expect(await readRecords(store, kaUal)).toEqual(expect.arrayContaining([again, other]));
+  expect(await readRecords(store, kaUal)).toEqual([again, other]);
 
   await forgetRecord(store, again);
   expect(await readRecords(store, kaUal)).toEqual([other]);
@@ -83,4 +99,110 @@ it('keeps one that is signed again under the same hash just when the earlier one
   expect(steps).toEqual(['the earlier one is found', 'the earlier one is gone', 'it begins to be stored']);
   expect(await readRecords(store, kaUal)).toEqual([again]);
   await store.close();
+});
+
+it('counts one that has to be kept anew as kept while the store fails, and stores it later', async () => {
+  const store = new OxigraphStore();
+  const [record, other] = [sent('0xaa', 2), sent('0xbb', 1)];
+  await keepTransaction(store, other);
+  const inserts = vi.spyOn(store, 'insert').mockRejectedValue(new Error('the disk is full'));
+  const rows = () => store.countQuads('urn:dkg:local:unconfirmed-publishes');
+  await expect(keepAnew(store, record)).rejects.toThrow('the disk is full');
+  expect(await readRecords(store, kaUal)).toEqual([record, other]);
+  expect(await readRecords(store, 'did:dkg:mock:31337/0x1111111111111111111111111111111111111111/2')).toEqual([]);
+  expect(await readAllRecords(store), 'the store still fails').toEqual([record, other]);
+  expect(await rows()).toBe(2);
+
+  inserts.mockRestore();
+  expect(await readAllRecords(store)).toEqual([record, other]);
+  expect(await rows()).toBe(4);
+  // It is in the store alone now, and forgotten like any other.
+  await store.deleteByPattern({ graph: 'urn:dkg:local:unconfirmed-publishes' });
+  expect(await readRecords(store)).toEqual([]);
+  await store.close();
+});
+
+it('counts one only once that the store still has and does not take again', async () => {
+  const store = new OxigraphStore();
+  const record = sent('0xaa', 1);
+  await keepTransaction(store, record);
+  vi.spyOn(store, 'insert').mockRejectedValueOnce(new Error('the disk is full'));
+  await expect(keepAnew(store, record)).rejects.toThrow('the disk is full');
+  expect(await readRecords(store, kaUal)).toEqual([record]);
+  await forgetRecord(store, record);
+  expect(await readAllRecords(store)).toEqual([]);
+  await store.close();
+});
+
+it('forgets one that the store has never taken', async () => {
+  const store = new OxigraphStore();
+  const record = sent('0xaa', 1);
+  vi.spyOn(store, 'insert').mockRejectedValueOnce(new Error('the disk is full'));
+  await expect(keepAnew(store, record)).rejects.toThrow('the disk is full');
+  await forgetRecord(store, record);
+  expect(await readAllRecords(store)).toEqual([]);
+  await store.close();
+});
+
+it('forgets one signing alone, of each kind that has the same hash', async () => {
+  const { store, close } = await openLaneStore();
+  try {
+    const signed = [
+      sent('0xaa', 3),
+      { ...sent('0xaa', 2), request: { kaUal } } as UnconfirmedPublish,
+      { ...sent('0xaa', 1), request: { kaUal, name: 'asset "é"', recordedFromChain: true } } as UnconfirmedPublish,
+    ];
+    for (const record of signed) await keepTransaction(store, record);
+    expect(await readRecords(store, kaUal)).toEqual(signed);
+    for (const [index, record] of signed.entries()) {
+      await forgetRecord(store, record);
+      expect(await readRecords(store, kaUal)).toEqual(signed.slice(index + 1));
+    }
+    expect(await store.countQuads('urn:dkg:local:unconfirmed-publishes')).toBe(0);
+  } finally {
+    await close();
+  }
+});
+
+it('does not store one again that is forgotten while another is stored', async () => {
+  const store = new OxigraphStore();
+  const [first, second] = [sent('0xaa', 2), sent('0xbb', 1)];
+  const insert = store.insert.bind(store);
+  const inserts = vi.spyOn(store, 'insert').mockRejectedValue(new Error('the disk is full'));
+  for (const record of [first, second]) await expect(keepAnew(store, record)).rejects.toThrow('the disk is full');
+  inserts.mockImplementation(insert).mockImplementationOnce(async (...args) => {
+    await forgetRecord(store, second);
+    return insert(...args);
+  });
+  expect(await readAllRecords(store)).toEqual([first]);
+  await store.close();
+});
+
+it('tells when one of an asset is kept in a form that this version does not know', async () => {
+  const { store, close } = await openLaneStore();
+  const graph = 'urn:dkg:local:unconfirmed-publishes';
+  const rows = (hash: string, kind?: string) => [
+    { graph, subject: `${graph}:${hash}`, predicate: `${graph}:ual`, object: `"${kaUal}"` },
+    ...kind ? [{ graph, subject: `${graph}:${hash}`, predicate: `${graph}:${kind}`, object: '"e30"' }] : [],
+  ];
+  try {
+    expect(await readRecordsIfAllAreKnown(store, kaUal)).toEqual([]);
+    const known = [sent('0xaa', 3), { ...sent('0xaa', 2), request: { kaUal } } as UnconfirmedPublish,
+      { ...sent('0xbb', 1), request: { kaUal, name: 'asset', recordedFromChain: true } } as UnconfirmedPublish];
+    for (const record of known) await keepTransaction(store, record);
+    await keepTransaction(store, { ...sent('0xdd', 4), request: { kaUal: `${kaUal}2`, name: 'other' } } as UnconfirmedPublish);
+    expect(await readRecordsIfAllAreKnown(store, kaUal)).toEqual(known);
+    for (const unknown of [rows('0xcc', 'later-record'), rows('0xaa', 'later-record'), rows('0xcc')]) {
+      await store.insert(unknown);
+      expect(await readRecordsIfAllAreKnown(store, kaUal)).toBeUndefined();
+      expect(await readRecords(store, kaUal)).toEqual(known);
+      await store.delete(unknown.slice(-1));
+      if (unknown[0]!.subject.endsWith('cc')) await store.deleteByPattern({ graph, subject: `${graph}:0xcc` });
+    }
+    expect(await readRecordsIfAllAreKnown(store, kaUal)).toEqual(known);
+    keepTransactionInMemory(store, sent('0xee', 5));
+    expect(await readRecordsIfAllAreKnown(store, kaUal)).toEqual([sent('0xee', 5), ...known]);
+  } finally {
+    await close();
+  }
 });

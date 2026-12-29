@@ -404,8 +404,9 @@ describe('a version that another node publishes while this node waits for its ow
 
     it.each([
       ['a sync', 'confirmed'], ['a sync', 'pending-mempool'], ['new content', 'confirmed'], ['new content', 'pending-mempool'],
+      ['a sync', 'confirmed', 'the store fails then'], ['new content', 'confirmed', 'the store fails then'],
     ] as const)(
-      'keeps the transaction that no node has known for a week, when %s hears of it only after a turn of the timer has found it deleted: %s', async (who, status) => {
+      'keeps the transaction that no node has known for a week, when %s hears of it only after a turn of the timer has found it deleted: %s %s', async (who, status, failure?) => {
         const { sealed, confirmed, ...node } = await letGo('it stays open');
         later(8 * 24 * 60 * MINUTE);
         chain.answers.set(txHash, { status: 'not-found' });
@@ -426,10 +427,19 @@ describe('a version that another node publishes while this node waits for its ow
         await vi.waitFor(async () => expect(await records()).toEqual([]));
         await tenTurns();
         chain.answers.set(txHash, status === 'confirmed' ? confirmed : { status });
+        const insert = store.insert.bind(store);
+        const inserts = vi.spyOn(store, 'insert').mockImplementation(async (quads, ...options) => {
+          if (failure && quads.some(({ graph }) => graph === RECORDS)) throw new Error('the disk is full');
+          return insert(quads, ...options);
+        });
         answer();
         await found;
         await node.agent['workLifetime'].drain();
-        expect(await records()).toHaveLength(1);
+        inserts.mockRestore();
+        expect(await records()).toHaveLength(failure ? 0 : 1);
+        expect(await readRecords(store, sealed.kaUal)).toHaveLength(1);
+        await settleUnconfirmedPublishes(node.agent);
+        expect(await records(), 'the timer has stored it').toHaveLength(1);
 
         chain.answers.set(txHash, confirmed);
         await setPrivatePart('hidden');
@@ -445,7 +455,7 @@ describe('a version that another node publishes while this node waits for its ow
       vi.spyOn(node.agent, 'recordVersionConfirmed').mockResolvedValue(false);
       for (let turn = 0; turn < 10; turn++) await timerTurn(node.agent);
       chain.answers.set(txHash, confirmed);
-      const ask = (signal: AbortSignal) => isPublishOpen(node.agent, sealed.kaUal, vi.fn(), (_, question) => question(signal));
+      const ask = (signal: AbortSignal) => isPublishOpen(node.agent, sealed.kaUal, vi.fn(), async (_, question) => (await question(signal))()!);
       await ask(AbortSignal.abort());
       expect(await hasOpenPublish(node.agent, sealed.kaUal)).toBe(false);
       await ask(new AbortController().signal);
