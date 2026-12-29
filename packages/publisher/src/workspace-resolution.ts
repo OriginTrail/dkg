@@ -28,7 +28,7 @@ import {
 } from './metadata.js';
 import { computePrivateRootV10 as computePrivateRoot } from './merkle.js';
 import { WorkspaceSnapshotIntegrityError } from './workspace-snapshot-error.js';
-import { workspacePublicQuadsDigest, type WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
+import { publicQuadsUnderDigest, workspacePublicQuadsDigest, type WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
 import {
   publisherWorkspaceOperationSemanticsKey,
   selectEquivalentWorkspaceOperation,
@@ -934,10 +934,10 @@ export const storeKnowledgeAssetOperationPublicQuads = snapshotOperation<StoreKn
   const publisherPeerId = params.publisherPeerId?.trim() || 'unknown';
   const timestamp = params.timestamp ?? new Date();
   const normalizedQuads = params.quads.map((quad) => ({ ...quad, graph: '' }));
-  const digest = workspacePublicQuadsDigest(normalizedQuads, params.digestAs);
+  const { digest, quads: rowsOfDigest } = publicQuadsUnderDigest(normalizedQuads, params.digestAs);
   let snapshotGraph: string | undefined;
   if (params.publicSnapshotStore) {
-    await params.publicSnapshotStore.putSnapshot({ digest, quads: normalizedQuads });
+    await params.publicSnapshotStore.putSnapshot({ digest, quads: rowsOfDigest });
   } else {
     snapshotGraph = workspaceKnowledgeAssetOperationSnapshotGraph(
       params.contextGraphId,

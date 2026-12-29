@@ -45,6 +45,7 @@ interface SwmSyncHarnessBaseOptions {
   /** Runs before real graph replacement; throwing models a write failure. */
   /** Runs after the real per-KA lock releases, before the final bulk append. */
   readonly afterKaWriteLock?: () => Promise<void>;
+  readonly logWarn?: (message: string) => void;
   readonly onReplaceGraph?: (graphUri: string, quads: readonly Quad[]) => void;
   /** Whether this node publishes what it stores of an asset. */
   readonly isPublishOpen?: (contextGraphId: string, kaUal: string) => Promise<boolean>;
@@ -151,7 +152,7 @@ export function makeSwmSyncHarness(options: SwmSyncHarnessOptions) {
       setCheckpoint: () => {},
       ensureOwnedMap: () => new Map(),
       logInfo: () => {},
-      logWarn: () => {},
+      logWarn: (_ctx, message) => options.logWarn?.(message),
       logDebug: () => {},
     });
   };

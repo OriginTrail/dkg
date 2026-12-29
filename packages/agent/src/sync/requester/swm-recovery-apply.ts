@@ -614,8 +614,11 @@ export async function applyVerifiedSwmRecoveryPlan(params: Readonly<{
   plan: VerifiedSwmRecoveryApplyPlan;
   ports: VerifiedSwmRecoveryApplyPorts;
   executionBoundary: RecoveryExecutionAdmission;
+  /** Undefined for a share that the store did not take, which the round leaves out. Without it such a failure ends the plan. */
+  unlessRefused?: <T>(descriptor: GraphScopedSwmRecoveryDescriptor, write: () => Promise<T>) => Promise<T | undefined>;
 }>): Promise<VerifiedSwmRecoveryApplyResult> {
   const { plan, ports } = params;
+  const unlessRefused = params.unlessRefused ?? ((_descriptor, write) => write());
   return params.executionBoundary.admitAsyncMutation(async () => {
     await ports.ensureContextGraph(plan.contextGraphId);
 
@@ -634,12 +637,16 @@ export async function applyVerifiedSwmRecoveryPlan(params: Readonly<{
     const writtenKeys = new Set<string>();
     for (const asset of plan.graphAssets) {
       const metadata = asset.descriptor.metadataQuads.filter((row) => verifiedKeys.has(canonicalQuadKey(row)));
-      const applied = await applyVerifiedSwmRecoveryGraphAsset({
+      const applied = await unlessRefused(asset.descriptor, () => applyVerifiedSwmRecoveryGraphAsset({
         contextGraphId: plan.contextGraphId,
         asset,
         ports,
         metadata,
-      });
+      }));
+      if (applied === undefined) {
+        preservedWithholdRows.push(...asset.descriptor.metadataQuads);
+        continue;
+      }
       if (wroteGraphAssetRows(applied)) for (const row of metadata) writtenKeys.add(canonicalQuadKey(row));
       if (applied.leftForPublish) leftGraphs.push(asset.descriptor);
       else if (applied.keptLaterShare || applied.publishedHere) keptGraphs.push(asset.descriptor);
