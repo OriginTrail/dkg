@@ -6,11 +6,12 @@ import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AssertionFinalizeResult } from '../src/assertion-finalize-types.js';
 import type { DKGAgent } from '../src/dkg-agent.js';
-import { isPublishOpen, runQueuedPublish, settleUnconfirmedPublishes } from '../src/late-publish-record.js';
+import { isPublishOpen, runQueuedPublish } from '../src/late-publish-record.js';
 import { NamedKaRecoveryPendingLog } from '../src/named-ka-recovery-pending-log.js';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
 import { createPromotionAgentForTest } from './_helpers/promotion-agent.js';
+import { stopWork, timerTurn as settleUnconfirmedPublishes } from './_helpers/timer-turn.js';
 
 const contextGraphId = 'late-update';
 const name = 'asset';
@@ -83,7 +84,8 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
   let chain: UpdateChain;
   const allocator = makeTestKaNumberAllocator();
   beforeEach(() => { store = new OxigraphStore(); chain = new UpdateChain(); chain.getContextGraphAccessPolicy = async () => withPrivatePart ? 1 : 0; });
-  afterEach(() => { vi.useRealTimers(); return store.close(); });
+  const started: DKGAgent[] = [];
+  afterEach(async () => { await stopWork(started); vi.useRealTimers(); await store.close(); });
   const later = (ms: number) => vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + ms });
 
   /** A node process over the same store. */
@@ -112,6 +114,7 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
         return { kaId: reservedKaId, ual, status: 'confirmed', kaManifest: [] };
       },
     });
+    started.push(agent as DKGAgent);
     return { agent: agent as DKGAgent, publisher,
       publish: () => (agent as DKGAgent).publishFromFinalizedAssertion(contextGraphId, name),
       history: () => agent.assertion.history(contextGraphId, name, { agentAddress: wallet.address }) };
@@ -187,8 +190,13 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
     expect(await node.history()).toMatchObject({ vmCurrentAssertion: bare(node.first) });
     return node;
   }
-  /** The node takes a version over that another node has published. */
-  async function holdFromElsewhere(ual: string, kaId: bigint, version: number, merkleRoot: Uint8Array) {
+  /** The node takes a version over that another node has published, with the public content `label` where that matters. */
+  async function holdFromElsewhere(ual: string, kaId: bigint, version: number, merkleRoot: Uint8Array, label?: string) {
+    if (label !== undefined) {
+      const graph = knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, version));
+      await store.dropGraph(graph);
+      await store.insert([{ graph, subject: 'urn:asset', predicate: 'urn:label', object: `"${label}"` }]);
+    }
     await store.deleteByPattern({ graph: META, subject: ual });
     await store.insert(generateGraphKnowledgeAssetMetadata(
       { ual, contextGraphId, assertionVersion: `${version}`, merkleRoot, publicTripleCount: 1, privateTripleCount: 0, publisherPeerId: 'other',
@@ -661,6 +669,54 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
       expect(await published(node)).toEqual(holds('3', 'third'));
       expect(await records()).toEqual([]);
     });
+
+    if (withPrivatePart) {
+      it.each(['a turn of the timer', 'who replaces the content'])('does not keep %s waiting for its receipt when the node stops, and is recorded once that is here', async (who) => {
+        const { first, second, ...node } = await timedOutDirectUpdate();
+        const lifetime = node.agent['workLifetime'];
+        // The version is here through a sync, but not the private part that this update published with it.
+        chain.mine(second);
+        await holdFromElsewhere(first.kaUal, first.reservedKaId!, 2, second.merkleRoot, 'direct');
+        const scope = createGraphKnowledgeAssetScope(first.kaUal, 2);
+        const secrets = new PrivateContentStore(store, new GraphManager(store));
+        const [own] = await secrets.getKnowledgeAssetPrivateTriples(contextGraphId, scope);
+        await secrets.replaceKnowledgeAssetPrivateTriples(contextGraphId, scope, [{ ...own!, object: '"of another draft"' }]);
+        later(16 * MINUTE);
+        // At first no endpoint can prove what the update wrote, so new content no longer waits for it. Then none answers.
+        const asked = vi.fn();
+        const { promise: noAnswer, reject: end } = Promise.withResolvers<never>();
+        const receipts = vi.spyOn(chain, 'resolveCanonicalFinalizationReceipt').mockResolvedValueOnce({ status: 'rejected' })
+          .mockImplementationOnce((_hash, options) => {
+            asked();
+            options?.signal?.addEventListener('abort', () => end(options.signal!.reason));
+            return noAnswer;
+          });
+        const limit = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(new AbortController().signal); // It would end the wait too.
+        let hasEnded = false;
+        const settled = (who === 'a turn of the timer' ? settleUnconfirmedPublishes(node.agent) : node.agent.settleOpenPublish(first.kaUal))
+          .finally(() => { hasEnded = true; });
+        try {
+          await vi.waitFor(() => expect(asked).toHaveBeenCalledOnce());
+          expect(hasEnded).toBe(false);
+          lifetime.close(new Error('the node stops'));
+          await vi.waitFor(() => expect(hasEnded).toBe(true));
+          expect(await settled).toBe(who === 'a turn of the timer' ? undefined : false);
+        } finally {
+          end(new Error('the test is over'));
+          limit.mockRestore();
+          receipts.mockRestore();
+        }
+        expect(await records()).toHaveLength(1);
+        expect(await node.history()).toMatchObject({ vmCurrentAssertion: bare(first) });
+
+        lifetime.open();
+        await secrets.replaceKnowledgeAssetPrivateTriples(contextGraphId, scope, [own!]);
+        await settleUnconfirmedPublishes(node.agent);
+        expect(await records()).toEqual([]);
+        expect(await published({ first })).toEqual(holds('2', 'direct'));
+        expect(chain.sent).toHaveLength(1);
+      });
+    }
 
     const withAccess = (node: Awaited<ReturnType<typeof timedOutDirectUpdate>>, access: Parameters<typeof directUpdate>[4]) =>
       updateDirectly(node, node.second.reservedKaId, 'direct', secretOf('direct'), access);

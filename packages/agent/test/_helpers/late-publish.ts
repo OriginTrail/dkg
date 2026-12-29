@@ -11,6 +11,7 @@ import { NamedKaRecoveryPendingLog } from '../../src/named-ka-recovery-pending-l
 import { applyPublishedNamedKaVmLifecycle } from '../../src/named-ka-vm-lifecycle.js';
 import { makeTestKaNumberAllocator } from './ka-allocator.js';
 import { createPromotionAgentForTest } from './promotion-agent.js';
+import { stopWork } from './timer-turn.js';
 
 export const contextGraphId = 'late';
 export const name = 'asset';
@@ -60,8 +61,9 @@ export function latePublishFixture() {
   let store: OxigraphStore;
   let chain: PublishChain;
   const allocator = makeTestKaNumberAllocator();
+  const started: DKGAgent[] = [];
   beforeEach(() => { store = new OxigraphStore(); chain = new PublishChain(); });
-  afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); return store.close(); });
+  afterEach(async () => { await stopWork(started); vi.restoreAllMocks(); vi.useRealTimers(); await store.close(); });
   const later = (ms: number) => vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + ms });
 
   /** A node process over the same store. Its publish signs `txHash`, then the wait for the receipt ends. */
@@ -83,9 +85,10 @@ export function latePublishFixture() {
       publishedNamedKaVmLifecycleWriter: (input: Parameters<typeof applyPublishedNamedKaVmLifecycle>[1]) =>
         applyPublishedNamedKaVmLifecycle(store, input),
     });
+    started.push(agent as DKGAgent);
     return { agent: agent as DKGAgent, publisher, send,
-      publish: () => (agent as DKGAgent).publishFromFinalizedAssertion(contextGraphId, name),
-      history: () => agent.assertion.history(contextGraphId, name, { agentAddress: wallet.address }) };
+      publish: (asset = name) => (agent as DKGAgent).publishFromFinalizedAssertion(contextGraphId, asset),
+      history: (asset = name) => agent.assertion.history(contextGraphId, asset, { agentAddress: wallet.address }) };
   }
   /** How many records there were at each send. */
   const recordsAtSend: number[] = [];
@@ -101,17 +104,17 @@ export function latePublishFixture() {
     return readLocallyTrustedKnowledgeAssetControlEnvelope(store, META, ual, rows.type === 'quads' ? rows.quads : []);
   }
 
-  const seal = ({ agent }: { agent: DKGAgent }): Promise<AssertionFinalizeResult> =>
-    agent.assertion.finalize(contextGraphId, name, {
+  const seal = ({ agent }: { agent: DKGAgent }, asset = name): Promise<AssertionFinalizeResult> =>
+    agent.assertion.finalize(contextGraphId, asset, {
       authorAgentAddress: wallet.address,
       authorSignTypedData: async (typed: ReturnType<typeof buildAuthorAttestationTypedData>) => {
         const signature = ethers.Signature.from(await wallet.signTypedData(typed.domain, typed.types, typed.message));
         return { r: ethers.getBytes(signature.r), vs: ethers.getBytes(signature.yParityAndS) };
       },
     } as never);
-  async function sealAndShare(node: { agent: DKGAgent }) {
-    const sealed = await seal(node);
-    await node.agent.assertion.promote(contextGraphId, name);
+  async function sealAndShare(node: { agent: DKGAgent }, asset = name) {
+    const sealed = await seal(node, asset);
+    await node.agent.assertion.promote(contextGraphId, asset);
     return sealed;
   }
   const reopen = ({ agent }: { agent: DKGAgent }) =>

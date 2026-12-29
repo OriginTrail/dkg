@@ -507,7 +507,7 @@ export async function settleUnconfirmedPublishes(agent: DKGAgent, signal?: Abort
     if (withOld) runtime.oldSeenUpToMs = due.at(-1)?.signedAtMs ?? 0;
     for (const record of due) {
       if (signal?.aborted) return;
-      const problem = await settle(agent, record, signal)
+      const problem = await settle(agent, record, { signal })
         .then((settlement) => settlement.state === 'confirmed-only' ? settlement.error : undefined, (error: unknown) => error);
       if (problem) {
         agent['log'].debug(ctx, `Publish transaction ${record.txHash} is asked about again: ${errorText(problem)}`);
@@ -534,17 +534,18 @@ export async function hasUnconfirmedPublish(store: DKGAgent['store'], kaUal: str
   return (await readRecords(store, kaUal)).length > 0;
 }
 
-/** When new content no longer waits for this transaction, another one may have published the asset: its version is recorded then. */
-async function settle(agent: DKGAgent, record: UnconfirmedPublish, signal?: AbortSignal): Promise<Settlement> {
-  const settlement = await settleTransaction(agent, record, signal);
+/** When new content no longer waits for it, another transaction may have published the asset: that is recorded, and the timer goes on meanwhile. */
+async function settle(agent: DKGAgent, record: UnconfirmedPublish, timer?: { readonly signal?: AbortSignal }): Promise<Settlement> {
+  const settlement = await settleTransaction(agent, record, timer?.signal);
   const isAwaited = settlement.state === 'pending' ? settlement.retryAtMs > Date.now() : settlement.state !== 'gone';
   const { released } = runtimeOf(agent);
   if (isAwaited) {
     released.delete(openKeyOf(record));
   } else {
     released.add(openKeyOf(record));
-    // Whichever version is confirmed here, if any: this transaction says nothing about that.
-    await agent.recordVersionConfirmed({ contextGraphId: record.request.contextGraphId, ual: record.request.kaUal }, signal);
+    const version = { contextGraphId: record.request.contextGraphId, ual: record.request.kaUal }; // Whichever is confirmed here, if any.
+    if (timer) agent.onVersionConfirmed(version);
+    else await agent.recordVersionConfirmed(version);
   }
   return settlement;
 }

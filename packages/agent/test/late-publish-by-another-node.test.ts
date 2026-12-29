@@ -11,12 +11,13 @@ import { ethers } from 'ethers';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { settleUnconfirmedPublishes } from '../src/late-publish-record.js';
 import { storeKnowledgeAssetThroughSync } from './_helpers/synced-knowledge-asset.js';
+import { timerTurn } from './_helpers/timer-turn.js';
 import { MINUTE, RECORDS, contextGraphId, latePublishFixture, name, replacedBy, txHash, wallet } from './_helpers/late-publish.js';
 
 describe('a version that another node publishes while this node waits for its own transaction', () => {
   const late = latePublishFixture();
   const {
-    later, records, META, ownSettings, reopen, edit, reconcile, expectNextPublishIsUpdate, sharedAsset, startNode, timedOutPublish, expectRecorded,
+    later, records, META, ownSettings, sealAndShare, reopen, edit, reconcile, expectNextPublishIsUpdate, sharedAsset, startNode, timedOutPublish, expectRecorded,
   } = late;
   let { store, chain } = late;
   beforeEach(() => { ({ store, chain } = late); });
@@ -45,13 +46,11 @@ describe('a version that another node publishes while this node waits for its ow
       chain.confirm(sealed);
       chain.answers.set(txHash, { status: 'pending-mempool' });
       await reconcile(node, sealed);
-      await settleUnconfirmedPublishes(node.agent);
-      await node.agent['workLifetime'].drain();
+      await timerTurn(node.agent);
       expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
 
       chain.answers.set(txHash, { status: 'reverted' });
-      await settleUnconfirmedPublishes(node.agent);
-      await node.agent['workLifetime'].drain();
+      await timerTurn(node.agent);
 
       expect(await records()).toEqual([]);
       expect(node.send).toHaveBeenCalledOnce();
@@ -68,16 +67,14 @@ describe('a version that another node publishes while this node waits for its ow
     chain.confirm(elsewhere);
     chain.answers.set(txHash, { status: 'pending-mempool' });
     await node.agent.recordVersionConfirmed({ contextGraphId, ual: sealed.kaUal });
-    await settleUnconfirmedPublishes(node.agent);
-    await node.agent['workLifetime'].drain();
+    await timerTurn(node.agent);
     expect(await records()).toHaveLength(1);
     expect(await node.history()).toMatchObject({ state: 'promoted' });
     expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
 
     // No sync after that: this alone has to find the other version.
     chain.answers.set(txHash, { status: 'reverted' });
-    await settleUnconfirmedPublishes(node.agent);
-    await node.agent['workLifetime'].drain();
+    await timerTurn(node.agent);
 
     expect(await records()).toEqual([]);
     expect(await node.history()).toMatchObject({
@@ -139,7 +136,7 @@ describe('a version that another node publishes while this node waits for its ow
     // It is kept, because only it brings the access settings.
     expect(await records()).toHaveLength(1);
     chain.confirm(sealed);
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     expect(await records()).toEqual([]);
     expect(await ownSettings(sealed.kaUal)).toEqual({ accessPolicy: 'public', publisherPeerId: 'peer', allowedPeers: [] });
     expect(await node.agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name)).toMatchObject({ assertionVersion: '2' });
@@ -158,13 +155,13 @@ describe('a version that another node publishes while this node waits for its ow
       // Its own transaction could still record it, so far.
       expect(await node.history()).toMatchObject({ state: 'promoted' });
       later(16 * MINUTE);
-      await settleUnconfirmedPublishes(node.agent);
+      await timerTurn(node.agent);
     }
     expect(await node.history()).toMatchObject({ state: 'published' });
     expect(await records()).toHaveLength(1);
 
     chain.confirm(sealed);
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     await expectRecorded(node, sealed);
     expect(await ownSettings(sealed.kaUal)).toEqual({ accessPolicy: 'public', publisherPeerId: 'peer', allowedPeers: [] });
   });
@@ -181,11 +178,11 @@ describe('a version that another node publishes while this node waits for its ow
     chain.confirm(sealed);
     later(16 * MINUTE);
     const node = isRestarted ? await startNode() : first;
-    if (!isRestarted) await settleUnconfirmedPublishes(node.agent);
+    if (!isRestarted) await timerTurn(node.agent);
     // The sync brings the public part. Had it recorded the version, the timer would no longer look for the private one.
     await reconcile(node, sealed);
     for (const turn of ['the next one', 'another one']) {
-      await settleUnconfirmedPublishes(node.agent);
+      await timerTurn(node.agent);
       await node.agent.recordVersionConfirmed({ contextGraphId, ual: sealed.kaUal });
       expect(await node.history(), turn).toMatchObject({ state: 'promoted' });
       expect(await node.history(), turn).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
@@ -194,7 +191,7 @@ describe('a version that another node publishes while this node waits for its ow
     await expect(node.publish()).rejects.toThrow('no longer holds the private part of the published version');
 
     await setPrivatePart('hidden');
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     await expectRecorded(node, sealed);
   });
 
@@ -212,14 +209,14 @@ describe('a version that another node publishes while this node waits for its ow
       } else {
         vi.spyOn(node.agent.assertion, 'history').mockRejectedValueOnce(new Error('the store is busy'));
       }
-      await settleUnconfirmedPublishes(node.agent);
+      await timerTurn(node.agent);
       await reconcile(node, sealed);
       expect(await node.history()).toMatchObject({ state: 'promoted' });
       expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
 
       chain.answers.set(txHash, confirmed);
       await setPrivatePart('hidden');
-      await settleUnconfirmedPublishes(node.agent);
+      await timerTurn(node.agent);
       await expectRecorded(node, sealed);
     });
 
@@ -228,7 +225,7 @@ describe('a version that another node publishes while this node waits for its ow
       const node = await timedOutPublish();
       if (because === 'it stays open') chain.answers.set(txHash, { status: 'pending-mempool' });
       later((because === 'it stays open' ? 16 : 3) * MINUTE);
-      await settleUnconfirmedPublishes(node.agent);
+      await timerTurn(node.agent);
       await setPrivatePart('other');
       const answer = chain.answers.get(txHash) ?? { status: 'not-found' as const };
       chain.confirm(node.sealed);
@@ -251,11 +248,11 @@ describe('a version that another node publishes while this node waits for its ow
       expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
 
       chain.answers.set(txHash, confirmed);
-      await settleUnconfirmedPublishes(node.agent);
+      await timerTurn(node.agent);
       await expect(node.publish()).rejects.toThrow('no longer holds the private part of the published version');
       expect(await node.history()).toMatchObject({ state: 'promoted' });
       await setPrivatePart('hidden');
-      await settleUnconfirmedPublishes(node.agent);
+      await timerTurn(node.agent);
       await expectRecorded(node, sealed);
     });
 
@@ -272,7 +269,7 @@ describe('a version that another node publishes while this node waits for its ow
       expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
 
       await setPrivatePart('hidden');
-      await settleUnconfirmedPublishes(node.agent);
+      await timerTurn(node.agent);
       await expectRecorded(node, sealed);
     });
 
@@ -292,7 +289,7 @@ describe('a version that another node publishes while this node waits for its ow
       });
       await expect(node.publish()).rejects.toMatchObject({ txHash: replacedBy });
       later(3 * MINUTE);
-      await settleUnconfirmedPublishes(node.agent);
+      await timerTurn(node.agent);
       expect(await records()).toHaveLength(2);
       await setPrivatePart('other');
       chain.confirm(sealed);
@@ -336,12 +333,12 @@ describe('a version that another node publishes while this node waits for its ow
     expect(await node.history()).toMatchObject({ state: 'promoted' });
 
     // It can be mined already, and be what has published the version.
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     expect(await node.history()).toMatchObject({ state: 'promoted' });
 
     // So it was another node.
     chain.answers.set(txHash, { status });
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     expect(await node.history()).toMatchObject({ state: 'published' });
   });
 
@@ -378,9 +375,8 @@ describe('a version that another node publishes while this node waits for its ow
       chain.answers.set(txHash, { status: 'not-found' });
       later(3 * MINUTE);
       const lifetime = node.agent['workLifetime'];
-      const timer = new AbortController();
       const settling = () => (who === 'a turn of the timer'
-        ? settleUnconfirmedPublishes(node.agent, timer.signal) : node.agent.settleOpenPublish(sealed.kaUal));
+        ? settleUnconfirmedPublishes(node.agent, lifetime.signal) : node.agent.settleOpenPublish(sealed.kaUal));
       const warn = vi.spyOn(node.agent['log'], 'warn');
       const limit = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(new AbortController().signal); // It would end the wait too.
       const asked = vi.fn();
@@ -398,18 +394,91 @@ describe('a version that another node publishes while this node waits for its ow
 
       const settled = settling();
       await vi.waitFor(() => expect(asked).toHaveBeenCalledOnce());
-      if (who === 'a turn of the timer') timer.abort(new Error('the node stops'));
-      else lifetime.close(new Error('the node stops'));
+      if (who === 'a turn of the timer') await settled; // It doesn't wait for this in the first place.
+      lifetime.close(new Error('the node stops'));
       expect(await settled).toBe(who === 'a turn of the timer' ? undefined : false);
+      await lifetime.drain();
       expect(await node.history()).toMatchObject({ state: 'promoted' });
       expect(await records()).toHaveLength(1);
       expect(warn).not.toHaveBeenCalled();
 
       limit.mockRestore();
       lifetime.open();
-      await settleUnconfirmedPublishes(node.agent);
+      await timerTurn(node.agent);
       expect(await node.history()).toMatchObject({ state: 'published' });
     });
+  });
+
+  it('does not keep a turn of the timer waiting for what became of its transaction when the node stops', async () => {
+    const { sealed, ...node } = await timedOutPublish();
+    const lifetime = node.agent['workLifetime'];
+    const asked = vi.fn();
+    const { promise: noAnswer, reject: end } = Promise.withResolvers<never>();
+    vi.spyOn(chain, 'resolvePublishTransaction').mockImplementationOnce((_hash: string, options?: { signal?: AbortSignal }) => {
+      asked();
+      options?.signal?.addEventListener('abort', () => end(options.signal!.reason));
+      return noAnswer;
+    });
+    let hasEnded = false;
+    const turn = settleUnconfirmedPublishes(node.agent, lifetime.signal).then(() => { hasEnded = true; });
+    try {
+      await vi.waitFor(() => expect(asked).toHaveBeenCalledOnce());
+      expect(hasEnded).toBe(false);
+      lifetime.close(new Error('the node stops'));
+      await vi.waitFor(() => expect(hasEnded).toBe(true));
+    } finally {
+      end(new Error('the test is over'));
+      await turn;
+    }
+    expect(await records()).toHaveLength(1);
+
+    lifetime.open();
+    chain.confirm(sealed);
+    await timerTurn(node.agent);
+    await expectRecorded(node, sealed);
+  });
+
+  it('does not keep the timer from the transaction of another asset while the chain does not tell which version is the current one', async () => {
+    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
+    chain.confirm(sealed);
+    chain.answers.set(txHash, { status: 'pending-mempool' });
+    await reconcile(node, sealed);
+    chain.answers.set(txHash, { status: 'not-found' });
+    later(3 * MINUTE);
+    const { assertion } = node.agent;
+    await assertion.create(contextGraphId, 'other');
+    await assertion.write(contextGraphId, 'other', { public: { '@id': 'urn:other', 'urn:label': 'other' } } as never);
+    const other = await sealAndShare(node, 'other');
+    node.send.mockImplementationOnce(async (...[, , options]) => {
+      await options!.onPhase?.(`chain:txsigned:tx-${replacedBy}`, 'start');
+      throw createRpcTimeoutError(`tx ${replacedBy} timed out waiting for a receipt`, { txHash: replacedBy });
+    });
+    await expect(node.publish('other')).rejects.toMatchObject({ txHash: replacedBy });
+    const current = chain.readKnowledgeAssetVersionSnapshot.bind(chain);
+    chain.confirm(other, other.merkleRoot, replacedBy);
+    const currentOther = chain.readKnowledgeAssetVersionSnapshot.bind(chain);
+    const { promise: answered, resolve: answer } = Promise.withResolvers<void>();
+    const asked = vi.fn();
+    chain.readKnowledgeAssetVersionSnapshot = async (kaId, options) => {
+      if (kaId !== sealed.reservedKaId) return currentOther(kaId, options);
+      asked();
+      await answered;
+      return current(kaId, options);
+    };
+
+    let turns = 0;
+    const turn = settleUnconfirmedPublishes(node.agent).then(() => { turns++; });
+    try {
+      await vi.waitFor(() => expect(turns).toBe(1));
+      expect(await node.history('other')).toMatchObject({ state: 'published', vmCurrentAssertion: ethers.hexlify(other.merkleRoot).slice(2) });
+      expect(asked).toHaveBeenCalledOnce();
+      expect(await node.history()).toMatchObject({ state: 'promoted' });
+    } finally {
+      answer();
+      await turn;
+    }
+    await node.agent['workLifetime'].drain();
+    expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: ethers.hexlify(sealed.merkleRoot).slice(2) });
   });
 
   it('is not recorded while a second transaction for it is open, although the first one has failed', async () => {
@@ -426,12 +495,12 @@ describe('a version that another node publishes while this node waits for its ow
     chain.answers.set(txHash, { status: 'reverted' }).set(replacedBy, { status: 'pending-mempool' });
     await reconcile(node, sealed);
 
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     expect(await records()).toHaveLength(1);
     expect(await node.history()).toMatchObject({ state: 'promoted' });
 
     chain.answers.set(replacedBy, { status: 'reverted' });
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     await expectRecorded(node, sealed);
   });
 
@@ -445,12 +514,12 @@ describe('a version that another node publishes while this node waits for its ow
     await reconcile(node, sealed);
 
     // Both stay kept: an unknown transaction can turn up again.
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     expect(await records()).toHaveLength(2);
     expect(await node.history()).toMatchObject({ state: 'promoted' });
 
     later(15 * MINUTE);
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     expect(await node.history()).toMatchObject({ state: 'published' });
   });
 
@@ -473,11 +542,11 @@ describe('a version that another node publishes while this node waits for its ow
     const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
     chain.answers.clear();
     later(3 * MINUTE);
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     const isFound = how === 'is found after all';
     if (isFound) {
       chain.answers.set(txHash, { status: 'pending-mempool' });
-      await settleUnconfirmedPublishes(node.agent);
+      await timerTurn(node.agent);
     } else {
       node.send.mockImplementationOnce(async (...[, , options]) => {
         await options!.onPhase?.(`chain:txsigned:tx-${txHash}`, 'start');
@@ -491,7 +560,7 @@ describe('a version that another node publishes while this node waits for its ow
     expect(await node.history()).toMatchObject({ state: 'promoted' });
 
     later(3 * MINUTE);
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     expect(await node.history()).toMatchObject({ state: 'published' });
   });
 
@@ -500,7 +569,7 @@ describe('a version that another node publishes while this node waits for its ow
     const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
     chain.confirm(sealed);
     const recovery = vi.spyOn(node.agent, 'finalizeRecoveredQueuedKnowledgeAssetVmPublish').mockRejectedValueOnce(new Error('stopped'));
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     // A job keeps no transaction beside itself.
     await store.deleteByPattern({ graph: RECORDS });
     return { node, sealed, input: recovery.mock.calls[0]![0] };

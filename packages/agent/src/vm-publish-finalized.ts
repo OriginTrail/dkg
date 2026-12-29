@@ -66,8 +66,8 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
 
   /**
    * A version is confirmed in this node's store, and its shared copy cleared away. A sync says so each time for what the
-   * node holds, so that a record that could not be written is written then. Does not keep the caller waiting: it can hold
-   * locks of the asset.
+   * node holds, so that a record that could not be written is written then, and the timer for an asset that no longer waits
+   * for a transaction. Does not keep the caller waiting: it can hold locks of the asset, or have others to settle.
    */
   onVersionConfirmed(this: DKGAgent, version: ConfirmedVersionRef): void {
     this.workLifetime.track(this.findConfirmed(version).then(asset => { if (asset) this.recordPublishesElsewhere([asset]); }));
@@ -75,10 +75,11 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
 
   /**
    * Record the version of an own asset that is confirmed in this node's store, if there is one, for a caller that needs
-   * the result: it does not queue behind what the syncs bring. Asks the chain until `signal` ends that, by default when
-   * the node stops. Never throws.
+   * the result: it does not queue behind what the syncs and the timer bring. Asks the chain until the node stops. Never
+   * throws.
    */
-  async recordVersionConfirmed(this: DKGAgent, version: ConfirmedVersionRef, signal = this.workLifetime.signal): Promise<void> {
+  async recordVersionConfirmed(this: DKGAgent, version: ConfirmedVersionRef): Promise<void> {
+    const { signal } = this.workLifetime;
     const asset = await this.findConfirmed(version);
     if (asset) await this.recordPublishElsewhere(asset, signal);
   }
