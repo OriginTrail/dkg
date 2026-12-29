@@ -11,7 +11,7 @@
  */
 
 import {
-  Logger, contextGraphMetaUri, contextGraphWorkspaceMetaGraphUri, createOperationContext, sparqlIri, validateSubGraphName, type OperationContext,
+  Logger, contextGraphMetaUri, contextGraphWorkspaceMetaGraphUri, createOperationContext, validateSubGraphName, type OperationContext,
 } from '@origintrail-official/dkg-core';
 import { GraphManager, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { DKGAgent } from './dkg-agent.js';
@@ -162,7 +162,10 @@ async function cleanMetaGraph(round: Round, contextGraphId: string, metaGraph: s
   for (;;) {
     // Retained StorageACK copies are excluded inside the query, not
     // skipped in the loop: skipped rows would come back in every
-    // batch and stall the no-progress guard below.
+    // batch and stall the no-progress guard below. Those that an open
+    // publish needs come on top of the batch and are skipped: a query that
+    // names thousands of them is more than the embedded store can take.
+    const limit = round.batchSize + (inUse?.size ?? 0);
     const expiredOps = await agent.store.query(
       `SELECT DISTINCT ?op WHERE {
         GRAPH <${metaGraph}> {
@@ -171,18 +174,20 @@ async function cleanMetaGraph(round: Round, contextGraphId: string, metaGraph: s
           FILTER(?ts < "${cutoff}"^^<http://www.w3.org/2001/XMLSchema#dateTime>)
         }
         ${storageAckNotRetained('', '?op', '?ts', 'Expired')}
-        ${inUse?.size ? `FILTER(?op NOT IN (${[...inUse].map(sparqlIri).join(', ')}))` : ''}
-      } LIMIT ${round.batchSize}`,
+      } LIMIT ${limit}`,
       { source: 'agent.swmCleanup.expiredOperations' },
     );
     if (expiredOps.type !== 'bindings' || expiredOps.bindings.length === 0) return;
     if (inUse === undefined) {
       const { shareOperationIds, assets } = round.open!;
       inUse = new Set(await expiredOperationsInUse(agent.store, metaGraph, cutoff, { shareOperationIds, assets: [...assets, ...publishingNow()] }));
-      // Listed again without them: they must not fill the batch.
-      if (inUse.size > 0) continue;
     }
-    const listed = expiredOps.bindings.flatMap((row) => (row['op'] ? [row['op']] : []));
+    const needed = inUse;
+    const listed = expiredOps.bindings.flatMap(({ op }) => (op && !needed.has(op) ? [op] : []));
+    if (listed.length === 0) {
+      if (expiredOps.bindings.length < limit) return;
+      continue; // the first batch was all in use, and the next one is larger by these
+    }
     const again = listed.filter((op) => tried.has(op) && !stuck.has(op));
     for (const op of again) stuck.add(op);
     round.removed -= again.length;
@@ -195,7 +200,7 @@ async function cleanMetaGraph(round: Round, contextGraphId: string, metaGraph: s
       round.moreWaiting = true;
       return;
     }
-    const batch = untried.slice(0, round.budget);
+    const batch = untried.slice(0, Math.min(round.batchSize, round.budget));
     round.budget -= batch.length;
     for (const op of batch) tried.add(op);
     for (const op of await removeExpiredSwmOperations(scope, batch, (removed) => { round.removed += removed; })) inUse.add(op);

@@ -220,6 +220,27 @@ describe('an expired share that a publish needs', () => {
     await expect(host(store).run()).resolves.toBe(due);
   }, 30_000);
 
+  it('gets to the free share also behind thousands of shares in use', async () => {
+    const store = await open();
+    const [queue, C, inUse] = ['urn:dkg:publisher:control-plane', 'urn:dkg:publisher:', 3_000];
+    const old = new Date(Date.now() - HOUR);
+    await store.insert(Array.from({ length: inUse }, (_, n) => [
+      ...generateKnowledgeAssetShareMetadata({ shareOperationId: `queued-${n}`, contextGraphId: CG, kaUal: `did:dkg:otp:20430/${AUTHOR}/${1_000 + n}`,
+        assertionVersion: 1, publicTripleCount: 1, publisherPeerId: 'peer', timestamp: old }, META),
+      quad(queue, `${C}lift-job:${n}`, `${C}hasRequest`, `${C}lift-request:${n}`), quad(queue, `${C}lift-job:${n}`, `${C}status`, '"accepted"'),
+      quad(queue, `${C}lift-request:${n}`, `${C}shareOperationId`, `"queued-${n}"`),
+    ]).flat());
+    const free = await share(store, 9);
+    const { run, lines } = host(store);
+
+    await expect(run()).resolves.toBe(1);
+    await expect(run()).resolves.toBe(0);
+
+    expect([await rowsOf(store, free), lines]).toEqual([[0, 0, 0], []]);
+    const left = await store.query(`SELECT DISTINCT ?op WHERE { GRAPH <${META}> { ?op <${DKG}publishedAt> ?ts } }`);
+    expect(left.type === 'bindings' ? left.bindings.length : -1).toBe(inUse);
+  }, 30_000);
+
   it.each(['jobs', 'transactions', 'expiredShares'])('removes nothing while the open publishes cannot be read (%s)', async (part) => {
     const store = await open();
     const asset = await share(store, 10);

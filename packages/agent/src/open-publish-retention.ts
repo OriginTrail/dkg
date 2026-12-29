@@ -8,7 +8,7 @@
  *
  * A round reads the open publishes once, before it lists any share. Nearly
  * always there are none. Otherwise it asks, in each graph that has expired
- * shares, which of them an open publish needs, and leaves these out by name.
+ * shares, which of them an open publish needs, and leaves these out.
  * What came later is seen under the lock of the asset (see swm-expiry.ts).
  */
 
