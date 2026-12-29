@@ -179,6 +179,7 @@ export default defineConfig({
       "test/imported-artifact.test.ts",
       "test/publish-finalized-agent-lane.test.ts",
       "test/vm-publish-workflow.test.ts",
+      "test/large-asset-pages.test.ts",
       "test/late-publish-record.test.ts",
       "test/late-update-record.test.ts",
       "test/share-during-publish.test.ts",
