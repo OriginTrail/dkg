@@ -8,7 +8,7 @@ import { ethers } from 'ethers';
 import { describe, expect, it } from 'vitest';
 import { GRAPH_KA_CONTENT_SCOPE_VERSION, TypedEventBus, contextGraphMetaUri, encodeWorkspacePublishRequest } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
-import { receivedShareAuthorRows } from '../src/index.js';
+import { computeFlatKCRootV10, receivedShareAuthorRows } from '../src/index.js';
 import { storageAckLedgerEntryQuads } from '../src/storage-ack-ledger.js';
 import { SharedMemoryHandler } from '../src/workspace-handler.js';
 import { workspaceOperationSubject } from '../src/workspace-metadata-subjects.js';
@@ -196,6 +196,21 @@ describe.each(PLACES)('the time that a synced share states, in %s', (_place, sub
     // The owed one until it is settled, and the published one for good.
     await expectSteps(owed, [['C', WAITS, 'B']]);
     await expectSteps(published, [['C', CONFLICT, 'B']]);
+  });
+});
+
+describe.each(PLACES)('a share that arrives late, in %s', (_place, sub) => {
+  it('is not stored once its version is published and the shared copy is gone', async () => {
+    const member = node(sub, OPEN);
+    const root = computeFlatKCRootV10([{ subject: 'urn:report:1', predicate: 'http://schema.org/name', object: '"B"', graph: '' }], []);
+    await member.store.insert([
+      { subject: UAL, predicate: 'http://dkg.io/ontology/status', object: '"confirmed"', graph: contextGraphMetaUri(CG) },
+      { subject: UAL, predicate: 'http://dkg.io/ontology/assertionVersion', object: '"1"^^<http://www.w3.org/2001/XMLSchema#integer>', graph: contextGraphMetaUri(CG) },
+      { subject: UAL, predicate: 'http://dkg.io/ontology/merkleRoot', object: `"${ethers.hexlify(root)}"`, graph: contextGraphMetaUri(CG) },
+    ]);
+    const outcome = await member.arrives('B');
+    expect(await member.shown()).toBe('');
+    expect(outcome).toMatchObject({ applied: false, retryable: false });
   });
 });
 

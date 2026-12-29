@@ -412,6 +412,7 @@ describe('SwmTargetExecutorV1 public finalized-twin wiring', () => {
       remainingContextGraphs: 1,
       mode: { kind: 'ordinary' },
     });
+    const privateRound = () => sessions.createSession().recoverPrivateTarget({ remotePeerId: 'peer-source', contextGraphId });
     // A share that brings the copy back: graph, head and operation, as its apply writes them.
     const shareAgain = () => store.insert([
       ...payload.map((quad) => ({ ...quad, graph: swmGraph })),
@@ -430,7 +431,7 @@ describe('SwmTargetExecutorV1 public finalized-twin wiring', () => {
     ]);
     return {
       store, ual, payload, vmGraph, swmGraph, headSubject, operationSubject, subjectRows, swmRowsWhenRetired,
-      retireFinalizedSwmTwin, invalidateListContextGraphsCache, logInfo, logWarn, ctx, round, shareAgain,
+      retireFinalizedSwmTwin, invalidateListContextGraphsCache, logInfo, logWarn, ctx, round, privateRound, shareAgain,
       finalizeLaterVersion, leavePartialHead,
     };
   }
@@ -438,6 +439,23 @@ describe('SwmTargetExecutorV1 public finalized-twin wiring', () => {
   const loggedTimes = (log: { readonly mock: { readonly calls: readonly (readonly unknown[])[] } }, text: string) => (
     log.mock.calls.filter(([, message]) => String(message).includes(text)).length
   );
+
+  it('does not bring the shared copy of a published version back in the first round that is offered it', async () => {
+    const rounds = await finalizedTwinRounds('public-published-first-offer');
+    expect((await rounds.round()).failedPhases).toBe(0);
+    // What a reader could see before the retirement: the copy's quads, then its head rows.
+    expect(rounds.swmRowsWhenRetired).toEqual([]);
+    expect(await rounds.store.countQuads(rounds.swmGraph)).toBe(0);
+    expect(await rounds.store.countQuads(rounds.vmGraph)).toBe(rounds.payload.length);
+  });
+
+  it('does not bring the shared copy of a published version back in a private round', async () => {
+    const rounds = await finalizedTwinRounds('private-published-first-offer');
+    expect(await rounds.privateRound()).toMatchObject({ completed: true });
+    expect(await rounds.privateRound()).toMatchObject({ completed: true });
+    expect(await rounds.store.countQuads(rounds.swmGraph)).toBe(0);
+    expect(await rounds.subjectRows(rounds.headSubject)).toEqual([]);
+  });
 
   it('keeps retired SWM metadata out of the bulk append when legacy marker retirement fails', async () => {
     const contextGraphId = 'public-finalized-twin-marker-deferral';
