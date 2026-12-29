@@ -584,7 +584,8 @@ describe('the name of an expired share', () => {
       }],
       ['the transaction of a publish without a job is still open', (node, seal) => node.store.insert([
         q('urn:tx', 'urn:dkg:local:unconfirmed-publishes:ual', `"${seal.kaUal}"`, 'urn:dkg:local:unconfirmed-publishes'),
-        q('urn:tx', 'urn:dkg:local:unconfirmed-publishes:record', `"${Buffer.from('{}').toString('base64url')}"`, 'urn:dkg:local:unconfirmed-publishes')])],
+        q('urn:tx', 'urn:dkg:local:unconfirmed-publishes:record', `"${Buffer.from(JSON.stringify(
+          { txHash: '0x01', signedAtMs: Date.now(), request: { kaUal: seal.kaUal } })).toString('base64url')}"`, 'urn:dkg:local:unconfirmed-publishes')])],
       ['the time of the share cannot be read', async node => {
         await node.store.deleteByPattern({ graph: META, subject: node.lifecycle, predicate: `${DKG}promoteOperationIntent` });
         await node.store.insert([q(node.lifecycle, `${DKG}promoteOperationIntent`, '"{}"', META)]);
