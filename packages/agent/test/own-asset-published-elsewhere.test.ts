@@ -358,7 +358,8 @@ describe('an own asset that another node publishes', () => {
 
     const learn = async () => {
       if (how === 'the version is confirmed here') {
-        await node.agent.recordVersionConfirmed({ contextGraphId: CG, ual: first.kaUal, merkleRoot: ethers.hexlify(version.merkleRoot) });
+        node.agent.onVersionConfirmed({ contextGraphId: CG, ual: first.kaUal, merkleRoot: ethers.hexlify(version.merkleRoot) });
+        await node.agent.workLifetime.drain();
       } else {
         for (const name of names) await node.syncPage(node.servedBy(version, name));
       }
@@ -435,9 +436,10 @@ describe('an own asset that another node publishes', () => {
     expect(await recorded(last)).toMatchObject({ version: root(next) });
   });
 
-  describe('in a page with six of them, while the chain does not answer', () => {
+  describe('together with five others, while the chain does not answer', () => {
     const names = Array.from({ length: 6 }, (_, at) => `report-${at}`);
-    async function sixPublished() {
+    type How = 'in one page' | 'in a page each' | 'as versions that are confirmed here' | 'in the same page again and again';
+    async function sixPublished(how: How = 'in one page') {
       const node = await open();
       const versions: Seal[] = [];
       for (const name of names) {
@@ -449,25 +451,32 @@ describe('an own asset that another node publishes', () => {
         await node.store.dropGraph(node.graphOf(version, MemoryLayer.SharedWorkingMemory)); // Used up, as after a publish.
         versions.push(version);
       }
-      const { promise: answered, resolve: answer } = Promise.withResolvers<void>();
+      const { promise: answered, resolve: answer, reject: fail } = Promise.withResolvers<void>();
       const reads = node.chainReads().mockImplementation(async (knowledgeAssetId) => {
         await answered;
         const { merkleRoot } = versions.find(({ reservedKaId }) => reservedKaId === knowledgeAssetId)!;
         return { knowledgeAssetId, latestRoot: ethers.hexlify(merkleRoot), rootCount: 1n };
       });
-      const page = names.flatMap((name, at) => node.servedBy(versions[at]!, name));
-      // The sync goes on without the answers.
-      await node.agent.insertSyncedQuadsAndInvalidateListCache(page);
+      const confirmed = versions.map(({ kaUal, merkleRoot }) => ({ contextGraphId: CG, ual: kaUal, merkleRoot: ethers.hexlify(merkleRoot) }));
+      const pages = names.map((name, at) => node.servedBy(versions[at]!, name));
+      // The syncs go on without the answers.
+      if (how === 'as versions that are confirmed here') for (const version of confirmed) node.agent.onVersionConfirmed(version);
+      else {
+        const synced = { 'in one page': [pages.flat()], 'in a page each': pages, 'in the same page again and again': Array.from({ length: 5 }, () => pages.flat()) };
+        for (const page of synced[how]) await node.agent.insertSyncedQuadsAndInvalidateListCache(page);
+      }
       await vi.waitFor(() => expect(reads.mock.calls.length).toBeGreaterThanOrEqual(4));
       await new Promise(resolve => { setTimeout(resolve, 50); }); // Time for more, which must not come.
       expect(reads).toHaveBeenCalledTimes(4);
       const states = () => Promise.all(names.map(async name => (await node.history(name)).state));
       expect(await states()).toEqual(names.map(() => 'promoted'));
-      return { node, page, reads, answer, states };
+      return { node, page: pages.flat(), confirmed, reads, answer, fail, states };
     }
 
-    it('does not keep the sync waiting, and four are looked at at once', async () => {
-      const { node, reads, answer, states } = await sixPublished();
+    it.each<How>([
+      'in one page', 'in a page each', 'as versions that are confirmed here', 'in the same page again and again',
+    ])('does not keep a sync waiting when they come %s, and only four are looked at at once', async (how) => {
+      const { node, reads, answer, states } = await sixPublished(how);
       answer();
       await node.agent.workLifetime.drain();
       expect(await states()).toEqual(names.map(() => 'published'));
@@ -475,12 +484,32 @@ describe('an own asset that another node publishes', () => {
       expect(node.warnings).toEqual([]);
     });
 
-    it('leaves those that have not begun to the next sync when the node stops', async () => {
-      const { node, page, reads, answer, states } = await sixPublished();
+    it('is looked at once more, not once per page, when pages have named it while it waited', async () => {
+      const { node, reads, fail, states } = await sixPublished('in the same page again and again');
+      fail(new Error('no node answers'));
+      await node.agent.workLifetime.drain();
+      // The four that were looked at from the first page on, and then each of the six once for all the pages after it.
+      expect(reads).toHaveBeenCalledTimes(4 + 6);
+      expect(node.warnings).toHaveLength(4 + 6);
+      expect(await states()).toEqual(names.map(() => 'promoted'));
+    });
+
+    it('does not queue behind them for a caller that waits for the result', async () => {
+      const { node, confirmed, reads, answer } = await sixPublished();
+      const recorded = node.agent.recordVersionConfirmed(confirmed[5]!);
+      await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(5));
+      answer();
+      await recorded;
+      expect(await node.history(names[5])).toMatchObject({ state: 'published' });
+      await node.agent.workLifetime.drain();
+    });
+
+    it.each<How>(['in one page', 'as versions that are confirmed here'])('is left to the next sync if it has not begun when the node stops, having come %s', async (how) => {
+      const { node, page, reads, answer, states } = await sixPublished(how);
       node.agent.workLifetime.close();
       answer();
       await node.agent.workLifetime.drain();
-      expect(await states()).toEqual(names.map((_, at) => (at < 4 ? 'published' : 'promoted')));
+      expect((await states()).filter(state => state === 'published')).toHaveLength(4);
       expect(reads).toHaveBeenCalledTimes(4);
 
       node.agent.workLifetime.open();

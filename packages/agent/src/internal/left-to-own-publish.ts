@@ -25,7 +25,7 @@ export function lookAgainAfter(agent: DKGAgent, ranUnder: string): void {
   const asset = left?.get(ranUnder);
   if (!asset) return;
   left!.delete(ranUnder);
-  agent['workLifetime'].track(agent.recordPublishesElsewhere([asset]));
+  agent.recordPublishesElsewhere([asset]);
 }
 
 /** Run a publish of this node that others see by the asset's lifecycle key, with the look back once it has ended. */

@@ -260,6 +260,21 @@ describe('incomplete lifecycle diagnostics', () => {
     if (kind === 'storage') await expect(pending).rejects.toBe(failure);
     else await expect(pending).rejects.toMatchObject({ code: 'KA_VM_RECOVERY_INCONSISTENT', cause: { code: 'KA_WM_LIFECYCLE_CORRUPT' } });
   });
+
+  // An interrupted write can leave each of these. Only the repair that somebody asks for takes a record with a state.
+  it.each([[['promoted']], [['published']], [['promoted', 'published']]])('refuses a record with the state %j unless the caller allows it', async states => {
+    const h = await fixture();
+    await h.store.insert(states.map(state => h.row('state', state)));
+    const before = await h.all();
+    const request = { ...h.input, kaNumber: '402', assertionVersion: '1', sealMerkleRoot: h.snapshot.latestRoot };
+    for (const options of [undefined, {}, { allowState: false }]) {
+      await expect(incompleteNamedKaLifecycleOwner(h.store, request, AUTHOR, options)).rejects.toMatchObject({
+        code: 'KA_VM_RECOVERY_INCONSISTENT', message: expect.stringContaining('state exists but the descriptor could not be resolved'),
+      });
+    }
+    await expect(incompleteNamedKaLifecycleOwner(h.store, request, AUTHOR, { allowState: true })).resolves.toBe(ethers.getAddress(AUTHOR));
+    expect(await h.all()).toEqual(before);
+  });
 });
 
 

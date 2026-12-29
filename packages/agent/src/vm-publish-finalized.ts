@@ -12,18 +12,15 @@ import { GraphManager, PrivateContentStore, type SharedMemoryGraphScope } from '
 import { refuseBesideQueuedTransaction, validateSealedKnowledgeAssetPayload, resolveKnowledgeAssetWorkspaceHead, assertionLifecycleWriteLockKey, withKeyedLocks, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { DKGAgentBase } from './dkg-agent-base.js';
-import { finishConfirmedPublish, recordPublishElsewhere, type ChainSays } from './finish-confirmed-publish.js';
+import { finishConfirmedPublish, recordPublishElsewhere } from './finish-confirmed-publish.js';
 import { findOwnAsset, type ConfirmedVersionRef, type OwnAsset } from './sync/own-asset-records.js';
 import { leaveToOwnPublish, whileOwnPublishRuns } from './internal/left-to-own-publish.js';
-import { mapWithConcurrency } from './map-with-concurrency.js';
+import { lookBesideOtherWork } from './internal/published-elsewhere-queue.js';
 import { waitForOpenPublish, type NewContent } from './internal/open-publish-wait.js';
 import { stampPublishedVersion } from './named-ka-vm-lifecycle.js';
 import { keepCatalogShareAuthorSeal } from './catalog-share-author-seal.js';
 
 type FinalizedVmPublishResult = PublishResult & { assertionUri: string; seal: AssertionSeal; sharedMemoryClearError?: string };
-
-/** How many own assets a synced page has brought up to date at once: each can wait for the chain. */
-const RECORDED_AT_ONCE = 4;
 
 export class FinalizedVmPublishMethods extends DKGAgentBase {
   /** Mark an asset, by default one of the default agent, as published when the chain confirmed it and only that step is missing. */
@@ -39,26 +36,27 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
   }
 
   /**
-   * Bring this node's records of own assets up to date with what another node has published. What this node publishes
-   * right now is looked at again after that, and what fails now is done with the next sync. So is what has not begun when
-   * the node stops, because that waits for the rest.
+   * Bring this node's record of an own asset up to date with what another node has published. What this node publishes
+   * right now is looked at again after that, and what fails now is done with the next sync. Never throws.
    */
-  async recordPublishesElsewhere(this: DKGAgent, assets: readonly OwnAsset[]): Promise<void> {
-    const { signal } = this.workLifetime;
-    const host = {
+  private async recordPublishElsewhere(this: DKGAgent, asset: OwnAsset): Promise<void> {
+    await recordPublishElsewhere({
       ...this.confirmedPublishHost(), publisher: this.publisher, chain: this.chain, ownAuthors: () => this.ownAuthors(),
-      isPublishOpen: (kaUal: string, whenRunning: () => void, chainSays: ChainSays) => isPublishOpen(this, kaUal, whenRunning, chainSays),
-    };
-    await mapWithConcurrency(assets, RECORDED_AT_ONCE, async asset => {
-      if (signal.aborted) return;
-      await recordPublishElsewhere({ ...host, leaveToPublish: runsUnder => leaveToOwnPublish(this, runsUnder, asset) }, asset)
-        .catch((error: unknown) => this.warnNotRecorded(asset.name, error));
-    });
+      isPublishOpen: (kaUal, whenRunning, chainSays) => isPublishOpen(this, kaUal, whenRunning, chainSays),
+      leaveToPublish: runsUnder => leaveToOwnPublish(this, runsUnder, asset),
+    }, asset).catch((error: unknown) => this.warnNotRecorded(asset.name, error));
   }
 
-  /** A synced page says that others have published these assets. Does not keep the sync waiting for the chain. */
-  onPublishedElsewhere(this: DKGAgent, assets: readonly OwnAsset[]): void {
-    this.workLifetime.track(this.recordPublishesElsewhere(assets));
+  /**
+   * The same for assets that others may have published, without keeping the caller waiting for the chain: a few at a time
+   * in the whole node. What has not begun when the node stops is left to the next sync, because the stop waits for the rest.
+   */
+  recordPublishesElsewhere(this: DKGAgent, assets: readonly OwnAsset[]): void {
+    const { signal } = this.workLifetime;
+    for (const asset of assets) {
+      lookBesideOtherWork(this, assertionLifecycleWriteLockKey(asset.contextGraphId, asset.name, asset.agentAddress, asset.subGraphName),
+        async () => { if (!signal.aborted) await this.recordPublishElsewhere(asset); });
+    }
   }
 
   /**
@@ -67,16 +65,24 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
    * locks of the asset.
    */
   onVersionConfirmed(this: DKGAgent, version: ConfirmedVersionRef): void {
-    this.workLifetime.track(this.recordVersionConfirmed(version));
+    this.workLifetime.track(this.findConfirmed(version).then(asset => { if (asset) this.recordPublishesElsewhere([asset]); }));
   }
 
-  /** Record the version of an own asset that is confirmed in this node's store, if there is one. Never throws. */
+  /**
+   * Record the version of an own asset that is confirmed in this node's store, if there is one, for a caller that needs
+   * the result: it does not queue behind what the syncs bring. Never throws.
+   */
   async recordVersionConfirmed(this: DKGAgent, version: ConfirmedVersionRef): Promise<void> {
+    const asset = await this.findConfirmed(version);
+    if (asset) await this.recordPublishElsewhere(asset);
+  }
+
+  private async findConfirmed(this: DKGAgent, version: ConfirmedVersionRef): Promise<OwnAsset | undefined> {
     try {
-      const asset = await findOwnAsset(this.store, version, () => this.ownAuthors());
-      if (asset) await this.recordPublishesElsewhere([asset]);
+      return await findOwnAsset(this.store, version, () => this.ownAuthors());
     } catch (error) {
       this.warnNotRecorded(version.ual, error);
+      return undefined;
     }
   }
 
