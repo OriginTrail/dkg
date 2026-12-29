@@ -183,7 +183,7 @@ describe('a small trial write after a refusal', () => {
   it('goes through the stores that a recovery really uses', async () => {
     const store = openStore(), trials = trialsOf(store);
     const { store: recoveryStore } = createSwmRecoveryMutationRuntimeV1({ store, recordDrops: () => undefined, invalidateListContextGraphsCache: () => undefined });
-    await tryToWrite(new SnapshotImportRound(store, 'trial').recoveryStore(recoveryStore));
+    await new SnapshotImportRound(store, 'trial').recoveryStore(recoveryStore).tryToWrite!();
     expect(trials).toHaveLength(1);
     await expect(tryToWrite({})).rejects.toThrow('no way to try a write');
   });

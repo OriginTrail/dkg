@@ -13,7 +13,7 @@ on:
         type: string
         default: all
       times:
-        description: "How often each suite runs, every time on a network of its own (1 to 10; one run starts at most 90 networks)"
+        description: "How often each suite runs, every time on a network of its own (1 to 10; one run starts at most 100 networks)"
         type: string
         default: '1'
       in_a_row:
@@ -27,7 +27,7 @@ on:
         type: string
         default: all
       times:
-        description: "How often each suite runs, every time on a network of its own (1 to 10; one run starts at most 90 networks)"
+        description: "How often each suite runs, every time on a network of its own (1 to 10; one run starts at most 100 networks)"
         type: string
         default: '1'
       in_a_row:

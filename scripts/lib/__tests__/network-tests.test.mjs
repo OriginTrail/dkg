@@ -126,8 +126,8 @@ test('one suite, one suite several times, and all in a row', () => {
   const once = planJobs(suites, { inARow: true }).length;
   assert.ok(once <= MAX_JOBS - 5, `${once} networks leave no room below the limit of ${MAX_JOBS}: raise it`);
   assert.equal(planJobs(suites, { selection: 'comprehensive', times: '3', inARow: true }).length, 3 * planJobs(suites, { selection: 'comprehensive' }).length + 1);
-  assert.throws(() => planJobs(suites, { times: '2' }), /would start \d+ networks, at most 90/);
-  assert.throws(() => planJobs(suites, { selection: suites.map(({ id }) => id).join(' '), times: '10' }), /at most 90/, 'naming them all is no way around it');
+  assert.throws(() => planJobs(suites, { times: '2' }), /would start \d+ networks, at most 100/);
+  assert.throws(() => planJobs(suites, { selection: suites.map(({ id }) => id).join(' '), times: '10' }), /at most 100/, 'naming them all is no way around it');
   for (const times of ['0', '11', '1.5', 'x']) assert.throws(() => planJobs(suites, { times }), /whole number from 1 to 10/, times);
 });
 

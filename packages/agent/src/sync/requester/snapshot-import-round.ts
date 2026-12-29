@@ -47,7 +47,7 @@ class UnlayeredSnapshotObserver {
       replaceGraph: (...args) => this.observe(() => inner.replaceGraph(...args)),
       deleteByPattern: (...args) => this.observe(() => inner.deleteByPattern(...args)),
       deleteBySubjectPrefix: (...args) => this.observe(() => inner.deleteBySubjectPrefix(...args)),
-      ...(inner.update ? { update: (...args) => inner.update!(...args) } : {}),
+      ...(inner.tryToWrite ? { tryToWrite: (literals) => inner.tryToWrite!(literals) } : {}),
     };
   }
 

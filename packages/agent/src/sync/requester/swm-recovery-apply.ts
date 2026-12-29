@@ -58,8 +58,8 @@ export interface SwmRecoveryStore {
   replaceGraph(graph: string, quads: Quad[]): Promise<unknown>;
   deleteByPattern(pattern: { graph: string; subject: string }): Promise<unknown>;
   deleteBySubjectPrefix(graph: string, prefix: string): Promise<unknown>;
-  /** For trial writes, which leave nothing. */
-  readonly update?: TripleStore['update'];
+  /** Fails when the store does not take these literals, or by default a small one. Leaves nothing. */
+  tryToWrite?(literals?: readonly string[]): Promise<void>;
 }
 
 export interface SwmRecoveryRoot {
@@ -138,7 +138,7 @@ export function createSwmRecoveryMutationRuntimeV1(params: Readonly<{
         source: 'agent.swmRecovery.deleteBySubjectPrefix',
       },
     ),
-    ...(params.store.update ? { update: (sparql, options) => params.store.update!(sparql, options) } : {}),
+    ...(params.store.update ? { tryToWrite: (literals) => tryToWrite(params.store, literals) } : {}),
   };
 
   return Object.freeze({
@@ -353,7 +353,7 @@ export async function applySwmRecovery(params: {
   const apply = async (): Promise<SwmRecoveryApplyResult> => {
     // A text that the store can't take has to fail before the held copies go.
     const doubtful = literalsNotEveryStoreTakes(params.verifiedData);
-    if (doubtful.length > 0 && params.store.update) await tryToWrite(params.store, doubtful);
+    if (doubtful.length > 0) await params.store.tryToWrite?.(doubtful);
 
     // Clear each (graph, root) exactly once — root rows + its skolemized children.
     const cleared = new Set<string>();
