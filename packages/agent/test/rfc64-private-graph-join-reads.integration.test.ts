@@ -256,7 +256,7 @@ describe('a private graph\'s member list', () => {
     const { agents, start } = network();
     const curator = await start('curator', CURATOR);
     accept(curator, '0', MEMBERS);
-    await storeLists(curator);
+    const announcements = await storeLists(curator);
     const member = '12D3KooWMember';
     agents.set(member, MEMBER);
     const send = vi.spyOn((curator as any).router, 'send').mockResolvedValue(Uint8Array.of(1));
@@ -266,8 +266,11 @@ describe('a private graph\'s member list', () => {
       accept(curator, '1', LISTS);
       return Uint8Array.of(1);
     });
-    await curator.reannounceRfc64CatalogHeadsToPeerV1(member).catch(() => undefined);
+    // The peer's answer came after the removal, so the first list counts as failed, too. The others don't go out.
+    expect(await curator.reannounceRfc64CatalogHeadsToPeerV1(member)).toMatchObject({ announced: 0, failed: LISTS.length });
     expect(send).toHaveBeenCalledTimes(1);
+    expect((await curator.announceRfc64PublicCatalogHeadV1({ announcement: announcements[1]!, peers: [member] })).failedPeers)
+      .toMatchObject([{ peerId: member, error: expect.stringContaining('catalog-transport-policy-denied') }]);
 
     // It is added again.
     send.mockClear();

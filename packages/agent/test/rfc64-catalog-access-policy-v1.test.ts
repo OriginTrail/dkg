@@ -830,6 +830,7 @@ describe('RFC-64 D26 catalog access authorization', () => {
       ['one that is not on the accepted list', OUTSIDER],
     ])('asks again once a later answer has named %s', async (_name, named) => {
       const { state, allowed } = node();
+      state.ownAgents = [LOCAL, OUTSIDER];
       await withCatalogExchange(async () => {
         expect(await allowed('fetch-outbound')).toBe(true);
         state.chain = named;
