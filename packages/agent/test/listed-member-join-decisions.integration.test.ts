@@ -10,7 +10,7 @@ import { PROTOCOL_JOIN_REQUEST } from '@origintrail-official/dkg-core';
 import type { DKGAgent } from '../src/index.js';
 import {
   aMinuteLater, answerOf, connect, decoded, encoded, eventually, failsToStoreRejectionOnce, intentsOf, isApproved, joinMessagesOf, joinState, logOf,
-  messengerOf, privateGraph, received, rejectionsTold, savedRows, share, sharedChain, startAutomatic, startNode, stopNodesAfterEach, storedJoinState,
+  messengerOf, privateGraph, received, rejectionsTold, restartNode, savedRows, share, sharedChain, startAutomatic, startNode, stopNodesAfterEach, storedJoinState,
   subscribeAndLook, unconditionally, withoutChain, withoutRejectedGeneration,
 } from './_helpers/listed-member-nodes.js';
 
@@ -610,6 +610,53 @@ describe('the requests of a join the node does by itself, and the decisions on t
     expect(await agent.forwardAutomaticJoinRequest(graph, address, peerId, unconditionally)).toEqual({ kind: 'decided', status: 'rejected' });
     expect(sent).toHaveBeenCalledOnce();
   }, 60_000);
+
+  it.each(['the node', 'the user'] as const)(
+    'lets a second peer of the curator still tell the rejection that could not be stored, after %s sent it the open request too', async (by) => {
+      const chain = sharedChain();
+      const saved = savedRows();
+      const member = await startNode('Member', chain, saved);
+      const { agent, address } = member;
+      const second = await startNode('Curator', chain);
+      await connect(second.agent, agent);
+      const { peerId } = second.agent;
+      const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+      agent.setContextGraphSubscription(graph, { subscribed: true, synced: false });
+      const delegation = await agent.signJoinRequest(graph, address);
+      const ask = (peer: string) => (by === 'the node' ? agent.forwardAutomaticJoinRequest(graph, address, peer, unconditionally)
+        : agent.forwardJoinRequest(graph, delegation, undefined, peer));
+      const sent = vi.spyOn(messengerOf(agent), 'sendReliable')
+        .mockResolvedValueOnce({ delivered: true, response: encoded({ ok: true, status: 'pending' }) });
+      await ask('first');
+      const first = (await storedJoinState(agent, graph, address))!;
+      expect(first).toMatchObject({ status: 'pending', curatorPeerId: 'first' });
+      const { requestGeneration } = first;
+      const answers = (answer: object) => sent.mockResolvedValueOnce({ delivered: true, response: encoded({ ok: false, ...answer }) });
+
+      // A peer that does not take it has no say in it.
+      answers({ error: 'unknown graph' });
+      aMinuteLater();
+      await ask(peerId);
+      expect(await storedJoinState(agent, graph, address)).toEqual(first);
+
+      const failed = failsToStoreRejectionOnce(agent);
+      const rejections = rejectionsTold(agent);
+      answers({ error: 'already rejected', rejectedGeneration: requestGeneration });
+      expect(await ask(peerId)).toMatchObject(by === 'the node' ? { kind: 'rejection-not-stored' } : { outcome: { kind: 'rejection-not-stored' } });
+      expect(failed).toHaveBeenCalledOnce();
+      expect(await storedJoinState(agent, graph, address)).toEqual({ ...first, sentToPeerIds: ['first', peerId] });
+      expect(rejections()).toEqual([]);
+
+      const { agent: restarted } = await restartNode(member, chain, saved);
+      const told = rejectionsTold(restarted);
+      await connect(second.agent, restarted);
+      expect(await messengerOf(second.agent).sendReliable(restarted.peerId, PROTOCOL_JOIN_REQUEST, encoded({
+        type: 'join-rejected', contextGraphId: graph, agentAddress: address, requestGeneration,
+      }))).toMatchObject({ delivered: true });
+      expect(await storedJoinState(restarted, graph, address)).toMatchObject({ status: 'rejected', requestGeneration, curatorPeerId: peerId });
+      expect(told()).toEqual([{ contextGraphId: graph, agentAddress: address, source: 'join-rejected' }]);
+    }, 60_000,
+  );
 
   it('leaves it to the user to ask anew when the key changed after a rejection that the node did not learn of', async () => {
     const chain = sharedChain();

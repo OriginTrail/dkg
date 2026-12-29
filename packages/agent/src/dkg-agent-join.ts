@@ -256,7 +256,7 @@ import {
 } from './requester-join-state-record.js';
 import {
   automaticJoinRequest, automaticJoinRequestResult, manualJoinRequest, manualJoinRequestResult, mayDecideJoinRequest,
-  requestAfterFailedSend, type AutomaticJoinRequest, type AutomaticJoinRequestDropped, type AutomaticJoinRequestResult, type JoinRequestRule,
+  requestAfterFailedSend, requestRejectedBy, type AutomaticJoinRequest, type AutomaticJoinRequestDropped, type AutomaticJoinRequestResult, type JoinRequestRule,
   type JoinRequestDelivery, type JoinRequestReplyOutcome, type RequesterJoinDecision,
 } from './requester-join-policy.js';
 import type { UserGraphRequest } from './dkg-agent-requester-join-intent.js';
@@ -3301,17 +3301,14 @@ export class JoinRequestMethods extends DKGAgentBase {
       ));
     }
     let staysOnRecord = false; // As it is by then. Otherwise what was there before the request is put back.
+    let before = previousRequesterState;
     try {
     const payload = JSON.stringify({ contextGraphId, delegation, agentName, requestGeneration });
     const payloadBytes = new TextEncoder().encode(payload);
     const ctx = createOperationContext('system');
     const errors: string[] = [];
     const agentAddress = delegation.agentAddress;
-    const acceptedKey = this.joinRequestTrackingKey(
-      contextGraphId,
-      agentAddress,
-      requestGeneration,
-    );
+    const acceptedKey = this.joinRequestTrackingKey(contextGraphId, agentAddress, requestGeneration);
 
     const recordAcceptedBy = (remotePeerId: string): void => {
       let set = this.joinRequestAcceptedBy.get(acceptedKey);
@@ -3406,7 +3403,8 @@ export class JoinRequestMethods extends DKGAgentBase {
           ? await this.takeRejectionFromReply(contextGraphId, agentAddress, requestGeneration, curatorPeerId) : undefined;
         if (outcome?.kind === 'rejection-not-stored') {
           asking?.takeBack(); // It brings back nothing that they had left, as when it is stored.
-          staysOnRecord = previousRequesterState?.requestGeneration !== requestGeneration; // If not, what is put back is open too.
+          staysOnRecord = before?.requestGeneration !== requestGeneration; // If not, what is put back is open too.
+          if (!staysOnRecord && before) before = requestRejectedBy(before, curatorPeerId);
         }
         return { delivered: 0, errors, refusal, ...(outcome && { outcome }) };
       } catch (dialErr) {
@@ -3434,7 +3432,7 @@ export class JoinRequestMethods extends DKGAgentBase {
         // An approval that is being stored may still go, and the request is open again then: it is looked at after that.
         await withJoinApprovalLock(this, requesterJoinStateKey(contextGraphId, delegation.agentAddress), () => (
           this.restoreRequesterJoinStateAfterFailedForward(
-            contextGraphId, delegation.agentAddress, requestGeneration, previousRequesterState,
+            contextGraphId, delegation.agentAddress, requestGeneration, before,
           ).then(async (restored) => {
             // The curator can have decided on it meanwhile. After a rejection the user has nothing more with it either.
             if (asking && (restored || (await onRecord())?.status !== 'approved')) asking.takeBack();

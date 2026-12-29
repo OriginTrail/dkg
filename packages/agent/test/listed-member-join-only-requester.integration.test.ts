@@ -7,10 +7,14 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import type { DKGAgent } from '../src/index.js';
+import { nextRequestOf } from './_helpers/graph-lock-watch.js';
 import {
   encoded, messengerOf, queuedWrites, restartNode, savedRows, sharedChain, sleep, startAutomatic, startNode, stopNodesAfterEach,
   storeAsEarlierVersion, unconditionally,
 } from './_helpers/listed-member-nodes.js';
+
+vi.mock('../src/requester-join-locks.js', async (importOriginal) => (
+  (await import('./_helpers/graph-lock-watch.js')).watchGraphLock(await importOriginal())));
 
 stopNodesAfterEach();
 
@@ -178,7 +182,7 @@ describe('an agent that leaves a graph as the only one that asks to join it', ()
     const ids = graph();
     await agent.setRequesterJoinRequestPending(ids.name, own, generation(1), 'curator');
     const send = vi.spyOn(messengerOf(agent), 'sendReliable').mockResolvedValue({ delivered: true, response: encoded({ ok: true, status: 'pending' }) });
-    const start = vi.spyOn(agent, 'startJoinRequest');
+    const request = nextRequestOf(agent);
     const recorded = vi.spyOn(agent, 'setRequesterJoinRequestPending');
     const read = agent.readRequesterJoinRequestSummaries.bind(agent);
     const { promise: mayGoOn, resolve: goOn } = Promise.withResolvers<void>();
@@ -195,9 +199,9 @@ describe('an agent that leaves a graph as the only one that asks to join it', ()
     await vi.waitFor(() => expect(looks).toHaveBeenCalledTimes(2));
     const sent = agent.forwardAutomaticJoinRequest(ids[id], other, 'curator', unconditionally);
     try {
-      await vi.waitFor(() => expect(start).toHaveBeenCalledOnce());
-      await sleep(100);
-      expect(recorded, 'nothing comes between the look and the leave').not.toHaveBeenCalled();
+      await request.isWaiting;
+      expect(request.hasBegun(), 'nothing comes between the look and the leave').toBe(false);
+      expect(recorded).not.toHaveBeenCalled();
     } finally {
       goOn();
     }

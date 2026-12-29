@@ -3,7 +3,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { joinRequestRefusal, type JoinRequestRefusal, type JoinRequestReply } from '../src/join-request-reply.js';
 import {
-  automaticJoinRequest, automaticJoinRequestResult, manualJoinRequest, manualJoinRequestResult, requestAfterFailedSend,
+  automaticJoinRequest, automaticJoinRequestResult, manualJoinRequest, manualJoinRequestResult, requestAfterFailedSend, requestRejectedBy,
   type AutomaticJoinRequestResult, type JoinRequestDelivery, type PendingJoinRequest,
 } from '../src/requester-join-policy.js';
 import { requesterJoinRequestSummary, type RequesterJoinRequestState } from '../src/requester-join-state-record.js';
@@ -74,6 +74,16 @@ describe('what goes on record for a join request', () => {
     expect(requestAfterFailedSend(previous, sent.state)).toStrictEqual({ ...previous, ...kept });
     // One that the user made in its place brings it back just as it was.
     expect(requestAfterFailedSend(previous, manualJoinRequest(REQUEST, previous, REQUESTS, false).state)).toBe(previous);
+  });
+
+  it.each<[string, RequesterJoinRequestState, readonly string[] | undefined]>([
+    ['the only peer that it went to', open({ curatorPeerId: 'b' }), undefined],
+    ['one of several', open({ curatorPeerId: 'a', sentToPeerIds: ['a', 'b'] }), ['a', 'b']],
+    ['another peer', open({ curatorPeerId: 'a' }), ['a', 'b']],
+    ['one more', open({ curatorPeerId: 'c', sentToPeerIds: ['a', 'c'] }), ['a', 'c', 'b']],
+    ['another peer once it is decided', { ...open({ curatorPeerId: 'a' }), status: 'rejected' }, undefined],
+  ])('an open request stays with all its peers, also the one whose rejection could not be stored: %s', (_which, request, sentToPeerIds) => {
+    expect(requestRejectedBy(request, 'b')).toEqual({ ...request, ...(sentToPeerIds && { sentToPeerIds }) });
   });
 
   it('the node drops one that was decided, then one that no longer comes next, then one in place of an open request', () => {

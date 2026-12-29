@@ -29,7 +29,7 @@ export interface RequesterJoinRequestState {
   /**
    * All peers that the node sent this generation to, once there are several:
    * each may decide it (`mayDecideJoinRequest`), also after a restart. Absent
-   * on a `manual` request, which goes to one peer.
+   * on one that went to one peer, as a `manual` request does as a rule.
    */
   sentToPeerIds?: readonly string[];
   /** Curator address authenticated by the approval sender for this generation. */

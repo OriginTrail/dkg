@@ -271,6 +271,19 @@ export function requestAfterFailedSend(
   return { ...previous, origin, ...(wantedSince === undefined ? {} : { wantedSince }) };
 }
 
+/** All peers that this request went to, with one more. Each of them may decide it. */
+const sentAlsoTo = ({ sentToPeerIds, curatorPeerId }: RequesterJoinRequestState, peerId: string): readonly string[] => (
+  [...new Set([...(sentToPeerIds ?? (curatorPeerId === undefined ? [] : [curatorPeerId])), peerId])]
+);
+
+/**
+ * The same open request after `peerId` has rejected it and this could not be stored: that peer's notice of it still
+ * counts, although the attempt is taken back.
+ */
+export function requestRejectedBy(request: RequesterJoinRequestState, peerId: string): RequesterJoinRequestState {
+  return request.status !== 'pending' || mayDecideJoinRequest(request, peerId) ? request : { ...request, sentToPeerIds: sentAlsoTo(request, peerId) };
+}
+
 /** The user's own request replaces anything, and is their last choice of agent. */
 export const manualJoinRequest: JoinRequestRule<never> = (request, _previous, requests) => (
   { kind: 'pending', state: { ...request, status: 'pending', origin: 'manual', choice: nextUserChoice(requests) } }
@@ -291,8 +304,7 @@ export function automaticJoinRequest(isNext: IsNextJoinRequest): JoinRequestRule
     const ofUser = previous !== null && previous.origin !== 'automatic';
     if (ofUser && hasLeft) return { kind: 'left' };
     if (previous !== null && previous.requestGeneration !== request.requestGeneration) return { kind: 'unrepeatable' };
-    const sentBefore = previous?.sentToPeerIds ?? (previous?.curatorPeerId === undefined ? [] : [previous.curatorPeerId]);
-    const sentToPeerIds = [...new Set([...sentBefore, request.curatorPeerId])];
+    const sentToPeerIds = previous === null ? [] : sentAlsoTo(previous, request.curatorPeerId);
     return {
       kind: 'pending',
       state: {
