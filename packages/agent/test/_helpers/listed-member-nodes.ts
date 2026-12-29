@@ -15,6 +15,7 @@ import { DKGAgent, type ContextGraphSubscriptionRecord } from '../../src/index.j
 import type { ContextGraphMembershipRecord } from '../../src/dkg-agent-types.js';
 import { PROTOCOL_CURATOR_NODE_PROOF } from '../../src/curator-node-proof.js';
 import { automaticJoinRequest, LISTED_MEMBER_JOIN_DECISION_WAIT_MS, type AutomaticJoinRequest } from '../../src/requester-join-policy.js';
+import { REQUESTER_JOIN_STATE_GRAPH } from '../../src/requester-join-state-record.js';
 import { makeTestKaNumberAllocator } from './ka-allocator.js';
 
 const NAME = 'http://schema.org/name';
@@ -109,6 +110,14 @@ export async function startNode(name: string, chain: ReturnType<typeof sharedCha
   options.beforeStart?.(agent);
   await agent.start();
   return { agent, wallet, dataDir, address: agent.getDefaultAgentAddress()! };
+}
+
+/** The member's node after an orderly stop, with what it kept in `saved`. */
+export async function restartNode(
+  node: Pick<Awaited<ReturnType<typeof startNode>>, 'agent' | 'wallet' | 'dataDir'>, chain: ReturnType<typeof sharedChain>, saved: ReturnType<typeof savedRows>,
+) {
+  await node.agent.stop();
+  return startNode('Member', chain, { wallet: node.wallet, dataDir: node.dataDir, ...saved });
 }
 
 export async function connect(from: DKGAgent, to: DKGAgent): Promise<void> {
@@ -299,6 +308,11 @@ export function dialsBeforeSending(agent: DKGAgent, curator: DKGAgent) {
  */
 export const withoutChain = (curator: DKGAgent) => vi.spyOn(curator, 'resolveSwmRegisteredAuthority')
   .mockResolvedValue({ kind: 'unavailable', reason: 'chain-participant-authority-unsupported', detail: 'no list' } as never);
+
+/** Until the writes are done that wait in the lane of what the user did with a graph. */
+export const queuedWrites = (agent: DKGAgent) => (
+  agent.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {})
+);
 
 export const joinState = (member: DKGAgent, contextGraphId: string, address: string) => (
   member.readRequesterJoinRequestState(contextGraphId, address)
