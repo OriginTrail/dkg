@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import { gzipBounded, gunzipBounded } from '@origintrail-official/dkg-core';
+import { setTimeout as wait } from 'node:timers/promises';
+import { BoundedGzipCapacityError, gzipBounded, gunzipBounded } from '@origintrail-official/dkg-core';
 
 export const EXACT_SYNC_GZIP_ENCODING = 'gzip-nquads-v1' as const;
 export const EXACT_SYNC_GZIP_MAX_COMPRESSED_BYTES = 4 * 1024 * 1024;
@@ -22,6 +23,9 @@ export type ExactSyncGzipProfile = Readonly<Omit<typeof EXACT_SYNC_GZIP_PROFILE,
 const MAGIC = new TextEncoder().encode('DKGZQ01\n');
 export const EXACT_SYNC_GZIP_HEADER_BYTES = 20;
 const CODEC_TIMEOUT_MS = 5_000;
+/** How often, and after which pause, a page is unpacked again while all codecs of this node are busy. */
+const CODEC_ATTEMPTS = 10;
+const CODEC_WAIT_MS = 100;
 type CompressionRequest = Readonly<{ responseEncoding?: unknown; assetUals?: readonly string[];
   includeSharedMemory?: boolean; phase?: string }>;
 export function normalizeExactSyncResponseEncoding(value: unknown): typeof EXACT_SYNC_GZIP_ENCODING | undefined {
@@ -109,8 +113,17 @@ export async function decodeNegotiatedExactSyncResponse(bytes: Uint8Array, optio
   const inflatedLength = view.getUint32(8), rowCount = view.getUint32(12), compressedLength = view.getUint32(16);
   if (inflatedLength < 1 || inflatedLength > maxInflated || rowCount < 1 || rowCount > EXACT_SYNC_GZIP_MAX_ROWS
     || compressedLength < 18 || compressedLength !== bytes.byteLength - EXACT_SYNC_GZIP_HEADER_BYTES) throw new Error('Invalid exact sync gzip lengths or rows');
-  const inflated = await gunzipBounded(bytes.subarray(EXACT_SYNC_GZIP_HEADER_BYTES), { maxInputBytes: EXACT_SYNC_GZIP_MAX_COMPRESSED_BYTES,
+  const inflate = () => gunzipBounded(bytes.subarray(EXACT_SYNC_GZIP_HEADER_BYTES), { maxInputBytes: EXACT_SYNC_GZIP_MAX_COMPRESSED_BYTES,
     maxOutputBytes: inflatedLength, maxOutputLines: rowCount, timeoutMs: CODEC_TIMEOUT_MS, signal: options.signal });
+  let inflated: Uint8Array | undefined;
+  // This node's own codecs may be busy for a moment. The page is here already, and its peer did nothing wrong.
+  for (let attempt = 1; inflated === undefined; attempt += 1) {
+    try { inflated = await inflate(); } catch (error) {
+      if (!(error instanceof BoundedGzipCapacityError) || attempt >= CODEC_ATTEMPTS) throw error;
+      try { await wait(CODEC_WAIT_MS, undefined, { signal: options.signal }); }
+      catch (stopped) { options.signal?.throwIfAborted(); throw stopped; }
+    }
+  }
   if (inflated.byteLength !== inflatedLength || lines(inflated) !== rowCount) throw new Error('Exact sync gzip declared length/row mismatch');
   new TextDecoder('utf-8', { fatal: true }).decode(inflated);
   options.signal?.throwIfAborted(); return Object.freeze({ bytes: inflated, compressed: true, rows: rowCount });

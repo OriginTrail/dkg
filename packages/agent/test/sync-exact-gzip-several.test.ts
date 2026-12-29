@@ -9,7 +9,17 @@ import { decodeNegotiatedExactSyncResponse, encodeResolvedExactSyncResponse, isE
 import { createMember, stopMembers } from './_helpers/vm-recovery-member.js';
 import { parseOldSyncRequest } from './fixtures/sync-request-parser-10.0.20.fixture.js';
 
-beforeEach(() => { vi.stubEnv('DKG_EXACT_BATCH_STREAM_ENABLED', '0'); });
+/** While `refusals` are left, no codec of this node is free to unpack a page. */
+const codecs = vi.hoisted(() => ({ refusals: 0, asked: 0, onAsked: undefined as undefined | (() => void) }));
+vi.mock('@origintrail-official/dkg-core', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@origintrail-official/dkg-core')>();
+  return { ...actual, gunzipBounded: async (...args: Parameters<typeof actual.gunzipBounded>) => {
+    codecs.asked += 1; codecs.onAsked?.();
+    if (codecs.refusals > 0) { codecs.refusals -= 1; throw new actual.BoundedGzipCapacityError(); }
+    return actual.gunzipBounded(...args);
+  } };
+});
+beforeEach(() => { Object.assign(codecs, { refusals: 0, asked: 0, onAsked: undefined }); vi.stubEnv('DKG_EXACT_BATCH_STREAM_ENABLED', '0'); });
 afterEach(async () => { await stopMembers(); vi.unstubAllEnvs(); vi.restoreAllMocks(); });
 
 const upTo = (count: number, from = 0) => Array.from({ length: count - from }, (_, index) => index + from);
@@ -108,6 +118,47 @@ describe('between two nodes', () => {
     await m.pass();
     expect(await m.held()).toEqual(upTo(10));
     expect(m.asked().slice(2)).toEqual(upTo(10, 1).map((ordinal) => [ordinal]));
+  });
+});
+
+describe('while all codecs of the member are busy', () => {
+  const page = () => frame(new TextEncoder().encode('<urn:s> <urn:p> "o" <urn:g> .\n'.repeat(50)));
+
+  it('waits for one with the page that is here, and goes on asking for several', async () => {
+    let once = true;
+    const m = await createMember({ assets: 20, answer: async (request, own) => {
+      const answer = await own();
+      if (several(request) && request.phase === 'data' && isExactSyncGzipFrame(answer) && once) { once = false; codecs.refusals = 3; }
+      return answer;
+    } });
+    await m.pass();
+    expect(once).toBe(false);
+    expect(codecs.refusals).toBe(0);
+    expect(await m.held()).toEqual(upTo(10));
+    await m.passes(3);
+    expect(await m.held()).toEqual(upTo(20));
+    expect(m.asked().filter((ordinals) => ordinals.length === 1).length).toBeLessThanOrEqual(2);
+  });
+
+  it('refuses the page as before when none becomes free', async () => {
+    codecs.refusals = 1_000;
+    await expect(decodeNegotiatedExactSyncResponse(page(), { allowCompression: true })).rejects.toMatchObject({ code: 'BOUNDED_GZIP_CAPACITY' });
+    expect(codecs.asked).toBe(10);
+  });
+
+  it('ends at once with the reason of a caller that gives up', async () => {
+    const controller = new AbortController();
+    const reason = new Error('given up');
+    codecs.refusals = 1_000;
+    codecs.onAsked = () => { setImmediate(() => controller.abort(reason)); };
+    await expect(decodeNegotiatedExactSyncResponse(page(), { allowCompression: true, signal: controller.signal })).rejects.toBe(reason);
+    expect(codecs.asked).toBe(1);
+  });
+
+  it('does not wait after any other error', async () => {
+    const damaged = page(); damaged[30]! ^= 0xff;
+    await expect(decodeNegotiatedExactSyncResponse(damaged, { allowCompression: true })).rejects.toThrow();
+    expect(codecs.asked).toBe(1);
   });
 });
 
