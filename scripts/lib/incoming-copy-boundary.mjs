@@ -14,7 +14,8 @@ export const INCOMING_COPY_ALLOWED_USERS = Object.freeze({
     // computed in memory; the parsed rows stay as they came.
     'packages/publisher/src/share-author-proof.ts',
     // The author's statement names the digest of the terms as a store returns
-    // them. It is computed in memory for that one check, like the seal's root.
+    // them, whichever store its author has. That digest is computed in memory to
+    // sign, to check and to name it beside the signature; the rows stay as they came.
     'packages/publisher/src/share-author-statement.ts',
     'packages/rdf-utils/src/index.ts',
     // Read-graph registry recognition compares the literals a write names with

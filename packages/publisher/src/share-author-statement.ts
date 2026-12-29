@@ -13,6 +13,8 @@
  *  - The signed text is never sent. Whoever checks a statement builds the text
  *    from the record, or from the share it received, so a statement holds only
  *    for exactly that share.
+ *  - The digest in it is that of the content's common text ({@link statedPublicDigest}), whichever store a node uses.
+ *    A record can have the digest of another text, so the row names the stated one wherever the texts can differ.
  *  - A stored row proves nothing by itself: the signature is checked at each use.
  *  - A share without a statement is as good as before. An author whose key the
  *    node can't use in time, and a contract wallet, state nothing.
@@ -26,13 +28,24 @@ import { workspaceOperationSubject } from './workspace-metadata-subjects.js';
 import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
 
 const STATEMENT_KIND = 'dkg-share-statement/1';
-/** The signature as an EIP-2098 compact one, in base64url. A record of a share can hold several after a sync. */
+/**
+ * The signature as an EIP-2098 compact one, in base64url, and after a space the stated digest where the record can have
+ * another one. A record of a share can hold several after a sync.
+ */
 export const SHARE_STATEMENT_PREDICATE = 'http://dkg.io/ontology/authorSig';
 const STATEMENT_BYTES = 64;
-const STATEMENT_ROW = /^"([A-Za-z0-9_-]{86})"$/u;
+const STATEMENT_ROW = /^"([A-Za-z0-9_-]{86})(?: (sha256:[0-9a-f]{64}))?"$/u;
+/** Without letters outside ASCII and without escapes: such a literal has the same text from every store. */
+const ONE_TEXT = /^[ -[\]-~]*$/u;
 /** Rows of one record that are looked at: the author's own, and what other nodes may have added. */
 export const MAX_STATEMENTS_PER_SHARE = 4;
 const MAX_REMEMBERED_SIGNERS = 4_096;
+
+type PublicRow = Pick<Quad, 'subject' | 'predicate' | 'object'>;
+
+/** The digest of public content as a statement has it: the same for the rows of every store. */
+export const statedPublicDigest = (quads: readonly PublicRow[]): string => (
+  workspacePublicQuadsDigest(quads.map((quad) => ({ ...quad, object: canonicalizeRdfObjectTerm(quad.object) }) as Quad)));
 
 /** What the author states about one share. */
 export interface ShareStatementTerms {
@@ -41,6 +54,7 @@ export interface ShareStatementTerms {
   /** The asset, whose UAL names the author. */
   readonly kaUal: string;
   readonly assertionVersion: string | number | bigint;
+  /** By {@link statedPublicDigest}. */
   readonly publicDigest: string;
   readonly publicTripleCount: number;
   readonly privateMerkleRoot?: Uint8Array | string;
@@ -133,8 +147,7 @@ export function statesReceivedShare(
     subGraphName: share.subGraphName || undefined,
     kaUal: scope.ual,
     assertionVersion: scope.assertionVersion,
-    // The digest is over the terms as a store returns them.
-    publicDigest: workspacePublicQuadsDigest(quads.map((quad) => ({ ...quad, object: canonicalizeRdfObjectTerm(quad.object) }))),
+    publicDigest: statedPublicDigest(quads),
     publicTripleCount: quads.length,
     privateMerkleRoot: share.privateMerkleRoot,
     privateTripleCount: share.privateTripleCount ?? 0,
@@ -146,15 +159,17 @@ export function statesReceivedShare(
   }, share.authorStatement);
 }
 
-/** The row that keeps a share's statement in its record, unchecked; none for a share without one. */
+/** The row that keeps a share's statement in its record, unchecked; none for a share without one. `quads` is its public content. */
 export function shareStatementRows(
-  contextGraphId: string, shareOperationId: string, statement: Uint8Array | undefined, graph: string,
+  contextGraphId: string, shareOperationId: string, statement: Uint8Array | undefined, graph: string, quads: readonly PublicRow[],
 ): Quad[] {
   if (statement?.length !== STATEMENT_BYTES) return [];
+  // Also where the record has this very digest: a later sync can give it that of another store's text.
+  const named = quads.some(({ object }) => object.startsWith('"') && (!ONE_TEXT.test(object) || canonicalizeRdfObjectTerm(object) !== object));
   return [{
     subject: workspaceOperationSubject(contextGraphId, shareOperationId),
     predicate: SHARE_STATEMENT_PREDICATE,
-    object: `"${Buffer.from(statement).toString('base64url')}"`,
+    object: `"${Buffer.from(statement).toString('base64url')}${named ? ` ${statedPublicDigest(quads)}` : ''}"`,
     graph,
   }];
 }
@@ -163,4 +178,9 @@ export function shareStatementRows(
 export function readShareStatement(object: string): Uint8Array | undefined {
   const encoded = STATEMENT_ROW.exec(object)?.[1];
   return encoded === undefined ? undefined : new Uint8Array(Buffer.from(encoded, 'base64url'));
+}
+
+/** The stated digest as such a row names it, or nothing where it is the record's own. */
+export function readStatedDigest(object: string): string | undefined {
+  return STATEMENT_ROW.exec(object)?.[2];
 }

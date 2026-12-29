@@ -12,10 +12,9 @@ import {
 import type { Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import type { PromoteOperationIntent } from './promote-operation-intent.js';
-import { shareStatementAuthor, type ShareStatementSigner, type ShareStatementTerms } from './share-author-statement.js';
+import { shareStatementAuthor, statedPublicDigest, type ShareStatementSigner, type ShareStatementTerms } from './share-author-statement.js';
 import { sharedMemoryAuthorSealFields } from './shared-memory-author-seal.js';
 import type { SharedMemoryApplyOutcome } from './workspace-sender-key-receive.js';
-import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
 
 /** One validated draft on its way into Shared Memory. */
 export interface PromotedShare {
@@ -84,8 +83,7 @@ export async function encodePromotedShare(share: PromotedShare, sign: ShareState
     subGraphName,
     kaUal: contentScope.ual,
     assertionVersion: contentScope.assertionVersion,
-    // As the record of the share states it, here and at every receiver.
-    publicDigest: workspacePublicQuadsDigest(publicQuads),
+    publicDigest: statedPublicDigest(publicQuads),
     publicTripleCount: publicQuads.length,
     privateMerkleRoot,
     privateTripleCount,

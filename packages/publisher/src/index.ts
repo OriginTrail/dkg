@@ -652,8 +652,8 @@ export { dropPublishedShare, newerCatalogShareVersion, type ConfirmedShareConten
 export { SWM_SHARE_COMPLETE_PRED, keepSharedMemoryAuthorSeal, verifySharedMemoryAuthorSeal } from './shared-memory-author-seal.js';
 export { SHARE_AUTHOR_PREDICATE, SHARE_CLAIMED_AUTHOR_PREDICATE, isShareAuthorPredicate, receivedShareAuthorRows, servedShareAuthorPredicate } from './share-author-record.js';
 export {
-  MAX_STATEMENTS_PER_SHARE, SHARE_STATEMENT_PREDICATE, compactShareStatement, isShareStatementOf, readShareStatement, shareStatementAuthor,
-  shareStatementText, type ShareStatementSigner, type ShareStatementTerms,
+  MAX_STATEMENTS_PER_SHARE, SHARE_STATEMENT_PREDICATE, compactShareStatement, isShareStatementOf, readShareStatement, readStatedDigest, shareStatementAuthor,
+  shareStatementText, statedPublicDigest, type ShareStatementSigner, type ShareStatementTerms,
 } from './share-author-statement.js';
 export { contractAuthorSealOracle, type ContractAuthorSealOracle } from './share-author-proof.js';
 

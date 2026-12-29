@@ -9,7 +9,7 @@
 
 import { contextGraphSharedMemoryMetaUri, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import {
-  isWorkspaceKnowledgeAssetHeadSubject, MAX_STATEMENTS_PER_SHARE, readShareStatement, SHARE_STATEMENT_PREDICATE,
+  isWorkspaceKnowledgeAssetHeadSubject, MAX_STATEMENTS_PER_SHARE, readShareStatement, readStatedDigest, SHARE_STATEMENT_PREDICATE,
   workspaceKnowledgeAssetHeadSubject, workspaceOperationSubject, type ShareStatementTerms,
 } from '@origintrail-official/dkg-publisher';
 import type { Quad } from '@origintrail-official/dkg-storage';
@@ -31,7 +31,8 @@ const HEAD_ENTRY_BYTES = 300;
 /** A share as its record has it. */
 interface StatedRecord {
   readonly terms: ShareStatementTerms;
-  readonly statements: readonly Uint8Array[];
+  /** Each with the terms that it has to hold for: the record's, but for the digest where its row names another one. */
+  readonly statements: readonly { readonly statement: Uint8Array; readonly terms: ShareStatementTerms }[];
   readonly snapshotRef: string;
 }
 
@@ -211,7 +212,10 @@ function readRecord(
       timestampMs: operationPublishedAtMs(rows, subject), publisherPeerId, shareOperationId, accessPolicy, allowedPeers: valuesOf(rows, 'allowedPeer'),
     };
     const statements = rows.filter((row) => row.predicate === SHARE_STATEMENT_PREDICATE).slice(0, MAX_STATEMENTS_PER_SHARE)
-      .flatMap((row) => readShareStatement(row.object) ?? []);
+      .flatMap(({ object }) => {
+        const statement = readShareStatement(object);
+        return statement ? [{ statement, terms: { ...terms, publicDigest: readStatedDigest(object) ?? publicDigest } }] : [];
+      });
     return { terms, statements, author: agentAddress.toLowerCase(), snapshotRef: one('publicSnapshotRef') ?? publicDigest };
   } catch {
     return undefined;

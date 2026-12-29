@@ -14,6 +14,7 @@ import {
 import { GraphManager, OxigraphStore } from '@origintrail-official/dkg-storage';
 import {
   DKGPublisher, SHARE_STATEMENT_PREDICATE, compactShareStatement, ensureSubGraphRegistration, isShareStatementOf, readShareStatement,
+  readStatedDigest, statedPublicDigest, workspacePublicQuadsDigest,
   resolveKnowledgeAssetWorkspaceHead, shareStatementAuthor, shareStatementText, type ShareStatementTerms,
 } from '../src/index.js';
 import { shareStatementRows } from '../src/share-author-statement.js';
@@ -93,16 +94,39 @@ describe('the statement of a share', () => {
 
   it('is kept as one short row, and read back from it', async () => {
     const statement = await sign(TERMS);
-    const [row, ...others] = shareStatementRows(CG, 'op-1', statement, 'urn:meta');
+    const [row, ...others] = shareStatementRows(CG, 'op-1', statement, 'urn:meta', []);
     expect(others).toEqual([]);
     expect(row).toMatchObject({ subject: `urn:dkg:share:${CG}:op-1`, predicate: SHARE_STATEMENT_PREDICATE, graph: 'urn:meta' });
     expect(readShareStatement(row!.object)).toEqual(statement);
     for (const none of [undefined, new Uint8Array(), new Uint8Array(63), new Uint8Array(65)]) {
-      expect(shareStatementRows(CG, 'op-1', none, 'urn:meta')).toEqual([]);
+      expect(shareStatementRows(CG, 'op-1', none, 'urn:meta', [])).toEqual([]);
     }
     for (const other of ['""', `"${'A'.repeat(85)}"`, `"${'A'.repeat(87)}"`, `"${'='.repeat(86)}"`, 'urn:x', `"${'A'.repeat(86)}"@en`]) {
       expect(readShareStatement(other)).toBeUndefined();
     }
+  });
+});
+
+describe('the content in a statement', () => {
+  const rowsOf = (...objects: string[]) => objects.map((object, index) => ({ subject: 'urn:a:é', predicate: `urn:says:${index}`, object, graph: '' }));
+
+  it.each([
+    ['a letter', '"café"', String.raw`"caf\u00E9"`], ['an emoji', '"\u{1F389}"@hr', String.raw`"\uD83C\uDF89"@hr`],
+    ['a control character', String.raw`"\b"`, String.raw`"\u0008"`], ['the datatype of a plain text', '"one"', '"one"^^<http://www.w3.org/2001/XMLSchema#string>'],
+  ])('has one digest for the texts of all stores, which the row names: %s', async (_what, common, other) => {
+    const digest = workspacePublicQuadsDigest(rowsOf(common));
+    expect([statedPublicDigest(rowsOf(common)), statedPublicDigest(rowsOf(other))]).toEqual([digest, digest]);
+    const statement = await sign(TERMS);
+    const [row] = shareStatementRows(CG, 'op-1', statement, 'urn:meta', rowsOf('"plain"', other));
+    expect(readShareStatement(row!.object)).toEqual(statement);
+    expect(readStatedDigest(row!.object)).toBe(workspacePublicQuadsDigest(rowsOf('"plain"', common)));
+  });
+
+  it('has the record\'s digest where every store gives the same text', async () => {
+    const [row] = shareStatementRows(CG, 'op-1', await sign(TERMS), 'urn:meta', rowsOf('"plain [text] ~"', 'urn:a:é'));
+    expect(row!.object).toMatch(/^"[\w-]{86}"$/u);
+    expect(readStatedDigest(row!.object)).toBeUndefined();
+    expect(readShareStatement(row!.object.replace(/"$/u, ' sha256:ab"'))).toBeUndefined();
   });
 });
 

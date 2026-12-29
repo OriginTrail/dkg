@@ -14,6 +14,7 @@ export default defineConfig({
       'test/clear-beside-open-publish.test.ts',
       'test/member-proven-shares.test.ts',
       'test/member-shares-in-parts.test.ts',
+      'test/member-shares-with-letters.test.ts',
     ],
     env: { DKG_REQUIRE_BLAZEGRAPH: '1' },
     testTimeout: 30_000,

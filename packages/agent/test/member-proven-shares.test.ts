@@ -238,6 +238,27 @@ describe('a peer that gives something else', () => {
     expect(await here.records()).toEqual([]);
   });
 
+  it('with a text that this node\'s store refuses is left out, and the others of the call arrive', async () => {
+    const [member, here] = [await startNode(), await startNode()];
+    const half = (row: Quad) => ({ ...row, object: String.raw`"party \uD83C"` });
+    const digest = (text: string) => workspacePublicQuadsDigest(quadsOf({ text }));
+    const stated = { publicDigest: workspacePublicQuadsDigest(quadsOf({ text: 'half' }).map(half)) };
+    await member.take({ text: 'one', number: 1 }, { text: 'half', number: 2, stated }, { text: 'three', number: 3 });
+    const records = (rows: Quad[]) => rows.map((row) => (row.object === `"${digest('half')}"` ? { ...row, object: `"${stated.publicDigest}"` } : row));
+    await member.snapshots.putSnapshot({ digest: stated.publicDigest, quads: quadsOf({ text: 'half' }).map(half) });
+    // As the embedded store does by itself; Blazegraph would take it.
+    const write = here.store.replaceGraph!.bind(here.store);
+    here.store.replaceGraph = async (graph, quads, ...rest) => {
+      if (quads.some(({ object }) => object.includes('uD83C'))) throw new Error('half a pair is not a character');
+      return write(graph, quads, ...rest);
+    };
+    // It is tried once more at the end of a call, and again in the next one, which therefore isn't complete either.
+    for (const taken of [2, 0]) {
+      expect(await askMember(here, member, {}, { records })).toMatchObject({ takenShares: taken, withoutProof: 0, completed: false, contents: taken + 2 });
+      expect(await here.shown()).toEqual(['one', 'three']);
+    }
+  });
+
   it('costs no signature check for records that no statement can fit, and takes nothing from them', async () => {
     const [member, here] = [await startNode(), await startNode()];
     await member.take({ text: 'one' });

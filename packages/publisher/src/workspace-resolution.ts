@@ -978,7 +978,7 @@ export const storeKnowledgeAssetOperationPublicQuads = snapshotOperation<StoreKn
   );
   metadata.push(
     { subject: operationSubject, predicate: `${DKG}publicQuadsDigest`, object: lit(digest), graph: workspaceMetaGraph },
-    ...shareStatementRows(params.contextGraphId, params.shareOperationId, params.authorStatement, workspaceMetaGraph),
+    ...shareStatementRows(params.contextGraphId, params.shareOperationId, params.authorStatement, workspaceMetaGraph, normalizedQuads),
     ...(params.authorProof ? [shareAuthorProofRow(params.contextGraphId, params.shareOperationId, params.authorProof, workspaceMetaGraph)] : []),
   );
   if (snapshotGraph) {

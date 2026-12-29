@@ -17,7 +17,7 @@
 
 import { setTimeout as delay } from 'node:timers/promises';
 import { contextGraphMetaUri, contextGraphSharedMemoryMetaUri, type OperationContext } from '@origintrail-official/dkg-core';
-import { isShareStatementOf, shareStatementAuthor, workspacePublicQuadsDigest, type ShareStatementTerms, type SharedMemoryApplyOutcome } from '@origintrail-official/dkg-publisher';
+import { isShareStatementOf, shareStatementAuthor, statedPublicDigest, type ShareStatementTerms, type SharedMemoryApplyOutcome } from '@origintrail-official/dkg-publisher';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { createMainThreadTimeSlice } from '../../main-thread-time-slice.js';
 import { stripMetadataLiteral } from '../metadata-literal.js';
@@ -301,8 +301,8 @@ export async function pauseFor(ms: number, signal: AbortSignal | undefined): Pro
 
 /** The first of the share's records that its author states. */
 async function provenRecord(input: MemberProvenSharesInput, candidate: MemberShareCandidate, tally: Tally, slice: () => Promise<void> | undefined) {
-  for (const { terms, statements, snapshotRef } of candidate.records) {
-    for (const statement of statements) {
+  for (const { statements, snapshotRef } of candidate.records) {
+    for (const { statement, terms } of statements) {
       if (tally.failedStatements >= MAX_FAILED_STATEMENTS) return undefined;
       const holds = isShareStatementOf(input.deploymentId, terms, statement);
       await slice();
@@ -331,7 +331,7 @@ async function fetchContent(input: MemberProvenSharesInput, terms: ShareStatemen
     snapshotRef, maxAcceptedQuads: terms.publicTripleCount, maxAcceptedHeapBytesEstimate: input.contentHeapBytes ?? MEMBER_CONTENT_MAX_HEAP_BYTES,
   });
   const quads = result.quads.map((quad) => ({ ...quad, graph: '' }));
-  if (!result.completed || quads.length !== terms.publicTripleCount || workspacePublicQuadsDigest(quads) !== terms.publicDigest) {
+  if (!result.completed || quads.length !== terms.publicTripleCount || statedPublicDigest(quads) !== terms.publicDigest) {
     throw new Error(`the peer did not give the content of ${terms.kaUal} version ${terms.assertionVersion}`);
   }
   return quads;
