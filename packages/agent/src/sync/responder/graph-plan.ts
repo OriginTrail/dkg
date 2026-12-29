@@ -70,7 +70,7 @@ import {
 import { foreignRecordSubjects, graphsOutsideOf, ownsStoredGraph } from '../owned-graphs.js';
 import {
   createSessionPlanGetter,
-  readResponderRowsPage,
+  readResponderRowsPage, loadStorePagedSnapshot,
   raceAgainstAbort,
   throwIfAborted,
   type RowListCache,
@@ -802,41 +802,31 @@ export async function readSwmDataPage(params: {
     );
   }
 
-  const loadStoreBoundedPage: StorePageLoader = async (offset, limit, signal) => {
-    const loadPlan = () => buildFreshSwmDataGraphPlan(
-      params.store,
-      dataGraphs,
-      params.graphMembership,
-      params.cutoffIso!,
-      params.contextGraphId,
-      signal,
-    );
-    const plan = params.freshGraphPlanMemo && params.rowListCacheKey
-      ? await params.freshGraphPlanMemo.get(params.rowListCacheKey, loadPlan, {
-        refresh: offset === 0 ? params.refreshRowList : false,
-        refreshGeneration: params.refreshGeneration,
-        requireExisting: offset > 0,
-        signal,
-      })
-      : await loadPlan();
-    if (!plan) {
-      throw new Error('Shared-memory data sync session graph plan expired before page completion');
-    }
-    return readFreshSwmDataRowsPageFromPlan(
-      params.store,
-      plan,
-      offset,
-      limit,
-      signal,
-    );
-  };
-  return readResponderRowsPage(
-    cache,
-    loadStoreBoundedPage,
-    params.offset,
-    params.limit,
-    params.signal,
+  const cutoff = params.cutoffIso;
+  const getPlan = createSessionPlanGetter(
+    params.freshGraphPlanMemo, params.rowListCacheKey, params.refreshRowList === true,
+    signal => buildFreshSwmDataGraphPlan(params.store, dataGraphs, params.graphMembership, cutoff, params.contextGraphId, signal),
+    'Shared-memory data sync session graph plan expired before page completion', params.refreshGeneration,
   );
+  const loadPage: StorePageLoader = async (offset, limit, signal) =>
+    readFreshSwmDataRowsPageFromPlan(params.store, await getPlan(offset, signal), offset, limit, signal);
+  return readResponderRowsPage(cache, loadPage, params.offset, params.limit, params.signal, {
+    loadSnapshot: cache ? async () => {
+      const plan = await getPlan(0, undefined);
+      // Legacy root closures can select only part of a graph. Never feed
+      // those graphs into the whole-asset reader.
+      if (plan.entries.some(entry => entry.roots !== null)) {
+        return loadStorePagedSnapshot(cache, (offset, limit) =>
+          readFreshSwmDataRowsPageFromPlan(params.store, plan, offset, limit));
+      }
+      return readExactGraphPlanSnapshot(params.store, {
+        ...plan, pagedGraphs: new Set(), cursors: new Map(),
+      }, cache, cache.memo.snapshotLoadLimits ?? {
+        maxRows: SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_ROWS,
+        maxBytesEstimate: SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_BYTES_ESTIMATE,
+      });
+    } : undefined,
+  });
 }
 
 export async function readDurableMetaPage(params: {
@@ -2552,21 +2542,26 @@ async function buildFreshSwmDataGraphPlan(
   ]
     .sort((a, b) => compareCodePoint(a.graph, b.graph));
   for (const chunk of chunkValues(admitted, FRESH_SWM_PLAN_QUERY_GRAPH_CHUNK)) {
-    const unions = chunk.map(({ graph, roots }) => roots === null ? `
-      {
+    // Blazegraph needs the VALUES join inside a subselect before grouping.
+    // Keep legacy closures distinct even when two roots cover the same row.
+    const unions: string[] = [];
+    const exact = chunk.filter(entry => entry.roots === null).map(entry => entry.graph);
+    if (exact.length) unions.push(`{
+      SELECT ?g (COUNT(*) AS ?count) WHERE {
+        { SELECT ?g ?s ?p ?o WHERE {
+          VALUES ?g { ${graphValues(exact)} }
+          GRAPH ?g { ?s ?p ?o }
+        } }
+      } GROUP BY ?g
+    }`);
+    for (const { graph, roots } of chunk) {
+      if (roots === null) continue;
+      unions.push(`{
         SELECT (<${assertSafeIri(graph)}> AS ?g) (COUNT(*) AS ?count) WHERE {
-          GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o }
-        }
-      }` : `
-      {
-        SELECT (<${assertSafeIri(graph)}> AS ?g) (COUNT(*) AS ?count) WHERE {
-          {
-            SELECT DISTINCT ?s ?p ?o WHERE {
-              ${freshSwmRowsPattern(graph, roots)}
-            }
-          }
+          { SELECT DISTINCT ?s ?p ?o WHERE { ${freshSwmRowsPattern(graph, roots)} } }
         }
       }`);
+    }
     const countResult = await store.query(`
       SELECT ?g ?count WHERE {
         ${unions.join('\n        UNION')}

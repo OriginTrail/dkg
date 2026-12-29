@@ -28,9 +28,6 @@ export interface RowListCache {
  *    data would make the numeric offset skip or duplicate rows;
  *  - memo expiry becomes the lane's session-expired error.
  *
- * The SWM data lane intentionally does not use this helper: it has no snapshot
- * lane, so a single plan access per page means per-call refresh semantics are
- * equivalent and simpler there.
  */
 /**
  * Sessionless callers (no `syncSessionId` => no memo cache key) rebuild the
@@ -105,7 +102,7 @@ export type StorePageLoader = (
   signal?: AbortSignal,
 ) => Promise<SyncRow[]>;
 
-async function loadStorePagedSnapshot(
+export async function loadStorePagedSnapshot(
   cache: RowListCache,
   loadPage: StorePageLoader,
 ): Promise<readonly SyncRow[]> {
