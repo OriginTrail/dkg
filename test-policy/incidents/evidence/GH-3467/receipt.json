@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "GH-3467",
   "method": "guard-mutation",
-  "sourceCommit": "56aa5e33abae042ff2b54b15c14433aea323a999",
+  "sourceCommit": "3340cf44baf408303592961843cbd3eedfd5bcbb",
   "production": {
     "file": "packages/agent/src/dkg-agent-rfc64-seed-fetch.ts",
     "sha256": "af36ba39195be3919c544d8285c36b24aee08ee885dae8f4a9d181ce0f543db6"
@@ -18,10 +18,10 @@
   },
   "red": {
     "file": "test-policy/incidents/evidence/GH-3467/red.json",
-    "sha256": "94048e4e0999c815a173313fef919cbe3c3ffc9975c1447e074cbe17ae2f4cc8"
+    "sha256": "f6c985b9d080d42076829f28627cc94abfc7786bda11583e2aa416a6a13b5a7f"
   },
   "green": {
     "file": "test-policy/incidents/evidence/GH-3467/green.json",
-    "sha256": "447c050d85224da3483633b6a091eb18f8889575f8b9147568618e17260ce23e"
+    "sha256": "041e8263d6bf8a93434ab6f8233ea72b699edde2f53505a29f96ee976fc181f9"
   }
 }
