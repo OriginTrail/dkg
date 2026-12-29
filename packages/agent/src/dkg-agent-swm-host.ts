@@ -6937,6 +6937,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
           execution.providerDisposition,
           new Map(execution.perUalDispositions),
         );
+        // What did not come alone would not come with others either: it goes alone, and after them.
+        if (batchAttempts.length === 1 && execution.turn === 'settle' && execution.providerDisposition === 'incomplete' && privateGraph()) {
+          this.vmReconcileRotationPolicy.goAlone(target, true);
+        }
       }
       const completelyVerified = execution.providerDisposition === 'found'
         && execution.perUalDispositions.length === batchAttempts.length

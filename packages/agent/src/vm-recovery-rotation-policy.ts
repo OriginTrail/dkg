@@ -106,7 +106,7 @@ export class VmRecoveryRotationPolicy {
   private readonly reportedPauses = new Map<string, { readonly rounds: number; readonly endsAt: number }>();
   /** The peer that last delivered an asset of a graph, and since when it is the one. */
   private readonly deliveredBy = new Map<string, Readonly<{ peerId: string; since: number }>>();
-  /** Assets that an exchange for several did not bring, and which of them such an exchange stopped at. */
+  /** Assets that an exchange did not bring, and which of them one for several stopped at. */
   private readonly alone = new Map<string, { readonly last: boolean }>();
   private readonly missing: VmRecoveryMissingAssets | undefined;
   /** Told by the chain's events which assets are new. */
@@ -344,10 +344,11 @@ export class VmRecoveryRotationPolicy {
   }
 
   /** The asset is asked for alone until this node holds it; `last`: after the others of its pass. */
-  goAlone(target: VmRecoveryRotationTarget, last: boolean): void { rememberBounded(this.alone, this.slotKey(target), { last }, this.options.maxEntries); }
+  goAlone(target: VmRecoveryRotationTarget, last: boolean): void {
+    rememberBounded(this.alone, this.slotKey(target), { last: last || this.aloneOrder(target) > 0 }, this.options.maxEntries);
+  }
 
   goesAlone(target: VmRecoveryRotationTarget): boolean { return this.alone.has(this.slotKey(target)) || this.current(target)?.inTurns === true; }
-
   private aloneOrder(target: VmRecoveryRotationTarget): number { return this.alone.get(this.slotKey(target))?.last ? 1 : 0; }
 
   /** A store write settled that may hold a share or a copy of a resting asset. */
