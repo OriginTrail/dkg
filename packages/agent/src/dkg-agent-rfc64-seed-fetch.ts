@@ -52,14 +52,14 @@ import { rememberBounded } from './bounded-map.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import {
-  RFC64_UNREGISTERED_AUTHORITY_FANOUT_TIMEOUT_MS_V1,
   RFC64_UNREGISTERED_AUTHORITY_MAX_FANOUT_PEERS_V1,
   RFC64_UNREGISTERED_AUTHORITY_SEED_MAX_BYTES_V1,
   authenticateRfc64UnregisteredAuthorityEnvelopeV1,
   rfc64UnregisteredAuthorityOwnerV1,
   type Rfc64UnregisteredAuthorityScopeV1,
 } from './rfc64/unregistered-authority-transport-v1.js';
-import { askOwnerNodesForSeed, type OwnerSearchMiss } from './rfc64-seed-owner-search.js';
+import type { OwnerSearchMiss } from './rfc64-seed-owner-search.js';
+import { searchSeed } from './rfc64-seed-search.js';
 // DEPRECATED carrier: the ontology predicate is imported only for the
 // backward-compat fallback below. New code must not depend on it.
 import { RFC64_UNREGISTERED_REPLICA_AUTHORITY_PREDICATE_V1 } from
@@ -350,8 +350,8 @@ export class Rfc64SeedFetchMethods extends DKGAgentBase {
    * were asked, or the fan-out budget is spent (no window starts after it).
    * The caller is a subscribe, and a miss refuses it.
    *
-   * `connectToOwner`: when no connected peer served the seed, find and connect
-   * to the owner's node and ask it ({@link askOwnerNodesForSeed}). It dials,
+   * `connectToOwner`: ask the owner's node beside these peers, and find and
+   * connect to it when it is not among them ({@link searchSeed}). It dials,
    * so only a call that a local user waits for may set it.
    */
   async fetchRfc64UnregisteredAuthoritySeedFromPeersV1(
@@ -368,65 +368,43 @@ export class Rfc64SeedFetchMethods extends DKGAgentBase {
       return 'already-present';
     }
 
-    const fetchFrom = async (peerIds: readonly string[]): Promise<boolean> => {
-      const fetched = await service.fetchUnregisteredAuthorityFromPeers({
+    const { outcome, askedPeers } = await searchSeed(this, {
+      contextGraphId: scope.contextGraphId,
+      ownerAddress: options.connectToOwner === true
+        ? rfc64UnregisteredAuthorityOwnerV1(scope.contextGraphId) ?? undefined
+        : undefined,
+      maxPeers: RFC64_UNREGISTERED_AUTHORITY_FETCH_MAX_PEERS_V1,
+      fetch: (peerIds, { signal: searchSignal, once }) => service.fetchUnregisteredAuthorityFromPeers({
         networkId: scope.networkId,
         contextGraphId: scope.contextGraphId,
         peerIds,
-        signal,
-      });
-      if (fetched === null) return false;
-      await this.persistVerifiedRfc64UnregisteredAuthoritySeedV1({
-        networkId: scope.networkId,
-        contextGraphId: scope.contextGraphId,
-        canonicalEnvelopeBytes: fetched.seed.canonicalBytes,
-        signal,
-      });
-      rememberSeedSourcePeer(this, scope.contextGraphId, fetched.remotePeerId);
-      this.log.info(
-        createOperationContext('system'),
-        `RFC-64 unregistered authority seed for ${contextGraphId} obtained from peer `
-        + `${fetched.remotePeerId} (policy ${fetched.seed.policyDigest})`,
-      );
-      return true;
-    };
-
-    const asked = new Set<string>();
-    const startedAtMs = Date.now();
-    while (asked.size < RFC64_UNREGISTERED_AUTHORITY_FETCH_MAX_PEERS_V1) {
-      const peerIds = this.resolveRfc64UnregisteredAuthoritySeedPeersV1({
-        contextGraphId: scope.contextGraphId,
-      }).filter((peerId) => !asked.has(peerId))
-        .slice(0, RFC64_UNREGISTERED_AUTHORITY_FETCH_MAX_PEERS_V1 - asked.size);
-      if (peerIds.length === 0) break;
-      for (const peerId of peerIds) asked.add(peerId);
-      if (await fetchFrom(peerIds)) return 'fetched';
-      if (Date.now() - startedAtMs >= RFC64_UNREGISTERED_AUTHORITY_FANOUT_TIMEOUT_MS_V1) break;
-    }
-    const ownerAddress = rfc64UnregisteredAuthorityOwnerV1(scope.contextGraphId);
-    if (options.connectToOwner === true && ownerAddress !== null) {
-      const outcome = await askOwnerNodesForSeed(this, {
-        contextGraphId: scope.contextGraphId,
-        ownerAddress,
-        asked,
-        ask: (peerId) => fetchFrom([peerId]),
-        signal,
-      });
-      if (outcome !== 'fetched') {
-        this.log.debug(
+        signal: searchSignal,
+        ...(once ? { singleAttempt: true } : {}),
+      }),
+      store: async (fetched) => {
+        await this.persistVerifiedRfc64UnregisteredAuthoritySeedV1({
+          networkId: scope.networkId,
+          contextGraphId: scope.contextGraphId,
+          canonicalEnvelopeBytes: fetched.seed.canonicalBytes,
+          signal,
+        });
+        rememberSeedSourcePeer(this, scope.contextGraphId, fetched.remotePeerId);
+        this.log.info(
           createOperationContext('system'),
-          `RFC-64 unregistered authority seed for ${contextGraphId}: none of ${asked.size} connected peer(s) `
-          + `served it, nor did a node of the graph's owner (${outcome})`,
+          `RFC-64 unregistered authority seed for ${contextGraphId} obtained from peer `
+          + `${fetched.remotePeerId} (policy ${fetched.seed.policyDigest})`,
         );
-      }
-      return outcome;
+      },
+      signal,
+    });
+    if (outcome !== 'fetched' && outcome !== 'no-connected-peers') {
+      this.log.debug(
+        createOperationContext('system'),
+        `RFC-64 unregistered authority seed for ${contextGraphId}: none of ${askedPeers} connected peer(s) served it`
+        + (outcome === 'not-found' ? '' : `, nor did a node of the graph's owner (${outcome})`),
+      );
     }
-    if (asked.size === 0) return 'no-connected-peers';
-    this.log.debug(
-      createOperationContext('system'),
-      `RFC-64 unregistered authority seed for ${contextGraphId}: none of ${asked.size} connected peer(s) served it`,
-    );
-    return 'not-found';
+    return outcome;
   }
 
   /**

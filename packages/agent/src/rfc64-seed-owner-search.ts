@@ -2,8 +2,8 @@
 
 /**
  * Finds the node of a graph's owner and asks it for the owner's signed
- * settings (the seed of `dkg-agent-rfc64-seed-fetch.ts`) when no connected
- * peer has them. The id of such a graph starts with the owner's wallet, and
+ * settings (the seed of `dkg-agent-rfc64-seed-fetch.ts`), beside the round of
+ * connected peers or after it (`rfc64-seed-search.ts`). The id of such a graph starts with the owner's wallet, and
  * the agent registry lists that wallet's nodes, so a subscribe does not have
  * to wait until the owner's node happens to connect.
  *
@@ -21,7 +21,7 @@
  * asked: the settings carry the owner's signature, whoever hands them over.
  */
 
-import { isBoundedOperationTimeoutError, runBoundedOperation, throwIfOperationAborted } from './bounded-operation.js';
+import { isBoundedOperationTimeoutError, runBoundedOperation, throwIfOperationAborted, untilOperationAborted } from './bounded-operation.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { listedNodesOfWallet, SUB_GRAPH_RESOLUTION_MAX_OWNER_NODES } from './sub-graph-lookup-peers.js';
 import { connectToGraphOwner } from './swm/relay-only-share-routes.js';
@@ -59,8 +59,10 @@ export function isOwnerSearchMiss(outcome: string): outcome is OwnerSearchMiss {
 export interface OwnerSearchInput {
   readonly contextGraphId: string;
   readonly ownerAddress: string;
+  /** The nodes the agent registry lists for the wallet ({@link listedNodesOfWallet}). */
+  readonly listed: readonly string[];
   /** The peers that were asked already. */
-  readonly asked: ReadonlySet<string>;
+  readonly asked: Pick<ReadonlySet<string>, 'has'>;
   /** Ask one connected peer for the settings; true once they are stored. */
   readonly ask: (peerId: string) => Promise<boolean>;
   readonly signal?: AbortSignal;
@@ -70,7 +72,7 @@ export interface OwnerSearchInput {
 export async function askOwnerNodesForSeed(agent: DKGAgent, input: OwnerSearchInput): Promise<'fetched' | OwnerSearchMiss> {
   const signal = input.signal ?? new AbortController().signal;
   const ports = agent.graphOwnerConnectionPortsV1();
-  let listed = await listedNodesOfWallet(agent, input.ownerAddress, signal);
+  let { listed } = input;
   if (listed.every((peerId) => input.asked.has(peerId) || (!ports.isConnected(peerId) && ports.failedRecently(peerId)))) {
     // The owner may have another node than the listed ones. Also for a wallet of this node: another node may have it, too.
     await waitForPhonebook(agent, input.ownerAddress, signal);
@@ -88,7 +90,7 @@ export async function askOwnerNodesForSeed(agent: DKGAgent, input: OwnerSearchIn
   for (const peerId of nodes) {
     throwIfOperationAborted(signal);
     const startedAt = Date.now();
-    const reached = await reach(agent, input.contextGraphId, peerId, connectMs);
+    const reached = await untilOperationAborted(reach(agent, input.contextGraphId, peerId, connectMs), signal);
     connectMs -= Date.now() - startedAt;
     if (!reached) continue;
     askedOne = true;

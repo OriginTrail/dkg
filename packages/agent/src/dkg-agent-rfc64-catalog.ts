@@ -1,3 +1,5 @@
+import { describeSeedRequestFailure } from './rfc64-seed-search.js';
+import { ResponsibilityBatchTiming } from './internal/responsibility-batch-timing.js';
 import { captureCatalogSelection } from './internal/catalog-selection-transition.js';
 import type { Rfc64CatalogSelectionV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
 export type { Rfc64CatalogSelectionV1, Rfc64CatalogConnectionReplayStatusV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
@@ -379,6 +381,7 @@ interface Rfc64ScheduledResponsibilityStateV1 {
     string,
     Readonly<Rfc64ScheduledFinalizedAbsenceRetryV1>
   >;
+  readonly timing: ResponsibilityBatchTiming;
   activityRevision: number;
   producerHolds: number;
 }
@@ -394,6 +397,7 @@ function rfc64ScheduledResponsibilityStateForV1(
       activeTargets: new Set(),
       retryTimers: new Set(),
       finalizedAbsenceRetries: new Map(),
+      timing: new ResponsibilityBatchTiming(),
       activityRevision: 0,
       producerHolds: 0,
     };
@@ -2374,6 +2378,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       return true;
     }
     targets.set(contextGraphId, revision);
+    state.timing.queued();
     state.activityRevision += 1;
     if (state.producerHolds > 0) return true;
     const scheduled = this.rfc64BackgroundWorkDispatcherV1.scheduleKeyed(
@@ -2523,6 +2528,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
   ): Promise<void> {
     const state = rfc64ScheduledResponsibilityStateForV1(this);
     const pending = state.targets;
+    state.timing.queued();
     const coalesceDeadline = Date.now()
       + RFC64_SCHEDULED_RESPONSIBILITY_MAX_COALESCE_MS_V1;
     let observedActivityRevision = state.activityRevision;
@@ -2552,6 +2558,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     }
     if (targets.length === 0) return;
     for (const [id] of targets) state.activeTargets.add(id);
+    const timing = state.timing.take(targets.length, this.log);
     try {
 
       // Apply terminal/local-only lifecycle state before starting shared index
@@ -2612,10 +2619,10 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
 
       let requests: ReadonlyMap<string, Rfc64CatalogAuthorityRefreshRequestV1>;
       try {
-        requests = await this.createRfc64CatalogAuthorityRefreshRequestsV1(
+        requests = await timing.chain(this.createRfc64CatalogAuthorityRefreshRequestsV1(
           Object.freeze(authorityTargets.map(([contextGraphId]) => contextGraphId)),
           ownerSignal,
-        );
+        ));
         ownerSignal.throwIfAborted();
         for (const [contextGraphId] of authorityTargets) {
           if (!requests.has(contextGraphId)) {
@@ -2629,6 +2636,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           pending.clear();
           throw ownerSignal.reason ?? error;
         }
+        timing.end();
         try {
           await waitForRfc64ScheduledResponsibilityDelayV1(
             ownerSignal,
@@ -2700,6 +2708,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
                 error instanceof Error ? error.message : String(error)
               }`,
             );
+            timing.end();
             try {
               await waitForRfc64ScheduledResponsibilityDelayV1(
                 ownerSignal,
@@ -2737,7 +2746,10 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           );
         }
       }
-    } finally { for (const [id] of targets) state.activeTargets.delete(id); }
+    } finally {
+      timing.end();
+      for (const [id] of targets) state.activeTargets.delete(id);
+    }
   }
 
   /** Test/operator fence for asynchronous access-policy responsibility reads. */
@@ -3881,6 +3893,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       unregisteredAuthority: {
         readSeedEnvelopeBytes: (scope, signal) =>
           this.readRfc64UnregisteredAuthoritySeedForServingV1(scope, signal),
+        onPeerFailed: (failure) => this.log.debug(createOperationContext('system'), describeSeedRequestFailure(failure)),
       },
       onAccelerationFailed: (event) => {
         const scopeKey = [

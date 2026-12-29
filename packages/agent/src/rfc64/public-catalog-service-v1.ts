@@ -178,12 +178,23 @@ const MAX_ANNOUNCED_CURRENT_HEAD_SCOPES_V1 = 1_024;
 export interface Rfc64PublicCatalogServiceUnregisteredAuthorityOptionsV1 {
   readonly readSeedEnvelopeBytes:
     Rfc64UnregisteredAuthorityTransportOptionsV1['readSeedEnvelopeBytes'];
+  /** Told of each asked peer whose request failed, or whose answer was not valid. */
+  readonly onPeerFailed?: (failure: Rfc64UnregisteredAuthorityPeerFailureV1) => void;
+}
+
+export interface Rfc64UnregisteredAuthorityPeerFailureV1 {
+  readonly remotePeerId: string;
+  readonly singleAttempt: boolean;
+  readonly tookMs: number;
+  readonly cause: unknown;
 }
 
 export interface FetchRfc64UnregisteredAuthorityFromPeersInputV1
   extends Rfc64UnregisteredAuthorityScopeV1 {
   /** Candidate providers; self is removed and the list is capped at the fan-out bound. */
   readonly peerIds: readonly string[];
+  /** Send to each peer once, without the router's retries. */
+  readonly singleAttempt?: boolean;
   readonly signal?: AbortSignal;
 }
 
@@ -464,6 +475,7 @@ export class Rfc64PublicCatalogServiceV1 {
     Rfc64PublicCatalogCurrentHeadDiscoveryTransportV1 | undefined;
   readonly #nativeTransport: Rfc64PublicCatalogNativeTransportV1 | undefined;
   readonly #unregisteredAuthorityTransport: Rfc64UnregisteredAuthorityTransportV1 | undefined;
+  readonly #onUnregisteredAuthorityPeerFailed: Rfc64PublicCatalogServiceUnregisteredAuthorityOptionsV1['onPeerFailed'];
   readonly #transportTimeoutMs: number;
   readonly #readNativeResourceStats: () =>
     Readonly<Rfc64PublicCatalogNativeReceiverResourceStatsV1> | null;
@@ -561,6 +573,7 @@ export class Rfc64PublicCatalogServiceV1 {
         verifyIssuerSignature: this.#verifyIssuerSignature,
       });
 
+    this.#onUnregisteredAuthorityPeerFailed = options.unregisteredAuthority?.onPeerFailed;
     this.#unregisteredAuthorityTransport = options.unregisteredAuthority === undefined
       ? undefined
       : new Rfc64UnregisteredAuthorityTransportV1(options.router, {
@@ -871,10 +884,12 @@ export class Rfc64PublicCatalogServiceV1 {
       peers,
       RFC64_UNREGISTERED_AUTHORITY_FANOUT_CONCURRENCY_V1,
       async (remotePeerId, _index, siblingSignal) => {
+        const askedAtMs = Date.now();
         try {
           const seed = await transport.fetchUnregisteredAuthority(remotePeerId, scope, {
             timeoutMs: perPeerTimeoutMs,
             signal: siblingSignal,
+            ...(input.singleAttempt === true ? { payloadReuse: 'single-use' as const } : {}),
           });
           if (seed === null) return true;
           if (winner === null) winner = Object.freeze({ remotePeerId, seed });
@@ -886,6 +901,9 @@ export class Rfc64PublicCatalogServiceV1 {
           // Caller abort or fan-out deadline: stop everything, surface it.
           if (signal.aborted) throw signal.reason ?? cause;
           // Per-peer miss (denied, wire, signature, mismatch, dial): next peer.
+          this.#onUnregisteredAuthorityPeerFailed?.({
+            remotePeerId, singleAttempt: input.singleAttempt === true, tookMs: Date.now() - askedAtMs, cause,
+          });
           return true;
         }
       },
