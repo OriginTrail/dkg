@@ -578,6 +578,53 @@ describe('the requests of a join the node does by itself, and the decisions on t
     expect(generations()).toHaveLength(3);
   }, 90_000);
 
+  it.each([
+    ['the node', 'first'], ['the user', 'first'], ['the user', 'new'],
+  ] as const)('keeps a request open when it could not store the rejection of it, for the notice of that: %s sent its %s one', async (by, which) => {
+    const chain = sharedChain();
+    const { agent, address } = await startNode('Member', chain);
+    const curator = await startNode('Curator', chain);
+    await connect(curator.agent, agent);
+    const { peerId } = curator.agent;
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    agent.setContextGraphSubscription(graph, { subscribed: true, synced: false });
+    const ask = async () => (by === 'the node' ? agent.forwardAutomaticJoinRequest(graph, address, peerId, unconditionally)
+      : agent.forwardJoinRequest(graph, await agent.signJoinRequest(graph, address), undefined, peerId, { reRequest: which === 'new' }));
+    const sent = vi.spyOn(messengerOf(agent), 'sendReliable');
+    if (which === 'new') {
+      sent.mockResolvedValueOnce({ delivered: true, response: encoded({ ok: true, status: 'pending' }) });
+      await ask();
+    }
+    const before = await joinState(agent, graph, address);
+    const rejections = rejectionsTold(agent);
+    const failed = failsToStoreRejectionOnce(agent);
+    let requestGeneration!: string;
+    sent.mockImplementationOnce(async (_peer, _protocol, payload) => {
+      ({ requestGeneration } = JSON.parse(new TextDecoder().decode(payload)) as { requestGeneration: string });
+      return { delivered: true, response: encoded({ ok: false, error: 'already rejected', rejectedGeneration: requestGeneration }) };
+    });
+    sent.mockClear();
+
+    expect(await ask()).toMatchObject(by === 'the node' ? { kind: 'rejection-not-stored' }
+      : { delivered: 0, refusal: 'already rejected', outcome: { kind: 'rejection-not-stored' } });
+    expect(failed).toHaveBeenCalledOnce();
+    expect(requestGeneration).not.toBe(before?.requestGeneration);
+    agent.requesterJoinStateCache().clear(); // So that this comes from the store.
+    expect(await joinState(agent, graph, address)).toMatchObject({ status: 'pending', requestGeneration, curatorPeerId: peerId });
+    expect(intentsOf(agent).get(graph)).toBe(address.toLowerCase());
+    expect(rejections()).toEqual([]);
+
+    // The notice comes late, and still meets the request it is about. The node then sends no other one by itself.
+    expect(await messengerOf(curator.agent).sendReliable(agent.peerId, PROTOCOL_JOIN_REQUEST, encoded({
+      type: 'join-rejected', contextGraphId: graph, agentAddress: address, requestGeneration,
+    }))).toMatchObject({ delivered: true });
+    expect(await joinState(agent, graph, address)).toMatchObject({ status: 'rejected', requestGeneration });
+    expect(rejections()).toEqual([{ contextGraphId: graph, agentAddress: address, source: 'join-rejected' }]);
+    aMinuteLater();
+    expect(await agent.forwardAutomaticJoinRequest(graph, address, peerId, unconditionally)).toEqual({ kind: 'decided', status: 'rejected' });
+    expect(sent).toHaveBeenCalledOnce();
+  }, 60_000);
+
   it('leaves it to the user to ask anew when the key changed after a rejection that the node did not learn of', async () => {
     const chain = sharedChain();
     const curator = await startNode('Curator', chain);

@@ -9,7 +9,7 @@ import { ethers } from 'ethers';
 import { PROTOCOL_JOIN_REQUEST } from '@origintrail-official/dkg-core';
 import {
   aMinuteLater, answerOf, connect, encoded, intentsOf, joinState, messengerOf, rejectionsTold, savedRows, sharedChain, sleep, startNode,
-  stopNodesAfterEach, unconditionally,
+  stopNodesAfterEach, storedJoinState, unconditionally,
 } from './_helpers/listed-member-nodes.js';
 
 /** How many tasks wait for the lock of an approval: they asked for it, and have not begun. */
@@ -29,6 +29,35 @@ vi.mock('../src/requester-join-locks.js', async (importOriginal) => {
 stopNodesAfterEach();
 
 describe('a join request while an approval of it is being stored', () => {
+  it('is open again in the store, as it was, when the approval cannot be stored', async () => {
+    const chain = sharedChain();
+    const [{ agent, address }, curator] = [await startNode('Member', chain, savedRows()), await startNode('Curator', chain)];
+    await connect(curator.agent, agent);
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    agent.setContextGraphSubscription(graph, { subscribed: true, synced: false });
+    vi.spyOn(messengerOf(agent), 'sendReliable').mockResolvedValueOnce({ delivered: true, response: encoded({ ok: true, status: 'pending' }) });
+    await agent.forwardAutomaticJoinRequest(graph, address, curator.agent.peerId, unconditionally);
+    const first = (await joinState(agent, graph, address))!;
+    expect(first).toMatchObject({ status: 'pending', curatorPeerId: curator.agent.peerId });
+    vi.spyOn(agent, 'persistJoinApprovalStateStrict').mockRejectedValueOnce(new Error('the disk is full'));
+    const undone = vi.spyOn(agent, 'restoreRequesterJoinDecisionAfterFailedApply');
+    // The approval comes once more then, and is held up until the store has been looked at.
+    const { promise: mayDecideAgain, resolve: decideAgain } = Promise.withResolvers<void>();
+    const decide = agent.decideRequesterJoinRequest.bind(agent);
+    const decided = vi.spyOn(agent, 'decideRequesterJoinRequest').mockImplementation(async (...args) => {
+      if (decided.mock.calls.length > 1) await mayDecideAgain;
+      return decide(...args);
+    });
+    const approval = messengerOf(curator.agent).sendReliable(agent.peerId, PROTOCOL_JOIN_REQUEST, encoded({
+      type: 'join-approved', contextGraphId: graph, agentAddress: address, requestGeneration: first.requestGeneration,
+    }));
+    expect(await answerOf(undone)).toBe(true);
+    expect(await storedJoinState(agent, graph, address)).toEqual(first);
+    decideAgain();
+    expect(await approval).toMatchObject({ delivered: true });
+    expect(await storedJoinState(agent, graph, address)).toEqual({ ...first, status: 'approved' });
+  }, 60_000);
+
   it.each([
     ['the user', 'is refused, and', 'is stored', { delivered: 0, errors: [], alreadyMember: true, approvedMetadataPending: true }],
     ['the user', 'is refused, and', 'cannot be stored', { delivered: 0, errors: [expect.stringContaining('already rejected')], refusal: 'already rejected' }],
@@ -182,13 +211,13 @@ describe('a join request while an approval of it is being stored', () => {
     expect(sent).toHaveBeenCalledOnce();
     // The first request is open as before, and its approval counts when it is sent again.
     if (options === undefined) {
-      expect(await joinState(agent, graph, address)).toEqual(first);
+      expect(await storedJoinState(agent, graph, address)).toEqual(first);
       expect(storing).toHaveBeenCalledOnce();
       decideAgain();
     }
     expect(await approval).toMatchObject({ delivered: true });
     if (options !== undefined) {
-      expect(await joinState(agent, graph, address)).toEqual(first);
+      expect(await storedJoinState(agent, graph, address)).toEqual(first);
       storing.mockRestore();
       expect(await approve()).toMatchObject({ delivered: true });
     }
@@ -241,7 +270,7 @@ describe('a join request while an approval of it is being stored', () => {
     expect(await asking).toEqual({ kind: 'failed', reason: expect.stringContaining(outcome === 'cannot be reached' ? 'out of reach' : 'not now') });
     if (then === 'cannot be stored') {
       // Neither the other node nor the time of that attempt stays. That a leave counts does.
-      expect(await joinState(agent, graph, address)).toEqual({ ...first, origin: 'manual-retry' });
+      expect(await storedJoinState(agent, graph, address)).toEqual({ ...first, origin: 'manual-retry' });
       expect(await decide(graph, address, first.requestGeneration, 'rejected', 'another node')).toEqual({ kind: 'stale' });
       decideAgain();
     }

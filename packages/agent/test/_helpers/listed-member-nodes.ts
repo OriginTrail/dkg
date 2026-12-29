@@ -311,4 +311,9 @@ export const queuedWrites = (agent: DKGAgent) => (
 export const joinState = (member: DKGAgent, contextGraphId: string, address: string) => (
   member.readRequesterJoinRequestState(contextGraphId, address)
 );
+/** The same from the store, not as the node remembers it. */
+export const storedJoinState = (member: DKGAgent, contextGraphId: string, address: string) => {
+  member.requesterJoinStateCache().clear();
+  return joinState(member, contextGraphId, address);
+};
 export const isApproved = (state: { status: string } | null) => state?.status === 'approved';

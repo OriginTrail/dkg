@@ -3405,6 +3405,9 @@ export class JoinRequestMethods extends DKGAgentBase {
         // delivery). Return the rejection now.
         const outcome = verdict === 'rejected'
           ? await this.takeRejectionFromReply(contextGraphId, agentAddress, requestGeneration, curatorPeerId) : undefined;
+        // When the rejection could not be stored, the request stays open for the notice of it. What was there before is only
+        // put back if that is the same request, sent earlier: it is open then too, and is sent again sooner.
+        acceptedForDelivery = outcome?.kind === 'rejection-not-stored' && previousRequesterState?.requestGeneration !== requestGeneration;
         return { delivered: 0, errors, refusal, ...(outcome && { outcome }) };
       } catch (dialErr) {
         forgetAcceptedBy(curatorPeerId);
