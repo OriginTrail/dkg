@@ -131,7 +131,7 @@ async function write(author: Author, asset: Asset): Promise<Asset> {
 export const draft = (author: Author, place: Pick<Asset, 'contextGraphId' | 'subGraphName'>, label: string): Promise<Asset> =>
   write(author, { ...place, name: `busy-core-${label}-${RUN}`, subject: `urn:test:busy-core:${RUN}:${label}`, value: `${label} ${RUN}` });
 
-/** The same asset, still unpublished and so under the same version, with another value: a node that holds the first one refuses it. */
+/** The same asset, still unpublished and so under the same version, with another value. */
 export async function redraft(author: Author, asset: Asset, value: string): Promise<Asset> {
   await post(author, assetRoute(asset, 'wm/pull-from'), { ...placeOf(asset), layer: 'swm', onConflict: 'replace' }, `opens ${asset.name} again`);
   // Drops the copied statement, so the new draft holds the new one only.
