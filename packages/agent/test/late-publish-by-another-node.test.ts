@@ -7,6 +7,8 @@ import { createRpcTimeoutError } from '@origintrail-official/dkg-chain';
 import {
   ASSERTION_PUBLISH_RECEIPT_PREDICATES, contextGraphAssertionUri, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, MemoryLayer,
 } from '@origintrail-official/dkg-core';
+import { assertionLifecycleWriteLockKey } from '@origintrail-official/dkg-publisher';
+import { GraphManager, PrivateContentStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { isAnyPublishOpen } from '../src/internal/open-publish-wait.js';
@@ -19,7 +21,7 @@ import { MINUTE, RECORDS, contextGraphId, latePublishFixture, name, replacedBy, 
 describe('a version that another node publishes while this node waits for its own transaction', () => {
   const late = latePublishFixture();
   const {
-    later, records, META, ownSettings, sealAndShare, reopen, edit, reconcile, expectNextPublishIsUpdate, sharedAsset, startNode, timedOutPublish, expectRecorded,
+    later, records, META, ownSettings, seal, sealAndShare, reopen, edit, reconcile, expectNextPublishIsUpdate, sharedAsset, startNode, timedOutPublish, expectRecorded,
   } = late;
   let { store, chain } = late;
   beforeEach(() => { ({ store, chain } = late); });
@@ -405,6 +407,65 @@ describe('a version that another node publishes while this node waits for its ow
     expect(await records()).toHaveLength(1);
   });
 
+  describe('while its own transaction is open and a draft with another private part is there', () => {
+    async function draftBeside() {
+      const { sealed, ...node } = await timedOutPublish();
+      later(16 * MINUTE); // New content no longer waits for the transaction.
+      await reopen(node);
+      await node.agent.assertion.write(contextGraphId, name, { public: { '@id': 'urn:asset', 'urn:label': 'second' },
+        private: { '@id': 'urn:asset', 'urn:secret': 'edited' } } as never);
+      const isMined = () => chain.confirm(sealed);
+      isMined();
+      chain.answers.set(txHash, { status: 'pending-mempool' });
+      const secrets = new PrivateContentStore(store, new GraphManager(store));
+      const secretsOf = async (version: number) => (await secrets.getKnowledgeAssetPrivateTriples(
+        contextGraphId, createGraphKnowledgeAssetScope(sealed.kaUal, version))).map(({ object }) => object);
+      return { ...node, sealed, isMined, secretsOf, root: ethers.hexlify(sealed.merkleRoot).slice(2) };
+    }
+
+    it('is recorded with its private part: a finalize that comes after the look at that waits, and writes the next version', async () => {
+      const { sealed, secretsOf, root, ...node } = await draftBeside();
+      const write = node.agent['publishedNamedKaVmLifecycleWriter'];
+      const [reached, goOn] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+      Object.assign(node.agent, { publishedNamedKaVmLifecycleWriter: async (...input: Parameters<typeof write>) => {
+        reached.resolve();
+        await goOn.promise;
+        return write(...input);
+      } });
+      const recording = reconcile(node, sealed);
+      await reached.promise;
+      const locks = node.agent['writeLocks'];
+      const key = assertionLifecycleWriteLockKey(contextGraphId, name, wallet.address);
+      const held = locks.get(key);
+      expect(held, 'the lock of the asset').toBeDefined();
+      const sealing = seal(node);
+      await vi.waitFor(() => expect(locks.get(key), 'the finalize is in the queue').not.toBe(held));
+      expect(await secretsOf(1)).toEqual(['"hidden"']);
+      expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
+
+      goOn.resolve();
+      await Promise.all([recording, sealing]);
+      expect(await node.history()).toMatchObject({ vmCurrentAssertion: root });
+      expect(await secretsOf(1)).toEqual(['"hidden"']);
+      expect(await secretsOf(2)).toContain('"edited"');
+    });
+
+    it('is not recorded once that is finalized under its number, until its own private part is back', async () => {
+      const { sealed, isMined, secretsOf, root, ...node } = await draftBeside();
+      await seal(node);
+      expect(await secretsOf(1)).toContain('"edited"');
+      await reconcile(node, sealed);
+      expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
+      expect(await records()).toHaveLength(1);
+
+      isMined();
+      await setPrivatePart('hidden');
+      await timerTurn(node.agent);
+      expect(await node.history()).toMatchObject({ vmCurrentAssertion: root });
+      expect(await records()).toEqual([]);
+    });
+  });
+
   it.each(['reverted', 'not-found'] as const)('is recorded without the private part once its own transaction is no longer open, and without another sync: %s', async (status) => {
     const { sealed, ...node } = await timedOutPublish();
     await setPrivatePart('other');
@@ -643,8 +704,13 @@ describe('a version that another node publishes while this node waits for its ow
     expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: ethers.hexlify(sealed.merkleRoot).slice(2) });
   });
 
+  /** What an endpoint tells that is behind, or on another fork. */
+  const outdatedViews: Record<string, { rootCount: bigint; latestRoot: string }> = {
+    'the chain does not have it yet': { rootCount: 0n, latestRoot: ethers.ZeroHash },
+    'the chain has other content under its number': { rootCount: 1n, latestRoot: `0x${'77'.repeat(32)}` },
+  };
   it.each([
-    'the chain does not answer', 'the record of the asset cannot be read', 'the record of the asset cannot be written',
+    'the chain does not answer', 'the record of the asset cannot be read', 'the record of the asset cannot be written', ...Object.keys(outdatedViews),
   ])('is recorded by the next turn of the timer, without another sync, when at the first one %s', async (failure) => {
     const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
     chain.confirm(sealed);
@@ -652,7 +718,9 @@ describe('a version that another node publishes while this node waits for its ow
     await reconcile(node, sealed);
     chain.answers.set(txHash, { status: 'reverted' });
     const failed = vi.fn(() => { throw new Error('busy'); });
-    if (failure === 'the chain does not answer') vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(async () => failed());
+    const view = outdatedViews[failure];
+    if (view) failed.mockReturnValueOnce({ latestAuthor: wallet.address, latestPublisher: wallet.address, blockNumber: 5, ...view } as never);
+    if (failure.startsWith('the chain')) vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(async () => failed());
     else if (failure.endsWith('written')) vi.spyOn(node.agent, 'publishedNamedKaVmLifecycleWriter').mockImplementationOnce(async () => failed());
     else {
       const query = store.query.bind(store);
@@ -668,6 +736,53 @@ describe('a version that another node publishes while this node waits for its ow
 
     await timerTurn(node.agent);
     await expectRecorded(node, sealed);
+  });
+
+  it('is not recorded, and its failed transaction forgotten, when the chain already has a later version, which is recorded once a sync brings it', async () => {
+    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
+    chain.confirm(sealed);
+    chain.answers.set(txHash, { status: 'pending-mempool' });
+    await reconcile(node, sealed);
+    chain.answers.set(txHash, { status: 'reverted' });
+    let latestRoot = `0x${'77'.repeat(32)}`;
+    chain.readKnowledgeAssetVersionSnapshot = async () => ({
+      latestRoot, rootCount: 2n, latestAuthor: wallet.address, latestPublisher: wallet.address, blockNumber: 9,
+    });
+    const warn = vi.spyOn(node.agent['log'], 'warn');
+    await timerTurn(node.agent);
+    expect(await records()).toEqual([]);
+    expect(await node.history()).toMatchObject({ state: 'promoted' });
+    expect(warn).not.toHaveBeenCalled();
+
+    latestRoot = ethers.hexlify(await storeKnowledgeAssetThroughSync({
+      store, contextGraphId, scope: createGraphKnowledgeAssetScope(sealed.kaUal, 2),
+      triples: [{ subject: 'urn:asset', predicate: 'urn:label', object: '"elsewhere"', graph: '' }],
+    }));
+    node.agent.onVersionConfirmed({ contextGraphId, ual: sealed.kaUal, merkleRoot: latestRoot });
+    await node.agent['workLifetime'].drain();
+    expect(await node.history()).toMatchObject({ vmCurrentAssertion: latestRoot.slice(2) });
+  });
+
+  it('is recorded after a restart with a chain adapter that can tell which version is the current one, without another sync', async () => {
+    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
+    chain.confirm(sealed);
+    chain.answers.set(txHash, { status: 'pending-mempool' });
+    await reconcile(node, sealed);
+    chain.answers.set(txHash, { status: 'reverted' });
+    const read = chain.readKnowledgeAssetVersionSnapshot;
+    Object.assign(chain, { readKnowledgeAssetVersionSnapshot: undefined });
+    const warn = vi.spyOn(node.agent['log'], 'warn');
+    for (const turn of [1, 2]) {
+      await timerTurn(node.agent);
+      expect(await records(), 'the failed transaction is what the timer comes back for').toHaveLength(1);
+      expect(await node.history()).toMatchObject({ state: 'promoted' });
+      expect(warn.mock.calls.map(([, line]) => line)).toEqual(Array.from({ length: turn }, () => expect.stringContaining('the chain adapter of this node cannot tell')));
+    }
+
+    Object.assign(chain, { readKnowledgeAssetVersionSnapshot: read });
+    const restarted = await startNode();
+    await timerTurn(restarted.agent);
+    await expectRecorded(restarted, sealed);
   });
 
   it('is not recorded while a transaction is open that was signed again under its hash while the timer still looked at the failed one', async () => {

@@ -437,6 +437,10 @@ describe('an own asset that another node publishes', () => {
     reads.mockResolvedValueOnce(null);
     expect(await recorded(next)).toMatchObject({ version: root(one) });
     expect(node.warnings.splice(0)).toEqual([`"${NAME}" is not recorded as published yet: the chain did not tell which version is the current one`]);
+    // An endpoint that is behind still has the version before it.
+    reads.mockResolvedValueOnce({ knowledgeAssetId: first.reservedKaId, latestRoot: ethers.hexlify(one.merkleRoot), rootCount: 1n });
+    expect(await recorded(next)).toMatchObject({ version: root(one) });
+    expect(node.warnings.splice(0)).toEqual([`"${NAME}" is not recorded as published yet: the chain does not have version 2 with this content yet`]);
     // An endpoint that does not answer is waited for only for a limited time.
     const limit = new AbortController();
     const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(limit.signal);
@@ -451,10 +455,11 @@ describe('an own asset that another node publishes', () => {
 
     expect(await recorded(next)).toEqual({ version: root(next), reads: once });
     expect(await recorded(next)).toEqual({ version: root(next), reads: [] });
-    // An adapter that cannot tell changes nothing.
+    // An adapter that cannot tell changes nothing, and the log says so.
     const last = await node.publishElsewhere(first, 3, 'elsewhere, for the last time');
     Object.assign(node.agent.chain, { readKnowledgeAssetVersionSnapshot: undefined });
     expect(await recorded(last)).toMatchObject({ version: root(next) });
+    expect(node.warnings.slice(1)).toEqual([`"${NAME}" is not recorded as published yet: the chain adapter of this node cannot tell which version is the current one`]);
   });
 
   describe('together with five others, while the chain does not answer', () => {
@@ -626,11 +631,13 @@ describe('an own asset that another node publishes', () => {
     const third = { ...first, assertionVersion: '3' };
     const record = await node.record();
     // The last one is what a node sees when the chain has replaced the block of the version that is here.
-    for (const onChain of [third, { ...second, assertionVersion: '1' }]) {
+    const forked = `"${NAME}" is not recorded as published yet: the chain does not have version 1 with this content yet`;
+    for (const [onChain, warnings] of [[third, []], [{ ...second, assertionVersion: '1' }, [forked, forked]]] as const) {
       node.publishedOnChain(onChain);
       await node.syncPage(node.servedBy(first));
       await node.syncHeld(first);
       expect(await node.record(), 'only the first version is here').toEqual(record);
+      expect(node.warnings.splice(0)).toEqual(warnings);
     }
 
     await node.syncNew(third, 'first');
@@ -1200,7 +1207,9 @@ describe('an own asset that another node publishes', () => {
     };
 
     const whole = await recordWith(Infinity);
-    expect(whole).toMatchObject({ isWhole: true, state: own === 'a draft' ? 'created' : 'published' });
+    const state = own === 'a draft' ? 'created' : 'published';
+    expect(whole).toMatchObject({ isWhole: true, state });
+    expect(whole.record.filter(row => row.startsWith('state '))).toEqual([`state "${state}"`]);
     expect(whole.record).toEqual(expect.arrayContaining([
       `vmCurrentAssertion "${root(whole.second)}"`, `publishedUal "${whole.second.kaUal}"`,
       expect.stringMatching(new RegExp(`wasRevisionOf .*#assertion-${root(whole.first)}$`)),
@@ -1210,9 +1219,10 @@ describe('an own asset that another node publishes', () => {
     expect(whole.layers).toEqual(own === 'a draft' ? whole.layersBefore : [['memoryLayer "VM"'], ['memoryLayer "VM"']]);
     expect(whole.writes).toBeGreaterThan(4);
     for (let failAt = 1; failAt <= whole.writes; failAt += 1) {
-      const { isWhole, record, before, layers } = await recordWith(failAt);
-      expect({ failAt, isWhole, record, before, layers })
-        .toEqual({ failAt, isWhole: false, record: whole.record, before: whole.before, layers: whole.layers });
+      const { isWhole, state: stateAfter, record, before, layers } = await recordWith(failAt);
+      // The rows of the record include every one of the state, so also one that a retry left behind.
+      expect({ failAt, isWhole, state: stateAfter, record, before, layers })
+        .toEqual({ failAt, isWhole: false, state, record: whole.record, before: whole.before, layers: whole.layers });
     }
   });
 
