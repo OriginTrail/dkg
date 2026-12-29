@@ -5015,10 +5015,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
             retirement.contextGraphId,
             {
               kind: 'named-lifecycle',
-              identity: {
-                agentAddress: retirement.agentAddress,
-                kaNumber: retirement.kaNumber,
-              },
+              identity: { agentAddress: retirement.agentAddress, kaNumber: retirement.kaNumber },
             },
             retirement.subGraphName,
             ctx,
@@ -5034,6 +5031,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           controlObjects: persistence.controlObjects,
           inventory: persistence.inventory,
           kaBundles: persistence.kaBundles,
+          listedArrivals: persistence.listedArrivals,
           store: this.store,
           writeLocks: this.writeLocks,
           verifyIssuerSignature: clients.verifyIssuerSignature,

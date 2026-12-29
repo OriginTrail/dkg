@@ -130,6 +130,18 @@ export async function readRfc64AppliedCatalogContextGraphIdV1(
   return deriveAuthorCatalogScopeFromHeadV1(storedHead.envelope.payload).contextGraphId;
 }
 
+/** The scope of an applied head and, with `readRows`, its rows, from this node's own files. Rejects if one is missing or not as signed. */
+export async function readRfc64AppliedCatalogV1(
+  input: Pick<DeactivateRfc64AppliedCatalogAuthorityInputV1, 'controlObjects' | 'appliedHead'>,
+): Promise<Readonly<{ scope: Readonly<AuthorCatalogScopeV1>; readRows: () => Promise<readonly Readonly<AuthorCatalogRowV1>[]> }>> {
+  const storedHead = await readValidatedAppliedHeadV1(input);
+  const scope = deriveAuthorCatalogScopeFromHeadV1(storedHead.envelope.payload);
+  return {
+    scope,
+    readRows: () => loadExactAppliedCatalogRowsV1(input.controlObjects, storedHead, scope, verifyControlEnvelopeIssuerSignatureV1),
+  };
+}
+
 /**
  * Remove one exact catalog-owned semantic closure before yielding authority.
  * Semantic deletion precedes applied-ref deletion; rollback restores the exact

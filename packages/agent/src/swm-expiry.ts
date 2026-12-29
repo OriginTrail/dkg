@@ -58,6 +58,8 @@ export interface SwmExpiryScope {
   readonly storageAckNotRetained: (binding: string, opVar: string, tsVar: string, suffix: string) => string;
   /** The assets that this node publishes at this moment. */
   readonly running: RunningPublishes<unknown>;
+  /** Hears of each asset whose current copy was removed. */
+  readonly onCopyRemoved?: (kaUal: string) => void;
 }
 
 interface ExpiredOperation {
@@ -304,7 +306,10 @@ async function removeSharesOfAsset(scope: SwmExpiryScope, kaUal: string, operati
     // A publish that is only queued since the answer is not seen: it fails, as its share has expired.
     if (goes.length === 0 || hasRun()) return [];
     if (heir) await passHeadOn(scope, headSubject, onHead.map(({ id }) => id), heir);
-    else if (onHead.length > 0) await dropGraph(store, assertionGraph);
+    else if (onHead.length > 0) {
+      await dropGraph(store, assertionGraph);
+      scope.onCopyRemoved?.(kaUal);
+    }
     for (const { snapshotGraph } of goes) await dropGraph(store, snapshotGraph);
     // Last: until these rows are gone, a run that was cut short finds the operations again.
     await deleteAssetRows(store, metaGraph, heir || onHead.length === 0 ? undefined : headSubject,

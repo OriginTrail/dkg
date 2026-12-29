@@ -17,6 +17,7 @@ import { GraphManager, type TripleStore } from '@origintrail-official/dkg-storag
 import type { DKGAgent } from './dkg-agent.js';
 import { runningPublishesOf } from './late-publish-record.js';
 import { expiredOperationsInUse, readOpenPublishes, type OpenPublishes } from './open-publish-retention.js';
+import { expireListedCopiesV1 } from './internal/listed-copy-expiry.js';
 import { storageAckNotRetainedFilters } from './storage-ack-retention.js';
 import { resolveVmReconcilerEnabled } from './sync/sync-switches.js';
 import { SWM_CLEANUP_RUN_LIMIT, removeExpiredSwmOperations, type SwmExpiryScope } from './swm-expiry.js';
@@ -51,6 +52,8 @@ interface Round extends SwmCleanupInput {
   /** Read once per round, before the first listing; again while that fails. */
   open?: OpenPublishes;
   removed: number;
+  /** By graph, the assets whose copy in the root of the graph was removed. */
+  readonly gone: Map<string, Set<string>>;
   /** A node with a long backlog works it off over several runs. */
   budget: number;
   moreWaiting: boolean;
@@ -79,7 +82,7 @@ export async function runSwmCleanupRound(input: SwmCleanupInput): Promise<number
       // A core grandfathers its pre-ledger ACK copies before anything can
       // expire; until that succeeds every `storage-ack-` copy is kept.
       ledgerReady: !input.isCore || await agent.ensureStorageAckLedgerReady(),
-      removed: 0, budget: SWM_CLEANUP_RUN_LIMIT, moreWaiting: false,
+      removed: 0, gone: new Map(), budget: SWM_CLEANUP_RUN_LIMIT, moreWaiting: false,
     };
     // ACK copies can sit in namespaces with no local Context Graph
     // declaration (a remap-flow `swmGraphId`); the ledger names them.
@@ -107,6 +110,9 @@ export async function runSwmCleanupRound(input: SwmCleanupInput): Promise<number
     }
     // Also where the round ended at its bound: a graph that always has more must not keep the others from their turn.
     leftByAgent.set(agent, { waiting: [...waiting], failed: new Set(failures.map(({ graph }) => graph)) });
+
+    // Not on a store that has just refused three graphs in a row.
+    if (inARow < FAILURES_IN_A_ROW) await expireListedCopiesV1({ ...input, ctx, now, budget: round.budget, gone: round.gone });
 
     if (round.moreWaiting) {
       log.info(ctx, `SWM cleanup removed ${round.removed} expired operation(s) in this run; more are waiting and the next run goes on`);
@@ -158,6 +164,10 @@ async function cleanMetaGraph(round: Round, contextGraphId: string, metaGraph: s
   const scope: SwmExpiryScope = {
     store: agent.store, writeLocks: round.writeLocks, ownedEntities: round.ownedEntities,
     contextGraphId, subGraphName, metaGraph, cutoff, storageAckNotRetained, running,
+    onCopyRemoved: subGraphName === undefined ? (kaUal) => {
+      const gone = round.gone.get(contextGraphId);
+      if (gone) gone.add(kaUal); else round.gone.set(contextGraphId, new Set([kaUal]));
+    } : undefined,
   };
   // Operations this run has tried to remove here, and those the store listed again.
   const tried = new Set<string>();

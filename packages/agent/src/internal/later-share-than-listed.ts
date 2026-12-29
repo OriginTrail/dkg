@@ -37,10 +37,16 @@ type Row = Readonly<AuthorCatalogRowV1>;
 /** The places that a list did not write to, each with the write lock of its asset. */
 type Kept = Map<Held, string>;
 
-/** The listed content of the rows whose later share this node kept. */
+type Listed<Evidence> = Readonly<{
+  row: Row; sealBinding: VerifiedCatalogSealBindingSnapshotV1; sealBindingCapability: VerifiedCatalogSealBindingV1;
+  projectionBytes: Uint8Array; expectedEvidence: Evidence;
+}>;
+type AppliedUnwritten<Evidence> = Readonly<{ swmGraph: string; publicQuadsDigest: string; evidence: Evidence }>;
+
+/** The listed content of the rows that this node applied without a write. */
 const listedContent = new WeakMap<VerifiedCatalogSealBindingV1, readonly Quad[]>();
 
-/** For the step that copies a published asset into verifiable memory: a kept share is not what was published. */
+/** For the step that copies a published asset into verifiable memory: a kept share is not what was published, and an expired one is not there. */
 export const listedContentOfKeptRowV1 = (binding: VerifiedCatalogSealBindingV1): readonly Quad[] | undefined =>
   listedContent.get(binding);
 
@@ -62,14 +68,14 @@ export async function readHeldUnderLockV1(
  * that the list did not touch: a rollback leaves them alone, too.
  */
 export async function keepLaterShareThanListedV1<Evidence>(
-  store: TripleStore, scope: Scope, held: Held, kept: Kept,
-  listed: Readonly<{
-    row: Row; sealBinding: VerifiedCatalogSealBindingSnapshotV1; sealBindingCapability: VerifiedCatalogSealBindingV1;
-    projectionBytes: Uint8Array; expectedEvidence: Evidence;
-  }>,
-): Promise<Readonly<{ swmGraph: string; publicQuadsDigest: string; evidence: Evidence }> | undefined> {
+  store: TripleStore, scope: Scope, held: Held, kept: Kept, listed: Listed<Evidence>,
+): Promise<AppliedUnwritten<Evidence> | undefined> {
   const finishedAt = Date.parse(listed.sealBinding.seal.assertionFinalizedAt);
-  if (!await holdsOtherShare(store, scope, held, listed.row, finishedAt)) return undefined;
+  return await holdsOtherShare(store, scope, held, listed.row, finishedAt) ? applyWithoutWriteV1(scope, held, kept, listed) : undefined;
+}
+
+/** The row counts as applied, its place stays as it is, and the listed content is at hand for verifiable memory. */
+export function applyWithoutWriteV1<Evidence>(scope: Scope, held: Held, kept: Kept, listed: Listed<Evidence>): AppliedUnwritten<Evidence> {
   kept.set(held, writeLockOf(scope, listed.row));
   const quads = parseNQuads(new TextDecoder().decode(listed.projectionBytes));
   listedContent.set(listed.sealBindingCapability, quads);

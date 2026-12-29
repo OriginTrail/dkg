@@ -76,11 +76,11 @@ import { swmKaWriteLockKey, withKeyedLocks, workspacePublicQuadsDigest } from '@
 import { ethers } from 'ethers';
 
 import { parseNQuads } from '../dkg-agent-utils.js';
-import { endRowBesideLaterShareV1, keepLaterShareThanListedV1, readHeldUnderLockV1, restoreSealsBesideLaterSharesV1 } from '../internal/later-share-than-listed.js';
-import type { Rfc64PublicCatalogNativeCommittedHeadTokenV1 } from
-  './public-catalog-native-committed-head-token-v1.js';
-export type { Rfc64PublicCatalogNativeCommittedHeadTokenV1 } from
-  './public-catalog-native-committed-head-token-v1.js';
+import { leaveListedAssetOutV1 } from '../internal/expired-listed-asset.js';
+import { endRowBesideLaterShareV1, readHeldUnderLockV1, restoreSealsBesideLaterSharesV1 } from '../internal/later-share-than-listed.js';
+import type { ListedArrivalsForReceiverV1 } from './listed-arrival-store-v1.js';
+import type { Rfc64PublicCatalogNativeCommittedHeadTokenV1 } from './public-catalog-native-committed-head-token-v1.js';
+export type { Rfc64PublicCatalogNativeCommittedHeadTokenV1 } from './public-catalog-native-committed-head-token-v1.js';
 import type {
   Rfc64PublicCatalogNativeAdmissionPlanV1,
   Rfc64PublicCatalogNativeAppliedHeadLifecycleV1,
@@ -109,10 +109,7 @@ import {
   type VerifiedAuthorCatalogRowAuthorshipV1,
   type VerifiedAuthorCatalogRowAuthorshipSnapshotV1,
 } from './catalog-row-authorship.js';
-import {
-  RFC64_CONTROL_OBJECT_STORE_MAX_STAGE_OBJECTS,
-  type Rfc64ControlObjectOperationsV1,
-} from './control-object-store-v1.js';
+import { RFC64_CONTROL_OBJECT_STORE_MAX_STAGE_OBJECTS, type Rfc64ControlObjectOperationsV1 } from './control-object-store-v1.js';
 import type {
   AppliedCatalogHeadSnapshotV1,
   Rfc64InventoryV1OperationsV1,
@@ -267,6 +264,8 @@ export interface Rfc64PublicCatalogNativeReceiverOptionsV1<
     }>[]) => Promise<void>;
     release: () => void;
   }>>;
+  /** What has expired here stays out of shared memory. */
+  readonly listedArrivals?: ListedArrivalsForReceiverV1;
   readonly transportTimeoutMs?: number;
 }
 
@@ -1307,7 +1306,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
               const place = transitionLocations[plannedRemovals.length + index]!;
               const held = await readHeldUnderLockV1(this.options.store, transitionJournal, place);
               const unwritten = unchangedListedAssetV1(held, prepared)
-                ?? await keepLaterShareThanListedV1(this.options.store, trustedCatalogScope, held, kept, prepared);
+                ?? await leaveListedAssetOutV1(this.options, trustedCatalogScope, held, kept, prepared);
               if (unwritten !== undefined) return unwritten;
               touched.add(held);
               return activateExactPublicProjection(this.options.store, head, prepared.row, kaUal,

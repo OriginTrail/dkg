@@ -757,6 +757,8 @@
     "test/rfc64-legacy-swm-boundary-v1.test.ts": 773,
     "test/rfc64-legacy-swm-promote-admission-schedules.test.ts": 590,
     "test/rfc64-legacy-swm-promote-admission.test.ts": 145,
+    "test/rfc64-listed-arrival-store-v1.test.ts": 624,
+    "test/rfc64-listed-copy-expiry.test.ts": 60070,
     "test/rfc64-live-share-authority-wiring.test.ts": 114,
     "test/rfc64-local-catalog-repair-lifecycle.integration.test.ts": 1550,
     "test/rfc64-local-catalog-repair-persistence.integration.test.ts": 1743,
