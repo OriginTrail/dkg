@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { forgetRecord, keepTransaction, readRecords, type UnconfirmedPublish } from '../src/internal/unconfirmed-publish-records.js';
 
 const kaUal = 'did:dkg:mock:31337/0x1111111111111111111111111111111111111111/1';
@@ -20,5 +20,23 @@ it('forgets one transaction of an asset, and not one that was signed again under
   expect(await readRecords(store, kaUal)).toEqual([other]);
   await forgetRecord(store, again);
   expect(await readRecords(store, kaUal)).toEqual([other]);
+  await store.close();
+});
+
+it('keeps one that is signed again under the same hash just when the earlier one is forgotten', async () => {
+  const store = new OxigraphStore();
+  const [failed, again] = [sent('0xaa', 1), sent('0xaa', 2)];
+  await keepTransaction(store, failed);
+  const query = store.query.bind(store);
+  let signing!: Promise<void>;
+  vi.spyOn(store, 'query').mockImplementationOnce(async (...args) => {
+    const found = await query(...args);
+    signing = keepTransaction(store, again);
+    await new Promise((resolve) => { setTimeout(resolve, 20); }); // Long enough for it to be stored, if nothing held it.
+    return found;
+  });
+  await forgetRecord(store, failed);
+  await signing;
+  expect(await readRecords(store, kaUal)).toEqual([again]);
   await store.close();
 });

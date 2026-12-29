@@ -9,6 +9,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { readRecords } from '../src/internal/unconfirmed-publish-records.js';
 import { settleUnconfirmedPublishes } from '../src/late-publish-record.js';
 import { storeKnowledgeAssetThroughSync } from './_helpers/synced-knowledge-asset.js';
 import { timerTurn } from './_helpers/timer-turn.js';
@@ -519,6 +520,62 @@ describe('a version that another node publishes while this node waits for its ow
     }
     await node.agent['workLifetime'].drain();
     expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: ethers.hexlify(sealed.merkleRoot).slice(2) });
+  });
+
+  it.each([
+    'the chain does not answer', 'the record of the asset cannot be read', 'the record of the asset cannot be written',
+  ])('is recorded by the next turn of the timer, without another sync, when at the first one %s', async (failure) => {
+    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
+    chain.confirm(sealed);
+    chain.answers.set(txHash, { status: 'pending-mempool' });
+    await reconcile(node, sealed);
+    chain.answers.set(txHash, { status: 'reverted' });
+    const failed = vi.fn(() => { throw new Error('busy'); });
+    if (failure === 'the chain does not answer') vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(async () => failed());
+    else if (failure.endsWith('written')) vi.spyOn(node.agent, 'publishedNamedKaVmLifecycleWriter').mockImplementationOnce(async () => failed());
+    else {
+      const query = store.query.bind(store);
+      vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+        if (options?.source === 'agent.ownAssetRecords.byUal' && failed.mock.calls.length === 0) failed();
+        return query(sparql, options);
+      });
+    }
+    await timerTurn(node.agent);
+    expect(failed).toHaveBeenCalledOnce();
+    expect(await records()).toHaveLength(1);
+    expect(await node.history()).toMatchObject({ state: 'promoted' });
+
+    await timerTurn(node.agent);
+    await expectRecorded(node, sealed);
+  });
+
+  it('is not recorded while a transaction is open that was signed again under its hash while the timer still looked at the failed one', async () => {
+    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
+    const signedAt = async () => (await readRecords(store, sealed.kaUal)).map(({ signedAtMs }) => signedAtMs);
+    const [first] = await signedAt();
+    chain.answers.set(txHash, { status: 'reverted' });
+    const { promise: looked, resolve: goOn } = Promise.withResolvers<boolean>();
+    const look = vi.spyOn(node.agent, 'recordVersionConfirmed').mockImplementationOnce(() => looked);
+    await settleUnconfirmedPublishes(node.agent);
+    await vi.waitFor(() => expect(look).toHaveBeenCalledOnce());
+
+    later(MINUTE);
+    await expect(node.publish()).rejects.toMatchObject({ txHash });
+    chain.answers.set(txHash, { status: 'pending-mempool' });
+    const again = await signedAt();
+    expect(again).toEqual([expect.any(Number)]);
+    expect(again[0]).toBeGreaterThan(first!);
+    goOn(true);
+    await node.agent['workLifetime'].drain();
+
+    expect(await signedAt()).toEqual(again);
+    chain.confirm(sealed);
+    chain.answers.set(txHash, { status: 'pending-mempool' });
+    await reconcile(node, sealed);
+    expect(await node.history()).toMatchObject({ state: 'promoted' });
+    chain.answers.set(txHash, { status: 'reverted' });
+    await timerTurn(node.agent);
+    await expectRecorded(node, sealed);
   });
 
   it('is not recorded while a second transaction for it is open, although the first one has failed', async () => {

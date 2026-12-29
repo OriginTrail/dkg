@@ -1164,7 +1164,7 @@ describe('an own asset that another node publishes', () => {
 
     expect(await node.look(first)).toBe('promoted');
     // Whoever settles an own transaction waits for this, and must not fail with it.
-    await expect(node.agent.recordVersionConfirmed({ contextGraphId: CG, ual: first.kaUal })).resolves.toBeUndefined();
+    await expect(node.agent.recordVersionConfirmed({ contextGraphId: CG, ual: first.kaUal })).resolves.toBe(false);
     const warning = `"${first.kaUal}" is not recorded as published yet: store is busy`;
     expect(node.warnings).toEqual([warning, warning]);
 

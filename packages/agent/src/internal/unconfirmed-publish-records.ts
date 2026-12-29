@@ -2,7 +2,7 @@
 
 /** The signed publish transactions whose fate is not settled yet, as `late-publish-record.ts` keeps them in the store. */
 
-import type { KnowledgeAssetVmPublishRequest } from '@origintrail-official/dkg-publisher';
+import { withKeyedLocks, type KnowledgeAssetVmPublishRequest } from '@origintrail-official/dkg-publisher';
 import { deleteByPatternWithoutCount, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { DirectUpdateRequest } from '../late-direct-update.js';
 
@@ -22,14 +22,22 @@ export interface UnconfirmedPublish {
 
 const subjectOf = (txHash: string): string => `${GRAPH}:${txHash.toLowerCase()}`;
 
+/** By store and transaction: only this node writes these records, and not all stores can read and delete in one step. */
+const locksByStore = new WeakMap<TripleStore, Map<string, Promise<void>>>();
+function withRecordLock(store: TripleStore, txHash: string, task: () => Promise<void>): Promise<void> {
+  const locks = locksByStore.get(store) ?? new Map<string, Promise<void>>();
+  locksByStore.set(store, locks);
+  return withKeyedLocks(locks, [subjectOf(txHash)], task);
+}
+
 export async function keepTransaction(store: TripleStore, record: UnconfirmedPublish): Promise<void> {
   const subject = subjectOf(record.txHash);
   // base64url: the request holds user text, and this needs no literal escaping.
   const encoded = Buffer.from(JSON.stringify(record), 'utf8').toString('base64url');
-  await store.insert([
+  await withRecordLock(store, record.txHash, () => store.insert([
     { graph: GRAPH, subject, predicate: UAL, object: `"${record.request.kaUal}"` },
     { graph: GRAPH, subject, predicate: record.request.name === undefined ? DIRECT_RECORD : RECORD, object: `"${encoded}"` },
-  ]);
+  ]));
 }
 
 export async function forgetTransaction(store: TripleStore, txHash: string): Promise<void> {
@@ -38,8 +46,10 @@ export async function forgetTransaction(store: TripleStore, txHash: string): Pro
 
 /** Forget this one, unless a publish that was signed again meanwhile is kept under the same hash. */
 export async function forgetRecord(store: TripleStore, { txHash, signedAtMs, request }: UnconfirmedPublish): Promise<void> {
-  const kept = (await readRecords(store, request.kaUal)).find((record) => record.txHash === txHash);
-  if (kept?.signedAtMs === signedAtMs) await forgetTransaction(store, txHash);
+  await withRecordLock(store, txHash, async () => {
+    const kept = (await readRecords(store, request.kaUal)).find((record) => record.txHash === txHash);
+    if (kept?.signedAtMs === signedAtMs) await forgetTransaction(store, txHash);
+  });
 }
 
 /** Newest first. */

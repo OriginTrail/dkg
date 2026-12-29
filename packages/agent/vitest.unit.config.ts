@@ -182,6 +182,7 @@ export default defineConfig({
       "test/vm-publish-workflow.test.ts",
       "test/late-publish-record.test.ts",
       "test/late-publish-by-another-node.test.ts",
+      "test/unconfirmed-publish-records.test.ts",
       "test/late-update-record.test.ts",
       "test/share-during-publish.test.ts",
       "test/share-beside-open-publish.test.ts",
