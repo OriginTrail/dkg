@@ -104,9 +104,12 @@ async function recordConfirmed(host: ElsewhereHost, asset: NamedAsset, chainSays
   // An answer says nothing about a version that came here after the question, nor about one that the record has named since.
   const asOf = `${version.publishedUal}/${version.scope.assertionVersion}, ${version.merkleRoot}, after ${record.publishedRoots.join()}`;
   const ofVersion: ChainSays = (about, ask) => chainSays(`${about} of ${asOf}`, ask);
-  if (await host.isPublishOpen(version.publishedUal, () => host.leaveToPublish(version.publishedUal), ofVersion)) return;
+  const isCurrent = () => ofVersion('current version', () => isNewest(host.chain, version));
+  // In this order: a transaction that isn't mined once the chain has the version did not bring it.
+  const isMined: ChainSays = async (txHash, ask) => await isCurrent() && await ofVersion(txHash, ask);
+  if (await host.isPublishOpen(version.publishedUal, () => host.leaveToPublish(version.publishedUal), isMined)) return;
   if (action === 'none' || await isClaimedTwice(host.store, asset.contextGraphId, record.reservedUal!, host.ownAuthors)) return;
-  if (!await ofVersion('current version', () => isNewest(host.chain, version))) return;
+  if (!await isCurrent()) return;
   if (action === 'finishShare') await markAsPublished(host, asset, version);
   else await host.stampPublishedLifecycle({ ...version, besideNewerContent: true });
 }

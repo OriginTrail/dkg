@@ -257,6 +257,22 @@ describe('a version that another node publishes while this node waits for its ow
       await expectRecorded(node, sealed);
     });
 
+    it('is not recorded by a sync when it is mined while the chain tells which version is the current one', async () => {
+      const { sealed, confirmed, ...node } = await letGo('it stays open');
+      const answer = chain.readKnowledgeAssetVersionSnapshot.bind(chain);
+      vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(async (...question) => {
+        chain.answers.set(txHash, confirmed);
+        return answer(...question);
+      });
+      await reconcile(node, sealed);
+      expect(await node.history()).toMatchObject({ state: 'promoted' });
+      expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
+
+      await setPrivatePart('hidden');
+      await settleUnconfirmedPublishes(node.agent);
+      await expectRecorded(node, sealed);
+    });
+
     it.each(['reverted', 'unrecognized', 'pending-mempool', 'not-found'] as const)('is recorded by a sync when the chain says that it is %s', async (status) => {
       const { sealed, ...node } = await letGo('no node knows it');
       chain.answers.set(txHash, { status });

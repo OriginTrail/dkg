@@ -187,6 +187,16 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
     expect(await node.history()).toMatchObject({ vmCurrentAssertion: bare(node.first) });
     return node;
   }
+  /** The node takes a version over that another node has published. */
+  async function holdFromElsewhere(ual: string, kaId: bigint, version: number, merkleRoot: Uint8Array) {
+    await store.deleteByPattern({ graph: META, subject: ual });
+    await store.insert(generateGraphKnowledgeAssetMetadata(
+      { ual, contextGraphId, assertionVersion: `${version}`, merkleRoot, publicTripleCount: 1, privateTripleCount: 0, publisherPeerId: 'other',
+        assertionGraph: knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, version)),
+        accessPolicy: withPrivatePart ? 'ownerOnly' : 'public', timestamp: new Date(0) },
+      { status: 'confirmed', confirmation: { kind: 'finalized-materialization',
+        provenance: { batchId: kaId, materializedVersion: { blockNumber: 9, txIndex: 0 } } } }));
+  }
   /** The access settings that this node keeps as its own for the published version. */
   async function ownSettings(ual: string) {
     const rows = await store.query(`CONSTRUCT { <${ual}> ?p ?o } WHERE { GRAPH <${META}> { <${ual}> ?p ?o } }`);
@@ -453,16 +463,7 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
         latestAuthor: wallet.address, latestPublisher: wallet.address, blockNumber: 9 });
       return node;
     }
-    /** The node takes the third version over. */
-    async function holdThird(ual: string, kaId: bigint) {
-      await store.deleteByPattern({ graph: META, subject: ual });
-      await store.insert(generateGraphKnowledgeAssetMetadata(
-        { ual, contextGraphId, assertionVersion: '3', merkleRoot: thirdRoot, publicTripleCount: 1, privateTripleCount: 0, publisherPeerId: 'other',
-          assertionGraph: knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, 3)),
-          accessPolicy: withPrivatePart ? 'ownerOnly' : 'public', timestamp: new Date(0) },
-        { status: 'confirmed', confirmation: { kind: 'finalized-materialization',
-          provenance: { batchId: kaId, materializedVersion: { blockNumber: 9, txIndex: 0 } } } }));
-    }
+    const holdThird = (ual: string, kaId: bigint) => holdFromElsewhere(ual, kaId, 3, thirdRoot);
 
     it('is waited for no longer once the node holds that one, and its content can follow as the fourth', async () => {
       const { second, ...node } = await overtaken();
@@ -588,6 +589,34 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
       expect(await published(node)).toEqual(holds('2', 'direct'));
       expect(await records()).toEqual([]);
       expect(chain.sent).toHaveLength(1);
+    });
+
+    it.each([
+      ['a moment', 0], ['a quarter of an hour', 16],
+    ])('lets the version of another node be recorded once it has failed, without another sync: that came %s after it', async (_when, minutes) => {
+      const { first: { kaUal, reservedKaId }, first, ...node } = await timedOutDirectUpdate();
+      const { agent } = node;
+      await agent.assertion.pullFrom(contextGraphId, name, 'vm', { onConflict: 'replace' });
+      await write(node, 'of the draft');
+      chain.answers.set(hashOf(1), { status: 'pending-mempool' });
+      later(minutes * MINUTE);
+      const merkleRoot = new Uint8Array(32).fill(7);
+      chain.has({ merkleRoot }, 2n);
+      await holdFromElsewhere(kaUal, reservedKaId!, 2, merkleRoot);
+      agent.onVersionConfirmed({ contextGraphId, ual: kaUal, merkleRoot: ethers.hexlify(merkleRoot) });
+      await agent['workLifetime'].drain();
+      await settleUnconfirmedPublishes(agent);
+      const { state, vmCurrentAssertion } = (await node.history())!;
+      expect(state).toBe('created');
+      // Until then it can still be mined, and new content waits for it.
+      if (minutes === 0) expect(vmCurrentAssertion).toBe(bare(first));
+      expect(await records()).toHaveLength(1);
+
+      chain.answers.set(hashOf(1), { status: 'reverted' });
+      await settleUnconfirmedPublishes(agent);
+      expect(await node.history()).toMatchObject({ state: 'created', memoryLayer: 'WM', vmCurrentAssertion: ethers.hexlify(merkleRoot).slice(2) });
+      expect(JSON.stringify(await agent.assertion.query(contextGraphId, name))).toContain('of the draft');
+      expect(await records()).toEqual([]);
     });
 
     it('is not sent again by a repeat: that waits, then gets its result, also once more after the timer recorded it', async () => {
