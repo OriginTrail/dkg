@@ -13,7 +13,7 @@ import { ethers } from 'ethers';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AssertionFinalizeResult } from '../src/assertion-finalize-types.js';
 import type { DKGAgent } from '../src/dkg-agent.js';
-import { readRecords } from '../src/internal/unconfirmed-publish-records.js';
+import { keepTransaction, readRecords } from '../src/internal/unconfirmed-publish-records.js';
 import { hasOpenPublish, isPublishOpen, settleBeforeReplacing, settleUnconfirmedPublishes } from '../src/late-publish-record.js';
 import { storeKnowledgeAssetThroughSync } from './_helpers/synced-knowledge-asset.js';
 import { timerTurn } from './_helpers/timer-turn.js';
@@ -944,6 +944,35 @@ describe('a version that another node publishes while this node waits for its ow
     await node.agent['workLifetime'].drain();
 
     expect(await signedAt()).toEqual(again);
+    chain.confirm(sealed);
+    chain.answers.set(txHash, { status: 'pending-mempool' });
+    await reconcile(node, sealed);
+    expect(await node.history()).toMatchObject({ state: 'promoted' });
+    chain.answers.set(txHash, { status: 'reverted' });
+    await timerTurn(node.agent);
+    await expectRecorded(node, sealed);
+  });
+
+  it('is not recorded while the later signing of a transaction is open, when the timer forgets the failed one beside it', async () => {
+    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
+    const [failed] = await readRecords(store, sealed.kaUal);
+    chain.answers.set(txHash, { status: 'reverted' });
+    const { promise: looked, resolve: goOn } = Promise.withResolvers<boolean>();
+    const look = vi.spyOn(node.agent, 'recordVersionConfirmed').mockImplementationOnce(() => looked);
+    await settleUnconfirmedPublishes(node.agent);
+    await vi.waitFor(() => expect(look).toHaveBeenCalledOnce());
+
+    later(MINUTE);
+    const again = { ...failed!, signedAtMs: Date.now() };
+    await keepTransaction(store, again);
+    const kept = await readRecords(store, sealed.kaUal);
+    expect(kept).toHaveLength(2);
+    expect(kept).toEqual(expect.arrayContaining([failed, again]));
+    chain.answers.set(txHash, { status: 'pending-mempool' });
+    goOn(true);
+    await node.agent['workLifetime'].drain();
+    expect(await readRecords(store, sealed.kaUal)).toEqual([again]);
+
     chain.confirm(sealed);
     chain.answers.set(txHash, { status: 'pending-mempool' });
     await reconcile(node, sealed);
