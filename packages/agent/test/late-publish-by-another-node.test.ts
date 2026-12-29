@@ -435,6 +435,8 @@ describe('a version that another node publishes while this node waits for its ow
         inserts.mockRestore();
         expect(await records()).toHaveLength(failure ? 0 : 1);
         expect(await readRecords(store, sealed.kaUal)).toHaveLength(1);
+        await settleUnconfirmedPublishes(node.agent);
+        expect(await records(), 'the timer has stored it').toHaveLength(1);
 
         chain.answers.set(txHash, confirmed);
         await setPrivatePart('hidden');

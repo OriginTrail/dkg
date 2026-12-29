@@ -89,6 +89,18 @@ it('counts one that has to be kept anew as kept while the store fails, and store
   await store.close();
 });
 
+it('counts one only once that the store still has and does not take again', async () => {
+  const store = new OxigraphStore();
+  const record = sent('0xaa', 1);
+  await keepTransaction(store, record);
+  vi.spyOn(store, 'insert').mockRejectedValueOnce(new Error('the disk is full'));
+  await expect(keepAnew(store, record)).rejects.toThrow('the disk is full');
+  expect(await readRecords(store, kaUal)).toEqual([record]);
+  await forgetRecord(store, record);
+  expect(await readAllRecords(store)).toEqual([]);
+  await store.close();
+});
+
 it('forgets one that the store has never taken', async () => {
   const store = new OxigraphStore();
   const record = sent('0xaa', 1);
