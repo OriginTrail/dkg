@@ -101,14 +101,14 @@ export async function runSwmCleanupRound(input: SwmCleanupInput): Promise<number
         inARow += 1;
       }
     }
-    // Where the round ended at its bound, the next one goes on with the same graph, as the order stays.
-    leftByAgent.set(agent, { waiting: inARow === FAILURES_IN_A_ROW ? waiting : new Set(), failed: new Set(failures.map(({ graph }) => graph)) });
+    // Also where the round ended at its bound: a graph that always has more must not keep the others from their turn.
+    leftByAgent.set(agent, { waiting, failed: new Set(failures.map(({ graph }) => graph)) });
 
     if (round.moreWaiting) {
       log.info(ctx, `SWM cleanup removed ${round.removed} expired operation(s) in this run; more are waiting and the next run goes on`);
     }
     if (failures.length > 0) {
-      const open = failures.length + (inARow === FAILURES_IN_A_ROW ? waiting.size : 0);
+      const open = failures.length + waiting.size;
       warnFailed(failures[0]!.error, contextGraphs.length === 1 ? ''
         : ` (first in "${failures[0]!.graph}"; ${failures.length} graph(s) failed, ${open} of ${contextGraphs.length} are left for the next run)`);
     } else if (round.removed === 0) {

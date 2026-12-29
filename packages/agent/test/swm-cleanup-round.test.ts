@@ -135,4 +135,29 @@ describe('one round of the shared-memory clean-up', () => {
     // Per graph: its meta graphs and its expired operations; once: the Context Graphs, and the two reads of open publishes.
     expect(idle.requests).toBeLessThanOrEqual(3 + 2 * 3);
   });
+
+  it('gives each graph its turn when one alone has more than a round removes', async () => {
+    const names = ['a', 'b', 'c'];
+    const { round, agent } = await node([], new Set());
+    const store = (agent as unknown as { store: OxigraphStore }).store;
+    Object.assign(agent, { listStorageAckLedgerNamespaces: async () => names });
+    for (const name of names) {
+      await store.insert(Array.from({ length: 3_100 }, (_, n) => {
+        const [graph, subject] = [contextGraphSharedMemoryMetaUri(name), `urn:dkg:share:${name}:${n}`];
+        return [
+          { graph, subject, predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', object: 'http://dkg.io/ontology/WorkspaceOperation' },
+          { graph, subject, predicate: 'http://dkg.io/ontology/publishedAt', object: '"2026-01-01T00:00:00.000Z"^^<http://www.w3.org/2001/XMLSchema#dateTime>' },
+        ];
+      }).flat());
+    }
+
+    const first: string[] = [];
+    for (let n = 0; n < 3; n += 1) {
+      const { removed, order } = await round();
+      expect(removed).toBe(1_000);
+      first.push(order[0]!);
+    }
+
+    expect(first.sort()).toEqual(names);
+  });
 });
