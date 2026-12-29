@@ -372,6 +372,8 @@ implements Rfc64CatalogRefreshableWorkloadOwnerV1 {
   #passOwner: CoalescingRecurringTask | null = null;
   #passActivityRevision = 0;
   #pass = 0;
+  #lastStepAt = Number.NEGATIVE_INFINITY;
+  #timerTicked = false;
   #fullPassRequested = false;
   #timer: ReturnType<typeof setInterval> | null = null;
   #started = false;
@@ -439,7 +441,7 @@ implements Rfc64CatalogRefreshableWorkloadOwnerV1 {
     this.#pass = 0;
     this.#passOwner = this.#createPassOwner();
     this.#timer = this.#scheduler.setInterval(
-      this.trigger,
+      () => { this.#timerTicked = true; this.trigger(); },
       RFC64_CATALOG_AUTHORITY_REFRESH_POLICY_V1.intervalMs,
     );
     this.trigger();
@@ -509,11 +511,16 @@ implements Rfc64CatalogRefreshableWorkloadOwnerV1 {
     let initial = false;
     let safety = false;
     if (retryContextGraphIds === null) {
-      this.#pass += 1;
-      const pass = this.#pass;
-      initial = pass === 1;
-      safety = !initial && (pass - 1)
-        % RFC64_CATALOG_AUTHORITY_REFRESH_POLICY_V1.safetyRevalidationIntervalCount === 0;
+      // Events in quick succession are one step of the cadence.
+      const step = this.#timerTicked || performance.now() - this.#lastStepAt >= 20_000;
+      this.#timerTicked = false;
+      if (step) {
+        this.#pass += 1;
+        this.#lastStepAt = performance.now();
+        initial = this.#pass === 1;
+        safety = !initial && (this.#pass - 1)
+          % RFC64_CATALOG_AUTHORITY_REFRESH_POLICY_V1.safetyRevalidationIntervalCount === 0;
+      }
     }
     let revisions: Rfc64CatalogAuthorityRevisionReadV1 = new Map();
     let ordinaryFailureFallbackContextGraphIds: ReadonlySet<string> | undefined;
