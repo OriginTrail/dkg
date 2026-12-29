@@ -14,6 +14,7 @@ import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DKGAgent } from '../src/dkg-agent.js';
+import { settleUnconfirmedPublishes } from '../src/late-publish-record.js';
 import { NamedKaRecoveryPendingLog } from '../src/named-ka-recovery-pending-log.js';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
 import { signedWorkspaceShare } from '../../publisher/test/_helpers/rootless-workspace.js';
@@ -354,6 +355,28 @@ describe('a share of a version that this node publishes', () => {
     await timerTurn(node.agent);
 
     await expectCTaken(node);
+  });
+
+  it('waits at most a quarter of an hour for the look at the version of another node, after the chain has refused the transaction', async () => {
+    const node = await nodeWithB();
+    await timesOut(node.publish());
+    chain.answer = { status: 'reverted' };
+    const ends: (() => void)[] = [];
+    const look = vi.spyOn(node.agent, 'recordVersionConfirmed').mockImplementation(() => new Promise<void>((resolve) => { ends.push(resolve); }));
+    await settleUnconfirmedPublishes(node.agent);
+    await vi.waitFor(() => expect(look).toHaveBeenCalledOnce());
+    await expectCWaits(node);
+
+    const later = Date.now() + 16 * MINUTE;
+    vi.spyOn(Date, 'now').mockImplementation(() => later);
+    await settleUnconfirmedPublishes(node.agent);
+    expect(await quadsOf(RECORDS)).not.toEqual([]);
+    await expectCTaken(node);
+
+    look.mockImplementation(async () => {});
+    for (const end of ends) end();
+    await node.agent['workLifetime'].drain();
+    expect(await quadsOf(RECORDS)).toEqual([]);
   });
 
   it('gets an answer that says what it waits for', async () => {

@@ -14,7 +14,7 @@ import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DKGAgent } from '../src/dkg-agent.js';
-import { runQueuedPublish, runningPublishes } from '../src/late-publish-record.js';
+import { runQueuedPublish, runningPublishes, settleUnconfirmedPublishes } from '../src/late-publish-record.js';
 import { NamedKaRecoveryPendingLog } from '../src/named-ka-recovery-pending-log.js';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
@@ -250,6 +250,23 @@ describe('a clear of the shares of a graph', () => {
       b = c;
       expect(await publish('C', true)).not.toHaveProperty('sharedMemoryClearError');
       expect(await isShared(c)).toBe(false);
+    });
+
+    it('keeps the shares until the version of another node is looked for, after the chain has refused the transaction', async () => {
+      await timesOut(publish('A'));
+      let end = () => {};
+      const look = vi.spyOn(agent, 'recordVersionConfirmed').mockImplementation(() => new Promise<void>((resolve) => { end = resolve; }));
+      chain.answer = { status: 'reverted' };
+      await settleUnconfirmedPublishes(agent);
+      await vi.waitFor(() => expect(look).toHaveBeenCalledOnce());
+      expect(await publish('B', true)).toMatchObject({ status: 'confirmed', sharedMemoryClearError: OPEN });
+      expect(await isShared(a)).toBe(true);
+
+      end();
+      await agent['workLifetime'].drain();
+      b = await share('C');
+      expect(await publish('C', true)).not.toHaveProperty('sharedMemoryClearError');
+      expect(await isShared(a)).toBe(false);
     });
 
     it('tells only the request that asked for it, when two get the result of one publish', async () => {
