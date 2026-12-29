@@ -103,7 +103,8 @@ export async function createHeldProductionHarness(options: { finalizedCleanup?: 
   let fetchData = false;
   vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementation(async kaId => {
     if (phase === 'chain') { entered.resolve(); await release.promise; }
-    return served.find(asset => BigInt(asset.ual.split('/').at(-1)!) === BigInt.asUintN(96, kaId))!.root;
+    // Any other asset that a suite serves has the content of the first one.
+    return (served.find(asset => BigInt(asset.ual.split('/').at(-1)!) === BigInt.asUintN(96, kaId)) ?? held).root;
   });
   retire.mockImplementation(async (...args: unknown[]) => {
     if (phase === 'reconcile') { entered.resolve(); await release.promise; }

@@ -197,6 +197,16 @@ describe('the end of an attempt', () => {
     confirm('stored');
     expect(recovering()).toBe(0);
   });
+
+  it('at a store too slow to confirm the graph clears an earlier failure too, unless something was stored for it', () => {
+    joinScope('empty', 'stored');
+    failShort('empty');
+    failShort('stored', stores('stored'));
+    for (const graph of ['empty', 'stored']) attempt(graph, ['unconfirmed'], 'no-progress');
+    expect(recovering()).toBe(1);
+    confirm('stored');
+    expect(recovering()).toBe(0);
+  });
 });
 
 describe('two attempts of one graph', () => {
