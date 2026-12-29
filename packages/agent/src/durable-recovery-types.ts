@@ -13,8 +13,16 @@ import { type VmMemberBatchExchange } from './vm-recovery-member-batch.js';
 import { type SyncAdmissionSource } from './sync/policy.js';
 import { type DurableSyncResult } from './dkg-agent-types.js';
 
-export type ExactRecoveryOptions = {
+/**
+ * For callers of the agent's sync methods, which turn it into the admission boundary of the internal
+ * request (`callerAdmissionBoundary`).
+ */
+export type WorkStartedOptions = {
+  /** Called synchronously when local capacity admits physical work. */
   onWorkStarted?: () => void;
+};
+
+export type ExactRecoveryOptions = {
   signal?: AbortSignal;
   isCurrent?: () => boolean;
   exactRecoveryTransportMode?: ExactRecoveryTransportMode;
@@ -25,7 +33,7 @@ export type ExactRecoveryOptions = {
   totalTimeoutMs?: number;
 };
 
-export type ExactKnowledgeAssetSyncOptions = DurableRecoveryInput & ExactRecoveryOptions & {
+export type ExactKnowledgeAssetSyncOptions = DurableRecoveryInput & ExactRecoveryOptions & WorkStartedOptions & {
   forceFreshExactSession?: boolean;
 };
 
@@ -54,8 +62,6 @@ export type DurableRecoverySchedulingOptions = {
    * materialization check it before any subsequent commit boundary.
    */
   signal?: AbortSignal;
-  /** Called synchronously when local capacity admits physical work. */
-  onWorkStarted?: () => void;
   /** Internal lifecycle fence for exact VM recovery. */
   isCurrent?: () => boolean;
   /**
@@ -98,7 +104,7 @@ type LegacyExactAssetFetchOptions = {
   forceFreshExactSession?: boolean;
 };
 
-export type DurableSyncOptions = DurableRecoveryInput & DurableRecoveryOptions & LegacyExactAssetFetchOptions;
+export type DurableSyncOptions = DurableRecoveryInput & DurableRecoveryOptions & WorkStartedOptions & LegacyExactAssetFetchOptions;
 
 export interface ExactKnowledgeAssetSyncResult {
   readonly admission: DurableSyncAdmissionOutcome;
