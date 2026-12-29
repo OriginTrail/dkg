@@ -43,7 +43,7 @@ import type { ChainSays } from './finish-confirmed-publish.js';
 import { assertPrivatePartIsHere, isPrivatePartHere } from './internal/private-part-of-record.js';
 import { succeedsWithin } from './internal/succeeds-within.js';
 import { lookBesideOtherWork } from './internal/published-elsewhere-queue.js';
-import { isOver, noteState, recordElsewhereThenForget, type ReleasedState } from './internal/settled-publish-look.js';
+import { askAndNote, isOver, noteMined, recordElsewhereThenForget, type ReleasedState } from './internal/settled-publish-look.js';
 import { RunningPublishes } from './running-publishes.js';
 
 export { bareRoot, type UnconfirmedPublish };
@@ -94,7 +94,7 @@ interface Runtime {
   }>;
   /** By asset: its last confirmed direct update. `late`: it was recorded after its call had ended without a result. */
   readonly lastDirect: Map<string, { readonly request: DirectUpdateRequest; readonly publish: OnChainPublishResult; readonly atMs: number; readonly late: boolean }>;
-  /** The kept transactions that new content no longer waits for, by {@link openKeyOf}, by the last answer of the chain. One that is over stays, see {@link noteState}. */
+  /** The kept transactions that new content no longer waits for, by {@link openKeyOf}, by the last answer of the chain, see {@link askAndNote}. One that is over stays. */
   readonly released: Map<string, ReleasedState>;
   storeIsEmpty: boolean;
   settling: boolean;
@@ -231,7 +231,7 @@ export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning:
     if (!release) return true;
     if (await chainSays(record.txHash, async signal => {
       const isMined = await canBeMinedByNow(agent['chain'], record.txHash, signal);
-      if (isMined && !signal.aborted) await noteState(agent.store, runtimeOf(agent), record, 'retry'); // Its clean-up may have deleted it.
+      if (isMined && !signal.aborted) await noteMined(agent.store, runtimeOf(agent), record);
       return isMined;
     })) return true;
   }
@@ -602,15 +602,15 @@ async function keptAndOver(agent: DKGAgent, kaUal: string): Promise<boolean[]> {
 
 /** Once new content no longer waits for it, another one may have published the asset. The timer doesn't wait until that is recorded. */
 async function settle(agent: DKGAgent, record: UnconfirmedPublish, timer?: { readonly signal?: AbortSignal }): Promise<Settlement> {
-  const settlement = await settleTransaction(agent, record, timer?.signal);
-  const isAwaited = settlement.state === 'pending' ? settlement.retryAtMs > Date.now() : settlement.state !== 'gone';
-  const { released } = runtimeOf(agent);
+  const runtime = runtimeOf(agent);
+  const { answer: settlement, state } = await askAndNote(agent.store, runtime, record, async (): Promise<Settlement> => {
+    const answer = await settleTransaction(agent, record, timer?.signal);
+    const isUnknown = answer.state === 'gone' && answer.left === 'retry' && Date.now() - record.signedAtMs >= HOLD_BACK_PENDING_MS;
+    return isUnknown ? { state: 'gone', left: 'unknown' } : answer;
+  });
+  if (state === undefined) return settlement;
   const key = openKeyOf(record);
-  const left = settlement.state === 'gone' ? settlement.left : isAwaited ? undefined : 'retry';
-  const isUnknown = settlement.state === 'gone' && left === 'retry' && Date.now() - record.signedAtMs >= HOLD_BACK_PENDING_MS;
-  await noteState(agent.store, runtimeOf(agent), record, isUnknown ? 'unknown' : left, settlement.state === 'recorded');
-  if (isAwaited) return settlement;
-  const look = () => recordElsewhereThenForget(agent, record, () => released.get(key), agent['workLifetime'].signal);
+  const look = () => recordElsewhereThenForget(agent, record, () => runtime.released.get(key), agent['workLifetime'].signal);
   if (!timer) await look();
   // One that is still kept is settled again.
   else lookBesideOtherWork(agent, key, () => look().catch((error: unknown) => {

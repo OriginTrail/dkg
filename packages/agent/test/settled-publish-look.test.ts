@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
-import { expect, it, vi } from 'vitest';
-import { noteState, type ReleasedState } from '../src/internal/settled-publish-look.js';
+import { describe, expect, it, vi } from 'vitest';
+import { askAndNote, noteMined, noteState, type ReleasedState } from '../src/internal/settled-publish-look.js';
 import { keepTransaction, openKeyOf, readRecords, type UnconfirmedPublish } from '../src/late-publish-store.js';
 
 const record = { txHash: '0xaa', signedAtMs: 1, request: { kaUal: 'did:dkg:mock:31337/0x1111111111111111111111111111111111111111/1', name: 'asset' } } as UnconfirmedPublish;
@@ -40,4 +40,97 @@ it('a transaction that is still in the store is there once', async () => {
   await noteState(store, { released: new Map([[key, 'forgettable' as const]]), storeIsEmpty: false }, record, undefined);
   expect(await readRecords(store)).toEqual([record]);
   await store.close();
+});
+
+describe('two questions about a transaction at the same time', () => {
+  type Answer = { state: string; left?: ReleasedState; retryAtMs?: number };
+  const gone: Answer = { state: 'gone', left: 'forgettable' };
+  const pending: Answer = { state: 'pending', retryAtMs: 0 };
+  const other = { ...record, txHash: '0xbb' };
+
+  function setUp() {
+    const store = new OxigraphStore();
+    const runtime = { released: new Map<string, ReleasedState>(), storeIsEmpty: false };
+    /** A question whose answers come when the test says so. */
+    const question = (about = record) => {
+      const waiting: { resolve: (answer: Answer) => void; reject: (error: Error) => void }[] = [];
+      const ask = vi.fn(() => new Promise<Answer>((resolve, reject) => { waiting.push({ resolve, reject }); }));
+      const result = askAndNote(store, runtime, about, ask);
+      result.catch(() => {}); // Each test looks at it itself.
+      return { ask, result, answer: (answer: Answer) => waiting.at(-1)!.resolve(answer), fail: (error: Error) => waiting.at(-1)!.reject(error) };
+    };
+    return { store, runtime, question };
+  }
+
+  it.each<[string, Answer | 'mined', again: Answer, ReleasedState | undefined]>([
+    ['pending', pending, pending, 'retry'], ['pending, and awaited by new content', { state: 'pending', retryAtMs: Infinity }, pending, 'retry'],
+    ['confirmed', { state: 'confirmed-only' }, { state: 'confirmed-only' }, undefined], ['mined', 'mined', pending, 'retry'],
+    ['pending, and it is gone now', pending, gone, 'forgettable'],
+  ])('asks again when "gone" comes after another one has found it %s', async (_what, found, again, state) => {
+    const { store, runtime, question } = setUp();
+    const older = question();
+    if (found === 'mined') await noteMined(store, runtime, record);
+    else {
+      const newer = question();
+      newer.answer(found);
+      await newer.result;
+    }
+    older.answer(gone);
+    await vi.waitFor(() => expect(older.ask).toHaveBeenCalledTimes(2));
+    expect(runtime.released.get(key)).not.toBe('forgettable');
+    older.answer(again);
+    expect(await older.result).toEqual({ answer: again, state });
+    expect(runtime.released.get(key)).toBe(state);
+    expect(older.ask).toHaveBeenCalledTimes(2);
+    await store.close();
+  });
+
+  it('takes "gone" at once when the other one was over before, has failed, says the same or is about another transaction', async () => {
+    const { store, runtime, question } = setUp();
+    const before = question();
+    before.answer(pending);
+    await before.result;
+
+    const last = question();
+    const [failed, same, another] = [question(), question(), question(other)];
+    failed.fail(new Error('the chain is not reachable'));
+    await expect(failed.result).rejects.toThrow('the chain is not reachable');
+    same.answer({ state: 'gone', left: 'retry' });
+    another.answer(pending);
+    await Promise.all([same.result, another.result]);
+    last.answer(gone);
+    expect(await last.result).toEqual({ answer: gone, state: 'forgettable' });
+    expect(last.ask).toHaveBeenCalledOnce();
+    expect(runtime.released).toEqual(new Map([[key, 'forgettable'], [openKeyOf(other), 'retry']]));
+    await store.close();
+  });
+
+  it('asks again also when one that says "gone" has ended before another one finds it open', async () => {
+    const { store, question } = setUp();
+    const [older, same] = [question(), question()];
+    same.answer(gone);
+    await same.result;
+    const newer = question();
+    newer.answer(pending);
+    await newer.result;
+    older.answer(gone);
+    await vi.waitFor(() => expect(older.ask).toHaveBeenCalledTimes(2));
+    older.answer(pending);
+    expect((await older.result).state).toBe('retry');
+    await store.close();
+  });
+
+  it('notes an open one also after "gone", and stores it anew', async () => {
+    const { store, question } = setUp();
+    const [oldest, older, newer] = [question(), question(), question()];
+    newer.answer(gone);
+    await newer.result;
+    for (const late of [older, oldest]) {
+      late.answer(pending);
+      expect(await late.result).toEqual({ answer: pending, state: 'retry' });
+      expect(late.ask).toHaveBeenCalledOnce();
+    }
+    expect(await readRecords(store)).toEqual([record]);
+    await store.close();
+  });
 });
