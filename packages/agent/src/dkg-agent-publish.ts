@@ -24,7 +24,7 @@ import { keepPrivatePartOfDraft } from './internal/draft-beside-update.js';
 import { NoDraftLeft, afterClearOfShares, afterOpenPublish, numberOfSealedDraft, renumberSeal } from './internal/open-publish-wait.js';
 import { whileOwnPublishRuns } from './internal/left-to-own-publish.js';
 import { announceOnChainChange } from './announce-on-chain-change.js';
-import { closeDirectUpdate, publishKeepingTransactions, runQueuedPublish, settleBeforeDirectUpdate } from './late-publish-record.js';
+import { closeDirectUpdate, hasOpenPublish, publishKeepingTransactions, runQueuedPublish, settleBeforeDirectUpdate } from './late-publish-record.js';
 
 /**
  * Publish / share write-pipeline extracted from dkg-agent.ts as a mixin
@@ -1543,7 +1543,7 @@ export class PublishMethods extends DKGAgentBase {
     // the complete RDF set once, assigns the UAL and materializes the exact WM graph; promote moves
     // that graph to SWM and persists the immutable operation snapshot consumed by the queue.
     await withExpiredShareReleased(
-      { publisher: this.publisher, store: this.store, config: this.config, contextGraphId, name: assertionName, agentAddress: lifecycleAgentAddress, subGraphName: opts?.subGraphName,
+      { publisher: this.publisher, hasOpenPublish: kaUal => hasOpenPublish(this, kaUal), config: this.config, contextGraphId, name: assertionName, agentAddress: lifecycleAgentAddress, subGraphName: opts?.subGraphName,
         finishConfirmedPublish: () => this.finishConfirmedPublish(contextGraphId, assertionName, { agentAddress: lifecycleAgentAddress, subGraphName: opts?.subGraphName }) },
       () => this.publisher.assertionCreate(contextGraphId, assertionName, lifecycleAgentAddress, opts?.subGraphName),
     );

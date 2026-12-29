@@ -11,6 +11,8 @@ import { assertionLifecycleWriteLockKey } from '@origintrail-official/dkg-publis
 import { GraphManager, PrivateContentStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { AssertionFinalizeResult } from '../src/assertion-finalize-types.js';
+import type { DKGAgent } from '../src/dkg-agent.js';
 import { isAnyPublishOpen } from '../src/internal/open-publish-wait.js';
 import { readRecords } from '../src/late-publish-store.js';
 import { settleUnconfirmedPublishes } from '../src/late-publish-record.js';
@@ -37,6 +39,12 @@ describe('a version that another node publishes while this node waits for its ow
     });
     await expect(node.publish()).rejects.toMatchObject({ txHash: replacedBy });
   };
+
+  /** The first version as another node has published it, with other content. A sync has brought it. */
+  const publishElsewhere = async (sealed: AssertionFinalizeResult) => ({ ...sealed, merkleRoot: await storeKnowledgeAssetThroughSync({
+    store, contextGraphId, scope: createGraphKnowledgeAssetScope(sealed.kaUal, 1),
+    triples: [{ subject: 'urn:asset', predicate: 'urn:label', object: '"elsewhere"', graph: '' }],
+  }) });
 
   it.each(['is still shared', 'is a draft with other content'])(
     'is recorded as the publish of another node when its own transaction fails later, while it %s', async (own) => {
@@ -65,9 +73,7 @@ describe('a version that another node publishes while this node waits for its ow
   it('is recorded as it is, and not as the version of its own transaction that fails later, when it has other content', async () => {
     const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
     const scope = createGraphKnowledgeAssetScope(sealed.kaUal, 1);
-    const elsewhere = { ...sealed, merkleRoot: await storeKnowledgeAssetThroughSync({
-      store, contextGraphId, scope, triples: [{ subject: 'urn:asset', predicate: 'urn:label', object: '"elsewhere"', graph: '' }],
-    }) };
+    const elsewhere = await publishElsewhere(sealed);
     chain.confirm(elsewhere);
     chain.answers.set(txHash, { status: 'pending-mempool' });
     await node.agent.recordVersionConfirmed({ contextGraphId, ual: sealed.kaUal });
@@ -678,6 +684,33 @@ describe('a version that another node publishes while this node waits for its ow
     expect(await node.history()).toEqual(history);
     expect(written).toHaveBeenCalledOnce();
   });
+
+  it.each(['reverted', 'pending-mempool'] as const)(
+    'does not keep the name of the expired share taken while it cannot be recorded, unless its own transaction can still be mined: %s', async (status) => {
+      const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
+      chain.confirm(await publishElsewhere(sealed));
+      vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockRejectedValue(new Error('not in this adapter'));
+      chain.answers.set(txHash, { status });
+      later(31 * 24 * 60 * MINUTE);
+      expect(await node.agent.cleanupExpiredSharedMemory()).toBe(1);
+      const isFree = ({ agent }: { agent: DKGAgent }) => agent.assertion.releaseExpiredShare(contextGraphId, name, { onlyTell: true });
+      const isOver = status === 'reverted';
+      expect(await isFree(node), 'nobody has asked the chain yet').toBe(false);
+      await timerTurn(node.agent);
+      expect(await records()).toHaveLength(1);
+      expect(await isFree(node)).toBe(isOver);
+
+      // The first turn after a restart learns it from the chain again.
+      const restarted = await startNode();
+      expect(await isFree(restarted)).toBe(false);
+      await timerTurn(restarted.agent);
+      expect(await records()).toHaveLength(1);
+      expect(await isFree(restarted)).toBe(isOver);
+
+      const { assertion } = restarted.agent;
+      if (isOver) await assertion.create(contextGraphId, name);
+      else await expect(assertion.create(contextGraphId, name)).rejects.toThrow();
+    });
 
   it('is recorded, and its own transaction forgotten, when no node has known that for a week', async () => {
     const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });

@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import { assertionLifecycleWriteLockKey, isVmPublishRunning, type DKGPublisher } from '@origintrail-official/dkg-publisher';
-import type { TripleStore } from '@origintrail-official/dkg-storage';
 import { DEFAULT_SWM_TTL_MS } from './dkg-agent-constants.js';
-import { hasUnconfirmedPublish } from './late-publish-record.js';
 
 export interface NamedShare {
   readonly publisher: Pick<DKGPublisher, 'releaseExpiredShare'>;
-  readonly store: TripleStore;
+  /** Whether a transaction of the asset can still be mined, or is mined and not recorded. */
+  readonly hasOpenPublish: (kaUal: string) => Promise<boolean>;
   /** Marks the asset as published when the chain has confirmed this very share, and only that step is missing. */
   readonly finishConfirmedPublish: () => Promise<boolean>;
   /** Has the node's time limit for shared memory; 0 means that nothing expires. */
@@ -34,7 +33,7 @@ async function release(share: NamedShare): Promise<boolean> {
   return share.publisher.releaseExpiredShare(
     share.contextGraphId, share.name, share.agentAddress, new Date(ttl > 0 ? Date.now() - ttl : 0), share.subGraphName,
     {
-      hasOpenTransaction: ual => hasUnconfirmedPublish(share.store, ual),
+      hasOpenTransaction: share.hasOpenPublish,
       keepPrivateOnly: share.keepPrivateOnly, onlyTell: share.onlyTell, onlyIfPublished: share.onlyIfPublished,
     },
   );
