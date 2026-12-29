@@ -10,7 +10,8 @@ import { SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_BYTES_ESTIMATE, SYNC_RESPONDER_SNAPSH
 import { SyncRowSnapshotBudgetError } from './snapshot-budget.js';
 import { estimateStringRowHeapBytes } from '../memory-telemetry.js';
 import { loadExactGraphPayload, readCountedGraphRows, type ExactGraphPayload } from './exact-graph-payload.js';
-import { cursorAt, readGraphRowsAfter, seeksFrom, type ExactGraphPageCursor, type MovedRows } from './exact-graph-cursor-filter.js';
+import { cursorAt, isRowOf, readGraphRowsAfter, seeksFrom, type ExactGraphPageCursor, type MovedRows } from './exact-graph-cursor-filter.js';
+import { responderRowsWithinByteBudget } from './row-serialization.js';
 import { throwIfAborted, type RowListCache } from './responder-row-page.js';
 import { SyncPlanChangedError } from './changed-plan.js';
 import { exactGraphSnapshotBatchWidth, readExactGraphSnapshotBatch } from './exact-graph-snapshot-batch.js';
@@ -395,6 +396,8 @@ export interface ExactGraphSnapshotLimits {
   maxRows: number;
   maxBytesEstimate: number;
   maxPageResponseBytes?: number;
+  /** What fits into the answer to the peer. A page ends before the row that doesn't. */
+  maxAnswerBytes?: number;
 }
 
 const EXACT_GRAPH_CURSOR_CACHE_MAX_ENTRIES = 512;
@@ -627,14 +630,21 @@ export async function readRowsPageFromExactGraphPlan(
       ? await loadExactGraphPayload(store, plan, entry, snapshotLimits.maxBytesEstimate, signal)
       : undefined;
     if (payload?.kind === 'overflow') plan.pagedGraphs.add(entry.graph);
+    // A cursor that was not kept, or belongs to another place, says nothing about this page.
+    const last = seek ?? (cursor?.graph === entry.graph && cursor.graphOffset === entryOffset ? cursor : undefined);
     if (payload?.kind === 'loaded') {
+      // The session keeps one graph at a time. This one may have been read again since the page before.
+      if (last && !isRowOf(store, last, payload.rows[entryOffset - 1]!)) {
+        throw new SyncPlanChangedError(
+          `Sync exact-graph plan changed while paging ${entry.graph}: another row than the last one sent is at offset ${entryOffset - 1}`,
+          { graph: entry.graph },
+        );
+      }
       const page = payload.rows.slice(entryOffset, entryOffset + expectedRows);
       rows.push(...page);
       added = page.length;
     } else {
       const isFinalGraphPage = entryOffset + expectedRows === entry.rowCount;
-      // A cursor that was not kept, or belongs to another place, says nothing about this page.
-      const last = seek ?? (cursor?.graph === entry.graph && cursor.graphOffset === entryOffset ? cursor : undefined);
       const page = await readGraphRowsAfter(store, plan, entry.graph,
         { offset: entryOffset, limit: expectedRows + (isFinalGraphPage ? 1 : 0), last }, {
           ...syncResponderStoreOptions(signal, 'sync.responder.readExactGraphRowsPage'),
@@ -680,8 +690,12 @@ export async function readRowsPageFromExactGraphPlan(
       { graph: plan.entries[0]?.graph ?? '', expected: expectedTotal, found: rows.length },
     );
   }
-  if (rows.length > 0) rememberExactGraphPageCursor(plan, safeOffset, rows, lastGraphOffset);
-  return rows;
+  const { maxAnswerBytes } = snapshotLimits;
+  const sent = maxAnswerBytes === undefined ? rows : responderRowsWithinByteBudget(rows, maxAnswerBytes);
+  // The next page begins after the rows that are sent, not after those that were read.
+  if (sent.length < rows.length) rememberExactGraphReturnedPrefix(plan, safeOffset, sent);
+  else if (rows.length > 0) rememberExactGraphPageCursor(plan, safeOffset, rows, lastGraphOffset);
+  return sent;
 }
 
 function dedupeStrings(values: readonly string[]): string[] {

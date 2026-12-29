@@ -189,6 +189,7 @@ export default defineConfig({
       "test/vm-publish-workflow.test.ts",
       "test/large-asset-pages.test.ts",
       "test/sync-responder-page-ends.test.ts",
+      "test/sync-responder-cut-answers.test.ts",
       "test/late-publish-record.test.ts",
       "test/late-publish-by-another-node.test.ts",
       "test/unconfirmed-publish-records.test.ts",

@@ -8,6 +8,7 @@ export default defineConfig({
       // These run on Oxigraph in the unit lane and here once more on Blazegraph.
       'test/large-asset-pages.test.ts',
       'test/sync-responder-page-ends.test.ts',
+      'test/sync-responder-cut-answers.test.ts',
       'test/context-graph-lifecycle-cache.test.ts',
       'test/sync-responder-many-shares.test.ts',
       'test/fresh-swm-data.test.ts',

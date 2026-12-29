@@ -950,7 +950,7 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
           exactGraphPlanCacheKey: durableDataPolicy.cacheMode === 'page-only'
             ? session?.refreshGeneration
             : undefined,
-          maxPageBytes: durableDataPolicy.cacheMode === 'page-only'
+          maxPageBytes: durableDataPolicy.usesByteBudgetPage
             ? durableDataPolicy.maxPageBytes
             : undefined,
           // A byte-bounded response may contain only a prefix of the row slice

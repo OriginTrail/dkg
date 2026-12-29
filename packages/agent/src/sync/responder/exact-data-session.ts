@@ -47,7 +47,7 @@ interface DurableDataPageBaseParams {
   refreshGeneration?: string;
   /** Server-derived peer/CG/selection/session identity, independent of row caching. */
   exactGraphPlanCacheKey?: string;
-  /** Assemble byte-budgeted pages from conservative store chunks. */
+  /** What fits into the answer: a page ends before the row that doesn't. Selected assets are read in chunks up to there. */
   maxPageBytes?: number;
   /** Keep the immutable row snapshot until an explicit empty-page EOF. */
   releaseCacheOnShortPage?: boolean;
