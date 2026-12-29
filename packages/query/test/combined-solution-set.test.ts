@@ -14,6 +14,7 @@ const ONLY_SHARED = `${ID}-only-shared`;
 const EVEN = `${ID}-even`;
 const HIDDEN = `${ID}-hidden`;
 const BUSY = `${ID}-busy`;
+const PROJECTED = `${ID}-projected`;
 const uri = (id: string) => `did:dkg:context-graph:${id}`;
 const VM = `${uri(ID)}/_verifiable_memory/a/1`;
 const SWM = `${uri(ID)}/_shared_memory/a`;
@@ -48,6 +49,10 @@ const data: Quad[] = [
   ]),
   quad('urn:h', NAME, '"same"', uri(HIDDEN)), quad('urn:h', KIND, '"same"', uri(HIDDEN)),
   quad('urn:elsewhere', SIZE, integer(1), `${uri(HIDDEN)}/_shared_memory/a/1`),
+  // Different subjects in different layers can project to one binding.
+  quad('urn:a', NAME, '"published"', uri(PROJECTED)),
+  quad('urn:b', NAME, '"published"', `${uri(PROJECTED)}/_shared_memory/a/1`),
+  quad('urn:c', NAME, '"shared"', `${uri(PROJECTED)}/_shared_memory/a/1`),
   // More published than shared.
   ...Array.from({ length: 12 }, (_, n) => quad(`urn:busy:${n}`, NAME, '"published"', uri(BUSY))),
   quad('urn:busy:shared', NAME, '"shared"', `${uri(BUSY)}/_shared_memory/a/1`),
@@ -121,6 +126,18 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await rows(`SELECT ?s ?name WHERE { ?s <${NAME}> ?name } LIMIT 5`,
       { contextGraphId: BUSY, graphSuffix: '_shared_memory', includeSharedMemory: false }))
       .toEqual([{ s: 'urn:busy:shared', name: 'shared' }]);
+  });
+
+  it('deduplicates projected bindings before sorting and paging', async () => {
+    const scope = { contextGraphId: PROJECTED };
+    const plain = `?name WHERE { ?s <${NAME}> ?name }`;
+    const unique = (await rows(`SELECT ${plain}`, scope)).map(row => row.name).sort();
+    expect(unique).toEqual(['published', 'shared']);
+    for (const select of ['SELECT', 'SELECT DISTINCT', 'SELECT REDUCED']) {
+      const ordered = `${select} ${plain} ORDER BY ?name`;
+      expect((await rows(ordered, scope)).map(row => row.name)).toEqual(unique);
+      expect(await rows(`${ordered} LIMIT 1 OFFSET 1`, scope)).toEqual([{ name: 'shared' }]);
+    }
   });
 
   it('covers a UNION and a nested page over both parts', async () => {

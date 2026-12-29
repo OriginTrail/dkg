@@ -10,17 +10,24 @@ export interface SparqlSolutionModifiers {
   readonly insertionOffset: number;
 }
 
+export function solutionModifierAt({ tokens }: ValidPreparedSparql, index: number) {
+  const token = tokens[index], next = tokens[index + 1];
+  if (token?.kind !== 'word' || isSparqlWordPayload(tokens, index)) return;
+  if (token.upper === 'LIMIT' || token.upper === 'OFFSET') return token.upper;
+  if (token.upper === 'ORDER' && next?.kind === 'word' && next.upper === 'BY') return 'ORDER BY';
+}
+
 /** Syntax facts only; request ceilings and complete/page policy belong to callers. */
 export function readSolutionModifiers(prepared: ValidPreparedSparql, structure: SparqlStructure): SparqlSolutionModifiers {
   let hasLimit = false, hasOffset = false, hasOrderBy = false;
   let insertionOffset = prepared.source.length;
   for (const [index, token] of prepared.tokens.entries()) {
     if (token.kind !== 'word' || structure.braces.depthBefore[index] !== 0 || isSparqlWordPayload(prepared.tokens, index)) continue;
-    if (token.upper === 'LIMIT') hasLimit = true;
-    if (token.upper === 'OFFSET') hasOffset = true;
     if (token.upper === 'VALUES') insertionOffset = Math.min(insertionOffset, token.start);
-    const next = prepared.tokens[index + 1];
-    if (token.upper === 'ORDER' && next?.kind === 'word' && next.upper === 'BY') hasOrderBy = true;
+    const modifier = solutionModifierAt(prepared, index);
+    if (modifier === 'LIMIT') hasLimit = true;
+    if (modifier === 'OFFSET') hasOffset = true;
+    if (modifier === 'ORDER BY') hasOrderBy = true;
   }
   return { hasLimit, hasOffset, hasOrderBy, insertionOffset };
 }

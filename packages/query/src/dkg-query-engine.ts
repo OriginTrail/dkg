@@ -14,7 +14,7 @@ import { classifyScopedContentGraph, isKnownChildContextGraphPartition, queryOpt
 import { stripSparqlLiteralValue } from './query-binding.js';
 import { readScopedContentGraphCatalog, readRegisteredViewSubGraphs, readChildContextGraphAuthority } from './scoped-content-graph-catalog.js';
 import { resolveCombinedRouteScope, resolveLegacyRouteScope } from './legacy-route-scope.js';
-import { requiresCombinedSolutions } from './sparql-solution-set-modifiers.js';
+import { combinedSolutionScope } from './sparql-solution-set-modifiers.js';
 import { resolveQueryReadPlan, type QueryReadPlan } from './query-read-plan.js';
 import { classifyMeteredQuery, meterQueryScope, reportRoutedGraphs, reportGraphScopeRewrite, startRoutedRead } from './query-scope-meters.js';
 import { storeOptions } from './query-store-options.js';
@@ -303,8 +303,9 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     if (route.kind === 'combined') {
       // Sorting or slicing two answers separately loses rows before the
       // merge. Let the store apply modifiers over the same scope as counts.
-      if (!routedScope.hasGraphClause && requiresCombinedSolutions(routedScope)) {
-        return this.execAndNormalize(await resolveCombinedRouteScope(routedScope, [route.data, route.sharedMemory], routeOptions), reads);
+      const combined = !routedScope.hasGraphClause && combinedSolutionScope(routedScope);
+      if (combined) {
+        return this.execAndNormalize(await resolveCombinedRouteScope(combined, [route.data, route.sharedMemory], routeOptions), reads);
       }
       const dataScope = await resolve(route.data);
       const sharedScope = await resolve(route.sharedMemory);
