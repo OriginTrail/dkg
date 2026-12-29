@@ -147,10 +147,7 @@ export class FinalizedSnapshotCollector {
       round?.visited.add(candidate.path);
       this.retirementCursor = candidate.hash;
       previous = await this.collectCandidate(candidate, options);
-      if (previous.kind === 'busy' || (previous.kind === 'failed' && previous.unanswered)) {
-        if (round) round.undecided = true;
-        else this.lookedAtAll = false;
-      }
+      if (!round && (previous.kind === 'busy' || (previous.kind === 'failed' && previous.unanswered))) this.lookedAtAll = false;
       result.deleted += previous.deleted;
       result.bytes += previous.bytes;
       if (previous.kind === 'retained' && previous.referenced) result.referenced += 1;

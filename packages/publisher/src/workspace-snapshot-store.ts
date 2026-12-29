@@ -61,10 +61,8 @@ export interface SnapshotGarbageCollectionResult {
   readonly referencedSnapshots: number;
   /** It ran for a write that did not fit above the hard reserve. */
   readonly atReserve?: boolean;
-  /** It looked at every file that may go, and none of them was in use by a reader or writer. */
+  /** It got to every file that may go. Above the reserve, also: none of them was in use by a reader or writer. */
   readonly lookedAtAll?: boolean;
-  /** It ended a look that others had begun, and one file was undecided: a new look is worth it. */
-  readonly lookAgain?: boolean;
 }
 
 export interface FileWorkspacePublicSnapshotStoreOptions {
@@ -178,7 +176,7 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
   private garbageCollectionRequiredWriteBytes = 0;
   private readonly writeCollections = new SnapshotWriteCollections();
   /** The look that rounds at the reserve have begun and not ended. */
-  private reserveLook = { visited: new Set<string>(), undecided: false, atMs: 0 };
+  private reserveLook = { visited: new Set<string>(), atMs: 0 };
   private readonly lifecycleGate: ReturnType<typeof snapshotLifecycleGate>;
   readonly lifecycle: WorkspaceSnapshotLifecycle;
   private readonly finalizedCollector: FinalizedSnapshotCollector;
@@ -477,13 +475,11 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
     const hardPressure = availableBytesBefore - requiredWriteBytes < watermarks.hardReserveBytes;
     // A write that does not fit goes past the limits of a pass, until it fits, every file was looked at
     // or its time is up. The next one goes on from there, unless the answers have become old by then.
-    const look = Math.abs(now - this.reserveLook.atMs) < this.gcConfig.intervalMs
-      ? this.reserveLook : { visited: new Set<string>(), undecided: false };
-    const visitedBefore = look.visited.size;
+    const visited = Math.abs(now - this.reserveLook.atMs) < this.gcConfig.intervalMs ? this.reserveLook.visited : new Set<string>();
+    const visitedBefore = visited.size;
     const round: SnapshotReserveRound | undefined = hardPressure && requiredWriteBytes > 0 ? {
-      visited: look.visited,
-      undecided: look.undecided,
-      isTimeUp: () => look.visited.size > visitedBefore && performance.now() >= endsAtMs,
+      visited,
+      isTimeUp: () => visited.size > visitedBefore && performance.now() >= endsAtMs,
       goOn: async () => !round!.isTimeUp()
         && (await this.getFilesystemSpace(this.directory)).availableBytes - requiredWriteBytes < watermarks.hardReserveBytes,
     } : undefined;
@@ -562,13 +558,10 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
       finalizedSnapshots: finalized.deleted,
       referencedSnapshots,
       atReserve: hardPressure,
-      lookedAtAll: lookedAtAll && skippedActiveFiles === 0 && !round?.undecided,
-      lookAgain: lookedAtAll && visitedBefore > 0 && round?.undecided,
+      // At the reserve every look that got to all files is followed by the pause, also when one was held or gave no answer.
+      lookedAtAll: lookedAtAll && (round !== undefined || skippedActiveFiles === 0),
     };
-    if (round) {
-      this.reserveLook = { atMs: this.now(), ...(lookedAtAll
-        ? { visited: new Set<string>(), undecided: false } : { visited: round.visited, undecided: round.undecided }) };
-    }
+    if (round) this.reserveLook = { visited: lookedAtAll ? new Set() : visited, atMs: this.now() };
     if (requiredWriteBytes > 0) {
       this.writeCollections.ended(result, this.now());
       if (triggered || deletedSnapshots > 0 || deletedTempFiles > 0 || failedDeletions > 0) this.logGarbageCollection(result);
@@ -594,7 +587,7 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
       if (endsAtMs !== undefined && performance.now() >= endsAtMs) break;
       // One that does not fit waits for it, and takes its answer unless that was for a smaller write.
       const isAnswer = !running || this.garbageCollectionRequiredWriteBytes >= requiredWriteBytes;
-      const { atReserve, lookedAtAll, lookAgain, deletedSnapshots, deletedTempFiles } =
+      const { atReserve, lookedAtAll, deletedSnapshots, deletedTempFiles } =
         await (running ?? this.collectGarbage({ requiredWriteBytes: Math.max(1, requiredWriteBytes), endsAtMs }));
       // Admission is based on a fresh filesystem reading, not projected file
       // sizes: an unlinked file held open by another process may not have
@@ -602,7 +595,7 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
       availableBytes = (await this.getFilesystemSpace(this.directory)).availableBytes;
       // Without room it goes on while files go. A pass from above the reserve is no answer for it:
       // that one stops at its limits and leaves retired files their grace period.
-      if (fits() || (isAnswer && atReserve && !lookAgain && (lookedAtAll || deletedSnapshots + deletedTempFiles === 0))) break;
+      if (fits() || (isAnswer && atReserve && (lookedAtAll || deletedSnapshots + deletedTempFiles === 0))) break;
     }
     if (!fits()) {
       throw new SnapshotStorageCapacityError(

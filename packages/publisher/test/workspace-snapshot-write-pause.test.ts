@@ -227,12 +227,15 @@ describe('writes on a disk that is short of space', () => {
       return refused;
     }
 
-    it('a file held by a reader does not keep it from being looked at again', async () => {
-      expect(await refusedAfterwards(async (f) => { await f.store.lifecycle.operationLease!(f.old[10]!); return undefined; })).toBe(0);
+    /** The pause after the look that ended before it could go, with a write every second. */
+    const pause = SNAPSHOT_GC_WRITE_PAUSE_MS / 1_000;
+
+    it('a file held by a reader does not keep it from going after the pause', async () => {
+      expect(await refusedAfterwards(async (f) => { await f.store.lifecycle.operationLease!(f.old[10]!); return undefined; })).toBeLessThan(pause);
     });
 
-    it('a file without an answer does not keep it from being looked at again', async () => {
-      expect(await refusedAfterwards(async (f) => f.old[10])).toBeLessThanOrEqual(1);
+    it('a file without an answer does not keep it from going after the pause', async () => {
+      expect(await refusedAfterwards(async (f) => f.old[10])).toBeLessThan(pause);
     });
 
     it('nor does it while another file gets old enough before every write', async () => {
@@ -241,7 +244,7 @@ describe('writes on a disk that is short of space', () => {
         f.at.free = 100 * GIB;
         for (let i = 0; i < 60; i += 1) young.push((await f.write()).path);
         return f.old[10];
-      }, async (i) => { await utimes(young[i]!, 1_000 + i, 1_000 + i); })).toBeLessThanOrEqual(1);
+      }, async (i) => { await utimes(young[i]!, 1_000 + i, 1_000 + i); })).toBeLessThan(pause);
     });
   });
 

@@ -155,8 +155,6 @@ export interface SnapshotReserveRound {
    * from ending, and files that can go by now from being visited again.
    */
   readonly visited: Set<string>;
-  /** One of them was held by a reader or got no answer: nobody knows yet whether it can go. */
-  undecided: boolean;
 }
 
 /**

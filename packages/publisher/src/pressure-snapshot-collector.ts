@@ -55,7 +55,6 @@ export class PressureSnapshotCollector {
         this.cursor = { mtimeMs: file.mtimeMs, path: file.path };
       }
       const outcome = await this.examine(file);
-      if (round && (outcome.kind === 'busy' || outcome.kind === 'reference-failed')) round.undecided = true;
       if (outcome.kind === 'busy') effects.busy += 1;
       else if (outcome.kind === 'referenced') effects.referenced += 1;
       else if (outcome.kind === 'reference-failed' || outcome.kind === 'delete-failed') {
