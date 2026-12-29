@@ -131,3 +131,70 @@ function snapshotGcInteger(
   }
   return resolved;
 }
+
+/** After a pass that looked at every file and freed nothing, writes start no other one for this long. */
+export const SNAPSHOT_GC_WRITE_PAUSE_MS = 10_000;
+/** The same after a pass that did not get to every file: the next one goes on with the others. */
+export const SNAPSHOT_GC_WRITE_PAUSE_AT_LIMIT_MS = 2_000;
+/**
+ * The longest a write that does not fit above the hard reserve looks for files that can go. It is
+ * shorter than the 15 seconds a sender waits for the answer to a share, so that the sender still
+ * gets the refusal and tries again. The next write goes on from there.
+ */
+export const SNAPSHOT_GC_RESERVE_ROUND_MS = 10_000;
+
+/** How a collection for a write at the hard reserve goes past the limits of one pass. */
+export interface SnapshotReserveRound {
+  /** Asked at the limit of a pass, whether it goes on: the write still does not fit, and there is time left. */
+  readonly goOn: () => Promise<boolean>;
+  /** Never before the first file, however long it took to list them. */
+  readonly isTimeUp: () => boolean;
+  /**
+   * Paths visited by this round and those before it, until all were: nobody is visited twice before
+   * that. One that was held by a reader or got no answer counts as well, or it would keep the look
+   * from ending, and files that can go by now from being visited again.
+   */
+  readonly visited: Set<string>;
+}
+
+/**
+ * When a write starts a collection. A pass reads the whole snapshot directory. While the disk is
+ * short of space and nothing can go, such as when every file is still young or in use, the next
+ * write would only read it all again, so writes wait before they start another pass. After a pass
+ * that freed space they do not wait.
+ *
+ * A write that would reach into the hard reserve is refused when nothing can go, so it waits only
+ * after a pass that looked at every file for such a write.
+ */
+export class SnapshotWriteCollections {
+  private freedNothing?: { readonly atMs: number; readonly pauseMs: number; readonly nothingCanGo: boolean };
+
+  isDue(
+    availableBytes: number,
+    requiredWriteBytes: number,
+    watermarks: { readonly triggerFreeBytes: number; readonly hardReserveBytes: number },
+    nowMs: number,
+  ): boolean {
+    const sinceMs = this.freedNothing === undefined ? Infinity : nowMs - this.freedNothing.atMs;
+    // A clock that was set back must not prolong the pause.
+    const paused = this.freedNothing !== undefined && sinceMs >= 0 && sinceMs < this.freedNothing.pauseMs;
+    if (availableBytes - requiredWriteBytes < watermarks.hardReserveBytes) {
+      return !(paused && this.freedNothing?.nothingCanGo);
+    }
+    return availableBytes < watermarks.triggerFreeBytes && !paused;
+  }
+
+  ended(
+    result: {
+      readonly deletedSnapshots: number; readonly deletedTempFiles: number;
+      readonly atReserve?: boolean; readonly lookedAtAll?: boolean;
+    },
+    nowMs: number,
+  ): void {
+    this.freedNothing = result.deletedSnapshots + result.deletedTempFiles > 0 ? undefined : {
+      atMs: nowMs,
+      pauseMs: result.lookedAtAll ? SNAPSHOT_GC_WRITE_PAUSE_MS : SNAPSHOT_GC_WRITE_PAUSE_AT_LIMIT_MS,
+      nothingCanGo: result.atReserve === true && result.lookedAtAll === true,
+    };
+  }
+}
