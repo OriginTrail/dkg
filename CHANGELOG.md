@@ -4,24 +4,50 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Changed
+
+- Members of a private context graph receive many newly published assets sooner:
+  after the first one, up to ten travel together, with far fewer requests to the
+  owner's node.
+- A new member of a private context graph gets its first assets sooner. The node
+  no longer reads the member list again for every page of a download.
+- Updates to an asset reach other nodes sooner: a node now notices them in its
+  own chain log within seconds instead of once a minute, at no extra chain
+  requests. (#4567)
+- Subscribing to a public context graph that is not registered on chain is
+  faster: the node asks the owner's node beside its other peers and starts the
+  graph's shared-memory sync at once. (#4570)
+- While the store is overloaded, the node waits longer between its tries to
+  write the local records of a publish that is already confirmed on chain (from
+  5 seconds up to 2 minutes). It tries again within seconds when new content or
+  another publish of the same asset waits for it, and within about 35 seconds
+  for a client that reads the job by its id.
+- Sharing stays fast on a node that is short of disk space, however many shares
+  it holds. (#4568)
+- A share or publish in a private context graph that waits because members have
+  no node on the graph's list of nodes now answers `409`
+  `CONTEXT_GRAPH_NODE_LIST_INCOMPLETE`. The text names those members and says how
+  the owner adds their nodes. (#4566)
+- The marketplace gateway now answers `413` `request_too_large`, naming the size
+  limit, when a call's body is too large.
+
 ### Fixed
 
+- A node now receives another node's profile, assets and shared-memory metadata
+  even while they are being written to, and a private share looks for every
+  member's key at up to three Cores and says whose key is missing. (#4572)
 - A node that keeps publishing into a graph hands over all the assets that
   another node asks it for in one request. Before, any other write could end
   such a transfer after two or three assets, and the rest came with the next
   round. (#4562)
-
 - A node no longer warns of a failed transfer each time it has told another node
   that it does not have an asset. (#4563)
-
 - A share is no longer refused when an older Blazegraph server leaves out a
   value that it has, which can happen right after the server's start. The node
   looks again first. (#4565)
-
 - A node's first start no longer fails when the download of its Oxigraph server
   meets a busy server or a broken connection. The node asks up to three times.
   (#4571)
-
 - A node with an external signer no longer loses a signing request because the
   signer closes an idle connection at that very moment. (#4573)
 
