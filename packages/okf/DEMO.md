@@ -123,7 +123,8 @@ Evidence here is **SWM (shared, free, TTL-bounded, no on-chain verification).**
 ```bash
 # Curator side — invite a peer (the V10 invite is the pair <contextGraphId>\n<curatorPeerId>):
 dkg context-graph invite $CG <joiningPeerId>
-# For a curated graph, allow the joining agent:
+# In a private (curated) graph the invitation alone makes nobody a member: its members are
+# agent addresses. So add the joining agent as well:
 dkg context-graph add-agent $CG <joiningAgentAddress>
 # …or have the joiner request-join and the curator approve-join.
 ```

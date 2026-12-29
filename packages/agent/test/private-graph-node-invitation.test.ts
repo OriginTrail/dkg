@@ -53,7 +53,7 @@ describe.each([['on the chain', true], ['not on the chain', false]] as const)('a
     await owner.agent.createContextGraph({ id, name: id, accessPolicy: 1, callerAgentAddress: owner.address });
     if (registered) await owner.agent.registerContextGraph(id, { callerAgentAddress: owner.address });
 
-    expect(await owner.agent.inviteToContextGraph(id, first.agent.peerId, owner.address)).toEqual({ nodeListed: false });
+    const answer = await owner.agent.inviteToContextGraph(id, first.agent.peerId, owner.address);
     expect(await listOf(owner, id)).toBeNull();
     // Until its agent joins, the invited node gets nothing of the graph.
     await shareText(owner.agent, id, 'alone', 'before anybody joined');
@@ -74,14 +74,35 @@ describe.each([['on the chain', true], ['not on the chain', false]] as const)('a
         (rows) => rows.includes(`"${text}"`), 40_000,
       )).toContain(`"${text}"`);
     }
+    expect(answer).toEqual({ nodeListed: false });
   }, 180_000);
+
+  it('is still shared with the member who joined before, after the owner invites another node', async () => {
+    const [owner, first, second] = nodes;
+    const id = `${owner.address.toLowerCase()}/one-more`;
+    await owner.agent.createContextGraph({ id, name: id, accessPolicy: 1, callerAgentAddress: owner.address });
+    if (registered) await owner.agent.registerContextGraph(id, { callerAgentAddress: owner.address });
+    await admitMember(owner, first, id);
+    const arrives = async (name: string, text: string) => {
+      await shareText(owner.agent, id, name, text);
+      return eventually(() => graphsHolding(first.agent, id, text), (graphs) => graphs.length > 0, 30_000);
+    };
+    expect(await arrives('before', 'before the invitation')).not.toEqual([]);
+
+    const answer = await owner.agent.inviteToContextGraph(id, second.agent.peerId, owner.address);
+    expect(await arrives('after', 'after the invitation')).not.toEqual([]);
+    expect(await listOf(owner, id)).toBeNull();
+    expect(await graphsHolding(second.agent, id, 'after the invitation')).toEqual([]);
+    expect(answer).toEqual({ nodeListed: false });
+  }, 120_000);
 
   it(`${registered ? 'takes in a member added by address that only subscribes' : 'takes in a member added by address once it asks to join; it cannot subscribe before'}`, async () => {
     const [owner, , second] = nodes;
     const id = `${owner.address.toLowerCase()}/subscribes`;
     await owner.agent.createContextGraph({ id, name: id, accessPolicy: 1, callerAgentAddress: owner.address });
     if (registered) await owner.agent.registerContextGraph(id, { callerAgentAddress: owner.address });
-    expect(await owner.agent.inviteToContextGraph(id, second.agent.peerId, owner.address)).toEqual({ nodeListed: false });
+    const answer = await owner.agent.inviteToContextGraph(id, second.agent.peerId, owner.address);
+    expect(await listOf(owner, id)).toBeNull();
     await owner.agent.inviteAgentToContextGraph(id, second.address, owner.address);
 
     // The check of the subscribe route.
@@ -106,6 +127,7 @@ describe.each([['on the chain', true], ['not on the chain', false]] as const)('a
         (rows) => rows.includes(`"${text}"`), 40_000,
       )).toContain(`"${text}"`);
     }
+    expect(answer).toEqual({ nodeListed: false });
   }, 180_000);
 });
 
@@ -161,8 +183,12 @@ describe('an invitation by node id on the owner\'s node', () => {
 
   it('lists nobody in a private graph, however often it is made', async () => {
     const { invite, list } = await graph(1);
-    for (const peer of [PEER, OTHER_PEER, PEER]) expect(await invite(peer)).toEqual({ nodeListed: false });
-    expect(await list()).toBeNull();
+    const answers: unknown[] = [];
+    for (const peer of [PEER, OTHER_PEER, PEER]) {
+      answers.push(await invite(peer));
+      expect(await list()).toBeNull();
+    }
+    expect(answers).toEqual([{ nodeListed: false }, { nodeListed: false }, { nodeListed: false }]);
   });
 
   it('is still refused to anybody but the owner, and for something that is no node id', async () => {
