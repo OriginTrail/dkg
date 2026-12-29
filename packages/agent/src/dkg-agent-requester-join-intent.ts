@@ -216,9 +216,10 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     const { lastClear, wantedSince: stored } = await readStoredWish(this.store, wireId);
     const value = left ? GRAPH_LEFT : lastClear;
     if (stored.length === 1 && stored[0] === value) return false;
-    // Without a request no approval can come. The hash doesn't tell: requests are stored under the name.
+    // A leave is stored in any case: a request of an earlier version has no such record, and its agent may not be loaded now.
+    // That they want the graph says something only beside a request. The hash doesn't tell: requests are stored under the name.
     // One that is being recorded is looked for first: once it no longer is, it can be read.
-    if (stored.length === 0 && contextGraphId.toLowerCase() !== wireId
+    if (!left && stored.length === 0 && contextGraphId.toLowerCase() !== wireId
       && ![...beingRecorded.get(this) ?? []].some((request) => request.wireId === wireId)
       && (await this.readRequesterJoinRequestSummaries(contextGraphId)).length === 0) return false;
     const row = {

@@ -79,9 +79,9 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     expect(await approve()).toMatchObject({ kind: 'approved', subscription: { syncMode: 'always-on' } });
   }, 60_000);
 
-  it('stores that the user left a graph only beside a request, and counts it also when it cannot be stored', async () => {
+  it('stores that the user left a graph, and that they want one only beside a request or a leave, and counts both also when they cannot be stored', async () => {
     const { agent, address } = await startNode('Member', sharedChain());
-    const [none, asked] = [1, 2].map(() => `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`) as [string, string];
+    const [none, asked, byHash] = [1, 2, 3].map(() => `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`) as [string, string, string];
     const store = Reflect.get(agent, 'store') as TripleStore;
     const stored = async (graph: string) => {
       await agent.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {}); // What is queued.
@@ -96,18 +96,17 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     await agent.setRequesterJoinRequestPending(asked, address, generation, 'curator');
     await startAutomatic(agent, asked, address, generation, 'curator');
     for (const graph of [none, asked]) {
-      const row = (stored: 'left' | 'never') => (graph === none ? [] : [`"${stored}"`]);
       agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
-      expect(await stored(graph)).toEqual(row('never'));
+      expect(await stored(graph)).toEqual(graph === none ? [] : ['"never"']);
       agent.unsubscribeFromContextGraph(graph);
-      expect(await stored(graph)).toEqual(row('left'));
-      expect(await stored(graph === none ? asked : none)).toEqual([]); // Each graph by itself.
+      expect(await stored(graph)).toEqual(['"left"']);
+      expect(await stored(graph === none ? asked : none)).toEqual(graph === none ? [] : ['"never"']); // Each graph by itself.
       agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
-      expect(await stored(graph)).toEqual(row('never'));
+      expect(await stored(graph)).toEqual(['"never"']);
     }
     // By the hash of its name the node can't tell whether there is a request.
-    agent.unsubscribeFromContextGraph(agent.contextGraphWireId(none));
-    expect(await stored(none)).toEqual(['"left"']);
+    agent.subscribeToContextGraph(agent.contextGraphWireId(byHash), { syncMode: 'on-demand' });
+    expect(await stored(byHash)).toEqual(['"never"']);
     // Nothing is read for a graph whose name has no wallet, and an id that names no graph is no error.
     const reads = vi.spyOn(agent, 'enqueueContextGraphSubscriptionPersistWrite');
     agent.noteUserGraphChange('a-public-graph', 'left');
@@ -661,6 +660,42 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     expect(await agent.decideRequesterJoinRequest(graph, address, requestGeneration, 'approved', 'curator')).toEqual({ kind: 'withdrawn' });
   }, 60_000);
 
+  it('stores that the user left a graph also while the agent that asked for it could not be loaded', async () => {
+    const chain = sharedChain();
+    const saved = savedRows();
+    let { agent, address, wallet, dataDir } = await startNode('Member', chain, saved);
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    const { agentAddress: second } = await agent.registerAgent('second');
+    vi.spyOn(messengerOf(agent), 'sendReliable').mockResolvedValue({ delivered: true, response: encoded({ ok: true, status: 'pending' }) });
+    await agent.forwardJoinRequest(graph, await agent.signJoinRequest(graph, second), undefined, 'curator');
+    agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
+    expect(await agent.forwardAutomaticJoinRequest(graph, second, 'curator', unconditionally)).toEqual({ kind: 'sent' });
+    // A request of an earlier version has no record of its graph beside it, not even once the node has sent it again.
+    await agent.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {});
+    await (Reflect.get(agent, 'store') as TripleStore).deleteByPattern({
+      graph: REQUESTER_JOIN_STATE_GRAPH, subject: requesterJoinGraphSubject(agent.contextGraphWireId(graph)) });
+    await agent.stop();
+
+    const loaded = () => agent.listLocalAgents().map(({ agentAddress }) => agentAddress);
+    ({ agent } = await startNode('Member', chain, { wallet, dataDir, ...saved, beforeStart: (starting) => {
+      const store = Reflect.get(starting, 'store') as TripleStore;
+      const query = store.query.bind(store);
+      vi.spyOn(store, 'query').mockImplementation(async (text, ...options) => {
+        if (options[0]?.source === 'agent.agentKeyMigration') throw new Error('store is busy');
+        return query(text, ...options);
+      });
+    } }));
+    expect(loaded()).toEqual([address]);
+    agent.unsubscribeFromContextGraph(graph);
+    await agent.stop();
+
+    ({ agent } = await startNode('Member', chain, { wallet, dataDir, ...saved }));
+    expect(loaded()).toContain(second);
+    const { requestGeneration, origin } = (await joinState(agent, graph, second))!;
+    expect(origin).toBe('manual-retry');
+    expect(await agent.decideRequesterJoinRequest(graph, second, requestGeneration, 'approved', 'curator')).toEqual({ kind: 'withdrawn' });
+  }, 60_000);
+
   it('has stored that the user wants the graph again when it says that their new request went out', async () => {
     const chain = sharedChain();
     const saved = savedRows();
@@ -691,8 +726,20 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     };
     await ask();
     await leave();
-    beforeWrite(() => new Promise((resolve) => { setTimeout(resolve, 50); }));
-    expect(await ask()).toMatchObject({ delivered: 1 });
+    const isWriting = Promise.withResolvers<void>();
+    const mayWrite = Promise.withResolvers<void>();
+    beforeWrite(() => { isWriting.resolve(); return mayWrite.promise; });
+    let answered = false;
+    const asking = ask().finally(() => { answered = true; });
+    try {
+      await isWriting.promise;
+      await new Promise((resolve) => { setTimeout(resolve, 100); }); // An answer that doesn't wait for the write is out by now.
+      expect(answered).toBe(false);
+      expect(await stored()).toEqual(['"left"']);
+    } finally {
+      mayWrite.resolve();
+    }
+    expect(await asking).toMatchObject({ delivered: 1 });
     expect(await stored()).toEqual(['"never"']);
 
     // Not a failed request when that can't be stored. The approval of the user's own still counts after a restart.
