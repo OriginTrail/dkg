@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiClient } from '../src/api-client.js';
 import { registerLifecycleCommands } from '../src/commands/lifecycle.js';
 import * as manifest from '../src/daemon/manifest.js';
+import { STORE_IDENTITY_READ } from '../src/daemon/store-health-check.js';
 import { handleStatusRoutes } from '../src/daemon/routes/status.js';
 import { invalidateExternalStoreQuadsCache } from '../src/daemon/store-quads-cache.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
@@ -965,7 +966,7 @@ describe('/api/status store reachability check', () => {
   }
 
   const blazegraph = { backend: 'blazegraph', options: { url: 'http://127.0.0.1:9/bigdata/sparql' } } as const;
-  const namedGraphProbe = 'SELECT ?name WHERE { GRAPH <urn:dkg:store-meta> { <urn:dkg:store-tag> <urn:dkg:storeTaggedFor> ?name } } LIMIT 1';
+  const namedGraphProbe = `${STORE_IDENTITY_READ} LIMIT 1`;
 
   it.each(['empty', 'failed'] as const)('checks a named graph on Blazegraph when a bare ASK works (%s)', async response => {
     const queries: string[] = [];

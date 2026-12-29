@@ -137,11 +137,25 @@ describe('probeExternalStore', () => {
     },
   );
 
+  it('shares like probes without letting a bare ASK mask a stalled named read on the same store', async () => {
+    const named = deferred<unknown>();
+    const { agent, calls } = agentAnswering(async text =>
+      text.startsWith('ASK') ? { type: 'boolean', value: true } : named.promise);
+    try {
+      const options = { waitMs: 15, backend: 'blazegraph' };
+      expect(await Promise.all([
+        probeExternalStore(agent, 100), probeExternalStore(agent, options), probeExternalStore(agent, options),
+      ])).toEqual(['reachable', 'no-answer', 'no-answer']);
+      expect(calls).toHaveLength(2);
+      expect(calls.filter(call => call.sparql.startsWith('SELECT'))).toHaveLength(1);
+    } finally { named.resolve({ type: 'bindings', bindings: [] }); }
+  });
+
   it('stops waiting without cancelling the probe, and shares it until it settles', async () => {
     const answer = deferred<unknown>();
     const { agent, calls } = agentAnswering(() => answer.promise);
 
-    await expect(probeExternalStore(agent, { waitMs: 10 })).resolves.toBe('no-answer');
+    await expect(probeExternalStore(agent, 10)).resolves.toBe('no-answer');
     await expect(probeExternalStore(agent, { waitMs: 10 })).resolves.toBe('no-answer');
     expect(calls).toHaveLength(1);
 

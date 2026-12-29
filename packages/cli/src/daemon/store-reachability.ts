@@ -28,7 +28,8 @@ const STORE_PROBE_WAIT_MS = 5_000;
 // Oxigraph supervisor needs anyway; a probe is never aborted and has no such
 // reset, so in a single slot one that never settles would answer for every
 // store checked after it, such as the next test's.
-const runningProbes = new WeakMap<DKGAgent['store'], Promise<StoreReachability>>();
+const askProbes = new WeakMap<DKGAgent['store'], Promise<StoreReachability>>();
+const namedGraphProbes = new WeakMap<DKGAgent['store'], Promise<StoreReachability>>();
 
 function runProbe(agent: DKGAgent, backend?: string): Promise<StoreReachability> {
   return Promise.resolve()
@@ -53,8 +54,11 @@ function runProbe(agent: DKGAgent, backend?: string): Promise<StoreReachability>
  */
 export async function probeExternalStore(
   agent: DKGAgent,
-  { waitMs = STORE_PROBE_WAIT_MS, backend }: { waitMs?: number; backend?: string } = {},
+  options: number | { waitMs?: number; backend?: string } = {},
 ): Promise<StoreReachability> {
+  // The queue contention harness and older callers pass a numeric deadline.
+  const { waitMs = STORE_PROBE_WAIT_MS, backend } = typeof options === 'number' ? { waitMs: options } : options;
+  const runningProbes = backend === 'blazegraph' ? namedGraphProbes : askProbes;
   const store = agent.store;
   let probe = runningProbes.get(store);
   if (probe === undefined) {
