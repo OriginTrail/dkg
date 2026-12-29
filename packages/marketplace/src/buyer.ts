@@ -99,8 +99,9 @@ import { budgetUses, decideTopUps, topUpLeadSeconds, topUpTimesOf, type BudgetUs
 export { BASE_CAPPED, accountStanding, type AccountStanding } from './account-standing.js';
 import type { ResolvedMarketplaceConfig } from './config.js';
 import { Journal } from './journal.js';
+import { DEFAULT_PARALLEL_CALLS } from './places.js';
 import {
-  addedNothing, applyTopUp, autoTopUpKey, autoTopUpsOf, openTopUpAlerts, ownTopUpKey, planAdditionOf, planTopUpKey, recordsOf, revertedTxOf, topUpRequestOf,
+  addedNothing, applyTopUp, autoTopUpKey, autoTopUpsOf, doneOf, openTopUpAlerts, ownTopUpKey, planAdditionOf, planTopUpKey, recordsOf, revertedTxOf, topUpRequestOf,
   type PlanAddition, type TopUpDone, type TopUpKey, type TopUpRecord,
 } from './top-up-keys.js';
 import {
@@ -219,7 +220,8 @@ export interface BuyerDeps {
 export class Buyer {
   readonly chain: MarketplaceChainAdapter;
   readonly store: BuyerStore;
-  readonly config: ResolvedMarketplaceConfig;
+  /** As given, with the defaults of what it did not say. */
+  readonly config: Required<ResolvedMarketplaceConfig>;
   readonly nodeWallets: readonly string[];
   /** The last renewal outcome per epoch: `null` for success. */
   readonly renewals = new Map<number, { at: number; refusal: { code: string; args: string[] } | null }>();
@@ -246,7 +248,7 @@ export class Buyer {
   constructor(private readonly deps: BuyerDeps) {
     this.chain = deps.chain;
     this.store = deps.store;
-    this.config = deps.config;
+    this.config = { ...deps.config, parallelCalls: deps.config.parallelCalls ?? DEFAULT_PARALLEL_CALLS };
     this.nodeWallets = (deps.nodeWallets ?? [deps.config.buyerWallet]).map((w) => ethers.getAddress(w));
     this.topUpLog = new Journal(join(deps.store.dir, 'top-ups.jsonl'));
   }
@@ -778,9 +780,6 @@ export class Buyer {
     return run;
   }
 }
-
-/** A top-up's answer as its record keeps it. */
-const doneOf = (sent: SubscriptionTopUp): TopUpDone => ({ txHash: sent.hash, blockNumber: sent.blockNumber, cost: sent.cost.toString() });
 
 /** A key's answer as `topUpOnceWithCost` gives it: its cost null when its record has none. */
 function costedTopUpOf(done: TopUpDone): CostedTopUp {

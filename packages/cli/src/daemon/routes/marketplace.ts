@@ -60,7 +60,7 @@ import {
   type HeldValue,
   type Seller,
 } from '@origintrail-official/dkg-marketplace';
-import { isHubBindingNotFoundError, type BuyerLimits } from '@origintrail-official/dkg-chain';
+import { SettlementChanged, isHubBindingNotFoundError, type BuyerLimits } from '@origintrail-official/dkg-chain';
 import { handleMarketplaceStatus } from './marketplace-status.js';
 import { marketplaceWalletView } from './marketplace-addresses-view.js';
 import { planRouteAnswer } from './marketplace-plan.js';
@@ -116,6 +116,7 @@ const REFUSAL_STATUS: Readonly<Record<string, number>> = {
   MarketplaceOff: 503,
   PlanNotSaved: 503,
   TopUpOutcomeUnknown: 503,
+  SettlementChanged: 503,
 };
 
 function refuse(res: ServerResponse, code: string, error: string, args: readonly string[] = []): void {
@@ -348,6 +349,8 @@ export async function handleMarketplaceRoutes(ctx: RequestContext): Promise<void
     if (isHubBindingNotFoundError(err)) {
       return refuse(res, 'MarketplaceOff', 'The chain has no marketplace contracts');
     }
+    // The block that the balances were read at was replaced, or the settlement's contracts were: another try reads them anew.
+    if (err instanceof SettlementChanged) return refuse(res, 'SettlementChanged', err.message);
     if (respondIfChainRpcTransportError(res, err, { retryable: true })) return;
     return jsonResponse(res, 500, { error: sanitizeRpcMessage(err instanceof Error ? err.message : String(err)), code: 'Error', retryable: false });
   }

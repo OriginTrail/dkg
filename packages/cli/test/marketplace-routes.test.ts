@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Command } from 'commander';
 import { ethers } from 'ethers';
-import { ChainRpcTransportError, HubContractNotFoundError, MockChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import { ChainRpcTransportError, HubContractNotFoundError, MockChainAdapter, SettlementForked, marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import { AccessKeys, Buyer, BuyerStore, Gateway, Router, Seller, parsePlan, signServiceOffer } from '@origintrail-official/dkg-marketplace';
 import { ApiClient } from '../src/api-client.js';
 import { registerMarketplaceCommand } from '../src/commands/marketplace.js';
@@ -199,6 +199,26 @@ describe('the catalog routes', () => {
     expect(await api('GET', '/api/marketplace/catalog')).toMatchObject({ status: 503, body: { code: 'MarketplaceOff' } });
   });
 
+  it.each([
+    ['settlement header verification exhausts RPCs', new ChainRpcTransportError('RPC_ENDPOINTS_EXHAUSTED', 'header unavailable'), 'RPC_ENDPOINTS_EXHAUSTED', 2],
+    ['the RPCs show a fork', new SettlementForked('two blocks'), 'SettlementChanged', 1],
+  ])('reports retryable catalog unavailability when %s', async (_what, failure, code, reads) => {
+    const { epoch } = await chain.getEpochTimes();
+    await chain.approveServiceSubscriptionsWallet(10n ** 24n);
+    await chain.fundFromWallet({
+      epoch, sessionKey: OTHER, planDigest: ethers.ZeroHash,
+      budgets: [{ serviceId: A, serviceClass: 1, value: 10n ** 6n, maxPricePerUnit: 100n }],
+    });
+    const snapshot = await chain.settlementSnapshot();
+    const verifyCanonical = vi.fn().mockRejectedValue(failure);
+    const open = vi.spyOn(chain, 'settlementSnapshot').mockResolvedValueOnce({ ...snapshot, verifyCanonical })
+      .mockRejectedValue(failure);
+    expect(await api('GET', '/api/marketplace/catalog', undefined, agent))
+      .toMatchObject({ status: 503, body: { code, retryable: true } });
+    expect(verifyCanonical).toHaveBeenCalledOnce();
+    expect(open).toHaveBeenCalledTimes(reads);
+  });
+
   it("show each budget's held value as the gateway counts it", async () => {
     const { epoch } = await chain.getEpochTimes();
     await chain.approveServiceSubscriptionsWallet(10n ** 24n);
@@ -253,6 +273,32 @@ describe('the catalog routes', () => {
     await buyer!.tick();
     expect(look).toHaveBeenCalledTimes(1);
     look.mockRestore();
+    await started.stop();
+  });
+
+  it("leave a call that still runs out of what the buyer's automatic top-ups count, and give them one left unanswered", async () => {
+    const times = await chain.getEpochTimes();
+    const service = { serviceId: A, serviceClass: 1, value: 10n ** 6n, maxPricePerUnit: 100n };
+    const { subscriptionId } = await buyer!.fund({ epoch: times.epoch, source: { kind: 'wallet' }, services: [service] });
+    // Its seller has the call, and answers nothing for as long as the test holds it.
+    let lose!: (err: Error) => void;
+    const sendMarketplaceMessage = vi.fn(() => new Promise<Uint8Array>((_resolve, reject) => { lose = reject; }));
+    const agentStub = { sendMarketplaceMessage, subscribeToContextGraph: vi.fn(), query: vi.fn(async () => ({ bindings: [] })) };
+    const started = await startMarketplaceGateway({ config: { marketplace: {} }, agent: agentStub, buyer: buyer!, dataDir: dir, log: vi.fn() });
+    await started.looked;
+    vi.spyOn(started.router, 'pickFor').mockResolvedValue({ route: { seller: own, peerId: 'seller-peer', pricePerUnit: 10n } });
+    vi.spyOn(started.router, 'placesAt').mockReturnValue(4);
+    const { key } = await started.keys.make({ label: 'agent', budget: TRAC, services: null, rps: 100, expiresAt: null }, 0);
+    const call = started.chatCompletion({ key }, { model: A, messages: [{ role: 'user', content: 'synthetic question' }], max_tokens: 20 });
+    await vi.waitFor(() => expect(sendMarketplaceMessage).toHaveBeenCalledOnce(), { timeout: 10_000 });
+    // The gateway counts it against the budget at the most it may cost, and the top-ups not at all.
+    const most = started.heldValue(subscriptionId, 0);
+    expect(most).toBeGreaterThan(0n);
+    const counted = async () => (await buyer!.topUpUses(times))!.uses;
+    expect(await counted()).toMatchObject([{ held: 0n, recent: 0n, largestCall: 0n }]);
+    lose(new Error('no answer'));
+    expect((await call).status).toBe(503);
+    expect(await counted()).toMatchObject([{ held: most, recent: most, largestCall: most }]);
     await started.stop();
   });
 });

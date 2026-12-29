@@ -231,7 +231,9 @@ is.
   `kas.getMerkleRootAuthorByIndex` and four reads that were counted as `other`:
   `chronos.startTime`, `chronos.epochLength`,
   `authorityProjection.absentNameHead` and
-  `authorityProjection.absentNameAnchor`. Refresh clients
+  `authorityProjection.absentNameAnchor`. Version 9 adds
+  `queryInferenceSettlement.queryInferenceStorage` and
+  `queryInferenceSettlement.verifyCanonical`. Refresh clients
   that validate the exact vocabulary. Names are optional display text and
   may be shared by different sellers. Keep using the numeric identity for
   routing and accounting.

@@ -220,7 +220,7 @@ describe('the gate, quotes and offers', () => {
       expect(serviceOfferSignerOf(domain, o)).toBe(SELLER.address);
     }
     expect(await seller.quote({ services: [A, `0x${'99'.repeat(32)}`] })).toEqual({
-      seller: String(seller.gate.identityId), epoch, offers: [{ serviceId: A, pricePerUnit: '10', available: true, capacity: 4 }],
+      seller: String(seller.gate.identityId), epoch, offers: [{ serviceId: A, pricePerUnit: '10', available: true, capacity: 4, parallelCalls: 3 }],
     });
 
     // A new price applies from the next epoch: this one's stays frozen, on disk, and the offer says both.

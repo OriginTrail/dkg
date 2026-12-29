@@ -195,8 +195,13 @@ export class AccessKeys {
    * another, what all of them did and hold.
    */
   async reserve(keyId: string, value: bigint, epoch?: number): Promise<boolean> {
+    return (await this.reserveOrLack(keyId, value, epoch)) === 0n;
+  }
+
+  /** As `reserve`, answering what the key's budget lacks for the call: 0 once `value` is reserved. */
+  async reserveOrLack(keyId: string, value: bigint, epoch?: number): Promise<bigint> {
     const renews = (await this.settings.load()).get(keyId)?.renewsWithPlan === true;
-    return this.ledger.reserve(keyId, value, renews ? epoch : undefined);
+    return this.ledger.reserveOrLack(keyId, value, renews ? epoch : undefined);
   }
 
   /** Reserve `value` whatever the key has left: a call whose cost is not known yet, read back at load. */

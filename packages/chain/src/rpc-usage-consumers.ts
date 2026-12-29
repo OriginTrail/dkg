@@ -192,6 +192,7 @@ const RPC_USAGE_SNAPSHOT_RAW_CONSUMERS = [
   'serviceSubscriptionsStorage.grantEnd', 'serviceSubscriptionsStorage.grantNonce',
   'serviceSubscriptionsStorage.getServiceSpending', 'serviceSubscriptionsStorage.maxBudgetsPerSubscription',
   'serviceSubscriptionsStorage.buyerCount', 'serviceSubscriptionsStorage.buyerAt',
+  'queryInferenceSettlement.queryInferenceStorage', 'queryInferenceSettlement.verifyCanonical',
   'queryInferenceSettlement.budgetLeft', 'queryInferenceSettlement.stakeFactor',
   'queryInferenceSettlement.epochPool', 'queryInferenceSettlement.queryInferenceGross',
   'queryInferenceStorage.batchState', 'queryInferenceStorage.nonceWord', 'queryInferenceStorage.budgetUsed',
@@ -264,6 +265,11 @@ const RPC_USAGE_SNAPSHOT_HUB_ASSET_NAMES = [
  * v5 adds the seller earnings' reads: an epoch's operator fee, and the split a
  * claim made of the node's reward, with the `EpochStorageV8` Hub lookup.
  *
+ * v9 adds `queryInferenceSettlement.queryInferenceStorage`, the storage contract
+ * a look at the settlement reads from, and
+ * `queryInferenceSettlement.verifyCanonical`, whether the block it read still
+ * stands.
+ *
  * v8 adds `cgStorage.getContextGraph:cgAuth.listedJoin`: the member list of a
  * private graph, read before a listed member joins by itself. It also adds
  * `kas.getMerkleRootAuthorByIndex`, who signed a version of an asset, and four
@@ -274,7 +280,7 @@ const RPC_USAGE_SNAPSHOT_HUB_ASSET_NAMES = [
  * v6 adds `serviceSubscriptions.version` and `publishingConviction.version`,
  * which the marketplace reads for an account scheduled in full.
  */
-export const RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION = 8 as const;
+export const RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION = 9 as const;
 
 /** Complete closed vocabulary that the cumulative diagnostic may serialize. */
 export const RPC_USAGE_SNAPSHOT_CONSUMERS: readonly string[] = Object.freeze(

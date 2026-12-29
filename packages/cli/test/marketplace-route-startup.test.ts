@@ -3,7 +3,8 @@
  * The marketplace at boot (`startMarketplace`, which the daemon's start-up
  * calls): off without its settings, and off, logged once, on a chain without
  * the marketplace's contracts; a part that fails to start is logged and stays
- * off, its job stopped, and the boot goes on with the other part.
+ * off, its job stopped, and the boot goes on with the other part. Each part has
+ * its own number of calls at once from the settings.
  */
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -12,7 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import { HubContractNotFoundError, MockChainAdapter, marketplaceChainOf } from '@origintrail-official/dkg-chain';
-import { Buyer } from '@origintrail-official/dkg-marketplace';
+import { Buyer, decodeMessage, encodeMessage, serviceIdOf } from '@origintrail-official/dkg-marketplace';
 import { startMarketplace, type MarketplaceStartOptions } from '../src/daemon/marketplace-buyer.js';
 import { withNetworkMarketplaceContextGraph } from '../src/daemon/marketplace-network-default.js';
 
@@ -115,6 +116,44 @@ describe('the marketplace at boot', () => {
     await parts.marketplaceSeller!.stop();
     await parts.marketplaceGateway!.stop();
     await parts.marketplace!.stop();
+  });
+
+  it('has each part run as many calls at once as its own setting says', async () => {
+    const MODEL = 'urn:test:model:startup';
+    let quote!: (payload: Uint8Array) => Promise<Uint8Array>;
+    agent.registerMarketplaceHandlers = (handlers: { quote: typeof quote }) => {
+      ({ quote } = handlers);
+      return () => undefined;
+    };
+    /** The calls the gateway sent: each has no answer until the test loses it. */
+    const sent: Array<() => void> = [];
+    agent.sendMarketplaceMessage = () => new Promise((_resolve, reject) => { sent.push(() => reject(new Error('no answer'))); });
+    const parts = await startMarketplace(options({ enabled: true, tickSeconds: 3_600, parallelCalls: 1, seller: { ...SELLING, parallelCalls: 2 } }));
+    const [buyer, gateway] = [parts.marketplace!, parts.marketplaceGateway!];
+
+    // The seller tells buyers two for its service, once it has looked at the chain.
+    const services = [serviceIdOf(MODEL)];
+    await vi.waitFor(async () => {
+      expect(decodeMessage(await quote(encodeMessage({ services })))).toMatchObject({ offers: [{ serviceId: services[0], parallelCalls: 2 }] });
+    }, { timeout: 10_000 });
+
+    // The gateway sends one, whatever a seller says that would take four.
+    const { epoch } = await chainOf().getEpochTimes();
+    await buyer.fund({ epoch, source: { kind: 'wallet' }, services: [{ serviceId: services[0]!, serviceClass: 1, value: 10n ** 6n, maxPricePerUnit: 100n }] });
+    vi.spyOn(gateway.router, 'pickFor').mockResolvedValue({ route: { seller: 1n, peerId: 'seller-peer', pricePerUnit: 10n } });
+    vi.spyOn(gateway.router, 'placesAt').mockReturnValue(4);
+    const { key } = await gateway.keys.make({ label: 'agent', budget: 10n ** 18n, services: null, rps: 100, expiresAt: null }, 0);
+    const calls = [1, 2].map(() => gateway.chatCompletion({ key }, { model: MODEL, messages: [{ role: 'user', content: 'synthetic question' }], max_tokens: 20 }));
+    const { turns } = gateway as unknown as { turns: { waiting: number } };
+    await vi.waitFor(() => expect([sent.length, turns.waiting]).toEqual([1, 1]), { timeout: 10_000 });
+    sent[0]!();
+    await vi.waitFor(() => expect([sent.length, turns.waiting]).toEqual([2, 0]), { timeout: 10_000 });
+    sent[1]!();
+    expect((await Promise.all(calls)).map((answer) => answer.status)).toEqual([503, 503]);
+
+    await parts.marketplaceSeller!.stop();
+    await gateway.stop();
+    await buyer.stop();
   });
 });
 

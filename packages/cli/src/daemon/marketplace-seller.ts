@@ -105,6 +105,7 @@ export async function startMarketplaceSeller(options: MarketplaceSellerOptions):
     peerId: agent.peerId,
     stopServingSeconds: resolved.stopServingSeconds,
     tickSeconds: resolved.tickSeconds,
+    parallelCalls: resolved.parallelCalls,
     landing: resolved.landing,
     ...(options.wallets ? { wallets: options.wallets } : {}),
     ...(contextGraphId ? { offers: offerAssetsIn(agent, contextGraphId, () => admitted) } : {}),

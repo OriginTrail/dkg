@@ -130,6 +130,11 @@ export interface QuotedOffer {
   available: boolean;
   /** Calls the seller takes at once; `null` when it states none. */
   capacity: number | null;
+  /**
+   * How many calls of one subscription the seller runs at once for the service. Absent, as from a seller that does not
+   * know this field, it runs one of them at a time, whichever of its services they are for.
+   */
+  parallelCalls?: number;
   /** Whether the seller takes tool calls for the service; absent, as from a 10.1.0 seller, it takes text alone. */
   tools?: true;
 }
@@ -581,6 +586,8 @@ export function quoteResponseFromWire(raw: unknown): QuoteResponse {
         pricePerUnit: uint(o.pricePerUnit, `offers[${i}].pricePerUnit`, 96).toString(),
         available: o.available,
         capacity: o.capacity === null ? null : count(o.capacity, `offers[${i}].capacity`),
+        // Anything but a whole number from 1 says nothing: one call at a time.
+        ...(Number.isSafeInteger(o.parallelCalls) && (o.parallelCalls as number) >= 1 ? { parallelCalls: o.parallelCalls as number } : {}),
         // Only `true` says the seller takes tool calls; anything else, or nothing, is text alone.
         ...(o.tools === true ? { tools: true as const } : {}),
       };
