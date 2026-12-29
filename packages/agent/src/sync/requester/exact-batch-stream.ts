@@ -154,34 +154,44 @@ async function consumeExactBatchWithProgress(session: ExactBatchAgentSession, op
   let stopped = false, batchEnded = false, acknowledgedAssets = 0;
   let wake: (() => void) | undefined;
   const notify = () => { const waiting = wake; wake = undefined; waiting?.(); };
-  const onStream = async <T>(io: () => Promise<T>): Promise<T> => {
-    try { return await io(); } catch (cause) { throw new ExactBatchStreamFailure(cause); }
-  };
+  // Why nothing more arrives: the peer refused, or the stream failed. What has
+  // arrived in full by then is still stored before the exchange ends.
+  const stream: { end?: ExactBatchRefusalError | ExactBatchStreamFailure } = {};
+  const endStream = (reason: ExactBatchRefusalError | ExactBatchStreamFailure) => { stream.end ??= reason; notify(); };
   const reader = (async () => {
-    while (!stopped) {
-      const incoming = await onStream(() => session.next());
-      if (stopped) return;
-      if (!incoming) throw new ExactBatchStreamFailure(new Error('Exact batch ended without explicit completion'));
-      window.accept(incoming); notify();
-      if (incoming.kind === K.REFUSE) throw new ExactBatchRefusalError(window.refusal!, window.startedCount, window.atAssetBoundary);
+    while (!stopped && !stream.end) {
+      let incoming: ExactBatchFrame | undefined;
+      try { incoming = await session.next(); } catch (cause) { endStream(new ExactBatchStreamFailure(cause)); }
+      if (stopped || stream.end) return;
+      if (!incoming) { endStream(new ExactBatchStreamFailure(new Error('Exact batch ended without explicit completion'))); return; }
+      window.accept(incoming);
+      if (incoming.kind === K.REFUSE) { endStream(new ExactBatchRefusalError(window.refusal!, window.startedCount, window.atAssetBoundary)); return; }
       if (incoming.kind === K.BATCH_END) { batchEnded = true; notify(); return; }
+      notify();
     }
   })();
   const committer = (async () => {
     while (!stopped && window.committedCount < selected.length) {
       signal.throwIfAborted();
       const asset = window.takeReady();
-      if (!asset) { await new Promise<void>(resolve => { wake = resolve; }); continue; }
+      if (!asset) {
+        if (stream.end) throw stream.end;
+        await new Promise<void>(resolve => { wake = resolve; });
+        continue;
+      }
       const acknowledged = await window.commitAsset(asset, commit, { signal });
-      await onStream(() => session.send(acknowledged));
-      acknowledgedAssets += 1;
+      if (stream.end) continue; // Nobody waits for the acknowledgement any more.
+      try { await session.send(acknowledged); acknowledgedAssets += 1; } catch (cause) { endStream(new ExactBatchStreamFailure(cause)); }
     }
   })();
   try {
     await Promise.all([reader, committer]);
+    if (stream.end) throw stream.end;
     if (!batchEnded || !window.complete) throw new Error('Exact batch did not reach verified completion');
     return Object.freeze({ complete: true, committedAssetUals: committedPrefix(progress) });
-  } catch (failure) {
+  } catch (thrown) {
+    // What ended the exchange is the first thing that failed.
+    const failure = stream.end ?? thrown;
     const cause = withoutStreamFailureTag(failure);
     stopped = true; cancellation.abort(cause); notify();
     await window.close();

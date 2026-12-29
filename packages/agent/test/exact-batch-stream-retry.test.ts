@@ -353,6 +353,80 @@ describe('experimental exact batch same-peer stream retry', () => {
     });
   });
 
+  describe('what arrived in full before the exchange ended', () => {
+    /** The store takes this item only once the test lets it, so the exchange ends while it is being stored. */
+    function holdStoring(f: ReturnType<typeof fixture>, itemIndex: number) {
+      let release!: () => void;
+      const released = new Promise<void>(resolve => { release = resolve; });
+      f.host.chain.getKAContextGraphId.mockImplementation(async (id: bigint) => {
+        if (id === f.items[itemIndex]!.kaId) await released;
+        return 14n;
+      });
+      return { release, soon: () => { setTimeout(release, 20); } };
+    }
+
+    it('is stored when the peer lacks the next asset', async () => {
+      const f = fixture(3);
+      const held = holdStoring(f, 1);
+      scriptExchanges(f, [{ items: [0, 1], ending: 'missing', afterAcks: 1, atBreak: held.soon }]);
+      const outcome = await f.run(f.selection, 'stream-required');
+      expect(outcome).toMatchObject({ exactFetchDisposition: 'incomplete',
+        committedExactAssetUals: f.selection.assetUals.slice(0, 2), result: { complete: false, insertedDataTriples: 2 } });
+      expect(await Promise.all(f.items.map(item => storedRows(f.store, item.graph)))).toEqual([1, 1, 0]);
+      expect(requesterLogs(f, 'refusal')).toEqual([
+        expect.stringMatching(/code=ASSET_MISSING startedAssets=2 committedAssets=2 acknowledgedAssets=1 /),
+      ]);
+      expect(exchangeExperimentalExactBatch).toHaveBeenCalledOnce();
+      expect(f.host.workLifetime.physicalRuns.size).toBe(0);
+    });
+
+    it.each([
+      ['a read that rejects', 'read-rejects', 1],
+      ['an end before the batch is complete', 'ends-early', 1],
+      ['an ACK that cannot be sent', 'ack-rejects', 0],
+    ] as const)('is stored, and only the rest is asked for again, after %s', async (_case, ending, storing) => {
+      const f = fixture(3);
+      const held = holdStoring(f, storing);
+      scriptExchanges(f, [
+        { items: [0, 1], ending, afterAcks: storing, atBreak: held.soon },
+        { items: [2], ending: 'complete' },
+      ]);
+      expect(await f.run(f.selection, 'stream-required')).toMatchObject({ exactFetchDisposition: 'found',
+        committedExactAssetUals: f.selection.assetUals, result: { complete: true, insertedDataTriples: 3 } });
+      expect(requestedExchanges(f).map(({ assetUals }) => assetUals)).toEqual([f.selection.assetUals, f.selection.assetUals.slice(2)]);
+      expect(requesterLogs(f, 'failure')).toEqual([
+        expect.stringMatching(/^Exact batch requester failure assetCount=3 committedAssets=2 origin=stream /),
+      ]);
+    });
+
+    it('does not hide the refusal when this node cannot authenticate it', async () => {
+      const f = fixture(3);
+      f.host.chain.getKAContextGraphId.mockImplementation(async (id: bigint) => {
+        if (id !== f.items[1]!.kaId) return 14n;
+        await new Promise(resolve => { setTimeout(resolve, 20); });
+        return 15n;
+      });
+      scriptExchanges(f, [{ items: [0, 1], ending: 'missing', afterAcks: 1 }]);
+      expect(await f.run(f.selection, 'stream-required')).toMatchObject({ exactFetchDisposition: 'incomplete',
+        committedExactAssetUals: f.selection.assetUals.slice(0, 1) });
+      expect(requesterLogs(f, 'failure')).toEqual([
+        expect.stringMatching(/^Exact batch requester failure assetCount=3 committedAssets=1 origin=refusal /),
+      ]);
+    });
+
+    it('is not stored any more when the fetch is cancelled meanwhile', async () => {
+      const f = fixture(3);
+      const held = holdStoring(f, 1);
+      scriptExchanges(f, [{ items: [0, 1], ending: 'missing', afterAcks: 1, atBreak: () => {
+        setTimeout(() => { f.controller.abort(new Error('Fixture cancellation')); held.release(); }, 20);
+      } }]);
+      expect(await f.run(f.selection, 'stream-required')).toMatchObject({ exactFetchDisposition: 'incomplete',
+        committedExactAssetUals: f.selection.assetUals.slice(0, 1) });
+      expect(await storedRows(f.store, f.items[1]!.graph)).toBe(0);
+      expect(requesterLogs(f, 'failure')).toEqual([expect.stringMatching(/ committedAssets=1 origin=cancelled /)]);
+    });
+  });
+
   describe('a responder that answers BUSY', () => {
     const [firstBackoffMs, secondBackoffMs, thirdBackoffMs] = EXACT_BATCH_STREAM_BUSY_RETRY.backoffMs;
     /**
@@ -559,6 +633,7 @@ describe('experimental exact batch same-peer stream retry', () => {
       expect(settled).toMatchObject({ exactFetchDisposition: 'incomplete', committedExactAssetUals: applied.selection.assetUals });
       expect(settled).not.toHaveProperty('exactStreamOutcome');
       expect(applied.host.ensurePeerConnected).not.toHaveBeenCalled();
+      expect(requesterLogs(applied, 'failure')).toEqual([expect.stringMatching(/ committedAssets=1 origin=stream /)]);
     });
   });
 
