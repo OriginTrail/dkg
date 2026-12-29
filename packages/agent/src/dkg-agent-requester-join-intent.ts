@@ -111,7 +111,7 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     graphsLeftOf(this).byWireId.set(wireId, { left });
     if (!this.canHaveRepeatedJoinRequest(contextGraphId, wireId)) return;
     await this.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {
-      if (await this.storeGraphLeft(contextGraphId, wireId, left)) await this.store.flush?.();
+      if (await this.storeGraphLeft(wireId, left)) await this.store.flush?.();
     }).catch((error: unknown) => this.log.warn(
       createOperationContext('system'),
       `Could not store that "${contextGraphId}" was ${change}: ${error instanceof Error ? error.message : String(error)}`,
@@ -191,16 +191,15 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     return (wireId === undefined ? undefined : known?.byWireId.get(wireId)?.left) ?? (known?.leftOthers ? true : undefined);
   }
 
-  /** Whether there was something to store, and it is. Only for a write in the lane of `REQUESTER_JOIN_STATE_GRAPH`. */
-  async storeGraphLeft(this: DKGAgent, contextGraphId: string, wireId: string, left: boolean): Promise<boolean> {
+  /**
+   * Whether the change has to be on disk before anybody hears of it. It is stored
+   * whether or not a request is found: its agent may not be loaded, or it is just
+   * being written. Only for a write in the lane of `REQUESTER_JOIN_STATE_GRAPH`.
+   */
+  async storeGraphLeft(this: DKGAgent, wireId: string, left: boolean): Promise<boolean> {
     const { lastClear, wantedSince: stored } = await readStoredWish(this.store, wireId);
     const value = left ? GRAPH_LEFT : lastClear;
     if (stored.length === 1 && stored[0] === value) return false;
-    // A leave is stored in any case: a request of an earlier version has no such record, and its agent may not be loaded now.
-    // That they want the graph says something only beside a request. The hash doesn't tell: requests are stored under the
-    // name. After a clear it is stored in any case: a request from before that, which is just being written, can't be read.
-    if (!left && stored.length === 0 && lastClear === NEVER_CLEARED && contextGraphId.toLowerCase() !== wireId
-      && (await this.readRequesterJoinRequestSummaries(contextGraphId)).length === 0) return false;
     const row = {
       graph: REQUESTER_JOIN_STATE_GRAPH, subject: requesterJoinGraphSubject(wireId), predicate: REQUESTER_JOIN_STATE_WANTED_SINCE,
     };
@@ -208,7 +207,8 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     for (const before of stored) {
       if (before !== value) await deleteByPatternWithoutCount(this.store, { ...row, object: `"${before}"` });
     }
-    return true;
+    // A graph that they never left, and want: the next save of the store is soon enough. Some stores save all they hold.
+    return left || stored.length > 0 || lastClear !== NEVER_CLEARED;
   }
 
   /**

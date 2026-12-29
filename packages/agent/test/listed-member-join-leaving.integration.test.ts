@@ -79,7 +79,7 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     expect(await approve()).toMatchObject({ kind: 'approved', subscription: { syncMode: 'always-on' } });
   }, 60_000);
 
-  it('stores that the user left a graph, and that they want one only beside a request or a leave, and counts both also when they cannot be stored', async () => {
+  it('stores whether the user left a graph or wants it, and counts it also when it cannot be stored', async () => {
     const { agent, address } = await startNode('Member', sharedChain());
     const [none, asked, byHash] = [1, 2, 3].map(() => `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`) as [string, string, string];
     const store = Reflect.get(agent, 'store') as TripleStore;
@@ -95,18 +95,28 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     const generation = `0x${'1'.repeat(64)}`;
     await agent.setRequesterJoinRequestPending(asked, address, generation, 'curator');
     await startAutomatic(agent, asked, address, generation, 'curator');
+    // To be on disk at once takes some stores a write of all they hold.
+    const saves = vi.spyOn(store as TripleStore & Required<Pick<TripleStore, 'flush'>>, 'flush');
+    const saved = () => saves.mock.calls.splice(0).length;
     for (const graph of [none, asked]) {
       agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
-      expect(await stored(graph)).toEqual(graph === none ? [] : ['"never"']);
+      expect(await stored(graph)).toEqual(['"never"']);
+      expect(saved(), 'they never left it').toBe(0);
       agent.unsubscribeFromContextGraph(graph);
       expect(await stored(graph)).toEqual(['"left"']);
+      expect(saved()).toBe(1);
       expect(await stored(graph === none ? asked : none)).toEqual(graph === none ? [] : ['"never"']); // Each graph by itself.
       agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
       expect(await stored(graph)).toEqual(['"never"']);
+      expect(saved(), 'the leave is on disk').toBe(1);
+      agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
+      expect(await stored(graph)).toEqual(['"never"']);
+      expect(saved(), 'nothing has changed').toBe(0);
     }
-    // By the hash of its name the node can't tell whether there is a request.
-    agent.subscribeToContextGraph(agent.contextGraphWireId(byHash), { syncMode: 'on-demand' });
-    expect(await stored(byHash)).toEqual(['"never"']);
+    // The first that the node hears of a graph can be that they leave it, and by the hash of its name.
+    agent.unsubscribeFromContextGraph(agent.contextGraphWireId(byHash));
+    expect(await stored(byHash)).toEqual(['"left"']);
+    expect(saved()).toBe(1);
     // Nothing is read for a graph whose name has no wallet, and an id that names no graph is no error.
     const reads = vi.spyOn(agent, 'enqueueContextGraphSubscriptionPersistWrite');
     agent.noteUserGraphChange('a-public-graph', 'left');
@@ -660,7 +670,21 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     expect(await agent.decideRequesterJoinRequest(graph, address, requestGeneration, 'approved', 'curator')).toEqual({ kind: 'withdrawn' });
   }, 60_000);
 
-  it('stores that the user left a graph also while the agent that asked for it could not be loaded', async () => {
+  it('has it on disk at once that the user wants a graph after they cleared all subscriptions', async () => {
+    const { agent } = await startNode('Member', sharedChain());
+    const store = Reflect.get(agent, 'store') as TripleStore & Required<Pick<TripleStore, 'flush'>>;
+    await agent.clearContextGraphSubscriptions();
+    const saves = vi.spyOn(store, 'flush');
+    agent.subscribeToContextGraph(`${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`, { syncMode: 'on-demand' });
+    await agent.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {}); // What is queued.
+    expect(saves).toHaveBeenCalledOnce();
+  }, 60_000);
+
+  it.each([
+    ['leaves', 'never', { kind: 'withdrawn' }],
+    ['leaves', undefined, { kind: 'withdrawn' }],
+    ['comes back to', undefined, { kind: 'approved', subscription: { syncMode: 'always-on' } }],
+  ] as const)('stores that the user %s a graph also while the agent that asked for it could not be loaded (request: %s)', async (does, wantedSince, outcome) => {
     const chain = sharedChain();
     const saved = savedRows();
     let { agent, address, wallet, dataDir } = await startNode('Member', chain, saved);
@@ -670,10 +694,11 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     await agent.forwardJoinRequest(graph, await agent.signJoinRequest(graph, second), undefined, 'curator');
     agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
     expect(await agent.forwardAutomaticJoinRequest(graph, second, 'curator', unconditionally)).toEqual({ kind: 'sent' });
-    // A request of an earlier version has no record of its graph beside it, not even once the node has sent it again.
+    // A request of an earlier version has no record of its graph beside it. It names what it came after once the node has sent it again.
     await agent.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {});
     await (Reflect.get(agent, 'store') as TripleStore).deleteByPattern({
       graph: REQUESTER_JOIN_STATE_GRAPH, subject: requesterJoinGraphSubject(agent.contextGraphWireId(graph)) });
+    await agent.writeRequesterJoinRequestState(graph, second, { ...(await joinState(agent, graph, second))!, wantedSince });
     await agent.stop();
 
     const loaded = () => agent.listLocalAgents().map(({ agentAddress }) => agentAddress);
@@ -686,14 +711,15 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
       });
     } }));
     expect(loaded()).toEqual([address]);
-    agent.unsubscribeFromContextGraph(graph);
+    if (does === 'leaves') agent.unsubscribeFromContextGraph(graph);
+    else agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
     await agent.stop();
 
     ({ agent } = await startNode('Member', chain, { wallet, dataDir, ...saved }));
     expect(loaded()).toContain(second);
     const { requestGeneration, origin } = (await joinState(agent, graph, second))!;
     expect(origin).toBe('manual-retry');
-    expect(await agent.decideRequesterJoinRequest(graph, second, requestGeneration, 'approved', 'curator')).toEqual({ kind: 'withdrawn' });
+    expect(await agent.decideRequesterJoinRequest(graph, second, requestGeneration, 'approved', 'curator')).toMatchObject(outcome);
   }, 60_000);
 
   it('has stored that the user wants the graph again when it says that their new request went out', async () => {
