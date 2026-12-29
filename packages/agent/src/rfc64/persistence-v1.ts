@@ -232,6 +232,7 @@ function createControlObjectOperationsView(
     getVerifiedObject: controlObjectStore.getVerifiedObject.bind(controlObjectStore),
     getVerifiedObjectByDigest:
       controlObjectStore.getVerifiedObjectByDigest.bind(controlObjectStore),
+    getContentByDigest: controlObjectStore.getContentByDigest.bind(controlObjectStore),
   });
 }
 

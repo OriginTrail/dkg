@@ -13,6 +13,10 @@
  *
  * The mark is written before the content is removed. A round that was cut short
  * leaves `leaving` entries, and the next one completes them.
+ *
+ * Which shares the rest of the clean-up has removed is kept in memory until
+ * their lists have had a complete turn. After a restart in between, their rows
+ * expire by their own arrival.
  */
 import {
   contextGraphSharedMemoryMetaUri, decodeOpaqueKaBundleV1, parseCanonicalGraphScopedAuthorSealV1, sparqlIri, sparqlString, unpackDeterministicRootlessKnowledgeAssetId,
@@ -24,6 +28,7 @@ import type { TripleStore } from '@origintrail-official/dkg-storage';
 import type { DKGAgent } from '../dkg-agent.js';
 import { stripLiteral } from '../dkg-agent-utils.js';
 import { runningPublishesOf } from '../late-publish-record.js';
+import { createMainThreadTimeSlice } from '../main-thread-time-slice.js';
 import { readRfc64AppliedCatalogV1 } from '../rfc64/applied-catalog-authority-transition-v1.js';
 import { deriveRfc64PublicSwmGraphV1 } from '../rfc64/catalog-semantic-authority-transition-v1.js';
 import type { AppliedCatalogHeadSnapshotV1 } from '../rfc64/inventory-v1/index.js';
@@ -43,6 +48,8 @@ const KEPT_WITHOUT_A_LIST_MS = 30 * 24 * 60 * 60_000;
 const ASK_AGAIN_MS = 24 * 60 * 60_000;
 /** An arrival that no round has asked for in this time belongs to a list that is left out. */
 const FORGET_ARRIVAL_MS = 60 * 60_000;
+/** A removed share is remembered for lists that cannot be read no longer than this. */
+const KEEP_REMOVED_MS = 24 * 60 * 60_000;
 const DKG = 'http://dkg.io/ontology/';
 const HEAD = '#dkg-swm-head';
 
@@ -51,7 +58,7 @@ interface ListedCopyNode {
   readonly store: TripleStore;
   readonly publisher: DKGPublisher;
   readonly rfc64PersistenceV1?: Pick<Rfc64PersistenceV1, 'inventory' | 'controlObjects' | 'kaBundles' | 'listedArrivals'>;
-  readonly rfc64PublicCatalogServiceV1?: Pick<Rfc64PublicCatalogServiceV1, 'acceptedPolicySnapshotForCatalogScope'>;
+  readonly rfc64PublicCatalogServiceV1?: Pick<Rfc64PublicCatalogServiceV1, 'acceptedPolicySnapshot'>;
   readonly defaultAgentAddress?: string;
   listLocalAgents(): readonly Readonly<{ agentAddress: string }>[];
 }
@@ -81,8 +88,32 @@ interface Remembered {
   readonly compared: Set<string>;
   /** Copies that were not the row's, and when to look again. */
   readonly askAgainAt: Map<string, number>;
+  /** Copies whose removal failed. They come last, so that they never keep the others from their turn. */
+  readonly failed: Set<string>;
+  /** By graph, the assets whose shares have been removed and whose lists had no complete turn since; with the time. */
+  readonly gone: Map<string, Map<string, number>>;
 }
 const rememberedByAgent = new WeakMap<DKGAgent, Remembered>();
+
+function rememberedBy(agent: DKGAgent): Remembered {
+  const remembered = rememberedByAgent.get(agent) ?? { leftOut: new Set(), compared: new Set(), askAgainAt: new Map(), failed: new Set(), gone: new Map() };
+  rememberedByAgent.set(agent, remembered);
+  return remembered;
+}
+
+/** For a round that ends before the lists have their turn. */
+export function rememberRemovedSharesV1(agent: DKGAgent, removed: ListedCopyExpiryInput['gone'], now: number): void {
+  const { gone } = rememberedBy(agent);
+  for (const [graph, assets] of gone) {
+    for (const [asset, at] of assets) if (at <= now - KEEP_REMOVED_MS) assets.delete(asset);
+    if (assets.size === 0) gone.delete(graph);
+  }
+  for (const [graph, assets] of removed) {
+    const kept = gone.get(graph) ?? new Map<string, number>();
+    gone.set(graph, kept);
+    for (const asset of assets) kept.set(asset, now);
+  }
+}
 
 /** Returns the number of copies removed. A list that cannot be read keeps its copies; the others have their turn. */
 export async function expireListedCopiesV1(input: ListedCopyExpiryInput): Promise<number> {
@@ -97,6 +128,11 @@ class ListedCopyExpiry {
   private readonly failures: unknown[] = [];
   private budget: number;
   private moreWaiting = false;
+  /** The graphs with a list that had no complete turn; all of them when it is not known which. */
+  private readonly unfinished = new Set<string>();
+  private allUnfinished = false;
+  /** Rows are walked and copies removed in slices, between which timers and I/O have their turn. */
+  private readonly turn = createMainThreadTimeSlice();
 
   constructor(
     private readonly input: ListedCopyExpiryInput,
@@ -104,8 +140,8 @@ class ListedCopyExpiry {
     private readonly persistence: NonNullable<ListedCopyNode['rfc64PersistenceV1']>,
   ) {
     this.budget = Math.min(LISTED_COPIES_PER_ROUND, input.budget);
-    this.remembered = rememberedByAgent.get(input.agent) ?? { leftOut: new Set(), compared: new Set(), askAgainAt: new Map() };
-    rememberedByAgent.set(input.agent, this.remembered);
+    this.remembered = rememberedBy(input.agent);
+    rememberRemovedSharesV1(input.agent, input.gone, input.now);
     const { askAgainAt } = this.remembered;
     for (const [key, at] of askAgainAt) if (at <= input.now) askAgainAt.delete(key);
   }
@@ -121,11 +157,15 @@ class ListedCopyExpiry {
           removed += await this.expire(lane);
         } catch (error) {
           this.failures.push(error);
+          this.unfinished.add(lane.kept.contextGraphId);
         }
       }
     } catch (error) {
       this.failures.push(error);
+      this.allUnfinished = true;
     }
+    const { gone } = this.remembered;
+    if (!this.allUnfinished) for (const graph of gone.keys()) if (!this.unfinished.has(graph)) gone.delete(graph);
     if (removed > 0) {
       log.info(ctx, `SWM cleanup removed ${removed} expired share(s) that came through a signed list${this.moreWaiting ? '; more are waiting and the next run goes on' : ''}`);
     }
@@ -151,9 +191,15 @@ class ListedCopyExpiry {
     const keptByScope = new Map(listedArrivals.list().flatMap(kept => Object.keys(kept.heads).map(scope => [scope, kept] as const)));
     // A list that cannot be read, or whose policy is not known yet: its author in its graph, or in all while the graph is not known.
     const unread = new Set<string>();
+    const leaveUnread = (contextGraphId: string | undefined, authorAddress: string) => {
+      unread.add(contextGraphId === undefined ? authorAddress : laneKey(contextGraphId, authorAddress));
+      if (contextGraphId === undefined) this.allUnfinished = true;
+      else this.unfinished.add(contextGraphId);
+    };
     const isUnread = (key: string, authorAddress: string) => unread.has(key) || unread.has(authorAddress);
     const groups = new Map<string, { contextGraphId: ContextGraphIdV1; authorAddress: EvmAddressV1; heads: AppliedCatalogHeadSnapshotV1[]; lists: AppliedList[] }>();
     for (const head of heads) {
+      await this.turn();
       if (own.has(head.authorAddress) || leftOut.has(headKey(head))) continue;
       const kept = keptByScope.get(head.catalogScopeDigest);
       try {
@@ -161,7 +207,7 @@ class ListedCopyExpiry {
         const { contextGraphId, authorAddress } = list?.scope ?? kept!;
         const key = laneKey(contextGraphId, authorAddress);
         const takesPart = list === undefined || this.takesPart(list.scope);
-        if (takesPart === undefined) unread.add(key);
+        if (takesPart === undefined) leaveUnread(contextGraphId, authorAddress);
         if (takesPart === false) leftOut.add(headKey(head));
         if (!takesPart) continue;
         const group = groups.get(key) ?? { contextGraphId, authorAddress, heads: [], lists: [] };
@@ -170,7 +216,7 @@ class ListedCopyExpiry {
         if (list !== undefined) group.lists.push(list);
       } catch (error) {
         this.failures.push(error);
-        unread.add(kept ? laneKey(kept.contextGraphId, kept.authorAddress) : head.authorAddress);
+        leaveUnread(kept?.contextGraphId, head.authorAddress);
       }
     }
 
@@ -186,6 +232,7 @@ class ListedCopyExpiry {
         lanes.push(lane);
       } catch (error) {
         this.failures.push(error);
+        this.unfinished.add(group.contextGraphId);
       }
     }
     for (const [key, kept] of keptByLane) {
@@ -202,15 +249,15 @@ class ListedCopyExpiry {
     return readRfc64AppliedCatalogV1({ controlObjects: this.persistence.controlObjects, appliedHead });
   }
 
-  /** Lists of public graphs, for the root of the graph. Undefined while the graph's policy is not known here, as after a start. */
+  /**
+   * Lists of public graphs, for the root of the graph. Undefined while the graph's policy is not known here, as after a
+   * start. Asked for by the graph and not by the list's scope: the registration of a graph starts a new scope, and the
+   * list from before stays applied beside the new one.
+   */
   private takesPart(scope: Readonly<AuthorCatalogScopeV1>): boolean | undefined {
     if (scope.subGraphName !== null) return false;
-    try {
-      const accepted = this.node.rfc64PublicCatalogServiceV1?.acceptedPolicySnapshotForCatalogScope(scope);
-      return accepted && accepted.policy.accessPolicy === 0;
-    } catch {
-      return undefined;
-    }
+    const accepted = this.node.rfc64PublicCatalogServiceV1?.acceptedPolicySnapshot(scope.networkId, scope.contextGraphId);
+    return accepted ? accepted.policy.accessPolicy === 0 : undefined;
   }
 
   /** A row that is new on the list has an entry from now on, and one that has left it has none. */
@@ -227,6 +274,7 @@ class ListedCopyExpiry {
       heads: Object.fromEntries(lane.heads.map(head => [head.catalogScopeDigest, head.currentCatalogHeadDigest])),
     };
     await listedArrivals.put(lane.kept);
+    for (const [key, entry] of before) if (!copies.has(key)) this.remembered.failed.delete(nameOf(contextGraphId, entry));
     this.remembered.compared.delete(laneKey(contextGraphId, authorAddress));
   }
 
@@ -236,6 +284,7 @@ class ListedCopyExpiry {
     for (const head of lane.heads) {
       const { scope, readRows } = await this.read(head);
       for (const row of await readRows()) {
+        await this.turn();
         const kaUal = unpackDeterministicRootlessKnowledgeAssetId(scope.networkId, BigInt(row.kaId)).ual as CanonicalDeterministicUalV1;
         copies.set(listedArrivalKeyV1(kaUal, row.sealDigest), { scope, row, kaUal });
       }
@@ -248,8 +297,13 @@ class ListedCopyExpiry {
     const { contextGraphId, authorAddress } = lane.kept;
     const due = await this.due(lane);
     if (due.length === 0) return 0;
-    const copies = await this.copies(lane);
     const described = await this.describedAssets(contextGraphId, due);
+    // On most nodes this is every one of them, and then the list need not be read.
+    if (due.every(({ kaUal, state }) => state !== 'leaving' && described.has(kaUal))) {
+      this.remembered.compared.add(laneKey(contextGraphId, authorAddress));
+      return 0;
+    }
+    const copies = await this.copies(lane);
     const states = new Map<string, ListedArrivalV1['state']>();
     let isWhole = true;
     const chosen: Array<{ readonly entry: ListedArrivalV1; readonly key: string; readonly copy: ListedCopy }> = [];
@@ -259,6 +313,7 @@ class ListedCopyExpiry {
       if (copy === undefined) continue;
       if (!this.takesPart(copy.scope)) {
         isWhole = false;
+        this.unfinished.add(contextGraphId);
         continue;
       }
       if (described.has(entry.kaUal)) {
@@ -266,6 +321,7 @@ class ListedCopyExpiry {
       } else if (this.budget <= 0) {
         isWhole = false;
         this.moreWaiting = true;
+        this.unfinished.add(contextGraphId);
       } else {
         this.budget -= 1;
         chosen.push({ entry, key, copy });
@@ -275,25 +331,33 @@ class ListedCopyExpiry {
     await this.write(lane, states);
 
     let removed = 0;
+    let mayComeBack = false;
     let failure: { readonly error: unknown } | undefined;
-    for (const { entry, key, copy } of chosen) {
+    for (const [index, { entry, key, copy }] of chosen.entries()) {
+      await this.turn();
       try {
         const outcome = await this.remove(copy, authorAddress);
+        this.remembered.failed.delete(nameOf(contextGraphId, entry));
         if (outcome === 'removed') removed += 1;
+        // A list that is being applied may have taken the copy out just now, and puts it back if it is refused.
+        if (outcome === 'nothing') mayComeBack = true;
         if (outcome === 'removed' || outcome === 'nothing') states.set(key, 'expired');
         else {
           if (entry.state !== 'expired') states.set(key, 'here');
-          if (outcome === 'not-listed') this.remembered.askAgainAt.set(`${contextGraphId}\n${key}`, this.input.now + ASK_AGAIN_MS);
+          if (outcome === 'not-listed') this.remembered.askAgainAt.set(nameOf(contextGraphId, entry), this.input.now + ASK_AGAIN_MS);
         }
       } catch (error) {
-        // Its mark stays, and the next round asks again. The store may be busy, so the rest waits as well.
+        // Its mark stays, and the next round asks again. The store may be busy, so the rest waits as well, without a mark.
+        this.remembered.failed.add(nameOf(contextGraphId, entry));
+        for (const rest of chosen.slice(index + 1)) states.set(rest.key, rest.entry.state);
         failure = { error };
         break;
       }
     }
     await this.write(lane, states);
+    if (mayComeBack) this.remembered.compared.delete(laneKey(contextGraphId, authorAddress));
     if (failure !== undefined) throw failure.error;
-    if (isWhole) this.remembered.compared.add(laneKey(contextGraphId, authorAddress));
+    if (isWhole && !mayComeBack) this.remembered.compared.add(laneKey(contextGraphId, authorAddress));
     return removed;
   }
 
@@ -306,24 +370,26 @@ class ListedCopyExpiry {
   private async due(lane: Lane): Promise<ListedArrivalV1[]> {
     const { contextGraphId, authorAddress, entries } = lane.kept;
     const cutoff = this.input.now - this.input.ttlMs;
-    const { askAgainAt, compared } = this.remembered;
-    const gone = this.input.gone.get(contextGraphId);
+    const { askAgainAt, compared, failed } = this.remembered;
+    const gone = this.remembered.gone.get(contextGraphId);
     const due: ListedArrivalV1[] = [];
     for (const entry of entries) {
       if (entry.state === 'expired') continue;
-      if (askAgainAt.has(`${contextGraphId}\n${listedArrivalKeyV1(entry.kaUal, entry.sealDigest)}`)) continue;
+      if (askAgainAt.has(nameOf(contextGraphId, entry))) continue;
       if (entry.state === 'leaving' || entry.arrivedAt < cutoff
         || (gone?.has(entry.kaUal) && await this.finishedBefore(lane, entry, cutoff))) due.push(entry);
     }
     if (!compared.has(laneKey(contextGraphId, authorAddress))) {
-      const back = await this.withContent(contextGraphId, entries.filter(({ state }) => state === 'expired'), await this.copies(lane));
-      due.push(...back);
+      const expired = entries.filter(({ state }) => state === 'expired');
+      if (expired.length > 0) due.push(...await this.withContent(contextGraphId, expired, await this.copies(lane)));
       if (due.length === 0) compared.add(laneKey(contextGraphId, authorAddress));
     }
-    return due.sort((a, b) => a.arrivedAt - b.arrivedAt);
+    const hasFailed = (entry: ListedArrivalV1) => Number(failed.has(nameOf(contextGraphId, entry)));
+    return due.sort((a, b) => hasFailed(a) - hasFailed(b) || a.arrivedAt - b.arrivedAt);
   }
 
   private async finishedBefore(lane: Lane, entry: ListedArrivalV1, cutoff: number): Promise<boolean> {
+    await this.turn();
     const copy = (await this.copies(lane)).get(listedArrivalKeyV1(entry.kaUal, entry.sealDigest));
     const bundle = copy && await this.persistence.kaBundles.readKaBundleByDigest(copy.row.transfer.blobDigest);
     if (!bundle) return false;
@@ -401,4 +467,5 @@ class ListedCopyExpiry {
 
 const sharedGraphOf = ({ scope, row }: ListedCopy): string => deriveRfc64PublicSwmGraphV1(scope.contextGraphId, row.kaId);
 const headKey = ({ catalogScopeDigest, currentCatalogHeadDigest }: AppliedCatalogHeadSnapshotV1): string => `${catalogScopeDigest}\n${currentCatalogHeadDigest}`;
+const nameOf = (contextGraphId: string, { kaUal, sealDigest }: ListedArrivalV1): string => `${contextGraphId}\n${listedArrivalKeyV1(kaUal, sealDigest)}`;
 const laneKey = (contextGraphId: string, authorAddress: string): string => `${contextGraphId}\n${authorAddress}`;

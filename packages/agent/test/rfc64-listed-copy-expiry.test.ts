@@ -3,20 +3,10 @@
  * A share that reached a node through its author's signed list alone has no
  * share operation there. The node applies its own time limit to it, counted
  * from the arrival, and the author's next list does not bring it back.
- *
- * Real: author signatures, inventory, catalog producer, the receiver with its
- * applied head, the files, the clean-up and the stores. Transport reads are in
- * the process.
  */
 import { readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import {
-  assertSignedAuthorCatalogHeadEnvelopeV1, computeSwmAuthorInventoryScopeDigestV1, contextGraphAssertionUri, contextGraphMetaUri,
-  contextGraphSharedMemoryMetaUri, deriveCanonicalGraphScopedAuthorSealPlacementV1,
-  type AssertionCoordinateV1, type AuthorCatalogScopeV1, type CanonicalGraphScopedAuthorSealV1, type SwmAuthorInventoryScopeV1, type TimestampMsV1,
-} from '@origintrail-official/dkg-core';
-import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
 import {
   STORAGE_ACK_LEDGER_GRAPH, STORAGE_ACK_LEDGER_PREDICATES, TripleStoreAsyncLiftPublisher, workspacePublicQuadsDigest, xsdDateTimeLiteral,
 } from '@origintrail-official/dkg-publisher';
@@ -24,160 +14,15 @@ import type { Quad } from '@origintrail-official/dkg-storage';
 import { describe, expect, it, vi } from 'vitest';
 
 import { kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
-import type { DKGAgent } from '../src/index.js';
 import { listedContentOfKeptRowV1 } from '../src/internal/later-share-than-listed.js';
 import { runQueuedPublish } from '../src/late-publish-record.js';
 import { RFC64_LISTED_ARRIVAL_DIRECTORY_NAME_V1, type ListedArrivalsV1 } from '../src/rfc64/listed-arrival-store-v1.js';
 import type { Rfc64PersistenceV1 } from '../src/rfc64/persistence-v1.js';
-import { Rfc64PublicCatalogNativeReceiverV1, type Rfc64PublicCatalogNativeReceiverOptionsV1 } from '../src/rfc64/public-catalog-native-receiver-v1.js';
+import { AUTHOR, AUTHOR_WALLET, CONTEXT_GRAPH_ID } from './support/rfc64-local-catalog-repair-fixture.js';
 import {
-  AUTHOR, AUTHOR_WALLET, CONTEXT_GRAPH_ID, NATIVE_DEPLOYMENT, NETWORK_ID, PROJECTION_QUADS,
-  authorSealV1, bootstrapConfigV1, seedDurableWorkspaceAssetV1, startRepairAgentV1,
-} from './support/rfc64-local-catalog-repair-fixture.js';
-
-const SCOPE = Object.freeze({ networkId: NETWORK_ID, contextGraphId: CONTEXT_GRAPH_ID,
-  governanceChainId: null, governanceContractAddress: null, ownershipTransitionDigest: null,
-  subGraphName: null, authorAddress: AUTHOR, era: '0', bucketCount: '1',
-}) as AuthorCatalogScopeV1;
-const INVENTORY_SCOPE = { networkId: NETWORK_ID, contextGraphId: CONTEXT_GRAPH_ID, governanceChainId: null,
-  governanceContractAddress: null, ownershipTransitionDigest: null, subGraphName: null, authorAddress: AUTHOR, era: '0',
-} as SwmAuthorInventoryScopeV1;
-const INVENTORY = computeSwmAuthorInventoryScopeDigestV1(INVENTORY_SCOPE);
-const graphOf = (n: number) => `did:dkg:context-graph:${CONTEXT_GRAPH_ID}/_shared_memory/${AUTHOR}/${n}`;
-const ualOf = (n: number) => `did:dkg:${NETWORK_ID}/${AUTHOR}/${n}`;
-const META = contextGraphMetaUri(CONTEXT_GRAPH_ID);
-const SHARED_META = contextGraphSharedMemoryMetaUri(CONTEXT_GRAPH_ID);
-const EXPIRES = '1893456000000' as TimestampMsV1;
-const DKG = 'http://dkg.io/ontology/';
-const UNSETTLED = 'urn:dkg:local:unconfirmed-publishes';
-const DAY = 24 * 60 * 60_000;
-const persistenceOf = (agent: DKGAgent) => (agent as unknown as { rfc64PersistenceV1: Rfc64PersistenceV1 }).rfc64PersistenceV1;
-const quad = (graph: string, subject: string, predicate: string, object: string): Quad => ({ graph, subject, predicate, object });
-/** The content of asset `n`; its entity is one that no other asset has. */
-const contentOf = (n: number, text: string): Quad[] => [
-  ...PROJECTION_QUADS.map(row => ({ ...row, subject: `https://example.org/${n}` })), quad('', `https://example.org/${n}`, 'https://schema.org/description', `"${text}"`)];
-const sealPlaceOf = (n: number) => deriveCanonicalGraphScopedAuthorSealPlacementV1({
-  contextGraphId: CONTEXT_GRAPH_ID, subGraphName: null, authorAddress: AUTHOR, assertionCoordinate: `repair-${n}` as AssertionCoordinateV1,
-});
-
-type Announcement = Parameters<Rfc64PublicCatalogNativeReceiverV1['synchronizeBoundedPublicRootCatalog']>[1];
-type Barrier = Rfc64PublicCatalogNativeReceiverOptionsV1['beforeAppliedHeadCommit'];
-
-/** What a node has of asset `n` after its author shared `text`, finished at `finishedAt`. */
-async function hold(agent: DKGAgent, n: number, text: string, finishedAt: Date, sharedAt = finishedAt) {
-  const quads = contentOf(n, text);
-  const seal = { ...await authorSealV1(BigInt(n), '1', quads), assertionFinalizedAt: finishedAt.toISOString() } as CanonicalGraphScopedAuthorSealV1;
-  await forget(agent, n);
-  await agent.store.insert(quads.map(row => ({ ...row, graph: graphOf(n) })));
-  return seedDurableWorkspaceAssetV1(agent, String(n), BigInt(n), 'public', { quads, seal, shareOperationId: `share-${n}-${text}`, sharedAt });
-}
-/** The end of a share: its content, its records in shared memory and its seal. */
-async function forget(agent: DKGAgent, n: number) {
-  await agent.store.dropGraph(graphOf(n));
-  await agent.store.deleteByPattern({ graph: META, subject: contextGraphAssertionUri(CONTEXT_GRAPH_ID, AUTHOR, `repair-${n}`) });
-  await agent.store.deleteByPattern({ graph: SHARED_META, subject: `${ualOf(n)}#dkg-swm-head` });
-}
-
-/** The author, whose own shares never expire, and the list after each step. */
-async function author() {
-  const agent = await startRepairAgentV1({
-    name: 'listed-copy-author', bootstrap: bootstrapConfigV1(undefined, false),
-    autoPublish: { peers: [], catalogIssuerDelegationExpiresAt: EXPIRES },
-    beforeStart: (starting) => { vi.spyOn(starting, 'getCustodialAgentPrivateKey').mockReturnValue(AUTHOR_WALLET.privateKey); },
-  });
-  const delivered = vi.spyOn(agent, 'deliverRfc64CatalogHeadV1');
-  const list = async (): Promise<Announcement> => {
-    await agent.reconcileRfc64PublicCatalogFromSwmInventoryV1({ contextGraphId: CONTEXT_GRAPH_ID, authorAddress: AUTHOR });
-    return delivered.mock.calls.at(-1)![0].announcement;
-  };
-  return {
-    agent,
-    share: async (n: number, text: string, finishedAt = new Date()) => {
-      const asset = await hold(agent, n, text, finishedAt);
-      expect(await agent.recordRfc64SwmAuthorInventoryShadowV1({
-        contextGraphId: CONTEXT_GRAPH_ID, assertionCoordinate: asset.assertionCoordinate, lifecycleAgentAddress: AUTHOR, shareOperationId: asset.shareOperationId,
-      })).toMatchObject({ status: 'applied' });
-      return list();
-    },
-    without: async (n: number) => {
-      const { rows } = persistenceOf(agent).swmAuthorInventory.readSwmAuthorInventorySnapshotV1(INVENTORY, AUTHOR)!;
-      expect(await agent.removeRfc64SwmAuthorInventoryRowV1({
-        contextGraphId: CONTEXT_GRAPH_ID, scope: INVENTORY_SCOPE, expectedRow: rows.find(({ kaUal }) => kaUal === ualOf(n))!,
-      })).toMatchObject({ status: 'applied' });
-      return list();
-    },
-  };
-}
-
-/** A member. `cleanUp` runs a round in which everything older than the limit has expired. */
-async function member(from: DKGAgent, options: Partial<Parameters<typeof startRepairAgentV1>[0]> = {}) {
-  const agent = await startRepairAgentV1({ name: 'listed-copy-member', bootstrap: bootstrapConfigV1(undefined, false), ...options });
-  // A round visits the graphs that are declared here.
-  await agent.store.insert([quad('did:dkg:context-graph:ontology', `did:dkg:context-graph:${CONTEXT_GRAPH_ID}`,
-    'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', 'https://dkg.network/ontology#ContextGraph')]);
-  const source = persistenceOf(from);
-  const readObject = (objectDigest: Parameters<typeof source.controlObjects.getVerifiedObjectByDigest>[0]['objectDigest']) =>
-    source.controlObjects.getVerifiedObjectByDigest({ objectDigest, verifyIssuerSignature: verifyControlEnvelopeIssuerSignatureV1 });
-  const { controlObjects, inventory, kaBundles, listedArrivals } = persistenceOf(agent);
-  const lines: string[] = [];
-  const log = (agent as unknown as { log: { info: unknown; warn: unknown } }).log;
-  for (const level of ['info', 'warn'] as const) {
-    vi.spyOn(log as Record<typeof level, (ctx: unknown, message: string) => void>, level)
-      .mockImplementation((_ctx, message) => { if (message.startsWith('SWM cleanup')) lines.push(message); });
-  }
-  const receive = (announcement: Announcement, beforeAppliedHeadCommit?: Barrier) => new Rfc64PublicCatalogNativeReceiverV1({
-    headTransport: { fetchCatalogHead: async (_peer, { catalogHeadObjectDigest }) => {
-      const found = await readObject(catalogHeadObjectDigest);
-      if (found === null) return null;
-      assertSignedAuthorCatalogHeadEnvelopeV1(found.envelope);
-      return { envelope: found.envelope, issuerSignature: found.issuerSignature };
-    } },
-    contentTransport: {
-      fetchCatalogObject: async (_peer, request) => readObject(request.targetObjectDigest),
-      fetchKaBundle: async (_peer, request) => source.kaBundles.readKaBundleByDigest(request.blobDigest),
-    },
-    controlObjects, inventory, kaBundles, listedArrivals, store: agent.store, beforeAppliedHeadCommit,
-    writeLocks: (agent as unknown as { writeLocks: Map<string, Promise<void>> }).writeLocks,
-  }).synchronizeBoundedPublicRootCatalog('in-process-author', announcement, SCOPE, NATIVE_DEPLOYMENT);
-  const cleanUp = async (limitMs = 1) => {
-    // The limit counts whole milliseconds.
-    await new Promise(resolve => setTimeout(resolve, 5));
-    lines.length = 0;
-    (agent as unknown as { config: { sharedMemoryTtlMs: number } }).config.sharedMemoryTtlMs = limitMs;
-    await agent.cleanupExpiredSharedMemory();
-    return [...lines];
-  };
-  const kept = () => listedArrivals.list()[0];
-  return {
-    agent, store: agent.store, dataDir: join(persistenceOf(agent).rootPath, '..'), receive, cleanUp, kept,
-    states: () => Object.fromEntries((kept()?.entries ?? []).map(({ kaUal, state }) => [kaUal.split('/').at(-1)!, state])),
-    /** The numbers of the assets with content, and those with a seal from the list. */
-    has: async () => {
-      const [content, seals]: [number[], number[]] = [[], []];
-      for (const n of [1, 2, 3]) {
-        if (await agent.store.hasGraph(graphOf(n))) content.push(n);
-        const { metaGraph, subject } = sealPlaceOf(n);
-        const seal = await agent.store.query(`ASK { GRAPH <${metaGraph}> { <${subject}> ?p ?o } }`);
-        if (seal.type === 'boolean' && seal.value) seals.push(n);
-      }
-      return { content, seals };
-    },
-    text: async (n: number) => {
-      const result = await agent.store.query(`SELECT ?t WHERE { GRAPH <${graphOf(n)}> { ?s <https://schema.org/description> ?t } }`);
-      return result.type === 'bindings' ? result.bindings.map(({ t }) => t) : [];
-    },
-  };
-}
-type PolicyHolder = { rfc64PublicCatalogServiceV1: { acceptedPolicySnapshotForCatalogScope(scope: unknown): unknown } };
-type Member = Awaited<ReturnType<typeof member>>;
-/** The end of a process, and the next one with the same files and the same store. */
-async function stop({ agent, store }: Member) {
-  vi.spyOn(store, 'close').mockResolvedValue();
-  await agent.stop();
-}
-const startAgain = (from: DKGAgent, { store, dataDir }: Member) => member(from, { dataDir, store });
-const both = (...assets: number[]) => ({ content: assets, seals: assets });
-const REMOVED = (n: number) => `SWM cleanup removed ${n} expired share(s) that came through a signed list`;
+  graphOf, ualOf, SHARED_META, DKG, UNSETTLED, DAY, persistenceOf, quad, contentOf, sealPlaceOf, hold, author, member, type PolicyHolder, type Member,
+  stop, startAgain, both, REMOVED,
+} from './support/listed-copy-nodes.js';
 
 describe('a share that came through its author\'s list alone', () => {
   it('goes when its time is over, and the next lists do not bring it back', async () => {
@@ -394,9 +239,8 @@ describe('a listed copy stays', () => {
     const node = await member(from.agent);
     await node.receive(await from.share(1, 'old'));
     const service = (node.agent as unknown as PolicyHolder).rfc64PublicCatalogServiceV1;
-    const policy = vi.spyOn(service, 'acceptedPolicySnapshotForCatalogScope').mockImplementation(() => {
-      if (accepted === undefined) throw new Error('no policy');
-      return accepted;
+    const policy = vi.spyOn(service, 'acceptedPolicySnapshot').mockImplementation(() => {
+      return accepted ?? null;
     });
     expect(await node.cleanUp()).toEqual([]);
     expect(await node.cleanUp()).toEqual([]);
@@ -514,8 +358,8 @@ describe('a round over listed copies that is cut short', () => {
     await stop(node);
     const restarted = await startAgain(from.agent, node);
     // Not before the policy of the graph is known again.
-    const policy = vi.spyOn((restarted.agent as unknown as PolicyHolder).rfc64PublicCatalogServiceV1, 'acceptedPolicySnapshotForCatalogScope')
-      .mockImplementation(() => { throw new Error('no policy'); });
+    const policy = vi.spyOn((restarted.agent as unknown as PolicyHolder).rfc64PublicCatalogServiceV1, 'acceptedPolicySnapshot')
+      .mockReturnValue(null);
     expect(await restarted.cleanUp(DAY)).toEqual([]);
     expect(await restarted.has()).toEqual(both(1));
     policy.mockRestore();

@@ -17,7 +17,7 @@ import { GraphManager, type TripleStore } from '@origintrail-official/dkg-storag
 import type { DKGAgent } from './dkg-agent.js';
 import { runningPublishesOf } from './late-publish-record.js';
 import { expiredOperationsInUse, readOpenPublishes, type OpenPublishes } from './open-publish-retention.js';
-import { expireListedCopiesV1 } from './internal/listed-copy-expiry.js';
+import { expireListedCopiesV1, rememberRemovedSharesV1 } from './internal/listed-copy-expiry.js';
 import { storageAckNotRetainedFilters } from './storage-ack-retention.js';
 import { resolveVmReconcilerEnabled } from './sync/sync-switches.js';
 import { SWM_CLEANUP_RUN_LIMIT, removeExpiredSwmOperations, type SwmExpiryScope } from './swm-expiry.js';
@@ -113,6 +113,7 @@ export async function runSwmCleanupRound(input: SwmCleanupInput): Promise<number
 
     // Not on a store that has just refused three graphs in a row.
     if (inARow < FAILURES_IN_A_ROW) await expireListedCopiesV1({ ...input, ctx, now, budget: round.budget, gone: round.gone });
+    else rememberRemovedSharesV1(agent, round.gone, now);
 
     if (round.moreWaiting) {
       log.info(ctx, `SWM cleanup removed ${round.removed} expired operation(s) in this run; more are waiting and the next run goes on`);
