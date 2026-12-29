@@ -12,13 +12,14 @@ import { stripOptionalLiteral } from './sparql-binding-literal.js';
 const ACTIVE = LIFT_JOB_STATES.filter(state => !(TERMINAL_LIFT_JOB_STATES as readonly string[]).includes(state));
 const WITHOUT_EFFECT = LIFT_JOB_FAILURE_CODES.filter(code => getLiftJobFailurePolicy(code).provenIneffective);
 
-/** One way each in which a job is unfinished: rows of `?job`, flat, so that a store can begin with any of them. */
-const UNFINISHED = [
-  `?job <${CONTROL_STATUS}> ?state . FILTER(?state IN (${ACTIVE.map(literal).join(', ')}))`,
-  `?job <${CONTROL_STATUS}> "failed" ; <${CONTROL_FAILURE_RESOLUTION}> "retry_recovery" .`,
-  ...[CONTROL_NEXT_RETRY_AT, CONTROL_TX_HASH_CHECKED].map(row => `?job <${CONTROL_STATUS}> "failed" ; <${row}> ?value .`),
-  ...[CONTROL_TX_HASH, CONTROL_INCLUDED_AT].map(row => `?job <${CONTROL_STATUS}> "failed" ; <${row}> ?value ; <${CONTROL_FAILURE_CODE}> ?code .
-      FILTER(?code NOT IN (${WITHOUT_EFFECT.map(literal).join(', ')}))`),
+/** One way each in which a job is unfinished: its rows, and a condition on their values. */
+const UNFINISHED: ReadonlyArray<readonly [rows: string, condition?: string]> = [
+  [`?job <${CONTROL_STATUS}> ?state .`, `?state IN (${ACTIVE.map(literal).join(', ')})`],
+  [`?job <${CONTROL_STATUS}> "failed" ; <${CONTROL_FAILURE_RESOLUTION}> "retry_recovery" .`],
+  ...[CONTROL_NEXT_RETRY_AT, CONTROL_TX_HASH_CHECKED].map(row => [`?job <${CONTROL_STATUS}> "failed" ; <${row}> ?value .`] as const),
+  ...[CONTROL_TX_HASH, CONTROL_INCLUDED_AT].map(row => [
+    `?job <${CONTROL_STATUS}> "failed" ; <${row}> ?value ; <${CONTROL_FAILURE_CODE}> ?code .`, `?code NOT IN (${WITHOUT_EFFECT.map(literal).join(', ')})`,
+  ] as const),
 ];
 
 /**
@@ -28,11 +29,14 @@ const UNFINISHED = [
  * transaction. With `among`, only to these ids. The same rule as `isUnfinished`
  * in expired-share.ts, over the job's rows and not its payload: a failed job
  * counts with an earlier transaction that the payload calls accounted for.
+ *
+ * The conditions stand outside the `GRAPH` block: with one inside, Oxigraph
+ * goes through all jobs for each id.
  */
 export function unfinishedPublishPattern(among?: readonly string[]): string {
   const ids = among ? `VALUES ?shareInUse { ${among.map(sparqlString).join(' ')} } ` : '';
-  return UNFINISHED.map(rows => `{ ${ids}GRAPH <${DEFAULT_CONTROL_GRAPH_URI}> {
-      ?request <${CONTROL_SHARE_OPERATION_ID}> ?shareInUse . ?job <${CONTROL_HAS_REQUEST}> ?request . ${rows} } }`).join(' UNION ');
+  return UNFINISHED.map(([rows, condition]) => `{ ${ids}GRAPH <${DEFAULT_CONTROL_GRAPH_URI}> {
+      ?request <${CONTROL_SHARE_OPERATION_ID}> ?shareInUse . ?job <${CONTROL_HAS_REQUEST}> ?request . ${rows} }${condition ? ` FILTER(${condition})` : ''} }`).join(' UNION ');
 }
 
 /** The share operation ids of all queued publishes that are not finished, or those of `among`. */

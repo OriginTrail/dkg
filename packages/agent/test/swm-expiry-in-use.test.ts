@@ -207,6 +207,19 @@ describe('an expired share that a publish needs', () => {
     expect(left.type === 'bindings' ? left.bindings.length : -1).toBe(inUse);
   });
 
+  it('takes no longer for each share when thousands of publishes are queued', async () => {
+    const store = await open();
+    const due = 60;
+    for (let n = 400; n < 400 + due; n += 1) await share(store, n);
+    const [queue, C] = ['urn:dkg:publisher:control-plane', 'urn:dkg:publisher:'];
+    await store.insert(Array.from({ length: 3_000 }, (_, n) => [
+      quad(queue, `${C}lift-job:${n}`, `${C}hasRequest`, `${C}lift-request:${n}`), quad(queue, `${C}lift-job:${n}`, `${C}status`, '"accepted"'),
+      quad(queue, `${C}lift-request:${n}`, `${C}shareOperationId`, `"another-${n}"`),
+    ]).flat());
+
+    await expect(host(store).run()).resolves.toBe(due);
+  }, 30_000);
+
   it.each(['jobs', 'transactions', 'expiredShares'])('removes nothing while the open publishes cannot be read (%s)', async (part) => {
     const store = await open();
     const asset = await share(store, 10);

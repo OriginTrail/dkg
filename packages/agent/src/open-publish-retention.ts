@@ -40,7 +40,11 @@ export async function readOpenPublishes(store: TripleStore): Promise<OpenPublish
   return { shareOperationIds, assets: unsettled.bindings.map(row => stripLiteral(row['ual']!)) };
 }
 
-/** The operations of `metaGraph` from before `cutoff` that `open` needs. */
+/**
+ * The operations of `metaGraph` from before `cutoff` that `open` needs. The time
+ * is compared outside the `GRAPH` block: inside, Oxigraph goes through all
+ * operations for each name.
+ */
 export async function expiredOperationsInUse(
   store: TripleStore, metaGraph: string, cutoff: string, open: OpenPublishes,
 ): Promise<string[]> {
@@ -52,8 +56,8 @@ export async function expiredOperationsInUse(
           VALUES ?name { ${names.slice(at, at + NAMES_PER_REQUEST).join(' ')} }
           GRAPH <${metaGraph}> {
             ?op <${DKG}${predicate}> ?name ; <${DKG}publishedAt> ?ts .
-            FILTER(?ts < "${cutoff}"^^<http://www.w3.org/2001/XMLSchema#dateTime>)
           }
+          FILTER(?ts < "${cutoff}"^^<http://www.w3.org/2001/XMLSchema#dateTime>)
         }`,
         { source: 'agent.openPublishes.expiredShares' },
       );
