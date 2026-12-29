@@ -37,7 +37,7 @@ export const cursorAt = ({ g: graph, s, p, o }: SyncRow, graphOffset: number, se
  * Whether a row is the one of the cursor. Oxigraph and Blazegraph give a blank node the same
  * name in every answer. Another store may not, so there one blank node counts as any other.
  */
-function isRowOf(store: TripleStore, last: ExactGraphPageCursor, { s, p, o }: SyncRow): boolean {
+export function isRowOf(store: TripleStore, last: ExactGraphPageCursor, { s, p, o }: SyncRow): boolean {
   const isUnnamed = (term: string): boolean => term.startsWith('_:') && sparqlEngineOf(store) === null;
   return last.p === p && (last.s === s || (last.s.startsWith('_:') && isUnnamed(s)))
     && (last.oDigest === valueDigest(o) || isUnnamed(o));

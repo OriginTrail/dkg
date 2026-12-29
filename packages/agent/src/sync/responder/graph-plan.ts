@@ -781,6 +781,8 @@ export async function readSwmDataPage(params: {
       cache,
       params.signal,
       params.exactGraphPlanMemo,
+      undefined,
+      params.maxPageBytes,
     );
   }
 
@@ -1276,6 +1278,7 @@ export async function readDurableDataPage(params: Omit<ExactDataPageParams, 'exa
           params.exactGraphReadMode, recount,
         );
       },
+      params.maxPageBytes,
     );
   }
 
@@ -1355,6 +1358,7 @@ async function readPagedRowsAcrossGraphs(
   signal?: AbortSignal,
   planMemo?: ExactGraphPagePlanMemo,
   knownRowCounts?: ReadonlyMap<string, number>,
+  maxAnswerBytes?: number,
 ): Promise<SyncRow[]> {
   return readPagedRowsFromExactGraphPlanLoader(
     store,
@@ -1366,6 +1370,7 @@ async function readPagedRowsAcrossGraphs(
     (planSignal, recount) => buildExactGraphPagePlan(
       store, graphs, isAdmitted, planSignal, knownRowCounts, undefined, recount,
     ),
+    maxAnswerBytes,
   );
 }
 
@@ -1377,6 +1382,7 @@ async function readPagedRowsFromExactGraphPlanLoader(
   signal: AbortSignal | undefined,
   planMemo: ExactGraphPagePlanMemo | undefined,
   loadExactGraphPlan: (signal?: AbortSignal, recount?: { graph: string; limits: ExactGraphSnapshotLimits }) => Promise<ExactGraphPagePlan>,
+  maxAnswerBytes: number | undefined,
 ): Promise<SyncRow[]> {
   const rowSnapshotLimits = cache?.memo.snapshotLoadLimits ?? {
     maxRows: SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_ROWS,
@@ -1393,7 +1399,7 @@ async function readPagedRowsFromExactGraphPlanLoader(
   );
   const loadPage: StorePageLoader = async (pageOffset, pageLimit, pageSignal) => {
     const rows = await readBySessionPlan(store, getPlan, pageOffset, pageSignal, (plan) =>
-      readRowsPageFromExactGraphPlan(store, plan, pageOffset, pageLimit, rowSnapshotLimits, pageSignal));
+      readRowsPageFromExactGraphPlan(store, plan, pageOffset, pageLimit, { ...rowSnapshotLimits, maxAnswerBytes }, pageSignal));
     throwIfAborted(pageSignal);
     return rows;
   };
