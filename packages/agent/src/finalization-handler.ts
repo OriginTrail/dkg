@@ -2503,19 +2503,18 @@ export class FinalizationHandler {
     // A legacy label tells us where to read a replica. Only the exact
     // resolver can supply a namespace for a materialization that persists
     // an authenticated route. A matching chain root proves content alone.
-    if (presence.subGraphName !== input.subGraphName) {
-      return presence.status === 'present' ? 'already-confirmed' : 'no-swm';
-    }
-    const publishedGraphs = presence.status === 'present' ? presence.publishedGraphs : [];
-    const share = await findPublishedContentInOldShare(this.store, this.chain, { ...input, publishedGraphs }, this.unmatchedOldShares);
-    if (share.status === 'unknown') {
-      this.log.info(ctx, `Chain-reconcile: old share of ${ual} not checked, next pass tries again: ${share.reason}`);
-      return 'unverified';
-    }
-    if (share.status === 'found') {
-      const stored = await this.applyPublicFinalizedMaterialization({ ...input, ...share.materialization, keepShare: true, retryAs: 'unverified', ctx });
-      if (stored === 'promoted') return giveUpOldShare(ual, () => this.reconcileConfirmedGraphScopedVmWithoutWorkspaceHead(input, ctx), (why) => this.log.info(ctx, why));
-      if (stored !== 'verified-vm-metadata-pending') return stored;
+    if (presence.allowShare) {
+      const publishedGraphs = presence.status === 'present' ? presence.publishedGraphs : [];
+      const share = await findPublishedContentInOldShare(this.store, this.chain, { ...input, publishedGraphs }, this.unmatchedOldShares);
+      if (share.status === 'unknown') {
+        this.log.info(ctx, `Chain-reconcile: old share of ${ual} not checked, next pass tries again: ${share.reason}`);
+        return 'unverified';
+      }
+      if (share.status === 'found') {
+        const stored = await this.applyPublicFinalizedMaterialization({ ...input, ...share.materialization, keepShare: true, retryAs: 'unverified', ctx });
+        if (stored === 'promoted') return giveUpOldShare(ual, () => this.reconcileConfirmedGraphScopedVmWithoutWorkspaceHead(input, ctx), (why) => this.log.info(ctx, why));
+        if (stored !== 'verified-vm-metadata-pending') return stored;
+      }
     }
     if (presence.status === 'present') return 'already-confirmed';
     if (presence.status === 'missing') {

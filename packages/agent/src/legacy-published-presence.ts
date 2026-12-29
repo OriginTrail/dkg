@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
   assertSafeIri, ENTITY_PRED_ALT, contextGraphDataUri, contextGraphMetaUri, contextGraphSubGraphUri,
-  validateSubGraphName, MemoryLayer, contextGraphLayerUriCandidates, createGraphKnowledgeAssetScope,
+  sparqlString, validateSubGraphName, MemoryLayer, contextGraphLayerUriCandidates, createGraphKnowledgeAssetScope,
   LEGACY_TRUST_LEVEL_PREDICATE, TRUST_LEVEL_PREDICATE, WORKSPACE_OWNER_PREDICATE,
 } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
@@ -16,8 +16,8 @@ export function publishedContentFilter(predicate: `?${string}`): string {
 }
 type Presence =
   | { status: 'unknown' }
-  | { status: 'unmarked' | 'missing'; subGraphName: string | undefined }
-  | { status: 'present'; subGraphName: string | undefined; publishedGraphs: readonly string[] };
+  | { status: 'unmarked' | 'missing'; allowShare: boolean }
+  | { status: 'present'; allowShare: boolean; publishedGraphs: readonly string[] };
 
 /** UALs without an author and number have no per-asset layer graph. */
 export function legacyLayerGraphs({ contextGraphId, ual, subGraphName }: {
@@ -57,23 +57,31 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
   const union = (graphs: string[], pattern: string) => graphs.map(graph =>
     `{ GRAPH <${assertSafeIri(graph)}> { ${pattern} } }`).join(' UNION ');
   try {
-    const marked = await store.query(`ASK { ${union(meta, `<${ual}> <${DKG}status> "confirmed"`)} }`,
+    const marker = union(meta, `<${ual}> <${DKG}status> "confirmed"`);
+    const marked = await store.query(`ASK { ${marker} }`,
       { source: 'agent.finalization.alreadyConfirmed' });
     if (marked.type !== 'boolean') return { status: 'unknown' };
-    if (!marked.value) return { status: 'unmarked', subGraphName: asset.subGraphName };
+    if (!marked.value) return { status: 'unmarked', allowShare: true };
     // This fallback is only for an already marked legacy asset. A UAL
     // label cannot establish an authenticated graph-scoped namespace.
+    const labels = union(meta, `<${ual}> <${DKG}subGraphName> ?name`);
     let subGraphName = asset.subGraphName;
+    let namespaceGuard = '';
     if (subGraphName === undefined) {
       const names = await store.query(`SELECT DISTINCT ?name WHERE {
-        ${union(meta, `<${ual}> <${DKG}subGraphName> ?name`)}
+        ${labels}
       } LIMIT 2`, { source: 'agent.finalization.legacyNamespace' });
       if (names.type !== 'bindings' || names.bindings.length > 1) return { status: 'unknown' };
       if (names.bindings.length) {
         subGraphName = stripLiteral(names.bindings[0]!.name ?? '');
         if (!validateSubGraphName(subGraphName).valid) return { status: 'unknown' };
       }
+      namespaceGuard = subGraphName === undefined
+        ? `FILTER NOT EXISTS { ${labels} }`
+        : `FILTER EXISTS { ${labels} }
+           FILTER NOT EXISTS { { ${labels} } FILTER(STR(?name) != ${sparqlString(subGraphName)}) }`;
     }
+    const allowShare = asset.subGraphName !== undefined || subGraphName === undefined;
     const data = legacyPublishedGraphs({ ...asset, subGraphName });
 
     // Both the collapsed UAL and the token + partOf layout are in use.
@@ -83,17 +91,26 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
     // Test membership and completeness in one store snapshot. During a
     // replacement the marker can survive deletion of the last entity link.
     const payload = union(data, `?root ?p ?o ${publishedContentFilter('?p')}`);
-    const complete = await store.query(`ASK {
-      FILTER EXISTS { ${links} }
-      FILTER NOT EXISTS { { ${links} } FILTER NOT EXISTS { ${payload} } }
-    }`, { source: 'agent.finalization.legacyPresence' });
-    if (complete.type !== 'boolean') return { status: 'unknown' };
+    // Resolve the marker, effective namespace, membership and all roots
+    // in one snapshot. No row means the earlier routing evidence changed.
+    // A bound marker alone means the copy needs recovery.
+    const result = await store.query(`SELECT ?marked ?complete WHERE {
+      { ${marker} }
+      ${namespaceGuard}
+      BIND(1 AS ?marked)
+      OPTIONAL {
+        FILTER EXISTS { ${links} }
+        FILTER NOT EXISTS { { ${links} } FILTER NOT EXISTS { ${payload} } }
+        BIND(1 AS ?complete)
+      }
+    } LIMIT 1`, { source: 'agent.finalization.legacyPresence' });
+    if (result.type !== 'bindings' || !result.bindings[0]?.marked) return { status: 'unknown' };
     // A surviving payload alone cannot prove membership after the last
     // entity link disappears. Leave the matching local share eligible
     // for full verification against the chain before requesting peers.
-    return complete.value
-      ? { status: 'present', publishedGraphs: data, subGraphName }
-      : { status: 'missing', subGraphName };
+    return result.bindings[0].complete !== undefined
+      ? { status: 'present', publishedGraphs: data, allowShare }
+      : { status: 'missing', allowShare };
   } catch {
     return { status: 'unknown' };
   }

@@ -439,6 +439,60 @@ describe('a published asset held only as an old share', () => {
     expect(removed).toBe(true);
   });
 
+  it.each(['classify', 'reconcile'])('uses membership and data from one snapshot during %s', async operation => {
+    const graph = contextGraphMetaUri(CG);
+    const link = { subject: UAL, predicate: DKG + 'entity', object: ROWS[0]!.subject, graph };
+    await store.insert([{ subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph }, link]);
+    await insert(contextGraphDataUri(CG), ROWS);
+    const query = store.query.bind(store);
+    let removed = false;
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
+      const result = await query(sparql, opts);
+      if (!removed && sparql.includes(UAL) && sparql.includes(DKG + 'rootEntity')) {
+        removed = true;
+        await store.delete([link]);
+      }
+      return result;
+    });
+    const target = handler();
+    if (operation === 'classify') await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
+    else await expect(reconcile(target)).resolves.toBe('already-confirmed');
+    expect(removed).toBe(true);
+    await expectMissing(target);
+  });
+
+  it.each(['marker', 'renamed', 'added', 'removed', 'ambiguous'])(
+    'defers if the marker or inferred namespace changes before the final read (%s)', async change => {
+      const graph = contextGraphMetaUri(CG);
+      const label = { subject: UAL, predicate: DKG + 'subGraphName', object: '"original"', graph };
+      const marker = { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph: contextGraphMetaUri(CG, ON_CHAIN_CG.toString()) };
+      await listInOlderLayout();
+      if (change !== 'added') await store.insert([label]);
+      await insert(contextGraphSubGraphUri(CG, 'original'), ROWS);
+      await insert(contextGraphDataUri(CG), ROWS);
+      const query = store.query.bind(store);
+      let changed = false;
+      vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
+        if (!changed && opts?.source === 'agent.finalization.legacyPresence') {
+          changed = true;
+          if (change === 'marker') await store.delete([marker]);
+          if (change === 'removed' || change === 'renamed') await store.delete([label]);
+          if (change !== 'marker' && change !== 'removed') await store.insert([{ ...label, object: '"other"' }]);
+        }
+        return query(sparql, opts);
+      });
+      const target = handler();
+      await expect(classify(target)).resolves.toEqual({ kind: 'present' });
+      expect(changed).toBe(true);
+      // Reinstate the original snapshot and make the same change during reconciliation.
+      await store.delete([{ ...label, object: '"other"' }]);
+      await store.insert(change === 'added' ? [marker] : [marker, label]);
+      changed = false;
+      await expect(reconcile(target)).resolves.toBe('unverified');
+      expect(changed).toBe(true);
+    },
+  );
+
   it.each(['agent.finalization.alreadyConfirmed', 'agent.finalization.legacyNamespace', 'agent.finalization.legacyPresence'])(
     'defers an inconclusive %s read without settling the ordinal', async source => {
       await listInOlderLayout();
@@ -492,6 +546,24 @@ describe('a published asset held only as an old share', () => {
     await expect(reconcile(handler())).resolves.toBe('already-confirmed');
     expect(leafCount).not.toHaveBeenCalled();
     await expect(store.countQuads(contextGraphLayerUri(CG, MemoryLayer.VerifiableMemory, AUTHOR, NUMBER, name))).resolves.toBe(0);
+  });
+
+  it('skips a redundant named share but verifies it once a replica row disappears', async () => {
+    const name = 'requested';
+    const graph = contextGraphSubGraphUri(CG, name);
+    const vm = contextGraphLayerUri(CG, MemoryLayer.VerifiableMemory, AUTHOR, NUMBER, name);
+    await listInOlderLayout();
+    await insert(graph, ROWS);
+    await seedOldShare(ROWS, contextGraphLayerUri(CG, MemoryLayer.SharedWorkingMemory, AUTHOR, NUMBER, name));
+    const leafCount = vi.spyOn(chain, 'leafCount');
+    const target = handler();
+    await expect(reconcile(target, name)).resolves.toBe('already-confirmed');
+    expect(leafCount).not.toHaveBeenCalled();
+    expect(await store.countQuads(vm)).toBe(0);
+    await store.delete([{ ...ROWS[0]!, graph }]);
+    await expect(reconcile(target, name)).resolves.toBe('promoted');
+    expect(leafCount).toHaveBeenCalled();
+    expect(await store.countQuads(vm)).toBe(ROWS.length);
   });
 
   it('is left alone when the older layout holds all of it', async () => {
