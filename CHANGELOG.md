@@ -10,6 +10,8 @@ All notable changes to the DKG V10 node are documented here. The format is based
   another node asks it for in one request. Before, any other write could end
   such a transfer after two or three assets, and the rest came with the next
   round. (#4562)
+- A node no longer warns of a failed transfer each time it has told another node
+  that it does not have an asset. (#4563)
 
 ## [10.2.8] - 2026-12-30
 
