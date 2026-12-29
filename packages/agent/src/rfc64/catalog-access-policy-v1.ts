@@ -35,7 +35,7 @@ import {
   type NetworkIdV1,
 } from '@origintrail-official/dkg-core';
 
-import { isOwnMembershipKnownInExchange, noteOwnMembershipInExchange } from '../internal/catalog-exchange.js';
+import { noteOwnMemberInExchange, ownMemberInExchange } from '../internal/catalog-exchange.js';
 import { classifyRfc64PolicyCellV1 } from './policy-cell-v1.js';
 
 export type Rfc64CatalogAccessOperationV1 =
@@ -452,15 +452,16 @@ export class Rfc64CatalogAccessPolicyRegistryV1 {
       ? undefined
       : held.members.get(remoteAgentAddress);
     if (remoteMember === undefined) return null;
-    const ownMembershipKnown = scopedGeneration === held
-      || (OPERATIONS[boundary.operation].startedBy === 'this-node' && isOwnMembershipKnownInExchange(held));
-    const askedAt = performance.now();
-    const localAgentAddress = await this.#resolveLocalMemberAddress(
-      boundary.contextGraphId,
-      ownMembershipKnown ? localAuthorizationScope(held) : undefined,
-    );
+    const named = OPERATIONS[boundary.operation].startedBy === 'this-node' ? ownMemberInExchange(held) : undefined;
+    const known = scopedGeneration === held ? [...held.members.keys()] : named && [named];
+    let localAgentAddress = known === undefined ? null
+      : await this.#resolveLocalMemberAddress(boundary.contextGraphId, localAuthorizationScope(held, known));
+    if (localAgentAddress === null && scopedGeneration !== held) {
+      const askedAt = performance.now();
+      localAgentAddress = await this.#resolveLocalMemberAddress(boundary.contextGraphId);
+      noteOwnMemberInExchange(held, askedAt, localAgentAddress !== null && held.members.has(localAgentAddress) ? localAgentAddress : undefined);
+    }
     const localMember = localAgentAddress === null ? undefined : held.members.get(localAgentAddress);
-    if (!ownMembershipKnown) noteOwnMembershipInExchange(held, askedAt, localMember !== undefined);
     if (localMember === undefined) return null;
     // A future verified transition path may replace the held snapshot while
     // either authenticated identity binding is being resolved. Never authorize
@@ -650,6 +651,7 @@ function authorization(
 
 function localAuthorizationScope(
   held: HeldCatalogAccessSnapshotV1,
+  memberAddresses: readonly EvmAddressV1[],
 ): Readonly<Rfc64CatalogLocalAuthorizationScopeV1> {
   const roster = held.roster;
   if (roster === null || held.members === null) {
@@ -664,7 +666,7 @@ function localAuthorizationScope(
     policyVersion: held.policy.version,
     administrativeDelegationDigest: held.policy.administrativeDelegationDigest,
     rosterVersion: roster.version,
-    memberAddresses: Object.freeze([...held.members.keys()]),
+    memberAddresses: Object.freeze(memberAddresses),
   });
 }
 

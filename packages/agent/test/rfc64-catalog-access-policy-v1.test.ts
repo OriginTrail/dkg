@@ -636,10 +636,14 @@ describe('RFC-64 D26 catalog access authorization', () => {
       vi.spyOn(performance, 'now').mockImplementation(() => state.nowMs);
       const registry = new Rfc64CatalogAccessPolicyRegistryV1({
         resolveLocalAgentAddress: async (_contextGraphId, scope) => {
-          if (scope !== undefined) return scope.memberAddresses.find((member) => state.ownAgents.includes(member)) ?? null;
+          if (scope !== undefined) {
+            // Like the node: when more than one of its agents is on the list, none stands for it.
+            const own = scope.memberAddresses.filter((member) => state.ownAgents.includes(member));
+            return own.length === 1 ? own[0]! : null;
+          }
           state.reads += 1;
           await state.chainAnswers;
-          return state.chain;
+          return state.chain !== null && state.ownAgents.includes(state.chain) ? state.chain : null;
         },
         resolveRemoteAgentAddress: async (peerId) => {
           state.lookups.push(peerId);
@@ -686,7 +690,7 @@ describe('RFC-64 D26 catalog access authorization', () => {
       expect(state.lookups).toEqual([...operations.map(() => 'member'), 'outsider', 'second-member', 'member']);
     });
 
-    it('goes by who the peer is at each transfer, and by the agents that the node has', async () => {
+    it('goes by who the peer is at each transfer', async () => {
       const { state, allowed } = node();
       await withCatalogExchange(async () => {
         expect(await allowed('fetch-outbound')).toBe(true);
@@ -694,14 +698,31 @@ describe('RFC-64 D26 catalog access authorization', () => {
         expect(await allowed('fetch-outbound')).toBe(false);
         state.peers.set('member', REMOTE);
         expect(await allowed('fetch-outbound')).toBe(true);
-        state.ownAgents = [];
-        expect(await allowed('fetch-outbound')).toBe(false);
       });
       expect(state.reads).toBe(1);
     });
 
+    it('goes by the agent that the chain named, also when another one of this node is on the accepted list', async () => {
+      const { state, accept, allowed } = node();
+      state.ownAgents = [LOCAL, NEW_MEMBER];
+      accept('1', LOCAL, REMOTE, NEW_MEMBER);
+      await withCatalogExchange(async () => {
+        for (let transfer = 0; transfer < 3; transfer += 1) expect(await allowed('fetch-outbound')).toBe(true);
+        expect(state.reads).toBe(1);
+
+        state.ownAgents = [NEW_MEMBER]; // The node doesn't have the named agent any more.
+        expect(await allowed('fetch-outbound')).toBe(false);
+        expect(state.reads).toBe(2);
+
+        state.chain = NEW_MEMBER;
+        for (let transfer = 0; transfer < 3; transfer += 1) expect(await allowed('fetch-outbound')).toBe(true);
+        expect(state.reads).toBe(3);
+      });
+    });
+
     it('asks the chain afresh for everything that a peer wants', async () => {
       const { state, allowed } = node();
+      // Asking for the current catalog reaches this as a fetch.
       const requests = ['announce-inbound', 'head-replay-inbound', 'fetch-inbound', 'catalog-object-fetch-inbound', 'ka-bundle-fetch-inbound'] as const;
       // A request can come in over a connection that was made within an exchange.
       await withCatalogExchange(async () => {
