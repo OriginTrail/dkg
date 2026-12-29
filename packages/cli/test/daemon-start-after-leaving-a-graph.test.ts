@@ -129,7 +129,7 @@ describe('a graph that the user has left, at the next start of the daemon', () =
       }
       if (catchup === 'done') {
         agent.setContextGraphSubscription(contextGraphId, {
-          ...agent.subscribedContextGraphs.get(contextGraphId)!, synced: true, sharedMemorySynced: true, metaSynced: true,
+          ...agent.subscribedContextGraphs.get(contextGraphId)!, synced: true, sharedMemorySynced: true, metaSynced: true, pendingMeta: false,
         });
         vi.spyOn(agent, 'hasConfirmedMetaState').mockResolvedValue(true);
       }
