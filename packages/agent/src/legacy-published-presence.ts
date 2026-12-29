@@ -11,6 +11,13 @@ export const PUBLISHED_CONTENT_FILTER = `FILTER(?p NOT IN (<${TRUST_LEVEL_PREDIC
   <${LEGACY_TRUST_LEVEL_PREDICATE}>, <${WORKSPACE_OWNER_PREDICATE}>))`;
 type Presence = 'unmarked' | 'present' | 'missing' | 'unknown';
 
+export function legacyPublishedGraphs({ contextGraphId: id, onChainCgId, subGraphName }: {
+  contextGraphId: string; onChainCgId: string; subGraphName?: string;
+}): string[] {
+  if (subGraphName) return [contextGraphSubGraphUri(id, subGraphName)];
+  return [contextGraphDataUri(id), ...(onChainCgId ? [contextGraphDataUri(id, onChainCgId)] : [])];
+}
+
 /**
  * Before per-asset graphs, the status and the entity links can be in
  * different metadata partitions. A marker alone says nothing about the
@@ -20,11 +27,10 @@ type Presence = 'unmarked' | 'present' | 'missing' | 'unknown';
 export async function legacyPublishedPresence(store: TripleStore, asset: {
   contextGraphId: string; onChainCgId: string; ual: string; subGraphName?: string;
 }): Promise<Presence> {
-  const { contextGraphId: id, onChainCgId: onChain, subGraphName } = asset;
+  const { contextGraphId: id, onChainCgId: onChain } = asset;
   const ual = assertSafeIri(asset.ual);
   const meta = [contextGraphMetaUri(id), ...(onChain ? [contextGraphMetaUri(id, onChain)] : [])];
-  const data = subGraphName ? [contextGraphSubGraphUri(id, subGraphName)]
-    : [contextGraphDataUri(id), ...(onChain ? [contextGraphDataUri(id, onChain)] : [])];
+  const data = legacyPublishedGraphs(asset);
   const union = (graphs: string[], pattern: string) => graphs.map(graph =>
     `{ GRAPH <${assertSafeIri(graph)}> { ${pattern} } }`).join(' UNION ');
   try {

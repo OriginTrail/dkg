@@ -11,11 +11,11 @@
  * many thousands and are never searched.
  */
 
+import { legacyPublishedGraphs } from './legacy-published-presence.js';
 import {
   BoundedLruCache,
   MemoryLayer,
   assertSafeIri,
-  contextGraphDataUri,
   contextGraphLayerUriCandidates,
   contextGraphMetaUri,
   createGraphKnowledgeAssetScope,
@@ -128,7 +128,7 @@ async function compareOldShares(
 ): Promise<PublishedContentInOldShare> {
   if (typeof chain?.getMerkleLeafCount !== 'function' || typeof chain.getMerkleRootCount !== 'function') return { status: 'none' };
   const lacking = asset.inOlderLayout
-    ? [contextGraphDataUri(asset.contextGraphId), contextGraphDataUri(asset.contextGraphId, asset.onChainCgId)]
+    ? legacyPublishedGraphs(asset)
       .map(graph => `FILTER NOT EXISTS { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } }`).join(' ')
     : '';
   for (const graphUri of shareGraphs(asset)) {

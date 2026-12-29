@@ -98,10 +98,10 @@ async function listInOlderLayout(): Promise<void> {
 }
 
 const asset = { contextGraphId: CG, onChainCgId: ON_CHAIN_CG.toString(), ual: UAL, kaId: KA_ID, batchId: KA_ID };
-const classify = (target: FinalizationHandler) =>
-  target.classifyChainReconcileLocalCandidate(asset, createOperationContext('system'));
-const reconcile = (target: FinalizationHandler) => target.handleChainReconciledKC({
-  ...asset, merkleRoot: chain.root, publisherAddress: AUTHOR, versionBlock: 123,
+const classify = (target: FinalizationHandler, subGraphName?: string) =>
+  target.classifyChainReconcileLocalCandidate({ ...asset, subGraphName }, createOperationContext('system'));
+const reconcile = (target: FinalizationHandler, subGraphName?: string) => target.handleChainReconciledKC({
+  ...asset, subGraphName, merkleRoot: chain.root, publisherAddress: AUTHOR, versionBlock: 123,
 }, createOperationContext('system'));
 
 describe('a published asset held only as an old share', () => {
@@ -286,16 +286,42 @@ describe('a published asset held only as an old share', () => {
     await insert(contextGraphDataUri(CG, ON_CHAIN_CG.toString()), ROWS);
     await insert(contextGraphSubGraphUri(CG, 'other'), ROWS);
     const target = handler();
-    const input = { ...asset, subGraphName: 'requested' };
-    const classifyNamed = () => target.classifyChainReconcileLocalCandidate(input, createOperationContext('system'));
-    const reconcileNamed = () => target.handleChainReconciledKC({
-      ...input, merkleRoot: chain.root, publisherAddress: AUTHOR, versionBlock: 123,
-    }, createOperationContext('system'));
-    await expect(classifyNamed()).resolves.toEqual({ kind: 'none' });
-    await expect(reconcileNamed()).resolves.toBe('no-swm');
-    await insert(contextGraphSubGraphUri(CG, input.subGraphName), ROWS);
-    await expect(classifyNamed()).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
-    await expect(reconcileNamed()).resolves.toBe('already-confirmed');
+    const name = 'requested';
+    await expect(classify(target, name)).resolves.toEqual({ kind: 'none' });
+    await expect(reconcile(target, name)).resolves.toBe('no-swm');
+    await insert(contextGraphSubGraphUri(CG, name), ROWS);
+    await expect(classify(target, name)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
+    await expect(reconcile(target, name)).resolves.toBe('already-confirmed');
+  });
+
+  it('promotes a matching named share even when the default graph holds the same rows', async () => {
+    const name = 'requested';
+    await listInOlderLayout();
+    await insert(contextGraphDataUri(CG), ROWS);
+    await seedOldShare(ROWS, contextGraphLayerUri(CG, MemoryLayer.SharedWorkingMemory, AUTHOR, NUMBER, name));
+    await expect(reconcile(handler(), name)).resolves.toBe('promoted');
+    const graph = contextGraphLayerUri(CG, MemoryLayer.VerifiableMemory, AUTHOR, NUMBER, name);
+    expect(await store.countQuads(graph)).toBe(ROWS.length);
+    expect(await store.countQuads(PUBLISHED)).toBe(0);
+  });
+
+  it('checks only the requested asset when two UALs share metadata and data graphs', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const other = UAL + '0';
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'entity', object: ROWS[0]!.subject, graph },
+      { subject: other, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: other, predicate: DKG + 'entity', object: ROWS[1]!.subject, graph },
+      { subject: other, predicate: DKG + 'entity', object: ROWS[2]!.subject, graph },
+    ]);
+    await insert(contextGraphDataUri(CG), ROWS.slice(1, 2));
+    const target = handler();
+    await expect(classify(target)).resolves.toEqual({ kind: 'none' });
+    await expect(reconcile(target)).resolves.toBe('no-swm');
+    await insert(contextGraphDataUri(CG), ROWS.slice(0, 1));
+    await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
+    await expect(reconcile(target)).resolves.toBe('already-confirmed');
   });
 
   it('does not settle a mixed layout on token roots alone', async () => {
