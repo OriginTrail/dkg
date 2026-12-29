@@ -87,7 +87,7 @@ interface Runtime {
   /** By asset: the publish that runs now, see {@link onePublishAtATime}. */
   readonly running: Map<string, {
     /** The root of what it publishes, where that is known. */
-    readonly root?: string; readonly sinceMs: number;
+    readonly root?: string; /** Retries of a refresh that waited for it. */ waited: number;
     /** Only a publish without a job has these: a second request for the same can take its result. */
     readonly shared?: { readonly content: string; readonly publisher: DKGPublisher; readonly result: Promise<unknown> };
   }>;
@@ -137,7 +137,7 @@ export async function onePublishAtATime<T>(
     const present = running.get(seal.kaUal!);
     if (!present) {
       claimed = seal.kaUal!;
-      running.set(claimed, { sinceMs: Date.now(), root: bareRoot(ethers.hexlify(seal.merkleRoot)), shared: { content: contentOf(seal, opts), publisher, result } });
+      running.set(claimed, { waited: 0, root: bareRoot(ethers.hexlify(seal.merkleRoot)), shared: { content: contentOf(seal, opts), publisher, result } });
       return undefined;
     }
     const other = present.shared;
@@ -151,13 +151,13 @@ export async function onePublishAtATime<T>(
   }
 }
 
-export const publishRunsSince = (agent: DKGAgent, kaUal: string): number | undefined => runtimeOf(agent).running.get(kaUal)?.sinceMs;
+export const runningPublishOf = (agent: DKGAgent, kaUal: string): { waited: number } | undefined => runtimeOf(agent).running.get(kaUal);
 /** Run a queued publish or a direct update of an asset, unless this node publishes that asset already. */
 export async function runQueuedPublish<T>(agent: DKGAgent, kaUal: string | undefined, publish: () => Promise<T>, merkleRoot?: string): Promise<T> {
   if (kaUal === undefined) return publish();
   const { running } = runtimeOf(agent);
   if (running.has(kaUal)) throw publishInProgress(kaUal);
-  running.set(kaUal, { sinceMs: Date.now(), root: bareRoot(merkleRoot) });
+  running.set(kaUal, { waited: 0, root: bareRoot(merkleRoot) });
   try {
     return await publish();
   } finally {

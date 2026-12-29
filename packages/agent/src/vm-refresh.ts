@@ -103,7 +103,7 @@ export type VmRefreshGivenUp = VmRefreshTarget & { readonly failures: number; re
 const isOnItsWay = (reason: RetryReason | undefined): boolean => reason === 'no-current-copy' || reason === 'chain-behind';
 
 /** The times of a node's queue, see {@link VmRefreshQueueOptions}. */
-export const VM_REFRESH_TIMES = { onItsWayDelaysMs: [20_000, 30_000, 50_000], updateSpacingMs: 60_000 } as const;
+export const VM_REFRESH_TIMES = { onItsWayDelaysMs: [20_000, 30_000, 60_000], updateSpacingMs: 60_000 } as const;
 
 /** The longest delay a timer can hold. */
 const MAX_WAKE_DELAY_MS = 2_147_483_647;
@@ -120,7 +120,8 @@ export interface VmRefreshQueueOptions {
   /**
    * The first retry delays while the new version is still on its way: no peer serves it yet, or the chain view is
    * behind. The event of an update is often seen before its holders have the version, so the usual first delay would
-   * come too late. The delays after these double from twice the base. None by default.
+   * come too late. The delays after these double from twice the base, and none is longer than the usual one. None by
+   * default.
    */
   readonly onItsWayDelaysMs?: readonly number[];
   /**
@@ -144,6 +145,8 @@ interface VmRefreshRecord {
   readonly seenUpdateKeys: Set<string>;
   retryReason?: RetryReason;
   lastAttemptAt?: number;
+  /** How often the peers were asked in vain for the versions before this one, and when last. */
+  readonly missedBefore?: { readonly times: number; readonly lastAt: number };
   failures: number;
   nextAttemptAt: number;
 }
@@ -251,12 +254,12 @@ export class VmRefreshQueue {
       nextAttemptAt = Math.min(nextAttemptAt, held.nextAttemptAt);
     }
     nextAttemptAt = this.#spaced(key, nextAttemptAt);
-    let failures = 0;
-    // Nobody had the version before this one a moment ago. The next update goes on with those retries, or each one
-    // of an asset that is updated all the time would ask the peers again.
-    if (this.#updateSpacingMs > 0 && held?.retryReason === 'no-current-copy' && held.target.merkleRoot !== target.merkleRoot) {
-      nextAttemptAt = Math.max(nextAttemptAt, Math.min(held.nextAttemptAt, held.lastAttemptAt! + this.#updateSpacingMs));
-      failures = Math.min(held.failures, this.#onItsWayDelaysMs.length);
+    // No peer had the version before this one when they were last asked, however long ago. All but the last of the short
+    // delays can then be used up, or an asset that is updated all the time would begin with them at each update. The
+    // first attempt waits only within the spacing.
+    const missedBefore = held !== undefined && held.target.merkleRoot !== target.merkleRoot ? this.#missedSoFar(held) : undefined;
+    if (missedBefore !== undefined) {
+      nextAttemptAt = Math.max(nextAttemptAt, Math.min(held!.nextAttemptAt, missedBefore.lastAt + this.#updateSpacingMs));
     }
     this.#records.set(key, {
       target: Object.freeze({
@@ -267,8 +270,8 @@ export class VmRefreshQueue {
       }),
       firstOfferedAt: now,
       seenUpdateKeys,
-      ...(failures > 0 ? { retryReason: held!.retryReason, lastAttemptAt: held!.lastAttemptAt } : {}),
-      failures,
+      ...(missedBefore !== undefined ? { missedBefore } : {}),
+      failures: 0,
       nextAttemptAt,
     });
     this.#attemptMoved(held?.nextAttemptAt, nextAttemptAt);
@@ -285,7 +288,7 @@ export class VmRefreshQueue {
     const key = recordKey(target.localCgId, target.ual);
     const held = this.#records.get(key);
     if (held === undefined) return this.offer({ ...target, eventKind: 'legacy-unpositioned' });
-    if (held.failures === 0 && held.nextAttemptAt > 0) {
+    if (held.failures === 0 && held.nextAttemptAt > 0 && held.missedBefore === undefined) {
       const before = held.nextAttemptAt;
       held.nextAttemptAt = this.#spaced(key, 0);
       this.#attemptMoved(before, held.nextAttemptAt);
@@ -374,17 +377,27 @@ export class VmRefreshQueue {
     held.retryReason = decision.retryReason;
     held.lastAttemptAt = this.#now();
     held.failures += 1;
-    held.nextAttemptAt = held.lastAttemptAt + this.#retryDelayMs(held.failures, decision.retryReason);
+    held.nextAttemptAt = held.lastAttemptAt + this.#retryDelayMs(held, decision.retryReason);
     this.#attemptMoved(settledAttemptAt, held.nextAttemptAt);
     return held.nextAttemptAt;
   }
 
-  #retryDelayMs(failures: number, reason: RetryReason): number {
+  /** What an update that replaces `held` takes over of its attempts. */
+  #missedSoFar(held: VmRefreshRecord): VmRefreshRecord['missedBefore'] {
+    if (this.#updateSpacingMs === 0) return undefined;
+    if (held.failures === 0) return held.missedBefore;
+    if (held.retryReason !== 'no-current-copy') return undefined;
+    const times = Math.min(held.failures + (held.missedBefore?.times ?? 0), Math.max(0, this.#onItsWayDelaysMs.length - 1));
+    return { times, lastAt: held.lastAttemptAt! };
+  }
+
+  #retryDelayMs({ failures, missedBefore }: VmRefreshRecord, reason: RetryReason): number {
     const doubled = (exponent: number) => Math.min(this.#maxBackoffMs, this.#baseBackoffMs * 2 ** Math.min(exponent, 16));
     const usual = doubled(failures - 1);
     const early = this.#onItsWayDelaysMs;
     if (early.length === 0 || !isOnItsWay(reason)) return usual;
-    return Math.min(usual, early[failures - 1] ?? doubled(failures - early.length));
+    const misses = failures + (missedBefore?.times ?? 0);
+    return Math.min(usual, early[misses - 1] ?? doubled(misses - early.length));
   }
 
   /**

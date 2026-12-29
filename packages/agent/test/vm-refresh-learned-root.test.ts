@@ -24,7 +24,7 @@ import { packKnowledgeAssetIdFromIdentity } from '../src/ka-identity.js';
 import { runQueuedPublish } from '../src/late-publish-record.js';
 import { materializeVerifiedGraphScopedAsset } from '../src/sync/requester/graph-scoped-materialization.js';
 import { VmLearnedRoots, vmLearnedRootsOf } from '../src/vm-learned-roots.js';
-import { VmRefreshQueue } from '../src/vm-refresh.js';
+import { VM_REFRESH_TIMES, VmRefreshQueue } from '../src/vm-refresh.js';
 
 const CG = '501';
 const wallet = new ethers.Wallet(`0x${'42'.repeat(32)}`);
@@ -276,7 +276,7 @@ describe('the times of a refresh', () => {
   const turn = async (node: Record<string, any>) => { node.startVmRefreshWorker(CG, CG, () => true); await node.vmRefreshWorkers.get(CG); };
 
   // The event is seen after 12 s. The only peer gets version 2 when `has` seconds have passed.
-  it.each([[3, 12, 1], [20, 32, 2], [30, 32, 2], [60, 62, 3], [80, 112, 4], [90, 112, 4], [200, 232, 5]])(
+  it.each([[3, 12, 1], [20, 32, 2], [30, 32, 2], [60, 62, 3], [80, 122, 4], [90, 122, 4], [200, 242, 5]])(
     'a peer that has the version after %i s brings it after %i s', async (has, readable, asked) => {
       const { node, state, store, answers, sends, event, held, fetches } = await startMember();
       vi.useFakeTimers({ toFake: ['Date'] });
@@ -423,8 +423,10 @@ describe('a refresh beside an update that this node publishes itself', () => {
     expect((await own.copy())![0]).toBe(2);
   });
 
-  it('waits two hours for a publish that hangs, says so, and then brings the version', async () => {
-    const { node, state, store, answers, sends, event, held, lines } = await startMember();
+  /** This node publishes the asset, and that does not end. The event of version 2 comes, and a peer has it. */
+  async function besideHangingPublish() {
+    const member = await startMember();
+    const { node, state, store, answers, sends, event } = member;
     vi.useFakeTimers({ toFake: ['Date'] });
     await store(1);
     let end = () => {};
@@ -432,23 +434,35 @@ describe('a refresh beside an update that this node publishes itself', () => {
     answers.splice(0, 1, sends(2));
     Object.assign(state, { onChain: 2, head: 101, viewBlock: 101 });
     const start = Date.now();
-    const warn = vi.spyOn(node.log, 'warn');
     await event(2, 101);
-    for (let minute = 1; minute < 120; minute += 1) {
+    const at = async (minute: number) => {
       vi.setSystemTime(start + minute * 60_000);
       node.startVmRefreshWorker(CG, CG, () => true);
       await node.vmRefreshWorkers.get(CG);
-    }
-    expect(await held()).toBe(1);
-    expect(lines('waits for its publish, which has run for')[0]).toContain('which has run for 1 min (at most 120)');
-    expect(warn).not.toHaveBeenCalled();
-    vi.setSystemTime(start + 131 * 60_000);
-    node.startVmRefreshWorker(CG, CG, () => true);
-    await node.vmRefreshWorkers.get(CG);
+    };
+    return { ...member, at, end: async () => { end(); await hanging; } };
+  }
+
+  it('waits 15 retries for a publish that hangs, more than two hours, says so, and then brings the version', async () => {
+    const { node, at, end, held, lines } = await besideHangingPublish();
+    const warn = vi.spyOn(node.log, 'warn');
+    let minute = 1;
+    for (; minute < 240 && await held() === 1; minute += 1) await at(minute);
     expect(await held()).toBe(2);
-    expect(warn.mock.calls.map((call: unknown[]) => call[1])).toEqual([expect.stringContaining("no longer waits for this node's own publish, which has run for 131 min")]);
-    end();
-    await hanging;
+    expect(minute).toBeGreaterThan(120);
+    expect(lines('waits for its publish, which still runs').map((line: string) => /\((\d+) of 15 retries\)/.exec(line)?.[1]))
+      .toEqual(Array.from({ length: 16 }, (_, retries) => `${retries}`));
+    expect(warn.mock.calls.map((call: unknown[]) => call[1])).toEqual([expect.stringContaining("no longer waits for this node's own publish, which still runs after 15 retries")]);
+    await end();
+  });
+
+  it('still waits for a publish after the computer has slept for ten hours in the middle of it', async () => {
+    const { node, at, end, held } = await besideHangingPublish();
+    await at(1);
+    await at(601);
+    await at(612);
+    expect([await held(), node.vmRefreshQueue.size]).toEqual([1, 1]);
+    await end();
   });
 
   it('gives way when the update starts while the refresh is under way', async () => {
@@ -528,6 +542,29 @@ describe('a root read from the chain in the refresh queue', () => {
     queue.offerLearned(learned);
     queue.offer(byEvent(3), 30_000);
     expect(queue.snapshot()).toMatchObject([{ merkleRoot: rootHexOf(3), nextAttemptAt: 31_000 }]);
+  });
+
+  const missed = { outcome: 'retry', retryReason: 'no-current-copy' } as const;
+  it.each([90_000, 300_000, 36_000_000])('an update %i ms after the last miss of the one before is due at once, and no retry comes later than the usual one', (later) => {
+    for (const [outcome, usual] of [[missed, [60_000, 120_000, 240_000]], [{ outcome: 'retry', retryReason: 'failed' } as const, [60_000, 120_000, 240_000]]] as const) {
+      const clock = { now: 1_000 };
+      const queue = new VmRefreshQueue({ maxEntries: 4, baseBackoffMs: 60_000, maxBackoffMs: 600_000, maxAgeMs: 86_400_000, ...VM_REFRESH_TIMES, now: () => clock.now });
+      queue.offer(byEvent(2));
+      const early = [20_000, 30_000, 60_000].map((delay) => {
+        const waits = queue.settle(byEvent(2), missed)! - clock.now;
+        clock.now += delay;
+        return waits;
+      });
+      clock.now += later - 60_000;
+      queue.offer({ ...byEvent(3), blockNumber: 100 });
+      expect(queue.due(CG, 1)).toMatchObject([{ merkleRoot: rootHexOf(3) }]);
+      for (const longest of usual) {
+        const next = queue.settle({ ...byEvent(3), blockNumber: 100 }, outcome)!;
+        expect(next - clock.now).toBeLessThanOrEqual(longest);
+        clock.now = next;
+      }
+      expect(early).toEqual([20_000, 30_000, 60_000]);
+    }
   });
 
   it('is refused by a full queue, and the memory of roots is bounded and gives each root once', () => {
