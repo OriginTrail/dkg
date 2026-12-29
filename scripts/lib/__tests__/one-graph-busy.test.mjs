@@ -726,8 +726,8 @@ test('the curator promotes one report after another from the subscribe on: one b
   };
   const first = { n: 1, deliveredAfterMs: 600, answerAfterMs: 1500 };
   const [both, alone] = await Promise.all([run([first, { n: 2, deliveredAfterMs: 2000, answerAfterMs: 400 }]), run([first])]);
-  // One every 3 s, counted from the subscribe. Counted from the first answer, the second would be due after 4.5 s.
-  assert.ok(both.requested[0] < 1000 && both.requested[1] >= 3000 && both.requested[1] < 4500, String(both.requested));
+  // One every 3 s, counted from the subscribe; a timer can come a millisecond early. Counted from the first answer, the second would be due after 4.5 s.
+  assert.ok(both.requested[0] < 1000 && both.requested[1] > 2900 && both.requested[1] < 4400, String(both.requested));
   assert.deepEqual(both.failed, [], both.atEdgeB.join('\n'));
   assert.equal(both.atEdgeB.filter(line => /^\[PASS\] .*"earlier \(1\)" .*, before the transfer began; another promotion met the transfer /.test(line)).length, 2, both.atEdgeB.join('\n'));
   assert.equal(both.atEdgeB.filter(line => /^\[PASS\] .*"earlier \(2\)" .*, after contending with the transfer for the general slot$/.test(line)).length, 2, both.atEdgeB.join('\n'));
