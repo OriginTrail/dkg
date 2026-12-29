@@ -309,22 +309,59 @@ export function prepareSparqlQuery(prepared: ValidPreparedSparql): PreparedSparq
   };
 }
 
-/** Read one SELECT's own boundaries and output names, excluding projection inputs. */
-export function readSelectProjection(scope: PreparedSparqlQuery, entry: SolutionSelect) {
+/** Build from the leaves so SELECT * sees only each child's outputs.
+ * FILTER/EXISTS, MINUS and BIND inputs do not introduce variables. */
+export function readSelectProjection(scope: PreparedSparqlQuery, entry: SolutionSelect,
+  children: ReadonlyMap<number, readonly SparqlQueryVariable[]>) {
   const { prepared, structure } = scope;
   const { tokens } = prepared;
-  const { index, start, end, wildcard } = entry;
+  const { index, start, end, wildcard, values } = entry;
   const { where } = readSparqlQueryBoundaries(prepared, structure, {
     operationTokenIndex: index, endTokenIndex: end,
   });
   if (!where) return;
-  const names = wildcard
-    ? variablesInRange(prepared, where.openingTokenIndex, end).map(variable => variable.source)
-    : tokens.slice(start, where.openingTokenIndex).flatMap((t, offset) => {
-      if (t.kind !== 'variable') return [];
-      const i = start + offset;
-      return structure.parentheses.depthBefore[i] === structure.parentheses.depthBefore[index]
-        || isSparqlKeyword(tokens, i - 1, 'AS') ? [t.raw] : [];
-    });
-  return { where, names };
+  const names = new Map<string, SparqlQueryVariable>();
+  const add = (i: number) => {
+    const token = tokens[i];
+    if (token?.kind !== 'variable') return;
+    const logicalName = token.logicalValue.slice(1);
+    names.set(logicalName, { source: token.raw, logicalName });
+  };
+  if (!wildcard) {
+    for (let i = start; i < where.openingTokenIndex; i++) {
+      if (structure.parentheses.depthBefore[i] === structure.parentheses.depthBefore[index]
+        || isSparqlKeyword(tokens, i - 1, 'AS')) add(i);
+    }
+  } else {
+    const nested = new Map(entry.children.map(child => [child.index, child]));
+    for (let i = where.openingTokenIndex + 1; i < where.closingTokenIndex; i++) {
+      const child = nested.get(i);
+      if (child) {
+        for (const output of children.get(i) ?? []) names.set(output.logicalName, output);
+        i = child.end;
+        continue;
+      }
+      const token = tokens[i]!;
+      if (token.kind === 'symbol' && token.logicalValue === '{'
+        && (isSparqlKeyword(tokens, i - 1, 'EXISTS') || isSparqlKeyword(tokens, i - 1, 'MINUS'))) {
+        const close = structure.braces.matchingTokenIndexes[i]!;
+        if (close > i) i = close;
+        continue;
+      }
+      if (isSparqlKeyword(tokens, i, 'FILTER') || isSparqlKeyword(tokens, i, 'BIND')) {
+        // FILTER accepts either (expression), a function call, or [NOT] EXISTS.
+        const next = tokens[i + 1];
+        const open = next?.kind === 'symbol' && next.logicalValue === '(' ? i + 1 : i + 2;
+        const close = structure.parentheses.matchingTokenIndexes[open] ?? -1;
+        if (close > open) {
+          if (isSparqlKeyword(tokens, i, 'BIND') && isSparqlKeyword(tokens, close - 2, 'AS')) add(close - 1);
+          i = close;
+        }
+        continue;
+      }
+      add(i);
+    }
+    if (values !== undefined) for (let i = values + 1; i < end; i++) add(i);
+  }
+  return { where, outputs: [...names.values()] };
 }

@@ -153,6 +153,26 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await page('LIMIT 1 OFFSET 1')).toEqual([{ s: 'urn:item:f' }]);
   });
 
+  it('deduplicates different subjects with equal projections inside a nested page', async () => {
+    const text = `SELECT ?name WHERE { {
+      SELECT ?name WHERE { ?s <${NAME}> ?name } ORDER BY ?name LIMIT 1 OFFSET 1
+    } }`;
+    expect(await rows(text, { contextGraphId: PROJECTED })).toEqual([{ name: 'shared' }]);
+  });
+
+  it('allows an outer BIND to reuse variables hidden by EXISTS or a child projection', async () => {
+    for (const pattern of [
+      `?s <${NAME}> ?name FILTER EXISTS { ?s <${KIND}> ?tag }`,
+      `{ SELECT ?s ?name WHERE { ?s <${NAME}> ?name ; <${KIND}> ?tag } }`,
+    ]) {
+      const text = `SELECT ?s ?tag WHERE {
+        { SELECT * WHERE { ${pattern} } }
+        BIND("outer" AS ?tag)
+      } ORDER BY ?s LIMIT 1`;
+      expect(await rows(text)).toEqual([{ s: 'urn:item:a', tag: 'outer' }]);
+    }
+  });
+
   it('keeps sibling SELECT joins local when sorting and slicing their combined answers', async () => {
     const siblings = `SELECT ?a ?c WHERE {
       { SELECT ?a ?b WHERE { ?a <${NEXT}> ?b } }

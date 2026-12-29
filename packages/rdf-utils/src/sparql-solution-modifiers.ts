@@ -23,7 +23,6 @@ export interface SolutionSelect {
   readonly start: number;
   readonly distinct: boolean;
   readonly wildcard: boolean;
-  readonly parentIndex?: number;
   readonly children: SolutionSelect[];
   sliced: boolean;
   values?: number;
@@ -32,36 +31,40 @@ export interface SolutionSelect {
 /** One lexical pass assigns each modifier to its own SELECT. Token
  * coordinates stay in the original source, including for nested pages. */
 export function solutionProjectionPlan({ prepared, structure }: PreparedSparqlQuery) {
-  const owners = new Map<number, number>();
-  const selects = new Map<number, SolutionSelect>();
+  const roots: SolutionSelect[] = [];
+  const insertDistinct: SolutionSelect[] = [];
   const parents: SolutionSelect[] = [];
   let modified = false;
   for (const [index, token] of prepared.tokens.entries()) {
     const depth = structure.braces.depthBefore[index]!;
-    if (token.kind === 'symbol' && token.logicalValue === '{') owners.delete(depth + 1);
+    while (parents.length && parents.at(-1)!.end <= index) parents.pop();
     if (token.kind === 'word' && token.upper === 'SELECT' && !isSparqlWordPayload(prepared.tokens, index)) {
       const end = depth ? structure.braces.matchingTokenIndexes[index - 1] : prepared.tokens.length;
       if (end !== undefined && end > index) {
-        owners.set(depth, index);
         const distinct = isSparqlKeyword(prepared.tokens, index + 1, 'DISTINCT');
         const start = index + (distinct || isSparqlKeyword(prepared.tokens, index + 1, 'REDUCED') ? 2 : 1);
         const first = prepared.tokens[start];
         const wildcard = first?.kind === 'symbol' && first.logicalValue === '*';
-        while (parents.length && parents.at(-1)!.end <= index) parents.pop();
-        const entry: SolutionSelect = { index, end, sliced: false, start, distinct, wildcard, parentIndex: parents.at(-1)?.index, children: [] };
-        parents.at(-1)?.children.push(entry);
+        const entry: SolutionSelect = { index, end, sliced: false, start, distinct, wildcard, children: [] };
+        (parents.at(-1)?.children ?? roots).push(entry);
         parents.push(entry);
-        selects.set(index, entry);
+        if (!distinct && depth === 0) insertDistinct.push(entry);
       }
     }
-    const owner = owners.get(depth);
-    if (owner !== undefined && isSparqlKeyword(prepared.tokens, index, 'VALUES')) selects.get(owner)!.values = index;
+    const owner = parents.at(-1);
+    const ownClause = owner && structure.braces.depthBefore[owner.index] === depth;
+    if (ownClause && isSparqlKeyword(prepared.tokens, index, 'VALUES')) owner.values = index;
     const modifier = solutionModifierAt(prepared, index);
     if (!modifier) continue;
     modified = true;
-    if (owner !== undefined && modifier !== 'ORDER BY') selects.get(owner)!.sliced = true;
+    if (ownClause && modifier !== 'ORDER BY' && !owner.sliced) {
+      owner.sliced = true;
+      if (!owner.distinct && depth > 0) insertDistinct.push(owner);
+    }
   }
-  return { modified, selects };
+  // A child's LIMIT can precede its parent's. Insert from the right.
+  insertDistinct.sort((a, b) => b.index - a.index);
+  return { modified, roots, insertDistinct };
 }
 
 /** Syntax facts only; request ceilings and complete/page policy belong to callers. */
