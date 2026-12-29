@@ -136,6 +136,27 @@ describe('async-lift primary request/job persistence', () => {
     },
   );
 
+  it('declares the whole change of an update that names the record it replaces', async () => {
+    const { inner, publisher } = fixture();
+    const jobId = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
+    await publisher.claimNext('wallet-1');
+    await publisher.update(jobId, 'validated', { validation: KA_VM_VALIDATION });
+    const job = (await publisher.getStatus(jobId))!;
+    const { jobRef, jobQuads } = serializeJobRecord(job, DEFAULT_CONTROL_GRAPH_URI);
+    const before = await graphRows(inner, DEFAULT_CONTROL_GRAPH_URI);
+    const update = vi.spyOn(inner, 'update');
+
+    await persistLiftJobRecord(inner, DEFAULT_CONTROL_GRAPH_URI, job, 'validated');
+
+    // A store in front that keeps something by content would otherwise have to forget all of it.
+    expect(update).toHaveBeenCalledExactlyOnceWith(expect.any(String), {
+      ...controlStoreOptions('publisher', 'publisher.asyncLift.writeJob'),
+      touchedGraphs: [DEFAULT_CONTROL_GRAPH_URI], writtenGraphs: [DEFAULT_CONTROL_GRAPH_URI],
+      change: { removals: [{ graph: DEFAULT_CONTROL_GRAPH_URI, subject: jobRef }], quads: jobQuads },
+    });
+    expect(await graphRows(inner, DEFAULT_CONTROL_GRAPH_URI)).toEqual(before);
+  });
+
   it.each(['missing', 'partial'] as const)(
     'repairs %s request rows while retaining extra request rows and unrelated RDF',
     async (damage) => {

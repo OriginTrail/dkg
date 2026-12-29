@@ -27,7 +27,6 @@ import {
   type TripleStoreAsyncLiftPublisher,
 } from '../src/index.js';
 import { isKnowledgeAssetPublishPreconditionFailure, mapExecutionFailure } from '../src/async-lift-execution-failure.js';
-import { CONTROL_STATUS } from '../src/async-lift-control-plane.js';
 import { isHeldForChainProof } from '../src/async-lift-retry-disposition.js';
 import {
   TX_HASH,
@@ -37,6 +36,7 @@ import {
   expectFailed,
 } from './_helpers/async-lift-2270-harness.js';
 import { KA_VM_VALIDATION, kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
+import { interceptJobWrites } from './_helpers/lift-job-writes.js';
 import { RETRY_LANE, adapterRewrap, createStoreRejectionFixtures, legacyAdapterRewrap, schedulerBusy } from './_helpers/store-rejection-2940.js';
 import {
   KEYED_RPC_URL,
@@ -261,10 +261,10 @@ const MAPPING_ROWS: readonly MappingRow[] = [
     () => adapterRewrap(indeterminateStoreTimeout()), to('broadcast', 'rpc_unavailable'), MAYBE_SENT),
   row('a failed write-ahead whose record is still at broadcast -> legacy (the rollback failed)', 'broadcast', 'broadcast',
     () => adapterRewrap(indeterminateStoreTimeout()), to('broadcast', 'rpc_unavailable'), PROVEN),
-  row('a failed write-ahead whose record could not be taken back -> legacy, although it reads validated', 'validated', 'broadcast',
+  row('a failed write-ahead with a write that may still land -> legacy, although it reads validated', 'validated', 'broadcast',
     () => adapterRewrap(indeterminateStoreTimeout()), to('broadcast', 'rpc_unavailable'), { neverDispatched: true, mayStillLand: true }),
-  row('taking the record back provably never started: nothing can land late, so the store lane keeps it', 'validated', 'broadcast',
-    () => adapterRewrap(schedulerBusy()), preSend, { neverDispatched: true, mayStillLand: true }),
+  row('a write that may still land counts, whatever the reported error says', 'validated', 'broadcast',
+    () => adapterRewrap(schedulerBusy()), to('broadcast', 'tx_submit_timeout', { timeout: true }), { neverDispatched: true, mayStillLand: true }),
   row('a write-ahead that failed because the claim was lost -> legacy, never scheduled again', 'validated', 'broadcast',
     () => adapterRewrap(new StaleLiftJobClaimError('job-1', 'claim token was superseded')), to('broadcast', 'rpc_unavailable'), PROVEN),
   row('a wrapper that dropped its cause does not qualify', 'validated', 'broadcast',
@@ -510,19 +510,18 @@ describe('catalog proof availability at the real queued execution boundary', () 
   it('does not let a typed unavailable proof bypass a failed write-ahead rollback', async () => {
     const h = createAsyncLift2270Harness();
     const { stage } = createStoreRejectionFixtures(h);
-    const write = h.store.replaceSubjectAndInsert.bind(h.store);
     let armed = false;
     let rejectedRollback = false;
     let attempts = 0;
     h.store.flush = async () => { armed = true; throw schedulerBusy(); };
-    h.store.replaceSubjectAndInsert = async (...args) => {
+    interceptJobWrites(h.store, async (status, write) => {
       if (armed && !rejectedRollback) {
-        expect(args[2].find((quad) => quad.predicate === CONTROL_STATUS)?.object).toBe('"validated"');
+        expect(status).toBe('validated');
         rejectedRollback = true;
         throw schedulerBusy();
       }
-      return await write(...args);
-    };
+      await write();
+    });
     const publisher = h.createPublisher({
       ...RETRY_LANE,
       knowledgeAssetVmPublishHandler: {

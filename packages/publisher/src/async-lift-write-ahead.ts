@@ -1,37 +1,29 @@
-import { findTripleStoreCapability, readGraphCapabilitiesOf, type ReadGraphCapableAdapter, type TripleStore } from '@origintrail-official/dkg-storage';
-import { StaleLiftJobClaimError, type ExecutionFailureEvidence } from './async-lift-publisher-types.js';
+import type { TripleStore } from '@origintrail-official/dkg-storage';
+import type { ExecutionFailureEvidence } from './async-lift-execution-evidence.js';
+import { StaleLiftJobClaimError } from './async-lift-publisher-types.js';
 import type { PreBroadcastRecord } from './publisher.js';
+import { canFenceLiftJobRecord } from './job-record-atomic-write.js';
 import { isDefinitivePreAcceptanceSendFailure } from './async-lift-pre-acceptance.js';
 import { isStoreOperationProvenNotStarted } from './promote-replay-safety.js';
 
 type BeforeBroadcast = (record: PreBroadcastRecord) => Promise<void>;
 
-/** A record could not be made durable, and a write of this step, which failed with `cause`, may still land. */
-export class WriteAheadUnsettledError extends Error {
-  constructor(cause: unknown) {
-    super('A write for a transaction that was not sent may still land', { cause });
-    this.name = 'WriteAheadUnsettledError';
-  }
-}
+/** The record of a transaction could not be made durable, so the transaction is not sent. */
+export interface WriteAheadFailure { readonly error: unknown; readonly mayStillLand: boolean }
 
 /**
- * Can a write that failed with `error` still land after a later write was answered? Not if it never started, and
- * not in a store that applies updates one at a time, in the order they came (`serialUpdates`). A store that runs
- * them side by side can finish the older one last.
- *
- * This trusts the order of arrival, as the read graphs do. One later write can still overtake at the store's
- * door, so they wait for two in a row. A next attempt here also has at least two before it: the job's return to
- * the queue and its new claim. A request held up even longer on its way is not covered.
+ * What the failed writes of one write-ahead leave behind: the record's own error first, then that of the write
+ * that takes it back. A write that started can still land over a later record, unless the store checks which
+ * record it replaces. The error of such a write is reported before one that says nothing was started.
  */
-export function mayLandAfterLaterWrites(store: TripleStore, error: unknown): boolean {
-  const adapter = findTripleStoreCapability(store, (candidate): candidate is ReadGraphCapableAdapter =>
-    readGraphCapabilitiesOf(candidate) !== undefined);
-  return adapter?.readGraphCapabilities.serialUpdates !== true && !isStoreOperationProvenNotStarted(error);
+export function writeAheadFailureOf(store: TripleStore, errors: readonly unknown[]): WriteAheadFailure {
+  const open = canFenceLiftJobRecord(store) ? [] : errors.filter(error => !isStoreOperationProvenNotStarted(error));
+  return { error: open[0] ?? errors[0], mayStillLand: open.length > 0 };
 }
 
 interface WriteAheadExecution<T> {
-  /** Rejects with a {@link WriteAheadUnsettledError} when one of its writes may still land. */
-  readonly recordBeforeSend: (record: PreBroadcastRecord) => Promise<void>;
+  /** Resolves with nothing once the record is durable. */
+  readonly recordBeforeSend: (record: PreBroadcastRecord) => Promise<WriteAheadFailure | undefined>;
   readonly execute: (onBeforeBroadcast: BeforeBroadcast) => Promise<T>;
 }
 type PublishExecutionResult<T> =
@@ -43,7 +35,7 @@ type PublishExecutionResult<T> =
  * must await this hook before sending. Retain even a rejected promise: repeated
  * hook calls cannot send after a failed write-ahead or pass an in-flight flush.
  * No state is exposed until execution returns, and claim loss remains control flow.
- * An unsettled write becomes evidence here: the adapter and the classifiers see the store's own error.
+ * A returned failure becomes evidence here: the adapter and the classifiers see the store's own error.
  */
 export async function executePublishWithWriteAhead<T>(input: WriteAheadExecution<T>): Promise<PublishExecutionResult<T>> {
   let recordedDurable = false;
@@ -51,12 +43,12 @@ export async function executePublishWithWriteAhead<T>(input: WriteAheadExecution
   let writeAhead: Promise<void> | undefined;
   const onBeforeBroadcast: BeforeBroadcast = record => writeAhead ??= Promise.resolve().then(
     () => input.recordBeforeSend(record),
-  ).then(() => {
+  ).then(failure => {
+    if (failure) {
+      mayStillLand = failure.mayStillLand;
+      throw failure.error;
+    }
     recordedDurable = true;
-  }, (error: unknown) => {
-    if (!(error instanceof WriteAheadUnsettledError)) throw error;
-    mayStillLand = true;
-    throw error.cause;
   });
   try {
     return { kind: 'succeeded', value: await input.execute(onBeforeBroadcast) };

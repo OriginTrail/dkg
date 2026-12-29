@@ -10,7 +10,8 @@ import {
 } from '@origintrail-official/dkg-chain';
 import { PCA_FUNDING_UNKNOWN_CODE, RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE } from '@origintrail-official/dkg-core';
 import { isRpcPreconditionError } from './ack-errors.js';
-import { StaleLiftJobClaimError, type ExecutionFailureEvidence } from './async-lift-publisher-types.js';
+import type { ExecutionFailureEvidence } from './async-lift-execution-evidence.js';
+import { StaleLiftJobClaimError } from './async-lift-publisher-types.js';
 import type { PersistedFailedJob } from './async-lift-publisher-utils.js';
 import { isPermanentAuthorCapabilityFailure, decidePublishExceptionFailure, readPublishErrorFacts } from './async-lift-publish-result.js';
 import {
@@ -42,15 +43,11 @@ function isProvenStoreRejection(error: unknown): boolean {
  * the store, but no publication was sent. The proof is the position, so this counts only with both
  * conditions below (`validated_only`).
  *
- * Two failures are not included. If the hook failed because this worker lost its claim, the job belongs to
- * its next owner, and this worker must not schedule it again. And if one of its writes may still land, it
- * could replace or remove the hash of a transaction that the next attempt sent. The job would then look
- * unsent, or name a transaction that never was, and be sent again.
+ * One failure is not included. If the hook failed because this worker lost its claim, the job belongs to
+ * its next owner, and this worker must not schedule it again.
  */
-function isWriteAheadHookFailure(error: unknown, evidence: ExecutionFailureEvidence | undefined): boolean {
-  return isChainWriteAheadHookError(error)
-    && evidence?.mayStillLand !== true
-    && !(getChainWriteAheadHookCause(error) instanceof StaleLiftJobClaimError);
+function isWriteAheadHookFailure(error: unknown): boolean {
+  return isChainWriteAheadHookError(error) && !(getChainWriteAheadHookCause(error) instanceof StaleLiftJobClaimError);
 }
 
 /**
@@ -239,7 +236,8 @@ function classifyValidationFailure(error: unknown, evidence: ExecutionFailureEvi
 } {
   // A structured refusal may also carry typed dispatch evidence. Keep its code precedence
   // while retaining that evidence for origin selection (for example, a rejected write-ahead).
-  const dependency = isStoreReadTransportFailure(error)
+  // A write that may still land could replace or remove the hash that a next attempt sends, so no cause allows one.
+  const dependency = evidence?.mayStillLand ? undefined : isStoreReadTransportFailure(error)
     ? { code: 'workspace_unavailable', cause: 'store_read_transport', gate: 'pre_dispatch' } as const
     : isTransientRpcFailure(error)
       ? { code: 'workspace_unavailable', cause: 'rpc_transport', gate: 'pre_dispatch' } as const
@@ -249,7 +247,7 @@ function classifyValidationFailure(error: unknown, evidence: ExecutionFailureEvi
           ? { code: 'workspace_unavailable', cause: 'precondition', gate: 'validated_only' } as const
           : isCatalogFloorAuthorityUnavailable(error)
             ? { code: 'authority_unavailable', cause: 'precondition', gate: 'validated_only' } as const
-            : isRefusedForTakenNonce(error) || isWriteAheadHookFailure(error, evidence)
+            : isRefusedForTakenNonce(error) || isWriteAheadHookFailure(error)
               ? { code: 'workspace_unavailable', cause: 'precondition', gate: 'validated_only' } as const : undefined;
   const structured = classifyKnowledgeAssetVmPublishPreconditionCode(error);
   if (structured) return { code: structured, cause: 'precondition', gate: dependency?.gate };
@@ -304,7 +302,7 @@ export interface ExecutionFailureInput {
  * (`isRefusedForTakenNonce`): with the proof below it was the approval or the registration, never the
  * publication.
  * And for a write-ahead hook that failed, whatever the reason (`isWriteAheadHookFailure`): the adapter
- * sends nothing then. A lost claim and a record that could not be taken back are left out.
+ * sends nothing then. A lost claim and a write that may still land are left out.
  * All three conjuncts are required, and each is an independent barrier (the first two overlap in
  * practice — a recorded write-ahead leaves the record at 'broadcast' — which is exactly why neither
  * may stand in for the other):

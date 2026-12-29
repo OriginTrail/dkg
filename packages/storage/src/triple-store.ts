@@ -185,6 +185,11 @@ export interface UpdateOptions extends QueryOptions {
    * only the graphs whose existence changes, this names every graph written.
    */
   writtenGraphs?: readonly string[];
+  /**
+   * All that this UPDATE may remove (by graph and subject) and insert, if the caller can say. A store that keeps
+   * something by content then forgets only that. Without it, it has to forget everything.
+   */
+  change?: { readonly removals: readonly { readonly graph: string; readonly subject: string }[]; readonly quads: readonly Quad[] };
 }
 
 export interface TripleStore {
@@ -470,7 +475,7 @@ export async function tryUpdateWithTouchedGraphs(
   store: TripleStore,
   sparql: string,
   touchedGraphs: readonly string[],
-  options: QueryOptions & { readonly writtenGraphs: readonly string[] },
+  options: QueryOptions & Pick<UpdateOptions, 'change'> & { readonly writtenGraphs: readonly string[] },
 ): Promise<boolean> {
   const update = store.update;
   if (typeof update !== 'function') return false;

@@ -107,15 +107,15 @@ describe.each(STACKS)('publisher retention boundary oracle: %s stack', (stack) =
 });
 
 describe('the traces compared with the base SHA leave out only the calls the PR adds', () => {
-  it('drops the bulk clear\'s sibling and stored-key reads from the lane traces and nothing else, and those reads exist in the workload', async () => {
-    expect([...ADDED_LABELS]).toEqual(['publisher.asyncLift.clear.siblings', 'publisher.asyncLift.clear.keys']);
+  it('drops the bulk clear\'s sibling and stored-key reads and the read after a guarded write from the lane traces and nothing else, and those reads exist in the workload', async () => {
+    expect([...ADDED_LABELS]).toEqual(['publisher.asyncLift.clear.siblings', 'publisher.asyncLift.clear.keys', 'publisher.asyncLift.verifyJob']);
     const run = await runPublisherWorkload('atomic');
     const added = run.calls.filter((call) => ADDED_LABELS.has(call.source ?? ''));
     expect(added.length).toBeGreaterThan(0);
     const withoutAdded = run.calls.filter((call) => !ADDED_LABELS.has(call.source ?? ''));
     expect(laneTrace(run.calls)).toEqual(laneTrace(withoutAdded));
     expect(sourceTrace(run.calls)).toEqual(sourceTrace(withoutAdded));
-    expect(Object.keys(sourceTrace(run.calls)).some((key) => key.includes('clear.siblings') || key.includes('clear.keys'))).toBe(false);
+    expect(Object.keys(sourceTrace(run.calls)).some((key) => key.includes('clear.siblings') || key.includes('clear.keys') || key.includes('verifyJob'))).toBe(false);
     expect(new Set(added.map((call) => call.source))).toEqual(ADDED_LABELS);
     // and each of them is a control call that resolves to the caller's lane with the path off, like every tagged call
     for (const call of added) {

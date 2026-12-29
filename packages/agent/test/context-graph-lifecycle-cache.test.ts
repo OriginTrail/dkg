@@ -58,6 +58,19 @@ describe('publication lifecycle projection reuse', () => {
     expect(await raw.query(`ASK { GRAPH <${GRAPH}> { <${SUBJECT}> <${MARKER}> ?value } }`))
       .toEqual({ type: 'boolean', value: false });
   });
+
+  it('keeps the cached authority over an update that declares its whole change, and drops it over one that does not', async () => {
+    const { store, projection } = await stack();
+    const graph = 'urn:test:control-plane';
+    const subject = 'urn:test:job';
+    const update = `INSERT DATA { GRAPH <${graph}> { <${subject}> <urn:test:status> "broadcast" } }`;
+    const revision = projection.readContextGraphAuthorityFactsRevision(CG);
+    const change = { removals: [{ graph, subject }], quads: [{ graph, subject, predicate: 'urn:test:status', object: '"broadcast"' }] };
+    await store.update!(update, { writtenGraphs: [graph], change });
+    expect(projection.readContextGraphAuthorityFactsRevision(CG)).toBe(revision);
+    await store.update!(update, { writtenGraphs: [graph] });
+    expect(projection.readContextGraphAuthorityFactsRevision(CG)).not.toBe(revision);
+  });
   it('invalidates real roster and delegation removals even on a lifecycle-shaped subject', async () => {
     const { raw, store, projection } = await stack();
     await store.insert([{ graph: GRAPH, subject: SUBJECT,

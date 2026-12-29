@@ -1,5 +1,5 @@
 import { receiptHandoff } from './receipt-handoff.js';
-import { WriteAheadUnsettledError, mayLandAfterLaterWrites, executePublishWithWriteAhead, executeKnowledgeAssetVmPublishWithWriteAhead } from './async-lift-write-ahead.js';
+import { writeAheadFailureOf, executePublishWithWriteAhead, executeKnowledgeAssetVmPublishWithWriteAhead, type WriteAheadFailure } from './async-lift-write-ahead.js';
 import { prepareLiftJobFailure, type LiftJobFailureDecision } from './lift-job-failure-decision.js';
 import { atLiftValidationStage } from './lift-validation-error.js';
 import { createAsyncLiftClaimControl } from './async-lift-claim-gate.js';
@@ -116,7 +116,7 @@ import { recoveryBinding } from './chain-proof-binding.js';
 import type { TargetedLiftJobClearOptions, TerminalJobClearOutcome } from './terminal-job-clear.js';
 import type { LiftJobPage, LiftJobPageRequest } from './lift-job-page.js';
 import { isSafeJobId } from './job-id.js';
-import { persistLiftJobRecord } from './job-record-atomic-write.js';
+import { persistLiftJobRecord, type ReplacedLiftJobStatus } from './job-record-atomic-write.js';
 import {
   decidePublishExceptionFailure,
   mapPublishResultToLiftJobSuccess,
@@ -708,7 +708,7 @@ export class TripleStoreAsyncLiftPublisher
         nextClaimCandidate: async (section, now) => await this.readNextClaimCandidate(section, now),
         toClaimed: (current, walletId) =>
           this.buildTransitionJob(current, 'claimed', { claim: { walletId } }),
-        writeJob: async (section, job, kind) => await this.writeJob(section, job, kind),
+        writeJob: async (section, job, kind, over) => await this.writeJob(section, job, kind, over),
         deleteJob: async (jobId) => await this.deleteJob(jobId),
         assertJobMatchesStatus: (job) => this.assertJobMatchesStatus(job),
         resetInterruptedClaim: (job) => {
@@ -2913,7 +2913,7 @@ export class TripleStoreAsyncLiftPublisher
     this.graphEnsured = true;
   }
 
-  private async writeJob<T extends LiftJob>(section: JournalSection, job: T, kind: JournalKind): Promise<CommittedLiftJob<T>> {
+  private async writeJob<T extends LiftJob>(section: JournalSection, job: T, kind: JournalKind, over?: ReplacedLiftJobStatus): Promise<CommittedLiftJob<T>> {
     section.assertOpen();
     // Validate before the first store mutation. Public Partial<LiftJob> update calls can be forged
     // at runtime; a successful API call must never persist a row the restart decoder will reject.
@@ -2925,7 +2925,7 @@ export class TripleStoreAsyncLiftPublisher
     // Every proof-bearing write fences observations, including recovery and ambiguous commits.
     const finish = canonical.claim && classifyLiftJobOwnershipMode(canonical) === 'proof-bound'
       ? asyncAdmissionUsage.beginLiftWalletWrite(canonical.claim.walletId, this.now()) : undefined;
-    try { await this.persistJobRecord(canonical); } finally { finish?.(); }
+    try { await this.persistJobRecord(canonical, over); } finally { finish?.(); }
     const { status, jobId } = canonical;
     if (status !== 'broadcast' && status !== 'included') this.interruptedChecks.delete(jobId);
     if (canonical.inclusion) this.walletFunding.recordPayment(canonical.timestamps.broadcastAt, canonical.broadcast?.walletId);
@@ -2952,8 +2952,8 @@ export class TripleStoreAsyncLiftPublisher
    * Storage owns validation, literal externalization, graph index and changelog bookkeeping.
    * Broadcast fsync durability remains scoped to recordDurableBroadcastBeforeSend (#1851).
    */
-  private async persistJobRecord(job: LiftJob): Promise<void> {
-    await persistLiftJobRecord(this.store, this.graphUri, job);
+  private async persistJobRecord(job: LiftJob, over?: ReplacedLiftJobStatus): Promise<void> {
+    await persistLiftJobRecord(this.store, this.graphUri, job, over);
   }
 
   /**
@@ -3129,16 +3129,16 @@ export class TripleStoreAsyncLiftPublisher
     operationKind?: 'create' | 'update';
     merkleRoot?: LiftJobHex;
     publicByteSize?: number;
-  }): Promise<void> {
-    await session.preSend(async (current, scope, restoreValidated) => {
+  }): Promise<WriteAheadFailure | undefined> {
+    return await session.preSend(async (current, scope, restoreValidated) => {
       const jobId = session.claim.jobId;
-      if (current.status === 'broadcast') return;
+      if (current.status === 'broadcast') return undefined;
       if (current.status !== 'validated') {
         throw new Error(
           `Cannot record pre-send broadcast for job ${jobId} from status ${current.status}`,
         );
       }
-      await this.recordDurableBroadcastBeforeSend(current, scope, restoreValidated, {
+      return await this.recordDurableBroadcastBeforeSend(current, scope, restoreValidated, {
         txHash: params.txHash,
         walletId: session.claim.claim.walletId,
         nonce: params.nonce,
@@ -3166,38 +3166,34 @@ export class TripleStoreAsyncLiftPublisher
    * restoring it takes no fsync. The caller then fails the job from its
    * pre-broadcast state, off the chain-recovery track.
    *
-   * The restore can fail too, for example at the store's deadline, and may then
-   * still land later. So may the record itself, after the restore, in a store that
-   * runs updates side by side. `WriteAheadUnsettledError` tells the execution
-   * owner, so that the job is not repeated by itself.
+   * The restore can fail too, for example at the store's deadline. Both writes name
+   * the record they replace (`ReplacedLiftJobStatus`), so one that lands later changes
+   * nothing. A store that cannot check that may still apply it over a later record:
+   * the returned failure then says so, and the job is not repeated by itself.
    *
-   * The execution owner translates success or rollback into its no-send proof;
-   * this method stays a pure durability boundary and does not carry that state.
+   * The execution owner translates the result into its no-send proof; this method
+   * stays a pure durability boundary and does not carry that state.
    */
   private async recordDurableBroadcastBeforeSend(
     current: LiftJob,
     scope: LiftJobTransitionScope,
     restoreValidated: () => Promise<void>,
     broadcast: LiftJobBroadcastMetadata,
-  ): Promise<void> {
+  ): Promise<WriteAheadFailure | undefined> {
     try {
       const next = this.buildTransitionJob(current, 'broadcast', { broadcast });
       this.assertJobMatchesStatus(next);
       await scope.commit(next, 'broadcast');
       await this.store.flush?.();
+      return undefined;
     } catch (error) {
       // #1829 — 'rollback-noop': restoring the prior 'validated' job must NOT append a
       // duplicate journal entry (the original 'validated' entry already exists, and the
       // pre-flush 'broadcast' entry already recorded the attempt). The subsequent
       // failure transition emits the terminal entry.
-      try {
-        await restoreValidated();
-      } catch (rollbackError) {
-        // The record's own error counts first: that the store refused the restore says nothing about the record.
-        throw new WriteAheadUnsettledError(mayLandAfterLaterWrites(this.store, error) ? error : rollbackError);
-      }
-      if (mayLandAfterLaterWrites(this.store, error)) throw new WriteAheadUnsettledError(error);
-      throw error;
+      const failures = [error];
+      await restoreValidated().catch((rollbackError: unknown) => failures.push(rollbackError));
+      return writeAheadFailureOf(this.store, failures);
     }
   }
 
