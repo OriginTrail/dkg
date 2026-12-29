@@ -1,0 +1,93 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { sparqlEngineOf, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { linesFromNquads, registerTestSyncHandler } from './_helpers/sync-responder.js';
+import { openLaneStore } from './_helpers/lane-store.js';
+
+/*
+ * A graph that is too large to be kept for a session goes out in pages straight
+ * from the store. Each page says in its question where the one before has ended.
+ */
+const CG = 'page-ends';
+const graph = (number: number): string => `did:dkg:context-graph:${CG}/context/${number}`;
+const XSD = 'http://www.w3.org/2001/XMLSchema#';
+/** Every store sorts these in its own way. */
+const KINDS = [
+  '"1"', '"1"@en', `"1"^^<${XSD}integer>`, '"two\\nlines and a \\"quote\\""', '"Größe 🙂"',
+  `"2026-12-29"^^<${XSD}date>`, '"x"^^<urn:own-kind>', 'urn:value', 'https://example.org/?a=1&b=2',
+];
+/** Sorted by value, none of these has a place of its own. */
+const EQUAL = [
+  ['urn:number', [`"1"^^<${XSD}integer>`, `"1.0"^^<${XSD}decimal>`, `"1.0E0"^^<${XSD}double>`, `"1.0E0"^^<${XSD}float>`]],
+  ['urn:time', ['10:00:00Z', '11:00:00+01:00', '09:00:00-01:00'].map(time => `"2026-12-29T${time}"^^<${XSD}dateTime>`)],
+] as const;
+const rows = (number: number, subject: string, predicate: string, objects: readonly string[]): Quad[] =>
+  objects.map(object => ({ graph: graph(number), subject, predicate, object }));
+const entities = (number: number): Quad[] => Array.from({ length: 6 }, (_, i) => [
+  ...rows(number, `urn:entity:${i}`, 'urn:kinds', KINDS),
+  ...rows(number, `urn:entity:${i}`, 'urn:name', [`"entity ${i}"`]),
+  ...EQUAL.flatMap(([predicate, objects]) => rows(number, `urn:entity:${i}`, predicate, objects)),
+]).flat();
+/** More values than any of the pages below has rows. */
+const LIST = Array.from({ length: 40 }, (_, i) => `"value ${i}"`);
+
+let store: TripleStore;
+let close: () => Promise<unknown>;
+beforeEach(async () => { ({ store, close } = await openLaneStore()); });
+afterEach(async () => { vi.restoreAllMocks(); await close(); });
+
+/** A peer: gives the rows of a page that begins at a row. */
+function askAsPeer(limit: number): (offset: number) => Promise<string[]> {
+  const peer = registerTestSyncHandler(store, {
+    syncPageSize: limit,
+    snapshotBudget: { maxRows: 1_000, maxBytesEstimate: 10_000_000, maxSnapshotRows: 1, maxSnapshotBytesEstimate: 10_000_000 },
+  });
+  return async offset => linesFromNquads(await peer.invoke({
+    contextGraphId: CG, includeSharedMemory: false, phase: 'data', offset, limit, syncSessionId: `pages of ${limit}`,
+  }));
+}
+
+async function pull(limit: number): Promise<string[]> {
+  const page = askAsPeer(limit);
+  const got: string[] = [];
+  for (;;) {
+    const some = await page(got.length);
+    got.push(...some);
+    if (some.length < limit) return got;
+  }
+}
+
+describe('a peer that gets a large graph in pages', () => {
+  it.each([1, 2, 3, 4, 5, 7, 11, 25])('gets every row once, wherever a page of %i rows ends', async (limit) => {
+    const held = [...entities(1), ...rows(2, 'urn:list', 'urn:item', LIST), ...entities(3)];
+    await store.insert(held);
+    const all = await pull(500);
+    expect(new Set(all).size).toBe(held.length);
+    const query = vi.spyOn(store, 'query');
+    expect(await pull(limit)).toEqual(all);
+    const skipped = Math.max(...query.mock.calls.map(([sparql]) => Number(/OFFSET (\d+)/.exec(sparql)?.[1] ?? 0)));
+    // Blazegraph skips all rows of the graph before the page. The others skip
+    // only values of the property in which the page before has ended.
+    if (sparqlEngineOf(store) === 'blazegraph') expect(skipped).toBeGreaterThan(LIST.length);
+    else expect(skipped).toBeLessThan(LIST.length);
+  });
+
+  it('gets the same page again, and one that it asks for out of turn', async () => {
+    await store.insert([...entities(1), ...rows(2, 'urn:list', 'urn:item', LIST)]);
+    const all = await pull(500);
+    const page = askAsPeer(6);
+    for (const offset of [0, 6, 6, 12, 0, 6, 63, 69, 75, 30, 36]) {
+      expect(await page(offset)).toEqual(all.slice(offset, offset + 6));
+    }
+  });
+
+  it('gets rows about blank nodes', async () => {
+    const blank = Array.from({ length: 5 }, (_, i) => [
+      ...rows(1, `_:part${i}`, 'urn:kinds', KINDS.slice(0, 4)),
+      ...rows(1, `urn:entity:${i}`, 'urn:part', [0, 1, 2].map(n => `_:part${(i + n) % 5}`)),
+    ]).flat();
+    await store.insert(blank);
+    const all = await pull(500);
+    expect(new Set(all).size).toBe(blank.length);
+    for (const limit of [1, 2, 3, 5]) expect(await pull(limit)).toEqual(all);
+  });
+});

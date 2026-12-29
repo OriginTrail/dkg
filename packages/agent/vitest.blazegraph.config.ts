@@ -7,6 +7,7 @@ export default defineConfig({
       'test-live/**/*.blazegraph.test.ts',
       // These run on Oxigraph in the unit lane and here once more on Blazegraph.
       'test/large-asset-pages.test.ts',
+      'test/sync-responder-page-ends.test.ts',
       'test/context-graph-lifecycle-cache.test.ts',
       'test/storage-ack-copy-cleanup-writer.test.ts',
       'test/swm-expiry-in-use.test.ts',
