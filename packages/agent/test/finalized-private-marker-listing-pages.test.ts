@@ -5,6 +5,7 @@
  * whole table listed. These tests write, delete, abort, close and reopen between two pages of a
  * real store, and check what the supervisor makes of it.
  */
+import { renameSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
@@ -12,6 +13,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { Rfc64SwmCatalogProjectionOwnerV1 } from '../src/dkg-agent-rfc64-swm-catalog-projection-supervisor.js';
+import { createMainThreadTimeSlice } from '../src/main-thread-time-slice.js';
 import {
   createRfc64FinalizedPrivatePlacementRepairStoreV1,
   encodeRfc64FinalizedPrivatePlacementRepairV1,
@@ -23,7 +25,11 @@ import { admittedPlacement } from './support/admitted-placement.js';
 import { pinnedPrivatePlacementAuthorityV1 } from './support/finalized-placement-decision-fixture.js';
 import { BACKLOG_GRAPH, backlogV1, ctx, v1MarkerV1, type Marker } from './support/parked-private-backlog-fixture.js';
 
+// Every function stays real. One test takes the pauses between two rows away.
+vi.mock('../src/main-thread-time-slice.js', { spy: true });
+
 const PAGE_ROWS = 256;
+const LISTING_SQL = INVENTORY_V1_STATEMENT_SQL.listFinalizedPrivatePlacementRepairs.trim();
 /** Its graph and scope are those of every marker here. */
 const PINNED = v1MarkerV1(1);
 const PARKED: PrivatePlacementFailureStateV1 = Object.freeze({ kind: 'signer_mismatch', consecutiveFailures: 3,
@@ -72,7 +78,7 @@ function watchReads() {
   const all = StatementSync.prototype.all;
   vi.spyOn(StatementSync.prototype, 'all').mockImplementation(function (this: StatementSync, ...args: unknown[]) {
     const rows = Reflect.apply(all, this, args);
-    if (this.sourceSQL.includes('ORDER BY repair_digest')) {
+    if (this.sourceSQL.trim() === LISTING_SQL) {
       reads.push({ rows: rows.length, turn });
       setImmediate(() => { turn += 1; });
       waiting.get(reads.length)?.();
@@ -102,6 +108,20 @@ function watchReads() {
   };
 }
 
+/** Runs `read`, whose first row outlasts the statement budget: the store then reopens itself. `meanwhile` runs before that. */
+function slowly(read: () => unknown, meanwhile = (): void => {}): void {
+  let late = 0;
+  const now = performance.now.bind(performance);
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => now() + late);
+  const get = StatementSync.prototype.get;
+  const slow = vi.spyOn(StatementSync.prototype, 'get').mockImplementationOnce(function (this: StatementSync, ...args: unknown[]) {
+    late = 11_000;
+    meanwhile();
+    return Reflect.apply(get, this, args);
+  } as typeof get);
+  try { read(); } finally { slow.mockRestore(); clock.mockRestore(); }
+}
+
 describe('a listing of the durable markers in pages', () => {
   it.each([
     [0, [0]], [1, [1]], [255, [255]], [256, [256, 0]], [257, [256, 1]], [512, [256, 256, 0]], [700, [256, 256, 188]],
@@ -127,6 +147,19 @@ describe('a listing of the durable markers in pages', () => {
     expect(watch.reads.length).toBe(Math.floor(size / PAGE_ROWS) + 1);
     expect(Math.max(...watch.rowCounts())).toBe(PAGE_ROWS);
     expect(new Set(watch.reads.map(({ turn }) => turn)).size).toBe(watch.reads.length);
+  });
+
+  it('gives the event loop a turn between two pages, also when no row of a page gives one', async () => {
+    const { store } = await openedWith(markersV1(300));
+    const noPause = vi.fn(() => undefined);
+    vi.mocked(createMainThreadTimeSlice).mockReturnValue(noPause);
+    cleanups.push(() => vi.mocked(createMainThreadTimeSlice).mockReset());
+    const watch = watchReads();
+    watch.afterRead(1, () => { expect(watch.rowCounts()).toEqual([256]); });
+    expect(await store.listAsync(signal())).toHaveLength(300);
+    await watch.acted();
+    expect(watch.rowCounts()).toEqual([256, 44]);
+    expect(noPause).toHaveBeenCalledTimes(300);
   });
 
   it('lists one snapshot when it does not wait, whatever another connection commits between its pages', async () => {
@@ -215,18 +248,7 @@ describe('a listing of the durable markers in pages', () => {
     const watch = watchReads();
     const close = vi.spyOn(DatabaseSync.prototype, 'close');
     watch.afterRead(1, () => {
-      // One read of another caller outlasts the statement budget: the store reopens itself.
-      let late = 0;
-      const now = performance.now.bind(performance);
-      const clock = vi.spyOn(performance, 'now').mockImplementation(() => now() + late);
-      const get = StatementSync.prototype.get;
-      const slow = vi.spyOn(StatementSync.prototype, 'get').mockImplementationOnce(function (this: StatementSync, ...args: unknown[]) {
-        late = 11_000;
-        return Reflect.apply(get, this, args);
-      } as typeof get);
-      try {
-        expect(() => store.readFailure(markers[0]!)).toThrow(/latency budget/);
-      } finally { slow.mockRestore(); clock.mockRestore(); }
+      expect(() => slowly(() => store.readFailure(markers[0]!))).toThrow(/latency budget/);
       expect(watch.reads).toHaveLength(1);
       expect(close).toHaveBeenCalledOnce();
     });
@@ -234,6 +256,20 @@ describe('a listing of the durable markers in pages', () => {
     await watch.acted();
     expect(watch.rowCounts()).toEqual([256, 256, 188]);
     expect(listed.map(digestOf)).toEqual(markers.map(digestOf));
+  });
+
+  it('rejects when the store cannot reopen between two pages', async () => {
+    const markers = markersV1(700);
+    const { path, store } = await openedWith(markers);
+    const watch = watchReads();
+    watch.afterRead(1, () => {
+      const moveFile = () => renameSync(path, `${path}.away`);
+      expect(() => slowly(() => store.readFailure(markers[0]!), moveFile)).toThrow(/reopen failed/);
+      expect(watch.reads).toHaveLength(1);
+    });
+    await expect(store.listAsync(signal())).rejects.toThrow(/unavailable after failed verified reopen/);
+    await watch.acted();
+    expect(watch.rowCounts()).toEqual([256]);
   });
 });
 
