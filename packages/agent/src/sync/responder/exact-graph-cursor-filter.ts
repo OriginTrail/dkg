@@ -20,15 +20,28 @@ export interface ExactGraphPageCursor {
   oDigest: string;
   /** What the row takes at most in an answer of the store. */
   answerBytes: number;
-  /** How many rows of this subject and predicate have been sent, or undefined where that is not known. */
+  /** Of the value, see {@link firstLetters}. */
+  letters?: string;
+  /** How many rows of this subject, predicate and first letters have been sent, or undefined where that is not known. */
   seen?: number;
 }
 
 /** Of the text that the store has given for a value. The same store gives the same text again. */
 const valueDigest = (o: string): string => createHash('sha256').update(o).digest('base64');
 
+/**
+ * What a value begins with, as it stands between the quotes of a query. {@link ROW_ORDER} sorts the values of a property
+ * by their letters, so these name the place of a value. Long ones can begin alike. A blank node has no letters.
+ */
+export function firstLetters(o: string): string | undefined {
+  if (o.startsWith('_:')) return undefined;
+  const text = o.startsWith('"') ? o.slice(1) : formatTerm(o).slice(1, -1);
+  // An escape such as \n or \u00E9 counts as one letter.
+  return /^(?:\\U[0-9A-Fa-f]{8}|\\u[0-9A-Fa-f]{4}|\\.|[^"\\]){0,200}/u.exec(text)![0];
+}
+
 export const cursorAt = ({ g: graph, s, p, o }: SyncRow, graphOffset: number, seen?: number): ExactGraphPageCursor => ({
-  graph, graphOffset, s, p, oDigest: valueDigest(o), seen,
+  graph, graphOffset, s, p, oDigest: valueDigest(o), letters: firstLetters(o), seen,
   // Its texts as JSON, and the names and spaces that a store writes around them.
   answerBytes: Buffer.byteLength(JSON.stringify([s, p, o])) + 1_024,
 });
@@ -54,13 +67,12 @@ export function seeksFrom(store: TripleStore, cursor: ExactGraphPageCursor): boo
   return sparqlEngineOf(store) !== 'blazegraph' && canSeek(cursor);
 }
 
-/**
- * The rows from this subject and predicate on. The last value can't tell which values come
- * after it, because every store sorts numbers, dates and text in its own way.
- */
-function rowsFrom({ s, p }: ExactGraphPageCursor): string {
-  const subject = formatTerm(s);
-  return `(isIRI(?s) && STR(?s) > STR(${subject})) || (?s = ${subject} && STR(?p) >= STR(${formatTerm(p)}))`;
+/** The rows from this subject, predicate and first letters on. Blank nodes stand before all other values of a property. */
+function rowsFrom({ s, p, letters }: ExactGraphPageCursor): string {
+  const subject = formatTerm(s), predicate = formatTerm(p);
+  const values = letters === undefined ? '' : ` && STR(?o) >= "${letters}"`;
+  return `(isIRI(?s) && STR(?s) > STR(${subject}))
+              || (?s = ${subject} && (STR(?p) > STR(${predicate}) || (?p = ${predicate}${values})))`;
 }
 
 /** The graph in which rows came or went before the place that a session has reached. Its later pages seek at once. */
@@ -91,7 +103,7 @@ export async function readGraphRowsAfter(
           }`
       : `GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o }`;
     const skipped = seek ? last!.seen! : offset, before = last ? 1 : 0;
-    // sparql-scan-allow: R3 -- one exact graph of a counted size; after a cursor only the rows sent of its last subject and property are skipped, and LIMIT is the rest of the page and the row before it
+    // sparql-scan-allow: R3 -- one exact graph of a counted size; after a cursor only the rows sent that begin like its last value are skipped, and LIMIT is the rest of the page and the row before it
     const result = await store.query(`
         SELECT ?s ?p ?o WHERE {
           ${pattern}
@@ -112,7 +124,7 @@ export async function readGraphRowsAfter(
   const seeksAtOnce = last !== undefined && (seeksFrom(store, last) || (session.movedGraph === graph && canSeek(last)));
   if (!seeksAtOnce) rows = await read(false);
   if (!rows && last && canSeek(last)) {
-    // Rows before the subject and predicate of the last one may have come or gone: that moves no row after them.
+    // Rows before the last one may have come or gone: that moves no row after it.
     rows = await read(true);
     if (rows && !seeksAtOnce) session.movedGraph = graph;
   }
