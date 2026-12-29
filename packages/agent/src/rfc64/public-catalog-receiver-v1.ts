@@ -22,6 +22,7 @@ export { normalizeRfc64PublicCatalogReceiverReconcilerV1 } from './public-catalo
 
 import { isFinalizedChainAdmissionContention } from '@origintrail-official/dkg-chain';
 
+import { withCatalogExchange } from '../internal/catalog-exchange.js';
 import {
   Rfc64CatalogProviderFailureAggregateV1,
   type Rfc64CatalogProviderTerminalFailureV1,
@@ -1148,11 +1149,11 @@ export class Rfc64PublicCatalogReceiverV1 {
           recordProviderAttempt();
           return { kind: 'already-applied', announcement: provider.announcement };
         }
-        const result = await this.#reconciler.reconcileHead(
+        const result = await withCatalogExchange(() => this.#reconciler.reconcileHead(
           provider.peerId,
           provider.announcement,
           task.cancellation.signal,
-        );
+        ));
         if (task.cancellation.signal.aborted) return { kind: 'aborted' };
         recordProviderAttempt();
         if (result === 'not-found') {

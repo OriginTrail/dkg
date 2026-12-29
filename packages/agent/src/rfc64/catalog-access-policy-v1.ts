@@ -35,6 +35,7 @@ import {
   type NetworkIdV1,
 } from '@origintrail-official/dkg-core';
 
+import { isOwnMembershipKnownInExchange, noteOwnMembershipInExchange } from '../internal/catalog-exchange.js';
 import { classifyRfc64PolicyCellV1 } from './policy-cell-v1.js';
 
 export type Rfc64CatalogAccessOperationV1 =
@@ -435,24 +436,31 @@ export class Rfc64CatalogAccessPolicyRegistryV1 {
     const scopedGeneration = scopedGenerations?.get(scopeKey);
     if (scopedGeneration !== undefined && scopedGeneration !== held) return null;
 
-    const [localAgentAddress, remoteAgentAddress] = await Promise.all([
-      this.#resolveLocalMemberAddress(
-        boundary.contextGraphId,
-        scopedGeneration === held ? localAuthorizationScope(held) : undefined,
-      ),
-      this.#resolveRemoteMemberAddress(
-        boundary.remotePeerId,
-        boundary.contextGraphId,
-      ),
-    ]);
-    if (localAgentAddress === null || remoteAgentAddress === null) return null;
+    // The peer first: this node knows without the chain who it is, and a peer
+    // that is no member is refused anyway. Which of its own agents is a member
+    // the node reads from the chain, once for the transfers of one exchange.
+    const remoteAgentAddress = await this.#resolveRemoteMemberAddress(
+      boundary.remotePeerId,
+      boundary.contextGraphId,
+    );
+    const remoteMember = remoteAgentAddress === null
+      ? undefined
+      : held.members.get(remoteAgentAddress);
+    if (remoteMember === undefined) return null;
+    const ownMembershipKnown = scopedGeneration === held || isOwnMembershipKnownInExchange(held);
+    const askedAt = performance.now();
+    const localAgentAddress = await this.#resolveLocalMemberAddress(
+      boundary.contextGraphId,
+      ownMembershipKnown ? localAuthorizationScope(held) : undefined,
+    );
+    if (localAgentAddress === null) return null;
     // A future verified transition path may replace the held snapshot while
     // either authenticated identity binding is being resolved. Never authorize
     // against a snapshot that stopped being current during those awaits.
     if (this.#byKey.get(key) !== held) return null;
     const localMember = held.members.get(localAgentAddress);
-    const remoteMember = held.members.get(remoteAgentAddress);
-    if (localMember === undefined || remoteMember === undefined) return null;
+    if (localMember === undefined) return null;
+    if (!ownMembershipKnown) noteOwnMembershipInExchange(held, askedAt);
 
     const servingMember = servingSide(boundary.operation) === 'local'
       ? localMember
