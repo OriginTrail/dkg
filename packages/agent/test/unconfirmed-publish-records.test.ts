@@ -2,6 +2,7 @@
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { expect, it, vi } from 'vitest';
 import { forgetRecord, keepAnew, keepTransaction, keepTransactionInMemory, readAllRecords, readRecords, type UnconfirmedPublish } from '../src/late-publish-store.js';
+import { openLaneStore } from './_helpers/lane-store.js';
 
 const kaUal = 'did:dkg:mock:31337/0x1111111111111111111111111111111111111111/1';
 const sent = (txHash: string, signedAtMs: number) => ({ txHash, signedAtMs, request: { kaUal, name: 'asset' } }) as UnconfirmedPublish;
@@ -125,5 +126,39 @@ it('forgets one that the store has never taken', async () => {
   await expect(keepAnew(store, record)).rejects.toThrow('the disk is full');
   await forgetRecord(store, record);
   expect(await readAllRecords(store)).toEqual([]);
+  await store.close();
+});
+
+it('forgets one signing alone, of each kind that has the same hash', async () => {
+  const { store, close } = await openLaneStore();
+  try {
+    const signed = [
+      sent('0xaa', 3),
+      { ...sent('0xaa', 2), request: { kaUal } } as UnconfirmedPublish,
+      { ...sent('0xaa', 1), request: { kaUal, name: 'asset "é"', recordedFromChain: true } } as UnconfirmedPublish,
+    ];
+    for (const record of signed) await keepTransaction(store, record);
+    expect(await readRecords(store, kaUal)).toEqual(signed);
+    for (const [index, record] of signed.entries()) {
+      await forgetRecord(store, record);
+      expect(await readRecords(store, kaUal)).toEqual(signed.slice(index + 1));
+    }
+    expect(await store.countQuads('urn:dkg:local:unconfirmed-publishes')).toBe(0);
+  } finally {
+    await close();
+  }
+});
+
+it('does not store one again that is forgotten while another is stored', async () => {
+  const store = new OxigraphStore();
+  const [first, second] = [sent('0xaa', 2), sent('0xbb', 1)];
+  const insert = store.insert.bind(store);
+  const inserts = vi.spyOn(store, 'insert').mockRejectedValue(new Error('the disk is full'));
+  for (const record of [first, second]) await expect(keepAnew(store, record)).rejects.toThrow('the disk is full');
+  inserts.mockImplementation(insert).mockImplementationOnce(async (...args) => {
+    await forgetRecord(store, second);
+    return insert(...args);
+  });
+  expect(await readAllRecords(store)).toEqual([first]);
   await store.close();
 });

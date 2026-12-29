@@ -134,7 +134,8 @@ export async function readRecords(store: Store, kaUal?: string): Promise<Unconfi
 
 /** The same for all assets, after another try to store what {@link keepAnew} could not. */
 export async function readAllRecords(store: Store): Promise<UnconfirmedPublish[]> {
-  for (const { record, isOwed } of [...inMemory.get(store)?.values() ?? []]) {
+  // Not a copy of the list: one that is forgotten while another is stored does not come back.
+  for (const { record, isOwed } of inMemory.get(store)?.values() ?? []) {
     if (isOwed) await keepTransaction(store, record).catch(() => undefined);
   }
   return readRecords(store);
