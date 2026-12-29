@@ -372,6 +372,8 @@ implements Rfc64CatalogRefreshableWorkloadOwnerV1 {
   #passOwner: CoalescingRecurringTask | null = null;
   #passActivityRevision = 0;
   #pass = 0;
+  /** Intervals since all graphs were looked at. Events in between are no step of that pace. */
+  #intervals = 0;
   #fullPassRequested = false;
   #timer: ReturnType<typeof setInterval> | null = null;
   #started = false;
@@ -437,9 +439,10 @@ implements Rfc64CatalogRefreshableWorkloadOwnerV1 {
     if (this.#started) return;
     this.#started = true;
     this.#pass = 0;
+    this.#intervals = 0;
     this.#passOwner = this.#createPassOwner();
     this.#timer = this.#scheduler.setInterval(
-      this.trigger,
+      () => { this.#intervals += 1; this.trigger(); },
       RFC64_CATALOG_AUTHORITY_REFRESH_POLICY_V1.intervalMs,
     );
     this.trigger();
@@ -512,8 +515,9 @@ implements Rfc64CatalogRefreshableWorkloadOwnerV1 {
       this.#pass += 1;
       const pass = this.#pass;
       initial = pass === 1;
-      safety = !initial && (pass - 1)
-        % RFC64_CATALOG_AUTHORITY_REFRESH_POLICY_V1.safetyRevalidationIntervalCount === 0;
+      safety = !initial && this.#intervals
+        >= RFC64_CATALOG_AUTHORITY_REFRESH_POLICY_V1.safetyRevalidationIntervalCount;
+      if (initial || safety) this.#intervals = 0;
     }
     let revisions: Rfc64CatalogAuthorityRevisionReadV1 = new Map();
     let ordinaryFailureFallbackContextGraphIds: ReadonlySet<string> | undefined;
