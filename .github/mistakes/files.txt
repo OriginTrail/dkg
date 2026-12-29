@@ -1,0 +1,2 @@
+packages/agent test/vm-recovery-new-assets.test.ts
+packages/agent test/vm-recovery-missing-assets.test.ts
