@@ -408,6 +408,35 @@ describe('what is stored of a user who leaves a graph that they asked to join, o
     expect(await restarted.decideRequesterJoinRequest(graph, address, requestGeneration, 'approved', 'curator')).toMatchObject({ kind: 'approved' });
   }, 60_000);
 
+  it('does not take an answer of the store that it cannot read for a graph that they never left', async () => {
+    const chain = sharedChain();
+    const saved = savedRows();
+    let member = await startNode('Member', chain, saved);
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    await member.agent.leaveContextGraph(graph);
+    const store = Reflect.get(member.agent, 'store') as TripleStore;
+    const query = store.query.bind(store);
+    const unreadable = vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => (
+      sparql.includes(REQUESTER_JOIN_STATE_LAST_CLEAR) ? { type: 'boolean', value: true } : query(sparql, options)));
+    const reason = 'what the user did last with their context graphs could not be read';
+    const asks = () => member.agent.userAsksForGraph(graph, member.address).keep();
+    expect(await asks()).toBe(reason);
+    await expect(member.agent.readGraphWish(graph)).rejects.toThrow(reason);
+    await expect(member.agent.clearContextGraphSubscriptions()).rejects.toThrow(reason);
+    unreadable.mockRestore();
+    // The leave is still there, by itself, and the next try replaces it.
+    const stored = async () => {
+      const result = await store.query(`SELECT ?since WHERE { GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> {
+        <${requesterJoinGraphSubject(member.agent.contextGraphWireId(graph))}> <${REQUESTER_JOIN_STATE_WANTED_SINCE}> ?since } }`);
+      return result.type === 'bindings' ? result.bindings.map(({ since }) => since) : undefined;
+    };
+    expect(await stored()).toEqual(['"left"']);
+    expect(await asks()).toBeUndefined();
+    expect(await stored()).toEqual(['"never"']);
+    member = await restartNode(member, chain, saved);
+    expect((await member.agent.readGraphWish(graph)).hasLeft({ wantedSince: 'never' })).toBe(false);
+  }, 60_000);
+
   it.each(['first', 'last'] as const)('counts a graph as left when the write of that stopped halfway, whichever value the store returns %s', async (place) => {
     const chain = sharedChain();
     const saved = savedRows();

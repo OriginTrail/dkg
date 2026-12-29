@@ -297,7 +297,10 @@ describe('adopting a verified cleartext id', () => {
     await internals.enqueueContextGraphMembershipPersistWrite(sourceKey, async () => undefined, { strict: true });
     expect(members.get(sourceKey)).toMatchObject({ contextGraphId: NAME_HASH, metadata: { onChainId: ON_CHAIN_ID } });
     // A writer that names the cleartext id directly (a join, a hosting record).
+    const byUser = vi.spyOn(internals, 'noteUserGraphChange');
     internals.setContextGraphSubscription(CLEARTEXT, { subscribed: true, synced: false, syncMode: 'always-on' });
+    expect(byUser).not.toHaveBeenCalled();
+    expect(internals.knownGraphLeft(CLEARTEXT)).toBe(false);
     expect(internals.subscribedContextGraphs.has(NAME_HASH)).toBe(false);
     expect(internals.subscribedContextGraphs.get(CLEARTEXT)).toMatchObject({ onChainId: ON_CHAIN_ID, onChainHash: NAME_HASH });
     await waitFor(() => store.deleted.includes(NAME_HASH));
@@ -309,13 +312,15 @@ describe('adopting a verified cleartext id', () => {
   it('never mints a second identity when the adopted hash is subscribed again', async () => {
     const internals = await boot();
     subscribeByNameHash(internals);
+    const byUser = vi.spyOn(internals, 'noteUserGraphChange');
     await internals.adoptVerifiedContextGraphCleartext(
       { nameHash: NAME_HASH, onChainId: ON_CHAIN_ID },
       CLEARTEXT,
       'peer-protocol',
     );
+    expect(byUser, 'the user neither left the graph nor subscribed it').not.toHaveBeenCalled();
+    expect(internals.knownGraphLeft(CLEARTEXT), 'they subscribed it by its hash').toBe(false);
     // e.g. `dkg subscribe <hash>` again, or a route racing the resolver.
-    const byUser = vi.spyOn(internals, 'noteUserGraphChange');
     internals.startContextGraphSubscription(NAME_HASH, { syncMode: 'always-on' });
     expect(byUser).not.toHaveBeenCalled();
     const subscription = internals.subscribeToContextGraph(NAME_HASH, { syncMode: 'always-on' });

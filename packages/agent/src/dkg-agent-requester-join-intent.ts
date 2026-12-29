@@ -85,7 +85,9 @@ async function readStoredWish(store: Pick<TripleStore, 'query'>, wireId?: string
     { <${REQUESTER_JOIN_ALL_GRAPHS}> <${REQUESTER_JOIN_STATE_LAST_CLEAR}> ?clear . }${wireId === undefined ? '' : `
     UNION { <${requesterJoinGraphSubject(wireId)}> <${REQUESTER_JOIN_STATE_WANTED_SINCE}> ?since . }`}
   } }`);
-  const valuesOf = (name: string) => (result.type === 'bindings' ? result.bindings : [])
+  // Not "nothing is stored": a leave would be missed, and stay beside what is written next.
+  if (result.type !== 'bindings') throw new Error('what the user did last with their context graphs could not be read');
+  const valuesOf = (name: string) => result.bindings
     .flatMap((row) => (row[name] ? [stripLiteral(row[name])] : []));
   const clears = valuesOf('clear').sort();
   return { clears, lastClear: clears.join(' ') || NEVER_CLEARED, wantedSince: valuesOf('since') };
