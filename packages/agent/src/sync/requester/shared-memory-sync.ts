@@ -30,7 +30,7 @@ import {
   mergeLocalBudgetYieldEvidence,
 } from '../shared-memory-completion.js';
 import {
-  receivedShareAuthorRows, workspacePublicQuadsDigest,
+  receivedShareAuthorRows, rowsForEveryStore, workspacePublicQuadsDigest,
   withSnapshotScope,
   snapshotOperation,
   type WorkspaceSnapshotScope,
@@ -1463,7 +1463,7 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
             : { kind: 'incomplete' };
       const entityRecovery = planEntityRecovery({
         phase: entityRecoveryPhase,
-        verifiedDataRows: validWsQuads,
+        verifiedDataRows: rowsForEveryStore(validWsQuads),
         entityAuthority: entitySnapshotAuthority,
         readyRefs: readyEntityRefs,
       });

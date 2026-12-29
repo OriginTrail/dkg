@@ -1,6 +1,6 @@
 import { quarantineUnusableSwmHistory } from './swm-history-admission.js';
 import { planSwmAggregateData } from './public-swm-data-phase.js';
-import { receivedShareAuthorRows, snapshotOperation, type WorkspaceSnapshotScope } from '@origintrail-official/dkg-publisher';
+import { receivedShareAuthorRows, rowsForEveryStore, snapshotOperation, type WorkspaceSnapshotScope } from '@origintrail-official/dkg-publisher';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import {
   withKeyedLocks,
@@ -469,7 +469,7 @@ async function recoverContextGraphSwmUnlocked(
   }
   const verifiedMetaKeys = new Set(metadataOnlyProcessed.verifiedMeta.map(canonicalQuadKey));
   let contextGraphEnsured = false;
-  const leftOut = new SharesLeftOut(deps.contextGraphId, deps.snapshotMaterializer, (message) => deps.logWarn?.(deps.ctx, message));
+  const leftOut = new SharesLeftOut(deps.contextGraphId, deps.snapshotMaterializer, deps.store, (message) => deps.logWarn?.(deps.ctx, message));
 
   const materializeReadySnapshot = async (snapshotRef: string): Promise<void> => {
     for (const descriptor of snapshotDescriptorsByRef.get(snapshotRef) ?? []) {
@@ -748,7 +748,7 @@ async function recoverContextGraphSwmUnlocked(
 
   const applyPlan = createVerifiedSwmRecoveryApplyPlan({
     contextGraphId: deps.contextGraphId,
-    rootData: processed.verifiedData,
+    rootData: rowsForEveryStore(processed.verifiedData),
     roots: processed.entityCreators,
     graphAssets,
     verifiedMeta: leftOut.withoutTheirRows(processed.verifiedMeta),

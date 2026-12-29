@@ -16,6 +16,8 @@ export default defineConfig({
       'test/clear-beside-open-publish.test.ts',
       'test/share-text-forms.test.ts',
       'test/share-text-round-trip.test.ts',
+      'test/share-the-store-refuses.test.ts',
+      'test/share-arrives-once.test.ts',
     ],
     env: { DKG_REQUIRE_BLAZEGRAPH: '1' },
     testTimeout: 30_000,

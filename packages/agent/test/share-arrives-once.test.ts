@@ -60,7 +60,8 @@ describe.each(Object.entries(CATCH_UP_LANES))('after two rounds of the %s', (_la
   });
 
   it('the others are here when the store can\'t take the one between them', async () => {
-    const stored = await afterTwoRounds(new OxigraphStore(), [shareOf(1, '"first"'), shareOf(2, String.raw`"party \uD83C"`), shareOf(3, '"last"')]);
+    // Every store refuses an escape without its digits.
+    const stored = await afterTwoRounds(new OxigraphStore(), [shareOf(1, '"first"'), shareOf(2, String.raw`"\uZZZZ"`), shareOf(3, '"last"')]);
     expect(stored.map(({ read }) => read)).toEqual([['"first"'], [], ['"last"']]);
   });
 });

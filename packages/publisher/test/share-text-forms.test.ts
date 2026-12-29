@@ -58,6 +58,7 @@ describe('the digest of a share whose text depends on the store', () => {
   it('leaves a text alone that is not a whole literal', () => {
     const broken = String.raw`"half an emoji \uD83C"`;
     expect(workspacePublicQuadsDigest(rowsOf(broken), digestOf('"other"'))).toBe(digestOf(broken));
+    expect(forms.literalsNotEveryStoreTakes(rowsOf(broken, '"café"', String.raw`"\uD83C\uDF89"`, String.raw`"caf\\u00E9"`, 'urn:a:é'))).toEqual([broken]);
   });
 
   it('is worked out once when it matches at once, and for rows that every store writes alike', () => {
