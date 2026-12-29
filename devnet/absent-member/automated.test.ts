@@ -142,8 +142,10 @@ describe('a member who was off', () => {
     await untilReads(member, [shared], [SHARED], 4 * MINUTE);
     await untilReads(member, [published], EVERY_WAY, 4 * MINUTE);
 
-    const both = EVERY_WAY.find(({ options }) => options.includeSharedMemory)!;
-    const questions = [asking([shared], SHARED), asking([published], PUBLISHED), asking([published, shared], both)];
+    const questions = [
+      asking([shared], SHARED),
+      ...EVERY_WAY.map((reading) => asking(reading.options.includeSharedMemory ? [published, shared] : [published], reading)),
+    ];
     for (const node of [member, curator]) {
       const watched = await watchThrough(node, questions, restart, 5 * MINUTE);
       const story = `node${node.num}:\n${watched.seen.join('\n')}`;

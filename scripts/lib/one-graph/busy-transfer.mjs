@@ -140,14 +140,15 @@ export async function busyEdge(ctx, main, large, promotions) {
   const { curator, edgeA, edgeB } = edges;
   const offset = devnet.logSize(edgeB);
   const slots = readSlots(devnet, edgeB);
-  // However the case ends, the readings of edgeB's slots end with it.
+  let promoting;
+  // However the case ends, its promotions and the readings of edgeB's slots end with it.
   try {
     const subscribedAt = await graphs.subscribe(edgeB, large);
     // The promotions begin with the subscribe and run beside the reports. Each one's watch starts before its
     // publish request (edgeB may finalize the report locally from gossip before
     // the curator's answer comes, and its reads date that too); its bound starts
     // when the promotion is confirmed on chain.
-    const promoting = (async () => {
+    promoting = (async () => {
       const watches = [];
       const done = [];
       for (const [index, record] of promotions.entries()) {
@@ -304,6 +305,7 @@ export async function busyEdge(ctx, main, large, promotions) {
     report.note(`case ${caseId}: the transfer ran ${life ? `${life.admissions} admission(s) from ${secs(life.from - subscribedAt)} s to ${secs(life.to - subscribedAt)} s after the subscribe` : 'no admission'}; in the window of ${secs(until - from)} s, ${occupancy.transfer} of ${occupancy.total} slot readings show it in the general slot; ${countLogLines(log, 'Sync backpressure rejected ', { from, until })} sync admission(s) refused, ${reserved.length} pull(s) of the graph in the reserved shared-memory slot`);
     return { shared, promoted };
   } finally {
+    await Promise.allSettled([promoting]);
     await slots.stop();
   }
 }
