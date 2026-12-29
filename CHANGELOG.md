@@ -4,6 +4,17 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Added
+
+- Marketplace calls can be larger than 512 KiB: up to 5 MiB and 4,096 messages, to
+  a seller that names its model's context in `contextTokens`. Your node picks such
+  a seller and asks it for room before it signs the call.
+  `GET /api/marketplace/v1/models` shows the largest body per model, and a call
+  above it answers `413` `request_too_large` with that size. Both nodes need
+  10.2.9. A large call sets aside much more of the budget until it is answered, and
+  one that fails after it was sent keeps that amount until the epoch ends: read
+  "Large calls" in `docs/use-dkg/marketplace-buying.md` first. (#4564)
+
 ### Changed
 
 - Members of a private context graph receive many newly published assets sooner:
