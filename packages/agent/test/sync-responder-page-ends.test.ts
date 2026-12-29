@@ -15,7 +15,7 @@ const KINDS = [
   '"1"', '"1"@en', `"1"^^<${XSD}integer>`, '"two\\nlines and a \\"quote\\""', '"Größe 🙂"',
   `"2026-12-29"^^<${XSD}date>`, '"x"^^<urn:own-kind>', 'urn:value', 'https://example.org/?a=1&b=2',
 ];
-/** Sorted by value, none of these has a place of its own. */
+/** Sorted by value, none of these has a place of its own. Blazegraph keeps the three times as one. */
 const EQUAL = [
   ['urn:number', [`"1"^^<${XSD}integer>`, `"1.0"^^<${XSD}decimal>`, `"1.0E0"^^<${XSD}double>`, `"1.0E0"^^<${XSD}float>`]],
   ['urn:time', ['10:00:00Z', '11:00:00+01:00', '09:00:00-01:00'].map(time => `"2026-12-29T${time}"^^<${XSD}dateTime>`)],
@@ -58,10 +58,9 @@ async function pull(limit: number): Promise<string[]> {
 
 describe('a peer that gets a large graph in pages', () => {
   it.each([1, 2, 3, 4, 5, 7, 11, 25])('gets every row once, wherever a page of %i rows ends', async (limit) => {
-    const held = [...entities(1), ...rows(2, 'urn:list', 'urn:item', LIST), ...entities(3)];
-    await store.insert(held);
+    await store.insert([...entities(1), ...rows(2, 'urn:list', 'urn:item', LIST), ...entities(3)]);
     const all = await pull(500);
-    expect(new Set(all).size).toBe(held.length);
+    expect(new Set(all).size).toBe(await store.countQuads());
     const query = vi.spyOn(store, 'query');
     expect(await pull(limit)).toEqual(all);
     const skipped = Math.max(...query.mock.calls.map(([sparql]) => Number(/OFFSET (\d+)/.exec(sparql)?.[1] ?? 0)));
@@ -75,7 +74,8 @@ describe('a peer that gets a large graph in pages', () => {
     await store.insert([...entities(1), ...rows(2, 'urn:list', 'urn:item', LIST)]);
     const all = await pull(500);
     const page = askAsPeer(6);
-    for (const offset of [0, 6, 6, 12, 0, 6, 63, 69, 75, 30, 36]) {
+    // The property with 40 values begins at row 90 or 102, so the pages from 104 to 116 begin in the middle of it.
+    for (const offset of [0, 6, 6, 12, 0, 6, 63, 69, 75, 104, 110, 116, 30, 36, 110]) {
       expect(await page(offset)).toEqual(all.slice(offset, offset + 6));
     }
   });
