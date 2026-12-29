@@ -643,8 +643,12 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     readonly restartsAtOnce?: true;
     /** The request is one of an earlier version, which stored nothing of what the user wants. */
     readonly isOfEarlierVersion?: true;
-    /** The user leaves while the first request by hand is being recorded, and the graph was never subscribed. */
-    readonly leavesBeforeRecord?: true;
+    /**
+     * What the user does right before their first request by hand goes on record, and then while that is being written.
+     * They have not subscribed the graph before.
+     */
+    readonly beforeRecord?: readonly Step[];
+    readonly whileWritten?: readonly Step[];
   }
   const scenarios: readonly Scenario[] = [
     { does: 'leaves it', steps: ['leave'], ends: 'withdrawn' },
@@ -676,11 +680,16 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
       does: 'clears all subscriptions, with a request of an earlier version',
       steps: ['clear all'], isOfEarlierVersion: true, ends: 'withdrawn',
     },
-    { does: 'leaves it, right before a request by hand goes on record', steps: [], leavesBeforeRecord: true, ends: 'not asked' },
+    { does: 'leaves it, right before a request by hand goes on record', steps: [], beforeRecord: ['leave'], ends: 'not asked' },
+    { does: 'leaves it, while a request by hand is being written', steps: [], whileWritten: ['leave'], ends: 'not asked' },
+    {
+      does: 'leaves it, right before a request by hand goes on record, and subscribes it while that is being written',
+      steps: [], beforeRecord: ['leave'], whileWritten: ['subscribe'], ends: 'approved',
+    },
   ];
 
   it.each(scenarios)('does not take a subscription that the node starts for the choice of a user who $does', async ({
-    steps, ends, restartsAtOnce = false, isOfEarlierVersion = false, leavesBeforeRecord = false,
+    steps, ends, restartsAtOnce = false, isOfEarlierVersion = false, beforeRecord = [], whileWritten = [],
   }) => {
     const chain = sharedChain();
     const saved = savedRows();
@@ -692,15 +701,6 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
       return agent.forwardJoinRequest(graph, await agent.signJoinRequest(graph, address), undefined, 'curator', { reRequest: true });
     };
     const isStoring = () => member.agent.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {});
-    if (leavesBeforeRecord) {
-      const record = member.agent.setRequesterJoinRequestPending.bind(member.agent);
-      vi.spyOn(member.agent, 'setRequesterJoinRequestPending').mockImplementationOnce(async (...args) => {
-        member.agent.unsubscribeFromContextGraph(graph);
-        await isStoring(); // Nothing, as there is no request yet.
-        return record(...args);
-      });
-    }
-    expect(await askByHand(member.agent)).toMatchObject({ queued: true });
     const send = async () => startAutomatic(
       member.agent, graph, address, (await joinState(member.agent, graph, address))!.requestGeneration, 'curator',
     );
@@ -715,7 +715,27 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
           .rejects.toThrow('requires curatorPeerId');
       },
     };
-    if (!leavesBeforeRecord) {
+    const actsMeanwhile = beforeRecord.length + whileWritten.length > 0;
+    if (actsMeanwhile) {
+      const act = async (names: readonly Step[]) => {
+        for (const name of names) await step[name]();
+        await isStoring(); // What there is to store.
+      };
+      const record = member.agent.setRequesterJoinRequestPending.bind(member.agent);
+      vi.spyOn(member.agent, 'setRequesterJoinRequestPending').mockImplementationOnce(async (...args) => {
+        await act(beforeRecord);
+        return record(...args);
+      });
+      const write = member.agent.writeRequesterJoinRequestState.bind(member.agent);
+      vi.spyOn(member.agent, 'writeRequesterJoinRequestState').mockImplementationOnce(async (...args) => {
+        await act(whileWritten);
+        return write(...args);
+      });
+    }
+    expect(await askByHand(member.agent)).toMatchObject({ queued: true });
+    // What it says itself is from before the write.
+    expect(await joinState(member.agent, graph, address)).toMatchObject({ wantedSince: beforeRecord.includes('leave') ? 'left' : 'never' });
+    if (!actsMeanwhile) {
       await step.subscribe();
       expect(await send()).toMatchObject({ kind: 'started' });
     }
@@ -739,7 +759,7 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
       expect(await send()).toMatchObject({ kind: ends === 'approved' ? 'started' : 'left' });
       const { requestGeneration } = (await joinState(member.agent, graph, address))!;
       if (ends === 'not asked') { // Only the user has sent it, and the approval of their own request always counts.
-        expect(await joinState(member.agent, graph, address)).toMatchObject({ status: 'pending', origin: 'manual', wantedSince: 'left' });
+        expect(await joinState(member.agent, graph, address)).toMatchObject({ status: 'pending', origin: 'manual' });
         continue;
       }
       expect(await member.agent.decideRequesterJoinRequest(graph, address, requestGeneration, 'approved', 'curator')).toMatchObject({ kind: ends });

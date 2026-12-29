@@ -40,6 +40,9 @@ function graphsLeftOf(agent: DKGAgent): GraphsLeft {
   return known;
 }
 
+/** The graphs, by the same hash, that have a request which is being put on record and can't be read yet. */
+const beingRecorded = new WeakMap<DKGAgent, Set<{ readonly wireId: string | undefined }>>();
+
 /**
  * A request by hand on its way. The user wants the graph with it, whatever they
  * left before. Until it went out that holds for this request alone: an approval of
@@ -115,6 +118,23 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
       createOperationContext('system'),
       `Could not store that "${contextGraphId}" was ${change}: ${error instanceof Error ? error.message : String(error)}`,
     ));
+  }
+
+  /**
+   * Put a request on record, from the moment it goes by what the user wants. What
+   * they do with its graph meanwhile is stored too, although nobody can read the
+   * request yet.
+   */
+  async whileRequestIsRecorded<T>(this: DKGAgent, contextGraphId: string, record: () => Promise<T>): Promise<T> {
+    const requests = beingRecorded.get(this) ?? new Set();
+    beingRecorded.set(this, requests);
+    const request = { wireId: this.wireIdOfGraph(contextGraphId) };
+    requests.add(request);
+    try {
+      return await record();
+    } finally {
+      requests.delete(request);
+    }
   }
 
   /** The user asks to join the graph by hand. */
@@ -195,7 +215,9 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     const value = left ? GRAPH_LEFT : lastClear;
     if (stored.length === 1 && stored[0] === value) return false;
     // Without a request no approval can come. The hash doesn't tell: requests are stored under the name.
+    // One that is being recorded is looked for first: once it no longer is, it can be read.
     if (stored.length === 0 && contextGraphId.toLowerCase() !== wireId
+      && ![...beingRecorded.get(this) ?? []].some((request) => request.wireId === wireId)
       && (await this.readRequesterJoinRequestSummaries(contextGraphId)).length === 0) return false;
     const row = {
       graph: REQUESTER_JOIN_STATE_GRAPH, subject: requesterJoinGraphSubject(wireId), predicate: REQUESTER_JOIN_STATE_WANTED_SINCE,

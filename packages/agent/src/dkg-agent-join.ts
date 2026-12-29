@@ -1317,7 +1317,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     if (!trustedCuratorPeerId) {
       throw new Error('Requester join state requires a curator peer id');
     }
-    return withRequesterJoinStateLock(this, requesterJoinStateKey(contextGraphId, agentAddress), async () => {
+    return withRequesterJoinStateLock(this, requesterJoinStateKey(contextGraphId, agentAddress), () => this.whileRequestIsRecorded(contextGraphId, async () => {
       const previous = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
       const requests = await this.readRequesterJoinRequestSummaries(contextGraphId);
       const wish = await this.readGraphWish(contextGraphId);
@@ -1328,7 +1328,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       if (pending.kind !== 'pending') return pending;
       await this.writeRequesterJoinRequestState(contextGraphId, agentAddress, pending.state);
       return { kind: 'started', requestGeneration, previous };
-    });
+    }));
   }
 
   /**
