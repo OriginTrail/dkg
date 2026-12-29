@@ -132,17 +132,22 @@ function snapshotGcInteger(
   return resolved;
 }
 
-/** After a pass that freed nothing, writes start no other one for this long. */
+/** After a pass that looked at every file and freed nothing, writes start no other one for this long. */
 export const SNAPSHOT_GC_WRITE_PAUSE_MS = 10_000;
+/** The same after a pass that did not get to every file: the next one goes on with the others. */
+export const SNAPSHOT_GC_WRITE_PAUSE_AT_LIMIT_MS = 2_000;
 
 /**
  * When a write starts a collection. A pass reads the whole snapshot directory. While the disk is
  * short of space and nothing can go, such as when every file is still young or in use, the next
- * write would only read it all again, so writes wait before they start another pass. A write that
- * would reach into the hard reserve never waits, and neither does one after a pass that freed space.
+ * write would only read it all again, so writes wait before they start another pass. After a pass
+ * that freed space they do not wait.
+ *
+ * A write that would reach into the hard reserve is refused when nothing can go, so it waits only
+ * after a pass that looked at every file for such a write.
  */
 export class SnapshotWriteCollections {
-  private freedNothingAtMs?: number;
+  private freedNothing?: { readonly atMs: number; readonly pauseMs: number; readonly nothingCanGo: boolean };
 
   isDue(
     availableBytes: number,
@@ -150,14 +155,26 @@ export class SnapshotWriteCollections {
     watermarks: { readonly triggerFreeBytes: number; readonly hardReserveBytes: number },
     nowMs: number,
   ): boolean {
-    if (availableBytes - requiredWriteBytes < watermarks.hardReserveBytes) return true;
-    if (availableBytes >= watermarks.triggerFreeBytes) return false;
-    const sinceMs = this.freedNothingAtMs === undefined ? Infinity : nowMs - this.freedNothingAtMs;
+    const sinceMs = this.freedNothing === undefined ? Infinity : nowMs - this.freedNothing.atMs;
     // A clock that was set back must not prolong the pause.
-    return sinceMs < 0 || sinceMs >= SNAPSHOT_GC_WRITE_PAUSE_MS;
+    const paused = this.freedNothing !== undefined && sinceMs >= 0 && sinceMs < this.freedNothing.pauseMs;
+    if (availableBytes - requiredWriteBytes < watermarks.hardReserveBytes) {
+      return !(paused && this.freedNothing?.nothingCanGo);
+    }
+    return availableBytes < watermarks.triggerFreeBytes && !paused;
   }
 
-  ended(result: { readonly deletedSnapshots: number; readonly deletedTempFiles: number }, nowMs: number): void {
-    this.freedNothingAtMs = result.deletedSnapshots + result.deletedTempFiles === 0 ? nowMs : undefined;
+  ended(
+    result: {
+      readonly deletedSnapshots: number; readonly deletedTempFiles: number;
+      readonly atReserve?: boolean; readonly lookedAtAll?: boolean;
+    },
+    nowMs: number,
+  ): void {
+    this.freedNothing = result.deletedSnapshots + result.deletedTempFiles > 0 ? undefined : {
+      atMs: nowMs,
+      pauseMs: result.lookedAtAll ? SNAPSHOT_GC_WRITE_PAUSE_MS : SNAPSHOT_GC_WRITE_PAUSE_AT_LIMIT_MS,
+      nothingCanGo: result.atReserve === true && result.lookedAtAll === true,
+    };
   }
 }

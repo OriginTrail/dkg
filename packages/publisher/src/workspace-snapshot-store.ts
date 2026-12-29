@@ -3,10 +3,10 @@ import { PressureSnapshotCollector } from './pressure-snapshot-collector.js';
 import { resolveSnapshotGarbageCollectionConfig, SnapshotWriteCollections, snapshotGarbageCollectionWatermarks, DEFAULT_SNAPSHOT_GC_REFERENCE_FILESYSTEM_BYTES, type ResolvedSnapshotGarbageCollectionConfig } from './workspace-snapshot-gc-config.js';
 import { InvalidWorkspaceSnapshotError, WorkspaceSnapshotIntegrityError, parseSnapshotJson } from './workspace-snapshot-error.js';
 import { FinalizedSnapshotCollector, SNAPSHOT_RETIREMENT_PATTERN } from './finalized-snapshot-collector.js';
+import { SNAPSHOT_FILE_PATTERN, SNAPSHOT_TEMP_FILE_PATTERN, listSnapshotStoreFiles, statSnapshotStoreFiles } from './snapshot-store-files.js';
 import { SnapshotPageIndexSweeper } from './snapshot-page-index-sweeper.js';
 import {
   mkdir,
-  readdir,
   rename,
   stat,
   statfs,
@@ -14,7 +14,6 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import type { Dirent } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import type { Quad } from '@origintrail-official/dkg-storage';
@@ -60,6 +59,10 @@ export interface SnapshotGarbageCollectionResult {
   readonly failedDeletions: number;
   readonly finalizedSnapshots: number;
   readonly referencedSnapshots: number;
+  /** It ran for a write that did not fit above the hard reserve. */
+  readonly atReserve?: boolean;
+  /** It looked at every file that may go, and none of them was in use by a reader or writer. */
+  readonly lookedAtAll?: boolean;
 }
 
 export interface FileWorkspacePublicSnapshotStoreOptions {
@@ -131,21 +134,6 @@ export interface SnapshotPageIndexStore {
 const SNAPSHOT_PAGE_INDEX_VERSION = 1;
 const SNAPSHOT_PAGE_INDEX_STRIDE = 128;
 const SNAPSHOT_PAGE_INDEX_CACHE_MAX = 64;
-const SNAPSHOT_FILE_PATTERN = /^([a-f0-9]{64})\.(?:nq|json)$/i;
-const SNAPSHOT_TEMP_FILE_PATTERN = /^([a-f0-9]{64})\.(?:nq|json|retired)\.\d+\.[a-f0-9-]+\.tmp$/i;
-const SNAPSHOT_FILE_STAT_CONCURRENCY = 64;
-
-interface SnapshotStoreFile {
-  path: string;
-  name: string;
-  hash: string;
-}
-
-interface SnapshotStoreFileMetadata extends SnapshotStoreFile {
-  size: number;
-  mtimeMs: number;
-}
-
 export class SnapshotStorageCapacityError extends Error {
   readonly code = 'SNAPSHOT_STORAGE_CAPACITY';
 
@@ -482,9 +470,14 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
     // Below the hard reserve, retirement candidates need not wait out their grace
     // period. They still go through the same reference check (and fail closed).
     const hardPressure = availableBytesBefore - requiredWriteBytes < watermarks.hardReserveBytes;
+    // A write that does not fit goes past the limits of a pass, until it fits or every file was looked at.
+    const goOn = hardPressure && requiredWriteBytes > 0
+      ? async () => (await this.getFilesystemSpace(this.directory)).availableBytes - requiredWriteBytes < watermarks.hardReserveBytes
+      : undefined;
     const finalized = await this.finalizedCollector.collect(files, hardPressure
-      ? { pressure: { bytesNeeded: Math.max(0, targetAvailableBytes - availableBytesBefore) } }
+      ? { pressure: { bytesNeeded: Math.max(0, targetAvailableBytes - availableBytesBefore), goOn } }
       : {});
+    let lookedAtAll = this.finalizedCollector.lookedAtAll;
     deletedSnapshots += finalized.deleted;
     deletedSnapshotBytes += finalized.bytes;
     availableBytesAfter += finalized.bytes;
@@ -526,7 +519,8 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
         snapshotFiles,
         now - this.gcConfig.minAgeMs,
       );
-      const pressure = await this.pressureCollector.collect(candidates, targetAvailableBytes - availableBytesAfter);
+      const pressure = await this.pressureCollector.collect(candidates, targetAvailableBytes - availableBytesAfter, goOn);
+      lookedAtAll &&= pressure.lookedAtAll;
       deletedSnapshots += pressure.deleted;
       deletedSnapshotBytes += pressure.bytes;
       availableBytesAfter += pressure.bytes;
@@ -542,7 +536,7 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
         files.filter(file => SNAPSHOT_FILE_PATTERN.test(file.name)).map(file => file.hash)));
     }
 
-    return {
+    const result: SnapshotGarbageCollectionResult = {
       triggered,
       availableBytesBefore,
       availableBytesAfter,
@@ -554,44 +548,47 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
       failedDeletions,
       finalizedSnapshots: finalized.deleted,
       referencedSnapshots,
+      atReserve: hardPressure,
+      lookedAtAll: lookedAtAll && skippedActiveFiles === 0,
     };
+    if (requiredWriteBytes > 0) {
+      this.writeCollections.ended(result, this.now());
+      if (triggered || deletedSnapshots > 0 || deletedTempFiles > 0 || failedDeletions > 0) this.logGarbageCollection(result);
+    }
+    return result;
   }
 
   private async ensureWriteCapacity(requiredWriteBytes: number): Promise<void> {
     if (!this.gcConfig.enabled) return;
     const filesystem = await this.getFilesystemSpace(this.directory);
-    const availableBytes = filesystem.availableBytes;
+    let availableBytes = filesystem.availableBytes;
     const watermarks = snapshotGarbageCollectionWatermarks(
       this.gcConfig,
       filesystem.totalBytes,
     );
-    const result = this.writeCollections.isDue(availableBytes, requiredWriteBytes, watermarks, this.now())
-      ? await this.collectGarbage({ requiredWriteBytes })
-      : undefined;
-    if (result) this.writeCollections.ended(result, this.now());
-    // Admission is based on a fresh filesystem reading, not projected file
-    // sizes: an unlinked file held open by another process may not have
-    // released its blocks yet.
-    const availableAfterCollection = result
-      ? (await this.getFilesystemSpace(this.directory)).availableBytes
-      : availableBytes;
-    if (availableAfterCollection - requiredWriteBytes < watermarks.hardReserveBytes) {
+    const fits = () => availableBytes - requiredWriteBytes >= watermarks.hardReserveBytes;
+    while (this.writeCollections.isDue(availableBytes, requiredWriteBytes, watermarks, this.now())) {
+      const running = this.garbageCollectionRun;
+      // A write that fits need not wait for the collection another one started.
+      if (running && fits()) break;
+      // One that does not fit waits for it, and takes its answer unless that was for a smaller write.
+      const isAnswer = !running || this.garbageCollectionRequiredWriteBytes >= requiredWriteBytes;
+      const { atReserve, lookedAtAll, deletedSnapshots, deletedTempFiles } =
+        await (running ?? this.collectGarbage({ requiredWriteBytes: Math.max(1, requiredWriteBytes) }));
+      // Admission is based on a fresh filesystem reading, not projected file
+      // sizes: an unlinked file held open by another process may not have
+      // released its blocks yet.
+      availableBytes = (await this.getFilesystemSpace(this.directory)).availableBytes;
+      // Without room it goes on while files go. A pass from above the reserve is no answer for it:
+      // that one stops at its limits and leaves retired files their grace period.
+      if (fits() || (isAnswer && atReserve && (lookedAtAll || deletedSnapshots + deletedTempFiles === 0))) break;
+    }
+    if (!fits()) {
       throw new SnapshotStorageCapacityError(
-        availableAfterCollection,
+        availableBytes,
         requiredWriteBytes,
         watermarks.hardReserveBytes,
       );
-    }
-    if (
-      result
-      && (
-        result.triggered
-        || result.deletedSnapshots > 0
-        || result.deletedTempFiles > 0
-        || result.failedDeletions > 0
-      )
-    ) {
-      this.logGarbageCollection(result);
     }
   }
 
@@ -725,55 +722,6 @@ async function existingFileSize(filePath: string): Promise<number | null> {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw error;
   }
-}
-
-async function listSnapshotStoreFiles(directory: string): Promise<SnapshotStoreFile[]> {
-  const read = async (path: string): Promise<Dirent<string>[]> => {
-    try { return await readdir(path, { withFileTypes: true }); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
-  };
-  const files: SnapshotStoreFile[] = [];
-  // A snapshot volume can be mounted here. Do not recursively enter lost+found,
-  // unrelated trees or symlinked directories before filtering payload names.
-  for (const first of await read(directory)) {
-    if (!first.isDirectory() || !/^[a-f0-9]{2}$/.test(first.name)) continue;
-    const firstPath = join(directory, first.name);
-    for (const second of await read(firstPath)) {
-      if (!second.isDirectory() || !/^[a-f0-9]{2}$/.test(second.name)) continue;
-      const secondPath = join(firstPath, second.name);
-      for (const entry of await read(secondPath)) {
-        if (!entry.isFile()) continue;
-        const match = entry.name.match(SNAPSHOT_FILE_PATTERN)
-          ?? entry.name.match(SNAPSHOT_TEMP_FILE_PATTERN)
-          ?? entry.name.match(SNAPSHOT_RETIREMENT_PATTERN);
-        if (!match?.[1] || !match[1].toLowerCase().startsWith(first.name + second.name)) continue;
-        files.push({ path: join(secondPath, entry.name), name: entry.name, hash: match[1].toLowerCase() });
-      }
-    }
-  }
-  return files;
-}
-
-async function statSnapshotStoreFiles(
-  files: readonly SnapshotStoreFile[],
-  latestMtimeMs: number,
-): Promise<SnapshotStoreFileMetadata[]> {
-  const result: SnapshotStoreFileMetadata[] = [];
-  for (let offset = 0; offset < files.length; offset += SNAPSHOT_FILE_STAT_CONCURRENCY) {
-    const batch = files.slice(offset, offset + SNAPSHOT_FILE_STAT_CONCURRENCY);
-    const metadata = await Promise.all(batch.map(async (file) => {
-      try {
-        const fileStat = await stat(file.path);
-        if (!fileStat.isFile() || fileStat.mtimeMs > latestMtimeMs) return null;
-        return { ...file, size: fileStat.size, mtimeMs: fileStat.mtimeMs };
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-        throw error;
-      }
-    }));
-    result.push(...metadata.filter((value): value is SnapshotStoreFileMetadata => value !== null));
-  }
-  return result;
 }
 
 function emptyGarbageCollectionResult(): SnapshotGarbageCollectionResult {
