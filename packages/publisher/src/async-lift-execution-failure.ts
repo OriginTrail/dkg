@@ -43,13 +43,13 @@ function isProvenStoreRejection(error: unknown): boolean {
  * conditions below (`validated_only`).
  *
  * Two failures are not included. If the hook failed because this worker lost its claim, the job belongs to
- * its next owner, and this worker must not schedule it again. And if the record could not be taken back,
- * that write may still land over the record of the next attempt and remove the hash of a transaction that
- * was sent. The job would then look unsent and be sent again without any chain proof.
+ * its next owner, and this worker must not schedule it again. And if one of its writes may still land, it
+ * could replace or remove the hash of a transaction that the next attempt sent. The job would then look
+ * unsent, or name a transaction that never was, and be sent again.
  */
 function isWriteAheadHookFailure(error: unknown, evidence: ExecutionFailureEvidence | undefined): boolean {
   return isChainWriteAheadHookError(error)
-    && evidence?.rollbackFailed !== true
+    && evidence?.mayStillLand !== true
     && !(getChainWriteAheadHookCause(error) instanceof StaleLiftJobClaimError);
 }
 

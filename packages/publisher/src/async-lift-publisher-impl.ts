@@ -1,5 +1,5 @@
 import { receiptHandoff } from './receipt-handoff.js';
-import { WriteAheadRollbackError, executePublishWithWriteAhead, executeKnowledgeAssetVmPublishWithWriteAhead } from './async-lift-write-ahead.js';
+import { WriteAheadUnsettledError, mayLandAfterLaterWrites, executePublishWithWriteAhead, executeKnowledgeAssetVmPublishWithWriteAhead } from './async-lift-write-ahead.js';
 import { prepareLiftJobFailure, type LiftJobFailureDecision } from './lift-job-failure-decision.js';
 import { atLiftValidationStage } from './lift-validation-error.js';
 import { createAsyncLiftClaimControl } from './async-lift-claim-gate.js';
@@ -3167,8 +3167,9 @@ export class TripleStoreAsyncLiftPublisher
    * pre-broadcast state, off the chain-recovery track.
    *
    * The restore can fail too, for example at the store's deadline, and may then
-   * still land later. `WriteAheadRollbackError` tells the execution owner, so
-   * that the job is not repeated by itself.
+   * still land later. So may the record itself, after the restore, in a store that
+   * runs updates side by side. `WriteAheadUnsettledError` tells the execution
+   * owner, so that the job is not repeated by itself.
    *
    * The execution owner translates success or rollback into its no-send proof;
    * this method stays a pure durability boundary and does not carry that state.
@@ -3192,8 +3193,9 @@ export class TripleStoreAsyncLiftPublisher
       try {
         await restoreValidated();
       } catch (rollbackError) {
-        throw new WriteAheadRollbackError(rollbackError);
+        throw new WriteAheadUnsettledError(rollbackError);
       }
+      if (mayLandAfterLaterWrites(this.store, error)) throw new WriteAheadUnsettledError(error);
       throw error;
     }
   }
