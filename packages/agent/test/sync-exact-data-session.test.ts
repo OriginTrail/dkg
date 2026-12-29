@@ -137,12 +137,15 @@ describe('exact DATA session owner boundaries', () => {
       while (rows.length < wanted.length) { pages.push(await read(rows.length)); rows.push(...pages.at(-1)!.rows); }
       expect(rows.map(row => [row.g, row.s, row.o])).toEqual(wanted.map(quad => [quad.graph, quad.subject, quad.object]));
       expect(pages[0]!.reads).toEqual(['1: 5', '2: 101']);
-      // Every page: the rest of the asset that it starts in, then whole ones up to the row that no longer fits. Always one row more, which must not be there.
+      // Every page: the rest of the asset that it starts in, then whole ones up to the row that no longer fits. Always one row more, which must not be there. A page that starts in the middle of an asset also reads the row before it.
       const ends = [4, 104, 204];
       let from = 0;
       for (const page of pages) {
         const [first, last] = [from, Math.min(from + page.rows.length, 203)].map(offset => ends.findIndex(end => offset < end)) as [number, number];
-        expect(page.reads).toEqual(ends.slice(first, last + 1).map((end, i) => `${first + i + 1}: ${end + 1 - (i > 0 ? ends[first + i - 1]! : from)}`));
+        expect(page.reads).toEqual(ends.slice(first, last + 1).map((end, i) => {
+          const starts = [0, ...ends][first + i]!;
+          return `${first + i + 1}: ${end + 1 - (from > starts ? from - 1 : starts)}`;
+        }));
         from += page.rows.length;
       }
       // Each asset once, however many pages it takes. No question for the first one, whose rows fit whatever their length.

@@ -3,14 +3,14 @@ import { snapshotBuildLimits, snapshotResponseByteLimit } from './snapshot-build
 import type { SessionPlanMemo } from './session-plan-memo.js';
 import { assertSafeIri, compareCodePoint, GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer,
   createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, validateSubGraphName } from '@origintrail-official/dkg-core';
-import { ROW_ORDER, StoreResponseTooLargeError, type TripleStore, type QueryOptions } from '@origintrail-official/dkg-storage';
+import { StoreResponseTooLargeError, type TripleStore, type QueryOptions } from '@origintrail-official/dkg-storage';
 import type { ExactGraphReadMode } from './durable-data-request-policy.js';
 import { SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_BYTES_ESTIMATE, SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_ROWS,
   type SyncRow } from './snapshot-cache.js';
 import { SyncRowSnapshotBudgetError } from './snapshot-budget.js';
 import { estimateStringRowHeapBytes } from '../memory-telemetry.js';
 import { loadExactGraphPayload, readCountedGraphRows, type ExactGraphPayload } from './exact-graph-payload.js';
-import { rowsFrom, seeksFrom } from './exact-graph-cursor-filter.js';
+import { cursorAt, readGraphRowsAfter, seeksFrom, type ExactGraphPageCursor, type MovedRows } from './exact-graph-cursor-filter.js';
 import { throwIfAborted, type RowListCache } from './responder-row-page.js';
 import { SyncPlanChangedError } from './changed-plan.js';
 import { exactGraphSnapshotBatchWidth, readExactGraphSnapshotBatch } from './exact-graph-snapshot-batch.js';
@@ -34,26 +34,6 @@ interface ExactGraphPagePlanEntry {
   rowCount: number;
 }
 
-/**
- * The last row consumed from one exact graph.  The responder wire still uses
- * numeric offsets, so this is an internal session cursor: the next sequential
- * page can seek from the last row's subject and predicate without asking the
- * store to walk every preceding row again.  It skips the `seen` rows of them
- * that have been sent already.
- *
- * `graphOffset` is retained only for the plan/count invariant.  It lets the
- * seek query request one sentinel row when it reaches the committed graph
- * boundary, just like the legacy OFFSET path does.
- */
-interface ExactGraphPageCursor {
-  graph: string;
-  graphOffset: number;
-  s: string;
-  p: string;
-  o: string;
-  seen: number;
-}
-
 interface ConfirmedGraphScopedVmManifestEntry extends ExactGraphPagePlanEntry {
   ual: string;
 }
@@ -65,7 +45,7 @@ export interface GraphScopedVmManifest {
   knownGraphs: ReadonlySet<string>;
 }
 
-export interface ExactGraphPagePlan {
+export interface ExactGraphPagePlan extends MovedRows {
   entries: readonly ExactGraphPagePlanEntry[];
   totalRows: number;
   /** At most one exact graph is retained while an oversized phase is framed. */
@@ -426,7 +406,7 @@ export function exactGraphPlanScalarBytes(plan: ExactGraphPagePlan): number {
 }
 
 function exactGraphCursorBytes(cursor: ExactGraphPageCursor | null): number {
-  return cursor ? 128 + (cursor.graph.length + cursor.s.length + cursor.p.length + cursor.o.length) * 2 : 32;
+  return cursor ? 128 + (cursor.graph.length + cursor.s.length + cursor.p.length + cursor.oDigest.length) * 2 : 32;
 }
 
 /** Remember where the page after `rows` begins. They were read from `offset` on, and `graphOffset` counts the rows of their last graph. */
@@ -436,8 +416,9 @@ function rememberExactGraphPageCursor(
   rows: readonly SyncRow[],
   graphOffset: number,
 ): void {
-  const { g: graph, s, p, o } = rows[rows.length - 1]!;
-  let seen = 1;
+  const last = rows[rows.length - 1]!;
+  const { g: graph, s, p } = last;
+  let seen: number | undefined = 1;
   for (; seen < rows.length; seen += 1) {
     const row = rows[rows.length - 1 - seen]!;
     if (row.s !== s || row.p !== p || row.g !== graph) break;
@@ -446,10 +427,10 @@ function rememberExactGraphPageCursor(
     // The pages before may have had some of them, too. Without knowing how
     // many, the next page skips all rows before it by their number.
     const before = plan.cursors.get(offset);
-    if (before?.graph !== graph) return;
-    if (before.s === s && before.p === p) seen += before.seen;
+    if (before?.graph !== graph) seen = undefined;
+    else if (before.s === s && before.p === p) seen = before.seen === undefined ? undefined : seen + before.seen;
   }
-  rememberExactGraphCursor(plan, offset + rows.length, { graph, graphOffset, s, p, o, seen });
+  rememberExactGraphCursor(plan, offset + rows.length, cursorAt(last, graphOffset, seen));
 }
 
 function rememberExactGraphCursor(
@@ -463,7 +444,7 @@ function rememberExactGraphCursor(
     || existing.graphOffset !== cursor.graphOffset
     || existing.s !== cursor.s
     || existing.p !== cursor.p
-    || existing.o !== cursor.o
+    || existing.oDigest !== cursor.oDigest
   )) {
     // A boundary changing within one memoized session means the source no
     // longer describes the committed plan. Do not silently choose one cursor.
@@ -652,39 +633,16 @@ export async function readRowsPageFromExactGraphPlan(
       added = page.length;
     } else {
       const isFinalGraphPage = entryOffset + expectedRows === entry.rowCount;
-      // Keep the no-cursor query compact and compatible with adapters and
-      // instrumentation that recognize the established one-line graph
-      // pattern.  Cursor pages need the expanded form for their FILTER.
-      const graphPattern = seek
-        ? `GRAPH <${assertSafeIri(entry.graph)}> {
-            ?s ?p ?o
-            FILTER(${rowsFrom(seek)})
-          }`
-        : `GRAPH <${assertSafeIri(entry.graph)}> { ?s ?p ?o }`;
-      // sparql-scan-allow: R3 -- one exact graph of a counted size; after a cursor only the rows sent of its last subject and property are skipped, and LIMIT is the rest of the page
-      const result = await store.query(`
-        SELECT ?s ?p ?o WHERE {
-          ${graphPattern}
-        }
-        ORDER BY ${ROW_ORDER}
-        OFFSET ${seek ? seek.seen : entryOffset}
-        LIMIT ${expectedRows + (isFinalGraphPage ? 1 : 0)}
-      `, {
-        ...syncResponderStoreOptions(signal, 'sync.responder.readExactGraphRowsPage'),
-        maxResponseBytes: snapshotLimits.maxPageResponseBytes ??
-          snapshotResponseByteLimit(snapshotLimits.maxBytesEstimate),
-      });
-      if (result.type === 'bindings') {
-        for (const row of result.bindings) {
-          const s = row['s'];
-          const p = row['p'];
-          const o = row['o'];
-          if (s && p && o) {
-            rows.push({ s, p, o, g: entry.graph });
-            added += 1;
-          }
-        }
-      }
+      // A cursor that was not kept, or belongs to another place, says nothing about this page.
+      const last = seek ?? (cursor?.graph === entry.graph && cursor.graphOffset === entryOffset ? cursor : undefined);
+      const page = await readGraphRowsAfter(store, plan, entry.graph,
+        { offset: entryOffset, limit: expectedRows + (isFinalGraphPage ? 1 : 0), last }, {
+          ...syncResponderStoreOptions(signal, 'sync.responder.readExactGraphRowsPage'),
+          maxResponseBytes: snapshotLimits.maxPageResponseBytes ??
+            snapshotResponseByteLimit(snapshotLimits.maxBytesEstimate),
+        });
+      for (const row of page) rows.push(row);
+      added = page.length;
       if (isFinalGraphPage && added > expectedRows) {
         throw new SyncPlanChangedError(
           `Sync exact-graph plan changed while paging ${entry.graph}: `

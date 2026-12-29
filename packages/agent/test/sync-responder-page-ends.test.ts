@@ -91,3 +91,51 @@ describe('a peer that gets a large graph in pages', () => {
     for (const limit of [1, 2, 3, 5]) expect(await pull(limit)).toEqual(all);
   });
 });
+
+/** Eight rows. `b` to `e` have been sent in two pages when others go and come. */
+const NAMES = [...'bcdefghi'];
+const SHAPES: Record<string, (name: string) => Quad> = {
+  'about entities': name => rows(1, `urn:row:${name}`, 'urn:value', [`"${name}"`])[0]!,
+  'about one property': name => rows(1, 'urn:list', 'urn:item', [`"${name}"`])[0]!,
+  'about blank nodes': name => rows(1, `_:${name}`, 'urn:value', [`"${name}"`])[0]!,
+};
+
+describe('a peer that gets a large graph in pages while rows go and come', () => {
+  it.each([
+    ['none', 'about entities', '', '', 'all'],
+    ['none', 'about one property', '', '', 'all'],
+    ['none', 'about blank nodes', '', '', 'all'],
+    // The graph has as many rows as before, and others at the same numbers.
+    ['one before and one after', 'about entities', 'b', 'z', 'changed'],
+    ['one before and one among the last', 'about entities', 'b', 'hh', 'changed'],
+    ['two before and two after', 'about entities', 'bd', 'yz', 'changed'],
+    ['one after and one before', 'about entities', 'h', 'a', 'changed'],
+    ['the last one sent and one after', 'about entities', 'e', 'z', 'changed'],
+    ['one before and one after', 'about one property', 'b', 'z', 'changed'],
+    ['the last one sent and one after', 'about one property', 'e', 'z', 'changed'],
+    ['one before and one after', 'about blank nodes', 'first', 'urn:z', 'changed'],
+    // Rows before the last one sent do not count.
+    ['one before', 'about entities', 'b', '', 'all'],
+    ['a new one before', 'about entities', '', 'a', 'all'],
+    ['one before and a new one before', 'about entities', 'b', 'a', 'all'],
+  ])('%s, %s: %j go and %j come', async (_what, shape, gone, come, end) => {
+    const rowOf = SHAPES[shape]!;
+    await store.insert(NAMES.map(rowOf));
+    const page = askAsPeer(2);
+    const got = [...await page(0), ...await page(2)];
+    // The order of blank nodes is the store's own.
+    const nameOf = (line: string): string => /"([a-z]+)"/.exec(line)![1]!;
+    const leaving = gone === 'first' ? [nameOf(got[0]!)] : [...gone];
+    for (const name of leaving) await store.deleteByPattern({ graph: graph(1), object: `"${name}"` });
+    if (come.startsWith('urn:')) await store.insert(rows(1, come, 'urn:value', ['"z"']));
+    else await store.insert((come === 'hh' ? [come] : [...come]).map(rowOf));
+
+    const rest = async (): Promise<string[]> => [...await page(4), ...await page(6), ...await page(8)];
+    if (end === 'changed') {
+      await expect(rest()).rejects.toThrow(/plan changed/);
+      return;
+    }
+    got.push(...await rest());
+    expect(got.map(nameOf).sort()).toEqual(NAMES);
+  });
+});
