@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
-  MemoryLayer, assertionLifecycleUri, contextGraphMetaUri, isSafeIri, parseContextGraphAssertionStorageUri, parseDeterministicKnowledgeAssetUal,
+  ASSERTION_SEAL_PREDICATES, MemoryLayer, assertionLifecycleUri, contextGraphMetaUri, isSafeIri, parseContextGraphAssertionStorageUri, parseDeterministicKnowledgeAssetUal,
   sparqlIri, sparqlString,
 } from '@origintrail-official/dkg-core';
 import { RESERVED_UAL_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
@@ -143,9 +143,23 @@ export async function findOwnAsset(
   if (result.type !== 'bindings') throw new Error('Cannot read the record of the own asset');
   if (merkleRoot !== undefined && result.bindings.every(({ state, published }) =>
     published !== undefined && bareRoot(published) === bareRoot(merkleRoot) && state?.replace(/^"|"$/g, '') !== 'promoted')) return undefined;
-  const records = new Set(result.bindings.map(({ record }) => record ?? ''));
-  const assets = [...records].flatMap(subject => ownRows({ graph, subject }, authors)?.asset ?? []);
+  const assets = assetsOfRecords(contextGraphId, result.bindings.map(({ record }) => record), authors);
   return assets.length === 1 ? assets[0] : undefined;
+}
+
+/** Binds `?asset` to the record and the seal of an asset. Of another author's asset a node can have the seal only. */
+export const recordAndSealPattern = (contextGraphId: string, ual: string): string => `GRAPH ${sparqlIri(contextGraphMetaUri(contextGraphId))} {
+  { ?asset <${RESERVED_UAL_PRED}> ${sparqlString(ual)} } UNION { ?asset <${ASSERTION_SEAL_PREDICATES.KA_UAL}> ${sparqlIri(ual)} } }`;
+
+/** The assets of these authors that the records and seals belong to. */
+export function assetsOfRecords(contextGraphId: string, records: Iterable<string | undefined>, ofAuthors: Iterable<string>): OwnAsset[] {
+  const graph = contextGraphMetaUri(contextGraphId);
+  const authors = addressesOf(ofAuthors);
+  const assets = new Map([...new Set(records)].flatMap((subject = '') => {
+    const rows = ownRows({ graph, subject }, authors);
+    return rows?.asset ? [[rows.lifecycle.toLowerCase(), rows.asset] as const] : [];
+  }));
+  return [...assets.values()];
 }
 
 const addressesOf = (authors: Iterable<string | undefined>) => new Set([...authors].flatMap(author => author ? [author.toLowerCase()] : []));
@@ -196,5 +210,6 @@ function ownRows({ graph, subject }: Pick<Quad, 'graph' | 'subject'>, authors: R
   const { scope, agentAddress, name } = sealed;
   const subGraphName = scope.startsWith(`${contextGraphId}/`) ? scope.slice(contextGraphId.length + 1) : undefined;
   if (subGraphName === undefined && scope !== contextGraphId) return undefined;
-  return { lifecycle: assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName), seal: true };
+  return { lifecycle: assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName), seal: true,
+    asset: { contextGraphId, agentAddress, name, subGraphName } };
 }

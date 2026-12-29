@@ -7,7 +7,7 @@
  * applied head, and the stores. Transport reads are in the process.
  */
 import {
-  assertSignedAuthorCatalogHeadEnvelopeV1, computeSwmAuthorInventoryScopeDigestV1, contextGraphAssertionUri, contextGraphMetaUri,
+  assertSignedAuthorCatalogHeadEnvelopeV1, computeAuthorCatalogScopeDigestV1, computeSwmAuthorInventoryScopeDigestV1, contextGraphAssertionUri, contextGraphMetaUri,
   contextGraphSharedMemoryMetaUri, deriveCanonicalGraphScopedAuthorSealPlacementV1, encodeCanonicalCgSharedPublicRootProjectionV1, parseAssertionSealQuads,
   projectCanonicalGraphScopedAuthorSealRowsV1,
   type AssertionCoordinateV1, type AuthorCatalogScopeV1, type CanonicalGraphScopedAuthorSealV1, type SwmAuthorInventoryScopeV1, type TimestampMsV1,
@@ -19,6 +19,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { startOxigraphSparqlEndpoint } from '../../storage/test/helpers/oxigraph-sparql-endpoint.js';
 import type { DKGAgent } from '../src/index.js';
+import { ListsBesideOpenPublishV1 } from '../src/internal/lists-beside-open-publish.js';
 import { unchangedListedAssetV1 } from '../src/internal/unchanged-listed-asset.js';
 import type { Rfc64PersistenceV1 } from '../src/rfc64/persistence-v1.js';
 import {
@@ -112,6 +113,7 @@ async function lists() {
     share: async (share: Share) => record(await hold(agent, share)),
     /** Another asset of the author joins the list. */
     shareOther: async () => record(await seedDurableWorkspaceAssetV1(agent, 'other', 2n)),
+    shareThird: async () => record(await seedDurableWorkspaceAssetV1(agent, 'third', 3n)),
     withoutName: async () => {
       const { rows } = persistenceOf(agent).swmAuthorInventory.readSwmAuthorInventorySnapshotV1(INVENTORY, AUTHOR)!;
       const expectedRow = rows.find(({ kaUal }) => kaUal.endsWith('/1'))!;
@@ -123,14 +125,19 @@ async function lists() {
 }
 
 type Barrier = Rfc64PublicCatalogNativeReceiverOptionsV1['beforeAppliedHeadCommit'];
+type Inventory = Rfc64PublicCatalogNativeReceiverOptionsV1['inventory'];
 /** With `store`, the node has what is in there, but has not applied any list. */
-async function receiving(author: DKGAgent, name: string, store?: DKGAgent['store'], writeLocks?: Map<string, Promise<void>>) {
+async function receiving(
+  author: DKGAgent, name: string, store?: DKGAgent['store'], writeLocks?: Map<string, Promise<void>>,
+  isPublishOpen?: (contextGraphId: string, kaUal: string) => Promise<boolean>,
+) {
   const agent = await startRepairAgentV1({ name });
+  const openPublishes = isPublishOpen && new ListsBesideOpenPublishV1(isPublishOpen);
   const source = persistenceOf(author);
   const target = persistenceOf(agent);
   const readObject = (objectDigest: Parameters<typeof source.controlObjects.getVerifiedObjectByDigest>[0]['objectDigest']) =>
     source.controlObjects.getVerifiedObjectByDigest({ objectDigest, verifyIssuerSignature: verifyControlEnvelopeIssuerSignatureV1 });
-  const receive = (announcement: Announcement, beforeAppliedHeadCommit?: Barrier) => new Rfc64PublicCatalogNativeReceiverV1({
+  const receive = (announcement: Announcement, beforeAppliedHeadCommit?: Barrier, inventory: Inventory = target.inventory) => new Rfc64PublicCatalogNativeReceiverV1({
     headTransport: { fetchCatalogHead: async (_peer, { catalogHeadObjectDigest }) => {
       const found = await readObject(catalogHeadObjectDigest);
       if (found === null) return null;
@@ -141,11 +148,11 @@ async function receiving(author: DKGAgent, name: string, store?: DKGAgent['store
       fetchCatalogObject: async (_peer, request) => readObject(request.targetObjectDigest),
       fetchKaBundle: async (_peer, request) => source.kaBundles.readKaBundleByDigest(request.blobDigest),
     },
-    controlObjects: target.controlObjects, inventory: target.inventory, kaBundles: target.kaBundles,
-    store: store ?? agent.store, beforeAppliedHeadCommit, writeLocks,
+    controlObjects: target.controlObjects, inventory, kaBundles: target.kaBundles,
+    store: store ?? agent.store, beforeAppliedHeadCommit, writeLocks, openPublishes,
     ...(store && { resolveColdBootstrapLegacySwmGraphAllowlist: async () => new Set([GRAPH]) }),
   }).synchronizeBoundedPublicRootCatalog('in-process-author', announcement, SCOPE, NATIVE_DEPLOYMENT);
-  return { agent, receive, store: store ?? agent.store };
+  return { agent, receive, store: store ?? agent.store, isIncomplete: (list: Announcement) => openPublishes?.isIncomplete(list.catalogHeadObjectDigest) };
 }
 
 describe('a list from before the share that a node holds', () => {
@@ -317,6 +324,122 @@ describe('a list from before the share that a node holds', () => {
       throw new Error('not now');
     })).rejects.toThrow();
     expect(await holding(node.agent)).toEqual(has(NEW, NEW));
+  }, 60_000);
+});
+
+describe('a list beside a share that the node publishes', () => {
+  const WITHOUT_IT = { code: 'catalog-native-receiver-activation', message: expect.stringContaining('except for 1 asset(s) that this node publishes') };
+  /** A node that has applied the author's first list and publishes the share that this brought. */
+  async function publishing(name: string) {
+    const author = await lists();
+    const oldList = await author.share(OLD);
+    const isPublishOpen = vi.fn(async (_contextGraphId: string, _kaUal: string) => true);
+    const node = await receiving(author.agent, name, undefined, undefined, isPublishOpen);
+    await node.receive(oldList);
+    expect(isPublishOpen).not.toHaveBeenCalled();
+    const applied = () => persistenceOf(node.agent).inventory.readAppliedCatalogHeadV1(computeAuthorCatalogScopeDigestV1(SCOPE), AUTHOR)?.catalogVersion;
+    return { author, oldList, node, isPublishOpen, applied };
+  }
+
+  it('is taken without that asset, does not count as complete, and brings its later share once the result is known', async () => {
+    const { author, node, isPublishOpen, applied } = await publishing('list-beside-publish');
+    await author.share(NEW);
+    const list = await author.shareOther();
+
+    // A later round leaves it as well while the result is not known.
+    for (const round of [1, 2]) {
+      await expect(node.receive(list), `round ${round}`).rejects.toMatchObject(WITHOUT_IT);
+      expect(await holding(node.agent)).toEqual(has(OLD, OLD));
+      expect(await node.agent.store.hasGraph(OTHER_GRAPH)).toBe(true);
+      expect(applied()).toBe(list.catalogVersion);
+      expect(node.isIncomplete(list)).toBe(true);
+    }
+    expect(isPublishOpen).toHaveBeenCalledWith(CONTEXT_GRAPH_ID, expect.stringMatching(/\/1$/));
+
+    isPublishOpen.mockResolvedValue(false);
+    await expect(node.receive(list)).resolves.toMatchObject({ inventoryRowCount: 2 });
+    expect(await holding(node.agent)).toEqual(has(NEW, NEW));
+    expect(node.isIncomplete(list)).toBe(false);
+  }, 60_000);
+
+  it.each(['the same list', 'the next list'])('keeps an ended asset, too, and %s takes it away once the result is known', async (which) => {
+    const { author, node, isPublishOpen } = await publishing(`ended-row-beside-publish-${which.split(' ')[1]}`);
+    await author.shareOther();
+    const list = await author.withoutName();
+
+    await expect(node.receive(list)).rejects.toMatchObject(WITHOUT_IT);
+    expect(await holding(node.agent)).toEqual(has(OLD, OLD));
+    expect(await node.agent.store.hasGraph(OTHER_GRAPH)).toBe(true);
+    expect(node.isIncomplete(list)).toBe(true);
+
+    isPublishOpen.mockResolvedValue(false);
+    const then = which === 'the same list' ? list : await author.shareThird();
+    await expect(node.receive(then)).resolves.toMatchObject({ removedRowCount: 1 });
+    expect(await holding(node.agent)).toEqual({ text: [], listed: undefined });
+    expect([list, then].map(node.isIncomplete)).toEqual([false, false]);
+  }, 60_000);
+
+  it('leaves the place alone when the list is taken back', async () => {
+    const { author, node, applied } = await publishing('taken-back-beside-publish');
+    const before = applied();
+    await author.share(NEW);
+    const list = await author.shareOther();
+    await expect(node.receive(list, async () => { throw new Error('not now'); })).rejects.not.toMatchObject(WITHOUT_IT);
+    expect(await holding(node.agent)).toEqual(has(OLD, OLD));
+    expect(await node.agent.store.hasGraph(OTHER_GRAPH)).toBe(false);
+    expect([applied(), node.isIncomplete(list)]).toEqual([before, false]);
+  }, 60_000);
+
+  it.each(['the end of its transaction', 'the read after it', 'every answer about it'])(
+    'does not count as complete when the list is the applied one and %s fails, and the next round completes it', async (what) => {
+      const { author, node, isPublishOpen, applied } = await publishing(`fails-after-the-list-${what.length}`);
+      await author.share(NEW);
+      const list = await author.shareOther();
+      const { inventory } = persistenceOf(node.agent);
+      let isApplied = false;
+      const failing: Inventory = {
+        readAppliedCatalogHeadV1: (...input) => {
+          if (isApplied && what !== 'the end of its transaction') throw new Error('no answer');
+          return inventory.readAppliedCatalogHeadV1(...input);
+        },
+        compareAndSwapAppliedCatalogHeadV1: (...input) => {
+          const swapped = inventory.compareAndSwapAppliedCatalogHeadV1(...input);
+          isApplied = true;
+          if (what === 'every answer about it') throw new Error('no answer');
+          return swapped;
+        },
+      };
+
+      await expect(node.receive(list, async () => ({ rollback: async () => {},
+        commit: async () => { if (what === 'the end of its transaction') throw new Error('not now'); } }), failing)).rejects.not.toMatchObject(WITHOUT_IT);
+      expect(isApplied).toBe(true);
+      expect(applied()).toBe(list.catalogVersion);
+      expect(await holding(node.agent)).toEqual(has(OLD, OLD));
+      expect(node.isIncomplete(list)).toBe(true);
+
+      isPublishOpen.mockResolvedValue(false);
+      await expect(node.receive(list)).resolves.toMatchObject({ inventoryRowCount: 2 });
+      expect(await holding(node.agent)).toEqual(has(NEW, NEW));
+      expect(node.isIncomplete(list)).toBe(false);
+    }, 60_000);
+
+  it('is taken without the asset when there is no answer to whether the node publishes it', async () => {
+    const { author, node, isPublishOpen } = await publishing('no-answer-beside-list');
+    isPublishOpen.mockRejectedValue(new Error('no answer'));
+    await expect(node.receive(await author.share(NEW))).rejects.toMatchObject(WITHOUT_IT);
+    expect(await holding(node.agent)).toEqual(has(OLD, OLD));
+  }, 60_000);
+
+  it('is taken when it names the very share that the node publishes, and changes other assets only', async () => {
+    const author = await lists();
+    const isPublishOpen = vi.fn(async (_contextGraphId: string, kaUal: string) => kaUal.endsWith('/1'));
+    const node = await receiving(author.agent, 'same-share-listed', undefined, undefined, isPublishOpen);
+    await hold(node.agent, OLD);
+    const oldList = await author.share(OLD);
+    await expect(node.receive(oldList)).resolves.toMatchObject({ appliedHeadStatus: 'applied', inventoryRowCount: 1 });
+    await expect(node.receive(await author.shareOther())).resolves.toMatchObject({ appliedHeadStatus: 'applied', inventoryRowCount: 2 });
+    expect(await holding(node.agent)).toEqual(has(OLD, OLD));
+    expect(isPublishOpen).not.toHaveBeenCalled();
   }, 60_000);
 });
 

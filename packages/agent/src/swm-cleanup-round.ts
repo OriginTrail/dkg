@@ -15,7 +15,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import { GraphManager, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { DKGAgent } from './dkg-agent.js';
-import { runningPublishesOf } from './late-publish-record.js';
+import { runningPublishes } from './late-publish-record.js';
 import { expiredOperationsInUse, readOpenPublishes, type OpenPublishes } from './open-publish-retention.js';
 import { storageAckNotRetainedFilters } from './storage-ack-retention.js';
 import { resolveVmReconcilerEnabled } from './sync/sync-switches.js';
@@ -148,7 +148,7 @@ async function cleanMetaGraph(round: Round, contextGraphId: string, metaGraph: s
   const namespacePrefix = `did:dkg:context-graph:${contextGraphId}/`;
   const metaRest = metaGraph.startsWith(namespacePrefix) ? metaGraph.slice(namespacePrefix.length) : '_shared_memory_meta';
   const subGraphName = metaRest === '_shared_memory_meta' ? undefined : metaRest.slice(0, -'/_shared_memory_meta'.length);
-  const running = runningPublishesOf(agent);
+  const running = runningPublishes(agent);
   const storageAckNotRetained: SwmExpiryScope['storageAckNotRetained'] = (binding, opVar, tsVar, suffix) => storageAckNotRetainedFilters({
     // Graph-scoped KAs are confirmed in the root `_meta`, sub-graphs included.
     rootMetaGraph: contextGraphMetaUri(contextGraphId), metaGraph,

@@ -82,6 +82,7 @@ import { Rfc64CatalogResponsibilityRegistryV1, projectRfc64CatalogRuntimeSelecti
 import { Rfc64CatalogResponsibilityRosterV1 } from './internal/rfc64-catalog-responsibility-roster-v1.js';
 import { awaitsRfc64FirstFollowDecisionV1, isRfc64ResponsibilityScheduledV1, recordRfc64FollowDecisionV1 } from './internal/rfc64-first-follow-decision-v1.js';
 import { carryOverOwnerLists } from './internal/owner-list-carry-over.js';
+import { ListsBesideOpenPublishV1 } from './internal/lists-beside-open-publish.js';
 import { projectRfc64CatalogTransportStateV1, rfc64CatalogResponsibilityOwnsAuthorityWorkloadV1, type Rfc64CatalogRolloutModeV1 } from './rfc64/catalog-rollout-authority-v1.js';
 import { isRfc64AuthorityRpcCircuitOpenErrorV1, type Rfc64AuthorityReadCoordinatorSnapshotV1, type Rfc64AuthorityReadRunOptionsV1 } from './rfc64/authority-rpc-circuit-breaker-v1.js';
 import { composeRfc64FinalizedCatalogAuthorityV1, composeRfc64RegisteredRosterVersionV1, composeRfc64UnregisteredCatalogAuthorityV1, parseRfc64AuthoritySnapshotV1, type Rfc64ReleaseNativeAuthoritySnapshotV1 } from './rfc64/release-native-catalog-authority-v1.js';
@@ -5081,6 +5082,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           ).then(() => {}),
           logInfo: (ctx, message) => this.log.info(ctx, message),
         });
+        const openPublishes = new ListsBesideOpenPublishV1((contextGraphId, kaUal) => this.isAnyPublishOpen(contextGraphId, kaUal));
         const nativeReceiver = new Rfc64PublicCatalogNativeReceiverV1<
           Rfc64CatalogAppliedHeadEvidenceV1
         >({
@@ -5091,6 +5093,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           kaBundles: persistence.kaBundles,
           store: this.store,
           writeLocks: this.writeLocks,
+          openPublishes,
           verifyIssuerSignature: clients.verifyIssuerSignature,
           beforeAppliedHeadCommit,
           acquireLegacySwmBoundaryLease: (scope, request) =>
@@ -5108,13 +5111,20 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
             deployment,
             signal,
           ) => {
+            // Tells the dashboard. The list's own regular pass keeps the graph complete, so this asks for no extra pulls.
+            const tellOfChange = () => this.eventBus.emit(DKGEvent.MEMORY_GRAPH_CHANGED, { contextGraphId: trustedCatalogScope.contextGraphId, layers: ['swm'], activity: false });
+            const wasIncomplete = openPublishes.isIncomplete(announcement.catalogHeadObjectDigest);
             const evidence = await nativeReceiver.synchronizeBoundedPublicRootCatalog(
               remotePeerId,
               announcement,
               trustedCatalogScope,
               deployment,
               signal,
-            );
+            ).catch((error: unknown) => {
+              // The round has failed, but it took the other assets of the list.
+              if (!wasIncomplete && openPublishes.isIncomplete(announcement.catalogHeadObjectDigest)) tellOfChange();
+              throw error;
+            });
             const current = snapshotRfc64CatalogSynchronizationEvidenceV1(evidence);
             const previous = this.rfc64PublicCatalogSynchronizationEvidenceV1.get(
               evidence.catalogHeadDigest,
@@ -5126,10 +5136,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
               evidence.catalogHeadDigest,
               observed,
             );
-            if (evidence.appliedHeadStatus === 'applied' && evidence.activatedTripleCount > 0) {
-              // Tells the dashboard. The list's own regular pass keeps the graph complete, so this asks for no extra pulls.
-              this.eventBus.emit(DKGEvent.MEMORY_GRAPH_CHANGED, { contextGraphId: trustedCatalogScope.contextGraphId, layers: ['swm'], activity: false });
-            }
+            if ((evidence.appliedHeadStatus === 'applied' || wasIncomplete) && evidence.activatedTripleCount > 0) tellOfChange();
             return evidence;
           };
         const nativeReceiverClient: Rfc64BoundedPublicRootCatalogNativeReceiverClientV1 =
@@ -5177,7 +5184,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           resolveDeployment,
           // Only late-marker cleanup can be rate-limited. Private lifecycle proof must still complete.
           resolveAppliedHeadReplay: announcement => {
-            if (requiresPrivatePrecommit(announcement)) return { kind: 'required' };
+            if (requiresPrivatePrecommit(announcement) || openPublishes.isIncomplete(announcement.catalogHeadObjectDigest)) return { kind: 'required' };
             if (readRfc64LegacySwmBoundaryCountV1(this, announcement.contextGraphId) > 0) {
               return { kind: 'cleanup', revision: String(readRfc64LegacySwmBoundaryRevisionV1(this, announcement.contextGraphId)) };
             }

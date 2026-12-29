@@ -67,7 +67,7 @@ import {
   type FinalizedTwinReconciler,
   type HeldFinalizedTwinCheck,
 } from './graph-scoped-snapshot-commit.js';
-import { storedHeadOutranksDescriptor } from './swm-stored-head-proof.js';
+import { publishKeepsStoredHead, storedHeadOutranksDescriptor } from './swm-stored-head-proof.js';
 
 const sharedMemorySyncFetchSharingIdentity = createSyncFetchSharingIdentity();
 const directSnapshotWalkFetchSharingIdentity = createSyncFetchSharingIdentity();
@@ -864,6 +864,14 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
         logWarn(ctx, `SWM sync for "${pid}": the stored head of ${descriptor.kaUal} is newer, but its content is not here`);
         return false;
       };
+      /** This node publishes what it stores: the peer's share is missing here until a sync after the result. */
+      const waitsForPublish = async (stored: StoredWorkspaceHeadState, descriptor: GraphScopedSwmRecoveryDescriptor): Promise<boolean> => {
+        if (!await publishKeepsStoredHead(snapshotMaterializer!, pid, stored, descriptor)) return false;
+        snapshotCommit.suppressRows(descriptor.metadataQuads.filter((quad) => quad.subject === descriptor.headSubject));
+        summary.supersededUnprovenAssets += 1;
+        logInfo(ctx, `SWM sync for "${pid}": the stored share of ${descriptor.kaUal} is being published; the peer's one waits for the result`);
+        return true;
+      };
       // Graph-backed legacy descriptors do not enter the immutable snapshot
       // manifest: their source bytes travel in the aggregate data phase. An
       // already-materialized root can nevertheless predate late-boundary
@@ -897,6 +905,7 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
                 .readExactMaterializedGraph(descriptor);
               const materializedNewGraph = exactGraph === null;
               if (exactGraph === null) {
+                if (await waitsForPublish(storedHead, descriptor)) return;
                 const asset = await materializeGraphScopedSwmRecoveryAsset({
                   descriptor,
                   // V2 graph-scoped operations intentionally have no
@@ -1178,6 +1187,10 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
                     const winner = await decideAndWithholdStoredIdentity(descriptor, 'kept head');
                     if (winner !== null) {
                       await snapshotMaterializer.repairHeadPreservingIdentity(pid, descriptor, winner);
+                    } else if (await waitsForPublish(storedHead, descriptor)) {
+                      // The same public content, with another private part or other access settings.
+                      refMaterialized = false;
+                      return;
                     }
                   }
                   // Healthy and preserved heads still finish their metadata
@@ -1185,6 +1198,10 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
                   await insertVerifiedDescriptorMeta(descriptor);
                   materializedKeys.add(graphKey);
                   summary.alreadyHeldAssets += 1;
+                  return;
+                }
+                if (await waitsForPublish(storedHead, descriptor)) {
+                  refMaterialized = false;
                   return;
                 }
                 const asset = await materializeGraphScopedSwmRecoveryAsset({

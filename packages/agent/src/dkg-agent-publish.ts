@@ -21,7 +21,7 @@ import { resolvePromoteRecipientsWithinBound } from './internal/promote/assertio
 import { clearSharedCopyAfterConfirmedUpdate, noteVersionBesideNewerContent, retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
 import { namedAccessOf, ualOfKnowledgeAssetId, type DirectUpdateRequest } from './late-direct-update.js';
 import { keepPrivatePartOfDraft } from './internal/draft-beside-update.js';
-import { NoDraftLeft, afterOpenPublish, numberOfSealedDraft, renumberSeal } from './internal/open-publish-wait.js';
+import { NoDraftLeft, afterClearOfShares, afterOpenPublish, numberOfSealedDraft, renumberSeal } from './internal/open-publish-wait.js';
 import { announceOnChainChange } from './announce-on-chain-change.js';
 import { closeDirectUpdate, publishKeepingTransactions, runQueuedPublish, settleBeforeDirectUpdate } from './late-publish-record.js';
 
@@ -2030,6 +2030,8 @@ export class PublishMethods extends DKGAgentBase {
     const isDirect = opts?.[INTERNAL_ROOTLESS_UPDATE_ORIGIN] !== true;
     const ownTurn = isDirect ? ualOfKnowledgeAssetId(this.chain.chainId, kaId) : undefined;
     return withRootlessUpdateLock(contextGraphId, kaId, () => runQueuedPublish(this, ownTurn, async () => {
+    // Before its content is staged, so that the clear takes nothing of it away.
+    if (ownTurn) await afterClearOfShares(this, { contextGraphId, subGraphName: opts?.subGraphName });
     const ctx = opts?.operationCtx ?? createOperationContext('update');
     const onPhase = opts?.onPhase;
     this.log.info(ctx, `Starting update of kaId=${kaId} in context graph "${contextGraphId}" with ${quads.length} triples`);
@@ -2309,7 +2311,7 @@ export class PublishMethods extends DKGAgentBase {
         publisher.updateKnowledgeAssetFromStagedSharedWorkingMemoryV1(kaId, sendOptions);
       const result = isDirect
         ? await publishKeepingTransactions(this, { contextGraphId, name: updateScope.ual, kaUal: updateScope.ual,
-          merkleRoot: canonicalMerkleRoot, isUpdate: true, direct: request, opts: { operationCtx: ctx, onPhase } },
+          assertionVersion: request.assertionVersion, merkleRoot: canonicalMerkleRoot, isUpdate: true, direct: request, opts: { operationCtx: ctx, onPhase } },
         (keepingPhase) => send({ ...publisherUpdateOptions, onPhase: keepingPhase }))
         : await send(publisherUpdateOptions);
       if (isDirect && result.status === 'confirmed' && result.onChainResult) {
@@ -2381,7 +2383,7 @@ export class PublishMethods extends DKGAgentBase {
     }
 
     return result;
-    }));
+    }, { graph: { contextGraphId, subGraphName: opts?.subGraphName } }));
   }
 
   /**

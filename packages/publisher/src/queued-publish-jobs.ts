@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { TripleStore } from '@origintrail-official/dkg-storage';
-import { DEFAULT_CONTROL_GRAPH_URI, knowledgeAssetVmPublishLifecycleKey } from './async-lift-control-plane.js';
+import { CONTROL_PAYLOAD, CONTROL_STATUS, CONTROL_UPDATED_AT, DEFAULT_CONTROL_GRAPH_URI, knowledgeAssetVmPublishLifecycleKey, literal, parseIntegerLiteral } from './async-lift-control-plane.js';
 import { LiftJobPendingChainProofError } from './async-lift-publisher-types.js';
 import { hasAutomaticRecoveryExit, isHeldForChainProof } from './async-lift-retry-disposition.js';
 import { isFailedJob, isKnowledgeAssetVmPublishJobRequest } from './async-lift-publisher-utils.js';
 import type { KnowledgeAssetVmPublishRequest, PersistedLiftJob } from './lift-job.js';
+import { contextGraphJobConditions } from './lift-job-listing-selectors.js';
+import { decodeLiftJobPayload, decodedLiftJobOrThrow } from './lift-job-payload-codec.js';
 import { LiftJobStoreSelectors } from './lift-job-store-selectors.js';
 import { awaitLocalRepair } from './local-repair-pause.js';
 
@@ -22,6 +24,43 @@ export async function readPublishJobs(store: TripleStore, asset: PublishedName, 
 const hasOpenTransaction = (job: PersistedLiftJob): boolean =>
   isFailedJob(job) ? isHeldForChainProof(job) : job.status === 'broadcast' || job.status === 'included';
 
+// Not the time of the last change: the queue looks at a held job again and again.
+const sentAtMsOf = ({ timestamps }: PersistedLiftJob): number => timestamps.broadcastAt ?? timestamps.acceptedAt;
+
+const STATES_WITH_TRANSACTION = ['broadcast', 'included', 'failed'].map(literal).join(' ');
+
+/**
+ * Binds `?job` to one job that can have such a transaction, whatever it publishes, for a read that asks for more at once.
+ * Most nodes have none, and then no job has to be looked for by the name of an asset.
+ */
+export const ANY_JOB_WITH_TRANSACTION = `{ SELECT ?job WHERE { GRAPH <${DEFAULT_CONTROL_GRAPH_URI}> {
+  VALUES ?status { ${STATES_WITH_TRANSACTION} } ?job <${CONTROL_STATUS}> ?status . } } LIMIT 1 }`;
+
+/** Binds `?job`, `?payload` and `?updatedAt` for each queued publish into the graph that can have such a transaction, see {@link readOpenGraphJob}. */
+export const graphJobsWithTransactionPattern = (contextGraphId: string): string => `GRAPH <${DEFAULT_CONTROL_GRAPH_URI}> {
+  VALUES ?status { ${STATES_WITH_TRANSACTION} } ?job <${CONTROL_STATUS}> ?status ; <${CONTROL_PAYLOAD}> ?payload .
+  ${contextGraphJobConditions(contextGraphId).join(' ')} OPTIONAL { ?job <${CONTROL_UPDATED_AT}> ?updatedAt } }`;
+
+export type OpenGraphJob =
+  | { readonly request: KnowledgeAssetVmPublishRequest; readonly sentAtMs: number }
+  /** The job can't be read. `changedAtMs` is there if the time of its last change can. */
+  | { readonly request?: undefined; readonly changedAtMs?: number };
+
+/** What such a job publishes and when it was sent, if its transaction is open or the job can't be read. */
+export function readOpenGraphJob({ payload, updatedAt }: { readonly payload: string; readonly updatedAt?: string }): OpenGraphJob | undefined {
+  try {
+    const job = decodedLiftJobOrThrow(decodeLiftJobPayload(payload));
+    if (!job || !hasOpenTransaction(job) || !isKnowledgeAssetVmPublishJobRequest(job.request)) return undefined;
+    return { request: job.request.knowledgeAssetVmPublish, sentAtMs: sentAtMsOf(job) };
+  } catch {
+    try {
+      return { changedAtMs: parseIntegerLiteral(updatedAt!) };
+    } catch {
+      return {};
+    }
+  }
+}
+
 /** The queued publishes of the asset that have such a transaction, with what they carry and when it was sent. */
 export async function readOpenQueuedTransactions(
   store: TripleStore, asset: PublishedName,
@@ -32,8 +71,7 @@ export async function readOpenQueuedTransactions(
   return open.map(job => ({
     jobId: job.jobId,
     merkleRoot: isKnowledgeAssetVmPublishJobRequest(job.request) ? job.request.knowledgeAssetVmPublish.sealMerkleRoot : undefined,
-    // Not the time of the last change: the queue looks at a held job again and again.
-    sentAtMs: job.timestamps.broadcastAt ?? job.timestamps.acceptedAt,
+    sentAtMs: sentAtMsOf(job),
   }));
 }
 

@@ -607,7 +607,8 @@ export class GossipPublishHandler {
         }
         this.callbacks.markCgMetaDirtyFromQuads?.(metadata);
         const newer = verified
-          ? await dropPublishedShare(this.store, this.writeLocks, { contextGraphId: request.contextGraphId, subGraphName, scope: graphPublish.scope }) : undefined;
+          ? await dropPublishedShare(this.store, this.writeLocks, { contextGraphId: request.contextGraphId, subGraphName, scope: graphPublish.scope },
+            { publicQuads: normalized, privateMerkleRoot: graphPublish.privateMerkleRoot }) : undefined;
         if (newer !== undefined) this.log.info(ctx, `Kept the shared version ${newer} of ${graphPublish.scope.ual}`);
         this.log.info(
           ctx,

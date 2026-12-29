@@ -450,6 +450,8 @@ async function recoverContextGraphSwmUnlocked(
   const rewrittenGraphKeys = new Set<string>();
   /** Graph keys whose exact content the store already held, so this run wrote none of it. */
   const heldGraphKeys = new Set<string>();
+  /** Graph keys of assets that this run left out, because this node publishes the share that it stores. */
+  const leftGraphKeys = new Set<string>();
   let incrementallyReplacedGraphs = 0;
   let incrementallyInsertedDataQuads = 0;
   let incrementallyInsertedMetaQuads = 0;
@@ -498,6 +500,11 @@ async function recoverContextGraphSwmUnlocked(
               },
             })
           ));
+          if (applied.leftForPublish) {
+            leftGraphKeys.add(graphKey);
+            incrementallyReadyGraphs.add(graphKey);
+            continue;
+          }
           const withheld = new Set(applied.withholdRows.map(canonicalQuadKey));
           const insertableMeta = verifiedAssetMeta.filter(
             (quad) => !withheld.has(canonicalQuadKey(quad)),
@@ -523,7 +530,7 @@ async function recoverContextGraphSwmUnlocked(
           await deps.ensureContextGraph(deps.contextGraphId);
           contextGraphEnsured = true;
         }
-        const { withholdRows } = await applyVerifiedSwmRecoveryGraphAsset({
+        const { withholdRows, leftForPublish } = await applyVerifiedSwmRecoveryGraphAsset({
           contextGraphId: deps.contextGraphId,
           asset: {
             kind: 'replace',
@@ -539,6 +546,7 @@ async function recoverContextGraphSwmUnlocked(
               : { resolveRootAtomicCompanion: deps.resolveRootAtomicCompanion }),
           },
         });
+        if (leftForPublish) leftGraphKeys.add(graphKey);
         // The store has a newer share. Its head must not name this one as well.
         if (withholdRows.length > 0) return false;
         if (verifiedAssetMeta.length > 0) {
@@ -721,9 +729,8 @@ async function recoverContextGraphSwmUnlocked(
       if (!incrementallyReadyGraphs.has(graphKey)) heldGraphKeys.add(graphKey);
       graphAssets.push(Object.freeze({
         descriptor,
-        kind: rewrittenGraphKeys.has(graphKey)
-          ? 'already-replaced'
-          : 'preserve-equivalent',
+        kind: leftGraphKeys.has(graphKey) ? 'left-for-publish'
+          : rewrittenGraphKeys.has(graphKey) ? 'already-replaced' : 'preserve-equivalent',
       }));
       continue;
     }
@@ -785,6 +792,7 @@ async function recoverContextGraphSwmUnlocked(
     insertedMetaQuads: applied.insertedMetaQuads,
     droppedDataTriples: processed.droppedDataTriples,
     alreadyHeldGraphs: heldGraphKeys.size,
+    leftForPublish: applied.leftForPublish,
     ...snapshotProgress,
     completed: true,
   };

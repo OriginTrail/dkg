@@ -16,7 +16,7 @@ import { isSafeIri, sparqlIri, sparqlString } from '@origintrail-official/dkg-co
 import { readUnfinishedPublishShares } from '@origintrail-official/dkg-publisher';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import { stripLiteral } from './dkg-agent-utils.js';
-import { UNCONFIRMED_PUBLISHES_GRAPH, UNCONFIRMED_PUBLISH_UAL } from './late-publish-record.js';
+import { UNCONFIRMED_PUBLISHES_GRAPH, UNCONFIRMED_PUBLISH_UAL } from './late-publish-store.js';
 
 const DKG = 'http://dkg.io/ontology/';
 /** Share operation ids, or assets, named in one request. */

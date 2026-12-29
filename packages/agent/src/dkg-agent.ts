@@ -872,6 +872,7 @@ export class DKGAgent extends DKGAgentBase {
       privateRecoveryBudgetMs: resolvePrivateSwmRecoveryBudgetMs(),
       store: this.store,
       writeLocks: this.writeLocks,
+      isPublishOpen: (contextGraphId, kaUal) => this.isAnyPublishOpen(contextGraphId, kaUal),
       listSubGraphs: (contextGraphId) => this.listSubGraphs(contextGraphId),
       keptIdsInside: (contextGraphId) => keptContextGraphIdsInside(this, contextGraphId),
       createContextGraphSyncDeadline: remainingContextGraphs => createContextGraphSyncDeadline({ remainingContextGraphs }),

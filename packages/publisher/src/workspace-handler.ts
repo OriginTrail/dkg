@@ -60,7 +60,7 @@ import { computeFlatKCRootV10 } from './merkle.js';
 import { isOwnerTieOfferRequest } from './owner-tie-offer-request.js';
 import { SharedMemoryAuthorSealKeeper } from './shared-memory-author-seal.js';
 import { proveShareAuthor, type ContractAuthorSealOracle } from './share-author-proof.js';
-import { dropShareAuthorProof, isSignedLater, shareAuthorProofRow, shareGivesWayToItsAuthor } from './share-author-record.js';
+import { dropShareAuthorProof, shareAuthorProofRow, shareGivesWay } from './share-author-record.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
 import { storageAckOwedCopiesByScopeQuery } from './storage-ack-ledger.js';
 import {
@@ -1240,10 +1240,10 @@ export class SharedMemoryHandler {
     let verifiedLifecycleFields: SharedMemoryLifecycleFields | undefined;
     type SwmWriteDecision =
       | { readonly applied: true }
-      | { readonly applied: false; readonly kind: 'validation' | 'cas' | 'corrupt-head' | 'authority'; readonly reason?: string };
+      | { readonly applied: false; readonly kind: 'validation' | 'cas' | 'corrupt-head' | 'deferred' | 'authority'; readonly reason?: string };
     const swmWriteApplied: SwmWriteDecision = { applied: true };
     const rejectWithinLocks = (
-      kind: 'validation' | 'cas' | 'corrupt-head' | 'authority',
+      kind: 'validation' | 'cas' | 'corrupt-head' | 'deferred' | 'authority',
       reason?: string,
     ): SwmWriteDecision => ({ applied: false, kind, ...(reason === undefined ? {} : { reason }) });
     try {
@@ -1631,13 +1631,14 @@ export class SharedMemoryHandler {
               await this.authorSeals.keep(ctx, sealedShare, contentScope, contentRoot, { envelope, signedPayload, signer: author.signer });
               return swmWriteApplied;
             }
-            // A share its author signed can replace one that the author did not sign, unless that copy is owed or published
-            // or came with a sync and may be the author's later share.
+            // The later share stays, see shareGivesWay; a published one always does, and so does an owed one with the
+            // same content. An owed one with other content is left to the check below: there the share gets a later try.
             const sameContent = currentHead.publicQuadsDigest === publicDigest && currentHead.privateMerkleRoot?.toLowerCase() === incomingPrivateRootHex;
-            const givesWay = author.signedByAuthor
-              && await shareGivesWayToItsAuthor(this.store, metaGraph, contextGraphId, currentHead.shareOperationIds, contentScope.agentAddress,
-                { sameContent, signedLater: isSignedLater(operationTimestamp, currentHead.operationAliases) })
-              && !await this.headIsUnpromotedOwedAckCopy(contextGraphId, currentHead, currentVersion, subGraphName)
+            const givesWay = author.signer !== undefined
+              && await shareGivesWay(this.store, metaGraph, contextGraphId, currentHead, {
+                author: contentScope.agentAddress, signer: author.signer, signedByAuthor: author.signedByAuthor === true,
+                samePublisher: currentHead.publisherPeerId === publisherPeerId, sameContent, signedAt: operationTimestamp })
+              && !(sameContent && await this.headIsUnpromotedOwedAckCopy(contextGraphId, currentHead, currentVersion, subGraphName))
               && !await this.holdsPublishedVersion(contextGraphId, contentScope.ual, currentVersion, 'publisher.swm.graphScoped.publishedSameVersion');
             if (!givesWay) {
               const reason = `CONFLICTING_KA_ASSERTION_VERSION: ${contentScope.ual} version ${incomingVersion} is already bound to a different operation or content digest`;
@@ -1652,12 +1653,10 @@ export class SharedMemoryHandler {
             return rejectWithinLocks('validation', reason);
           }
           // Only the content that a transaction carries can be recorded once it is mined. No answer counts as open.
-          // The next version from the publisher of this one takes its place without this question.
-          if ((incomingVersion === currentVersion || currentHead.publisherPeerId !== publisherPeerId)
-            && await this.isPublishOpen?.(contextGraphId, contentScope.ual).catch(() => true)) {
+          if (await this.isPublishOpen?.(contextGraphId, contentScope.ual).catch(() => true)) {
             const reason = `KA_PUBLISH_OPEN: this node publishes ${contentScope.ual} version ${currentVersion}, and the result is not known yet`;
             this.log.info(ctx, `SWM share deferred: ${reason}`);
-            return rejectWithinLocks('corrupt-head', reason);
+            return rejectWithinLocks('deferred', reason);
           }
           // A core replaces the StorageACK copy it signed only once that
           // version is in its VM (or the chain moved past it, which releases
@@ -1668,7 +1667,7 @@ export class SharedMemoryHandler {
             const reason = `OWED_STORAGE_ACK_COPY: ${contentScope.ual} version ${currentVersion} is a StorageACK `
               + 'copy this node signed and has not promoted yet';
             this.log.info(ctx, `SWM share deferred: ${reason}`);
-            return rejectWithinLocks('corrupt-head', reason);
+            return rejectWithinLocks('deferred', reason);
           }
         }
         // The shares that waited for a node while it was off can arrive after the published state. An older version
@@ -1831,6 +1830,15 @@ export class SharedMemoryHandler {
           return rejectedSharedMemoryOutcome(
             verifiedFields,
             `${decision.reason ?? 'CORRUPT_SWM_HEAD'} (transient: may apply after sync repair converges the head)`,
+            true,
+            true,
+          );
+        case 'deferred':
+          // The stored copy is healthy, and a result that is still to come decides. The sender's outbox tries again for a
+          // while, and after that a sync brings the share.
+          return rejectedSharedMemoryOutcome(
+            verifiedFields,
+            `${decision.reason ?? 'SWM_SHARE_DEFERRED'} (transient: may apply once that is settled)`,
             true,
             true,
           );

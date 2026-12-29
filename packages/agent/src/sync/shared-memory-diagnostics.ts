@@ -74,7 +74,8 @@ interface SharedMemorySyncDiagnosticsShape {
   /**
    * Assets the round left unwritten because a newer stored head outranks them,
    * while that head's own content is not in the store: metadata alone, or a
-   * head no reader resolves. The asset is missing here, never held.
+   * head no reader resolves. The asset is missing here, never held. Also those
+   * whose stored share this node publishes: the served one waits for the result.
    */
   readonly supersededUnprovenAssets?: number;
   /**

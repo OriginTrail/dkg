@@ -43,7 +43,7 @@ export interface KnowledgeAssetCreateResponse {
   publishReady?: boolean;
   /** Core peers whose StorageACKs backed a confirmed VM publish. */
   storageAckPeerIds?: string[];
-  /** Present when the clear of shared memory asked for with `clearAfter` failed. The publish itself is confirmed. */
+  /** Present when the clear of shared memory asked for with `clearAfter` failed, or was held back because another publish of the graph is open. The publish itself is confirmed. */
   sharedMemoryClearError?: string;
   errors?: KnowledgeAssetLifecycleError[];
   [key: string]: unknown;

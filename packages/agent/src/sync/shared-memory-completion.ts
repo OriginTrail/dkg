@@ -58,6 +58,8 @@ interface RecoverContextGraphSwmResultFields {
   readonly droppedDataTriples: number;
   /** Graph-scoped assets of a completed round whose exact content the store already held. */
   readonly alreadyHeldGraphs?: number;
+  /** Assets that the round left out, because this node publishes the share that it stores. */
+  readonly leftForPublish?: number;
   /** Verified immutable snapshot refs ready in the local cache after this round. */
   readonly readySnapshots: number;
   /** Manifest-bound progress across rounds; retry accounting, not permission to reuse a ref. */

@@ -2186,6 +2186,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           initialIdentityId: onChainIdentityId,
           transientIdentityUnresolved: bootChainIdentityUnresolvedTransient,
           pendingAckTxWindowMs: DKGAgentBase.STORAGE_ACK_PENDING_TX_WINDOW_MS,
+          isPublishOpen: (contextGraphId, kaUal) => this.isAnyPublishOpen(contextGraphId, kaUal),
           isRegistered: () => this.storageAckHandlerRegistered,
           isStarted: () => this.started,
           ensureWalletsRegistered: ensureACKCandidateWalletsRegistered,
@@ -6259,6 +6260,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
               result.insertedTriples = recovered.insertedDataQuads + recovered.insertedMetaQuads;
               result.droppedDataTriples = recovered.droppedDataTriples;
               result.alreadyHeldAssets = recovered.alreadyHeldGraphs ?? 0;
+              result.supersededUnprovenAssets = recovered.leftForPublish ?? 0;
               // An incomplete recovery can retain whole verified KAs, but must
               // remain retryable. A local admission yield is not a peer failure.
               if (recovered.completed) {
