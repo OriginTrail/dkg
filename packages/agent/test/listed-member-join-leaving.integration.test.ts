@@ -114,6 +114,7 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     expect(reads).not.toHaveBeenCalled();
     reads.mockRestore();
     expect(() => agent.unsubscribeFromContextGraph('\ud800')).not.toThrow();
+    await expect(agent.noteUserGraphChange('\ud800', 'left')).resolves.toBeUndefined();
     expect(said()).toEqual([]);
     // A write that stops halfway leaves both values, and the same command again completes it.
     for (const [command, left] of [['unsubscribeFromContextGraph', 'left'], ['subscribeToContextGraph', 'never']] as const) {
@@ -617,7 +618,8 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     }
     const none = ask('\ud800'); // Not valid UTF-16, so it names no graph.
     expect(none.isWanted()).toBe(false);
-    expect(() => { none.keep(); none.takeBack(); }).not.toThrow();
+    await expect(none.keep()).resolves.toBeUndefined();
+    expect(() => none.takeBack()).not.toThrow();
   }, 60_000);
 
   it('never sends a request again for a graph whose name has no wallet, so the approval of the user\'s own counts as before', async () => {
