@@ -51,6 +51,7 @@ import {
   type PrivateSwmSnapshotWalkLease,
 } from './private-swm-snapshot-walk-registry.js';
 import { SnapshotImportRound } from './snapshot-import-round.js';
+import { tellingOfFence } from '../../internal/recovery-after-fence.js';
 import { SyncedSubGraphRegistration } from './synced-sub-graph-registration.js';
 
 type RecoverContextGraphSwmOptions = Parameters<typeof recoverContextGraphSwm>[0];
@@ -76,6 +77,8 @@ export interface SwmTargetExecutorPortsV1 {
   readonly ordinaryRootSnapshotApplyAllowed?: (contextGraphId: string) => boolean;
   readonly resolveRootSnapshotAtomicCompanion?:
     SharedMemorySyncContext['resolveRootSnapshotAtomicCompanion'];
+  /** A fence of this node refused a root write of a recovery or an ordinary round with this peer. What it returns runs when that round has ended. */
+  readonly onRootWriteFenced?: (peerId: string, write: Readonly<{ contextGraphId: string; kaUal: string }>) => () => void;
   readonly recordDrops: OversizeGuardHooks['recordDrops'];
   readonly invalidateListContextGraphsCache: () => void;
   readonly recoveryMutation: SwmRecoveryMutationRuntimeV1;
@@ -193,6 +196,11 @@ export class SwmTargetExecutorV1 {
     });
   }
 
+  #rootCompanion(peerId: string): ReturnType<typeof tellingOfFence> {
+    const { resolveRootSnapshotAtomicCompanion, onRootWriteFenced } = this.#ports;
+    return tellingOfFence(resolveRootSnapshotAtomicCompanion, onRootWriteFenced && ((write) => onRootWriteFenced(peerId, write)));
+  }
+
   async recoverPrivateTarget(
     target: PrivateSwmRecoveryTargetV1,
   ): Promise<RecoverContextGraphSwmResult> {
@@ -200,6 +208,7 @@ export class SwmTargetExecutorV1 {
     const ctx = createOperationContext('sync');
     const admission = () => this.#getSubGraphAdmission(target.contextGraphId);
     let snapshotLease: PrivateSwmSnapshotWalkLease | undefined;
+    const companion = this.#rootCompanion(target.remotePeerId);
     const snapshots = new SnapshotImportRound(this.#ports.store, target.contextGraphId);
     const options: Omit<RecoverContextGraphSwmOptions, 'deadline' | 'workAdmission'> = {
       ctx,
@@ -228,7 +237,7 @@ export class SwmTargetExecutorV1 {
       writeLocks: this.#ports.writeLocks,
       publicSnapshotStore: this.#ports.publicSnapshotStore,
       snapshotMaterializer: snapshots.materializer(this.#snapshotMaterializer),
-      resolveRootAtomicCompanion: this.#ports.resolveRootSnapshotAtomicCompanion,
+      resolveRootAtomicCompanion: companion.resolve,
       store: snapshots.recoveryStore(this.#recoveryMutation.store),
       replaceMetaForRoots: (roots, metaGraphs) => this.#recoveryMutation
         .replaceMetaForRoots(
@@ -263,7 +272,7 @@ export class SwmTargetExecutorV1 {
       onRetry: target.onRetry,
       snapshotProgressRetention: () => snapshotLease?.kind ?? 'detached',
       recover: (_round, workAdmission, deadline) => recoverContextGraphSwm({ ...options, deadline, workAdmission }),
-    }), () => this.#ports.requestReadGraphBuild?.());
+    }), () => this.#ports.requestReadGraphBuild?.()).finally(companion.roundEnded);
     if (result.completed) snapshotLease?.release();
     return result;
   }
@@ -302,6 +311,7 @@ export class SwmTargetExecutorV1 {
       });
       await this.#registerSyncedSubGraphs(target, quads);
     }) : Promise.resolve();
+    const companion = this.#rootCompanion(target.remotePeerId);
     return snapshots.run(() => runSharedMemorySync({
       mode,
       freshSnapshot: target.freshSnapshot,
@@ -330,8 +340,9 @@ export class SwmTargetExecutorV1 {
       ensureContextGraph: this.#recoveryMutation.ensureContextGraph,
       snapshotMaterializer: snapshots.materializer(this.#snapshotMaterializer),
       ordinaryRootSnapshotApplyAllowed: this.#ports.ordinaryRootSnapshotApplyAllowed,
-      resolveRootSnapshotAtomicCompanion:
-        this.#ports.resolveRootSnapshotAtomicCompanion,
+      // A selected recovery has its own continuation and lease.
+      resolveRootSnapshotAtomicCompanion: mode.kind === 'ordinary'
+        ? companion.resolve : this.#ports.resolveRootSnapshotAtomicCompanion,
       reconcileFinalizedTwin: (contextGraphId, descriptor) => (
         this.#retireFinalizedTwinAfterWrite(target, contextGraphId, descriptor)
       ),
@@ -347,7 +358,7 @@ export class SwmTargetExecutorV1 {
       logInfo: this.#ports.logInfo,
       logWarn: this.#ports.logWarn,
       logDebug: this.#ports.logDebug,
-    }), () => this.#ports.requestReadGraphBuild?.());
+    }), () => this.#ports.requestReadGraphBuild?.()).finally(companion.roundEnded);
   }
 
 

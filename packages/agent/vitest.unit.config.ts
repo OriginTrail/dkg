@@ -134,6 +134,7 @@ export default defineConfig({
       "test/swm-target-executor.test.ts",
       "test/private-swm-recovery-rounds.test.ts",
       "test/private-swm-recovery-asset-lock.test.ts",
+      "test/recovery-after-fence.test.ts",
       "test/swm-target-executor-read-graph-pass.test.ts",
       "test/finalized-swm-twin-memo.test.ts",
       "test/swm-sync-sub-graph-registration.test.ts",
