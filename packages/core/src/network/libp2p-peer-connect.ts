@@ -343,6 +343,7 @@ export async function tryConnectLibp2pRecoveryStage(
     });
     // A recovery hint may be private, but must bind to the exact requested peer.
     if (candidate.targetPeerId !== canonicalPeerId) return false;
+    stage.dialContext?.add(candidate.address);
     await connectLibp2pCandidate(host, candidate, {
       expectedPeerId: canonicalPeerId,
       signal: stage.signal,
@@ -387,16 +388,17 @@ export async function connectLibp2pPeer(
     return;
   }
 
+  const fallbackPolicy = options.fallback ?? (options.skipIdentityFallback ? 'relays' : 'all');
   const { candidates, relayFallbackFrom } = planLibp2pPeerConnectionCandidates(
     canonicalPeerId,
     resolvedAddresses,
-    options.onlyResolvedRoutes ? [] : options.configuredRelayTargets,
+    fallbackPolicy === 'none' ? [] : options.configuredRelayTargets,
     options.allowResolvedPrivateDirect,
     new Set(host.getConnections().map((connection) => connection.remotePeer.toString())),
   );
 
   const candidateTimeoutMs = options.candidateTimeoutMs ?? DEFAULT_CANDIDATE_TIMEOUT_MS;
-  const context = options.dialContext instanceof Libp2pDialHistory ? options.dialContext : undefined;
+  const context = options.dialContext;
   // A single walk owns all configured circuits, including the ones it
   // cannot reach before its deadline. Never reclassify them as fresh.
   if (context) {
@@ -408,7 +410,7 @@ export async function connectLibp2pPeer(
     throwIfAborted(options.signal);
     // A fresh peer lookup must not restart the configured-relay walk.
     if (context?.has(candidate.address)) continue;
-    if (options.onlyResolvedRoutes && context?.isReserved(candidate.address)) continue;
+    if (fallbackPolicy === 'none' && context?.isReserved(candidate.address)) continue;
     const relayFallback = index >= relayFallbackFrom;
     if (relayFallback && relayFallbackBudgetMs <= 0) break;
     context?.add(candidate.address);
@@ -435,7 +437,7 @@ export async function connectLibp2pPeer(
   }
 
   throwIfAborted(options.signal);
-  if (options.onlyResolvedRoutes || options.skipIdentityFallback) {
+  if (fallbackPolicy !== 'all') {
     if (lastCandidateError !== undefined) throw lastCandidateError;
     throw new PeerConnectionUnresolvedError();
   }

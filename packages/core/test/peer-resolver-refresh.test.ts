@@ -27,7 +27,7 @@ describe('stale address recovery', () => {
     await expect(resolver.connect(peer)).resolves.toEqual({ status: 'connected', resolvedAddresses: [moved] });
     expect(connect.mock.calls[0]?.[1]).toEqual(initial);
     expect(connect.mock.calls[1]?.[1]).toEqual([moved]);
-    expect(connect.mock.calls[1]?.[2]?.skipIdentityFallback).toBe(true);
+    expect(connect.mock.calls[1]?.[2]?.fallback).toBe('none');
   });
 
   it('reports and dials only successfully stored fresh addresses after a malformed batch', async () => {
@@ -135,7 +135,7 @@ describe('stale address recovery', () => {
     const circuit = '/ip4/178.104.54.179/tcp/9091/p2p-circuit/p2p/' + peer;
     net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [old, circuit, moved] : [old];
     net.connectPeer = async (_, routes, opts) => {
-      if (!opts?.skipIdentityFallback) {
+      if (opts?.fallback !== 'none') {
         opts!.dialContext!.add(circuit);
         throw new Error('relay offline');
       }
@@ -197,6 +197,29 @@ describe('stale address recovery', () => {
       signal: dial.mock.calls[0]![2]!.signal, candidateTimeoutMs: 456, log, skipIdentityFallback: true,
       allowResolvedPrivateDirect: true,
     });
+  });
+
+  it('does not redial a failed verified hint returned by the uncached lookup', async () => {
+    const { net, resolver } = fixture();
+    const calls: string[] = [];
+    const hint = old + '/p2p/' + peer;
+    const host = {
+      getConnections: () => calls.includes(moved) ? [{ remotePeer: { toString: () => peer } }] : [],
+      dial: async (target: { toString(): string }) => {
+        calls.push(target.toString());
+        if (target.toString() !== moved) throw new Error('offline');
+        net.__conns.set(peer, [{ remoteAddr: { toString: () => moved } }]);
+      },
+      peerStore: { merge: vi.fn(async () => undefined) },
+    };
+    const adapter = new LibP2PNetwork({ libp2p: host, getConfiguredRelayTargets: () => [] } as never);
+    net.createDialHistory = adapter.createDialHistory.bind(adapter);
+    net.connectPeer = adapter.connectPeer.bind(adapter);
+    net.tryConnectRecoveryStage = adapter.tryConnectRecoveryStage.bind(adapter);
+    net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [old, moved] : [];
+    await expect(resolver.connect(peer, { recovery: { verifiedInitialAddress: hint } }))
+      .resolves.toEqual({ status: 'connected', resolvedAddresses: [moved] });
+    expect(calls).toEqual([hint, peer, moved]);
   });
 
   it.each([true, false])('limits the adapter refresh to new routes (public first=%s)', async publicFirst => {

@@ -52,6 +52,9 @@ export interface FindPeerOptions {
 }
 
 export interface PeerDialHistory {
+  has(address: Address): boolean;
+  reserve(address: Address): void;
+  isReserved(address: Address): boolean;
   add(address: Address): void;
   fresh(routes: readonly Address[]): Address[];
 }
@@ -61,7 +64,7 @@ export interface PeerConnectOpts {
    * the transport can carry its own dial policy across a fresh lookup. */
   dialContext?: PeerDialHistory;
   /** A refresh may try only newly resolved routes, without transport fallbacks. */
-  onlyResolvedRoutes?: boolean;
+  fallback?: 'none' | 'relays' | 'all';
   /** One caller-owned deadline shared by resolution and every dial attempt. */
   signal?: AbortSignal;
   /** Per-candidate cap so one stale route cannot starve later candidates. */
@@ -75,6 +78,7 @@ export interface PeerConnectOpts {
 }
 
 interface PeerRecoveryStageBase {
+  dialContext?: PeerDialHistory;
   signal?: AbortSignal;
   timeoutMs: number;
   log?: (message: string) => void;

@@ -466,6 +466,7 @@ export class PeerResolver {
     network: PeerConnectionNetwork | undefined,
   ): Promise<PeerConnectionOutcome> {
     const recoveryNetwork = network?.tryConnectRecoveryStage;
+    const history = network?.createDialHistory?.(peerId);
     if (network && recoveryNetwork) {
       if (opts.signal?.aborted) throw new DOMException('Peer connection aborted', 'AbortError');
       if (this.network.getConnections(peerId).length > 0) {
@@ -485,7 +486,7 @@ export class PeerResolver {
       };
       if (recovery.verifiedInitialAddress && await tryStage({
         kind: 'hint',
-        address: recovery.verifiedInitialAddress,
+        address: recovery.verifiedInitialAddress, dialContext: history,
         signal: opts.signal,
         timeoutMs: recovery.initialTimeoutMs ?? 5_000,
         log: opts.log,
@@ -505,7 +506,7 @@ export class PeerResolver {
         peerId, opts, network, lifecycle.signal,
         recoveryNetwork
           ? { skipIdentityFallback: true, allowResolvedPrivateDirect: true }
-          : {},
+          : {}, history,
       );
       if (lifecycle.signal.aborted) throw lifecycle.signal.reason;
       if (outcome.status === 'connected' && this.network.getConnections(peerId).length === 0) {
@@ -576,19 +577,24 @@ export class PeerResolver {
     network: PeerConnectionNetwork | undefined,
     signal?: AbortSignal,
     transportOptions: Pick<PeerConnectOpts, 'skipIdentityFallback' | 'allowResolvedPrivateDirect'> = {},
+    history = network?.createDialHistory?.(peerId),
   ): Promise<PeerConnectionOutcome> {
     const addresses = await this.resolve(peerId, { ...opts, signal });
     if (signal?.aborted) throw new DOMException('Peer connection aborted', 'AbortError');
     if (!network) throw new Error('Network transport does not implement the peer-connection capability');
     const seen = new Set<Address>();
-    const dialContext = network.createDialHistory?.(peerId) ?? {
+    const reserved = new Set<Address>();
+    const dialContext: PeerDialHistory = history ?? {
+      has: route => seen.has(route),
+      reserve: route => { reserved.add(route); },
+      isReserved: route => reserved.has(route),
       add: (route: Address) => { seen.add(route); },
-      fresh: (routes: readonly Address[]) => [...new Set(routes)].filter(route => !!route && !seen.has(route)),
+      fresh: (routes: readonly Address[]) => [...new Set(routes)].filter(route => !!route && !seen.has(route) && !reserved.has(route)),
     };
     const dial = async (routes: Address[], refresh: boolean): Promise<PeerConnectionOutcome> => {
       await network.connectPeer(peerId, routes, {
         signal, candidateTimeoutMs: opts.candidateTimeoutMs, log: opts.log, dialContext,
-        ...transportOptions, ...(refresh ? { skipIdentityFallback: true, onlyResolvedRoutes: true } : {}),
+        ...transportOptions, ...(refresh ? { fallback: 'none' as const } : {}),
       });
       return { status: 'connected', resolvedAddresses: routes };
     };

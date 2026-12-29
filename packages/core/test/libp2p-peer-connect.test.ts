@@ -646,13 +646,17 @@ describe('connectLibp2pPeer', () => {
       const options = { dialContext: history, configuredRelayTargets: relays, candidateTimeoutMs: 50, skipIdentityFallback: true };
       await expect(connectLibp2pPeer(host, TARGET, [], options)).rejects.toThrow();
       expect(host.dial).toHaveBeenCalledTimes(4);
-      await expect(connectLibp2pPeer(host, TARGET, ['/ip4/192.168.1.20/tcp/9091'], { dialContext: options.dialContext, configuredRelayTargets: options.configuredRelayTargets, onlyResolvedRoutes: true }))
+      await expect(connectLibp2pPeer(host, TARGET, ['/ip4/192.168.1.20/tcp/9091'], { dialContext: options.dialContext, configuredRelayTargets: options.configuredRelayTargets, fallback: 'none' }))
         .rejects.toMatchObject({ code: 'PEER_CONNECTION_UNRESOLVED' });
       expect(host.dial).toHaveBeenCalledTimes(4);
       expect(history.has(circuitThrough(relays[4]!))).toBe(false);
       const untried = circuitThrough(relays[4]!);
       await expect(connectLibp2pPeer(host, TARGET, [untried, TARGETLESS_DIRECT], {
-        ...options, onlyResolvedRoutes: true,
+        ...options, fallback: 'none', dialContext: {
+          add: route => history.add(route), has: route => history.has(route),
+          reserve: route => history.reserve(route), isReserved: route => history.isReserved(route),
+          fresh: routes => history.fresh(routes),
+        },
       })).rejects.toThrow();
       expect(host.dial).toHaveBeenCalledTimes(5);
       expect(history.has(untried)).toBe(false);
@@ -670,7 +674,7 @@ describe('connectLibp2pPeer', () => {
     await expect(connectLibp2pPeer(host, TARGET, [], options)).rejects.toThrow('relay offline');
     const calls = host.dial.mock.calls.length;
     expect(calls).toBeGreaterThan(0);
-    await expect(connectLibp2pPeer(host, TARGET, ['/ip4/192.168.1.20/tcp/9091'], { dialContext: options.dialContext, configuredRelayTargets: options.configuredRelayTargets, onlyResolvedRoutes: true }))
+    await expect(connectLibp2pPeer(host, TARGET, ['/ip4/192.168.1.20/tcp/9091'], { dialContext: options.dialContext, configuredRelayTargets: options.configuredRelayTargets, fallback: 'none' }))
       .rejects.toMatchObject({ code: 'PEER_CONNECTION_UNRESOLVED' });
     expect(host.dial).toHaveBeenCalledTimes(calls);
   });
