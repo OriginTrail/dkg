@@ -229,6 +229,7 @@ export function registerExperimentalExactBatchResponder<Context>(
         // `send` rejects in a cancelled scope, which then aborts as before.
         await session.send({ kind: EXACT_BATCH_FRAME_KIND.REFUSE, assetIndex: EXACT_BATCH_BATCH_INDEX,
           sequence: 0, payload: new TextEncoder().encode(error.refusal) });
+        return 'allow-peer-reset'; // A peer that has read the refusal drops the stream.
       }
     }, stableOptions);
 }
