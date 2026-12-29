@@ -9,6 +9,7 @@ export default defineConfig({
       'test/context-graph-lifecycle-cache.test.ts',
       'test/storage-ack-copy-cleanup-writer.test.ts',
       'test/swm-expiry-in-use.test.ts',
+      'test/listed-copy-content-is-back.test.ts',
       'test/storage-ack-retention-target.test.ts',
     ],
     env: { DKG_REQUIRE_BLAZEGRAPH: '1' },

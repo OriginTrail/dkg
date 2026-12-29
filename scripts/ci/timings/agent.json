@@ -419,6 +419,7 @@
     "test/legacy-sync-graph-candidate.test.ts": 5,
     "test/list-context-graphs-cache-config.test.ts": 5,
     "test/listable-catalog-target.test.ts": 729,
+    "test/listed-copy-content-is-back.test.ts": 1000,
     "test/listed-member-join-agent.integration.test.ts": 44506,
     "test/listed-member-join-choice.integration.test.ts": 190575,
     "test/listed-member-join.integration.test.ts": 52731,

@@ -53,6 +53,43 @@ const KEEP_REMOVED_MS = 24 * 60 * 60_000;
 const DKG = 'http://dkg.io/ontology/';
 const HEAD = '#dkg-swm-head';
 
+/** Those of `graphs` that have content. */
+export async function graphsWithContentV1(store: TripleStore, graphs: readonly string[]): Promise<ReadonlySet<string>> {
+  const found = new Set<string>();
+  for (let at = 0; at < graphs.length; at += NAMES_PER_REQUEST) {
+    // Not `SELECT DISTINCT ?g` over the rows: with two or more graphs named, Blazegraph finds nothing then.
+    // sparql-scan-allow: R2 -- ?g is VALUES-bound to at most 100 graphs of one asset each, nearly all of them empty
+    const result = await store.query(
+      `SELECT ?g WHERE { VALUES ?g { ${graphs.slice(at, at + NAMES_PER_REQUEST).map(sparqlIri).join(' ')} } FILTER EXISTS { GRAPH ?g { ?s ?p ?o } } }`,
+      { source: 'agent.listedCopies.contentIsBack' },
+    );
+    if (result.type !== 'bindings') throw new Error('The expired shares cannot be compared with the store');
+    for (const { g } of result.bindings) if (g) found.add(g);
+  }
+  return found;
+}
+
+/** Those of `kaUals` that an operation or a head describes. Asked for together: on most nodes that is nearly all of them. */
+export async function describedAssetsV1(store: TripleStore, contextGraphId: string, kaUals: readonly string[]): Promise<ReadonlySet<string>> {
+  const found = new Set<string>();
+  const assets = [...new Set(kaUals)];
+  const meta = sparqlIri(contextGraphSharedMemoryMetaUri(contextGraphId));
+  for (let at = 0; at < assets.length; at += NAMES_PER_REQUEST) {
+    const part = assets.slice(at, at + NAMES_PER_REQUEST);
+    // DISTINCT is right here because of the two branches: with either of them alone, Blazegraph would find too little.
+    const result = await store.query(
+      `SELECT DISTINCT ?name WHERE {
+        { VALUES ?name { ${part.flatMap(ual => [sparqlIri(ual), sparqlString(ual)]).join(' ')} } GRAPH ${meta} { ?operation <${DKG}kaUal> ?name } }
+        UNION { VALUES ?name { ${part.map(ual => sparqlIri(`${ual}${HEAD}`)).join(' ')} } GRAPH ${meta} { ?name <${DKG}shareOperationId> ?id } }
+      }`,
+      { source: 'agent.listedCopies.described' },
+    );
+    if (result.type !== 'bindings') throw new Error(`The shares of "${contextGraphId}" cannot be read`);
+    for (const { name } of result.bindings) if (name) found.add(stripLiteral(name).replace(HEAD, ''));
+  }
+  return found;
+}
+
 /** What this needs of the agent. A node without a data directory has no signed lists. */
 interface ListedCopyNode {
   readonly store: TripleStore;
@@ -297,7 +334,7 @@ class ListedCopyExpiry {
     const { contextGraphId, authorAddress } = lane.kept;
     const due = await this.due(lane);
     if (due.length === 0) return 0;
-    const described = await this.describedAssets(contextGraphId, due);
+    const described = await describedAssetsV1(this.node.store, contextGraphId, due.map(({ kaUal }) => kaUal));
     // On most nodes this is every one of them, and then the list need not be read.
     if (due.every(({ kaUal, state }) => state !== 'leaving' && described.has(kaUal))) {
       this.remembered.compared.add(laneKey(contextGraphId, authorAddress));
@@ -404,37 +441,8 @@ class ListedCopyExpiry {
       const copy = copies.get(listedArrivalKeyV1(entry.kaUal, entry.sealDigest));
       return copy === undefined ? [] : [{ entry, graph: sharedGraphOf(copy) }];
     });
-    const found = new Set<string>();
-    for (let at = 0; at < listed.length; at += NAMES_PER_REQUEST) {
-      // sparql-scan-allow: R2 -- ?g is VALUES-bound to at most 100 graphs of one asset each, nearly all of them empty
-      const result = await this.node.store.query(
-        `SELECT DISTINCT ?g WHERE { VALUES ?g { ${listed.slice(at, at + NAMES_PER_REQUEST).map(({ graph }) => sparqlIri(graph)).join(' ')} } GRAPH ?g { ?s ?p ?o } }`,
-        { source: 'agent.listedCopies.contentIsBack' },
-      );
-      if (result.type !== 'bindings') throw new Error(`The expired shares of "${contextGraphId}" cannot be compared with the store`);
-      for (const { g } of result.bindings) if (g) found.add(g);
-    }
+    const found = await graphsWithContentV1(this.node.store, listed.map(({ graph }) => graph));
     return listed.filter(({ graph }) => found.has(graph)).map(({ entry }) => entry);
-  }
-
-  /** Those of `entries` that an operation or a head describes. Asked for together: on most nodes that is nearly all of them. */
-  private async describedAssets(contextGraphId: string, entries: readonly ListedArrivalV1[]): Promise<ReadonlySet<string>> {
-    const found = new Set<string>();
-    const assets = [...new Set(entries.map(({ kaUal }) => kaUal))];
-    for (let at = 0; at < assets.length; at += NAMES_PER_REQUEST) {
-      const part = assets.slice(at, at + NAMES_PER_REQUEST);
-      const meta = sparqlIri(contextGraphSharedMemoryMetaUri(contextGraphId));
-      const result = await this.node.store.query(
-        `SELECT DISTINCT ?name WHERE {
-          { VALUES ?name { ${part.flatMap(ual => [sparqlIri(ual), sparqlString(ual)]).join(' ')} } GRAPH ${meta} { ?operation <${DKG}kaUal> ?name } }
-          UNION { VALUES ?name { ${part.map(ual => sparqlIri(`${ual}${HEAD}`)).join(' ')} } GRAPH ${meta} { ?name <${DKG}shareOperationId> ?id } }
-        }`,
-        { source: 'agent.listedCopies.described' },
-      );
-      if (result.type !== 'bindings') throw new Error(`The shares of "${contextGraphId}" cannot be read`);
-      for (const { name } of result.bindings) if (name) found.add(stripLiteral(name).replace(HEAD, ''));
-    }
-    return found;
   }
 
   /** Decided and carried out under the lock that every share, every list and the rest of the clean-up take. */
