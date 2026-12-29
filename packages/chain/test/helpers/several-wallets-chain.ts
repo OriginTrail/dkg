@@ -46,8 +46,8 @@ export interface SimulatedWallet {
 
 /** What a write of `gas` costs at the price every transaction here gets. */
 export const costOf = (gas: bigint): bigint => gas * FEE;
-/** The base fee doubled, and the tip. */
-const FEE = 300n;
+/** The least the adapter offers on this chain, far above the base fee here. */
+const FEE = 2_000_000_000n;
 /** The publish's gas limit has a quarter on top of the estimate. */
 export const PUBLISH_COST = costOf(125_000n);
 export const APPROVAL_COST = costOf(GAS.approve!);
