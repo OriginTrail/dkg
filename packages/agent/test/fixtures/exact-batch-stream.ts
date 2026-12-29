@@ -1,11 +1,8 @@
-import { createServer } from 'node:http';
-import { createHash } from 'node:crypto';
 import { ethers } from 'ethers';
 import { vi } from 'vitest';
-import { ExactBatchResponderRefusal, MemoryLayer, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, type OperationContext } from '@origintrail-official/dkg-core';
+import { ExactBatchResponderRefusal, type OperationContext } from '@origintrail-official/dkg-core';
 import type { ChainAdapter } from '@origintrail-official/dkg-chain';
-import { BlazegraphStore, OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
-import { computeFlatKCRootV10, generateGraphKnowledgeAssetMetadata } from '@origintrail-official/dkg-publisher';
+import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { ContextGraphResolveMethods } from '../../src/dkg-agent-cg-resolve.js';
 import { buildSyncRequestEnvelope } from '../../src/sync/auth/request-build.js';
 import { SyncVerifyWorker } from '../../src/sync-verify-worker.js';
@@ -14,45 +11,11 @@ import { createExactBatchResponderBinding } from '../../src/sync/responder/exact
 import { consumeExactBatchVerifiedSession, exactBatchStartFrame, type ExactBatchAgentSession } from '../../src/sync/requester/exact-batch-stream.js';
 import { authenticateVerifiedGraphScopedAsset, materializeVerifiedGraphScopedAsset } from '../../src/sync/requester/graph-scoped-materialization.js';
 import { EXACT_BATCH_FRAME_KIND as K, decodeExactBatchFrames, encodeExactBatchFrame, type ExactBatchFrame } from '../../src/sync/exact-batch-stream-contract.js';
+import { publicAssetsInStore, type CountWrites } from './public-assets-in-store.js';
 
 /** Module integration fixture, not a live-chain or encrypted-network benchmark. */
-export async function fixture(assetCount = 10, rows = 2000, countWrites?: (graph: string) => { generation: number; stable: boolean }) {
-  const contextGraphId = 'exact-batch-public';
-  const items = Array.from({ length: assetCount }, (_, n) => {
-    const ual = `did:dkg:hardhat:31337/0x00000000000000000000000000000000000000ab/${n + 1}`;
-    const graph = knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, 1));
-    const data: Quad[] = Array.from({ length: rows }, (_, i) => ({ graph, subject: `urn:batch:asset:${n}:row:${i}`,
-      predicate: 'urn:batch:value', object: JSON.stringify(`${'public repeated value '.repeat(8)}${createHash('sha256').update(`${n}:${i}`).digest('hex')}`) }));
-    const root = computeFlatKCRootV10(data, []);
-    const meta = generateGraphKnowledgeAssetMetadata({ ual, contextGraphId, assertionGraph: graph, assertionVersion: '1', merkleRoot: root,
-      publisherPeerId: 'fixture-core', accessPolicy: 'public', timestamp: new Date(0), publicTripleCount: rows, privateTripleCount: 0 },
-      { status: 'confirmed', confirmation: { kind: 'finalized-materialization', provenance: { batchId: (0xabn << 96n) | BigInt(n + 1), materializedVersion: { blockNumber: 123, txIndex: 0 } } } });
-    return { ual, graph, root, data, meta, kaId: (0xabn << 96n) | BigInt(n + 1) };
-  }).sort((a, b) => a.ual.localeCompare(b.ual));
-  const backing = new OxigraphStore(), target = new OxigraphStore();
-  await backing.insert(items.flatMap(item => [...item.data, ...item.meta]));
-  function cell(value: string) {
-    if (!value.startsWith('"')) return { type: 'uri', value };
-    const match = /^("(?:[^"\\]|\\.)*")(?:(?:\^\^<([^>]+)>)|@([\w-]+))?$/.exec(value);
-    if (!match) throw new Error('Invalid fixture literal');
-    return { type: 'literal', value: JSON.parse(match[1]!), ...(match[2] ? { datatype: match[2] } : {}), ...(match[3] ? { 'xml:lang': match[3] } : {}) };
-  }
-  const server = createServer(async (req, res) => {
-    try {
-      const pieces: Buffer[] = []; let bytes = 0;
-      for await (const piece of req) { bytes += piece.length; if (bytes > 1_048_576) throw new Error('Fixture request limit'); pieces.push(Buffer.from(piece)); }
-      const result = await backing.query(Buffer.concat(pieces).toString('utf8'));
-      if (result.type !== 'bindings') throw new Error('Fixture SELECT only');
-      res.setHeader('Content-Type', 'application/sparql-results+json');
-      res.end(JSON.stringify({ head: { vars: Object.keys(result.bindings[0] ?? {}) }, results: { bindings: result.bindings.map(row => Object.fromEntries(Object.entries(row).map(([key, value]) => [key, cell(value)]))) } }));
-    } catch { res.statusCode = 500; res.end('fixture-query-failure'); }
-  });
-  // Server and client share this loop: when it is busy for five seconds, the server closes a connection the client is about to use.
-  server.keepAliveTimeout = 0;
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const address = server.address(); if (!address || typeof address === 'string') throw new Error('Fixture server absent');
-  const store = new BlazegraphStore(`http://127.0.0.1:${address.port}/sparql`);
-  if (countWrites) Object.assign(store, { getWriteRevision: countWrites });
+export async function fixture(assetCount = 10, rows = 2000, countWrites?: CountWrites) {
+  const assets = await publicAssetsInStore(assetCount, rows, countWrites), { contextGraphId, items, backing, store } = assets, target = new OxigraphStore();
   const reads: string[] = [], query = store.query.bind(store);
   vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => { reads.push(options?.source ?? 'unknown'); return query(sparql, options); });
   const parse = vi.fn((bytes: Uint8Array) => ContextGraphResolveMethods.prototype.parseSyncRequest.call({
@@ -106,7 +69,7 @@ export async function fixture(assetCount = 10, rows = 2000, countWrites?: (graph
     },
   } satisfies Parameters<typeof consumeExactBatchVerifiedSession>[1];
   return { items, contextGraphId, backing, store, target, binding, signed, receiver, reads, chainReads, applied, exportCache, authorize, parse, authority, resources, legacyHandler, exportCounts, payloadSizes, responderStage, responderFallback,
-    async close() { await worker.close(); vi.restoreAllMocks(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await backing.close(); await target.close(); } };
+    async close() { await worker.close(); vi.restoreAllMocks(); await assets.close(); await target.close(); } };
 }
 
 /** Actual byte codec with adversarial physical chunk boundaries; no network claim. */

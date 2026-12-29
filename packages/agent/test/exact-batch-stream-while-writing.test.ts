@@ -1,15 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
-import { contextGraphMetaGraphUri } from '@origintrail-official/dkg-core';
 import { GraphWriteGenTracker } from '@origintrail-official/dkg-storage';
 import { EXACT_BATCH_FRAME_KIND as K } from '../src/sync/exact-batch-stream-contract.js';
 import { duplex, fixture, run } from './fixtures/exact-batch-stream.js';
 
-describe('a node that goes on writing while it sends', () => {
-  /** Counts its writes as the node's own stores do. A signed confirmation counts for every graph, another asset for the metadata. */
+describe.each(['every graph', 'the metadata'] as const)('a node that goes on writing to %s while it sends', target => {
+  /** Counts its writes as the node's own stores do. A signed confirmation counts for every graph, another published asset for the metadata. */
   const writing = async (assets: number) => {
     const writes = new GraphWriteGenTracker(), f = await fixture(assets, 20, prefix => writes.getWriteRevision(prefix));
-    return { f, write: () => { writes.recordWrite({ kind: 'all' });
-      writes.recordWrite({ kind: 'graphs', graphs: [contextGraphMetaGraphUri(f.contextGraphId)] }); } };
+    const metadata = f.items[0]!.meta[0]!.graph; // Where the publisher puts it.
+    return { f, write: () => writes.recordWrite(target === 'every graph' ? { kind: 'all' } : { kind: 'graphs', graphs: [metadata] }) };
   };
 
   it('delivers the whole batch and prepares each asset once', async () => {

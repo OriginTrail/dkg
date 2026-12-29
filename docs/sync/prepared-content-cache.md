@@ -46,9 +46,10 @@ responder's existing graph authority checks still run. A checksum, strict byte
 bounds, absolute retention age and manifest-key equality validate the disk
 copy before use. The asset's metadata is read again before and after sending, and
 any change to it ends the transfer. A changed version or any changed metadata
-selects a different key. A request that begins while the source is being written
-neither reuses nor saves a prepared copy. A copy from disk is not used either when
-a write began while it was read and still goes on, and no save is started then.
+selects a different key. When the source is still being written after a request's
+first look at the metadata, the request neither reuses nor saves a prepared copy.
+A copy from disk is not used either when a write began while it was read and still
+goes on, and no save is started then.
 
 The store's write revisions do not end a transfer by themselves, because they also
 move with writes that have nothing to do with the asset: another asset published
@@ -56,9 +57,12 @@ in the graph, or a confirmation signed for another node. When they moved, the
 responder reads the asset's metadata and then asks again whether the graph is
 public. When something is written during that, it does both once more after a
 pause, so that the two answers belong together. The pauses grow from 10 to 640
-milliseconds, and after eight looks the transfer ends. For an asset without access
-settings of its own the responder asks every time. A caller that cannot ask about
-the graph keeps the strict rule, where any such write ends the transfer.
+milliseconds, and after eight looks the transfer ends. A write that still goes on
+can show in the store without moving a revision. Then the responder does not wait
+for its end, but reads the metadata again after the answer about the graph. For an
+asset without access settings of its own the responder asks every time. A caller
+that cannot ask about the graph keeps the strict rule, where any such write ends
+the transfer.
 
 Process-local write-generation numbers are deliberately absent from disk keys:
 a restart can reuse a previously verified immutable assertion selected by the

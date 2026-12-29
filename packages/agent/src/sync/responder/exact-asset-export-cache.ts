@@ -290,14 +290,10 @@ export function createBoundedExactAssetExportCache(params: {
     };
   };
 
-  /**
-   * The asset's metadata as the store has it now. With the identity of an earlier read, all of
-   * it has to be the same: its content, its access settings and whether it is confirmed.
-   */
+  /** The asset's metadata as the store has it now, or why it cannot be used: too large to serve, or not readable. */
   const readProfile = async (
     request: ExactAssetEncodedExportRequest,
-    expectedIdentity?: string,
-  ): Promise<ResponderAssetMetadata | null> => {
+  ): Promise<ResponderAssetMetadata | 'metadata-profile' | 'invalid'> => {
     throwIfAborted(request.signal);
     const metaGraph = contextGraphMetaGraphUri(request.contextGraphId);
     let result;
@@ -309,27 +305,24 @@ export function createBoundedExactAssetExportCache(params: {
       source: EXACT_EXPORT_METADATA_OPERATION, priority: request.readPriority ?? 'background',
       signal: request.signal, maxResponseBytes: METADATA_MAX_BYTES,
     }), request.signal, waitMs => observeExactBatch(() => request.onStage?.('export-metadata-admission-retry', waitMs)), request.readPriority); } catch (error) {
-      if (error instanceof StoreResponseTooLargeError) {
-        if (expectedIdentity !== undefined) throw changed();
-        return refuse('metadata-profile', request);
-      }
+      if (error instanceof StoreResponseTooLargeError) return 'metadata-profile';
       throw error;
     }
     throwIfAborted(request.signal);
-    if (result.type !== 'bindings' || result.bindings.length > METADATA_MAX_ROWS) {
-      if (expectedIdentity !== undefined) throw changed();
-      return refuse('metadata-profile', request);
-    }
-    const metadata = parseResponderAssetMetadata(result.bindings,
-      { contextGraphId: request.contextGraphId, ual: request.assetUal });
-    if (!metadata) {
-      if (expectedIdentity !== undefined) throw changed();
-      throw invalid();
-    }
+    if (result.type !== 'bindings' || result.bindings.length > METADATA_MAX_ROWS) return 'metadata-profile';
+    return parseResponderAssetMetadata(result.bindings,
+      { contextGraphId: request.contextGraphId, ual: request.assetUal }) ?? 'invalid';
+  };
+  /**
+   * The same for a copy whose metadata was read before. All of it has to be as it was then:
+   * its content, its access settings and whether it is confirmed.
+   */
+  const readSameProfile = async (request: ExactAssetEncodedExportRequest, identity: string): Promise<ResponderAssetMetadata> => {
+    const profile = await readProfile(request);
     // A retained export must never silently downgrade into the paged fallback
     // after its metadata changes, including a new private/over-limit profile.
-    if (expectedIdentity !== undefined && metadata.identity !== expectedIdentity) throw changed();
-    return metadata;
+    if (typeof profile === 'string' || profile.identity !== identity) throw changed();
+    return profile;
   };
 
   /** Reads the metadata for a new copy, and decides whether the asset may be served. */
@@ -337,8 +330,10 @@ export function createBoundedExactAssetExportCache(params: {
     request: ExactAssetEncodedExportRequest,
     expected?: Pick<ExactAssetExportRequest, 'graph' | 'expectedRows' | 'expectedIdentity'>,
   ): Promise<VerifiedMetadata | null> => {
-    const metadata = await readProfile(request, expected?.expectedIdentity);
-    if (!metadata) return null;
+    const metadata = expected?.expectedIdentity === undefined
+      ? await readProfile(request) : await readSameProfile(request, expected.expectedIdentity);
+    if (metadata === 'metadata-profile') return refuse(metadata, request);
+    if (metadata === 'invalid') throw invalid();
     const { identity, confirmed: parsed } = metadata;
     if (parsed.state !== 'confirmed') {
       if (parsed.state === 'absent' && expected === undefined) {
@@ -367,7 +362,7 @@ export function createBoundedExactAssetExportCache(params: {
     captureExactExportSource(revisions, {
       graph: request.graph, metaGraph: metadata.metaGraph, checkGraphPublic: request.checkGraphPublic, signal: request.signal,
       onlyGraphSaysPublic: metadata.accessPolicy === 'absent',
-      checkMetadata: async () => { await readProfile(request, metadata.identity); }, changed,
+      checkMetadata: async () => { await readSameProfile(request, metadata.identity); }, changed,
     })
   );
 
@@ -659,13 +654,12 @@ export function createBoundedExactAssetExportCache(params: {
         const encoded = createEncodedResponseLease({ metadata: metaBytes, body, plainBytes, identity: rows.identity,
           wholePayloadExports: rows.wholePayloadExports ?? 1, encodingDurationMs }, {
           assertCurrent: () => rows.assertCurrent(), release: () => rows.release(),
-          tryPublish: () => {
-            if (!source.canRetainNow()) return 'later';
+          mayPublish: () => source.canRetainNow(),
+          publish: source.reusable ? () => {
             retainEncoded(key, body, plainBytes, rows.identity);
             // Disk publication must not alias the caller's mutable response buffer.
-            const pending = params.preparedContentCache?.put(diskKey, { body: body.slice(), plainBytes });
-            return pending ? { pending } : 'done';
-          },
+            return params.preparedContentCache?.put(diskKey, { body: body.slice(), plainBytes });
+          } : undefined,
         }, { changed, invalid });
         transferred = true;
         return encoded;

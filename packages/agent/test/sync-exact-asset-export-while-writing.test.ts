@@ -3,16 +3,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { contextGraphMetaGraphUri } from '@origintrail-official/dkg-core';
 import { GraphWriteGenTracker } from '@origintrail-official/dkg-storage';
 import { createBoundedExactAssetExportCache } from '../src/sync/responder/exact-asset-export-cache.js';
+import { captureExactExportSource } from '../src/sync/responder/exact-export-source.js';
 
 // The pauses between two looks are written down and not waited for.
 const pauses = vi.hoisted(() => ({ ms: [] as number[], lasts: 0, during: () => {} }));
-vi.mock('node:timers/promises', async original => {
-  const timers = await original<typeof import('node:timers/promises')>();
-  return { ...timers, setTimeout: (ms: number, value?: unknown, options?: { signal?: AbortSignal }) => {
-    pauses.ms.push(ms);
-    pauses.during();
-    return timers.setTimeout(pauses.lasts, value, options);
-  } };
+vi.mock('../src/sync/responder/abortable-pause.js', async original => {
+  const { pause } = await original<typeof import('../src/sync/responder/abortable-pause.js')>();
+  return { pause: (ms: number, signal?: AbortSignal) => { pauses.ms.push(ms); pauses.during(); return pause(pauses.lasts, signal); } };
 });
 
 afterEach(() => { vi.restoreAllMocks(); Object.assign(pauses, { ms: [], lasts: 0, during: () => {} }); });
@@ -120,6 +117,16 @@ describe('a prepared copy while the node writes other things', () => {
     copy.release();
   });
 
+  it('is shared by a request that began before a write once that has ended, and never by one that began during it', async () => {
+    const f = writing(30), begin = () => captureExactExportSource(f.writes, { graph: f.graph, metaGraph: f.metaGraph,
+      onlyGraphSaysPublic: false, checkGraphPublic: async () => true, checkMetadata: async () => {}, changed: () => new Error('changed') });
+    const shares = async (request: ReturnType<typeof begin>) => [request.canRetainNow(), request.rowSnapshot() !== null, await request.admitsPreparedCopy()];
+    const before = begin(), write = f.writes.beginWrite({ kind: 'graphs', graphs: [f.metaGraph] }), during = begin();
+    expect([await shares(before), await shares(during)]).toEqual([[false, false, false], [false, false, false]]);
+    write.settle();
+    expect([await shares(before), await shares(during)]).toEqual([[true, true, true], [false, false, false]]);
+  });
+
   it('is kept at the next check when something is being written at the first', async () => {
     const f = writing(30), copy = (await f.cache.acquireEncoded(f.request))!;
     const write = f.writes.beginWrite({ kind: 'graphs', graphs: [f.metaGraph] });
@@ -189,6 +196,23 @@ describe('a prepared copy while the node writes other things', () => {
       whileAsked = () => { f.meta.splice(settings, own === 'has' ? 1 : 0, makePrivate); f.write(f.metaGraph); };
       await expect(copy.assertCurrent()).rejects.toMatchObject(CHANGED);
       expect(f.asked).toHaveBeenCalledOnce();
+      copy.release();
+    });
+
+  it.each(['still goes on', 'ended without an answer from the store'] as const)(
+    'reads the metadata again after the answer about the graph when a write %s', async state => {
+      let whileAsked = () => {};
+      const f = writing(30, async () => { whileAsked(); return true; }), copy = (await f.cache.acquireEncoded(f.request))!;
+      const write = f.writes.beginWrite({ kind: 'graphs', graphs: [f.metaGraph] });
+      if (state !== 'still goes on') write.indeterminate();
+      f.reads.length = 0;
+      await copy.assertCurrent(); // The write was about another asset.
+      expect(f.reads).toHaveLength(2);
+      expect(f.asked).toHaveBeenCalledOnce();
+      // Now it is about this one. The store has the change already, and no counter moves.
+      whileAsked = () => { f.meta.find(quad => quad.predicate === ACCESS_POLICY)!.object = '"private"'; };
+      await expect(copy.assertCurrent()).rejects.toMatchObject(CHANGED);
+      expect(pauses.ms).toEqual([]);
       copy.release();
     });
 
