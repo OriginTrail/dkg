@@ -329,8 +329,25 @@ class ListedCopyExpiry {
     return lane.copies = copies;
   }
 
+  /**
+   * A row that waited for a publish has an entry as soon as a round sees its list, but its share arrives only when it is
+   * written: its time counts from then.
+   */
+  private async countFromTheWrite(lane: Lane): Promise<void> {
+    const { listedArrivals } = this.persistence;
+    const entries = lane.kept.entries.map((entry) => {
+      const written = entry.state === 'here' ? listedArrivals.notedArrival(lane.kept.contextGraphId, entry.kaUal, entry.sealDigest) : undefined;
+      return written !== undefined && written > entry.arrivedAt ? { ...entry, arrivedAt: written } : entry;
+    });
+    if (entries.every((entry, at) => entry === lane.kept.entries[at])) return;
+    const kept = { ...lane.kept, entries };
+    await listedArrivals.put(kept);
+    lane.kept = kept;
+  }
+
   /** Removes what is due in one lane, as far as the round's bound allows. */
   private async expire(lane: Lane): Promise<number> {
+    await this.countFromTheWrite(lane);
     const { contextGraphId, authorAddress } = lane.kept;
     const due = await this.due(lane);
     if (due.length === 0) return 0;

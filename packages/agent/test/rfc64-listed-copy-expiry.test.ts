@@ -256,6 +256,31 @@ describe('a listed copy stays', () => {
     expect(await node.has()).toEqual(both());
   }, 60_000);
 
+  it.each([['no', false], ['a', true]])('for its whole time from when it is written, if it waited for a publish, with %s round before that', async (_what, round) => {
+    const from = await author();
+    const node = await member(from.agent);
+    await node.receive(await from.share(1, 'old'));
+    await node.cleanUp(DAY);
+    keepTransactionInMemory(node.store, sent);
+    const list = await from.share(1, 'later');
+    await expect(node.receive(list)).rejects.toThrow('waits for the result');
+    if (round) await node.cleanUp(DAY);
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+    dropFromMemory(node.store, sent.txHash);
+    const written = Date.now();
+    await node.receive(list);
+    await node.cleanUp(DAY);
+    expect(await node.text(1)).toEqual(['"later"']);
+    const { entries } = node.kept()!;
+    expect(entries).toHaveLength(1);
+    expect(entries[0]!.arrivedAt).toBeGreaterThanOrEqual(written);
+    // And the same list again does not renew it.
+    await node.receive(list);
+    await node.cleanUp(DAY);
+    expect(node.kept()!.entries).toEqual(entries);
+  }, 60_000);
+
   it('when its author\'s key is on this node, and none that had expired stays out then', async () => {
     const from = await author();
     const [own, member2] = [await member(from.agent), await member(from.agent)];
