@@ -3164,7 +3164,7 @@ export class JoinRequestMethods extends DKGAgentBase {
         `Ask the curator to share an updated invite code.`,
       );
     }
-    const asking = this.userAsksForGraph(contextGraphId);
+    const asking = this.userAsksForGraph(contextGraphId, delegation.agentAddress);
     const key = requesterJoinStateKey(contextGraphId, delegation.agentAddress);
     const delivery = await withRequesterJoinForwardLock(this, key, async () => {
       // The state it replaces, and goes back to when it is refused, is never an approval that may not be stored.
@@ -3175,7 +3175,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       // Metadata that cannot be read counts as missing: nobody is told that the graph is ready before that is certain.
       return manualJoinRequestResult(await this.deliverJoinRequest(contextGraphId, agentName, curatorPeerId, start), () => (
         readApprovedMemberMetadataPending(this, contextGraphId, delegation.agentAddress).then((pending) => pending !== undefined, () => true)));
-    });
+    }).finally(asking.isMade);
     // Unless it was taken back. Who is told that the request went out, and no more, can count on it, also after a crash.
     const wishNotStored = await asking.keep();
     return wishNotStored === undefined ? delivery : { ...delivery, wishNotStored };
@@ -3242,7 +3242,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     contextGraphId: string, delegation: SignedAgentDelegation, curatorPeerId: string, rule: JoinRequestRule<Dropped>, asking?: UserGraphRequest,
   ): Promise<StartedJoinRequest | Dropped> {
     const { agentAddress, issuedAtMs } = delegation;
-    return withRequesterJoinGraphLock(this, contextGraphId, async () => {
+    return withRequesterJoinGraphLock(this, this.joinLockKeyOfGraph(contextGraphId), async () => {
       const recorded = await this.setRequesterJoinRequestPending(
         contextGraphId, agentAddress, deriveJoinRequestGeneration(delegation), curatorPeerId, issuedAtMs, rule, asking,
       );

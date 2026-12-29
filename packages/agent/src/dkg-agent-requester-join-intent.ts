@@ -47,6 +47,12 @@ function graphsLeftOf(agent: DKGAgent): GraphsLeft {
 const unsaved = new WeakSet<DKGAgent>();
 
 /**
+ * Requests by hand that are being made, from their first moment, before any lock and any record, until they are on record
+ * or came to nothing. So no other agent counts as the only one that asks meanwhile.
+ */
+const beingMade = new WeakMap<DKGAgent, Set<{ readonly wireId: string; readonly agentAddress: string }>>();
+
+/**
  * A request by hand on its way. The user wants the graph with it, whatever they
  * left before. Until it went out that holds for this request alone: an approval of
  * an older one, which they had left, must not come back to life with it. It ends
@@ -63,6 +69,8 @@ export interface UserGraphRequest {
   readonly keep: () => Promise<string | undefined>;
   /** It did not go out, or was rejected at once, and there is nothing to keep. */
   readonly takeBack: () => void;
+  /** It is on record by now, or never will be. To be called in any case. */
+  readonly isMade: () => void;
 }
 
 /**
@@ -123,15 +131,40 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
    */
   async leaveContextGraph(this: DKGAgent, contextGraphId: string): Promise<void> {
     this.endContextGraphSubscription(contextGraphId);
-    await this.withdrawFromContextGraph(contextGraphId);
+    await this.storeUserGraphChange(contextGraphId, 'left');
   }
 
   /**
-   * The same without the subscription, which goes on: for a caller that may take back the join requests that the node
-   * repeats for it, and no more.
+   * The same for an agent that may do it only as the one that asks to join, because it withdraws the requests of every
+   * agent of this node: anyone can file a request, also one that no curator has seen yet, so it gives no say over that of
+   * another agent. Resolves false, and does nothing, when another agent has a request that isn't rejected, or is making
+   * one, when this one has none, and when that can't be read. No request comes between the look and the leave: the node's
+   * own ones wait for the lock, and one by hand is known from its first moment.
+   *
+   * A request is kept under the id it was made with, the graph's name or its hash, and a name has both. A hash alone
+   * doesn't tell the name, nor whether another agent has asked by it, so there the answer is no.
    */
-  async withdrawFromContextGraph(this: DKGAgent, contextGraphId: string): Promise<void> {
-    await this.storeUserGraphChange(contextGraphId, 'left');
+  async leaveAsOnlyJoinRequester(
+    this: DKGAgent, contextGraphId: string, agentAddress: string | undefined, options: { readonly keepSubscription?: true } = {},
+  ): Promise<boolean> {
+    const wireId = this.wireIdOfGraph(contextGraphId);
+    if (wireId === undefined || contextGraphId.toLowerCase() === wireId) return false;
+    const leave = await withRequesterJoinGraphLock(this, wireId, async () => {
+      const onRecord = await Promise.all([contextGraphId, wireId].map((id) => this.readRequesterJoinRequestSummaries(id)))
+        .catch(() => undefined);
+      if (onRecord === undefined) return undefined;
+      // Nothing is waited for from here until the leave counts.
+      const asking = [
+        ...onRecord.flat().filter(({ status }) => status !== 'rejected'),
+        ...[...beingMade.get(this) ?? []].filter((request) => request.wireId === wireId),
+      ];
+      const own = agentAddress?.toLowerCase();
+      if (asking.length === 0 || asking.some((request) => request.agentAddress.toLowerCase() !== own)) return undefined;
+      if (options.keepSubscription !== true) this.endContextGraphSubscription(contextGraphId);
+      return { stored: this.storeUserGraphChange(contextGraphId, 'left') };
+    });
+    await leave?.stored; // Without the lock: the store can take long.
+    return leave !== undefined;
   }
 
   /**
@@ -166,9 +199,13 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     });
   }
 
-  /** The user asks to join the graph by hand. */
-  userAsksForGraph(this: DKGAgent, contextGraphId: string): UserGraphRequest {
+  /** The user asks to join the graph by hand, as this agent. */
+  userAsksForGraph(this: DKGAgent, contextGraphId: string, agentAddress: string): UserGraphRequest {
     const wireId = this.wireIdOfGraph(contextGraphId);
+    const making = beingMade.get(this) ?? new Set();
+    beingMade.set(this, making);
+    const request = { wireId: wireId ?? contextGraphId, agentAddress };
+    making.add(request);
     const known = graphsLeftOf(this);
     const lastChange = () => (wireId === undefined ? undefined : known.byWireId.get(wireId));
     const before = lastChange();
@@ -183,6 +220,7 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
           .then(() => undefined, (error: unknown) => (error instanceof Error ? error.message : String(error)));
       },
       takeBack: () => { isOver = true; },
+      isMade: () => { making.delete(request); },
     };
   }
 
@@ -214,6 +252,11 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
         + `(${error instanceof Error ? error.message : String(error)}); after a restart, a late approval of a join request `
         + 'could subscribe its graph again. Resolve the store error and clear the subscriptions again.', { cause: error });
     }
+  }
+
+  /** What the lock of a graph goes by, whichever of its two ids a request was made with. */
+  joinLockKeyOfGraph(this: DKGAgent, contextGraphId: string): string {
+    return this.wireIdOfGraph(contextGraphId) ?? contextGraphId;
   }
 
   /** The hash that a graph is known by, or undefined for an id that is not valid UTF-16, and names no graph. */
@@ -347,7 +390,7 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     this: DKGAgent, contextGraphId: string, agentAddress: string, isWithdrawn: () => boolean,
   ): Promise<void> {
     const approved = agentAddress.toLowerCase();
-    await withRequesterJoinGraphLock(this, contextGraphId, async () => {
+    await withRequesterJoinGraphLock(this, this.joinLockKeyOfGraph(contextGraphId), async () => {
       let isOthers = false;
       try {
         // Its own request is not read from the store: the approval has just been recorded.
@@ -379,7 +422,7 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
   async resumeListedMemberApproval(
     this: DKGAgent, contextGraphId: string, agentAddress: string, isNext: IsNextJoinRequest,
   ): Promise<boolean> {
-    return withRequesterJoinGraphLock(this, contextGraphId, async () => {
+    return withRequesterJoinGraphLock(this, this.joinLockKeyOfGraph(contextGraphId), async () => {
       const state = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
       // Read last: a request made by hand waits for this lock, and the user can leave the graph at any await.
       const requests = await this.readRequesterJoinRequestSummaries(contextGraphId);

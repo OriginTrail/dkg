@@ -430,7 +430,7 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     const { agent } = await startNode('Member', sharedChain());
     const graph = 'a-public-graph';
     const left = () => agent.knownGraphLeft(graph);
-    const ask = (id = graph) => agent.userAsksForGraph(id);
+    const ask = (id = graph) => agent.userAsksForGraph(id, agent.getDefaultAgentAddress()!);
     const leave = () => agent.unsubscribeFromContextGraph(graph);
     const refused = ask();
     expect([refused.isWanted(), left()]).toEqual([true, undefined]);

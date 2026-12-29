@@ -28,7 +28,7 @@ export const withRequesterJoinForwardLock = keyedLock<object>();
  */
 export const withJoinApprovalLock = keyedLock<object>();
 /**
- * Keyed by context graph; held while a request of any agent is recorded, and
+ * Keyed by context graph (`joinLockKeyOfGraph`); held while a request of any agent is recorded, and
  * while an agent is remembered for the graph, for its request or its approval.
  * So what the node does by itself sees every request the user made before it,
  * and never takes the graph from their agent.

@@ -198,9 +198,9 @@ import { createStoreQueryRequestLifecycle } from '../store-query-lifecycle.js';
 import { mayFollowOnChainIdToRow, onChainFollowTarget } from '../context-graph-on-chain-id-gate.js';
 import {
   admitContextGraphFollow,
-  isOnlyJoinRequester,
-  mayLeaveContextGraph,
+  agentOfCaller,
   readContextGraphSubscriptionAdmission,
+  unsubscribeContextGraphFor,
 } from '../context-graph-subscription-admission.js';
 import {
   type MarkItDownTarget,
@@ -2286,11 +2286,13 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     let contextGraphId: string = requestedContextGraphId;
     const caller = { isNodeAdmin: isNodeAdminCaller(), agentAddress: requestAgentAddress };
     // The agent also keeps that the user has left the graph, which withdraws a pending join, also without a
-    // subscription. A caller that may not do that only stops the subscription, and a refused one does nothing, or
-    // withdraws its own request and stops nothing.
+    // subscription. A caller that may not do that only stops the subscription.
     // Who may follow a public reference to the graph has been admitted to it; anyone else is asked for below.
-    let action: 'leave' | 'stop-only' | 'withdraw-only' | 'nothing' | undefined;
-    /** The graph whose request is withdrawn, where the answer must not name it. */
+    let isAdmitted = false;
+    /**
+     * The graph that a refused caller's hash leads to. The caller can withdraw its own request for that and no more, and
+     * the answer must not name it.
+     */
     let unnamedTarget: string | undefined;
     if (onChainLookup.kind === 'as-given') {
       // A name hash this node resolved no longer keys any row: its subscription
@@ -2310,10 +2312,9 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
         if (follow === 'unavailable') return authorityUnavailableResponse(res);
         if (follow === 'allowed') {
           contextGraphId = alias;
-          action = 'leave';
+          isAdmitted = true;
         } else {
           unnamedTarget = alias;
-          action = await isOnlyJoinRequester(agent, alias, caller) ? 'withdraw-only' : 'nothing';
         }
       }
     } else {
@@ -2327,26 +2328,27 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
         });
       }
       contextGraphId = onChainLookup.contextGraphId;
-      if (onChainFollowTarget(onChainLookup) !== null) action = 'leave';
+      isAdmitted = onChainFollowTarget(onChainLookup) !== null;
     }
-    action ??= await mayLeaveContextGraph(agent, contextGraphId, caller) ? 'leave' : 'stop-only';
-    if (action === 'stop-only') agent.endContextGraphSubscription(contextGraphId);
-    if (action === 'leave' || action === 'withdraw-only') {
-      try {
-        if (unnamedTarget === undefined) await agent.leaveContextGraph(contextGraphId);
-        else await agent.withdrawFromContextGraph(unnamedTarget);
-      } catch {
-        // The agent has logged why. The caller has to repeat it, or a restart forgets that the user left. By now an
-        // on-chain id finds no subscription here any more, so the answer says which id to repeat it with.
-        return jsonResponse(res, 503, {
-          error: `${action === 'leave' ? `The subscription of "${contextGraphId}" has stopped, but the` : 'The'} node could not store that you left the graph. `
-            + 'After a restart, a late approval of a join request could subscribe it again. '
-            + `Unsubscribe "${contextGraphId}" again once the store works.`,
-          code: 'CONTEXT_GRAPH_LEAVE_NOT_STORED',
-          retryable: true,
-          contextGraphId,
-        });
+    try {
+      if (unnamedTarget !== undefined) {
+        await agent.leaveAsOnlyJoinRequester(unnamedTarget, agentOfCaller(agent, caller), { keepSubscription: true });
+      } else if (isAdmitted) {
+        await agent.leaveContextGraph(contextGraphId);
+      } else {
+        await unsubscribeContextGraphFor(agent, contextGraphId, caller);
       }
+    } catch {
+      // The agent has logged why. The caller has to repeat it, or a restart forgets that the user left. By now an
+      // on-chain id finds no subscription here any more, so the answer says which id to repeat it with.
+      return jsonResponse(res, 503, {
+        error: `${unnamedTarget === undefined ? `The subscription of "${contextGraphId}" has stopped, but the` : 'The'} node could not store that you left the graph. `
+          + 'After a restart, a late approval of a join request could subscribe it again. '
+          + `Unsubscribe "${contextGraphId}" again once the store works.`,
+        code: 'CONTEXT_GRAPH_LEAVE_NOT_STORED',
+        retryable: true,
+        contextGraphId,
+      });
     }
     const sub = agent.getSubscribedContextGraphs()?.get(contextGraphId);
     return jsonResponse(res, 200, {

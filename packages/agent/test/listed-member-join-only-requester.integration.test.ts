@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * An agent of a node can leave a graph for the whole node as long as it is the only one of its agents that asks to join
+ * it (#2862). Another one's request stays, whichever of the graph's two ids it is made with, and also when it is only
+ * just being made. The same through the route: `unsubscribe-by-another-agent` of the CLI.
+ */
+import { describe, expect, it, vi } from 'vitest';
+import type { DKGAgent } from '../src/index.js';
+import { encoded, messengerOf, queuedWrites, sharedChain, sleep, startNode, stopNodesAfterEach } from './_helpers/listed-member-nodes.js';
+
+stopNodesAfterEach();
+
+const generation = (digit: number) => `0x${String(digit).repeat(64)}`;
+
+/** A node with a second agent, and a new graph that it is subscribed to for each of `graph()`. */
+async function twoAgents() {
+  const { agent, address: own } = await startNode('Member', sharedChain());
+  const { agentAddress: other } = await agent.registerAgent('second', { framework: 'test' });
+  let graphs = 0;
+  return {
+    agent, own, other,
+    graph: () => {
+      const name = `0x${'5'.repeat(40)}/graph-${++graphs}`;
+      agent.subscribeToContextGraph(name);
+      const hash = agent.contextGraphWireId(name);
+      return { name, hash, capitals: `0x${hash.slice(2).toUpperCase()}` };
+    },
+  };
+}
+const isSubscribed = (agent: DKGAgent, graph: string) => agent.subscribedContextGraphs.get(graph)?.subscribed === true;
+
+describe('an agent that leaves a graph as the only one that asks to join it', () => {
+  type Request = readonly [by: 'own' | 'other', id: 'name' | 'hash' | 'capitals', status: 'pending' | 'approved' | 'rejected' | 'being made'];
+  it('leaves it only when no other agent of the node asks', async () => {
+    const { agent, own, other, graph } = await twoAgents();
+    const cases: Array<[Request[], boolean]> = [
+      [[['own', 'name', 'pending']], true],
+      [[['own', 'name', 'approved']], true],
+      [[['own', 'hash', 'pending']], true],
+      [[['own', 'capitals', 'pending']], true],
+      [[['own', 'name', 'being made']], true],
+      [[['own', 'name', 'pending'], ['other', 'name', 'rejected']], true],
+      [[], false],
+      [[['own', 'name', 'rejected']], false],
+      [[['other', 'name', 'pending']], false],
+      [[['own', 'name', 'pending'], ['other', 'name', 'pending']], false],
+      [[['own', 'name', 'pending'], ['other', 'name', 'approved']], false],
+      [[['own', 'name', 'pending'], ['other', 'hash', 'pending']], false],
+      [[['own', 'name', 'pending'], ['other', 'capitals', 'pending']], false],
+      [[['own', 'name', 'pending'], ['other', 'name', 'being made']], false],
+      [[['own', 'name', 'pending'], ['other', 'hash', 'being made']], false],
+      [[['own', 'name', 'pending'], ['other', 'capitals', 'being made']], false],
+    ];
+    for (const [requests, leaves] of cases) {
+      const ids = graph();
+      const { name } = ids;
+      for (const [digit, [by, id, status]] of requests.entries()) {
+        const address = by === 'own' ? own : other;
+        if (status === 'being made') {
+          agent.userAsksForGraph(ids[id], address);
+          continue;
+        }
+        await agent.setRequesterJoinRequestPending(ids[id], address, generation(digit + 1), 'curator');
+        if (status !== 'pending') await agent.decideRequesterJoinRequest(ids[id], address, generation(digit + 1), status, 'curator');
+      }
+      const what = JSON.stringify(requests);
+      // The hash alone doesn't tell who has asked by the name.
+      expect(await agent.leaveAsOnlyJoinRequester(ids.hash, own), what).toBe(false);
+      expect(isSubscribed(agent, name), what).toBe(true);
+      expect(agent.knownGraphLeft(name), what).toBe(false);
+
+      expect(await agent.leaveAsOnlyJoinRequester(name, own.toUpperCase().replace('0X', '0x')), what).toBe(leaves);
+      expect(isSubscribed(agent, name), what).toBe(!leaves);
+      expect(agent.knownGraphLeft(name), what).toBe(leaves);
+    }
+  }, 60_000);
+
+  it('can keep the subscription, and changes nothing when the requests cannot be read', async () => {
+    const { agent, own, graph } = await twoAgents();
+    const { name } = graph();
+    await agent.setRequesterJoinRequestPending(name, own, generation(1), 'curator');
+    vi.spyOn(agent, 'readRequesterJoinRequestSummaries').mockRejectedValueOnce(new Error('store busy'));
+    expect(await agent.leaveAsOnlyJoinRequester(name, own)).toBe(false);
+    expect([isSubscribed(agent, name), agent.knownGraphLeft(name)]).toEqual([true, false]);
+
+    expect(await agent.leaveAsOnlyJoinRequester(name, own, { keepSubscription: true })).toBe(true);
+    expect([isSubscribed(agent, name), agent.knownGraphLeft(name)]).toEqual([true, true]);
+  }, 60_000);
+
+  it.each(['cannot be put on record', 'does not go out', 'is refused'])('is the only one again once a request of another agent %s', async (outcome) => {
+    const { agent, own, other, graph } = await twoAgents();
+    const { name } = graph();
+    await agent.setRequesterJoinRequestPending(name, own, generation(1), 'curator');
+    const delegation = await agent.signJoinRequest(name, other);
+    const send = vi.spyOn(messengerOf(agent), 'sendReliable');
+    if (outcome === 'does not go out') send.mockRejectedValue(new Error('out of reach'));
+    else send.mockResolvedValue({ delivered: true, response: encoded({ ok: false, error: 'unknown graph' }) });
+    if (outcome === 'cannot be put on record') vi.spyOn(agent, 'setRequesterJoinRequestPending').mockRejectedValueOnce(new Error('store busy'));
+
+    const asked = agent.forwardJoinRequest(name, delegation, 'second', 'curator').catch((error: Error) => error);
+    expect(await agent.leaveAsOnlyJoinRequester(name, own), 'while it is being made').toBe(false);
+    const answer = await asked;
+    if (outcome === 'cannot be put on record') expect(answer).toMatchObject({ message: 'store busy' });
+    else expect(answer).toMatchObject({ delivered: 0 });
+    expect(await agent.leaveAsOnlyJoinRequester(name, own)).toBe(true);
+  }, 60_000);
+
+  it('does not keep a request of another agent waiting for the store', async () => {
+    const { agent, own, other, graph } = await twoAgents();
+    const { name } = graph();
+    await agent.setRequesterJoinRequestPending(name, own, generation(1), 'curator');
+    const delegation = await agent.signJoinRequest(name, other);
+    vi.spyOn(messengerOf(agent), 'sendReliable').mockResolvedValue({ delivered: true, response: encoded({ ok: true, status: 'pending' }) });
+    await queuedWrites(agent);
+    const { promise: storeWorks, resolve: goOn } = Promise.withResolvers<void>();
+    const storing = vi.spyOn(agent, 'storeGraphLeft').mockImplementationOnce(() => storeWorks);
+    const left = agent.leaveAsOnlyJoinRequester(name, own);
+    try {
+      await vi.waitFor(() => expect(storing).toHaveBeenCalledOnce());
+      const asked = agent.forwardJoinRequest(name, delegation, 'second', 'curator');
+      await vi.waitFor(async () => expect(await agent.readRequesterJoinRequestState(name, other)).toMatchObject({ status: 'pending' }));
+      await sleep(0);
+      goOn();
+      expect(await asked).toMatchObject({ delivered: 1 });
+    } finally {
+      goOn();
+    }
+    expect(await left).toBe(true);
+    expect(agent.knownGraphLeft(name), 'the other agent has asked since').toBe(false);
+  }, 60_000);
+});

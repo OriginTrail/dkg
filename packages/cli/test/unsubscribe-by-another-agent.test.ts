@@ -12,7 +12,8 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('@origintrail-official/dkg-agent', () => import('../../agent/src/index.js'));
 
 import {
-  connect, joinState, privateGraph, queuedWrites, restartNode, savedRows, sharedChain, startAutomatic, startNode, stopNodesAfterEach, unconditionally,
+  connect, encoded, joinState, messengerOf, privateGraph, queuedWrites, restartNode, savedRows, sharedChain, sleep, startAutomatic, startNode, stopNodesAfterEach,
+  unconditionally,
 } from '../../agent/test/_helpers/listed-member-nodes.js';
 import { callContextGraphRoute } from './_helpers/context-graph-route-call.js';
 
@@ -93,6 +94,57 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
     expect(await member.agent.decideRequesterJoinRequest(contextGraphId, member.address, requestGeneration, 'approved', curatorPeer))
       .toMatchObject({ kind: leaves ? 'withdrawn' : 'approved' });
   }, 120_000);
+
+  it.each([
+    ['name', 'name'], ['name', 'hash'], ['hash', 'name'], ['hash', 'hash'],
+  ] as const)('by the only agent that asked, by its %s, leaves a request alone that another agent makes by its %s after the node has looked for one', async (reference, asksBy) => {
+    const chain = sharedChain();
+    const curator = await startNode('Curator', chain);
+    const saved = savedRows();
+    let member = await startNode('Member', chain, saved);
+    const curatorPeer = curator.agent.peerId;
+    const { contextGraphId, onChainId } = await privateGraph(curator.agent, curator.address, {});
+    const { agentAddress: second } = await member.agent.registerAgent('second', { framework: 'test' });
+    const hash = member.agent.contextGraphWireId(contextGraphId);
+    member.agent.setContextGraphSubscription(contextGraphId, {
+      ...member.agent.subscribeToContextGraph(contextGraphId, { onChainId, syncMode: 'on-demand' }), onChainHash: hash,
+    });
+    const taken = vi.spyOn(messengerOf(member.agent), 'sendReliable').mockResolvedValue({ delivered: true, response: encoded({ ok: true, status: 'pending' }) });
+    await member.agent.forwardJoinRequest(contextGraphId, await member.agent.signJoinRequest(contextGraphId), 'member', curatorPeer);
+    await queuedWrites(member.agent);
+    const asked = asksBy === 'hash' ? hash : contextGraphId;
+    const delegation = await member.agent.signJoinRequest(asked, second);
+
+    // The look finds no request of the second agent, and the unsubscribe goes on only once that has asked.
+    const read = member.agent.readRequesterJoinRequestSummaries.bind(member.agent);
+    const { promise: mayGoOn, resolve: goOn } = Promise.withResolvers<void>();
+    let looks = 0;
+    vi.spyOn(member.agent, 'readRequesterJoinRequestSummaries').mockImplementation(async (...args) => {
+      const isLook = looks++ < 2; // For both ids of the graph.
+      const found = await read(...args);
+      if (isLook) await mayGoOn;
+      return found;
+    });
+    const unsubscribed = callContextGraphRoute(member.agent, 'unsubscribe', { contextGraphId: reference === 'hash' ? hash : contextGraphId }, {
+      by: member.address as `0x${string}`,
+    });
+    await vi.waitFor(() => expect(looks).toBe(2));
+    const request = member.agent.forwardJoinRequest(asked, delegation, 'second', curatorPeer);
+    await Promise.race([request, sleep(300)]); // It has to wait here.
+    goOn();
+    expect((await unsubscribed).status).toBe(200);
+    expect(await request).toEqual({ delivered: 1, errors: [] });
+    await queuedWrites(member.agent);
+    taken.mockRestore();
+
+    member = await restartNode(member, chain, saved);
+    await connect(member.agent, curator.agent);
+    const { requestGeneration } = (await joinState(member.agent, asked, second))!;
+    expect((await member.agent.readGraphWish(asked)).hasLeft((await joinState(member.agent, asked, second))!)).toBe(false);
+    vi.spyOn(messengerOf(member.agent), 'sendReliable').mockResolvedValue({ delivered: true, response: encoded({ ok: true, status: 'pending' }) });
+    expect(await member.agent.forwardAutomaticJoinRequest(asked, second, curatorPeer, unconditionally)).toEqual({ kind: 'sent' });
+    expect(await member.agent.decideRequesterJoinRequest(asked, second, requestGeneration, 'approved', curatorPeer)).toMatchObject({ kind: 'approved' });
+  }, 60_000);
 
   it('by the hash of its name stops no subscription for an agent that only has a request of its own', async () => {
     const chain = sharedChain();
