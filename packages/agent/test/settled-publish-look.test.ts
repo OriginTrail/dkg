@@ -105,8 +105,23 @@ describe('two questions about a transaction at the same time', () => {
     await store.close();
   });
 
+  it('asks again also when one that says "gone" has ended before another one finds it open', async () => {
+    const { store, question } = setUp();
+    const [older, same] = [question(), question()];
+    same.answer(gone);
+    await same.result;
+    const newer = question();
+    newer.answer(pending);
+    await newer.result;
+    older.answer(gone);
+    await vi.waitFor(() => expect(older.ask).toHaveBeenCalledTimes(2));
+    older.answer(pending);
+    expect((await older.result).state).toBe('retry');
+    await store.close();
+  });
+
   it('notes an open one also after "gone", and stores it anew', async () => {
-    const { store, runtime, question } = setUp();
+    const { store, question } = setUp();
     const [oldest, older, newer] = [question(), question(), question()];
     newer.answer(gone);
     await newer.result;
