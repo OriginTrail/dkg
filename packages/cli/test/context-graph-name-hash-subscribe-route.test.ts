@@ -78,8 +78,8 @@ interface NameHashAgentOptions {
   authority?: (contextGraphId: string) => Promise<AuthorityDecision>;
   /** How the agent stores that the user left (it does unless a case says otherwise). */
   storeLeave?: () => Promise<void>;
-  /** The caller's own join request on record (none unless a case has one). */
-  ownRequest?: (contextGraphId: string, agentAddress: string) => Promise<{ status: string } | null>;
+  /** The join requests of this node's agents that are on record under an id (none unless a case has some). */
+  requests?: (contextGraphId: string) => Promise<Array<{ agentAddress: string; status: string }>>;
 }
 
 function nameHashAgent(options: NameHashAgentOptions = {}) {
@@ -136,7 +136,7 @@ function nameHashAgent(options: NameHashAgentOptions = {}) {
     },
     wireIdOfGraph: (id: string) => (id === NAME_HASH ? id : `hash of ${id}`),
     canHaveRepeatedJoinRequest: (id: string) => id === NAME_HASH || id === CURATED,
-    readRequesterJoinRequestState: options.ownRequest ?? (async () => null),
+    readRequesterJoinRequestSummaries: options.requests ?? (async () => []),
     getRfc64SelectedSwmGraphSyncStatus: (contextGraphId: string) => {
       calls.graphSync.push(contextGraphId);
       return undefined;
@@ -431,21 +431,56 @@ describe('managing a subscription made by name hash', () => {
     expect(subscriptions.get(CLEARTEXT)).toMatchObject({ subscribed: true });
   });
 
+  it.each([
+    ['the only agent with a request leaves the graph', [OTHER_AGENT_ADDRESS], [CLEARTEXT]],
+    ['one of two agents with a request changes nothing', [OTHER_AGENT_ADDRESS, OPERATOR_ADDRESS], []],
+  ])('by a hash the node has resolved, %s, and is told no name', async (_who, requesters, left) => {
+    const subscriptions = new Map([[CLEARTEXT, { subscribed: true, synced: true }]]);
+    const agent = nameHashAgent({
+      isResolved: () => true,
+      subscriptions,
+      authority: async () => ({ ...ALLOWED, outcome: 'denied', reason: 'not-a-member', onChainId: undefined }),
+      requests: async (id) => (id === CLEARTEXT ? requesters.map((agentAddress) => ({ agentAddress, status: 'pending' })) : []),
+      storeLeave: vi.fn<() => Promise<void>>().mockResolvedValueOnce().mockRejectedValue(new Error('the disk is full')),
+    });
+    const route = await startRoute(agent, requestAuthentication({ kind: 'agent', agentAddress: OTHER_AGENT_ADDRESS }));
+
+    expect(await route.unsubscribe(NAME_HASH)).toEqual({
+      status: 200,
+      body: { unsubscribed: NAME_HASH, subscribed: false, coreHosted: false },
+    });
+    expect(agent.calls).toMatchObject({ unsubscribe: left, stop: [] });
+    expect(subscriptions.get(CLEARTEXT)).toMatchObject({ subscribed: left.length === 0 });
+    const again = await route.unsubscribe(NAME_HASH);
+    expect(again.status).toBe(left.length === 0 ? 200 : 503);
+    expect(JSON.stringify(again.body)).not.toContain(CLEARTEXT);
+  });
+
   describe.each([
     ['its name', CURATED, CURATED],
     ['an unresolved hash of its name', NAME_HASH, NAME_HASH],
     ['its on-chain id, which leads to a row under the hash', '#33', NAME_HASH],
   ])('an unsubscribe of a graph by %s', (_by, id, key) => {
     const denied = async () => ({ ...ALLOWED, outcome: 'denied', reason: 'not-a-member', onChainId: undefined }) as AuthorityDecision;
-    const request = (status: string) => async () => ({ status });
+    const THIRD = '0x00000000000000000000000000000000000000a3';
+    const [own, another] = [OTHER_AGENT_ADDRESS.toUpperCase().replace('0X', '0x'), THIRD]
+      .map((agentAddress) => (status: string, by: string) => async (asked: string) => (asked === by ? [{ agentAddress, status }] : []));
+    const both = (...reads: Array<ReturnType<typeof own>>) => async (asked: string) => (await Promise.all(reads.map((read) => read(asked)))).flat();
+    /** A hash doesn't tell which other agents have asked by the name. */
+    const isName = key === CURATED;
     it.each<[string, NameHashAgentOptions, { leaves: boolean; asks: boolean; operator?: true }]>([
       ['the node operator', { authority: denied }, { leaves: true, asks: false, operator: true }],
       ['an agent that subscribe would admit', {}, { leaves: true, asks: true }],
-      ['an agent with a pending request of its own', { authority: denied, ownRequest: request('pending') }, { leaves: true, asks: false }],
-      ['an agent with an approved request of its own', { authority: denied, ownRequest: request('approved') }, { leaves: true, asks: false }],
-      ['an agent whose request was rejected', { authority: denied, ownRequest: request('rejected') }, { leaves: false, asks: true }],
+      ['the only agent with a request, which is pending', { authority: denied, requests: own('pending', key) }, { leaves: isName, asks: !isName }],
+      ['the only agent with a request, which is approved', { authority: denied, requests: own('approved', key) }, { leaves: isName, asks: !isName }],
+      ['the only agent with a request, which it made by the hash', { authority: denied, requests: own('pending', `hash of ${key}`) }, { leaves: isName, asks: !isName }],
+      ['the only agent whose request was not rejected', { authority: denied, requests: both(own('pending', key), another('rejected', key)) }, { leaves: isName, asks: !isName }],
+      ['one of two agents with a request', { authority: denied, requests: both(own('pending', key), another('pending', key)) }, { leaves: false, asks: true }],
+      ['one of two agents with a request, the other by the hash', { authority: denied, requests: both(own('pending', key), another('pending', `hash of ${key}`)) }, { leaves: false, asks: true }],
+      ['one of two agents with a request, a member', { requests: both(own('approved', key), another('pending', key)) }, { leaves: true, asks: true }],
+      ['an agent whose request was rejected', { authority: denied, requests: own('rejected', key) }, { leaves: false, asks: true }],
       ['an agent that has nothing to do with it', { authority: denied }, { leaves: false, asks: true }],
-      ['an agent whose request cannot be read', { authority: denied, ownRequest: async () => { throw new Error('store'); } }, { leaves: false, asks: true }],
+      ['an agent whose request cannot be read', { authority: denied, requests: async () => { throw new Error('store'); } }, { leaves: false, asks: true }],
       ['an agent whose admission cannot be read', { authority: async () => { throw new Error('chain'); } }, { leaves: false, asks: true }],
     ])('by %s stops the subscription, and is the user leaving the graph only when they may', async (_who, options, { leaves, asks, operator }) => {
       const subscriptions = new Map([[key, { subscribed: true, synced: false }]]);

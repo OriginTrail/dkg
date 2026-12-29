@@ -198,6 +198,7 @@ import { createStoreQueryRequestLifecycle } from '../store-query-lifecycle.js';
 import { mayFollowOnChainIdToRow, onChainFollowTarget } from '../context-graph-on-chain-id-gate.js';
 import {
   admitContextGraphFollow,
+  isOnlyJoinRequester,
   mayLeaveContextGraph,
   readContextGraphSubscriptionAdmission,
 } from '../context-graph-subscription-admission.js';
@@ -2284,6 +2285,8 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     // subscription. A caller that may not do that only stops the subscription, and a refused one does nothing.
     // Who may follow a public reference to the graph has been admitted to it; anyone else is asked for below.
     let action: 'leave' | 'stop-only' | 'nothing' | undefined;
+    /** What is stopped or left, where the answer must not name it. */
+    let unnamedTarget: string | undefined;
     if (onChainLookup.kind === 'as-given') {
       // A name hash this node resolved no longer keys any row: its subscription
       // moved to the verified cleartext id, which is what must be stopped. The
@@ -2291,7 +2294,8 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       // subscription, so only a caller who could already read that graph
       // follows it: the node operator (who can list every subscription) or an
       // agent the subscribe route would admit to the resolved id. A caller that
-      // is refused is answered exactly as for an id that keys no row. An
+      // is refused is answered exactly as for an id that keys no row, also when
+      // it withdraws its own join request, which it can do by the name too. An
       // admission read that could not be completed gets the subscribe route's
       // retryable 503: reporting an unsubscribe that did not happen would leave
       // the graph syncing behind a success.
@@ -2299,8 +2303,9 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       if (alias !== null && alias !== requestedContextGraphId) {
         const follow = await admitContextGraphFollow(agent, alias, caller);
         if (follow === 'unavailable') return authorityUnavailableResponse(res);
-        action = follow === 'allowed' ? 'leave' : 'nothing';
         if (follow === 'allowed') contextGraphId = alias;
+        else unnamedTarget = alias;
+        action = follow === 'allowed' || await isOnlyJoinRequester(agent, alias, caller) ? 'leave' : 'nothing';
       }
     } else {
       const stoppable = onChainLookup.kind === 'held'
@@ -2319,7 +2324,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     if (action === 'stop-only') agent.endContextGraphSubscription(contextGraphId);
     if (action === 'leave') {
       try {
-        await agent.leaveContextGraph(contextGraphId);
+        await agent.leaveContextGraph(unnamedTarget ?? contextGraphId);
       } catch {
         // The agent has logged why. The caller has to repeat it, or a restart forgets that the user left. By now an
         // on-chain id finds no subscription here any more, so the answer says which id to repeat it with.

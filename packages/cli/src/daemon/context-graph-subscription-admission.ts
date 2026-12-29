@@ -118,10 +118,10 @@ export async function admitContextGraphFollow(
 /**
  * Whether an unsubscribe by `caller` also counts as the user leaving the graph.
  * That is kept for the whole node and withdraws the join requests that it sends
- * again, of any of its agents. So it takes the node operator, an agent with an
- * open or approved request of its own, or one that the subscribe route would
- * admit. For anybody else, and when that can't be read, an unsubscribe only
- * stops the subscription. A graph without such requests is left by anyone.
+ * again, of any of its agents. So it takes the node operator, the only agent
+ * with a request for the graph, or one that the subscribe route would admit.
+ * For anybody else, and when that can't be read, an unsubscribe only stops the
+ * subscription. A graph without such requests is left by anyone.
  */
 export async function mayLeaveContextGraph(
   agent: DKGAgent,
@@ -131,10 +131,25 @@ export async function mayLeaveContextGraph(
   if (caller.isNodeAdmin) return true;
   const wireId = agent.wireIdOfGraph(contextGraphId);
   if (wireId === undefined || !agent.canHaveRepeatedJoinRequest(contextGraphId, wireId)) return true;
-  const callerAgentAddress = caller.agentAddress ?? agent.getDefaultAgentAddress();
-  const own = callerAgentAddress === undefined
-    ? null
-    : await agent.readRequesterJoinRequestState(contextGraphId, callerAgentAddress).catch(() => null);
-  return (own !== null && own.status !== 'rejected')
+  return await isOnlyJoinRequester(agent, contextGraphId, caller)
     || await admitContextGraphFollow(agent, contextGraphId, caller) === 'allowed';
+}
+
+/**
+ * Whether the caller, and no other agent of this node, has a request for the graph that isn't rejected. Anyone can file
+ * a request, also one that no curator has seen yet, so it gives no say over the request of another agent. A request is
+ * kept under the id it was made with, the graph's name or its hash, and a name has both. A hash alone doesn't tell the
+ * name, nor whether another agent has asked by it, so there the answer is no.
+ */
+export async function isOnlyJoinRequester(agent: DKGAgent, contextGraphId: string, caller: ContextGraphFollowCaller): Promise<boolean> {
+  const nameHash = agent.wireIdOfGraph(contextGraphId);
+  if (nameHash === undefined || contextGraphId.toLowerCase() === nameHash) return false;
+  const address = (caller.agentAddress ?? agent.getDefaultAgentAddress())?.toLowerCase();
+  try {
+    const requests = await Promise.all([contextGraphId, nameHash].map((id) => agent.readRequesterJoinRequestSummaries(id)));
+    const open = requests.flat().filter(({ status }) => status !== 'rejected');
+    return open.length > 0 && open.every(({ agentAddress }) => agentAddress.toLowerCase() === address);
+  } catch {
+    return false;
+  }
 }

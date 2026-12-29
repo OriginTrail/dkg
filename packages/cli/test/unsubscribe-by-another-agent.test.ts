@@ -5,6 +5,8 @@
  * a join that somebody else of this node waits for (#2862): the user has not left the
  * graph with that, also not after a restart.
  */
+import { mkdir, readFile, rmdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('@origintrail-official/dkg-agent', () => import('../../agent/src/index.js'));
@@ -17,6 +19,8 @@ import { callContextGraphRoute } from './_helpers/context-graph-route-call.js';
 stopNodesAfterEach();
 
 const STRANGER = '0x00000000000000000000000000000000000000a2';
+/** A peer that isn't there. */
+const NOBODY = '12D3KooWQz2bQbQueABKRSjV9koF8VYsXk5TdCsUmPf5zAEZg3q6';
 
 describe('an unsubscribe of a graph that a user asked to join', () => {
   it.each([
@@ -25,6 +29,12 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
     ['a stranger', 'hash', 'after the restart that ended the subscription', { leaves: false }],
     ['a stranger', 'name', 'while the graph is subscribed', { leaves: false }],
     ['a stranger', 'name', 'after the restart that ended the subscription', { leaves: false }],
+    ['a stranger with a request of its own', 'name', 'while the graph is subscribed', { leaves: false }],
+    ['a stranger with a request of its own', 'name', 'after the restart that ended the subscription', { leaves: false }],
+    ['a stranger with a request of its own', 'hash', 'which the node has resolved', { leaves: false }],
+    ['a stranger with a request of its own by the hash', 'hash', 'which the node has not resolved, while the graph is subscribed', { leaves: false }],
+    ['a stranger with a request of its own by the hash', 'name', 'while the graph is subscribed', { leaves: false }],
+    ['the agent that asked', 'hash', 'which the node has resolved', { leaves: true }],
     ['the agent that asked', 'name', 'while the graph is subscribed', { leaves: true }],
     ['the agent that asked', 'name', 'after the restart that ended the subscription', { leaves: true }],
     ['the operator', 'hash', 'which the node has resolved', { leaves: true }],
@@ -54,13 +64,23 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
 
     expect(member.agent.resolveContextGraphIdAlias(hash)).toBe(resolves ? contextGraphId : null);
     const id = reference === 'hash' ? hash : contextGraphId;
+    let caller: string = by === 'the agent that asked' ? member.address : STRANGER;
+    if (by.startsWith('a stranger with a request')) {
+      // No curator has seen it: the peer it is sent to can't be reached.
+      ({ agentAddress: caller } = await member.agent.registerAgent('stranger', { framework: 'test' }));
+      const asked = by.endsWith('by the hash') ? hash : contextGraphId;
+      await member.agent.forwardJoinRequest(asked, await member.agent.signJoinRequest(asked, caller), 'stranger', NOBODY).catch(() => undefined);
+      expect(await joinState(member.agent, asked, caller)).toMatchObject({ status: 'pending' });
+    }
     const answer = await callContextGraphRoute(member.agent, 'unsubscribe', { contextGraphId: id }, {
-      by: by === 'the operator' ? by : by === 'a stranger' ? STRANGER : member.address as `0x${string}`,
+      by: by === 'the operator' ? by : caller as `0x${string}`,
     });
     await queuedWrites(member.agent);
+    // Only who may read the graph is told its name.
+    const isNamed = resolves && by === 'the operator';
     expect(answer).toEqual({
       status: 200,
-      body: { unsubscribed: id, subscribed: false, coreHosted: false, ...(resolves && leaves ? { unsubscribed: contextGraphId, requestedContextGraphId: hash } : {}) },
+      body: { unsubscribed: id, subscribed: false, coreHosted: false, ...(isNamed ? { unsubscribed: contextGraphId, requestedContextGraphId: hash } : {}) },
     });
     // By the name the subscription itself stops for anyone, as it always did.
     expect(isSubscribed()).toBe(!hasRestarted && !leaves && reference === 'hash');
@@ -87,19 +107,38 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
     expect(await member.agent.forwardAutomaticJoinRequest(contextGraphId, member.address, curatorPeer, unconditionally)).toEqual({ kind: 'sent' });
     await queuedWrites(member.agent);
     const unsubscribe = () => callContextGraphRoute(member.agent, 'unsubscribe', { contextGraphId }, { by: 'the operator' });
-    const store = Reflect.get(member.agent, 'store') as { insert(quads: Array<{ object: string }>): Promise<void> };
+    const store = Reflect.get(member.agent, 'store') as { insert(quads: Array<{ object: string }>): Promise<void>; flush(): Promise<void> };
+    const notStored = { status: 503, body: { code: 'CONTEXT_GRAPH_LEAVE_NOT_STORED', retryable: true, contextGraphId } };
     const insert = store.insert.bind(store);
-    let isFull = true;
-    vi.spyOn(store, 'insert').mockImplementation(async (quads) => {
-      if (isFull && quads.some(({ object }) => object === '"left"')) throw new Error('the disk is full');
+    const inserts = vi.spyOn(store, 'insert').mockImplementation(async (quads) => {
+      if (quads.some(({ object }) => object === '"left"')) throw new Error('the disk is full');
       await insert(quads);
     });
-    expect(await unsubscribe()).toMatchObject({ status: 503, body: { code: 'CONTEXT_GRAPH_LEAVE_NOT_STORED', retryable: true, contextGraphId } });
+    expect(await unsubscribe()).toMatchObject(notStored);
     expect(member.agent.subscribedContextGraphs.get(contextGraphId)?.subscribed).not.toBe(true);
-    isFull = false;
-    expect(await unsubscribe()).toMatchObject({ status: 200, body: { unsubscribed: contextGraphId, subscribed: false } });
+    inserts.mockRestore();
+    const file = join(member.dataDir, 'store.nq');
+    await mkdir(`${file}.tmp`); // The store writes this file first, and cannot now.
+    expect(await unsubscribe()).toMatchObject(notStored);
+    await rmdir(`${file}.tmp`);
 
-    member = await restartNode(member, chain, saved);
+    const flush = store.flush.bind(store);
+    const save = Promise.withResolvers<void>();
+    let isSaving = false;
+    vi.spyOn(store, 'flush').mockImplementation(async () => { isSaving = true; await save.promise; await flush(); });
+    let isAnswered = false;
+    const answer = unsubscribe().finally(() => { isAnswered = true; });
+    await vi.waitFor(() => expect(isSaving).toBe(true));
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+    expect(isAnswered, 'it is not on disk yet').toBe(false);
+    save.resolve();
+    expect(await answer).toMatchObject({ status: 200, body: { unsubscribed: contextGraphId, subscribed: false } });
+
+    // The node crashes right then: what is on disk now is all there is.
+    const onDisk = await readFile(file);
+    await member.agent.stop();
+    await writeFile(file, onDisk);
+    member = await startNode('Member', chain, { wallet: member.wallet, dataDir: member.dataDir, ...saved });
     const { requestGeneration } = (await joinState(member.agent, contextGraphId, member.address))!;
     expect(await member.agent.decideRequesterJoinRequest(contextGraphId, member.address, requestGeneration, 'approved', curatorPeer))
       .toMatchObject({ kind: 'withdrawn' });
