@@ -7543,7 +7543,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // Deliberately NOT routed through the sibling method: each of these is one
     // resolution on its own, and going through `this` would make them
     // unusable against the hand-built receivers several suites call them on.
-    return (await resolveCuratorSyncPeer(this, this.preferredSyncPeers, contextGraphId)).peerId;
+    const { peerId } = await resolveCuratorSyncPeer(this, this.preferredSyncPeers, contextGraphId);
+    // The curator's own node has no peer to prefer: it can't ask itself.
+    return peerId === this.peerId ? undefined : peerId;
   }
 
   /**
