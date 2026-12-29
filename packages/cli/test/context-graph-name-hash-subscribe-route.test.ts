@@ -407,8 +407,27 @@ describe('managing a subscription made by name hash', () => {
     // Neither named nor stopped: the private graph's cleartext id stays unrevealed.
     expect(JSON.stringify(response.body)).not.toContain(CLEARTEXT);
     expect(agent.calls.authority).toEqual([CLEARTEXT]);
-    expect(agent.calls.unsubscribe).toEqual([NAME_HASH]);
+    // Not even under the hash, which the agent knows the graph by.
+    expect(agent.calls.unsubscribe).toEqual([]);
     expect(subscriptions.get(CLEARTEXT)).toMatchObject({ subscribed: true });
+  });
+
+  it.each([
+    ['an agent-scoped token', 'keys nothing', undefined, false],
+    ['an agent-scoped token', 'keys a row that is not subscribed', { subscribed: false, synced: false }, false],
+    ['an agent-scoped token', 'keys a subscription', { subscribed: true, synced: false }, true],
+    ['the node operator', 'keys nothing', undefined, true],
+  ] as const)('takes %s that names an unresolved hash as leaving the graph only when they may: it %s', async (who, _keys, row, leaves) => {
+    const agent = nameHashAgent({ subscriptions: new Map(row === undefined ? [] : [[NAME_HASH, row]]) });
+    const route = await startRoute(agent, requestAuthentication(
+      who === 'the node operator' ? { kind: 'nodeOperator' } : { kind: 'agent', agentAddress: OTHER_AGENT_ADDRESS },
+    ));
+
+    expect(await route.unsubscribe(NAME_HASH)).toEqual({
+      status: 200,
+      body: { unsubscribed: NAME_HASH, subscribed: false, coreHosted: false },
+    });
+    expect(agent.calls.unsubscribe).toEqual(leaves ? [NAME_HASH] : []);
   });
 
   it('answers a retryable 503, not a success it did not perform, when the admission read cannot complete', async () => {

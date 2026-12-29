@@ -317,61 +317,82 @@ describe('what is stored of a user who leaves a graph that they asked to join, o
     expect(await agent.decideRequesterJoinRequest(graph, second, requestGeneration, 'approved', 'curator')).toMatchObject(outcome);
   }, 60_000);
 
-  it('has stored that the user wants the graph again when it says that their new request went out', async () => {
+  /** A user who has asked to join a graph and left it, on a node of its own. */
+  async function askedAndLeft() {
     const chain = sharedChain();
     const saved = savedRows();
-    let { agent, address, wallet, dataDir } = await startNode('Member', chain, saved);
+    const member = await startNode('Member', chain, saved);
+    const { agent, address } = member;
     const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
-    const store = Reflect.get(agent, 'store') as TripleStore;
+    const store = Reflect.get(agent, 'store') as TripleStore & Required<Pick<TripleStore, 'flush'>>;
     const subject = requesterJoinGraphSubject(agent.contextGraphWireId(graph));
     const stored = async () => {
       const result = await store.query(`SELECT ?left WHERE { GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> { <${subject}> ?p ?left } }`);
       return result.type === 'bindings' ? result.bindings.map(({ left }) => left) : undefined;
     };
-    vi.spyOn(messengerOf(agent), 'sendReliable').mockResolvedValue({ delivered: true, response: encoded({ ok: true, status: 'pending' }) });
+    const takesRequests = (by: DKGAgent) => vi.spyOn(messengerOf(by), 'sendReliable')
+      .mockResolvedValue({ delivered: true, response: encoded({ ok: true, status: 'pending' }) });
+    takesRequests(agent);
     const ask = async () => agent.forwardJoinRequest(graph, await agent.signJoinRequest(graph, address), undefined, 'curator');
-    const leave = async () => {
-      agent.unsubscribeFromContextGraph(graph);
-      await vi.waitFor(async () => expect(await stored()).toEqual(['"left"']));
-    };
-    /** The write of what the user wants, and nothing else, does this first. */
-    const beforeWrite = (first: () => Promise<void>) => {
-      const insert = store.insert.bind(store);
-      const spy = vi.spyOn(store, 'insert').mockImplementation(async (quads, ...rest) => {
-        if (quads.some((quad) => quad.subject === subject)) {
-          spy.mockRestore();
-          await first();
-        }
-        return insert(quads, ...rest);
-      });
-    };
     await ask();
-    await leave();
-    const isWriting = Promise.withResolvers<void>();
-    const mayWrite = Promise.withResolvers<void>();
-    beforeWrite(() => { isWriting.resolve(); return mayWrite.promise; });
+    agent.unsubscribeFromContextGraph(graph);
+    await queuedWrites(agent);
+    expect(await stored()).toEqual(['"left"']);
+    return { ...member, chain, saved, graph, store, subject, stored, takesRequests, ask };
+  }
+
+  it('has it on disk that the user wants the graph again when it says that their new request went out', async () => {
+    const { agent, address, wallet, dataDir, chain, saved, graph, store, stored, takesRequests, ask } = await askedAndLeft();
+    const isSaving = Promise.withResolvers<void>();
+    const maySave = Promise.withResolvers<void>();
+    const flush = store.flush.bind(store);
+    vi.spyOn(store, 'flush').mockImplementation(async (...options) => {
+      if (!(await stored())?.includes('"left"')) { // What the user wants is written, and not saved yet.
+        isSaving.resolve();
+        await maySave.promise;
+      }
+      return flush(...options);
+    });
     let answered = false;
     const asking = ask().finally(() => { answered = true; });
     try {
-      await isWriting.promise;
-      await new Promise((resolve) => { setTimeout(resolve, 100); }); // An answer that doesn't wait for the write is out by now.
+      await isSaving.promise;
+      await new Promise((resolve) => { setTimeout(resolve, 100); }); // An answer that doesn't wait for the save is out by now.
       expect(answered).toBe(false);
-      expect(await stored()).toEqual(['"left"']);
     } finally {
-      mayWrite.resolve();
+      maySave.resolve();
     }
     expect(await asking).toMatchObject({ delivered: 1 });
-    expect(await stored()).toEqual(['"never"']);
 
-    // Not a failed request when that can't be stored. The approval of the user's own still counts after a restart.
-    await leave();
-    beforeWrite(async () => { throw new Error('the disk is full'); });
+    // The node crashes: what is on disk now is all there is.
+    const file = join(dataDir, 'store.nq');
+    const onDisk = await readFile(file);
+    const asked = await joinState(agent, graph, address);
+    await agent.stop();
+    await writeFile(file, onDisk);
+    const { agent: restarted } = await startNode('Member', chain, { wallet, dataDir, ...saved });
+    expect(await joinState(restarted, graph, address)).toEqual(asked);
+    takesRequests(restarted);
+    expect(await restarted.forwardAutomaticJoinRequest(graph, address, 'curator', unconditionally)).toEqual({ kind: 'sent' });
+  }, 60_000);
+
+  it('does not take a new request for a failed one when it cannot store that the user wants the graph again', async () => {
+    const { agent, address, wallet, dataDir, chain, saved, graph, store, subject, stored, ask } = await askedAndLeft();
+    const insert = store.insert.bind(store);
+    const failed = vi.fn();
+    vi.spyOn(store, 'insert').mockImplementation(async (quads, ...rest) => {
+      if (failed.mock.calls.length > 0 || !quads.some((quad) => quad.subject === subject)) return insert(quads, ...rest);
+      failed();
+      throw new Error('the disk is full');
+    });
     expect(await ask()).toMatchObject({ delivered: 1 });
+    expect(failed).toHaveBeenCalled();
     expect(await stored()).toEqual(['"left"']);
-    ({ agent } = await restartNode({ agent, wallet, dataDir }, chain, saved));
-    const { requestGeneration, origin } = (await joinState(agent, graph, address))!;
+    // The approval of the user's own still counts after a restart.
+    const { agent: restarted } = await restartNode({ agent, wallet, dataDir }, chain, saved);
+    const { requestGeneration, origin } = (await joinState(restarted, graph, address))!;
     expect(origin).toBe('manual');
-    expect(await agent.decideRequesterJoinRequest(graph, address, requestGeneration, 'approved', 'curator')).toMatchObject({ kind: 'approved' });
+    expect(await restarted.decideRequesterJoinRequest(graph, address, requestGeneration, 'approved', 'curator')).toMatchObject({ kind: 'approved' });
   }, 60_000);
 
   it.each(['first', 'last'] as const)('counts a graph as left when the write of that stopped halfway, whichever value the store returns %s', async (place) => {
