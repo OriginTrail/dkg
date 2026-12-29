@@ -178,7 +178,9 @@ describe('StorageACK cleanup observation', () => {
     const agent = await DKGAgent.create({ name: 'ack-copy-cleanup', store: raw,
       chainAdapter: new NoChainAdapter(), chainConfig: { type: 'none' } });
     try {
-      const before = await agent.listContextGraphs();
+      // The query behind it asks for no order, and a store can answer in another one the next time.
+      const list = async () => (await agent.listContextGraphs()).sort((a, b) => a.id.localeCompare(b.id));
+      const before = await list();
       const unrelated = await agent.getCgMeta('production-unrelated');
       const query = vi.spyOn(raw, 'query');
       const update = vi.spyOn(raw, 'update');
@@ -187,7 +189,7 @@ describe('StorageACK cleanup observation', () => {
       expect(update.mock.calls[0]![1]).toEqual({ source: 'publisher.storageAckCopyCleanup', touchedGraphs: [GRAPH], writtenGraphs: [GRAPH] });
       expect(await agent.getCgMeta('production-unrelated')).toEqual(unrelated);
       expect(query.mock.calls.filter(([sparql]) => sparql.includes('production-unrelated'))).toHaveLength(0);
-      expect(await agent.listContextGraphs()).toEqual(before);
+      expect(await list()).toEqual(before);
       const result = await raw.query(`SELECT ?s ?p ?o WHERE { GRAPH <${GRAPH}> { ?s ?p ?o } }`);
       expect(result.type).toBe('bindings');
       if (result.type === 'bindings') {

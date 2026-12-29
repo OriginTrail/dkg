@@ -21,6 +21,7 @@ import { signedWorkspaceShare } from '../../publisher/test/_helpers/rootless-wor
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
 import { openLaneStore } from './_helpers/lane-store.js';
 import { createPromotionAgentForTest } from './_helpers/promotion-agent.js';
+import { timerTurn } from './_helpers/timer-turn.js';
 
 const contextGraphId = 'share-beside-open-publish';
 const name = 'asset';
@@ -162,7 +163,7 @@ describe('a share of a version that this node publishes', () => {
     send();
     await publishing;
     chain.mine(node.sealed);
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     await expectBRecorded(node);
   });
 
@@ -177,7 +178,7 @@ describe('a share of a version that this node publishes', () => {
     vi.mocked(Date.now).mockRestore();
 
     chain.mine(node.sealed);
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     await expectBRecorded(node);
   });
 
@@ -192,7 +193,7 @@ describe('a share of a version that this node publishes', () => {
     expect(await cArrives(node, next)).toMatchObject(WAITS);
     expect(await shared(node)).toBe('"B"');
 
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     await expectBRecorded(node);
     expect(await cArrives(node, next)).toMatchObject(TAKEN);
     expect(await shared(node)).toBe('"C"');
@@ -204,7 +205,7 @@ describe('a share of a version that this node publishes', () => {
     await expectCWaits(node);
 
     chain.answer = { status: 'reverted' };
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
 
     await expectCTaken(node);
   });
@@ -344,20 +345,37 @@ describe('a share of a version that this node publishes', () => {
     const start = Date.now();
     const now = vi.spyOn(Date, 'now').mockImplementation(() => start + 14 * MINUTE);
     chain.answer = { status: 'not-found' };
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     await expectCWaits(node);
 
     now.mockImplementation(() => start + 16 * MINUTE);
     await expectCWaits(node);
     // One that the chain still knows is awaited, whatever the last answer was.
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     chain.answer = { status: 'pending-mempool' };
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     await expectCWaits(node);
     chain.answer = { status: 'not-found' };
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
 
     await expectCTaken(node);
+  });
+
+  it('takes its place once the chain has refused the transaction, also while the version of another node is still looked for', async () => {
+    const node = await nodeWithB();
+    await timesOut(node.publish());
+    chain.answer = { status: 'reverted' };
+    let end = () => {};
+    const look = vi.spyOn(node.agent, 'recordVersionConfirmed').mockImplementation(() => new Promise<boolean>((resolve) => { end = () => resolve(true); }));
+    await settleUnconfirmedPublishes(node.agent);
+    await vi.waitFor(() => expect(look).toHaveBeenCalledOnce());
+    expect(await quadsOf(RECORDS)).not.toEqual([]);
+
+    await expectCTaken(node);
+
+    end();
+    await node.agent['workLifetime'].drain();
+    expect(await quadsOf(RECORDS)).toEqual([]);
   });
 
   it('gets an answer that says what it waits for', async () => {
@@ -382,7 +400,7 @@ describe('a share of a version that this node publishes', () => {
       await expectCWaits(again);
 
       chain.mine(node.sealed);
-      await settleUnconfirmedPublishes(again.agent);
+      await timerTurn(again.agent);
 
       await expectBRecorded(again);
       expect(await quadsOf(RECORDS)).toEqual([]);
@@ -396,7 +414,7 @@ describe('a share of a version that this node publishes', () => {
       await expectCWaits(again);
 
       chain.answer = { status: 'reverted' };
-      await settleUnconfirmedPublishes(again.agent);
+      await timerTurn(again.agent);
 
       await expectCTaken(again);
     });
@@ -430,7 +448,7 @@ describe('a share of a version that this node publishes', () => {
       expect(await quadsOf(RECORDS)).toEqual([]);
 
       chain.mine(node.sealed);
-      await settleUnconfirmedPublishes(node.agent);
+      await timerTurn(node.agent);
       await expectBRecorded(node);
       expect(await cArrives(node, { version: '2' })).toMatchObject(TAKEN);
     });

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, it, vi } from 'vitest';
-import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { TripleStoreAsyncLiftPublisher } from '@origintrail-official/dkg-publisher';
 import { assertionLifecycleUri, contextGraphMetaUri, contextGraphLayerUri, MemoryLayer } from '@origintrail-official/dkg-core';
 import { DKGAgent } from '../src/dkg-agent.js';
@@ -18,7 +18,10 @@ async function promptly<T>(work: Promise<T>): Promise<T> {
   } finally { clearTimeout(timer); }
 }
 describe('confirmed named KA descriptor recovery [#3362]', () => {
-  it.each([AUTHOR, '12D3KooWJqhnnfouiNRUyJBEREpuKtV4A448LUbS6JiVCe8Q82bZ'])('repairs an interrupted state replacement for lifecycle owner %s before finalizing the original job', async lifecycleOwner => {
+  it.each([
+    [AUTHOR, 'an earlier version'], ['12D3KooWJqhnnfouiNRUyJBEREpuKtV4A448LUbS6JiVCe8Q82bZ', 'an earlier version'], [AUTHOR, 'this version'],
+    [AUTHOR, 'this version, which had already added the new state'],
+  ])('repairs an interrupted state replacement for lifecycle owner %s by %s before finalizing the original job', async (lifecycleOwner, writtenBy) => {
     const store = new OxigraphStore();
     const agent = await DKGAgent.create({ name: 'descriptor-recovery', store, chainAdapter: seededChain(),
       rfc64CatalogActivation: { enabled: false } });
@@ -62,16 +65,34 @@ describe('confirmed named KA descriptor recovery [#3362]', () => {
       }
       // Exercise the actual v10.0.24-compatible ordered writer, not a synthetic row deletion.
       const insert = store.insert.bind(store);
-      const fault = vi.spyOn(store, 'insert').mockImplementation(async quads => {
+      const removeRows = store.delete.bind(store);
+      const hasAddedState = writtenBy === 'this version, which had already added the new state';
+      const failOnState = (quads: Quad[]) => {
         if (quads.some(q => q.subject === subject && q.predicate === DKG + 'state')) throw new Error('injected store timeout');
-        await insert(quads);
-      });
+      };
+      const faults = [
+        vi.spyOn(store, 'insert').mockImplementation(async quads => { if (!hasAddedState) failOnState(quads); await insert(quads); }),
+        vi.spyOn(store, 'delete').mockImplementation(async quads => { failOnState(quads); await removeRows(quads); }),
+      ];
       await expect(applyPublishedNamedKaVmLifecycle(store, { contextGraphId: request.contextGraphId,
         agentAddress: lifecycleOwner, name: request.name, publishedUal: request.kaUal!,
         merkleRoot: request.sealMerkleRoot, packedKaId: BigInt(request.seal.reservedKaId!) })).rejects.toThrow('injected store timeout');
-      fault.mockRestore();
-      expect(await agent.assertion.history(request.contextGraphId, request.name, { agentAddress: lifecycleOwner })).toBeNull();
-      expect(await agent.assertion.resolveByKaId(request.contextGraphId, BigInt(request.seal.reservedKaId!))).toBeNull();
+      for (const fault of faults) fault.mockRestore();
+      const interrupted = async () => (await agent.assertion.history(request.contextGraphId, request.name, { agentAddress: lifecycleOwner }))?.state;
+      // This version removes the old state last, so the record keeps it. An earlier one removed it first.
+      expect(await interrupted()).toBe(lifecycleOwner === AUTHOR ? 'promoted' : 'published');
+      const states = async () => {
+        const rows = await store.query(`SELECT ?o WHERE { GRAPH <${graph}> { <${subject}> <${DKG}state> ?o } } ORDER BY ?o`);
+        return rows.type === 'bindings' ? rows.bindings.map(({ o }) => o) : [];
+      };
+      if (hasAddedState) expect(await states()).toEqual(['"promoted"', '"published"']);
+      const isWithoutState = writtenBy === 'an earlier version';
+      if (isWithoutState) {
+        await store.deleteByPattern({ graph, subject, predicate: DKG + 'state' });
+        expect(await agent.assertion.resolveByKaId(request.contextGraphId, BigInt(request.seal.reservedKaId!))).toBeNull();
+      }
+      const left = await interrupted();
+      expect(left).toBe(isWithoutState ? undefined : 'promoted');
       // VM is already materialized. Keep canonical evidence normalization and queue transitions real.
       vi.spyOn(agent as any, 'getOrCreateFinalizationHandler').mockReturnValue({ handleChainReconciledKC: async () => 'already-confirmed' });
       vi.spyOn(agent, 'getContextGraphOnChainId').mockResolvedValue('1');
@@ -101,18 +122,19 @@ describe('confirmed named KA descriptor recovery [#3362]', () => {
         release(); await writer; await recovery;
       }
       await new Promise<void>(resolve => setImmediate(resolve));
-      expect(await agent.assertion.history(request.contextGraphId, request.name, { agentAddress: lifecycleOwner })).toBeNull();
+      expect(await interrupted()).toBe(left);
       expect((await queue.getStatus(jobId))?.status).toBe('broadcast');
       // A second transient failure must retain the same tx-bearing owner.
       // Force the supported ordered fallback. Arm the original destructive-proof fault;
       // an incomplete repair must never reach either deletion, even on repeated attempts.
+      // A record that kept its state needs no such care: it is written in full again.
       (agent as any).publishedNamedKaVmLifecycleWriter = (input: Parameters<typeof applyPublishedNamedKaVmLifecycle>[1]) =>
         applyPublishedNamedKaVmLifecycle(store, input);
       const remove = store.deleteByPatternWithoutCount.bind(store);
       let proofDeletes = 0;
       vi.spyOn(store, 'deleteByPatternWithoutCount').mockImplementation(async pattern => {
         await remove(pattern);
-        if (pattern.subject === subject && ['vmCurrentAssertion', 'memoryLayer'].some(p => pattern.predicate === DKG + p)) {
+        if (isWithoutState && pattern.subject === subject && ['vmCurrentAssertion', 'memoryLayer'].some(p => pattern.predicate === DKG + p)) {
           proofDeletes++; throw new Error('failure after required recovery proof deletion');
         }
       });
@@ -130,6 +152,7 @@ describe('confirmed named KA descriptor recovery [#3362]', () => {
       const descriptor = await agent.assertion.history(request.contextGraphId, request.name, { agentAddress: lifecycleOwner });
       expect(descriptor).toMatchObject({ state: 'published', kaNumber: '402', publishedUal: request.kaUal,
         vmCurrentAssertion: request.sealMerkleRoot.slice(2) });
+      expect(await states()).toEqual(['"published"']);
       expect(await agent.assertion.resolveByKaId(request.contextGraphId, BigInt(request.seal.reservedKaId!)))
         .toEqual(lifecycleOwner === AUTHOR ? descriptor : peerLookupBefore!);
       expect(await queue.clearTerminalJob(jobId)).toEqual({ outcome: 'cleared' });

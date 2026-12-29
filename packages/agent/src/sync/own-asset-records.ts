@@ -5,6 +5,8 @@ import {
 } from '@origintrail-official/dkg-core';
 import { RESERVED_UAL_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import type { Quad, QueryOptions, TripleStore } from '@origintrail-official/dkg-storage';
+import { stripLifecycleLiteral } from '../assertion-finalize-lifecycle.js';
+import { bareRoot } from '../internal/bare-root.js';
 
 const DKG = 'http://dkg.io/ontology/';
 const META_GRAPH = /^did:dkg:context-graph:(.+)\/_meta$/;
@@ -76,10 +78,11 @@ export async function withoutOwnAssetRecords(
         if (!s) continue;
         const rows = held.get(s) ?? { states: new Set<string>(), layers: new Set<string>(), shares: new Set<string>(), published: new Set<string>() };
         held.set(s, rows);
-        if (state) rows.states.add(state.replace(/^"|"$/g, ''));
-        if (layer) rows.layers.add(layer.replace(/^"|"$/g, ''));
+        if (state) rows.states.add(stripLifecycleLiteral(state)!);
+        if (layer) rows.layers.add(stripLifecycleLiteral(layer)!);
         if (share) rows.shares.add(share);
-        if (published) rows.published.add(bareRoot(published));
+        const root = rootOf(published);
+        if (root) rows.published.add(root);
       }
     }
   }
@@ -114,7 +117,7 @@ export async function withoutOwnAssetRecords(
       // A page can end between the record and the seal of an asset that this node is getting back.
       if (!held.has(quad.subject) && (record.layers.has(MemoryLayer.SharedWorkingMemory)
         || record.layers.has(MemoryLayer.VerifiableMemory))) kept.push(quad);
-    } else if (rows.asset && quad.predicate === VM_CURRENT_ASSERTION_PRED && !record.published.has(bareRoot(quad.object))) {
+    } else if (rows.asset && quad.predicate === VM_CURRENT_ASSERTION_PRED && !isRecorded(record, rootOf(quad.object))) {
       publishedElsewhere.set(rows.lifecycle, rows.asset);
     } else if (events.has(quad)) {
       // It can end between the record and its events as well. They add nothing that the record decides by.
@@ -126,7 +129,7 @@ export async function withoutOwnAssetRecords(
 
 /**
  * The own asset of this node that a confirmed version belongs to. None for an asset of another author, and none when its
- * record is up to date already: it names the root as published, and the asset does not count as shared.
+ * record is up to date already.
  */
 export async function findOwnAsset(
   store: TripleStore, { contextGraphId, ual, merkleRoot }: ConfirmedVersionRef, ownAuthors: () => Iterable<string | undefined>,
@@ -134,6 +137,24 @@ export async function findOwnAsset(
   const authors = addressesOf(ownAuthors());
   // Most of what is confirmed here belongs to others, and that needs no look at the store.
   if (!authors.has(parseDeterministicKnowledgeAssetUal(ual).agentAddress.toLowerCase())) return undefined;
+  const [claim, ...others] = await readClaims(store, contextGraphId, ual, authors);
+  return claim && others.length === 0 && !isRecorded(claim, bareRoot(merkleRoot)) ? claim.asset : undefined;
+}
+
+/**
+ * Whether another own asset reserves the same UAL as this one. A store that an older version wrote can have that, and
+ * then nothing says whose a published version is.
+ */
+export async function isClaimedTwice(
+  store: TripleStore, contextGraphId: string, ual: string, ownAuthors: () => Iterable<string | undefined>,
+): Promise<boolean> {
+  return (await readClaims(store, contextGraphId, ual, addressesOf(ownAuthors()))).length > 1;
+}
+
+interface Claim { readonly asset: OwnAsset; readonly states: Set<string | undefined>; readonly published: Set<string | undefined> }
+
+/** The own assets that reserve a UAL, each with what its record says. A record of another author can name the UAL too. */
+async function readClaims(store: TripleStore, contextGraphId: string, ual: string, authors: ReadonlySet<string>): Promise<Claim[]> {
   const graph = contextGraphMetaUri(contextGraphId);
   const result = await store.query(
     `SELECT ?record ?state ?published WHERE { GRAPH ${sparqlIri(graph)} { ?record <${RESERVED_UAL_PRED}> ${sparqlString(ual)} .
@@ -141,10 +162,16 @@ export async function findOwnAsset(
     { priority: 'background', source: 'agent.ownAssetRecords.byUal' },
   );
   if (result.type !== 'bindings') throw new Error('Cannot read the record of the own asset');
-  if (merkleRoot !== undefined && result.bindings.every(({ state, published }) =>
-    published !== undefined && bareRoot(published) === bareRoot(merkleRoot) && state?.replace(/^"|"$/g, '') !== 'promoted')) return undefined;
-  const assets = assetsOfRecords(contextGraphId, result.bindings.map(({ record }) => record), authors);
-  return assets.length === 1 ? assets[0] : undefined;
+  const claims = new Map<string, Claim>();
+  for (const { record: subject = '', state, published } of result.bindings) {
+    const asset = ownRows({ graph, subject }, authors)?.asset;
+    if (!asset) continue;
+    const claim = claims.get(subject) ?? { asset, states: new Set(), published: new Set() };
+    claims.set(subject, claim);
+    claim.states.add(stripLifecycleLiteral(state));
+    claim.published.add(rootOf(published));
+  }
+  return [...claims.values()];
 }
 
 /**
@@ -168,7 +195,14 @@ export function assetsOfRecords(contextGraphId: string, records: Iterable<string
 }
 
 const addressesOf = (authors: Iterable<string | undefined>) => new Set([...authors].flatMap(author => author ? [author.toLowerCase()] : []));
-const bareRoot = (literal: string) => literal.replace(/^"|"$/g, '').replace(/^0x/i, '').toLowerCase();
+const rootOf = (literal?: string) => bareRoot(stripLifecycleLiteral(literal));
+
+/**
+ * Whether a record is done with the version: it names this root and no other, and then takes the asset off the shared
+ * ones. Its writer does that last. A record that names several says nothing to its readers, so it is written again.
+ */
+const isRecorded = ({ states, published }: { states: ReadonlySet<string | undefined>; published: ReadonlySet<string | undefined> }, root?: string) =>
+  root !== undefined && published.size === 1 && published.has(root) && !states.has('promoted');
 
 /** Those of `quads`, all in metadata graphs, that the store does not have. */
 async function missingRows(store: TripleStore, quads: readonly Quad[], options: QueryOptions): Promise<ReadonlySet<Quad>> {

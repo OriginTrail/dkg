@@ -665,10 +665,14 @@ describe('content that is shared while a publish of the same asset is open', () 
   });
 
   describe('a version that is shared and queued, when a sync runs over the published one first', () => {
-    /** What a sync says of each version the node holds, here the one the confirmed record names. */
-    async function sync(agent: DKGAgent, ual: string): Promise<string> {
+    /** The root that the confirmed record names. */
+    async function confirmedRoot(ual: string): Promise<string> {
       const found = await store.query(`SELECT ?root WHERE { GRAPH ?g { <${ual}> <http://dkg.io/ontology/merkleRoot> ?root } }`);
-      const root = /[0-9a-f]{64}/.exec((found as { bindings: { root: string }[] }).bindings[0]!.root)![0];
+      return /[0-9a-f]{64}/.exec((found as { bindings: { root: string }[] }).bindings[0]!.root)![0];
+    }
+    /** What a sync says of each version the node holds, here the confirmed one. */
+    async function sync(agent: DKGAgent, ual: string): Promise<string> {
+      const root = await confirmedRoot(ual);
       await agent.recordVersionConfirmed({ contextGraphId, ual, merkleRoot: `0x${root}` });
       return root;
     }
@@ -679,7 +683,10 @@ describe('content that is shared while a publish of the same asset is open', () 
       const agent = await publishedFirst();
       const { reservedUal: ual, kaNumber, vmCurrentAssertion: named } = (await history(agent))!;
       await edit(agent, 'new', 'vm');
-      if (afterDirectUpdate) await directUpdate(agent, BigInt(wallet.address) << 96n | BigInt(kaNumber!), 'sent');
+      if (afterDirectUpdate) {
+        await directUpdate(agent, BigInt(wallet.address) << 96n | BigInt(kaNumber!), 'sent');
+        chain.has(ethers.getBytes(`0x${await confirmedRoot(ual!)}`), 2n);
+      }
       await share(agent);
       expect(await published(agent)).toBe(named);
       return { agent, ual: ual!, named, request: await intent(agent) };

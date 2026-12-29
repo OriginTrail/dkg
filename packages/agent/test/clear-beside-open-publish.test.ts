@@ -20,6 +20,7 @@ import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.j
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
 import { openLaneStore } from './_helpers/lane-store.js';
 import { createPromotionAgentForTest } from './_helpers/promotion-agent.js';
+import { timerTurn } from './_helpers/timer-turn.js';
 
 const contextGraphId = 'clear-beside-open-publish';
 const wallet = new ethers.Wallet(`0x${'42'.repeat(32)}`);
@@ -111,7 +112,7 @@ describe('a clear of the shares of a graph', () => {
 
   async function expectARecordedOnceMined() {
     chain.mine(a);
-    await settleUnconfirmedPublishes(agent);
+    await timerTurn(agent);
     expect(await count(MemoryLayer.VerifiableMemory, a)).toBe(1);
     expect(await agent.assertion.history(contextGraphId, 'A', { agentAddress: wallet.address })).toMatchObject({
       state: 'published', vmCurrentAssertion: ethers.hexlify(a.merkleRoot).slice(2) });
@@ -205,7 +206,7 @@ describe('a clear of the shares of a graph', () => {
       const after = async (days: number) => {
         now.mockImplementation(() => start + days * 24 * 60 * MINUTE);
         // An old one is not looked at in every turn.
-        for (let turn = 0; turn < 12; turn++) await settleUnconfirmedPublishes(agent);
+        for (let turn = 0; turn < 12; turn++) await timerTurn(agent);
       };
       chain.mine(a);
       await after(6);
@@ -224,13 +225,13 @@ describe('a clear of the shares of a graph', () => {
       vi.spyOn(Date, 'now').mockImplementation(() => later);
       chain.mine(a);
       const noAnswer = vi.spyOn(chain, 'getKAContextGraphId').mockRejectedValue(new Error('no answer'));
-      await settleUnconfirmedPublishes(agent);
+      await timerTurn(agent);
       expect(noAnswer).toHaveBeenCalled();
       expect(await publish('B', true)).toMatchObject({ status: 'confirmed', sharedMemoryClearError: OPEN });
       expect(await isShared(a)).toBe(true);
       chain.mine(a);
       // An old one is not looked at in every turn.
-      for (let turn = 0; turn < 12; turn++) await settleUnconfirmedPublishes(agent);
+      for (let turn = 0; turn < 12; turn++) await timerTurn(agent);
       await expectARecordedOnceMined();
     });
 
@@ -238,7 +239,7 @@ describe('a clear of the shares of a graph', () => {
       await timesOut(publish('A'));
       const later = Date.now() + 8 * 24 * 60 * MINUTE;
       vi.spyOn(Date, 'now').mockImplementation(() => later);
-      for (let turn = 0; turn < 12; turn++) await settleUnconfirmedPublishes(agent);
+      for (let turn = 0; turn < 12; turn++) await timerTurn(agent);
       expect(await publish('B', true)).toMatchObject({ status: 'confirmed', sharedMemoryClearError: OPEN });
       expect(await isShared(a)).toBe(true);
     });
@@ -251,6 +252,23 @@ describe('a clear of the shares of a graph', () => {
       b = c;
       expect(await publish('C', true)).not.toHaveProperty('sharedMemoryClearError');
       expect(await isShared(c)).toBe(false);
+    });
+
+    it('does not wait for a transaction that the chain has refused, also while the version of another node is still looked for', async () => {
+      await timesOut(publish('A'));
+      let end = () => {};
+      const look = vi.spyOn(agent, 'recordVersionConfirmed').mockImplementation(() => new Promise<boolean>((resolve) => { end = () => resolve(true); }));
+      chain.answer = { status: 'reverted' };
+      await settleUnconfirmedPublishes(agent);
+      await vi.waitFor(() => expect(look).toHaveBeenCalledOnce());
+      expect(await store.countQuads('urn:dkg:local:unconfirmed-publishes')).toBeGreaterThan(0);
+
+      expect(await publish('B', true)).not.toHaveProperty('sharedMemoryClearError');
+      expect(await isShared(a)).toBe(false);
+
+      end();
+      await agent['workLifetime'].drain();
+      expect(await store.countQuads('urn:dkg:local:unconfirmed-publishes')).toBe(0);
     });
 
     it('tells only the request that asked for it, when two get the result of one publish', async () => {
