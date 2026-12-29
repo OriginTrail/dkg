@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { transitionGraphScope } from './sparql-query-transition.js';
 import { createBlankNodeRenamer, type VariableAllocator } from './sparql-rewrite-names.js';
-import { solutionProjectionPlan, isSparqlKeyword, readSparqlQueryBoundaries, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
+import { solutionProjectionPlan, isSparqlKeyword, readSparqlQueryBoundaries, variablesInRange, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
 
 const AGGREGATES = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'SAMPLE', 'GROUP_CONCAT']);
 
@@ -50,16 +50,6 @@ export function combinedSolutionScope(scope: PreparedSparqlQuery): PreparedSparq
   return rewritten === source ? scope : transitionGraphScope(scope, rewritten);
 }
 
-// A wildcard ends at the enclosing brace. Never introduce names from a
-// later sibling or a BIND that belongs to the outer query.
-function variableNames(scope: PreparedSparqlQuery, start: number, end: number): string[] {
-  const variables = new Map<string, string>();
-  for (const token of scope.prepared.tokens.slice(start, end)) {
-    if (token.kind === 'variable') variables.set(token.logicalValue.slice(1), token.raw);
-  }
-  return [...variables.values()];
-}
-
 /** Keep the active graph in sibling joins, hidden from the final projection. */
 export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, allocate: VariableAllocator): string | undefined {
   if (!scope.where || hasAggregation(scope)) return;
@@ -93,8 +83,9 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     const first = tokens[start]!;
     const star = first.kind === 'symbol' && first.logicalValue === '*';
     const from = tokens[index]!.start, to = tokens[end]!.start;
-    const names = star ? variableNames(scope, where.openingTokenIndex, end)
-      : variableNames(scope, start, where.openingTokenIndex);
+    const names = variablesInRange(scope.prepared,
+      star ? where.openingTokenIndex : start, star ? end : where.openingTokenIndex,
+    ).map(variable => variable.source);
     const head = source.slice(from, first.start);
     const projection = star ? names.join(' ') + ' ' : '';
     const rest = star ? first.end : first.start;

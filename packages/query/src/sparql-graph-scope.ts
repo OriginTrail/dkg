@@ -204,6 +204,7 @@ function wrapWithProjectedGraphSubselect(
   scope: PreparedGraphScope,
   graphUris: readonly string[],
   buildPattern: (inner: string, graphs: readonly string[]) => ProjectedGraphPattern | null,
+  renderInner?: () => string | undefined,
 ): GraphScopeRewriteResult {
   if (scope.hasGraphClause) return ready(transitionGraphScope(scope, scope.source));
   if (graphUris.length === 0) return ready(transitionGraphScope(scope, scope.source));
@@ -218,7 +219,9 @@ function wrapWithProjectedGraphSubselect(
       `${scope.source.slice(0, openEnd)} GRAPH <${assertSafeIri(graphs[0])}> { ${inner} } ${scope.source.slice(close)}`,
     ));
   }
-  const built = buildPattern(hasUnion ? `{ ${inner} }` : inner, graphs);
+  const body = renderInner ? renderInner() : inner;
+  if (body === undefined) return unsupported('strategy-rejected');
+  const built = buildPattern(hasUnion ? `{ ${body} }` : body, graphs);
   if (!built) return unsupported('strategy-rejected');
   const { pattern, distinct, hidden = [], emptyProjection } = built;
 
@@ -310,9 +313,10 @@ export function rewriteGraphSet(
     }
     if (policy === 'distinct-values-union' && hasNestedSelect(scope)) {
       const graph = allocate('__dkgJoinGraph');
-      const inner = localSubqueryPattern(scope, graph, allocate);
-      if (inner) strategies.unshift((input, graphs) =>
-        wrapWithProjectedGraphSubselect(input, graphs, () => ({ pattern: access.candidate(inner, graph) })));
+      strategies.unshift((input, graphs) => wrapWithProjectedGraphSubselect(
+        input, graphs, inner => ({ pattern: access.candidate(inner, graph) }),
+        () => localSubqueryPattern(input, graph, allocate),
+      ));
     }
     let last = unsupported('strategy-rejected');
     for (const strategy of strategies) {

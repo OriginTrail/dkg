@@ -166,7 +166,7 @@ export function readSparqlQueryBoundaries(
   } };
 }
 
-function variablesInRange(
+export function variablesInRange(
   prepared: ValidPreparedSparql,
   start: number,
   end: number,

@@ -210,6 +210,28 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await rows(text.replace('OFFSET 1', 'OFFSET 0'))).toEqual([]);
   });
 
+  it('does not restore a child result excluded before the parent offset', async () => {
+    const nested = (slice: string) => rows(`SELECT ?s WHERE {
+      { SELECT ?s WHERE { { SELECT ?s WHERE { ?s <${NAME}> ?n } ORDER BY ?s ${slice} } }
+        ORDER BY ?s LIMIT 1 OFFSET 1 }
+      { SELECT ?s WHERE { ?s <${NOTE}> ?v } }
+    } ORDER BY ?s`);
+    expect(await nested('LIMIT 1')).toEqual([]);
+    expect(await nested('')).toEqual([{ s: 'urn:item:b' }]);
+  });
+
+  it('groups sibling branches of a UNION and keeps query variables local', async () => {
+    const queryText = `SELECT ?s WHERE {
+      { { SELECT * WHERE { ?s <${NEXT}> ?other } } { SELECT ?other WHERE { ?other <${NOTE}> ?o } } }
+      UNION { SELECT ?s WHERE { ?s <${NAME}> "b" } }
+    } ORDER BY ?s`;
+    expect(await rows(queryText)).toEqual([{ s: 'urn:item:b' }]);
+    const single = `SELECT ?s WHERE { { SELECT * WHERE { $s <${NAME}> ?n . ?s <${NAME}> ?n } } }
+      ORDER BY ?s LIMIT 1`;
+    expect(await rows(single, { contextGraphId: ONLY_SHARED })).toEqual([{ s: 'urn:s:0' }]);
+    expect(await rows(single.replace('$s', String.raw`?\u0073`))).toEqual([{ s: 'urn:item:a' }]);
+  });
+
   it('constructs only the requested page over the two layers', async () => {
     const built = await query(`CONSTRUCT { ?s <urn:result> ?name } WHERE { ?s <${NAME}> ?name }
       ORDER BY ?name LIMIT 2 OFFSET 1`);

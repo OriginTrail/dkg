@@ -21,6 +21,7 @@ export {
 export {
   prepareSparqlQuery,
   readSparqlQueryBoundaries,
+  variablesInRange,
   type PreparedSparqlQuery,
   type SparqlQueryGroupRange,
   type SparqlQueryVariable,
