@@ -217,24 +217,35 @@ describe('what a plan costs', () => {
     } finally { await store.close(); }
   });
 
-  it('is not paid again for every retry of an asset whose rows are incomplete', async () => {
+  it('is paid once per request for an asset whose rows stay incomplete, and the asset is served as soon as they are there', async () => {
     const store = new OxigraphStore();
     const short = asset(1, 3);
     await store.insert([...short.meta, ...short.payload.slice(1)]);
     const { asked } = writeAfter(store, 'none', async () => {});
     const peer = registerTestSyncHandler(store);
     const manifests = () => asked.filter(name => name === 'readGraphScopedVmManifest').length;
-    const now = Date.now();
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
     try {
-      for (let attempt = 0; attempt < 3; attempt += 1) {
+      for (const plans of [2, 3, 4]) {
         await expect(peer.invoke({ ...durable, offset: 0 })).rejects.toThrow('expected 3 rows, found 2');
+        expect(manifests()).toBe(plans);
       }
-      expect(manifests()).toBe(2);
-      // Once its rows are complete, the same session gets the asset.
       await store.insert([short.payload[0]!]);
       expect(linesFromNquads(await peer.invoke({ ...durable, offset: 0 }))).toHaveLength(3);
-    } finally { clock.mockRestore(); await store.close(); }
+    } finally { await store.close(); }
+  });
+
+  it('never delays an update whose rows are written first and whose description follows', async () => {
+    const store = new OxigraphStore();
+    const updated = asset(1, 3);
+    await store.insert([...updated.meta, ...updated.payload, row(updated.graph, 'later')]);
+    const peer = registerTestSyncHandler(store);
+    const pull = async () => linesFromNquads(await peer.invoke({ ...durable, offset: 0 }));
+    try {
+      await expect(pull()).rejects.toThrow('expected 3 rows, found 4');
+      await store.delete([updated.count]);
+      await store.insert([{ ...updated.count, object: updated.count.object.replace(/\d+/, '4') }]);
+      expect(await pull()).toHaveLength(4);
+    } finally { await store.close(); }
   });
 });
 

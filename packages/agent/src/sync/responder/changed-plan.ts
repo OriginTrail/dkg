@@ -16,15 +16,32 @@ export class SyncPlanChangedError extends Error {
 export const PLAN_REBUILDS_PER_READ = 2;
 
 /**
- * How long page zero keeps a plan that was just built anew and differed from
- * the store in exactly the same way: no write was in progress then, the graph
- * differs from its own description. Building the plan for every retry of such
- * a graph would only repeat the same answer.
+ * How long a difference that stayed the same for a newly built plan is
+ * remembered. The graph then differs from its own description, for good or
+ * until a second write brings the other half. Every request still builds and
+ * reads a new plan; the remembered difference only spares it the second look.
  */
-export const CONFIRMED_PLAN_KEEP_MS = 5_000;
+export const LASTING_DIFFERENCE_KEEP_MS = 60_000;
+const LASTING_DIFFERENCES_MAX = 256;
 
-/** Plans that differed from the store, with the time from which they serve no page. */
-const changedPlans = new WeakMap<object, number>();
+/** Plans that differed from the store. They serve no page any more. */
+const changedPlans = new WeakSet<object>();
+
+/** Per store: the graphs whose difference lasts, with the difference and the time until which it is remembered. */
+const lastingDifferences = new WeakMap<TripleStore, Map<string, { error: SyncPlanChangedError; until: number }>>();
+
+function rememberDifference(store: TripleStore, error: SyncPlanChangedError): void {
+  const known = lastingDifferences.get(store) ?? new Map<string, { error: SyncPlanChangedError; until: number }>();
+  lastingDifferences.set(store, known);
+  known.delete(error.difference.graph);
+  known.set(error.difference.graph, { error, until: Date.now() + LASTING_DIFFERENCE_KEEP_MS });
+  if (known.size > LASTING_DIFFERENCES_MAX) known.delete(known.keys().next().value!);
+}
+
+function isRememberedDifference(store: TripleStore, error: SyncPlanChangedError): boolean {
+  const known = lastingDifferences.get(store)?.get(error.difference.graph);
+  return known !== undefined && known.until > Date.now() && sameDifference(known.error, error);
+}
 
 const observers = new WeakMap<TripleStore, (message: string) => void>();
 
@@ -47,8 +64,7 @@ function report(store: TripleStore, error: SyncPlanChangedError, outcome: string
 
 /** True when a read showed that the kept plan no longer describes the store. */
 export function isChangedPlan(plan: unknown): boolean {
-  const since = typeof plan === 'object' && plan !== null ? changedPlans.get(plan) : undefined;
-  return since !== undefined && since <= Date.now();
+  return typeof plan === 'object' && plan !== null && changedPlans.has(plan);
 }
 
 /** `changedGraph`: the graph whose rows just differed, for a plan that is built because of it. */
@@ -85,12 +101,11 @@ export async function readBySessionPlan<T extends object, R>(
         if (previous) report(store, previous, 'new-read-failed');
         throw error;
       }
-      const justConfirmed = (changedPlans.get(plan) ?? 0) > Date.now();
-      if (pageOffset === 0 && justConfirmed) throw error;
-      const confirmed = previous !== undefined && sameDifference(previous, error);
-      changedPlans.set(plan, confirmed ? Date.now() + CONFIRMED_PLAN_KEEP_MS : 0);
-      if (pageOffset > 0 || confirmed || rebuilds >= PLAN_REBUILDS_PER_READ) {
-        report(store, error, pageOffset > 0 ? 'session-ended' : confirmed ? 'refused-same-difference' : 'refused-still-changing');
+      changedPlans.add(plan);
+      const lasting = isRememberedDifference(store, error) || (previous !== undefined && sameDifference(previous, error));
+      if (lasting) rememberDifference(store, error);
+      if (pageOffset > 0 || lasting || rebuilds >= PLAN_REBUILDS_PER_READ) {
+        report(store, error, pageOffset > 0 ? 'session-ended' : lasting ? 'refused-same-difference' : 'refused-still-changing');
         throw error;
       }
       previous = error;
