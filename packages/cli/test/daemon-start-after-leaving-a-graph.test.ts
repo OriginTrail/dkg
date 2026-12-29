@@ -92,8 +92,12 @@ describe('a graph that the user has left, at the next start of the daemon', () =
   }, 120_000);
 
   // The route begins a catch-up, hands back the one that runs, or has nothing to do.
-  it.each(['queued', 'running', 'done'] as const)(
-    'sends their request again and joins with its late approval once they subscribe it through the daemon, whose catch-up is then %s',
+  it.each([
+    ['queued', 'sends their request again and joins'], ['running', 'sends their request again and joins'],
+    // It has the graph's metadata already, so it needs no answer from the curator.
+    ['done', 'joins, without sending their request again,'],
+  ] as const)(
+    'with a catch-up that is %s, it %s with its late approval once they subscribe it through the daemon',
     async (catchup) => {
       const chain = sharedChain();
       const curator = await startNode('Curator', chain);
@@ -142,16 +146,17 @@ describe('a graph that the user has left, at the next start of the daemon', () =
       })).toMatchObject({ status: 200, body: { subscribed: contextGraphId, syncMode: 'always-on', catchup: { status: catchup } } });
       expect(subscribes).toHaveBeenCalledTimes(catchup === 'queued' ? 1 : 0);
 
-      // The node looks at the graph again by itself, unless it has its metadata already.
-      if (catchup === 'done') await agent.forwardAutomaticJoinRequest(contextGraphId, address, curatorPeer, unconditionally);
-      const again = await eventually(() => forwarded.mock.settledResults[1], (result) => (result?.type ?? 'incomplete') !== 'incomplete');
-      expect(again).toEqual({ type: 'fulfilled', value: { kind: 'sent' } });
+      if (catchup !== 'done') {
+        const again = await eventually(() => forwarded.mock.settledResults[1], (result) => (result?.type ?? 'incomplete') !== 'incomplete');
+        expect(again).toEqual({ type: 'fulfilled', value: { kind: 'sent' } });
+      }
 
       const decided = vi.spyOn(agent, 'decideRequesterJoinRequest');
       await curator.agent.approveJoinRequest(contextGraphId, address, curator.address);
       expect(await answerOf(decided)).toMatchObject({ kind: 'approved' });
       expect(await eventually(() => joinState(agent, contextGraphId, address), (state) => state?.status === 'approved'))
         .toMatchObject({ status: 'approved', requestGeneration: asked!.requestGeneration });
+      expect(forwarded).toHaveBeenCalledTimes(catchup === 'done' ? 1 : 2);
       expect((await agent.readGraphWish(contextGraphId)).hasLeft({ wantedSince: 'never' })).toBe(false);
     },
     120_000,
