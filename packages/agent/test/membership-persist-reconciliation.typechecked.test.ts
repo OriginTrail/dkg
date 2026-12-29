@@ -10,6 +10,36 @@ function gate() {
   return { promise, open };
 }
 
+describe('the stored copy of a subscription', () => {
+  it.each([true, false].flatMap((stored) => [
+    { stored, graph: 'is followed as a member', subscribed: true, reason: 'private-membership', decisions: 0, looks: 1 },
+    { stored, graph: 'is not followed yet', subscribed: true, reason: null, decisions: 1, looks: 0 },
+    { stored, graph: 'is no longer subscribed', subscribed: false, reason: 'private-membership', decisions: 1, looks: 0 },
+  ]))('asks whether to follow the graph $decisions times when it $graph (a store: $stored)', async (
+    { stored, subscribed, reason, decisions, looks },
+  ) => {
+    const store = stored ? { upsert: vi.fn(async () => undefined), delete: vi.fn(async () => undefined) } : undefined;
+    const scheduler = new ContextGraphMembershipPersistScheduler();
+    const reconcile = vi.fn();
+    const requestAuthorityRefresh = vi.fn();
+    const agent = Object.assign(Object.create(DKGAgent.prototype) as DKGAgent, {
+      config: { contextGraphMembershipStore: store },
+      contextGraphMembershipPersistence: scheduler,
+      subscribedContextGraphs: new Map([['cg', { subscribed, synced: false }]]),
+      readRfc64CatalogResponsibilityV1: () => ({ responsible: reason !== null, responsibilityReason: reason }),
+      scheduleRfc64CatalogResponsibilityReconciliationV1: reconcile,
+      rfc64PublicCatalogOwnerV1: { requestAuthorityRefresh },
+      log: { warn: vi.fn() },
+    });
+    Object.defineProperty(agent, 'peerId', { value: 'peer' });
+    agent.persistLocalNodeMembership('cg');
+    await scheduler.closeAndDrain();
+    if (store) expect(store.upsert).toHaveBeenCalledTimes(1);
+    expect(reconcile).toHaveBeenCalledTimes(decisions);
+    expect(requestAuthorityRefresh).toHaveBeenCalledTimes(looks);
+  });
+});
+
 describe('membership lifecycle reconciliation after coalescing', () => {
   for (const superseded of ['upsert', 'delete'] as const) {
     it(`does not reconcile a superseded ${superseded} before the replacement persists`, async () => {
