@@ -712,7 +712,7 @@ export async function handleStatusRoutes(ctx: RequestContext): Promise<void> {
         : peekCachedExternalStoreQuads(storeQuadsNow);
     // Started now so its wait overlaps the awaits below; awaited for the reply.
     const storeReachabilityCheck = reportsExternalStoreQuads && probeStore
-      ? probeExternalStore(agent)
+      ? probeExternalStore(agent, undefined, config.store?.backend)
       : undefined;
     const backpressure = backpressureRegistry.capture();
     // RFC-41 §4.9 + §4.3: expose build-info + installMode for

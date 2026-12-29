@@ -964,6 +964,27 @@ describe('/api/status store reachability check', () => {
     return await response.json() as StatusBody;
   }
 
+  it.each(['empty', 'stalled'] as const)('checks a named graph on Blazegraph when a bare ASK works (%s)', async response => {
+    const queries: string[] = [];
+    const { server, baseUrl } = await startStatusServer(async (sparql) => {
+      queries.push(sparql);
+      if (isAsk(sparql)) return ASK_TRUE;
+      if (response === 'stalled') throw new Error('store request timed out');
+      return { type: 'bindings', bindings: [] };
+    }, { backend: 'blazegraph', options: { url: 'http://127.0.0.1:9/bigdata/sparql' } });
+    try {
+      await fetch(`${baseUrl}/api/status`).then(result => result.json());
+      expect(queries).toEqual([]);
+      expect(await fetchProbed(baseUrl)).toMatchObject({
+        storeReachability: response === 'empty' ? 'reachable' : 'unreachable',
+        storeQuadsStatus: 'not-requested',
+      });
+      expect(queries).toEqual([
+        'SELECT ?name WHERE { GRAPH <urn:dkg:store-meta> { <urn:dkg:store-tag> <urn:dkg:storeTaggedFor> ?name } } LIMIT 1',
+      ]);
+    } finally { await closeServer(server); }
+  });
+
   it.each([
     ['an external SPARQL store', SPARQL_HTTP_STORE],
     ['a managed oxigraph-server', MANAGED_OXIGRAPH_STORE],
