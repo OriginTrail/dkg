@@ -43,11 +43,15 @@ const recordQuad = (record: UnconfirmedPublish): Quad => ({
   object: `"${Buffer.from(JSON.stringify(record), 'utf8').toString('base64url')}"`,
 });
 
-export async function keepTransaction(store: TripleStore, record: UnconfirmedPublish): Promise<void> {
-  await withRecordLock(store, record.txHash, () => store.insert([
-    { graph: GRAPH, subject: subjectOf(record.txHash), predicate: UAL, object: `"${record.request.kaUal}"` }, recordQuad(record),
-  ]));
-  owedByStore.get(store)?.delete(openKeyOf(record));
+/** `isStillNeeded` is asked right before the insert, which waits for the lock. */
+export async function keepTransaction(store: TripleStore, record: UnconfirmedPublish, isStillNeeded: () => boolean = () => true): Promise<void> {
+  await withRecordLock(store, record.txHash, async () => {
+    if (!isStillNeeded()) return;
+    await store.insert([
+      { graph: GRAPH, subject: subjectOf(record.txHash), predicate: UAL, object: `"${record.request.kaUal}"` }, recordQuad(record),
+    ]);
+    owedByStore.get(store)?.delete(openKeyOf(record));
+  });
 }
 
 /**
@@ -69,7 +73,8 @@ export async function forgetTransaction(store: TripleStore, txHash: string): Pro
   for (const record of owedOf(store)) {
     if (subjectOf(record.txHash) === subjectOf(txHash)) owedByStore.get(store)?.delete(openKeyOf(record));
   }
-  await deleteRecords(store, txHash);
+  // After an insert of one that is on its way, which would bring it back.
+  await withRecordLock(store, txHash, () => deleteRecords(store, txHash));
 }
 
 /** Whether any transaction of the asset is kept, also one that is over and only waits to be forgotten. */
@@ -105,6 +110,8 @@ function recordOf(stored: string | undefined): UnconfirmedPublish | undefined {
 
 /** Newest first. Rejects when one of them cannot be read; with `onUnreadable`, that gets the reason, and the others are returned. */
 export async function readRecords(store: TripleStore, kaUal?: string, onUnreadable?: (why: string) => void): Promise<UnconfirmedPublish[]> {
+  // The store can take one of them while it is asked. That one is in neither the answer nor what is owed after it.
+  const owedBefore = owedOf(store);
   const found = await store.query(
     `SELECT ${kaUal ? '' : '?ual '}?record WHERE { GRAPH <${GRAPH}> { ?tx <${RECORD}>|<${DIRECT_RECORD}> ?record ; <${UAL}> ${kaUal ? `"${kaUal}"` : '?ual'} } }`,
     { source: 'agent.latePublish.records' },
@@ -120,13 +127,20 @@ export async function readRecords(store: TripleStore, kaUal?: string, onUnreadab
     if (!onUnreadable) throw new Error(why);
     onUnreadable(why);
   }
-  const stored = new Set(records.map(openKeyOf));
-  records.push(...owedOf(store).filter((record) => (!kaUal || record.request.kaUal === kaUal) && !stored.has(openKeyOf(record))));
+  const known = new Set(records.map(openKeyOf));
+  for (const record of [...owedBefore, ...owedOf(store)]) {
+    if ((kaUal && record.request.kaUal !== kaUal) || known.has(openKeyOf(record))) continue;
+    known.add(openKeyOf(record));
+    records.push(record);
+  }
   return records.sort((a, b) => b.signedAtMs - a.signedAtMs);
 }
 
 /** The same for all assets, after another try to store what the store has not taken. One that cannot be read stops none of the others. */
 export async function readAllRecords(store: TripleStore, onUnreadable: (why: string) => void = () => undefined): Promise<UnconfirmedPublish[]> {
-  for (const record of owedOf(store)) await keepTransaction(store, record).catch(() => undefined);
+  for (const record of owedOf(store)) {
+    // It can be forgotten while another one is stored.
+    await keepTransaction(store, record, () => owedByStore.get(store)?.has(openKeyOf(record)) === true).catch(() => undefined);
+  }
   return readRecords(store, undefined, onUnreadable);
 }

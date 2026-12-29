@@ -140,6 +140,82 @@ it('counts one only once that the store still has and does not take again', asyn
   await store.close();
 });
 
+it.each(['is stored by the timer', 'has to be kept anew'] as const)('finds one that %s while the store is asked', async (meanwhile) => {
+  const store = new OxigraphStore();
+  const [record, other] = [sent('0xaa', 2), sent('0xbb', 1)];
+  await keepTransaction(store, other);
+  const keepWithoutStore = async () => {
+    vi.spyOn(store, 'insert').mockRejectedValueOnce(new Error('the disk is full'));
+    await expect(keepAnew(store, record)).rejects.toThrow('the disk is full');
+  };
+  const query = store.query.bind(store);
+  for (const read of [() => readRecords(store, kaUal), () => readRecords(store)]) {
+    await forgetTransaction(store, record.txHash);
+    if (meanwhile === 'is stored by the timer') await keepWithoutStore();
+    vi.spyOn(store, 'query').mockImplementationOnce(async (...args) => {
+      const found = await query(...args);
+      if (meanwhile === 'is stored by the timer') expect(await readAllRecords(store)).toEqual([record, other]);
+      else await keepWithoutStore();
+      return found;
+    });
+    expect(await read()).toEqual([record, other]);
+    expect(await store.countQuads('urn:dkg:local:unconfirmed-publishes')).toBe(meanwhile === 'is stored by the timer' ? 4 : 2);
+  }
+  await store.close();
+});
+
+it.each([
+  ['alone', forgetRecord], ['with its transaction', (store: OxigraphStore, { txHash }: UnconfirmedPublish) => forgetTransaction(store, txHash)],
+] as const)('does not bring back one that is forgotten (%s) while the timer stores another', async (_how, forget) => {
+  const store = new OxigraphStore();
+  const [first, second] = [sent('0xaa', 2), sent('0xbb', 1)];
+  const failing = vi.spyOn(store, 'insert').mockRejectedValue(new Error('the disk is full'));
+  for (const record of [first, second]) await expect(keepAnew(store, record)).rejects.toThrow('the disk is full');
+  failing.mockRestore();
+  const insert = store.insert.bind(store);
+  vi.spyOn(store, 'insert').mockImplementationOnce(async (...args) => {
+    await forget(store, second);
+    return insert(...args);
+  });
+  expect(await readAllRecords(store)).toEqual([first]);
+  expect(await store.countQuads('urn:dkg:local:unconfirmed-publishes')).toBe(2);
+  await store.close();
+});
+
+it('does not bring back one that is being forgotten when the timer comes to store it', async () => {
+  const store = new OxigraphStore();
+  const record = sent('0xaa', 1);
+  vi.spyOn(store, 'insert').mockRejectedValueOnce(new Error('the disk is full'));
+  await expect(keepAnew(store, record)).rejects.toThrow('the disk is full');
+  const query = store.query.bind(store);
+  let turn!: Promise<unknown>;
+  vi.spyOn(store, 'query').mockImplementationOnce(async (...args) => {
+    const found = await query(...args);
+    turn = readAllRecords(store); // It waits for the lock.
+    await new Promise((resolve) => { setImmediate(resolve); });
+    return found;
+  });
+  await forgetRecord(store, record);
+  expect(await turn).toEqual([]);
+  expect(await store.countQuads('urn:dkg:local:unconfirmed-publishes')).toBe(0);
+  await store.close();
+});
+
+it('forgets a transaction whose record is on its way to the store', async () => {
+  const store = new OxigraphStore();
+  const insert = store.insert.bind(store);
+  vi.spyOn(store, 'insert').mockImplementationOnce(async (...args) => {
+    await new Promise((resolve) => { setTimeout(resolve, 20); });
+    return insert(...args);
+  });
+  const keeping = keepTransaction(store, sent('0xaa', 1));
+  await forgetTransaction(store, '0xaa');
+  await keeping;
+  expect(await readRecords(store)).toEqual([]);
+  expect(await store.countQuads('urn:dkg:local:unconfirmed-publishes')).toBe(0);
+  await store.close();
+});
+
 it('forgets one that the store has never taken', async () => {
   const store = new OxigraphStore();
   const record = sent('0xaa', 1);
