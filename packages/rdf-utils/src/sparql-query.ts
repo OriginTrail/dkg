@@ -1,3 +1,4 @@
+import { readBindAssignment, readFilterExpressionEnd } from './sparql-expression-readers.js';
 import { readSolutionModifiers, type SparqlSolutionModifiers, type SolutionSelect } from './sparql-solution-modifiers.js';
 import {
   isSparqlKeyword,
@@ -355,15 +356,15 @@ export function resolveSelectProjection(scope: PreparedSparqlQuery, entry: Solut
         if (close > i) i = close;
         continue;
       }
-      if (isSparqlKeyword(tokens, i, 'FILTER') || isSparqlKeyword(tokens, i, 'BIND')) {
-        // FILTER accepts either (expression), a function call, or [NOT] EXISTS.
-        const next = tokens[i + 1];
-        const open = next?.kind === 'symbol' && next.logicalValue === '(' ? i + 1 : i + 2;
-        const close = structure.parentheses.matchingTokenIndexes[open] ?? -1;
-        if (close > open) {
-          if (isSparqlKeyword(tokens, i, 'BIND') && isSparqlKeyword(tokens, close - 2, 'AS')) add(close - 1);
-          i = close;
-        }
+      const filterEnd = readFilterExpressionEnd(scope, i);
+      if (filterEnd > i) {
+        i = filterEnd;
+        continue;
+      }
+      const assignment = readBindAssignment(scope, i);
+      if (assignment) {
+        add(assignment.targetIndex);
+        i = assignment.closing;
         continue;
       }
       add(i);

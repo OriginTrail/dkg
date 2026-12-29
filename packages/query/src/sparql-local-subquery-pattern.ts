@@ -12,6 +12,7 @@ interface RenderPlan {
   where: PreparedSparqlQuery['where'] | undefined;
   replay: boolean;
   deferred?: DeferredProjection;
+  minus?: { keyword: number; close: number; names: string[] };
 }
 
 interface DeferredProjection {
@@ -60,7 +61,7 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     const { entry, outputs, where } = select;
     const children = select.children.map(plan);
     const calls: number[] = [];
-    for (let i = entry.start; i < entry.end; i++) {
+    for (let i = entry.start; i < (where?.closingTokenIndex ?? entry.end); i++) {
       const t = tokens[i]!;
       if (t.kind === 'word' && ['RAND', 'UUID', 'STRUUID', 'BNODE'].includes(t.upper)
         && scope.structure.parentheses.matchingTokenIndexes[i + 1]! > i) calls.push(i);
@@ -68,8 +69,20 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     const deferred = entry.sliced && calls.length === 1 ? deferredOutput(scope, select, calls[0]!) : undefined;
     const names = outputs.map(output => output.source).filter(name => name !== deferred?.variable);
     // Never evaluate a volatile expression twice.
-    const replay = entry.sliced && names.length > 0 && (calls.length === 0 || !!deferred);
-    return { entry, names, children, where, replay, deferred };
+    // ORDER BY runs only in the winner. Anything volatile in the body
+    // must be evaluated once, never included in a graph-keyed DISTINCT.
+    if (entry.sliced && calls.length && !deferred) {
+      throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
+    }
+    // Match a SELECT operand with any number of redundant group braces.
+    let open = entry.index - 1, close = entry.end;
+    while (open > openingTokenIndex && scope.structure.braces.matchingTokenIndexes[open - 1] === close + 1) {
+      open--;
+      close++;
+    }
+    const minus = isSparqlKeyword(tokens, open - 1, 'MINUS')
+      ? { keyword: open - 1, close, names: outputs.map(output => output.source) } : undefined;
+    return { entry, names, children, where, replay: entry.sliced && names.length > 0, deferred, minus };
   }
   const replaySource = createBlankNodeRenamer(scope);
   let copies = 0;
@@ -86,9 +99,31 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     };
     let text = '', cursor = from;
     for (const child of children) {
-      const start = tokens[child.entry.index]!.start, end = tokens[child.entry.end]!.start;
+      const close = child.minus?.close ?? child.entry.end;
+      const start = tokens[child.minus?.keyword ?? child.entry.index]!.start;
+      const end = tokens[close]!.start;
       if (start < cursor || end > to) continue;
-      text += sourcePart(cursor, start) + renderSelect(child, replay);
+      text += sourcePart(cursor, start);
+      const pattern = renderSelect(child, replay);
+      if (child.minus) {
+        // A private graph key may not make disjoint domains overlap. For
+        // each possible shared binding mark its presence on the left. A
+        // compatible right mapping can remove it only if that variable is
+        // also bound on the right. The flags are private to this MINUS.
+        if (!child.minus.names.length) {
+          cursor = tokens[close]!.end;
+          continue;
+        }
+        copies += child.minus.names.length;
+        if (copies > MAX_CALLER_GRAPH_BRANCHES) {
+          throw new ScopedQueryViolationError('nested MINUS exceeds the graph rewrite branch limit');
+        }
+        const domain = child.minus.names.map(name => ({ name, flag: allocate('__dkgShared') }));
+        const mark = domain.map(({ name, flag }) => `BIND(BOUND(${name}) AS ${flag})`).join(' ');
+        const choices = domain.map(({ flag }) => `{ VALUES ${flag} { true } }`).join(' UNION ');
+        const overlap = domain.map(({ name, flag }) => `(BOUND(${flag}) && BOUND(${name}))`).join(' || ');
+        text += ` ${mark} MINUS { { ${pattern} } { ${choices} } FILTER(${overlap}) `;
+      } else text += pattern;
       cursor = end;
     }
     return text + sourcePart(cursor, to);

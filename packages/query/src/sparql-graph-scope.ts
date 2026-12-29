@@ -1,7 +1,5 @@
 import {
   prepareSparqlQuery,
-  isSparqlKeyword,
-  solutionProjectionPlan,
   type PreparedSparqlQuery,
   type SparqlGraphTarget as PreparedSparqlGraphTarget,
   type SparqlLexicalToken,
@@ -315,18 +313,6 @@ export function rewriteGraphSet(
       strategies.unshift((input, graphs) => wrapWithDeduplicatedGraphSelection(input, graphs, access, allocate));
     }
     if (policy === 'distinct-values-union' && hasNestedSelect(scope)) {
-      // A private join key would make disjoint MINUS domains overlap.
-      // Keep the key out of both sides by using constant graph branches
-      // when there is no subquery page that must span graphs.
-      const { tokens } = scope.prepared;
-      if (tokens.some((_, i) => isSparqlKeyword(tokens, i, 'MINUS'))) {
-        const { modified, selects } = solutionProjectionPlan(scope);
-        const innerPage = selects.some(entry => entry.sliced && entry.index !== scope.prepared.prologue.endTokenIndex);
-        const unique = [...new Set(graphUris)];
-        if (modified && !innerPage && unique.length <= MAX_CALLER_GRAPH_BRANCHES) {
-          return wrapWithGraphUnion(scope, unique, alternatives ? { empty } : undefined);
-        }
-      }
       const graph = allocate('__dkgJoinGraph');
       strategies.unshift((input, graphs) => wrapWithProjectedGraphSubselect(input, graphs, () => {
         const inner = localSubqueryPattern(input, graph, allocate);

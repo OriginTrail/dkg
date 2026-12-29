@@ -173,15 +173,25 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     }
   });
 
-  it('keeps disjoint MINUS projections and removes only same-graph matches', async () => {
+  it.each(['', 'ORDER BY ?s LIMIT 1'])('keeps disjoint MINUS projections and removes only same-graph matches (%s)', async slice => {
     const minus = (name: string, predicate: string) => rows(`SELECT ?s WHERE {
-      { SELECT ?s WHERE { ?s <${NAME}> ?name } }
+      { SELECT ?s WHERE { ?s <${NAME}> ?name } ${slice} }
       MINUS { SELECT ${name} WHERE { ${name} <${predicate}> ?other } }
     } ORDER BY ?s LIMIT 1`);
     expect(await minus('?t', KIND)).toEqual([{ s: 'urn:item:a' }]);
     expect(await minus('?s', KIND)).toEqual([]);
     // The NEXT statement for a belongs to a different graph from its NAME.
     expect(await minus('?s', NEXT)).toEqual([{ s: 'urn:item:a' }]);
+  });
+
+  it('requires a shared bound name on each side of a nested MINUS', async () => {
+    const page = `SELECT ?s WHERE {
+      { SELECT ?s ?absent WHERE { ?s <${NAME}> ?name } ORDER BY ?s LIMIT 1 }
+      MINUS { { SELECT ?t ?absent WHERE { ?t <${KIND}> ?absent } } }
+    } ORDER BY ?s`;
+    expect(await rows(page)).toEqual([{ s: 'urn:item:a' }]);
+    expect(await rows(page.replaceAll('?t', '?s'))).toEqual([]);
+    expect(await rows(page.replace('?t ?absent', '?t ?s'))).toEqual([{ s: 'urn:item:a' }]);
   });
 
   it('keeps sibling SELECT joins local when sorting and slicing their combined answers', async () => {
@@ -314,6 +324,16 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
       .toEqual([{ s: 'urn:item:b', id: expect.stringMatching(/^urn:uuid:/) }]);
     const overlap = text.replace(`<${NOTE}>`, `<${KIND}>`).replace('OFFSET 0', 'OFFSET 5');
     expect(await rows(overlap)).toEqual([{ s: 'urn:item:f', id: expect.stringMatching(/^urn:uuid:/) }]);
+  });
+
+  it('orders the distinct page once when a volatile tie breaker follows the subject', async () => {
+    const text = `SELECT ?s WHERE {
+      { SELECT ?s WHERE { ?s <${NAME}> ?name } ORDER BY ?s RAND() LIMIT 1 OFFSET 5 }
+      { SELECT ?s WHERE { ?s <${KIND}> ?kind } }
+    }`;
+    expect(await rows(text)).toEqual([{ s: 'urn:item:f' }]);
+    await expect(rows(text.replace('ORDER BY ?s RAND()', 'ORDER BY ?s').replace('?name }', '?name FILTER(RAND() > 0) }')))
+      .rejects.toThrow(/volatile expression/);
   });
 
   it('constructs only the requested page over the two layers', async () => {
