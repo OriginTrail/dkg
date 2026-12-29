@@ -1,5 +1,15 @@
+import { canonicalizeRdfObjectTerm } from '@origintrail-official/dkg-rdf-utils';
 import type { Quad } from '../triple-store.js';
 import { scanNQuadLines, type NQuadLineScan } from '../nquads-text.js';
+
+/** Match SELECT bindings for escaped literals read back from the store.
+ * Only CONSTRUCT transport encoding is removed here. Received snapshots and
+ * peer-provided digests must still be checked against their original bytes. */
+export function decodeConstructObject(quad: Quad): Quad {
+  if (!quad.object.startsWith('"') || !/\\[uU]/.test(quad.object)) return quad;
+  const object = canonicalizeRdfObjectTerm(quad.object);
+  return object === quad.object ? quad : { ...quad, object };
+}
 
 /**
  * Parse a Blazegraph CONSTRUCT body and reject one that the engine cut short.
@@ -45,7 +55,7 @@ export function parseBlazegraphConstructNQuads(text: string): Quad[] {
     }
 
     finalStatement = scanned;
-    if (scanned.parsed) quads.push(scanned.quad);
+    if (scanned.parsed) quads.push(decodeConstructObject(scanned.quad));
   }
 
   if (finalStatement && !finalStatement.parsed) {

@@ -17,6 +17,7 @@ import {
 import {
   assertManagedOxigraphSparqlResponseComplete,
 } from './adapters/sparql-response-policy.js';
+import { decodeConstructObject } from './adapters/blazegraph-construct-nquads.js';
 import { parseNQuadLine } from './nquads-text.js';
 import type { Quad } from './triple-store.js';
 
@@ -488,7 +489,7 @@ function parseExactConstructLine(
   if (quad.graph !== '' && quad.graph !== graphIri) {
     invalid('CONSTRUCT response escaped the exact authenticated graph');
   }
-  return quad;
+  return managedOxigraph ? quad : decodeConstructObject(quad);
 }
 
 function snapshotCanonicalLine(line: Uint8Array): Uint8Array {

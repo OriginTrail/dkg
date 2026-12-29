@@ -66,6 +66,19 @@ describe('Blazegraph RFC-64 shared-projection stream', () => {
     expect(await collect(result.bytes)).toEqual(fixture.projectionBytes);
   });
 
+  it('projects escaped BMP and supplementary characters like an embedded store', async () => {
+    const fixture = createRfc64SharedProjectionTestFixture({
+      triples: [{ subject: 'urn:s', predicate: 'urn:p', object: '"čé 😀"' }],
+    });
+    const line = String.raw`<urn:s> <urn:p> "\u010D\u00E9 \uD83D\uDE00" .`;
+    globalThis.fetch = (async () => new Response(line + '\n', { status: 200 })) as typeof fetch;
+    const store = new BlazegraphStore('http://blazegraph.invalid/sparql');
+    const result = await new SyncSharedProjectionStoreV1(store).open(fixture.request, {
+      operatorByteCeiling: 4096, timeoutMs: 1000,
+    });
+    expect(await collect(result.bytes)).toEqual(fixture.projectionBytes);
+  });
+
   it('keeps Blazegraph UCHAR wire expansion separate from canonical projection ceilings', async () => {
     const escapedCodePoint = String.raw`\u00E9`;
     const canonicalSubject = `urn:${'é'.repeat(128)}`;

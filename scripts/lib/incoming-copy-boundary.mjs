@@ -18,6 +18,9 @@ export const INCOMING_COPY_ALLOWED_USERS = Object.freeze({
     // the registry facts the store returns, in memory; it hashes nothing and
     // writes nothing in the rewritten form.
     'packages/storage/src/read-graph/registry-recognition.ts',
+    // Decode the store's ASCII CONSTRUCT transport before returning RDF terms.
+    // This adapter never reads incoming peer or snapshot bytes.
+    'packages/storage/src/adapters/blazegraph-construct-nquads.ts',
   ]),
   acceptIncomingPublicQuads: Object.freeze([
     'packages/agent/src/gossip-publish-handler.ts',

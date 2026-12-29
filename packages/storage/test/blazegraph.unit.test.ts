@@ -230,6 +230,16 @@ describe('BlazegraphStore (mocked HTTP)', () => {
     expect(String(init?.body)).not.toMatch(/^query=/);
   });
 
+  it('returns the same literal terms as SELECT for shared memory across stores', async () => {
+    const objects = [String.raw`"caf\u00E9 \uD83D\uDE00"@fr`, String.raw`"\U0001F680"^^<urn:kind>`,
+      String.raw`"\\u00E9"`, String.raw`"\u010D"`];
+    setFetch(async () => new Response(objects.map((o, i) => `<urn:item:${i}> <urn:p> ${o} .`).join('\n'),
+      { status: 200, headers: { 'Content-Type': 'text/x-nquads' } }));
+    const r = await new BlazegraphStore(baseUrl).query('CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <urn:g> { ?s ?p ?o } }');
+    if (r.type !== 'quads') throw new Error('expected constructed graph');
+    expect(r.quads.map(q => q.object)).toEqual(['"café 😀"@fr', '"🚀"^^<urn:kind>', String.raw`"\\u00E9"`, '"č"']);
+  });
+
   it('CONSTRUCT query carries charset=utf-8 on the request Content-Type', async () => {
     // Regression guard for the separate queryConstruct/DESCRIBE request path:
     // same ISO-8859-1 default-decode hazard as SELECT — without charset=utf-8
