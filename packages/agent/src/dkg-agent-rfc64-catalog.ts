@@ -53,6 +53,7 @@ import type { Rfc64CatalogShadowExecutionStatusV1 } from './rfc64/catalog-shadow
 import { RFC64_CATALOG_AUTHORITY_REFRESH_POLICY_V1, snapshotRfc64CatalogDeploymentProfileV1 } from './rfc64/catalog-authority-config-v1.js';
 import type { AcceptedOpenCatalogPolicyV1 } from './rfc64/open-catalog-policy-v1.js';
 import { rfc64CatalogLookupFailedAsV1 } from './rfc64/catalog-policy-decision-probe-v1.js';
+import { qaRosterRead } from './qa-why.js';
 import { resolveRfc64CatalogAuthorizationRosterV1, type AcceptRfc64CatalogAccessSnapshotInputV1, type AcceptedRfc64CatalogAccessSnapshotV1, type Rfc64CatalogAccessPolicyRegistryOptionsV1, type Rfc64CatalogLocalAuthorizationScopeV1 } from './rfc64/catalog-access-policy-v1.js';
 import { scopeRfc64CatalogAccessAuthorityV1 } from './rfc64/manual-catalog-authority-scope-v1.js';
 import type { Rfc64PublicCatalogCurrentReceiverReconcilerV1 } from './rfc64/public-catalog-receiver-v1.js';
@@ -1513,10 +1514,10 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           );
           return merged?.filter((address) => named.has(address.toLowerCase())) ?? null;
         })().catch(() => null)
-      : await withRpcUsageSite(
+      : await qaRosterRead(contextGraphId, () => withRpcUsageSite(
           CG_AUTH_RPC_SITES.rfc64Roster,
           () => this.getMemberRecoveryRosterSource(contextGraphId),
-        ).catch(() => null);
+        )).catch(() => null);
     if (gate === null || gate.length === 0) return null;
     const members = new Set<EvmAddressV1>();
     for (const candidate of gate) {

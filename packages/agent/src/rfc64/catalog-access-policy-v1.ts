@@ -36,6 +36,7 @@ import {
 } from '@origintrail-official/dkg-core';
 
 import { classifyRfc64PolicyCellV1 } from './policy-cell-v1.js';
+import { qaAuth, qaWhy } from '../qa-why.js';
 
 export type Rfc64CatalogAccessOperationV1 =
   | 'announce-outbound'
@@ -436,10 +437,11 @@ export class Rfc64CatalogAccessPolicyRegistryV1 {
     if (scopedGeneration !== undefined && scopedGeneration !== held) return null;
 
     const [localAgentAddress, remoteAgentAddress] = await Promise.all([
-      this.#resolveLocalMemberAddress(
+      (qaAuth(boundary.contextGraphId, boundary.operation, boundary.remotePeerId, scopedGeneration === held),
+      qaWhy.run(`auth:${boundary.operation}:${boundary.remotePeerId.slice(-6)}`, () => this.#resolveLocalMemberAddress(
         boundary.contextGraphId,
         scopedGeneration === held ? localAuthorizationScope(held) : undefined,
-      ),
+      ))),
       this.#resolveRemoteMemberAddress(
         boundary.remotePeerId,
         boundary.contextGraphId,
