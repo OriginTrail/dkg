@@ -7,7 +7,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import type { DKGAgent } from '../src/index.js';
-import { REQUESTER_JOIN_STATE_STATUS } from '../src/requester-join-state-record.js';
+import { REQUESTER_JOIN_STATE_GRAPH, REQUESTER_JOIN_STATE_STATUS, requesterJoinStateSubject } from '../src/requester-join-state-record.js';
 import { nextRequestOf } from './_helpers/graph-lock-watch.js';
 import {
   encoded, messengerOf, queuedWrites, restartNode, savedRows, sharedChain, sleep, startAutomatic, startNode, stopNodesAfterEach,
@@ -35,6 +35,21 @@ async function twoAgents() {
       return { name, hash, capitals: `0x${hash.slice(2).toUpperCase()}` };
     },
   };
+}
+/** From now on the store names the request with this generation first or last. Returns the requests of each answer. */
+function requestNamed(agent: DKGAgent, requestGeneration: string, place: 'first' | 'last'): string[][] {
+  const store = Reflect.get(agent, 'store') as TripleStore;
+  const query = store.query.bind(store);
+  const seen: string[][] = [];
+  vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+    const found = await query(sparql, options);
+    if (found.type !== 'bindings' || !sparql.includes(REQUESTER_JOIN_STATE_STATUS)) return found;
+    const isIt = (row: Record<string, string>) => Number(row['generation']!.includes(requestGeneration));
+    const bindings = found.bindings.toSorted((a, b) => (place === 'first' ? isIt(b) - isIt(a) : isIt(a) - isIt(b)));
+    seen.push(bindings.map((row) => row['generation']!.replaceAll('"', '')));
+    return { ...found, bindings };
+  });
+  return seen;
 }
 const isSubscribed = (agent: DKGAgent, graph: string) => agent.subscribedContextGraphs.get(graph)?.subscribed === true;
 
@@ -125,17 +140,7 @@ describe('an agent that leaves a graph as the only one that asks to join it', ()
     if (status === 'rejected') await agent.decideRequesterJoinRequest(hash, other, generation(2), 'rejected', 'curator');
     await storeAsEarlierVersion(agent, capitals, other, before, generation(3));
     agent.requesterJoinStateCache().clear();
-    const store = Reflect.get(agent, 'store') as TripleStore;
-    const query = store.query.bind(store);
-    const seen: string[][] = [];
-    vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
-      const found = await query(sparql, options);
-      if (found.type !== 'bindings' || !sparql.includes(REQUESTER_JOIN_STATE_STATUS)) return found;
-      const isOld = (row: Record<string, string>) => Number(row['generation']!.includes(generation(3)));
-      const bindings = found.bindings.toSorted((a, b) => (place === 'first' ? isOld(b) - isOld(a) : isOld(a) - isOld(b)));
-      seen.push(bindings.map((row) => row['generation']!.replaceAll('"', '')));
-      return { ...found, bindings };
-    });
+    const seen = requestNamed(agent, generation(3), place);
 
     expect(await agent.leaveAsOnlyJoinRequester(name, own)).toBe(status === 'rejected');
     const both = seen.find((rows) => rows.length === 2);
@@ -143,6 +148,24 @@ describe('an agent that leaves a graph as the only one that asks to join it', ()
     expect(isSubscribed(agent, name)).toBe(status === 'pending');
     expect(agent.knownGraphLeft(name)).toBe(status === 'rejected');
     expect(await agent.readRequesterJoinRequestState(hash, other)).toMatchObject({ status, requestGeneration: generation(2) });
+  }, 60_000);
+
+  it.each(['first', 'last'] as const)('goes by a request of an earlier version when it cannot use the newer record, which the store names %s', async (place) => {
+    const { agent, own, other, graph } = await twoAgents();
+    const { name, hash, capitals } = graph();
+    await agent.setRequesterJoinRequestPending(name, own, generation(1), 'curator');
+    await agent.setRequesterJoinRequestPending(hash, other, generation(2), 'curator');
+    const status = { graph: REQUESTER_JOIN_STATE_GRAPH, subject: requesterJoinStateSubject(hash, other), predicate: REQUESTER_JOIN_STATE_STATUS };
+    const store = Reflect.get(agent, 'store') as TripleStore;
+    await store.deleteByPattern(status);
+    await store.insert([{ ...status, object: '"unknown to this version"' }]);
+    await storeAsEarlierVersion(agent, capitals, other, 'pending', generation(3));
+    agent.requesterJoinStateCache().clear();
+    const seen = requestNamed(agent, generation(2), place);
+
+    expect(await agent.leaveAsOnlyJoinRequester(name, own)).toBe(false);
+    expect(seen).toContainEqual(place === 'first' ? [generation(2), generation(3)] : [generation(3), generation(2)]);
+    expect(await agent.readRequesterJoinRequestState(hash, other)).toMatchObject({ status: 'pending', requestGeneration: generation(3) });
   }, 60_000);
 
   it.each([

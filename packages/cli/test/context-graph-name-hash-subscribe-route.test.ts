@@ -131,10 +131,11 @@ function nameHashAgent(options: NameHashAgentOptions = {}) {
       stopRow(contextGraphId);
       await options.storeLeave?.();
     },
-    // Like the agent: it does nothing for anybody else, and the user can leave the graph while its subscription goes on.
+    // Like the agent: it does nothing for anybody else, nor for a hash alone, which doesn't tell who has asked by the name.
+    // The user can leave the graph while its subscription goes on.
     leaveAsOnlyJoinRequester: async (contextGraphId: string, agentAddress: string, { keepSubscription = false } = {}) => {
       calls.asOnly.push([contextGraphId, agentAddress, keepSubscription]);
-      if (options.onlyRequester !== agentAddress) return false;
+      if (options.onlyRequester !== agentAddress || contextGraphId === NAME_HASH) return false;
       (keepSubscription ? calls.withdraw : calls.unsubscribe).push(contextGraphId);
       if (!keepSubscription) stopRow(contextGraphId);
       await options.storeLeave?.();
@@ -476,7 +477,8 @@ describe('managing a subscription made by name hash', () => {
     it.each<[string, NameHashAgentOptions, { leaves: boolean; asks: boolean; operator?: true }]>([
       ['the node operator', { authority: denied }, { leaves: true, asks: false, operator: true }],
       ['an agent that subscribe would admit', {}, { leaves: true, asks: true }],
-      ['the only agent that asks to join', { authority: denied, onlyRequester: OTHER_AGENT_ADDRESS }, { leaves: true, asks: false }],
+      ['the only agent that asks to join', { authority: denied, onlyRequester: OTHER_AGENT_ADDRESS },
+        key === NAME_HASH ? { leaves: false, asks: true } : { leaves: true, asks: false }],
       ['an agent that is not the only one that asks', { authority: denied }, { leaves: false, asks: true }],
       ['an agent whose admission cannot be read', { authority: async () => { throw new Error('chain'); } }, { leaves: false, asks: true }],
     ])('by %s stops the subscription, and is the user leaving the graph only when they may', async (_who, options, { leaves, asks, operator }) => {

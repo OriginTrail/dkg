@@ -168,13 +168,28 @@ export function curatorBindingOfRequest(
     ? { curatorAgentAddress, curatorAuthorityEra } : null;
 }
 
-/** The stored states of `subjects`, each with its subject as `request`. An answer that can't be read is no "nobody has asked". */
-export async function readRequesterJoinStateRows(
+/**
+ * The stored states by subject, without those that this version cannot use. An answer of the store that can't be read is
+ * no "nobody has asked".
+ */
+export async function readRequesterJoinStates(
   store: Pick<TripleStore, 'query'>, subjects: readonly string[], options?: QueryOptions,
-): Promise<ReadonlyArray<Readonly<Record<string, string>>>> {
+): Promise<ReadonlyMap<string, RequesterJoinRequestState>> {
   const result = await store.query(requesterJoinStateQuery(subjects), options);
   if (result.type !== 'bindings') throw new Error('the join requests of this node could not be read');
-  return result.bindings;
+  const states = new Map<string, RequesterJoinRequestState>();
+  for (const row of result.bindings) {
+    const state = requesterJoinStateFromRow(row);
+    if (state) states.set(row['request'] ?? '', state);
+  }
+  return states;
+}
+
+/** The agent's request for the graph among `states`: that of an earlier version only when there is no newer one to use. */
+export function requesterJoinStateAmong(
+  states: ReadonlyMap<string, RequesterJoinRequestState>, contextGraphId: string, agentAddress: string,
+): RequesterJoinRequestState | null {
+  return requesterJoinStateSubjects(contextGraphId, agentAddress).map((subject) => states.get(subject)).find(Boolean) ?? null;
 }
 
 function requesterJoinStateQuery(subjects: readonly string[]): string {
@@ -196,8 +211,8 @@ function requesterJoinStateQuery(subjects: readonly string[]): string {
   }`;
 }
 
-/** The state in one row of {@link readRequesterJoinStateRows}, or null for one this version cannot use. */
-export function requesterJoinStateFromRow(row: Readonly<Record<string, string>>): RequesterJoinRequestState | null {
+/** The state in one row of {@link requesterJoinStateQuery}, or null for one this version cannot use. */
+function requesterJoinStateFromRow(row: Readonly<Record<string, string>>): RequesterJoinRequestState | null {
   const value = (name: string) => stripLiteral(row[name] ?? '').trim();
   const status = value('status');
   const requestGeneration = value('generation');

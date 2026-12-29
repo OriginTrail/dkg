@@ -250,7 +250,7 @@ import {
   selectCuratorJoinDialAddress,
 } from './curator-dial-address.js';
 import {
-  isJoinRequestGeneration, requesterJoinRequestSummary, requesterJoinStateFromRow, requesterJoinStateKey, readRequesterJoinStateRows,
+  isJoinRequestGeneration, requesterJoinRequestSummary, requesterJoinStateAmong, requesterJoinStateKey, readRequesterJoinStates,
   requesterJoinStateRows, requesterJoinStateSubjects, REQUESTER_JOIN_STATE_GRAPH, curatorBindingOfRequest,
   type RequesterJoinRequestState, type RequesterJoinRequestStatus, type RequesterJoinRequestSummary,
 } from './requester-join-state-record.js';
@@ -1154,9 +1154,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     if (cached) return cached;
 
     const subjects = requesterJoinStateSubjects(contextGraphId, agentAddress);
-    const rows = await readRequesterJoinStateRows(this.store, subjects, options);
-    const row = subjects.flatMap((subject) => rows.filter(({ request }) => request === subject))[0];
-    const state = row === undefined ? null : requesterJoinStateFromRow(row);
+    const state = requesterJoinStateAmong(await readRequesterJoinStates(this.store, subjects, options), contextGraphId, agentAddress);
     if (state === null) return null;
     this.requesterJoinStateCache().set(key, state);
     return state;
@@ -1177,13 +1175,13 @@ export class JoinRequestMethods extends DKGAgentBase {
     const cached = (agentAddress: string) => cache.get(requesterJoinStateKey(contextGraphId, agentAddress));
     const unread = agentAddresses.filter((agentAddress) => cached(agentAddress) === undefined)
       .flatMap((agentAddress) => requesterJoinStateSubjects(contextGraphId, agentAddress));
-    const stored = new Map<string, RequesterJoinRequestState | null>();
+    const stored = new Map<string, RequesterJoinRequestState>();
     for (let start = 0; start < unread.length; start += REQUESTER_JOIN_STATE_READ_BATCH) {
-      const rows = await readRequesterJoinStateRows(this.store, unread.slice(start, start + REQUESTER_JOIN_STATE_READ_BATCH));
-      for (const row of rows) stored.set(row['request'] ?? '', requesterJoinStateFromRow(row));
+      const states = await readRequesterJoinStates(this.store, unread.slice(start, start + REQUESTER_JOIN_STATE_READ_BATCH));
+      for (const [subject, state] of states) stored.set(subject, state);
     }
     return agentAddresses.flatMap((agentAddress) => {
-      const state = cached(agentAddress) ?? requesterJoinStateSubjects(contextGraphId, agentAddress).map((subject) => stored.get(subject)).find(Boolean);
+      const state = cached(agentAddress) ?? requesterJoinStateAmong(stored, contextGraphId, agentAddress);
       if (!state) return [];
       return [requesterJoinRequestSummary(agentAddress, state)];
     });
