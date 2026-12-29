@@ -21,6 +21,30 @@ it.each([['a publish', 'record', { kaUal, name: 'asset' }], ['a direct update', 
   await store.close();
 });
 
+it.each([
+  ['no JSON', 'damaged'], ['null', null], ['without its hash', { signedAtMs: 1, request: { kaUal } }],
+  ['without its time', { txHash: '0xbb', request: { kaUal } }], ['without its request', { txHash: '0xbb', signedAtMs: 1 }],
+  ['without its asset', { txHash: '0xbb', signedAtMs: 1, request: {} }],
+])('reads the transactions of the other assets when one is damaged (%s), and none of that asset', async (_what, damaged) => {
+  const store = new OxigraphStore();
+  const graph = 'urn:dkg:local:unconfirmed-publishes';
+  const [whole, other] = [sent('0xaa', 1), 'did:dkg:mock:31337/0x1111111111111111111111111111111111111111/2'];
+  await keepTransaction(store, whole);
+  await store.insert([
+    { graph, subject: `${graph}:0xbb`, predicate: `${graph}:ual`, object: `"${other}"` },
+    { graph, subject: `${graph}:0xbb`, predicate: `${graph}:record`,
+      object: `"${typeof damaged === 'string' ? damaged : Buffer.from(JSON.stringify(damaged)).toString('base64url')}"` },
+  ]);
+  const why = `A publish transaction that this node keeps for ${other} cannot be read`;
+  const onUnreadable = vi.fn();
+  expect(await readAllRecords(store, onUnreadable)).toEqual([whole]);
+  expect(onUnreadable.mock.calls).toEqual([[why]]);
+  expect(await readAllRecords(store)).toEqual([whole]);
+  expect(await readRecords(store, kaUal)).toEqual([whole]);
+  await expect(readRecords(store, other)).rejects.toThrow(why);
+  await store.close();
+});
+
 it('forgets one transaction of an asset, and not one that was signed again under its hash', async () => {
   const store = new OxigraphStore();
   const [failed, again, other] = [sent('0xaa', 1), sent('0xaa', 2), sent('0xbb', 1)];

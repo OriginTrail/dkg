@@ -16,7 +16,7 @@ vi.mock('../src/internal/settled-publish-look.js', async (importOriginal) => {
 
 describe('an answer of the chain that comes after a newer one', () => {
   const late = latePublishFixture();
-  const { later, records, reconcile, timedOutPublish, expectRecorded } = late;
+  const { later, records, reconcile, timedOutPublish, expectRecorded, failCatalogUpdateOnce } = late;
   let { store, chain } = late;
   beforeEach(() => { ({ store, chain } = late); });
 
@@ -101,6 +101,29 @@ describe('an answer of the chain that comes after a newer one', () => {
     await setPrivatePart('hidden');
     chain.confirm(sealed);
     await timerTurn(node.agent);
+    await expectRecorded(node, sealed);
+  });
+
+  it('does not end the clean-up of a failed transaction that is mined meanwhile, when only its catalog update is still open', async () => {
+    const { sealed, ...node } = await timedOutPublish();
+    chain.answers.set(txHash, { status: 'reverted' });
+    let goOn = () => {};
+    const look = vi.spyOn(node.agent, 'recordVersionConfirmed')
+      .mockReturnValueOnce(new Promise((resolve) => { goOn = () => resolve(true); }));
+    await settleUnconfirmedPublishes(node.agent);
+    await vi.waitFor(() => expect(look).toHaveBeenCalledOnce());
+    expect(await hasOpenPublish(node.agent, sealed.kaUal)).toBe(false);
+
+    chain.confirm(sealed);
+    failCatalogUpdateOnce(node);
+    await expect(settleBeforeReplacing(node.agent, sealed.kaUal), 'the asset is recorded').resolves.toBe(true);
+    goOn();
+    await node.agent['workLifetime'].drain();
+    expect(await records()).toHaveLength(1);
+    expect(await hasOpenPublish(node.agent, sealed.kaUal)).toBe(true);
+
+    await timerTurn(node.agent);
+    expect(node.agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish, 'the catalog update is made').toHaveBeenCalledTimes(2);
     await expectRecorded(node, sealed);
   });
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { OnChainPublishResult } from '@origintrail-official/dkg-chain';
+import { ConfirmedCatalogObligationErrorV1 } from '../confirmed-catalog-obligation-error.js';
 import type { DKGAgent } from '../dkg-agent.js';
 import { forgetRecord, keepAnew, openKeyOf, type UnconfirmedPublish } from './unconfirmed-publish-records.js';
 
@@ -68,13 +69,25 @@ function leftOf(settlement: Settlement): ReleasedState | undefined {
  * content can ask at the same time, and the older answer can come last. So one that lets new content in, because the
  * transaction is gone or has been pending for long, counts only as long as {@link watchOpen} says. Else the chain is asked
  * again. One that keeps new content waiting always counts.
+ *
+ * `ask` calls `onMined` once the chain has the transaction. When something fails after that, there is no answer, but the
+ * transaction is not over: its asset, or only the catalog update of that, is still to be recorded.
  */
 export async function askAndNote(
-  store: DKGAgent['store'], runtime: Runtime, record: UnconfirmedPublish, ask: () => Promise<Settlement>,
+  store: DKGAgent['store'], runtime: Runtime, record: UnconfirmedPublish, ask: (onMined: () => void) => Promise<Settlement>,
 ): Promise<{ readonly answer: Settlement; readonly state: ReleasedState | undefined }> {
   for (;;) {
     const stillCounts = watchOpen(runtime, record);
-    const answer = await ask();
+    let isMined = false;
+    const answer = await ask(() => { isMined = true; }).catch(async (error: unknown) => {
+      // One that a newer version has replaced stays so, unless the asset has just been recorded with it.
+      const isReplaced = runtime.released.get(openKeyOf(record)) === 'replaced' && !(error instanceof ConfirmedCatalogObligationErrorV1);
+      if (isMined && !isReplaced) {
+        markOpen(runtime, record);
+        await noteState(store, runtime, record, undefined).catch(() => undefined); // Also when the store fails, it counts as kept.
+      }
+      throw error;
+    });
     const state = leftOf(answer);
     if (state !== undefined && !stillCounts()) continue;
     if (answer.state !== 'gone') markOpen(runtime, record);

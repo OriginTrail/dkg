@@ -498,7 +498,8 @@ export async function settleUnconfirmedPublishes(agent: DKGAgent, signal?: Abort
   try {
     // Set before the read: a record written meanwhile sets it back.
     runtime.storeIsEmpty = true;
-    const records = await readAllRecords(agent.store);
+    // One that cannot be read is still kept: whoever replaces the content of its asset has to find that out.
+    const records = await readAllRecords(agent.store, (why) => { runtime.storeIsEmpty = false; agent['log'].debug(ctx, why); });
     if (records.length > 0) runtime.storeIsEmpty = false;
     const kept = new Set(records.map(openKeyOf));
     dropNotes(runtime, kept);
@@ -542,7 +543,7 @@ export async function hasOpenPublish(agent: DKGAgent, kaUal: string): Promise<bo
 /** Once new content no longer waits for it, another one may have published the asset. The timer doesn't wait until that is recorded. */
 async function settle(agent: DKGAgent, record: UnconfirmedPublish, timer?: { readonly signal?: AbortSignal }): Promise<Settlement> {
   const runtime = runtimeOf(agent);
-  const { answer: settlement, state } = await askAndNote(agent.store, runtime, record, () => settleTransaction(agent, record, timer?.signal));
+  const { answer: settlement, state } = await askAndNote(agent.store, runtime, record, (onMined) => settleTransaction(agent, record, onMined, timer?.signal));
   if (state === undefined) return settlement;
   const key = openKeyOf(record);
   const look = () => recordElsewhereThenForget(agent, record, () => runtime.released.get(key), agent['workLifetime'].signal);
@@ -551,7 +552,7 @@ async function settle(agent: DKGAgent, record: UnconfirmedPublish, timer?: { rea
   return settlement;
 }
 
-async function settleTransaction(agent: DKGAgent, record: UnconfirmedPublish, signal?: AbortSignal): Promise<Settlement> {
+async function settleTransaction(agent: DKGAgent, record: UnconfirmedPublish, onMined: () => void, signal?: AbortSignal): Promise<Settlement> {
   const { txHash, signedAtMs } = record;
   let { request } = record;
   const resolution = await agent['chain'].resolvePublishTransaction?.(txHash, { signal }) ?? { status: 'not-found' as const };
@@ -566,6 +567,7 @@ async function settleTransaction(agent: DKGAgent, record: UnconfirmedPublish, si
     }
     return { state: 'gone', left: resolution.status === 'reverted' || Date.now() - signedAtMs > FORGET_UNKNOWN_AFTER_MS ? 'forgettable' : 'retry' };
   }
+  onMined();
   let receipt = resolution.status === 'confirmed' ? resolution.canonicalReceipt : undefined;
   if (!receipt) {
     const canonical = await agent['chain'].resolveCanonicalFinalizationReceipt?.(txHash, { signal, includeKnowledgeAssetUpdates: isUpdate });

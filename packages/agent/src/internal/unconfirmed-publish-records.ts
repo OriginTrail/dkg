@@ -92,21 +92,41 @@ export async function forgetRecord(store: TripleStore, record: UnconfirmedPublis
   });
 }
 
-/** Newest first. */
-export async function readRecords(store: TripleStore, kaUal?: string): Promise<UnconfirmedPublish[]> {
+/** Undefined for one that this version cannot read. */
+function recordOf(stored: string | undefined): UnconfirmedPublish | undefined {
+  try {
+    const record = JSON.parse(Buffer.from(stored!.split('"')[1]!, 'base64url').toString('utf8')) as UnconfirmedPublish;
+    const isWhole = typeof record.txHash === 'string' && typeof record.signedAtMs === 'number' && typeof record.request.kaUal === 'string';
+    return isWhole ? record : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Newest first. Rejects when one of them cannot be read; with `onUnreadable`, that gets the reason, and the others are returned. */
+export async function readRecords(store: TripleStore, kaUal?: string, onUnreadable?: (why: string) => void): Promise<UnconfirmedPublish[]> {
   const found = await store.query(
-    `SELECT ?record WHERE { GRAPH <${GRAPH}> { ?tx <${RECORD}>|<${DIRECT_RECORD}> ?record ; <${UAL}> ${kaUal ? `"${kaUal}"` : '?ual'} } }`,
+    `SELECT ${kaUal ? '' : '?ual '}?record WHERE { GRAPH <${GRAPH}> { ?tx <${RECORD}>|<${DIRECT_RECORD}> ?record ; <${UAL}> ${kaUal ? `"${kaUal}"` : '?ual'} } }`,
     { source: 'agent.latePublish.records' },
   );
-  const records = (found.type === 'bindings' ? found.bindings : [])
-    .map((row) => JSON.parse(Buffer.from(row['record']!.split('"')[1]!, 'base64url').toString('utf8')) as UnconfirmedPublish);
+  const records: UnconfirmedPublish[] = [];
+  for (const row of found.type === 'bindings' ? found.bindings : []) {
+    const record = recordOf(row['record']);
+    if (record) {
+      records.push(record);
+      continue;
+    }
+    const why = `A publish transaction that this node keeps for ${kaUal ?? row['ual']?.split('"')[1]} cannot be read`;
+    if (!onUnreadable) throw new Error(why);
+    onUnreadable(why);
+  }
   const stored = new Set(records.map(openKeyOf));
   records.push(...owedOf(store).filter((record) => (!kaUal || record.request.kaUal === kaUal) && !stored.has(openKeyOf(record))));
   return records.sort((a, b) => b.signedAtMs - a.signedAtMs);
 }
 
-/** The same for all assets, after another try to store what the store has not taken. */
-export async function readAllRecords(store: TripleStore): Promise<UnconfirmedPublish[]> {
+/** The same for all assets, after another try to store what the store has not taken. One that cannot be read stops none of the others. */
+export async function readAllRecords(store: TripleStore, onUnreadable: (why: string) => void = () => undefined): Promise<UnconfirmedPublish[]> {
   for (const record of owedOf(store)) await keepTransaction(store, record).catch(() => undefined);
-  return readRecords(store);
+  return readRecords(store, undefined, onUnreadable);
 }
