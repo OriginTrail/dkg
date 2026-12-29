@@ -186,4 +186,14 @@ describe("the agents' routes", () => {
     expect(status.body.calls).toMatchObject({ enabled: true, keyId: key.keyId, budget: String(TRAC), left: String(TRAC) });
     for (const text of [answer.text, status.text]) expect(text).not.toContain(secret);
   });
+
+  it('answer 413 to a chat call whose body is over the limit', async () => {
+    const { key } = await gateway.keys.make({ label: 'agent calls', budget: TRAC, services: null, rps: 1, expiresAt: null }, 1);
+    settings = { ...settings, callKey: key.keyId };
+    const chat = { model: MODEL_A, messages: [{ role: 'user', content: 'x'.repeat(512 * 1024) }] };
+    expect(await api('POST', '/api/marketplace/agent/chat', chat)).toMatchObject({
+      status: 413,
+      body: { code: 'request_too_large', retryable: false, error: 'the body is larger than 512 KiB: send a shorter conversation' },
+    });
+  });
 });

@@ -37,7 +37,7 @@ import {
 } from '@origintrail-official/dkg-marketplace';
 import { isHubBindingNotFoundError } from '@origintrail-official/dkg-chain';
 import { canAdministerNode } from '../../auth.js';
-import { jsonResponse, readBody, respondIfChainRpcTransportError, sanitizeRpcMessage, SMALL_BODY_BYTES } from '../http-utils.js';
+import { isPayloadTooLargeError, jsonResponse, readBody, respondIfChainRpcTransportError, sanitizeRpcMessage, SMALL_BODY_BYTES } from '../http-utils.js';
 import { runningMarketplaceBlock } from '../marketplace-saved-config.js';
 import type { RequestContext } from './context.js';
 import { clientSignal, sendChatAnswer } from './marketplace-gateway.js';
@@ -71,6 +71,7 @@ const STATUS: Readonly<Record<string, number>> = {
   AgentCallsOff: 403,
   CallKeyUnusable: 403,
   ServiceNotOffered: 404,
+  request_too_large: 413,
   AgentSettingsInvalid: 503,
   MarketplaceOff: 503,
   PurchaseOutcomeUnknown: 503,
@@ -86,9 +87,9 @@ function refuse(ctx: RequestContext, code: string, error: string, more: { args?:
   });
 }
 
-async function bodyOf(req: IncomingMessage, limit = SMALL_BODY_BYTES): Promise<unknown> {
+async function bodyOf(req: IncomingMessage): Promise<unknown> {
   try {
-    return JSON.parse((await readBody(req, limit)) || '{}');
+    return JSON.parse((await readBody(req, SMALL_BODY_BYTES)) || '{}');
   } catch {
     throw new PlanError('the body must be JSON');
   }
@@ -117,7 +118,14 @@ async function chat(ctx: RequestContext, gateway: Gateway, settings: AgentSettin
       { args: [settings.callKey, check.code] });
   }
   // As the gateway's own route: no more than a seller takes in one message.
-  const body = await bodyOf(req, PEER_LIMITS.serveRequestBytes);
+  let body: unknown;
+  try {
+    body = JSON.parse((await readBody(req, PEER_LIMITS.serveRequestBytes)) || '{}');
+  } catch (err) {
+    if (!isPayloadTooLargeError(err)) throw new PlanError('the body must be JSON');
+    return refuse(ctx, 'request_too_large',
+      `the body is larger than ${PEER_LIMITS.serveRequestBytes / 1024} KiB: send a shorter conversation`);
+  }
   const client = clientSignal(req, res);
   try {
     const answer = await gateway.chatCompletion({ key: check.key }, body, { signal: client.signal });
