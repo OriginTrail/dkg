@@ -481,6 +481,9 @@ describe("the user's subscription, across a join the node does by itself", () =>
     expect(await joinState(agent, contextGraphId, address)).toMatchObject({ status: 'approved', origin: 'manual-retry' });
     expect(agent.subscribedContextGraphs.get(contextGraphId)?.pendingMeta ?? false).toBe(false);
     if (restarts) expect((await agent.listContextGraphs()).map(({ id }) => id)).not.toContain(contextGraphId);
+    // The approval itself takes back what it had stored: a stop, or the next start, may never come to it.
+    await agent.enqueueContextGraphSubscriptionPersistWrite(contextGraphId, async () => {}); // What is queued.
+    expect(saved.subscriptions.get(contextGraphId)?.subscribed).not.toBe(true);
     await restart();
     expect(saved.subscriptions.get(contextGraphId)?.subscribed).not.toBe(true);
     expect(member.agent.subscribedContextGraphs.get(contextGraphId)?.subscribed).not.toBe(true);

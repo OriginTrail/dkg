@@ -3421,17 +3421,19 @@ export class JoinRequestMethods extends DKGAgentBase {
     };
     } finally {
       if (!acceptedForDelivery) {
-        await this.restoreRequesterJoinStateAfterFailedForward(
-          contextGraphId, delegation.agentAddress, requestGeneration, previousRequesterState,
-        ).then(async (restored) => {
-          // The curator can have decided on it meanwhile. After a rejection the user has nothing more with it either.
-          if (asking && (restored || (await this.readRequesterJoinRequestState(contextGraphId, delegation.agentAddress)
-            .catch(() => null))?.status !== 'approved')) asking.takeBack();
-          return restored ? forgetIntent() : undefined;
-        }).catch(async (error: unknown) => {
-          await forgetIntent(true);
-          throw error;
-        });
+        // An approval that is being stored may still go, and the request is open again then: it is looked at after that.
+        await withJoinApprovalLock(this, requesterJoinStateKey(contextGraphId, delegation.agentAddress), () => (
+          this.restoreRequesterJoinStateAfterFailedForward(
+            contextGraphId, delegation.agentAddress, requestGeneration, previousRequesterState,
+          ).then(async (restored) => {
+            // The curator can have decided on it meanwhile. After a rejection the user has nothing more with it either.
+            if (asking && (restored || (await this.readRequesterJoinRequestState(contextGraphId, delegation.agentAddress)
+              .catch(() => null))?.status !== 'approved')) asking.takeBack();
+            return restored ? forgetIntent() : undefined;
+          }).catch(async (error: unknown) => {
+            await forgetIntent(true);
+            throw error;
+          })));
       }
     }
   }

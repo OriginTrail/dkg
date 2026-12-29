@@ -22,8 +22,8 @@ export function keyedLock<Owner extends object>() {
 export const withRequesterJoinForwardLock = keyedLock<object>();
 /**
  * Keyed by context graph and agent; held from before an approval is recorded until all that goes with it is stored,
- * or the approval is taken back. What answers a request with an approval, or replaces one by a new request, reads it
- * under this lock, so it is never one that may still go. The list of graphs and the node's own next step read without
+ * or the approval is taken back. What answers a request with an approval, replaces one by a new request, or takes back
+ * one that did not go out, reads it under this lock, so it is never one that may still go. The list of graphs and the node's own next step read without
  * it, and look again.
  */
 export const withJoinApprovalLock = keyedLock<object>();
