@@ -659,6 +659,52 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     expect(await agent.decideRequesterJoinRequest(graph, address, requestGeneration, 'approved', 'curator')).toEqual({ kind: 'withdrawn' });
   }, 60_000);
 
+  it('has stored that the user wants the graph again when it says that their new request went out', async () => {
+    const chain = sharedChain();
+    const saved = savedRows();
+    let { agent, address, wallet, dataDir } = await startNode('Member', chain, saved);
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    const store = Reflect.get(agent, 'store') as TripleStore;
+    const subject = requesterJoinGraphSubject(agent.contextGraphWireId(graph));
+    const stored = async () => {
+      const result = await store.query(`SELECT ?left WHERE { GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> { <${subject}> ?p ?left } }`);
+      return result.type === 'bindings' ? result.bindings.map(({ left }) => left) : undefined;
+    };
+    vi.spyOn(messengerOf(agent), 'sendReliable').mockResolvedValue({ delivered: true, response: encoded({ ok: true, status: 'pending' }) });
+    const ask = async () => agent.forwardJoinRequest(graph, await agent.signJoinRequest(graph, address), undefined, 'curator');
+    const leave = async () => {
+      agent.unsubscribeFromContextGraph(graph);
+      await vi.waitFor(async () => expect(await stored()).toEqual(['"left"']));
+    };
+    /** The write of what the user wants, and nothing else, does this first. */
+    const beforeWrite = (first: () => Promise<void>) => {
+      const insert = store.insert.bind(store);
+      const spy = vi.spyOn(store, 'insert').mockImplementation(async (quads, ...rest) => {
+        if (quads.some((quad) => quad.subject === subject)) {
+          spy.mockRestore();
+          await first();
+        }
+        return insert(quads, ...rest);
+      });
+    };
+    await ask();
+    await leave();
+    beforeWrite(() => new Promise((resolve) => { setTimeout(resolve, 50); }));
+    expect(await ask()).toMatchObject({ delivered: 1 });
+    expect(await stored()).toEqual(['"never"']);
+
+    // Not a failed request when that can't be stored. The approval of the user's own still counts after a restart.
+    await leave();
+    beforeWrite(async () => { throw new Error('the disk is full'); });
+    expect(await ask()).toMatchObject({ delivered: 1 });
+    expect(await stored()).toEqual(['"left"']);
+    await agent.stop();
+    ({ agent } = await startNode('Member', chain, { wallet, dataDir, ...saved }));
+    const { requestGeneration, origin } = (await joinState(agent, graph, address))!;
+    expect(origin).toBe('manual');
+    expect(await agent.decideRequesterJoinRequest(graph, address, requestGeneration, 'approved', 'curator')).toMatchObject({ kind: 'approved' });
+  }, 60_000);
+
   it.each(['first', 'last'] as const)('counts a graph as left when the write of that stopped halfway, whichever value the store returns %s', async (place) => {
     const chain = sharedChain();
     const saved = savedRows();

@@ -31,6 +31,19 @@ vi.mock('../src/requester-join-locks.js', async (importOriginal) => {
 
 stopNodesAfterEach();
 
+/** The next rejection that the node is told of can't be stored. */
+function failsToStoreRejectionOnce(agent: DKGAgent) {
+  const store = Reflect.get(agent, 'store') as Required<Pick<TripleStore, 'update'>>;
+  const update = store.update.bind(store);
+  const failed = vi.fn();
+  vi.spyOn(store, 'update').mockImplementation(async (...args) => {
+    if (failed.mock.calls.length > 0 || !args[0].includes('"rejected"')) return update(...args);
+    failed();
+    throw new Error('store busy');
+  });
+  return failed;
+}
+
 describe('the requests of a join the node does by itself, and the decisions on them', () => {
   it('asks again when the curator\'s node only stored the first request', async () => {
     const chain = sharedChain();
@@ -103,7 +116,7 @@ describe('the requests of a join the node does by itself, and the decisions on t
     expect(await eventually(state, isApproved)).toMatchObject({ status: 'approved', requestGeneration: first!.requestGeneration });
   }, 90_000);
 
-  it('ends a request whose queued copy is answered with the rejection of it', async () => {
+  it('ends a request whose queued copy is answered with the rejection of it, and sends that copy again when it could not store this', async () => {
     const chain = sharedChain();
     const curator = await startNode('Curator', chain);
     const member = await startNode('Member', chain);
@@ -129,7 +142,14 @@ describe('the requests of a join the node does by itself, and the decisions on t
     expect(await answerOf(forwarded)).toEqual({ kind: 'sent' });
     unanswered.mockRestore();
     const rejections = rejectionsTold(member.agent);
+    const failed = failsToStoreRejectionOnce(member.agent);
+    const open = await state();
     await messengerOf(member.agent).processOutboxTick(Date.now() + 10_000);
+    expect(failed).toHaveBeenCalledOnce();
+    member.agent.requesterJoinStateCache().clear(); // So that this comes from the store.
+    expect(await state()).toEqual(open);
+    expect(rejections()).toEqual([]);
+    await messengerOf(member.agent).processOutboxTick(Date.now() + 100_000);
     expect(await state()).toMatchObject({ status: 'rejected', origin: 'automatic', requestGeneration: first.requestGeneration });
     expect(rejections())
       .toEqual([expect.objectContaining({ contextGraphId, agentAddress: member.address, source: 'join-request-outbox-response' })]);
@@ -621,14 +641,7 @@ describe('the requests of a join the node does by itself, and the decisions on t
     vi.spyOn(curator.agent, 'notifyJoinRejection').mockImplementation(async () => {});
     await curator.agent.rejectJoinRequest(contextGraphId, member.address, curator.address);
     const rejections = rejectionsTold(member.agent);
-    const store = Reflect.get(member.agent, 'store') as Required<Pick<TripleStore, 'update'>>;
-    const update = store.update.bind(store);
-    const failed = vi.fn();
-    vi.spyOn(store, 'update').mockImplementation(async (...args) => {
-      if (failed.mock.calls.length > 0 || !args[0].includes('"rejected"')) return update(...args);
-      failed();
-      throw new Error('store busy');
-    });
+    const failed = failsToStoreRejectionOnce(member.agent);
     forwarded.mockClear();
     aMinuteLater();
     member.agent.subscribeToContextGraph(contextGraphId, { onChainId });

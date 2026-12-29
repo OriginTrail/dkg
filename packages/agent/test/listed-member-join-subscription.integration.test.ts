@@ -19,7 +19,7 @@ describe("the user's subscription, across a join the node does by itself", () =>
     const changes: unknown[][] = [];
     const { agent } = await startNode('Member', sharedChain(), {
       beforeStart: (started) => {
-        vi.spyOn(started, 'noteUserGraphChange').mockImplementation((...change) => { changes.push(change); });
+        vi.spyOn(started, 'noteUserGraphChange').mockImplementation(async (...change) => { changes.push(change); });
       },
     });
     for (const system of Object.values(SYSTEM_CONTEXT_GRAPHS)) {

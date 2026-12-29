@@ -52,8 +52,8 @@ const beingRecorded = new WeakMap<DKGAgent, Set<{ readonly wireId: string | unde
 export interface UserGraphRequest {
   /** Whether they still want the graph with it. */
   readonly isWanted: () => boolean;
-  /** It went out: they want the graph from now on. */
-  readonly keep: () => void;
+  /** It went out: they want the graph from now on. Settles as `noteUserGraphChange` does. */
+  readonly keep: () => Promise<void>;
   /** It did not go out, or was rejected at once, and there is nothing to keep. */
   readonly takeBack: () => void;
 }
@@ -88,14 +88,14 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
   /** The user subscribes the graph. What the node does by itself goes through `startContextGraphSubscription`. */
   subscribeToContextGraph(this: DKGAgent, contextGraphId: string, options?: ContextGraphSubscribeOptions): ContextGraphSub {
     const subscription = this.startContextGraphSubscription(contextGraphId, options);
-    this.noteUserGraphChange(contextGraphId, 'subscribed');
+    void this.noteUserGraphChange(contextGraphId, 'subscribed');
     return subscription;
   }
 
   /** The user leaves the graph. What the node does by itself goes through `endContextGraphSubscription`. */
   unsubscribeFromContextGraph(this: DKGAgent, contextGraphId: string, options?: ContextGraphUnsubscribeOptions): void {
     this.endContextGraphSubscription(contextGraphId, options);
-    this.noteUserGraphChange(contextGraphId, 'left');
+    void this.noteUserGraphChange(contextGraphId, 'left');
   }
 
   /**
@@ -104,15 +104,16 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
    * stored for one that arrives after a restart, which ends an on-demand
    * subscription without the user leaving. All these writes keep their order, also
    * with those of `noteUserLeftAllGraphs`, and a stop waits for them. The id may
-   * still be the hash of the graph's name: it is the same record.
+   * still be the hash of the graph's name: it is the same record. Resolves once it
+   * is stored, or could not be, and never rejects.
    */
-  noteUserGraphChange(this: DKGAgent, contextGraphId: string, change: 'left' | 'subscribed' | 'asked for'): void {
+  async noteUserGraphChange(this: DKGAgent, contextGraphId: string, change: 'left' | 'subscribed' | 'asked for'): Promise<void> {
     const left = change === 'left';
     const wireId = this.wireIdOfGraph(contextGraphId);
     if (wireId === undefined) return;
     graphsLeftOf(this).byWireId.set(wireId, { left });
     if (!this.canHaveRepeatedJoinRequest(contextGraphId, wireId)) return;
-    void this.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {
+    await this.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {
       if (await this.storeGraphLeft(contextGraphId, wireId, left)) await this.store.flush?.();
     }).catch((error: unknown) => this.log.warn(
       createOperationContext('system'),
@@ -148,7 +149,7 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     const isWanted = () => !isOver && graphsLeft.get(this) === known && lastChange() === before;
     return {
       isWanted,
-      keep: () => { if (isWanted()) this.noteUserGraphChange(contextGraphId, 'asked for'); },
+      keep: async () => { if (isWanted()) await this.noteUserGraphChange(contextGraphId, 'asked for'); },
       takeBack: () => { isOver = true; },
     };
   }

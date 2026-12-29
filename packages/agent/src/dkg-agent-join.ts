@@ -3170,7 +3170,8 @@ export class JoinRequestMethods extends DKGAgentBase {
       : await withJoinApprovalLock(this, key, () => (
         answerJoinFromHeldApproval(this, contextGraphId, delegation.agentAddress, curatorPeerId))))
       ?? this.forwardJoinRequestOnce(contextGraphId, delegation, agentName, curatorPeerId, asking));
-    asking.keep(); // Unless it was taken back.
+    // Unless it was taken back. Who is told that the request went out can count on it, also after a crash.
+    await asking.keep();
     return delivery;
   }
 
