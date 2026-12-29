@@ -27,16 +27,25 @@ it('keeps one that is signed again under the same hash just when the earlier one
   const store = new OxigraphStore();
   const [failed, again] = [sent('0xaa', 1), sent('0xaa', 2)];
   await keepTransaction(store, failed);
-  const query = store.query.bind(store);
+  const steps: string[] = [];
+  const [query, insert, remove] = [store.query.bind(store), store.insert.bind(store), store.deleteByPattern.bind(store)];
+  vi.spyOn(store, 'insert').mockImplementation(async (...args) => { steps.push('it begins to be stored'); return insert(...args); });
+  vi.spyOn(store, 'deleteByPattern').mockImplementation(async (...args) => {
+    const count = await remove(...args);
+    steps.push('the earlier one is gone');
+    return count;
+  });
   let signing!: Promise<void>;
   vi.spyOn(store, 'query').mockImplementationOnce(async (...args) => {
     const found = await query(...args);
     signing = keepTransaction(store, again);
-    await new Promise((resolve) => { setTimeout(resolve, 20); }); // Long enough for it to be stored, if nothing held it.
+    await new Promise((resolve) => { setImmediate(resolve); }); // It has gone as far as it gets without the lock.
+    steps.push('the earlier one is found');
     return found;
   });
   await forgetRecord(store, failed);
   await signing;
+  expect(steps).toEqual(['the earlier one is found', 'the earlier one is gone', 'it begins to be stored']);
   expect(await readRecords(store, kaUal)).toEqual([again]);
   await store.close();
 });

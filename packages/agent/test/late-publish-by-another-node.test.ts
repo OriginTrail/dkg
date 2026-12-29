@@ -274,6 +274,52 @@ describe('a version that another node publishes while this node waits for its ow
       await expectRecorded(node, sealed);
     });
 
+    it('keeps the transaction that no node has known for a week, when it is mined while the timer looks at the version of the other node', async () => {
+      const { sealed, confirmed, ...node } = await letGo('it stays open');
+      await reconcile(node, sealed);
+      later(8 * 24 * 60 * MINUTE);
+      chain.answers.set(txHash, { status: 'not-found' });
+      const answer = chain.readKnowledgeAssetVersionSnapshot.bind(chain);
+      const looked = vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(async (...question) => {
+        chain.answers.set(txHash, confirmed);
+        return answer(...question);
+      });
+      const restarted = await startNode();
+      await timerTurn(restarted.agent);
+      expect(looked).toHaveBeenCalledOnce();
+      expect(await restarted.history()).toMatchObject({ state: 'promoted' });
+      expect(await records()).toHaveLength(1);
+
+      await setPrivatePart('hidden');
+      for (let turn = 0; turn < 10; turn++) await timerTurn(restarted.agent); // It asks about old ones only every tenth time.
+      await expectRecorded(restarted, sealed);
+      expect(await ownSettings(sealed.kaUal)).toMatchObject({ accessPolicy: 'ownerOnly', publisherPeerId: 'peer' });
+    });
+
+    it.each(['confirmed', 'pending-mempool'] as const)(
+      'keeps the transaction that no node has known for a week, when the timer finds it before its earlier look at the asset has ended: %s', async (status) => {
+        const { sealed, confirmed, ...node } = await letGo('it stays open');
+        later(8 * 24 * 60 * MINUTE);
+        chain.answers.set(txHash, { status: 'not-found' });
+        const { promise: looked, resolve: goOn } = Promise.withResolvers<boolean>();
+        const look = vi.spyOn(node.agent, 'recordVersionConfirmed').mockImplementationOnce(() => looked);
+        /** It asks about old ones only every tenth time. */
+        const tenTurns = async () => { for (let turn = 0; turn < 10; turn++) await settleUnconfirmedPublishes(node.agent); };
+        await tenTurns();
+        await vi.waitFor(() => expect(look).toHaveBeenCalledOnce());
+        chain.answers.set(txHash, status === 'confirmed' ? confirmed : { status });
+        await tenTurns();
+        goOn(true);
+        await node.agent['workLifetime'].drain();
+        expect(await records()).toHaveLength(1);
+
+        chain.answers.set(txHash, confirmed);
+        await setPrivatePart('hidden');
+        await tenTurns();
+        await node.agent['workLifetime'].drain();
+        await expectRecorded(node, sealed);
+      });
+
     it.each(['reverted', 'unrecognized', 'not-found'] as const)('is recorded by a sync when the chain says that it is %s', async (status) => {
       const { sealed, ...node } = await letGo('no node knows it');
       chain.answers.set(txHash, { status });
