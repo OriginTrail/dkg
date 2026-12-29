@@ -13,10 +13,7 @@
 
 import {
   BoundedLruCache,
-  LEGACY_TRUST_LEVEL_PREDICATE,
   MemoryLayer,
-  TRUST_LEVEL_PREDICATE,
-  WORKSPACE_OWNER_PREDICATE,
   assertSafeIri,
   contextGraphDataUri,
   contextGraphLayerUriCandidates,
@@ -28,6 +25,7 @@ import {
 import type { ChainAdapter } from '@origintrail-official/dkg-chain';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
+import { PUBLISHED_CONTENT_FILTER } from './legacy-published-presence.js';
 import {
   exceedsExactGraphReadLimit,
   verifyExactGraphContent,
@@ -181,7 +179,7 @@ export async function shareSaysMoreThanPublished(store: TripleStore, asset: Asse
   for (const graph of shareGraphs(asset)) {
     const more = await store.query(
       `ASK { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } FILTER NOT EXISTS { GRAPH <${assertSafeIri(published)}> { ?s ?p ?o } }
-        FILTER(?p NOT IN (<${TRUST_LEVEL_PREDICATE}>, <${LEGACY_TRUST_LEVEL_PREDICATE}>, <${WORKSPACE_OWNER_PREDICATE}>)) }`,
+        ${PUBLISHED_CONTENT_FILTER} }`,
       { source: 'agent.finalization.oldShare.more' },
     );
     if (more.type !== 'boolean' || more.value) return true;

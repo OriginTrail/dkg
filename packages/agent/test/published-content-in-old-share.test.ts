@@ -12,6 +12,7 @@ import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
 import { extractV10KCFromStore } from '@origintrail-official/dkg-random-sampling';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
+import { TRUST_LEVEL_PREDICATE, LEGACY_TRUST_LEVEL_PREDICATE, WORKSPACE_OWNER_PREDICATE } from '@origintrail-official/dkg-core';
 import { reconcileContextGraph } from '../src/chain-reconciler.js';
 import { FinalizationHandler } from '../src/finalization-handler.js';
 import { createCursorState } from '../src/reconcile-cursor.js';
@@ -241,6 +242,51 @@ describe('a published asset held only as an old share', () => {
     await expect(extractV10KCFromStore(store, ON_CHAIN_CG, KA_ID)).resolves.toMatchObject({ ual: UAL });
     await expect(store.query(`ASK { GRAPH <${contextGraphMetaUri(CG)}> { <${UAL}> <${DKG}assertionVersion> ?v FILTER(STR(?v) = "2") } }`))
       .resolves.toEqual({ type: 'boolean', value: true });
+  });
+
+  it('requires a real statement on the direct UAL root, not just bookkeeping', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const root = ROWS[0]!.subject;
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'rootEntity', object: root, graph },
+      ...[TRUST_LEVEL_PREDICATE, LEGACY_TRUST_LEVEL_PREDICATE, WORKSPACE_OWNER_PREDICATE].map(predicate =>
+        ({ subject: root, predicate, object: '"local"', graph: contextGraphDataUri(CG) })),
+    ]);
+    const target = handler();
+    await expect(classify(target)).resolves.toEqual({ kind: 'none' });
+    await expect(reconcile(target)).resolves.toBe('no-swm');
+    await insert(contextGraphDataUri(CG), ROWS.slice(0, 1));
+    await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
+    await expect(reconcile(target)).resolves.toBe('already-confirmed');
+  });
+
+  it('does not settle a mixed layout on token roots alone', async () => {
+    await listInOlderLayout();
+    await insert(contextGraphDataUri(CG), ROWS.slice(1));
+    await expect(classify(handler())).resolves.toEqual({ kind: 'none' });
+    await expect(reconcile(handler())).resolves.toBe('no-swm');
+  });
+
+  it.each([true, false])('checks 1,025 roots in pages and still tries a matching share (complete=%s)', async complete => {
+    const rows = Array.from({ length: 1_025 }, (_, i) => ({ ...ROWS[0]!, subject: 'urn:entity:' + String(i).padStart(4, '0') }));
+    const graph = contextGraphMetaUri(CG);
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      ...rows.map(row => ({ subject: UAL, predicate: DKG + 'rootEntity', object: row.subject, graph })),
+    ]);
+    await insert(contextGraphDataUri(CG), complete ? rows : rows.slice(0, -1));
+    const target = handler();
+    if (complete) {
+      await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
+      await expect(reconcile(target)).resolves.toBe('already-confirmed');
+    } else {
+      await expect(classify(target)).resolves.toEqual({ kind: 'none' });
+      chain.leafCount = async () => rows.length;
+      chain.root = computeFlatKCRootV10(rows, []);
+      await seedOldShare(rows);
+      await expect(reconcile(target)).resolves.toBe('promoted');
+    }
   });
 
   it('requests missing legacy data without a share and settles only after every root arrives', async () => {
