@@ -274,6 +274,7 @@ export class SharedMemoryHandler {
     contextGraphId: string,
     subGraphName: string | null,
   ) => LegacyApplyDecision | Promise<LegacyApplyDecision>;
+  private readonly isPublishOpen?: (contextGraphId: string, kaUal: string) => Promise<boolean>;
   private readonly resolveDurableRootAtomicCompanion?: DurableRootAtomicCompanionResolver;
   private readonly markContextGraphMetaDirtyFromQuads?: (quads: readonly Quad[]) => void;
   /**
@@ -425,6 +426,8 @@ export class SharedMemoryHandler {
         contextGraphId: string,
         subGraphName: string | null,
       ) => LegacyApplyDecision | Promise<LegacyApplyDecision>;
+      /** Whether this node publishes the asset right now, or has sent a transaction for it whose result it doesn't know. */
+      isPublishOpen?: (contextGraphId: string, kaUal: string) => Promise<boolean>;
       resolveDurableRootAtomicCompanion?: DurableRootAtomicCompanionResolver;
       markContextGraphMetaDirtyFromQuads?: (quads: readonly Quad[]) => void;
       /**
@@ -492,6 +495,7 @@ export class SharedMemoryHandler {
     this.publicAccessPolicyOracle = options?.publicAccessPolicyOracle
       ?? options?.publicAccessPolicyOnChainOracle;
     this.legacyApplyAllowedOracle = options?.legacyApplyAllowedOracle;
+    this.isPublishOpen = options?.isPublishOpen;
     this.resolveDurableRootAtomicCompanion =
       options?.resolveDurableRootAtomicCompanion;
     this.markContextGraphMetaDirtyFromQuads = options?.markContextGraphMetaDirtyFromQuads;
@@ -1639,6 +1643,12 @@ export class SharedMemoryHandler {
               const reason = `CONFLICTING_KA_ASSERTION_VERSION: ${contentScope.ual} version ${incomingVersion} is already bound to a different operation or content digest`;
               this.log.warn(ctx, `SWM validation rejected: ${reason}`);
               return rejectWithinLocks('validation', reason);
+            }
+            // Only the content that a transaction carries can be recorded once it is mined. No answer counts as open.
+            if (await this.isPublishOpen?.(contextGraphId, contentScope.ual).catch(() => true)) {
+              const reason = `KA_PUBLISH_OPEN: this node publishes ${contentScope.ual} version ${currentVersion}, and the result is not known yet`;
+              this.log.info(ctx, `SWM share deferred: ${reason}`);
+              return rejectWithinLocks('corrupt-head', reason);
             }
             replacedPublisher = currentHead.publisherPeerId;
           }

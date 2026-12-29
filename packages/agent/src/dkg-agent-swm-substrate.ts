@@ -1375,7 +1375,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
           localPeerId: () => this.peerId,
           localNodeIdentityId: () => this.identityId.toString(),
         },
-        publicSnapshotStore: this.publicSnapshotStore,
+        publicSnapshotStore: this.publicSnapshotStore, isPublishOpen: (cgId, kaUal) => this.isAnyPublishOpen(cgId, kaUal),
       });
     }
     return this.sharedMemoryHandler;

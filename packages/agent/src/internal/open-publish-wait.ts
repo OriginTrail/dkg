@@ -14,13 +14,14 @@
  * result.
  */
 
-import { ASSERTION_SEAL_PREDICATES, writeAnswerTimeLeftMs, type AssertionSeal } from '@origintrail-official/dkg-core';
+import { ASSERTION_SEAL_PREDICATES, parseDeterministicKnowledgeAssetUal, writeAnswerTimeLeftMs, type AssertionSeal } from '@origintrail-official/dkg-core';
 import { readConfirmedGraphKnowledgeAssetMetadataEnvelope, readOpenQueuedTransactions } from '@origintrail-official/dkg-publisher';
 import { tryReplaceSubjectAtomically, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { DKGAgent } from '../dkg-agent.js';
 import { HOLD_BACK_PENDING_MS, bareRoot, holdsBackNewContent, publishInProgress, readOtherPublishes } from '../late-publish-record.js';
+import { findOwnAsset } from '../sync/own-asset-records.js';
 
 /** The daemon answers a write within 25 s, and clients give it 30 s. What follows the wait needs the rest. */
 export const openPublishWait = { timeoutMs: 20_000, answerWithinMs: 25_000, askEveryMs: 1_000 };
@@ -48,9 +49,7 @@ async function readOpen(agent: DKGAgent, content: NewContent, settled: ReadonlyS
   const { isRunning, sent: kept } = await readOtherPublishes(agent, content.kaUal, root);
   if (isRunning) return { isRunning, sent: [], queued: [] };
   let sent = kept.filter(({ txHash }) => !settled.has(txHash));
-  // The queue finds out by itself what became of its transactions. One that was dropped can stay open there for good.
-  let queued = (await readOpenQueuedTransactions(agent.store, content)).filter(({ merkleRoot, sentAtMs }) =>
-    (root === undefined || merkleRoot?.toLowerCase() !== root) && Date.now() - sentAtMs < HOLD_BACK_PENDING_MS);
+  let queued = (await readRecentlyQueued(agent, content)).filter(({ merkleRoot }) => root === undefined || merkleRoot?.toLowerCase() !== root);
   if (sent.length > 0 || queued.length > 0) {
     // The asset is marked as published, and only the note of the transaction or the job is not done yet.
     const { contextGraphId, name, agentAddress, subGraphName } = content;
@@ -60,6 +59,22 @@ async function readOpen(agent: DKGAgent, content: NewContent, settled: ReadonlyS
     queued = queued.filter(({ merkleRoot }) => isOpen(merkleRoot));
   }
   return { isRunning, sent, queued };
+}
+
+/** The queue finds out by itself what became of its transactions. One that was dropped can stay open there for good. */
+const readRecentlyQueued = async (agent: DKGAgent, asset: Pick<NewContent, 'contextGraphId' | 'name' | 'agentAddress' | 'subGraphName'>) =>
+  (await readOpenQueuedTransactions(agent.store, asset)).filter(({ sentAtMs }) => Date.now() - sentAtMs < HOLD_BACK_PENDING_MS);
+
+/**
+ * Whether a publish of the asset, whoever its author is, runs on this node or has sent a transaction whose result is not
+ * known. What is in memory is asked first. Throws when the store gives no answer.
+ */
+export async function isAnyPublishOpen(agent: DKGAgent, contextGraphId: string, ual: string): Promise<boolean> {
+  const { isRunning, sent } = await readOtherPublishes(agent, ual);
+  if (isRunning || sent.length > 0) return true;
+  // Jobs are kept by the name of the asset.
+  const asset = await findOwnAsset(agent.store, { contextGraphId, ual }, () => [parseDeterministicKnowledgeAssetUal(ual).agentAddress]);
+  return asset !== undefined && (await readRecentlyQueued(agent, asset)).length > 0;
 }
 
 type Question = { readonly answer: Promise<unknown>; keepUntilMs: number };
