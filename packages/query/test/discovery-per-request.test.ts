@@ -103,7 +103,7 @@ describe.each([false, true])('one discovery per prefix per request (index %s)', 
       expect(names(result)).toEqual(['"canonical"', '"checksum-cased"', '"code"', '"docs"', '"named"', '"peer-id"']);
       expect(Object.values(counts(discoveries)).every(count => count === 1)).toBe(true);
       expect(Object.keys(counts(discoveries))).toHaveLength(14);
-      expect(events.filter(event => event.startsWith('query') && event.includes(SUB_GRAPH_TYPE))).toHaveLength(1);
+      expect(events.filter(event => event.startsWith('query') && event.includes(`<${SUB_GRAPH_TYPE}>`))).toHaveLength(1);
     } finally { await inner.close(); }
   });
 });

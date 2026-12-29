@@ -24,8 +24,8 @@ import { AGENT, layerFixture, q } from './read-graph-layer-conformance.js';
 
 /** The member graphs a copy batch names, or `undefined` for any other update. */
 export function copiedGraphs(sparql: string): string[] | undefined {
-  const values = /VALUES \?g \{([^}]*)\}/.exec(sparql)?.[1];
-  return values === undefined ? undefined : [...values.matchAll(/<([^>]+)>/g)].map((match) => match[1]!);
+  const values = /VALUES \?g \{([^{}]*)\}/.exec(sparql)?.[1];
+  return values === undefined ? undefined : [...values.matchAll(/<([^<>]+)>/g)].map((match) => match[1]!);
 }
 
 /** A copy by keys, a window of a member graph past the copy budget: the graph, and whether it names blank-node triples. */
