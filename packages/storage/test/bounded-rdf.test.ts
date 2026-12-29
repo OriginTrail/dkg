@@ -203,8 +203,9 @@ describe('readExactGraphPaged', () => {
       graph,
     })));
     expect(queries).toHaveLength(2);
-    expect(queries[0]).toMatch(/ORDER BY \?s \?p .+ \?o\s+LIMIT 2\s+OFFSET 0/);
-    expect(queries[1]).toMatch(/ORDER BY \?s \?p .+ \?o\s+LIMIT 2\s+OFFSET 2/);
+    // By value, numbers and dates have another order on each store, and 1 and 1.0 none at all.
+    expect(queries[0]).toMatch(/ORDER BY \?s \?p STR\(\?o\) DATATYPE\(\?o\) LANG\(\?o\) \?o\s+LIMIT 2\s+OFFSET 0/);
+    expect(queries[1]).toMatch(/ORDER BY \?s \?p STR\(\?o\) DATATYPE\(\?o\) LANG\(\?o\) \?o\s+LIMIT 2\s+OFFSET 2/);
     expect(seenOptions).toHaveLength(4);
     for (const options of seenOptions) {
       expect(options).toMatchObject(queryOptions);

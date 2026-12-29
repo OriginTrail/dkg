@@ -205,6 +205,12 @@ describe('page-only exact plan ownership and bounds', () => {
   });
 });
 
+/**
+ * The last two rows of the asset. Sorted by letters, as the store does it, the short text comes first. An export sorts
+ * whole terms, and there the long one does. So a page of one kind doesn't go on where one of the other kind has ended.
+ */
+const SHORT = '"z"', LONG = '"z !"';
+
 async function integerPageFixture() {
   const contextGraphId = 'exact-integer-page-order';
   const assetUal = 'did:dkg:hardhat:31337/0x00000000000000000000000000000000000000ab/1';
@@ -212,7 +218,7 @@ async function integerPageFixture() {
     createGraphKnowledgeAssetScope(assetUal, 1));
   const payload: Quad[] = Array.from({ length: 8_193 }, (_, index) => ({
     graph, subject: 'urn:integer-asset', predicate: 'urn:integer-value',
-    object: `"${index}"^^<http://www.w3.org/2001/XMLSchema#integer>`,
+    object: index < 8_191 ? `"${index}"^^<http://www.w3.org/2001/XMLSchema#integer>` : index === 8_191 ? SHORT : LONG,
   }));
   const root = computeFlatKCRootV10(payload, []);
   const metadata = generateGraphKnowledgeAssetMetadata({
@@ -225,7 +231,7 @@ async function integerPageFixture() {
   } } });
   const backing = new OxigraphStore();
   await backing.insert([...metadata, ...payload]);
-  // Exercise genuine SPARQL numeric ordering and the real root-verifying
+  // Exercise the store's own sorting and the real root-verifying
   // export cache without starting an HTTP service. The HTTP adapter profile
   // supplies the bounded export capability; its query port uses the local store.
   const store = new BlazegraphStore('http://127.0.0.1:1/unused');
@@ -329,7 +335,7 @@ describe('exact DATA session pagination order', () => {
       const first = await f.read(0, 'multiple-asset-session', 8_192, selected);
       const last = await f.read(first.length, 'multiple-asset-session', 8_192, selected);
       f.assertComplete([...first, ...last]);
-      expect(first.at(-1)?.o).toBe('"8191"^^<http://www.w3.org/2001/XMLSchema#integer>');
+      expect(first.at(-1)?.o).toBe(SHORT);
       expect(f.acquire).not.toHaveBeenCalled();
     } finally { await f.close(); }
   });
@@ -339,7 +345,7 @@ describe('exact DATA session pagination order', () => {
     try {
       const first = await f.read(0, 'integer-session');
       expect(first).toHaveLength(8_192);
-      expect(first.some(row => row.o.startsWith('"999"'))).toBe(false);
+      expect(first.at(-1)?.o).toBe(LONG);
       f.occupy();
       await expect(f.read(first.length, 'integer-session')).rejects.toMatchObject({
         code: 'SYNC_EXACT_EXPORT_UNAVAILABLE', message: expect.stringMatching(/sync session.*expired/i),
@@ -351,21 +357,20 @@ describe('exact DATA session pagination order', () => {
       const restartedLast = await f.read(restartedFirst.length, 'store-restart-session');
       f.assertComplete([...restartedFirst, ...restartedLast]);
       expect(await f.read(8_193, 'store-restart-session')).toEqual([]);
-      // Admission recovery must not switch the restarted session back to lexical order.
+      // Admission recovery must not switch the restarted session back to the export's order.
       expect(f.acquire).toHaveBeenCalledTimes(3);
     } finally { await f.close(); }
   });
 
-  it('keeps store-first numeric pagination when export admission becomes available between pages', async () => {
+  it('keeps store-first pagination when export admission becomes available between pages', async () => {
     const f = await integerPageFixture();
     try {
       f.occupy();
       const first = await f.read(0, 'integer-session');
-      expect(first[0]?.o).toBe('"0"^^<http://www.w3.org/2001/XMLSchema#integer>');
-      expect(first.at(-1)?.o).toBe('"8191"^^<http://www.w3.org/2001/XMLSchema#integer>');
+      expect(first.at(-1)?.o).toBe(SHORT);
       f.releasePressure();
       const last = await f.read(first.length, 'integer-session');
-      expect(last.map(row => row.o)).toEqual(['"8192"^^<http://www.w3.org/2001/XMLSchema#integer>']);
+      expect(last.map(row => row.o)).toEqual([LONG]);
       f.assertComplete([...first, ...last]);
       expect(f.acquire).toHaveBeenCalledOnce();
       const storeReads = f.query.mock.calls.filter(([, options]) => options?.source === 'sync.responder.readExactGraphRowsPage');

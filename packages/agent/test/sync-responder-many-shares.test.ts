@@ -49,13 +49,13 @@ afterEach(async () => { vi.restoreAllMocks(); await close(); });
 const keep = (shares: readonly Share[]) => store.insert(shares.flatMap(({ meta, rows }) => [...meta, ...rows]));
 
 /** What the node asks its store for a peer. `then` runs right after each question. */
-function watchStore(then: (source: string) => Promise<void> | void = () => {}): { source: string; sparql: string }[] {
-  const asked: { source: string; sparql: string }[] = [];
+function watchStore(then: (source: string) => Promise<void> | void = () => {}): { source: string; sparql: string; cancellable: boolean }[] {
+  const asked: { source: string; sparql: string; cancellable: boolean }[] = [];
   const query = store.query.bind(store);
   vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
     const source = options?.source?.replace('sync.responder.', '') ?? '';
     const answer = await query(sparql, options);
-    asked.push({ source, sparql });
+    asked.push({ source, sparql, cancellable: options?.signal !== undefined });
     await then(source);
     return answer;
   });
@@ -173,6 +173,7 @@ describe('a peer that asks for the shared memory of a context graph', () => {
     expect(got).toEqual(expect.arrayContaining(others));
     const right = new Set([...others, ...[...now.values()].flat().map(line)]);
     expect(got.filter(row => !right.has(row))).toEqual([]);
+    // Page by page, each page begins where the count says. So rows can come twice after a share that has fewer now.
     if (way === 'kept for its session') {
       expect(got).toHaveLength(right.size);
       // Only the three are read alone, not all that were to be read together with them.
@@ -250,7 +251,7 @@ describe('a peer that asks for the shared memory of a context graph', () => {
   });
 
   it.each(BOTH_WAYS)('gets fewer shares at a time when their texts are long (%s)', async (way, snapshotBudget) => {
-    const shares = Array.from({ length: 14 }, (_share, i) => shareOf(i + 1, 8, 'x'.repeat(100_000)));
+    const shares = Array.from({ length: 14 }, (_share, i) => shareOf(i + 1, 16, 'x'.repeat(50_000)));
     await keep(shares);
     const asked = watchStore();
     everyRowOnce(await pull({ untilFull: true, snapshotBudget }), shares);
@@ -260,11 +261,11 @@ describe('a peer that asks for the shared memory of a context graph', () => {
   });
 
   it('gets as many rows as it has asked for when it can\'t tell a full page from the last one', async () => {
-    const shares = Array.from({ length: 8 }, (_share, i) => shareOf(i + 1, 8, 'x'.repeat(100_000)));
+    const shares = Array.from({ length: 8 }, (_share, i) => shareOf(i + 1, 16, 'x'.repeat(50_000)));
     await keep(shares);
-    const pages = await pull({ limit: 60, snapshotBudget: TOO_MANY });
+    const pages = await pull({ limit: 120, snapshotBudget: TOO_MANY });
     everyRowOnce(pages, shares);
-    expect(pages.map(page => page.length)).toEqual([60, 4]);
+    expect(pages.map(page => page.length)).toEqual([120, 8]);
   });
 
   it('is sent a page as soon as it is full', async () => {
@@ -310,12 +311,14 @@ describe('a peer that asks for the shared memory of a context graph', () => {
     expect(pages.map(page => page.length)).toEqual([40, 40, 12]);
   });
 
-  it('has no more read for it once it has gone', async () => {
-    await keep(many(200));
+  it.each([['small shares', () => many(200)], ['large ones', () => [shareOf(1, 2_100), shareOf(2, 2_100)]]])('has no more read for it once it has gone, %s', async (_, make) => {
+    await keep(make());
     const gone = new AbortController();
     const asked = watchStore(source => { if (READS.includes(source)) gone.abort(new Error('the peer has gone')); });
-    await expect(askAsPeer({ snapshotBudget: TOO_MANY })(0, gone.signal)).rejects.toThrow('the peer has gone');
+    await expect(askAsPeer({ limit: 5_000, snapshotBudget: TOO_MANY })(0, gone.signal)).rejects.toThrow('the peer has gone');
     await new Promise(done => setTimeout(done, 50));
     expect(reads(asked)).toHaveLength(1);
+    // The store hears of it, too, so a read that has begun ends early.
+    expect(asked.filter(({ source }) => READS.includes(source)).every(({ cancellable }) => cancellable)).toBe(true);
   });
 });
