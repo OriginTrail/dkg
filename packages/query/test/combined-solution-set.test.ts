@@ -244,6 +244,24 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await rows(text)).toEqual([{ key: 'urn:item:f' }]);
   });
 
+  it('retains child graph identity when a sliced parent hides the child sort key', async () => {
+    const text = `SELECT ?s WHERE {
+      { SELECT ?s WHERE {
+        { SELECT ?s ?v WHERE { ?s <${VIA}> ?v } ORDER BY ?v LIMIT 1 }
+      } LIMIT 1 }
+      { SELECT ?s WHERE { ?s <${NOTE}> ?note } }
+    } ORDER BY ?s`;
+    const scope = { contextGraphId: PROJECTED };
+    expect(await rows(text, scope)).toEqual([]);
+    expect(await rows(text.replace('ORDER BY ?v', 'ORDER BY DESC(?v)'), scope)).toEqual([{ s: 'urn:both' }]);
+  });
+
+  it('bounds the number of child replays for deeply nested pages', async () => {
+    let read = `?s <${NAME}> ?n`;
+    for (let i = 0; i < 9; i++) read = `{ SELECT ?s WHERE { ${read} } LIMIT 1 }`;
+    await expect(rows(`SELECT ?s WHERE { ${read} }`)).rejects.toThrow(/graph rewrite branch limit/);
+  });
+
   it('retains trailing VALUES when matching the graph of a winning page', async () => {
     const text = `SELECT ?s WHERE {
       { SELECT ?s WHERE { ?s <${VIA}> ?v } ORDER BY ?s LIMIT 1 VALUES ?v { "published" } }

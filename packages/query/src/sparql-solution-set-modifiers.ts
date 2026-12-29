@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 import { transitionGraphScope } from './sparql-query-transition.js';
 import { createBlankNodeRenamer, type VariableAllocator } from './sparql-rewrite-names.js';
-import { solutionProjectionPlan, isSparqlKeyword, readSparqlQueryBoundaries, variablesInRange, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
+import { MAX_CALLER_GRAPH_BRANCHES } from './sparql-caller-graph-read.js';
+import { ScopedQueryViolationError } from './scoped-query-error.js';
+import { solutionProjectionPlan, readSelectProjection, type SolutionSelect, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
 
 const AGGREGATES = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'SAMPLE', 'GROUP_CONCAT']);
 
@@ -60,46 +62,37 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
   if (!selects.length || (selects.length === 1 && selects[0]![1].sliced)) return;
 
   const replaySource = createBlankNodeRenamer(scope);
-  // Render children before their parents. Only original source coordinates
-  // delimit a group, regardless of how much its children grew.
-  const edits: { from: number; to: number; text: string }[] = [];
-  function render(from: number, to: number): string {
+  const top = selects.map(([, child]) => child)
+    .filter(child => child.parentIndex === undefined || child.parentIndex < openingTokenIndex);
+  let copies = 0;
+  function render(from: number, to: number, children: SolutionSelect[], replay: boolean): string {
+    const sourcePart = replay ? replaySource : (a: number, b: number) => source.slice(a, b);
     let text = '', cursor = from;
-    while (edits.length && edits.at(-1)!.from < to) {
-      const child = edits.pop()!;
-      text += source.slice(cursor, child.from) + child.text;
-      cursor = child.to;
+    for (const child of children) {
+      const start = tokens[child.index]!.start, end = tokens[child.end]!.start;
+      if (start < cursor || end > to) continue;
+      text += sourcePart(cursor, start) + renderSelect(child, replay);
+      cursor = end;
     }
-    return text + source.slice(cursor, to);
+    return text + sourcePart(cursor, to);
   }
 
-  for (const [index, { end, sliced, start, wildcard: star, values }] of selects.reverse()) {
-    const { where } = readSparqlQueryBoundaries(scope.prepared, scope.structure, {
-      operationTokenIndex: index, endTokenIndex: end,
-    });
-    if (!where) continue;
+  function renderSelect(entry: SolutionSelect, replaying: boolean): string {
+    const { index, end, sliced, start, wildcard: star, values, children } = entry;
     const first = tokens[start]!;
     const from = tokens[index]!.start, to = tokens[end]!.start;
-    // Only named outputs participate in a replay join. Inputs to an
-    // expression such as STR(?s) AS ?key are private to that projection.
-    const names = star
-      ? variablesInRange(scope.prepared, where.openingTokenIndex, end).map(variable => variable.source)
-      : tokens.slice(start, where.openingTokenIndex).flatMap((t, offset) => {
-        if (t.kind !== 'variable') return [];
-        const i = start + offset;
-        return scope.structure.parentheses.depthBefore[i] === scope.structure.parentheses.depthBefore[index]
-          || isSparqlKeyword(tokens, i - 1, 'AS') ? [t.raw] : [];
-      });
+    const projectionInfo = readSelectProjection(scope, entry);
+    if (!projectionInfo) return source.slice(from, to);
+    const { where, names } = projectionInfo;
     const head = source.slice(from, first.start);
     const projection = star ? names.join(' ') + ' ' : '';
     const rest = star ? first.end : first.start;
-    const body = render(rest, to);
+    const body = render(rest, to, children, replaying);
     // Do not generate a second UUID, blank node or random value on replay.
     const volatile = tokens.slice(start, where.closingTokenIndex).some(t =>
       t.kind === 'word' && ['RAND', 'UUID', 'STRUUID', 'BNODE'].includes(t.upper));
     if (!sliced || volatile || !names.length) {
-      edits.push({ from, to, text: `${head}${graph} ${projection}${body}` });
-      continue;
+      return `${head}${graph} ${projection}${body}`;
     }
     // The distinct page owns its slice. Restore the graph of each selected
     // binding by matching the same terms AND the same boundness. Otherwise
@@ -108,11 +101,16 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     const outputs = names.join(' ');
     const winner = `SELECT ${outputs} ${flags} WHERE { { ${head}${projection}${body} } }`;
     const trailing = values === undefined ? '' : source.slice(tokens[values]!.start, to);
-    const matches = replaySource(rest, tokens[where.closingTokenIndex]!.end);
+    // A parent replay must repeat each child's graph restrictions as well
+    // as its page. Bound the number of extra branches even for deep nesting.
+    if (++copies > MAX_CALLER_GRAPH_BRANCHES) {
+      throw new ScopedQueryViolationError('nested solution pages exceed the graph rewrite branch limit');
+    }
+    const matches = render(rest, tokens[where.closingTokenIndex]!.end, children, true);
     const replay = `SELECT ${graph} ${outputs} ${flags} WHERE {
       { ${head}${graph} ${projection}${matches} ${trailing} }
     }`;
-    edits.push({ from, to, text: `{ ${winner} } { ${replay} }` });
+    return `{ ${winner} } { ${replay} }`;
   }
-  return render(openEnd, close);
+  return render(openEnd, close, top, false);
 }

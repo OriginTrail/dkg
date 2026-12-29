@@ -21,11 +21,11 @@ export {
 export {
   prepareSparqlQuery,
   readSparqlQueryBoundaries,
-  variablesInRange,
+  readSelectProjection,
   type PreparedSparqlQuery,
   type SparqlQueryGroupRange,
   type SparqlQueryVariable,
   type SparqlGraphTarget,
 } from './sparql-query.js';
 
-export { boundPreparedSelect, solutionProjectionPlan, type SparqlSolutionModifiers } from './sparql-solution-modifiers.js';
+export { boundPreparedSelect, solutionProjectionPlan, type SolutionSelect, type SparqlSolutionModifiers } from './sparql-solution-modifiers.js';

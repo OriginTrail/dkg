@@ -17,13 +17,24 @@ function solutionModifierAt({ tokens }: ValidPreparedSparql, index: number) {
   if (token.upper === 'ORDER' && next?.kind === 'word' && next.upper === 'BY') return 'ORDER BY';
 }
 
+export interface SolutionSelect {
+  readonly index: number;
+  readonly end: number;
+  readonly start: number;
+  readonly distinct: boolean;
+  readonly wildcard: boolean;
+  readonly parentIndex?: number;
+  readonly children: SolutionSelect[];
+  sliced: boolean;
+  values?: number;
+}
+
 /** One lexical pass assigns each modifier to its own SELECT. Token
  * coordinates stay in the original source, including for nested pages. */
 export function solutionProjectionPlan({ prepared, structure }: PreparedSparqlQuery) {
   const owners = new Map<number, number>();
-  const selects = new Map<number, {
-    end: number; sliced: boolean; start: number; distinct: boolean; wildcard: boolean; values?: number;
-  }>();
+  const selects = new Map<number, SolutionSelect>();
+  const parents: SolutionSelect[] = [];
   let modified = false;
   for (const [index, token] of prepared.tokens.entries()) {
     const depth = structure.braces.depthBefore[index]!;
@@ -36,7 +47,11 @@ export function solutionProjectionPlan({ prepared, structure }: PreparedSparqlQu
         const start = index + (distinct || isSparqlKeyword(prepared.tokens, index + 1, 'REDUCED') ? 2 : 1);
         const first = prepared.tokens[start];
         const wildcard = first?.kind === 'symbol' && first.logicalValue === '*';
-        selects.set(index, { end, sliced: false, start, distinct, wildcard });
+        while (parents.length && parents.at(-1)!.end <= index) parents.pop();
+        const entry: SolutionSelect = { index, end, sliced: false, start, distinct, wildcard, parentIndex: parents.at(-1)?.index, children: [] };
+        parents.at(-1)?.children.push(entry);
+        parents.push(entry);
+        selects.set(index, entry);
       }
     }
     const owner = owners.get(depth);

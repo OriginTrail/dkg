@@ -1,4 +1,4 @@
-import { readSolutionModifiers, type SparqlSolutionModifiers } from './sparql-solution-modifiers.js';
+import { readSolutionModifiers, type SparqlSolutionModifiers, type SolutionSelect } from './sparql-solution-modifiers.js';
 import {
   isSparqlKeyword,
   isSparqlWordPayload,
@@ -166,7 +166,7 @@ export function readSparqlQueryBoundaries(
   } };
 }
 
-export function variablesInRange(
+function variablesInRange(
   prepared: ValidPreparedSparql,
   start: number,
   end: number,
@@ -307,4 +307,24 @@ export function prepareSparqlQuery(prepared: ValidPreparedSparql): PreparedSparq
     graphTargets,
     graphVariables,
   };
+}
+
+/** Read one SELECT's own boundaries and output names, excluding projection inputs. */
+export function readSelectProjection(scope: PreparedSparqlQuery, entry: SolutionSelect) {
+  const { prepared, structure } = scope;
+  const { tokens } = prepared;
+  const { index, start, end, wildcard } = entry;
+  const { where } = readSparqlQueryBoundaries(prepared, structure, {
+    operationTokenIndex: index, endTokenIndex: end,
+  });
+  if (!where) return;
+  const names = wildcard
+    ? variablesInRange(prepared, where.openingTokenIndex, end).map(variable => variable.source)
+    : tokens.slice(start, where.openingTokenIndex).flatMap((t, offset) => {
+      if (t.kind !== 'variable') return [];
+      const i = start + offset;
+      return structure.parentheses.depthBefore[i] === structure.parentheses.depthBefore[index]
+        || isSparqlKeyword(tokens, i - 1, 'AS') ? [t.raw] : [];
+    });
+  return { where, names };
 }
