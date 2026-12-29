@@ -689,7 +689,7 @@ sequenceDiagram
     participant Life as KnowledgeAssetsLifecycle.sol
     participant KAS as DKGKnowledgeAssets.sol
 
-    Note over Maya,KAS: Maya has meeting-notes.md in her Obsidian vault.<br/>This is the GRANULAR path; for the ONE-CALL atomic shortcut see §10.5.5.
+    Note over Maya,KAS: Maya has meeting-notes.md in her Obsidian vault.<br/>This is the GRANULAR path#59; for the ONE-CALL atomic shortcut see §10.5.5.
 
     Note over Maya,KAS: T0 — Create KA + open draft (off-chain, no tx, local only)
     Maya->>UI: import meeting-notes.md
@@ -707,7 +707,7 @@ sequenceDiagram
     Agent->>TS: insert quads into WM partition graph
     Agent-->>UI: 200 { written: 12 }
 
-    Note over Maya,KAS: T2 — Finalize WM draft (off-chain, local only; "git commit")
+    Note over Maya,KAS: T2 — Finalize WM draft (off-chain, local only#59; "git commit")
     Maya->>UI: finalize
     UI->>Agent: POST .../wm/finalize { authorAgentAddress }
     Agent->>TS: compute flat Merkle (root v1),<br/>write seal (entity list, EIP-712 attestation),<br/>WM.currentAssertion = v1
@@ -720,7 +720,7 @@ sequenceDiagram
     UI->>Agent: POST .../swm/share { fromMerkleRoot: v1 }
     Agent->>TS: re-home quads into _shared_memory,<br/>write ShareTransition, SWM.currentAssertion = v1
     Agent-->>UI: 200 { swmPointer: v1,<br/>  ackTracking: { dispatched: true, peersTargeted: N } }<br/>— sync response after local write
-    Note over Agent,Other: 🔊 Async tail: SWM substrate fanout<br/>(swm/substrate-fanout.ts; non-blocking on the UI)
+    Note over Agent,Other: 🔊 Async tail: SWM substrate fanout<br/>(swm/substrate-fanout.ts#59; non-blocking on the UI)
     Agent->>Other: gossip ShareTransition + quads to CG members via libp2p
     Other->>Other: each receiver writes to its own _shared_memory
     Other-->>Agent: SWM ACKs (peer-by-peer, tracked in ack-collector)
@@ -733,12 +733,12 @@ sequenceDiagram
     Agent->>Life: publish(PublishParams{ kaId=packedKaId,<br/>authorAddress, merkleRoot v1, attestation, epochs, ... })
     Life->>Life: _verifyAuthorAttestation(p) + _executePublishCore(p)
     Life->>KAS: createKnowledgeAsset(publisher, author, kaId, merkleRoot v1, ...)
-    KAS->>KAS: require((kaId >> 96) == publisher); _safeMint(author, kaId)
+    KAS->>KAS: require((kaId >> 96) == publisher)#59; _safeMint(author, kaId)
     KAS-->>Life: emit KnowledgeAssetCreated(kaId, author, ...)
     Life-->>Agent: tx receipt, confirmed kaId
     Agent->>TS: VM.currentAssertion = v1, VM.status = "confirmed"
     Agent-->>UI: 200 { kaId, txHash, vmPointer: v1 } — sync response after tx confirms
-    Note over Other,KAS: 🔊 Async tail: cross-node Storage ACK protocol<br/>(chain-event-poller.ts + storage-ack-handler.ts; ACK V2 LU11 envelope)
+    Note over Other,KAS: 🔊 Async tail: cross-node Storage ACK protocol<br/>(chain-event-poller.ts + storage-ack-handler.ts#59; ACK V2 LU11 envelope)
     KAS-->>Other: KnowledgeAssetCreated event<br/>(each receiver observes via its chain-event-poller)
     Other->>Other: fetch assertion content, verify Merkle,<br/>write to local VM
     Other-->>Agent: signed Storage ACK
@@ -866,9 +866,9 @@ sequenceDiagram
         Agent-->>UI: 200 { swmPointer: v4,<br/>  ackTracking: { dispatched: true, peersTargeted: N } }<br/>— sync response after local commit
         Note over Agent,Other: 🔊 Async tail: SWM substrate fanout (no chain involvement)
         Agent->>Other: gossip ShareTransition (v3 → v4) + changed quads<br/>via swm/substrate-fanout.ts
-        Other->>Other: each receiver writes v4 to its own _shared_memory<br/>(receivers run their OWN CCL gate; can reject if their policy differs)
+        Other->>Other: each receiver writes v4 to its own _shared_memory<br/>(receivers run their OWN CCL gate#59; can reject if their policy differs)
         Other-->>Agent: SWM ACKs (peer-by-peer)
-        Note over Agent,Other: ack-collector accrues quorum;<br/>visible later via GET .../swm → { ackCount, peersTargeted, ... }
+        Note over Agent,Other: ack-collector accrues quorum#59;<br/>visible later via GET .../swm → { ackCount, peersTargeted, ... }
     end
     UI-->>Maya: SWM updated (or denied) — chain untouched
 ```

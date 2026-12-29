@@ -250,7 +250,7 @@ sequenceDiagram
     B->>B: Verify epoch signature and membership binding
     B->>B: Derive matching message key and decrypt
     B->>S: Process plaintext WorkspacePublishRequest
-    U->>U: No sender-key state; cannot derive message key
+    U->>U: No sender-key state#59; cannot derive message key
     U--xS: Store nothing
 ```
 
