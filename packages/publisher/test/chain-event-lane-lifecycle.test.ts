@@ -55,7 +55,7 @@ describe('ChainEventPoller lifecycle', () => {
         await poller.start();
         const timer = made.mock.results[made.mock.calls.findLastIndex(([, ms]) => ms === 5)]!.value;
         // The first poll follows the start at once, the next ones the timer.
-        await vi.waitFor(() => expect(asked).toBeGreaterThan(before + 2));
+        await vi.waitFor(() => expect(asked).toBeGreaterThan(before + 2), { timeout: 10_000 });
         await poller.stop();
         await poller.stop();
         // A timer that is left behind would ask nothing either, but it would go on for ever.

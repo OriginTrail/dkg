@@ -231,11 +231,13 @@ describe('a peer that asks for the shared memory of a context graph', () => {
   });
 
   it.each([
-    ...BOTH_WAYS.map(([way, snapshotBudget]) => [way, snapshotBudget, 60, [500, 101, 7], 0] as const),
+    ['kept for its session', undefined, 60, [500, 101, 7], 0] as const,
+    ['read whole for each page', TOO_MANY, 60, [500, 101, 7], 0] as const,
     // On every store more rows than a share may have to be read whole for each page. So the store sorts them.
-    ['a large share, read page by page', TOO_MANY, 240, [1_000, 101], 10] as const,
+    ['a large share, sorted by the store for each page', TOO_MANY, 240, [1_000, 101], 10] as const,
   ])('gets numbers that count as equal, such as 1, 1.0 and 01 (%s)', async (_, snapshotBudget, entities, limits, sortedReads) => {
-    // Sorted by value, none of them has a place of its own.
+    // Sorted by value, none of them has a place of its own. The built-in store gives them in the same order
+    // every time all the same, so it is Blazegraph that shows whether the order separates them.
     const types = ['integer', 'int', 'long', 'short', 'byte', 'nonNegativeInteger', 'positiveInteger', 'unsignedInt', 'unsignedLong'];
     const numbers = [1, 2].flatMap(n => [
       ...types.map(type => `"${n}"^^<${XSD}${type}>`), `"0${n}"^^<${XSD}integer>`, `"${n}.0"^^<${XSD}decimal>`,

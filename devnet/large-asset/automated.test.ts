@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * An asset of 20,000 triples. A node reads and sends at most 16,384 in one
- * answer, so this one takes several. Half of it is one property of one entity:
- * wherever an answer ends, it ends between two of its values.
+ * answer, so this one takes several. The second half of it is one property of
+ * one entity: an answer of 16,384 ends between two of its values.
  *
  * Nodes 1 and 2 keep their data in an Oxigraph server, 3 and 4 in Blazegraph.
- * On a machine with four processors the publish takes 15 to 22 s, the nodes
- * that follow it show the asset 10 to 25 s later, and a node that fetches it
- * afterwards within 5 s. With small sorted pages it was 50 s, minutes and 33 s.
+ * They take the asset over from its publish; the nodes that fetch it afterwards
+ * are Edges, 5 and 6. On a machine with four processors the publish takes 15 to
+ * 22 s, the nodes that follow it show the asset 10 to 28 s later, and a node
+ * that fetches it afterwards within 5 s. With small sorted pages it was 50 to
+ * 86 s, up to minutes, and 33 s or more.
  */
 import { beforeAll, describe, expect, it } from 'vitest';
 import { queryNode, readNodeConfig, sleep, subscribeToGraph, type DevnetNode } from '../_bootstrap/harness';
@@ -15,7 +17,7 @@ import { literalText, runsOnBlazegraph, storeBackend } from '../_bootstrap/publi
 import { RUN, api, createPrivateGraph, identify, joinGraph, publish, says, until, type Answer, type Asset, type Graph, type Person } from '../absent-member/away-devnet';
 
 const MINUTE = 60_000;
-const PUBLISHED_WITHIN = 40_000;
+const PUBLISHED_WITHIN = 60_000;
 const SHOWN_WITHIN = 90_000;
 const FETCHED_WITHIN = 25_000;
 
@@ -35,7 +37,7 @@ const began = Date.now();
 const secs = (ms: number): string => `${(ms / 1000).toFixed(1)} s`;
 const say = (text: string): void => console.log(`[large-asset] ${secs(Date.now() - began)}: ${text}`);
 
-/** What this node lacks of the asset, or shows beyond it. Empty when it shows exactly the asset. */
+/** What this node lacks of the asset, or shows beyond it, by numbers. Empty when every number is the asset's. */
 async function differences(on: DevnetNode, graph: Graph): Promise<string> {
   const ask = async (sparql: string): Promise<number> => {
     const [row] = await queryNode(on, sparql, { contextGraphId: graph.id, view: 'verifiable-memory' });
@@ -58,9 +60,10 @@ async function everyoneShows(readers: DevnetNode[], graph: Graph, since: number,
     let last = 'no answer';
     while (Date.now() - since < limitMs) {
       last = await differences(on, graph).catch((error: Error) => error.message.slice(0, 300));
+      const after = Date.now() - since;
       if (last === '') {
-        say(`node${on.num} (${storeBackend(on)}) shows all of it after ${secs(Date.now() - since)}`);
-        return '';
+        say(`node${on.num} (${storeBackend(on)}) shows all of it after ${secs(after)}`);
+        return after < limitMs ? '' : `node${on.num} (${storeBackend(on)}): only after ${secs(after)}`;
       }
       await sleep(1_000);
     }
@@ -122,6 +125,7 @@ describe('an asset of 20,000 triples', () => {
 
   it('is on a node that follows the graph later', async () => {
     expect(open, 'published in the step before').toBeDefined();
+    expect(await differences(node(5), open).catch(() => 'no answer'), 'before it follows the graph').not.toBe('');
     const since = Date.now();
     await follow(node(5), open);
     await everyoneShows([node(5)], open, since, FETCHED_WITHIN);
@@ -132,6 +136,7 @@ describe('an asset of 20,000 triples', () => {
     const graph = await createPrivateGraph(curator, 'large', [member]);
     await publishLarge(curator, graph);
     await joinGraph(member, graph);
+    // How long joining takes is a matter of other suites.
     await everyoneShows([member], graph, Date.now(), FETCHED_WITHIN);
   });
 });

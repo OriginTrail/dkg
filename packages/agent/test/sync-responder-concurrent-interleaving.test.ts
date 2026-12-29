@@ -144,7 +144,8 @@ function watchBoundedPageQuery(
       // explicit RDF-term cursor predicate used by the new path.
       const usesExactGraphCursor = normalized.includes('STR(?s)') &&
         normalized.includes('?s =') && normalized.includes('FILTER');
-      // Blazegraph skips by number up to the row of the cursor.
+      // Before a release these tests also run with Blazegraph in the store's place.
+      // It skips by number, up to the row of the cursor.
       const skipsToCursor = sparqlEngineOf(store) === 'blazegraph' && expectedOffsets.includes(offset + 1);
       expect(usesExpectedOffset || usesExactGraphCursor || skipsToCursor).toBe(true);
       // A page after a cursor begins with the row of the cursor.

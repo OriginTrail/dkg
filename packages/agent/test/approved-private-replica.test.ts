@@ -2727,12 +2727,15 @@ describe('a change of the member list on an approved private replica', () => {
     const page = (quads: Quad[], fromPeerId: string): Promise<void> => (receiver as unknown as {
       insertSyncedQuadsAndInvalidateListCache(quads: Quad[], options: { fromPeerId: string }): Promise<void>;
     }).insertSyncedQuadsAndInvalidateListCache(quads, { fromPeerId });
-    // The node looks at a changed list itself, too. When two looks overlap, the earlier one gives nothing: ask again.
+    const warn = vi.spyOn(Reflect.get(receiver, 'log') as { warn(ctx: unknown, message: string): void }, 'warn');
+    // The node looks at a changed list itself, too. When two looks overlap, the earlier one gives nothing: ask again,
+    // unless the node has given up a look of its own.
     const listInUse = () => vi.waitFor(async () => {
       const authority = await receiver.reconcileRfc64CatalogAccessAuthorityV1(
         CONTEXT_GRAPH_ID, undefined, { kind: 'finalized-absence' },
       );
-      if (!authority) throw new Error('A later look has overtaken this one');
+      expect(warn.mock.calls.filter(([, message]) => message.includes('was discarded'))).toEqual([]);
+      if (!authority) throw new Error('No list in use yet');
       return {
         version: authority.roster?.version,
         members: authority.roster?.members.map(({ agentAddress }) => agentAddress),
