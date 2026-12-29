@@ -964,38 +964,30 @@ describe('/api/status store reachability check', () => {
     return await response.json() as StatusBody;
   }
 
-  it.each(['empty', 'failed', 'stalled'] as const)('checks a named graph on Blazegraph when a bare ASK works (%s)', async response => {
-    const held = deferred<unknown>();
+  const blazegraph = { backend: 'blazegraph', options: { url: 'http://127.0.0.1:9/bigdata/sparql' } } as const;
+  const namedGraphProbe = 'SELECT ?name WHERE { GRAPH <urn:dkg:store-meta> { <urn:dkg:store-tag> <urn:dkg:storeTaggedFor> ?name } } LIMIT 1';
+
+  it.each(['empty', 'failed'] as const)('checks a named graph on Blazegraph when a bare ASK works (%s)', async response => {
     const queries: string[] = [];
     const { server, baseUrl } = await startStatusServer(async (sparql) => {
       queries.push(sparql);
       if (isAsk(sparql)) return ASK_TRUE;
-      if (response === 'stalled') return held.promise;
       if (response === 'failed') throw new Error('store request failed');
       return { type: 'bindings', bindings: [] };
-    }, { backend: 'blazegraph', options: { url: 'http://127.0.0.1:9/bigdata/sparql' } });
+    }, blazegraph);
     try {
       await fetch(`${baseUrl}/api/status`).then(result => result.json());
       expect(queries).toEqual([]);
-      const startedAt = performance.now();
       const reading = await fetchProbed(baseUrl);
-      const waitedMs = performance.now() - startedAt;
       expect(reading).toMatchObject({
-        storeReachability: { empty: 'reachable', stalled: 'no-answer', failed: 'unreachable' }[response],
+        storeReachability: { empty: 'reachable', failed: 'unreachable' }[response],
         storeQuadsStatus: 'not-requested',
       });
-      if (response === 'stalled') {
-        expect(waitedMs).toBeGreaterThanOrEqual(4_900);
-        expect(waitedMs).toBeLessThan(15_000);
-      }
-      expect(queries).toEqual([
-        'SELECT ?name WHERE { GRAPH <urn:dkg:store-meta> { <urn:dkg:store-tag> <urn:dkg:storeTaggedFor> ?name } } LIMIT 1',
-      ]);
+      expect(queries).toEqual([namedGraphProbe]);
     } finally {
-      held.resolve({ type: 'bindings', bindings: [] });
       await closeServer(server);
     }
-  }, 30_000);
+  });
 
   it.each([
     ['an external SPARQL store', SPARQL_HTTP_STORE],
@@ -1040,16 +1032,28 @@ describe('/api/status store reachability check', () => {
     }
   });
 
-  it('replies no-answer within its five-second bound for a store that never answers', async () => {
-    const { server, baseUrl } = await startStatusServer(() => new Promise<unknown>(() => {}));
+  it.each([
+    ['ordinary SPARQL', SPARQL_HTTP_STORE, 'ASK { ?s ?p ?o }'],
+    ['Blazegraph', blazegraph, namedGraphProbe],
+  ] as const)('replies no-answer within five seconds when %s stalls', async (_label, store, expected) => {
+    const held = deferred<unknown>();
+    const queries: string[] = [];
+    const { server, baseUrl } = await startStatusServer(async sparql => {
+      queries.push(sparql);
+      if (store === blazegraph && isAsk(sparql)) return ASK_TRUE;
+      return held.promise;
+    }, store);
     const startedAt = performance.now();
-
     try {
-      expect((await fetchProbed(baseUrl)).storeReachability).toBe('no-answer');
+      expect(await fetchProbed(baseUrl)).toMatchObject({
+        storeReachability: 'no-answer', storeQuadsStatus: 'not-requested',
+      });
       const waitedMs = performance.now() - startedAt;
       expect(waitedMs).toBeGreaterThanOrEqual(4_900);
       expect(waitedMs).toBeLessThan(15_000);
+      expect(queries).toEqual([expected]);
     } finally {
+      held.resolve(store === blazegraph ? { type: 'bindings', bindings: [] } : ASK_TRUE);
       await closeServer(server);
     }
   }, 30_000);
