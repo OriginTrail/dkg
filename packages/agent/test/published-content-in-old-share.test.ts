@@ -423,24 +423,64 @@ describe('a published asset held only as an old share', () => {
     await expect(reconcile(target)).resolves.toBe('no-swm');
   }, 30_000);
 
-  it.each(['rows', 'response'])('requests recovery on deterministic private snapshot overflow (%s)', async mode => {
+  it('rejects only the extra row of an otherwise verifiable private snapshot', async () => {
     const graph = contextGraphMetaUri(CG);
+    const privateRoot = new Uint8Array(32).fill(11);
+    const priv = `"${ethers.hexlify(privateRoot)}"`;
+    const capacity = 2 * EXACT_GRAPH_EXPORT_MAX_ROWS;
+    const rows = Array.from({ length: capacity - 3 }, (_, i) =>
+      ({ ...ROWS[0]!, object: `"v${i}"` }));
+    chain.root = computeFlatKCRootV10(rows, [privateRoot]);
+    const paired = ROWS[1]!.subject;
+    const stored = `"${ethers.hexlify(chain.root)}"`;
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'rootEntity', object: paired, graph },
+      { subject: UAL, predicate: DKG + 'privateMerkleRoot', object: priv, graph },
+    ]);
+    const bindings: Record<string, string>[] = [
+      ...rows.map(q => ({ root: q.subject, p: q.predicate, o: q.object })),
+      { root: paired }, { paired, priv }, { stored },
+    ];
+    const query = store.query.bind(store);
+    let responseTooLarge = false;
+    const limits: number[] = [];
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
+      if (opts?.source !== 'agent.finalization.legacyPrivateMembers') return query(sparql, opts);
+      limits.push(Number(/LIMIT (\d+)\s*$/.exec(sparql)?.[1]));
+      if (responseTooLarge) throw new StoreResponseTooLargeError(1024, 1025);
+      return { type: 'bindings', bindings };
+    });
+    const target = handler();
+    expect(bindings).toHaveLength(capacity);
+    await expectLegacyCopy(target);
+    // A UAL-level copy of the token commitment contributes no new data.
+    bindings.push({ priv });
+    await expectMissing(target);
+    bindings.pop();
+    responseTooLarge = true;
+    await expectMissing(target);
+    expect(limits).toEqual(Array(6).fill(capacity + 1));
+  }, 60_000);
+
+  it('defers conflicting local anchors to the supplied chain root', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const privateRoot = new Uint8Array(32).fill(31);
+    chain.root = computeFlatKCRootV10([], [privateRoot]);
+    const other = computeFlatKCRootV10([ROWS[0]!], [privateRoot]);
     await store.insert([
       { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
       { subject: UAL, predicate: DKG + 'rootEntity', object: ROWS[0]!.subject, graph },
-      { subject: UAL, predicate: DKG + 'privateMerkleRoot', object: `"${'ab'.repeat(32)}"`, graph },
+      { subject: UAL, predicate: DKG + 'privateMerkleRoot', object: `"${ethers.hexlify(privateRoot)}"`, graph },
+      { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(other)}"`, graph },
+      { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(chain.root)}"`,
+        graph: contextGraphMetaUri(CG, ON_CHAIN_CG.toString()) },
     ]);
-    const query = store.query.bind(store);
-    const overflow = vi.fn();
-    vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
-      if (opts?.source !== 'agent.finalization.legacyPrivateMembers') return query(sparql, opts);
-      const limit = Number(/LIMIT (\d+)\s*$/.exec(sparql)?.[1]);
-      overflow(limit);
-      if (mode === 'response') throw new StoreResponseTooLargeError(1024, 1025);
-      return { type: 'bindings', bindings: Array.from({ length: limit }, () => ({ root: ROWS[0]!.subject })) };
-    });
-    await expectMissing(handler());
-    expect(overflow.mock.calls).toEqual([[2 * EXACT_GRAPH_EXPORT_MAX_ROWS + 1], [2 * EXACT_GRAPH_EXPORT_MAX_ROWS + 1]]);
+    const target = handler();
+    await expect(classify(target)).resolves.toEqual({ kind: 'present' });
+    await expect(reconcile(target)).resolves.toBe('already-confirmed');
+    chain.root = other;
+    await expect(reconcile(target)).resolves.toBe('no-swm');
   });
 
   it('retries a private snapshot without a local anchor and settles only against the chain', async () => {

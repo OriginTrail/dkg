@@ -190,13 +190,17 @@ function verifyPrivateMembers(rows: readonly Record<string, string>[], expected?
     } else if (row.child && row.p && row.o) {
       quads.push({ subject: row.child, predicate: row.p, object: row.o, graph: '' });
     } else if (row.priv || row.stored) {
+      // Partition and label metadata can carry different local versions.
+      // With a chain root, neither recorded version is authoritative.
+      if (expected && row.stored) continue;
       const hex = stripLiteral(row.priv ?? row.stored!).replace(/^0x/i, '').toLowerCase();
-      if (!/^[a-f0-9]{64}$/.test(hex)) return false;
+      if (!/^[a-f0-9]{64}$/.test(hex)) return row.priv ? false : undefined;
       (row.priv ? privateRoots : anchors).add('0x' + hex);
       if (row.paired) paired.add(row.paired);
     } else return;
   }
-  if (!members.size || !privateRoots.size || anchors.size > 1) return false;
+  if (!members.size || !privateRoots.size) return false;
+  if (!expected && anchors.size !== 1) return;
   for (const subject of members) {
     if (!published.has(subject) && members.size > 1 && !paired.has(subject)) return false;
   }
