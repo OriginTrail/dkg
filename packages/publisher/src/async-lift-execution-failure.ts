@@ -88,6 +88,11 @@ function isPcaFundingReadUnavailable(error: unknown): boolean {
   return codeWithoutTransaction(error) === PCA_FUNDING_UNKNOWN_CODE;
 }
 
+/** The codes of refusals before the publish that stay the same until a user changes something. */
+const isEndedUntilUserActs = (code: unknown): boolean => code === 'CONTEXT_GRAPH_NAME_TAKEN'
+  || code === 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS' || code === 'CONTEXT_GRAPH_NODE_LIST_INCOMPLETE';
+const JOB_ENDED = 'This job has ended. When the reason is gone, queue the publish again.';
+
 const NUMBER_TAKEN = 'Another transaction of the same wallet took the number (nonce) that a transaction for this job was about to use. '
   + 'Nothing was published for this job. The node tries it again by itself until its tries are spent.';
 
@@ -175,9 +180,9 @@ function classifyKnowledgeAssetVmPublishPreconditionCode(error: unknown): LiftJo
   // for example the members of the graph or a wrong number on the node. So the job ends, and its
   // message says to queue the publish again after that. A handler that doesn't register before the
   // publish can meet a name with several numbers itself.
-  if (structuredCode === 'CONTEXT_GRAPH_NAME_TAKEN' || structuredCode === 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS') {
-    return 'authority_forbidden';
-  }
+  // Members of a private graph without a node on its list of node ids are refused the same way,
+  // while the keys for the publish are prepared: only the graph's owner can add their nodes.
+  if (isEndedUntilUserActs(structuredCode)) return 'authority_forbidden';
   // The agent marks what the registration before the publish failed with while its result is open.
   if (isRegistrationOutcomeOpen(error)) return 'workspace_unavailable';
   if (structuredCode === 'PUBLISH_INTENT_STALE' || structuredCode === 'PUBLISH_SHARE_EXPIRED') return 'publish_intent_stale';
@@ -322,7 +327,6 @@ export function decideExecutionFailure(input: ExecutionFailureInput): LiftJobFai
     const { cause } = classified;
     // Never serialize the cause: store responses and content guards can embed private payloads.
     const errorCode = readPublishErrorFacts(error).code;
-    const nameTaken = errorCode === 'CONTEXT_GRAPH_NAME_TAKEN' || errorCode === 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS';
     const diagnosticMessage = code === 'validation_unknown' ? 'Publication validation failed for an unknown reason'
       : cause === 'store_read_transport' ? 'Publication validation dependency read was interrupted'
       : cause === 'content' ? 'Publication payload failed deterministic validation'
@@ -334,7 +338,9 @@ export function decideExecutionFailure(input: ExecutionFailureInput): LiftJobFai
         + 'Share the asset again, then queue the publish again.'
       : staged ? `Publication validation failed (${code})`
       : code === 'workspace_unavailable' && isRefusedForTakenNonce(error) ? NUMBER_TAKEN
-      : nameTaken ? `${message} This job has ended. When the reason is gone, queue the publish again.` : message;
+      // A stored message has a limited length, and this one can name many members: what became of the job goes first.
+      : errorCode === 'CONTEXT_GRAPH_NODE_LIST_INCOMPLETE' ? `${JOB_ENDED} ${message}`
+      : isEndedUntilUserActs(errorCode) ? `${message} ${JOB_ENDED}` : message;
     return prepareLiftJobFailure({
       failedFromState: origin, code, message: diagnosticMessage, errorPayloadRef,
       validationDiagnostic: { ...(staged ? { stage: staged.stage } : {}), cause },
