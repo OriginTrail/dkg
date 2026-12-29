@@ -34,6 +34,9 @@ function requestedExchanges(f: ReturnType<typeof fixture>) {
   }));
 }
 
+/** What ends the stream's session when the time for the exchange is over. */
+const outOfTime = () => new DOMException('Fixture time is up', 'TimeoutError');
+
 function requesterLogs(f: ReturnType<typeof fixture>, kind: 'failure' | 'retry' | 'refusal') {
   return f.host.log.info.mock.calls.map(([, message]: [unknown, string]) => message)
     .filter((message: string) => message.startsWith(`Exact batch requester ${kind} `));
@@ -312,14 +315,15 @@ describe('experimental exact batch same-peer stream retry', () => {
     });
 
     it.each([
-      ['a read that rejects', 'read-rejects'],
-      ['a refusal', 'busy'],
-    ] as const)('is not opened again when a cancellation is what broke it, with %s', async (_name, ending) => {
+      ['a cancellation', 'a read that rejects', 'read-rejects', () => new Error('Fixture cancellation')],
+      ['a cancellation', 'a refusal', 'busy', () => new Error('Fixture cancellation')],
+      ['the end of its time', 'a read that rejects', 'read-rejects', outOfTime],
+    ] as const)('is not opened again when %s is what broke it, with %s', async (_what, _name, ending, reason) => {
       const f = fixture(2);
       scriptExchanges(f, [
-        // The owner cancelled the exchange, and this is the first thing that
-        // the reader sees of it: nothing else has noticed yet.
-        { items: [], ending, atBreak: () => f.controller.abort(new Error('Fixture cancellation')) },
+        // The exchange was ended here, and this is the first thing that the
+        // reader sees of it: nothing else has noticed yet.
+        { items: [], ending, atBreak: () => f.controller.abort(reason()) },
         { items: [0, 1], ending: 'complete' },
       ]);
       const outcome = await f.run(f.selection, 'stream-required');
@@ -463,7 +467,7 @@ describe('experimental exact batch same-peer stream retry', () => {
       const f = fixture(3);
       const held = holdStoring(f, 1);
       scriptExchanges(f, [{ items: [0, 1], ending: 'busy', afterAcks: 1, atBreak: () => {
-        setTimeout(() => { f.controller.abort(new Error('Fixture time is up')); held.release(); }, 20);
+        setTimeout(() => { f.controller.abort(outOfTime()); held.release(); }, 20);
       } }]);
       expect(await f.run(f.selection, 'stream-required', { maxBusyRetries: 0 })).toMatchObject({
         committedExactAssetUals: f.selection.assetUals.slice(0, 1), exactStreamOutcome: 'responder-busy' });
@@ -477,7 +481,7 @@ describe('experimental exact batch same-peer stream retry', () => {
       const time = new AbortController();
       scriptExchanges(f, [
         { items: [0, 1], ending: 'read-rejects', afterAcks: 1, signal: time.signal, atBreak: () => {
-          setTimeout(() => { time.abort(new Error('Fixture time is up')); held.release(); }, 20);
+          setTimeout(() => { time.abort(outOfTime()); held.release(); }, 20);
         } },
         { items: [1, 2], ending: 'complete' },
       ]);
@@ -501,6 +505,23 @@ describe('experimental exact batch same-peer stream retry', () => {
         committedExactAssetUals: f.selection.assetUals.slice(0, 1) });
       expect(await storedRows(f.store, f.items[1]!.graph)).toBe(0);
       expect(requesterLogs(f, 'failure')).toEqual([expect.stringMatching(/ committedAssets=1 origin=cancelled /)]);
+      expect(requesterLogs(f, 'refusal')).toEqual([]);
+    });
+
+    it('is not asked for again after a broken stream when the node stops meanwhile', async () => {
+      const f = fixture(3);
+      const held = holdStoring(f, 1);
+      scriptExchanges(f, [
+        // Only the stream's session hears of it, not the one who asked for the assets.
+        { items: [0, 1], ending: 'read-rejects', afterAcks: 1, atBreak: () => {
+          setTimeout(() => { f.controller.abort(new Error('Fixture stop')); held.release(); }, 20);
+        } },
+        { items: [1, 2], ending: 'complete' },
+      ]);
+      expect(await f.run(f.selection, 'stream-required')).toMatchObject({ exactFetchDisposition: 'incomplete',
+        committedExactAssetUals: f.selection.assetUals.slice(0, 1) });
+      expect(exchangeExperimentalExactBatch).toHaveBeenCalledOnce();
+      expect(f.host.ensurePeerConnected).not.toHaveBeenCalled();
     });
   });
 
