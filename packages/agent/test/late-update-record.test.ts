@@ -592,8 +592,10 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
     });
 
     it.each([
-      ['a moment', 0], ['a quarter of an hour', 16],
-    ])('lets the version of another node be recorded once it has failed or is no longer waited for, without another sync: that came %s after it', async (_when, minutes) => {
+      ['at once, when that came a quarter of an hour after it', 16, 'fails'],
+      ['once it has failed, when that came a moment after it', 0, 'fails'],
+      ['once it is no longer waited for, when that came a moment after it', 0, 'stays open'],
+    ])('lets the version of another node be recorded %s, without another sync', async (_when, minutes, then) => {
       const { first: { kaUal, reservedKaId }, first, ...node } = await timedOutDirectUpdate();
       const { agent } = node;
       await agent.assertion.pullFrom(contextGraphId, name, 'vm', { onConflict: 'replace' });
@@ -605,17 +607,20 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
       await holdFromElsewhere(kaUal, reservedKaId!, 2, merkleRoot);
       agent.onVersionConfirmed({ contextGraphId, ual: kaUal, merkleRoot: ethers.hexlify(merkleRoot) });
       await agent['workLifetime'].drain();
-      await settleUnconfirmedPublishes(agent);
       const elsewhere = ethers.hexlify(merkleRoot).slice(2);
       // For a quarter of an hour the update can still be mined, and new content waits for it. After that nothing does.
-      expect(await node.history()).toMatchObject({ state: 'created', vmCurrentAssertion: minutes === 0 ? bare(first) : elsewhere });
+      const until = { state: 'created', vmCurrentAssertion: minutes === 0 ? bare(first) : elsewhere };
+      expect(await node.history()).toMatchObject(until);
+      await settleUnconfirmedPublishes(agent);
+      expect(await node.history()).toMatchObject(until);
       expect(await records()).toHaveLength(1);
 
-      chain.answers.set(hashOf(1), { status: 'reverted' });
+      if (then === 'fails') chain.answers.set(hashOf(1), { status: 'reverted' });
+      else later(16 * MINUTE);
       await settleUnconfirmedPublishes(agent);
       expect(await node.history()).toMatchObject({ state: 'created', memoryLayer: 'WM', vmCurrentAssertion: elsewhere });
       expect(JSON.stringify(await agent.assertion.query(contextGraphId, name))).toContain('of the draft');
-      expect(await records()).toEqual([]);
+      expect(await records()).toHaveLength(then === 'fails' ? 0 : 1);
     });
 
     it('is not sent again by a repeat: that waits, then gets its result, also once more after the timer recorded it', async () => {
