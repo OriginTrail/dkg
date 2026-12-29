@@ -491,7 +491,9 @@ export class OnDemandAgentsPhonebookFetcher {
           const result = await this.#syncAgentsFrom(peerId, budget.signal, startedAt);
           if (result === 'deferred') {
             // The peer was never asked: this node's own sync slots stayed busy.
-            // No answer, so no cooldown; the re-check below asks again.
+            // No answer, so no cooldown; the re-check below asks again. The peer
+            // keeps its turn.
+            this.#turns.delete(peerId);
             attemptedPeers -= 1;
             deferredLocally = true;
             peerSummaries.push(`${shortPeerId(peerId)}:${role}:deferred`);

@@ -1389,6 +1389,22 @@ describe('OnDemandAgentsPhonebookFetcher.ensureWallets (#2849)', () => {
       expect(h.syncCalls.map((call) => call.peerId)).toEqual([...good, ...slow, 'Core1']);
     });
 
+    it('keeps the turn of a Core that was not asked because the sync slots of this node were busy', async () => {
+      let busy = false;
+      const h = createHarness({
+        peers: CORES, localDeferralRetryMs: 1, localDeferralMaxRetries: 0, noPeerMaxRetries: 0,
+        sync: async () => (busy ? { fetchedTriples: 0, insertedTriples: 0, complete: false, deferred: true } : complete(75_141)),
+      });
+      const D = CORES[3]!.peerId;
+      await h.fetcher.ensureWallets([MEMBER]);
+      h.advance(AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS);
+      busy = true;
+      await h.fetcher.ensureWallets([MEMBER]);
+      busy = false;
+      await h.fetcher.ensureWallets([MEMBER]);
+      expect(h.syncCalls.map((call) => call.peerId)).toEqual([CORE_A, CORE_B, CORE_C, D, D]);
+    });
+
     it('gives a new key its three Cores next to one that stays missing, and starts anew once a key was found', async () => {
       const h = withCores({});
       await h.fetcher.ensureWallets([MEMBER]);
