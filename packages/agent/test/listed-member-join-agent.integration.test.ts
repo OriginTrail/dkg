@@ -179,7 +179,9 @@ describe('the agent\'s side of a listed member\'s join', () => {
     const graph = by === 'its name' ? `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign` : `0x${'AB'.repeat(32)}`;
     const generation = `0x${'a'.repeat(64)}`;
     const digest = createHash('sha256').update(`${graph}\u0000${address.toLowerCase()}`).digest('hex');
-    const store = Reflect.get(agent, 'store') as { insert(quads: unknown[]): Promise<void> };
+    const store = Reflect.get(agent, 'store') as {
+      insert(quads: unknown[]): Promise<void>; query(...args: unknown[]): Promise<{ bindings?: unknown[] }>;
+    };
     const name = 'urn:dkg:local:requester-join-state';
     await store.insert([['status', status], ['generation', generation], ['curator-peer-id', 'curator']].map(
       ([predicate, value]) => ({ graph: name, subject: `${name}:${digest}`, predicate: `${name}:${predicate}`, object: `"${value}"` }),
@@ -196,6 +198,13 @@ describe('the agent\'s side of a listed member\'s join', () => {
       expect(await agent.decideRequesterJoinRequest(graph, address, generation, 'approved', 'curator'))
         .toMatchObject({ kind: 'approved', subscription: { syncMode: 'always-on' } });
       expect(await storedJoinState(agent, graph, address)).toMatchObject({ status: 'approved' });
+      const query = store.query.bind(store);
+      const reversed = vi.spyOn(store, 'query').mockImplementation(async (...args) => {
+        const found = await query(...args);
+        return { ...found, bindings: found.bindings?.toReversed() };
+      });
+      expect(await storedJoinState(agent, graph, address), 'whichever row the store names first').toMatchObject({ status: 'approved' });
+      reversed.mockRestore();
     }
     await agent.clearRequesterJoinRequestState(graph, address);
     expect(await storedJoinState(agent, graph, address)).toBeNull();
