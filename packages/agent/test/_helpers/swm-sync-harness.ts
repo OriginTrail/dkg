@@ -46,6 +46,8 @@ interface SwmSyncHarnessBaseOptions {
   /** Runs after the real per-KA lock releases, before the final bulk append. */
   readonly afterKaWriteLock?: () => Promise<void>;
   readonly onReplaceGraph?: (graphUri: string, quads: readonly Quad[]) => void;
+  /** Whether this node publishes what it stores of an asset. */
+  readonly isPublishOpen?: (contextGraphId: string, kaUal: string) => Promise<boolean>;
 }
 
 type SwmSyncHarnessSource =
@@ -70,6 +72,7 @@ export function makeSwmSyncHarness(options: SwmSyncHarnessOptions) {
       writeLocks: new Map<string, Promise<void>>(),
       invalidateListContextGraphsCache: () => {},
     });
+  if (materializer && options.isPublishOpen) materializer.isPublishOpen = options.isPublishOpen;
   const onReplaceGraph = options.onReplaceGraph;
   if (materializer && onReplaceGraph) {
     const replaceGraph = materializer.replaceGraph.bind(materializer);

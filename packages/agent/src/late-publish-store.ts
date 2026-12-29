@@ -46,8 +46,11 @@ export function keepTransactionInMemory(store: object, record: UnconfirmedPublis
   inMemory.set(store, records.set(record.txHash.toLowerCase(), record));
 }
 
+/** The store has it by now. */
+export const dropFromMemory = (store: object, txHash: string): void => { inMemory.get(store)?.delete(txHash.toLowerCase()); };
+
 export async function forgetTransaction(store: Store, txHash: string): Promise<void> {
-  inMemory.get(store)?.delete(txHash.toLowerCase());
+  dropFromMemory(store, txHash);
   await deleteByPatternWithoutCount(store, { graph: GRAPH, subject: subjectOf(txHash) });
 }
 

@@ -34,7 +34,7 @@ import type { DKGAgent } from './dkg-agent.js';
 import { WALLET_ID_WITHOUT_JOB, clearSharedCopyAfterConfirmedUpdate } from './queued-publish-finalization.js';
 import { isSameCall, materializeDirectUpdate, signerOf, type DirectUpdateRequest } from './late-direct-update.js';
 import { isChainRecorded, recordFromChain, type ChainRecordedRequest } from './late-chain-recorded-publish.js';
-import { bareRoot, forgetTransaction, hasUnconfirmedPublish, keepTransaction, keepTransactionInMemory, readRecords, type UnconfirmedPublish } from './late-publish-store.js';
+import { bareRoot, dropFromMemory, forgetTransaction, hasUnconfirmedPublish, keepTransaction, keepTransactionInMemory, readRecords, type UnconfirmedPublish } from './late-publish-store.js';
 import type { FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { succeedsWithin } from './internal/succeeds-within.js';
 
@@ -266,21 +266,24 @@ export async function publishKeepingTransactions<T>(
     const entry = { txHash, written: first };
     signed.push(entry);
     if (await succeedsWithin(first, KEEP_WAIT_MS)) return;
+    const keepInMemory = (request: UnconfirmedPublish['request']) => {
+      keepTransactionInMemory(agent.store, { txHash, signedAtMs, request });
+      runtimeOf(agent).storeIsEmpty = false;
+    };
     // The send goes on now; a write that failed is tried once more beside it.
+    if (!input.direct) keepInMemory(chainRecorded());
     const again = first
       .catch(async () => { await delay(KEEP_RETRY_DELAY_MS); await write(txHash, signedAtMs); })
+      .then(() => dropFromMemory(agent.store, txHash))
       .catch(async (error: unknown) => {
         const known = await intent;
         const isSent = known && bareRoot(known.sealMerkleRoot) === bareRoot(ethers.hexlify(merkleRoot));
-        const request = isSent ? known : input.direct ? undefined : chainRecorded();
-        if (request) {
-          keepTransactionInMemory(agent.store, { txHash, signedAtMs, request });
-          runtimeOf(agent).storeIsEmpty = false;
-        }
+        if (isSent) keepInMemory(known);
+        const isKept = isSent || !input.direct;
         agent['log'].warn(
           opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-          `Publish transaction ${txHash} of "${name}" is ${request ? 'kept in memory only' : 'not kept'}; if it is mined after this publish `
-            + `stops waiting${request ? ' and this node has restarted' : ''}, the asset is not recorded as published: ${errorText(error)}`,
+          `Publish transaction ${txHash} of "${name}" is ${isKept ? 'kept in memory only' : 'not kept'}; if it is mined after this publish `
+            + `stops waiting${isKept ? ' and this node has restarted' : ''}, the asset is not recorded as published: ${errorText(error)}`,
         );
       });
     entry.written = again;

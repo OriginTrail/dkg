@@ -183,6 +183,7 @@ export default defineConfig({
       "test/late-update-record.test.ts",
       "test/share-during-publish.test.ts",
       "test/share-beside-open-publish.test.ts",
+      "test/sync-beside-open-publish.test.ts",
       "test/share-access-settings.test.ts",
       "test/publish-foreign-author-resolution.test.ts",
       "test/catalog-share-author-seal.test.ts",

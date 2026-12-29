@@ -250,6 +250,24 @@ describe('a share of a version that this node publishes', () => {
       await expectBRecorded(node);
     });
 
+    it('waits for the transaction when only the seal says which asset the job is for', async () => {
+      const { node } = await sentJob();
+      const lifecycle = await quadsOf(META, assertionLifecycleUri(contextGraphId, wallet.address, name));
+      await store.delete(lifecycle.filter(({ predicate }) => predicate.endsWith('/reservedUal')));
+      await expectCWaits(node);
+    });
+
+    it('sends nothing for B when C has taken its place after the content was read', async () => {
+      const node = await nodeWithB();
+      const request = await node.agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name);
+      const quads = await quadsOf(knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.SharedWorkingMemory, createGraphKnowledgeAssetScope(node.sealed.kaUal, 1)));
+      await expectCTaken(node);
+
+      await expect(node.agent.publishQueuedKnowledgeAssetVmPublish(request, { contextGraphId, quads } as never))
+        .rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE', message: expect.stringContaining('later share') });
+      expect(node.agent.publishFromSharedMemory).not.toHaveBeenCalled();
+    });
+
     it('waits for at most 15 minutes, since a dropped transaction can stay open there for good', async () => {
       const { node } = await sentJob();
       const start = Date.now();
@@ -257,6 +275,130 @@ describe('a share of a version that this node publishes', () => {
       await expectCWaits(node);
       now.mockImplementation(() => start + 16 * MINUTE);
       await expectCTaken(node);
+    });
+  });
+
+  it('is written first when it was checked before the publish started, and then B is not published', async () => {
+    const node = await nodeWithB();
+    let isChecked = () => {};
+    const checked = new Promise<void>((resolve) => { isChecked = resolve; });
+    let write = () => {};
+    const mayBeWritten = new Promise<void>((resolve) => { write = resolve; });
+    vi.spyOn(node.agent, 'isAnyPublishOpen').mockImplementationOnce(async () => { isChecked(); await mayBeWritten; return false; });
+    const arriving = cArrives(node);
+    await checked;
+
+    const publishing = expect(node.publish()).rejects.toThrow();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    write();
+
+    expect(await arriving).toMatchObject(TAKEN);
+    await publishing;
+    expect(node.agent.publishFromSharedMemory).not.toHaveBeenCalled();
+    expect(await shared(node)).toBe('"C"');
+  });
+
+  it('takes its place once no endpoint has known the transaction for 15 minutes', async () => {
+    const node = await nodeWithB();
+    await timesOut(node.publish());
+    const start = Date.now();
+    const now = vi.spyOn(Date, 'now').mockImplementation(() => start + 14 * MINUTE);
+    chain.answer = { status: 'not-found' };
+    await settleUnconfirmedPublishes(node.agent);
+    await expectCWaits(node);
+
+    now.mockImplementation(() => start + 16 * MINUTE);
+    await expectCWaits(node);
+    // One that the chain still knows is awaited, whatever the last answer was.
+    await settleUnconfirmedPublishes(node.agent);
+    chain.answer = { status: 'pending-mempool' };
+    await settleUnconfirmedPublishes(node.agent);
+    await expectCWaits(node);
+    chain.answer = { status: 'not-found' };
+    await settleUnconfirmedPublishes(node.agent);
+
+    await expectCTaken(node);
+  });
+
+  it('gets an answer that says what it waits for', async () => {
+    const node = await nodeWithB();
+    await timesOut(node.publish());
+    expect(await cArrives(node)).toMatchObject({ reason: expect.stringMatching(/may apply once that is settled/) });
+  });
+
+  describe('at a curator that publishes the asset of a member', () => {
+    /** Of a member's share a curator keeps only these rows of its record. */
+    async function curatorWithB() {
+      const node = await nodeWithB();
+      const lifecycle = await quadsOf(META, assertionLifecycleUri(contextGraphId, wallet.address, name));
+      await store.delete(lifecycle.filter(({ predicate }) => !/\/(swmShareComplete|kaId|assertionName)$/.test(predicate)));
+      return node;
+    }
+    /** The same node after a restart: nothing but the store is left. */
+    async function restarted(node: Node): Promise<Node> {
+      return { ...node, agent: Object.assign(Object.create(Object.getPrototypeOf(node.agent)), node.agent, {
+        sharedMemoryHandler: undefined, writeLocks: new Map() }) as DKGAgent };
+    }
+
+    it('waits after the publish has ended without a result, also over a restart, until B is recorded from the chain', async () => {
+      const node = await curatorWithB();
+      await timesOut(node.publish());
+      await expectCWaits(node);
+      const again = await restarted(node);
+      await expectCWaits(again);
+
+      chain.mine(node.sealed);
+      await settleUnconfirmedPublishes(again.agent);
+
+      await expectBRecorded(again);
+      expect(await quadsOf(RECORDS)).toEqual([]);
+      expect(await cArrives(again, { version: '2' })).toMatchObject(TAKEN);
+    });
+
+    it('takes its place after a restart once the chain has refused the transaction', async () => {
+      const node = await curatorWithB();
+      await timesOut(node.publish());
+      const again = await restarted(node);
+      await expectCWaits(again);
+
+      chain.answer = { status: 'reverted' };
+      await settleUnconfirmedPublishes(again.agent);
+
+      await expectCTaken(again);
+    });
+
+    it('sends no second transaction when the publish is asked for again', async () => {
+      const node = await curatorWithB();
+      await timesOut(node.publish());
+      await timesOut(node.publish());
+      expect(node.agent.publishFromSharedMemory).toHaveBeenCalledOnce();
+
+      chain.mine(node.sealed);
+      expect(await node.publish()).toMatchObject({ status: 'confirmed', onChainResult: { txHash } });
+
+      expect(node.agent.publishFromSharedMemory).toHaveBeenCalledOnce();
+      await expectBRecorded(node);
+    });
+
+    it('waits when the store did not take the record of the transaction', async () => {
+      const node = await curatorWithB();
+      const insert = store.insert.bind(store);
+      vi.spyOn(store, 'insert').mockImplementation(async (quads, options) => {
+        if (quads.some(({ graph }) => graph === RECORDS)) throw new Error('not written');
+        return insert(quads, options);
+      });
+      vi.spyOn(node.agent['log'], 'warn');
+      await timesOut(node.publish());
+      await expectCWaits(node);
+      // It is tried once more after a second, and that fails as well.
+      await vi.waitFor(() => expect(node.agent['log'].warn).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('kept in memory only')), { timeout: 5_000 });
+      await expectCWaits(node);
+      expect(await quadsOf(RECORDS)).toEqual([]);
+
+      chain.mine(node.sealed);
+      await settleUnconfirmedPublishes(node.agent);
+      await expectBRecorded(node);
+      expect(await cArrives(node, { version: '2' })).toMatchObject(TAKEN);
     });
   });
 

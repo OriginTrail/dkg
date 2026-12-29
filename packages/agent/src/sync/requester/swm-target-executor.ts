@@ -62,7 +62,7 @@ export interface SwmTargetExecutorPortsV1 {
   readonly store: TripleStore;
   readonly writeLocks: Map<string, Promise<void>>;
   /** Whether a publish of the asset runs on this node, or has sent a transaction whose result is not known. */
-  readonly isPublishOpen?: SharedMemorySnapshotMaterializer['isPublishOpen'];
+  readonly isPublishOpen: NonNullable<SharedMemorySnapshotMaterializer['isPublishOpen']>;
   readonly listSubGraphs: (
     contextGraphId: string,
   ) => Promise<Array<{ name: string; uri?: string }>>;
