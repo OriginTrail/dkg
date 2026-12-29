@@ -14,25 +14,24 @@ export const SCHEMA_NAME = 'http://schema.org/name';
 
 export const noopLog = (_ctx: OperationContext, _msg: string) => {};
 
+type SyncHandler = (data: Uint8Array, peerId: string, options?: { signal?: AbortSignal }) => Promise<Uint8Array>;
+
 export interface CapturedSyncHandler {
-  register: (
-    proto: string,
-    handler: (data: Uint8Array, peerId: string) => Promise<Uint8Array>,
-  ) => void;
-  invoke: (envelope: SyncRequestEnvelope, remotePeerId?: string) => Promise<string>;
+  register: (proto: string, handler: SyncHandler) => void;
+  invoke: (envelope: SyncRequestEnvelope, remotePeerId?: string, options?: { signal?: AbortSignal }) => Promise<string>;
   invokeBytes: (request: Uint8Array, remotePeerId?: string) => Promise<string>;
 }
 
 export function captureSyncHandler(): CapturedSyncHandler {
-  let captured: ((data: Uint8Array, peerId: string) => Promise<Uint8Array>) | null = null;
+  let captured: SyncHandler | null = null;
   return {
     register: (_proto, handler) => {
       captured = handler;
     },
-    invoke: async (envelope, remotePeerId = TEST_REMOTE_PEER) => {
+    invoke: async (envelope, remotePeerId = TEST_REMOTE_PEER, options) => {
       if (!captured) throw new Error('handler not registered');
       const bytes = new TextEncoder().encode(JSON.stringify(envelope));
-      const out = await captured(bytes, remotePeerId);
+      const out = await captured(bytes, remotePeerId, options);
       return new TextDecoder().decode(out);
     },
     invokeBytes: async (request, remotePeerId = TEST_REMOTE_PEER) => {

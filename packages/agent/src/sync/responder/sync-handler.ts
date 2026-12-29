@@ -815,7 +815,7 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
             contextGraphId,
             cutoffIso: cutoff,
             offset,
-            limit: pageFraming.limit,
+            limit: pageFraming.limit, maxPageBytes: usesByteBudgetPage ? pageFraming.maxPageBytes : undefined,
             signal,
             rowListMemo: session ? swmRowsMemo : undefined,
             rowListCacheKey: session?.rowListCacheKey,
