@@ -779,6 +779,31 @@ describe('an own asset that another node publishes', () => {
       await node.agent.workLifetime.drain();
       expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: root(first) });
     });
+
+    it('is left to a publish of this node also when that begins after the answer, while this waits for its turn', async () => {
+      const { node, first } = await shared();
+      const before = await node.record();
+      const { writeLocks } = node.agent;
+      let release!: () => void;
+      let held!: Promise<void>;
+      let gate: Promise<void> | undefined;
+      const looked = lookAnd(node, first, async () => {
+        held = withKeyedLocks(writeLocks, [key], () => new Promise<void>(resolve => { release = resolve; }));
+        gate = writeLocks.get(key);
+      });
+      // It has the answer, and is next in line for the lock.
+      await vi.waitFor(() => { expect(gate).toBeDefined(); expect(writeLocks.get(key)).not.toBe(gate); });
+
+      await whileOwnPublishRuns(node.agent, key, async () => {
+        release();
+        await held;
+        expect(await looked).toBe(1);
+        expect(await node.record()).toEqual(before);
+      });
+
+      await node.agent.workLifetime.drain();
+      expect(await node.history()).toMatchObject({ state: 'published' });
+    });
   });
 
   it('is recorded with the next sync when the store fails', async () => {

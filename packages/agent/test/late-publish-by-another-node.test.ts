@@ -264,6 +264,29 @@ describe('a version that another node publishes while this node waits for its ow
       expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: ethers.hexlify(sealed.merkleRoot).slice(2) });
     });
 
+    it.each([[txHash, replacedBy], [replacedBy, txHash]])('is not recorded by a sync when one of its two transactions is mined: %s, not %s', async (mined, unknown) => {
+      const { sealed, ...node } = await timedOutPublish();
+      later(3 * MINUTE);
+      node.send.mockImplementationOnce(async (...[, , options]) => {
+        await options!.onPhase?.(`chain:txsigned:tx-${replacedBy}`, 'start');
+        throw createRpcTimeoutError(`tx ${replacedBy} timed out waiting for a receipt`, { txHash: replacedBy });
+      });
+      await expect(node.publish()).rejects.toMatchObject({ txHash: replacedBy });
+      later(3 * MINUTE);
+      await settleUnconfirmedPublishes(node.agent);
+      expect(await records()).toHaveLength(2);
+      await setPrivatePart('other');
+      chain.confirm(sealed);
+      chain.answers.set(mined, { status: 'pending-awaiting-confirmation' }).set(unknown, { status: 'not-found' });
+
+      await reconcile(node, sealed);
+      expect(await node.history()).toMatchObject({ state: 'promoted' });
+
+      chain.answers.set(mined, { status: 'not-found' });
+      await node.agent.recordVersionConfirmed({ contextGraphId, ual: sealed.kaUal });
+      expect(await node.history()).toMatchObject({ state: 'published' });
+    });
+
     it('is recorded by the next sync when the chain does not answer the first one', async () => {
       const { sealed, ...node } = await letGo('no node knows it');
       vi.spyOn(chain, 'resolvePublishTransaction').mockRejectedValueOnce(new Error('the node is busy'));
