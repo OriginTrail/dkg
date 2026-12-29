@@ -43,6 +43,7 @@ export async function readExactGraphSnapshotBatch(
   store: TripleStore,
   entries: readonly SnapshotEntry[],
   maxResponseBytes: number,
+  signal?: AbortSignal,
 ): Promise<SyncRow[]> {
   const expected = new Map(entries.map(entry => [entry.graph, entry.rowCount]));
   const total = entries.reduce((sum, entry) => sum + entry.rowCount, 0);
@@ -60,7 +61,7 @@ export async function readExactGraphSnapshotBatch(
     }
     LIMIT ${total + 1}
   `, {
-    priority: 'background', source: 'sync.responder.readExactGraphSnapshotBatch', maxResponseBytes,
+    signal, priority: 'background', source: 'sync.responder.readExactGraphSnapshotBatch', maxResponseBytes,
   });
   if (result.type !== 'bindings') throw new Error('Sync exact-graph snapshot returned non-binding rows');
   const byGraph = new Map<string, SyncRow[]>();

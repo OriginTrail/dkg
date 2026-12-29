@@ -16,7 +16,7 @@ export type ExactGraphPayload =
 
 /** At most `maxRows` rows and one more, which tells the caller that there are others. */
 async function readGraphRows(
-  store: TripleStore, graph: string, maxRows: number, limit: number,
+  store: TripleStore, graph: string, maxRows: number, limit: number, signal?: AbortSignal,
 ): Promise<ExactGraphPayload> {
   let result;
   try {
@@ -26,7 +26,7 @@ async function readGraphRows(
       }
       LIMIT ${maxRows + 1}
     `, {
-      priority: 'background', source: 'sync.responder.readExactGraphSnapshot',
+      signal, priority: 'background', source: 'sync.responder.readExactGraphSnapshot',
       maxResponseBytes: snapshotResponseByteLimit(limit),
     });
   } catch (error) {
@@ -63,9 +63,9 @@ async function readPayload(
 
 /** All rows of a graph from one read, so that their number fits them; undefined beyond the bounds. */
 export async function readCountedGraphRows(
-  store: TripleStore, graph: string, limits: { maxRows: number; maxBytesEstimate: number },
+  store: TripleStore, graph: string, limits: { maxRows: number; maxBytesEstimate: number }, signal?: AbortSignal,
 ): Promise<readonly SyncRow[] | undefined> {
-  const payload = await readGraphRows(store, graph, limits.maxRows, limits.maxBytesEstimate);
+  const payload = await readGraphRows(store, graph, limits.maxRows, limits.maxBytesEstimate, signal);
   return payload.kind === 'loaded' && payload.rows.length <= limits.maxRows ? payload.rows : undefined;
 }
 
