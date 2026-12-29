@@ -26,7 +26,8 @@ it.each<DurableRecoveryRoundDecision>([
   expect(await runGraphOwnedDurableRecovery(input)).toEqual({ result, decision });
   expect(input.admission.snapshot()).toBe('work-started');
   expect(physical).toHaveBeenCalledOnce();
-  expect(physical.mock.calls[0]![0]).toMatchObject({ contextGraphId: input.contextGraphId, recovery: input.recovery });
+  expect(physical.mock.calls[0]![0].contextGraphId).toBe(input.contextGraphId);
+  expect(physical.mock.calls[0]![0].recovery).toBe(input.recovery);
 });
 it.each([
   ['summary with diagnostics', 'summary', 'queue_full', 'slots=full', 0],
