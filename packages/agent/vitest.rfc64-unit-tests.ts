@@ -68,6 +68,8 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-later-share-than-listed.test.ts",
   // A list that brings an expired share back: the author's node removes it with the row.
   "test/rfc64-returned-expired-share.test.ts",
+  // A list beside a share that the node publishes: everything else of it arrives.
+  "test/list-beside-open-publish.test.ts",
   "test/catalog-asset-vm-boundary.test.ts",
   "test/rfc64-inventory-v1-candidate-plans.test.ts",
   "test/rfc64-inventory-v1-candidate-latency.test.ts",

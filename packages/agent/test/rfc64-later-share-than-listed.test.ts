@@ -19,6 +19,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { startOxigraphSparqlEndpoint } from '../../storage/test/helpers/oxigraph-sparql-endpoint.js';
 import type { DKGAgent } from '../src/index.js';
+import { ListsBesideOpenPublishV1 } from '../src/internal/lists-beside-open-publish.js';
 import { unchangedListedAssetV1 } from '../src/internal/unchanged-listed-asset.js';
 import type { Rfc64PersistenceV1 } from '../src/rfc64/persistence-v1.js';
 import {
@@ -112,6 +113,7 @@ async function lists() {
     share: async (share: Share) => record(await hold(agent, share)),
     /** Another asset of the author joins the list. */
     shareOther: async () => record(await seedDurableWorkspaceAssetV1(agent, 'other', 2n)),
+    shareThird: async () => record(await seedDurableWorkspaceAssetV1(agent, 'third', 3n)),
     withoutName: async () => {
       const { rows } = persistenceOf(agent).swmAuthorInventory.readSwmAuthorInventorySnapshotV1(INVENTORY, AUTHOR)!;
       const expectedRow = rows.find(({ kaUal }) => kaUal.endsWith('/1'))!;
@@ -126,9 +128,10 @@ type Barrier = Rfc64PublicCatalogNativeReceiverOptionsV1['beforeAppliedHeadCommi
 /** With `store`, the node has what is in there, but has not applied any list. */
 async function receiving(
   author: DKGAgent, name: string, store?: DKGAgent['store'], writeLocks?: Map<string, Promise<void>>,
-  isPublishOpen?: Rfc64PublicCatalogNativeReceiverOptionsV1['isPublishOpen'],
+  isPublishOpen?: (contextGraphId: string, kaUal: string) => Promise<boolean>,
 ) {
   const agent = await startRepairAgentV1({ name });
+  const openPublishes = isPublishOpen && new ListsBesideOpenPublishV1(isPublishOpen);
   const source = persistenceOf(author);
   const target = persistenceOf(agent);
   const readObject = (objectDigest: Parameters<typeof source.controlObjects.getVerifiedObjectByDigest>[0]['objectDigest']) =>
@@ -145,10 +148,10 @@ async function receiving(
       fetchKaBundle: async (_peer, request) => source.kaBundles.readKaBundleByDigest(request.blobDigest),
     },
     controlObjects: target.controlObjects, inventory: target.inventory, kaBundles: target.kaBundles,
-    store: store ?? agent.store, beforeAppliedHeadCommit, writeLocks, isPublishOpen,
+    store: store ?? agent.store, beforeAppliedHeadCommit, writeLocks, openPublishes,
     ...(store && { resolveColdBootstrapLegacySwmGraphAllowlist: async () => new Set([GRAPH]) }),
   }).synchronizeBoundedPublicRootCatalog('in-process-author', announcement, SCOPE, NATIVE_DEPLOYMENT);
-  return { agent, receive, store: store ?? agent.store };
+  return { agent, receive, store: store ?? agent.store, isIncomplete: (list: Announcement) => openPublishes?.isIncomplete(list.catalogHeadObjectDigest) };
 }
 
 describe('a list from before the share that a node holds', () => {
@@ -324,7 +327,7 @@ describe('a list from before the share that a node holds', () => {
 });
 
 describe('a list beside a share that the node publishes', () => {
-  const WAITS = { code: 'catalog-native-receiver-activation', message: expect.stringContaining('waits until the result is known') };
+  const WITHOUT_IT = { code: 'catalog-native-receiver-activation', message: expect.stringContaining('except for 1 asset(s) that this node publishes') };
   /** A node that has applied the author's first list and publishes the share that this brought. */
   async function publishing(name: string) {
     const author = await lists();
@@ -337,41 +340,59 @@ describe('a list beside a share that the node publishes', () => {
     return { author, oldList, node, isPublishOpen, applied };
   }
 
-  it('waits as a whole with a later share of the asset, and is taken once the result is known', async () => {
+  it('is taken without that asset, does not count as complete, and brings its later share once the result is known', async () => {
     const { author, node, isPublishOpen, applied } = await publishing('list-beside-publish');
-    const before = applied();
     await author.share(NEW);
     const list = await author.shareOther();
 
-    await expect(node.receive(list)).rejects.toMatchObject(WAITS);
-    expect(await holding(node.agent)).toEqual(has(OLD, OLD));
-    expect(await node.agent.store.hasGraph(OTHER_GRAPH)).toBe(false);
-    expect(applied()).toBe(before);
+    // A later round leaves it as well while the result is not known.
+    for (const round of [1, 2]) {
+      await expect(node.receive(list), `round ${round}`).rejects.toMatchObject(WITHOUT_IT);
+      expect(await holding(node.agent)).toEqual(has(OLD, OLD));
+      expect(await node.agent.store.hasGraph(OTHER_GRAPH)).toBe(true);
+      expect(applied()).toBe(list.catalogVersion);
+      expect(node.isIncomplete(list)).toBe(true);
+    }
     expect(isPublishOpen).toHaveBeenCalledWith(CONTEXT_GRAPH_ID, expect.stringMatching(/\/1$/));
 
     isPublishOpen.mockResolvedValue(false);
-    await expect(node.receive(list)).resolves.toMatchObject({ appliedHeadStatus: 'applied', inventoryRowCount: 2 });
+    await expect(node.receive(list)).resolves.toMatchObject({ inventoryRowCount: 2 });
     expect(await holding(node.agent)).toEqual(has(NEW, NEW));
+    expect(node.isIncomplete(list)).toBe(false);
   }, 60_000);
 
-  it('waits when it no longer names the asset', async () => {
-    const { author, node, isPublishOpen, applied } = await publishing('ended-row-beside-publish');
-    const before = applied();
+  it.each(['the same list', 'the next list'])('keeps an ended asset, too, and %s takes it away once the result is known', async (which) => {
+    const { author, node, isPublishOpen } = await publishing(`ended-row-beside-publish-${which.split(' ')[1]}`);
+    await author.shareOther();
     const list = await author.withoutName();
 
-    await expect(node.receive(list)).rejects.toMatchObject(WAITS);
+    await expect(node.receive(list)).rejects.toMatchObject(WITHOUT_IT);
     expect(await holding(node.agent)).toEqual(has(OLD, OLD));
-    expect(applied()).toBe(before);
+    expect(await node.agent.store.hasGraph(OTHER_GRAPH)).toBe(true);
+    expect(node.isIncomplete(list)).toBe(true);
 
     isPublishOpen.mockResolvedValue(false);
-    await expect(node.receive(list)).resolves.toMatchObject({ appliedHeadStatus: 'applied', removedRowCount: 1 });
+    const then = which === 'the same list' ? list : await author.shareThird();
+    await expect(node.receive(then)).resolves.toMatchObject({ removedRowCount: 1 });
     expect(await holding(node.agent)).toEqual({ text: [], listed: undefined });
+    expect([list, then].map(node.isIncomplete)).toEqual([false, false]);
   }, 60_000);
 
-  it('waits when there is no answer to whether the node publishes the asset', async () => {
+  it('leaves the place alone when the list is taken back', async () => {
+    const { author, node, applied } = await publishing('taken-back-beside-publish');
+    const before = applied();
+    await author.share(NEW);
+    const list = await author.shareOther();
+    await expect(node.receive(list, async () => { throw new Error('not now'); })).rejects.not.toMatchObject(WITHOUT_IT);
+    expect(await holding(node.agent)).toEqual(has(OLD, OLD));
+    expect(await node.agent.store.hasGraph(OTHER_GRAPH)).toBe(false);
+    expect([applied(), node.isIncomplete(list)]).toEqual([before, false]);
+  }, 60_000);
+
+  it('is taken without the asset when there is no answer to whether the node publishes it', async () => {
     const { author, node, isPublishOpen } = await publishing('no-answer-beside-list');
     isPublishOpen.mockRejectedValue(new Error('no answer'));
-    await expect(node.receive(await author.share(NEW))).rejects.toMatchObject(WAITS);
+    await expect(node.receive(await author.share(NEW))).rejects.toMatchObject(WITHOUT_IT);
     expect(await holding(node.agent)).toEqual(has(OLD, OLD));
   }, 60_000);
 

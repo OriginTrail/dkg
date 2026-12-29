@@ -76,7 +76,8 @@ import { swmKaWriteLockKey, withKeyedLocks, workspacePublicQuadsDigest } from '@
 import { ethers } from 'ethers';
 
 import { parseNQuads } from '../dkg-agent-utils.js';
-import { assertPlaceIsFree, endRowBesideLaterShareV1, keepLaterShareThanListedV1, readHeldUnderLockV1, restoreSealsBesideLaterSharesV1, type IsPublishOpen } from '../internal/later-share-than-listed.js';
+import { endRowBesideLaterShareV1, keepHeldShareV1, keepLaterShareThanListedV1, readHeldUnderLockV1, restoreSealsBesideLaterSharesV1 } from '../internal/later-share-than-listed.js';
+import type { LeftForPublishV1, ListsBesideOpenPublishV1 } from '../internal/lists-beside-open-publish.js';
 import type { Rfc64PublicCatalogNativeCommittedHeadTokenV1 } from
   './public-catalog-native-committed-head-token-v1.js';
 export type { Rfc64PublicCatalogNativeCommittedHeadTokenV1 } from
@@ -217,8 +218,8 @@ export interface Rfc64PublicCatalogNativeReceiverOptionsV1<
   readonly store: TripleStore;
   /** Shared-memory write locks, held while a row is written. The way back from a refused head takes none: it also restores what was removed meanwhile. */
   readonly writeLocks?: Map<string, Promise<void>>;
-  /** Asked before a share that this node holds is replaced or taken away: one that it publishes stays, and the list waits. */
-  readonly isPublishOpen?: IsPublishOpen;
+  /** Asked before a share that this node holds is replaced or taken away: one that it publishes stays, and the list is taken without it. */
+  readonly openPublishes?: ListsBesideOpenPublishV1;
   /** Use the service's configured verifier for both network and cache paths. */
   readonly verifyIssuerSignature?: (
     envelope: SignedControlEnvelopeV1,
@@ -1224,7 +1225,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         }
       }
       const targetKaIds = new Set(preparedRows.map(({ row }) => row.kaId));
-      const endedRows = predecessorRows.filter((row) => !targetKaIds.has(row.kaId));
+      const endedRows = (this.options.openPublishes?.withLeftRows(catalogScopeDigest, predecessorRows) ?? predecessorRows).filter((row) => !targetKaIds.has(row.kaId));
       const plannedRemovals = endedRows.map((row) => planOwnedRowRemoval(trustedCatalogScope, row));
       const transitionLocations = [
         ...plannedRemovals.map((removal) => transitionLocationFromRemoval(removal)),
@@ -1262,6 +1263,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
       const touched = new Set<Readonly<Rfc64SemanticTransitionPreimageV1>>();
       // With the write lock of each kept place's asset.
       const kept = new Map<Readonly<Rfc64SemanticTransitionPreimageV1>, string>();
+      const left: LeftForPublishV1 = { listed: [], ended: [] };
       const removedRows: Rfc64PublicCatalogNativeRemovedRowEvidenceV1[] = [];
       const activatedRows: Rfc64PublicCatalogNativeActivatedRowEvidenceV1[] = [];
       const activatedPrecommitRows: Rfc64PublicCatalogNativePrecommitRowPlanV1[] = [];
@@ -1294,7 +1296,10 @@ export class Rfc64PublicCatalogNativeReceiverV1<
           const outcome = await withKeyedLocks(this.options.writeLocks ?? new Map(), [lock], async () => {
             const held = await readHeldUnderLockV1(this.options.store, transitionJournal, transitionLocations[index]!);
             if (await endRowBesideLaterShareV1(this.options.store, trustedCatalogScope, held, kept, endedRows[index]!)) return 'kept-later-share';
-            await assertPlaceIsFree(this.options.isPublishOpen, trustedCatalogScope, removal.kaUal, held);
+            if (await this.options.openPublishes?.keepsPlace(trustedCatalogScope, removal.kaUal, held)) {
+              left.ended.push(endedRows[index]!);
+              return 'left-for-publish';
+            }
             touched.add(held);
             return deactivateExactOwnedPublicProjection(this.options.store, removal);
           });
@@ -1312,7 +1317,10 @@ export class Rfc64PublicCatalogNativeReceiverV1<
               const unwritten = unchangedListedAssetV1(held, prepared)
                 ?? await keepLaterShareThanListedV1(this.options.store, trustedCatalogScope, held, kept, prepared);
               if (unwritten !== undefined) return unwritten;
-              await assertPlaceIsFree(this.options.isPublishOpen, trustedCatalogScope, kaUal, held, prepared.row);
+              if (await this.options.openPublishes?.keepsPlace(trustedCatalogScope, kaUal, held, prepared.row)) {
+                left.listed.push(kaUal);
+                return keepHeldShareV1(trustedCatalogScope, held, kept, prepared);
+              }
               touched.add(held);
               return activateExactPublicProjection(this.options.store, head, prepared.row, kaUal,
                 prepared.projectionBytes, Number(publicTripleCount), prepared.sealBinding);
@@ -1508,6 +1516,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         throw cause;
       }
 
+      this.options.openPublishes?.note(catalogScopeDigest, head.objectDigest, left);
       // This is intentionally outside the transaction/CAS catch. At this point
       // the exact head and primary transaction are durable and the post-read has
       // succeeded. A cleanup failure is retryable by replay, never by restoring
@@ -1524,6 +1533,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
           assertionVersion: prepared.row.assertionVersion,
         })
       )));
+      this.options.openPublishes?.assertComplete(left);
 
       if (activatedRows.length === 1) {
         const [only] = activatedRows;

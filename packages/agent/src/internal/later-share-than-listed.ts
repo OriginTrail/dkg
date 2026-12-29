@@ -17,7 +17,7 @@
  * takes a share that was made on the first.
  *
  * While this node publishes what it holds, not even a later share takes its
- * place ({@link assertPlaceIsFree}).
+ * place: see `lists-beside-open-publish.ts`.
  */
 import {
   computeKaProjectionDigestV1, encodeCanonicalCgSharedPublicRootProjectionV1, unpackDeterministicRootlessKnowledgeAssetId,
@@ -31,7 +31,6 @@ import {
   readExactSealSubjectRowsV1, snapshotRfc64SemanticTransitionV1,
   type Rfc64SemanticTransitionLocationV1, type Rfc64SemanticTransitionPreimageV1,
 } from '../rfc64/catalog-semantic-authority-transition-v1.js';
-import { failRfc64PublicCatalogNativeV1 as fail } from '../rfc64/public-catalog-native-errors-v1.js';
 import { graphHoldsContent, resolveStoredHead, sharedAtOf } from '../sync/requester/swm-stored-head-proof.js';
 
 /** What the store had at a row's place when its turn came, before the list wrote to it. */
@@ -40,6 +39,11 @@ type Scope = Readonly<AuthorCatalogScopeV1>;
 type Row = Readonly<AuthorCatalogRowV1>;
 /** The places that a list did not write to, each with the write lock of its asset. */
 type Kept = Map<Held, string>;
+type Listed<Evidence> = Readonly<{
+  row: Row; sealBinding: VerifiedCatalogSealBindingSnapshotV1; sealBindingCapability: VerifiedCatalogSealBindingV1;
+  projectionBytes: Uint8Array; expectedEvidence: Evidence;
+}>;
+type KeptRow<Evidence> = Readonly<{ swmGraph: string; publicQuadsDigest: string; evidence: Evidence }>;
 
 /** The listed content of the rows whose later share this node kept. */
 const listedContent = new WeakMap<VerifiedCatalogSealBindingV1, readonly Quad[]>();
@@ -66,14 +70,14 @@ export async function readHeldUnderLockV1(
  * that the list did not touch: a rollback leaves them alone, too.
  */
 export async function keepLaterShareThanListedV1<Evidence>(
-  store: TripleStore, scope: Scope, held: Held, kept: Kept,
-  listed: Readonly<{
-    row: Row; sealBinding: VerifiedCatalogSealBindingSnapshotV1; sealBindingCapability: VerifiedCatalogSealBindingV1;
-    projectionBytes: Uint8Array; expectedEvidence: Evidence;
-  }>,
-): Promise<Readonly<{ swmGraph: string; publicQuadsDigest: string; evidence: Evidence }> | undefined> {
+  store: TripleStore, scope: Scope, held: Held, kept: Kept, listed: Listed<Evidence>,
+): Promise<KeptRow<Evidence> | undefined> {
   const finishedAt = Date.parse(listed.sealBinding.seal.assertionFinalizedAt);
-  if (!await holdsOtherShare(store, scope, held, listed.row, finishedAt)) return undefined;
+  return await holdsOtherShare(store, scope, held, listed.row, finishedAt) ? keepHeldShareV1(scope, held, kept, listed) : undefined;
+}
+
+/** The listed row counts as applied, and the place stays as it is. */
+export function keepHeldShareV1<Evidence>(scope: Scope, held: Held, kept: Kept, listed: Listed<Evidence>): KeptRow<Evidence> {
   kept.set(held, writeLockOf(scope, listed.row));
   const quads = parseNQuads(new TextDecoder().decode(listed.projectionBytes));
   listedContent.set(listed.sealBindingCapability, quads);
@@ -118,24 +122,6 @@ export async function restoreSealsBesideLaterSharesV1(
 const writeLockOf = (scope: Scope, row: Row): string => swmKaWriteLockKey(scope.contextGraphId, scope.subGraphName ?? undefined,
   unpackDeterministicRootlessKnowledgeAssetId(scope.networkId, BigInt(row.kaId)).ual);
 
-/** Whether a publish of the asset runs on this node, or has sent a transaction whose result is not known. */
-export type IsPublishOpen = (contextGraphId: string, kaUal: string) => Promise<boolean>;
-
-/**
- * Before a list puts other content at a place, or takes the content of an ended row away (without `listed`): throws
- * while this node publishes what is there, because only that content can be recorded once the transaction is mined. A
- * list applies as a whole, so all of it waits, and the node takes it with a later round. No answer counts as open.
- */
-export async function assertPlaceIsFree(
-  isPublishOpen: IsPublishOpen | undefined, scope: Scope, kaUal: string, held: Held, listed?: Row,
-): Promise<void> {
-  if (isPublishOpen === undefined || held.graphQuads.length === 0) return;
-  if (listed !== undefined && contentDigestOf(held) === listed.projectionDigest) return;
-  if (!await isPublishOpen(scope.contextGraphId, kaUal).catch(() => true)) return;
-  fail('catalog-native-receiver-activation',
-    `this node publishes the share of ${kaUal} that it holds, so the list waits until the result is known`);
-}
-
 /** Whether the store has a share of the row's asset, with its content, that is newer or was made after `since`. */
 async function holdsOtherShare(store: TripleStore, scope: Scope, held: Held, row: Row, since: number): Promise<boolean> {
   if (contentDigestOf(held) === row.projectionDigest) return false;
@@ -147,7 +133,7 @@ async function holdsOtherShare(store: TripleStore, scope: Scope, held: Held, row
 }
 
 /** In the canonical form of the terms, because a store may spell them its own way. */
-function contentDigestOf({ graphQuads }: Held): string | undefined {
+export function contentDigestOf({ graphQuads }: Held): string | undefined {
   try {
     return computeKaProjectionDigestV1(encodeCanonicalCgSharedPublicRootProjectionV1(graphQuads));
   } catch {
