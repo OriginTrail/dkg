@@ -1,0 +1,8 @@
+packages/agent test/rfc64-catalog-access-policy-v1.test.ts
+packages/agent test/member-list-takes-effect.test.ts
+packages/agent test/rfc64-catalog-authority-refresh-loop-v1.test.ts
+packages/agent test/member-readmission.integration.test.ts
+packages/agent test/private-graph-member-proof.test.ts
+packages/agent test/rfc64-private-graph-join-reads.integration.test.ts
+packages/agent test/membership-persist-reconciliation.typechecked.test.ts
+packages/agent test/rfc64-catalog-replay-physical-bounds.test.ts
