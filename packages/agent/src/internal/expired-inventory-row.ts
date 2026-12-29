@@ -13,10 +13,27 @@ import {
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 
 import { DEFAULT_SWM_TTL_MS } from '../dkg-agent-constants.js';
-import { hasUnconfirmedPublish } from '../late-publish-record.js';
+import { hasUnconfirmedPublish, recordsInMemory } from '../late-publish-store.js';
 import { removeReturnedListedContentV1 } from './returned-listed-content.js';
 
 type Row = Readonly<SwmAuthorInventoryRowV1>;
+
+/** Whether an operation or a head describes the asset, or a publish of it is not finished. A failed read rejects. */
+export async function listedShareIsInUseV1(
+  { store, publisher }: Readonly<{ store: TripleStore; publisher: DKGPublisher }>,
+  contextGraphId: ContextGraphIdV1, authorAddress: EvmAddressV1, row: Pick<Row, 'assertionCoordinate' | 'kaUal' | 'assertionVersion'>,
+): Promise<boolean> {
+  const name = row.assertionCoordinate;
+  // Memory before the store: the record of a transaction can go from here into the store between the two.
+  return recordsInMemory(store, row.kaUal).length > 0
+    || isVmPublishRunning(publisher, assertionLifecycleWriteLockKey(contextGraphId, name, authorAddress))
+    || await remainsOfShare(store, {
+      contextGraphId, name, agentAddress: authorAddress, kaUal: row.kaUal,
+      sharedMemoryGraph: knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.SharedWorkingMemory,
+        createGraphKnowledgeAssetScope(row.kaUal, row.assertionVersion)),
+    }) === 'in-use'
+    || await hasUnconfirmedPublish(store, row.kaUal);
+}
 
 /** Which rows of an author's inventory name a share that left shared memory because its time was up. */
 export interface ExpiredInventoryRowsV1 {
@@ -43,19 +60,10 @@ export function expiredInventoryRowsV1(
   contextGraphId: ContextGraphIdV1,
   authorAddress: EvmAddressV1,
 ): ExpiredInventoryRowsV1 | undefined {
-  const { store, publisher } = node;
+  const { store } = node;
   const ttl = node.sharedMemoryTtlMs ?? DEFAULT_SWM_TTL_MS;
   if (!(ttl > 0)) return undefined;
-  const isInUse = async (row: Row): Promise<boolean> => {
-    const name = row.assertionCoordinate;
-    return isVmPublishRunning(publisher, assertionLifecycleWriteLockKey(contextGraphId, name, authorAddress))
-      || await remainsOfShare(store, {
-        contextGraphId, name, agentAddress: authorAddress, kaUal: row.kaUal,
-        sharedMemoryGraph: knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.SharedWorkingMemory,
-          createGraphKnowledgeAssetScope(row.kaUal, row.assertionVersion)),
-      }) === 'in-use'
-      || await hasUnconfirmedPublish(store, row.kaUal);
-  };
+  const isInUse = (row: Row) => listedShareIsInUseV1(node, contextGraphId, authorAddress, row);
   return {
     isDue: row => Number(row.sharedAt) < Date.now() - ttl,
     // Asked again under the lock that every share and the clean-up take, so that no share can come in between.

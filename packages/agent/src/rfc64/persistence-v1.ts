@@ -34,6 +34,10 @@ import {
   openRfc64OwedShareInventoryStoreForOwnedPersistenceRootV1,
   type Rfc64OwedShareInventoryStoreV1,
 } from './owed-share-inventory-store-v1.js';
+import {
+  openRfc64ListedArrivalStoreForOwnedPersistenceRootV1,
+  type Rfc64ListedArrivalStoreV1,
+} from './listed-arrival-store-v1.js';
 
 export interface OpenRfc64PersistenceOptionsV1 {
   /** Yield after each non-terminal fixed-size startup purge batch. */
@@ -53,6 +57,8 @@ export interface Rfc64PersistenceV1 {
   readonly finalizedPrivatePlacementRepairs: Rfc64FinalizedPrivatePlacementRepairStoreV1;
   /** Signed inventory rows that committed shares admitted behind a closed authoring lane owe. */
   readonly owedShareInventories: Omit<Rfc64OwedShareInventoryStoreV1, 'close'>;
+  /** When the assets of other authors' lists arrived on this node, and which have expired here. */
+  readonly listedArrivals: Omit<Rfc64ListedArrivalStoreV1, 'close'>;
   /** Keyed owner-signed unregistered authority seeds; a point lookup per (network, graph). */
   readonly unregisteredAuthoritySeeds: Rfc64UnregisteredAuthoritySeedStoreV1;
   /** Non-owning cache operations; lifecycle methods remain private to this owner. */
@@ -71,11 +77,13 @@ class OwnedRfc64PersistenceV1 implements Rfc64PersistenceV1 {
   readonly #ownedControlObjectStore: Rfc64ControlObjectStoreV1;
   readonly #ownedKaBundleStore: Rfc64KaBundleStoreV1;
   readonly #ownedOwedShareInventories: Rfc64OwedShareInventoryStoreV1;
+  readonly #ownedListedArrivals: Rfc64ListedArrivalStoreV1;
   readonly inventory: Rfc64InventoryV1OperationsV1;
   readonly swmAuthorInventory: Rfc64SwmAuthorInventoryOperationsV1;
   readonly swmInventorySummaries: Rfc64SwmInventorySummaryOperationsV1;
   readonly finalizedPrivatePlacementRepairs: Rfc64FinalizedPrivatePlacementRepairStoreV1;
   readonly owedShareInventories: Omit<Rfc64OwedShareInventoryStoreV1, 'close'>;
+  readonly listedArrivals: Omit<Rfc64ListedArrivalStoreV1, 'close'>;
   readonly unregisteredAuthoritySeeds: Rfc64UnregisteredAuthoritySeedStoreV1;
   readonly controlObjects: Rfc64ControlObjectOperationsV1;
   readonly kaBundles: Rfc64KaBundleOperationsV1;
@@ -88,11 +96,14 @@ class OwnedRfc64PersistenceV1 implements Rfc64PersistenceV1 {
     finalizedPrivatePlacementRepairs: Rfc64FinalizedPrivatePlacementRepairStoreV1,
     unregisteredAuthoritySeeds: Rfc64UnregisteredAuthoritySeedStoreV1,
     owedShareInventories: Rfc64OwedShareInventoryStoreV1,
+    listedArrivals: Rfc64ListedArrivalStoreV1,
   ) {
     this.#ownedInventory = ownedInventory;
     this.#ownedControlObjectStore = ownedControlObjectStore;
     this.#ownedKaBundleStore = ownedKaBundleStore;
     this.#ownedOwedShareInventories = owedShareInventories;
+    this.#ownedListedArrivals = listedArrivals;
+    this.listedArrivals = listedArrivals;
     this.inventory = createRfc64InventoryOperationsViewV1(
       ownedInventory,
       () => this.requireOpen(),
@@ -190,6 +201,7 @@ class OwnedRfc64PersistenceV1 implements Rfc64PersistenceV1 {
       this.#ownedControlObjectStore.close(),
       this.#ownedKaBundleStore.close(),
       this.#ownedOwedShareInventories.close(),
+      this.#ownedListedArrivals.close(),
     ]);
     for (const outcome of cacheClosures) {
       if (outcome.status === 'rejected') failures.push(outcome.reason);
@@ -220,6 +232,7 @@ function createControlObjectOperationsView(
     getVerifiedObject: controlObjectStore.getVerifiedObject.bind(controlObjectStore),
     getVerifiedObjectByDigest:
       controlObjectStore.getVerifiedObjectByDigest.bind(controlObjectStore),
+    getContentByDigest: controlObjectStore.getContentByDigest.bind(controlObjectStore),
   });
 }
 
@@ -261,6 +274,7 @@ export async function openRfc64PersistenceV1(
     kaBundleStore = await openRfc64KaBundleStoreForOwnedPersistenceRootV1(ownership);
     const owedShareInventories =
       await openRfc64OwedShareInventoryStoreForOwnedPersistenceRootV1(ownership);
+    const listedArrivals = await openRfc64ListedArrivalStoreForOwnedPersistenceRootV1(ownership);
     const finalizedPrivatePlacementRepairs =
       createRfc64FinalizedPrivatePlacementRepairStoreV1(inventory);
     const unregisteredAuthoritySeeds =
@@ -273,6 +287,7 @@ export async function openRfc64PersistenceV1(
       finalizedPrivatePlacementRepairs,
       unregisteredAuthoritySeeds,
       owedShareInventories,
+      listedArrivals,
     );
   } catch (cause) {
     const failures: unknown[] = [cause];
