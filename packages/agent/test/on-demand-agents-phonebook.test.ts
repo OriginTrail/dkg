@@ -6,6 +6,7 @@ import {
   AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS,
   AGENTS_PHONEBOOK_FETCH_FAILURE_COOLDOWN_MS,
   AGENTS_PHONEBOOK_MIN_NETWORK_TRIPLES,
+  AGENTS_PHONEBOOK_NEW_KEY_SPACING_MS,
   AGENTS_PHONEBOOK_POLICY_VERDICT_TTL_MS,
   OnDemandAgentsPhonebookFetcher,
   onDemandAgentsPhonebookFor,
@@ -1274,8 +1275,9 @@ describe('OnDemandAgentsPhonebookFetcher.ensureWallets (#2849)', () => {
   });
 
   it('still spaces the next fetch by the full cooldown after a complete one', async () => {
+    // The fetch looks for both keys and finds one of them.
     const h = createHarness({ syncAddsWallets: [member] });
-    expect([...(await h.fetcher.ensureWallets([MEMBER]))]).toEqual([member]);
+    expect([...(await h.fetcher.ensureWallets([MEMBER, MEMBER_2]))]).toEqual([member]);
     expect(h.info.at(-1)).toContain('outcome=complete');
     expect(h.info.at(-1)).toContain(`nextFetchInMs=${AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS}`);
 
@@ -1285,6 +1287,106 @@ describe('OnDemandAgentsPhonebookFetcher.ensureWallets (#2849)', () => {
     h.advance(AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS - AGENTS_PHONEBOOK_FETCH_FAILURE_COOLDOWN_MS);
     await h.fetcher.ensureWallets([MEMBER_2]);
     expect(h.syncCalls).toHaveLength(2);
+  });
+
+  describe('for members whose keys not every Core has', () => {
+    const MEMBER_3 = '0x00000000000000000000000000000000000000B3';
+    const MEMBER_4 = '0x00000000000000000000000000000000000000B4';
+    const CORES = [CORE_A, CORE_B, CORE_C, '12D3KooWCoreDDDDDDDD'].map((peerId) => ({ peerId, core: true }));
+    /** Every Core answers with a complete phonebook; `keys` tells whose keys each of them has. */
+    const withCores = (keys: Record<string, readonly string[]>) => {
+      const h = createHarness({
+        peers: CORES,
+        sync: async (peerId) => {
+          for (const wallet of keys[peerId] ?? []) h.recipientKeys.add(wallet.toLowerCase());
+          return complete(75_141);
+        },
+      });
+      return h;
+    };
+    const asked = (h: ReturnType<typeof withCores>) => h.syncCalls.map((call) => call.peerId);
+
+    it('asks the next Core while the complete phonebook of the first one lacks one of two keys', async () => {
+      const h = withCores({ [CORE_A]: [MEMBER], [CORE_B]: [MEMBER, MEMBER_2] });
+      expect([...(await h.fetcher.ensureWallets([MEMBER, MEMBER_2]))]).toEqual([member, member2]);
+      expect(asked(h)).toEqual([CORE_A, CORE_B]);
+    });
+
+    it('asks three Cores within one budget for a key that none has, and nobody again within the cooldown', async () => {
+      const h = withCores({ [CORE_A]: [MEMBER] });
+      expect([...(await h.fetcher.ensureWallets([MEMBER, MEMBER_2]))]).toEqual([member]);
+      expect(asked(h)).toEqual([CORE_A, CORE_B, CORE_C]);
+      expect(new Set(h.syncCalls.map((call) => call.signal)).size).toBe(1);
+      expect(h.fetcher.keySearchUnfinished([MEMBER_2])).toBe(false);
+
+      h.advance(AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS - 1);
+      await h.fetcher.ensureWallets([MEMBER_2]);
+      expect(h.syncCalls).toHaveLength(3);
+    });
+
+    it('fetches once more after a minute for a key which the last fetch did not look for', async () => {
+      const h = withCores({ [CORE_A]: [MEMBER] });
+      await h.fetcher.ensureWallets([MEMBER]);
+      expect(asked(h)).toEqual([CORE_A]);
+      h.recipientKeys.clear();
+
+      h.advance(AGENTS_PHONEBOOK_NEW_KEY_SPACING_MS - 1);
+      expect([...(await h.fetcher.ensureWallets([MEMBER_2]))]).toEqual([]);
+      expect(h.syncCalls).toHaveLength(1);
+      expect(h.fetcher.keySearchUnfinished([MEMBER_2])).toBe(true);
+
+      h.advance(1);
+      expect([...(await h.fetcher.ensureWallets([MEMBER]))], 'the last fetch looked for this one').toEqual([]);
+      expect(h.syncCalls).toHaveLength(1);
+      expect([...(await h.fetcher.ensureWallets([MEMBER_2]))]).toEqual([]);
+      expect(asked(h)).toEqual([CORE_A, CORE_A, CORE_B, CORE_C]);
+      expect(h.fetcher.keySearchUnfinished([MEMBER_2])).toBe(false);
+    });
+
+    it('allows one such fetch per cooldown', async () => {
+      const h = withCores({ [CORE_A]: [MEMBER, MEMBER_2, MEMBER_3, MEMBER_4] });
+      await h.fetcher.ensureWallets([MEMBER]);
+      h.recipientKeys.clear();
+      h.advance(AGENTS_PHONEBOOK_NEW_KEY_SPACING_MS);
+      await h.fetcher.ensureWallets([MEMBER_2]);
+      expect(h.syncCalls).toHaveLength(2);
+      h.recipientKeys.clear();
+
+      h.advance(AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS - 1);
+      expect(h.fetcher.keySearchUnfinished([MEMBER_3])).toBe(false);
+      await h.fetcher.ensureWallets([MEMBER_3]);
+      expect(h.syncCalls).toHaveLength(2);
+
+      h.advance(1);
+      expect([...(await h.fetcher.ensureWallets([MEMBER_3]))]).toContain(MEMBER_3.toLowerCase());
+      h.recipientKeys.clear();
+      h.advance(AGENTS_PHONEBOOK_NEW_KEY_SPACING_MS);
+      expect([...(await h.fetcher.ensureWallets([MEMBER_4]))]).toContain(MEMBER_4.toLowerCase());
+      expect(h.syncCalls).toHaveLength(4);
+    });
+
+    it('does not fetch sooner for a peer that is missing', async () => {
+      const h = withCores({ [CORE_A]: [MEMBER] });
+      await h.fetcher.ensureWallets([MEMBER]);
+      h.advance(AGENTS_PHONEBOOK_NEW_KEY_SPACING_MS);
+      await h.fetcher.ensureWallets([MEMBER_2], undefined, 'peer');
+      expect(h.syncCalls).toHaveLength(1);
+    });
+
+    it('is still looking when a caller stops waiting for a running fetch', async () => {
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      const h = createHarness({ peers: CORES, sync: async () => { await held; return complete(75_141); } });
+      const wait = new AbortController();
+      const known = h.fetcher.ensureWallets([MEMBER], wait.signal);
+      await vi.waitFor(() => expect(h.syncCalls).toHaveLength(1));
+      wait.abort();
+      await known;
+      expect(h.fetcher.keySearchUnfinished([MEMBER])).toBe(true);
+      release();
+      await h.fetcher.whenIdle();
+      expect(h.fetcher.keySearchUnfinished([MEMBER])).toBe(false);
+    });
   });
 
   it('starts no cooldown when no peer could be asked', async () => {
