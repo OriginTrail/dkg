@@ -260,7 +260,7 @@ export class LargeCalls {
   /**
    * The backend's answer to a call, from `complete`, which is given the call's time limit in ms. A large call its
    * backend is too busy for is tried again after a wait, while enough of the call's time is left: its buyer's budget
-   * holds a refused one until the epoch ends.
+   * holds a refused one until a later call under its nonce lands, or the epoch ends.
    */
   async complete<R>(place: LargePlace, expiresInMs: number, complete: (timeoutMs: number) => Promise<R>): Promise<R> {
     const expiresAt = Date.now() + expiresInMs;

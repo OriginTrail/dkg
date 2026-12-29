@@ -8,17 +8,17 @@
  *     node stops waiting for still counts after a restart. What came back
  *     takes its place: `held` with its receipt checked, `refused` with a
  *     receipt that failed a check, or still `open` (refused or unanswered).
- *   - Until the chain shows its nonce used, a call counts against its budget
- *     at what it may still cost: its receipt's value once checked, otherwise
- *     the most its request allows, since its seller may land a receipt for any
- *     request the session key signed.
- *   - A refused or open call keeps its key's reservation of that most value
- *     until the gateway knows whether it landed. The book only marks the calls
- *     that hold one and never touches a key: the calls `release` and `drop`
- *     let go are returned as kept, and the ledger gives back their keys'
- *     reservations.
+ *   - Until the chain shows it used, a nonce counts against its budget at the
+ *     most it may still cost (nonce-costs.ts), whatever came back for its
+ *     calls, since its seller may land a receipt for any request the session
+ *     key signed. A nonce with one call counts at that call's receipt once
+ *     checked, otherwise at the most its request allows.
+ *   - Its key reserves the same, less what a served call was charged, until
+ *     the gateway knows whether it landed. The book never touches a key: what
+ *     changes a reservation returns by how much, and the ledger settles it.
  *   - It counts the calls each seller refused or never answered in an epoch.
  */
+import { costOf, isKept, nonceCost, nonceOf } from './nonce-costs.js';
 import type { ReceiptWire, ServiceRequestWire } from './wire.js';
 
 /**
@@ -50,8 +50,6 @@ export type UnresolvedReceipt = HeldReceipt & { state: 'open' | 'refused' };
 
 export type KeptReceipt = HeldReceipt & { state: 'held'; receipt: ReceiptWire };
 
-export const isKept = (r: HeldReceipt): r is KeptReceipt => r.state === 'held' && r.receipt !== undefined;
-
 export type CallOutcome = 'answered' | 'sent' | 'unanswered' | 'seller_refused' | 'bad_receipt';
 
 export function callOutcome(row: HeldReceipt): CallOutcome {
@@ -65,9 +63,6 @@ export function callOutcome(row: HeldReceipt): CallOutcome {
 /** Calls on a budget stop at this share of its value: the gateway's soft ceiling. */
 export const SOFT_CEILING_PERCENT = 95n;
 
-/** What a call may still cost: its receipt's value once checked, otherwise the most its request allows. */
-export const exposureOf = (r: HeldReceipt): bigint => (isKept(r) ? BigInt(r.receipt.valueWei) : BigInt(r.request.maxValueWei));
-
 export interface BudgetExposure {
   readonly held: bigint;
   readonly reserved: bigint;
@@ -75,24 +70,47 @@ export interface BudgetExposure {
 
 const EMPTY_EXPOSURE: BudgetExposure = Object.freeze({ held: 0n, reserved: 0n });
 
-function reservedValueOf(row: HeldReceipt): bigint {
-  return isKept(row) ? 0n : BigInt(row.request.maxValueWei);
-}
-
 /** The key of a call's budget: its subscription id and index. */
 export const budgetOf = (r: HeldReceipt): string => `${r.subscriptionId}:${r.budgetIndex}`;
+
+/** A nonce the gateway sent calls under: its calls, whether the chain showed it used, and whether its key still reserves for it. */
+interface Nonce {
+  readonly calls: Map<string, HeldReceipt>;
+  landed: boolean;
+  holdsKey: boolean;
+}
+
+/** What a nonce counts at: against its budget while not seen landed and after, and what its key reserves for it. */
+interface NonceCounts extends BudgetExposure {
+  readonly landed: bigint;
+  readonly key: bigint;
+}
+
+function countsOf(n: Nonce): NonceCounts {
+  if (n.calls.size === 0) return { held: 0n, reserved: 0n, landed: 0n, key: 0n };
+  const cost = nonceCost([...n.calls.values()]);
+  const charged = cost.charged ?? 0n;
+  return {
+    held: n.landed ? 0n : cost.most,
+    reserved: n.landed ? 0n : cost.most - charged,
+    landed: n.landed ? charged : 0n,
+    key: n.holdsKey ? costOf(cost, n.landed) - charged : 0n,
+  };
+}
 
 export class CallBook {
   /** The calls of each epoch not made final, by call id, in the order sent. */
   private readonly byEpoch = new Map<number, Map<string, HeldReceipt>>();
-  /** The calls not seen landed, by call id. */
+  /** The nonces of those calls (`nonceOf`). */
+  private readonly nonces = new Map<string, Nonce>();
+  /** The calls whose nonces are not seen landed, by call id. */
   private readonly unlanded = new Map<string, HeldReceipt>();
-  /** subscription id and budget index => what its calls not seen landed may still cost. */
+  /** The nonces their key still reserves for. */
+  private readonly keyHolds = new Set<Nonce>();
+  /** subscription id and budget index => what its nonces not seen landed may still cost. */
   private readonly held = new Map<string, BudgetExposure>();
-  /** subscription id and budget index => what its calls seen landed cost, by their checked receipts. */
+  /** subscription id and budget index => what its nonces seen landed cost, by their checked receipts. */
   private readonly landedValues = new Map<string, bigint>();
-  /** The refused and open calls whose most value their key still reserves, by call id. */
-  private readonly keyHolds = new Map<string, HeldReceipt>();
   /** Epoch and seller => the calls that seller refused or never answered in it. */
   private readonly unsettled = new Map<string, number>();
 
@@ -105,20 +123,12 @@ export class CallBook {
     return this.held.get(budget) ?? EMPTY_EXPOSURE;
   }
 
-  private updateExposure(budget: string, remove: HeldReceipt | undefined, add: HeldReceipt | undefined): void {
-    const current = this.budgetExposure(budget);
-    this.held.set(budget, {
-      held: current.held - (remove ? exposureOf(remove) : 0n) + (add ? exposureOf(add) : 0n),
-      reserved: current.reserved - (remove ? reservedValueOf(remove) : 0n) + (add ? reservedValueOf(add) : 0n),
-    });
-  }
-
   /** The calls of an epoch not made final, in the order sent. */
   callsOf(epoch: number): HeldReceipt[] {
     return [...(this.byEpoch.get(epoch)?.values() ?? [])];
   }
 
-  /** The calls of `epoch` not seen landed. */
+  /** The calls of `epoch` whose nonces are not seen landed. */
   unlandedOf(epoch: number): HeldReceipt[] {
     return [...this.unlanded.values()].filter((r) => r.epoch === epoch);
   }
@@ -128,59 +138,76 @@ export class CallBook {
     return this.landedValues.get(budget) ?? 0n;
   }
 
-  private countLanded(r: HeldReceipt): void {
-    if (isKept(r)) this.landedValues.set(budgetOf(r), this.landedValue(budgetOf(r)) + exposureOf(r));
-  }
-
-  /** The refused and open calls of epochs before `epoch` whose key still reserves their most value. */
+  /** The nonces of epochs before `epoch` a key still reserves for, each by the call it counts as. */
   keyHeldBefore(epoch: number): HeldReceipt[] {
-    return [...this.keyHolds.values()].filter((r) => r.epoch < epoch);
+    return [...this.keyHolds].map((n) => nonceCost([...n.calls.values()]).call).filter((r) => r.epoch < epoch);
   }
 
-  isKeyHeld(callId: string): boolean {
-    return this.keyHolds.has(callId);
+  /** What the key `keyId` still reserves for the nonces of epochs before `epoch`. */
+  keyReservedBefore(keyId: string, epoch: number): bigint {
+    let value = 0n;
+    for (const n of this.keyHolds) {
+      const [first] = n.calls.values();
+      if (first!.keyId === keyId && first!.epoch < epoch) value += countsOf(n).key;
+    }
+    return value;
+  }
+
+  /** Change a nonce, and what it counts at with it: by how much its key's reservation for it changed. */
+  private change(n: Nonce, budget: string, how: () => void): bigint {
+    const before = countsOf(n);
+    how();
+    const after = countsOf(n);
+    const { held, reserved } = this.budgetExposure(budget);
+    this.held.set(budget, { held: held - before.held + after.held, reserved: reserved - before.reserved + after.reserved });
+    this.landedValues.set(budget, this.landedValue(budget) - before.landed + after.landed);
+    for (const r of n.calls.values()) {
+      if (n.landed) this.unlanded.delete(r.callId);
+      else this.unlanded.set(r.callId, r);
+    }
+    if (after.key > 0n) this.keyHolds.add(n);
+    else this.keyHolds.delete(n);
+    return after.key - before.key;
+  }
+
+  /** A call as the book keeps it, by its id, with its nonce; `undefined` for a call it does not keep. */
+  private kept(r: HeldReceipt): { call: HeldReceipt; nonce: Nonce } | undefined {
+    const call = this.byEpoch.get(r.epoch)?.get(r.callId);
+    return call && { call, nonce: this.nonces.get(nonceOf(call))! };
   }
 
   /**
-   * A live call's record: the first, written before it is sent, whose key reservation the call already holds; then
-   * what came back, in its place. A record that replaces one keeps the key's reservation while its cost is not
-   * known, and gives it up once its receipt is checked: the caller settles the key.
+   * A live call's record: the first, written before it is sent, from which its key reserves for it; then what came
+   * back, in its place. Its nonce keeps the key's reservation while its cost is not known; a checked receipt is
+   * charged to the key instead. Answers by how much the key's reservation changes, which the caller settles.
    */
-  record(r: HeldReceipt): void {
+  record(r: HeldReceipt): bigint {
     let calls = this.byEpoch.get(r.epoch);
     if (!calls) this.byEpoch.set(r.epoch, (calls = new Map()));
-    const before = calls.get(r.callId);
+    const first = !calls.has(r.callId);
     calls.set(r.callId, r);
-    const budget = budgetOf(r);
-    if (!before) {
-      this.unlanded.set(r.callId, r);
-      this.updateExposure(budget, undefined, r);
-    } else if (this.unlanded.has(r.callId)) {
-      this.unlanded.set(r.callId, r);
-      this.updateExposure(budget, before, r);
-    } else if (!isKept(before)) this.countLanded(r); // Seen landed before its receipt was checked.
-    if (isKept(r)) this.keyHolds.delete(r.callId);
-    else if (!before || this.keyHolds.has(r.callId)) this.keyHolds.set(r.callId, r);
-  }
-
-  /** A call seen landed: out of the value its budget's calls may still cost. */
-  landed(r: HeldReceipt): void {
-    const kept = this.unlanded.get(r.callId);
-    if (!kept) return;
-    this.unlanded.delete(r.callId);
-    const budget = budgetOf(kept);
-    this.updateExposure(budget, kept, undefined);
-    this.countLanded(kept);
+    const known = this.nonces.get(nonceOf(r));
+    const n: Nonce = known ?? { calls: new Map(), landed: false, holdsKey: false };
+    if (!known) this.nonces.set(nonceOf(r), n);
+    return this.change(n, budgetOf(r), () => {
+      n.calls.set(r.callId, r);
+      if (first) n.holdsKey = true;
+    });
   }
 
   /**
-   * A refused or open call's reservation of its key's budget, let go: the call as the book kept it, whose key and
-   * most value the caller releases, or `undefined` when it held none.
+   * A call whose nonce is seen landed: out of the value its budget's calls may still cost, with every other call under
+   * that nonce, none of which can cost anything any more. Answers by how much its key's reservation changes.
    */
-  release(r: HeldReceipt): HeldReceipt | undefined {
-    const kept = this.keyHolds.get(r.callId);
-    this.keyHolds.delete(r.callId);
-    return kept;
+  landed(r: HeldReceipt): bigint {
+    const kept = this.kept(r);
+    return kept ? this.change(kept.nonce, budgetOf(kept.call), () => { kept.nonce.landed = true; }) : 0n;
+  }
+
+  /** What a call's nonce still reserves of its key's budget, let go: by how much the reservation changes. */
+  release(r: HeldReceipt): bigint {
+    const kept = this.kept(r);
+    return kept ? this.change(kept.nonce, budgetOf(kept.call), () => { kept.nonce.holdsKey = false; }) : 0n;
   }
 
   /** One more call its seller refused or never answered in its epoch: how many so far. */
@@ -191,21 +218,18 @@ export class CallBook {
     return count;
   }
 
-  /**
-   * An epoch made final: its calls leave the book, landed or not, and the budgets of `subscriptionId` with them. The
-   * calls whose key reservations it let go are returned as kept, for the caller to release.
-   */
-  drop(epoch: number, subscriptionId: string): HeldReceipt[] {
-    const released: HeldReceipt[] = [];
+  /** An epoch made final: its calls leave the book, landed or not, and the budgets of `subscriptionId` with them. */
+  drop(epoch: number, subscriptionId: string): void {
     for (const r of this.callsOf(epoch)) {
-      this.landed(r);
-      const kept = this.release(r);
-      if (kept) released.push(kept);
+      this.unlanded.delete(r.callId);
+      const n = this.nonces.get(nonceOf(r));
+      if (!n) continue;
+      this.change(n, budgetOf(r), () => n.calls.clear());
+      this.nonces.delete(nonceOf(r));
     }
     this.byEpoch.delete(epoch);
     for (const key of this.held.keys()) if (key.startsWith(subscriptionId)) this.held.delete(key);
     for (const key of this.landedValues.keys()) if (key.startsWith(subscriptionId)) this.landedValues.delete(key);
     for (const key of this.unsettled.keys()) if (key.startsWith(`${epoch}:`)) this.unsettled.delete(key);
-    return released;
   }
 }
