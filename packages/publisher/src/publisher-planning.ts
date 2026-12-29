@@ -256,6 +256,7 @@ export class PublisherPlanner {
     initialSigner?: PublisherSigner;
     pinnedPublisherAddress?: string;
     pinnedPublisherLabel?: string;
+    pinIsSuggestion?: true;
     explicitPublishEpochs: number | undefined;
     billableByteSize: bigint;
     ctx: OperationContext;
@@ -293,13 +294,14 @@ export class PublisherPlanner {
       explicitPublishEpochs: input.explicitPublishEpochs,
       defaultPublishEpochs: DEFAULT_PUBLISH_EPOCHS,
       publisherAddress: pinnedPublisherAddress,
+      ...(input.pinIsSuggestion ? { publisherAddressIsSuggestion: true } : {}),
     });
     const plannedAddress = coercePublisherAddress(resolvedPlan.publisherAddress);
     if (!plannedAddress) {
       throw new Error('Publisher publish plan returned no valid publisher address.');
     }
     if (
-      pinnedPublisherAddress
+      pinnedPublisherAddress && !input.pinIsSuggestion
       && plannedAddress.toLowerCase() !== pinnedPublisherAddress.toLowerCase()
     ) {
       throw new Error(
@@ -340,6 +342,7 @@ export class PublisherPlanner {
       initialSigner: state.kind === 'legacy-on-chain' ? state.initialSigner : undefined,
       pinnedPublisherAddress: state.selection.planningPin,
       pinnedPublisherLabel: state.selection.planningPinLabel,
+      pinIsSuggestion: state.selection.pinIsSuggestion,
       explicitPublishEpochs: input.explicitPublishEpochs,
       billableByteSize: input.billableByteSize,
       ctx: input.ctx,

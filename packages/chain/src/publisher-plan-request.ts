@@ -19,6 +19,8 @@ export interface PublisherPublishPlanRequest {
   defaultPublishEpochs: number;
   /** Exact signer pin for an explicit publisher address/private key. */
   publisherAddress?: string;
+  /** The node chose `publisherAddress` itself: when it can't fund the publish, any other wallet may. */
+  publisherAddressIsSuggestion?: boolean;
 }
 /** Normalize the current and deprecated planning names to one exact quantity. */
 export function publisherPublishPlanByteSize(

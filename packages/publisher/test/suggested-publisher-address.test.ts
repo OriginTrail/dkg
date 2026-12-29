@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 /** What the chain adapter is told about the wallet for a publish: configured, or proposed by the node itself. */
 import { describe, expect, it } from 'vitest';
-import { MockChainAdapter, type OnChainPublishResult, type V10PublishParams } from '@origintrail-official/dkg-chain';
+import { MockChainAdapter, type OnChainPublishResult, type PublisherPublishPlanRequest, type V10PublishParams } from '@origintrail-official/dkg-chain';
 import { TypedEventBus, generateEd25519Keypair } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
@@ -32,9 +32,8 @@ class CapturingChain extends MockChainAdapter {
 }
 
 async function publish(
-  config: Partial<DKGPublisherConfig>, options: { onBeforeBroadcast?: () => void } = {},
+  config: Partial<DKGPublisherConfig>, options: { onBeforeBroadcast?: () => void } = {}, chain = new CapturingChain(),
 ): Promise<V10PublishParams> {
-  const chain = new CapturingChain();
   const publisher = wrapPublisherForTest(new DKGPublisher({
     store: new OxigraphStore(), chain, eventBus: new TypedEventBus(), keypair: await generateEd25519Keypair(),
     publisherNodeIdentityId: 7n, ...config,
@@ -72,5 +71,30 @@ describe('the wallet a publish names', () => {
     const params = await publish(
       { publisherAddressResolver, publisherAddressResolverSuggests: true }, { onBeforeBroadcast: () => {} });
     expect(params).not.toHaveProperty('publisherAddressIsSuggestion');
+  });
+});
+
+describe('a plan for another wallet than the one named', () => {
+  class OtherWalletChain extends CapturingChain {
+    request?: PublisherPublishPlanRequest;
+
+    async resolvePublisherPublishPlan(request: PublisherPublishPlanRequest) {
+      this.request = request;
+      return { publisherAddress: wallet.address, publishEpochs: 12, tokenAmount: 12n };
+    }
+  }
+  const named = ethers.Wallet.createRandom().address;
+
+  it('is taken when the name was a proposal', async () => {
+    const chain = new OtherWalletChain();
+    await publish({ publisherAddressResolver: async () => named, publisherAddressResolverSuggests: true }, {}, chain);
+    expect(chain.request).toMatchObject({ publisherAddress: named, publisherAddressIsSuggestion: true });
+  });
+
+  it('is refused when the name is binding', async () => {
+    const chain = new OtherWalletChain();
+    await expect(publish({ publisherAddressResolver: async () => named }, {}, chain)).rejects.toThrow('reservation mismatch');
+    expect(chain.request).not.toHaveProperty('publisherAddressIsSuggestion');
+    expect(chain.params).toBeUndefined();
   });
 });

@@ -157,6 +157,34 @@ describe('a publish that a Conviction Account pays for', () => {
   });
 });
 
+describe('planning a publish for a wallet that has too little TRAC', () => {
+  const plan = (node: ReturnType<typeof setup>, over = {}) => settled(node.adapter.resolvePublisherPublishPlan({
+    contextGraphId: 7n, effectiveByteSize: 100n, defaultPublishEpochs: EPOCHS, publisherAddress: node.wallets[0]!.address, ...over,
+  }));
+
+  it('looks at the other wallets when the node proposed it itself', async () => {
+    const node = setup([PLENTY, PLENTY]);
+    node.wallets[0]!.trac = 1n;
+    expect((await plan(node, { publisherAddressIsSuggestion: true })).value)
+      .toMatchObject({ publisherAddress: node.wallets[1]!.address, publishEpochs: EPOCHS, tokenAmount: 1_200n });
+  });
+
+  it('keeps the proposed wallet when it has enough', async () => {
+    const node = setup([PLENTY, PLENTY]);
+    expect((await plan(node, { publisherAddressIsSuggestion: true })).value).toMatchObject({ publisherAddress: node.wallets[0]!.address });
+  });
+
+  it('refuses when it is configured, and when no other wallet has enough either', async () => {
+    const node = setup([PLENTY, PLENTY]);
+    node.wallets[0]!.trac = 1n;
+    expect((await plan(node)).error).toMatchObject({ code: 'NO_FUNDED_PUBLISHER_WALLET', balances: [{ address: node.wallets[0]!.address }] });
+    node.wallets[1]!.trac = 1n;
+    const { error } = await plan(node, { publisherAddressIsSuggestion: true });
+    expect(error).toMatchObject({ code: 'NO_FUNDED_PUBLISHER_WALLET' });
+    expect(error.balances).toHaveLength(2);
+  });
+});
+
 describe('a wallet that a publish left before the signature', () => {
   it('uses the same nonce for its next transaction, and its TRAC allowance is free again', async () => {
     const node = setup([SHORT, PLENTY]);
