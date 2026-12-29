@@ -25,6 +25,7 @@ import { Rfc64SeedFetchMethods } from '../src/dkg-agent-rfc64-seed-fetch.js';
 import { DiscoveryClient } from '../src/discovery.js';
 import { buildAgentProfile } from '../src/profile.js';
 import { encodeRfc64FoundStatusResponseV1 } from '../src/rfc64/catalog-transport-wire-v1-internal.js';
+import { describeSeedRequestFailure } from '../src/rfc64-seed-search.js';
 import { Rfc64PublicCatalogServiceV1 } from '../src/rfc64/public-catalog-service-v1.js';
 import { RFC64_UNREGISTERED_AUTHORITY_PROTOCOL_V1 } from '../src/rfc64/unregistered-authority-transport-v1.js';
 import { mintRfc64UnregisteredReplicaAuthoritySeedV1 } from '../src/rfc64/unregistered-replica-authority-v1.js';
@@ -153,6 +154,7 @@ async function subscribingNode(options: NodeOptions) {
       }
     },
   };
+  const failures: string[] = [];
   const service = new Rfc64PublicCatalogServiceV1({
     router: router as unknown as ProtocolRouter,
     controlObjects: {
@@ -160,7 +162,10 @@ async function subscribingNode(options: NodeOptions) {
       getVerifiedObject: async () => null, getVerifiedObjectByDigest: async () => null, stageVerifiedObjects: async () => ({}),
     } as never,
     localPeerId: SELF,
-    unregisteredAuthority: { readSeedEnvelopeBytes: async () => null },
+    unregisteredAuthority: {
+      readSeedEnvelopeBytes: async () => null,
+      onPeerFailed: (failure) => failures.push(describeSeedRequestFailure(failure)),
+    },
   });
   services.push(service);
   service.start();
@@ -213,7 +218,7 @@ async function subscribingNode(options: NodeOptions) {
     return { outcome: await watched, ms: Date.now() - startedAt };
   };
   return {
-    attempts, dialled, stored,
+    attempts, dialled, stored, failures,
     askedOnce: () => [...new Set(attempts.map(({ peerId }) => peerId))],
     firstAsked: (peerId: string) => attempts.find((attempt) => attempt.peerId === peerId)?.at,
     /** The fetch of a subscribe, and that of a read nobody waits for. */
@@ -292,6 +297,20 @@ describe('the search for the settings of a public graph that is not registered o
 
     expect((await node.backgroundRead()).outcome).toBe('not-found');
     expect(node.attempts).toHaveLength(3);
+  });
+
+  it('writes one line for each peer whose request failed, and none for a peer without the settings', async () => {
+    const node = await subscribingNode({
+      connected: {
+        [cores[0]!]: without(), [cores[1]!]: older, [edges[0]!]: { speaks: false, ms: 100 }, [edges[1]!]: { ...holder(), answer: foreignSeed },
+      },
+    });
+
+    expect((await node.backgroundRead()).outcome).toBe('not-found');
+    expect(node.failures).toHaveLength(3);
+    expect(node.failures[0]).toMatch(new RegExp(`^RFC-64 seed request to peer ${edges[1]} failed: attempts<=3 took=\\d+ms error=.+`, 'u'));
+    expect(node.failures[1]).toMatch(new RegExp(`${edges[0]} failed: attempts<=3 took=\\d+ms error=protocol selection failed$`, 'u'));
+    expect(node.failures[2]).toMatch(new RegExp(`${cores[1]} failed: attempts<=1 took=\\d+ms error=protocol selection failed$`, 'u'));
   });
 
   it('dials nobody when a connected peer has the settings', async () => {

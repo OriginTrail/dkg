@@ -123,6 +123,16 @@ describe('the lease of a catch-up on the selected shared-memory lane', () => {
     lease.assertCurrent();
   });
 
+  it('writes one line for each scheduled batch', async () => {
+    const { reader, idle } = await subscribedReader('batch-line');
+    const written = (['info', 'debug'] as const).map((level) => vi.spyOn((reader as any).log, level));
+    await idle();
+
+    const lines = written.flatMap((spy) => spy.mock.calls.map(([, message]) => String(message)))
+      .filter((line) => line.startsWith('RFC-64 responsibility batch:'));
+    expect(lines).toEqual([expect.stringMatching(/graphs=1 queued=\d+ms chain=\d+ms store=\d+ms$/u)]);
+  });
+
   it('ends when the node unsubscribes', async () => {
     const { reader, idle } = await subscribedReader('unsubscribed');
     await reader.reconcileRfc64CatalogResponsibilityV1(GRAPH);

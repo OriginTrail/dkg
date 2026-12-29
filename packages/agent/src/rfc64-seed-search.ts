@@ -21,6 +21,7 @@
  */
 
 import type { DKGAgent } from './dkg-agent.js';
+import type { Rfc64UnregisteredAuthorityPeerFailureV1 } from './rfc64/public-catalog-service-v1.js';
 import { succeedsWithin } from './internal/succeeds-within.js';
 import { toLibp2pPeerId } from './p2p/peer-id.js';
 import {
@@ -51,6 +52,13 @@ export interface SeedSearchResult {
   readonly outcome: 'fetched' | 'no-connected-peers' | 'not-found' | OwnerSearchMiss;
   /** How many connected peers the round asked. */
   readonly askedPeers: number;
+}
+
+/** The log line of one asked peer that gave no valid answer. The router makes three attempts unless told to make one. */
+export function describeSeedRequestFailure(failure: Rfc64UnregisteredAuthorityPeerFailureV1): string {
+  const { remotePeerId, singleAttempt, tookMs, cause } = failure;
+  const reason = (cause instanceof Error ? cause.message : String(cause)).replace(/\s+/gu, ' ').slice(0, 200);
+  return `RFC-64 seed request to peer ${remotePeerId} failed: attempts<=${singleAttempt ? 1 : 3} took=${tookMs}ms error=${reason}`;
 }
 
 /** Throws only when the caller's signal ends the search, or when `fetch` or `store` does. */
