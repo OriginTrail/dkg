@@ -6,7 +6,10 @@ import {
 } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import { stripLiteral } from './dkg-agent-utils.js';
-import type { TripleStore } from '@origintrail-official/dkg-storage';
+import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
+import {
+  EXACT_GRAPH_EXPORT_MAX_ROWS, EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES, type Quad, type TripleStore,
+} from '@origintrail-official/dkg-storage';
 
 const DKG = 'http://dkg.io/ontology/';
 /** A statement added by the local node is not evidence of an asset payload. */
@@ -49,7 +52,7 @@ function legacyPublishedGraphs({ contextGraphId: id, onChainCgId, subGraphName, 
  * This is a presence check, not a proof of the current chain root.
  */
 export async function legacyPublishedPresence(store: TripleStore, asset: {
-  contextGraphId: string; onChainCgId: string; ual: string; subGraphName?: string;
+  contextGraphId: string; onChainCgId: string; ual: string; subGraphName?: string; merkleRoot?: Uint8Array;
 }): Promise<Presence> {
   const { contextGraphId: id, onChainCgId: onChain } = asset;
   const ual = assertSafeIri(asset.ual);
@@ -94,10 +97,14 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
     // Resolve the marker, effective namespace, membership and all roots
     // in one snapshot. No row means the earlier routing evidence changed.
     // A bound marker alone means the copy needs recovery.
-    const result = await store.query(`SELECT ?marked ?complete WHERE {
+    const commitments = union(meta, `{ <${ual}> <${DKG}privateMerkleRoot> ?priv } UNION {
+      ?member <${DKG}partOf> <${ual}> ; <${DKG}privateMerkleRoot> ?priv ; ${ENTITY_PRED_ALT} ?paired
+    }`);
+    const result = await store.query(`SELECT ?marked ?complete ?hasPrivate WHERE {
       { ${marker} }
       ${namespaceGuard}
       BIND(1 AS ?marked)
+      OPTIONAL { FILTER EXISTS { ${commitments} } BIND(1 AS ?hasPrivate) }
       OPTIONAL {
         FILTER EXISTS { ${links} }
         FILTER NOT EXISTS { { ${links} } FILTER NOT EXISTS { ${payload} } }
@@ -108,10 +115,71 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
     // A surviving payload alone cannot prove membership after the last
     // entity link disappears. Leave the matching local share eligible
     // for full verification against the chain before requesting peers.
-    return result.bindings[0].complete !== undefined
+    let complete = result.bindings[0].complete !== undefined;
+    if (!complete && result.bindings[0].hasPrivate !== undefined) {
+      // Legacy metadata records a private root for mixed members too. Only
+      // a verified whole collection can explain a missing public subject.
+      const anchor = union(meta, `<${ual}> <${DKG}merkleRoot> ?stored`);
+      const verified = await verifyPrivateMembers(store, {
+        marker, namespaceGuard, links, payload, commitments, anchor, expected: asset.merkleRoot,
+      });
+      if (verified === undefined) return { status: 'unknown' };
+      complete = verified;
+    }
+    return complete
       ? { status: 'present', publishedGraphs: data, allowShare }
       : { status: 'missing', allowShare };
   } catch {
     return { status: 'unknown' };
   }
+}
+
+/** Read only this collection's public statements and published commitments.
+ * Recheck the routing evidence and membership in the same bounded result.
+ * A UAL-level private root is unambiguous only for a single member. */
+async function verifyPrivateMembers(store: TripleStore, input: {
+  marker: string; namespaceGuard: string; links: string; payload: string;
+  commitments: string; anchor: string; expected?: Uint8Array;
+}): Promise<boolean | undefined> {
+  const { marker, namespaceGuard, links, payload, commitments, anchor, expected } = input;
+  const result = await store.query(`SELECT DISTINCT ?root ?p ?o ?paired ?priv ?stored WHERE {
+    FILTER EXISTS { ${marker} }
+    ${namespaceGuard}
+    { { ${links} } OPTIONAL { ${payload} } }
+    UNION { ${commitments} }
+    UNION { ${anchor} }
+  } LIMIT ${EXACT_GRAPH_EXPORT_MAX_ROWS + 1}`, {
+    source: 'agent.finalization.legacyPrivateMembers', maxResponseBytes: EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES,
+  });
+  if (result.type !== 'bindings' || !result.bindings.length || result.bindings.length > EXACT_GRAPH_EXPORT_MAX_ROWS) return;
+  const members = new Set<string>(), published = new Set<string>(), paired = new Set<string>();
+  const privateRoots = new Set<string>(), anchors = new Set<string>();
+  const quads: Quad[] = [];
+  let bytes = 0;
+  for (const row of result.bindings) {
+    for (const term of Object.values(row)) bytes += Buffer.byteLength(term);
+    if (bytes > EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES) return;
+    if (row.root) {
+      members.add(row.root);
+      if (row.p && row.o) {
+        published.add(row.root);
+        quads.push({ subject: row.root, predicate: row.p, object: row.o, graph: '' });
+      }
+    } else if (row.priv || row.stored) {
+      const hex = stripLiteral(row.priv ?? row.stored!).replace(/^0x/i, '').toLowerCase();
+      if (!/^[a-f0-9]{64}$/.test(hex)) return false;
+      (row.priv ? privateRoots : anchors).add('0x' + hex);
+      if (row.paired) paired.add(row.paired);
+    } else return;
+  }
+  if (!members.size || !privateRoots.size || anchors.size > 1) return false;
+  for (const subject of members) {
+    if (!published.has(subject) && members.size > 1 && !paired.has(subject)) return false;
+  }
+  // Local classification has only the recorded anchor. Reconciliation
+  // supplies the actual chain root and cannot settle on an older version.
+  const wanted = expected ? ethers.hexlify(expected) : [...anchors][0];
+  if (!wanted) return;
+  const computed = computeFlatKCRootV10(quads, [...privateRoots].map(root => ethers.getBytes(root)));
+  return ethers.hexlify(computed) === wanted;
 }

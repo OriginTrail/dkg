@@ -344,6 +344,7 @@ describe('a published asset held only as an old share', () => {
     await store.insert([{ subject: UAL, predicate: DKG + 'subGraphName', object: '"requested"', graph: contextGraphMetaUri(CG) }]);
     const graph = contextGraphLayerUri(CG, MemoryLayer.VerifiableMemory, AUTHOR, NUMBER, name);
     const meta = contextGraphMetaUri(CG);
+    await seedOldShare(ROWS, LOWER_CASE_SHARE);
     const authenticated = () => store.query(`ASK { GRAPH <${meta}> {
       <${UAL}> <${DKG}authenticatedSubGraphName> ?route
     } }`);
@@ -362,6 +363,55 @@ describe('a published asset held only as an old share', () => {
     expect(await authenticated()).toEqual({ type: 'boolean', value: true });
     expect(await store.countQuads(graph)).toBe(ROWS.length);
     expect(await store.countQuads(PUBLISHED)).toBe(0);
+  });
+
+  it.each(['token', 'both'])('verifies a fully private member alongside a public member (%s)', async layout => {
+    const graph = contextGraphMetaUri(CG, ON_CHAIN_CG.toString());
+    const privateRoot = new Uint8Array(32).fill(17);
+    const data = contextGraphDataUri(CG, ON_CHAIN_CG.toString());
+    const pub = { ...ROWS[0]!, graph: data };
+    const priv = { subject: UAL + '/2', predicate: DKG + 'privateMerkleRoot', object: `"${ethers.hexlify(privateRoot)}"`, graph };
+    chain.root = computeFlatKCRootV10([pub], [privateRoot]);
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph: contextGraphMetaUri(CG) },
+      { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(chain.root)}"`, graph },
+      { subject: UAL + '/1', predicate: DKG + 'partOf', object: UAL, graph },
+      { subject: UAL + '/1', predicate: DKG + 'rootEntity', object: pub.subject, graph },
+      { subject: UAL + '/2', predicate: DKG + 'partOf', object: UAL, graph },
+      { subject: UAL + '/2', predicate: DKG + 'rootEntity', object: ROWS[1]!.subject, graph },
+      priv, pub,
+      ...(layout === 'both' ? [
+        { ...priv, subject: UAL },
+        ...ROWS.slice(0, 2).map(row => ({ subject: UAL, predicate: DKG + 'entity', object: row.subject, graph })),
+      ] : []),
+    ]);
+    const target = handler();
+    await expectLegacyCopy(target);
+    await store.delete([pub]);
+    await expectMissing(target);
+  });
+
+  it('accepts a collapsed private-only asset only when its entire commitment verifies', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const privateRoot = new Uint8Array(32).fill(29);
+    chain.root = computeFlatKCRootV10([], [privateRoot]);
+    const commitment = (root: Uint8Array) => ({
+      subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(root).slice(2)}"`, graph,
+    });
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'rootEntity', object: ROWS[0]!.subject, graph },
+      { subject: UAL, predicate: DKG + 'privateMerkleRoot', object: `"${ethers.hexlify(privateRoot).slice(2)}"`, graph },
+      commitment(chain.root),
+    ]);
+    const target = handler();
+    await expectLegacyCopy(target);
+    const previous = chain.root;
+    chain.root = computeFlatKCRootV10([ROWS[0]!], [privateRoot]);
+    await expect(reconcile(target)).resolves.toBe('no-swm');
+    await store.delete([commitment(previous)]);
+    await store.insert([commitment(chain.root)]);
+    await expectMissing(target);
   });
 
   it('checks only the requested asset when two UALs share metadata and data graphs', async () => {
