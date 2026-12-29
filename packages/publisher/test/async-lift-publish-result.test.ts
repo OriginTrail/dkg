@@ -69,6 +69,21 @@ describe('async lift publish result mapping', () => {
     expect(mapped.finalization?.publisherAddress).toBe('0x1111111111111111111111111111111111111111');
   });
 
+  it('says on the finalized LiftJob why the shares that were to be cleared are still there, in a bounded text', () => {
+    const jobAfter = (sharedMemoryClearError?: string) => mapPublishResultToLiftJobSuccess({
+      walletId: 'wallet-1',
+      publishResult: {
+        kaId: 1n, ual: 'did:dkg:mock:31337/0xabc/1', merkleRoot: new Uint8Array([0xab, 0xcd]), kaManifest: [], status: 'confirmed',
+        onChainResult: { batchId: 7n, txHash: '0xabc', blockNumber: 10, blockTimestamp: 1700000000, publisherAddress: '0x1111111111111111111111111111111111111111' },
+        ...(sharedMemoryClearError ? { sharedMemoryClearError } : {}),
+      },
+    });
+
+    expect(jobAfter('another publish is open')).toMatchObject({ status: 'finalized', finalization: { sharedMemoryClearError: 'another publish is open' } });
+    expect(jobAfter('x '.repeat(5_000)).finalization?.sharedMemoryClearError?.length).toBeLessThanOrEqual(512);
+    expect(jobAfter().finalization).not.toHaveProperty('sharedMemoryClearError');
+  });
+
   it('maps tentative canonical publish without chain details into local finalized LiftJob state', () => {
     const mapped = mapPublishResultToLiftJobSuccess({
       walletId: 'wallet-1',

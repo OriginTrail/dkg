@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { TripleStore } from '@origintrail-official/dkg-storage';
-import { CONTROL_STATUS, DEFAULT_CONTROL_GRAPH_URI, knowledgeAssetVmPublishLifecycleKey, literal } from './async-lift-control-plane.js';
+import { CONTROL_PAYLOAD, CONTROL_STATUS, DEFAULT_CONTROL_GRAPH_URI, knowledgeAssetVmPublishLifecycleKey, literal } from './async-lift-control-plane.js';
 import { LiftJobPendingChainProofError } from './async-lift-publisher-types.js';
 import { hasAutomaticRecoveryExit, isHeldForChainProof } from './async-lift-retry-disposition.js';
 import { isFailedJob, isKnowledgeAssetVmPublishJobRequest } from './async-lift-publisher-utils.js';
 import type { KnowledgeAssetVmPublishRequest, PersistedLiftJob } from './lift-job.js';
+import { contextGraphJobConditions } from './lift-job-listing-selectors.js';
+import { decodeLiftJobPayload, decodedLiftJobOrThrow } from './lift-job-payload-codec.js';
 import { LiftJobStoreSelectors } from './lift-job-store-selectors.js';
 
 type PublishedName = Pick<KnowledgeAssetVmPublishRequest, 'contextGraphId' | 'name' | 'subGraphName'> & { readonly agentAddress: string };
@@ -21,12 +23,29 @@ export async function readPublishJobs(store: TripleStore, asset: PublishedName, 
 const hasOpenTransaction = (job: PersistedLiftJob): boolean =>
   isFailedJob(job) ? isHeldForChainProof(job) : job.status === 'broadcast' || job.status === 'included';
 
+// Not the time of the last change: the queue looks at a held job again and again.
+const sentAtMsOf = ({ timestamps }: PersistedLiftJob): number => timestamps.broadcastAt ?? timestamps.acceptedAt;
+
+const STATES_WITH_TRANSACTION = ['broadcast', 'included', 'failed'].map(literal).join(' ');
+
 /**
  * Binds `?job` to one job that can have such a transaction, whatever it publishes, for a read that asks for more at once.
  * Most nodes have none, and then no job has to be looked for by the name of an asset.
  */
 export const ANY_JOB_WITH_TRANSACTION = `{ SELECT ?job WHERE { GRAPH <${DEFAULT_CONTROL_GRAPH_URI}> {
-  VALUES ?status { ${['broadcast', 'included', 'failed'].map(literal).join(' ')} } ?job <${CONTROL_STATUS}> ?status . } } LIMIT 1 }`;
+  VALUES ?status { ${STATES_WITH_TRANSACTION} } ?job <${CONTROL_STATUS}> ?status . } } LIMIT 1 }`;
+
+/** Binds `?payload` to each queued publish into the graph that can have such a transaction, see {@link readOpenGraphJob}. */
+export const graphJobsWithTransactionPattern = (contextGraphId: string): string => `GRAPH <${DEFAULT_CONTROL_GRAPH_URI}> {
+  VALUES ?status { ${STATES_WITH_TRANSACTION} } ?job <${CONTROL_STATUS}> ?status ; <${CONTROL_PAYLOAD}> ?payload .
+  ${contextGraphJobConditions(contextGraphId).join(' ')} }`;
+
+/** What such a job publishes and when it was sent, if its transaction is open. Throws for a job that can't be read. */
+export function readOpenGraphJob(payload: string): { readonly request: KnowledgeAssetVmPublishRequest; readonly sentAtMs: number } | undefined {
+  const job = decodedLiftJobOrThrow(decodeLiftJobPayload(payload));
+  if (!job || !hasOpenTransaction(job) || !isKnowledgeAssetVmPublishJobRequest(job.request)) return undefined;
+  return { request: job.request.knowledgeAssetVmPublish, sentAtMs: sentAtMsOf(job) };
+}
 
 /** The queued publishes of the asset that have such a transaction, with what they carry and when it was sent. */
 export async function readOpenQueuedTransactions(
@@ -35,8 +54,7 @@ export async function readOpenQueuedTransactions(
   return (await readPublishJobs(store, asset, 'publisher.newContent.queuedJobs')).filter(hasOpenTransaction).map(job => ({
     jobId: job.jobId,
     merkleRoot: isKnowledgeAssetVmPublishJobRequest(job.request) ? job.request.knowledgeAssetVmPublish.sealMerkleRoot : undefined,
-    // Not the time of the last change: the queue looks at a held job again and again.
-    sentAtMs: job.timestamps.broadcastAt ?? job.timestamps.acceptedAt,
+    sentAtMs: sentAtMsOf(job),
   }));
 }
 

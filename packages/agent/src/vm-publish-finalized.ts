@@ -15,10 +15,11 @@ import { DKGAgentBase } from './dkg-agent-base.js';
 import { finishConfirmedPublish, recordPublishElsewhere } from './finish-confirmed-publish.js';
 import { findOwnAsset, type ConfirmedVersionRef, type OwnAsset } from './sync/own-asset-records.js';
 import { afterSharesBeingWritten, isAnyPublishOpen, waitForOpenPublish, type NewContent } from './internal/open-publish-wait.js';
+import { clearSharesOfGraph } from './internal/clear-shares-beside-publish.js';
 import { stampPublishedVersion } from './named-ka-vm-lifecycle.js';
 import { keepCatalogShareAuthorSeal } from './catalog-share-author-seal.js';
 
-type FinalizedVmPublishResult = PublishResult & { assertionUri: string; seal: AssertionSeal; sharedMemoryClearError?: string };
+type FinalizedVmPublishResult = PublishResult & { assertionUri: string; seal: AssertionSeal };
 
 export class FinalizedVmPublishMethods extends DKGAgentBase {
   /** Mark an asset, by default one of the default agent, as published when the chain confirmed it and only that step is missing. */
@@ -101,7 +102,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     const agentAddress = await keepCatalogShareAuthorSeal(this.catalogShareSealHost(), { contextGraphId, name, subGraphName: opts?.subGraphName },
       await this.resolveFinalizedAssertionPublishAuthor(contextGraphId, name, opts));
     return whileVmPublishRuns(this.publisher, assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress, opts?.subGraphName),
-      () => onePublishAtATime<FinalizedVmPublishResult>(this, opts, (claim) =>
+      () => onePublishAtATime<FinalizedVmPublishResult>(this, { contextGraphId, subGraphName: opts?.subGraphName }, opts, (claim) =>
         FinalizedVmPublishMethods.prototype.publishFinalizedAssertionAs.call(this, claim, agentAddress, catalogObligationRequired, contextGraphId, name, opts)));
   }
 
@@ -121,11 +122,10 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       opts?.subGraphName,
     );
     const metaGraph = contextGraphMetaUri(contextGraphId);
-    const clearRemainingShares = async (): Promise<{ sharedMemoryClearError?: string }> => {
+    const clearRemainingShares = async (kaUal: string): Promise<{ sharedMemoryClearError?: string }> => {
       const ctx = opts?.operationCtx ?? createOperationContext('publishFromSWM');
       try {
-        await publisher.clearRemainingSharedMemory(contextGraphId, opts?.subGraphName, ctx);
-        return {};
+        return await clearSharesOfGraph(this, publisher, { contextGraphId, subGraphName: opts?.subGraphName }, kaUal, ctx);
       } catch (err) {
         const sharedMemoryClearError = err instanceof Error ? err.message : String(err);
         const lifecycle = assertionLifecycleUri(contextGraphId, agentAddress, name, opts?.subGraphName);
@@ -167,7 +167,9 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     if (running) {
       return {
         ...running,
-        ...(running.status === 'confirmed' && opts?.clearSharedMemoryAfter === true ? await clearRemainingShares() : {}),
+        // That is the answer to the other request.
+        sharedMemoryClearError: undefined,
+        ...(running.status === 'confirmed' && opts?.clearSharedMemoryAfter === true ? await clearRemainingShares(seal.kaUal) : {}),
       };
     }
 
@@ -180,7 +182,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       return {
         kaId: earlier.batchId, ual: graphScope.ual, merkleRoot: seal.merkleRoot, kaManifest: [],
         status: 'confirmed', onChainResult: earlier, assertionUri, seal,
-        ...(opts?.clearSharedMemoryAfter === true ? await clearRemainingShares() : {}),
+        ...(opts?.clearSharedMemoryAfter === true ? await clearRemainingShares(seal.kaUal) : {}),
       };
     }
 
@@ -475,7 +477,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     // that runs only after a confirmed publish/update. If it fails, the publish
     // stays confirmed and the result tells the caller.
     const clearFailure = result.status === 'confirmed' && opts?.clearSharedMemoryAfter === true
-      ? await clearRemainingShares() : {};
+      ? await clearRemainingShares(seal.kaUal) : {};
 
     return { ...result, assertionUri, seal, ...clearFailure };
   }

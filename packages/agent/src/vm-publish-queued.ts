@@ -1,6 +1,7 @@
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { runQueuedPublish } from './late-publish-record.js';
 import { assertShareIsStored } from './internal/open-publish-wait.js';
+import { clearSharesOfGraph } from './internal/clear-shares-beside-publish.js';
 import { beforeFirstPublish, contextGraphNotRegisteredError, isNameWithSeveralNumbers } from './internal/registration-for-publish.js';
 import type { QueuedKnowledgeAssetVmPublishExecutionOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import type { DKGAgent } from './dkg-agent.js';
@@ -25,7 +26,7 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
   ): Promise<AsyncKnowledgeAssetVmPublishExecutionResult & { assertionUri: string; seal: AssertionSeal }> {
     return runQueuedPublish(this, request.kaUal, () =>
       QueuedVmPublishMethods.prototype.executeQueuedKnowledgeAssetVmPublish.call(this, request, publishOptions, opts),
-    request.sealMerkleRoot);
+    { graph: { contextGraphId: request.contextGraphId, subGraphName: request.subGraphName }, merkleRoot: request.sealMerkleRoot });
   }
 
   protected async executeQueuedKnowledgeAssetVmPublish(
@@ -302,6 +303,7 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
       agent: this, publisher, log: this.log,
       underLifecycleLock: run => withKeyedLocks(this.writeLocks,
         [assertionLifecycleWriteLockKey(request.contextGraphId, request.name, agentAddress, request.subGraphName)], run),
+      clearSharesOfGraph: () => clearSharesOfGraph(this, publisher, request, graphScope.ual, ctx),
       observeConfirmedCatalog: input => afterConfirmedGraphScopedVmPublishV1(this, input),
       onPostConfirmationStep: opts?.onPostConfirmationStep,
     });

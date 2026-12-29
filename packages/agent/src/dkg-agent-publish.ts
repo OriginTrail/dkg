@@ -2381,7 +2381,7 @@ export class PublishMethods extends DKGAgentBase {
     }
 
     return result;
-    }));
+    }, { graph: { contextGraphId, subGraphName: opts?.subGraphName } }));
   }
 
   /**

@@ -15,6 +15,12 @@ const DIRECT_RECORD = `${GRAPH}:direct-record`;
 /** The record of a publish that only the chain's version can record. Releases before 10.2.9 don't look for this name. */
 const CHAIN_RECORDED = `${GRAPH}:chain-recorded`;
 
+/** Shares are kept apart by context graph and sub-graph. */
+export interface ShareGraph {
+  readonly contextGraphId: string;
+  readonly subGraphName?: string;
+}
+
 export interface UnconfirmedPublish {
   readonly txHash: string;
   readonly signedAtMs: number;

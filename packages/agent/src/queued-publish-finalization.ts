@@ -112,10 +112,12 @@ type FinalizationAgentCapabilities = {
 interface QueuedPublishFinalizationServices {
   readonly agent: FinalizationAgentCapabilities;
   readonly publisher: Pick<DKGPublisher,
-    'clearPublishedKnowledgeAssetSwm' | 'clearRemainingSharedMemory' | 'clearSwmShareComplete'>;
+    'clearPublishedKnowledgeAssetSwm' | 'clearSwmShareComplete'>;
   readonly log: Pick<Logger, 'warn' | 'info'>;
   /** Holds the asset's lifecycle lock, so that no draft is opened or shared meanwhile. */
   readonly underLifecycleLock: (run: () => Promise<void>) => Promise<void>;
+  /** Every share of the graph, or none and the reason while another publish of it is open: the job is complete either way. */
+  readonly clearSharesOfGraph: () => Promise<{ readonly sharedMemoryClearError?: string }>;
   readonly observeConfirmedCatalog: (input: ConfirmedCatalogObligationInputV1) => Promise<void>;
   readonly onPostConfirmationStep?: LiftJobTailStepObserver;
 }
@@ -147,6 +149,7 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
     try { services.onPostConfirmationStep?.(step); } catch { /* observation only */ }
   };
   let complete = true;
+  let held: { readonly sharedMemoryClearError?: string } = {};
   const required = async (
     run: () => Promise<void | boolean>,
     failureLabel: string,
@@ -195,9 +198,8 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
       ), 'Failed to retire the legacy SWM boundary after confirmed local VM publish', 'legacySwmRetire');
     }
     if (request.clearSharedMemoryAfter === true) {
-      await required(() => publisher.clearRemainingSharedMemory(
-        request.contextGraphId, request.subGraphName, ctx,
-      ), `Failed to clear remaining SWM after confirmed queued publish of <${lifecycleUri}>`, 'remainingSwmClear');
+      await required(async () => { held = await services.clearSharesOfGraph(); },
+        `Failed to clear remaining SWM after confirmed queued publish of <${lifecycleUri}>`, 'remainingSwmClear');
     }
     await required(() => services.underLifecycleLock(() => agent._stampQueuedKnowledgeAssetVmPublishedLifecycle(
       request, result.ual,
@@ -261,7 +263,7 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
   ended('catalogObserver');
   // Override any upstream marker: only this complete queued lifecycle can certify its tail.
   if (result.status === 'confirmed' && result.onChainResult && complete) {
-    return { ...result, status: 'confirmed', onChainResult: result.onChainResult, localFinalizationComplete: true };
+    return { ...result, ...held, status: 'confirmed', onChainResult: result.onChainResult, localFinalizationComplete: true };
   }
   return { ...result, localFinalizationComplete: undefined };
 }

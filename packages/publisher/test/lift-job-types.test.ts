@@ -607,7 +607,7 @@ describe('LiftJob request and record types', () => {
     expect(failed.failure.errorPayloadRef).toBe('urn:dkg:publisher:error:job-4');
   });
 
-  it('rejects opaque finalization identifiers at the durable runtime boundary', () => {
+  it('rejects opaque finalization identifiers at the durable runtime boundary, and keeps the note on shares that are still there', () => {
     const finalized: LiftJobFinalized = {
       jobId: 'job-opaque-finalization',
       jobSlug: 'music-social/person-profile/create/op-opaque/rihana',
@@ -634,6 +634,9 @@ describe('LiftJob request and record types', () => {
       kind: 'malformed',
       reason: expect.stringContaining('finalization.batchId must be serialized integer text'),
     });
+    const sharedMemoryClearError = 'another publish is open';
+    const withNote = { ...finalized, finalization: { ...finalized.finalization, sharedMemoryClearError } };
+    expect(decodeLiftJobPayload(literal(JSON.stringify(withNote)))).toMatchObject({ kind: 'canonical', job: { finalization: { sharedMemoryClearError } } });
   });
 
   it('supports chain-driven recovery from included jobs', () => {

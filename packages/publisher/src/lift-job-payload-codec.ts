@@ -575,6 +575,7 @@ const finalizationParser = objectParser<LiftJobFinalizationMetadata>({
   endKAId: optional(bigintStringParser),
   opaqueIdentifiers: optional(opaqueFinalizationIdentifiersParser),
   publisherAddress: optional(hexParser),
+  sharedMemoryClearError: optional(stringParser),
 });
 
 const timeoutParser = objectParser<NonNullable<LiftJobFailureMetadata['timeout']>>({

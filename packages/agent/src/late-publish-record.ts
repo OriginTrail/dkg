@@ -34,7 +34,7 @@ import type { DKGAgent } from './dkg-agent.js';
 import { WALLET_ID_WITHOUT_JOB, clearSharedCopyAfterConfirmedUpdate } from './queued-publish-finalization.js';
 import { isSameCall, materializeDirectUpdate, signerOf, type DirectUpdateRequest } from './late-direct-update.js';
 import { isChainRecorded, recordFromChain, type ChainRecordedRequest } from './late-chain-recorded-publish.js';
-import { bareRoot, dropFromMemory, forgetTransaction, hasUnconfirmedPublish, keepTransaction, keepTransactionInMemory, readRecords, type UnconfirmedPublish } from './late-publish-store.js';
+import { bareRoot, dropFromMemory, forgetTransaction, hasUnconfirmedPublish, keepTransaction, keepTransactionInMemory, readRecords, type ShareGraph, type UnconfirmedPublish } from './late-publish-store.js';
 import type { FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { succeedsWithin } from './internal/succeeds-within.js';
 
@@ -83,6 +83,7 @@ interface Runtime {
   readonly running: Map<string, {
     /** The root of what it publishes, where that is known. */
     readonly root?: string;
+    readonly graph?: ShareGraph;
     /** Only a publish without a job has these: a second request for the same can take its result. */
     readonly shared?: { readonly content: string; readonly publisher: DKGPublisher; readonly result: Promise<unknown> };
   }>;
@@ -121,7 +122,7 @@ const contentOf = (seal: SealedContent, opts?: FinalizedAssertionVmPublishOption
  * as it is, also when it fails; anything else is refused for now.
  */
 export async function onePublishAtATime<T>(
-  agent: DKGAgent, opts: FinalizedAssertionVmPublishOptions | undefined,
+  agent: DKGAgent, graph: ShareGraph, opts: FinalizedAssertionVmPublishOptions | undefined,
   publish: (claim: (seal: SealedContent) => Promise<T> | undefined) => Promise<T>,
 ): Promise<T> {
   const { running } = runtimeOf(agent);
@@ -131,7 +132,7 @@ export async function onePublishAtATime<T>(
     const present = running.get(seal.kaUal!);
     if (!present) {
       claimed = seal.kaUal!;
-      running.set(claimed, { root: bareRoot(ethers.hexlify(seal.merkleRoot)), shared: { content: contentOf(seal, opts), publisher, result } });
+      running.set(claimed, { graph, root: bareRoot(ethers.hexlify(seal.merkleRoot)), shared: { content: contentOf(seal, opts), publisher, result } });
       return undefined;
     }
     const other = present.shared;
@@ -146,11 +147,13 @@ export async function onePublishAtATime<T>(
 }
 
 /** Run a queued publish or a direct update of an asset, unless this node publishes that asset already. */
-export async function runQueuedPublish<T>(agent: DKGAgent, kaUal: string | undefined, publish: () => Promise<T>, merkleRoot?: string): Promise<T> {
+export async function runQueuedPublish<T>(
+  agent: DKGAgent, kaUal: string | undefined, publish: () => Promise<T>, { graph, merkleRoot }: { graph?: ShareGraph; merkleRoot?: string } = {},
+): Promise<T> {
   if (kaUal === undefined) return publish();
   const { running } = runtimeOf(agent);
   if (running.has(kaUal)) throw publishInProgress(kaUal);
-  running.set(kaUal, { root: bareRoot(merkleRoot) });
+  running.set(kaUal, { graph, root: bareRoot(merkleRoot) });
   try {
     return await publish();
   } finally {
@@ -202,7 +205,8 @@ export async function isPublishOpen(agent: DKGAgent, kaUal: string, exceptTxHash
   return isRunning || sent.some(({ txHash, signedAtMs }) => txHash !== exceptTxHash && Date.now() - signedAtMs < HOLD_BACK_PENDING_MS);
 }
 
-export const isPublishRunning = (agent: DKGAgent, kaUal: string): boolean => runtimeOf(agent).running.has(kaUal);
+export const runningPublishes = (agent: DKGAgent): Runtime['running'] => runtimeOf(agent).running;
+export const isPublishRunning = (agent: DKGAgent, kaUal: string): boolean => runningPublishes(agent).has(kaUal);
 
 /** Whether a share of the asset has to wait for this transaction: not when nothing is to be expected of it any more. */
 export const isTransactionAwaited = (agent: DKGAgent, record: UnconfirmedPublish): boolean =>

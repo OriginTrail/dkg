@@ -517,6 +517,8 @@ export interface PublishResult {
   publicQuads?: Quad[];
   /** Set when KC is confirmed on-chain but context-graph registration failed. */
   contextGraphError?: string;
+  /** Set when the shares of the graph were to be cleared after the confirmed publish, and are still there: why. */
+  sharedMemoryClearError?: string;
   /** V10: Core node ACK signatures collected before chain TX (spec §9.0.3). */
   v10ACKs?: V10CoreNodeACK[];
   /** True when the KC was created via KnowledgeAssetsV10 (V10 storage path). */

@@ -23,6 +23,7 @@ import { GraphManager, tryReplaceSubjectAtomically, type Quad, type TripleStore 
 import { ethers } from 'ethers';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { DKGAgent } from '../dkg-agent.js';
+import { clearSharesLockKey } from './clear-shares-beside-publish.js';
 import { HOLD_BACK_PENDING_MS, bareRoot, holdsBackNewContent, isPublishRunning, isTransactionAwaited, publishInProgress, readOtherPublishes } from '../late-publish-record.js';
 import { recordOf, recordsInMemory, recordsPattern } from '../late-publish-store.js';
 import { assetsOfRecords, recordAndSealPattern } from '../sync/own-asset-records.js';
@@ -96,12 +97,14 @@ export async function isAnyPublishOpen(agent: DKGAgent, contextGraphId: string, 
 
 /**
  * For a publish that others can tell is running, before it reads its content: a share that was checked before that is
- * written first, and one that is checked from now on waits for the result.
+ * written first, and one that is checked from now on waits for the result. A clear of the graph's shares ends first, too.
  */
 export async function afterSharesBeingWritten(
   agent: DKGAgent, { contextGraphId, subGraphName, kaUal }: Pick<NewContent, 'contextGraphId' | 'subGraphName' | 'kaUal'>,
 ): Promise<void> {
-  await withKeyedLocks(agent['writeLocks'], [swmKaWriteLockKey(contextGraphId, subGraphName, kaUal)], async () => {});
+  await withKeyedLocks(agent['writeLocks'], [
+    swmKaWriteLockKey(contextGraphId, subGraphName, kaUal), clearSharesLockKey({ contextGraphId, subGraphName }),
+  ], async () => {});
 }
 
 /** For a queued publish, whose content was read before that: throws when another share of the version has taken its place since. */
