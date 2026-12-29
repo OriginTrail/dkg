@@ -38,6 +38,9 @@ All notable changes to the DKG V10 node are documented here. The format is based
 - Once an asset is published, its shared memory stays clear: a late share or a
   sync from another node no longer brings the published version, or an older one,
   back. A change that you share next appears as before.
+- Each node now applies its own time limit for shared memory also to shares that
+  reached it only through their author's signed list, counted from their arrival,
+  and later lists do not bring them back. (#4504)
 
 ### Fixed
 
@@ -68,6 +71,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
   names the asset it waits for.
 - The clean-up of expired shares keeps each share that a publish still needs, and
   a context graph that fails no longer ends the round for the others.
+- Nodes on computers that are set to different languages accept each other's
+  shares: the checksum of a share no longer depends on the system's language.
+  (#2929)
+- When another node publishes an asset that you shared, your node also updates
+  its record if the chain endpoint or the store fails meanwhile: it looks again,
+  and the asset's name can be used again at once. Before, the name could be
+  refused until the share expired. (#4560)
 
 ## [10.2.8] - 2026-12-29
 
