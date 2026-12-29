@@ -20,10 +20,11 @@
  * parameterization (like passing `platform: 'linux'`), not a behaviour
  * double — everything downstream of detection runs for real.
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import { createHash } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import { mkdtemp, readFile, rm, stat, writeFile, chmod, access } from 'node:fs/promises';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -73,29 +74,11 @@ const tampered = new Uint8Array([42, 42, 42]);
 let server: Server;
 let baseUrl = '';
 let hits = 0;
-/** What the server does to the next requests instead of answering them. */
-let trouble: ('busy' | 'busy, with a page that never ends' | 'limited' | 'breaks off')[] = [];
-/** The pages that never end which nobody has given up yet, and how many of them there were at each request. */
-let openPages = 0;
-let openPagesAtRequest: number[] = [];
 
 beforeAll(async () => {
   server = createServer((req, res) => {
     hits += 1;
-    openPagesAtRequest.push(openPages);
-    const now = trouble.shift();
-    if (now === 'breaks off') {
-      res.writeHead(200, { 'Content-Length': String(bytes.length) });
-      res.write(Buffer.from(bytes.slice(0, 3)), () => res.destroy());
-    } else if (now === 'busy, with a page that never ends') {
-      openPages += 1;
-      res.on('close', () => { openPages -= 1; });
-      res.writeHead(502);
-      res.write('<html>');
-    } else if (now !== undefined) {
-      res.writeHead(now === 'busy' ? 502 : 429);
-      res.end();
-    } else if (req.url === '/ok') {
+    if (req.url === '/ok') {
       res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
       res.end(Buffer.from(bytes));
     } else if (req.url === '/tampered') {
@@ -199,78 +182,102 @@ describe('resolveOxigraphBinary (real server + real filesystem)', () => {
       await rm(cacheDir, { recursive: true, force: true });
     }
   });
+});
 
-  it.each([
-    { answers: ['busy', 'breaks off'] as const },
-    { answers: ['limited'] as const },
-  ])('asks again when a download fails for the moment: $answers', async ({ answers }) => {
-    const cacheDir = await freshCache();
-    const before = hits;
-    const lines: string[] = [];
-    trouble = [...answers];
-    try {
-      const binary = await resolveOxigraphBinary({
-        cacheDir, asset: assetFor('/ok', 'oxi-real-bin'), log: (line) => { lines.push(line); }, retryPausesMs: [5, 10],
-      });
-      expect(new Uint8Array(await readFile(binary.path))).toEqual(bytes);
-      expect(hits - before).toBe(answers.length + 1);
-      expect(lines.filter((line) => line.includes('trying again'))).toHaveLength(answers.length);
-    } finally {
-      trouble = [];
-      await rm(cacheDir, { recursive: true, force: true });
-    }
+describe('a download that fails for the moment (a real server of its own for each case)', () => {
+  type Trouble = 'busy' | 'busy, with a page that never ends' | 'limited' | 'breaks off' | 'no answer';
+  const cleanUps: (() => Promise<unknown>)[] = [];
+
+  afterEach(async () => {
+    for (const cleanUp of cleanUps.splice(0)) await cleanUp();
   });
 
-  it('asks again after one and after five seconds by default', async () => {
-    const cacheDir = await freshCache();
+  /** A server that does this to its first requests, and then sends the file. */
+  async function serverWith(...trouble: Trouble[]) {
+    const requests: { atMs: number; openPages: number }[] = [];
+    const signals = new Set<unknown>();
     const lines: string[] = [];
-    const before = hits;
-    trouble = ['busy', 'busy'];
-    try {
-      const binary = await resolveOxigraphBinary({
-        cacheDir, asset: assetFor('/ok', 'oxi-real-bin'), log: (line) => { lines.push(line); },
-      });
-      expect(new Uint8Array(await readFile(binary.path))).toEqual(bytes);
-      expect(hits - before).toBe(3);
-      expect(lines.flatMap((line) => /trying again in (.*)…/u.exec(line)?.[1] ?? [])).toEqual(['1 s', '5 s']);
-    } finally {
-      trouble = [];
+    let openPages = 0;
+    const own = createServer((_req, res) => {
+      const now = trouble[requests.length];
+      requests.push({ atMs: performance.now(), openPages });
+      if (now === 'breaks off') {
+        res.writeHead(200, { 'Content-Length': String(bytes.length) });
+        res.write(Buffer.from(bytes.slice(0, 3)), () => res.destroy());
+      } else if (now === 'busy, with a page that never ends') {
+        openPages += 1;
+        res.on('close', () => { openPages -= 1; });
+        res.writeHead(502);
+        res.write('<html>');
+      } else if (now === undefined) {
+        res.end(Buffer.from(bytes));
+      } else if (now !== 'no answer') {
+        res.writeHead(now === 'busy' ? 502 : 429);
+        res.end();
+      }
+    });
+    await new Promise<void>((resolve) => { own.listen(0, '127.0.0.1', resolve); });
+    const cacheDir = await freshCache();
+    cleanUps.push(async () => {
+      own.closeAllConnections();
+      await new Promise((resolve) => { own.close(resolve); });
       await rm(cacheDir, { recursive: true, force: true });
-    }
+    });
+    const url = `http://127.0.0.1:${(own.address() as AddressInfo).port}/`;
+    return {
+      requests, signals, lines,
+      download: async (more: { retryPausesMs?: number[]; timeoutMs?: number } = {}) => {
+        const binary = await resolveOxigraphBinary({
+          cacheDir, asset: { ...assetFor('/ok', 'oxi-real-bin'), url }, log: (line) => { lines.push(line); },
+          io: { fetch: (from, init) => { signals.add(init?.signal); return fetch(from, init); } },
+          ...more,
+        });
+        return new Uint8Array(await readFile(binary.path));
+      },
+    };
+  }
+
+  it.each<{ trouble: Trouble[] }>([
+    { trouble: ['busy', 'breaks off'] }, { trouble: ['limited'] },
+  ])('is asked for again: $trouble', async ({ trouble }) => {
+    const { requests, lines, download } = await serverWith(...trouble);
+    expect(await download({ retryPausesMs: [5, 10] })).toEqual(bytes);
+    expect(requests).toHaveLength(trouble.length + 1);
+    expect(lines.filter((line) => line.includes('trying again'))).toHaveLength(trouble.length);
+  });
+
+  it('is asked for again after one and after five seconds by default', async () => {
+    const { requests, lines, download } = await serverWith('busy', 'busy');
+    expect(await download()).toEqual(bytes);
+    expect(requests).toHaveLength(3);
+    // A timer may fire a moment early.
+    expect(requests[1]!.atMs - requests[0]!.atMs).toBeGreaterThan(950);
+    expect(requests[2]!.atMs - requests[1]!.atMs).toBeGreaterThan(4_950);
+    expect(lines.flatMap((line) => /trying again in (.*)…/u.exec(line)?.[1] ?? [])).toEqual(['1 s', '5 s']);
   }, 30_000);
 
-  it('gives up the page that comes with a failure before it asks again', async () => {
-    const cacheDir = await freshCache();
-    trouble = Array.from({ length: 3 }, () => 'busy, with a page that never ends');
-    openPagesAtRequest = [];
-    try {
-      await expect(resolveOxigraphBinary({
-        cacheDir, asset: assetFor('/ok', 'oxi-real-bin'), log: () => {}, retryPausesMs: [200, 200],
-      })).rejects.toThrow(/HTTP 502/);
-      expect(openPagesAtRequest).toEqual([0, 0, 0]);
-    } finally {
-      trouble = [];
-      await rm(cacheDir, { recursive: true, force: true });
-    }
+  it('is given up after three tries', async () => {
+    const { requests, download } = await serverWith('busy', 'busy', 'busy');
+    await expect(download({ retryPausesMs: [5, 10] })).rejects.toThrow(/HTTP 502/);
+    expect(requests).toHaveLength(3);
   });
 
-  it('gives up after three tries, and never takes longer than the timeout', async () => {
-    const cacheDir = await freshCache();
-    const failing = (more: { retryPausesMs: number[]; timeoutMs?: number }) => expect(
-      resolveOxigraphBinary({ cacheDir, asset: assetFor('/ok', 'oxi-real-bin'), log: () => {}, ...more }),
-    ).rejects.toThrow(/HTTP 502/);
-    trouble = Array.from({ length: 10 }, () => 'busy');
-    try {
-      await failing({ retryPausesMs: [5, 10] });
-      expect(trouble, 'three requests').toHaveLength(7);
-      // One timeout for all tries: the second pause would end after it.
-      await failing({ retryPausesMs: [600, 600], timeoutMs: 1_000 });
-      expect(trouble, 'two more requests').toHaveLength(5);
-    } finally {
-      trouble = [];
-      await rm(cacheDir, { recursive: true, force: true });
-    }
+  it('leaves no page of a failed answer open when it is asked for again', async () => {
+    const page = 'busy, with a page that never ends';
+    const { requests, download } = await serverWith(page, page, page);
+    await expect(download({ retryPausesMs: [200, 200] })).rejects.toThrow(/HTTP 502/);
+    expect(requests.map(({ openPages }) => openPages)).toEqual([0, 0, 0]);
   });
+
+  // All tries share one timeout. Without it the pause would take a minute, and the request would never end.
+  it.each<[string, Trouble, RegExp]>([
+    ['a pause', 'busy', /HTTP 502/], ['a later try', 'no answer', /timeout/iu],
+  ])('ends with the timeout during %s', async (_when, second, failure) => {
+    const { requests, signals, download } = await serverWith('busy', second);
+    await expect(download({ retryPausesMs: [5, 60_000], timeoutMs: 1_000 })).rejects.toThrow(failure);
+    expect(requests).toHaveLength(2);
+    expect(signals.size, 'one timeout for all tries').toBe(1);
+  }, 20_000);
 });
 
 describe('PATH fallback (real directories, real executables)', () => {
