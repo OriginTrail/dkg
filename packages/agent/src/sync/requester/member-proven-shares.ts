@@ -264,8 +264,8 @@ async function takeShare(input: MemberProvenSharesInput, place: MemberSharePlace
     content = await fetchContent(input, share.terms, share.snapshotRef);
   } catch (cause) {
     tally.error = messageOf(cause);
-    // The call's time is over, which may not be the member's fault. The next call asks again, after the other shares.
-    if (!mayGoOn(input)) return share;
+    // The call's time is over, which may not be the member's fault. A later call asks once more, after the other shares.
+    if (!mayGoOn(input) && !share.cut) return { ...share, cut: true };
     tally.failedContents += 1;
     place.missed = true;
     return 'done';

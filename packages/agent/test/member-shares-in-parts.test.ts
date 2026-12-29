@@ -55,29 +55,32 @@ function startNode() {
 }
 type Node = ReturnType<typeof startNode>;
 
+/** Stores one more share at a member's node. */
+async function giveShare(member: Node, number: number, named = nameOf): Promise<void> {
+  const quads: Quad[] = [{ subject: `urn:report:${number}`, predicate: 'http://schema.org/name', object: `"${named(number)}"`, graph: '' }];
+  const terms: ShareStatementTerms = {
+    contextGraphId: CG, subGraphName: undefined, kaUal: `did:dkg:evm:31337/${AUTHOR.address.toLowerCase()}/${number}`, assertionVersion: '1',
+    publicDigest: workspacePublicQuadsDigest(quads), publicTripleCount: 1, privateTripleCount: 0, timestampMs: Date.now() - 60_000,
+    publisherPeerId: MEMBER_PEER, shareOperationId: nameOf(number), accessPolicy: 'public', allowedPeers: [],
+  };
+  const payload = encodeWorkspacePublishRequest({
+    ...terms, manifest: [], agentAddress: AUTHOR.address.toLowerCase(), kaNumber: String(number), contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
+    assertionVersion: '1', allowedPeers: [], privateMerkleRoot: undefined,
+    nquads: new TextEncoder().encode(quads.map((q) => `<${q.subject}> <${q.predicate}> ${q.object} <${contextGraphDataUri(CG)}> .`).join('\n')),
+    authorStatement: compactShareStatement(await AUTHOR.signMessage(shareStatementText(DEPLOYMENT, terms))),
+  });
+  const timestamp = new Date().toISOString();
+  const signature = await AUTHOR.signMessage(computeGossipSigningPayload(GOSSIP_TYPE_WORKSPACE_PUBLISH, CG, timestamp, payload));
+  expect(await member.handler.handle(encodeGossipEnvelope({
+    version: GOSSIP_ENVELOPE_VERSION, type: GOSSIP_TYPE_WORKSPACE_PUBLISH, contextGraphId: CG, agentAddress: AUTHOR.address, timestamp,
+    signature: ethers.getBytes(signature), payload,
+  }), MEMBER_PEER)).toMatchObject({ applied: true });
+}
+
 /** A member's node with shares whose records are listed in the order of their numbers. */
 async function memberWith(count: number, named = nameOf): Promise<Node> {
   const member = startNode();
-  for (let number = 1; number <= count; number += 1) {
-    const quads: Quad[] = [{ subject: `urn:report:${number}`, predicate: 'http://schema.org/name', object: `"${named(number)}"`, graph: '' }];
-    const terms: ShareStatementTerms = {
-      contextGraphId: CG, subGraphName: undefined, kaUal: `did:dkg:evm:31337/${AUTHOR.address.toLowerCase()}/${number}`, assertionVersion: '1',
-      publicDigest: workspacePublicQuadsDigest(quads), publicTripleCount: 1, privateTripleCount: 0, timestampMs: Date.now() - 60_000,
-      publisherPeerId: MEMBER_PEER, shareOperationId: nameOf(number), accessPolicy: 'public', allowedPeers: [],
-    };
-    const payload = encodeWorkspacePublishRequest({
-      ...terms, manifest: [], agentAddress: AUTHOR.address.toLowerCase(), kaNumber: String(number), contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
-      assertionVersion: '1', allowedPeers: [], privateMerkleRoot: undefined,
-      nquads: new TextEncoder().encode(quads.map((q) => `<${q.subject}> <${q.predicate}> ${q.object} <${contextGraphDataUri(CG)}> .`).join('\n')),
-      authorStatement: compactShareStatement(await AUTHOR.signMessage(shareStatementText(DEPLOYMENT, terms))),
-    });
-    const timestamp = new Date().toISOString();
-    const signature = await AUTHOR.signMessage(computeGossipSigningPayload(GOSSIP_TYPE_WORKSPACE_PUBLISH, CG, timestamp, payload));
-    expect(await member.handler.handle(encodeGossipEnvelope({
-      version: GOSSIP_ENVELOPE_VERSION, type: GOSSIP_TYPE_WORKSPACE_PUBLISH, contextGraphId: CG, agentAddress: AUTHOR.address, timestamp,
-      signature: ethers.getBytes(signature), payload,
-    }), MEMBER_PEER)).toMatchObject({ applied: true });
-  }
+  for (let number = 1; number <= count; number += 1) await giveShare(member, number, named);
   return member;
 }
 
@@ -383,6 +386,27 @@ describe('a call without a budget for further rounds', () => {
     slow = '';
     expect(await take()).toMatchObject({ takenShares: 1, notLookedAt: 0, completed: true });
     expect(await here.shown()).toEqual(all);
+  });
+
+  it('comes to the member\'s new shares when the contents of two take all of its time each time', async () => {
+    const [member, here] = [await memberWith(5), startNode()];
+    const wire = wireTo(member, 5_000);
+    const slow = new Set<string>();
+    wire.before = async ({ phase, ref }) => {
+      if (phase !== 'snapshot') return;
+      if (slow.size < 2) slow.add(ref!);
+      if (!slow.has(ref!)) return;
+      vi.setSystemTime(Date.now() + 130_000);
+      throw new Error('no answer');
+    };
+    const { take } = nodeBy(here, wire);
+    expect(await take()).toMatchObject({ takenShares: 0, completed: false });
+    await giveShare(member, 6);
+    // Each of the two is asked for twice before the records are read anew.
+    for (let calls = 0; calls < 5; calls += 1) expect(await take()).toMatchObject({ completed: false });
+    expect(wire.asked.filter(({ phase, offset }) => phase === 'meta' && offset === 0)).toHaveLength(2);
+    for (let calls = 0; calls < 2; calls += 1) await take();
+    expect(await here.shown()).toEqual([3, 4, 5, 6].map(nameOf));
   });
 });
 

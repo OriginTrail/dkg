@@ -7,7 +7,7 @@ import { DURABLE_DATA_SYNC_SESSION_TTL_MS } from '../durable-session.js';
 import type { ShareStatementTerms } from '@origintrail-official/dkg-publisher';
 import { MemberShareWalk, type MemberShareCandidate } from './member-share-walk.js';
 
-/** A share whose author states it, and that this node could not store at the time. */
+/** A share whose author states it, and that this node could not store at the time, or whose content it could not read in time. */
 export interface PutOffShare {
   readonly candidate: MemberShareCandidate;
   readonly terms: ShareStatementTerms;
@@ -15,6 +15,8 @@ export interface PutOffShare {
   readonly snapshotRef: string;
   /** Why, in the words of the last answer. */
   readonly reason: string;
+  /** Whether a call's time ended while its content was read. That puts it off only once. */
+  readonly cut?: true;
 }
 
 /** One walk over a member's records, which may take several calls. */
