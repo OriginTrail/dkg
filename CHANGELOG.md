@@ -4,6 +4,11 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+## [10.2.9] - 2026-12-30
+
+Larger marketplace calls, fixes and improvements after 10.2.8. Nothing changes on
+chain, so a node on 10.2.8 is updated and restarted without further steps.
+
 ### Added
 
 - Marketplace calls can be larger than 512 KiB: up to 5 MiB and 4,096 messages, to
@@ -33,9 +38,9 @@ All notable changes to the DKG V10 node are documented here. The format is based
   graph's shared-memory sync at once. (#4570)
 - While the store is overloaded or the chain endpoints do not answer, the node
   waits longer between its tries to write the local records of a publish that is
-  already confirmed on chain (from 5 seconds up to 2 minutes). It tries again within seconds when new content or
-  another publish of the same asset waits for it, and within about 35 seconds
-  for a client that reads the job by its id.
+  already confirmed on chain (from 5 seconds up to 2 minutes). It tries again
+  within seconds when new content or another publish of the same asset waits for
+  it, and within about 35 seconds for a client that reads the job by its id.
 - Sharing stays fast on a node that is short of disk space, however many shares
   it holds. (#4568)
 - A share or publish in a private context graph that waits because members have
