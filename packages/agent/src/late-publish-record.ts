@@ -40,7 +40,7 @@ import type { ChainSays } from './finish-confirmed-publish.js';
 import { succeedsWithin } from './internal/succeeds-within.js';
 import { lookBesideOtherWork } from './internal/published-elsewhere-queue.js';
 import { recordElsewhereThenForget, type ReleasedState } from './internal/settled-publish-look.js';
-import { forgetTransaction, keepTransaction, readRecords, type UnconfirmedPublish } from './internal/unconfirmed-publish-records.js';
+import { forgetRecord, forgetTransaction, keepTransaction, readRecords, type UnconfirmedPublish } from './internal/unconfirmed-publish-records.js';
 
 /** The same direct update again is a repeat for this long after a late record: its caller may not know of that. */
 const ANSWER_REPEAT_MS = 24 * 60 * 60 * 1000;
@@ -615,7 +615,7 @@ async function settleTransaction(agent: DKGAgent, record: UnconfirmedPublish, si
     const newest = await agent['chain'].readKnowledgeAssetVersionSnapshot?.(receipt.kaId, { signal }).catch(() => null);
     if (newest && newest.rootCount > BigInt(request.assertionVersion!)) {
       const isHere = await holdsVersion(agent, request, newest);
-      if (!isHere && Date.now() - signedAtMs > FORGET_UNKNOWN_AFTER_MS) await forgetTransaction(agent.store, txHash);
+      if (!isHere && Date.now() - signedAtMs > FORGET_UNKNOWN_AFTER_MS) await forgetRecord(agent.store, record);
       return isHere ? { state: 'gone', left: 'replaced' } : { state: 'overtaken', newestRoot: newest.latestRoot, error: staleError(
         `Version ${request.assertionVersion} of ${request.kaUal} is confirmed with transaction ${txHash}, but the chain already `
           + `has version ${newest.rootCount}, which this node does not hold yet. Nothing was sent. Once the node has that version, `

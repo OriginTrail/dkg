@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AssertionFinalizeResult } from '../src/assertion-finalize-types.js';
 import type { DKGAgent } from '../src/dkg-agent.js';
 import { isPublishOpen, runQueuedPublish, settleUnconfirmedPublishes } from '../src/late-publish-record.js';
+import { keepTransaction, readRecords } from '../src/internal/unconfirmed-publish-records.js';
 import { NamedKaRecoveryPendingLog } from '../src/named-ka-recovery-pending-log.js';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
@@ -543,6 +544,23 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
       await timerTurn(node.agent);
       expect(await records()).toEqual([]);
     });
+
+    it('is still waited for when it is signed again under its hash while the timer asks about the one of a week ago', async () => {
+      const { second, ...node } = await overtaken();
+      const [old] = await readRecords(store, second.kaUal);
+      later(8 * 24 * 60 * MINUTE);
+      const again = { ...old!, signedAtMs: Date.now() };
+      const ask = chain.resolvePublishTransaction.bind(chain);
+      vi.spyOn(chain, 'resolvePublishTransaction').mockImplementationOnce(async (hash) => {
+        await keepTransaction(store, again);
+        return ask(hash);
+      });
+      await timerTurn(node.agent);
+      expect(await readRecords(store, second.kaUal)).toContainEqual(again);
+      later(8 * 24 * 60 * MINUTE);
+      await timerTurn((await startNode()).agent); // The first turn after a start also asks about old ones.
+      expect(await records()).toEqual([]);
+    });
   });
 
   it('is recorded beside a draft that was re-opened meanwhile, whose publish is then the third version', async () => {
@@ -1066,6 +1084,15 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
 
       it('is sent again by a repeat while that one can still replace it', async () => {
         const node = await recordedBesideOther();
+        await expect(node.second.send()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(3) });
+      });
+
+      it('is sent again by a repeat also when no node knows that one just now, as it can still be mined', async () => {
+        const node = await recordedBesideOther();
+        chain.answers.delete(hashOf(2));
+        later(3 * MINUTE);
+        await timerTurn(node.agent);
+        expect(await records(), 'the chain is asked about it again').toEqual([{ tx: expect.stringContaining(hashOf(2)) }]);
         await expect(node.second.send()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(3) });
       });
 
