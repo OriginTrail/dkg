@@ -300,8 +300,8 @@ describe('an own asset that another node publishes', () => {
 
     expect(await node.record()).toEqual(record);
     expect(await node.history()).toMatchObject({ state, vmCurrentAssertion: root(second) });
-    // Its number tells for an asset that counts as published.
-    expect(reads).toHaveBeenCalledTimes(state === 'published' ? 0 : 2);
+    // Its number tells for an asset that counts as published, or as shared.
+    expect(reads).toHaveBeenCalledTimes(state === 'created' ? 2 : 0);
     expect(node.warnings).toEqual([]);
   });
 
@@ -660,15 +660,21 @@ describe('an own asset that another node publishes', () => {
     await node.share('second');
     await node.reopen('swm');
     expect((await node.share('third')).assertionVersion).toBe('3');
-    if (half) await node.store.insert([{ graph: META, subject: node.lifecycle, predicate: `${DKG}state`, object: '"published"' }]);
     const elsewhere = await storeKnowledgeAssetThroughSync({
       store: node.store, contextGraphId: CG, scope: createGraphKnowledgeAssetScope(first.kaUal, 2), triples: [REPORT('elsewhere')],
     });
     node.publishedOnChain({ assertionVersion: '2', merkleRoot: elsewhere });
+    const record = await node.record();
 
     await node.agent.recordVersionConfirmed({ contextGraphId: CG, ual: first.kaUal });
+    // A publish of the share can be queued against the version that the record names.
+    expect(await node.record()).toEqual(record);
 
-    expect(await node.history()).toMatchObject({ ...(half ? {} : { state: 'promoted' }), vmCurrentAssertion: ethers.hexlify(elsewhere).slice(2) });
+    await node.reopen('swm');
+    if (half) await node.store.insert([{ graph: META, subject: node.lifecycle, predicate: `${DKG}state`, object: '"published"' }]);
+    await node.agent.recordVersionConfirmed({ contextGraphId: CG, ual: first.kaUal });
+
+    expect(await node.history()).toMatchObject({ ...(half ? {} : { state: 'created' }), vmCurrentAssertion: ethers.hexlify(elsewhere).slice(2) });
   });
 
   /** All ways in which a publish of this node counts as running, with the look back once it has ended. */
