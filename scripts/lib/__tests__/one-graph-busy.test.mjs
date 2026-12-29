@@ -158,13 +158,18 @@ test('a transfer that pauses with assets missing stands still; one that is compl
   assert.deepEqual(still([lines[0], lines.at(-1)].join('\n'), '15:03:20'), { ms: 95_001, missing: 24, of: 24 });
   assert.deepEqual(still(lines[0], '15:02:12'), { ms: 29_001, missing: 24, of: 24 });
   assert.deepEqual(still(lines[0], '15:02:14'), { ms: 31_001, missing: 24, of: 24 });
-  // Other work that takes its turns in the slot first is no standstill, however many turns that are, but one that holds the slot for so
-  // long is, also when a short one comes after it. A reserved slot is another one.
+  // Fetching the graph's shared memory from one peer after the other first is no standstill, however many turns that are, but one that
+  // holds the slot for so long is, also when a short one comes after it. A reserved slot is another one.
   const other = (time, where = '') => `2026-12-26 ${time} sync ffff [DKGAgent] Sync backpressure running shared-memory:0xabc/one-graph-large-1:QP4sWZbL${where} (global inflight=1/1, queued=0/0)`;
   const turns = [lines[0], other('15:02:05'), other('15:02:30'), other('15:02:55'), other('15:03:10', ' in a reserved shared-memory slot'), lines.at(-1)];
   assert.deepEqual(still(turns.join('\n'), '15:03:20'), { ms: 24_001, missing: 24, of: 24 });
   assert.deepEqual(still(turns.toSpliced(2, 1).join('\n'), '15:03:20'), { ms: 49_001, missing: 24, of: 24 });
   assert.deepEqual(still(turns.toSpliced(3, 1).join('\n'), '15:03:20'), { ms: 47_001, missing: 24, of: 24 });
+  // Work on other graphs in the slot is no turn of this one: the graph waits all that time.
+  for (const label of ['shared-memory:0xabc/one-graph-main-1:QP4sWZbL', 'shared-memory:0xabc/one-graph-large-10:QP4sWZbL', 'durable:control-plane:QP4sWZbL']) {
+    const busy = turns.map(line => line.replace('shared-memory:0xabc/one-graph-large-1:QP4sWZbL', label));
+    assert.deepEqual(still(busy.join('\n'), '15:03:20'), { ms: 95_001, missing: 24, of: 24 }, label);
+  }
   // They count the same way as long as the transfer has not begun, and from the first count on, not before it.
   assert.deepEqual(still(turns.slice(0, 3).join('\n'), '15:03:00'), { ms: 29_001, missing: 24, of: 24 });
   assert.deepEqual(still([other('15:01:00'), lines[0], lines.at(-1)].join('\n'), '15:03:20'), { ms: 95_001, missing: 24, of: 24 });

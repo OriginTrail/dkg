@@ -141,7 +141,9 @@ for step in ensure_built prepare_layout_versions claim_hardhat_start start_hardh
   eval "$step() { echo $step >> \\"$CALLS\\"; }"
 done
 create_node_config() { mkdir -p "$DEVNET_DIR/node$1"; }
-start_node() { echo "start_node $1" >> "$CALLS"; exit 0; }
+start_node() { echo "start_node $1" >> "$CALLS"; }
+# The first wait comes after the last node.
+sleep() { exit 0; }
 cmd_start
 `;
 
@@ -166,7 +168,7 @@ for (const [number, why] of [['11', 'more nodes than accounts'], ['0', 'no node'
 test('ten nodes are possible', async (t) => {
   const { status, output, calls } = await devnet(t, STEPS, { args: ['start', '10'] });
   assert.equal(status, 0, output);
-  assert.ok(calls.includes('start_node 1'));
+  assert.deepEqual(calls.filter((call) => call.startsWith('start_node')), Array.from({ length: 10 }, (_, i) => `start_node ${i + 1}`));
 });
 
 test('start-node names a node that the devnet does not have', async (t) => {
