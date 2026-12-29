@@ -308,6 +308,29 @@ describe('automatic top-ups', () => {
     expect(alerts).toEqual([]);
   });
 
+  it('keep to the plan’s limit after a large call that was never answered, and add nothing with a limit of 0', async () => {
+    const buyer = buyerWith();
+    await store.writePlan(parsePlan(planWire()));
+    await buyer.tick();
+    const { startsAt } = await chain.getEpochTimes();
+    // One call that may cost 60 of the budget's 100 TRAC and got no answer: it counts in full until the epoch ends,
+    // and less than one more of its size is left.
+    await at(18 * DAY);
+    spend(0, 1, 60n * TRAC, startsAt + 17 * DAY, startsAt + 18 * DAY);
+    await store.writePlan(parsePlan(planWire({ topUpLimit: 0 })));
+    await buyer.tick();
+    expect(await valuesOf()).toEqual([[A, 100n * TRAC]]);
+    await store.writePlan(parsePlan(planWire({ topUpLimit: 0.5 })));
+    for (let i = 0; i < 4; i++) {
+      await buyer.tick();
+      const value = (await valuesOf())[0]![1] as bigint;
+      expect(value).toBeGreaterThan(100n * TRAC);
+      expect(value).toBeLessThanOrEqual(150n * TRAC);
+      // Every top-up brings room for one more such call, and each of those fails too.
+      spend(0, 1, 60n * TRAC, startsAt + 17 * DAY, startsAt + 18 * DAY);
+    }
+  });
+
   it('tops up the running epoch under a plan saved for the next one, and not past the plan’s last epoch', async () => {
     const buyer = buyerWith();
     await store.writePlan(parsePlan(planWire()));

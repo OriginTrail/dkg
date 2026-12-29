@@ -14,6 +14,7 @@ import {
 import { withSpan, getMetrics } from './telemetry-api.js';
 import { RelayOnlyPeerMemory } from './relay-only-peer-memory.js';
 import { asAbortError } from './abort-error.js';
+import type { InboundReadGrant, InboundReadGrants } from './bounded-stream-read.js';
 import { boundDuplexStreamBuffers, closeDuplexStream, notifyInboundFailure, notifyInboundOpen, type DuplexStreamEnd,
   validateDuplexStreamOptions, type InboundDuplexDiagnostics, type InboundDuplexStage } from './duplex-stream-support.js';
 
@@ -221,10 +222,9 @@ export interface ProtocolRouterOptions {
 /** Per-protocol overrides applied to an inbound registration. */
 export interface ProtocolRegistrationOptions {
   /**
-   * Maximum request bytes buffered before the inbound stream is aborted.
-   * Defaults to the router-wide {@link ProtocolRouter.maxReadBytes} value.
-   */
-  maxReadBytes?: number;
+   * Maximum request bytes buffered before the inbound stream is aborted, or what says it for each stream as it opens.
+   * Defaults to the router-wide {@link ProtocolRouter.maxReadBytes} value. */
+  maxReadBytes?: number | InboundReadGrants;
 }
 
 /** Bounded duplex scope; the caller owns its wire protocol and framing. */
@@ -563,16 +563,12 @@ export class ProtocolRouter {
 
     const limit = options?.maxReadBytes ?? this.maxReadBytes;
     libp2p.handle(protocolId, async (stream: Stream, connection) => {
-      // Codex (#669#discussion_r3302188320): cache the stopSignal once at
-      // handler entry and reuse it for every step of the inbound lifecycle.
-      // The previous code re-read `this.node.stopSignal` three times — at
-      // the initial read, in the catch-path abort check, and (implicitly)
-      // for `stream.close()` (which didn't pass it at all). If `DKGNode.stop()`
-      // fires AFTER the request has been read but before the response path
-      // finishes, the controller is cleared in `finally`, so the catch-path
-      // can see `undefined` and misclassify the shutdown as a real handler
-      // error. By caching once we make the whole handler consistently
-      // abortable, and `stream.close({ signal })` participates in shutdown.
+      // Read the stopSignal once and use it for every step of the inbound
+      // lifecycle. If `DKGNode.stop()` fires after the request has been read
+      // but before the response path finishes, the controller is cleared in
+      // `finally`: a second read could see `undefined` and take the shutdown
+      // for a real handler error. Read once, the whole handler is abortable,
+      // and `stream.close({ signal })` takes part in the shutdown.
       const stopSignal = this.node.stopSignal;
       const streamController = new AbortController();
       const onStreamClose = () => {
@@ -583,6 +579,7 @@ export class ProtocolRouter {
       stream.addEventListener('close', onStreamClose as EventListener, { once: true });
       const handlerSignalScope = composeAbortSignalsScoped(streamController.signal, stopSignal);
       const handlerSignal = handlerSignalScope.signal;
+      let grant: InboundReadGrant | undefined;
       try {
         const remotePeer = connection.remotePeer.toString();
         // Drop peers we have ALREADY classified as rejected before buffering
@@ -591,7 +588,8 @@ export class ProtocolRouter {
         // holding an unread inbound stream inverts the I/O order against a
         // sender that is still writing to us. See `isPeerKnownRejected`.
         this.rejectKnownRejectedInboundPeer(remotePeer, protocolId);
-        const requestData = await readAllWithSignal(stream, limit, handlerSignal);
+        if (typeof limit !== 'number') grant = limit(remotePeer, (reason) => streamController.abort(reason));
+        const requestData = await readAllWithSignal(stream, grant?.maxBytes ?? (limit as number), handlerSignal);
         await this.requirePeerAccepted(remotePeer, protocolId, 'inbound', {
           signal: handlerSignal,
         });
@@ -637,6 +635,7 @@ export class ProtocolRouter {
           // stream already closed
         }
       } finally {
+        grant?.release?.();
         handlerSignalScope.dispose();
         stream.removeEventListener('close', onStreamClose as EventListener);
       }

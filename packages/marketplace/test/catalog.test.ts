@@ -112,7 +112,7 @@ describe('the catalog', () => {
           // Its schedule prices the next epoch too, at the same price.
           serviceId: A, seller: Number(OTHER), sellerName: `Node ${OTHER}`, epoch, unit: 'token', pricePerUnit: '8', pricePerUnitTrac: ethers.formatEther(8n),
           nextPricePerUnit: '8', nextPricePerUnitTrac: ethers.formatEther(8n), provenance: 'upstream-claimed',
-          available: true, quotedAt: expect.any(Number), measured: { latencyMs: 120, tokensPerSecond: null },
+          available: true, quotedAt: expect.any(Number), maxRequestBytes: 516_096, measured: { latencyMs: 120, tokensPerSecond: null },
         },
         {
           serviceId: A, seller: Number(own), sellerName: `Node ${own}`, epoch, unit: 'token', pricePerUnit: '10', pricePerUnitTrac: ethers.formatEther(10n),

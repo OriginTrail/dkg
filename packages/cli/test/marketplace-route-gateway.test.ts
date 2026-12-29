@@ -153,7 +153,7 @@ describe('replaying a paid answer over SSE', () => {
 });
 
 describe("the chat route's body", () => {
-  const LIMIT = 512 * 1024;
+  const LIMIT = 5 * 1024 * 1024;
   /** The chat call, padded with blanks, which JSON allows, to a body of `bytes`. */
   const sized = (bytes: number) => JSON.stringify(CHAT).padEnd(bytes, ' ');
 
@@ -181,7 +181,7 @@ describe("the chat route's body", () => {
       expect(status).toBe(413);
       expect(JSON.parse(body).error).toEqual({
         code: 'request_too_large', type: 'marketplace',
-        message: 'the body is larger than 512 KiB: send a shorter conversation, or shorter inputs to a call service',
+        message: 'the body is larger than 5242880 bytes: send a shorter conversation',
       });
       expect(sends).toBe(0);
     } finally {
@@ -197,6 +197,74 @@ describe("the chat route's body", () => {
     await done;
     expect(res.statusCode).toBe(200);
     expect(sends).toBe(1);
+  });
+
+  /** The route over real HTTP, its body in chunks without a stated size, or with one. */
+  async function post(body: string, headers: Record<string, string | number> = {}, path = PATH) {
+    const server = createServer((req, res) => void handleMarketplaceRoutes({
+      req, res, url: new URL(`http://127.0.0.1${path}`), path, marketplaceGateway: gateway,
+      actor: { authentication: requestAuthentication({ kind: 'anonymous', mode: 'public', presentedToken: secret }) },
+    } as unknown as RequestContext));
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      return await new Promise<{ status?: number; retryAfter?: string; body: string }>((resolve, reject) => {
+        const client = httpRequest({ host: '127.0.0.1', port: (server.address() as AddressInfo).port, method: 'POST', path, headers }, res => {
+          let text = '';
+          res.on('data', chunk => { text += chunk; });
+          res.on('end', () => resolve({ status: res.statusCode, retryAfter: res.headers['retry-after'], body: text }));
+        });
+        client.on('error', reject);
+        // An answer may come before the whole body went out: what the socket says after it no longer matters.
+        client.on('socket', socket => socket.on('error', () => undefined));
+        client.write(body.slice(0, 1_000));
+        client.end(body.slice(1_000));
+      });
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  }
+
+  it('takes room for a body past 512 KiB before it reads it, gives it back after the answer, and answers 503 without any', async () => {
+    await setUp();
+    const room = gateway.largeRoom;
+    const before = room.free;
+    const large = sized(600 * 1024);
+    const stated = { 'Content-Length': Buffer.byteLength(large) };
+    let open!: () => void;
+    gate = new Promise<void>((resolve) => { open = resolve; });
+    const running = post(large, stated);
+    await vi.waitFor(() => expect(sends).toBe(1));
+    expect(room.free).toBe(before - 1);
+    open();
+    expect((await running).status).toBe(200);
+    expect((await post(large)).status).toBe(200);
+    expect(room.free).toBe(before);
+
+    const held = Array.from({ length: before }, () => room.take()!);
+    try {
+      for (const headers of [stated, {}]) {
+        const refused = await post(large, headers);
+        expect(refused).toMatchObject({ status: 503, retryAfter: '15' });
+        expect(JSON.parse(refused.body).error.code).toBe('large_calls_busy');
+      }
+      // A smaller body needs none, whether or not it states its size.
+      const small = sized(1_000);
+      expect((await post(small, { 'Content-Length': 1_000 })).status).toBe(200);
+      expect((await post(small)).status).toBe(200);
+      expect(sends).toBe(4);
+    } finally {
+      for (const giveBack of held) giveBack();
+    }
+  });
+
+  it('refuses a body whose stated size no seller takes without reading it, and a call service still takes 512 KiB', async () => {
+    await setUp();
+    expect(await post(sized(LIMIT + 1), { 'Content-Length': LIMIT + 1 })).toMatchObject({ status: 413 });
+    const run = await post(sized(512 * 1024 + 1), {}, '/api/marketplace/v1/calls/run');
+    expect(run.status).toBe(413);
+    expect(JSON.parse(run.body).error.message).toBe('the body is larger than 512 KiB: send shorter inputs to a call service');
+    expect(sends).toBe(0);
   });
 
   it('answers 400 to a body that is not JSON', async () => {

@@ -20,7 +20,8 @@
  *      buyer is granted by the account owner's wallet and pays from the
  *      account's base. The chain and each buyer's records agree.
  *   3. Calls through both gateways reach the seller, which serves them from
- *      its backend: plain calls; a call with tools to C, and the call with the
+ *      its backend: plain calls; a call of 3 MB to A, which states its context;
+ *      a call with tools to C, and the call with the
  *      tool's result; and streamed calls, which the gateway answers whole once
  *      they are paid. The seller lands the receipts once it has a proof score;
  *      the chain, the buyers' reconciliations and statements and the seller's
@@ -111,6 +112,8 @@ const SERVICE_A = ethers.id(MODEL_A).toLowerCase();
 const SERVICE_B = ethers.id(MODEL_B).toLowerCase();
 const SERVICE_C = ethers.id(MODEL_C).toLowerCase();
 const BACKEND_KEY_B = `devnet-backend-key-${STAMP}`;
+/** The context the seller states for A, in tokens: A takes calls of up to 5 bytes for each. */
+const CONTEXT_A = 1_000_000;
 /** Wei per token: what the seller asks, and the most the buyers pay. */
 const PRICE = 1_000_000_000_000n;
 const MAX_PRICE = 2n * PRICE;
@@ -135,10 +138,10 @@ const ASK = { role: 'user', content: 'Look up the word devnet.' };
 const LISTING_TIMEOUT_MS = 420_000;
 const SCORE_TIMEOUT_MS = 600_000;
 
-const setupOf = (model: string, backendModel: string, options: { backendKey?: string; api?: 'responses' } = {}) => ({
+const setupOf = (model: string, backendModel: string, options: { backendKey?: string; api?: 'responses'; contextTokens?: number } = {}) => ({
   kind: 'model',
   config: {
-    model, pricePerUnit: String(PRICE), capacity: 4,
+    model, pricePerUnit: String(PRICE), capacity: 4, ...(options.contextTokens ? { contextTokens: options.contextTokens } : {}),
     backend: { kind: 'openai', baseUrl: stub.baseUrl, model: backendModel, timeoutMs: 20_000, ...(options.api ? { api: options.api } : {}) },
   },
   ...(options.backendKey !== undefined ? { backendKey: options.backendKey } : {}),
@@ -384,7 +387,7 @@ describe.sequential('the marketplace on devnet nodes', () => {
     expect(stub.answeredFor('echo-tools').map((c) => c.path), "C's backend is called through the Responses API").toEqual(['/v1/responses']);
 
     // An offer prices the epoch it is published in and the next: a service is listed from the running epoch on.
-    const addedA = ok(await api(seller, 'POST', `${M}/seller/offerings`, { setup: setupOf(MODEL_A, 'echo-a'), fromEpoch: E + 1 }), 'add A');
+    const addedA = ok(await api(seller, 'POST', `${M}/seller/offerings`, { setup: setupOf(MODEL_A, 'echo-a', { contextTokens: CONTEXT_A }), fromEpoch: E + 1 }), 'add A');
     expect(addedA).toMatchObject({ serviceId: SERVICE_A, waitsForRestart: true, restartNeeded: true, listing: null });
     const addedB = ok(await api(seller, 'POST', `${M}/seller/offerings`, { setup: setupOf(MODEL_B, 'echo-b', { backendKey: BACKEND_KEY_B }), fromEpoch: E + 1 }), 'add B');
     expect(addedB).toMatchObject({ serviceId: SERVICE_B, waitsForRestart: true });
@@ -551,6 +554,25 @@ describe.sequential('the marketplace on devnet nodes', () => {
     expect(stub.answeredFor('echo-b').length - answeredB, 'the backend answered each call to B').toBe(1);
     const view = await sellerView();
     expect(BigInt(view.ledger.heldValue), 'the seller holds a receipt of each call').toBe(valueOf('wallet') + valueOf('account'));
+  }, 180_000);
+
+  step('3a2. a call of 3 MB reaches A, which states its context, and pays for the tokens the backend counted; one past what A takes is refused unsent', async () => {
+    const models = ok(await api(buyer, 'GET', `${M}/v1/models`, undefined, accessKey.secret), 'models').data;
+    expect(models.find((m: any) => m.service_id === SERVICE_A)).toMatchObject({ max_request_bytes: 5 * CONTEXT_A - 8_192, context_length: CONTEXT_A });
+    expect(models.find((m: any) => m.service_id === SERVICE_B)).toMatchObject({ max_request_bytes: 516_096 });
+
+    const content = 'A synthetic line of devnet text. '.repeat(91_000);
+    const answered = stub.answeredFor('echo-a').length;
+    const large = await servedCall(buyer, accessKey, MODEL_A, 'wallet', { messages: [{ role: 'user', content }] });
+    expect(Number(large.marketplace.units), "the backend's count, not the call's size").toBe(UNITS_PER_CALL);
+    const taken = stub.answeredFor('echo-a').slice(answered);
+    expect(taken, 'the backend answered it once').toHaveLength(1);
+    expect((taken[0]!.body.messages as Array<{ content: string }>)[0]!.content.length, 'it got the whole text').toBe(content.length);
+
+    const messages = [{ role: 'user', content: 'x'.repeat(5 * CONTEXT_A + 1) }];
+    expect(await chat(buyer, accessKey.secret, MODEL_A, { messages }), 'a call past what A takes')
+      .toMatchObject({ status: 413, json: { error: { code: 'request_too_large' }, max_request_bytes: 5 * CONTEXT_A - 8_192 } });
+    expect(stub.answeredFor('echo-a')).toHaveLength(answered + 1);
   }, 180_000);
 
   step("3b. a call with tools reaches C, which the seller calls through its backend's Responses API; the tool's result goes back in the next call", async () => {

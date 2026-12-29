@@ -136,6 +136,8 @@ export async function agentServicesView(buyer: Buyer, gateway: Gateway, settings
           pricePerUnitTrac: o.pricePerUnitTrac,
           ...('nextPricePerUnit' in o ? { nextPricePerUnit: o.nextPricePerUnit, nextPricePerUnitTrac: o.nextPricePerUnitTrac } : {}),
           available: o.available,
+          ...('maxRequestBytes' in o ? { maxRequestBytes: o.maxRequestBytes } : {}),
+          ...('contextTokens' in o ? { contextTokens: o.contextTokens } : {}),
         })),
         plan: planned && plan
           ? { ...amount('value', planned.value), renew: plan.renew, ...(plan.renewUntilEpoch !== undefined ? { renewUntilEpoch: plan.renewUntilEpoch } : {}) }

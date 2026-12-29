@@ -35,7 +35,8 @@ export interface Connector {
   readonly kind: 'openai' | 'llamacpp';
   /** The backend's host and port, from its base URL: never its path, query or credentials. */
   readonly host?: string;
-  complete(call: CompletionCall, continuationScope?: string): Promise<Completion>;
+  /** `timeoutMs` is this call's own time limit, in place of the settings'. */
+  complete(call: CompletionCall, continuationScope?: string, timeoutMs?: number): Promise<Completion>;
   /**
    * Whether the backend answers, at no cost: its model list (`GET <baseUrl>/models`), which spends no tokens, with the
    * key its calls send. Throws `UpstreamError`, with the backend's own words, when it does not answer, or answers with
@@ -291,7 +292,7 @@ export function connectorOf(settings: ConnectorSettings, options: { apiKey?: str
       }
       await res.body?.cancel().catch(() => undefined);
     },
-    async complete(input, continuationScope) {
+    async complete(input, continuationScope, timeoutMs) {
       const call = { ...input, continuationScope };
       if (api.minOutputTokens && call.maxTokens < api.minOutputTokens) {
         throw new UpstreamError(`The backend requires an allowance of at least ${api.minOutputTokens} output tokens`, 400);
@@ -303,7 +304,7 @@ export function connectorOf(settings: ConnectorSettings, options: { apiKey?: str
           method: 'POST',
           headers: { 'content-type': 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) },
           body: JSON.stringify(api.request(call)),
-          signal: AbortSignal.timeout(settings.timeoutMs ?? 60_000),
+          signal: AbortSignal.timeout(timeoutMs ?? settings.timeoutMs ?? 60_000),
         });
       } catch (err) {
         throw unanswered(err, key, credentials, address);

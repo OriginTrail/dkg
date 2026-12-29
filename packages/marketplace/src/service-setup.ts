@@ -99,6 +99,7 @@ export function parseServiceSetup(raw: unknown): ServiceSetup {
     ...(c.capacity !== undefined ? { capacity: c.capacity as number } : {}),
     ...(c.provenance !== undefined ? { provenance: c.provenance as ModelServiceConfig['provenance'] } : {}),
     ...(c.tools !== undefined ? { tools: c.tools as boolean } : {}),
+    ...(c.contextTokens !== undefined ? { contextTokens: c.contextTokens as number } : {}),
     backend: {
       kind: b.kind, baseUrl: b.baseUrl, model: b.model,
       ...(b.api !== undefined ? { api: b.api } : {}),

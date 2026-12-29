@@ -116,18 +116,21 @@ export async function startMarketplaceSeller(options: MarketplaceSellerOptions):
     log(`[marketplace] the seller's files under ${join(dataDir, 'marketplace')} could not be read (${messageOf(err)}): selling stays off`);
     return undefined;
   }
+  const serveOn = (large: boolean) => async (payload: Uint8Array, peerId: string) => {
+    let raw: unknown;
+    try {
+      raw = decodeMessage(payload);
+    } catch {
+      return encodeMessage(refusal('BadRequest', 'not JSON'));
+    }
+    return encodeMessage(await seller.serve(raw, peerId, large));
+  };
+  // Large calls have a protocol of their own, which a seller that takes none does not speak.
   const dispose = agent.registerMarketplaceHandlers({
-    quote: async (payload) => encodeMessage(await seller.quote(decodeMessage(payload))),
-    serve: async (payload, peerId) => {
-      let raw: unknown;
-      try {
-        raw = decodeMessage(payload);
-      } catch {
-        return encodeMessage(refusal('BadRequest', 'not JSON'));
-      }
-      return encodeMessage(await seller.serve(raw, peerId));
-    },
-  }, { quote: PEER_LIMITS.quoteRequestBytes, serve: PEER_LIMITS.serveRequestBytes });
+    quote: async (payload, peerId) => encodeMessage(await seller.quote(decodeMessage(payload), peerId)),
+    serve: serveOn(false),
+  }, { quote: PEER_LIMITS.quoteRequestBytes, serve: PEER_LIMITS.serveRequestBytes },
+  seller.large.enabled ? { handler: serveOn(true), grants: seller.large.grants } : undefined);
   seller.start();
   const stopAdmission = contextGraphId ? subscribeWhenAdmitted(agent, contextGraphId, {
     log,

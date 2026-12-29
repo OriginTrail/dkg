@@ -573,7 +573,7 @@ export { canonicalizeJson, type CanonicalJsonValue } from './canonical-json.js';
 export * from './bulk-graph-wire.js';
 export * from './bulk-graph-transport.js';
 
-export { ProtocolReadLimitError } from './bounded-stream-read.js';
+export { ProtocolReadLimitError, type InboundReadGrant, type InboundReadGrants } from './bounded-stream-read.js';
 
 export * from './async-admission-usage.js';
 export * from './async-admission-diagnostic-context.js';
