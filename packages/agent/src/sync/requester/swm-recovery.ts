@@ -37,6 +37,7 @@ import {
   type GraphScopedSwmRecoveryDescriptor,
 } from '../graph-scoped-swm-recovery.js';
 import type { SharedMemorySnapshotMaterializer } from './swm-snapshot-materializer.js';
+import { isGraphAssetHeld } from './swm-earlier-digest.js';
 import {
   createRecoveryExecutionAdmission,
   type RecoveryExecutionAdmission,
@@ -476,7 +477,7 @@ async function recoverContextGraphSwmUnlocked(
         throw new Error(`Verified SWM metadata is incomplete for ${descriptor.kaUal}`);
       }
       if (await boundary.read(() => (
-        deps.snapshotMaterializer.isGraphAssetMaterialized(descriptor)
+        isGraphAssetHeld(deps.snapshotMaterializer, deps.contextGraphId, descriptor)
       ))) {
         if (
           descriptor.subGraphName === undefined
@@ -580,7 +581,7 @@ async function recoverContextGraphSwmUnlocked(
           for (const descriptor of descriptors) {
             if (!stillMaterialized) break;
             stillMaterialized = await boundary.read(() => (
-              deps.snapshotMaterializer.isGraphAssetMaterialized(descriptor)
+              isGraphAssetHeld(deps.snapshotMaterializer, deps.contextGraphId, descriptor)
             ));
           }
           return stillMaterialized;

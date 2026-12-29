@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ethers } from 'ethers';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, TypedEventBus, createGraphKnowledgeAssetScope, decodeStorageACK, encodePublishIntent,
   encodeWorkspacePublishRequest, isStorageACKDecline, knowledgeAssetLayerGraphUri,
@@ -96,9 +96,11 @@ describe('a node with another system language', () => {
     expect(system.unnamed()).toBeGreaterThan(0);
     expect(workspacePublicQuadsDigest(quads.slice(1), earlier)).toBe(digestInOrderOf('en-US', quads.slice(1)));
     system.end();
-    // A node that always sorted like this has no earlier order to try.
+    // A node that always sorted like this has no earlier order to try, nor has one with an empty `LANG`.
     system = useSystemLanguage('en-US');
     expect(workspacePublicQuadsDigest(quads, earlier)).toBe(today);
+    const empty = vi.spyOn(Intl, 'Collator').mockImplementation(function collator() { return { resolvedOptions: () => ({ locale: 'und' }) }; } as never);
+    try { expect(workspacePublicQuadsDigest(quads, earlier)).toBe(today); } finally { empty.mockRestore(); }
     expect(system.unnamed()).toBe(0);
   });
 
@@ -111,14 +113,14 @@ describe('a node with another system language', () => {
       .rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
   });
 
-  it('keeps the head on an earlier share when a direct update brings the same content', async () => {
+  it('keeps the head on an earlier share when a direct update brings the same content, and gives the update its digest', async () => {
     const node = await danishNodeWithEarlierShare();
     const staged = await node.publisher.stageKnowledgeAssetSharedWorkingMemoryV1({ ...node.share, shareOperationId: 'direct-update' });
-    expect(staged.publicQuadsDigest).toBe(EVERYWHERE);
+    expect(staged.publicQuadsDigest).toBe(DANISH);
     expect(await headOf(node)).toMatchObject({ shareOperationIds: ['queued-share'], publicQuadsDigest: DANISH });
     await expect(resolveKnowledgeAssetOperationPublicQuads({
       ...scopeOf(node), kaUal: UAL, assertionVersion: '1', shareOperationId: 'direct-update',
-    })).resolves.toMatchObject({ publicQuadsDigest: EVERYWHERE });
+    })).resolves.toMatchObject({ publicQuadsDigest: DANISH });
   });
 
   const publishIntent = (quads: readonly Quad[]) => {

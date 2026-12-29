@@ -908,7 +908,7 @@ type StoreKnowledgeAssetOperationPublicQuadsParams = {
   shareOperationId: string;
   kaUal: string;
   assertionVersion: string | number | bigint;
-  quads: readonly Quad[];
+  quads: readonly Quad[]; /** The form its digest takes. */ digestAs?: string;
   privateMerkleRoot?: Uint8Array;
   privateTripleCount?: number;
   publisherPeerId?: string;
@@ -934,7 +934,7 @@ export const storeKnowledgeAssetOperationPublicQuads = snapshotOperation<StoreKn
   const publisherPeerId = params.publisherPeerId?.trim() || 'unknown';
   const timestamp = params.timestamp ?? new Date();
   const normalizedQuads = params.quads.map((quad) => ({ ...quad, graph: '' }));
-  const digest = workspacePublicQuadsDigest(normalizedQuads);
+  const digest = workspacePublicQuadsDigest(normalizedQuads, params.digestAs);
   let snapshotGraph: string | undefined;
   if (params.publicSnapshotStore) {
     await params.publicSnapshotStore.putSnapshot({ digest, quads: normalizedQuads });

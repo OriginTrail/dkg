@@ -343,7 +343,9 @@ async function stageUnderWriteLock(
       publicQuadsDigest,
       publicTripleCount: publicQuads.length,
     });
-    // An update that names no settings gets those of the share: it takes the share's place when that expires.
+    // The update takes the share's place when that expires. It is found by the digest, so it has the share's form of it.
+    publicQuadsDigest = ownShare?.publicQuadsDigest ?? publicQuadsDigest;
+    // For the same reason an update that names no settings gets those of the share.
     const { accessPolicy, allowedPeers } = input.accessPolicy === undefined && ownShare?.access.kind === 'persisted'
       ? ownShare.access : input;
     const priorSwmGraphs = await resolveSharedMemoryScopeGraphs(
@@ -384,7 +386,7 @@ async function stageUnderWriteLock(
       shareOperationId: input.shareOperationId,
       kaUal: scope.ual,
       assertionVersion: scope.assertionVersion,
-      quads: publicQuads,
+      quads: publicQuads, digestAs: publicQuadsDigest,
       ...(input.privateMerkleRoot === undefined
         ? {}
         : { privateMerkleRoot: input.privateMerkleRoot }),

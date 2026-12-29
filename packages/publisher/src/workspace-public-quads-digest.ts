@@ -31,9 +31,9 @@ export function workspacePublicQuadsDigestAsStored(
   return earlier === stored ? earlier : digest;
 }
 
-/** Whether the system language of this node can sort texts in another order than `en-US`. */
+/** Whether the system language of this node can sort texts in another order than `en-US`. `und`, for an empty `LANG`, sorts like it. */
 export function systemHasItsOwnOrder(): boolean {
-  return new Intl.Collator().resolvedOptions().locale !== 'en-US';
+  return !['en-US', 'und'].includes(new Intl.Collator().resolvedOptions().locale);
 }
 
 function digestInOrder(quads: readonly PublicQuad[], compare: (left: string, right: string) => number): string {

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { assertSafeIri, formatSparqlTerm } from '@origintrail-official/dkg-core';
+import { assertSafeIri, sparqlString } from '@origintrail-official/dkg-core';
 import { systemHasItsOwnOrder, workspacePublicQuadsDigestAsStored } from '@origintrail-official/dkg-publisher';
 import { tryUpdateWithTouchedGraphs, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { GraphScopedSwmRecoveryDescriptor } from '../graph-scoped-swm-recovery.js';
 import { stripMetadataLiteral } from '../metadata-literal.js';
+import type { SharedMemorySnapshotMaterializer } from './swm-snapshot-materializer.js';
 
 const DKG = 'http://dkg.io/ontology/';
 
@@ -16,10 +17,13 @@ const DKG = 'http://dkg.io/ontology/';
  * operations of which the one a queued publish waits for gives way.
  *
  * So once `held`, the content of the asset's shared graph, turned out to be the
- * content of `descriptor`, the operations the head names take over its digest.
- * The caller has the snapshot file of that digest: a descriptor that names a
- * file is applied only after its file has arrived. An operation whose digest is
- * not one of this content is left alone.
+ * content of `descriptor`, the operations with that content take over its digest:
+ * those the head names, and those stored beside it, such as an update that takes
+ * the place of a share when that expires. All in one step, as a head that names
+ * two operations with different digests cannot be read. The caller has the
+ * snapshot file of that digest: a descriptor that names a file is applied only
+ * after its file has arrived. An operation whose digest is not one of this
+ * content is left alone. The caller holds the asset's shared-memory write lock.
  */
 export async function takeOverDigestOfDescriptor(
   store: TripleStore,
@@ -31,26 +35,44 @@ export async function takeOverDigestOfDescriptor(
   const metaGraph = assertSafeIri(descriptor.metaGraph);
   const found = await store.query(
     `SELECT DISTINCT ?op ?digest WHERE { GRAPH <${metaGraph}> { `
-    + `<${assertSafeIri(descriptor.headSubject)}> <${DKG}shareOperationId> ?id . `
-    + `?op <${DKG}shareOperationId> ?id ; <${DKG}publicQuadsDigest> ?digest } }`,
+    + `{ <${assertSafeIri(descriptor.headSubject)}> <${DKG}shareOperationId> ?id . ?op <${DKG}shareOperationId> ?id } `
+    + `UNION { ?op <${DKG}kaUal> <${assertSafeIri(descriptor.kaUal)}> ; <${DKG}assertionVersion> ?version `
+    + `FILTER(STR(?version) = ${sparqlString(descriptor.assertionVersion)}) } `
+    + `?op <${DKG}publicQuadsDigest> ?digest } }`,
     { priority: 'background', source: 'agent.sharedMemorySync.earlierDigest.read' },
   );
   if (found.type !== 'bindings') return;
-  for (const { op, digest } of found.bindings) {
-    const stored = digest && stripMetadataLiteral(digest).trim();
-    if (!op || !stored || stored === descriptor.publicQuadsDigest
-      || workspacePublicQuadsDigestAsStored(held, descriptor.publicQuadsDigest, stored) !== stored) continue;
-    // Some older operations name their snapshot file as well, by the same text.
-    const earlier = formatSparqlTerm(digest, { position: 'object' });
-    const row = `<${assertSafeIri(op)}> ?names`;
-    await tryUpdateWithTouchedGraphs(
-      store,
-      `DELETE { GRAPH <${metaGraph}> { ${row} ${earlier} } } `
-      + `INSERT { GRAPH <${metaGraph}> { ${row} "${descriptor.publicQuadsDigest}" } } `
-      + `WHERE { VALUES ?names { <${DKG}publicQuadsDigest> <${DKG}publicSnapshotRef> } `
-      + `GRAPH <${metaGraph}> { ${row} ${earlier} } }`,
-      [metaGraph],
-      { priority: 'background', source: 'agent.sharedMemorySync.earlierDigest.write', writtenGraphs: [metaGraph] },
-    );
-  }
+  const others = found.bindings.map(({ op, digest }) => ({ op: op!, digest: stripMetadataLiteral(digest!).trim() }))
+    .filter(({ digest }) => digest !== descriptor.publicQuadsDigest);
+  const earlier = [...new Set(others.map(({ digest }) => digest))]
+    .find((digest) => workspacePublicQuadsDigestAsStored(held, descriptor.publicQuadsDigest, digest) === digest);
+  if (earlier === undefined) return;
+  const operations = others.filter(({ digest }) => digest === earlier).map(({ op }) => `<${assertSafeIri(op)}>`);
+  // Some older operations name their snapshot file as well, by the same text.
+  await tryUpdateWithTouchedGraphs(
+    store,
+    `DELETE { GRAPH <${metaGraph}> { ?op ?names ${sparqlString(earlier)} } } `
+    + `INSERT { GRAPH <${metaGraph}> { ?op ?names ${sparqlString(descriptor.publicQuadsDigest)} } } `
+    + `WHERE { VALUES ?op { ${operations.join(' ')} } `
+    + `VALUES ?names { <${DKG}publicQuadsDigest> <${DKG}publicSnapshotRef> } `
+    + `GRAPH <${metaGraph}> { ?op ?names ${sparqlString(earlier)} } }`,
+    [metaGraph],
+    { priority: 'background', source: 'agent.sharedMemorySync.earlierDigest.write', writtenGraphs: [metaGraph] },
+  );
+}
+
+/**
+ * `isGraphAssetMaterialized` for a caller without the asset's write lock. Only
+ * a node with another system language can write digests there (above), so only
+ * such a node takes the lock for it.
+ */
+export function isGraphAssetHeld(
+  materializer: Pick<SharedMemorySnapshotMaterializer, 'isGraphAssetMaterialized' | 'withKaWriteLock'>,
+  contextGraphId: string,
+  descriptor: GraphScopedSwmRecoveryDescriptor,
+): Promise<boolean> {
+  const look = () => materializer.isGraphAssetMaterialized(descriptor);
+  return systemHasItsOwnOrder()
+    ? materializer.withKaWriteLock(contextGraphId, descriptor.subGraphName, descriptor.kaUal, look)
+    : look();
 }

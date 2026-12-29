@@ -1,7 +1,7 @@
 import { observeSnapshot, type SnapshotValidationEvidence } from './workspace-snapshot-validation.js';
 import { PressureSnapshotCollector } from './pressure-snapshot-collector.js';
 import { workspacePublicQuadsDigest } from './workspace-public-quads-digest.js';
-export { workspacePublicQuadsDigest } from './workspace-public-quads-digest.js';
+export { workspacePublicQuadsDigest, workspacePublicQuadsDigestAsStored } from './workspace-public-quads-digest.js';
 import { resolveSnapshotGarbageCollectionConfig, SnapshotWriteCollections, SNAPSHOT_GC_RESERVE_ROUND_MS, type SnapshotReserveRound, snapshotGarbageCollectionWatermarks, DEFAULT_SNAPSHOT_GC_REFERENCE_FILESYSTEM_BYTES, type ResolvedSnapshotGarbageCollectionConfig } from './workspace-snapshot-gc-config.js';
 import { InvalidWorkspaceSnapshotError, WorkspaceSnapshotIntegrityError, parseSnapshotJson } from './workspace-snapshot-error.js';
 import { FinalizedSnapshotCollector, SNAPSHOT_RETIREMENT_PATTERN } from './finalized-snapshot-collector.js';

@@ -6,8 +6,8 @@ import { createHash } from 'node:crypto';
  */
 interface Row { subject: string; predicate: string; object: string; graph: string }
 
-/** Values that Danish sorts in another order than American English: `aa` comes last there. */
-const VALUES = ['aa', 'b', 'B', '_', '1', 'A', 'z', 'é'];
+/** Values that other languages sort in another order than American English: Danish has `aa` last, Croatian `čb` after `cz`. */
+const VALUES = ['aa', 'b', 'B', '_', '1', 'A', 'z', 'é', 'cz', 'čb'];
 
 /** Rows whose order depends on the language. */
 export const languageDependentRows = (subject: string): Row[] =>
