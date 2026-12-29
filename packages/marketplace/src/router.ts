@@ -53,6 +53,8 @@ import { quoteResponseFromWire, type LargeAsk, type LargeTerms, type NotReady, t
 
 export const QUOTE_TTL_MS = 5 * 60_000;
 export const UNREACHABLE_MS = 10 * 60_000;
+/** How long a listing of models waits for sellers to say what they take. */
+export const LISTING_WAIT_MS = 1_000;
 /**
  * How long a seller that refused a call to a call service, to retry, is left out: it could not run it then (its
  * sandbox full, a call or a write failing), and its calls are short.
@@ -140,6 +142,8 @@ export class Router {
   private readonly sticky = new Map<string, { seller: bigint; pins: readonly bigint[] }>();
   private readonly unreachableUntil = new Map<string, number>();
   private readonly demotedUntil = new Map<string, number>();
+  /** seller => until when no listing asks it, since it did not answer the last one in time. */
+  private readonly unheardUntil = new Map<string, number>();
   private readonly failedIn = new Map<string, number>();
   private readonly latency = new Map<string, number>();
   /** wallet => the identity the chain says it signs for, and when that was read. */
@@ -242,12 +246,23 @@ export class Router {
     }
   }
 
-  /** What the sellers of `serviceId` in `epoch` say of large calls: the terms of the one that takes the most, if any. */
+  /**
+   * What the sellers of `serviceId` in `epoch` say of large calls: the terms of the one that takes the most, if any.
+   * A listing's look, for no call: it waits `LISTING_WAIT_MS` at most. A quote that comes later is kept for the next
+   * one, and a seller not heard in time is asked by none for five minutes. For calls nothing changes.
+   */
   async largestOf(serviceId: string, epoch: number, maxPricePerUnit: bigint): Promise<LargeTerms | undefined> {
     const now = this.clock();
-    const offers = (await this.offersOf([epoch])).filter((o) => o.serviceId === serviceId && o.pricePerUnit <= maxPricePerUnit
-      && (this.unreachableUntil.get(o.seller.toString()) ?? 0) <= now);
-    const quotes = await Promise.all(offers.slice(0, QUOTED_CANDIDATES).map((o) => this.quoteOf(o.seller, o.peerId, serviceId, epoch, now, true)));
+    const until = Date.now() + LISTING_WAIT_MS;
+    const offers = ((await within(LISTING_WAIT_MS, this.offersOf([epoch]))) ?? []).filter((o) => {
+      const left = Math.max(this.unreachableUntil.get(o.seller.toString()) ?? 0, this.unheardUntil.get(o.seller.toString()) ?? 0);
+      return o.serviceId === serviceId && o.pricePerUnit <= maxPricePerUnit && (left <= now || this.keptQuote(o.seller, serviceId, epoch, now));
+    });
+    const quotes = await Promise.all(offers.slice(0, QUOTED_CANDIDATES).map(async (o) => {
+      const quote = await within(until - Date.now(), this.quoteOf(o.seller, o.peerId, serviceId, epoch, now, true));
+      if (!quote) this.unheardUntil.set(o.seller.toString(), now + QUOTE_TTL_MS);
+      return quote;
+    }));
     return quotes.map((q) => q?.offers.find((o) => o.serviceId === serviceId)?.large)
       .reduce<LargeTerms | undefined>((most, t) => (t && (!most || t.maxBytes > most.maxBytes) ? t : most), undefined);
   }
@@ -346,6 +361,7 @@ export class Router {
       const quote = quoteResponseFromWire(await this.deps.quote(peerId, [serviceId]));
       if (quote.seller !== seller.toString()) return null;
       this.quotes.set(key, { at: now, quote });
+      this.unheardUntil.delete(seller.toString());
       return quote;
     } catch {
       // A look leaves nobody out: it is for no call.
@@ -387,6 +403,16 @@ export class Router {
     } catch {
       return undefined;
     }
+  }
+}
+
+/** What `work` comes to within `ms`, or `undefined`; it goes on after that. */
+async function within<T>(ms: number, work: Promise<T>): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([work.catch(() => undefined), new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), ms); })]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 

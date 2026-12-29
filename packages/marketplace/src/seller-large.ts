@@ -6,18 +6,23 @@
  *   - A place is given to a peer whose question the seller has checked against its subscription (`answer`), one per
  *     peer and one per subscription, each out of the node's room for large calls (`LargeRoom`). One that no call comes
  *     to within `PLACE_MS`, or that is not read whole by the time a call has, is free again, and its subscription
- *     waits `UNUSED_WAIT_MS` for another. Asking again does not keep it longer.
+ *     waits `UNUSED_WAIT_MS` for another. So it does after a call that was not its own: one refused before its
+ *     signature and its subscription were found right.
  *   - A stream on `serve-large` may send what its peer's place allows, and `STRANGER_BYTES` without one, so nobody
  *     makes the seller read a large message before the seller knows its subscription. One stream of a place is read at
  *     a time: a new one ends the one before, which the peer has given up on though the seller may not have seen it.
  *     Its bytes must all be in within `READ_MS`.
  *   - A place is held until the streams of its call are done with. So the places count a call that is read, that waits,
  *     and that is with its backend alike. A call's time counts from its first stream.
- *   - A buyer that lost its answer asks again for the same call: it gets the same place while the call runs, and
- *     another for `REPEAT_MS` after, though its budget is used by then. The call sent again gets the stored answer.
+ *   - A question that names no call is for a new one, whatever its numbers: while its peer or its subscription has a
+ *     place, a call that runs included, the answer is `busy`.
+ *   - A buyer that lost its answer names its call by the request's digest. It gets the place it has, until another
+ *     call has taken it. Once the call is served or was tried, it gets a new one without a look at the budget, which
+ *     the call has used: sent again, it gets the stored answer. Any other digest is asked for as a new call is.
+ *   - A place belongs to the digest its question named, or else to the one that came to it first, and to no other.
  *   - A call is served by the terms its place was given under, whatever the settings say since.
- * A service whose backend counts more input than a call's cap holds has a context set too low: it takes no large calls
- * until the node restarts, and the log says which setting to look at.
+ * A service whose backend counts more input than its stated context and margin has that context set too low: it takes
+ * no large calls until the node restarts, and the log says which setting to look at.
  */
 import { ethers } from 'ethers';
 import type { EpochTimes, MarketplaceChainAdapter, MarketplaceDomain, ServiceBudget } from '@origintrail-official/dkg-chain';
@@ -31,8 +36,6 @@ import { LARGE_CALL_MESSAGES, PEER_LIMITS, type LargeAsk, type LargeTerms, type 
 export const PLACE_MS = 30_000;
 /** How long a subscription waits after a place it did not use. */
 export const UNUSED_WAIT_MS = 5 * 60_000;
-/** How long after a call was served its buyer may ask for a place to send it again. */
-export const REPEAT_MS = 5 * 60_000;
 /** How long a large call's bytes may take to come in. */
 export const READ_MS = 60_000;
 /** What a stream without a place may send: enough for the message that is then refused. */
@@ -46,19 +49,23 @@ const BACKEND_BUSY: ReadonlySet<number> = new Set([429, 503, 529]);
 export const BUSY_WAITS_MS: readonly number[] = [10_000, 20_000, 40_000];
 /** The streams of one call at once: the first, and those of a buyer that tries again while it still runs. */
 const STREAMS_PER_PLACE = 4;
-/** The served calls and the waits kept: the newest this many. */
+/** The waits kept: the newest this many. */
 const KEPT = 1_024;
 
 /** The call a place is for, as its question named it. */
-export type LargeCallAsked = Pick<LargeAsk, 'subscriptionId' | 'bytes' | 'messages' | 'maxUnits'> & { serviceId: string; peerId: string; signer: string };
+export type LargeCallAsked = Pick<LargeAsk, 'subscriptionId' | 'bytes' | 'messages' | 'maxUnits' | 'call'> & { serviceId: string; peerId: string; signer: string };
 
 /** A place for one large call. */
 export interface LargePlace extends LargeCallAsked {
   readonly terms: LargeTerms;
+  /** The digest of the request it belongs to: as its question named it, or once a call has taken it. */
+  call?: string;
   /** When its call's first stream opened, in ms by this host's clock. */
   openedAt?: number;
   /** Set once its call was read whole and is being served. */
   taken?: true;
+  /** Set once that call was found to be its subscription's own, or got its stored answer. */
+  used?: true;
 }
 
 /** What the seller reads to check a question from the peer `from`, each as it reads it for a call (seller.ts). */
@@ -76,12 +83,14 @@ export interface AskReads {
   budgetsOf(entry: SubscriptionEntry, serviceId: string): Promise<ServiceBudget[]>;
   /** The value of a budget's receipts not landed. */
   unlanded(subscriptionId: string, budgetIndex: number): bigint;
+  /** Whether the seller keeps the answer or the refusal of the call `digest` of `subscriptionId`, as it gave it to this peer. */
+  isKept(digest: string, subscriptionId: string): boolean;
 }
 
 interface HeldPlace extends LargePlace {
   streams: number;
-  /** For a call sent again: served already, or being served. Its place is free as its stream ends. */
-  repeat: boolean;
+  /** Its call was asked for again while it ran, and has not come since: the place outlives the first stream. */
+  again?: boolean;
   /** Ends the stream being read, if one is. */
   reading?: (reason: Error) => void;
   /** Runs out while no stream of the place is open. */
@@ -96,8 +105,6 @@ const sameCall = (a: LargeCallAsked, b: LargeCallAsked) =>
 export class LargeCalls {
   /** peer => its place. */
   private readonly places = new Map<string, HeldPlace>();
-  /** peer => its last call served in a place, and until when it may ask for it again. */
-  private readonly served = new Map<string, { call: LargePlace; until: number }>();
   /** subscription => until when it gets no place, after one it did not use. */
   private readonly waits = new Map<string, number>();
   private readonly off = new Set<string>();
@@ -124,8 +131,8 @@ export class LargeCalls {
   /**
    * Answer a question before a large call to `serviceId` at `price`: `ready` once a place is kept for it, or why not.
    * What a call would be refused for is checked here, before its buyer signs it: its size, the subscription whose
-   * session key signed the question, its grant, and room in its budget for the call's most value. A call sent again
-   * has its budget used, and needs none.
+   * session key signed the question, its grant, and room in its budget for the call's most value. A call the peer's
+   * place is for, or whose answer is kept, is asked for by its digest and needs no more of the budget.
    */
   async answer(ask: LargeAsk, serviceId: string, price: bigint, reads: AskReads): Promise<'ready' | NotReady> {
     const { from, chain, domain, times } = reads;
@@ -137,13 +144,14 @@ export class LargeCalls {
     const signer = askSigner(domain, { ...ask, serviceId, seller: reads.seller, peerId: from }, ask.signature);
     if (!signer) return 'busy';
     const { subscriptionId, bytes, messages, maxUnits } = ask;
-    const call = { subscriptionId, bytes, messages, maxUnits, serviceId, peerId: from, signer };
-    if (this.isRepeat(call)) return this.give(call, terms) ? 'ready' : 'busy';
+    const call = { subscriptionId, bytes, messages, maxUnits, serviceId, peerId: from, signer, ...(ask.call ? { call: ask.call } : {}) };
+    if (this.giveAgain(call)) return 'ready';
     if (!this.mayGive(from, subscriptionId)) return 'busy';
     try {
       const entry = reads.entryOf(subscriptionId);
       const subscription = await entry?.read;
       if (!entry || !subscription || subscription.epoch !== times.epoch || signer !== ethers.getAddress(subscription.sessionKey)) return 'busy';
+      if (ask.call && reads.isKept(ask.call, subscriptionId)) return this.give(call, terms) ? 'ready' : 'busy';
       if (!reads.mayRead()) return 'busy';
       if (subscription.accountId !== 0n
         && times.now >= await chain.grantEnd(subscription.accountId, subscription.buyer, subscription.grantNonce)) return 'busy';
@@ -159,12 +167,18 @@ export class LargeCalls {
     }
   }
 
-  /** Whether `call` is one its peer already has a place for, or was served in one lately: its next try needs no new budget. */
-  isRepeat(call: LargeCallAsked): boolean {
+  /**
+   * Give a call signed already the place its peer has for it: one no other call has taken or was named for. The place
+   * is that call's from then on. False when there is none, and for a question that names no call.
+   */
+  giveAgain(call: LargeCallAsked): boolean {
     const own = this.places.get(call.peerId);
-    if (own && sameCall(own, call)) return true;
-    const served = this.served.get(call.peerId);
-    return served !== undefined && served.until > Date.now() && sameCall(served.call, call);
+    if (!call.call || !own || !sameCall(own, call) || (own.call ?? call.call) !== call.call) return false;
+    own.call = call.call;
+    if (own.taken) own.again = true;
+    // A call that broke off is waited for again; one that never came is not.
+    if (own.streams === 0 && own.openedAt !== undefined && !this.isOver(own)) this.awaitStream(own);
+    return true;
   }
 
   /** Whether a place could be given to `subscriptionId` at `peerId` now: a look, before the chain is read for it. */
@@ -174,20 +188,12 @@ export class LargeCalls {
     return true;
   }
 
-  /** Give a place for `call`: the one it has, or a new one out of the node's room; false when there is none. */
+  /** Give a new place for `call` out of the node's room; false when there is none. */
   give(call: LargeCallAsked, terms: LargeTerms): boolean {
-    const own = this.places.get(call.peerId);
-    if (own && sameCall(own, call)) {
-      // A call that broke off is waited for again; one that never came is not.
-      if (own.streams === 0 && own.openedAt !== undefined && !this.isOver(own)) this.awaitStream(own);
-      return true;
-    }
     if (!this.mayGive(call.peerId, call.subscriptionId)) return false;
     const giveBack = this.room.take();
     if (!giveBack) return false;
-    const before = this.served.get(call.peerId);
-    const repeat = before !== undefined && sameCall(before.call, call);
-    const place: HeldPlace = { ...call, terms: repeat ? before!.call.terms : terms, streams: 0, repeat, giveBack };
+    const place: HeldPlace = { ...call, terms, streams: 0, giveBack };
     this.places.set(call.peerId, place);
     this.awaitStream(place);
     return true;
@@ -201,6 +207,7 @@ export class LargeCalls {
     place.reading?.(new Error('the peer sends the call again'));
     place.reading = abort;
     place.openedAt ??= Date.now();
+    place.again = false;
     place.streams++;
     const late = setTimeout(() => {
       if (place.reading === abort) abort(new Error('the call took too long to come in'));
@@ -216,21 +223,27 @@ export class LargeCalls {
         if (place.reading === abort) delete place.reading;
         place.streams--;
         if (place.streams > 0) return;
-        if (place.taken || place.repeat) this.drop(place);
+        if (place.taken && !place.again) this.drop(place);
         else this.awaitStream(place);
       },
     };
   };
 
-  /** The place of a call `peerId` sent, read whole, to be served in once; `undefined` when it has none for it. */
-  take(peerId: string, call: { subscriptionId: string; serviceId: string; messages: number }): LargePlace | undefined {
+  /** The place of a call `peerId` sent, read whole, to be served in once; `undefined` when it has none for that digest. */
+  take(peerId: string, call: { digest: string; subscriptionId: string; serviceId: string; messages: number }): LargePlace | undefined {
     const place = this.places.get(peerId);
-    if (!place || place.openedAt === undefined || place.taken || place.subscriptionId !== call.subscriptionId
-      || place.serviceId !== call.serviceId || call.messages > place.messages) return undefined;
+    if (!place || place.openedAt === undefined || place.taken || (place.call ?? call.digest) !== call.digest
+      || place.subscriptionId !== call.subscriptionId || place.serviceId !== call.serviceId || call.messages > place.messages) return undefined;
     delete place.reading;
+    place.call = call.digest;
     place.taken = true;
-    if (!place.repeat) keep(this.served, peerId, { call: place, until: Date.now() + REPEAT_MS });
     return place;
+  }
+
+  /** The call `digest` of `peerId` gets its stored answer: the place it was given for that is used. */
+  answered(peerId: string, digest: string): void {
+    const place = this.places.get(peerId);
+    if (place?.call === digest) place.taken = place.used = true;
   }
 
   /**
@@ -264,9 +277,12 @@ export class LargeCalls {
     }
   }
 
-  /** The backend counted more input than the call's cap held: the service takes no more large calls until a restart. */
+  /**
+   * The backend counted more input than the call's cap held. Past the most its context allows, the service takes no
+   * more large calls until a restart; up to that, the call alone was too small for what its backend adds.
+   */
   tooLong(place: LargePlace, model: string, counted: number): void {
-    if (this.off.has(place.serviceId)) return;
+    if (counted <= place.terms.maxInputUnits || this.off.has(place.serviceId)) return;
     this.off.add(place.serviceId);
     this.log?.(`[marketplace] ${model} takes no large calls until the node restarts: its backend counted ${counted} input tokens, more than a contextTokens of ${place.terms.contextTokens} allows for. Set contextTokens to the context the model really has`);
   }
@@ -284,15 +300,14 @@ export class LargeCalls {
   /** Keep `place` for its call's next stream, for `PLACE_MS`; then its subscription waits. */
   private awaitStream(place: HeldPlace): void {
     clearTimeout(place.unused);
-    place.unused = setTimeout(() => {
-      this.drop(place);
-      if (!place.repeat) keep(this.waits, place.subscriptionId, Date.now() + UNUSED_WAIT_MS);
-    }, PLACE_MS);
+    place.unused = setTimeout(() => this.drop(place), PLACE_MS);
     place.unused.unref?.();
   }
 
+  /** Free `place`; one that was not used has its subscription wait for another. */
   private drop(place: HeldPlace): void {
     clearTimeout(place.unused);
+    if (!place.used || place.again) keep(this.waits, place.subscriptionId, Date.now() + UNUSED_WAIT_MS);
     if (this.places.get(place.peerId) === place) this.places.delete(place.peerId);
     place.giveBack();
   }

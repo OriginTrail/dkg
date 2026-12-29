@@ -209,7 +209,7 @@ describe("the agents' routes", () => {
     const chat = { model: MODEL_A, messages: [{ role: 'user', content: 'x'.repeat(5 * 1024 * 1024) }] };
     expect(await api('POST', '/api/marketplace/agent/chat', chat)).toMatchObject({
       status: 413,
-      body: { code: 'request_too_large', retryable: false, error: 'the body is larger than 5242880 bytes: send a shorter conversation' },
+      body: { code: 'request_too_large', retryable: false, error: 'the body is larger than 5242880 bytes: send a shorter conversation', max_request_bytes: 5_234_688 },
     });
   });
 });

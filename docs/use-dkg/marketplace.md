@@ -72,6 +72,6 @@ A service takes calls of up to 512 KiB. For a model with a longer context, name 
 - `contextTokens` is the model's context in tokens, at most 1,048,576. A model with a longer context can't take large calls yet. Leave the setting out and nothing changes.
 - The service then takes 5 bytes for each token of context, at most 5 MiB, and up to 4,096 messages per call.
 - **Check your price first.** Some providers charge more per token for long inputs. Your price per token is the same for every call, so set one that covers a long input.
-- Name the context the backend really has. If it counts more tokens than a call can pay for, that call earns nothing, and the service takes no large calls until you restart the node. The log says so.
+- Name the context the backend really has. If it counts more tokens than a call can pay for, that call earns nothing. If the count is also more than 5% above `contextTokens`, the service takes no large calls until you restart the node. The log says so.
 - The node holds 2 to 16 large calls at once, those it buys and those it sells together, by the memory Node.js may use: about one for each 256 MiB of heap.
 - A backend has up to 210 seconds for a large call, whatever its `timeoutMs`. If it answers that it is busy (HTTP 429, 503 or 529), the node tries again after 10, 20 and 40 seconds.

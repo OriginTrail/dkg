@@ -6,10 +6,10 @@
  * And a call with tools among sellers that take them and sellers that do not:
  * which it goes to, in what order, and when it is told none takes them.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { requestDomain, type MarketplaceContracts } from '@origintrail-official/dkg-chain';
-import { CALL_RETRY_MS, QUOTES_PER_PICK, Router, UNREACHABLE_MS, hashServiceOffer, largeTermsOf, serviceIdOf, type ServiceOffer } from '../src/index.js';
+import { CALL_RETRY_MS, QUOTES_PER_PICK, QUOTE_TTL_MS, Router, UNREACHABLE_MS, hashServiceOffer, largeTermsOf, serviceIdOf, type ServiceOffer } from '../src/index.js';
 
 const MODEL = 'urn:test:model:router-demotion';
 const SERVICE = serviceIdOf(MODEL);
@@ -225,7 +225,7 @@ describe('a call among sellers that take different sizes', () => {
     return { ...unsigned, signature: wallets.get(seller)!.signingKey.sign(hashServiceOffer(domain, unsigned)).serialized };
   };
   /** Sellers 1.. in the order of `contexts`, each with the context it states, `null` for one that takes no large calls. */
-  function routerOf(contexts: Array<number | null>, down = new Set<bigint>(), clock?: () => number) {
+  function routerOf(contexts: Array<number | null>, down = new Set<bigint>(), clock?: () => number, onQuote: (seller: bigint) => Promise<void> = async () => undefined) {
     const offers = contexts.map((_, i) => offer(BigInt(i + 1)));
     return new Router({
       chain: {
@@ -237,6 +237,7 @@ describe('a call among sellers that take different sizes', () => {
       quote: async (peer, services) => {
         const seller = BigInt(peer.slice(5));
         if (down.has(seller)) throw new Error('unreachable');
+        await onQuote(seller);
         const context = contexts[Number(seller) - 1]!;
         return {
           seller: seller.toString(), epoch: 1,
@@ -279,5 +280,35 @@ describe('a call among sellers that take different sizes', () => {
     expect(await router.largestOf(SERVICE, 1, 100n)).toEqual(largeTermsOf(200_000));
     down.clear();
     expect(await router.pickFor(SERVICE, 1, 100n, sized(1_900_000))).toMatchObject({ route: { seller: 2n } });
+  });
+
+  it('is listed within a second whoever answers, with what the others said, and a silent seller is asked by no listing for five minutes', async () => {
+    let clock = 0;
+    let answer!: () => void;
+    const late = new Promise<void>((resolve) => { answer = resolve; });
+    const asked: bigint[] = [];
+    const router = routerOf([200_000, 400_000, 1_000_000], new Set(), () => clock, async (seller) => {
+      asked.push(seller);
+      if (seller === 2n) await late;
+      if (seller === 3n) await new Promise(() => undefined);
+    });
+    const timed = async () => {
+      const start = performance.now();
+      return { terms: await router.largestOf(SERVICE, 1, 100n), ms: performance.now() - start };
+    };
+    const first = await timed();
+    expect(first.terms).toEqual(largeTermsOf(200_000));
+    expect(first.ms).toBeLessThan(1_500);
+    const second = await timed();
+    expect(second.terms).toEqual(largeTermsOf(200_000));
+    expect(second.ms).toBeLessThan(200);
+    expect([...asked].sort()).toEqual([1n, 2n, 3n]);
+    // The quote that came late is there for the next listing, and nobody is asked for it.
+    answer();
+    await vi.waitFor(async () => expect((await timed()).terms).toEqual(largeTermsOf(400_000)));
+    expect([...asked].sort()).toEqual([1n, 2n, 3n]);
+    clock += QUOTE_TTL_MS;
+    await timed();
+    expect(asked.slice(3).sort()).toEqual([1n, 2n, 3n]);
   });
 });

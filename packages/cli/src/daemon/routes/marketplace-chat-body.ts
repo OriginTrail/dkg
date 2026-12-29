@@ -5,7 +5,7 @@
 // so that large calls at once never hold more memory than the node set aside for them.
 
 import type { IncomingMessage } from 'node:http';
-import { LARGE_CALLS, PEER_LIMITS, type LargeRoom } from '@origintrail-official/dkg-marketplace';
+import { LARGE_CALLS, PEER_LIMITS, largestBodyFor, type LargeRoom } from '@origintrail-official/dkg-marketplace';
 import { isPayloadTooLargeError, readBody } from '../http-utils.js';
 
 /** The largest body of a chat completion: no seller takes more. What the sellers of a model take, the gateway checks. */
@@ -15,10 +15,12 @@ const SMALL_CALL_BYTES = PEER_LIMITS.serveRequestBytes;
 
 export type ChatBody =
   | { ok: true; body: unknown; release: () => void }
-  | { ok: false; status: 400 | 413 | 503; code: 'bad_request' | 'request_too_large' | 'large_calls_busy'; message: string };
+  | { ok: false; status: 400 | 413 | 503; code: 'bad_request' | 'request_too_large' | 'large_calls_busy'; message: string; more?: Record<string, unknown> };
 
 const tooLarge: ChatBody = {
   ok: false, status: 413, code: 'request_too_large', message: `the body is larger than ${CHAT_BODY_BYTES} bytes: send a shorter conversation`,
+  // As the gateway's own answer to a call past what its sellers take.
+  more: { max_request_bytes: largestBodyFor(LARGE_CALLS) },
 };
 const busy: ChatBody = {
   ok: false, status: 503, code: 'large_calls_busy', message: 'the node has no room for one more large call now; try again shortly',

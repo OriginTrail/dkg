@@ -199,13 +199,16 @@ export function noRoute(serviceId: string, needs: RouteNeeds, picked: Exclude<Ro
 const sameTerms = (a: LargeTerms, b: LargeTerms) =>
   a.contextTokens === b.contextTokens && a.maxBytes === b.maxBytes && a.maxInputUnits === b.maxInputUnits;
 
-/** Ask the seller of `route` for a place for a large call of `size`; the answer that refuses the call without one. */
+/**
+ * Ask the seller of `route` for a place for a large call of `size`; the answer that refuses the call without one.
+ * `size.call` names a call signed already, by its request's digest.
+ */
 export async function askForPlace(
   router: Router, route: Route, sessionKey: ethers.Wallet, domain: MarketplaceDomain, peerId: string,
-  call: { subscriptionId: string; serviceId: string; times: EpochTimes }, size: CallSize & { maxUnits: string; askedAt: number },
+  call: { subscriptionId: string; serviceId: string; times: EpochTimes }, size: CallSize & { maxUnits: string; askedAt: number; call?: string },
 ): Promise<Refusal | undefined> {
   const { subscriptionId, serviceId, times } = call;
-  const asked = { subscriptionId, bytes: size.bytes, messages: size.messages, maxUnits: size.maxUnits, askedAt: size.askedAt };
+  const asked = { subscriptionId, bytes: size.bytes, messages: size.messages, maxUnits: size.maxUnits, askedAt: size.askedAt, ...(size.call ? { call: size.call } : {}) };
   const signature = signAsk(sessionKey, domain, { ...asked, serviceId, seller: route.seller, peerId });
   const answer = await router.askLarge(route, serviceId, times.epoch, { ...asked, signature });
   if ('terms' in answer) {
@@ -224,20 +227,10 @@ export async function askForPlace(
   return largeBusy('the seller has no place for a large call now; try again shortly');
 }
 
-/** What `work` comes to within `ms`, or `undefined`; it goes on after that. */
-export async function within<T>(ms: number, work: Promise<T>): Promise<T | undefined> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([work.catch(() => undefined), new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), ms); })]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 /**
  * Send a large call and read its answer's bytes, within `timeoutMs` for every try of it. A stream that broke, or an
  * answer the messenger kept only a mark of, is followed by one more try each, once the seller keeps a place again
- * (`again`): it then answers with what it stored, or serves the call it never read whole.
+ * (`again`, whose question names the call): it then answers with what it stored, or serves the call it never read whole.
  */
 export async function sendLargeCall(
   send: (messageId: string, timeoutMs: number) => Promise<Uint8Array>,

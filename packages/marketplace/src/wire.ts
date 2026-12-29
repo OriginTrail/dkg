@@ -133,6 +133,8 @@ export interface LargeAsk {
   messages: number;
   /** The most units its request will allow. */
   maxUnits: string;
+  /** The digest of its request, for a call signed already that is sent once more; absent before a call is signed. */
+  call?: string;
   /** Chain seconds. */
   askedAt: number;
   signature: string;
@@ -595,11 +597,12 @@ const wholeAbove0 = (n: unknown): n is number => typeof n === 'number' && Number
 /** The question of a quote, or `undefined` for none that reads as one: the quote is answered all the same. */
 function largeAskFromWire(raw: unknown): LargeAsk | undefined {
   if (!isRecord(raw)) return undefined;
-  const { subscriptionId, bytes, messages, maxUnits, askedAt, signature } = raw;
+  const { subscriptionId, bytes, messages, maxUnits, call, askedAt, signature } = raw;
   if (typeof subscriptionId !== 'string' || !ethers.isHexString(subscriptionId, 32) || !wholeAbove0(bytes) || !wholeAbove0(messages)
     || typeof maxUnits !== 'string' || !/^[1-9]\d{0,18}$/.test(maxUnits) || !wholeAbove0(askedAt)
+    || (call !== undefined && (typeof call !== 'string' || !ethers.isHexString(call, 32)))
     || typeof signature !== 'string' || !ethers.isHexString(signature, 65)) return undefined;
-  return { subscriptionId: subscriptionId.toLowerCase(), bytes, messages, maxUnits, askedAt, signature };
+  return { subscriptionId: subscriptionId.toLowerCase(), bytes, messages, maxUnits, ...(call ? { call: call.toLowerCase() } : {}), askedAt, signature };
 }
 
 /** What an offer states of large calls, or `undefined` for nothing that reads as terms: the seller is sent none. */
