@@ -28,6 +28,28 @@ describe('stale address recovery', () => {
     expect(connect.mock.calls[1]?.[2]?.skipIdentityFallback).toBe(true);
   });
 
+  it('retries a complete circuit after an unusable targetless circuit', async () => {
+    const { net, resolver } = fixture();
+    const partial = old + '/p2p/relay/p2p-circuit';
+    const complete = partial + '/p2p/' + peer;
+    net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [complete] : [partial];
+    const dial = vi.spyOn(net, 'connectPeer').mockRejectedValueOnce(new Error('missing circuit target'))
+      .mockResolvedValueOnce(undefined);
+    await expect(resolver.connect(peer)).resolves.toEqual({ status: 'connected', resolvedAddresses: [complete] });
+    expect(dial.mock.calls.map(([, routes]) => routes)).toEqual([[partial], [complete]]);
+    expect(dial.mock.calls[1]![2]!.dialContext).toBe(dial.mock.calls[0]![2]!.dialContext);
+  });
+
+  it('surfaces a transport failure on a fresh route after an empty lookup', async () => {
+    const { net, resolver } = fixture();
+    net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [moved] : [];
+    const offline = new Error('new address unreachable');
+    const dial = vi.spyOn(net, 'connectPeer').mockRejectedValueOnce(new PeerConnectionUnresolvedError())
+      .mockRejectedValueOnce(offline);
+    await expect(resolver.connect(peer)).rejects.toBe(offline);
+    expect(dial.mock.calls.map(([, routes]) => routes)).toEqual([[], [moved]]);
+  });
+
   it('preserves the first dial error if every new address is filtered', async () => {
     const { net, resolver } = fixture();
     net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [old, moved] : [old];
@@ -80,10 +102,10 @@ describe('stale address recovery', () => {
     net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [old, circuit, moved] : [old];
     net.connectPeer = async (_, routes, opts) => {
       if (!opts?.skipIdentityFallback) {
-        opts!.attemptedRoutes!.add(circuit);
+        opts!.dialContext!.routes.add(circuit);
         throw new Error('relay offline');
       }
-      expect(opts.attemptedRoutes?.has(circuit)).toBe(true);
+      expect(opts.dialContext?.routes.has(circuit)).toBe(true);
       expect(routes).toEqual([moved]);
     };
     await expect(resolver.connect(peer)).resolves.toEqual({ status: 'connected', resolvedAddresses: [moved] });

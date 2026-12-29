@@ -547,14 +547,21 @@ export class PeerResolver {
     }
   }
 
-  private async freshRoutes(peerId: NodeIdentity, history: PeerDialHistory, opts: ConnectOpts, signal?: AbortSignal) {
-    const network = this.network;
-    if (opts.skipDht || !network.findPeer || signal?.aborted) return [];
+  // Reserve before awaiting the lookup to throttle concurrent misses.
+  // Reinsert expired entries so eviction removes the oldest deadline.
+  private reserveRefresh(peerId: NodeIdentity): boolean {
     const now = Date.now();
-    if ((this.refreshAfter.get(peerId) ?? 0) > now) return [];
+    if ((this.refreshAfter.get(peerId) ?? 0) > now) return false;
     this.refreshAfter.delete(peerId);
     if (this.refreshAfter.size >= 4096) this.refreshAfter.delete(this.refreshAfter.keys().next().value!);
     this.refreshAfter.set(peerId, now + 60_000);
+    return true;
+  }
+
+  private async freshRoutes(peerId: NodeIdentity, history: PeerDialHistory, opts: ConnectOpts, signal?: AbortSignal) {
+    const network = this.network;
+    if (opts.skipDht || !network.findPeer || signal?.aborted) return [];
+    if (!this.reserveRefresh(peerId)) return [];
     try {
       // Unlike ordinary resolution, a speculative retry always has a
       // deadline, even if the transport ignores the cancellation signal.
@@ -583,9 +590,10 @@ export class PeerResolver {
     if (signal?.aborted) throw new DOMException('Peer connection aborted', 'AbortError');
     if (!network) throw new Error('Network transport does not implement the peer-connection capability');
     const attemptedRoutes = new PeerDialHistory(peerId);
+    const dialContext = { routes: attemptedRoutes };
     const dial = async (routes: Address[], refresh: boolean): Promise<PeerConnectionOutcome> => {
       await network.connectPeer(peerId, routes, {
-        signal, candidateTimeoutMs: opts.candidateTimeoutMs, log: opts.log, attemptedRoutes,
+        signal, candidateTimeoutMs: opts.candidateTimeoutMs, log: opts.log, dialContext,
         ...transportOptions, ...(refresh ? { skipIdentityFallback: true } : {}),
       });
       return { status: 'connected', resolvedAddresses: routes };

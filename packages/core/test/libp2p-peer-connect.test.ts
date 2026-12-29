@@ -644,7 +644,7 @@ describe('connectLibp2pPeer', () => {
         peerStore: { merge: vi.fn(async () => undefined) },
       };
       const history = new PeerDialHistory(TARGET);
-      const options = { attemptedRoutes: history, configuredRelayTargets: relays, candidateTimeoutMs: 50, skipIdentityFallback: true };
+      const options = { dialContext: { routes: history }, configuredRelayTargets: relays, candidateTimeoutMs: 50, skipIdentityFallback: true };
       await expect(connectLibp2pPeer(host, TARGET, [], options)).rejects.toThrow();
       expect(host.dial).toHaveBeenCalledTimes(4);
       await expect(connectLibp2pPeer(host, TARGET, ['/ip4/192.168.1.20/tcp/9091'], options))
@@ -665,7 +665,7 @@ describe('connectLibp2pPeer', () => {
       dial: vi.fn(async () => { throw new Error('relay offline'); }),
       peerStore: { merge: vi.fn(async () => undefined) },
     };
-    const options = { attemptedRoutes: new PeerDialHistory(TARGET), configuredRelayTargets: [CONFIGURED_RELAYS[0]!], skipIdentityFallback: true };
+    const options = { dialContext: { routes: new PeerDialHistory(TARGET) }, configuredRelayTargets: [CONFIGURED_RELAYS[0]!], skipIdentityFallback: true };
     await expect(connectLibp2pPeer(host, TARGET, [], options)).rejects.toThrow('relay offline');
     const calls = host.dial.mock.calls.length;
     expect(calls).toBeGreaterThan(0);

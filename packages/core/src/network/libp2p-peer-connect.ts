@@ -39,17 +39,7 @@ const CONNECTION_OBSERVATION_INTERVAL_MS = 100;
  */
 const RELAY_FALLBACK_BUDGET_IN_CANDIDATE_TIMEOUTS = 4;
 
-// The resolver creates a new history per logical connection. Keep transport
-// policy here and let the budget expire with that history, including on abort.
 type RelayWalk = { spentMs: number; configured: Set<Address> };
-const relayWalks = new WeakMap<NonNullable<PeerConnectOpts['attemptedRoutes']>, RelayWalk>();
-function relayWalkFor(history: PeerConnectOpts['attemptedRoutes']): RelayWalk {
-  const previous = history && relayWalks.get(history);
-  if (previous) return previous;
-  const walk = { spentMs: 0, configured: new Set<Address>() };
-  if (history) relayWalks.set(history, walk);
-  return walk;
-}
 
 function trimTrailingSlashes(value: string): string {
   let end = value.length;
@@ -58,6 +48,7 @@ function trimTrailingSlashes(value: string): string {
 }
 
 export interface Libp2pPeerConnectOpts extends PeerConnectOpts {
+  dialContext?: NonNullable<PeerConnectOpts['dialContext']> & { relayWalk?: RelayWalk };
   /** Canonical relay targets owned by the libp2p transport. */
   configuredRelayTargets?: readonly ConfiguredRelayTarget[];
 }
@@ -378,7 +369,9 @@ export async function connectLibp2pPeer(
   );
 
   const candidateTimeoutMs = options.candidateTimeoutMs ?? DEFAULT_CANDIDATE_TIMEOUT_MS;
-  const walk = relayWalkFor(options.attemptedRoutes);
+  const context = options.dialContext;
+  const walk: RelayWalk = context?.relayWalk ?? { spentMs: 0, configured: new Set() };
+  if (context) context.relayWalk = walk;
   // A configured fallback may reappear as an explicit DHT result, even
   // ahead of a usable direct route. It still belongs to the original walk.
   for (const candidate of candidates.slice(relayFallbackFrom)) walk.configured.add(candidate.address);
@@ -387,11 +380,11 @@ export async function connectLibp2pPeer(
   for (const candidate of candidates) {
     throwIfAborted(options.signal);
     // A fresh peer lookup must not restart the configured-relay walk.
-    if (options.attemptedRoutes?.has(candidate.address)) continue;
+    if (context?.routes.has(candidate.address)) continue;
     const relayFallback = walk.configured.has(candidate.address);
     const relayFallbackBudgetMs = budgetMs - walk.spentMs;
     if (relayFallback && relayFallbackBudgetMs <= 0) continue;
-    options.attemptedRoutes?.add(candidate.address);
+    context?.routes.add(candidate.address);
     const startedAt = Date.now();
     try {
       await connectLibp2pCandidate(host, candidate, {

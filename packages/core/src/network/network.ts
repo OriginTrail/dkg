@@ -59,6 +59,7 @@ export class PeerDialHistory {
   constructor(peerId: NodeIdentity) { this.suffix = `/p2p/${peerId}`; }
 
   private key(address: Address): string {
+    if (address.includes('/p2p-circuit/')) return address;
     return address.endsWith(this.suffix) ? address.slice(0, -this.suffix.length) : address;
   }
 
@@ -76,8 +77,9 @@ export class PeerDialHistory {
 }
 
 export interface PeerConnectOpts {
-  /** Candidate addresses attempted in this logical connection, including relay fallbacks. */
-  attemptedRoutes?: Pick<PeerDialHistory, 'has' | 'add'>;
+  /** One mutable context per logical connection. Forward it unchanged so
+   * the transport can carry its own dial policy across a fresh lookup. */
+  dialContext?: { routes: Pick<PeerDialHistory, 'has' | 'add'> };
   /** One caller-owned deadline shared by resolution and every dial attempt. */
   signal?: AbortSignal;
   /** Per-candidate cap so one stale route cannot starve later candidates. */
