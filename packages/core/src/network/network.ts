@@ -56,7 +56,6 @@ export interface FindPeerOptions {
 export class PeerDialHistory {
   private readonly tried = new Set<Address>();
   private readonly suffix: string;
-  relaySpentMs = 0;
   constructor(peerId: NodeIdentity) { this.suffix = `/p2p/${peerId}`; }
 
   private key(address: Address): string {
@@ -78,7 +77,7 @@ export class PeerDialHistory {
 
 export interface PeerConnectOpts {
   /** Candidate addresses attempted in this logical connection, including relay fallbacks. */
-  attemptedRoutes?: PeerDialHistory;
+  attemptedRoutes?: Pick<PeerDialHistory, 'has' | 'add'>;
   /** One caller-owned deadline shared by resolution and every dial attempt. */
   signal?: AbortSignal;
   /** Per-candidate cap so one stale route cannot starve later candidates. */

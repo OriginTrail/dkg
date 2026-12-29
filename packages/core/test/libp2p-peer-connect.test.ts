@@ -651,6 +651,11 @@ describe('connectLibp2pPeer', () => {
         .rejects.toMatchObject({ code: 'PEER_CONNECTION_UNRESOLVED' });
       expect(host.dial).toHaveBeenCalledTimes(4);
       expect(history.has(circuitThrough(relays[4]!))).toBe(false);
+      const untried = circuitThrough(relays[4]!);
+      await expect(connectLibp2pPeer(host, TARGET, [untried, TARGETLESS_DIRECT], options)).rejects.toThrow();
+      expect(host.dial).toHaveBeenCalledTimes(5);
+      expect(history.has(untried)).toBe(false);
+      expect(history.has(TARGETLESS_DIRECT)).toBe(true);
     } finally { vi.useRealTimers(); }
   });
 

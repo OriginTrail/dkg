@@ -18,11 +18,24 @@ describe('stale address recovery', () => {
     const initial = empty ? [] : [old];
     net.__findPeerImpl = async (_, opts) => opts?.useCache === false
       ? [...initial.map(a => a + '/p2p/' + peer), moved, moved] : initial;
-    const connect = vi.spyOn(net, 'connectPeer').mockRejectedValueOnce(new PeerConnectionUnresolvedError())
+    const connect = vi.spyOn(net, 'connectPeer').mockRejectedValueOnce(
+      empty ? new PeerConnectionUnresolvedError() : new Error('connection refused'),
+    )
       .mockResolvedValueOnce(undefined);
     await expect(resolver.connect(peer)).resolves.toEqual({ status: 'connected', resolvedAddresses: [moved] });
+    expect(connect.mock.calls[0]?.[1]).toEqual(initial);
     expect(connect.mock.calls[1]?.[1]).toEqual([moved]);
     expect(connect.mock.calls[1]?.[2]?.skipIdentityFallback).toBe(true);
+  });
+
+  it('preserves the first dial error if every new address is filtered', async () => {
+    const { net, resolver } = fixture();
+    net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [old, moved] : [old];
+    const offline = new Error('direct route offline');
+    const dial = vi.spyOn(net, 'connectPeer').mockRejectedValueOnce(offline)
+      .mockRejectedValueOnce(new PeerConnectionUnresolvedError());
+    await expect(resolver.connect(peer)).rejects.toBe(offline);
+    expect(dial.mock.calls.map(([, routes]) => routes)).toEqual([[old], [moved]]);
   });
 
   it('throttles misses and never retries an unchanged route or skips a caller opt-out', async () => {
