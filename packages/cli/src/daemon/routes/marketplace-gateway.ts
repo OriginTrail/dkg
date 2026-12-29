@@ -15,7 +15,7 @@
 import type { EventEmitter } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { type GatewayChatAnswer, PEER_LIMITS, callServicesView, runCall } from '@origintrail-official/dkg-marketplace';
-import { jsonResponse, readBody, serializeJsonResponse, sendSerializedJsonResponse } from '../http-utils.js';
+import { isPayloadTooLargeError, jsonResponse, readBody, serializeJsonResponse, sendSerializedJsonResponse } from '../http-utils.js';
 import { MARKETPLACE_GATEWAY_ROUTES, isMarketplaceGatewayRoute } from './marketplace-gateway-paths.js';
 import type { RequestContext } from './context.js';
 
@@ -60,7 +60,11 @@ export async function handleMarketplaceGatewayRoutes(ctx: RequestContext): Promi
   let body: unknown;
   try {
     body = JSON.parse(await readBody(req, CHAT_BODY_BYTES));
-  } catch {
+  } catch (error) {
+    if (isPayloadTooLargeError(error)) {
+      return jsonResponse(res, 413, refuse('request_too_large',
+        `the body is larger than ${CHAT_BODY_BYTES / 1024} KiB: send a shorter conversation, or shorter inputs to a call service`));
+    }
     return jsonResponse(res, 400, refuse('bad_request', 'the body must be JSON'));
   }
   const client = clientSignal(req, res);
