@@ -24,6 +24,11 @@ describe('interactive memory query policy', () => {
   it.each(['wm', 'swm', 'vm'] as const)('preserves interactive budgets and graph scope in the %s tab', async layer => {
     await act(async () => root.render(React.createElement(MemoryLayerView, { layer, contextGraphId: 'cg' })));
     expect(api.executeQuery).toHaveBeenLastCalledWith(expect.any(String), expect.any(Object), {});
+    if (layer === 'swm') {
+      expect(api.executeQuery).toHaveBeenLastCalledWith(expect.stringContaining('LIMIT 500'),
+        expect.objectContaining({ graphSuffix: '_shared_memory' }), {});
+      expect(api.executeQuery.mock.calls.at(-1)?.at(1)).not.toHaveProperty('includeSharedMemory', true);
+    }
     const query = 'SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 7000';
     await act(async () => root.render(React.createElement(MemoryLayerView, { layer, contextGraphId: 'cg', externalQuery: query })));
     expect(api.executeQuery).toHaveBeenLastCalledWith(query, expect.objectContaining({

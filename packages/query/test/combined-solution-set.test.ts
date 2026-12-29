@@ -111,17 +111,23 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await kinds(`${groups} LIMIT 1 OFFSET 1`)).toEqual(['urn:kind:y']);
   });
 
-  it('applies ORDER BY, LIMIT and OFFSET alone to each part, published first', async () => {
+  it('sorts and pages once across published and shared matches', async () => {
     const ordered = `SELECT ?name WHERE { ?s <${NAME}> ?name } ORDER BY ?name`;
-    expect(await names(ordered)).toEqual(['a', 'c', 'e', 'b', 'd', 'f']);
-    expect(await names(`${ordered} LIMIT 1`)).toEqual(['a', 'b']);
-    expect(await names(`${ordered} LIMIT 1 OFFSET 1`)).toEqual(['c', 'd']);
-    // A limit that the published rows fill leaves room for the shared ones, and the first row is a published one.
-    const some = await rows(`SELECT ?s ?name WHERE { ?s <${NAME}> ?name } LIMIT 5`, { contextGraphId: BUSY });
-    expect(some.map(row => row.name)).toEqual([...Array(5).fill('published'), 'shared']);
-    // A nested SELECT with a limit and no aggregate, likewise.
-    const nested = await rows(`SELECT ?s ?name WHERE { { SELECT ?s ?name WHERE { ?s <${NAME}> ?name } LIMIT 5 } }`, { contextGraphId: BUSY });
-    expect(nested.filter(row => row.name === 'shared')).toHaveLength(1);
+    expect(await names(ordered)).toEqual(['a', 'b', 'c', 'd', 'e', 'f']);
+    expect(await names(`${ordered} LIMIT 1`)).toEqual(['a']);
+    expect(await names(`${ordered} LIMIT 2 OFFSET 1`)).toEqual(['b', 'c']);
+    expect(await names(`${ordered} OFFSET 4`)).toEqual(['e', 'f']);
+    expect(await rows(`SELECT ?s ?name WHERE { ?s <${NAME}> ?name } LIMIT 5`, { contextGraphId: BUSY })).toHaveLength(5);
+    expect(await rows(`SELECT ?s ?name WHERE { ?s <${NAME}> ?name } LIMIT 5`,
+      { contextGraphId: BUSY, graphSuffix: '_shared_memory', includeSharedMemory: false }))
+      .toEqual([{ s: 'urn:busy:shared', name: 'shared' }]);
+  });
+
+  it('covers a UNION and a nested page over both parts', async () => {
+    expect(await names(`SELECT ?name WHERE { { ?s <${NAME}> ?name } UNION { ?s <urn:missing> ?name } }
+      ORDER BY DESC(?name) LIMIT 2 OFFSET 1`)).toEqual(['e', 'd']);
+    expect(await names(`SELECT ?name WHERE { { SELECT ?s ?name WHERE { ?s <${NAME}> ?name }
+      ORDER BY ?name LIMIT 2 OFFSET 1 } } ORDER BY ?name`)).toEqual(['b', 'c']);
   });
 
   it.each([
@@ -223,7 +229,7 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await rows(`SELECT (COUNT(*) AS ?n) WHERE { ${chain} }`)).toEqual([{ n: '0' }]);
   });
 
-  it('asks questions with an aggregate in one read and all others in two, over the same graphs', async () => {
+  it('uses one read for global modifiers and keeps the ordinary two-read scope', async () => {
     const sent = vi.spyOn(store, 'query');
     const graphsRead = async (sparql: string) => {
       sent.mockClear();
@@ -234,8 +240,10 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     try {
       const plain = await graphsRead(`SELECT ?name WHERE { ?s <${NAME}> ?name }`);
       expect(plain).toEqual({ reads: 2, graphs: [uri(ID), VM, `${SWM}/2`, `${SWM}/3`].sort() });
-      for (const other of [`SELECT DISTINCT ?name WHERE { ?s <${NAME}> ?name }`, `SELECT ?name WHERE { ?s <${NAME}> ?name } ORDER BY ?name LIMIT 5 OFFSET 1`]) {
-        expect((await graphsRead(other)).reads, other).toBe(2);
+      expect((await graphsRead(`SELECT DISTINCT ?name WHERE { ?s <${NAME}> ?name }`)).reads).toBe(2);
+      expect((await graphsRead(`SELECT ?name WHERE { ?s <${NAME}> ?name FILTER(?name != "LIMIT") }`)).reads).toBe(2);
+      for (const suffix of ['ORDER BY ?name', 'LIMIT 5', 'OFFSET 1']) {
+        expect(await graphsRead(`SELECT ?name WHERE { ?s <${NAME}> ?name } ${suffix}`)).toEqual({ reads: 1, graphs: plain.graphs });
       }
       expect(await graphsRead(`SELECT (COUNT(*) AS ?n) WHERE { ?s <${NAME}> ?name }`)).toEqual({ reads: 1, graphs: plain.graphs });
     } finally { sent.mockRestore(); }
