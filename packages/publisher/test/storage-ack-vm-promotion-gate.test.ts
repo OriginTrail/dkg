@@ -85,6 +85,7 @@ function harness(
     rootCount?: (kaUal: string) => Promise<bigint>;
     locks?: Map<string, Promise<void>>;
     deadlineMs?: number;
+    isPublishOpen?: StorageACKHandlerConfig['isPublishOpen'];
   } = {},
 ): Harness {
   const store = options.store ?? new OxigraphStore();
@@ -105,6 +106,7 @@ function harness(
     onPriorVersionAwaitingPromotion: (request) => { priorVersions.push({ ...request }); },
     ...(options.rootCount ? { readKnowledgeAssetRootCount: options.rootCount } : {}),
     ...(options.locks ? { workspaceWriteLocks: options.locks } : {}),
+    ...(options.isPublishOpen ? { isPublishOpen: options.isPublishOpen } : {}),
     ...(options.deadlineMs ? { ackHandlerDeadlineMs: options.deadlineMs } : {}),
   }, new TypedEventBus());
   return { wallet, store, handler, signMessage, declines, priorVersions };
@@ -490,6 +492,46 @@ describe('StorageACK VM-promotion finality gate', () => {
 
       expect(isStorageACKDecline(ack)).toBe(false);
       expect(await swmValues(h.store)).toEqual(['"acked"']);
+    });
+
+    describe('that this core publishes itself', () => {
+      /** The core holds a share that it has not signed, and publishes it. */
+      async function publishing(isPublishOpen: () => Promise<boolean>) {
+        const unsigned = harness(undefined);
+        await signedPublish(unsigned, 'published-here');
+        const asked = vi.fn(async (_contextGraphId: string, _kaUal: string) => isPublishOpen());
+        return { asked, ...harness(async () => OK, { store: unsigned.store, isPublishOpen: asked }) };
+      }
+      const ask = async (h: Harness, value: string, version = 1) =>
+        decodeStorageACK(await h.handler.handler(publishIntent(value, { version }).bytes, PEER));
+
+      it.each([
+        ['other content of the version', 1, async () => true], ['the next version', 2, async () => true],
+        ['other content, when there is no answer', 1, async () => { throw new Error('no answer'); }],
+      ])('declines %s for now, and takes it once the result is known', async (_what, version, answer) => {
+        let isPublishOpen: () => Promise<boolean> = answer;
+        const h = await publishing(() => isPublishOpen());
+
+        const declined = await ask(h, 'of-another-publisher', version);
+        expect(declined.declineCode).toBe(STORAGE_ACK_DECLINE_CODES.CORE_TEMPORARILY_UNAVAILABLE);
+        expect(isTransientStorageACKDeclineCode(declined.declineCode)).toBe(true);
+        expect(h.signMessage).not.toHaveBeenCalled();
+        expect(await swmValues(h.store)).toEqual(['"published-here"']);
+        expect(await ledgerRows(h.store)).toEqual([]);
+        expect(h.asked).toHaveBeenCalledWith(SWM_GRAPH_ID, UAL);
+
+        isPublishOpen = async () => false;
+        expect(isStorageACKDecline(await ask(h, 'of-another-publisher', version))).toBe(false);
+        expect(await swmValues(h.store)).toEqual(['"of-another-publisher"']);
+      });
+
+      it('signs the same content for another publisher, and its own publish, without asking', async () => {
+        const h = await publishing(async () => true);
+        expect(isStorageACKDecline(await ask(h, 'published-here'))).toBe(false);
+        const own = await publishing(async () => true);
+        expect(isStorageACKDecline(decodeStorageACK(await own.handler.localHandler(publishIntent('next-content').bytes, PEER)))).toBe(false);
+        expect([h.asked, own.asked].map((asked) => asked.mock.calls.length)).toEqual([0, 0]);
+      });
     });
 
     it('replaces a held version the chain has already moved past, without waiting for it', async () => {

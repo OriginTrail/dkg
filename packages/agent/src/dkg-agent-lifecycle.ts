@@ -2189,6 +2189,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           initialIdentityId: onChainIdentityId,
           transientIdentityUnresolved: bootChainIdentityUnresolvedTransient,
           pendingAckTxWindowMs: DKGAgentBase.STORAGE_ACK_PENDING_TX_WINDOW_MS,
+          isPublishOpen: (contextGraphId, kaUal) => this.isAnyPublishOpen(contextGraphId, kaUal),
           isRegistered: () => this.storageAckHandlerRegistered,
           isStarted: () => this.started,
           ensureWalletsRegistered: ensureACKCandidateWalletsRegistered,

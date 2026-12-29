@@ -5036,6 +5036,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           kaBundles: persistence.kaBundles,
           store: this.store,
           writeLocks: this.writeLocks,
+          isPublishOpen: (contextGraphId, kaUal) => this.isAnyPublishOpen(contextGraphId, kaUal),
           verifyIssuerSignature: clients.verifyIssuerSignature,
           beforeAppliedHeadCommit,
           acquireLegacySwmBoundaryLease: (scope, request) =>

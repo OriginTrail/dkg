@@ -7,7 +7,7 @@
  * applied head, and the stores. Transport reads are in the process.
  */
 import {
-  assertSignedAuthorCatalogHeadEnvelopeV1, computeSwmAuthorInventoryScopeDigestV1, contextGraphAssertionUri, contextGraphMetaUri,
+  assertSignedAuthorCatalogHeadEnvelopeV1, computeAuthorCatalogScopeDigestV1, computeSwmAuthorInventoryScopeDigestV1, contextGraphAssertionUri, contextGraphMetaUri,
   contextGraphSharedMemoryMetaUri, deriveCanonicalGraphScopedAuthorSealPlacementV1, encodeCanonicalCgSharedPublicRootProjectionV1, parseAssertionSealQuads,
   projectCanonicalGraphScopedAuthorSealRowsV1,
   type AssertionCoordinateV1, type AuthorCatalogScopeV1, type CanonicalGraphScopedAuthorSealV1, type SwmAuthorInventoryScopeV1, type TimestampMsV1,
@@ -124,7 +124,10 @@ async function lists() {
 
 type Barrier = Rfc64PublicCatalogNativeReceiverOptionsV1['beforeAppliedHeadCommit'];
 /** With `store`, the node has what is in there, but has not applied any list. */
-async function receiving(author: DKGAgent, name: string, store?: DKGAgent['store'], writeLocks?: Map<string, Promise<void>>) {
+async function receiving(
+  author: DKGAgent, name: string, store?: DKGAgent['store'], writeLocks?: Map<string, Promise<void>>,
+  isPublishOpen?: Rfc64PublicCatalogNativeReceiverOptionsV1['isPublishOpen'],
+) {
   const agent = await startRepairAgentV1({ name });
   const source = persistenceOf(author);
   const target = persistenceOf(agent);
@@ -142,7 +145,7 @@ async function receiving(author: DKGAgent, name: string, store?: DKGAgent['store
       fetchKaBundle: async (_peer, request) => source.kaBundles.readKaBundleByDigest(request.blobDigest),
     },
     controlObjects: target.controlObjects, inventory: target.inventory, kaBundles: target.kaBundles,
-    store: store ?? agent.store, beforeAppliedHeadCommit, writeLocks,
+    store: store ?? agent.store, beforeAppliedHeadCommit, writeLocks, isPublishOpen,
     ...(store && { resolveColdBootstrapLegacySwmGraphAllowlist: async () => new Set([GRAPH]) }),
   }).synchronizeBoundedPublicRootCatalog('in-process-author', announcement, SCOPE, NATIVE_DEPLOYMENT);
   return { agent, receive, store: store ?? agent.store };
@@ -317,6 +320,71 @@ describe('a list from before the share that a node holds', () => {
       throw new Error('not now');
     })).rejects.toThrow();
     expect(await holding(node.agent)).toEqual(has(NEW, NEW));
+  }, 60_000);
+});
+
+describe('a list beside a share that the node publishes', () => {
+  const WAITS = { code: 'catalog-native-receiver-activation', message: expect.stringContaining('waits until the result is known') };
+  /** A node that has applied the author's first list and publishes the share that this brought. */
+  async function publishing(name: string) {
+    const author = await lists();
+    const oldList = await author.share(OLD);
+    const isPublishOpen = vi.fn(async (_contextGraphId: string, _kaUal: string) => true);
+    const node = await receiving(author.agent, name, undefined, undefined, isPublishOpen);
+    await node.receive(oldList);
+    expect(isPublishOpen).not.toHaveBeenCalled();
+    const applied = () => persistenceOf(node.agent).inventory.readAppliedCatalogHeadV1(computeAuthorCatalogScopeDigestV1(SCOPE), AUTHOR)?.catalogVersion;
+    return { author, oldList, node, isPublishOpen, applied };
+  }
+
+  it('waits as a whole with a later share of the asset, and is taken once the result is known', async () => {
+    const { author, node, isPublishOpen, applied } = await publishing('list-beside-publish');
+    const before = applied();
+    await author.share(NEW);
+    const list = await author.shareOther();
+
+    await expect(node.receive(list)).rejects.toMatchObject(WAITS);
+    expect(await holding(node.agent)).toEqual(has(OLD, OLD));
+    expect(await node.agent.store.hasGraph(OTHER_GRAPH)).toBe(false);
+    expect(applied()).toBe(before);
+    expect(isPublishOpen).toHaveBeenCalledWith(CONTEXT_GRAPH_ID, expect.stringMatching(/\/1$/));
+
+    isPublishOpen.mockResolvedValue(false);
+    await expect(node.receive(list)).resolves.toMatchObject({ appliedHeadStatus: 'applied', inventoryRowCount: 2 });
+    expect(await holding(node.agent)).toEqual(has(NEW, NEW));
+  }, 60_000);
+
+  it('waits when it no longer names the asset', async () => {
+    const { author, node, isPublishOpen, applied } = await publishing('ended-row-beside-publish');
+    const before = applied();
+    const list = await author.withoutName();
+
+    await expect(node.receive(list)).rejects.toMatchObject(WAITS);
+    expect(await holding(node.agent)).toEqual(has(OLD, OLD));
+    expect(applied()).toBe(before);
+
+    isPublishOpen.mockResolvedValue(false);
+    await expect(node.receive(list)).resolves.toMatchObject({ appliedHeadStatus: 'applied', removedRowCount: 1 });
+    expect(await holding(node.agent)).toEqual({ text: [], listed: undefined });
+  }, 60_000);
+
+  it('waits when there is no answer to whether the node publishes the asset', async () => {
+    const { author, node, isPublishOpen } = await publishing('no-answer-beside-list');
+    isPublishOpen.mockRejectedValue(new Error('no answer'));
+    await expect(node.receive(await author.share(NEW))).rejects.toMatchObject(WAITS);
+    expect(await holding(node.agent)).toEqual(has(OLD, OLD));
+  }, 60_000);
+
+  it('is taken when it names the very share that the node publishes, and changes other assets only', async () => {
+    const author = await lists();
+    const isPublishOpen = vi.fn(async (_contextGraphId: string, kaUal: string) => kaUal.endsWith('/1'));
+    const node = await receiving(author.agent, 'same-share-listed', undefined, undefined, isPublishOpen);
+    await hold(node.agent, OLD);
+    const oldList = await author.share(OLD);
+    await expect(node.receive(oldList)).resolves.toMatchObject({ appliedHeadStatus: 'applied', inventoryRowCount: 1 });
+    await expect(node.receive(await author.shareOther())).resolves.toMatchObject({ appliedHeadStatus: 'applied', inventoryRowCount: 2 });
+    expect(await holding(node.agent)).toEqual(has(OLD, OLD));
+    expect(isPublishOpen).not.toHaveBeenCalled();
   }, 60_000);
 });
 

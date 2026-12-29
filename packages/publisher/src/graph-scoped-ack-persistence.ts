@@ -82,6 +82,8 @@ export interface GraphScopedACKPersistenceConfig {
   onPriorVersionAwaitingPromotion?: (request: StorageAckPriorVersionRequest) => void;
   readKnowledgeAssetRootCount?: (kaUal: string, signal?: AbortSignal) => Promise<bigint>;
   pendingAckTxWindowMs?: number;
+  /** Whether a publish of the asset runs on this node, or has sent a transaction whose result is not known. */
+  isPublishOpen?: (contextGraphId: string, kaUal: string) => Promise<boolean>;
 }
 
 function graphACKStoreOptions(source: string, signal?: AbortSignal): QueryOptions {
@@ -435,8 +437,10 @@ export class GraphScopedACKPersistence {
    * rows the replacement supersedes. A head that already records exactly this
    * content is preserved only for an exact local queued operation.
    *
-   * Only a copy this core signed and still owes can hold the head: any other
-   * head (a gossip draft, a synced copy, a copy already released) is replaced.
+   * Only a copy this core signed and still owes can hold the head, or one that
+   * it publishes itself: another publisher's other content waits for that
+   * result. Any other head (a gossip draft, a synced copy, a copy already
+   * released) is replaced.
    * Against an owed copy:
    *   - an older version is refused (CONFLICTING_KA_ASSERTION, as gossip does);
    *   - the same version with different content is refused only once that
@@ -502,7 +506,17 @@ export class GraphScopedACKPersistence {
     const incomingVersion = BigInt(input.scope.assertionVersion);
     const currentVersion = BigInt(head.assertionVersion);
     const owedRows = await this.owedHeadOperations(input.swmGraphId, head, input.subGraphName, input.signal);
-    if (owedRows.length === 0) return replace;
+    if (owedRows.length === 0) {
+      // Only the content that a transaction carries can be recorded once it is mined. No answer counts as open.
+      const isPublished = input.context.kind === 'remote' && await this.runWhileLive(
+        async () => this.config.isPublishOpen?.(input.swmGraphId, input.scope.ual).catch(() => true), input.signal);
+      if (!isPublished) return replace;
+      return {
+        kind: 'decline',
+        decline: this.encodeDecline(input.cgId, STORAGE_ACK_DECLINE_CODES.CORE_TEMPORARILY_UNAVAILABLE,
+          `this core publishes version ${currentVersion} of this Knowledge Asset itself, and the result is not known yet`),
+      };
+    }
     const owed = owedRows.map((row) => row.op);
     if (incomingVersion < currentVersion) {
       return {
