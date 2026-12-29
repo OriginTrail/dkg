@@ -8336,7 +8336,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
 
   upsertContextGraphMember(this: DKGAgent,
     record: ContextGraphMembershipRecord,
-    options?: { strict?: boolean },
+    options?: { strict?: boolean; reconcile?: false },
   ): Promise<void> {
     const store = this.config.contextGraphMembershipStore;
     if (!store) {
@@ -8345,9 +8345,11 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           record.contextGraphId,
         ).then(() => undefined);
       }
-      this.scheduleRfc64CatalogResponsibilityReconciliationV1(
-        record.contextGraphId,
-      );
+      if (options?.reconcile !== false) {
+        this.scheduleRfc64CatalogResponsibilityReconciliationV1(
+          record.contextGraphId,
+        );
+      }
       return Promise.resolve();
     }
     const normalizedRecord = {
@@ -8368,7 +8370,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // opt into the strict path above and receive the original rejection.
     return write.then((outcome) => {
       // The replacing write owns reconciliation when this update is superseded.
-      if (outcome === 'superseded') return;
+      if (outcome === 'superseded' || options?.reconcile === false) return;
       this.scheduleRfc64CatalogResponsibilityReconciliationV1(
         normalizedRecord.contextGraphId,
       );
@@ -8463,6 +8465,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     source: ContextGraphMembershipSource = 'subscription',
   ): void {
     const sub = this.subscribedContextGraphs.get(contextGraphId);
+    // The record repeats the subscription, whose own change asks whether to follow the graph.
+    // While this node follows it as a member, storing the copy is no reason to read the members again.
+    const followed = (sub?.subscribed === true || sub?.coreHosted === true)
+      && this.readRfc64CatalogResponsibilityV1(contextGraphId).responsibilityReason === 'private-membership';
     this.upsertContextGraphMember({
       contextGraphId,
       principalType: 'node',
@@ -8478,7 +8484,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         metaSynced: sub?.metaSynced ?? false,
         ...(sub?.onChainId ? { onChainId: sub.onChainId } : {}),
       },
-    });
+    }, followed ? { reconcile: false } : {});
+    // It still is a moment to look which graphs changed on chain, as before.
+    if (followed) this.rfc64PublicCatalogOwnerV1.requestAuthorityRefresh();
   }
 
   getContextGraphSubscriptionRehydrationStatus(this: DKGAgent): ContextGraphSubscriptionRehydrationStatus | null {

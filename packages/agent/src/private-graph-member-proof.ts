@@ -505,7 +505,12 @@ export async function admitPeerPage(
 }
 
 /** The other half of {@link admitPeerPage}, once the page is stored: the members it takes back count again. */
-export async function settlePeerMetadata(store: TripleStore, { pending, registrations }: AdmittedPeerMetadata): Promise<void> {
-  for (const [contextGraphId, readmissions] of pending) await settleFormerMembers(store, contextGraphId, readmissions);
+export async function settlePeerMetadata(
+  store: TripleStore, { pending, registrations }: AdmittedPeerMetadata, markDirty: (contextGraphId: string) => void,
+): Promise<void> {
+  for (const [contextGraphId, readmissions] of pending) {
+    // The end of a removal is an update, which does not say what graph it is about.
+    try { await settleFormerMembers(store, contextGraphId, readmissions); } finally { markDirty(contextGraphId); }
+  }
   for (const [contextGraphId, stated] of registrations) await settleRegistration(store, contextGraphId, stated);
 }
