@@ -4,6 +4,7 @@
 
 import { createHash } from 'node:crypto';
 import { escapeSparqlLiteral } from '@origintrail-official/dkg-core';
+import type { QueryOptions, TripleStore } from '@origintrail-official/dkg-storage';
 import { stripLiteral } from './dkg-agent-utils.js';
 
 export type RequesterJoinRequestStatus = 'pending' | 'approved' | 'rejected';
@@ -167,8 +168,16 @@ export function curatorBindingOfRequest(
     ? { curatorAgentAddress, curatorAuthorityEra } : null;
 }
 
-/** The stored states of `subjects`, each with its subject as `?request`. */
-export function requesterJoinStateQuery(subjects: readonly string[]): string {
+/** The stored states of `subjects`, each with its subject as `request`. An answer that can't be read is no "nobody has asked". */
+export async function readRequesterJoinStateRows(
+  store: Pick<TripleStore, 'query'>, subjects: readonly string[], options?: QueryOptions,
+): Promise<ReadonlyArray<Readonly<Record<string, string>>>> {
+  const result = await store.query(requesterJoinStateQuery(subjects), options);
+  if (result.type !== 'bindings') throw new Error('the join requests of this node could not be read');
+  return result.bindings;
+}
+
+function requesterJoinStateQuery(subjects: readonly string[]): string {
   return `SELECT ?status ?generation ?curatorPeerId ?sentTo ?curatorAgentAddress ?curatorAuthorityEra ?origin ?sentAt ?issuedAt ?choice ?wantedSince ?request WHERE {
     VALUES ?request { ${subjects.map((subject) => `<${subject}>`).join(' ')} }
     GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> {
@@ -187,7 +196,7 @@ export function requesterJoinStateQuery(subjects: readonly string[]): string {
   }`;
 }
 
-/** The state in one row of {@link requesterJoinStateQuery}, or null for one this version cannot use. */
+/** The state in one row of {@link readRequesterJoinStateRows}, or null for one this version cannot use. */
 export function requesterJoinStateFromRow(row: Readonly<Record<string, string>>): RequesterJoinRequestState | null {
   const value = (name: string) => stripLiteral(row[name] ?? '').trim();
   const status = value('status');

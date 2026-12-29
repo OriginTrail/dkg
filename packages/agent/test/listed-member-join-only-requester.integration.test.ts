@@ -7,6 +7,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import type { DKGAgent } from '../src/index.js';
+import { REQUESTER_JOIN_STATE_STATUS } from '../src/requester-join-state-record.js';
 import { nextRequestOf } from './_helpers/graph-lock-watch.js';
 import {
   encoded, messengerOf, queuedWrites, restartNode, savedRows, sharedChain, sleep, startAutomatic, startNode, stopNodesAfterEach,
@@ -93,6 +94,55 @@ describe('an agent that leaves a graph as the only one that asks to join it', ()
 
     expect(await agent.leaveAsOnlyJoinRequester(name, own, { keepSubscription: true })).toBe(true);
     expect([isSubscribed(agent, name), agent.knownGraphLeft(name)]).toEqual([true, true]);
+  }, 60_000);
+
+  it('takes no answer of the store that it cannot read for "nobody else asks"', async () => {
+    const { agent, own, other, graph } = await twoAgents();
+    const { name } = graph();
+    await agent.setRequesterJoinRequestPending(name, other, generation(2), 'curator');
+    agent.requesterJoinStateCache().clear();
+    await agent.setRequesterJoinRequestPending(name, own, generation(1), 'curator');
+    const store = Reflect.get(agent, 'store') as TripleStore;
+    const query = store.query.bind(store);
+    const unreadable = vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => (
+      sparql.includes(REQUESTER_JOIN_STATE_STATUS) ? { type: 'boolean', value: true } : query(sparql, options)));
+    const reason = 'the join requests of this node could not be read';
+    expect(await agent.leaveAsOnlyJoinRequester(name, own)).toBe(false);
+    await expect(agent.readRequesterJoinRequestState(name, other)).rejects.toThrow(reason);
+    await expect(agent.decideRequesterJoinRequest(name, other, generation(2), 'approved', 'curator')).rejects.toThrow(reason);
+    unreadable.mockRestore();
+    expect([isSubscribed(agent, name), agent.knownGraphLeft(name)]).toEqual([true, false]);
+    expect(await agent.decideRequesterJoinRequest(name, other, generation(2), 'approved', 'curator')).toMatchObject({ kind: 'approved' });
+  }, 60_000);
+
+  it.each([
+    ['pending', 'rejected', 'first'], ['pending', 'rejected', 'last'], ['rejected', 'pending', 'first'], ['rejected', 'pending', 'last'],
+  ] as const)('goes by the %s request of another agent beside a %s one of an earlier version, which the store names %s', async (status, before, place) => {
+    const { agent, own, other, graph } = await twoAgents();
+    const { name, hash, capitals } = graph();
+    await agent.setRequesterJoinRequestPending(name, own, generation(1), 'curator');
+    await agent.setRequesterJoinRequestPending(hash, other, generation(2), 'curator');
+    if (status === 'rejected') await agent.decideRequesterJoinRequest(hash, other, generation(2), 'rejected', 'curator');
+    await storeAsEarlierVersion(agent, capitals, other, before, generation(3));
+    agent.requesterJoinStateCache().clear();
+    const store = Reflect.get(agent, 'store') as TripleStore;
+    const query = store.query.bind(store);
+    const seen: string[][] = [];
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+      const found = await query(sparql, options);
+      if (found.type !== 'bindings' || !sparql.includes(REQUESTER_JOIN_STATE_STATUS)) return found;
+      const isOld = (row: Record<string, string>) => Number(row['generation']!.includes(generation(3)));
+      const bindings = found.bindings.toSorted((a, b) => (place === 'first' ? isOld(b) - isOld(a) : isOld(a) - isOld(b)));
+      seen.push(bindings.map((row) => row['generation']!.replaceAll('"', '')));
+      return { ...found, bindings };
+    });
+
+    expect(await agent.leaveAsOnlyJoinRequester(name, own)).toBe(status === 'rejected');
+    const both = seen.find((rows) => rows.length === 2);
+    expect(both, 'the reader had both').toEqual(place === 'first' ? [generation(3), generation(2)] : [generation(2), generation(3)]);
+    expect(isSubscribed(agent, name)).toBe(status === 'pending');
+    expect(agent.knownGraphLeft(name)).toBe(status === 'rejected');
+    expect(await agent.readRequesterJoinRequestState(hash, other)).toMatchObject({ status, requestGeneration: generation(2) });
   }, 60_000);
 
   it.each([
