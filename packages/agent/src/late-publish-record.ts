@@ -32,7 +32,7 @@ import { resolveConfirmedGraphScopedVm } from './confirmed-graph-scoped-vm-resol
 import type { DKGAgent } from './dkg-agent.js';
 import { isSameCall, materializeDirectUpdate, signerOf, type DirectUpdateRequest } from './late-direct-update.js';
 import { isChainRecorded, recordFromChain, type ChainRecordedRequest } from './late-chain-recorded-publish.js';
-import { dropFromMemory, forgetRecord, forgetTransaction, hasUnconfirmedPublish, keepTransaction, keepTransactionInMemory, readRecords, type ShareGraph, type UnconfirmedPublish } from './late-publish-store.js';
+import { dropFromMemory, forgetRecord, forgetTransaction, hasUnconfirmedPublish, keepTransaction, keepTransactionInMemory, openKeyOf, readRecords, type ShareGraph, type UnconfirmedPublish } from './late-publish-store.js';
 import { clearSharedCopy, keepAccessSettings } from './internal/after-late-record.js';
 import { bareRoot } from './internal/bare-root.js';
 import type { FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
@@ -43,7 +43,7 @@ import type { ChainSays } from './finish-confirmed-publish.js';
 import { assertPrivatePartIsHere, isPrivatePartHere } from './internal/private-part-of-record.js';
 import { succeedsWithin } from './internal/succeeds-within.js';
 import { lookBesideOtherWork } from './internal/published-elsewhere-queue.js';
-import { isOver, recordElsewhereThenForget, type ReleasedState } from './internal/settled-publish-look.js';
+import { isOver, noteState, recordElsewhereThenForget, type ReleasedState } from './internal/settled-publish-look.js';
 import { RunningPublishes } from './running-publishes.js';
 
 export { bareRoot, hasUnconfirmedPublish, type UnconfirmedPublish };
@@ -114,8 +114,7 @@ function runtimeOf(agent: DKGAgent): Runtime {
 }
 
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
-/** A publish that is signed again can have the hash of the earlier one, and is awaited anew. */
-const openKeyOf = ({ txHash, signedAtMs }: UnconfirmedPublish): string => `${txHash} ${signedAtMs}`;
+
 /** What a request publishes, and how: two that differ in this would pay for different publishes. */
 const contentOf = (seal: SealedContent, opts?: FinalizedAssertionVmPublishOptions): string => [
   BigInt(seal.assertionVersion!), bareRoot(ethers.hexlify(seal.merkleRoot)),
@@ -231,7 +230,7 @@ export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning:
     if (release === 'replaced' || isChainRecorded(record.request) || await isPrivatePartHere(agent, record.request)) continue;
     if (!release) return true;
     if (!await chainSays(record.txHash, signal => canBeMinedByNow(agent['chain'], record.txHash, signal))) continue;
-    released.set(key, 'retry'); // An endpoint knows it after all.
+    await noteState(agent.store, runtimeOf(agent), record, 'retry'); // An endpoint knows it after all.
     return true;
   }
   return false;
@@ -548,10 +547,12 @@ export async function settleUnconfirmedPublishes(agent: DKGAgent, signal?: Abort
     if (records.length > 0) runtime.storeIsEmpty = false;
     const kept = new Set(records.map(openKeyOf));
     for (const key of runtime.released.keys()) if (!kept.has(key)) runtime.released.delete(key);
+    // One that is over and still here had its clean-up fail or wait: it takes no turn from one that is open.
+    const waits = (record: UnconfirmedPublish) => Number(isOver(runtime.released.get(openKeyOf(record))));
     const due = records.reverse()
       .filter(({ signedAtMs, request }) => (withOld || Date.now() - signedAtMs < OLD_AFTER_MS)
         && !runtime.publishing.has(request.kaUal))
-      .sort((a, b) => withOld ? Number(a.signedAtMs <= runtime.oldSeenUpToMs) - Number(b.signedAtMs <= runtime.oldSeenUpToMs) : 0)
+      .sort((a, b) => withOld ? Number(a.signedAtMs <= runtime.oldSeenUpToMs) - Number(b.signedAtMs <= runtime.oldSeenUpToMs) : waits(a) - waits(b))
       .slice(0, MAX_SETTLED_PER_TURN);
     if (withOld) runtime.oldSeenUpToMs = due.at(-1)?.signedAtMs ?? 0;
     for (const record of due) {
@@ -584,12 +585,10 @@ async function settle(agent: DKGAgent, record: UnconfirmedPublish, timer?: { rea
   const isAwaited = settlement.state === 'pending' ? settlement.retryAtMs > Date.now() : settlement.state !== 'gone';
   const { released } = runtimeOf(agent);
   const key = openKeyOf(record);
-  if (isAwaited) {
-    released.delete(key);
-    return settlement;
-  }
-  const left = settlement.state === 'gone' ? settlement.left : 'retry';
-  released.set(key, settlement.state === 'gone' && left === 'retry' && Date.now() - record.signedAtMs >= HOLD_BACK_PENDING_MS ? 'unknown' : left);
+  const left = settlement.state === 'gone' ? settlement.left : isAwaited ? undefined : 'retry';
+  const isUnknown = settlement.state === 'gone' && left === 'retry' && Date.now() - record.signedAtMs >= HOLD_BACK_PENDING_MS;
+  await noteState(agent.store, runtimeOf(agent), record, isUnknown ? 'unknown' : left, settlement.state === 'recorded');
+  if (isAwaited) return settlement;
   const look = () => recordElsewhereThenForget(agent, record, () => released.get(key), agent['workLifetime'].signal);
   if (!timer) await look();
   // One that is still kept is settled again.

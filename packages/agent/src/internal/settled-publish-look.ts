@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { DKGAgent } from '../dkg-agent.js';
-import { forgetRecord, type UnconfirmedPublish } from '../late-publish-store.js';
+import { forgetRecord, keepTransaction, openKeyOf, type UnconfirmedPublish } from '../late-publish-store.js';
 
 /** What is left to do about a kept transaction that new content no longer waits for. One that it waits for has no such state. */
 export type ReleasedState =
@@ -13,7 +13,26 @@ export type ReleasedState =
   /** It is mined, but a newer version has replaced what it published: nothing of it is recorded any more, whatever is missing here. */
   | 'replaced';
 
+/** Nothing of the transaction can be recorded any more: it only waits to be forgotten. */
 export const isOver = (state: ReleasedState | undefined): boolean => state === 'forgettable' || state === 'replaced';
+
+/**
+ * What the last answer of the chain means for a kept transaction; no `state` when new content waits for it. One that is
+ * not over after all is kept anew, because its clean-up can be deleting it: this comes after that. Not when the asset is
+ * recorded with it.
+ */
+export async function noteState(
+  store: DKGAgent['store'], runtime: { readonly released: Map<string, ReleasedState>; storeIsEmpty: boolean },
+  record: UnconfirmedPublish, state: ReleasedState | undefined, isRecorded = false,
+): Promise<void> {
+  const key = openKeyOf(record);
+  const wasOver = isOver(runtime.released.get(key));
+  if (state === undefined) runtime.released.delete(key);
+  else runtime.released.set(key, state);
+  if (!wasOver || isOver(state) || isRecorded) return;
+  await keepTransaction(store, record);
+  runtime.storeIsEmpty = false;
+}
 
 /**
  * New content no longer waits for this transaction, so another one may have published the asset: record that version.
@@ -27,5 +46,7 @@ export async function recordElsewhereThenForget(
   if (signal.aborted) return;
   // Whichever version is confirmed here, if any: the transaction says nothing about that.
   const isDone = await agent.recordVersionConfirmed({ contextGraphId: record.request.contextGraphId, ual: record.request.kaUal });
-  if (isDone && isOver(state())) await forgetRecord(agent.store, record);
+  if (!isDone) return;
+  const isStillOver = () => isOver(state());
+  if (isStillOver()) await forgetRecord(agent.store, record, isStillOver);
 }

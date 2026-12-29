@@ -40,6 +40,24 @@ it('keeps the one that was signed again also when the store did not take it', as
   await store.close();
 });
 
+it('keeps one that is not over after all, as it turns out while the store is read', async () => {
+  const store = new OxigraphStore();
+  const record = sent('0xaa', 1);
+  await keepTransaction(store, record);
+  const remove = vi.spyOn(store, 'deleteByPattern');
+  let isOver = true;
+  const query = store.query.bind(store);
+  vi.spyOn(store, 'query').mockImplementationOnce(async (...args) => {
+    const found = await query(...args);
+    isOver = false;
+    return found;
+  });
+  await forgetRecord(store, record, () => isOver);
+  expect(remove).not.toHaveBeenCalled();
+  expect(await readRecords(store, kaUal)).toEqual([record]);
+  await store.close();
+});
+
 it('keeps one that is signed again under the same hash just when the earlier one is forgotten', async () => {
   const store = new OxigraphStore();
   const [failed, again] = [sent('0xaa', 1), sent('0xaa', 2)];
