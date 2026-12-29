@@ -260,7 +260,8 @@ describe('a version that another node publishes while this node waits for its ow
     });
 
     it('is not recorded by a sync when it is mined while the chain tells which version is the current one', async () => {
-      const { sealed, confirmed, ...node } = await letGo('it stays open');
+      // Asked before that, the chain would not know the transaction, and nothing would hold the version back.
+      const { sealed, confirmed, ...node } = await letGo('no node knows it');
       const answer = chain.readKnowledgeAssetVersionSnapshot.bind(chain);
       vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(async (...question) => {
         chain.answers.set(txHash, confirmed);
