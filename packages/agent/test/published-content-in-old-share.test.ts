@@ -387,12 +387,20 @@ describe('a published asset held only as an old share', () => {
   it('defers an inconclusive legacy read without settling the ordinal', async () => {
     await listInOlderLayout();
     const query = store.query.bind(store);
-    vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
+    const busy = vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
       if (opts?.source === 'agent.finalization.legacyPresence') throw new Error('busy');
       return query(sparql, opts);
     });
     await expect(classify(handler())).resolves.toEqual({ kind: 'present' });
-    await expect(reconcile(handler())).resolves.toBe('unverified');
+    const { visits, pass } = passes(handler());
+    await pass();
+    expect(visits).toEqual(['unverified']);
+    busy.mockRestore();
+    await insert(contextGraphDataUri(CG), ROWS);
+    await pass();
+    expect(visits).toEqual(['unverified', 'already-confirmed']);
+    await pass();
+    expect(visits).toEqual(['unverified', 'already-confirmed']);
   });
 
   it('gets its published copy although the older layout lists it, when the data is not there', async () => {
