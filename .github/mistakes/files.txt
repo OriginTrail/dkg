@@ -1,0 +1,2 @@
+devnet/_bootstrap suite-manifest.test.ts
+devnet/_bootstrap harness-query.test.ts
