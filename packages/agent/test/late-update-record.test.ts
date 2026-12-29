@@ -7,7 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AssertionFinalizeResult } from '../src/assertion-finalize-types.js';
 import type { DKGAgent } from '../src/dkg-agent.js';
 import { clearSharesOfGraph } from '../src/internal/clear-shares-beside-publish.js';
-import { isPublishOpen, runQueuedPublish } from '../src/late-publish-record.js';
+import { isPublishOpen, runQueuedPublish, settleUnconfirmedPublishes } from '../src/late-publish-record.js';
+import { keepTransaction, readRecords } from '../src/late-publish-store.js';
 import { NamedKaRecoveryPendingLog } from '../src/named-ka-recovery-pending-log.js';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
@@ -442,6 +443,20 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
       expect(chain.sent).toHaveLength(1);
     });
 
+    it('keeps its private part beside a direct update that comes once a sync has brought its version: that is the next one', async () => {
+      const { second, ...node } = await timedOutUpdate();
+      later(3 * MINUTE);
+      await timerTurn(node.agent); // No node knows the transaction, so other content no longer waits for it.
+      chain.has(second, 2n);
+      await holdFromElsewhere(second.kaUal, second.reservedKaId!, 2, second.merkleRoot, 'second');
+      await expect(updateDirectly(node, second.reservedKaId!, 'third', 'secret third')).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(2) });
+      const secrets = new PrivateContentStore(store, new GraphManager(store));
+      const secretsOf = async (version: number) => (await secrets.getKnowledgeAssetPrivateTriples(
+        contextGraphId, createGraphKnowledgeAssetScope(second.kaUal, version))).map(({ object }) => object);
+      expect(await secretsOf(2)).toEqual(['"secret second"']);
+      expect(await secretsOf(3)).toEqual(['"secret third"']);
+    });
+
     it('is still open to a sync when it is mined after new content no longer waited for it, and its private part is missing', async () => {
       const { second, ...node } = await timedOutUpdate();
       later(3 * MINUTE);
@@ -450,7 +465,7 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
       const secrets = new PrivateContentStore(store, new GraphManager(store));
       const [own] = await secrets.getKnowledgeAssetPrivateTriples(contextGraphId, scope);
       await secrets.replaceKnowledgeAssetPrivateTriples(contextGraphId, scope, [{ ...own!, object: '"of another draft"' }]);
-      const isOpen = () => isPublishOpen(node.agent, second.kaUal, () => {}, (_about, ask) => ask());
+      const isOpen = () => isPublishOpen(node.agent, second.kaUal, () => {}, (_about, ask) => ask(new AbortController().signal));
       expect(await isOpen()).toBe(false);
       chain.mine(second);
       const receipt = chain.receipts.get(hashOf(1))!;
@@ -469,6 +484,31 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
       expect(await isOpen()).toBe(true);
       await secrets.replaceKnowledgeAssetPrivateTriples(contextGraphId, scope, [own!]);
       expect(await isOpen()).toBe(false);
+    });
+
+    it('is not recorded by the sync that brings its version while its private part is missing, but by the timer once that is back', async () => {
+      const { first, second, ...node } = await timedOutUpdate();
+      later(3 * MINUTE);
+      await timerTurn(node.agent); // No node knows the transaction, so new content no longer waits for it.
+      const scope = createGraphKnowledgeAssetScope(second.kaUal, 2);
+      const secrets = new PrivateContentStore(store, new GraphManager(store));
+      const [own] = await secrets.getKnowledgeAssetPrivateTriples(contextGraphId, scope);
+      await secrets.replaceKnowledgeAssetPrivateTriples(contextGraphId, scope, [{ ...own!, object: '"of another draft"' }]);
+      chain.mine(second);
+      await holdFromElsewhere(second.kaUal, second.reservedKaId!, 2, second.merkleRoot, 'second');
+      await store.dropGraph(knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.SharedWorkingMemory, scope)); // Used up, as after a publish.
+      const receipts = vi.spyOn(chain, 'resolveCanonicalFinalizationReceipt');
+
+      node.agent.onVersionConfirmed({ contextGraphId, ual: second.kaUal, merkleRoot: ethers.hexlify(second.merkleRoot) });
+      await node.agent['workLifetime'].drain();
+
+      expect(receipts.mock.calls).toEqual([[hashOf(1), { signal: expect.any(AbortSignal), includeKnowledgeAssetUpdates: true }]]);
+      expect(await node.history()).toMatchObject({ state: 'promoted', vmCurrentAssertion: bare(first) });
+      expect(await records()).toHaveLength(1);
+
+      await secrets.replaceKnowledgeAssetPrivateTriples(contextGraphId, scope, [own!]);
+      await timerTurn(node.agent);
+      await expectRecorded(node, first, second);
     });
   }
 
@@ -503,6 +543,23 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
       expect(await records()).toHaveLength(1);
       later(8 * 24 * 60 * MINUTE);
       await timerTurn(node.agent);
+      expect(await records()).toEqual([]);
+    });
+
+    it('is still waited for when it is signed again under its hash while the timer asks about the one of a week ago', async () => {
+      const { second, ...node } = await overtaken();
+      const [old] = await readRecords(store, second.kaUal);
+      later(8 * 24 * 60 * MINUTE);
+      const again = { ...old!, signedAtMs: Date.now() };
+      const ask = chain.resolvePublishTransaction.bind(chain);
+      vi.spyOn(chain, 'resolvePublishTransaction').mockImplementationOnce(async (hash) => {
+        await keepTransaction(store, again);
+        return ask(hash);
+      });
+      await timerTurn(node.agent);
+      expect(await readRecords(store, second.kaUal)).toContainEqual(again);
+      later(8 * 24 * 60 * MINUTE);
+      await timerTurn((await startNode()).agent); // The first turn after a start also asks about old ones.
       expect(await records()).toEqual([]);
     });
   });
@@ -1046,6 +1103,66 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
       await expect(node.second.send()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(2) });
       later(16 * MINUTE);
       await expect(node.second.send()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(3) });
+    });
+
+    describe('beside an update with other content that was sent as the same version', () => {
+      /** The one with the content "direct" is mined, and recorded by its repeat; the other one is still open. */
+      async function recordedBesideOther() {
+        const node = await timedOutDirectUpdate();
+        chain.answers.set(hashOf(1), { status: 'pending-mempool' });
+        later(16 * MINUTE);
+        const other = await directUpdate(node, node.second.reservedKaId, 'other', secretOf('other'));
+        await expect(other.send()).rejects.toMatchObject({ txHash: hashOf(2) });
+        chain.answers.set(hashOf(2), { status: 'pending-mempool' });
+        chain.mine(node.second);
+        await expect(node.second.send()).resolves.toMatchObject({ onChainResult: { txHash: hashOf(1) } });
+        expect(await published(node)).toEqual(holds('2', 'direct'));
+        expect(await records()).toHaveLength(1);
+        return node;
+      }
+
+      it('is sent again by a repeat while that one can still replace it', async () => {
+        const node = await recordedBesideOther();
+        await expect(node.second.send()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(3) });
+      });
+
+      it('is sent again by a repeat also when no node knows that one just now, as it can still be mined', async () => {
+        const node = await recordedBesideOther();
+        chain.answers.delete(hashOf(2));
+        later(3 * MINUTE);
+        await timerTurn(node.agent);
+        expect(await records(), 'the chain is asked about it again').toEqual([{ tx: expect.stringContaining(hashOf(2)) }]);
+        await expect(node.second.send()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(3) });
+      });
+
+      it.each(['waits', 'could not be done'])('gives its result to a repeat once that one has failed, also when what is left to do for it %s', async (left) => {
+        const node = await recordedBesideOther();
+        chain.answers.set(hashOf(2), { status: 'reverted' });
+        const record = node.agent.recordVersionConfirmed.bind(node.agent);
+        const { promise: mayGoOn, resolve: goOn } = Promise.withResolvers<void>();
+        const look = vi.spyOn(node.agent, 'recordVersionConfirmed').mockImplementationOnce(async (version) => {
+          if (left !== 'waits') return false;
+          await mayGoOn;
+          return record(version);
+        });
+        await settleUnconfirmedPublishes(node.agent);
+        expect(look).toHaveBeenCalledOnce();
+        if (left !== 'waits') await node.agent['workLifetime'].drain();
+        expect(await records()).toHaveLength(1);
+        await expect(node.second.send()).resolves.toMatchObject({ status: 'confirmed', onChainResult: { txHash: hashOf(1) } });
+        expect(chain.sent).toHaveLength(2);
+
+        // Other content is sent, and what is forgotten then is not its record.
+        const next = await directUpdate(node, node.second.reservedKaId, 'next', secretOf('next'));
+        await expect(next.send()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(3) });
+        goOn();
+        await timerTurn(node.agent);
+        expect(await records()).toEqual([{ tx: expect.stringContaining(hashOf(3)) }]);
+        chain.mine(next, { hash: hashOf(3), version: 3n });
+        await timerTurn(node.agent);
+        expect(await published(node)).toEqual(holds('3', 'next'));
+        expect(await records()).toEqual([]);
+      });
     });
 
     it('keeps the access settings that the call named, as an update that is confirmed in time', async () => {

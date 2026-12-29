@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { DKGAgent } from '../src/dkg-agent.js';
 import { ConfirmedCatalogObligationErrorV1 } from '../src/confirmed-catalog-obligation-error.js';
 import { openPublishWait } from '../src/internal/open-publish-wait.js';
+import { keepTransaction, readRecords } from '../src/late-publish-store.js';
 import { MINUTE, RECORDS, contextGraphId, kav10Address, latePublishFixture, name, replacedBy, txHash, wallet } from './_helpers/late-publish.js';
 import { timerTurn } from './_helpers/timer-turn.js';
 
@@ -259,19 +260,36 @@ describe('a first publish whose transaction is mined after the wait for it ended
     expect(await records()).toHaveLength(1);
   });
 
+  /** Transactions of other assets that are kept as well, the first one signed at `signedAtMs`. */
+  async function keepOthers(count: number, signedAtMs: number): Promise<string[]> {
+    const [own] = await readRecords(store);
+    const others = Array.from({ length: count }, (_, index) => ({ ...own!, txHash: `0x${(index + 1).toString(16).padStart(64, '0')}`,
+      signedAtMs: signedAtMs + index, request: { ...own!.request, kaUal: `${own!.request.kaUal}${index}` } }));
+    for (const other of others) await keepTransaction(store, other);
+    return others.map((other) => other.txHash);
+  }
+
+  it('is recorded in the next turn also when a whole turn of others failed, and only wait to be forgotten', async () => {
+    const { sealed, ...node } = await timedOutPublish();
+    const others = await keepOthers(20, Date.now() - 30 * MINUTE);
+    for (const hash of others) chain.answers.set(hash, { status: 'reverted' });
+    const look = vi.spyOn(node.agent, 'recordVersionConfirmed').mockResolvedValue(false); // The chain doesn't answer.
+    await timerTurn(node.agent);
+    expect(look).toHaveBeenCalledTimes(20);
+    expect(await records()).toHaveLength(21);
+
+    chain.confirm(sealed);
+    await timerTurn(node.agent);
+    expect(await node.history()).toMatchObject({ state: 'published' });
+    expect((await readRecords(store)).map((record) => record.txHash).sort(), 'the others are looked at again').toEqual(others);
+    look.mockResolvedValue(true);
+    for (let turn = 0; turn < 2; turn++) await timerTurn(node.agent);
+    expect(await records()).toEqual([]);
+  });
+
   it('gives every old transaction a turn when there are more than one turn asks about', async () => {
     const { agent } = await timedOutPublish();
-    const found = await store.query(`SELECT ?r WHERE { GRAPH <${RECORDS}> { ?tx <${RECORDS}:record> ?r } }`);
-    const first = JSON.parse(Buffer.from((found as { bindings: Record<string, string>[] }).bindings[0]!['r']!.split('"')[1]!, 'base64url').toString());
-    const hashes = Array.from({ length: 45 }, (_, index) => `0x${(index + 1).toString(16).padStart(64, '0')}`);
-    await store.insert(hashes.flatMap((hash, index) => {
-      const record = { ...first, txHash: hash, signedAtMs: Date.now() - 120 * MINUTE + index };
-      return [
-        { graph: RECORDS, subject: `${RECORDS}:${hash}`, predicate: `${RECORDS}:ual`, object: `"${first.request.kaUal}"` },
-        { graph: RECORDS, subject: `${RECORDS}:${hash}`, predicate: `${RECORDS}:record`,
-          object: `"${Buffer.from(JSON.stringify(record)).toString('base64url')}"` },
-      ];
-    }));
+    const hashes = await keepOthers(45, Date.now() - 120 * MINUTE);
     const ask = vi.spyOn(chain, 'resolvePublishTransaction');
     const asked = () => new Set(ask.mock.calls.map(([hash]) => hash));
     await timerTurn(agent);

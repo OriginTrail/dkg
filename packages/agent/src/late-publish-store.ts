@@ -39,6 +39,9 @@ const inMemory = new WeakMap<object, Map<string, UnconfirmedPublish>>();
 
 const subjectOf = (txHash: string): string => `${GRAPH}:${txHash.toLowerCase()}`;
 
+/** A publish that is signed again can have the hash of the earlier one, and is awaited anew. */
+export const openKeyOf = ({ txHash, signedAtMs }: UnconfirmedPublish): string => `${txHash} ${signedAtMs}`;
+
 /** By store and transaction: only this node writes these records, and not all stores can read and delete in one step. */
 const locksByStore = new WeakMap<object, Map<string, Promise<void>>>();
 function withRecordLock(store: object, txHash: string, task: () => Promise<void>): Promise<void> {
@@ -71,11 +74,16 @@ export async function forgetTransaction(store: Store, txHash: string): Promise<v
   await deleteByPatternWithoutCount(store, { graph: GRAPH, subject: subjectOf(txHash) });
 }
 
-/** Forget this one, unless a publish that was signed again meanwhile is kept under the same hash. */
-export async function forgetRecord(store: Store, { txHash, signedAtMs, request }: UnconfirmedPublish): Promise<void> {
+/**
+ * Forget this one, unless a publish that was signed again meanwhile is kept under the same hash. `isStillOver` is asked
+ * right before the delete, which waits for the lock and for the store.
+ */
+export async function forgetRecord(
+  store: Store, { txHash, signedAtMs, request }: UnconfirmedPublish, isStillOver: () => boolean = () => true,
+): Promise<void> {
   await withRecordLock(store, txHash, async () => {
     const kept = (await readRecords(store, request.kaUal)).find((record) => record.txHash === txHash);
-    if (kept?.signedAtMs === signedAtMs) await forgetTransaction(store, txHash);
+    if (kept?.signedAtMs === signedAtMs && isStillOver()) await forgetTransaction(store, txHash);
   });
 }
 
