@@ -5,6 +5,7 @@ import { GRAPH_TRANSFER_KIND as K, BULK_GRAPH_CHUNK_BYTES, BULK_GRAPH_FRAME_BYTE
 import { BULK_STAGING_BYTES, BULK_STAGING_ASSETS, bulkChunkHash, bulkJson, readBulkJson, encodeBulkRefusal, encodeBulkChunkEnd,
   validateBulkGraphRequest, type BulkGraphRequest, type BulkAssetHeader } from '../bulk-graph-contract.js';
 import type { PublicAssetResponderOptions, PublicAssetServingOptions } from './public-asset-responder.js';
+import type { ExactAssetEncodedExportLease } from './exact-asset-export-cache.js';
 import { CheckpointExportLookahead } from './checkpoint-export-lookahead.js';
 
 import { observeExactBatch as observe } from '../exact-batch-observation.js';
@@ -55,9 +56,15 @@ export async function servePublicBulkChunk(request: BulkGraphRequest, session: P
     if (options.servingWithheld?.(request.contextGraphId)
       || !await options.isPublicContextGraph(request.contextGraphId, signal)) throw new Error('Bulk graph public authority changed');
     return options.exportCache.acquireEncoded({ contextGraphId: request.contextGraphId, assetUal: request.assetUals[index]!, readPriority: 'normal',
-      signal, authorizeMissingAccessPolicy: () => options.isPublicContextGraph(request.contextGraphId, signal),
+      signal, checkGraphPublic: () => options.isPublicContextGraph(request.contextGraphId, signal),
       onStage: (stage, ms) => observe(() => options.onStage?.(stage, index, ms, context)),
       onFallback: (reason, budgetReason) => observe(() => options.onFallback?.(reason, index, context, budgetReason)) });
+  };
+  // The check can wait for the end of a publish. Whether the node serves the graph is asked again after it.
+  const requireCurrent = async (lease: ExactAssetEncodedExportLease) => {
+    await lease.assertCurrent();
+    session.signal.throwIfAborted();
+    if (options.servingWithheld?.(request.contextGraphId)) throw new Error('Bulk graph public authority changed');
   };
   const lookahead = new CheckpointExportLookahead(session.signal, acquire);
   try {
@@ -80,8 +87,7 @@ export async function servePublicBulkChunk(request: BulkGraphRequest, session: P
           || !await options.isPublicContextGraph(request.contextGraphId, session.signal)) throw new Error('Bulk graph public authority changed');
         // Asset access may change independently of public graph status while
         // waiting for CREDIT. Revalidate the retained lease before disclosure.
-        await lease.assertCurrent();
-        session.signal.throwIfAborted();
+        await requireCurrent(lease);
         // Checkpoint-only: prepare one bounded next asset during physical transfer.
         // No bytes from that lease can bypass the normal credit/authority fences.
         if (prepareAhead && index + 1 < request.assetUals.length) lookahead.prepare(index + 1);
@@ -93,8 +99,7 @@ export async function servePublicBulkChunk(request: BulkGraphRequest, session: P
         let sequence = 0;
         for (let offset = 0; offset < lease.body.length; offset += BULK_GRAPH_FRAME_BYTES)
           await session.send({ kind: K.DATA, index, sequence: sequence++, payload: lease.body.subarray(offset, offset + BULK_GRAPH_FRAME_BYTES) });
-        await lease.assertCurrent();
-        session.signal.throwIfAborted();
+        await requireCurrent(lease);
         await session.send({ kind: K.ASSET_END, index, sequence, payload: EMPTY });
         if (lease.wholePayloadExports !== undefined) observe(() => options.onExport?.(index, lease.wholePayloadExports!, context));
         observe(() => options.onPayload?.(index, lease.plainBytes, lease.body.length, context));

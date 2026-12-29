@@ -1,5 +1,5 @@
-import { setTimeout as delay } from 'node:timers/promises';
 import { isStoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
+import { pause } from './abortable-pause.js';
 export type ExactExportReadPriority = 'normal' | 'background';
 
 export const EXACT_EXPORT_METADATA_OPERATION = 'sync.responder.exactAssetExport.metadata';
@@ -22,8 +22,7 @@ async function retryExactReadAdmission<T>(
       if (attempt >= 2 || !isStoreSchedulerBusyError(error)
         || error.priority !== priority || error.operation !== operation) throw error;
       const started = performance.now();
-      try { await delay(250 * (attempt + 1), undefined, { signal }); }
-      catch (error) { signal?.throwIfAborted(); throw error; }
+      await pause(250 * (attempt + 1), signal);
       signal?.throwIfAborted();
       onRetry?.(performance.now() - started);
     }
