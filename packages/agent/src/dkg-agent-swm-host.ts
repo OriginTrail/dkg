@@ -14,6 +14,7 @@ import type { SwmHostCatchupOptions, SwmHostCatchupResult, SwmHostCatchupEntryRe
 import type { KnowledgeAssetUpdateIdentity } from '@origintrail-official/dkg-chain';
 import { orderVmRecoveryCandidates } from './vm-recovery-candidate-order.js';
 import { connectedPeerIds } from './vm-recovery-missing-assets.js';
+import { connectNamedOwner } from './vm-recovery-named-owner.js';
 import { readLatestMerkleRootAndPublisher } from './ka-latest-root-and-publisher.js';
 import { vmReconcilePausesFor } from './internal/vm-reconcile-pauses.js';
 import { clearOldVersionCopies } from './internal/old-version-copies.js';
@@ -6487,12 +6488,20 @@ export class SwmHostModeMethods extends DKGAgentBase {
     }
     // A new member's list of agents may not name the owner's node yet, while the graph's metadata or the join
     // approval does. Only members have a private graph's assets, so that node is asked first. That is no lookup
-    // that succeeded: the roster stays unconfirmed. All of it is read locally.
+    // that succeeded: the roster stays unconfirmed. Its name is read locally, and it counts only once connected.
     let namedOwnerPeerId: string | undefined;
     if (curatorResolution.lookupFailed === true && cachedCuratorPeerIds.length === 0 && approvedCuratorPeerId === undefined) {
-      namedOwnerPeerId = await phases.measure('roster', async () => (await this.isPrivateContextGraph(localCgId, { signal })
-        ? (await resolveBoundedCuratorSyncPeer(this, this.preferredSyncPeers, localCgId, { signal })).peerId
-        : undefined)).catch(() => undefined);
+      namedOwnerPeerId = await phases.measure('roster', async () => {
+        if (!await this.isPrivateContextGraph(localCgId, { signal })) return undefined;
+        const { peerId } = await resolveBoundedCuratorSyncPeer(this, this.preferredSyncPeers, localCgId, { signal });
+        if (peerId === undefined || peerId === this.peerId) return undefined;
+        return await connectNamedOwner({
+          peerId, owners: this.graphOwnerPeers(), signal,
+          isConnected: () => connectedPeerIds(this.node).includes(peerId),
+          connect: () => this.ensurePeerConnected(peerId, { signal }),
+          connectedLate: () => this.scheduleVmRecoveryForResolvedCurators([localCgId]),
+        }) ? peerId : undefined;
+      }).catch(() => undefined);
     }
     if (!isRecoveryCurrent()) return staleRecovery();
     const authoritativeCuratorPeerIds = resolutionSucceeded

@@ -4,6 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { contextGraphDataGraphUri, contextGraphMetaGraphUri, DKG_ONTOLOGY } from '@origintrail-official/dkg-core';
+import { NAMED_OWNER_CONNECT_WAIT_MS } from '../src/vm-recovery-named-owner.js';
 import { createVmRecoveryHostHarness } from './_helpers/vm-recovery-host.js';
 
 const WALLET = '0x00000000000000000000000000000000000000ab';
@@ -74,7 +75,18 @@ async function member(options: {
   };
   const missing = () => h.targets.filter(({ ordinal }) => !h.recovered.has(ordinal));
   const pass = () => h.internals.recoverVmReconcileBatch(CG, 1n, missing(), 100, () => true);
-  return { h, node, dialled, missing, pass, asked: () => h.fetched.map(({ peerId }) => peerId) };
+  /** Passes follow at once while there is somebody left to ask. How many it took. */
+  const round = async () => {
+    let passes = 0;
+    let goesOn = true;
+    while (goesOn && missing().length > 0) {
+      passes += 1;
+      goesOn = (await pass()).hasImmediateRecoveryWork;
+    }
+    return passes;
+  };
+  const connect = (peerId: string) => { connected.push(peerId); };
+  return { h, node, dialled, missing, pass, round, connect, asked: () => h.fetched.map(({ peerId }) => peerId) };
 }
 
 describe('the owner of a private graph that a new member has just joined', () => {
@@ -134,13 +146,47 @@ describe('the owner of a private graph that a new member has just joined', () =>
   it('leaves the assets to another member when its node is off', async () => {
     const other = '12D3KooWBOtherMember';
     const m = await member({ offline: [OWNER], connected: [other], holders: [other], assets: 5 });
-    let passes = 0;
-    let goesOn = true;
-    while (goesOn && m.missing().length > 0) {
-      passes += 1;
-      goesOn = (await m.pass()).hasImmediateRecoveryWork;
-    }
+    expect(await m.round()).toBe(1);
     expect(m.missing()).toEqual([]);
-    expect({ passes, dialled: m.dialled.length }).toEqual({ passes: 2, dialled: 1 });
+    expect(m.dialled).toEqual([OWNER]);
   });
+
+  it('is dialled once, not once for each of 30 assets, when its node is off', async () => {
+    const m = await member({ offline: [OWNER], assets: 30, holders: [] });
+    await m.round();
+    m.h.internals.clearVmReconcileActiveFetchCooldown(CG);
+    await m.round();
+    expect(m.dialled).toEqual([OWNER]);
+    expect(m.asked()).not.toContain(OWNER);
+  });
+
+  it('is asked in the next round when its node connects later', async () => {
+    const m = await member({ offline: [OWNER], assets: 3 });
+    await m.round();
+    expect(m.missing()).toHaveLength(3);
+    m.connect(OWNER);
+    m.h.internals.clearVmReconcileActiveFetchCooldown(CG);
+    const before = m.asked().length;
+    await m.round();
+    expect(m.asked()[before]).toBe(OWNER);
+    expect(m.missing()).toEqual([]);
+    expect(m.dialled).toEqual([OWNER]);
+  });
+
+  it('is waited for only three seconds, and asked anew when a slower connection stands', async () => {
+    const other = '12D3KooWBOtherMember';
+    const m = await member({ connected: [other], holders: [other, OWNER] });
+    const askAnew = vi.spyOn(m.h.agent, 'scheduleVmRecoveryForResolvedCurators').mockReturnValue(undefined);
+    let connected!: () => void;
+    m.h.internals.ensurePeerConnected = () => new Promise((resolve) => { connected = () => { m.connect(OWNER); resolve(); }; });
+    const startedAt = performance.now();
+    await m.pass();
+    expect(performance.now() - startedAt).toBeGreaterThan(NAMED_OWNER_CONNECT_WAIT_MS - 100);
+    expect(performance.now() - startedAt).toBeLessThan(NAMED_OWNER_CONNECT_WAIT_MS + 2_000);
+    expect(m.asked()).toEqual([other]);
+    expect(askAnew).not.toHaveBeenCalled();
+    connected();
+    await vi.waitFor(() => expect(askAnew).toHaveBeenCalledExactlyOnceWith([CG]));
+    expect(m.h.agent.graphOwnerPeers().mayConnect(OWNER)).toBe(true);
+  }, 15_000);
 });
