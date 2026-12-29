@@ -3,14 +3,14 @@ import { snapshotBuildLimits, snapshotResponseByteLimit } from './snapshot-build
 import type { SessionPlanMemo } from './session-plan-memo.js';
 import { assertSafeIri, compareCodePoint, GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer,
   createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, validateSubGraphName } from '@origintrail-official/dkg-core';
-import { StoreResponseTooLargeError, type TripleStore, type QueryOptions } from '@origintrail-official/dkg-storage';
+import { ROW_ORDER, StoreResponseTooLargeError, type TripleStore, type QueryOptions } from '@origintrail-official/dkg-storage';
 import type { ExactGraphReadMode } from './durable-data-request-policy.js';
 import { SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_BYTES_ESTIMATE, SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_ROWS,
   type SyncRow } from './snapshot-cache.js';
 import { SyncRowSnapshotBudgetError } from './snapshot-budget.js';
 import { estimateStringRowHeapBytes } from '../memory-telemetry.js';
 import { loadExactGraphPayload, readCountedGraphRows, type ExactGraphPayload } from './exact-graph-payload.js';
-import { exactGraphCursorFilter, hasUnsupportedExactGraphCursorTerm } from './exact-graph-cursor-filter.js';
+import { rowsFrom, seeksFrom } from './exact-graph-cursor-filter.js';
 import { throwIfAborted, type RowListCache } from './responder-row-page.js';
 import { SyncPlanChangedError } from './changed-plan.js';
 import { exactGraphSnapshotBatchWidth, readExactGraphSnapshotBatch } from './exact-graph-snapshot-batch.js';
@@ -37,8 +37,9 @@ interface ExactGraphPagePlanEntry {
 /**
  * The last row consumed from one exact graph.  The responder wire still uses
  * numeric offsets, so this is an internal session cursor: the next sequential
- * page can seek from the last row without asking the store to walk every
- * preceding row again.
+ * page can seek from the last row's subject and predicate without asking the
+ * store to walk every preceding row again.  It skips the `seen` rows of them
+ * that have been sent already.
  *
  * `graphOffset` is retained only for the plan/count invariant.  It lets the
  * seek query request one sentinel row when it reaches the committed graph
@@ -50,6 +51,7 @@ interface ExactGraphPageCursor {
   s: string;
   p: string;
   o: string;
+  seen: number;
 }
 
 interface ConfirmedGraphScopedVmManifestEntry extends ExactGraphPagePlanEntry {
@@ -427,8 +429,30 @@ function exactGraphCursorBytes(cursor: ExactGraphPageCursor | null): number {
   return cursor ? 128 + (cursor.graph.length + cursor.s.length + cursor.p.length + cursor.o.length) * 2 : 32;
 }
 
-
+/** Remember where the page after `rows` begins. They were read from `offset` on, and `graphOffset` counts the rows of their last graph. */
 function rememberExactGraphPageCursor(
+  plan: ExactGraphPagePlan,
+  offset: number,
+  rows: readonly SyncRow[],
+  graphOffset: number,
+): void {
+  const { g: graph, s, p, o } = rows[rows.length - 1]!;
+  let seen = 1;
+  for (; seen < rows.length; seen += 1) {
+    const row = rows[rows.length - 1 - seen]!;
+    if (row.s !== s || row.p !== p || row.g !== graph) break;
+  }
+  if (seen === rows.length && seen < graphOffset) {
+    // The pages before may have had some of them, too. Without knowing how
+    // many, the next page skips all rows before it by their number.
+    const before = plan.cursors.get(offset);
+    if (before?.graph !== graph) return;
+    if (before.s === s && before.p === p) seen += before.seen;
+  }
+  rememberExactGraphCursor(plan, offset + rows.length, { graph, graphOffset, s, p, o, seen });
+}
+
+function rememberExactGraphCursor(
   plan: ExactGraphPagePlan,
   offset: number,
   cursor: ExactGraphPageCursor,
@@ -553,10 +577,7 @@ export function rememberExactGraphReturnedPrefix(
   let graphStart = 0;
   for (const entry of plan.entries) {
     if (entry.graph === lastRow.g) {
-      rememberExactGraphPageCursor(plan, offset + rows.length, {
-        graph: lastRow.g, graphOffset: offset + rows.length - graphStart,
-        s: lastRow.s, p: lastRow.p, o: lastRow.o,
-      });
+      rememberExactGraphPageCursor(plan, offset, rows, offset + rows.length - graphStart);
       return;
     }
     graphStart += entry.rowCount;
@@ -579,14 +600,13 @@ export async function readRowsPageFromExactGraphPlan(
   const cursor = plan.cursors.get(safeOffset);
   const useSeek = cursor !== undefined
     && cursor !== null
-    && !hasUnsupportedExactGraphCursorTerm(cursor);
+    && seeksFrom(store, cursor);
   let cursorActive = useSeek;
   let lastGraphOffset = 0;
-  let lastRow: SyncRow | undefined;
 
   for (const entry of plan.entries) {
     let entryOffset: number;
-    let seekFilter: string | undefined;
+    let seek: ExactGraphPageCursor | undefined;
     if (cursorActive && cursor) {
       const graphOrder = compareCodePoint(entry.graph, cursor.graph);
       if (graphOrder < 0) continue;
@@ -598,7 +618,7 @@ export async function readRowsPageFromExactGraphPlan(
             { graph: entry.graph },
           );
         }
-        seekFilter = exactGraphCursorFilter(cursor);
+        seek = cursor;
       } else {
         // Once the cursor's graph is exhausted, every later graph starts at
         // row zero and can be read with a plain LIMIT.  There is no OFFSET to
@@ -632,23 +652,21 @@ export async function readRowsPageFromExactGraphPlan(
       added = page.length;
     } else {
       const isFinalGraphPage = entryOffset + expectedRows === entry.rowCount;
-      const seekEntry = cursorActive && cursor !== undefined && cursor !== null;
-      const offsetClause = seekFilter || seekEntry ? '' : `\n        OFFSET ${entryOffset}`;
       // Keep the no-cursor query compact and compatible with adapters and
       // instrumentation that recognize the established one-line graph
       // pattern.  Cursor pages need the expanded form for their FILTER.
-      const graphPattern = seekFilter
+      const graphPattern = seek
         ? `GRAPH <${assertSafeIri(entry.graph)}> {
             ?s ?p ?o
-            FILTER(${seekFilter})
+            FILTER(${rowsFrom(seek)})
           }`
         : `GRAPH <${assertSafeIri(entry.graph)}> { ?s ?p ?o }`;
       const result = await store.query(`
         SELECT ?s ?p ?o WHERE {
           ${graphPattern}
         }
-        ORDER BY ?s ?p ?o
-        ${offsetClause}
+        ORDER BY ${ROW_ORDER}
+        OFFSET ${seek ? seek.seen : entryOffset}
         LIMIT ${expectedRows + (isFinalGraphPage ? 1 : 0)}
       `, {
         ...syncResponderStoreOptions(signal, 'sync.responder.readExactGraphRowsPage'),
@@ -685,10 +703,7 @@ export async function readRowsPageFromExactGraphPlan(
         { graph: entry.graph, expected: entryOffset + expectedRows, found: entryOffset + added },
       );
     }
-    if (added > 0) {
-      lastRow = rows[rows.length - 1];
-      lastGraphOffset = entryOffset + added;
-    }
+    if (added > 0) lastGraphOffset = entryOffset + added;
     remaining -= added;
     if (remaining <= 0) break;
     skip = 0;
@@ -706,15 +721,7 @@ export async function readRowsPageFromExactGraphPlan(
       { graph: plan.entries[0]?.graph ?? '', expected: expectedTotal, found: rows.length },
     );
   }
-  if (lastRow) {
-    rememberExactGraphPageCursor(plan, safeOffset + rows.length, {
-      graph: lastRow.g,
-      graphOffset: lastGraphOffset,
-      s: lastRow.s,
-      p: lastRow.p,
-      o: lastRow.o,
-    });
-  }
+  if (rows.length > 0) rememberExactGraphPageCursor(plan, safeOffset, rows, lastGraphOffset);
   return rows;
 }
 
