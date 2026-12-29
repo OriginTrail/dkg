@@ -11,6 +11,7 @@ import {
 } from '@origintrail-official/dkg-publisher';
 import { deleteByPatternWithoutCount, type TripleStore } from '@origintrail-official/dkg-storage';
 import { stripLifecycleLiteral } from './assertion-finalize-lifecycle.js';
+import { untilOperationAborted } from './bounded-operation.js';
 import { bareRoot } from './internal/bare-root.js';
 import { packKnowledgeAssetIdFromIdentity } from './ka-identity.js';
 import type { PublishedNamedKaVmLifecycleInput, PublishedNamedKaVmLifecycleWriter } from './named-ka-vm-lifecycle.js';
@@ -98,9 +99,9 @@ export async function recordPublishElsewhere(host: ElsewhereHost, asset: NamedAs
       return;
     } catch (error) {
       if (!(error instanceof ChainQuestion)) throw error;
-      const answer = await error.ask(AbortSignal.any([host.signal, AbortSignal.timeout(CHAIN_ANSWER_TIMEOUT_MS)]));
-      host.signal.throwIfAborted(); // What a read says that was ended is no answer.
-      answers.set(error.about, answer);
+      const limit = AbortSignal.any([host.signal, AbortSignal.timeout(CHAIN_ANSWER_TIMEOUT_MS)]);
+      // Once that is over, the adapter may go on, or say something. Nobody waits for that, and it is no answer.
+      answers.set(error.about, await untilOperationAborted(error.ask(limit), limit));
     }
   }
 }
