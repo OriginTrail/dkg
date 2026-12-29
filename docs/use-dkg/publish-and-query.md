@@ -78,6 +78,7 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json
 
 Some shares stay longer than the limit:
 
+* A share stays while a publish needs it: while the node publishes the asset, while a queued publish of the share is unfinished, and until it is known what became of a transaction already sent.
 * A Core Node keeps the copies it signed for publication and still needs. See [Retention of StorageACK copies](run-node.md#retention-of-storageack-copies).
 * The clean-up leaves in place what a share made with DKG 10.0.6 or earlier put into the shared-memory graph of one asset. Nothing on the node tells whether that asset was published, so it may be the only copy.
 

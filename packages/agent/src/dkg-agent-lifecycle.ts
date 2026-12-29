@@ -71,10 +71,9 @@ import { ProtocolRouter, GossipSubManager, DKGEvent,
   PROTOCOL_ACCESS, PROTOCOL_SYNC, PROTOCOL_SYNC_POOLED, PROTOCOL_SYNC_CHANGELOG, PROTOCOL_QUERY_REMOTE, PROTOCOL_GET_CIPHERTEXT_CHUNK, PROTOCOL_VERIFY_PROPOSAL, PROTOCOL_JOIN_REQUEST,
   PROTOCOL_NETWORK_IDENTITY, advertisesSyncProtocol,
   PROTOCOL_SWM_SENDER_KEY, PROTOCOL_SWM_UPDATE, PROTOCOL_SWM_SHARE_ACK, PROTOCOL_SWM_HOST_CATCHUP, PROTOCOL_MESSAGE,
-  contextGraphDataGraphUri, contextGraphMetaGraphUri, contextGraphWorkspaceMetaGraphUri,
-  contextGraphMetaUri,
+  contextGraphDataGraphUri, contextGraphMetaGraphUri,
   deriveCuratorDidFromCgId, SYSTEM_CONTEXT_GRAPHS, DKG_ONTOLOGY,
-  validateSubGraphName, createOperationContext, sparqlIri,
+  createOperationContext, sparqlIri,
   QuietRetryableHandlerError, type OperationContext,
   InMemoryMessageIdempotencyStore,
   InMemoryProtocolOutboxStore,
@@ -82,7 +81,7 @@ import { ProtocolRouter, GossipSubManager, DKGEvent,
   tripleContentV10,
 } from '@origintrail-official/dkg-core';
 import type { RandomSamplingRepairOperation } from '@origintrail-official/dkg-random-sampling';
-import { GraphManager, asChangelogReader, type ChangelogReader, type TripleStore, type Quad } from '@origintrail-official/dkg-storage';
+import { asChangelogReader, type ChangelogReader, type Quad } from '@origintrail-official/dkg-storage';
 import { readChangelogDeltaPage } from './sync/responder/graph-plan.js';
 import { decodeChangelogRequest, encodeChangelogResponse } from './sync/changelog/wire.js';
 import { runChangelogSync, planPageApply } from './sync/requester/changelog-sync.js';
@@ -92,10 +91,7 @@ import {
 import {
   type FinalizedSwmTwinRetirement,
 } from './sync/requester/finalized-swm-twin-reconciliation.js';
-import {
-  storageAckNotRetainedFilters,
-} from './storage-ack-retention.js';
-import { SWM_CLEANUP_RUN_LIMIT, removeExpiredSwmOperations, type SwmExpiryScope } from './swm-expiry.js';
+import { runSwmCleanupRound } from './swm-cleanup-round.js';
 import {
   withOwnedRpcRequestContext,
 } from '@origintrail-official/dkg-chain';
@@ -9502,7 +9498,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
    * Remove expired shared memory operations and their data.
    * Queries SWM meta for operations with publishedAt older than the TTL,
    * deletes the corresponding triples from shared memory and SWM meta,
-   * and removes the root entities from workspaceOwnedEntities (swm-expiry.ts).
+   * and removes the root entities from workspaceOwnedEntities (swm-cleanup-round.ts).
    * Returns the number of operations removed; one run removes at most
    * `SWM_CLEANUP_RUN_LIMIT` and leaves the rest to the next.
    */
@@ -9513,132 +9509,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       const ttl = this.config.sharedMemoryTtlMs ?? DEFAULT_SWM_TTL_MS;
       if (ttl <= 0) return 0;
 
-      const ctx = createOperationContext('share');
-      const now = Date.now();
-      const cutoff = new Date(now - ttl).toISOString();
-      // StorageACK copies this core signed and still owes to VM outlive the
-      // TTL (see storage-ack-retention.ts).
-      const storageAckRetentionCutoff = new Date(
-        now - Math.max(ttl, DKGAgentBase.STORAGE_ACK_RETENTION_MAX_MS),
-      ).toISOString();
-      let totalRemoved = 0;
-      // A node with a long backlog works it off over several runs.
-      let runBudget = SWM_CLEANUP_RUN_LIMIT;
-      let moreWaiting = false;
-
-      try {
-        // A core grandfathers its pre-ledger ACK copies before anything can
-        // expire; until that succeeds every young `storage-ack-` copy is kept.
-        const ledgerReady = (this.config.nodeRole ?? 'edge') !== 'core'
-          || await this.ensureStorageAckLedgerReady();
-        const graphManager = new GraphManager(this.store);
-        // ACK copies can sit in namespaces with no local Context Graph
-        // declaration (a remap-flow `swmGraphId`); the ledger names them.
-        const contextGraphs = [...new Set([
-          ...await graphManager.listContextGraphs(),
-          ...await this.listStorageAckLedgerNamespaces(),
-        ])];
-
-        graphs: for (const pid of contextGraphs) {
-          let graphRemoved = 0;
-
-          // Graph-scoped V2 operations and heads for sub-graph shares live in
-          // per-subgraph `…/{subGraph}/_shared_memory_meta` graphs (see
-          // GraphManager.sharedMemoryMetaUri), not only in the root
-          // `…/_shared_memory_meta` bucket — expire every meta graph.
-          const wsMetaGraphs = await listSharedMemoryMetaGraphs(this.store, pid);
-
-          // Graph-scoped KAs are confirmed in the root `_meta`, sub-graphs included.
-          const rootMetaGraph = contextGraphMetaUri(pid);
-          for (const wsMetaGraph of wsMetaGraphs) {
-            // The per-KA write lock the StorageACK handler and gossip apply
-            // take is keyed by namespace, sub-graph and UAL.
-            const namespacePrefix = `did:dkg:context-graph:${pid}/`;
-            const metaRest = wsMetaGraph.startsWith(namespacePrefix)
-              ? wsMetaGraph.slice(namespacePrefix.length)
-              : '_shared_memory_meta';
-            const wsSubGraphName = metaRest === '_shared_memory_meta'
-              ? undefined
-              : metaRest.slice(0, -'/_shared_memory_meta'.length);
-            const storageAckNotRetained = (
-              binding: string,
-              opVar: string,
-              tsVar: string,
-              suffix: string,
-            ): string => storageAckNotRetainedFilters({
-              rootMetaGraph,
-              metaGraph: wsMetaGraph,
-              binding,
-              opVar,
-              tsVar,
-              retentionCutoffIso: storageAckRetentionCutoff,
-              suffix,
-              ledgerReady,
-            });
-
-            const scope: SwmExpiryScope = {
-              store: this.store, writeLocks: this.writeLocks, ownedEntities: this.workspaceOwnedEntities,
-              contextGraphId: pid, subGraphName: wsSubGraphName, metaGraph: wsMetaGraph, cutoff, storageAckNotRetained,
-            };
-            // Operations this run has tried to remove here, and those the store listed again.
-            const tried = new Set<string>();
-            const stuck = new Set<string>();
-            for (;;) {
-              // Retained StorageACK copies are excluded inside the query, not
-              // skipped in the loop: skipped rows would come back in every
-              // batch and stall the no-progress guard below.
-              const expiredOps = await this.store.query(
-                `SELECT DISTINCT ?op WHERE {
-                GRAPH <${wsMetaGraph}> {
-                  ?op <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://dkg.io/ontology/WorkspaceOperation> .
-                  ?op <http://dkg.io/ontology/publishedAt> ?ts .
-                  FILTER(?ts < "${cutoff}"^^<http://www.w3.org/2001/XMLSchema#dateTime>)
-                }
-                ${storageAckNotRetained('', '?op', '?ts', 'Expired')}
-              } LIMIT ${DKGAgentBase.SWM_CLEANUP_BATCH_SIZE}`,
-                { source: 'agent.swmCleanup.expiredOperations' },
-              );
-
-              if (expiredOps.type !== 'bindings' || expiredOps.bindings.length === 0) break;
-              const listed = expiredOps.bindings.flatMap((row) => (row['op'] ? [row['op']] : []));
-              const again = listed.filter((op) => tried.has(op) && !stuck.has(op));
-              for (const op of again) stuck.add(op);
-              graphRemoved -= again.length;
-              totalRemoved -= again.length;
-              const untried = listed.filter((op) => !tried.has(op));
-              if (untried.length === 0) {
-                this.log.warn(
-                  ctx,
-                  `SWM cleanup for "${wsMetaGraph}" made no metadata-deletion progress; stopping this batch loop`,
-                );
-                break;
-              }
-              if (runBudget <= 0) {
-                moreWaiting = true;
-                break graphs;
-              }
-              const batch = untried.slice(0, runBudget);
-              runBudget -= batch.length;
-              for (const op of batch) tried.add(op);
-              await removeExpiredSwmOperations(scope, batch, (removed) => {
-                graphRemoved += removed;
-                totalRemoved += removed;
-              });
-            }
-          }
-
-          if (graphRemoved > 0) {
-            this.log.info(ctx, `SWM cleanup for "${pid}": evicted ${graphRemoved} expired operation(s)`);
-          }
-        }
-        if (moreWaiting) {
-          this.log.info(ctx, `SWM cleanup removed ${totalRemoved} expired operation(s) in this run; more are waiting and the next run goes on`);
-        }
-      } catch (err) {
-        this.log.warn(ctx, `SWM cleanup failed after removing ${totalRemoved} expired operation(s): ${err instanceof Error ? err.message : String(err)}`);
-      }
-
-      return totalRemoved;
+      return runSwmCleanupRound({
+        agent: this, log: this.log, isCore: this.config.nodeRole === 'core', vmReconcilerEnabled: this.config.vmReconcilerEnabled, writeLocks: this.writeLocks, ownedEntities: this.workspaceOwnedEntities,
+        ttlMs: ttl, ackRetentionMs: DKGAgentBase.STORAGE_ACK_RETENTION_MAX_MS, batchSize: DKGAgentBase.SWM_CLEANUP_BATCH_SIZE,
+      });
     })();
     this.swmCleanupInFlight = run;
     try {
@@ -9648,33 +9522,4 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     }
   }
 
-}
-
-async function listGraphsByPrefix(store: TripleStore, prefix: string): Promise<string[]> {
-  return store.listGraphsByPrefix
-    ? store.listGraphsByPrefix(prefix)
-    : (await store.listGraphs()).filter((graph) => graph.startsWith(prefix));
-}
-
-/**
- * Enumerate every SWM meta graph of one context graph: the root
- * `…/_shared_memory_meta` bucket plus one `…/{subGraph}/_shared_memory_meta`
- * per sub-graph (graph-scoped V2 sub-graph shares store their operations and
- * heads there — see GraphManager.sharedMemoryMetaUri). Sub-graph names can
- * never start with `_` or contain `/` (validateSubGraphName), so protocol
- * families such as `…/_verifiable_memory/…` or `…/_shared_memory_snapshots/…`
- * can never be misread as a sub-graph meta graph.
- */
-async function listSharedMemoryMetaGraphs(store: TripleStore, contextGraphId: string): Promise<string[]> {
-  const rootMetaGraph = contextGraphWorkspaceMetaGraphUri(contextGraphId);
-  const cgPrefix = `did:dkg:context-graph:${contextGraphId}/`;
-  const metaSuffix = '/_shared_memory_meta';
-  const metaGraphs = [rootMetaGraph];
-  for (const graph of await listGraphsByPrefix(store, cgPrefix)) {
-    if (graph === rootMetaGraph || !graph.endsWith(metaSuffix)) continue;
-    const subGraphName = graph.slice(cgPrefix.length, graph.length - metaSuffix.length);
-    if (!validateSubGraphName(subGraphName).valid) continue;
-    metaGraphs.push(graph);
-  }
-  return metaGraphs;
 }

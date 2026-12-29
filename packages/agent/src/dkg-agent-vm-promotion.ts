@@ -398,7 +398,7 @@ export class VmPromotionMethods extends DKGAgentBase {
    * later restarts skip it. If the node has not run a ledger-keeping version
    * for over an hour (for example after a rollback), copies stored since it
    * last ran are grandfathered too. Until this succeeds the TTL cleanup keeps
-   * every young `storage-ack-` copy; the promotion lanes do not wait for it.
+   * every `storage-ack-` copy; the promotion lanes do not wait for it.
    */
   async ensureStorageAckLedgerReady(this: DKGAgent): Promise<boolean> {
     if (this.storageAckLedgerReady) return true;
@@ -448,7 +448,7 @@ export class VmPromotionMethods extends DKGAgentBase {
       } catch (err) {
         this.log.warn(
           createOperationContext('system'),
-          `StorageACK ledger is not ready; keeping every young ACK copy: ` +
+          `StorageACK ledger is not ready; keeping every ACK copy: ` +
           `${err instanceof Error ? err.message : String(err)}`,
         );
         return false;

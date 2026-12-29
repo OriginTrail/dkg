@@ -178,9 +178,11 @@ describe('the name of an expired share', () => {
       preflight: ({ request }) => node.agent.preflightQueuedKnowledgeAssetVmPublishExecution(request),
       execute: async () => { throw new Error('nothing may be sent'); },
     } });
-    const jobId = await queue.enqueueKnowledgeAssetVmPublish(await node.agent.resolveFinalizedAssertionVmPublishIntent(CG, NAME));
+    // While the job is there the share stays: this one is gone before the job is in the queue.
+    const intent = await node.agent.resolveFinalizedAssertionVmPublishIntent(CG, NAME);
     later(31);
     await node.expire();
+    const jobId = await queue.enqueueKnowledgeAssetVmPublish(intent);
     await expect(node.create()).rejects.toThrow();
 
     expect(await queue.processNext('wallet')).toMatchObject({ jobId, status: 'failed', failure: { code: 'publish_intent_stale', retryable: false,
