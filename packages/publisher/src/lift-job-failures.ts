@@ -135,8 +135,8 @@ export interface LiftJobFailurePolicy {
    * Without them the same refusal keeps its broadcast class and never retries by itself.
    *
    * And so does a write-ahead hook that failed (`ChainWriteAheadHookError`), whatever the store
-   * answered: the adapter awaits it before the send. If its record is still in the store because
-   * taking it back failed too, the persisted state is 'broadcast' and the job stays held.
+   * answered: the adapter awaits it before the send. If taking its record back failed too, the job
+   * keeps its broadcast class: that write may still land later, over the record of a next attempt.
    *
    * EXCLUDED, and why — `rpc_unavailable`/`nonce_conflict`/`wallet_unavailable` are allowed
    * from 'broadcast' with no pre-send producer guarantee, and `rpc_unavailable` is additionally

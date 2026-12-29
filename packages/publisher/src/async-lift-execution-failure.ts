@@ -40,11 +40,16 @@ function isProvenStoreRejection(error: unknown): boolean {
  * Did the write-ahead hook itself fail? The adapter awaits it before the send and sends nothing if it
  * fails, so the store's answer does not matter: a write that ran into its deadline may still have reached
  * the store, but no publication was sent. The proof is the position, so this counts only with both
- * conditions below (`validated_only`). A hook that failed because this worker lost its claim is not
- * included: the job then belongs to its next owner, and this worker must not schedule it again.
+ * conditions below (`validated_only`).
+ *
+ * Two failures are not included. If the hook failed because this worker lost its claim, the job belongs to
+ * its next owner, and this worker must not schedule it again. And if the record could not be taken back,
+ * that write may still land over the record of the next attempt and remove the hash of a transaction that
+ * was sent. The job would then look unsent and be sent again without any chain proof.
  */
-function isWriteAheadHookFailure(error: unknown): boolean {
+function isWriteAheadHookFailure(error: unknown, evidence: ExecutionFailureEvidence | undefined): boolean {
   return isChainWriteAheadHookError(error)
+    && evidence?.rollbackFailed !== true
     && !(getChainWriteAheadHookCause(error) instanceof StaleLiftJobClaimError);
 }
 
@@ -226,7 +231,7 @@ function classifyKnowledgeAssetVmPublishPreconditionCode(error: unknown): LiftJo
 }
 
 /** Recognize the cause once; dispatch policy below consumes only this closed result. */
-function classifyValidationFailure(error: unknown): {
+function classifyValidationFailure(error: unknown, evidence: ExecutionFailureEvidence | undefined): {
   code: LiftJobFailureCode;
   cause: LiftValidationDiagnostic['cause'];
   gate?: 'pre_dispatch' | 'validated_only';
@@ -244,7 +249,7 @@ function classifyValidationFailure(error: unknown): {
           ? { code: 'workspace_unavailable', cause: 'precondition', gate: 'validated_only' } as const
           : isCatalogFloorAuthorityUnavailable(error)
             ? { code: 'authority_unavailable', cause: 'precondition', gate: 'validated_only' } as const
-            : isRefusedForTakenNonce(error) || isWriteAheadHookFailure(error)
+            : isRefusedForTakenNonce(error) || isWriteAheadHookFailure(error, evidence)
               ? { code: 'workspace_unavailable', cause: 'precondition', gate: 'validated_only' } as const : undefined;
   const structured = classifyKnowledgeAssetVmPublishPreconditionCode(error);
   if (structured) return { code: structured, cause: 'precondition', gate: dependency?.gate };
@@ -299,7 +304,7 @@ export interface ExecutionFailureInput {
  * (`isRefusedForTakenNonce`): with the proof below it was the approval or the registration, never the
  * publication.
  * And for a write-ahead hook that failed, whatever the reason (`isWriteAheadHookFailure`): the adapter
- * sends nothing then. Only a lost claim is left out.
+ * sends nothing then. A lost claim and a record that could not be taken back are left out.
  * All three conjuncts are required, and each is an independent barrier (the first two overlap in
  * practice — a recorded write-ahead leaves the record at 'broadcast' — which is exactly why neither
  * may stand in for the other):
@@ -322,7 +327,7 @@ export function decideExecutionFailure(input: ExecutionFailureInput): LiftJobFai
   const { jobId, currentStatus, requestedOrigin, evidence, now } = input;
   const staged = input.error instanceof LiftValidationStageError ? input.error : undefined;
   const error = staged ? staged.cause : input.error;
-  const classified = classifyValidationFailure(error);
+  const classified = classifyValidationFailure(error, evidence);
   const validatedBeforeDispatch = evidence?.neverDispatched === true && currentStatus === 'validated';
   const claimedBeforeDispatch = requestedOrigin === 'claimed' && currentStatus === 'claimed';
   const dependencyRetrySafe = validatedBeforeDispatch

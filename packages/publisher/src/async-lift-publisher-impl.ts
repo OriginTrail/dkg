@@ -1084,9 +1084,9 @@ export class TripleStoreAsyncLiftPublisher
     const publicByteSize = this.computePublicByteSize(prepared.publishOptions.quads);
     // Await the durable write-ahead before sending the signed publication.
     const publishAttempt = await executePublishWithWriteAhead({
-      recordBeforeSend: record => this.recordBroadcastProgressBeforeSend(session, {
+      recordBeforeSend: (record, onRollbackFailed) => this.recordBroadcastProgressBeforeSend(session, {
         ...record, txHash: record.txHash as LiftJobHex, publicByteSize,
-      }),
+      }, onRollbackFailed),
       execute: onBeforeBroadcast => this.publishExecutor!({
         walletId, publishOptions: { ...prepared.publishOptions, onBeforeBroadcast },
       }),
@@ -1169,9 +1169,9 @@ export class TripleStoreAsyncLiftPublisher
     }
 
     const executionAttempt = await executeKnowledgeAssetVmPublishWithWriteAhead({
-      recordBeforeSend: record => this.recordBroadcastProgressBeforeSend(session, {
+      recordBeforeSend: (record, onRollbackFailed) => this.recordBroadcastProgressBeforeSend(session, {
         ...record, txHash: record.txHash as LiftJobHex, merkleRoot: request.sealMerkleRoot, publicByteSize,
-      }),
+      }, onRollbackFailed),
       execute: async onBeforeBroadcast => {
         const handoff = receiptHandoff(handler.finalizeRecovered
           ? confirmation => this.recordExecutorProofHint(claimed.jobId, confirmation) : undefined);
@@ -3129,7 +3129,7 @@ export class TripleStoreAsyncLiftPublisher
     operationKind?: 'create' | 'update';
     merkleRoot?: LiftJobHex;
     publicByteSize?: number;
-  }): Promise<void> {
+  }, onRollbackFailed: () => void): Promise<void> {
     await session.preSend(async (current, scope, restoreValidated) => {
       const jobId = session.claim.jobId;
       if (current.status === 'broadcast') return;
@@ -3145,7 +3145,7 @@ export class TripleStoreAsyncLiftPublisher
         operationKind: params.operationKind,
         merkleRoot: params.merkleRoot,
         publicByteSize: params.publicByteSize,
-      });
+      }, onRollbackFailed);
     });
   }
 
@@ -3163,8 +3163,12 @@ export class TripleStoreAsyncLiftPublisher
    * never sent, so restore the durable prior job: the store must never report a
    * 'broadcast' that was not fsync-durable, or recovery would chase a tx that
    * never landed. The prior job is 'validated' (asserted by the sole caller), so
-   * restoring it takes no fsync and cannot re-fail here. The caller then fails
-   * the job from its pre-broadcast state, off the chain-recovery track.
+   * restoring it takes no fsync. The caller then fails the job from its
+   * pre-broadcast state, off the chain-recovery track.
+   *
+   * The restore can fail too, for example at the store's deadline, and may then
+   * still land later. `onRollbackFailed` tells the execution owner, so that the
+   * job is not repeated by itself.
    *
    * The execution owner translates success or rollback into its no-send proof;
    * this method stays a pure durability boundary and does not carry that state.
@@ -3174,6 +3178,7 @@ export class TripleStoreAsyncLiftPublisher
     scope: LiftJobTransitionScope,
     restoreValidated: () => Promise<void>,
     broadcast: LiftJobBroadcastMetadata,
+    onRollbackFailed: () => void,
   ): Promise<void> {
     try {
       const next = this.buildTransitionJob(current, 'broadcast', { broadcast });
@@ -3185,7 +3190,12 @@ export class TripleStoreAsyncLiftPublisher
       // duplicate journal entry (the original 'validated' entry already exists, and the
       // pre-flush 'broadcast' entry already recorded the attempt). The subsequent
       // failure transition emits the terminal entry.
-      await restoreValidated();
+      try {
+        await restoreValidated();
+      } catch (rollbackError) {
+        onRollbackFailed();
+        throw rollbackError;
+      }
       throw error;
     }
   }

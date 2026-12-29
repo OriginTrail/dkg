@@ -116,6 +116,12 @@ export interface ExecutionFailureEvidence {
    * publish transaction may be on the wire, and the failure keeps its chain-proof classification.
    */
   readonly neverDispatched?: boolean;
+  /**
+   * The write-ahead failed, and so did the write that takes its record back. That second write may still
+   * land later. Over the record of a next attempt it would remove the hash of a transaction that was sent,
+   * so a failed write-ahead with this fact is not repeated by itself.
+   */
+  readonly rollbackFailed?: boolean;
 }
 
 /**

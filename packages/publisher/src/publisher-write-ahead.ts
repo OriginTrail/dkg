@@ -12,6 +12,9 @@ import type { PhaseCallback, PreBroadcastRecord } from './publisher.js';
  * broadcast with the record and the wire still agreeing. Two copies of an ordering contract is
  * two places for the order to be edited in one; this is the single owner.
  *
+ * The latch keeps the first call's promise. A later call gets the same outcome, so it can neither pass a
+ * record that is still being written nor send after one that failed.
+ *
  * The phase-name-encodes-the-hash convention (PR #241): `PhaseCallback` is a 2-arg function, so
  * the signed tx identity travels as `chain:txsigned:tx-<hash>`, emitted as a balanced start/end
  * pair to preserve the golden-sequence "every start has a matching end" invariant. The durable
@@ -46,19 +49,17 @@ export function createWriteAheadHook(hooks: {
   onBeforeReplacementBroadcast?: (signal: ReplacementBroadcastSignal) => Promise<void>;
 } {
   const { onPhase, onBeforeBroadcast, operationKind } = hooks;
-  let wroteAhead = false;
+  let writeAhead: Promise<void> | undefined;
   const emitPhase = async (phase: string, status: 'start' | 'end') => {
     await (onPhase?.(phase, status) as unknown as Promise<void> | void);
   };
   return {
-    didWriteAhead: () => wroteAhead,
+    didWriteAhead: () => writeAhead !== undefined,
     // The signal is REQUIRED (r3 3811569467): a call with no signed transaction would latch the
     // hook, emit the write-ahead phase, skip the durable callback, and then suppress the real
     // signal that follows — a state the chain interface never produces and this contract must
     // not permit.
-    emitWriteAheadStart: async (signal: PreBroadcastSignal) => {
-      if (wroteAhead) return;
-      wroteAhead = true;
+    emitWriteAheadStart: (signal: PreBroadcastSignal) => writeAhead ??= Promise.resolve().then(async () => {
       // Instrumentation runs FIRST. It is caller-supplied and therefore fallible, and it is
       // awaited, so a rejecting listener aborts the send — which is fine, and even desirable,
       // as long as nothing durable has been written yet.
@@ -68,7 +69,7 @@ export function createWriteAheadHook(hooks: {
       await emitPhase('chain:writeahead', 'start');
       // The DURABLE boundary is LAST, so nothing fallible runs between it and the send.
       await onBeforeBroadcast?.({ ...signal, operationKind });
-    },
+    }),
     ...(onBeforeBroadcast === undefined
       ? {
         onBeforeReplacementBroadcast: async (signal: ReplacementBroadcastSignal) => {

@@ -9,8 +9,9 @@
  * persisted record back:
  *
  *   A. the record could be taken back: the same job is tried again, and one publication is sent;
- *   B. it could not be taken back: a record with a hash stays held for chain proof;
- *   C. the write lands late;
+ *   B. taking it back failed too: the job is not repeated by itself, and a record with a hash stays held
+ *      for chain proof;
+ *   C. a write lands late: the record, or the one that takes it back;
  *   D. a lost claim and a refused cancel are not a failed attempt of this worker.
  */
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -20,7 +21,8 @@ import { CONTROL_STATUS, DEFAULT_WALLET_LOCK_GRAPH_URI } from '../src/async-lift
 import { isHeldForChainProof } from '../src/async-lift-retry-disposition.js';
 import { kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
 import { confirmedPublishResult, createAsyncLift2270Harness, expectFailed, scheduledDelay } from './_helpers/async-lift-2270-harness.js';
-import { RETRY_LANE, adapterRewrap, createStoreRejectionFixtures, type FlushableStore } from './_helpers/store-rejection-2940.js';
+import { seedLegacyRawLiftTestJob } from './_helpers/legacy-raw-lift.js';
+import { RETRY_LANE, adapterRewrap, createStoreRejectionFixtures, rawLiftRequest, schedulerBusy, type FlushableStore } from './_helpers/store-rejection-2940.js';
 
 type Kind = 'create' | 'update';
 type Verdict = Extract<AsyncLiftChainProofResolution, { status: 'not-found' | 'inconclusive' }>['status'];
@@ -46,14 +48,19 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
    *   landed      it is stored, but the caller sees the deadline;
    *   late        it is stored when the test calls the returned function;
    *   lock-write  it is stored, and the renewal of the wallet lock after it meets the deadline.
+   * `rollback` fails the write that takes the record back as well: `lost` or `late` at the deadline, or
+   * `busy`, refused by the store's queue before it started.
    */
-  function failFirstRecord(outcome: 'lost' | 'landed' | 'late' | 'lock-write', options: { rollbackFails?: true } = {}) {
+  function failFirstRecord(
+    outcome: 'lost' | 'landed' | 'late' | 'lock-write',
+    rollback?: 'lost' | 'late' | 'busy',
+  ) {
     const { store } = h;
     const writeJob = store.replaceSubjectAndInsert.bind(store);
     const writeLock = store.replaceSubject.bind(store);
     let land: (() => Promise<void>) | undefined;
     let next: 'record' | 'lock' | 'rollback' | 'nothing' = 'record';
-    const afterRecord = options.rollbackFails ? 'rollback' : 'nothing';
+    const afterRecord = rollback ? 'rollback' : 'nothing';
     store.replaceSubjectAndInsert = async (...args) => {
       const status = args[2].find((quad) => quad.predicate === CONTROL_STATUS)?.object;
       if (next === 'record' && status === '"broadcast"') {
@@ -65,7 +72,8 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
       }
       if (next === 'rollback' && status === '"validated"') {
         next = 'nothing';
-        throw storeDeadline();
+        if (rollback === 'late') land = () => writeJob(...args);
+        throw rollback === 'busy' ? schedulerBusy() : storeDeadline();
       }
       return writeJob(...args);
     };
@@ -178,12 +186,63 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
   });
 
   describe('B. taking the record back failed too', () => {
-    it('tries again when the record never reached the store', async () => {
-      failFirstRecord('lost', { rollbackFails: true });
+    /** Nothing in the record says that a transaction exists, and nothing is scheduled. */
+    function expectStopped(publisher: ReturnType<typeof publisherOf>['publisher'], failed: ReturnType<typeof expectFailed>) {
+      expect(failed.failure).toMatchObject({ failedFromState: 'broadcast', code: 'rpc_unavailable' });
+      expect(failed.broadcast).toBeUndefined();
+      expect(failed.timestamps.nextRetryAt).toBeUndefined();
+      expect(publisher.describeConfiguredRetryState(failed)).toMatchObject({ autoRetryEligible: false, waitingReason: 'operator' });
+    }
+
+    it.each(['create', 'update'] as const)('stays stopped when the record of the %s never reached the store, until an operator retries it', async (kind) => {
+      failFirstRecord('lost', 'lost');
+      const { publisher, seen } = publisherOf(kind);
+      const jobId = await enqueue(publisher, kind);
+
+      expectStopped(publisher, expectFailed(await publisher.processNext('wallet-1')));
+
+      h.advance(600_000);
+      await publisher.recover();
+      expect(await publisher.processNext('wallet-1')).toBeNull();
+      expect(seen).toEqual({ attempts: 1, sent: [] });
+
+      expect(await publisher.retry()).toBe(1);
+      expect(await publisher.processNext('wallet-1')).toMatchObject({ jobId, status: 'finalized' });
+      expect(seen.sent).toEqual([attemptHash(2)]);
+    });
+
+    it('stays stopped for a raw lift as well', async () => {
+      failFirstRecord('lost', 'lost');
+      let attempts = 0;
+      const publisher = h.createPublisher({
+        ...RETRY_LANE,
+        publishExecutor: async (input) => {
+          attempts += 1;
+          try {
+            await input.publishOptions.onBeforeBroadcast?.({ txHash: attemptHash(attempts), nonce: 7, operationKind: 'create' });
+          } catch (hookError) {
+            throw adapterRewrap(hookError);
+          }
+          return confirmedPublishResult();
+        },
+      });
+      await stage();
+      await seedLegacyRawLiftTestJob(h.store, rawLiftRequest(), { now: () => 1_000, idGenerator: () => 'raw-job-1' });
+
+      expectStopped(publisher, expectFailed(await publisher.processNext('wallet-1')));
+
+      h.advance(600_000);
+      expect(await publisher.processNext('wallet-1')).toBeNull();
+      expect(attempts).toBe(1);
+    });
+
+    // #2940: a write that provably never started can't land later, so this is not a new exception.
+    it('tries again when taking the record back was refused before it started', async () => {
+      failFirstRecord('lost', 'busy');
       const { publisher, seen } = publisherOf('create');
       const jobId = await enqueue(publisher);
 
-      expectRecordedAsPreDispatchStoreRejection(expectFailed(await publisher.processNext('wallet-1')), storeDeadline());
+      expectRecordedAsPreDispatchStoreRejection(expectFailed(await publisher.processNext('wallet-1')), schedulerBusy());
 
       h.advance(100);
       expect(await publisher.processNext('wallet-1')).toMatchObject({ jobId, status: 'finalized' });
@@ -197,7 +256,7 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
       ['update', 'inconclusive', 'failed'],
       ['update', 'not-found', 'failed'],
     ] as const)('holds the %s when the record is in the store (chain proof: %s -> %s)', async (kind, verdict, end) => {
-      failFirstRecord('landed', { rollbackFails: true });
+      failFirstRecord('landed', 'lost');
       const { publisher, seen } = publisherOf(kind, { verdict });
       const jobId = await enqueue(publisher, kind);
 
@@ -223,8 +282,58 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
     });
   });
 
-  describe('C. the write lands late', () => {
-    it('after the failure was recorded: the record has a hash again, so the job is not repeated', async () => {
+  describe('C. a write lands late', () => {
+    // The write that takes the record back would remove the hash of a second transaction. The job would
+    // read as unsent and be sent once more, and nobody would ask the chain. So there is no second attempt.
+    it.each((['create', 'update'] as const).flatMap((kind) =>
+      (['could finalize', 'could wait too long for its receipt', 'could be open when another worker recovers'] as const)
+        .map((second) => [kind, second] as const)))(
+      'the roll-back (%s): no second attempt starts that %s',
+      async (kind, second) => {
+        const land = failFirstRecord('lost', 'late');
+        const other = publisherOf(kind, { verdict: 'inconclusive' });
+        const { publisher, seen } = publisherOf(kind, {
+          verdict: 'inconclusive',
+          afterSend: async (attempt) => {
+            if (attempt !== 2) return;
+            await land();
+            if (second === 'could wait too long for its receipt') throw new Error('receipt wait timed out');
+            if (second === 'could be open when another worker recovers') {
+              await other.publisher.recover();
+              await other.publisher.processNext('wallet-9');
+            }
+          },
+        });
+        const jobId = await enqueue(publisher, kind);
+
+        for (let round = 0; round < 3; round += 1) {
+          await publisher.processNext('wallet-1');
+          h.advance(100);
+          await publisher.recover();
+        }
+
+        expect([...seen.sent, ...other.seen.sent]).toEqual([]);
+        expect(seen.attempts).toBe(1);
+        const job = expectFailed(await publisher.getStatus(jobId));
+        expect(publisher.describeConfiguredRetryState(job)).toMatchObject({ autoRetryEligible: false, waitingReason: 'operator' });
+      },
+    );
+
+    it('the roll-back, after the failure was recorded: the unsent job goes back to the queue and is sent once', async () => {
+      const land = failFirstRecord('lost', 'late');
+      const { publisher, seen } = publisherOf('create', { verdict: 'inconclusive' });
+      const jobId = await enqueue(publisher);
+      expectFailed(await publisher.processNext('wallet-1'));
+
+      await land();
+      h.advance(600_000);
+      await publisher.recover();
+
+      expect(await publisher.processNext('wallet-1')).toMatchObject({ jobId, status: 'finalized' });
+      expect(seen.sent).toEqual([attemptHash(2)]);
+    });
+
+    it('the record, after the failure was recorded: the record has a hash again, so the job is not repeated', async () => {
       const land = failFirstRecord('late');
       const { publisher, seen } = publisherOf('create', { verdict: 'inconclusive' });
       const jobId = await enqueue(publisher);
@@ -239,7 +348,7 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
       expect(seen).toEqual({ attempts: 1, sent: [] });
     });
 
-    it('during the second attempt, before its own record: the claim fence stops the send', async () => {
+    it('the record, during the second attempt and before its own: the claim fence stops the send', async () => {
       const land = failFirstRecord('late');
       const { publisher, seen } = publisherOf('create', {
         verdict: 'inconclusive',
@@ -255,24 +364,33 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
       expect(seen).toEqual({ attempts: 2, sent: [] });
     });
 
-    // The remaining window. The late write puts the FIRST hash over the record of a second
-    // transaction that was sent. The queue then follows a hash that was never sent, so a create is
-    // released if the resolver proves that hash absent, and the queue sends again. These rows pin
-    // what the queue does; the chain's own check against a second mint is outside of them.
+    // What stays open here: taking the record back worked, and the FIRST record lands late, over the
+    // record of a second transaction that was sent, or even finalized. The job still has a hash, so it is
+    // held for chain proof. But that hash was never sent, so a create is released if the resolver proves
+    // it absent, and the queue sends again. These rows pin what the queue does with the resolver's
+    // answer; whether the chain can give that answer, and its own check against a second mint, are
+    // outside of them.
     it.each([
-      ['inconclusive', 'broadcast', 1],
-      ['not-found', 'finalized', 2],
-    ] as const)('after the second send, with chain proof %s: ends as %s after %i send(s)', async (verdict, end, sends) => {
+      ['create', 'was sent', 'inconclusive', 'broadcast', 1],
+      ['create', 'was sent', 'not-found', 'finalized', 2],
+      ['create', 'was finalized', 'not-found', 'finalized', 2],
+      ['update', 'was sent', 'not-found', 'broadcast', 1],
+      ['update', 'was finalized', 'not-found', 'broadcast', 1],
+    ] as const)('the record of a %s, after the second attempt %s, with chain proof %s: ends as %s after %i send(s)', async (kind, moment, verdict, end, sends) => {
       const land = failFirstRecord('late');
-      const { publisher, seen } = publisherOf('create', {
+      const { publisher, seen } = publisherOf(kind, {
         verdict,
-        afterSend: async (attempt) => { if (attempt === 2) await land(); },
+        afterSend: async (attempt) => { if (attempt === 2 && moment === 'was sent') await land(); },
       });
-      const jobId = await enqueue(publisher);
+      const jobId = await enqueue(publisher, kind);
       expectFailed(await publisher.processNext('wallet-1'));
       h.advance(100);
 
       await publisher.processNext('wallet-2');
+      if (moment === 'was finalized') {
+        expect((await publisher.getStatus(jobId))?.status).toBe('finalized');
+        await land();
+      }
 
       expect(await publisher.getStatus(jobId)).toMatchObject({ status: 'broadcast', broadcast: { txHash: attemptHash(1) } });
       expect(seen.sent).toEqual([attemptHash(2)]);

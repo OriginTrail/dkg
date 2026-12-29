@@ -25,6 +25,7 @@ import {
 import { TypedEventBus, generateEd25519Keypair } from '@origintrail-official/dkg-core';
 import { GraphManager, OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { DKGPublisher } from '../src/dkg-publisher.js';
+import { createWriteAheadHook } from '../src/publisher-write-ahead.js';
 import { buildUpdateSeal, mockSealCtx, withSeal } from './_helpers/seal.js';
 
 const PRODUCER = new ethers.Wallet(
@@ -280,6 +281,30 @@ describe('DKGPublisher awaits the pre-broadcast signal [GH#2270]', () => {
     release();
     await running;
     expect(chain.sent).toBe(true);
+  });
+});
+
+describe('a second call of the write-ahead hook gets the outcome of the first', () => {
+  it.each([
+    ['fails', 'rejected'],
+    ['succeeds', 'fulfilled'],
+  ] as const)('when the first record %s, both calls are %s and the record is written once', async (outcome, settled) => {
+    let writes = 0;
+    const { emitWriteAheadStart } = createWriteAheadHook({
+      operationKind: 'create',
+      onBeforeBroadcast: async () => {
+        writes += 1;
+        if (outcome === 'fails') throw new Error('could not persist the write-ahead');
+      },
+    });
+    const signal = { txHash: TX_HASH, nonce: NONCE };
+
+    const first = await Promise.allSettled([emitWriteAheadStart(signal)]);
+    const second = await Promise.allSettled([emitWriteAheadStart(signal)]);
+
+    // A second call that resolved after a failed record would let the adapter send without one.
+    expect([first[0].status, second[0].status]).toEqual([settled, settled]);
+    expect(writes).toBe(1);
   });
 });
 

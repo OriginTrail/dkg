@@ -4,7 +4,8 @@ import { isDefinitivePreAcceptanceSendFailure } from './async-lift-pre-acceptanc
 
 type BeforeBroadcast = (record: PreBroadcastRecord) => Promise<void>;
 interface WriteAheadExecution<T> {
-  readonly recordBeforeSend: BeforeBroadcast;
+  /** Calls `onRollbackFailed` when it could not take a failed record back; it still rejects. */
+  readonly recordBeforeSend: (record: PreBroadcastRecord, onRollbackFailed: () => void) => Promise<void>;
   readonly execute: (onBeforeBroadcast: BeforeBroadcast) => Promise<T>;
 }
 type PublishExecutionResult<T> =
@@ -19,15 +20,18 @@ type PublishExecutionResult<T> =
  */
 export async function executePublishWithWriteAhead<T>(input: WriteAheadExecution<T>): Promise<PublishExecutionResult<T>> {
   let recordedDurable = false;
+  let rollbackFailed = false;
   let writeAhead: Promise<void> | undefined;
-  const onBeforeBroadcast: BeforeBroadcast = record => writeAhead ??= Promise.resolve().then(() => input.recordBeforeSend(record)).then(() => {
+  const onBeforeBroadcast: BeforeBroadcast = record => writeAhead ??= Promise.resolve().then(
+    () => input.recordBeforeSend(record, () => { rollbackFailed = true; }),
+  ).then(() => {
     recordedDurable = true;
   });
   try {
     return { kind: 'succeeded', value: await input.execute(onBeforeBroadcast) };
   } catch (error) {
     if (error instanceof StaleLiftJobClaimError) throw error;
-    return { kind: 'failed', error, evidence: { neverDispatched: !recordedDurable } };
+    return { kind: 'failed', error, evidence: { neverDispatched: !recordedDurable, rollbackFailed } };
   }
 }
 
