@@ -1,6 +1,6 @@
 /**
- * The real `runDaemonInner` writes the `sync_progress` line with the number that its agent gives at each tick,
- * and asks the agent no more once it shuts down. A callback that is wired wrongly would make a stuck node look
+ * The real `runDaemonInner` writes the `sync_progress` line with the number that its agent gives at each tick and what
+ * the node has counted since the last one, and asks the agent no more once it shuts down. A callback that is wired wrongly would make a stuck node look
  * like a quiet one: the line is left out when nothing recovers, and a read that throws is skipped.
  */
 import { expect, it, vi } from 'vitest';
@@ -51,16 +51,21 @@ it('logs how many graphs the agent recovers at each tick, until the daemon shuts
     } as DkgConfig, startedAt, resolveShutdownPolicy(undefined));
     syncProgressUsage.reset();
 
-    /** The number in each line so far. */
-    const logged = () => [...fixture.stdoutLines.join('').matchAll(/sync_progress .*graphs_recovering=(\d+) graphs_reached=0 assets_stored=0 /g)].map(([, count]) => count);
+    /** What each line so far says of the graphs that recover, the assets stored and the graphs these are of. */
+    const logged = () => [...fixture.stdoutLines.join('').matchAll(/sync_progress .*graphs_recovering=(\d+) graphs_reached=0 assets_stored=(\d+) stored_graphs=(\d+) /g)]
+      .map(([, ...counts]) => counts.join(' '));
     const tick = () => { vi.advanceTimersByTime(SYNC_PROGRESS_LOG_INTERVAL_MS); };
     expect(countRecoveringContextGraphs).not.toHaveBeenCalled();
+    // The one that the sync counts with, wherever it runs in this process.
+    syncProgressUsage.recordAssetStored('a-graph');
+    tick();
+    expect(logged()).toEqual(['1 1 1']);
     // One graph fails again and again and stores nothing: the line is the only sign of it.
     tick();
-    expect(logged()).toEqual(['1']);
+    expect(logged()).toEqual(['1 1 1', '1 0 0']);
     countRecoveringContextGraphs.mockReturnValue(0);
     tick();
-    expect(logged()).toEqual(['1', '0']);
+    expect(logged()).toEqual(['1 1 1', '1 0 0', '0 0 0']);
     // The clock is real here: only the first line covers the start.
     const seconds = [...fixture.stdoutLines.join('').matchAll(/sync_progress interval_s=(\d+) /g)].map(([, count]) => Number(count));
     expect(seconds[0]).toBeGreaterThanOrEqual(3_600);
@@ -70,7 +75,7 @@ it('logs how many graphs the agent recovers at each tick, until the daemon shuts
     await stop();
     tick();
     expect(countRecoveringContextGraphs).not.toHaveBeenCalled();
-    expect(logged()).toEqual(['1', '0']);
+    expect(logged()).toHaveLength(3);
   } finally {
     await stop();
     closeDashboardDbFromAgentCreateArg(mocks.agentCreate.mock.calls[0]?.[0]);
