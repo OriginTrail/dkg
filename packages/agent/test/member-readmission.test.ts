@@ -148,12 +148,35 @@ async function memberNode(way: Way, heldVersion?: number) {
       const update = vi.spyOn(store, 'update');
       return () => update.mock.calls.filter(([, options]) => options?.source === 'agent.contextGraph.readmitMember').length;
     },
+    /** What happens from now on, in order: a member's removal ends, and the rest of the node is told that a graph has changed. */
+    events: (failsAfterTheEnd = false) => {
+      const events: string[] = [];
+      Object.assign(Reflect.get(agent, 'contextGraphMetaProjection') as object, { onFactsWritten: (told: string) => { events.push(`told of ${told}`); } });
+      const update = store.update.bind(store);
+      vi.spyOn(store, 'update').mockImplementation(async (...args) => {
+        await update(...args);
+        if (args[1]?.source !== 'agent.contextGraph.readmitMember') return;
+        events.push('the removal has ended');
+        if (failsAfterTheEnd) throw new Error('the store failed after its write');
+      });
+      return events;
+    },
     removals: () => held('revokedAgent', 'revokedAgentAt'),
     readmissions: () => held('readmittedAgentAt'),
   };
 }
 
 describe.each<Way>(['page', 'refresh'])('a removed member, with the curator\'s lists in a %s', (way) => {
+  it('counts again at once: the node is told when the removal has ended', async () => {
+    const node = await memberNode(way, 1000);
+    const at = Date.now() - 10_000;
+    await node.page([node.removed, node.removedAt(at)], MEMBER_PEER);
+    const events = node.events();
+    await node.fromCurator(node.list(2000, node.readmittedAt(at + 1)));
+    expect(events).toContain('the removal has ended');
+    expect(events.slice(events.indexOf('the removal has ended'))).toContain(`told of ${node.id}`);
+  }, 60_000);
+
   it('is back with the curator\'s invitation, and stays when the older removal comes again', async () => {
     const node = await memberNode(way, 1000);
     const at = Date.now() - 10_000;
@@ -477,6 +500,16 @@ describe('a removed member', () => {
       await node.fromCurator(node.list(2000, node.removed));
       expect(await node.counts()).toBe(false);
     }, 60_000);
+
+  it('is told also when the store fails after the write that ends the removal', async () => {
+    const node = await memberNode('page', 1000);
+    const at = Date.now() - 10_000;
+    await node.page([node.removed, node.removedAt(at)], MEMBER_PEER);
+    const events = node.events(true);
+    await expect(node.fromCurator(node.list(2000, node.readmittedAt(at + 1)))).rejects.toThrow('the store failed after its write');
+    expect(events.slice(events.indexOf('the removal has ended'))).toContain(`told of ${node.id}`);
+    expect(await node.counts()).toBe(true);
+  }, 60_000);
 
   it('is not back before the curator\'s page is stored', async () => {
     const node = await memberNode('page', 1000);
