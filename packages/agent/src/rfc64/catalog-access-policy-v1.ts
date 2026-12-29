@@ -447,7 +447,8 @@ export class Rfc64CatalogAccessPolicyRegistryV1 {
       ? undefined
       : held.members.get(remoteAgentAddress);
     if (remoteMember === undefined) return null;
-    const ownMembershipKnown = scopedGeneration === held || isOwnMembershipKnownInExchange(held);
+    const ownMembershipKnown = scopedGeneration === held
+      || isOwnMembershipKnownInExchange(held, boundary);
     const askedAt = performance.now();
     const localAgentAddress = await this.#resolveLocalMemberAddress(
       boundary.contextGraphId,
@@ -460,7 +461,7 @@ export class Rfc64CatalogAccessPolicyRegistryV1 {
     if (this.#byKey.get(key) !== held) return null;
     const localMember = held.members.get(localAgentAddress);
     if (localMember === undefined) return null;
-    if (!ownMembershipKnown) noteOwnMembershipInExchange(held, askedAt);
+    if (!ownMembershipKnown) noteOwnMembershipInExchange(held, boundary, askedAt);
 
     const servingMember = servingSide(boundary.operation) === 'local'
       ? localMember

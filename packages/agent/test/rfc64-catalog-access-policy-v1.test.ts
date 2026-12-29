@@ -24,10 +24,7 @@ import {
   type Rfc64CatalogLocalAuthorizationScopeV1,
   type Rfc64CatalogAccessOperationV1,
 } from '../src/rfc64/catalog-access-policy-v1.js';
-import {
-  CATALOG_EXCHANGE_OWN_MEMBERSHIP_MS,
-  withCatalogExchange,
-} from '../src/internal/catalog-exchange.js';
+import { withCatalogExchange } from '../src/internal/catalog-exchange.js';
 import { withCurrentRfc64CatalogPolicyV1 } from
   '../src/rfc64/catalog-transport-authorization-v1.js';
 
@@ -686,65 +683,100 @@ describe('RFC-64 D26 catalog access authorization', () => {
       expect(state.lookups).toEqual([...operations.map(() => 'member'), 'stranger', 'second-member', 'member']);
     });
 
-    it('goes by another member list as soon as it is accepted', async () => {
-      const { state, accept, allowed } = node();
-      await withCatalogExchange(async () => {
-        expect(await allowed('announce-outbound')).toBe(true);
-        expect(await allowed('announce-outbound', 'newcomer')).toBe(false);
+    // What this node does in an exchange of its own, and what a peer sends message by message.
+    describe.each([
+      { of: 'this node', direction: 'outbound', within: withCatalogExchange },
+      { of: 'a peer', direction: 'inbound', within: async (work: () => Promise<void>) => work() },
+    ] as const)('of $of', ({ direction, within }) => {
+      const ANNOUNCE = `announce-${direction}` as const;
+      const FETCH = `fetch-${direction}` as const;
 
-        accept('1', LOCAL, NEW_MEMBER); // One member is removed, another one is added.
-        expect(await allowed('announce-outbound')).toBe(false);
-        expect(await allowed('announce-outbound', 'newcomer')).toBe(true);
-        expect(state.reads).toBe(2);
+      it('goes by another member list as soon as it is accepted', async () => {
+        const { state, accept, allowed } = node();
+        await within(async () => {
+          expect(await allowed(ANNOUNCE)).toBe(true);
+          expect(await allowed(ANNOUNCE, 'newcomer')).toBe(false);
 
-        accept('2', REMOTE, NEW_MEMBER); // This node's own agent is removed.
-        state.chain = null;
-        expect(await allowed('announce-outbound', 'newcomer')).toBe(false);
-        expect(state.reads).toBe(3);
+          accept('1', LOCAL, NEW_MEMBER); // One member is removed, another one is added.
+          expect(await allowed(ANNOUNCE)).toBe(false);
+          expect(await allowed(ANNOUNCE, 'newcomer')).toBe(true);
+          expect(state.reads).toBe(2);
+
+          accept('2', REMOTE, NEW_MEMBER); // This node's own agent is removed.
+          state.chain = null;
+          expect(await allowed(ANNOUNCE, 'newcomer')).toBe(false);
+          expect(state.reads).toBe(3);
+        });
+      });
+
+      it('lets a new member in as soon as the chain names it', async () => {
+        const { state, allowed } = node();
+        state.chain = null; // The own agent is on the accepted list, the chain's answer is older.
+        await within(async () => {
+          expect(await allowed(FETCH)).toBe(false);
+          state.chain = LOCAL;
+          expect(await allowed(FETCH)).toBe(true);
+          expect(state.reads).toBe(2);
+        });
+      });
+
+      it('reads the chain again after five seconds', async () => {
+        const { state, allowed } = node();
+        await within(async () => {
+          expect(await allowed(FETCH)).toBe(true);
+          state.nowMs += 4_999;
+          expect(await allowed(FETCH)).toBe(true);
+          expect(state.reads).toBe(1);
+          state.nowMs += 1;
+          state.chain = null;
+          expect(await allowed(FETCH)).toBe(false);
+          expect(state.reads).toBe(2);
+          expect(await allowed(FETCH)).toBe(false);
+          expect(state.reads).toBe(3); // A refusal isn't kept.
+        });
+      });
+
+      it('counts the five seconds from the question, not from the answer', async () => {
+        const { state, allowed } = node();
+        let answer!: () => void;
+        state.chainAnswers = new Promise<void>((resolve) => { answer = resolve; });
+        await within(async () => {
+          const first = allowed(FETCH);
+          await vi.waitFor(() => expect(state.reads).toBe(1));
+          state.nowMs += 2_000;
+          answer();
+          expect(await first).toBe(true);
+          state.nowMs += 3_000;
+          expect(await allowed(FETCH)).toBe(true);
+          expect(state.reads).toBe(2);
+        });
       });
     });
 
-    it('lets a new member in as soon as the chain names it', async () => {
+    it('reads the chain once for each peer that sends something', async () => {
       const { state, allowed } = node();
-      state.chain = null; // The own agent is on the accepted list, the chain's answer is older.
-      await withCatalogExchange(async () => {
-        expect(await allowed('fetch-outbound')).toBe(false);
-        state.chain = LOCAL;
-        expect(await allowed('fetch-outbound')).toBe(true);
-        expect(state.reads).toBe(2);
-      });
-    });
+      state.peers.set('second-member', REMOTE);
+      const operations = ['head-replay-inbound', 'fetch-inbound', 'catalog-object-fetch-inbound', 'ka-bundle-fetch-inbound', 'announce-inbound'] as const;
+      for (const operation of operations) expect(await allowed(operation)).toBe(true);
+      expect(state.reads).toBe(1);
+      expect(state.lookups).toEqual(operations.map(() => 'member')); // Who it is, is looked up each time.
 
-    it('reads the chain again after five seconds', async () => {
-      const { state, allowed } = node();
-      await withCatalogExchange(async () => {
-        expect(await allowed('ka-bundle-fetch-outbound')).toBe(true);
-        state.nowMs += CATALOG_EXCHANGE_OWN_MEMBERSHIP_MS - 1;
-        expect(await allowed('ka-bundle-fetch-outbound')).toBe(true);
-        expect(state.reads).toBe(1);
-        state.nowMs += 1;
-        state.chain = null;
-        expect(await allowed('ka-bundle-fetch-outbound')).toBe(false);
-        expect(state.reads).toBe(2);
-        expect(await allowed('ka-bundle-fetch-outbound')).toBe(false);
-        expect(state.reads).toBe(3); // A refusal isn't kept.
-      });
-    });
+      expect(await allowed('fetch-inbound', 'stranger')).toBe(false);
+      expect(state.reads).toBe(1);
+      state.nowMs += 3_000;
+      expect(await allowed('fetch-inbound', 'second-member')).toBe(true);
+      expect(await allowed('fetch-inbound')).toBe(true);
+      expect(state.reads).toBe(2);
+      // What this node sends to the same peer is not part of it.
+      expect(await allowed('fetch-outbound')).toBe(true);
+      expect(await withCatalogExchange(() => allowed('fetch-outbound'))).toBe(true);
+      expect(state.reads).toBe(4);
 
-    it('counts the five seconds from the question, not from the answer', async () => {
-      const { state, allowed } = node();
-      let answer!: () => void;
-      state.chainAnswers = new Promise<void>((resolve) => { answer = resolve; });
-      await withCatalogExchange(async () => {
-        const first = allowed('fetch-outbound');
-        await vi.waitFor(() => expect(state.reads).toBe(1));
-        state.nowMs += 2_000;
-        answer();
-        expect(await first).toBe(true);
-        state.nowMs += CATALOG_EXCHANGE_OWN_MEMBERSHIP_MS - 2_000;
-        expect(await allowed('fetch-outbound')).toBe(true);
-        expect(state.reads).toBe(2);
-      });
+      state.nowMs += 2_000; // The five seconds are over for the first peer only.
+      expect(await allowed('fetch-inbound')).toBe(true);
+      expect(state.reads).toBe(5);
+      expect(await allowed('fetch-inbound', 'second-member')).toBe(true);
+      expect(state.reads).toBe(5);
     });
 
     it('keeps no answer for what goes on after its end, nor for another exchange', async () => {
