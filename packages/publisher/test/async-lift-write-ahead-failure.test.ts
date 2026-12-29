@@ -388,11 +388,13 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
       });
 
       it.each([
-        ['create', 'inconclusive', 'broadcast', 0],
-        ['create', 'not-found', 'finalized', 1],
-        ['update', 'not-found', 'broadcast', 0],
-      ] as const)('the record of a %s, chain proof %s: no second attempt before it lands, ends as %s after %i send(s)', async (kind, verdict, end, sends) => {
-        const land = failFirstRecord('late');
+        ['create', 'inconclusive', 'broadcast', 0, 'stored'],
+        ['create', 'not-found', 'finalized', 1, 'stored'],
+        ['update', 'not-found', 'broadcast', 0, 'stored'],
+        // That the store never started the roll-back says nothing about the record.
+        ['create', 'not-found', 'finalized', 1, 'refused'],
+      ] as const)('the record of a %s, chain proof %s: no second attempt before it lands, ends as %s after %i send(s) (roll-back %s)', async (kind, verdict, end, sends, rollback) => {
+        const land = failFirstRecord('late', rollback === 'refused' ? 'busy' : undefined);
         const { publisher, seen } = publisherOf(kind, { verdict });
         const jobId = await enqueue(publisher, kind);
 
@@ -408,6 +410,20 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
         await publisher.processNext('wallet-3');
         expect((await publisher.getStatus(jobId))?.status).toBe(end);
         expect(seen.sent).toHaveLength(sends);
+      });
+
+      it('holds the job as well when the store does not say how it runs updates', async () => {
+        Object.defineProperty(h.store, 'readGraphCapabilities', { value: undefined });
+        failFirstRecord('late');
+        const { publisher, seen } = publisherOf('create');
+        await enqueue(publisher);
+
+        const failed = expectFailed(await publisher.processNext('wallet-1'));
+
+        expect(publisher.describeConfiguredRetryState(failed)).toMatchObject({ autoRetryEligible: false, waitingReason: 'operator' });
+        h.advance(600_000);
+        expect(await publisher.processNext('wallet-1')).toBeNull();
+        expect(seen).toEqual({ attempts: 1, sent: [] });
       });
 
       it('tries again when the store refused the record before it started, as since #2940', async () => {

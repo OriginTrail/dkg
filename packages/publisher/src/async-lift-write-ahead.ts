@@ -20,8 +20,8 @@ export class WriteAheadUnsettledError extends Error {
  * them side by side can finish the older one last.
  *
  * This trusts the order of arrival, as the read graphs do. One later write can still overtake at the store's
- * door, so they wait for two in a row; here a next attempt also starts only after two, the roll-back and the
- * failure record. A request held up even longer on its way is not covered.
+ * door, so they wait for two in a row. A next attempt here also has at least two before it: the job's return to
+ * the queue and its new claim. A request held up even longer on its way is not covered.
  */
 export function mayLandAfterLaterWrites(store: TripleStore, error: unknown): boolean {
   const adapter = findTripleStoreCapability(store, (candidate): candidate is ReadGraphCapableAdapter =>

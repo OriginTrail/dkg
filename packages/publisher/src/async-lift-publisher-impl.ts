@@ -3193,7 +3193,8 @@ export class TripleStoreAsyncLiftPublisher
       try {
         await restoreValidated();
       } catch (rollbackError) {
-        throw new WriteAheadUnsettledError(rollbackError);
+        // The record's own error counts first: that the store refused the restore says nothing about the record.
+        throw new WriteAheadUnsettledError(mayLandAfterLaterWrites(this.store, error) ? error : rollbackError);
       }
       if (mayLandAfterLaterWrites(this.store, error)) throw new WriteAheadUnsettledError(error);
       throw error;
