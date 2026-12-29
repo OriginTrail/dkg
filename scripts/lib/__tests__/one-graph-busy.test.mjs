@@ -158,6 +158,11 @@ test('a transfer that pauses with assets missing stands still; one that is compl
   assert.deepEqual(still([lines[0], lines.at(-1)].join('\n'), '15:03:20'), { ms: 95_001, missing: 24, of: 24 });
   assert.deepEqual(still(lines[0], '15:02:12'), { ms: 29_001, missing: 24, of: 24 });
   assert.deepEqual(still(lines[0], '15:02:14'), { ms: 31_001, missing: 24, of: 24 });
+  // Other work that takes its turns in the slot first is no standstill, but one that holds the slot for so long is. A reserved slot is another one.
+  const other = (time, where = '') => `2026-12-26 ${time} sync ffff [DKGAgent] Sync backpressure running shared-memory:0xabc/one-graph-large-1:QP4sWZbL${where} (global inflight=1/1, queued=0/0)`;
+  const turns = [lines[0], other('15:02:05'), other('15:02:50'), other('15:03:10', ' in a reserved shared-memory slot'), lines.at(-1)];
+  assert.deepEqual(still(turns.join('\n'), '15:03:20'), { ms: 27_001, missing: 24, of: 24 });
+  assert.deepEqual(still(turns.toSpliced(2, 1).join('\n'), '15:03:20'), { ms: 72_001, missing: 24, of: 24 });
   // A count that comes only after the first admission adds nothing before it.
   assert.deepEqual(still([lines[3], lines[4], lines[5]].join('\n'), '15:01:58'), { ms: 1001, missing: 17, of: 24 });
   // Complete after the second admission: what comes then is no standstill.
@@ -335,7 +340,7 @@ test('a promotion\'s delivery to the busy Edge counts once the transfer held the
   // So does one that arrives during the transfer without having met it in the slot. A report still has to.
   const paused = { received: receivedAt, life, held: idle, delivery: true, deliveredDuring: true };
   assert.deepEqual(busyReceiptOutcome(result, paused), {
-    outcome: 'pass', text: `${result.text}, during the transfer; it met no admission of the transfer in the general slot, but another promotion did`,
+    outcome: 'pass', text: `${result.text}, during the transfer; it met no admission of the transfer in the general slot, but a promotion did`,
   });
   assert.match(busyReceiptOutcome(result, { ...paused, delivery: false }).text, /; not exercised: no reading shows the transfer holding the general slot/);
 });
@@ -678,7 +683,7 @@ test('a promotion that arrives while the transfer has left the slot counts once 
   const [one, none] = await Promise.all([run(4500), run(1200)]);
   assert.equal(one.length, 4, one.join('\n'));
   assert.deepEqual(one.filter(line => line.startsWith('[FAIL]')), []);
-  assert.equal(one.filter(line => /"earlier \(1\)" .*; it met no admission of the transfer in the general slot, but another promotion did$/.test(line)).length, 2, one.join('\n'));
+  assert.equal(one.filter(line => /"earlier \(1\)" .*; it met no admission of the transfer in the general slot, but a promotion did$/.test(line)).length, 2, one.join('\n'));
   assert.equal(one.filter(line => /"earlier \(2\)" .*, after contending with the transfer for the general slot$/.test(line)).length, 2, one.join('\n'));
   // With both in the pause nothing shows that a delivery and the transfer wanted the slot at the same time.
   assert.equal(none.filter(line => line.startsWith('[FAIL]') && line.includes('not exercised: the transfer never held the general slot between the promotion and the delivery')).length, 4, none.join('\n'));

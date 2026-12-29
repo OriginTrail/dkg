@@ -131,7 +131,7 @@ async function write(author: Author, asset: Asset): Promise<Asset> {
 export const draft = (author: Author, place: Pick<Asset, 'contextGraphId' | 'subGraphName'>, label: string): Promise<Asset> =>
   write(author, { ...place, name: `busy-core-${label}-${RUN}`, subject: `urn:test:busy-core:${RUN}:${label}`, value: `${label} ${RUN}` });
 
-/** The same asset, still unpublished and so under the same version, with another value: a node that holds the first one refuses it. */
+/** The same asset, still unpublished and so under the same version, with another value. */
 export async function redraft(author: Author, asset: Asset, value: string): Promise<Asset> {
   await post(author, assetRoute(asset, 'wm/pull-from'), { ...placeOf(asset), layer: 'swm', onConflict: 'replace' }, `opens ${asset.name} again`);
   // Drops the copied statement, so the new draft holds the new one only.
@@ -214,16 +214,22 @@ function timerStarts(core: number): number[] {
   });
 }
 
-/** Whether the Core has asked its connected peers for the graph's catalog, and isn't asking them now. */
+/**
+ * Whether the Core has asked its connected peers for the graph's catalog, and isn't asking them now. A round in which a
+ * peer failed, or promised a list that the Core couldn't take yet, is left incomplete: in a public graph the next one
+ * comes with the look at all graphs every 15 minutes, or when the graph changes. So that Core is done, too.
+ */
 async function hasAskedPeers(core: DevnetNode, graph: string): Promise<{ done: boolean; state: string }> {
   const { status, json } = await getJson(core, '/api/status');
   const row = (json?.rfc64Catalog?.contextGraphs as any[] | undefined)?.find(({ contextGraphId }) => contextGraphId === graph);
   if (status !== 200 || row === undefined) return { done: false, state: `node${core.num} doesn't name the graph (HTTP ${status})` };
-  // The number of peers without an answer is empty until the Core has asked for the first time.
+  // The number of peers without an answer is empty until the Core has begun to ask.
   const unanswered = row.providerHealth?.unresolvedReplayPeers;
+  const leftIncomplete = (row.phase === 'blocked' && row.stableReason === 'catalog-replay-incomplete')
+    || (row.phase === 'unknown-freshness' && row.stableReason === 'catalog-replay-unverified');
   return {
-    done: row.authorityState === 'accepted' && row.phase === 'complete' && typeof unanswered === 'number',
-    state: `node${core.num} ${row.authorityState}, ${row.phase}, ${unanswered ?? 'nobody asked yet'}`,
+    done: row.authorityState === 'accepted' && (row.phase === 'complete' || leftIncomplete) && typeof unanswered === 'number',
+    state: `node${core.num} ${row.authorityState}, ${row.phase}${row.stableReason ? ` (${row.stableReason})` : ''}, ${unanswered ?? 'nobody asked yet'}`,
   };
 }
 

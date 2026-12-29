@@ -32,7 +32,7 @@
 // missed the delivery (the delivery contended with it), or held it throughout
 // the delivery's window; the watch of each promotion starts before its publish
 // request, so that a fast delivery is dated too. One that arrives while the
-// transfer has left the slot counts as well once another one met it there.
+// transfer has left the slot counts as well once a promotion met it there.
 // Either receipt must fall within the transfer's life; one that does not, or
 // lacks that evidence, leaves the case not exercised. The transfer itself must
 // go on as well: the case watches it until edgeB has the whole large graph, by
@@ -60,8 +60,11 @@ const SHARE_ATTEMPTS = 6;
 // one brought, for up to 17 s with assets of 8000 triples.
 const TRANSFER_GAP_MS = 30_000;
 // How long the transfer may stand still while edgeB misses assets of the large
-// graph. Between two of its admissions lie a few seconds; a node that waits for
-// its next periodic sweep to go on stands still for up to a minute.
+// graph. Between two of its admissions lie up to 17 s; a node that waits for
+// its next periodic sweep to go on stands still for up to a minute. Before the
+// first one edgeB fetches the graph's shared memory from each of its peers in
+// the same slot, up to 34 s in all. That is no standstill: it counts from the
+// last time the slot was given to such work.
 const STANDSTILL_MS = 30_000;
 // How long the case waits for the whole large graph once the reports are judged.
 const TRANSFER_MS = 120_000;
@@ -228,7 +231,7 @@ export async function busyEdge(ctx, main, large, promotions) {
       // that the transfer ended: share again as soon as another admission holds
       // the slot, for it lasts a few seconds only, and stop only when none does
       // within the gap allowed.
-      if (!(await transferResumes())) break;
+      if (attempt === SHARE_ATTEMPTS || !(await transferResumes())) break;
     }
     const { promoted, pairs: promotionPairs } = await promoting;
     const until = Date.now();
