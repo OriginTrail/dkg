@@ -249,7 +249,7 @@ describe('JoinProjectModal public subscription interaction', () => {
     });
 
     it.each([
-      ['an approval that the node holds already', { status: 'approved', alreadyMember: true, joinState: 'approved-metadata-pending' }],
+      ['an approval that the node holds already', { status: 'approved', delivered: 0, alreadyMember: true, joinState: 'approved-metadata-pending' }],
       ['an approval at once', { status: 'approved', autoApproved: true }],
     ])('keeps it through %s, also once the workspace can be wired', async (_which, result) => {
       const { container } = await requestAccess({ ...result, warning }, false);
