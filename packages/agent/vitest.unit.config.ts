@@ -731,6 +731,7 @@ export default defineConfig({
       // #3296 — a newer stored head proves an asset held only with its content.
       "test/swm-same-version-share.test.ts",
       "test/share-digest-language.test.ts",
+      "test/share-arrives-once.test.ts",
       "test/share-text-forms.test.ts",
       "test/share-text-round-trip.test.ts",
       "test/share-the-store-refuses.test.ts",
