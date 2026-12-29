@@ -420,18 +420,19 @@ export async function settleEarlierPublish(
 export async function settleBeforeDirectUpdate(
   agent: DKGAgent, request: DirectUpdateRequest, arrivedAtMs: number,
 ): Promise<{ readonly done?: OnChainPublishResult; readonly recordStaged?: () => Promise<OnChainPublishResult> }> {
-  const settleEarlier = () =>
-    settleEarlierPublish(agent, request.kaUal, request.assertionVersion, ethers.getBytes(request.sealMerkleRoot), request);
+  const settleEarlier = () => settleEarlierPublish(agent, request.kaUal, request.assertionVersion, ethers.getBytes(request.sealMerkleRoot), request);
   try {
     const done = await settleEarlier();
     const last = runtimeOf(agent).lastDirect.get(request.kaUal);
     // The node holds the version of the last update by now, so its repeat looks like the next version. It is one if it
-    // came while that update still ran, or if that one was recorded late. A late one not beside another open
-    // transaction: that one can still replace what it brought.
+    // came while that update still ran, or if that one was recorded late. A late one not beside another transaction that
+    // can still replace what it brought: one that is over, and only waits to be forgotten, cannot.
     const isRepeat = last && BigInt(last.request.assertionVersion) + 1n === BigInt(request.assertionVersion)
       && bareRoot(last.request.sealMerkleRoot) === bareRoot(request.sealMerkleRoot) && isSameCall(request, last.request)
       && (last.late ? Date.now() - last.atMs < ANSWER_REPEAT_MS : arrivedAtMs < last.atMs);
-    return { done: done ?? (isRepeat && !(last.late && await hasUnconfirmedPublish(agent.store, request.kaUal)) ? last.publish : undefined) };
+    const canBeReplaced = async () => (await readRecords(agent.store, request.kaUal))
+      .some((record) => (runtimeOf(agent).released.get(openKeyOf(record)) ?? 'retry') === 'retry');
+    return { done: done ?? (isRepeat && !(last.late && await canBeReplaced()) ? last.publish : undefined) };
   } catch (error) {
     if (!(error as Partial<ConfirmedOnlyError>).confirmedOnly) throw error;
     return {

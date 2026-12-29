@@ -6,7 +6,7 @@ import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AssertionFinalizeResult } from '../src/assertion-finalize-types.js';
 import type { DKGAgent } from '../src/dkg-agent.js';
-import { isPublishOpen, runQueuedPublish } from '../src/late-publish-record.js';
+import { isPublishOpen, runQueuedPublish, settleUnconfirmedPublishes } from '../src/late-publish-record.js';
 import { NamedKaRecoveryPendingLog } from '../src/named-ka-recovery-pending-log.js';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
@@ -1046,6 +1046,57 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
       await expect(node.second.send()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(2) });
       later(16 * MINUTE);
       await expect(node.second.send()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(3) });
+    });
+
+    describe('beside an update with other content that was sent as the same version', () => {
+      /** The one with the content "direct" is mined, and recorded by its repeat; the other one is still open. */
+      async function recordedBesideOther() {
+        const node = await timedOutDirectUpdate();
+        chain.answers.set(hashOf(1), { status: 'pending-mempool' });
+        later(16 * MINUTE);
+        const other = await directUpdate(node, node.second.reservedKaId, 'other', secretOf('other'));
+        await expect(other.send()).rejects.toMatchObject({ txHash: hashOf(2) });
+        chain.answers.set(hashOf(2), { status: 'pending-mempool' });
+        chain.mine(node.second);
+        await expect(node.second.send()).resolves.toMatchObject({ onChainResult: { txHash: hashOf(1) } });
+        expect(await published(node)).toEqual(holds('2', 'direct'));
+        expect(await records()).toHaveLength(1);
+        return node;
+      }
+
+      it('is sent again by a repeat while that one can still replace it', async () => {
+        const node = await recordedBesideOther();
+        await expect(node.second.send()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(3) });
+      });
+
+      it.each(['waits', 'could not be done'])('gives its result to a repeat once that one has failed, also when what is left to do for it %s', async (left) => {
+        const node = await recordedBesideOther();
+        chain.answers.set(hashOf(2), { status: 'reverted' });
+        const record = node.agent.recordVersionConfirmed.bind(node.agent);
+        const { promise: mayGoOn, resolve: goOn } = Promise.withResolvers<void>();
+        const look = vi.spyOn(node.agent, 'recordVersionConfirmed').mockImplementationOnce(async (version) => {
+          if (left !== 'waits') return false;
+          await mayGoOn;
+          return record(version);
+        });
+        await settleUnconfirmedPublishes(node.agent);
+        expect(look).toHaveBeenCalledOnce();
+        if (left !== 'waits') await node.agent['workLifetime'].drain();
+        expect(await records()).toHaveLength(1);
+        await expect(node.second.send()).resolves.toMatchObject({ status: 'confirmed', onChainResult: { txHash: hashOf(1) } });
+        expect(chain.sent).toHaveLength(2);
+
+        // Other content is sent, and what is forgotten then is not its record.
+        const next = await directUpdate(node, node.second.reservedKaId, 'next', secretOf('next'));
+        await expect(next.send()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(3) });
+        goOn();
+        await timerTurn(node.agent);
+        expect(await records()).toEqual([{ tx: expect.stringContaining(hashOf(3)) }]);
+        chain.mine(next, { hash: hashOf(3), version: 3n });
+        await timerTurn(node.agent);
+        expect(await published(node)).toEqual(holds('3', 'next'));
+        expect(await records()).toEqual([]);
+      });
     });
 
     it('keeps the access settings that the call named, as an update that is confirmed in time', async () => {
