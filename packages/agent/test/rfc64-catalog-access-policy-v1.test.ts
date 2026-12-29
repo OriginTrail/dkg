@@ -789,6 +789,46 @@ describe('RFC-64 D26 catalog access authorization', () => {
       });
     });
 
+    it.each([
+      ['no agent of the node', null],
+      ['one that is not on the accepted list', OUTSIDER],
+    ])('asks again once a later answer has named %s', async (_name, named) => {
+      const { state, allowed } = node();
+      await withCatalogExchange(async () => {
+        expect(await allowed('fetch-outbound')).toBe(true);
+        state.chain = named;
+        expect(await allowed('announce-inbound')).toBe(false);
+        expect(await allowed('fetch-outbound')).toBe(false);
+        expect(state.reads).toBe(3);
+        state.chain = LOCAL;
+        for (let transfer = 0; transfer < 3; transfer += 1) expect(await allowed('fetch-outbound')).toBe(true);
+        expect(state.reads).toBe(4);
+      });
+    });
+
+    it.each([
+      ['a yes', LOCAL, null],
+      ['a no', null, LOCAL],
+    ])('goes by the later one of two questions when %s to the earlier one comes in last', async (_name, earlier, later) => {
+      const { state, allowed } = node();
+      await withCatalogExchange(async () => {
+        let answer!: () => void;
+        state.chainAnswers = new Promise<void>((resolve) => { answer = resolve; });
+        const first = allowed('fetch-outbound');
+        await vi.waitFor(() => expect(state.reads).toBe(1));
+        state.nowMs += 1;
+        state.chainAnswers = Promise.resolve();
+        state.chain = later;
+        expect(await allowed('fetch-inbound')).toBe(later !== null);
+        state.chain = earlier;
+        answer();
+        expect(await first).toBe(earlier !== null);
+        state.chain = LOCAL;
+        expect(await allowed('fetch-outbound')).toBe(true);
+        expect(state.reads).toBe(later === null ? 3 : 2);
+      });
+    });
+
     it('keeps no answer for what goes on after its end, nor for another exchange', async () => {
       const { state, allowed } = node();
       const twoTransfers = async () => {

@@ -201,13 +201,13 @@ describe('a private graph\'s member list', () => {
     expect(await askPeers()).toEqual([]);
     // It is let in with the first question after that.
     chain.members = MEMBERS;
-    const startedAt = performance.now();
+    // An answer counts for five seconds. They don't pass here, however slow the machine is.
+    vi.spyOn(performance, 'now').mockReturnValue(performance.now());
     expect(await askPeers()).toEqual(LISTS);
     // Two peers are asked for their lists at the same time, the others go by the same answer. Then
     // for each list: when the member's node hears of it, when it asks for the newest version, and
-    // when it fetches the list. An answer counts for five seconds, so a slow machine asks again.
-    const spans = 1 + Math.floor((performance.now() - startedAt) / 5_000);
-    expect(takeCount('member').asked).toBeLessThanOrEqual((2 + 3 * announcements.length) * spans);
+    // when it fetches the list.
+    expect(takeCount('member').asked).toBeLessThanOrEqual(2 + 3 * announcements.length);
   }, 90_000);
 
   it('is read once for all the lists that a peer has asked for, and for all the peers of one list', async () => {
