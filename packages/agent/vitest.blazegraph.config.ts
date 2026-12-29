@@ -12,6 +12,8 @@ export default defineConfig({
       'test/storage-ack-retention-target.test.ts',
       'test/share-beside-open-publish.test.ts',
       'test/clear-beside-open-publish.test.ts',
+      'test/member-proven-shares.test.ts',
+      'test/member-shares-in-parts.test.ts',
     ],
     env: { DKG_REQUIRE_BLAZEGRAPH: '1' },
     testTimeout: 30_000,

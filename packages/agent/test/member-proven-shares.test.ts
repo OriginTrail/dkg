@@ -2,15 +2,16 @@
 
 /** What a node takes from the records of a member's node: the shares that their authors state, and of these the ones it lacks. */
 import { ethers } from 'ethers';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DKGEvent, GOSSIP_ENVELOPE_VERSION, GOSSIP_TYPE_WORKSPACE_PUBLISH, GRAPH_KA_CONTENT_SCOPE_VERSION, TypedEventBus, computeGossipSigningPayload,
   contextGraphDataUri, contextGraphMetaUri, contextGraphSharedMemoryMetaUri, createOperationContext, encodeGossipEnvelope, encodeWorkspacePublishRequest,
 } from '@origintrail-official/dkg-core';
 import { SharedMemoryHandler, compactShareStatement, shareStatementText, workspacePublicQuadsDigest, type ShareStatementTerms } from '@origintrail-official/dkg-publisher';
-import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import type { Quad } from '@origintrail-official/dkg-storage';
 import { MAX_FAILED_CONTENTS, MAX_FAILED_STATEMENTS, takeMemberProvenShares, type MemberProvenSharesInput } from '../src/sync/requester/member-proven-shares.js';
 import { composeSyncWorkAdmission } from '../src/sync/work-admission.js';
+import { openLaneStore } from './_helpers/lane-store.js';
 import { MemoryWorkspaceSnapshotStore } from './_helpers/memory-workspace-snapshot-store.js';
 
 const OWNER = new ethers.Wallet(`0x${'11'.repeat(32)}`);
@@ -61,8 +62,12 @@ async function messageOf(share: Share): Promise<{ bytes: Uint8Array; peer: strin
   };
 }
 
-function startNode(members = MEMBERS) {
-  const store = new OxigraphStore();
+const opened: (() => Promise<unknown>)[] = [];
+afterEach(async () => { await Promise.all(opened.splice(0).map((close) => close())); });
+
+async function startNode(members = MEMBERS) {
+  const { store, close } = await openLaneStore();
+  opened.push(close);
   const snapshots = new MemoryWorkspaceSnapshotStore();
   const events = new TypedEventBus();
   const changed = vi.fn();
@@ -95,7 +100,7 @@ function startNode(members = MEMBERS) {
 
 /** Ask `member` for its shares, over a wire that `answers` can change. */
 async function askMember(
-  here: ReturnType<typeof startNode>, member: ReturnType<typeof startNode>, input: Partial<MemberProvenSharesInput> = {},
+  here: Awaited<ReturnType<typeof startNode>>, member: Awaited<ReturnType<typeof startNode>>, input: Partial<MemberProvenSharesInput> = {},
   answers: { records?: (rows: Quad[]) => Quad[]; content?: (rows: Quad[]) => Quad[]; completed?: boolean } = {},
 ) {
   const asked: string[] = [];
@@ -123,7 +128,7 @@ async function askMember(
 
 describe('the shares that a member keeps', () => {
   it('are taken with their record as a live share brings them, each asked for once', async () => {
-    const [member, here, live] = [startNode(), startNode(), startNode()];
+    const [member, here, live] = [await startNode(), await startNode(), await startNode()];
     const shares: Share[] = [
       { text: 'one', number: 1 }, { text: 'two', number: 2, triples: 3 }, { text: 'three', number: 3, author: SECOND, subGraphName: 'reports' },
       { text: 'four', number: 4, terms: { privateMerkleRoot: `0x${ROOT}`, privateTripleCount: 2, accessPolicy: 'allowList', allowedPeers: ['peer-b', 'peer-a'] } },
@@ -138,29 +143,38 @@ describe('the shares that a member keeps', () => {
     const heard = (node: typeof here) => node.changed.mock.calls.map(([event]) => JSON.stringify(event)).sort();
     expect(heard(here)).toEqual(heard(live));
     // Another node gets them from this one in turn, and this one asks for nothing twice.
-    const next = startNode();
+    const next = await startNode();
     expect(await askMember(next, here)).toMatchObject({ takenShares: 4 });
     expect(await askMember(here, member)).toMatchObject({ takenShares: 0, withoutProof: 0, completed: true, contents: 0 });
   });
 
   it('count for the author when another agent of its node signed the envelope', async () => {
-    const [member, here] = [startNode(), startNode()];
+    const [member, here] = [await startNode(), await startNode()];
     await member.take({ text: 'one', signer: SECOND });
     expect(await askMember(here, member)).toMatchObject({ takenShares: 1 });
     expect((await here.records()).filter((row) => row.predicate === 'http://www.w3.org/ns/prov#wasAttributedTo').map((row) => row.object))
       .toEqual([`did:dkg:agent:${AUTHOR.address.toLowerCase()}`]);
   });
 
+  it.each([['none', []], ['seal', []], ['signed', ['"signed"']]])('leave of the note "%s" what still holds when the author sends the share itself', async (proof, left) => {
+    const member = await startNode();
+    await member.take({ text: 'one' });
+    const predicate = 'http://dkg.io/ontology/authorProof';
+    await member.store.insert([{ subject: `urn:dkg:share:${CG}:op-one`, predicate, object: `"${proof}"`, graph: contextGraphSharedMemoryMetaUri(CG) }]);
+    await member.take({ text: 'one' });
+    expect((await member.records()).filter((row) => row.predicate === predicate).map(({ object }) => object)).toEqual(left);
+  });
+
   it('are left out without a statement, or with one over other terms, and the number of them is told', async () => {
-    const [member, here] = [startNode(), startNode()];
+    const [member, here] = [await startNode(), await startNode()];
     await member.take(
       { text: 'one', number: 1, stated: false }, { text: 'two', number: 2, stated: { timestampMs: NOW } }, { text: 'three', number: 3 },
       { text: 'four', number: 4, stated: { accessPolicy: 'ownerOnly' } }, { text: 'five', number: 5, stated: { publisherPeerId: 'another-peer' } },
     );
     expect(await askMember(here, member)).toMatchObject({ takenShares: 1, withoutProof: 4, completed: true, contents: 1 });
     expect(await here.shown()).toEqual(['three']);
-    expect(await askMember(startNode(), member, { deploymentId: undefined })).toMatchObject({ takenShares: 0, withoutProof: 5, contents: 0 });
-    expect(await askMember(startNode(), member, { deploymentId: `${DEPLOYMENT}4` })).toMatchObject({ takenShares: 0, withoutProof: 5, contents: 0 });
+    expect(await askMember(await startNode(), member, { deploymentId: undefined })).toMatchObject({ takenShares: 0, withoutProof: 5, contents: 0 });
+    expect(await askMember(await startNode(), member, { deploymentId: `${DEPLOYMENT}4` })).toMatchObject({ takenShares: 0, withoutProof: 5, contents: 0 });
   });
 
   it.each<[string, (row: Quad) => Quad | undefined]>([
@@ -172,7 +186,7 @@ describe('the shares that a member keeps', () => {
     ['the private root', (row) => (row.predicate.endsWith('privateMerkleRoot') ? { ...row, object: `"0x${'34'.repeat(32)}"` } : row)],
     ['the sub-graph', (row) => ({ ...row, graph: contextGraphSharedMemoryMetaUri(CG, 'reports') })],
   ])('are left out when the member changed %s in the record', async (_what, change) => {
-    const [member, here] = [startNode(), startNode()];
+    const [member, here] = [await startNode(), await startNode()];
     await member.take({ text: 'one', terms: { privateMerkleRoot: `0x${ROOT}`, privateTripleCount: 1 } });
     const records = (rows: Quad[]) => rows.flatMap((row) => change(row) ?? []);
     expect(await askMember(here, member, {}, { records })).toMatchObject({ takenShares: 0, withoutProof: 1, contents: 0 });
@@ -180,7 +194,7 @@ describe('the shares that a member keeps', () => {
   });
 
   it('are left out when their author is not on this node\'s list, or their time here is over', async () => {
-    const [member, here] = [startNode(), startNode()];
+    const [member, here] = [await startNode(), await startNode()];
     await member.take({ text: 'one', number: 1 }, { text: 'two', number: 2, author: SECOND }, { text: 'three', number: 3, at: NOW - 31 * DAY });
     expect(await askMember(here, member, { members: async () => [OWNER.address, AUTHOR.address.toLowerCase()] }))
       .toMatchObject({ takenShares: 1, withoutProof: 0, completed: true, contents: 1 });
@@ -190,7 +204,7 @@ describe('the shares that a member keeps', () => {
   });
 
   it('give way to a later share, to a later version and to what is published here', async () => {
-    const [member, here] = [startNode(), startNode()];
+    const [member, here] = [await startNode(), await startNode()];
     await member.take({ text: 'one', number: 1 }, { text: 'two', number: 2 }, { text: 'three', number: 3 }, { text: 'four', number: 4 }, { text: 'five', number: 5, version: '2' });
     await here.take({ text: 'later', number: 1, at: NOW }, { text: 'newer', number: 2, version: '2', at: NOW }, { text: 'earlier', number: 3, at: NOW - 2 * DAY });
     const published = ({ number, version }: { number: number; version: number }) => [
@@ -203,7 +217,7 @@ describe('the shares that a member keeps', () => {
   });
 
   it('of the graph\'s own scope are left out where a catalog brings that', async () => {
-    const [member, here] = [startNode(), startNode()];
+    const [member, here] = [await startNode(), await startNode()];
     await member.take({ text: 'one', number: 1 }, { text: 'two', number: 2, subGraphName: 'reports' });
     expect(await askMember(here, member, { includeRootScope: false })).toMatchObject({ takenShares: 1, contents: 1 });
     expect(await here.shown()).toEqual(['two']);
@@ -212,7 +226,7 @@ describe('the shares that a member keeps', () => {
 
 describe('a peer that gives something else', () => {
   it('is asked for no more after a few contents that don\'t fit', async () => {
-    const [member, here] = [startNode(), startNode()];
+    const [member, here] = [await startNode(), await startNode()];
     await member.take(...Array.from({ length: MAX_FAILED_CONTENTS + 3 }, (_, index): Share => ({ text: `text-${index}`, number: index + 1 })));
     for (const content of [
       (rows: Quad[]) => rows.map((row) => ({ ...row, object: '"other"' })), () => [], (rows: Quad[]) => [...rows, { ...rows[0]!, object: '"more"' }],
@@ -225,7 +239,7 @@ describe('a peer that gives something else', () => {
   });
 
   it('costs no signature check for records that no statement can fit, and takes nothing from them', async () => {
-    const [member, here] = [startNode(), startNode()];
+    const [member, here] = [await startNode(), await startNode()];
     await member.take({ text: 'one' });
     const other = (await member.records()).map((row) => ({ ...row, subject: row.subject.replace('op-one', 'op-other') }));
     for (const records of [
@@ -238,7 +252,7 @@ describe('a peer that gives something else', () => {
   });
 
   it('gets this node\'s own answer on whether more is to come when the time runs out', async () => {
-    const [member, here] = [startNode(), startNode()];
+    const [member, here] = [await startNode(), await startNode()];
     await member.take({ text: 'one' });
     const over = { admit: () => composeSyncWorkAdmission({ deadline: 0 }) };
     expect(await askMember(here, member, over)).toMatchObject({ takenShares: 0, completed: false, contents: 0 });
@@ -246,7 +260,7 @@ describe('a peer that gives something else', () => {
   });
 
   it('never holds this node up for long, however many statements don\'t hold', async () => {
-    const [member, here] = [startNode(), startNode()];
+    const [member, here] = [await startNode(), await startNode()];
     await member.take({ text: 'one' });
     const rows = await member.records();
     /** Records whose statements hold for another share, and then the one that they are copies of. */

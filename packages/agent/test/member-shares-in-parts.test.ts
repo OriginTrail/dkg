@@ -11,7 +11,7 @@ import {
   SharedMemoryHandler, compactShareStatement, parseWorkspacePublicSnapshotNQuads, shareStatementText, workspacePublicQuadsDigest,
   type ShareStatementTerms,
 } from '@origintrail-official/dkg-publisher';
-import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import type { Quad } from '@origintrail-official/dkg-storage';
 import { ProvenShareMethods } from '../src/dkg-agent-proven-shares.js';
 import { DURABLE_DATA_SYNC_SESSION_TTL_MS } from '../src/sync/durable-session.js';
 import { MemorySyncCheckpointStore } from '../src/sync/checkpoint/state.js';
@@ -20,6 +20,7 @@ import { fetchSyncPages } from '../src/sync/requester/page-fetch.js';
 import { MAX_FAILED_CONTENTS, MEMBER_RECORD_MAX_ROWS, takeMemberProvenShares, type MemberProvenSharesInput } from '../src/sync/requester/member-proven-shares.js';
 import { composeSyncWorkAdmission } from '../src/sync/work-admission.js';
 import { parseAndFilterNQuads } from '../src/sync-verify-worker-impl.js';
+import { openLaneStore } from './_helpers/lane-store.js';
 import { MemoryWorkspaceSnapshotStore } from './_helpers/memory-workspace-snapshot-store.js';
 import { registerTestSyncHandler } from './_helpers/sync-responder.js';
 
@@ -34,8 +35,12 @@ const SHARES = 12;
 
 const nameOf = (number: number) => `share-${String(number).padStart(2, '0')}`;
 
-function startNode() {
-  const store = new OxigraphStore();
+const opened: (() => Promise<unknown>)[] = [];
+afterEach(async () => { await Promise.all(opened.splice(0).map((close) => close())); });
+
+async function startNode() {
+  const { store, close } = await openLaneStore();
+  opened.push(close);
   const snapshots = new MemoryWorkspaceSnapshotStore();
   const handler = new SharedMemoryHandler(store, new TypedEventBus(), {
     publicSnapshotStore: snapshots, deploymentId: () => DEPLOYMENT, publicAccessPolicyOracle: async () => true, localAgentAddresses: () => MEMBERS,
@@ -53,7 +58,7 @@ function startNode() {
       .map((row) => row['name']!.replace(/"/g, '')).sort(),
   };
 }
-type Node = ReturnType<typeof startNode>;
+type Node = Awaited<ReturnType<typeof startNode>>;
 
 /** Stores one more share at a member's node. */
 async function giveShare(member: Node, number: number, named = nameOf): Promise<void> {
@@ -79,7 +84,7 @@ async function giveShare(member: Node, number: number, named = nameOf): Promise<
 
 /** A member's node with shares whose records are listed in the order of their numbers. */
 async function memberWith(count: number, named = nameOf): Promise<Node> {
-  const member = startNode();
+  const member = await startNode();
   for (let number = 1; number <= count; number += 1) await giveShare(member, number, named);
   return member;
 }
@@ -142,7 +147,7 @@ describe('a member\'s records that are read in parts', () => {
   afterEach(() => { vi.useRealTimers(); });
 
   it('bring every share, with never more than one part of the rows at a time', async () => {
-    const [member, here] = [await memberWith(SHARES), startNode()];
+    const [member, here] = [await memberWith(SHARES), await startNode()];
     const rows = (await member.records()).length;
     const wire = wireTo(member, 50);
     expect(await ask(here, wire)).toMatchObject({ takenShares: SHARES, withoutProof: 0, notLookedAt: 0, completed: true, fetchedMetaTriples: rows });
@@ -158,7 +163,7 @@ describe('a member\'s records that are read in parts', () => {
   });
 
   it.each([3, 7, 11])('bring a share whose record is cut between parts of %i rows', async (pageRows) => {
-    const [member, here] = [await memberWith(3), startNode()];
+    const [member, here] = [await memberWith(3), await startNode()];
     const wire = wireTo(member, pageRows);
     expect(await ask(here, wire)).toMatchObject({ takenShares: 3, withoutProof: 0, notLookedAt: 0, completed: true });
     // Each part is shorter than a record.
@@ -168,7 +173,7 @@ describe('a member\'s records that are read in parts', () => {
   });
 
   it('bring a share whose head is in the first part and whose record is in the last', async () => {
-    const [member, here] = [await memberWith(SHARES), startNode()];
+    const [member, here] = [await memberWith(SHARES), await startNode()];
     const wire = wireTo(member, 20);
     expect(await ask(here, wire)).toMatchObject({ takenShares: SHARES, completed: true });
     const order = wire.asked.map(({ phase }) => phase);
@@ -179,7 +184,7 @@ describe('a member\'s records that are read in parts', () => {
   });
 
   it('leave what was taken when the member\'s session is lost, and tell how many were not looked at', async () => {
-    const [member, here] = [await memberWith(SHARES), startNode()];
+    const [member, here] = [await memberWith(SHARES), await startNode()];
     const wire = wireTo(member, 50);
     wire.before = async ({ phase }) => { if (phase === 'meta' && wire.contents() > 0) await wire.otherSession(); };
     const first = await ask(here, wire);
@@ -195,7 +200,7 @@ describe('a member\'s records that are read in parts', () => {
   });
 
   it('are read further by each call when the time doesn\'t suffice for all', async () => {
-    const [member, here] = [await memberWith(SHARES), startNode()];
+    const [member, here] = [await memberWith(SHARES), await startNode()];
     const wire = wireTo(member, 20);
     wire.before = async ({ phase }) => { if (phase === 'meta') vi.setSystemTime(Date.now() + 25_000); };
     let place: MemberProvenSharesInput['place'];
@@ -223,13 +228,13 @@ describe('a member\'s records that are read in parts', () => {
       const quads = Array.from({ length: MEMBER_RECORD_MAX_ROWS }, () => head);
       return { quads, bytesReceived: 0, resumedFromOffset: 0, nextOffset: quads.length, checkpointKey: 'k', completed: false, timedOut: false } as never;
     });
-    const result = await ask(startNode(), { fetch: fetched });
+    const result = await ask(await startNode(), { fetch: fetched });
     expect(result).toMatchObject({ takenShares: 0, completed: false, place: { offset: MEMBER_RECORD_MAX_ROWS } });
     expect(fetched).toHaveBeenCalledTimes(1);
   });
 
   it('are read from the first one again when the session is over by the time of the next call', async () => {
-    const [member, here] = [await memberWith(SHARES), startNode()];
+    const [member, here] = [await memberWith(SHARES), await startNode()];
     const wire = wireTo(member, 50);
     const late = { admit: (deadline: number) => composeSyncWorkAdmission({ deadline: wire.contents() > 3 ? 0 : deadline }) };
     const { place, takenShares, notLookedAt } = await ask(here, wire, late);
@@ -242,7 +247,7 @@ describe('a member\'s records that are read in parts', () => {
   });
 
   it('are read from the first one again when the member fails twice at one place', async () => {
-    const [member, here] = [await memberWith(SHARES), startNode()];
+    const [member, here] = [await memberWith(SHARES), await startNode()];
     const wire = wireTo(member, 50);
     let broken: string | undefined;
     wire.before = async ({ phase, session }) => {
@@ -259,7 +264,7 @@ describe('a member\'s records that are read in parts', () => {
   });
 
   it('go on after the contents that the member doesn\'t give', async () => {
-    const [member, here] = [await memberWith(SHARES), startNode()];
+    const [member, here] = [await memberWith(SHARES), await startNode()];
     const refs = all.slice(0, MAX_FAILED_CONTENTS).map((name, index) => workspacePublicQuadsDigest([
       { subject: `urn:report:${index + 1}`, predicate: 'http://schema.org/name', object: `"${name}"`, graph: '' }]));
     for (const ref of refs) expect(member.snapshots.snapshots.delete(ref)).toBe(true);
@@ -275,7 +280,7 @@ describe('a member\'s records that are read in parts', () => {
   });
 
   it('are gone on with by the node\'s next call for the same peer and graph', async () => {
-    const [member, here] = [await memberWith(SHARES), startNode()];
+    const [member, here] = [await memberWith(SHARES), await startNode()];
     const wire = wireTo(member, 5_000);
     let contents = 0;
     const node = {
@@ -318,7 +323,7 @@ describe('the contents of a member\'s shares', () => {
   const named = (number: number) => (number === 2 ? 'a much longer name' : nameOf(number));
 
   it('are refused above the bound of bytes, and the call goes on with the next share', async () => {
-    const [member, here] = [await memberWith(3, named), startNode()];
+    const [member, here] = [await memberWith(3, named), await startNode()];
     const contentHeapBytes = size(2, named(2)) - 1;
     expect(await ask(here, wireTo(member, 50), { contentHeapBytes })).toMatchObject({ takenShares: 2, notLookedAt: 0, completed: false, error: expect.stringContaining('heap-bytes') });
     expect(await here.shown()).toEqual([nameOf(1), nameOf(3)]);
@@ -334,7 +339,7 @@ describe('the contents of a member\'s shares', () => {
       if (args[4] === 'snapshot') bounds.push(args[7]?.maxAcceptedHeapBytesEstimate);
       return wire.fetch(...args);
     };
-    expect(await ask(startNode(), { fetch })).toMatchObject({ takenShares: 2, completed: true });
+    expect(await ask(await startNode(), { fetch })).toMatchObject({ takenShares: 2, completed: true });
     expect(bounds).toEqual([256 * 1024 * 1024, 256 * 1024 * 1024]);
   });
 });
@@ -350,7 +355,7 @@ describe('a call without a budget for further rounds', () => {
   });
 
   it('ends after two minutes with a slow member, and the next one goes on', async () => {
-    const [member, here] = [await memberWith(SHARES), startNode()];
+    const [member, here] = [await memberWith(SHARES), await startNode()];
     const wire = wireTo(member, 5_000);
     wire.before = async ({ phase }) => { if (phase === 'snapshot') vi.setSystemTime(Date.now() + 25_000); };
     const { take } = nodeBy(here, wire);
@@ -370,7 +375,7 @@ describe('a call without a budget for further rounds', () => {
   });
 
   it('comes to the other shares when the content of one takes all of its time', async () => {
-    const [member, here] = [await memberWith(SHARES), startNode()];
+    const [member, here] = [await memberWith(SHARES), await startNode()];
     const wire = wireTo(member, 5_000);
     let slow: string | undefined;
     wire.before = async ({ phase, ref }) => {
@@ -389,7 +394,7 @@ describe('a call without a budget for further rounds', () => {
   });
 
   it('comes to the member\'s new shares when the contents of two take all of its time each time', async () => {
-    const [member, here] = [await memberWith(5), startNode()];
+    const [member, here] = [await memberWith(5), await startNode()];
     const wire = wireTo(member, 5_000);
     const slow = new Set<string>();
     wire.before = async ({ phase, ref }) => {
@@ -426,7 +431,7 @@ describe('a failure of this node in the middle of a call', () => {
   };
 
   it.each(['getMemberRecoveryGate', 'membersWithThisNode'] as const)('leaves what was taken and the place when %s throws', async (name) => {
-    const [member, here] = [await memberWith(SHARES), startNode()];
+    const [member, here] = [await memberWith(SHARES), await startNode()];
     const wire = wireTo(member, 5_000);
     const { node, take } = nodeBy(here, wire);
     // A change of the graph's settings lets the list be asked for anew.
@@ -443,7 +448,7 @@ describe('a failure of this node in the middle of a call', () => {
   });
 
   it.each(['is an error', 'is nothing'])('leaves no part out when the answer about the members at its start %s', async (answer) => {
-    const [member, here] = [await memberWith(SHARES), startNode()];
+    const [member, here] = [await memberWith(SHARES), await startNode()];
     const [wire, onStopped] = [wireTo(member, 50), vi.fn()];
     const members = once(() => wire.contents() > 0, async (): Promise<string[] | undefined> => MEMBERS);
     const atStart = () => (answer === 'is an error' ? members() : members().catch(() => undefined));
@@ -458,7 +463,7 @@ describe('a failure of this node in the middle of a call', () => {
   });
 
   it('leaves what was taken and the place when the look-up for the next shares throws', async () => {
-    const [member, here] = [await memberWith(SHARES), startNode()];
+    const [member, here] = [await memberWith(SHARES), await startNode()];
     const wire = wireTo(member, 50);
     const store = { query: once(() => wire.contents() > 0, here.store.query.bind(here.store)) } as never;
     const first = await ask(here, wire, { store });
@@ -471,7 +476,7 @@ describe('a failure of this node in the middle of a call', () => {
   });
 
   it('leaves what was taken and the place when the look-up for the shares that were put off throws', async () => {
-    const [member, here] = [await memberWith(SHARES), startNode()];
+    const [member, here] = [await memberWith(SHARES), await startNode()];
     const wire = wireTo(member, 5_000);
     const store = { query: once(() => wire.contents() === SHARES, here.store.query.bind(here.store)) } as never;
     const apply: MemberProvenSharesInput['apply'] = async (terms, statement, quads) => (terms.shareOperationId === nameOf(2)
