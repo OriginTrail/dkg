@@ -504,4 +504,35 @@ describe('a version that another node publishes while this node waits for its ow
       expect(await receipt()).toMatchObject({ bindings: [{ tx: `"${txHash}"` }] });
       await agent['workLifetime'].drain();
     });
+
+  it('is recorded without another sync when the recovery of its queue job has said that it is here, and then fails', async () => {
+    const { node, sealed, input } = await publishJob();
+    const { agent } = node;
+    const recover = () => agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish(input);
+    const looked = vi.spyOn(agent, 'recordPublishesElsewhere');
+    const during = vi.fn();
+    vi.spyOn(agent, '_writeQueuedKnowledgeAssetVmPublishReceipt')
+      // The first attempt confirms the version here, and only the next one says that it is confirmed.
+      .mockRejectedValueOnce(new Error('store is busy'))
+      .mockImplementationOnce(async () => {
+        await agent['workLifetime'].drain();
+        during({ looks: looked.mock.calls.length, state: (await node.history())!.state });
+        throw new Error('store is busy again');
+      });
+    await expect(recover()).rejects.toThrow('store is busy');
+    await agent['workLifetime'].drain();
+    expect(looked).not.toHaveBeenCalled();
+
+    await expect(recover()).rejects.toThrow('store is busy again');
+    expect(during.mock.calls).toEqual([[{ looks: 1, state: 'promoted' }]]);
+
+    await agent['workLifetime'].drain();
+    expect(looked).toHaveBeenCalledTimes(2);
+    expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: ethers.hexlify(sealed.merkleRoot).slice(2) });
+    expect(await receipt()).toMatchObject({ bindings: [] });
+
+    await recover();
+    await expectRecorded(node, sealed);
+    expect(await receipt()).toMatchObject({ bindings: [{ tx: `"${txHash}"` }] });
+  });
 });
