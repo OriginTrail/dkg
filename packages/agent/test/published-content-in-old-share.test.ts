@@ -629,16 +629,23 @@ describe('a published asset held only as an old share', () => {
     await expect(reconcile(target)).resolves.toBe('already-confirmed');
   });
 
-  it('skips a redundant old share when an unhinted named replica holds all of it', async () => {
+  it('never promotes either share on the strength of an inferred replica name', async () => {
     const name = 'requested';
+    const replica = contextGraphSubGraphUri(CG, name);
+    const namedVm = contextGraphLayerUri(CG, MemoryLayer.VerifiableMemory, AUTHOR, NUMBER, name);
     await listInOlderLayout();
     await store.insert([{ subject: UAL, predicate: DKG + 'subGraphName', object: '"requested"', graph: contextGraphMetaUri(CG) }]);
-    await insert(contextGraphSubGraphUri(CG, name), ROWS);
+    await insert(replica, ROWS);
+    await seedOldShare(ROWS, LOWER_CASE_SHARE);
     await seedOldShare(ROWS, contextGraphLayerUri(CG, MemoryLayer.SharedWorkingMemory, AUTHOR, NUMBER, name));
     const leafCount = vi.spyOn(chain, 'leafCount');
-    await expect(reconcile(handler())).resolves.toBe('already-confirmed');
+    const target = handler();
+    await expect(reconcile(target)).resolves.toBe('already-confirmed');
+    await store.dropGraph(replica);
+    await expect(reconcile(target)).resolves.toBe('no-swm');
     expect(leafCount).not.toHaveBeenCalled();
-    await expect(store.countQuads(contextGraphLayerUri(CG, MemoryLayer.VerifiableMemory, AUTHOR, NUMBER, name))).resolves.toBe(0);
+    await expect(store.countQuads(namedVm)).resolves.toBe(0);
+    await expect(store.countQuads(PUBLISHED)).resolves.toBe(0);
   });
 
   it('skips a redundant named share but verifies it once a replica row disappears', async () => {
