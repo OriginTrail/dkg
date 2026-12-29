@@ -209,14 +209,16 @@ function verifyPrivateMembers(rows: readonly Record<string, string>[], expected?
   }
   if (!members.size || !privateRoots.size) return false;
   if (!expected && anchors.size !== 1) return;
-  // A collapsed copy has no per-token association. Require enough
-  // commitments to explain every missing member and verify all public
-  // statements below. Never infer which commitment belongs to which root.
-  if (members.size - published.size > privateRoots.size) return false;
   if (members.size > 1 && (tokenLayout || paired.size)) {
+    // Distinct tokens can carry the same commitment. The publisher keeps
+    // their associations even though the collection counts that root once.
     for (const subject of members) {
       if (!published.has(subject) && !paired.has(subject)) return false;
     }
+  } else if (members.size - published.size > privateRoots.size) {
+    // Without token associations, one commitment cannot account for
+    // multiple absent subjects. Leave that ambiguity to verified recovery.
+    return false;
   }
   // Local classification has only the recorded anchor. Reconciliation
   // supplies the actual chain root and cannot settle on an older version.

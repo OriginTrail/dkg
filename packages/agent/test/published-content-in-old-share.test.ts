@@ -438,12 +438,38 @@ describe('a published asset held only as an old share', () => {
     await expect(reconcile(target)).resolves.toBe('no-swm');
   }, 30_000);
 
+  it('requires both token associations when two private members share one commitment', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const root = new Uint8Array(32).fill(12);
+    chain.root = computeFlatKCRootV10([], [root]);
+    const commitment = (subject: string) => ({
+      subject, predicate: DKG + 'privateMerkleRoot', object: `"${ethers.hexlify(root)}"`, graph,
+    });
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(chain.root)}"`, graph },
+      commitment(UAL),
+      ...ROWS.slice(0, 2).flatMap(({ subject: member }, i) => {
+        const subject = UAL + '/' + (i + 1);
+        return [
+          { subject, predicate: DKG + 'partOf', object: UAL, graph },
+          { subject, predicate: DKG + 'rootEntity', object: member, graph },
+          commitment(subject),
+        ];
+      }),
+    ]);
+    const target = handler();
+    await expectLegacyCopy(target);
+    await store.delete([commitment(UAL + '/2')]);
+    await expectMissing(target);
+  });
+
   it('rejects only the extra row of an otherwise verifiable private snapshot', async () => {
     const graph = contextGraphMetaUri(CG);
     const privateRoot = new Uint8Array(32).fill(11);
     const priv = `"${ethers.hexlify(privateRoot)}"`;
     const capacity = 2 * EXACT_GRAPH_EXPORT_MAX_ROWS;
-    const rows = Array.from({ length: capacity - 3 }, (_, i) =>
+    const rows = Array.from({ length: capacity - 4 }, (_, i) =>
       ({ ...ROWS[0]!, object: `"v${i}"` }));
     chain.root = computeFlatKCRootV10(rows, [privateRoot]);
     const paired = ROWS[1]!.subject;
@@ -455,7 +481,7 @@ describe('a published asset held only as an old share', () => {
     ]);
     const bindings: Record<string, string>[] = [
       ...rows.map(q => ({ root: q.subject, p: q.predicate, o: q.object })),
-      { root: paired }, { paired, priv }, { stored },
+      { root: paired }, { paired, priv }, { stored }, { tokenLayout: "1" },
     ];
     const query = store.query.bind(store);
     let responseTooLarge = false;
