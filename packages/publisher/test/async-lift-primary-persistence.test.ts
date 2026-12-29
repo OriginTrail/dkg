@@ -210,7 +210,7 @@ describe('async-lift primary request/job persistence', () => {
       expect(await subjectRows(inner, DEFAULT_CONTROL_GRAPH_URI, requestSubject(jobId))).toEqual(expectedRequest);
       expect(await subjectRows(inner, DEFAULT_CONTROL_GRAPH_URI, jobSubject(siblingId))).toEqual(siblingBefore);
       expect(await graphRows(inner, unrelated.graph)).toEqual(otherBefore);
-      expect(await publisher.getStatus(jobId)).toMatchObject({ status: 'validated', validation: KA_VM_VALIDATION });
+      expect(await publisher.getStatus(jobId)).toEqual(expect.objectContaining({ status: 'validated', validation: KA_VM_VALIDATION }));
       expect((await publisher.lookupKnowledgeAssetVmPublishJobByIntent({ contextGraphId: 'music-social', name: 'albums' })).kind).toBe('active');
     },
   );

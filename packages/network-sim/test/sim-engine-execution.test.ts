@@ -312,7 +312,8 @@ describe('executor rejection recovery', () => {
     await start('publish', { kasPerPublish: 2 ** 32, opCount: 2 });
     const failed = await finish(); expect(failed).toHaveLength(2);
     expect(failed.every(event => !event.success && event.detail === 'Unexpected executor error')).toBe(true);
-    expect(events.at(-1)).toMatchObject({ type: 'done', completed: 2, errors: 2, byOp: { publish: expect.objectContaining({ ok: 0, fail: 2, allMs: 0, totalMs: 0, phaseTotals: {}, phaseCounts: {} }) } });
+    expect(events.at(-1)).toMatchObject({ type: 'done', completed: 2, errors: 2 });
+    expect(events.at(-1)?.byOp.publish).toEqual(expect.objectContaining({ ok: 0, fail: 2, allMs: 0, totalMs: 0, phaseTotals: {}, phaseCounts: {} }));
     expect((await request('/sim/status')).body.running).toBe(false);
   });
 });
