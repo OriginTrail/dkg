@@ -40,6 +40,7 @@ import { GraphManager, type Quad, type TripleStore } from '@origintrail-official
 import { ethers } from 'ethers';
 import type { GraphScopedSwmRecoveryDescriptor } from '../graph-scoped-swm-recovery.js';
 import { normalizeHex32 } from './finalized-swm-twin-literals.js';
+import { takesOverDigestOf } from './swm-earlier-digest.js';
 import { contextGraphIdOf } from './swm-stored-head-read.js';
 import type { SharedMemorySnapshotMaterializer, StoredWorkspaceHeadState } from './swm-snapshot-materializer.js';
 
@@ -185,13 +186,26 @@ export async function resolveStoredHead(
  * the content that head commits to: the same quad count and public-quads
  * digest. The descriptor's own commitment cannot vouch for another version's
  * bytes, and an unparseable or ambiguous head does not resolve at all.
+ *
+ * A head can name the descriptor's rows by the digest that this node wrote for
+ * them under another system language. It is compared under the descriptor's
+ * digest then, and the same content is not newer: the caller goes on to look at
+ * the asset, which takes over the digest and keeps the operation.
  */
 export async function newerStoredHeadIsMaterialized(
   store: TripleStore,
   contextGraphId: string,
   descriptor: GraphScopedSwmRecoveryDescriptor,
 ): Promise<boolean> {
-  const head = await resolveStoredHead(store, contextGraphId, descriptor);
+  let head = await resolveStoredHead(store, contextGraphId, descriptor);
+  if (head !== undefined && takesOverDigestOf(descriptor) && head.assertionVersion === descriptor.assertionVersion
+    && head.publicQuadsDigest !== descriptor.publicQuadsDigest) {
+    const held = await readContent(store, head.assertionGraph, head);
+    if (held !== null && workspacePublicQuadsDigest(held) === descriptor.publicQuadsDigest) {
+      head = { ...head, publicQuadsDigest: descriptor.publicQuadsDigest };
+      if (contentOf(head) === contentOf(descriptor)) return false;
+    }
+  }
   if (head === undefined || !headIsNewer(head, descriptor)) return false;
   // For the same content, a copy that this node could not serve is replaced by the one that the peer serves.
   if (head.assertionVersion === descriptor.assertionVersion && contentOf(head) === contentOf(descriptor)) {

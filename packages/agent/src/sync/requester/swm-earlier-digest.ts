@@ -9,6 +9,11 @@ import type { SharedMemorySnapshotMaterializer } from './swm-snapshot-materializ
 
 const DKG = 'http://dkg.io/ontology/';
 
+/** Whether this node would take over the digest of `descriptor`: only with another system language, and for a digest that names a file. */
+export function takesOverDigestOf({ snapshotSource: { locator }, publicQuadsDigest }: GraphScopedSwmRecoveryDescriptor): boolean {
+  return systemHasItsOwnOrder() && locator.kind === 'store' && locator.ref === publicQuadsDigest;
+}
+
 /**
  * A node with another system language than most wrote the digests of its shares
  * in its own order up to 10.2.8. When a peer serves the same content, its record
@@ -30,8 +35,7 @@ export async function takeOverDigestOfDescriptor(
   descriptor: GraphScopedSwmRecoveryDescriptor,
   held: readonly Quad[],
 ): Promise<void> {
-  const { locator } = descriptor.snapshotSource;
-  if (!systemHasItsOwnOrder() || locator.kind !== 'store' || locator.ref !== descriptor.publicQuadsDigest) return;
+  if (!takesOverDigestOf(descriptor)) return;
   const metaGraph = assertSafeIri(descriptor.metaGraph);
   // The digest is asked for in each branch: after the UNION, Oxigraph reads it for every operation of the graph.
   const digestOfOperation = `?op <${DKG}publicQuadsDigest> ?digest`;

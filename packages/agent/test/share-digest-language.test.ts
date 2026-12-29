@@ -131,6 +131,22 @@ describe('a node with another system language', () => {
   };
 
   describe.each(Object.entries(lanes))('%s', (_lane, sync) => {
+    it.each([['names', true], ['does not name', false]])('ends as on every other node when the held share is later and %s its access policy', async (_which, named) => {
+      const endUnder = async (language: string, held: SwmShare) => {
+        system = useSystemLanguage(language);
+        const meta = held.meta.filter(({ predicate }) => named || predicate !== `${DKG}accessPolicy`);
+        expect(meta.length === held.meta.length).toBe(named);
+        const store = await nodeWith([...meta, ...inGraph(held)]);
+        for (let round = 0; round < 2; round += 1) await sync(store, shareNow('older-copy'));
+        system.end();
+        const head = await resolveKnowledgeAssetWorkspaceHead({ store, graphManager: new GraphManager(store), contextGraphId: CG, kaUal: UAL });
+        return { operations: head?.shareOperationIds, digest: head?.publicQuadsDigest, policyNamed: head?.accessPolicyExplicit };
+      };
+      const everywhere = await endUnder('en-US', shareNow('queued-share', 1, LATER));
+      expect(everywhere).toMatchObject({ digest: EVERYWHERE, policyNamed: true });
+      expect(await endUnder('da-DK', shareEarlier('queued-share', 1, LATER))).toEqual(everywhere);
+    });
+
     it.each([
       ['under the same operation', shareNow('queued-share')],
       ['under the operation of a Core that signed it', shareNow('storage-ack-copy', 1, LATER)],
@@ -299,6 +315,41 @@ describe('a node with another system language', () => {
     } as never, rows);
     await expect(check(ROWS)).resolves.toBeUndefined();
     await expect(check(ROWS.slice(1))).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
+  });
+
+  it('keeps a later share with the same public rows and another private part, and one that a peer serves without a file, but not one whose rows are others', async () => {
+    system = useSystemLanguage('da-DK');
+    const own = withDigest(fx.share({
+      version: 1, operationId: 'queued-share', marker: 'x', ual: UAL, payload: ROWS, sharedAt: LATER, privateTripleCount: 1, privateMerkleRoot: new Uint8Array(32).fill(7),
+    }), DANISH);
+    const store = await nodeWith([...own.meta, ...inGraph(own)]);
+    const served = descriptorOf(shareNow('older-copy'));
+    expect(own.meta.some(({ predicate }) => predicate === `${DKG}privateMerkleRoot`)).toBe(true);
+    expect(await newerStoredHeadIsMaterialized(store, CG, served)).toBe(true);
+    const torn = withDigest(own, `sha256:${'0'.repeat(64)}`);
+    expect(await newerStoredHeadIsMaterialized(await nodeWith([...torn.meta, ...inGraph(torn)]), CG, served)).toBe(false);
+    const plain = shareEarlier('queued-share', 1, LATER);
+    const other = await nodeWith([...plain.meta, ...inGraph(plain)]);
+    expect(await newerStoredHeadIsMaterialized(other, CG, served)).toBe(false);
+    const withoutFile = { ...served, snapshotSource: { ...served.snapshotSource, locator: { kind: 'graph', graph: 'urn:snapshot' } } } as typeof served;
+    expect(await newerStoredHeadIsMaterialized(other, CG, withoutFile)).toBe(true);
+  });
+
+  it.each([['da-DK', 1], ['en-US', 0], ['und', 0]])('reads the held rows to compare two digests only if its language needs it: %s', async (language, reads) => {
+    // An empty `LANG` gives `und`, which no text can be sorted by on purpose.
+    const empty = language === 'und' ? vi.spyOn(Intl, 'Collator').mockImplementation(function collator() {
+      return { resolvedOptions: () => ({ locale: 'und' }) };
+    } as never) : undefined;
+    if (!empty) system = useSystemLanguage(language);
+    try {
+      const own = shareEarlier('queued-share');
+      const store = await nodeWith([...own.meta, ...inGraph(own)]);
+      const query = vi.spyOn(store, 'query');
+      expect(await newerStoredHeadIsMaterialized(store, CG, descriptorOf(shareNow('later-copy', 1, LATER)))).toBe(false);
+      expect(query.mock.calls.filter(([text]) => text.includes(`GRAPH <${own.assertionGraph}>`))).toHaveLength(reads);
+    } finally {
+      empty?.mockRestore();
+    }
   });
 
   it('proves an earlier share by its content: as the newer share, and before it is published', async () => {
