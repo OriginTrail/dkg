@@ -59,7 +59,7 @@ public. When something is written during that, it does both once more after a
 pause, so that the two answers belong together. The pauses grow from 10 to 640
 milliseconds, and after eight looks the transfer ends. A write that still goes on
 can show in the store without moving a revision. Then the responder does not wait
-for its end, but reads the metadata again after the answer about the graph. For an
+for its end, but asks about the graph and reads the metadata again after that. For an
 asset without access settings of its own the responder asks every time. A caller
 that cannot ask about the graph keeps the strict rule, where any such write ends
 the transfer.

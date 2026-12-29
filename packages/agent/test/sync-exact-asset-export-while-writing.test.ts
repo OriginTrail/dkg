@@ -216,6 +216,20 @@ describe('a prepared copy while the node writes other things', () => {
       copy.release();
     });
 
+  it.each(['still goes on', 'ended without an answer from the store'] as const)(
+    'asks about the graph at every check when a write that began before the request %s', async state => {
+      let isPublic = true;
+      const f = writing(30, async () => isPublic), write = f.writes.beginWrite({ kind: 'graphs', graphs: [f.metaGraph] });
+      if (state !== 'still goes on') write.indeterminate();
+      const copy = (await f.cache.acquireEncoded(f.request))!;
+      await copy.assertCurrent();
+      expect(f.asked).toHaveBeenCalled();
+      isPublic = false; // The write shows in the store, and no counter moves.
+      await expect(copy.assertCurrent()).rejects.toMatchObject(CHANGED);
+      expect(pauses.ms).toEqual([]);
+      copy.release();
+    });
+
   it.each(['has', 'has none'] as const)(
     'ends when the graph stops being public while an asset that %s access settings of its own is looked at', async own => {
       let state = true;

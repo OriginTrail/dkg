@@ -120,16 +120,12 @@ export function createExactBatchResponderBinding(options: ExactBatchResponderBin
       window.acceptAck(acknowledged);
       observeExactBatch(() => options.onStage?.('ack-wait', acknowledged.assetIndex, performance.now() - started, context));
     };
-    // The check can wait for the end of a publish. Whether the node serves the graph is asked again after it.
-    const requireCurrent = async (lease: ExactAssetEncodedExportLease) => {
-      await lease.assertCurrent();
-      session.signal.throwIfAborted();
-      if (options.servingWithheld?.(request.contextGraphId)) refuse('serving', 'BUSY');
-    };
+    // Asked again after each wait: a preparation or a check can wait for the end of a publish.
+    const requireServing = () => { if (options.servingWithheld?.(request.contextGraphId)) refuse('serving', 'BUSY'); };
     try {
       for (const [assetIndex, assetUal] of assetUals.entries()) {
         session.signal.throwIfAborted();
-        if (options.servingWithheld?.(request.contextGraphId)) refuse('serving', 'BUSY');
+        requireServing();
         const awaitingCredit = !window.canStartAsset;
         // A long batch must stop before the next KA if normal CG authority
         // becomes private. This never enters the private/member join lane.
@@ -159,10 +155,12 @@ export function createExactBatchResponderBinding(options: ExactBatchResponderBin
           if (!prepared) throw new ExactBatchResponderRefusal('RESOURCE_LIMIT');
           session.signal.throwIfAborted();
           if (awaitingCredit) {
-            if (options.servingWithheld?.(request.contextGraphId)) refuse('serving', 'BUSY');
+            requireServing();
             await requirePublicAuthority(request.contextGraphId, session.signal);
-            await requireCurrent(prepared);
+            await prepared.assertCurrent();
+            session.signal.throwIfAborted();
           }
+          requireServing();
           // Bounded observation cannot affect exporter ownership or response.
           if (prepared.wholePayloadExports !== undefined) {
             observeExactBatch(() => options.onExport?.(assetIndex, prepared.wholePayloadExports!, context));
@@ -184,7 +182,9 @@ export function createExactBatchResponderBinding(options: ExactBatchResponderBin
           // assertion, not proof that present physical DATA remains unchanged.
           // Fresh metadata/public profile fence every serve. Receiver chain
           // authentication remains required.
-          await requireCurrent(prepared);
+          await prepared.assertCurrent();
+          session.signal.throwIfAborted();
+          requireServing();
           observeExactBatch(() => options.onStage?.('source-fence', assetIndex, performance.now() - started, context));
           await send({ kind: K.ASSET_END, assetIndex, sequence, payload: EMPTY });
         } finally { lease?.release(); }

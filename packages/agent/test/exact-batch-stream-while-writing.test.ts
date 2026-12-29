@@ -59,21 +59,25 @@ describe.each(['every graph', 'the metadata'] as const)('a node that goes on wri
       } finally { wire.abort(); await f.close(); }
     });
 
-  it.each([['before it sends an asset', 1], ['before it ends one', 2]] as const)(
-    'tells the other node to come back later when it stops serving the graph during the check %s', async (_when, check) => {
-      const { f, write } = await writing(3), wire = duplex(f.receiver.assetUals), last = f.receiver.assetUals[2]!;
+  // The first two assets go out at once. The third one waits for an answer of the other node and is checked after that.
+  it.each([['while it prepares the first asset', 0, 0], ['while it prepares the third', 2, 0], ['during the check before it sends the third', 2, 1],
+    ['during the check before it ends the first', 0, 1], ['during the check before it ends the third', 2, 2]] as const)(
+    'tells the other node to come back later when it stops serving the graph %s', async (_when, index, check) => {
+      const { f, write } = await writing(3), wire = duplex(f.receiver.assetUals), asset = f.receiver.assetUals[index]!;
       const acquire = f.exportCache.acquireEncoded.bind(f.exportCache);
       vi.spyOn(f.exportCache, 'acquireEncoded').mockImplementation(async request => {
         const lease = await acquire(request);
-        if (!lease || request.assetUal !== last) return lease;
+        if (!lease || request.assetUal !== asset) return lease;
         let checks = 0; // The graph stays public and the asset as it was, so the check itself passes.
-        return { ...lease, assertCurrent: async () => { write(); await lease.assertCurrent(); if (++checks === check) f.withheld.mockReturnValue(true); } };
+        const hold = () => { if (checks++ === check) f.withheld.mockReturnValue(true); };
+        hold();
+        return { ...lease, assertCurrent: async () => { write(); await lease.assertCurrent(); hold(); } };
       });
       try {
-        await expect(run(f, wire)).rejects.toMatchObject({ code: 'EXACT_BATCH_PARTIAL', refusalObservation: { code: 'BUSY' } });
-        const kinds = new Set(wire.sent[1]!.filter(frame => frame.assetIndex === 2 && frame.kind !== K.REFUSE).map(frame => frame.kind));
-        expect([...kinds]).toEqual(check === 1 ? [] : [K.META, K.DATA]);
-        expect(f.applied).not.toContain(last);
+        await expect(run(f, wire)).rejects.toMatchObject({ refusalObservation: { code: 'BUSY' } });
+        const kinds = new Set(wire.sent[1]!.filter(frame => frame.assetIndex === index && frame.kind !== K.REFUSE).map(frame => frame.kind));
+        expect([...kinds]).toEqual(check === (index === 0 ? 1 : 2) ? [K.META, K.DATA] : []);
+        expect(f.applied).not.toContain(asset);
         const { maxRows, maxBytesEstimate } = f.resources.snapshotBudget.limits();
         expect(f.resources.snapshotBudget.headroom()).toEqual({ maxRows, maxBytesEstimate });
       } finally { wire.abort(); await f.close(); }
