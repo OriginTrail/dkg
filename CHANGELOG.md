@@ -4,6 +4,11 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Fixed
+
+- A node with an external signer no longer loses a signing request because the
+  signer closes an idle connection at that very moment. (#NNNN)
+
 ## [10.2.7] - 2026-12-28
 
 Fixes and improvements after 10.2.6. Nothing changes on chain, so a node updates
