@@ -195,12 +195,22 @@ export async function readOtherPublishes(
  * that comes without the asset's lock. `whenRunning` is called while the publish that runs cannot end yet.
  */
 export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning: () => void, chainSays: ChainSays): Promise<boolean> {
-  const { released, running } = runtimeOf(agent);
-  if (running.has(kaUal)) {
-    whenRunning();
-    return true;
+  const runtime = runtimeOf(agent);
+  for (;;) {
+    if (runtime.running.has(kaUal)) {
+      whenRunning();
+      return true;
+    }
+    const { sent } = await readOtherPublishes(agent, kaUal);
+    const looks = sent.map((record) => watchOpen(runtime, record));
+    if (await isOneOpen(agent, sent, chainSays)) return true;
+    // A look waits for the store. Whatever someone has found open meanwhile is looked at again.
+    if (looks.every((stillCounts) => stillCounts())) return false;
   }
-  const { sent } = await readOtherPublishes(agent, kaUal);
+}
+
+async function isOneOpen(agent: DKGAgent, sent: readonly UnconfirmedPublish[], chainSays: ChainSays): Promise<boolean> {
+  const { released } = runtimeOf(agent);
   for (const record of sent) {
     const key = openKeyOf(record);
     if (!released.has(key) && Date.now() - record.signedAtMs < HOLD_BACK_PENDING_MS) return true;

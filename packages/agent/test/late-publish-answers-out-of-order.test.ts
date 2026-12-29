@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 /** The timer and whoever replaces the content ask the chain about one transaction, and the older answer comes last. */
 import { createRpcTimeoutError, type PublishTransactionResolution } from '@origintrail-official/dkg-chain';
+import { PrivateContentStore } from '@origintrail-official/dkg-storage';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { dropNotes, watchOpen } from '../src/internal/settled-publish-look.js';
 import { readAllRecords } from '../src/internal/unconfirmed-publish-records.js';
@@ -134,6 +135,50 @@ describe('an answer of the chain that comes after a newer one', () => {
     answer({ status: 'not-found' });
     await expect(replaces).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash });
     expect(asked).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    ['the only one, whose private part it reads', 1, txHash], ['one that it has looked at before that', 2, replacedBy],
+  ])('does not let a sync record the version when a transaction is found open while the store reads: %s', async (_which, read, foundOpen) => {
+    const { sealed, ...node } = await timedOutPublish();
+    later(3 * MINUTE);
+    if (read === 2) {
+      node.send.mockImplementationOnce(async (...[, , options]) => {
+        await options!.onPhase?.(`chain:txsigned:tx-${replacedBy}`, 'start');
+        throw createRpcTimeoutError(`tx ${replacedBy} timed out waiting for a receipt`, { txHash: replacedBy });
+      });
+      await expect(node.publish()).rejects.toMatchObject({ txHash: replacedBy });
+      later(3 * MINUTE);
+    }
+    await timerTurn(node.agent); // No node knows any of them.
+    expect(await hasOpenPublish(node.agent, sealed.kaUal)).toBe(true);
+    chain.confirm(sealed);
+    chain.answers.clear();
+
+    // Once the sync knows that the version is the current one, it looks at the transactions for the last time.
+    const current = vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot');
+    const readPart = PrivateContentStore.prototype.getKnowledgeAssetPrivateTriples;
+    const found = vi.fn();
+    let reads = 0;
+    const reading = vi.spyOn(PrivateContentStore.prototype, 'getKnowledgeAssetPrivateTriples').mockImplementation(async function (this: PrivateContentStore, ...args) {
+      if (current.mock.calls.length > 0 && ++reads === read) {
+        chain.answers.set(foundOpen, { status: 'pending-mempool' });
+        await settleUnconfirmedPublishes(node.agent);
+        found();
+      }
+      return readPart.apply(this, args);
+    });
+    try {
+      await reconcile(node, sealed);
+    } finally {
+      reading.mockRestore();
+    }
+    expect(found).toHaveBeenCalledOnce();
+    expect(await node.history()).toMatchObject({ state: 'promoted' });
+
+    chain.answers.set(foundOpen, { status: 'reverted' });
+    await timerTurn(node.agent);
+    expect(await node.history()).toMatchObject({ state: 'published' });
   });
 
   it.each([
