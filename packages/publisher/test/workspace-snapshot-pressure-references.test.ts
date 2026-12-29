@@ -188,6 +188,68 @@ describe('pressure eviction respects live references without a retirement marker
     expect(await snapshotLifecycleGate(f.directory).tryCollect(snapshotHash(ref), async () => true)).toBe(true);
   }, 5_000);
 
+  it.each([true, false])('rejects at the original deadline without queued eviction (joining=%s)', async joining => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const f = await fixture(async () => { entered.resolve(); await release.promise; return true; });
+    const collect = vi.spyOn(f.store, 'collectGarbage');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    f.setFree(10 * GIB);
+    try {
+      if (joining) {
+        void f.store.collectGarbage();
+        await entered.promise;
+        f.pressure();
+      }
+      const pending = vi.getTimerCount();
+      const rows = makeQuads(3, 'falling');
+      let done = false;
+      const write = f.store.putSnapshot({ digest: workspacePublicQuadsDigest(rows), quads: rows });
+      const outcome = write.catch(error => { done = true; return error; });
+      await entered.promise;
+      // putSnapshot may still be opening the file when the periodic pass
+      // already holds its lease. Start the clock only once admission is waiting.
+      if (joining) {
+        for (let i = 0; vi.getTimerCount() <= pending && i < 200; i++) {
+          await stat(f.path);
+        }
+        expect(vi.getTimerCount()).toBeGreaterThan(pending);
+      }
+      await vi.advanceTimersByTimeAsync(joining ? 999 : 249);
+      expect(done).toBe(false);
+      f.pressure();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(done).toBe(true);
+      expect(await outcome).toBeInstanceOf(SnapshotStorageCapacityError);
+      expect(await snapshotLifecycleGate(f.directory).tryCollect(snapshotHash(ref), async () => true)).toBeUndefined();
+    } finally {
+      release.resolve();
+      await collect.mock.results[0]?.value;
+    }
+    expect(collect).toHaveBeenCalledOnce();
+  });
+
+  it('logs a shared late failure only once across hard-pressure writers', async () => {
+    const f = await fixture(async () => true);
+    const late = Promise.withResolvers<never>();
+    const collect = vi.spyOn(f.store as unknown as { collectGarbageOnce(): Promise<never> }, 'collectGarbageOnce')
+      .mockReturnValue(late.promise);
+    f.pressure();
+    const writes = ['first', 'second'].map(tag => {
+      const rows = makeQuads(1, tag);
+      return expect(f.store.putSnapshot({ digest: workspacePublicQuadsDigest(rows), quads: rows }))
+        .rejects.toBeInstanceOf(SnapshotStorageCapacityError);
+    });
+    try {
+      await Promise.all(writes);
+    } finally {
+      late.reject(new Error('volume offline'));
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    expect(collect).toHaveBeenCalledOnce();
+    expect(f.logs).toEqual(['[SWM-SNAPSHOT-GC] collection failed after write deadline: volume offline']);
+  });
+
   it('reports a late collection error once and propagates an early one', async () => {
     const f = await fixture(async () => true);
     f.setFree(10 * GIB);

@@ -576,15 +576,25 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
     if (!hard && (availableBytes >= watermarks.triggerFreeBytes
         || this.garbageCollectionRun || this.now() < this.nextSoftPressureCheck)) return;
 
-    // The store owns one ongoing pass, including after an admission stops
-    // waiting. Never cancel a reference check or release its lifecycle lease.
-    const pass = this.collectGarbage({ requiredWriteBytes });
-    const outcome = await waitForSnapshotWork(pass, hard ? 1_000 : 250, { keepAlive: true });
-    const result = outcome.status === 'done' ? outcome.value : undefined;
-    if (outcome.status === 'timeout') {
-      void pass.catch(cause => this.log?.(
-        `[SWM-SNAPSHOT-GC] collection failed after write deadline: ${errorMessage(cause)}`,
-      ));
+    // Joining a pass must never queue a larger eviction on behalf of a
+    // writer whose deadline has expired. Only the starter reports late errors.
+    const deadline = performance.now() + (hard ? 1_000 : 250);
+    let result: SnapshotGarbageCollectionResult | undefined;
+    for (;;) {
+      const active = this.garbageCollectionRun;
+      const coversWrite = this.garbageCollectionRequiredWriteBytes >= requiredWriteBytes;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) break;
+      const pass = active ?? this.collectGarbage({ requiredWriteBytes });
+      const outcome = await waitForSnapshotWork(pass, Math.ceil(remaining), { keepAlive: true });
+      if (outcome.status === 'timeout') {
+        if (!active) void pass.catch(cause => this.log?.(
+          `[SWM-SNAPSHOT-GC] collection failed after write deadline: ${errorMessage(cause)}`,
+        ));
+        break;
+      }
+      if (!active) result = outcome.value;
+      if (!active || coversWrite) break;
     }
     // Admission is based on a fresh filesystem reading, not projected file
     // sizes: an unlinked file held open by another process may not have
