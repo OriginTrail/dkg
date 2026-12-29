@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { TripleStore } from '@origintrail-official/dkg-storage';
-import { CONTROL_PAYLOAD, CONTROL_STATUS, DEFAULT_CONTROL_GRAPH_URI, knowledgeAssetVmPublishLifecycleKey, literal } from './async-lift-control-plane.js';
+import { CONTROL_PAYLOAD, CONTROL_STATUS, CONTROL_UPDATED_AT, DEFAULT_CONTROL_GRAPH_URI, knowledgeAssetVmPublishLifecycleKey, literal, parseIntegerLiteral } from './async-lift-control-plane.js';
 import { LiftJobPendingChainProofError } from './async-lift-publisher-types.js';
 import { hasAutomaticRecoveryExit, isHeldForChainProof } from './async-lift-retry-disposition.js';
 import { isFailedJob, isKnowledgeAssetVmPublishJobRequest } from './async-lift-publisher-utils.js';
@@ -35,16 +35,29 @@ const STATES_WITH_TRANSACTION = ['broadcast', 'included', 'failed'].map(literal)
 export const ANY_JOB_WITH_TRANSACTION = `{ SELECT ?job WHERE { GRAPH <${DEFAULT_CONTROL_GRAPH_URI}> {
   VALUES ?status { ${STATES_WITH_TRANSACTION} } ?job <${CONTROL_STATUS}> ?status . } } LIMIT 1 }`;
 
-/** Binds `?payload` to each queued publish into the graph that can have such a transaction, see {@link readOpenGraphJob}. */
+/** Binds `?job`, `?payload` and `?updatedAt` for each queued publish into the graph that can have such a transaction, see {@link readOpenGraphJob}. */
 export const graphJobsWithTransactionPattern = (contextGraphId: string): string => `GRAPH <${DEFAULT_CONTROL_GRAPH_URI}> {
   VALUES ?status { ${STATES_WITH_TRANSACTION} } ?job <${CONTROL_STATUS}> ?status ; <${CONTROL_PAYLOAD}> ?payload .
-  ${contextGraphJobConditions(contextGraphId).join(' ')} }`;
+  ${contextGraphJobConditions(contextGraphId).join(' ')} OPTIONAL { ?job <${CONTROL_UPDATED_AT}> ?updatedAt } }`;
 
-/** What such a job publishes and when it was sent, if its transaction is open. Throws for a job that can't be read. */
-export function readOpenGraphJob(payload: string): { readonly request: KnowledgeAssetVmPublishRequest; readonly sentAtMs: number } | undefined {
-  const job = decodedLiftJobOrThrow(decodeLiftJobPayload(payload));
-  if (!job || !hasOpenTransaction(job) || !isKnowledgeAssetVmPublishJobRequest(job.request)) return undefined;
-  return { request: job.request.knowledgeAssetVmPublish, sentAtMs: sentAtMsOf(job) };
+export type OpenGraphJob =
+  | { readonly request: KnowledgeAssetVmPublishRequest; readonly sentAtMs: number }
+  /** The job can't be read. `changedAtMs` is there if the time of its last change can. */
+  | { readonly request?: undefined; readonly changedAtMs?: number };
+
+/** What such a job publishes and when it was sent, if its transaction is open or the job can't be read. */
+export function readOpenGraphJob({ payload, updatedAt }: { readonly payload: string; readonly updatedAt?: string }): OpenGraphJob | undefined {
+  try {
+    const job = decodedLiftJobOrThrow(decodeLiftJobPayload(payload));
+    if (!job || !hasOpenTransaction(job) || !isKnowledgeAssetVmPublishJobRequest(job.request)) return undefined;
+    return { request: job.request.knowledgeAssetVmPublish, sentAtMs: sentAtMsOf(job) };
+  } catch {
+    try {
+      return { changedAtMs: parseIntegerLiteral(updatedAt!) };
+    } catch {
+      return {};
+    }
+  }
 }
 
 /** The queued publishes of the asset that have such a transaction, with what they carry and when it was sent. */

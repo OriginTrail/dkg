@@ -6,6 +6,7 @@ import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AssertionFinalizeResult } from '../src/assertion-finalize-types.js';
 import type { DKGAgent } from '../src/dkg-agent.js';
+import { clearSharesOfGraph } from '../src/internal/clear-shares-beside-publish.js';
 import { runQueuedPublish, settleUnconfirmedPublishes } from '../src/late-publish-record.js';
 import { NamedKaRecoveryPendingLog } from '../src/named-ka-recovery-pending-log.js';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
@@ -568,6 +569,32 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
       expect(await published(node)).toEqual(holds('2', 'direct'));
       expect(await records()).toEqual([]);
       expect(chain.sent).toHaveLength(1);
+    });
+
+    it('waits for a clear of the shares of its graph that has begun, and is recorded once it is mined', async () => {
+      const node = await firstPublished();
+      const second = await directUpdate(node, node.first.reservedKaId!, 'direct', secretOf('direct'));
+      let clearIt = () => {};
+      const mayClear = new Promise<void>((resolve) => { clearIt = resolve; });
+      const clearRemainingSharedMemory = vi.fn(async (...args: Parameters<typeof node.publisher.clearRemainingSharedMemory>) => {
+        await mayClear;
+        await node.publisher.clearRemainingSharedMemory(...args);
+      });
+      const clearing = clearSharesOfGraph(node.agent, { clearRemainingSharedMemory }, { contextGraphId }, 'did:dkg:mock:31337/other/1', createOperationContext('publishFromSWM'));
+      await vi.waitFor(() => expect(clearRemainingSharedMemory).toHaveBeenCalledOnce());
+
+      const updating = expect(second.send()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(1) });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const sentBeside = chain.sent.length;
+      clearIt();
+      expect(await clearing).toEqual({});
+      await updating;
+      expect(sentBeside).toBe(0);
+
+      chain.mine(second);
+      await settleUnconfirmedPublishes(node.agent);
+      expect(await published(node)).toEqual(holds('2', 'direct'));
+      expect(await records()).toEqual([]);
     });
 
     it('is not sent again by a repeat: that waits, then gets its result, also once more after the timer recorded it', async () => {

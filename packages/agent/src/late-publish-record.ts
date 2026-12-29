@@ -34,7 +34,7 @@ import type { DKGAgent } from './dkg-agent.js';
 import { WALLET_ID_WITHOUT_JOB, clearSharedCopyAfterConfirmedUpdate } from './queued-publish-finalization.js';
 import { isSameCall, materializeDirectUpdate, signerOf, type DirectUpdateRequest } from './late-direct-update.js';
 import { isChainRecorded, recordFromChain, type ChainRecordedRequest } from './late-chain-recorded-publish.js';
-import { bareRoot, dropFromMemory, forgetTransaction, hasUnconfirmedPublish, keepTransaction, keepTransactionInMemory, readRecords, type ShareGraph, type UnconfirmedPublish } from './late-publish-store.js';
+import { bareRoot, dropFromMemory, forgetTransaction, hasUnconfirmedPublish, keepTransaction, keepTransactionInMemory, noteMinedWithoutContent, readRecords, type ShareGraph, type UnconfirmedPublish } from './late-publish-store.js';
 import type { FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { succeedsWithin } from './internal/succeeds-within.js';
 
@@ -43,7 +43,7 @@ export { bareRoot, hasUnconfirmedPublish, type UnconfirmedPublish };
 /** The same direct update again is a repeat for this long after a late record: its caller may not know of that. */
 const ANSWER_REPEAT_MS = 24 * 60 * 60 * 1000;
 /** A confirmed direct update whose content is gone holds others back for this long. */
-const HOLD_BACK_WITHOUT_CONTENT_MS = 7 * 24 * 60 * 60 * 1000;
+export const HOLD_BACK_WITHOUT_CONTENT_MS = 7 * 24 * 60 * 60 * 1000;
 /** A transaction that no endpoint knows for this long was dropped. */
 const FORGET_UNKNOWN_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 /** A pending transaction holds back a repeat for this long; after that a second one costs gas at most. */
@@ -543,9 +543,9 @@ export async function forgetUnconfirmedPublishes(agent: DKGAgent, kaUal: string,
 async function settle(agent: DKGAgent, record: UnconfirmedPublish, signal?: AbortSignal): Promise<Settlement> {
   const settlement = await settleTransaction(agent, record, signal);
   const isAwaited = settlement.state === 'pending' ? settlement.retryAtMs > Date.now() : settlement.state !== 'gone';
-  const { unknown } = runtimeOf(agent);
-  if (settlement.state === 'gone' && Date.now() - record.signedAtMs >= HOLD_BACK_PENDING_MS) unknown.add(record.txHash);
-  else unknown.delete(record.txHash);
+  const isUnknown = settlement.state === 'gone' && Date.now() - record.signedAtMs >= HOLD_BACK_PENDING_MS;
+  runtimeOf(agent).unknown[isUnknown ? 'add' : 'delete'](record.txHash);
+  noteMinedWithoutContent(agent.store, record.txHash, settlement.state === 'confirmed-only');
   if (!isAwaited) await agent.recordVersionConfirmed({ ...record.request, ual: record.request.kaUal! }, record.txHash);
   return settlement;
 }

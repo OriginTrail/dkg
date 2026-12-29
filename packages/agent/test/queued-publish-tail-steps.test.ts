@@ -23,6 +23,7 @@ import type { DKGAgent } from '../src/dkg-agent.js';
 import { PublishMethods } from '../src/dkg-agent-publish.js';
 import { confirmedPublicationCatalogConfigV1 } from './support/confirmed-publication-harness.js';
 import type { PublishedNamedKaVmLifecycleInput } from '../src/named-ka-vm-lifecycle.js';
+import { answerWithShareOfQueuedPublish } from './_helpers/staged-knowledge-asset.js';
 
 const AUTHOR = `0x${'11'.repeat(20)}` as const;
 const KAV10 = `0x${'44'.repeat(20)}` as const;
@@ -159,9 +160,10 @@ function harness(options: {
     v10ACKProvider: async () => [],
   } as unknown as PublishOptions;
   const onPostConfirmationStep = options.observer ?? ((step: LiftJobTailStep) => { calls.push(`ended:${step}`); });
-  const execute = (queued: KnowledgeAssetVmPublishRequest = request()) => (
-    QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, queued, publishOptions, { onPostConfirmationStep })
-  );
+  const execute = (queued: KnowledgeAssetVmPublishRequest = request()) => {
+    answerWithShareOfQueuedPublish(host, queued, QUADS);
+    return QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, queued, publishOptions, { onPostConfirmationStep });
+  };
   return { calls, passedOn, execute, host };
 }
 
@@ -445,6 +447,7 @@ describe('the steps a queued executor reports after the confirmation', () => {
     expect(throwing.calls).toEqual(tail);
 
     const silent = harness();
+    answerWithShareOfQueuedPublish(silent.host, request(), QUADS);
     const withoutObserver = QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(
       silent.host, request(), { contextGraphId: 'tail-steps', quads: QUADS, v10ACKProvider: async () => [] } as unknown as PublishOptions,
     );

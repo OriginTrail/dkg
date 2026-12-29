@@ -900,6 +900,7 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
     }));
     const agentLike = {
       store,
+      writeLocks: new Map(),
       chain: {
         chainId: 'otp:20430',
         getEvmChainId: async () => 20430n,

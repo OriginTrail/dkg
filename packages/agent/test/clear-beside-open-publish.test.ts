@@ -25,7 +25,8 @@ const wallet = new ethers.Wallet(`0x${'42'.repeat(32)}`);
 const txOf = { A: `0x${'aa'.repeat(32)}`, B: `0x${'bb'.repeat(32)}` } as const;
 type Name = 'A' | 'B' | 'C';
 const MINUTE = 60_000;
-const OPEN = expect.stringMatching(/No share was cleared: another publish of the graph is still open .*"clearAfter"/);
+/** A has the first number. */
+const OPEN = expect.stringMatching(new RegExp(`No share was cleared: the publish of did:dkg:mock:31337/${wallet.address}/0 is still open .*"clearAfter"`, 'i'));
 const UNREADABLE = expect.stringMatching(/No share was cleared: this node could not read .*"clearAfter".* Cause: /);
 
 class Chain extends MockChainAdapter {
@@ -178,6 +179,37 @@ describe('a clear of the shares of a graph', () => {
       expect(await isShared(a)).toBe(true);
     });
 
+    it('waits at most 7 days for a publish that is mined when this node no longer has its content', async () => {
+      await timesOut(publish('A'));
+      await store.dropGraph(knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.SharedWorkingMemory, createGraphKnowledgeAssetScope(a.kaUal, 1)));
+      const c = await share('C');
+      const start = Date.now();
+      const now = vi.spyOn(Date, 'now');
+      const after = async (days: number) => {
+        now.mockImplementation(() => start + days * 24 * 60 * MINUTE);
+        // An old one is not looked at in every turn.
+        for (let turn = 0; turn < 12; turn++) await settleUnconfirmedPublishes(agent);
+      };
+      chain.mine(a);
+      await after(6);
+      expect(await publish('B', true)).toMatchObject({ status: 'confirmed', sharedMemoryClearError: OPEN });
+      expect(await isShared(c)).toBe(true);
+
+      await after(8);
+      b = c;
+      expect(await publish('C', true)).not.toHaveProperty('sharedMemoryClearError');
+      expect(await isShared(c)).toBe(false);
+    });
+
+    it('waits for however long while the transaction is only not mined yet', async () => {
+      await timesOut(publish('A'));
+      const later = Date.now() + 8 * 24 * 60 * MINUTE;
+      vi.spyOn(Date, 'now').mockImplementation(() => later);
+      for (let turn = 0; turn < 12; turn++) await settleUnconfirmedPublishes(agent);
+      expect(await publish('B', true)).toMatchObject({ status: 'confirmed', sharedMemoryClearError: OPEN });
+      expect(await isShared(a)).toBe(true);
+    });
+
     it('can be asked for again once nothing is open', async () => {
       await timesOut(publish('A'));
       await publish('B', true);
@@ -206,6 +238,9 @@ describe('a clear of the shares of a graph', () => {
   });
 
   describe('through the queue', () => {
+    /** What happens between the last check of a job and its start. */
+    let beforeStart: () => Promise<void>;
+    beforeEach(() => { beforeStart = async () => {}; });
     /** The jobs publish as on a node; the transaction of A gets no receipt. */
     async function enqueue(...jobs: ReadonlyArray<readonly [Name, { clearSharedMemoryAfter?: boolean }?]>) {
       vi.spyOn(agent.publisher, 'publish').mockImplementation(async (options) => {
@@ -215,7 +250,7 @@ describe('a clear of the shares of a graph', () => {
       });
       const queue = new TripleStoreAsyncLiftPublisher(store, { knowledgeAssetVmPublishHandler: {
         preflight: ({ request }) => agent.preflightQueuedKnowledgeAssetVmPublishExecution(request),
-        execute: ({ request, publishOptions }) => agent.publishQueuedKnowledgeAssetVmPublish(request, publishOptions),
+        execute: async ({ request, publishOptions }) => { await beforeStart(); return agent.publishQueuedKnowledgeAssetVmPublish(request, publishOptions); },
       } });
       const ids: string[] = [];
       for (const [name, options] of jobs) {
@@ -269,6 +304,31 @@ describe('a clear of the shares of a graph', () => {
       expect(await isShared(a)).toBe(true);
     });
 
+    it.each([
+      ['that changed 6 days ago', 6, true],
+      ['that changed 8 days ago', 8, false],
+      ['without a readable time', undefined, false],
+    ])('waits at most 7 days for a failed job that cannot be read: one %s', async (_what, days, isAwaited) => {
+      const { queue } = await enqueue();
+      const id = await queue.enqueueKnowledgeAssetVmPublish(await agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, 'A'));
+      const PUBLISHER = 'urn:dkg:publisher';
+      const found = await store.query(`SELECT ?g ?job WHERE { GRAPH ?g { ?job <${PUBLISHER}:payload> ?payload } FILTER(CONTAINS(?payload, ${JSON.stringify(id)})) }`);
+      const { g: graph, job } = found.type === 'bindings' ? found.bindings[0]! : {};
+      const changedAt = days === undefined ? '"soon"' : `"${Date.now() - days * 24 * 60 * MINUTE}"^^<http://www.w3.org/2001/XMLSchema#integer>`;
+      for (const [field, object] of [['payload', '"{}"'], ['status', '"failed"'], ['updatedAt', changedAt]] as const) {
+        const predicate = `${PUBLISHER}:${field}`;
+        await store.deleteByPattern({ graph: graph!, subject: job!, predicate });
+        await store.insert([{ graph: graph!, subject: job!, predicate, object }]);
+      }
+
+      const result = await publish('B', true);
+      expect(result.status).toBe('confirmed');
+      expect(result.sharedMemoryClearError).toEqual(isAwaited ? expect.stringContaining(`the publish job ${job}, which this node can't read,`) : undefined);
+      expect(await isShared(a)).toBe(isAwaited);
+      const logged = vi.mocked(agent['log'].warn).mock.calls.map(([, text]) => text).filter((text) => text.includes(job!));
+      expect(logged).toHaveLength(isAwaited ? 0 : 1);
+    });
+
     it('takes the share of a job that has not started, which then sends nothing', async () => {
       const { queue } = await enqueue();
       const id = await queue.enqueueKnowledgeAssetVmPublish(await agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, 'A'));
@@ -278,6 +338,15 @@ describe('a clear of the shares of a graph', () => {
       await queue.processNext('wallet');
       expect(await queue.getStatus(id)).toMatchObject({ status: 'failed', failure: { code: 'publish_intent_stale' } });
       expect(agent.publisher.publish).not.toHaveBeenCalled();
+    });
+
+    it('also takes the share of a job between the last look at it and the start, and then nothing is sent', async () => {
+      beforeStart = async () => { expect(await publish('B', true)).not.toHaveProperty('sharedMemoryClearError'); };
+      const { jobs: [job] } = await enqueue(['A']);
+      expect(await isShared(a)).toBe(false);
+      expect(agent.publisher.publish).not.toHaveBeenCalled();
+      expect(job).toMatchObject({ status: 'failed', failure: { code: 'publish_intent_stale', retryable: false, resolution: 'fail_job',
+        message: expect.stringContaining('was cleared, or a later share has taken its place. Nothing was sent.') } });
     });
 
     it.each(UNREADABLE_ANSWERS)('takes none when the read of what is open %s, and the job is complete', async (_what, answer) => {

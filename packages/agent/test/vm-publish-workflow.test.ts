@@ -19,6 +19,7 @@ import type { AssertionFinalizeResult } from '../src/assertion-finalize-types.js
 import { confirmedPublicationCatalogConfigV1 } from './support/confirmed-publication-harness.js';
 import { createPromotionAgentForTest } from './_helpers/promotion-agent.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
+import { answerWithShareOfQueuedPublish, stageShareOfQueuedPublish } from './_helpers/staged-knowledge-asset.js';
 
 const author = `0x${'11'.repeat(20)}`;
 const kaId = (BigInt(author) << 96n) | 7n;
@@ -108,6 +109,7 @@ describe('shared named KA VM publication', () => {
         ...buildAssertionSealQuads({ ...seal, assertionUri: assertion, metaGraph: meta }),
         { subject: lifecycle, predicate: VM_CURRENT_ASSERTION_PRED, object: `"${prior}"`, graph: meta },
       ]);
+      if (mode === 'queued') await stageShareOfQueuedPublish(store, queued, quads);
       const output = mode === 'queued'
         ? QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, queued, { contextGraphId, quads } as PublishOptions)
         : FinalizedVmPublishMethods.prototype.publishFromFinalizedAssertion.call(host, contextGraphId, name,
@@ -182,6 +184,7 @@ describe.each(['direct', 'queued'] as const)('%s verifies both parts of the seal
           contextGraphId, createGraphKnowledgeAssetScope(ual, '2'), privatePart,
         );
       }
+      if (mode === 'queued') await stageShareOfQueuedPublish(store, request, quads);
       const output = mode === 'direct'
         ? FinalizedVmPublishMethods.prototype.publishFromFinalizedAssertion.call(host, contextGraphId, name)
         : QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, request, {
@@ -482,6 +485,7 @@ describe('queued publication rejects stale work before transaction execution', (
     { request: { ...queued, publicTripleCount: 2 }, content: quads, reason: 'triple-count mismatch' },
   ])('refuses malformed queued execution: $reason', async ({ request, content, reason }) => {
     const agent = host({});
+    answerWithShareOfQueuedPublish(agent, queued, quads);
     await expect(QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(agent,
       request as KnowledgeAssetVmPublishRequest, { contextGraphId, quads: content } as PublishOptions))
       .rejects.toThrow(reason);

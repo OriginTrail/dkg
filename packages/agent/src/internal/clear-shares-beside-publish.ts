@@ -10,34 +10,53 @@
 import type { OperationContext } from '@origintrail-official/dkg-core';
 import { graphJobsWithTransactionPattern, withKeyedLocks, readOpenGraphJob, type DKGPublisher } from '@origintrail-official/dkg-publisher';
 import type { DKGAgent } from '../dkg-agent.js';
-import { HOLD_BACK_PENDING_MS, isTransactionAwaited, runningPublishes } from '../late-publish-record.js';
-import { recordOf, recordsInMemory, recordsPattern, type ShareGraph } from '../late-publish-store.js';
+import { HOLD_BACK_PENDING_MS, HOLD_BACK_WITHOUT_CONTENT_MS, isTransactionAwaited, runningPublishes } from '../late-publish-record.js';
+import { isMinedWithoutContent, recordOf, recordsInMemory, recordsPattern, type ShareGraph, type UnconfirmedPublish } from '../late-publish-store.js';
 
 /** Held while the shares of a graph are cleared, and taken by a publish before it reads its share. */
 export const clearSharesLockKey = ({ contextGraphId, subGraphName }: ShareGraph): string => `clear-shares\0${contextGraphId}\0${subGraphName ?? ''}`;
 
 const AGAIN = 'The asset itself is published. To clear the shares later, set "clearAfter" for the next publish of this graph.';
 
+const since = (atMs: number): number => Date.now() - atMs;
+
+/** One that is mined, but whose content this node no longer has, may never be recorded, so it is waited for only so long. */
+const needsItsShare = (agent: DKGAgent, record: UnconfirmedPublish): boolean => isTransactionAwaited(agent, record)
+  && !(isMinedWithoutContent(agent.store, record.txHash) && since(record.signedAtMs) > HOLD_BACK_WITHOUT_CONTENT_MS);
+
 /**
- * Whether a publish of another asset of the graph than `ownUal` runs on this node or has sent a transaction whose result
- * is not known; the rule for one asset is `isAnyPublishOpen`. One look at the store for the whole graph. Throws when the
- * store gives no answer.
+ * Names a publish of another asset of the graph than `ownUal` that runs on this node or has sent a transaction whose
+ * result is not known; the rule for one asset is `isAnyPublishOpen`. One look at the store for the whole graph. Throws
+ * when the store gives no answer.
  */
-async function isAnotherPublishOpen(agent: DKGAgent, graph: ShareGraph, ownUal: string): Promise<boolean> {
+async function findOtherOpenPublish(agent: DKGAgent, graph: ShareGraph, ownUal: string, ctx: OperationContext): Promise<string | undefined> {
   const isOther = (at: Partial<ShareGraph> | undefined, ual?: string) => ual !== ownUal
     && (at?.contextGraphId === undefined || (at.contextGraphId === graph.contextGraphId && (at.subGraphName ?? '') === (graph.subGraphName ?? '')));
-  if ([...runningPublishes(agent)].some(([ual, publish]) => isOther(publish.graph, ual))) return true;
+  for (const [ual, publish] of runningPublishes(agent)) if (isOther(publish.graph, ual)) return `the publish of ${ual}`;
   // Before the store is read: the record of a transaction can go from here into the store meanwhile.
   const inMemory = recordsInMemory(agent.store);
   const found = await agent.store.query(
-    `SELECT ?record ?payload WHERE { { ${recordsPattern()} } UNION { ${graphJobsWithTransactionPattern(graph.contextGraphId)} } }`,
+    `SELECT ?record ?job ?payload ?updatedAt WHERE { { ${recordsPattern()} } UNION { ${graphJobsWithTransactionPattern(graph.contextGraphId)} } }`,
     { source: 'agent.openPublish.ofGraph' },
   );
   if (found.type !== 'bindings') throw new Error('the store gave no list');
   const inStore = found.bindings.flatMap(({ record }) => record ? [recordOf(record)] : []);
-  if ([...inMemory, ...inStore].some((record) => isOther(record.request, record.request.kaUal) && isTransactionAwaited(agent, record))) return true;
-  const jobs = found.bindings.flatMap(({ payload }) => payload ? readOpenGraphJob(payload) ?? [] : []);
-  return jobs.some(({ request, sentAtMs }) => isOther(request, request.kaUal) && Date.now() - sentAtMs < HOLD_BACK_PENDING_MS);
+  const awaited = [...inMemory, ...inStore].find((record) => isOther(record.request, record.request.kaUal) && needsItsShare(agent, record));
+  if (awaited) return `the publish of ${awaited.request.kaUal}`;
+  for (const { job, payload, updatedAt } of found.bindings) {
+    const open = payload ? readOpenGraphJob({ payload, updatedAt }) : undefined;
+    if (!open) continue;
+    if (open.request) {
+      const { kaUal, name } = open.request;
+      if (isOther(open.request, kaUal) && since(open.sentAtMs) < HOLD_BACK_PENDING_MS) return `the publish of ${kaUal ?? `"${name}"`}`;
+    } else if (open.changedAtMs !== undefined && Math.abs(since(open.changedAtMs)) <= HOLD_BACK_WITHOUT_CONTENT_MS) {
+      return `the publish job ${job}, which this node can't read,`;
+    } else {
+      agent['log'].warn(ctx, `The clear of the shares of "${graph.contextGraphId}" does not wait for the publish job ${job}: `
+        + 'this node can\'t read it, and it is not known to have changed in the last 7 days');
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -49,8 +68,8 @@ export async function clearSharesOfGraph(
 ): Promise<{ readonly sharedMemoryClearError?: string }> {
   // A publish that starts from here on waits for the clear, and one that started before is seen.
   return withKeyedLocks(agent['writeLocks'], [clearSharesLockKey(graph)], async () => {
-    const reason = await isAnotherPublishOpen(agent, graph, kaUal).then(
-      (isOpen) => isOpen && `another publish of the graph is still open on this node and needs its shared copy. ${AGAIN}`,
+    const reason = await findOtherOpenPublish(agent, graph, kaUal, ctx).then(
+      (open) => open && `${open} is still open on this node and may need its shared copy. ${AGAIN}`,
       (error: unknown) => `this node could not read whether another publish of the graph is still open. ${AGAIN} Cause: ${
         error instanceof Error ? error.message : String(error)}`,
     );

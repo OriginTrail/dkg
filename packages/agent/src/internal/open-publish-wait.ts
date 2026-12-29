@@ -25,7 +25,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { DKGAgent } from '../dkg-agent.js';
 import { clearSharesLockKey } from './clear-shares-beside-publish.js';
 import { HOLD_BACK_PENDING_MS, bareRoot, holdsBackNewContent, isPublishRunning, isTransactionAwaited, publishInProgress, readOtherPublishes } from '../late-publish-record.js';
-import { recordOf, recordsInMemory, recordsPattern } from '../late-publish-store.js';
+import { recordOf, recordsInMemory, recordsPattern, type ShareGraph } from '../late-publish-store.js';
 import { assetsOfRecords, recordAndSealPattern } from '../sync/own-asset-records.js';
 
 /** The daemon answers a write within 25 s, and clients give it 30 s. What follows the wait needs the rest. */
@@ -107,16 +107,24 @@ export async function afterSharesBeingWritten(
   ], async () => {});
 }
 
-/** For a queued publish, whose content was read before that: throws when another share of the version has taken its place since. */
+/** A clear of the graph's shares that has begun ends first. One that begins from now on sees the running publish. */
+export async function afterClearOfShares(agent: DKGAgent, graph: ShareGraph): Promise<void> {
+  await withKeyedLocks(agent['writeLocks'], [clearSharesLockKey(graph)], async () => {});
+}
+
+/** For a queued publish, whose content was read before that: throws when that share is not here any more, or another one has taken its place since. */
 export async function assertShareIsStored(agent: DKGAgent, request: KnowledgeAssetVmPublishRequest, publicQuads: readonly Quad[]): Promise<void> {
   const { contextGraphId, subGraphName, kaUal, assertionVersion, shareOperationId, privateMerkleRoot } = request;
   if (kaUal === undefined) return;
   await afterSharesBeingWritten(agent, { contextGraphId, subGraphName, kaUal });
   const head = await resolveKnowledgeAssetWorkspaceHead({ store: agent.store, graphManager: new GraphManager(agent.store), contextGraphId, kaUal, subGraphName });
-  if (!head || BigInt(head.assertionVersion) !== BigInt(assertionVersion!) || head.shareOperationIds.includes(shareOperationId)) return;
-  if (bareRoot(head.privateMerkleRoot) === bareRoot(privateMerkleRoot)
-    && head.publicQuadsDigest === workspacePublicQuadsDigest(publicQuads.map((quad) => ({ ...quad, graph: '' })))) return;
-  throw Object.assign(new Error(`A later share of ${kaUal} has taken the place of the one that this publish was queued for. Nothing was sent.`),
+  // The queue found the head with this version and this share right before, so whatever else is here came after that.
+  if (head && BigInt(head.assertionVersion) === BigInt(assertionVersion!)) {
+    if (head.shareOperationIds.includes(shareOperationId)) return;
+    if (bareRoot(head.privateMerkleRoot) === bareRoot(privateMerkleRoot)
+      && head.publicQuadsDigest === workspacePublicQuadsDigest(publicQuads.map((quad) => ({ ...quad, graph: '' })))) return;
+  }
+  throw Object.assign(new Error(`The share of ${kaUal} that this publish was queued for is gone: it was cleared, or a later share has taken its place. Nothing was sent.`),
     { code: 'PUBLISH_INTENT_STALE' as const });
 }
 

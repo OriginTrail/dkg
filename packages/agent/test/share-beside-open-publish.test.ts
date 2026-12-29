@@ -293,11 +293,11 @@ describe('a share of a version that this node publishes', () => {
       await expectCWaits(node);
     });
 
-    it('sends nothing for B when C has taken its place after the content was read', async () => {
+    it.each(['1', '2'])('sends nothing for B when C, as version %s, has taken its place after the content was read', async (version) => {
       const node = await nodeWithB();
       const request = await node.agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name);
       const quads = await quadsOf(knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.SharedWorkingMemory, createGraphKnowledgeAssetScope(node.sealed.kaUal, 1)));
-      await expectCTaken(node);
+      expect(await cArrives(node, { version })).toMatchObject(TAKEN);
 
       await expect(node.agent.publishQueuedKnowledgeAssetVmPublish(request, { contextGraphId, quads } as never))
         .rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE', message: expect.stringContaining('later share') });
