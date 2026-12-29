@@ -26,6 +26,7 @@ import { DKGAgent } from '../src/index.js';
 import { GOSSIP_ENVELOPE_SIGNING_BUDGET_MS, localGossipSigner, signGossipEnvelopeInTime } from '../src/external-author-signing.js';
 import { HARDHAT_KEYS } from '../../chain/test/hardhat-harness.js';
 import { startFakeRemoteSigner, type FakeSigner, type FakeSignerRequest } from '../../chain/test/helpers/fake-remote-signer.js';
+import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
 
 const PAYER_TOKEN = 'swm-write-payer-credential-3c4d5e6f7a8b';
 const AUTHOR_TOKEN = 'swm-write-author-credential-8b7a6f5e4d3c';
@@ -103,6 +104,7 @@ async function keylessWriter(): Promise<{ agent: DKGAgent; internals: WriterInte
     chainAdapter: new ExternallySignedMockChain('mock:31337', payer.address),
     authorSigners: remote.authors,
     nodeRole: 'edge',
+    kaNumberAllocator: makeTestKaNumberAllocator(),
   });
   cleanups.push(async () => {
     await agent.stop().catch(() => {});
