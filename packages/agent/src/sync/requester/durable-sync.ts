@@ -554,7 +554,7 @@ async function executeDurableGraph(
   let responderAnswered = false;
   const notePhaseReturned = (phase: SyncPageResult) => {
     if (exactPhaseAnswered(phase)) responderAnswered = true;
-    if (responderAnswered && phase.timedOut) exactExchangeInterruption ??= 'phase-timed-out';
+    if (responderAnswered && (phase.timedOut || phase.planChanged)) exactExchangeInterruption ??= 'phase-timed-out';
   };
 
   const recordPhaseOutcome = (

@@ -3,6 +3,7 @@ import { assertSafeIri } from '@origintrail-official/dkg-core';
 import { sparqlEngineOf, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { SyncRow } from './snapshot-cache.js';
 import { compareRows } from './row-serialization.js';
+import { SyncPlanChangedError } from './changed-plan.js';
 
 interface SnapshotEntry { readonly graph: string; readonly rowCount: number }
 
@@ -70,7 +71,8 @@ export async function readExactGraphSnapshotBatch(
     }
     const graphRows = byGraph.get(g!) ?? [];
     if (graphRows.length + 1 > expected.get(g!)!) {
-      throw new Error(`Sync exact-graph plan changed while reading ${g}: surplus rows`);
+      throw new SyncPlanChangedError(`Sync exact-graph plan changed while reading ${g}: surplus rows`,
+        { graph: g!, expected: expected.get(g!)!, found: graphRows.length + 1 });
     }
     graphRows.push({ g: g!, s, p, o });
     byGraph.set(g!, graphRows);
@@ -81,7 +83,8 @@ export async function readExactGraphSnapshotBatch(
     const graphRows = byGraph.get(entry.graph) ?? [];
     const count = graphRows.length;
     if (count !== entry.rowCount) {
-      throw new Error(`Sync exact-graph plan changed while reading ${entry.graph}: expected ${entry.rowCount} rows, found ${count}`);
+      throw new SyncPlanChangedError(`Sync exact-graph plan changed while reading ${entry.graph}: expected ${entry.rowCount} rows, found ${count}`,
+        { graph: entry.graph, expected: entry.rowCount, found: count });
     }
     // Sort bounded graph runs here, before the next awaited store request.
     // Sorting a whole unordered snapshot at the end blocks interactive reads.

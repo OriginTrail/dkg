@@ -12,13 +12,11 @@ import {
 } from '../work-admission.js';
 import type { OperationContext } from '@origintrail-official/dkg-core';
 import type { Quad } from '@origintrail-official/dkg-storage';
-import {
-  sendSyncRequest,
-  type SingleUseSyncSender,
-} from '../../p2p/sync-transport.js';
+import { sendSyncRequest, type SingleUseSyncSender } from '../../p2p/sync-transport.js';
 import {
   isKnownRetryableSyncTransportInterruption,
   isSyncBackoffWorthyError,
+  isSyncResponderPlanChangedError,
   isSyncTransportFailure,
   isSyncValidationRejection,
   toSyncFailedAfterAnswerError,
@@ -38,7 +36,7 @@ import {
   type SyncCheckpointStore,
 } from '../checkpoint/state.js';
 import {
-  resolveManifestResumePlan, resolveFailedPageSession,
+  resolveManifestResumePlan, resolveFailedPageSession, newSessionOnRetry,
   resolveResponderSessionLossCleanup,
 } from './manifest-resume-policy.js';
 import {
@@ -210,6 +208,7 @@ interface SyncPageResultFields {
   checkpointKey: string;
   /** Retried attempts plus any terminal interruption that returned a prefix. */
   transportInterruptions?: number;
+  readonly planChanged?: true; // The peer broke this phase off because its rows changed; the rows here are a prefix.
 }
 
 /**
@@ -568,7 +567,7 @@ function shouldReducePageSize(error: unknown): boolean {
   // Request construction can fail before a byte leaves this node (wallet,
   // chain RPC, signing). Only a send failure or an explicit responder-capacity
   // rejection is evidence that a smaller page could help.
-  return isSyncTransportFailure(error) || (
+  return (isSyncTransportFailure(error) && !isSyncResponderPlanChangedError(error)) || (
     isSyncValidationRejection(error) && isSyncBackoffWorthyError(error)
   );
 }
@@ -769,7 +768,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
   let transportInterruptions = 0;
   let admissionOutcome: SyncAdmissionTerminalOutcome | undefined;
   let yielded = false;
-  const prefix = (outcome: SharedMemoryWorkOutcome | 'held', interruptions: number): SyncPageResult => ({
+  const prefix = (outcome: SharedMemoryWorkOutcome | 'held' | 'plan-changed', interruptions: number): SyncPageResult => ({
     quads: allQuads,
     ...(hasCompleteQuadRawOffsetMapping ? { quadRawOffsets: allQuadRawOffsets } : {}),
     bytesReceived,
@@ -782,17 +781,14 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     rawNextOffset: offset,
     checkpointKey,
     ...(interruptions > 0 ? { transportInterruptions: interruptions } : {}),
-    ...sharedMemoryCompletionFields(outcome === 'held' ? 'incomplete' : outcome),
+    ...(outcome === 'plan-changed' ? { planChanged: true as const } : {}),
+    ...sharedMemoryCompletionFields(outcome === 'held' || outcome === 'plan-changed' ? 'incomplete' : outcome),
   });
-  // Ordinary unknown paths start conservatively; a bounded exact singleton
-  // starts at its negotiated ceiling. Keep previously learned stalls within
-  // that encoding profile and reduce
-  // within the existing bounded retry budget if a response cannot traverse
-  // the wire.
-  // ProtocolRouter may surface an oversized response as a generic stream reset,
-  // so the reduction intentionally applies to any retryable transport failure.
-  // A transient failure merely makes the remainder of this phase conservative;
-  // it never changes offsets or responder-session identity.
+  // Ordinary unknown paths start conservatively; a bounded exact singleton starts at its negotiated ceiling. Keep
+  // previously learned stalls within that encoding profile and reduce within the existing bounded retry budget if a
+  // response cannot traverse the wire. ProtocolRouter may surface an oversized response as a generic stream reset,
+  // so the reduction intentionally applies to any retryable transport failure. A transient failure merely makes the
+  // remainder of this phase conservative; it never changes offsets or responder-session identity.
   // Byte-budget pagination: a SHORT page is NOT EOF — only an empty response is
   // (see the loop's EOF checks). This is a REQUESTER-SIDE default derived from
   // `syncPageSize > SYNC_PAGE_SIZE` (the fetch wrapper passes
@@ -861,6 +857,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     }
     : send;
 
+  const needsNewSession = newSessionOnRetry(isSyncResponderSessionInvalidError);
   // The checkpoint stores send-based expiry. Leave one second for dispatch.
   const probeUntil = () => responderSession && responderSession.expiresAt - 1_000;
   const requestPage = async (
@@ -1030,8 +1027,10 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         curOffset,
         () => adaptivePageSizer.current(),
         (attempt, delay, err) => {
+          // The peer ended the session of this plan: another try for a later page only hears that it expired.
+          if (curOffset > 0 && isSyncResponderPlanChangedError(err)) throw err;
           if (isKnownRetryableSyncTransportInterruption(err)) transportInterruptions += 1;
-          if (responderSession && curOffset === 0 && isSyncResponderSessionInvalidError(err)) {
+          if (responderSession && curOffset === 0 && needsNewSession(err)) {
             responderSession.syncSessionId = createResponderSessionId(includeSharedMemory, phase);
           }
           const adjustment = adaptivePageSizer.onRetryFailure(err, signal);
@@ -1156,10 +1155,11 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     }
     const denied = (err as Error & { syncDenied?: boolean }).syncDenied === true;
     const held = err instanceof SyncPeerGraphHeldError || readSyncNotServableReply(err) !== null;
+    const planChanged = isSyncResponderPlanChangedError(err);
     const action = !admitted ? 'none' : resolveFailedPageSession({
       session: usesPageSession, resume: responderResumeDecision, observedPage: responsePages > 0,
       failure: err instanceof SyncPageAccumulationLimitError ? 'limit'
-        : isSyncResponderSessionInvalidError(err) ? 'invalid-token'
+        : isSyncResponderSessionInvalidError(err) || planChanged ? 'invalid-token'
         : denied ? 'denied' : held ? 'held' : 'other',
       retainable: Boolean(responderSession && !recovery),
       loss: responderSessionLossCleanup(),
@@ -1194,14 +1194,14 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       && responsePages > 0
       && allQuads.length > 0
       && signal?.aborted !== true
-      && (held || isSyncBackoffWorthyError(err))
+      && (held || planChanged || isSyncBackoffWorthyError(err))
     ) {
       logWarn(
         ctx,
         `Durable data transport interrupted after ${allQuads.length} accepted triples for "${contextGraphId}"; returning a verifiable prefix at raw offset ${offset}`,
       );
-      phaseTelemetry.finish(held ? 'local_yield' : 'timed_out', allQuads.length);
-      return prefix(held ? 'held' : 'timed-out', 0);
+      phaseTelemetry.finish(held || planChanged ? 'local_yield' : 'timed_out', allQuads.length);
+      return prefix(planChanged ? 'plan-changed' : held ? 'held' : 'timed-out', 0);
     }
 
     // Selected RFC-64 SWM metadata has a stricter all-or-nothing activation
@@ -1245,7 +1245,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     // reached (`shared-memory-sync.ts`), and only the second may stand aside
     // from a catch-up's empty verdict. Durable phases keep the plain transport
     // tag, by which a sub-graph lookup asks a peer again.
-    if (includeSharedMemory && (responsePages > 0 || rawResumedFromOffset > 0) && isSyncTransportFailure(err)) {
+    if (planChanged || (includeSharedMemory && (responsePages > 0 || rawResumedFromOffset > 0) && isSyncTransportFailure(err))) {
       throw toSyncPeerRespondedError(err);
     }
     // A durable phase keeps that plain tag and only notes that the responder had

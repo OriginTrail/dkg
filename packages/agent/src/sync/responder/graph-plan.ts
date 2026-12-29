@@ -65,9 +65,11 @@ import {
   snapshotBudgetError,
   type ExactGraphPagePlan,
   type ExactGraphPagePlanMemo,
+  type ExactGraphSnapshotLimits,
   type GraphScopedVmManifest,
 } from './exact-graph-reader.js';
 import { foreignRecordSubjects, graphsOutsideOf, ownsStoredGraph } from '../owned-graphs.js';
+import { readBySessionPlan, SyncPlanChangedError } from './changed-plan.js';
 import {
   createSessionPlanGetter,
   readResponderRowsPage,
@@ -725,15 +727,8 @@ export async function readSwmMetaPage(params: {
     'Shared-memory meta sync session graph plan expired before page completion',
     params.refreshGeneration,
   );
-  const loadStoreBoundedPage: StorePageLoader = async (offset, limit, signal) =>
-    readFreshSwmMetaRowsPageFromPlan(
-      params.store,
-      await getPlan(offset, signal),
-      offset,
-      limit,
-      budgetKey,
-      signal,
-    );
+  const loadStoreBoundedPage: StorePageLoader = (offset, limit, signal) => readBySessionPlan(params.store, getPlan, offset, signal,
+    (plan) => readFreshSwmMetaRowsPageFromPlan(params.store, plan, offset, limit, budgetKey, signal));
   return readResponderRowsPage(
     cache,
     loadStoreBoundedPage,
@@ -742,12 +737,8 @@ export async function readSwmMetaPage(params: {
     params.signal,
     {
       loadSnapshot: cache
-        ? async () => readBoundedFreshSwmMetaSnapshot(
-          params.store,
-          await getPlan(0, undefined),
-          cutoffIso,
-          cache,
-        )
+        ? () => readBySessionPlan(params.store, getPlan, 0, undefined,
+          (plan) => readBoundedFreshSwmMetaSnapshot(params.store, plan, cutoffIso, cache))
         : undefined,
       // Intrinsic snapshot-size refusals always degrade to the bounded
       // plan-paged reader above, never to the deleted global-sort query (#1847).
@@ -1258,7 +1249,7 @@ export async function readDurableDataPage(params: Omit<ExactDataPageParams, 'exa
       cache,
       params.signal,
       planMemo,
-      async (planSignal) => {
+      async (planSignal, recount) => {
         const manifest = await readGraphScopedVmManifest(
           params.store,
           params.contextGraphId,
@@ -1298,7 +1289,7 @@ export async function readDurableDataPage(params: Omit<ExactDataPageParams, 'exa
           isAdmitted(params.rowListMemo ? undefined : planSignal),
           planSignal,
           knownRowCounts,
-          params.exactGraphReadMode,
+          params.exactGraphReadMode, recount,
         );
       },
     );
@@ -1388,12 +1379,8 @@ async function readPagedRowsAcrossGraphs(
     cache,
     signal,
     planMemo,
-    (planSignal) => buildExactGraphPagePlan(
-      store,
-      graphs,
-      isAdmitted,
-      planSignal,
-      knownRowCounts,
+    (planSignal, recount) => buildExactGraphPagePlan(
+      store, graphs, isAdmitted, planSignal, knownRowCounts, undefined, recount,
     ),
   );
 }
@@ -1405,7 +1392,7 @@ async function readPagedRowsFromExactGraphPlanLoader(
   cache: RowListCache | undefined,
   signal: AbortSignal | undefined,
   planMemo: ExactGraphPagePlanMemo | undefined,
-  loadExactGraphPlan: (signal?: AbortSignal) => Promise<ExactGraphPagePlan>,
+  loadExactGraphPlan: (signal?: AbortSignal, recount?: { graph: string; limits: ExactGraphSnapshotLimits }) => Promise<ExactGraphPagePlan>,
 ): Promise<SyncRow[]> {
   const rowSnapshotLimits = cache?.memo.snapshotLoadLimits ?? {
     maxRows: SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_ROWS,
@@ -1416,20 +1403,21 @@ async function readPagedRowsFromExactGraphPlanLoader(
     planMemo,
     cache?.key,
     cache?.refresh === true,
-    (planSignal) => loadExactGraphPlan(planSignal),
+    (planSignal, graph) => loadExactGraphPlan(planSignal, graph === undefined ? undefined : { graph, limits: rowSnapshotLimits }),
     'Sync session exact-graph plan expired before page completion',
     cache?.refreshGeneration,
   );
   const loadPage: StorePageLoader = async (pageOffset, pageLimit, pageSignal) => {
-    const plan = await getPlan(pageOffset, pageSignal);
-    const rows = await readRowsPageFromExactGraphPlan(store, plan, pageOffset, pageLimit, rowSnapshotLimits, pageSignal);
+    const rows = await readBySessionPlan(store, getPlan, pageOffset, pageSignal, (plan) =>
+      readRowsPageFromExactGraphPlan(store, plan, pageOffset, pageLimit, rowSnapshotLimits, pageSignal));
     throwIfAborted(pageSignal);
     return rows;
   };
   return readResponderRowsPage(
     cache && { ...cache, expiredMessage: cache.expiredMessage ?? 'Durable data sync session snapshot expired before page completion' },
     loadPage, offset, limit, signal,
-    cache ? { loadSnapshot: async () => readExactGraphPlanSnapshot(store, await getPlan(0, undefined), cache, rowSnapshotLimits) } : undefined,
+    cache ? { loadSnapshot: () => readBySessionPlan(store, getPlan, 0, undefined,
+      (plan) => readExactGraphPlanSnapshot(store, plan, cache, rowSnapshotLimits)) } : undefined,
   );
 }
 
@@ -2163,9 +2151,10 @@ async function readFreshSwmMetaSubjectWindowRows(
     for (const entry of chunk) {
       const subjectRows = (rowsBySubject.get(entry.subject) ?? []).sort(compareRows);
       if (subjectRows.length !== entry.rowCount) {
-        throw new Error(
+        throw new SyncPlanChangedError(
           `Shared-memory meta sync plan changed while reading ${graph}: ` +
           `expected ${entry.rowCount} rows for subject ${entry.subject}, found ${subjectRows.length}`,
+          { graph, expected: entry.rowCount, found: subjectRows.length },
         );
       }
       const digest = digestSubjectRows(subjectRows);
@@ -2174,9 +2163,10 @@ async function readFreshSwmMetaSubjectWindowRows(
       if (boundDigest === undefined) {
         digestBindings.set(digestKey, digest);
       } else if (boundDigest !== digest) {
-        throw new Error(
+        throw new SyncPlanChangedError(
           `Shared-memory meta sync plan changed while reading ${graph}: ` +
           `subject ${entry.subject} content changed within an active session`,
+          { graph, expected: entry.rowCount, found: subjectRows.length },
         );
       }
       for (const row of subjectRows) rows.push(row);

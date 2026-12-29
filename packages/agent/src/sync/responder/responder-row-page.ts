@@ -1,4 +1,5 @@
 import type { SessionPlanMemo } from './session-plan-memo.js';
+import { isChangedPlan, type SessionPlanGetter } from './changed-plan.js';
 import type { SyncRow, SyncRowListMemo } from './snapshot-cache.js';
 import { isSyncRowSnapshotPagingRequiredError } from './snapshot-cache.js';
 import { snapshotBuildLimits } from './snapshot-build-limits.js';
@@ -46,7 +47,7 @@ export function createSessionPlanGetter<T>(
   memo: SessionPlanMemo<T> | undefined,
   cacheKey: string | undefined,
   initialRefreshPending: boolean,
-  loadPlan: (signal?: AbortSignal) => Promise<T>,
+  loadPlan: (signal?: AbortSignal, changedGraph?: string) => Promise<T>,
   expiredMessage: string,
   /** The session generation of the request; see {@link SessionPlanMemo.get}. */
   refreshGeneration?: string,
@@ -56,19 +57,22 @@ export function createSessionPlanGetter<T>(
    * under the same token has used no page of the old one. Later pages keep it.
    */
   isCurrent?: (plan: T) => boolean,
-): (pageOffset: number, pageSignal: AbortSignal | undefined) => Promise<T> {
+): SessionPlanGetter<T> {
   let planRefreshPending = initialRefreshPending;
-  return async (pageOffset, pageSignal) => {
+  return async (pageOffset, pageSignal, changedGraph) => {
     const refreshPlan = pageOffset === 0 && planRefreshPending;
     if (refreshPlan) planRefreshPending = false;
-    const keptPlan = (refresh: boolean) => memo!.get(cacheKey!, () => loadPlan(pageSignal), {
+    const keptPlan = (refresh: boolean) => memo!.get(cacheKey!, () => loadPlan(pageSignal, changedGraph), {
       refresh,
       refreshGeneration,
       requireExisting: pageOffset > 0,
       signal: pageSignal,
     });
-    let plan = memo && cacheKey ? await keptPlan(refreshPlan) : await loadPlan(pageSignal);
-    if (memo && cacheKey && plan && pageOffset === 0 && isCurrent?.(plan) === false) plan = await keptPlan(true);
+    let plan = memo && cacheKey ? await keptPlan(refreshPlan) : await loadPlan(pageSignal, changedGraph);
+    if (memo && cacheKey && plan) {
+      if (pageOffset > 0) plan = isChangedPlan(plan) ? null : plan;
+      else if (isChangedPlan(plan) || isCurrent?.(plan) === false) plan = await keptPlan(true);
+    }
     if (!plan) throw new Error(expiredMessage);
     return plan;
   };

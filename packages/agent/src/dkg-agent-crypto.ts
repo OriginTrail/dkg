@@ -30,6 +30,7 @@ import { coreHostedOwnerPeerTie } from './core-hosted-definition.js';
 import { refuseUnlistedWorkspaceSigner } from './internal/context-graph-authority/approved-member-metadata-pending.js';
 import { readAgainAfterMemberListChange, refreshMemberListBeforeShare } from './internal/share-member-list-refresh.js';
 import { SyncTargetSupersededError } from './sync/error-tags.js';
+import { withMemberKeyHint } from './swm/missing-member-key.js';
 import { resolveAssetUalFromKaIdentity } from './ka-identity.js';
 
 import { type AgentKeyRecord } from './agent-keystore.js';
@@ -257,27 +258,6 @@ function bindLiveAuthorityRead<T>(
     ...(signal ? { signal } : {}),
     freshness,
   });
-}
-
-/**
- * The recipient-key failure a sender reports once fetching cannot help: why
- * the keys are unknown and what gets them here (#2849).
- */
-function withMemberKeyHint(
-  error: WorkspaceAgentEncryptionKeyMissingError,
-): WorkspaceAgentEncryptionKeyMissingError {
-  const { agentAddresses } = error;
-  const one = agentAddresses.length === 1;
-  return new WorkspaceAgentEncryptionKeyMissingError(
-    agentAddresses,
-    `${new WorkspaceAgentEncryptionKeyMissingError(agentAddresses).message}: this node has neither `
-      + (one ? 'a join request from the agent nor its profile.' : 'join requests from these agents nor their profiles.')
-      + ' Check that the allowlist uses DKG agent addresses. A wallet address alone cannot receive encrypted shares. '
-      + (one ? 'Have the member' : 'Have each member')
-      + ' join through an invite, or retry once '
-      + (one ? 'its profile has' : 'their profiles have')
-      + ' reached this node (profiles are re-published about every 20 minutes).',
-  );
 }
 
 function hasExactRecipientAgentRoster(
@@ -1605,22 +1585,26 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
     // Every member still needs a key, so a share that cannot get one stays
     // closed.
     const resolveWithPhonebookHydration = async (): Promise<RecipientSnapshot> => {
+      let searchUnfinished: boolean;
       try {
         return await resolveKeys();
       } catch (error) {
         if (!isWorkspaceAgentEncryptionKeyMissingError(error)) throw error;
         if (typeof this.ensureAgentsInOnDemandPhonebook !== 'function') {
-          throw withMemberKeyHint(error);
+          throw withMemberKeyHint(error, false);
         }
         await this.ensureAgentsInOnDemandPhonebook(
           error.agentAddresses.map((address) => address.toLowerCase()),
           AbortSignal.timeout(SWM_RECIPIENT_KEY_FETCH_WAIT_MS),
         );
+        // Asked before the keys are read again: a fetch that ends during that read may have brought the key.
+        searchUnfinished = this.recipientKeySearchUnfinished?.(error.agentAddresses) ?? false;
       }
       try {
         return await resolveKeys();
       } catch (error) {
-        throw isWorkspaceAgentEncryptionKeyMissingError(error) ? withMemberKeyHint(error) : error;
+        throw isWorkspaceAgentEncryptionKeyMissingError(error)
+          ? withMemberKeyHint(error, searchUnfinished) : error;
       }
     };
     let snapshot = await resolveWithPhonebookHydration();

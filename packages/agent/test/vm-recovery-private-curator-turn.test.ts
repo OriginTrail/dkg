@@ -6,7 +6,7 @@ import type {
   ExactKnowledgeAssetSyncResult,
 } from '../src/durable-recovery-types.js';
 import { getSyncCheckpointKey } from '../src/sync/checkpoint/state.js';
-import { toSyncFailedAfterAnswerError, toSyncTransportFailureError } from '../src/sync/error-tags.js';
+import { toSyncFailedAfterAnswerError, toSyncPeerRespondedError, toSyncTransportFailureError } from '../src/sync/error-tags.js';
 import type { SyncPageResult } from '../src/sync/requester/page-fetch.js';
 import { createVmRecoveryHostHarness, type VmRecoveryFetchAnswer } from './_helpers/vm-recovery-host.js';
 
@@ -325,6 +325,35 @@ describe('private VM recovery after the requester saw a curator exchange interru
     });
     await h.run();
     expect(curatorExchange.phases()).toEqual(['meta', 'data']);
+    expect(curatorExchange.exchanges[0]).toMatchObject({ disposition: 'incomplete', interruption: 'transport-failed' });
+    await h.run();
+    expect(askedPeers(h)).toEqual([curator, curator]);
+    expect(h.recovered.has(0)).toBe(true);
+  });
+
+  const changed = 'Sync exact-graph plan changed while reading urn:g: expected 1 rows, found 2';
+
+  it('keeps the turn when DATA breaks off because the rows of the curator changed', async () => {
+    const h = await harness();
+    const curatorExchange = realCuratorExchange(h, (phase, { peerId, graphUri }) => phase === 'meta'
+      ? completedEmptyMeta(peerId)
+      : { quads: [{ subject: 'urn:a', predicate: 'urn:b', object: '"c"', graph: graphUri }], bytesReceived: 9,
+        resumedFromOffset: 0, rawResumedFromOffset: 0, responderSessionStartedFresh: true, nextOffset: 1, rawNextOffset: 1,
+        checkpointKey: getSyncCheckpointKey(peerId, cg, false, 'data'), completed: false, timedOut: false, planChanged: true });
+    await h.run();
+    expect(curatorExchange.exchanges[0]).toMatchObject({ disposition: 'incomplete', interruption: 'phase-timed-out' });
+    await h.run();
+    expect(askedPeers(h)).toEqual([curator, curator]);
+    expect(h.recovered.has(0)).toBe(true);
+  });
+
+  it('keeps the turn when the curator refuses DATA because its rows changed', async () => {
+    const h = await harness();
+    const curatorExchange = realCuratorExchange(h, (phase, { peerId }) => {
+      if (phase === 'data') throw toSyncPeerRespondedError(toSyncTransportFailureError(new Error(changed)));
+      return completedEmptyMeta(peerId);
+    });
+    await h.run();
     expect(curatorExchange.exchanges[0]).toMatchObject({ disposition: 'incomplete', interruption: 'transport-failed' });
     await h.run();
     expect(askedPeers(h)).toEqual([curator, curator]);

@@ -1,5 +1,5 @@
 import { formatPromoteMessage } from '../promote-stage-diagnostics.js';
-import { AsyncLiftJobConflictError, LiftJobPendingChainProofError, isKnowledgeAssetWorkspaceHeadCorruptError } from '@origintrail-official/dkg-publisher';
+import { AsyncLiftJobConflictError, LiftJobPendingChainProofError, isKnowledgeAssetWorkspaceHeadCorruptError, isWorkspaceAgentEncryptionKeyMissingError, WORKSPACE_RECIPIENT_KEY_MISSING_CODE } from '@origintrail-official/dkg-publisher';
 import { CATALOG_PUBLICATION_ADMISSION_CODE, isRetryableContextGraphAuthorityUnavailableError } from '@origintrail-official/dkg-agent';
 import { classifyPromoteAdmissionError } from './promote-admission-response.js';
 import type { AssertionFailureResponse } from './assertion-failure-response.js';
@@ -318,6 +318,9 @@ function classifyAssertionErrorBody(e: any): AssertionFailureResponse {
   const transport = classifyChainRpcTransportStatus(e);
   if (transport) return { ...transport, ...(transport.body.code === 'RPC_REQUEST_GOVERNOR_QUEUE_FULL'
     ? { headers: { 'Retry-After': '1' } } : {}) };
+  if (isWorkspaceAgentEncryptionKeyMissingError(e)) {
+    return { status: 500, body: { error: e.message, code: WORKSPACE_RECIPIENT_KEY_MISSING_CODE, agentAddresses: [...e.agentAddresses] } };
+  }
   const msg = e?.message ?? String(e);
   const invalid = e?.name === "ReservedNamespaceError" || msg.includes("not found")
     || msg.includes("Invalid") || msg.includes("Unsafe") || msg.includes("reserved namespace");

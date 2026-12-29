@@ -9,9 +9,10 @@ import { SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_BYTES_ESTIMATE, SYNC_RESPONDER_SNAPSH
   type SyncRow } from './snapshot-cache.js';
 import { SyncRowSnapshotBudgetError } from './snapshot-budget.js';
 import { estimateStringRowHeapBytes } from '../memory-telemetry.js';
-import { loadExactGraphPayload, type ExactGraphPayload } from './exact-graph-payload.js';
+import { loadExactGraphPayload, readCountedGraphRows, type ExactGraphPayload } from './exact-graph-payload.js';
 import { exactGraphCursorFilter, hasUnsupportedExactGraphCursorTerm } from './exact-graph-cursor-filter.js';
 import { throwIfAborted, type RowListCache } from './responder-row-page.js';
+import { SyncPlanChangedError } from './changed-plan.js';
 import { exactGraphSnapshotBatchWidth, readExactGraphSnapshotBatch } from './exact-graph-snapshot-batch.js';
 const DKG = 'http://dkg.io/ontology/';
 const DKG_CONTENT_SCOPE_VERSION = `${DKG}contentScopeVersion`;
@@ -372,12 +373,20 @@ export async function buildExactGraphPagePlan(
   signal?: AbortSignal,
   knownRowCounts?: ReadonlyMap<string, number>,
   exactGraphReadMode: ExactGraphReadMode = 'snapshot-or-page',
+  /** A graph whose rows just differed from its count: the plan takes both from one read. */
+  recount?: { graph: string; limits: ExactGraphSnapshotLimits },
 ): Promise<ExactGraphPagePlan> {
   const entries: ExactGraphPagePlanEntry[] = [];
+  let activeGraphRows: ExactGraphPagePlan['activeGraphRows'];
   for (const graph of dedupeStrings(graphs).sort(compareCodePoint)) {
     throwIfAborted(signal);
     if (!(await isAdmitted(graph))) continue;
-    const rowCount = knownRowCounts?.get(graph) ?? await store.countQuads(
+    const known = knownRowCounts?.get(graph);
+    if (known === undefined && recount?.graph === graph && exactGraphReadMode !== 'page-only') {
+      const rows = await readCountedGraphRows(store, graph, recount.limits);
+      if (rows) activeGraphRows = { graph, rows };
+    }
+    const rowCount = known ?? activeGraphRowCount(activeGraphRows, graph) ?? await store.countQuads(
       graph,
       syncResponderStoreOptions(signal, 'sync.responder.countExactGraphRows'),
     );
@@ -392,7 +401,12 @@ export async function buildExactGraphPagePlan(
         : [],
     ),
     cursors: new Map([[0, null]]),
+    ...(activeGraphRows ? { activeGraphRows } : {}),
   };
+}
+
+function activeGraphRowCount(active: ExactGraphPagePlan['activeGraphRows'], graph: string): number | undefined {
+  return active?.graph === graph ? active.rows.length : undefined;
 }
 
 export interface ExactGraphSnapshotLimits {
@@ -429,7 +443,7 @@ function rememberExactGraphPageCursor(
   )) {
     // A boundary changing within one memoized session means the source no
     // longer describes the committed plan. Do not silently choose one cursor.
-    throw new Error(`Sync exact-graph cursor changed at offset ${offset}`);
+    throw new SyncPlanChangedError(`Sync exact-graph cursor changed at offset ${offset}`, { graph: cursor.graph });
   }
   plan.cursorBytesEstimate = (plan.cursorBytesEstimate ??
     [...plan.cursors.values()].reduce((bytes, value) => bytes + exactGraphCursorBytes(value), 0))
@@ -490,7 +504,9 @@ export async function readExactGraphPlanSnapshot(
     const entry = entries[index]!;
     const width = plan.activeGraphRows?.graph === entry.graph || plan.activeGraphRowsLoad?.graph === entry.graph
       ? 1
-      : exactGraphSnapshotBatchWidth(store, entries, index, limits.maxRows - rows.length, plan.pagedGraphs);
+      : exactGraphSnapshotBatchWidth(store, entries, index, limits.maxRows - rows.length,
+        // Rows that are at hand already are not read a second time.
+        plan.activeGraphRows ? new Set([...plan.pagedGraphs, plan.activeGraphRows.graph]) : plan.pagedGraphs);
     const remainingBytes = build.maxBytesEstimate - bytesEstimate;
     let graphRows: readonly SyncRow[];
     if (width === 1) {
@@ -577,8 +593,9 @@ export async function readRowsPageFromExactGraphPlan(
       if (graphOrder === 0) {
         entryOffset = cursor.graphOffset;
         if (entryOffset > entry.rowCount) {
-          throw new Error(
+          throw new SyncPlanChangedError(
             `Sync exact-graph cursor is past the committed row count for ${entry.graph}`,
+            { graph: entry.graph },
           );
         }
         seekFilter = exactGraphCursorFilter(cursor);
@@ -650,9 +667,10 @@ export async function readRowsPageFromExactGraphPlan(
         }
       }
       if (isFinalGraphPage && added > expectedRows) {
-        throw new Error(
+        throw new SyncPlanChangedError(
           `Sync exact-graph plan changed while paging ${entry.graph}: `
           + `expected ${entry.rowCount} total rows but found a surplus row`,
+          { graph: entry.graph, expected: entry.rowCount, found: entryOffset + added },
         );
       }
     }
@@ -661,9 +679,10 @@ export async function readRowsPageFromExactGraphPlan(
     // graph in the plan: that produces a full-looking response whose graph
     // boundaries no longer match the manifest and hides the damaged source.
     if (added !== expectedRows) {
-      throw new Error(
+      throw new SyncPlanChangedError(
         `Sync exact-graph plan changed while paging ${entry.graph}: ` +
         `expected ${expectedRows} rows at offset ${entryOffset}, found ${added}`,
+        { graph: entry.graph, expected: entryOffset + expectedRows, found: entryOffset + added },
       );
     }
     if (added > 0) {
@@ -681,9 +700,10 @@ export async function readRowsPageFromExactGraphPlan(
   const expectedTotal = Math.min(safeOffset + Math.max(0, Math.floor(limit)), plan.totalRows)
     - safeOffset;
   if (rows.length !== expectedTotal) {
-    throw new Error(
+    throw new SyncPlanChangedError(
       `Sync exact-graph plan changed at offset ${safeOffset}: `
       + `expected ${expectedTotal} rows, found ${rows.length}`,
+      { graph: plan.entries[0]?.graph ?? '', expected: expectedTotal, found: rows.length },
     );
   }
   if (lastRow) {

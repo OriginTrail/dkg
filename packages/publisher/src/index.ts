@@ -178,6 +178,7 @@ export {
   resolveWorkspaceAgentRecipients,
   resolveWorkspaceAgentRecipientKeys,
   WorkspaceAgentEncryptionKeyMissingError,
+  WORKSPACE_RECIPIENT_KEY_MISSING_CODE,
   projectWorkspaceAgentRecipientFanout,
   type WorkspaceAgentRecipientFanoutSnapshot,
   type WorkspaceAgentRecipientResolution,
