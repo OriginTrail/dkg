@@ -7,6 +7,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
+import { admitAuthenticatedContextGraphSubscription } from '../src/context-graph-subscription-admission.js';
 import type { ContextGraphSubscribeOptions } from '../src/context-graph-subscription-writer.js';
 import type { DKGAgent } from '../src/index.js';
 import {
@@ -141,6 +142,30 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     member.agent.unsubscribeFromContextGraph(graph);
     await expectLeft(true);
   }, 120_000);
+
+  it('still counts a graph as left when the node loads a copy of its public content', async () => {
+    const chain = sharedChain();
+    const saved = savedRows();
+    let member = await startNode('Member', chain, saved);
+    const { address } = member;
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    const generation = `0x${'1'.repeat(64)}`;
+    const onChainHash = ethers.id(graph);
+    const created = await chain.first.createOnChainContextGraph({ accessPolicy: 0, publishPolicy: 1, nameHash: onChainHash });
+    await member.agent.setRequesterJoinRequestPending(graph, address, generation, 'curator');
+    member.agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
+    await startAutomatic(member.agent, graph, address, generation, 'curator');
+    member.agent.unsubscribeFromContextGraph(graph);
+    for (const _start of ['this one', 'the next one']) {
+      expect(admitAuthenticatedContextGraphSubscription(member.agent, graph, { onChainId: String(created.contextGraphId), onChainHash }))
+        .toMatchObject({ subscribed: true, syncMode: 'on-demand' });
+      expect(await startAutomatic(member.agent, graph, address, generation, 'curator')).toEqual({ kind: 'left' });
+      member = await restartNode(member, chain, saved);
+      expect(await member.agent.decideRequesterJoinRequest(graph, address, generation, 'approved', 'curator')).toEqual({ kind: 'withdrawn' });
+    }
+    member.agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
+    expect(await member.agent.decideRequesterJoinRequest(graph, address, generation, 'approved', 'curator')).toMatchObject({ kind: 'approved' });
+  }, 60_000);
 
   it('counts every graph as left when the user clears all subscriptions, and stores that', async () => {
     const chain = sharedChain();

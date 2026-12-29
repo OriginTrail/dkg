@@ -53,7 +53,7 @@ describe('a subscription retry queue without limits', () => {
     expect(leases.map((lease) => lease.isCurrent())).toEqual([false, false]);
   });
 
-  it('moves the one row it is asked for, without a look at the others', async () => {
+  it('asks only about the row it is told to move, and leaves the clock alone when that stays as it is', async () => {
     const attempted: string[] = [];
     const { queue, clock, take } = queueOf(async (id) => { attempted.push(id); return Date.now() + DAY; });
     for (const id of ['one', 'two', 'three']) take(id);

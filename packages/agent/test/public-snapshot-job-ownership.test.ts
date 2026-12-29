@@ -46,7 +46,7 @@ function fixture() {
     router: { send: vi.fn(async () => Buffer.from(JSON.stringify(snapshot()))) },
     recoverSnapshotExactAssets: vi.spyOn(exactRecovery, 'runExactRecovery'),
     persistContextGraphSubscriptionState: vi.fn(async () => {}),
-    subscribeToContextGraph: vi.fn((_id: string, binding: object) => { generation++; a.subscribedContextGraphs.set(graph, { subscribed: true, ...binding }); }),
+    startContextGraphSubscription: vi.fn((_id: string, binding: object) => { generation++; a.subscribedContextGraphs.set(graph, { subscribed: true, ...binding }); }),
     bindSubscriptionOnChainId: (_id: string, row: any, id: string) => { row.onChainId = id; },
     setContextGraphSubscription: vi.fn((id: string, row: object) => { a.subscribedContextGraphs.set(id, row); return row; }),
   };
@@ -225,7 +225,7 @@ describe('public snapshot job ownership', () => {
       expect(a.chain.readPublicGraphSnapshot).not.toHaveBeenCalled();
       expect(recover).not.toHaveBeenCalled();
       expect(a.recoverSnapshotExactAssets).not.toHaveBeenCalled();
-      expect(a.subscribeToContextGraph).not.toHaveBeenCalled();
+      expect(a.startContextGraphSubscription).not.toHaveBeenCalled();
       expect(a.store.insert).not.toHaveBeenCalled();
       expect(a.subscribedContextGraphs.size).toBe(0);
       expect(a.workLifetime.physicalRuns.size).toBe(0);
@@ -277,7 +277,7 @@ describe('public snapshot job ownership', () => {
     if(change === 'subscription') invalidate();
     else { a.workLifetime.close(); a.workLifetime.open(); }
     release(snapshot()); await rejected;
-    expect(a.subscribeToContextGraph).not.toHaveBeenCalled(); expect(a.store.insert).not.toHaveBeenCalled();
+    expect(a.startContextGraphSubscription).not.toHaveBeenCalled(); expect(a.store.insert).not.toHaveBeenCalled();
     expect(a.recoverSnapshotExactAssets).not.toHaveBeenCalled(); expect(a.workLifetime.physicalRuns.size).toBe(0);
   });
   it.each(['core-cache', 'rpc-only'] as const)('catches up changed coverage with fresh evidence in %s mode', async mode => {

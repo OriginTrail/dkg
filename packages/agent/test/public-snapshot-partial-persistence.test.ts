@@ -48,7 +48,7 @@ function fixture(store:OxigraphStore, mode:'core-cache'|'rpc-only', last:'missin
     contextGraphBindingState:{capture:()=>generation,isGenerationCurrent:(_:string,g:number)=>g===generation},
     chain:{chainId:'evm:31337',deploymentId:'test',readPublicGraphSnapshot:async()=>snapshot},
     router:{send:async()=>Buffer.from(JSON.stringify(snapshot))},
-    subscribeToContextGraph:(_:string,binding:object)=>{generation++;a.subscribedContextGraphs.set(graph,{subscribed:true,...binding});},
+    startContextGraphSubscription:(_:string,binding:object)=>{generation++;a.subscribedContextGraphs.set(graph,{subscribed:true,...binding});},
   };
   // Stub only the already-verified transport boundary. The actual job owns the
   // trust marker, evidence authentication, waits, failure and real atomic store writes.
