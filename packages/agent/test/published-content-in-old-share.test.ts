@@ -84,9 +84,15 @@ async function seedOldShare(rows: readonly Quad[], graph = CHECKSUM_SHARE): Prom
 
 /** The older layout's record that the asset is published. */
 async function listInOlderLayout(): Promise<void> {
-  await store.insert([{
-    subject: UAL, predicate: `${DKG}status`, object: '"confirmed"', graph: contextGraphMetaUri(CG, ON_CHAIN_CG.toString()),
-  }]);
+  const graph = contextGraphMetaUri(CG);
+  await store.insert([
+    { subject: UAL, predicate: `${DKG}status`, object: '"confirmed"', graph: contextGraphMetaUri(CG, ON_CHAIN_CG.toString()) },
+    { subject: UAL, predicate: DKG + 'rootEntity', object: ROWS[0]!.subject, graph },
+    ...ROWS.slice(1).flatMap(({ subject }) => [
+      { subject: subject + ':token', predicate: DKG + 'partOf', object: UAL, graph },
+      { subject: subject + ':token', predicate: DKG + 'rootEntity', object: subject, graph },
+    ]),
+  ]);
 }
 
 const asset = { contextGraphId: CG, onChainCgId: ON_CHAIN_CG.toString(), ual: UAL, kaId: KA_ID, batchId: KA_ID };
@@ -237,6 +243,30 @@ describe('a published asset held only as an old share', () => {
       .resolves.toEqual({ type: 'boolean', value: true });
   });
 
+  it('requests missing legacy data without a share and settles only after every root arrives', async () => {
+    await listInOlderLayout();
+    const target = handler();
+    await insert(contextGraphDataUri(CG), [{ ...EXTRA, subject: 'urn:other' }]);
+    await expect(classify(target)).resolves.toEqual({ kind: 'none' });
+    await expect(reconcile(target)).resolves.toBe('no-swm');
+    await insert(contextGraphDataUri(CG), ROWS.slice(0, 1));
+    await expect(classify(target)).resolves.toEqual({ kind: 'none' });
+    await insert(contextGraphDataUri(CG, ON_CHAIN_CG.toString()), ROWS.slice(1));
+    await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
+    await expect(reconcile(target)).resolves.toBe('already-confirmed');
+  });
+
+  it('defers an inconclusive legacy read without settling the ordinal', async () => {
+    await listInOlderLayout();
+    const query = store.query.bind(store);
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
+      if (opts?.source === 'agent.finalization.legacyPresence') throw new Error('busy');
+      return query(sparql, opts);
+    });
+    await expect(classify(handler())).resolves.toEqual({ kind: 'present' });
+    await expect(reconcile(handler())).resolves.toBe('unverified');
+  });
+
   it('gets its published copy although the older layout lists it, when the data is not there', async () => {
     await listInOlderLayout();
     await insert(contextGraphDataUri(CG, ON_CHAIN_CG.toString()), ROWS.slice(1));
@@ -270,9 +300,9 @@ describe('a published asset held only as an old share', () => {
     await expect(store.countQuads(PUBLISHED)).resolves.toBe(0);
     await expect(store.countQuads(CHECKSUM_SHARE)).resolves.toBe(rows.length);
 
-    // Listed in the older layout, it stays settled.
+    // A listing without data cannot make a mismatched share complete.
     await listInOlderLayout();
-    await expect(reconcile(handler())).resolves.toBe('already-confirmed');
+    await expect(reconcile(handler())).resolves.toBe('no-swm');
   });
 
   it('waits for the next pass when the chain gives no answer, listed or not', async () => {

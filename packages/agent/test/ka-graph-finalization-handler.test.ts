@@ -5115,7 +5115,7 @@ describe('graph-scoped finalization handler', () => {
       await expect(reconcileAt(handler, message.kcMerkleRoot)).resolves.toBe('no-swm');
     });
 
-    it('settles the legacy confirmed marker locally, as the chain path does for any root', async () => {
+    it('does not settle an orphaned legacy marker on either reconciliation path', async () => {
       trustBinding(handler);
       await store.insert([{
         subject: UAL,
@@ -5124,8 +5124,8 @@ describe('graph-scoped finalization handler', () => {
         graph: `did:dkg:context-graph:${CG}/_meta`,
       }]);
 
-      await expect(classify(handler)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
-      await expect(reconcileAt(handler, UNRELATED_ROOT)).resolves.toBe('already-confirmed');
+      await expect(classify(handler)).resolves.toEqual({ kind: 'none' });
+      await expect(reconcileAt(handler, UNRELATED_ROOT)).resolves.toBe('no-swm');
     });
 
     it('answers no-swm, without the marker shortcut, when the lifecycle metadata of the KA is ambiguous', async () => {
