@@ -110,6 +110,21 @@ describe('an agent that leaves a graph as the only one that asks to join it', ()
     expect(await agent.leaveAsOnlyJoinRequester(alone.name, own)).toBe(true);
   }, 60_000);
 
+  it.each([
+    ['nobody else asks', false], ['another agent asks', false], ['another agent asks and leaves', true],
+  ])('without a subscription, changes nothing about one that an earlier version repeated by the hash with some capitals (%s)', async (what, leaves) => {
+    const { agent, own, other } = await twoAgents();
+    const name = `0x${'5'.repeat(40)}/graph`;
+    const hash = agent.contextGraphWireId(name);
+    const typed = `0x${hash.slice(2, 34).toUpperCase()}${hash.slice(34)}`;
+    await storeAsEarlierVersion(agent, typed, other, 'pending', generation(1), 'curator', 'manual-retry');
+    // Nobody can tell by the name or the hash that it is there. With no record of what the user wants, and no subscription,
+    // its approval doesn't count anyway, as in that version.
+    if (what !== 'nobody else asks') await agent.setRequesterJoinRequestPending(name, own, generation(2), 'curator');
+    if (leaves) expect(await agent.leaveAsOnlyJoinRequester(name, own)).toBe(true);
+    expect(await agent.decideRequesterJoinRequest(typed, other, generation(1), 'approved', 'curator')).toMatchObject({ kind: 'withdrawn' });
+  }, 60_000);
+
   it('leaves a request alone of an agent that the node could not load', async () => {
     const chain = sharedChain();
     const saved = savedRows();

@@ -12,10 +12,14 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('@origintrail-official/dkg-agent', () => import('../../agent/src/index.js'));
 
 import {
-  connect, encoded, joinState, messengerOf, privateGraph, queuedWrites, restartNode, savedRows, sharedChain, sleep, startAutomatic, startNode, stopNodesAfterEach,
+  connect, encoded, joinState, messengerOf, privateGraph, queuedWrites, restartNode, savedRows, sharedChain, startAutomatic, startNode, stopNodesAfterEach,
   storeAsEarlierVersion, unconditionally,
 } from '../../agent/test/_helpers/listed-member-nodes.js';
+import { nextRequestOf } from '../../agent/test/_helpers/graph-lock-watch.js';
 import { callContextGraphRoute } from './_helpers/context-graph-route-call.js';
+
+vi.mock('../../agent/src/requester-join-locks.js', async (importOriginal) => (
+  (await import('../../agent/test/_helpers/graph-lock-watch.js')).watchGraphLock(await importOriginal())));
 
 stopNodesAfterEach();
 
@@ -102,6 +106,7 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
     const curator = await startNode('Curator', chain);
     const saved = savedRows();
     let member = await startNode('Member', chain, saved);
+    await connect(member.agent, curator.agent);
     const curatorPeer = curator.agent.peerId;
     const { contextGraphId, onChainId } = await privateGraph(curator.agent, curator.address, {});
     const { agentAddress: second } = await member.agent.registerAgent('second', { framework: 'test' });
@@ -130,9 +135,14 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
       by: member.address as `0x${string}`,
     });
     await vi.waitFor(() => expect(looks).toBe(2));
+    const byUser = nextRequestOf(member.agent);
     const request = member.agent.forwardJoinRequest(asked, delegation, 'second', curatorPeer);
-    await Promise.race([request, sleep(300)]); // It has to wait here.
-    goOn();
+    try {
+      await byUser.isWaiting;
+      expect(byUser.hasBegun(), 'it waits for the look and the leave').toBe(false);
+    } finally {
+      goOn();
+    }
     expect((await unsubscribed).status).toBe(200);
     expect(await request).toEqual({ delivered: 1, errors: [] });
     await queuedWrites(member.agent);
@@ -212,7 +222,7 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
       expect(await joinState(member.agent, capitals, member.address)).toMatchObject({ status: 'pending', origin: 'manual-retry' });
     } else {
       // Only the same spelling finds that one.
-      await storeAsEarlierVersion(member.agent, capitals, member.address, 'pending', generation, curatorPeer);
+      await storeAsEarlierVersion(member.agent, capitals, member.address, 'pending', generation, curatorPeer, 'manual-retry');
     }
     const { agentAddress: caller } = await member.agent.registerAgent('stranger', { framework: 'test' });
     vi.spyOn(messengerOf(member.agent), 'sendReliable').mockResolvedValue({ delivered: true, response: encoded({ ok: true, status: 'pending' }) });

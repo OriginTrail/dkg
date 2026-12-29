@@ -318,14 +318,17 @@ export const storedJoinState = (member: DKGAgent, contextGraphId: string, addres
   member.requesterJoinStateCache().clear();
   return joinState(member, contextGraphId, address);
 };
-/** The names and values that 10.2.5 stores for a request, spelled out: these rows outlive an update of the node. */
+/**
+ * The names and values that 10.2.5 stores for a request, spelled out: these rows outlive an update of the node. 10.2.7
+ * and 10.2.8 also say so when the node has sent the user's request again (`origin`).
+ */
 export async function storeAsEarlierVersion(
-  agent: DKGAgent, contextGraphId: string, address: string, status: string, generation: string, curatorPeerId = 'curator',
+  agent: DKGAgent, contextGraphId: string, address: string, status: string, generation: string, curatorPeerId = 'curator', origin?: 'manual-retry',
 ): Promise<void> {
   const name = 'urn:dkg:local:requester-join-state';
   const digest = createHash('sha256').update(`${contextGraphId}\u0000${address.toLowerCase()}`).digest('hex');
   await (Reflect.get(agent, 'store') as TripleStore).insert(
-    [['status', status], ['generation', generation], ['curator-peer-id', curatorPeerId]].map(
+    [['status', status], ['generation', generation], ['curator-peer-id', curatorPeerId], ...(origin === undefined ? [] : [['origin', origin]])].map(
       ([predicate, value]) => ({ graph: name, subject: `${name}:${digest}`, predicate: `${name}:${predicate}`, object: `"${value}"` })),
   );
 }
