@@ -44,6 +44,10 @@ export function* otherTextForms<Row extends PublicQuad>(quads: readonly Row[]): 
 export const rowsForEveryStore = <Row extends PublicQuad>(quads: readonly Row[]): Row[] => quads.map((quad) =>
   (dependsOnTheStore(quad) ? { ...quad, object: rewritten(quad.object, escapeRdfLiteral, (iri) => iri) } : quad));
 
+/** The literals that are not valid, such as half an emoji: one store takes what another one refuses. */
+export const literalsNotEveryStoreTakes = (quads: readonly PublicQuad[]): string[] => quads.filter(dependsOnTheStore)
+  .map(({ object }) => object).filter((object) => parseRdfLiteralTerm(object, { combineSurrogatePairs: true }) === null);
+
 /** The literal as Blazegraph answers a CONSTRUCT. */
 const asBlazegraphWrites = (object: string): string => rewritten(object, inAscii, inAscii);
 

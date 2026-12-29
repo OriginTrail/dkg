@@ -12,7 +12,7 @@ import {
   type Quad,
   type TripleStore,
 } from '@origintrail-official/dkg-storage';
-import type { DurableRootAtomicCompanionResolver } from
+import { literalsNotEveryStoreTakes, type DurableRootAtomicCompanionResolver } from
   '@origintrail-official/dkg-publisher';
 import {
   canonicalizeGraphScopedSwmHeadRows,
@@ -24,6 +24,7 @@ import { insertKeepingOnePublishedAt } from '../swm-operation-published-at.js';
 import { sharedMemoryOwnershipKeyFromGraph } from '../shared-memory-graphs.js';
 import type { RecoveryExecutionAdmission } from './recovery-execution-guard.js';
 import { canonicalQuadKey } from './quad-key.js';
+import { tryToWrite } from './store-trial-write.js';
 import type { SharedMemorySnapshotMaterializer } from './swm-snapshot-materializer.js';
 import { laterShareOfSameVersionIsHeld, laterVersionIsPublished, publishKeepsStoredHead } from './swm-stored-head-proof.js';
 
@@ -57,6 +58,8 @@ export interface SwmRecoveryStore {
   replaceGraph(graph: string, quads: Quad[]): Promise<unknown>;
   deleteByPattern(pattern: { graph: string; subject: string }): Promise<unknown>;
   deleteBySubjectPrefix(graph: string, prefix: string): Promise<unknown>;
+  /** For trial writes, which leave nothing. */
+  readonly update?: TripleStore['update'];
 }
 
 export interface SwmRecoveryRoot {
@@ -135,6 +138,7 @@ export function createSwmRecoveryMutationRuntimeV1(params: Readonly<{
         source: 'agent.swmRecovery.deleteBySubjectPrefix',
       },
     ),
+    ...(params.store.update ? { update: (sparql, options) => params.store.update!(sparql, options) } : {}),
   };
 
   return Object.freeze({
@@ -347,6 +351,10 @@ export async function applySwmRecovery(params: {
   readonly executionBoundary?: RecoveryExecutionAdmission;
 }): Promise<SwmRecoveryApplyResult> {
   const apply = async (): Promise<SwmRecoveryApplyResult> => {
+    // A text that the store can't take has to fail before the held copies go.
+    const doubtful = literalsNotEveryStoreTakes(params.verifiedData);
+    if (doubtful.length > 0 && params.store.update) await tryToWrite(params.store, doubtful);
+
     // Clear each (graph, root) exactly once — root rows + its skolemized children.
     const cleared = new Set<string>();
     for (const { dataGraph, entity } of params.roots) {
