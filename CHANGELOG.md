@@ -7,7 +7,7 @@ All notable changes to the DKG V10 node are documented here. The format is based
 ### Fixed
 
 - A node with an external signer no longer loses a signing request because the
-  signer closes an idle connection at that very moment. (#NNNN)
+  signer closes an idle connection at that very moment. (#4573)
 
 ## [10.2.7] - 2026-12-28
 
