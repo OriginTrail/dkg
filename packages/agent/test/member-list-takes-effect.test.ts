@@ -239,14 +239,19 @@ describe('a changed member list of a private graph that is registered', () => {
     await vi.waitFor(() => expect(node.members()).toContain(LATER), soon);
   });
 
-  it('takes effect at once when the owner\'s metadata names another registration', async () => {
+  it('takes effect at once when the owner\'s metadata names another registration than before', async () => {
     const node = await settledRegisteredMember();
     node.chain.members = node.chain.final = [OWNER, node.member, LATE];
     node.chain.revision = 'two';
     node.nextPass();
     await vi.waitFor(() => expect(node.members()).toContain(LATE), soon);
 
+    // The chain has told this node of the later registration, the owner's metadata still names the first one.
     node.chain.second = { id: '10', members: [OWNER, node.member, LATER] };
+    node.agent.bindSubscriptionOnChainId(GRAPH, Reflect.get(node.agent, 'subscribedContextGraphs').get(GRAPH), '10');
+    await vi.waitFor(async () => expect(await node.reads()).toBe(0), 20_000);
+    expect(node.members()).not.toContain(LATER);
+
     await node.receive([[CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE, '"10"'], [D.DKG_REGISTRATION_STATUS, '"registered"']]);
     await vi.waitFor(() => expect(node.members()).toContain(LATER), soon);
     expect(node.members()).not.toContain(LATE);
