@@ -3928,24 +3928,26 @@ describe('RFC-64 rollout authority integration', () => {
         { kind: 'auto' },
       );
 
-      await vi.advanceTimersByTimeAsync(
-        RFC64_CATALOG_AUTHORITY_REFRESH_POLICY_V1.intervalMs,
-      );
-      await runtime.whenIdle();
-      expect(reconcile).toHaveBeenCalledTimes(2);
+      const nextInterval = async () => {
+        await vi.advanceTimersByTimeAsync(
+          RFC64_CATALOG_AUTHORITY_REFRESH_POLICY_V1.intervalMs,
+        );
+        await runtime.whenIdle();
+      };
+      for (const _interval of [1, 2]) {
+        await nextInterval();
+        expect(reconcile).toHaveBeenCalledTimes(2);
+      }
       expect(reconcile).toHaveBeenCalledWith(
         CONTEXT_GRAPH_ID,
         expect.any(AbortSignal),
         { kind: 'auto' },
       );
-      await vi.advanceTimersByTimeAsync(
-        RFC64_CATALOG_AUTHORITY_REFRESH_POLICY_V1.intervalMs,
-      );
-      await runtime.whenIdle();
-      // The fourth pass is the configured safety revalidation. It refreshes
+      await nextInterval();
+      // The third interval brings the configured safety revalidation. It refreshes
       // unchanged authority before the four-interval freshness deadline.
       expect(reconcile).toHaveBeenCalledTimes(3);
-      expect(readRevisions).toHaveBeenCalledTimes(4);
+      expect(readRevisions).toHaveBeenCalledTimes(5);
       await runtime.close();
       reconcile.mockClear();
       await vi.advanceTimersByTimeAsync(
