@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { noteState, type ReleasedState } from '../src/internal/settled-publish-look.js';
 import { keepTransaction, openKeyOf, readRecords, type UnconfirmedPublish } from '../src/late-publish-store.js';
 
@@ -28,6 +28,14 @@ it('a transaction that is still in the store is there once', async () => {
   const store = new OxigraphStore();
   await keepTransaction(store, record);
   await noteState(store, { released: new Map([[key, 'forgettable' as const]]), storeIsEmpty: false }, record, undefined);
+  expect(await readRecords(store)).toEqual([record]);
+  await store.close();
+});
+
+it('a transaction that is not over after all is kept in memory when the store does not take it', async () => {
+  const store = new OxigraphStore();
+  vi.spyOn(store, 'insert').mockRejectedValueOnce(new Error('the store is busy'));
+  await noteState(store, { released: new Map([[key, 'forgettable' as const]]), storeIsEmpty: true }, record, undefined);
   expect(await readRecords(store)).toEqual([record]);
   await store.close();
 });
