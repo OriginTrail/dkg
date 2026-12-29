@@ -1544,7 +1544,7 @@ export class DKGAgent extends DKGAgentBase {
       // is then; without one, the publisher never lets a paying wallet author. With local wallets the
       // node's own wallet authors what it publishes without a selected agent, like its default agent.
       authorSigner: signsThroughExternalSigner(chain) ? config.authorSigners?.defaultAuthor : undefined,
-      publisherAddress: config.publisherAddress,
+      publisherAddress: config.publisherAddress, publisherAddressResolverSuggests: true, // the resolver proposes one of the node's own wallets
       publisherAddressResolver: config.publisherAddress || useLegacyAdapterOperationalKeyFallback
         ? undefined
         : (contextGraphId?: bigint) => inferAdapterPublisherAddress(chain, contextGraphId),

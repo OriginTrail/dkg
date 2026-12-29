@@ -9,6 +9,7 @@ import { useMarketplaceDraftStore } from '../src/ui/marketplace/draftStore.js';
 import { useSubpages } from '../src/ui/marketplace/subpages.js';
 import { FIXTURE_IDS } from '../src/ui/marketplace/api/fixtures.js';
 import { MISSING_COPY, byTestId, click, reloadPage, render, type, unmountAll, useNode, waitForText } from './helpers/marketplace-render.js';
+import { editedNode } from './helpers/marketplace-nodes.js';
 
 const overview = () => React.createElement(OverviewView);
 const text = (c: HTMLElement, id: string) => byTestId(c, id)?.textContent ?? '';
@@ -59,6 +60,17 @@ describe('marketplace Overview', () => {
 
     await click(byTestId(c, `mkt-ov-fix-backend-${FIXTURE_IDS.mistral24b}`));
     await waitForText(c, 'Still not answering: checked just now.');
+  });
+
+  it('says that gas is missing for an offer when it is, and opens the wallets', async () => {
+    editedNode('active', (_method, _url, body) => {
+      for (const alert of (body.alerts ?? []) as Array<{ kind: string; facts: Record<string, unknown> }>) if (alert.kind === 'offer-unlisted') alert.facts.problem = 'no-gas';
+    });
+    const c = await render(overview());
+    await waitForText(c, 'No operational wallet has enough gas to publish its offer.');
+    expect(text(c, 'mkt-ov-alert-offer-unlisted')).not.toContain('TRAC');
+    await click(byTestId(c, `mkt-ov-fix-unlisted-${FIXTURE_IDS.qwen7b}`));
+    expect(useSubpages.getState().operate).toBe('wallets');
   });
 
   it('saves the node\'s settings, saying first what turning buying off stops, and that they apply when the node restarts', async () => {

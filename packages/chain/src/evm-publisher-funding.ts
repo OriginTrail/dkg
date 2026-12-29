@@ -3,6 +3,7 @@
 import { errorCode, PcaFundingUnknownError } from './evm-adapter-errors.js';
 import { isRetryableRpcError } from './evm-adapter-rpc.js';
 import type { PublisherConvictionPlanReader } from './publisher-plan.js';
+import type { NativeAndTracFundingMode } from './signer-selection.js';
 
 /** The verdict retains its candidate, observed balances, and owner-bound fresh eligibility. */
 interface PublisherSettledFundingEvidence<T> {
@@ -22,6 +23,22 @@ export type PublisherCandidateFundingAssessment<T> =
 export interface PublisherCandidateBalances {
   native: bigint | null;
   trac: bigint | null;
+}
+
+/**
+ * Is gas all that one of these wallets lacks for a publish? Each of them may pay for it. TRAC that a
+ * wallet has but that could not be read, and a Conviction Account that did not answer, count as missing.
+ */
+export async function lacksOnlyGas(
+  wallets: ReadonlyArray<{ address: string; funding: PublisherCandidateBalances; mode: NativeAndTracFundingMode }>,
+  hasToken: boolean,
+  isFundable: (address: string, funding: PublisherCandidateBalances, mode: NativeAndTracFundingMode) => Promise<boolean>,
+): Promise<boolean> {
+  const verdicts = await Promise.all(wallets.map(async ({ address, funding, mode }) => {
+    if (funding.native === null || funding.native > mode.nativeFloorWei || (funding.trac === null && hasToken)) return false;
+    return isFundable(address, { ...funding, native: null }, mode).catch(() => false);
+  }));
+  return verdicts.some(Boolean);
 }
 
 /** Funding selection is settled evidence, not an exception-driven policy branch. */

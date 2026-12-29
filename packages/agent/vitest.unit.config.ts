@@ -645,6 +645,7 @@ export default defineConfig({
       "test/vm-recovery-missing-asset-answer.test.ts",
       "test/confirmed-vm-settlement-writers.test.ts",
       "test/own-publish-single-record.test.ts",
+      "test/publish-wallet-short-of-gas.test.ts",
       "test/ka-lifecycle-asset-ual-timeout.test.ts",
       "test/storage-ack-lifecycle-identity.test.ts",
       "test/storage-ack-endpoint.test.ts",

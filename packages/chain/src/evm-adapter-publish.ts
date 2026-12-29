@@ -37,11 +37,12 @@ import type {
   V10UpdateKAParams,
 } from './chain-adapter.js';
 import { publisherPublishPlanByteSize } from './chain-adapter.js';
+import { nameWalletShortForUpdate } from './publish-wallet-gas.js';
 import { beginUpdateBindingSession, resolvedUpdateAckDigest } from './evm-update-bindings.js';
 import { AUTHOR_SCHEME_VERSION_V1 } from '@origintrail-official/dkg-core';
 import { resolveQuotedPublisherCandidatePricing } from './publisher-plan.js';
 import { reconcilePublisherCandidateFunding, type PublisherPcaPricingEvidence } from './evm-publisher-funding.js';
-import { errorCode, errorMessage } from './evm-adapter-errors.js';
+import { errorCode, errorMessage, isNoFundedPublisherWalletError } from './evm-adapter-errors.js';
 import { isRetryableRpcError } from './evm-adapter-rpc.js';
 import { isChainRpcTransportError } from './chain-rpc-transport-error.js';
 import { resolveEvmFinalityAnchorBlockV1 } from './evm-finality-anchor.js';
@@ -110,6 +111,10 @@ interface ReceiptStorageSource {
 class ChainProofAnchorUnavailableError extends Error {
   override readonly name = 'ChainProofAnchorUnavailableError';
 }
+
+/** Do not expose the internal signer carried only for cursor advancement. */
+const withoutSigner = ({ publisherAddress, publishEpochs, tokenAmount, pcaCandidate }: PublisherCandidatePlan): PublisherPublishPlan =>
+  ({ publisherAddress, publishEpochs, tokenAmount, pcaCandidate });
 
 export class PublishMethods extends EVMChainAdapterBase {
   async resolvePublisherPublishPlan(
@@ -229,13 +234,13 @@ export class PublishMethods extends EVMChainAdapterBase {
         request.publisherAddress,
       );
       const plan = await this._publisherCandidatePlan(signer, request, quote);
-      const selected = await this._selectFundedPublisherPlanOrThrow([plan], request, quote);
-      return {
-        publisherAddress: selected.publisherAddress,
-        publishEpochs: selected.publishEpochs,
-        tokenAmount: selected.tokenAmount,
-        pcaCandidate: selected.pcaCandidate,
-      };
+      try {
+        return withoutSigner(await this._selectFundedPublisherPlanOrThrow([plan], request, quote));
+      } catch (err) {
+        // Nobody configured this wallet, and nothing is confirmed yet: look at all of them.
+        if (!request.publisherAddressIsSuggestion || this.fundedWalletSelectionDisabled
+          || this.signerPool.length === 1 || !isNoFundedPublisherWalletError(err)) throw err;
+      }
     }
 
     const selectedPlan = await this._withSignerSelection(async (ordered) => {
@@ -250,13 +255,7 @@ export class PublishMethods extends EVMChainAdapterBase {
       }
       return this._selectFundedPublisherPlanOrThrow(plans, request, quote);
     });
-    // Do not expose the internal signer carried only for cursor advancement.
-    return {
-      publisherAddress: selectedPlan.publisherAddress,
-      publishEpochs: selectedPlan.publishEpochs,
-      tokenAmount: selectedPlan.tokenAmount,
-      pcaCandidate: selectedPlan.pcaCandidate,
-    };
+    return withoutSigner(selectedPlan);
   }
 
   // =====================================================================
@@ -1463,7 +1462,7 @@ export class PublishMethods extends EVMChainAdapterBase {
       },
       params.onBroadcastAccepted,
       params.onBeforeReplacementBroadcast,
-    );
+    ).catch((err: unknown) => { throw nameWalletShortForUpdate(err, signer.address); });
 
     return {
       hash: receipt.hash,
