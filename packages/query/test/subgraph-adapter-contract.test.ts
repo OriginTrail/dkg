@@ -201,4 +201,22 @@ describe('adapter subgraph view and exact-selector contract', () => {
       { contextGraphId: CG_ID, view: 'verifiable-memory', subGraphName: 'code' },
     )).resolves.toMatchObject({ bindings: [] });
   });
+
+  it('excludes a known child context graph from a sub-graph query of every partition without a view', async () => {
+    const options = { includeContextGraphPartitions: true };
+    const query = `SELECT ?name WHERE { GRAPH ?g { ?s <${VIEW_NAME}> ?name } }`;
+    const scoped = (subGraphName: string) => engine.query(query, { ...options, contextGraphId: CG_ID, subGraphName });
+    const before = await scoped('decisions');
+    expect(before.bindings.length).toBeGreaterThan(0);
+    expect((await scoped('code')).bindings.length).toBeGreaterThan(0);
+
+    const childContextGraphId = `${CG_ID}/code`;
+    await store.insert([
+      q(contextGraphDataUri(childContextGraphId), 'https://dkg.network/ontology#registrationStatus', '"unregistered"', contextGraphMetaUri(childContextGraphId)),
+    ]);
+    await expect(scoped('code')).resolves.toMatchObject({ bindings: [] });
+    // Its own sub-graphs, and the child read under its own id, stay as they are.
+    await expect(scoped('decisions')).resolves.toEqual(before);
+    expect((await engine.query(`SELECT ?name WHERE { ?s <${VIEW_NAME}> ?name }`, { contextGraphId: childContextGraphId })).bindings).toEqual([{ name: '"VMCode"' }]);
+  });
 });

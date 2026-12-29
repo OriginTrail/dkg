@@ -12,6 +12,7 @@ import { nextEventId } from './assertion-lifecycle-events.js';
 import { replaceSubjectAtomicallyOrFallback } from './subject-atomic-write.js';
 export { generateAssertionWrittenMetadata, type AssertionWrittenMeta } from './assertion-lifecycle-events.js';
 import { ENTITY_SHARE_METADATA_PREDICATES as ENTITY_SHARE } from './entity-share-metadata.js';
+import { shareAuthorRow } from './share-author-record.js';
 import type { Quad, QueryOptions, TripleStore } from '@origintrail-official/dkg-storage';
 import { deleteByPatternWithoutCount, GraphManager, LOCAL_TRUSTED_KA_CONTROLS_GRAPH, tryUpdateWithTouchedGraphs } from '@origintrail-official/dkg-storage';
 import {
@@ -60,8 +61,8 @@ const LOCAL_TRUSTED_KA_ANCHOR_PREDICATES = new Set([
   `${DKG}assertionVersion`,
   `${DKG}merkleRoot`,
 ]);
-const LOCAL_TRUSTED_KA_UAL_PREDICATE = `${DKG}kaUal`;
-const LOCAL_TRUSTED_KA_SIDECAR_PREDICATES = new Set([
+export const LOCAL_TRUSTED_KA_UAL_PREDICATE = `${DKG}kaUal`;
+export const LOCAL_TRUSTED_KA_SIDECAR_PREDICATES = new Set([
   ...LOCAL_TRUSTED_KA_CONTROL_PREDICATES,
   ...LOCAL_TRUSTED_KA_ANCHOR_PREDICATES,
 ]);
@@ -554,11 +555,12 @@ export async function readLocallyTrustedKnowledgeAssetControls(
   options: QueryOptions = {},
 ): Promise<Quad[]> {
   assertSafeGraphIriForSparql(metaGraph);
-  const entry = await pickLocallyTrustedControlEntry(store, ual, incomingMetadataQuads, options);
-  return (entry?.rows ?? [])
-    .filter((quad) => LOCAL_TRUSTED_KA_CONTROL_PREDICATES.has(quad.predicate))
-    .map((quad) => ({ ...quad, subject: ual, graph: metaGraph }));
+  return visibleControlRows(await pickLocallyTrustedControlEntry(store, ual, incomingMetadataQuads, options), metaGraph, ual);
 }
+
+export const visibleControlRows = (entry: { rows: Quad[] } | undefined, metaGraph: string, ual: string): Quad[] => (entry?.rows ?? [])
+  .filter((quad) => LOCAL_TRUSTED_KA_CONTROL_PREDICATES.has(quad.predicate))
+  .map((quad) => ({ ...quad, subject: ual, graph: metaGraph }));
 
 /**
  * The version that the access settings in an asset's record belong to, when the
@@ -595,15 +597,8 @@ async function pickLocallyTrustedControlEntry(
   options: QueryOptions,
 ): Promise<{ version: bigint; rows: Quad[] } | undefined> {
   assertSafeGraphIriForSparql(ual);
-  const incomingVersion = parseControlVersion(
-    readControlAnchor(incomingMetadataQuads, `${DKG}assertionVersion`, 'assertionVersion'),
-  );
-  const incomingRoot = normalizeControlRoot(
-    readControlAnchor(incomingMetadataQuads, `${DKG}merkleRoot`, 'merkleRoot'),
-  );
-  const predicates = [...LOCAL_TRUSTED_KA_SIDECAR_PREDICATES]
-    .map((predicate) => `<${predicate}>`)
-    .join('\n');
+  const pick = controlEntryPicker(incomingMetadataQuads);
+  const predicates = [...LOCAL_TRUSTED_KA_SIDECAR_PREDICATES].map((predicate) => `<${predicate}>`).join('\n');
   const result = await store.query(`
     SELECT ?entry ?predicate ?object WHERE {
       GRAPH <${LOCAL_TRUSTED_KA_CONTROLS_GRAPH}> {
@@ -613,18 +608,23 @@ async function pickLocallyTrustedControlEntry(
       }
     }
   `, options);
-  if (result.type !== 'bindings') return undefined;
+  return result.type === 'bindings' ? pick(result.bindings) : undefined;
+}
+
+/** Picks the entry that goes with this metadata from the rows (`entry`, `predicate`, `object`) of all entries of its asset. */
+export const controlEntryPicker = (incoming: readonly Quad[]) => {
+  const incomingVersion = parseControlVersion(readControlAnchor(incoming, `${DKG}assertionVersion`, 'assertionVersion'));
+  const incomingRoot = normalizeControlRoot(readControlAnchor(incoming, `${DKG}merkleRoot`, 'merkleRoot'));
+  return (bindings: ReadonlyArray<Record<string, string>>) => pickControlEntry(bindings, incomingVersion, incomingRoot);
+};
+
+function pickControlEntry(
+  bindings: ReadonlyArray<Record<string, string>>, incomingVersion: bigint, incomingRoot: string,
+): { version: bigint; rows: Quad[] } | undefined {
   const rowsByEntry = new Map<string, Quad[]>();
-  for (const row of result.bindings) {
+  for (const row of bindings) {
     const predicate = row.predicate?.replace(/^<|>$/g, '');
-    if (
-      !row.entry
-      || !predicate
-      || row.object === undefined
-      || !LOCAL_TRUSTED_KA_SIDECAR_PREDICATES.has(predicate)
-    ) {
-      continue;
-    }
+    if (!row.entry || !predicate || row.object === undefined || !LOCAL_TRUSTED_KA_SIDECAR_PREDICATES.has(predicate)) continue;
     const rows = rowsByEntry.get(row.entry) ?? [];
     rows.push({
       subject: row.entry,
@@ -1063,6 +1063,8 @@ export interface KnowledgeAssetShareMetadata {
   accessPolicy?: 'public' | 'ownerOnly' | 'allowList';
   allowedPeers?: readonly string[];
   agentAddress?: string;
+  /** An author the share names without a proof; see `share-author-record.ts`. */
+  claimedAgentAddress?: string;
   timestamp: Date;
   subGraphName?: string;
 }
@@ -1116,12 +1118,7 @@ export function generateKnowledgeAssetShareMetadata(
     mq(subject, `${DKG}publicQuadsCount`, intLit(meta.publicTripleCount), swmMetaGraph),
     mq(subject, `${DKG}privateTripleCount`, intLit(privateTripleCount), swmMetaGraph),
     mq(subject, `${DKG}publisherPeerId`, lit(meta.publisherPeerId), swmMetaGraph),
-    mq(
-      subject,
-      `${PROV}wasAttributedTo`,
-      meta.agentAddress ? agentDid(meta.agentAddress) : lit(meta.publisherPeerId),
-      swmMetaGraph,
-    ),
+    shareAuthorRow(subject, { ...meta, publisherLiteral: lit(meta.publisherPeerId) }, swmMetaGraph),
     mq(subject, `${DKG}publishedAt`, dateLit(meta.timestamp), swmMetaGraph),
   ];
   if (privateMerkleRoot?.length === 32) {

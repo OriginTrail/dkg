@@ -184,7 +184,10 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
             `Re-finalize the assertion before publishing asynchronously.`,
         );
       }
-      const queuedSnapshotOnChainContextGraphId = normalizeOptionalContextGraphId(publishOptions.publishContextGraphId);
+      // A queued number does not count for a graph whose own registration isn't known yet.
+      const queuedSnapshotOnChainContextGraphId = this.contextGraphBindingState.isWithheld(request.contextGraphId)
+        ? undefined
+        : normalizeOptionalContextGraphId(publishOptions.publishContextGraphId);
       if (onChainCapable) {
         try {
           queuedOnChainContextGraphId = normalizeOptionalContextGraphId(

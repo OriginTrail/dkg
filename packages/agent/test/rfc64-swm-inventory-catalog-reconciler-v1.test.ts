@@ -82,6 +82,37 @@ describe('RFC-64 R1.1 signed SWM inventory to catalog target', () => {
     expect(target.assets.map(({ seal }) => seal.kaUal)).toEqual([listed!.kaUal]);
   });
 
+  it.each([
+    ['is damaged at both looks', ['damaged', 'damaged'], 'left out'],
+    ['is there at the second look', ['damaged', 'there'], 'listed'],
+    ['is not read at the second look', ['damaged', 'busy'], 'refused'],
+    ['is not read at the first look', ['busy'], 'refused'],
+  ] as const)('looks twice at a share that seems damaged: it %s', async (_what, looks, outcome) => {
+    const seals = await Promise.all([1n, 2n].map((n) => authorSeal(n)));
+    const rows = seals.map((seal, i) => (
+      { ...inventoryRow(seal!, PROJECTION), assertionCoordinate: `draft-${i}`, shareOperationId: `share-${i}` } as SwmAuthorInventoryRowV1));
+    const damage = new Error('damaged'), busy = new Error('busy');
+    let look = 0;
+    const prepared = prepareRfc64SwmInventoryCatalogTargetV1({
+      snapshot: await signedSnapshot(rows, AUTHOR_WALLET),
+      isShareFault: (failure) => failure instanceof Error && failure.cause === damage,
+      resolveAsset: async (row) => {
+        const n = rows.findIndex(({ kaUal }) => kaUal === row.kaUal);
+        const seen = n === 1 ? looks[look++] : 'there';
+        if (seen !== 'there') throw seen === 'damaged' ? damage : busy;
+        return { assertionCoordinate: row.assertionCoordinate, projectionBytes: PROJECTION, seal: seals[n]! };
+      },
+    });
+    if (outcome === 'refused') await expect(prepared).rejects.toMatchObject({ code: 'swm-catalog-reconcile-resolution', cause: busy });
+    else {
+      const { assets, damaged, waiting } = await prepared;
+      expect(assets.map(({ seal }) => seal.kaUal)).toEqual(rows.slice(0, outcome === 'listed' ? 2 : 1).map(({ kaUal }) => kaUal));
+      expect(damaged.map(({ row }) => row.kaUal)).toEqual(outcome === 'listed' ? [] : [rows[1]!.kaUal]);
+      expect(waiting).toEqual([]);
+    }
+    expect(look).toBe(looks.length);
+  });
+
   it('counts only shares it can list against the size of a catalog', async () => {
     const example = inventoryRow(await authorSeal(), PROJECTION);
     const rows = (listable: number, privateOnly: number) => Array.from({ length: listable + privateOnly }, (_, i) => ({

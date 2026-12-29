@@ -539,12 +539,16 @@ test('the workflow starts by hand or in the nightly, reads only, needs no secret
   const source = read('.github/workflows/network-tests.yml'), workflow = parse(source);
   assert.deepEqual(Object.keys(workflow.on), ['workflow_dispatch', 'workflow_call']);
   assert.deepEqual(workflow.on.workflow_call, workflow.on.workflow_dispatch, 'the nightly has the same inputs');
+  assert.deepEqual(Object.keys(workflow.on.workflow_dispatch.inputs), ['suites', 'times', 'in_a_row'], 'none of them names a commit');
   assert.equal(workflow.jobs.network['continue-on-error'], '${{ matrix.job.advisory }}');
   assert.deepEqual(workflow.permissions, { contents: 'read' });
   assert.doesNotMatch(source, /secrets\./);
   for (const [name, job] of Object.entries(workflow.jobs)) {
     assert.ok(job['timeout-minutes'], `${name} has a time limit`);
     assert.equal(job.permissions, undefined, name);
+    // Every job takes the branch or tag that the run was started on: the same commit for all, and no other code fills its caches.
+    const checkouts = job.steps.filter(({ uses }) => uses?.startsWith('actions/checkout@'));
+    assert.deepEqual(checkouts.map((step) => step.with), [{ 'persist-credentials': false }], name);
     for (const step of job.steps) {
       if (step.uses && !step.uses.startsWith('./')) assert.match(step.uses, /@[0-9a-f]{40}$/);
       // Inputs reach a script through its environment only.

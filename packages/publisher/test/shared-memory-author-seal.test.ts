@@ -34,6 +34,8 @@ import {
   keepSharedMemoryAuthorSeal,
   sharedMemoryAuthorSealFields,
   sharedMemoryShareSignedBy,
+  sharedMemoryShareSigner,
+  signedMessageDigest,
   verifySharedMemoryAuthorSeal,
   type SharedMemoryAuthorSealShare,
 } from '../src/shared-memory-author-seal.js';
@@ -254,6 +256,17 @@ describe('sharedMemoryShareSignedBy', () => {
 
   it('accepts the author\'s signature over this graph\'s share', async () => {
     expect(sharedMemoryShareSignedBy(await deliveryOf(await signed(message)), CG, AUTHOR.address.toLowerCase())).toBe(true);
+  });
+
+  it.each([
+    ['plain text', 'share bytes'], ['text outside ASCII', 'Čačak, 東京, 🧪'], ['an empty message', ''], ['a long message', 'ü'.repeat(70_000)],
+  ])('reads the digest and the signer as ethers does for %s', async (_what, text) => {
+    const bytes = new TextEncoder().encode(text);
+    const digest = signedMessageDigest(bytes);
+    expect(digest).toBe(ethers.hashMessage(bytes));
+    const signature = await AUTHOR.signMessage(bytes);
+    expect(ethers.recoverAddress(digest, signature)).toBe(ethers.verifyMessage(bytes, signature));
+    expect(sharedMemoryShareSigner(await deliveryOf(await signed(bytes)), CG)).toBe(AUTHOR.address);
   });
 
   it('refuses an unsigned delivery, another signer, another graph and other bytes', async () => {

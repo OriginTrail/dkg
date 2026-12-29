@@ -1,3 +1,4 @@
+import { checkResolvedName, refusesResolvedName } from './context-graph-auto-follow.js';
 import { type VmRecoveryExecutionEntry, type VmRecoveryTurnDecision, type VmRecoveryRotationTarget } from './vm-recovery-rotation-policy.js';
 import type { SwmHostCatchupOptions, SwmHostCatchupResult, SwmHostCatchupEntryReport, SwmConnectedHostCatchupOptions, SwmConnectedHostCatchupResult } from './swm/host-catchup-types.js';
 // SPDX-License-Identifier: Apache-2.0
@@ -13,6 +14,7 @@ import type { SwmHostCatchupOptions, SwmHostCatchupResult, SwmHostCatchupEntryRe
 import type { KnowledgeAssetUpdateIdentity } from '@origintrail-official/dkg-chain';
 import { orderVmRecoveryCandidates } from './vm-recovery-candidate-order.js';
 import { connectedPeerIds } from './vm-recovery-missing-assets.js';
+import { connectNamedOwner } from './vm-recovery-named-owner.js';
 import { readLatestMerkleRootAndPublisher } from './ka-latest-root-and-publisher.js';
 import { vmReconcilePausesFor } from './internal/vm-reconcile-pauses.js';
 import { clearOldVersionCopies } from './internal/old-version-copies.js';
@@ -24,6 +26,7 @@ import { normalizeContextGraphNameHash } from './context-graph-name-candidate.js
 import { createHash, randomUUID } from 'node:crypto';
 import { createSwmHostModeHandler } from './internal/gossip/host-mode-handler.js';
 import { ensureCoreHostedDefinition } from './core-hosted-definition.js';
+import { resolveBoundedCuratorSyncPeer } from './dkg-agent-cg-resolve.js';
 import { Buffer } from 'node:buffer';
 import { VmRecoveryCoreTransportPreferencePolicy } from './vm-recovery-core-transport-preference.js';
 import { VmRecoveryPassAuthority, type VmRecoveryRegisteredPublicEvidence } from './vm-recovery-pass-authority.js';
@@ -304,20 +307,17 @@ import {
   askVmReconcileAgainAfterOvertakenPass,
   VmReconcileOvertakenError,
 } from './internal/vm-reconcile-overtaken-pass.js';
-import { adoptScan, CONFIRMATION_AGE_MS, copyCursor, createCursorState, type CursorState } from './reconcile-cursor.js';
+import { adoptScan, CONFIRMATION_AGE_MS, copyCursor, createCursorState, restartScan, type CursorState } from './reconcile-cursor.js';
 import { resolveVmRecoveryExperimentPolicy } from './vm-recovery-experiment-policy.js';
 import { VmRecoveryTimingObserver } from './vm-recovery-timing-observer.js';
-import {
-  VmRecoveryPhaseRecorder,
-  noteVmReconcilePassEnd,
-  observeVmRecoveryTiming,
-  vmReconcilePassGapMs,
-} from './vm-recovery-phase-timing.js';
+import { VmRecoveryPhaseRecorder, noteVmReconcilePassEnd, observeVmRecoveryTiming, vmReconcilePassGapMs } from './vm-recovery-phase-timing.js';
+import { vmReconcileAwaitedGraphsFor } from './internal/vm-reconcile-awaited-graphs.js';
 import {
   existingVmRecoveryPreparation,
   vmRecoveryPreparationFor,
   type VmRecoveryPreparationScope,
 } from './vm-recovery-preparation.js';
+import { saveVmReconcileProgress, vmExchangePremises, vmReconcileSubscriptionTargetHolds } from './internal/vm-reconcile-held-target.js';
 import { forgetVmRecoverySize, forgetVmRecoverySizes, vmRecoverySizingReader } from './vm-recovery-size-memory.js';
 import { planVmRecoveryTransport, VmRecoveryTransportPreparation, VM_EXACT_MICROBATCH_LIMITS } from './vm-recovery-transport-plan.js';
 import { EXACT_BATCH_STREAM_PROTOCOL } from './sync/exact-batch-stream-contract.js';
@@ -344,6 +344,7 @@ import type {
 } from './vm-refresh.js';
 import { readVmRefreshVersionView } from './vm-refresh-version-view.js';
 import { isBoundedOperationTimeoutError, runBoundedOperation } from './bounded-operation.js';
+import { copyStrandedMetadata, noteRsHealTry, rsHealWaitKey, rsHealWaits } from './internal/rs-heal-metadata-copy.js';
 
 /** Graph-scoped KA metadata marker; its presence names the metadata graph. */
 const GRAPH_KA_CONTENT_SCOPE_VERSION_PREDICATE = 'http://dkg.io/ontology/contentScopeVersion';
@@ -655,6 +656,8 @@ type VmReconcileExecution = {
   liveCounts?: VmReconcileLiveCounts;
   /** An operator asks: assets that wait for their next round are tried too. */
   everyAsset?: boolean;
+  /** A new asset is due: nothing older is fetched along with it. */
+  newAssetsOnly?: boolean;
 };
 
 type VmReconcileOrdinalOptions = {
@@ -2694,6 +2697,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     sub: ContextGraphSub,
     newOnChainId: string,
   ): void {
+    if (this.contextGraphBindingState.isWithheld(localCgId)) return;
     const transition = this.contextGraphBindingState.prepareAuthoritative(localCgId, sub, newOnChainId, 'confirmation');
     applyAuthoritativeFields(sub, transition);
     this.commitAuthoritativeBinding(localCgId, transition);
@@ -2922,11 +2926,16 @@ export class SwmHostModeMethods extends DKGAgentBase {
         wireId: name => this.contextGraphWireId(name),
         nameConflict: () => {
           if (localCgId === numericStr) return false;
+          if (refusesResolvedName(this, localCgId)) return true;
           const mapped = this.resolveLocalCgIdByOnChainId(numeric);
           const committed = mapped === null ? undefined : this.subscribedContextGraphs.get(mapped)?.onChainHash;
           return committed !== undefined && this.contextGraphWireId(committed) !== this.contextGraphNameCommitment(localCgId);
         },
       }, retirement);
+    if (localCgId !== numericStr && refusesResolvedName(this, localCgId)) {
+      await checkResolvedName(this, localCgId, numericStr);
+      if (stale() || this.coreHostRecordingsClosed) return 'closed';
+    }
     let write = inspect();
     if (write === 'needs-namespace') {
       const result = await runBoundedOperation(signal => this.resolveHostingNamespace(numericStr, localCgId, signal), {
@@ -3312,6 +3321,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     this.log.info(ctx, `Phase B: KACG nudge cg=${onChainId} ka=${kaId} -> reconcile "${localCgId}"`);
     if (this.vmReconcileScheduling && isLifecycleCurrent()) {
       signal?.throwIfAborted();
+      this.vmReconcileRotationPolicy.noteEvent(kaId.toString());
       void this.vmReconcileScheduling.triggerLive(localCgId);
       // Core-hosted rows are keyed by the SWM namespace of their ACK copies,
       // so one on-chain graph can have several; each promotes its own copies.
@@ -3397,6 +3407,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     }
 
     const eventRoot = ethers.hexlify(merkleRoot).toLowerCase();
+    this.vmReconcileRotationPolicy.noteEvent(kaId.toString(), eventRoot);
     const queued: VmRefreshTarget[] = [];
     if (holders.length === 0) {
       this.log.debug(ctx, `VM refresh: no local graph holds ${ual}; nothing to refresh`);
@@ -4271,6 +4282,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         },
       );
       this.vmReconcileScheduling = scheduling;
+      this.vmReconcileRotationPolicy.newAssets.onDue = (localCgId) => { this.requestVmReconcilePassForNewAsset(localCgId); };
     }
     return scheduling;
   }
@@ -4294,11 +4306,13 @@ export class SwmHostModeMethods extends DKGAgentBase {
     // Automatic passes (the historical catch-up walk above all) run in the
     // background RPC class and store lane, so they cannot take the capacity
     // reserved for publishing, StorageACKs and API reads. An operator's
-    // manual request keeps the caller's class.
+    // manual request keeps the caller's class. The reads of a graph a user has
+    // just joined may also take requests that such work leaves unused.
     const runInLane = <T>(work: () => Promise<T>): Promise<T> => source === 'manual'
       ? work()
       : withOwnedRpcRequestContext(
-        { requestClass: 'background', ...(lifecycleSignal ? { signal: lifecycleSignal } : {}) },
+        { requestClass: 'background', ...vmReconcileAwaitedGraphsFor(this).admission(localCgId),
+          ...(lifecycleSignal ? { signal: lifecycleSignal } : {}) },
         () => withDefaultStoreWorkPriority('background', work),
       );
     // A chain read attempt that the node's own RPC admission refused was
@@ -4365,6 +4379,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
       // finish before an adapter physically settles; a stale continuation must
       // never mutate the live cursor or persist a watermark into a new binding.
       const workingCursor = copyCursor(target.cursor);
+      // A pass for new assets looks for them in the whole graph. The scan over the others stays where it is.
+      if (source === 'new-asset') restartScan(workingCursor);
+      const keepScan = () => { if (source !== 'new-asset') adoptScan(target.cursor, workingCursor); };
       let pendingWatermark: number | undefined;
       let result: VmReconcileEngineResult;
       let engineTimings: ReconcilePassTimings | undefined;
@@ -4382,7 +4399,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
               identityCursor: target.cursor,
               persistWatermark: (_lcg, watermark) => { pendingWatermark = watermark; },
               observePassTimings: (timings) => { engineTimings = timings; },
-              refusedReads, everyAsset: source === 'manual',
+              refusedReads, everyAsset: source === 'manual', newAssetsOnly: source === 'new-asset',
               liveCounts: this.vmReconcileScheduling?.liveCounts,
             },
           ),
@@ -4401,7 +4418,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
               target.cursor.ahead.set(heldOrdinal, observedBlock);
             }
           }
-          adoptScan(target.cursor, workingCursor);
+          keepScan();
         }
         throw err;
       }
@@ -4429,7 +4446,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       }
       target.cursor.watermark = workingCursor.watermark;
       target.cursor.ahead = new Map(workingCursor.ahead);
-      adoptScan(target.cursor, workingCursor);
+      keepScan();
       const response = this.toContextGraphReconcileResult(localCgId, source, target, result);
       this.emitVmReconcileTelemetry(localCgId, target, result, response.status);
       observeVmRecoveryTiming(() => {
@@ -4460,9 +4477,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         isCurrent: () => isTargetCurrent() || stillReconciled(),
         canAdmit: () => this.vmRecoverySyncAdmissionAvailable(localCgId),
       };
-      if (isTargetCurrent() && result.localAdmissionDeferred) {
-        this.vmReconcileScheduling?.retryLocalAdmission(localCgId, localAdmissionWait);
-      } else if (isLifecycleCurrent() && result.shouldContinueImmediately) {
+      const goOn = (next: 'live' | 'new-asset') => {
         // A graph that just fetched from peers takes its next turn behind the
         // graphs the node's sync admission refused while it did. Without that
         // the freed capacity goes back to whichever pass asks first, which is
@@ -4471,7 +4486,12 @@ export class SwmHostModeMethods extends DKGAgentBase {
           && !result.staleTarget
           && isTargetCurrent()
           && this.vmReconcileScheduling?.yieldLocalAdmissionTurn(localCgId, localAdmissionWait) === true;
-        if (!yielded) this.vmReconcileScheduling?.continueLive(localCgId);
+        if (!yielded) this.vmReconcileScheduling?.continueLive(localCgId, next);
+      };
+      if (isTargetCurrent() && result.localAdmissionDeferred) {
+        this.vmReconcileScheduling?.retryLocalAdmission(localCgId, localAdmissionWait);
+      } else if (isLifecycleCurrent() && result.shouldContinueImmediately) {
+        goOn(source === 'new-asset' ? 'new-asset' : 'live');
       } else if (
         isTargetCurrent()
         && !askAgainAfterLocalRpcRefusal(
@@ -4484,8 +4504,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
         // continuation. Store pressure must defer maintenance, never erase the
         // main reconcile result or prevent foreground ordinal progress. A slice
         // that is asked again for the reads it went without has its
-        // continuation in that pass.
-        if (target.kind === 'subscription') {
+        // continuation in that pass. A pass for a new asset leaves them to the
+        // graph's other passes, and says nothing about the graph's next turn.
+        if (target.kind === 'subscription' && source !== 'new-asset') {
           try {
             await this.healStrandedScopedKCs(localCgId, target, isTargetCurrent, lifecycleSignal);
             if (isTargetCurrent()) {
@@ -4502,11 +4523,16 @@ export class SwmHostModeMethods extends DKGAgentBase {
           }
         }
         if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
+        // The scan can stand past new assets that are due, also when their timer asked for this very pass.
+        // A pass for them follows, and goes on as long as it can ask somebody.
+        if ((source !== 'new-asset' || result.recoveryAttempted === true)
+          && this.vmReconcileRotationPolicy.newAssets.isDue(localCgId)) goOn('new-asset');
       }
-      if (isTargetCurrent() && target.kind === 'subscription') {
+      if (isTargetCurrent() && target.kind === 'subscription' && source !== 'new-asset') {
         // A mixed slice can lack a short retry while still missing a read.
         this.vmReconcileScheduling?.recordSweepOutcome(response, result, refusedReads.met);
       }
+      if (isTargetCurrent()) vmReconcileAwaitedGraphsFor(this).passEnded(localCgId, result.pending);
       noteVmReconcilePassEnd(this, localCgId, performance.now());
       return response;
     }).catch((err: unknown): never => {
@@ -4518,8 +4544,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
       }
       // The pass stopped because its target is no longer the graph's current
       // one, on a node that is not shutting down: the graph's row was stored
-      // again under it with a change, by a catch-up or a sync round that
-      // ended, for one. That is not a failure of the graph. Asked again
+      // again under it with a change that the pass or an exchange of it
+      // depends on. That is not a failure of the graph. Asked again
       // shortly, it gets a pass on the row as it is now; left as a failed pass
       // it lost its live nudges until its turn in the periodic sweep. Only a
       // graph the sweep would still select is asked again.
@@ -4925,9 +4951,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         && current.record.onChainContextGraphId === target.onChainId
         && current.record.nameHash === target.nameHash;
     }
-    const current = this.subscribedContextGraphs.get(localCgId);
-    return current === target.sub
-      && this.contextGraphBindingState.targetStillCurrent(localCgId, current, target)
+    return vmReconcileSubscriptionTargetHolds(this.contextGraphBindingState, localCgId, this.subscribedContextGraphs.get(localCgId), target)
       && this.reconcileCursors.get(localCgId) === expectedCursor;
   }
 
@@ -4946,7 +4970,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
   ): Promise<boolean> {
     const current = () => this.isVmReconcileTargetCurrent(localCgId, target, lifecycleGeneration);
     if (!current()) return false;
-    if (target.kind === 'subscription' && target.bindingKind === 'authoritative') return true;
+    if (target.kind === 'subscription' && (target.bindingKind === 'authoritative'
+      || this.contextGraphBindingState.targetConfirmed(localCgId, this.subscribedContextGraphs.get(localCgId), target))) return true;
     try {
       const finalized = await this.resolveFinalizedVmReconcileBinding(localCgId, current, signal);
       if (finalized.kind !== 'legacy-current') {
@@ -5000,6 +5025,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       getKCCount: passHead.getKCCount,
       getHeadBlock: passHead.getHeadBlock,
       restingOrdinals: (lcg, ocg) => execution?.everyAsset ? this.vmReconcileRotationPolicy.startAgain(lcg)
+        : execution?.newAssetsOnly ? this.vmReconcileRotationPolicy.restingForNewAssets(lcg, ocg)
         : this.vmReconcileRotationPolicy.resting(lcg, ocg, connectedPeerIds(this.node), this.vmReconcileObservedCandidatePeerIds(lcg)),
       reconcileOrdinal: async (lcg, ocg, ordinal, headBlock, context) => {
         return this.reconcileChainOrdinal(lcg, ocg, ordinal, passHead.forOrdinals(headBlock), {
@@ -5093,8 +5119,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
       return;
     }
     const sub = this.subscribedContextGraphs.get(localCgId);
-    if (!sub || sub !== target.sub) return;
-    if (target.bindingKind === 'reverse-name-hash') {
+    if (!sub) return;
+    if (target.bindingKind === 'reverse-name-hash' && sub.onChainId === undefined) {
       // Reverse-derived progress is valid only for this process-local,
       // revalidated target. The live cursor advances after this returns; never
       // copy its watermark into the shared/durable subscription object.
@@ -5111,14 +5137,13 @@ export class SwmHostModeMethods extends DKGAgentBase {
     // row (always-on member intent, or a Core's host-only obligation) is saved
     // before the live cursor moves. An on-demand subscription writes nothing:
     // like the subscription itself, its progress lives only in this process.
-    await this.persistContextGraphSyncStateStrict(
-      localCgId,
-      { ...sub, lastReconciledOrdinal: watermark },
-      'VM reconcile cursor',
-      isTargetCurrent,
-    );
-    if (!isTargetCurrent()) return;
-    sub.lastReconciledOrdinal = watermark;
+    const saved = await saveVmReconcileProgress({
+      watermark,
+      row: () => this.subscribedContextGraphs.get(localCgId),
+      holds: isTargetCurrent,
+      save: (row, isCurrent) => this.persistContextGraphSyncStateStrict(localCgId, row, 'VM reconcile cursor', isCurrent),
+    });
+    if (!saved) return;
     this.emitReplication({
       contextGraphId: localCgId,
       onChainCgId: target.onChainId,
@@ -5233,11 +5258,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
     try {
       const capturedOnChainId = target.onChainId;
       const canApply = () => isCurrent()
-        && (!(this.subscribedContextGraphs instanceof Map)
-          || this.subscribedContextGraphs.get(localCgId) === target.sub)
-        && this.contextGraphBindingState.targetStillCurrent(
+        && vmReconcileSubscriptionTargetHolds(
+          this.contextGraphBindingState,
           localCgId,
-          target.sub,
+          this.subscribedContextGraphs instanceof Map ? this.subscribedContextGraphs.get(localCgId) : target.sub,
           target,
         );
       if (!canApply()) {
@@ -5323,6 +5347,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
         // exactly as the extractor does for its `ual`.
         const ual = stripBindingQuotes(row['ual'] ?? '');
         if (!ual || !isSafeIri(ual)) continue;
+        const waitKey = rsHealWaitKey(localCgId, capturedOnChainId, ual);
+        if (rsHealWaits(this, waitKey)) continue;
         // Derive the stranded KC's EXACT per-KA VM graph from its batchId. The
         // chain adapter sets batchId === kaId for the createKnowledgeAssets
         // publish path (evm-adapter-publish.ts / evm-adapter-base.ts), so ?b is
@@ -5447,42 +5473,12 @@ export class SwmHostModeMethods extends DKGAgentBase {
               if (!canApply()) return;
             }
 
-            // `update()` is not an atomic transaction on every supported HTTP
-            // store. Remove the completion marker first, copy metadata without
-            // that marker, and stamp completion only after the copy succeeds.
-            // Any partial copy therefore remains visible to the next heal.
             if (!canApply()) return;
-            await update(
-              `DELETE WHERE {
-                 GRAPH <${scopedMeta}> {
-                   <${ual}> <${DKG}materializedVersion> ?oldVersion
-                 }
-               }`,
-              [scopedMeta],
-            );
-            if (!canApply()) return;
-            await update(
-              `INSERT {
-                 GRAPH <${scopedMeta}> { ?s ?p ?o }
-               }
-               WHERE {
-                 GRAPH <${legacyMeta}> {
-                   ?s ?p ?o .
-                   FILTER(?s = <${ual}> || STRSTARTS(STR(?s), "${ual}/"))
-                   FILTER(?p != <${DKG}materializedVersion>)
-                 }
-               }`,
-              [scopedMeta],
-            );
-            if (!canApply()) return;
-            await update(
-              `INSERT DATA {
-                 GRAPH <${scopedMeta}> {
-                   <${ual}> <${DKG}materializedVersion> "${version.blockNumber}:${version.txIndex}"
-                 }
-               }`,
-              [scopedMeta],
-            );
+            await copyStrandedMetadata({
+              store: this.store, update: sparql => update(sparql, [scopedMeta]),
+              queryOptions: rsHealStoreOptions('parts', signal),
+              legacyMeta, scopedMeta, ual, rootCount: roots.length, version, canApply,
+            });
 
             if (canApply()) {
               this.log.info(
@@ -5491,14 +5487,16 @@ export class SwmHostModeMethods extends DKGAgentBase {
               );
             }
           }, { signal });
+          noteRsHealTry(this, waitKey);
         } catch (err) {
           if (isStoreSchedulerBusyError(err)) throw err;
           if (signal?.aborted || !canApply()) {
             return { status: 'skipped', reason: 'not-current' };
           }
+          const waitMs = noteRsHealTry(this, waitKey, err);
           this.log.warn(
             createOperationContext('system'),
-            `RS heal: relocate failed for ${ual} (cg=${capturedOnChainId}): ${err instanceof Error ? err.message : String(err)}`,
+            `RS heal: relocate failed for ${ual} (cg=${capturedOnChainId}${waitMs ? `, next try in ${waitMs / 60_000} min` : ''}): ${err instanceof Error ? err.message : String(err)}`,
           );
         }
       }
@@ -6047,7 +6045,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     // executor begins. Do not retain attempt evidence or emit a fetch event
     // until this exact lifecycle has been re-proved at the ownership boundary.
     if (!isRecoveryCurrent()) return { kind: 'not-started-stale' };
-
+    const premisesHold = vmExchangePremises(this.contextGraphBindingState, localCgId, () => this.subscribedContextGraphs.get(localCgId));
     const useCachedLegacyFallback = exactRecoveryTransportMode !== 'stream-required'
       && this.vmReconcileExactFilterUnsupported(peerId);
 
@@ -6177,7 +6175,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     if (phases && exchangeInterval) phases.chargeSince('exchange', exchangeInterval.startedAt, exchangeInterval.before);
     if (!isRecoveryCurrent()) return { kind: workStarted ? 'stale-after-attempt' : 'not-started-stale' };
     if (localAdmissionDeferred) return { kind: 'local-admission-deferred' };
-
+    if (workStarted && disposition === 'incomplete' && !premisesHold()) return { kind: 'stale-after-attempt' };
     // A stream that answered busy or broke says nothing about the peer's data: its
     // setback policy decides whether the targets still pending keep their turn at it.
     // A private graph's curator interrupted mid-transfer keeps the targets' turn for
@@ -6359,7 +6357,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
     if (currentTargets.length === 0) return noRecovery();
     const observedCandidatePeerIds = this.vmReconcileObservedCandidatePeerIds(localCgId);
     const now = this.vmReconcileRotationNow();
-    const admission = this.vmReconcileRotationPolicy.beginBatch(currentTargets, observedCandidatePeerIds);
+    const newOrdinals = new Set(currentTargets
+      .filter((target) => this.vmReconcileRotationPolicy.newAssets.noteMissing(target)).map(({ ordinal }) => ordinal));
+    let admission = this.vmReconcileRotationPolicy.beginBatch(currentTargets, observedCandidatePeerIds);
     const { firstEligibleOrdinal, suppressedRecords } = admission;
     if (firstEligibleOrdinal === undefined) {
       const nextRetryInMs = suppressedRecords.length === 0
@@ -6381,11 +6381,21 @@ export class SwmHostModeMethods extends DKGAgentBase {
     // short-term damper between fresh rotation attempts. Completed clean-
     // absence rotations use the slot-specific exponential backoff above;
     // transient/incomplete attempts retain this sweep-interval cooldown.
-    if (!this.shouldRunVmReconcileActiveFetch(localCgId)) {
-      this.log.info(ctx, `VM exact fetch for "${localCgId}" skipped by per-CG cooldown`);
-      return noRecovery(firstEligibleOrdinal, true);
+    // New assets neither wait for this cooldown nor change it (#4550): it is about those
+    // that the graph has been missing for longer, and goes on for them meanwhile.
+    let heldBackOrdinal: number | undefined;
+    if (this.shouldRunVmReconcileActiveFetch(localCgId)) {
+      activeFetchCooldownOwner = this.readVmReconcileActiveFetchCooldown(localCgId)?.owner;
+    } else {
+      admission = this.vmReconcileRotationPolicy.beginBatch(
+        currentTargets.filter(({ ordinal }) => newOrdinals.has(ordinal)), observedCandidatePeerIds);
+      if (admission.firstEligibleOrdinal === undefined) {
+        this.log.info(ctx, `VM exact fetch for "${localCgId}" skipped by per-CG cooldown`);
+        return noRecovery(firstEligibleOrdinal, true);
+      }
+      const suppressedOrdinals = new Set(suppressedRecords.map(({ ordinal }) => ordinal));
+      heldBackOrdinal = currentTargets.find(({ ordinal }) => !newOrdinals.has(ordinal) && !suppressedOrdinals.has(ordinal))?.ordinal;
     }
-    activeFetchCooldownOwner = this.readVmReconcileActiveFetchCooldown(localCgId)?.owner;
 
     // Capture the authenticated join-approval hint before consulting metadata:
     // older member snapshots can contain a legacy creator self-stamp that is
@@ -6476,6 +6486,23 @@ export class SwmHostModeMethods extends DKGAgentBase {
         () => this.resolvePreferredSyncPeerId(localCgId),
       );
     }
+    // A new member's list of agents may not name the owner's node yet, while the graph's metadata or the join
+    // approval does. Only members have a private graph's assets, so that node is asked first. That is no lookup
+    // that succeeded: the roster stays unconfirmed. Its name is read locally, and it counts only once connected.
+    let namedOwnerPeerId: string | undefined;
+    if (curatorResolution.lookupFailed === true && cachedCuratorPeerIds.length === 0 && approvedCuratorPeerId === undefined) {
+      namedOwnerPeerId = await phases.measure('roster', async () => {
+        if (!await this.isPrivateContextGraph(localCgId, { signal })) return undefined;
+        const { peerId } = await resolveBoundedCuratorSyncPeer(this, this.preferredSyncPeers, localCgId, { signal });
+        if (peerId === undefined || peerId === this.peerId) return undefined;
+        return await connectNamedOwner({
+          agent: this, peerId, signal,
+          isConnected: () => connectedPeerIds(this.node).includes(peerId),
+          connect: () => this.ensurePeerConnected(peerId, { signal }),
+          connectedLate: () => this.scheduleVmRecoveryForResolvedCurators([localCgId]),
+        }) ? peerId : undefined;
+      }).catch(() => undefined);
+    }
     if (!isRecoveryCurrent()) return staleRecovery();
     const authoritativeCuratorPeerIds = resolutionSucceeded
       ? resolvedCuratorPeerIds
@@ -6486,6 +6513,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       ...authoritativeCuratorPeerIds,
       legacyPreferredPeerId,
       approvedCuratorPeerId,
+      namedOwnerPeerId,
     ].filter((peerId): peerId is string => Boolean(peerId && peerId !== this.peerId)))]
       .slice(0, DKGAgentBase.VM_RECONCILE_EXACT_ROSTER_MAX);
     // Persist the bounded full authoritative roster. Individual passes still
@@ -6613,6 +6641,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     const providerPolicy = new VmRecoveryProviderPolicy(privateGraph);
     const handledBatchOrdinals = new Set<number>();
     let recoveryWorkRan = false;
+    let holderProofRanOut = false;
     let localAdmissionDeferred = false;
     // Set when the pass yields after a private graph's curator cut a transfer short.
     let curatorRetryOrdinal: number | undefined;
@@ -6846,13 +6875,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
         preferenceAttempt, peerId, admittedConnectionKey,
       )) {
         // Sizing outlived the captured holder proof; the next slice must probe.
-        if (activeFetchCooldownOwner !== undefined) {
-          this.clearVmReconcileActiveFetchCooldown(localCgId, activeFetchCooldownOwner);
-        }
-        return {
-          outcomes, attemptedOrdinals: [...attemptedOrdinals],
-          continuationOrdinal: target.ordinal, hasImmediateRecoveryWork: true, cooldownOnly: false,
-        };
+        holderProofRanOut = true;
+        break;
       }
       // Only while preparation is on: the exchange may rely on this pass's own fresh positive
       // answer instead of reading it again. The handle dies with the exchange.
@@ -6883,6 +6907,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
         localAdmissionDeferred = true;
         break;
       }
+      // Its exchange stopped on a change of the row that the pass itself goes on with: asked again shortly.
+      if (execution.kind === 'stale-after-attempt' && isRecoveryCurrent()) { staleRecovery(); throw new VmReconcileQueueClosedError(); }
       if (execution.kind !== 'completed' || !isRecoveryCurrent()) return staleRecovery();
       batchTiming.complete({ peerId, assets: batchAttempts.length,
         candidates: eligible.length - eligibleIndex, kind: providerAttempt.kind,
@@ -6940,7 +6966,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     const eligibleOrdinals = new Set(eligible.map(({ target }) => target.ordinal));
     const unattemptedContinuationOrdinal = currentTargets.find((target) =>
       eligibleOrdinals.has(target.ordinal) && !attemptedOrdinals.has(target.ordinal))?.ordinal;
-    const hasImmediateRecoveryWork = eligible.some(({ target }) => {
+    const hasPeerLeftToAsk = ({ target }: (typeof eligible)[number]): boolean => {
       const outcome = outcomes.get(target.ordinal);
       const record = this.vmReconcileRotationPolicy.current(target);
       if (
@@ -6956,8 +6982,17 @@ export class SwmHostModeMethods extends DKGAgentBase {
         : outcome.status === 'pending'
           && outcome.recovery !== undefined
           && this.vmReconcileRecoveryTargetMatches(target, outcome.recovery);
-    });
+    };
     const continuationOrdinal = curatorRetryOrdinal ?? unattemptedContinuationOrdinal;
+    // The chain moved on during the fetch, and nobody was asked for its newer version yet.
+    const newerVersionToAsk = new Set(eligible.filter(({ target }) => {
+      const outcome = outcomes.get(target.ordinal);
+      return outcome?.status === 'pending' && outcome.recovery !== undefined
+        && !this.vmReconcileRecoveryTargetMatches(target, outcome.recovery)
+        && this.vmReconcileRotationPolicy.meetsOtherVersion(target, outcome.recovery);
+    }));
+    const goesOnAtOnce = (entry: (typeof eligible)[number]) => newerVersionToAsk.has(entry) || hasPeerLeftToAsk(entry);
+    const hasImmediateRecoveryWork = holderProofRanOut || eligible.some(goesOnAtOnce);
 
     // Mirror the inline path's cooldown policy, but do not turn a bounded peer
     // slice into a one-minute stall while the retained rotation record proves
@@ -6980,13 +7015,21 @@ export class SwmHostModeMethods extends DKGAgentBase {
         localAdmissionDeferred: true,
       };
     }
-    const recoveredAny = [...outcomes.values()]
-      .some((outcome) => outcome.status === 'reconciled' || outcome.status === 'already');
+    const arrived = (ordinal: number) => ['reconciled', 'already'].includes(outcomes.get(ordinal)?.status ?? 'pending');
+    for (const entry of eligible) {
+      const { target, target: { ordinal } } = entry;
+      // One that this pass did not get to is asked for by the next pass, which follows at once.
+      const comesNext = attemptedOrdinals.size > 0 && !attemptedOrdinals.has(ordinal);
+      if (newOrdinals.has(ordinal) && !arrived(ordinal) && !comesNext && !goesOnAtOnce(entry)) {
+        this.vmReconcileRotationPolicy.newAssets.endRound(target);
+      }
+    }
+    const older = eligible.filter(({ target }) => !newOrdinals.has(target.ordinal));
     if (
       !recoveryWorkRan
-      || recoveredAny
-      || continuationOrdinal !== undefined || hasImmediateRecoveryWork
-      || eligible.every(({ record }) => record?.inTurns) // The turns are spaced already, and a fresh asset does not wait for them.
+      || curatorRetryOrdinal !== undefined
+      || older.some((entry) => !attemptedOrdinals.has(entry.target.ordinal) || hasPeerLeftToAsk(entry) || arrived(entry.target.ordinal))
+      || older.every(({ record }) => record?.inTurns) // The turns are spaced already, and a fresh asset does not wait for them.
     ) {
       if (activeFetchCooldownOwner !== undefined) {
         this.clearVmReconcileActiveFetchCooldown(localCgId, activeFetchCooldownOwner);
@@ -7013,6 +7056,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       continuationOrdinal,
       hasImmediateRecoveryWork,
       cooldownOnly: false,
+      heldBackOrdinal,
     };
   }
 

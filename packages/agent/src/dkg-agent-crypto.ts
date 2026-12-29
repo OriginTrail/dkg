@@ -816,7 +816,7 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
     operationContext: OperationContext,
     signal?: AbortSignal,
   ): Promise<ActivePublicContextGraphChainProof> {
-    return resolveStrictActivePublicChainProof(
+    const proof = await resolveStrictActivePublicChainProof(
       (id, resolverOperationContext) => this.resolveFinalizedOnChainAccessPolicyState(
         id,
         resolverOperationContext,
@@ -825,6 +825,10 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
       contextGraphId,
       operationContext,
     );
+    // The proof writes "public" into metadata without a policy, which a list of members rules out.
+    return proof.state === 'public'
+      && await this.staysPrivateBesideRegistration(contextGraphId, () => this.getContextGraphOnChainId(contextGraphId, { signal }), { signal })
+      ? { state: 'unknown', reason: 'unprovable' } : proof;
   }
 
   /**
@@ -1260,6 +1264,8 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
     // mappings). It returns the policy ONLY once the slot is proven live, else
     // null (UNKNOWN). A genuine RPC rejection propagates to the caller.
     const policy = await this.readLiveOnChainAccessPolicy(onChainId, opCtx);
+    // A public registration has no authority over a private graph, unless the graph's owner made it.
+    if (policy === 0 && await this.staysPrivateBesideRegistration(contextGraphId, async () => onChainId)) return 'unknown';
     return policy === 0 || policy === 1 ? policy : 'unknown';
   }
 

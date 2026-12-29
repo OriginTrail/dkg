@@ -261,6 +261,26 @@ describe('a public graph that its subscribe job left unproven is caught up again
     expect(asked).toHaveLength(1);
   });
 
+  it('asks for the published assets at the subscribe too, while its job still runs', async () => {
+    const member = memberEdge();
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    daemonState.catchupRunner = { run: async () => { await held; return cleanEmptyRound(); }, close: async () => undefined } as never;
+    const asked: unknown[] = [];
+    const ask = (when: string) => (contextGraphId: string) => {
+      asked.push([when, contextGraphId, member.subscription()?.subscribed]);
+      return true;
+    };
+    member.agent.requestVmReconcilePassAtSubscribe = ask('at the subscribe');
+    member.agent.requestVmReconcilePassAfterSubscribe = ask('after the job');
+    const api = await startRoutes(member);
+    const jobId = await api.subscribe();
+    expect(asked).toEqual([['at the subscribe', CG, true]]);
+    release();
+    await jobSettled(jobId);
+    expect(asked).toEqual([['at the subscribe', CG, true], ['after the job', CG, true]]);
+  });
+
   it.each([
     { name: 'its id', named: CG },
     { name: 'the name it got while its job ran', named: '0x1111111111111111111111111111111111111111/named-meanwhile' },

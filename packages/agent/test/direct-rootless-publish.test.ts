@@ -246,7 +246,7 @@ describe('direct rootless agent publish entrypoint', () => {
       MemoryLayer.VerifiableMemory,
       scope,
     );
-    await internals.broadcastPublish(
+    const broadcast = (receiptFoundEarlyAtMs?: number) => internals.broadcastPublish(
       '42',
       {
         kaId: RESERVED_KA_ID,
@@ -275,10 +275,19 @@ describe('direct rootless agent publish entrypoint', () => {
           blockNumber: 12,
           blockTimestamp: 1,
           publisherAddress: AUTHOR,
+          receiptFoundEarlyAtMs,
         },
       },
       createOperationContext('publish'),
     );
+    // Found early: the publish goes on at once, and the others hear of it a second later.
+    const foundAtMs = Date.now();
+    await broadcast(foundAtMs);
+    expect(wire).toBeUndefined();
+    await vi.waitFor(() => expect(wire).toBeDefined(), { timeout: 3_000 });
+    expect(Date.now() - foundAtMs).toBeGreaterThanOrEqual(995);
+    wire = undefined;
+    await broadcast();
 
     expect(wire).toBeDefined();
     const decoded = decodePublishRequest(wire!);

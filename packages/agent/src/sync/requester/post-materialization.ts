@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { OperationContext } from '@origintrail-official/dkg-core';
+import type { ConfirmedVersionRef } from '../own-asset-records.js';
 import { commitmentFromVmAsset, type FinalizedVmAssetCommitment } from './finalized-vm-asset-commitment.js';
 import type { VerifiedGraphScopedAsset } from './graph-scoped-materialization.js';
 import { reconcileFinalizedSwmTwinFromCommitment, type FinalizedSwmTwinRetirement } from './finalized-swm-twin-reconciliation.js';
@@ -12,6 +13,8 @@ interface ReconciliationHost {
   retireLegacySwmAfterVerifiedVmTwin: (params: { contextGraphId: string; kaUal: string; assertionVersion: bigint; subGraphName?: string }) => Promise<void>;
   /** Whether the asset's shared copy left its marker behind. Read for every held asset, so without store I/O. */
   hasLegacySwmMarker: (contextGraphId: string, kaUal: string) => boolean;
+  /** The version is confirmed, and its shared copy cleared away. Also called for every held asset, and must not wait. */
+  onVersionConfirmed: (version: ConfirmedVersionRef) => void;
   invalidateListContextGraphsCache: () => void;
   log: { info: (ctx: OperationContext, message: string) => void; warn: (ctx: OperationContext, message: string) => void };
 }
@@ -63,6 +66,7 @@ async function reconcileVerifiedVm(agent: ReconciliationHost, asset: FinalizedVm
       `Retired byte-identical SWM twin after durable VM materialization for ${asset.ual}`,
     );
   }
+  agent.onVersionConfirmed({ contextGraphId: asset.contextGraphId, ual: asset.ual, merkleRoot: asset.merkleRootHex });
 }
 
 async function bestEffortReconciliation(agent: ReconciliationHost, ual: string, ctx: OperationContext,

@@ -19,7 +19,10 @@ vi.mock('../src/rfc64/public-catalog-native-transport-v1.js', async (importOrigi
   },
 }));
 
+import { contextGraphAssertionUri, contextGraphMetaUri } from '@origintrail-official/dkg-core';
 import {
+  CONTEXT_GRAPH_ID,
+  MEMBER,
   asFinalizedPrivateLane,
   captured,
   connectBothWays,
@@ -66,6 +69,9 @@ const signedLists = (author: DKGAgent, before?: () => Promise<void>): string[] =
   });
   return lists;
 };
+const loseSeal = (agent: DKGAgent, name: string) => agent.store.deleteByPattern({
+  graph: contextGraphMetaUri(CONTEXT_GRAPH_ID), subject: contextGraphAssertionUri(CONTEXT_GRAPH_ID, MEMBER, name),
+});
 const uals = (shares: readonly SharedAssetV1[]) => shares.map(({ kaUal }) => kaUal).sort();
 const fullLines = (lines: readonly string[]) => lines.filter((line) => line.includes('"catalog_full"')).map((line) => JSON.parse(line));
 
@@ -316,6 +322,59 @@ describe('an author with more shares than the list has room for', () => {
     expect(projectionRepair(author)).toMatchObject({ outcome: 'reconciled' });
   }, 120_000);
 
+  it('lists a share that waits for bytes once the listed ones have expired, with nothing new shared', async () => {
+    const author = await startAgent('full-list-bytes-expired');
+    const warnings = captured(author, 'warn');
+    await shareMany(author, 1, 1);
+    const { limit } = bytes;
+    // Room for two of these shares.
+    bytes.limit = Math.floor(bytes.last * 2.5);
+    try {
+      await shareMany(author, 2, 2);
+      // Its time is not up: it is shared now.
+      const later = await share(author, 3n, 'asset-3', '1', true, 'public', false, '', new Date());
+      await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+      expect(memberCatalog(author)).toMatchObject({ inventoryRowCount: '2' });
+      expect(fullLines(warnings)).toEqual([expect.objectContaining({ waitingShares: 1, byteCap: bytes.limit })]);
+      await expect(expireShares(author)).resolves.toBe(2);
+      anHourLater();
+      await vi.waitFor(() => expect(inventoryRows(author)).toEqual(uals([later])), { timeout: 20_000, interval: 100 });
+      await vi.waitFor(() => expect(memberCatalog(author)).toMatchObject({ inventoryRowCount: '1' }), { timeout: 20_000, interval: 100 });
+      await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+      expect(projectionRepair(author)).toMatchObject({ outcome: 'reconciled', inventoryRowCount: '1' });
+    } finally {
+      bytes.limit = limit;
+    }
+  }, 120_000);
+
+  it('keeps the bytes of a revised share for it when another share comes in between', async () => {
+    const author = await startAgent('full-list-bytes-revised');
+    neverExpires(author);
+    await shareMany(author, 1, 1);
+    const { limit } = bytes;
+    // Room for three of these shares.
+    bytes.limit = Math.floor(bytes.last * 3.5);
+    try {
+      await shareMany(author, 12, 13);
+      // This one waits, and comes before 13 in the order of new shares.
+      await shareMany(author, 2, 2);
+      await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+      const lists = signedLists(author, async () => {
+        if (lists.length !== 1) return;
+        await share(author, 20n, 'asset-20', '1', false);
+        await vi.waitFor(() => expect(inventoryRows(author)).toHaveLength(5), 10_000);
+      });
+      // The same version with another text: its row leaves the list in one step and is back in the next.
+      await share(author, 13n, 'asset-13', '1', true, 'public', false, '-r');
+      await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+      expect(lists[0]).toBe('1 12');
+      expect(lists.at(-1)).toBe('1 12 13');
+      expect(memberCatalog(author)).toMatchObject({ inventoryRowCount: '3' });
+    } finally {
+      bytes.limit = limit;
+    }
+  }, 120_000);
+
   it('keeps the row of a revised share when an expired one that is still listed is shared again', async () => {
     const author = await startAgent('full-list-revised-returned');
     await shareMany(author, 11, 11);
@@ -405,5 +464,34 @@ describe('an author with more shares than the list has room for', () => {
     expect(inventoryRows(author)).toEqual(uals(later));
     expect(memberCatalog(author)).toEqual(full);
     expect(projectionRepair(author)).toMatchObject({ outcome: 'failed', diagnostic: { kind: 'catalog_full' } });
+  }, 120_000);
+
+  it('gives the row of a share that cannot be read to one that waits, and asks for it last from then on', async () => {
+    const author = await startAgent('full-list-damaged');
+    neverExpires(author);
+    // No list is made before share 2 has lost its seal.
+    const projection = vi.spyOn(author, 'requestRfc64SwmCatalogProjectionV1').mockReturnValue(true);
+    const shares = await shareMany(author, 1, 6);
+    await loseSeal(author, 'asset-2');
+    projection.mockRestore();
+    const lists = signedLists(author);
+    const project = async () => {
+      author.requestRfc64SwmCatalogProjectionV1({ contextGraphId: CONTEXT_GRAPH_ID, authorAddress: MEMBER });
+      await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+    };
+    await project();
+    expect(lists.at(-1)).toBe('1 3 4 5');
+    expect(projectionRepair(author)).toMatchObject({ outcome: 'reconciled', inventoryRowCount: '4' });
+
+    // The next attempt takes the listed rows, and reads the seal of share 2 no more.
+    const query = author.store.query.bind(author.store);
+    let read = 0;
+    vi.spyOn(author.store, 'query').mockImplementation(async (sparql, options) => {
+      if (sparql.includes(contextGraphAssertionUri(CONTEXT_GRAPH_ID, MEMBER, 'asset-2'))) read += 1;
+      return query(sparql, options);
+    });
+    await project();
+    expect([lists.length, read]).toEqual([4, 0]);
+    expect(inventoryRows(author)).toEqual(uals(shares));
   }, 120_000);
 });

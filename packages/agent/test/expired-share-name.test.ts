@@ -718,7 +718,7 @@ describe('the name of an expired share', () => {
     await node.confirm(first);
     const syncWithCurator = () => sync(curator, quads => node.agent.insertSyncedQuadsAndInvalidateListCache(quads));
 
-    const failing = vi.spyOn(node.agent, 'finishConfirmedPublish').mockRejectedValueOnce(new Error('store is busy'));
+    const failing = vi.spyOn(node.agent, 'publishedNamedKaVmLifecycleWriter').mockRejectedValueOnce(new Error('store is busy'));
     await syncWithCurator();
     expect(failing).toHaveBeenCalledOnce();
     expect(await node.history()).toMatchObject({ state: 'promoted' });

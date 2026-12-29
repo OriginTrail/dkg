@@ -8,7 +8,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import type { PublisherAssertionPromoteOptions, AssertionPromoteResult } from './assertion-promote-types.js';
-import { createShareOperationId, createPromoteOperationIntent, validatePromoteOperationIntent, assertPromoteOperationIntent,
+import { createShareOperationId, createPromoteOperationIntent, normalizeNamedAccess, validatePromoteOperationIntent, assertPromoteOperationIntent,
   serializePromoteOperationIntent, type PromoteOperationIntent } from './promote-operation-intent.js';
 
 /** Immutable replay authority. This is produced internally, never accepted from HTTP. */
@@ -19,7 +19,14 @@ export interface PromoteRecoveryBinding {
   readonly inventoryRequired: boolean;
   /** Whether the caller of the share named the intent's access policy. Missing where that is not known. */
   readonly accessPolicyNamed?: boolean;
+  /**
+   * What the caller of a repeated share names for the private part. The intent is that of the first share and stays:
+   * it says how the operation was announced.
+   */
+  readonly namedAccess?: NamedShareAccess;
 }
+
+export type NamedShareAccess = Pick<PromoteOperationIntent, 'accessPolicy' | 'allowedPeers'>;
 
 export function recoveryBindingConflict(message: string): Error {
   return Object.assign(new Error(message), { code: 'KA_PROMOTE_RECOVERY_BINDING_CONFLICT' });
@@ -35,8 +42,26 @@ export class PromoteStaleAdmissionError extends Error {
 }
 
 /** Whether the caller of a share named its access policy, or left it to the context graph or the content. */
-export function namesAccessPolicy(opts?: PublisherAssertionPromoteOptions): boolean {
+function namesAccessPolicy(opts?: PublisherAssertionPromoteOptions): opts is PublisherAssertionPromoteOptions & Pick<NamedShareAccess, 'accessPolicy'> {
   return opts?.accessPolicy !== undefined && opts.accessPolicyNamed !== false;
+}
+
+/**
+ * Who may read the private part, as far as the caller of this share names it: null when it names nothing, undefined
+ * when that is not known, as for a job of an earlier release.
+ */
+export function namedAccessOfShare(opts?: PublisherAssertionPromoteOptions): NamedShareAccess | null | undefined {
+  const binding = opts?.recoveryBinding;
+  if (!binding) return namesAccessPolicy(opts) ? normalizeNamedAccess(opts) : null;
+  if (binding.namedAccess) return binding.namedAccess;
+  return binding.accessPolicyNamed ? normalizeNamedAccess(binding.intent) : binding.accessPolicyNamed === false ? null : undefined;
+}
+
+function isNamedAccess(value: unknown): value is NamedShareAccess {
+  const { accessPolicy, allowedPeers } = (value ?? {}) as Partial<NamedShareAccess>;
+  return (accessPolicy === 'public' || accessPolicy === 'ownerOnly' || accessPolicy === 'allowList')
+    && Array.isArray(allowedPeers) && allowedPeers.every((peer) => typeof peer === 'string' && peer.trim() !== '')
+    && (accessPolicy === 'allowList') === (allowedPeers.length > 0);
 }
 
 function assertBindingHeader(value: unknown): asserts value is Omit<PromoteRecoveryBinding, 'intent'> & { intent: { operationId: string } } {
@@ -45,6 +70,7 @@ function assertBindingHeader(value: unknown): asserts value is Omit<PromoteRecov
     || !/^0x[0-9a-f]{64}$/.test(candidate.sealDigest)
     || typeof candidate.inventoryRequired !== 'boolean'
     || !['boolean', 'undefined'].includes(typeof candidate.accessPolicyNamed)
+    || (candidate.namedAccess !== undefined && !isNamedAccess(candidate.namedAccess))
     || typeof candidate.intent?.operationId !== 'string'
     || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(candidate.intent.operationId)) {
     throw recoveryBindingConflict('Missing or invalid immutable share recovery binding');
@@ -65,7 +91,8 @@ export function validatePromoteRecoveryBinding(value: unknown): PromoteRecoveryB
   const intent = validatePromoteOperationIntent(value.intent, value.intent.operationId);
   return Object.freeze({ version: 1, sealDigest: value.sealDigest, intent,
     inventoryRequired: value.inventoryRequired,
-    ...(value.accessPolicyNamed === undefined ? {} : { accessPolicyNamed: value.accessPolicyNamed }) });
+    ...(value.accessPolicyNamed === undefined ? {} : { accessPolicyNamed: value.accessPolicyNamed }),
+    ...(value.namedAccess === undefined ? {} : { namedAccess: normalizeNamedAccess(value.namedAccess) }) });
 }
 
 export type PromoteRecoveryAdmission = PromoteRecoveryBinding | { completedResult: AssertionPromoteResult };
@@ -130,7 +157,8 @@ export async function preparePromoteRecoveryBinding(
       publisherPeerId: opts?.publisherPeerId, confirmationRequired: opts?.confirmBeforeCommit !== undefined,
       accessPolicy: opts?.accessPolicy ?? (seal.privateTripleCount ? 'ownerOnly' : 'public'), allowedPeers: opts?.allowedPeers });
   return validatePromoteRecoveryBinding({ version: 1, intent, inventoryRequired, sealDigest,
-    ...(operation.kind === 'complete' ? {} : { accessPolicyNamed: namesAccessPolicy(opts) }) });
+    ...(operation.kind !== 'complete' ? { accessPolicyNamed: namesAccessPolicy(opts) }
+      : namesAccessPolicy(opts) ? { namedAccess: normalizeNamedAccess(opts) } : {}) });
 }
 
 /** Recheck immutable stored evidence before entering any replay mutation. */

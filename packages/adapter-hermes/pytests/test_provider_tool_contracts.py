@@ -115,6 +115,15 @@ def test_status_distinguishes_offline_queue_from_connected_identity(provider_fac
     assert offline == {"status": "offline", "daemon_url": "http://127.0.0.1:9200", "cached_memory_entries": 1, "cached_user_entries": 0, "queued_writes": 1}
 
 
+def test_wallet_balances_name_the_wallets_and_no_rpc_endpoint(provider_factory):
+    provider = provider_factory()
+    balances = {"wallets": ["0xabc"], "balances": [{"address": "0xabc", "trac": "2"}], "chainId": "evm:1"}
+    provider_factory.get.return_value = {**balances, "rpcUrl": "https://rpc.example/v2/example", "rpcUrls": ["https://backup.example"]}
+    assert json.loads(provider.handle_tool_call("dkg_wallet_balances", {})) == balances
+    provider_factory.get.return_value = {**balances, "rpcUrl": None, "error": "call failed (https://rpc.example/v2/example)"}
+    assert json.loads(provider.handle_tool_call("dkg_wallet_balances", {})) == {**balances, "error": "call failed ([rpc])"}
+
+
 def test_status_is_offline_when_the_node_stops_during_the_session(provider_factory):
     provider = provider_factory()
     connected = json.loads(provider.handle_tool_call("dkg_status", {}))

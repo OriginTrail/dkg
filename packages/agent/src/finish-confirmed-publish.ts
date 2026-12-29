@@ -2,83 +2,152 @@
 import { ethers } from 'ethers';
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, assertSafeIri, assertionLifecycleUri, contextGraphAssertionUri, contextGraphMetaUri,
-  createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, parseAssertionSealQuads, type AssertionSeal,
+  createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, parseAssertionSealQuads, type AssertionSeal, type GraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
 import {
-  SWM_SHARE_COMPLETE_PRED, assertionLifecycleWriteLockKey, readAssertionLifecycleRecord, readConfirmedGraphKnowledgeAssetMetadataEnvelope,
-  withKeyedLocks,
+  PROV_WAS_REVISION_OF, SWM_SHARE_COMPLETE_PRED, assertionLifecycleWriteLockKey, isVmPublishRunning, readAssertionLifecycleRecord,
+  readConfirmedGraphKnowledgeAssetMetadataEnvelope, withKeyedLocks,
 } from '@origintrail-official/dkg-publisher';
 import { deleteByPatternWithoutCount, type TripleStore } from '@origintrail-official/dkg-storage';
 import { stripLifecycleLiteral } from './assertion-finalize-lifecycle.js';
+import { assertionRevisionUri } from './internal/named-ka-vm-lifecycle-mutation.js';
 import { packKnowledgeAssetIdFromIdentity } from './ka-identity.js';
 import type { PublishedNamedKaVmLifecycleInput, PublishedNamedKaVmLifecycleWriter } from './named-ka-vm-lifecycle.js';
 
 interface NamedAsset { contextGraphId: string; name: string; agentAddress: string; subGraphName?: string }
 
+interface PublishHost {
+  store: TripleStore; writeLocks: Map<string, Promise<void>>; stampPublishedLifecycle: PublishedNamedKaVmLifecycleWriter;
+}
+
+const lifecycleKey = ({ contextGraphId, name, agentAddress, subGraphName }: NamedAsset) =>
+  assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress, subGraphName);
+
 /**
  * Run the last step of a publish that the chain confirmed, when the node stopped before it or its store was too busy:
- * mark the asset as published. Returns whether it did. Otherwise nothing is written.
+ * mark the asset as published. Returns whether it did. Otherwise nothing is written. `forgetTransactions` drops what the
+ * node keeps about transactions for this content: none is open any more.
  */
-export async function finishConfirmedPublish(host: {
-  store: TripleStore; writeLocks: Map<string, Promise<void>>; stampPublishedLifecycle: PublishedNamedKaVmLifecycleWriter;
-  /** Drops what the node keeps about transactions for this content: none is open any more. */
-  forgetTransactions: (kaUal: string, merkleRoot: string) => Promise<void>;
-}, asset: NamedAsset): Promise<boolean> {
-  const { contextGraphId, name, agentAddress, subGraphName } = asset;
-  return withKeyedLocks(host.writeLocks, [assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress, subGraphName)], async () => {
-    const published = await confirmedButNotMarked(host.store, asset);
-    if (!published) return false;
-    // First, because the marked asset is not looked at here again: its share is used up.
-    await deleteByPatternWithoutCount(host.store, {
-      graph: contextGraphMetaUri(contextGraphId), subject: assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName),
-      predicate: SWM_SHARE_COMPLETE_PRED,
-    });
-    await host.stampPublishedLifecycle(published);
+export async function finishConfirmedPublish(
+  host: PublishHost & { forgetTransactions(kaUal: string, merkleRoot: string): Promise<void> }, asset: NamedAsset,
+): Promise<boolean> {
+  return withKeyedLocks(host.writeLocks, [lifecycleKey(asset)], async () => {
+    const record = await readRecord(host.store, asset);
+    if (record.only('state') !== 'promoted') return false;
+    const confirmed = await readConfirmed(host.store, asset, record);
+    if (!confirmed?.isShare || !await markAsPublished(host, asset, confirmed.version)) return false;
     // The asset is marked, so this must not fail it. What stays is dropped by the timer.
-    await host.forgetTransactions(published.publishedUal!, published.merkleRoot).catch(() => undefined);
+    await host.forgetTransactions(confirmed.version.publishedUal, confirmed.version.merkleRoot).catch(() => undefined);
     return true;
   });
 }
 
 /**
- * The asset counts as shared, its shared copy is gone, and the confirmed record names the very version that the active
- * seal commits to. The record is written only after the confirmation, so this version is the published one.
+ * Bring the author's record up to date with a publish that another node sent, once its version is confirmed here. An
+ * asset that still is what was published is marked as published. If the author has gone on with a draft or another
+ * share, or has discarded it, that stays, and the record only names the version, so the next one is numbered after it.
+ * A publish that runs on this node records its own result, and must not find the lock taken for this. So does one whose
+ * wait has ended, as long as its transaction can still be mined: it has more to do than this. When it was not that
+ * transaction, whoever finds out comes back here. What is kept of it stays.
  */
-async function confirmedButNotMarked(store: TripleStore, asset: NamedAsset): Promise<PublishedNamedKaVmLifecycleInput | undefined> {
-  const { contextGraphId, name, agentAddress, subGraphName } = asset;
-  const { bindings, reservedUal } = await readAssertionLifecycleRecord(store, contextGraphId, agentAddress, name, subGraphName);
-  const only = (field: string): string | undefined => {
-    const rows = bindings.filter(row => row.p === `http://dkg.io/ontology/${field}`);
-    return rows.length === 1 ? stripLifecycleLiteral(rows[0]!.o) : undefined;
-  };
-  if (only('state') !== 'promoted') return undefined;
+export async function recordPublishElsewhere(
+  host: PublishHost & { readonly publisher: object; isPublishOpen(kaUal: string): Promise<boolean> }, asset: NamedAsset,
+): Promise<void> {
+  const key = lifecycleKey(asset);
+  if (isVmPublishRunning(host.publisher, key)) return;
+  await withKeyedLocks(host.writeLocks, [key], async () => {
+    if (isVmPublishRunning(host.publisher, key)) return;
+    const record = await readRecord(host.store, asset);
+    const confirmed = await readConfirmed(host.store, asset, record);
+    if (!confirmed || await host.isPublishOpen(confirmed.version.publishedUal)) return;
+    if (confirmed.isShare) await markAsPublished(host, asset, confirmed.version);
+    else if (!confirmed.isNamed) await host.stampPublishedLifecycle({ ...confirmed.version, besideNewerContent: true });
+  });
+}
 
+/** Not while the shared copy is there: whoever clears it away comes back to the asset. */
+async function markAsPublished(
+  host: PublishHost, { contextGraphId, name, agentAddress, subGraphName }: NamedAsset, version: ConfirmedVersion,
+): Promise<boolean> {
+  const { scope } = version;
+  const sharedCopy = assertSafeIri(knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.SharedWorkingMemory, scope, subGraphName));
+  const resident = await host.store.query(`ASK { GRAPH <${sharedCopy}> { ?s ?p ?o } }`, { source: 'agent.finishConfirmedPublish.sharedCopy' });
+  if (resident.type !== 'boolean' || resident.value) return false;
+  // First, because the marked asset is not looked at here again: its share is used up.
+  await deleteByPatternWithoutCount(host.store, {
+    graph: contextGraphMetaUri(contextGraphId), subject: assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName),
+    predicate: SWM_SHARE_COMPLETE_PRED,
+  });
+  await host.stampPublishedLifecycle(version);
+  return true;
+}
+
+type LifecycleRecord = Awaited<ReturnType<typeof readRecord>>;
+type ConfirmedVersion = PublishedNamedKaVmLifecycleInput & { readonly publishedUal: string; readonly scope: GraphKnowledgeAssetScope };
+
+async function readRecord(store: TripleStore, { contextGraphId, name, agentAddress, subGraphName }: NamedAsset) {
+  const { bindings, reservedUal } = await readAssertionLifecycleRecord(store, contextGraphId, agentAddress, name, subGraphName);
+  const lifecycle = assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName);
+  return {
+    reservedUal,
+    /** The value of a field that has just one. */
+    only: (field: string): string | undefined => {
+      const rows = bindings.filter(row => row.p === `http://dkg.io/ontology/${field}`);
+      return rows.length === 1 ? stripLifecycleLiteral(rows[0]!.o) : undefined;
+    },
+    /** Whether the record names the version with this root as an earlier one. */
+    hasEarlierVersion: (root: string): boolean =>
+      bindings.some(row => row.p === PROV_WAS_REVISION_OF && row.o === assertionRevisionUri(lifecycle, root)),
+  };
+}
+
+/**
+ * The version of the asset that is confirmed here. The confirmed record is written only after the confirmation, so this
+ * version is the published one.
+ */
+async function readConfirmed(store: TripleStore, asset: NamedAsset, record: LifecycleRecord): Promise<{
+  readonly version: ConfirmedVersion;
+  /** The asset counts as shared, and its active seal commits to this very version. */
+  readonly isShare: boolean;
+  /**
+   * The record has nothing to learn of this version: it names it as published, or a later one that followed on it. Or the
+   * author has since shared under a higher number, and a publish of that share may be queued against what the record
+   * names now: a direct update leaves the record as it was.
+   */
+  readonly isNamed: boolean;
+} | undefined> {
+  const { contextGraphId, name, agentAddress, subGraphName } = asset;
+  const { reservedUal } = record;
+  if (!reservedUal) return undefined;
   const subject = assertSafeIri(contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName));
+  const confirmed = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId, ual: reservedUal });
+  if (confirmed.state !== 'confirmed' || confirmed.envelope.subGraphName !== subGraphName) return undefined;
+  const root = ethers.hexlify(confirmed.envelope.merkleRoot);
+  const scope = createGraphKnowledgeAssetScope(reservedUal, confirmed.envelope.assertionVersion);
+
+  const before = record.only('vmCurrentAssertion')?.toLowerCase().replace(/^0x/, '');
+  return {
+    version: {
+      ...asset, scope, publishedUal: scope.ual, merkleRoot: root, packedKaId: packKnowledgeAssetIdFromIdentity(scope),
+      priorAssertion: before && /^[0-9a-f]{64}$/.test(before) && before !== root.slice(2) ? before : undefined,
+    },
+    isShare: record.only('state') === 'promoted' && await isActiveSeal(store, contextGraphMetaUri(contextGraphId), subject, scope, root),
+    isNamed: before === root.slice(2)
+      || (Number(record.only('assertionVersion')) > Number(scope.assertionVersion)
+        && (record.hasEarlierVersion(root.slice(2)) || (before !== undefined && record.only('state') === 'promoted'))),
+  };
+}
+
+async function isActiveSeal(store: TripleStore, graph: string, subject: string, scope: GraphKnowledgeAssetScope, root: string): Promise<boolean> {
   const sealRows = await store.query(
-    `CONSTRUCT { <${subject}> ?p ?o } WHERE { GRAPH <${assertSafeIri(contextGraphMetaUri(contextGraphId))}> { <${subject}> ?p ?o } }`,
+    `CONSTRUCT { <${subject}> ?p ?o } WHERE { GRAPH <${assertSafeIri(graph)}> { <${subject}> ?p ?o } }`,
     { source: 'agent.finishConfirmedPublish.seal' },
   );
   let seal: AssertionSeal | undefined | null;
   try {
     seal = parseAssertionSealQuads(sealRows.type === 'quads' ? sealRows.quads : [], subject);
   } catch { /* A seal that cannot be read proves nothing. */ }
-  if (seal?.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION || !seal.kaUal || !seal.assertionVersion
-    || seal.kaUal !== reservedUal) return undefined;
-
-  const scope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
-  const confirmed = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId, ual: scope.ual });
-  const root = ethers.hexlify(seal.merkleRoot);
-  if (confirmed.state !== 'confirmed' || confirmed.envelope.subGraphName !== subGraphName
-    || String(confirmed.envelope.assertionVersion) !== scope.assertionVersion
-    || ethers.hexlify(confirmed.envelope.merkleRoot) !== root) return undefined;
-
-  const sharedCopy = assertSafeIri(knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.SharedWorkingMemory, scope, subGraphName));
-  const resident = await store.query(`ASK { GRAPH <${sharedCopy}> { ?s ?p ?o } }`, { source: 'agent.finishConfirmedPublish.sharedCopy' });
-  if (resident.type !== 'boolean' || resident.value) return undefined;
-
-  const before = only('vmCurrentAssertion')?.toLowerCase().replace(/^0x/, '');
-  return {
-    ...asset, publishedUal: scope.ual, merkleRoot: root, packedKaId: packKnowledgeAssetIdFromIdentity(scope),
-    priorAssertion: before && /^[0-9a-f]{64}$/.test(before) && before !== root.slice(2) ? before : undefined,
-  };
+  return seal?.contentScopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION && seal.kaUal === scope.ual
+    && seal.assertionVersion !== undefined && String(seal.assertionVersion) === String(scope.assertionVersion)
+    && ethers.hexlify(seal.merkleRoot) === root;
 }

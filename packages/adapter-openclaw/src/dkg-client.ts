@@ -1111,9 +1111,11 @@ export class DkgDaemonClient {
 
   async getWalletBalances(): Promise<{
     wallets: string[];
-    balances: Array<{ address: string; eth: string; trac: string; symbol: string }>;
+    /** `address` is null, and `wallets` empty, for a token other than the node operator's. */
+    balances: Array<{ address: string | null; eth: string; trac: string; symbol: string }>;
     chainId: string | null;
     rpcUrl: string | null;
+    rpcUrls?: string[];
     error?: string;
   }> {
     return this.get('/api/wallets/balances');

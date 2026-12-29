@@ -45,6 +45,15 @@ test('an author that fails to repair its catalog twice in a row has the defect; 
   assert.deepEqual(judgeNodeLog(log(repair(5, 2)), { stamp: STAMP, author: false }), { verdict: 'clean', findings: [] });
 });
 
+test('an author that leaves a share out of its list has the defect', () => {
+  const line = at('12:00:31', '{"event":"catalog_share_left_out","contextGraphId":"0xabc/g","kaUal":"did:dkg:x","reason":"seal"}');
+  const judged = judgeNodeLog(log(line), { stamp: STAMP, author: true });
+  assert.equal(judged.verdict, 'defect');
+  assert.deepEqual(judged.findings.map(f => [f.kind, f.count, f.sample]), [['share-left-out', 1, line]]);
+  // A node that authored nothing in the run is not judged as an author.
+  assert.deepEqual(judgeNodeLog(log(line), { stamp: STAMP }), { verdict: 'clean', findings: [] });
+});
+
 test('a refused read-back is a defect on any node, in each of its wordings', () => {
   for (const line of [refusedByLimit, refusedByDifference, at('1', 'empty genesis durable post-read differs in head, digest, version, or row count')]) {
     const judged = judgeNodeLog(log(line), { stamp: STAMP });

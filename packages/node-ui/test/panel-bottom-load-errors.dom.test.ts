@@ -11,6 +11,7 @@ const { fetchOperationsWithPhases, fetchNodeLog } = vi.hoisted(() => ({
 vi.mock('../src/ui/api-wrapper.js', () => ({ api: { fetchOperationsWithPhases, fetchNodeLog } }));
 
 import { PanelBottom } from '../src/ui/components/Shell/PanelBottom.js';
+import { HttpError, OPERATOR_ONLY_MESSAGE } from '../src/ui/http.js';
 import { useLayoutStore } from '../src/ui/stores/layout.js';
 
 const NO_ACTIVITY = 'No publish, update, or verify activity in the last 6 hours.';
@@ -91,6 +92,22 @@ describe('the bottom panel when a request fails', () => {
 
     expect(text()).toContain('0xcdcdcdcd…');
     expect(text()).not.toContain(ACTIVITY_NOT_REFRESHED);
+  });
+
+  it('says that only the operator sees the node log and the activity, without a Retry', async () => {
+    fetchNodeLog.mockRejectedValue(new HttpError(403, 'refused'));
+    fetchOperationsWithPhases.mockRejectedValue(new HttpError(403, 'refused'));
+    await render();
+    for (const [tab, notLoaded] of [['Node log', LOG_NOT_LOADED], ['Transactions', ACTIVITY_NOT_LOADED]]) {
+      await click(tab);
+      expect(text()).toContain(OPERATOR_ONLY_MESSAGE);
+      expect(text()).not.toContain(notLoaded);
+      expect(text()).not.toContain('Retry');
+    }
+
+    fetchOperationsWithPhases.mockResolvedValue({ operations: [] });
+    await wait(10_000);
+    expect(text()).toContain(NO_ACTIVITY);
   });
 
   it('does the same for the node log', async () => {

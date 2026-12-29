@@ -67,4 +67,13 @@ describe('pre-agent store boot ownership', () => {
     expect(options.log).toHaveBeenCalledWith('[STORE-IDENTITY] failed to re-tag: post-wipe tag unavailable');
     expect(activity.dispose).toHaveBeenCalledOnce();
   });
+  it.each([
+    ['no store setting', undefined, 1], ['oxigraph-worker', { backend: 'oxigraph-worker' }, 1],
+    ['the managed server', { backend: 'sparql-http', options: { queryEndpoint: 'http://local/query' } }, 0],
+  ] as const)('with %s, says in the log whether this is the embedded store', async (_name, runtimeStore, lines) => {
+    steps.wipe.mockResolvedValue({ requiresStoreRetag: false });
+    const { options } = setup();
+    await runPreAgentStoreBootSteps({ ...options, runtimeStore });
+    expect(options.log.mock.calls.filter(([line]) => line.startsWith('[STORE] Embedded store:'))).toHaveLength(lines);
+  });
 });

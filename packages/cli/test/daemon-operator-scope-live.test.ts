@@ -127,6 +127,11 @@ describe('node-admin scope on a live daemon (mock chain)', () => {
       await call('GET', '/api/logs', agentToken),
       await call('POST', '/api/agent/register', agentToken, { name: 'scope-agent-2', framework: 'test' }),
       await call('POST', '/api/shutdown', agentToken, {}),
+      await call('GET', '/api/operations', agentToken),
+      await call('GET', '/api/saved-queries', agentToken),
+      // Decided by the route table alone (src/daemon/route-access.ts).
+      await call('GET', '/api/operational-wallets', agentToken),
+      await call('GET', '/api/integrations', agentToken),
     ];
     for (const res of refused) {
       expect(res.status, JSON.stringify(res.body)).toBe(403);
@@ -139,7 +144,22 @@ describe('node-admin scope on a live daemon (mock chain)', () => {
     expect((await call('GET', '/api/status', agentToken)).status).toBe(200);
   });
 
+  it('answers an agent-scoped token for the routes in the table, and for no other', async () => {
+    // GET is answered with 405 here, and the table lists POST alone.
+    expect((await call('GET', '/api/entities/search', operatorToken)).status).toBe(405);
+    expect(await call('GET', '/api/entities/search', agentToken)).toEqual({ status: 404, body: { error: 'Not found' } });
+
+    for (const path of ['/api/agent/identity', '/api/agents', '/api/context-graph/list', '/api/info']) {
+      expect((await call('GET', path, agentToken)).status, path).toBe(200);
+    }
+    const { wallets, rpcUrl, rpcUrls, balances } = (await call('GET', '/api/wallets/balances', agentToken)).body;
+    expect({ wallets, rpcUrl, rpcUrls }).toEqual({ wallets: [], rpcUrl: null, rpcUrls: [] });
+    expect((balances as Array<{ address: unknown }>).every(({ address }) => address === null)).toBe(true);
+  });
+
   it('keeps serving the node-operator token', async () => {
+    expect((await call('GET', '/api/operations', operatorToken)).status).toBe(200);
+    expect((await call('GET', '/api/operational-wallets', operatorToken)).status).not.toBe(403);
     expect((await call('GET', '/api/node-log?lines=5', operatorToken)).status).toBe(200);
     expect((await call('GET', '/api/logs', operatorToken)).status).toBe(200);
     expect((await call('PUT', '/api/settings/shared-memory-ttl', operatorToken, { ttlDays: -1 })).status).toBe(400);
