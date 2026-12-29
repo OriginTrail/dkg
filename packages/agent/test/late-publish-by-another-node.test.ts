@@ -223,6 +223,57 @@ describe('a version that another node publishes while this node waits for its ow
       await expectRecorded(node, sealed);
     });
 
+  describe('once new content no longer waits for its transaction, and the private part of that is missing', () => {
+    const letGo = async (because: 'no node knows it' | 'it stays open') => {
+      const node = await timedOutPublish();
+      if (because === 'it stays open') chain.answers.set(txHash, { status: 'pending-mempool' });
+      later((because === 'it stays open' ? 16 : 3) * MINUTE);
+      await settleUnconfirmedPublishes(node.agent);
+      await setPrivatePart('other');
+      const answer = chain.answers.get(txHash) ?? { status: 'not-found' as const };
+      chain.confirm(node.sealed);
+      const confirmed = chain.answers.get(txHash)!;
+      chain.answers.set(txHash, answer);
+      return { ...node, confirmed };
+    };
+
+    it.each([
+      ['no node knows it', 'confirmed'], ['no node knows it', 'pending-awaiting-confirmation'], ['it stays open', 'confirmed'],
+    ] as const)('is not recorded by a sync when %s, but it is mined before the timer asks again: %s', async (because, status) => {
+      const { sealed, confirmed, ...node } = await letGo(because);
+      chain.answers.set(txHash, status === 'confirmed' ? confirmed : { status });
+      const asked = vi.spyOn(chain, 'resolvePublishTransaction');
+      await reconcile(node, sealed);
+      expect(asked).toHaveBeenCalledWith(txHash, { signal: expect.any(AbortSignal) });
+      expect(await node.history()).toMatchObject({ state: 'promoted' });
+      expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
+
+      chain.answers.set(txHash, confirmed);
+      await settleUnconfirmedPublishes(node.agent);
+      await expect(node.publish()).rejects.toThrow('no longer holds the private part of the published version');
+      expect(await node.history()).toMatchObject({ state: 'promoted' });
+      await setPrivatePart('hidden');
+      await settleUnconfirmedPublishes(node.agent);
+      await expectRecorded(node, sealed);
+    });
+
+    it.each(['reverted', 'unrecognized', 'pending-mempool', 'not-found'] as const)('is recorded by a sync when the chain says that it is %s', async (status) => {
+      const { sealed, ...node } = await letGo('no node knows it');
+      chain.answers.set(txHash, { status });
+      await reconcile(node, sealed);
+      expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: ethers.hexlify(sealed.merkleRoot).slice(2) });
+    });
+
+    it('is recorded by the next sync when the chain does not answer the first one', async () => {
+      const { sealed, ...node } = await letGo('no node knows it');
+      vi.spyOn(chain, 'resolvePublishTransaction').mockRejectedValueOnce(new Error('the node is busy'));
+      await reconcile(node, sealed);
+      expect(await node.history()).toMatchObject({ state: 'promoted' });
+      await node.agent.recordVersionConfirmed({ contextGraphId, ual: sealed.kaUal });
+      expect(await node.history()).toMatchObject({ state: 'published' });
+    });
+  });
+
   it('is recorded by a sync a quarter of an hour after its transaction, when the private part of that is here', async () => {
     const { sealed, ...node } = await timedOutPublish();
     chain.confirm(sealed);

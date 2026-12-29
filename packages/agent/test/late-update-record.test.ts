@@ -6,7 +6,7 @@ import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AssertionFinalizeResult } from '../src/assertion-finalize-types.js';
 import type { DKGAgent } from '../src/dkg-agent.js';
-import { runQueuedPublish, settleUnconfirmedPublishes } from '../src/late-publish-record.js';
+import { isPublishOpen, runQueuedPublish, settleUnconfirmedPublishes } from '../src/late-publish-record.js';
 import { NamedKaRecoveryPendingLog } from '../src/named-ka-recovery-pending-log.js';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
@@ -421,6 +421,26 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
         status: 'confirmed', onChainResult: { txHash: hashOf(1) } });
       await expectRecorded(node, first, second);
       expect(chain.sent).toHaveLength(1);
+    });
+
+    it('is still open to a sync when it is mined after new content no longer waited for it, and its private part is missing', async () => {
+      const { second, ...node } = await timedOutUpdate();
+      later(3 * MINUTE);
+      await settleUnconfirmedPublishes(node.agent);
+      const scope = createGraphKnowledgeAssetScope(second.kaUal, 2);
+      const secrets = new PrivateContentStore(store, new GraphManager(store));
+      const [own] = await secrets.getKnowledgeAssetPrivateTriples(contextGraphId, scope);
+      await secrets.replaceKnowledgeAssetPrivateTriples(contextGraphId, scope, [{ ...own!, object: '"of another draft"' }]);
+      const isOpen = () => isPublishOpen(node.agent, second.kaUal, () => {});
+      expect(await isOpen()).toBe(false);
+      chain.mine(second);
+      const receipt = chain.receipts.get(hashOf(1))!;
+      chain.receipts.clear();
+      expect(await isOpen(), 'no endpoint can prove which version it wrote').toBe(false);
+      chain.receipts.set(hashOf(1), receipt);
+      expect(await isOpen()).toBe(true);
+      await secrets.replaceKnowledgeAssetPrivateTriples(contextGraphId, scope, [own!]);
+      expect(await isOpen()).toBe(false);
     });
   }
 

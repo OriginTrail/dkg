@@ -48,6 +48,8 @@ const FORGET_UNKNOWN_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 export const HOLD_BACK_PENDING_MS = 15 * 60 * 1000;
 /** An endpoint can lag: "not found" says nothing about a transaction this young. */
 const HOLD_BACK_NOT_FOUND_MS = 2 * 60 * 1000;
+/** Whoever wants to change the asset waits for its lock meanwhile. */
+const MINED_BY_NOW_TIMEOUT_MS = 10_000;
 /** The send waits this long for the record, then goes on. */
 const KEEP_WAIT_MS = 5_000;
 const KEEP_RETRY_DELAY_MS = 1_000;
@@ -200,8 +202,9 @@ export async function readOtherPublishes(
  * Whether this node can still record a publish of the asset by itself: one runs, or a transaction was sent that new
  * content still waits for. One that the chain wasn't asked about yet, or that is confirmed and not recorded, counts for
  * as long as a pending one can, and then only while the private part of what it published is missing here: once the
- * asset is recorded, {@link assertPrivatePartIsHere} no longer finds that out. Reads only, also under the asset's lock.
- * `whenRunning` is called while the publish that runs cannot end yet.
+ * asset is recorded, {@link assertPrivatePartIsHere} no longer finds that out. So then the chain is also asked again
+ * about one that new content no longer waits for. Reads only, also under the asset's lock. `whenRunning` is called
+ * while the publish that runs cannot end yet.
  */
 export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning: () => void): Promise<boolean> {
   const { released, running } = runtimeOf(agent);
@@ -211,10 +214,23 @@ export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning:
   }
   const { sent } = await readOtherPublishes(agent, kaUal);
   for (const record of sent) {
-    if (released.has(openKeyOf(record))) continue;
-    if (Date.now() - record.signedAtMs < HOLD_BACK_PENDING_MS || !await isPrivatePartHere(agent, record.request)) return true;
+    const isReleased = released.has(openKeyOf(record));
+    if (!isReleased && Date.now() - record.signedAtMs < HOLD_BACK_PENDING_MS) return true;
+    if (await isPrivatePartHere(agent, record.request)) continue;
+    if (!isReleased || await isMinedByNow(agent, record)) return true;
   }
   return false;
+}
+
+/** Whether a transaction that was unknown or open is mined after all. {@link settleTransaction} finds out what came of it. */
+async function isMinedByNow(agent: DKGAgent, { txHash }: UnconfirmedPublish): Promise<boolean> {
+  const signal = AbortSignal.timeout(MINED_BY_NOW_TIMEOUT_MS);
+  const status = (await agent['chain'].resolvePublishTransaction?.(txHash, { signal }))?.status;
+  if (status === 'confirmed' || status === 'pending-awaiting-confirmation') return true;
+  // Also the answer for an update, whose receipt tells.
+  if (status !== 'unrecognized') return false;
+  const canonical = await agent['chain'].resolveCanonicalFinalizationReceipt?.(txHash, { signal, includeKnowledgeAssetUpdates: true });
+  return canonical?.status === 'confirmed';
 }
 
 /** Ask the chain about such a transaction, and record what is confirmed: does new content still have to wait for it? Never throws. */
@@ -562,8 +578,6 @@ async function settleTransaction(agent: DKGAgent, record: UnconfirmedPublish, si
     }
     return { state: 'gone' };
   }
-  // Mined after all: what the chain said before no longer counts, also when a step from here on fails.
-  runtimeOf(agent).released.delete(openKeyOf(record));
   let receipt = resolution.status === 'confirmed' ? resolution.canonicalReceipt : undefined;
   if (!receipt) {
     const canonical = await agent['chain'].resolveCanonicalFinalizationReceipt?.(txHash, { signal, includeKnowledgeAssetUpdates: isUpdate });
