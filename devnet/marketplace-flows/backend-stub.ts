@@ -33,6 +33,8 @@ export interface BackendStub {
   calls: BackendCall[];
   /** The calls answered for `model`, on either API. */
   answeredFor(model: string): BackendCall[];
+  /** Refuse the next call for `model` with `status`, as a backend refuses one too long for it. */
+  refuseNext(model: string, status: number): void;
   close(): Promise<void>;
 }
 
@@ -106,6 +108,7 @@ function responseOf(model: string, body: Record<string, unknown>, n: number, com
  */
 export async function startBackendStub(models: readonly string[], keys: Readonly<Record<string, string>> = {}): Promise<BackendStub> {
   const calls: BackendCall[] = [];
+  const refusals = new Map<string, number>();
   const server = createServer((req, res) => {
     void (async () => {
       const path = (req.url ?? '/').split('?')[0]!;
@@ -124,6 +127,11 @@ export async function startBackendStub(models: readonly string[], keys: Readonly
       calls.push(call);
       if (model === null || !models.includes(model)) return send(res, 404, { error: { message: `no model ${String(model)}` } });
       if (!authorized) return send(res, 401, { error: { message: 'a valid key is needed for this model' } });
+      const refusal = refusals.get(model);
+      if (refusal !== undefined) {
+        refusals.delete(model);
+        return send(res, refusal, { error: { message: 'refused by the stub' } });
+      }
       if (responses && !Array.isArray(body.input)) return send(res, 400, { error: { message: 'input must be a list of items' } });
       const completion = Math.min(COMPLETION_TOKENS, maxTokens ?? COMPLETION_TOKENS);
       call.answered = completion;
@@ -146,6 +154,7 @@ export async function startBackendStub(models: readonly string[], keys: Readonly
   return {
     baseUrl: `http://127.0.0.1:${port}/v1`,
     calls,
+    refuseNext: (model, status) => { refusals.set(model, status); },
     answeredFor: (model) => calls.filter((c) => c.model === model && c.answered > 0),
     close: () => new Promise<void>((resolve) => {
       server.closeAllConnections();

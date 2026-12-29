@@ -164,16 +164,17 @@ describe('a restarted node', () => {
     await keys.revoke(other.keyId, 8);
     const before = await stateOf();
     expect(before.keys.find((k) => k.keyId === caller.key.keyId)).toMatchObject({ spent: String(2n * COST) });
-    expect(before.reserved[caller.key.keyId]).toBe(3n * MOST);
-    expect(before.held).toBe(2n * COST + 3n * MOST);
-    expect(before.exposure.reserved).toBe(3n * MOST);
-    expect(nonces).toEqual(['0', '1', '2', '3', '4']);
+    // The unanswered call was sent under the refused one's nonce: the two hold the most one of them could cost.
+    expect(before.reserved[caller.key.keyId]).toBe(2n * MOST);
+    expect(before.held).toBe(2n * COST + 2n * MOST);
+    expect(before.exposure.reserved).toBe(2n * MOST);
+    expect(nonces).toEqual(['0', '1', '2', '2', '3']);
 
     await restart();
     expect(await stateOf()).toEqual(before);
     // The next request takes the next nonce.
     expect((await call()).status).toBe(200);
-    expect(nonces.at(-1)).toBe('5');
+    expect(nonces.at(-1)).toBe('4');
   });
 
   it('keeps the key totals and the reconciliation of an epoch made final', async () => {
