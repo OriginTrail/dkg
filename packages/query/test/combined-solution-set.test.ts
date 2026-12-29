@@ -140,6 +140,15 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     }
   });
 
+  it('deduplicates inside the nested page before an overlap can displace the next subject', async () => {
+    // e occurs in both layers and f occurs only in shared memory.
+    const page = (slice: string) => rows(`SELECT ?s WHERE { { SELECT ?s WHERE {
+      ?s <${NAME}> [] FILTER(?s IN (<urn:item:e>, <urn:item:f>))
+    } ORDER BY ?s ${slice} } } ORDER BY ?s`);
+    expect(await page('LIMIT 2')).toEqual([{ s: 'urn:item:e' }, { s: 'urn:item:f' }]);
+    expect(await page('LIMIT 1 OFFSET 1')).toEqual([{ s: 'urn:item:f' }]);
+  });
+
   it('covers a UNION and a nested page over both parts', async () => {
     expect(await names(`SELECT ?name WHERE { { ?s <${NAME}> ?name } UNION { ?s <urn:missing> ?name } }
       ORDER BY DESC(?name) LIMIT 2 OFFSET 1`)).toEqual(['e', 'd']);

@@ -2078,6 +2078,17 @@ describe('DKGQueryEngine', () => {
 
     expect(result.bindings.map((row) => row['name'])).toEqual(['"ImageBot"', '"Workspace Only"']);
     expect(result.bindings.map((row) => row['g']).sort()).toEqual([GRAPH, sharedMemoryGraph].sort());
+
+    await store.insert([
+      q('urn:ws:child', 'http://schema.org/name', '"A child"', sharedMemoryGraph + '/a/1'),
+    ]);
+    const page = await engine.query(
+      'SELECT ?g ?name WHERE { GRAPH ?g { ?s <http://schema.org/name> ?name } } ORDER BY DESC(?name) LIMIT 1',
+      { contextGraphId: CONTEXT_GRAPH, includeSharedMemory: true },
+    );
+    // Both legacy reads see the same authorized GRAPH dataset. The root
+    // shared-memory graph remains visible even with discovered child graphs.
+    expect(page.bindings).toEqual([{ g: sharedMemoryGraph, name: '"Workspace Only"' }]);
   });
 
   it('keeps legacy GRAPH-variable scans on the selected data graph without partition opt-in', async () => {

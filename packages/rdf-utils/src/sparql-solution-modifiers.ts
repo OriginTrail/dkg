@@ -22,8 +22,10 @@ export function readSolutionModifiers(prepared: ValidPreparedSparql, structure: 
   let hasLimit = false, hasOffset = false, hasOrderBy = false;
   let insertionOffset = prepared.source.length;
   for (const [index, token] of prepared.tokens.entries()) {
-    if (token.kind !== 'word' || structure.braces.depthBefore[index] !== 0 || isSparqlWordPayload(prepared.tokens, index)) continue;
-    if (token.upper === 'VALUES') insertionOffset = Math.min(insertionOffset, token.start);
+    if (structure.braces.depthBefore[index] !== 0) continue;
+    if (token.kind === 'word' && token.upper === 'VALUES' && !isSparqlWordPayload(prepared.tokens, index)) {
+      insertionOffset = Math.min(insertionOffset, token.start);
+    }
     const modifier = solutionModifierAt(prepared, index);
     if (modifier === 'LIMIT') hasLimit = true;
     if (modifier === 'OFFSET') hasOffset = true;
