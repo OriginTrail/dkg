@@ -62,7 +62,7 @@ async function fixture(
         admin: canAdministerNode(auth), principal: auth.principal.kind,
         body: await readBody(req), nonce: req.headers['x-dkg-agent-nonce'],
       }));
-    } catch (error) { res.writeHead(500); res.end(JSON.stringify({ error: String(error) })); }
+    } catch (error) { console.error(error); res.writeHead(500); res.end('{"error":"the handler failed"}'); }
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   cleanup.push(() => new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())));
