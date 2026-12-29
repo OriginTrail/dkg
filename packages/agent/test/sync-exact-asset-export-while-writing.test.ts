@@ -153,6 +153,20 @@ describe('a prepared copy while the node writes other things', () => {
       expect(f.payloads()).toBe(0);
     });
 
+  it.each([['nothing was written', 'kept'], ['another asset was written', 'read'], ['the asset itself was written', 'ended']] as const)(
+    'when %s after the first look, a copy that is only there as rows is %s', async (_written, result) => {
+      const f = writing(30);
+      (await f.cache.acquire(f.request))!.release();
+      expect(f.cache.stats()).toMatchObject({ exports: 1, encodedCacheEntries: 0 });
+      if (result !== 'kept') afterReads(f, 1, () => {
+        if (result === 'ended') f.meta.push({ ...f.meta[0]!, predicate: 'urn:test:new' });
+        f.write(f.metaGraph);
+      });
+      if (result === 'ended') await expect(f.cache.acquireEncoded(f.request)).rejects.toMatchObject(CHANGED);
+      else expect(await prepare(f)).toBe(result);
+      expect(f.payloads()).toBe(result === 'kept' ? 1 : 2);
+    });
+
   it('is looked up again after that, because it can go meanwhile', async () => {
     const f = writing(30), query = f.query.getMockImplementation()!;
     f.cache = createBoundedExactAssetExportCache({ store: f.store, budget: f.budget, encodedMaxEntries: 1 });
