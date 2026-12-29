@@ -56,8 +56,8 @@ interface Round extends SwmCleanupInput {
   moreWaiting: boolean;
 }
 
-/** Per agent, what its last round left: graphs without a turn, and graphs that failed. */
-const leftByAgent = new WeakMap<DKGAgent, { readonly waiting: ReadonlySet<string>; readonly failed: ReadonlySet<string> }>();
+/** Per agent, what its last round left: graphs without a turn, the longest wait first, and graphs that failed. */
+const leftByAgent = new WeakMap<DKGAgent, { readonly waiting: readonly string[]; readonly failed: ReadonlySet<string> }>();
 
 /** Returns the number of operations removed. Never throws. */
 export async function runSwmCleanupRound(input: SwmCleanupInput): Promise<number> {
@@ -89,7 +89,8 @@ export async function runSwmCleanupRound(input: SwmCleanupInput): Promise<number
     ])];
 
     const left = leftByAgent.get(agent);
-    const turn = (graph: string) => (left?.waiting.has(graph) ? 0 : left?.failed.has(graph) ? 2 : 1);
+    const place = new Map(left?.waiting.map((graph, n) => [graph, n]));
+    const turn = (graph: string) => place.get(graph) ?? place.size + (left?.failed.has(graph) ? 1 : 0);
     contextGraphs.sort((a, b) => turn(a) - turn(b));
     const waiting = new Set(contextGraphs);
     let inARow = 0;
@@ -105,7 +106,7 @@ export async function runSwmCleanupRound(input: SwmCleanupInput): Promise<number
       }
     }
     // Also where the round ended at its bound: a graph that always has more must not keep the others from their turn.
-    leftByAgent.set(agent, { waiting, failed: new Set(failures.map(({ graph }) => graph)) });
+    leftByAgent.set(agent, { waiting: [...waiting], failed: new Set(failures.map(({ graph }) => graph)) });
 
     if (round.moreWaiting) {
       log.info(ctx, `SWM cleanup removed ${round.removed} expired operation(s) in this run; more are waiting and the next run goes on`);

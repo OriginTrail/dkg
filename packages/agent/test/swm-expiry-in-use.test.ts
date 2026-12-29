@@ -30,11 +30,11 @@ const UNSETTLED = 'urn:dkg:local:unconfirmed-publishes';
 const quad = (graph: string, subject: string, predicate = 'http://schema.org/name', object = '"x"'): Quad => ({ graph, subject, predicate, object });
 
 /** One graph-scoped share with its head and its data, through the production writers. */
-async function share(store: TripleStore, n: number, ageMs = HOUR) {
+async function share(store: TripleStore, n: number, ageMs = HOUR, now = Date.now()) {
   const kaUal = `did:dkg:otp:20430/${AUTHOR}/${n}`;
   const shareOperationId = `share-${n}`;
   const metadata = generateKnowledgeAssetShareMetadata({
-    shareOperationId, contextGraphId: CG, kaUal, assertionVersion: 1, publicTripleCount: 1, publisherPeerId: 'peer', timestamp: new Date(Date.now() - ageMs),
+    shareOperationId, contextGraphId: CG, kaUal, assertionVersion: 1, publicTripleCount: 1, publisherPeerId: 'peer', timestamp: new Date(now - ageMs),
   }, META);
   await store.insert(metadata);
   await storeKnowledgeAssetWorkspaceHead({ store, graphManager: new GraphManager(store), contextGraphId: CG, kaUal, assertionVersion: 1, shareOperationId });
@@ -439,7 +439,8 @@ describe('an expired share that a publish needs', () => {
 
   it('stays whole when it is stored again with its old time after its copy had gone', async () => {
     const store = await open();
-    const asset = await share(store, 17);
+    const now = Date.now();
+    const asset = await share(store, 17, HOUR, now);
     const gone = await share(store, 18);
     const before = await rowsOf(store, asset);
     const update = store.update!.bind(store);
@@ -448,7 +449,7 @@ describe('an expired share that a publish needs', () => {
       if (options?.source === 'agent.swmCleanup.metadata' && !again) {
         again = true;
         expect((await rowsOf(store, asset))[2]).toBe(0);
-        await share(store, 17);
+        await share(store, 17, HOUR, now);
       }
       return update(sparql, options);
     };
