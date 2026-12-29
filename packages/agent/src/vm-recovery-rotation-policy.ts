@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { rememberBounded } from './bounded-map.js';
+import { VmRecoveryOneByOne } from './vm-recovery-member-batch.js';
 import type { OrdinalRecoveryTarget } from './chain-reconciler.js';
 import { VmRecoveryNewAssets } from './internal/vm-recovery-new-assets.js';
 import { VmRecoveryPeerAgents } from './internal/vm-recovery-peer-agents.js';
@@ -108,6 +109,7 @@ export class VmRecoveryRotationPolicy {
   private readonly deliveredBy = new Map<string, Readonly<{ peerId: string; since: number }>>();
   /** Assets that an exchange did not bring, and which of them one for several stopped at. */
   private readonly alone = new Map<string, { readonly last: boolean }>();
+  readonly oneByOne = new VmRecoveryOneByOne(() => this.options.now());
   private readonly missing: VmRecoveryMissingAssets | undefined;
   /** Told by the chain's events which assets are new. */
   readonly newAssets: VmRecoveryNewAssets;
@@ -347,10 +349,8 @@ export class VmRecoveryRotationPolicy {
   goAlone(target: VmRecoveryRotationTarget, last: boolean): void {
     rememberBounded(this.alone, this.slotKey(target), { last: last || this.aloneOrder(target) > 0 }, this.options.maxEntries);
   }
-
-  goesAlone(target: VmRecoveryRotationTarget): boolean { return this.alone.has(this.slotKey(target)) || this.current(target)?.inTurns === true; }
+  goesAlone(target: VmRecoveryRotationTarget, peerId?: string): boolean { return (peerId !== undefined && this.oneByOne.has(target.localCgId, peerId)) || this.alone.has(this.slotKey(target)) || this.current(target)?.inTurns === true; }
   private aloneOrder(target: VmRecoveryRotationTarget): number { return this.alone.get(this.slotKey(target))?.last ? 1 : 0; }
-
   /** A store write settled that may hold a share or a copy of a resting asset. */
   noteStored(mutation: StoreMutation): void { this.missing?.noteStored(mutation); }
 

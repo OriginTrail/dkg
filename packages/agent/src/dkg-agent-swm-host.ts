@@ -6039,7 +6039,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       isRecoveryCurrent, revalidateTarget, ctx, exactRecoveryTransportMode = 'stream-preferred',
       legacyAttemptTimeoutMs, streamPeerIds, registeredPublicEvidence, phases,
     } = input;
-    const memberBatch = input.memberBatch ? new VmRecoveryMemberBatch(this.vmReconcileRotationPolicy) : undefined;
+    const memberBatch = input.memberBatch ? new VmRecoveryMemberBatch(this.vmReconcileRotationPolicy, localCgId, peerId) : undefined;
     const unavailablePeerIdSet = new Set(unavailablePeerIds);
     const { installedRecord: firstRecord, candidatePeerIds: firstCandidates } = attempts[0]!;
     const busyTurn = streamPeerIds && this.vmReconcileStreamSetbackPolicy.busyTurn(localCgId, peerId,
@@ -6285,7 +6285,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       attemptedOrdinals,
       providerDisposition: disposition,
       perUalDispositions: [...perUalDispositions],
-      turn: memberBatch?.passTurn(turn) ?? turn,
+      turn: memberBatch?.passTurn(turn, [...perUalDispositions.values()].filter((found) => found === 'found').length) ?? turn,
     };
   }
 
@@ -6801,7 +6801,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         })),
         providerAttemptKind: providerAttempt.kind, onChainCgId,
         streamEligible: streamEligibleProvider, registeredPublicAccess: passAuthority.isPublic,
-        ...(privateGraph() ? { memberBatches: { goesAlone: ({ entry: candidate }) => this.vmReconcileRotationPolicy.goesAlone(candidate.target) } } : {}),
+        ...(privateGraph() ? { memberBatches: { goesAlone: ({ entry: candidate }) => this.vmReconcileRotationPolicy.goesAlone(candidate.target, peerId) } } : {}),
         legacyAttemptTimeoutMs: this.vmReconcileTransportBudgetPolicy.timeoutFor({
           target, peerId, providerAttemptKind: providerAttempt.kind,
           registeredPublicAccess: passAuthority.isPublic,

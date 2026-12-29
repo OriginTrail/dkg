@@ -5,7 +5,7 @@ import {
   createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, MemoryLayer, PROTOCOL_SYNC,
 } from '@origintrail-official/dkg-core';
 import { computeFlatKCRootV10, generateGraphKnowledgeAssetMetadata } from '@origintrail-official/dkg-publisher';
-import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { OxigraphStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { HARDHAT_KEYS } from '../../../chain/test/hardhat-harness.js';
 import { DKGAgent } from '../../src/index.js';
 import { packKnowledgeAssetIdFromIdentity } from '../../src/ka-identity.js';
@@ -75,6 +75,7 @@ export async function createMember(options: {
   /** The rows an asset has according to the chain, where that is not what the owner sends. */
   readonly countedLeaves?: number;
   readonly privateGraph?: boolean;
+  readonly ownerStore?: TripleStore;
   /** What the owner's node answers instead of its own answer. */
   readonly answer?: (request: SyncRequestEnvelope, own: () => Promise<Uint8Array>) => Promise<Uint8Array>;
 }) {
@@ -122,7 +123,7 @@ export async function createMember(options: {
       blockTimestamp: 0, publisherAddress: AUTHOR };
   }, false)();
 
-  const ownerStore = new OxigraphStore();
+  const ownerStore: TripleStore = options.ownerStore ?? new OxigraphStore();
   for (const asset of assets.filter(({ ordinal }) => !absent.has(ordinal))) {
     const rows = asset.rows.map((row, index) => damaged.has(asset.ordinal) && index === 0 ? { ...row, object: '"other"' } : row);
     await ownerStore.insert([...asset.metadata, ...rows]);
