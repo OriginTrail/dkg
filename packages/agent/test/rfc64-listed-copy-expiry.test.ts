@@ -330,8 +330,11 @@ describe('a listed copy stays', () => {
     ['when a share from 10.0.6 or earlier names its entity', node => node.store.insert(markNamed('older', 'https://example.org/1'))],
     ['while this node still owes the copy it signed for', node => node.store.insert([
       quad(SHARED_META, 'urn:op:signed', `${DKG}kaUal`, ualOf(1)),
+      quad(SHARED_META, 'urn:op:signed', `${DKG}shareOperationId`, '"storage-ack-1"'),
+      quad(SHARED_META, 'urn:op:signed', `${DKG}publicQuadsDigest`, `"${workspacePublicQuadsDigest(contentOf(1, 'old'))}"`),
       quad(STORAGE_ACK_LEDGER_GRAPH, 'urn:op:signed', STORAGE_ACK_LEDGER_PREDICATES.signedAt, xsdDateTimeLiteral(new Date())),
       quad(STORAGE_ACK_LEDGER_GRAPH, 'urn:op:signed', STORAGE_ACK_LEDGER_PREDICATES.kaUal, ualOf(1)),
+      quad(STORAGE_ACK_LEDGER_GRAPH, 'urn:op:signed', STORAGE_ACK_LEDGER_PREDICATES.assertionVersion, '"1"^^<http://www.w3.org/2001/XMLSchema#integer>'),
     ])],
     ['while a transaction of the asset is not settled', (node) => {
       const [txHash, tx] = [`0x${'1'.padStart(64, '0')}`, `${UNSETTLED}:0x${'1'.padStart(64, '0')}`];
