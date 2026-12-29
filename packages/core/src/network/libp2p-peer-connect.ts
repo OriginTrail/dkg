@@ -39,8 +39,6 @@ const CONNECTION_OBSERVATION_INTERVAL_MS = 100;
  */
 const RELAY_FALLBACK_BUDGET_IN_CANDIDATE_TIMEOUTS = 4;
 
-type RelayWalk = { spentMs: number; configured: Set<Address> };
-
 function trimTrailingSlashes(value: string): string {
   let end = value.length;
   while (end > 0 && value.charCodeAt(end - 1) === 0x2f) end--;
@@ -48,7 +46,6 @@ function trimTrailingSlashes(value: string): string {
 }
 
 export interface Libp2pPeerConnectOpts extends PeerConnectOpts {
-  dialContext?: NonNullable<PeerConnectOpts['dialContext']> & { relayWalk?: RelayWalk };
   /** Canonical relay targets owned by the libp2p transport. */
   configuredRelayTargets?: readonly ConfiguredRelayTarget[];
 }
@@ -363,27 +360,27 @@ export async function connectLibp2pPeer(
   const { candidates, relayFallbackFrom } = planLibp2pPeerConnectionCandidates(
     canonicalPeerId,
     resolvedAddresses,
-    options.configuredRelayTargets,
+    options.onlyResolvedRoutes ? [] : options.configuredRelayTargets,
     options.allowResolvedPrivateDirect,
     new Set(host.getConnections().map((connection) => connection.remotePeer.toString())),
   );
 
   const candidateTimeoutMs = options.candidateTimeoutMs ?? DEFAULT_CANDIDATE_TIMEOUT_MS;
   const context = options.dialContext;
-  const walk: RelayWalk = context?.relayWalk ?? { spentMs: 0, configured: new Set() };
-  if (context) context.relayWalk = walk;
-  // A configured fallback may reappear as an explicit DHT result, even
-  // ahead of a usable direct route. It still belongs to the original walk.
-  for (const candidate of candidates.slice(relayFallbackFrom)) walk.configured.add(candidate.address);
-  const budgetMs = RELAY_FALLBACK_BUDGET_IN_CANDIDATE_TIMEOUTS * candidateTimeoutMs;
+  // A single walk owns all configured circuits, including the ones it
+  // cannot reach before its deadline. Never reclassify them as fresh.
+  if (context) {
+    for (const candidate of candidates.slice(relayFallbackFrom)) context.fallbacks.add(candidate.address);
+  }
+  let relayFallbackBudgetMs = RELAY_FALLBACK_BUDGET_IN_CANDIDATE_TIMEOUTS * candidateTimeoutMs;
   let lastCandidateError: unknown;
-  for (const candidate of candidates) {
+  for (const [index, candidate] of candidates.entries()) {
     throwIfAborted(options.signal);
     // A fresh peer lookup must not restart the configured-relay walk.
     if (context?.routes.has(candidate.address)) continue;
-    const relayFallback = walk.configured.has(candidate.address);
-    const relayFallbackBudgetMs = budgetMs - walk.spentMs;
-    if (relayFallback && relayFallbackBudgetMs <= 0) continue;
+    if (options.onlyResolvedRoutes && context?.fallbacks.has(candidate.address)) continue;
+    const relayFallback = index >= relayFallbackFrom;
+    if (relayFallback && relayFallbackBudgetMs <= 0) break;
     context?.routes.add(candidate.address);
     const startedAt = Date.now();
     try {
@@ -402,13 +399,13 @@ export async function connectLibp2pPeer(
       // The caller sees the last candidate's error only; say what each one hit.
       options.log?.(`Connection candidate ${candidate.address} failed: ${error instanceof Error ? error.message : String(error)}`);
       if (relayFallback) {
-        walk.spentMs += Math.max(0, Date.now() - startedAt);
+        relayFallbackBudgetMs -= Math.max(0, Date.now() - startedAt);
       }
     }
   }
 
   throwIfAborted(options.signal);
-  if (options.skipIdentityFallback) {
+  if (options.onlyResolvedRoutes || options.skipIdentityFallback) {
     if (lastCandidateError !== undefined) throw lastCandidateError;
     throw new PeerConnectionUnresolvedError();
   }

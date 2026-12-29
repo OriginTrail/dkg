@@ -45,6 +45,7 @@ import type {
   Address,
   PeerConnectOpts,
 } from './network.js';
+import { createBoundedKeyedLimiter } from '../bounded-denial-logger.js';
 import { PeerConnectionUnresolvedError, PeerDialHistory } from './network.js';
 import { startRequestAbortLifecycle } from '../request-abort-lifecycle.js';
 import { resolveWithinAbort } from '../abort-boundary.js';
@@ -221,7 +222,9 @@ export class PeerResolver {
   private readonly network: Network;
   // Failed peers are often retried by several consumers at once. Spend at
   // most one uncached lookup per minute per peer, with bounded bookkeeping.
-  private readonly refreshAfter = new Map<NodeIdentity, number>();
+  private readonly reserveRefresh = createBoundedKeyedLimiter({
+    intervalMs: 60_000, cacheMax: 4096, now: () => Date.now(),
+  });
   private readonly registry: NetworkStateRegistry;
   private readonly agentDirectory: AgentDirectoryLookup;
   private readonly logger: PeerResolverLogger;
@@ -547,21 +550,10 @@ export class PeerResolver {
     }
   }
 
-  // Reserve before awaiting the lookup to throttle concurrent misses.
-  // Reinsert expired entries so eviction removes the oldest deadline.
-  private reserveRefresh(peerId: NodeIdentity): boolean {
-    const now = Date.now();
-    if ((this.refreshAfter.get(peerId) ?? 0) > now) return false;
-    this.refreshAfter.delete(peerId);
-    if (this.refreshAfter.size >= 4096) this.refreshAfter.delete(this.refreshAfter.keys().next().value!);
-    this.refreshAfter.set(peerId, now + 60_000);
-    return true;
-  }
-
   private async freshRoutes(peerId: NodeIdentity, history: PeerDialHistory, opts: ConnectOpts, signal?: AbortSignal) {
     const network = this.network;
     if (opts.skipDht || !network.findPeer || signal?.aborted) return [];
-    if (!this.reserveRefresh(peerId)) return [];
+    if (this.reserveRefresh(peerId) === undefined) return [];
     try {
       // Unlike ordinary resolution, a speculative retry always has a
       // deadline, even if the transport ignores the cancellation signal.
@@ -590,11 +582,11 @@ export class PeerResolver {
     if (signal?.aborted) throw new DOMException('Peer connection aborted', 'AbortError');
     if (!network) throw new Error('Network transport does not implement the peer-connection capability');
     const attemptedRoutes = new PeerDialHistory(peerId);
-    const dialContext = { routes: attemptedRoutes };
+    const dialContext = { routes: attemptedRoutes, fallbacks: new Set<Address>() };
     const dial = async (routes: Address[], refresh: boolean): Promise<PeerConnectionOutcome> => {
       await network.connectPeer(peerId, routes, {
         signal, candidateTimeoutMs: opts.candidateTimeoutMs, log: opts.log, dialContext,
-        ...transportOptions, ...(refresh ? { skipIdentityFallback: true } : {}),
+        ...transportOptions, ...(refresh ? { skipIdentityFallback: true, onlyResolvedRoutes: true } : {}),
       });
       return { status: 'connected', resolvedAddresses: routes };
     };
@@ -604,7 +596,8 @@ export class PeerResolver {
       if (signal?.aborted) throw error;
       // Transports can also report implicit attempts (configured relays).
       for (const address of addresses) attemptedRoutes.add(address);
-      const fresh = await this.freshRoutes(peerId, attemptedRoutes, opts, signal);
+      const fresh = (await this.freshRoutes(peerId, attemptedRoutes, opts, signal))
+        .filter(route => !dialContext.fallbacks.has(route));
       signal?.throwIfAborted();
       if (fresh.length) {
         try { return await dial(fresh, true); }

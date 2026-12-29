@@ -79,7 +79,9 @@ export class PeerDialHistory {
 export interface PeerConnectOpts {
   /** One mutable context per logical connection. Forward it unchanged so
    * the transport can carry its own dial policy across a fresh lookup. */
-  dialContext?: { routes: Pick<PeerDialHistory, 'has' | 'add'> };
+  dialContext?: { routes: Pick<PeerDialHistory, 'has' | 'add'>; fallbacks: Set<Address> };
+  /** A refresh may try only newly resolved routes, without transport fallbacks. */
+  onlyResolvedRoutes?: boolean;
   /** One caller-owned deadline shared by resolution and every dial attempt. */
   signal?: AbortSignal;
   /** Per-candidate cap so one stale route cannot starve later candidates. */

@@ -165,6 +165,47 @@ describe('stale address recovery', () => {
     });
   });
 
+  it.each([true, false])('limits the adapter refresh to new routes (public first=%s)', async publicFirst => {
+    const { net, resolver } = fixture();
+    const relayIds = [
+      '12D3KooWSmU3owJvB9sFw8uApDgKrv2VBMecsGGvgAc4Gq6hB57M',
+      '12D3KooWJqhnnfouiNRUyJBEREpuKtV4A448LUbS6JiVCe8Q82bZ',
+      '12D3KooWDCuLesNUYHGEUY5ksEsfJGbShbZ9ep2Pu7uqCNGvgwnb',
+      '12D3KooWFWm8sg6dkitmdBd5Uxaqp3CDRL27mFcM7vEHK92Xapyy',
+      '12D3KooWPvHB21rJUKQuPb7sZDCyveJmtsL3PryNN3y99n6hqRNh',
+    ];
+    const relays = relayIds.map((peerId, i) => ({ peerId, addresses: [`/ip4/178.104.54.${10 + i}/tcp/9090/p2p/${peerId}`] }));
+    const circuits = relays.map(r => r.addresses[0] + '/p2p-circuit/p2p/' + peer);
+    const offline = new Error('public address offline');
+    const calls: string[] = [];
+    const host = {
+      getConnections: () => [...relayIds, ...(calls.includes(moved) ? [peer] : [])]
+        .map(id => ({ remotePeer: { toString: () => id } })),
+      peerStore: { merge: vi.fn(async () => undefined) },
+      dial: async (target: { toString(): string }) => {
+        const address = target.toString();
+        if (address === peer) throw Object.assign(new Error('no addresses'), { name: 'NoValidAddressesError' });
+        if (relays.some(r => r.addresses[0] === address)) return; // successful relay preconnection
+        calls.push(address);
+        if (address === moved) return;
+        if (address !== old) vi.advanceTimersByTime(50);
+        throw offline;
+      },
+    };
+    const adapter = new LibP2PNetwork({ libp2p: host, getConfiguredRelayTargets: () => relays } as never);
+    net.connectPeer = adapter.connectPeer.bind(adapter);
+    net.__findPeerImpl = async (_, opts) => opts?.useCache === false
+      ? publicFirst ? ['/ip4/192.168.1.20/tcp/9091'] : [circuits[4]!, moved]
+      : publicFirst ? [old] : [];
+    vi.useFakeTimers();
+    try {
+      const connection = resolver.connect(peer, { candidateTimeoutMs: 50 });
+      if (publicFirst) await expect(connection).rejects.toBe(offline);
+      else await expect(connection).resolves.toEqual({ status: 'connected', resolvedAddresses: [moved] });
+      expect(calls).toEqual(publicFirst ? [old] : [...circuits.slice(0, 4), moved]);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('passes useCache through to libp2p routing', async () => {
     const findPeer = vi.fn(async () => ({ multiaddrs: [] }));
     const network = new LibP2PNetwork({ libp2p: { peerRouting: { findPeer } } } as never);
