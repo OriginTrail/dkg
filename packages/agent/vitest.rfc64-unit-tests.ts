@@ -140,6 +140,7 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-catalog-placement-memory-rules.test.ts",
   "test/rfc64-dkg-agent-successor-publication.integration.test.ts",
   "test/rfc64-catalog-access-policy-v1.test.ts",
+  "test/rfc64-private-graph-join-reads.integration.test.ts",
   "test/rfc64-catalog-authority-refresh-loop-v1.test.ts",
   "test/rfc64-catalog-authority-refresh-binding-v1.test.ts",
   "test/rfc64-catalog-authority-revision-projection-v1.test.ts",
