@@ -1,22 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { ChainAdapter } from '@origintrail-official/dkg-chain';
+import { isPendingPublishTransactionStatus, type ChainAdapter } from '@origintrail-official/dkg-chain';
 
 /** A sync waits for the answer. */
 const MINED_BY_NOW_TIMEOUT_MS = 10_000;
 
 /**
- * Whether a publish transaction that the chain didn't know, or had open, is mined by now. It need not be final yet: what
- * came of it is for the recovery of the publish to find out.
+ * Whether a publish transaction that the chain didn't know, or had open, can be mined by now. An open one can: an adapter
+ * need not tell one that waits for a block from one whose block is not final yet. What came of it is for the recovery of
+ * the publish to find out.
  */
-export async function isMinedByNow(
+export async function canBeMinedByNow(
   chain: Pick<ChainAdapter, 'resolvePublishTransaction' | 'resolveCanonicalFinalizationReceipt'>, txHash: string,
 ): Promise<boolean> {
   const signal = AbortSignal.timeout(MINED_BY_NOW_TIMEOUT_MS);
   const status = (await chain.resolvePublishTransaction?.(txHash, { signal }))?.status;
-  if (status === 'confirmed' || status === 'pending-awaiting-confirmation') return true;
-  // Also the answer for an update, whose receipt tells.
+  if (status === undefined) return false;
+  if (status === 'confirmed' || isPendingPublishTransactionStatus(status)) return true;
+  // Also the answer for an update that is mined. Its receipt tells, or an endpoint cannot say yet.
   if (status !== 'unrecognized') return false;
   const canonical = await chain.resolveCanonicalFinalizationReceipt?.(txHash, { signal, includeKnowledgeAssetUpdates: true });
-  return canonical?.status === 'confirmed';
+  return canonical !== undefined && canonical.status !== 'rejected';
 }

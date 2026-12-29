@@ -447,6 +447,15 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
       const receipt = chain.receipts.get(hashOf(1))!;
       chain.receipts.clear();
       expect(await isOpen(), 'no endpoint can prove which version it wrote').toBe(false);
+      const adapter = chain as { resolveCanonicalFinalizationReceipt?: unknown };
+      adapter.resolveCanonicalFinalizationReceipt = undefined;
+      expect(await isOpen(), 'the adapter reads no such receipts').toBe(false);
+      expect(await records(), 'for a recovery that can').toHaveLength(1);
+      for (const status of ['pending', 'reorged', 'not-found'] as const) {
+        adapter.resolveCanonicalFinalizationReceipt = async () => ({ status });
+        expect(await isOpen(), `the endpoint that is asked for the receipt answers "${status}"`).toBe(true);
+      }
+      delete adapter.resolveCanonicalFinalizationReceipt;
       chain.receipts.set(hashOf(1), receipt);
       expect(await isOpen()).toBe(true);
       await secrets.replaceKnowledgeAssetPrivateTriples(contextGraphId, scope, [own!]);

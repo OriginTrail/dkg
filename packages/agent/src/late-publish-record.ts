@@ -35,7 +35,7 @@ import { isSameCall, materializeDirectUpdate, signerOf, type DirectUpdateRequest
 import { bareRoot } from './internal/bare-root.js';
 import type { FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { lookAgainAfter } from './internal/left-to-own-publish.js';
-import { isMinedByNow } from './internal/mined-by-now.js';
+import { canBeMinedByNow } from './internal/mined-by-now.js';
 import type { ChainSays } from './finish-confirmed-publish.js';
 import { succeedsWithin } from './internal/succeeds-within.js';
 import { forgetTransaction, keepTransaction, readRecords, type UnconfirmedPublish } from './internal/unconfirmed-publish-records.js';
@@ -217,7 +217,7 @@ export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning:
     const isReleased = released.has(openKeyOf(record));
     if (!isReleased && Date.now() - record.signedAtMs < HOLD_BACK_PENDING_MS) return true;
     if (await isPrivatePartHere(agent, record.request)) continue;
-    if (!isReleased || await chainSays(record.txHash, () => isMinedByNow(agent['chain'], record.txHash))) return true;
+    if (!isReleased || await chainSays(record.txHash, () => canBeMinedByNow(agent['chain'], record.txHash))) return true;
   }
   return false;
 }

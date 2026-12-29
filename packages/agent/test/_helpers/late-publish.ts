@@ -29,6 +29,10 @@ export class PublishChain extends MockChainAdapter {
   override async resolvePublishTransaction(hash: string): Promise<PublishTransactionResolution> {
     return this.answers.get(hash) ?? { status: 'not-found' };
   }
+  /** As the adapter: a mined transaction that published nothing, and is no update either, is "rejected" here. */
+  override async resolveCanonicalFinalizationReceipt(...input: Parameters<MockChainAdapter['resolveCanonicalFinalizationReceipt']>) {
+    return this.answers.get(input[0])?.status === 'unrecognized' ? { status: 'rejected' as const } : super.resolveCanonicalFinalizationReceipt(...input);
+  }
   /** The transaction is mined and final, and the asset exists on chain with `merkleRoot`. */
   confirm(asset: AssertionFinalizeResult, merkleRoot = asset.merkleRoot, hash = txHash) {
     const kaId = asset.reservedKaId!;

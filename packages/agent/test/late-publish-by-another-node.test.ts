@@ -239,6 +239,8 @@ describe('a version that another node publishes while this node waits for its ow
 
     it.each([
       ['no node knows it', 'confirmed'], ['no node knows it', 'pending-awaiting-confirmation'], ['it stays open', 'confirmed'],
+      // An adapter that can't tell the two pending answers apart gives this one, also once the transaction is mined.
+      ['no node knows it', 'pending-mempool'], ['it stays open', 'pending-mempool'],
     ] as const)('is not recorded by a sync when %s, but it is mined before the timer asks again: %s', async (because, status) => {
       const { sealed, confirmed, ...node } = await letGo(because);
       chain.answers.set(txHash, status === 'confirmed' ? confirmed : { status });
@@ -273,7 +275,7 @@ describe('a version that another node publishes while this node waits for its ow
       await expectRecorded(node, sealed);
     });
 
-    it.each(['reverted', 'unrecognized', 'pending-mempool', 'not-found'] as const)('is recorded by a sync when the chain says that it is %s', async (status) => {
+    it.each(['reverted', 'unrecognized', 'not-found'] as const)('is recorded by a sync when the chain says that it is %s', async (status) => {
       const { sealed, ...node } = await letGo('no node knows it');
       chain.answers.set(txHash, { status });
       await reconcile(node, sealed);
@@ -323,7 +325,7 @@ describe('a version that another node publishes while this node waits for its ow
     expect(await records()).toHaveLength(1);
   });
 
-  it('is recorded without the private part once the chain tells that its own transaction is still open after a quarter of an hour', async () => {
+  it.each(['reverted', 'not-found'] as const)('is recorded without the private part once its own transaction is no longer open, and without another sync: %s', async (status) => {
     const { sealed, ...node } = await timedOutPublish();
     await setPrivatePart('other');
     chain.confirm(sealed);
@@ -332,7 +334,12 @@ describe('a version that another node publishes while this node waits for its ow
     await reconcile(node, sealed);
     expect(await node.history()).toMatchObject({ state: 'promoted' });
 
-    // So it was another node that has published the version.
+    // It can be mined already, and be what has published the version.
+    await settleUnconfirmedPublishes(node.agent);
+    expect(await node.history()).toMatchObject({ state: 'promoted' });
+
+    // So it was another node.
+    chain.answers.set(txHash, { status });
     await settleUnconfirmedPublishes(node.agent);
     expect(await node.history()).toMatchObject({ state: 'published' });
   });
