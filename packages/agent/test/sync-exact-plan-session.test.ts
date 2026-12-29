@@ -133,9 +133,12 @@ describe('page-only exact plan ownership and bounds', () => {
     expect(new Set(peer.asked.map(({ token }) => token)).size).toBe(1);
   });
 
-  it('asks again with a new session when the peer cannot begin with the first one', async () => {
+  it.each([
+    'Sync session exact-graph plan expired: store revision is unstable',
+    'Sync session exact asset export expired: export unavailable before page completion',
+  ])('asks again with a new session when the peer cannot begin with the first one: %s', async (answer) => {
     const peer = pagesOf(0, false, (asked) => {
-      if (asked.length === 1) throw new Error('Sync session exact-graph plan expired: store revision is unstable');
+      if (asked.length === 1) throw new Error(answer);
     });
     expect((await peer.fetch()).completed).toBe(true);
     expect(new Set(peer.asked.map(({ token }) => token)).size).toBe(2);
