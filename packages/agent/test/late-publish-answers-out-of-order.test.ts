@@ -2,9 +2,16 @@
 /** The timer and whoever replaces the content ask the chain about one transaction, and the older answer comes last. */
 import { createRpcTimeoutError, type PublishTransactionResolution } from '@origintrail-official/dkg-chain';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { dropNotes, watchOpen } from '../src/internal/settled-publish-look.js';
+import { readAllRecords } from '../src/internal/unconfirmed-publish-records.js';
 import { hasOpenPublish, settleBeforeReplacing, settleUnconfirmedPublishes } from '../src/late-publish-record.js';
 import { MINUTE, contextGraphId, latePublishFixture, replacedBy, txHash } from './_helpers/late-publish.js';
 import { timerTurn } from './_helpers/timer-turn.js';
+
+vi.mock('../src/internal/settled-publish-look.js', async (importOriginal) => {
+  const look = await importOriginal<typeof import('../src/internal/settled-publish-look.js')>();
+  return { ...look, dropNotes: vi.fn(look.dropNotes) };
+});
 
 describe('an answer of the chain that comes after a newer one', () => {
   const late = latePublishFixture();
@@ -38,6 +45,25 @@ describe('an answer of the chain that comes after a newer one', () => {
     chain.confirm(sealed);
     for (let next = 0; next < 10; next++) await timerTurn(node.agent); // It asks about old ones only every tenth time.
     await expectRecorded(node, sealed);
+  });
+
+  it('leaves no note in memory about a transaction once it is recorded', async () => {
+    const { sealed, ...node } = await timedOutPublish();
+    const [record] = await readAllRecords(store);
+    chain.answers.set(txHash, { status: 'pending-mempool' });
+    await timerTurn(node.agent);
+    const [runtime] = vi.mocked(dropNotes).mock.lastCall!;
+    const isNoted = watchOpen(runtime, record!);
+    await timerTurn(node.agent);
+    chain.confirm(sealed);
+    await timerTurn(node.agent);
+    await expectRecorded(node, sealed);
+    const isStillNoted = watchOpen(runtime, record!);
+    expect([isNoted(), isStillNoted()]).toEqual([false, true]); // Found open since the first look.
+
+    await timerTurn(node.agent);
+    expect(isStillNoted()).toBe(false);
+    expect(runtime.released.size).toBe(0);
   });
 
   it('does not let new content in while the timer has found the transaction pending', async () => {
