@@ -170,7 +170,7 @@ describe('host-mode bookkeeping key canonicalisation', () => {
   it('reconcileHostModeSubscriptions advances a bounded cursor instead of sweeping every CG per tick', async () => {
     const { core } = await makeCore();
     const internals = core as unknown as AgentInternals;
-    internals.config.swmHostMode = { ...(internals.config.swmHostMode ?? {}), reconcileBatchSize: 2 };
+    internals.config.swmHostMode = { ...(internals.config.swmHostMode ?? {}), stripCiphertext: false, reconcileBatchSize: 2 };
     const graphManager = new GraphManager(core.store);
     const cgIds = ['cursor-cg-d', 'cursor-cg-b', 'cursor-cg-a', 'cursor-cg-c'];
     for (const cgId of cgIds) {
@@ -200,7 +200,7 @@ describe('host-mode bookkeeping key canonicalisation', () => {
   it('reconcileHostModeSubscriptions advances past a failing CG so later CGs are not starved', async () => {
     const { core } = await makeCore();
     const internals = core as unknown as AgentInternals;
-    internals.config.swmHostMode = { ...(internals.config.swmHostMode ?? {}), reconcileBatchSize: 2 };
+    internals.config.swmHostMode = { ...(internals.config.swmHostMode ?? {}), stripCiphertext: false, reconcileBatchSize: 2 };
     const graphManager = new GraphManager(core.store);
     const cgIds = ['failing-cursor-cg-a', 'failing-cursor-cg-b', 'failing-cursor-cg-c'];
     for (const cgId of cgIds) {

@@ -1282,6 +1282,11 @@ export class SwmHostModeMethods extends DKGAgentBase {
    * sorted set so large stores converge without each tick touching
    * every known graph.
    *
+   * With the private-ciphertext strip on (the default) it takes on no
+   * graph. Then it only goes over the graphs that are hosted already,
+   * for example at the operator's wish. These are in memory, so the
+   * store isn't asked for the names of all its graphs.
+   *
    * Serialized via `hostModeReconcileInflight` so an overlap with
    * the cleanup timer (or a manual call from a test) doesn't
    * double-subscribe.
@@ -1293,35 +1298,34 @@ export class SwmHostModeMethods extends DKGAgentBase {
       return;
     }
     const inflight = withDefaultStoreWorkPriority('background', async () => {
-      try {
-        const graphManager = new GraphManager(this.store);
-        const knownCgs = (
-          await graphManager.listContextGraphs({
-            source: 'agent.swmHostMode.listContextGraphs',
-          })
-        ).sort();
-        if (knownCgs.length === 0) {
-          this.hostModeReconcileCursor = 0;
-          return;
+      const knownCgs = (this.swmHostModeStripCiphertext()
+        ? [...this.swmHostModeSubscribed.keys()].map((hostKey) => this.hostModePersistenceStoreKey(hostKey))
+        : await new GraphManager(this.store).listContextGraphs({ source: 'agent.swmHostMode.listContextGraphs' })
+      ).sort();
+      if (knownCgs.length === 0) {
+        this.hostModeReconcileCursor = 0;
+        return;
+      }
+      const batchSize = normalizeHostModeReconcileBatchSize(this.config.swmHostMode?.reconcileBatchSize);
+      const start = this.hostModeReconcileCursor % knownCgs.length;
+      const count = Math.min(batchSize, knownCgs.length);
+      for (let i = 0; i < count; i++) {
+        const index = (start + i) % knownCgs.length;
+        const cgId = knownCgs[index];
+        try {
+          await this.reconcileSwmHostModeSubscription(cgId);
+        } finally {
+          this.hostModeReconcileCursor = (index + 1) % knownCgs.length;
         }
-        const batchSize = normalizeHostModeReconcileBatchSize(this.config.swmHostMode?.reconcileBatchSize);
-        const start = this.hostModeReconcileCursor % knownCgs.length;
-        const count = Math.min(batchSize, knownCgs.length);
-        for (let i = 0; i < count; i++) {
-          const index = (start + i) % knownCgs.length;
-          const cgId = knownCgs[index];
-          try {
-            await this.reconcileSwmHostModeSubscription(cgId);
-          } finally {
-            this.hostModeReconcileCursor = (index + 1) % knownCgs.length;
-          }
-        }
-      } finally {
-        this.hostModeReconcileInflight = undefined;
       }
     });
     this.hostModeReconcileInflight = inflight;
-    await inflight;
+    try {
+      await inflight;
+    } finally {
+      // Not in the pass itself: one with nothing to do ends before the line above has set this.
+      this.hostModeReconcileInflight = undefined;
+    }
   }
 
   /** Probes the local on-chain meta to decide if a CG is registered. Tolerant of missing chain adapter. */
