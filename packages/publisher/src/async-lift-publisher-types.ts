@@ -27,6 +27,8 @@ import type { TargetedLiftJobClearOptions, TerminalJobClearOutcome } from './ter
 import type { VmPublishJobPager } from './lift-job-page.js';
 import type { VmPublishRetentionAccess } from './async-lift-retention-access.js';
 import type { AsyncLiftWalletBalanceReader } from './async-lift-wallet-funding.js';
+import type { ExecutionFailureEvidence } from './async-lift-execution-evidence.js';
+export type { ExecutionFailureEvidence } from './async-lift-execution-evidence.js';
 export class AsyncLiftJobConflictError extends Error {
   readonly code = 'ASYNC_LIFT_JOB_CONFLICT';
   constructor(
@@ -99,30 +101,6 @@ export type ActiveLiftJobClaim = LiftJobClaimed & {
     readonly claimLeaseExpiresAt: number;
   };
 };
-
-/**
- * GH#2940 — facts the CALLER proved about a failed execution attempt, beyond the error value.
- *
- * The thrown error alone cannot say whether a transaction left this node: the pre-send write-ahead
- * is the only witness, and it lives in the caller's recorder closure. This carries the witness to
- * the one place that records the failure, so nothing is ever inferred from which record fields
- * happen to be absent afterwards.
- */
-export interface ExecutionFailureEvidence {
-  /**
-   * The write-ahead never durably recorded a transaction (`not-reached` or
-   * `rolled-back-pre-send`), so no PUBLISH transaction was signed-and-sent (a TRAC approval or a
-   * context-graph registration may have preceded it; neither is a publish). Absent or false means a
-   * publish transaction may be on the wire, and the failure keeps its chain-proof classification.
-   */
-  readonly neverDispatched?: boolean;
-  /**
-   * The write-ahead failed, and so did the write that takes its record back. That second write may still
-   * land later. Over the record of a next attempt it would remove the hash of a transaction that was sent,
-   * so a failed write-ahead with this fact is not repeated by itself.
-   */
-  readonly rollbackFailed?: boolean;
-}
 
 /**
  * The mutation authority for one acquired claim.

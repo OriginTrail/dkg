@@ -286,24 +286,44 @@ describe('DKGPublisher awaits the pre-broadcast signal [GH#2270]', () => {
 
 describe('a second call of the write-ahead hook gets the outcome of the first', () => {
   it.each([
-    ['fails', 'rejected'],
-    ['succeeds', 'fulfilled'],
-  ] as const)('when the first record %s, both calls are %s and the record is written once', async (outcome, settled) => {
+    ['fails', 'after it', 'rejected'],
+    ['succeeds', 'after it', 'fulfilled'],
+    ['fails', 'while it is open', 'rejected'],
+    ['succeeds', 'while it is open', 'fulfilled'],
+  ] as const)('when the first record %s and the second call comes %s, both are %s and the record is written once', async (outcome, moment, settled) => {
     let writes = 0;
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
     const { emitWriteAheadStart } = createWriteAheadHook({
       operationKind: 'create',
       onBeforeBroadcast: async () => {
         writes += 1;
+        await gate;
         if (outcome === 'fails') throw new Error('could not persist the write-ahead');
       },
     });
-    const signal = { txHash: TX_HASH, nonce: NONCE };
+    let returned = 0;
+    const call = async () => {
+      const [result] = await Promise.allSettled([emitWriteAheadStart({ txHash: TX_HASH, nonce: NONCE })]);
+      returned += 1;
+      return result.status;
+    };
 
-    const first = await Promise.allSettled([emitWriteAheadStart(signal)]);
-    const second = await Promise.allSettled([emitWriteAheadStart(signal)]);
+    const first = call();
+    if (moment === 'after it') {
+      release();
+      await first;
+    }
+    const second = call();
+    if (moment === 'while it is open') {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // The adapter sends as soon as its call returns, so neither may return before the record is stored.
+      expect({ writes, returned }).toEqual({ writes: 1, returned: 0 });
+      release();
+    }
 
     // A second call that resolved after a failed record would let the adapter send without one.
-    expect([first[0].status, second[0].status]).toEqual([settled, settled]);
+    expect(await Promise.all([first, second])).toEqual([settled, settled]);
     expect(writes).toBe(1);
   });
 });

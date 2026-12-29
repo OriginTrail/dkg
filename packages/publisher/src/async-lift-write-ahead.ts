@@ -3,9 +3,18 @@ import type { PreBroadcastRecord } from './publisher.js';
 import { isDefinitivePreAcceptanceSendFailure } from './async-lift-pre-acceptance.js';
 
 type BeforeBroadcast = (record: PreBroadcastRecord) => Promise<void>;
+
+/** A record could not be made durable, and taking it back failed too, with `cause`. That write may still land. */
+export class WriteAheadRollbackError extends Error {
+  constructor(cause: unknown) {
+    super('Could not take back the record of a transaction that was not sent', { cause });
+    this.name = 'WriteAheadRollbackError';
+  }
+}
+
 interface WriteAheadExecution<T> {
-  /** Calls `onRollbackFailed` when it could not take a failed record back; it still rejects. */
-  readonly recordBeforeSend: (record: PreBroadcastRecord, onRollbackFailed: () => void) => Promise<void>;
+  /** Rejects with a {@link WriteAheadRollbackError} when it could not take a failed record back. */
+  readonly recordBeforeSend: (record: PreBroadcastRecord) => Promise<void>;
   readonly execute: (onBeforeBroadcast: BeforeBroadcast) => Promise<T>;
 }
 type PublishExecutionResult<T> =
@@ -17,15 +26,20 @@ type PublishExecutionResult<T> =
  * must await this hook before sending. Retain even a rejected promise: repeated
  * hook calls cannot send after a failed write-ahead or pass an in-flight flush.
  * No state is exposed until execution returns, and claim loss remains control flow.
+ * A failed rollback becomes evidence here: the adapter and the classifiers see the store's own error.
  */
 export async function executePublishWithWriteAhead<T>(input: WriteAheadExecution<T>): Promise<PublishExecutionResult<T>> {
   let recordedDurable = false;
   let rollbackFailed = false;
   let writeAhead: Promise<void> | undefined;
   const onBeforeBroadcast: BeforeBroadcast = record => writeAhead ??= Promise.resolve().then(
-    () => input.recordBeforeSend(record, () => { rollbackFailed = true; }),
+    () => input.recordBeforeSend(record),
   ).then(() => {
     recordedDurable = true;
+  }, (error: unknown) => {
+    if (!(error instanceof WriteAheadRollbackError)) throw error;
+    rollbackFailed = true;
+    throw error.cause;
   });
   try {
     return { kind: 'succeeded', value: await input.execute(onBeforeBroadcast) };

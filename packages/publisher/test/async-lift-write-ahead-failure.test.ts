@@ -283,41 +283,24 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
   });
 
   describe('C. a write lands late', () => {
-    // The write that takes the record back would remove the hash of a second transaction. The job would
-    // read as unsent and be sent once more, and nobody would ask the chain. So there is no second attempt.
-    it.each((['create', 'update'] as const).flatMap((kind) =>
-      (['could finalize', 'could wait too long for its receipt', 'could be open when another worker recovers'] as const)
-        .map((second) => [kind, second] as const)))(
-      'the roll-back (%s): no second attempt starts that %s',
-      async (kind, second) => {
-        const land = failFirstRecord('lost', 'late');
-        const other = publisherOf(kind, { verdict: 'inconclusive' });
-        const { publisher, seen } = publisherOf(kind, {
-          verdict: 'inconclusive',
-          afterSend: async (attempt) => {
-            if (attempt !== 2) return;
-            await land();
-            if (second === 'could wait too long for its receipt') throw new Error('receipt wait timed out');
-            if (second === 'could be open when another worker recovers') {
-              await other.publisher.recover();
-              await other.publisher.processNext('wallet-9');
-            }
-          },
-        });
-        const jobId = await enqueue(publisher, kind);
+    // Over the record of a second transaction, the write that takes the first record back would remove its
+    // hash. The job would read as unsent and be sent once more, and nobody would ask the chain. So there is
+    // no second attempt.
+    it.each(['create', 'update'] as const)('the roll-back (%s): no second attempt starts while it is open', async (kind) => {
+      failFirstRecord('lost', 'late');
+      const { publisher, seen } = publisherOf(kind, { verdict: 'inconclusive' });
+      const jobId = await enqueue(publisher, kind);
 
-        for (let round = 0; round < 3; round += 1) {
-          await publisher.processNext('wallet-1');
-          h.advance(100);
-          await publisher.recover();
-        }
+      for (let round = 0; round < 3; round += 1) {
+        await publisher.processNext('wallet-1');
+        h.advance(100);
+        await publisher.recover();
+      }
 
-        expect([...seen.sent, ...other.seen.sent]).toEqual([]);
-        expect(seen.attempts).toBe(1);
-        const job = expectFailed(await publisher.getStatus(jobId));
-        expect(publisher.describeConfiguredRetryState(job)).toMatchObject({ autoRetryEligible: false, waitingReason: 'operator' });
-      },
-    );
+      expect(seen).toEqual({ attempts: 1, sent: [] });
+      const job = expectFailed(await publisher.getStatus(jobId));
+      expect(publisher.describeConfiguredRetryState(job)).toMatchObject({ autoRetryEligible: false, waitingReason: 'operator' });
+    });
 
     it('the roll-back, after the failure was recorded: the unsent job goes back to the queue and is sent once', async () => {
       const land = failFirstRecord('lost', 'late');
