@@ -232,10 +232,11 @@ contextGraphCmd
     console.error('Warning: "context-graph invite --peer" is deprecated. Use "context-graph add-agent --agent" instead.');
     try {
       const client = await ApiClient.connect();
-      await client.inviteToContextGraph(contextGraphId, opts.peer);
+      const { hint } = await client.inviteToContextGraph(contextGraphId, opts.peer);
       console.log(`Peer invited:`);
       console.log(`  Context Graph: ${contextGraphId}`);
       console.log(`  Peer:          ${opts.peer}`);
+      if (hint) console.log(`  Next step:     ${hint}`);
     } catch (err) {
       console.error(toErrorMessage(err));
       process.exit(1);

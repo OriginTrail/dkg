@@ -265,6 +265,16 @@ def test_invites_prefer_relay_then_public_addresses(provider_factory, addrs, cho
     provider_factory.post.assert_called_with("/api/context-graph/invite", {"contextGraphId": "team", "peerId": "peer"})
 
 
+def test_invite_hands_on_what_the_node_says_about_its_list(provider_factory, plugin_module):
+    provider = provider_factory()
+    provider_factory.get.return_value = None
+    answer = {"invited": "peer", "contextGraphId": "team", "nodeListed": False, "hint": "Send its user the invite code."}
+    provider_factory.post.return_value = answer
+    assert tool(provider, "dkg_context_graph_invite", {"context_graph_id": "team", "peer_id": "peer"}) == {
+        **answer, "peerId": "peer", "curatorMultiaddr": None, "inviteCode": "team"}
+    assert "nodeListed false" in plugin_module.DKG_CONTEXT_GRAPH_INVITE_SCHEMA["description"]
+
+
 @pytest.mark.parametrize("status", [None, RuntimeError("offline")])
 def test_invite_survives_unavailable_node_status(provider_factory, status):
     provider = provider_factory()

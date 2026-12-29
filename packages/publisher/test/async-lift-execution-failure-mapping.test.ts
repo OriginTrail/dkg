@@ -201,6 +201,10 @@ const MAPPING_ROWS: readonly MappingRow[] = [
     () => withCode('ambiguous name', { code: 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS' }), to('validated', 'authority_forbidden', {
       message: 'ambiguous name This job has ended. When the reason is gone, queue the publish again.',
     })),
+  row('structured: members of the context graph have no node on its list', 'validated', 'validated',
+    () => withCode('members without a listed node.', { code: 'CONTEXT_GRAPH_NODE_LIST_INCOMPLETE' }), to('validated', 'authority_forbidden', {
+      message: 'This job has ended. When the reason is gone, queue the publish again. members without a listed node.',
+    })),
   row('structured: author is not custodial', 'validated', 'validated',
     () => withCode('no custodial key', { code: PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE }), to('validated', 'authority_forbidden')),
   row('structured: authority gate, transient reason', 'validated', 'validated',

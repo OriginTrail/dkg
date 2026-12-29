@@ -1,6 +1,7 @@
 import { handlePublicSnapshotJob } from './public-snapshot-job.js';
 import { handlePublicCheckpointJob } from './public-checkpoint-job.js';
 import { hasNodeOperatorReadAccess, requireContextGraphReadAuthority } from './context-graph-read-authority.js';
+import { nodeInvitationAnswer } from './node-invitation-answer.js';
 import { parseContextGraphListQuery } from './context-graph-list-query.js';
 // daemon/routes/context-graph.ts
 //
@@ -1015,8 +1016,8 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     );
     if (!resolvedContextGraphId) return;
     try {
-      await agent.inviteToContextGraph(resolvedContextGraphId, targetPeerId, requestAgentAddress);
-      return jsonResponse(res, 200, { invited: targetPeerId, contextGraphId: resolvedContextGraphId });
+      const unlisted = await agent.inviteToContextGraph(resolvedContextGraphId, targetPeerId, requestAgentAddress);
+      return jsonResponse(res, 200, nodeInvitationAnswer(targetPeerId, resolvedContextGraphId, unlisted));
     } catch (err: any) {
       const msg = err?.message ?? '';
       if (msg.includes('does not exist')) {
@@ -1028,9 +1029,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       if (msg.includes('Only the context graph creator')) {
         return jsonResponse(res, 403, { error: msg });
       }
-      if (msg.includes('Invalid peer ID format')) {
-        return jsonResponse(res, 400, { error: msg });
-      }
+      if (msg.includes('Invalid peer ID format')) return jsonResponse(res, 400, { error: msg });
       return jsonResponse(res, 500, { error: msg });
     }
   }

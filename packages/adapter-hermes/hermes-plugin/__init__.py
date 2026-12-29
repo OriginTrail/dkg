@@ -945,7 +945,11 @@ MEMORY_SEARCH_SCHEMA = {
 
 DKG_CONTEXT_GRAPH_INVITE_SCHEMA = {
     "name": "dkg_context_graph_invite",
-    "description": "Invite a peer ID to a context graph.",
+    "description": (
+        "Invite a peer ID to a context graph. Returns an inviteCode for the peer's user to join with. In a private "
+        "context graph the user becomes a member by joining with that code or by dkg_participant_add: "
+        "nodeListed false in the result says so, and hint names the next step."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
