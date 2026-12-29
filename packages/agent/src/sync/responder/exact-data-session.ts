@@ -1,5 +1,5 @@
 import type { KeepsContextGraphId } from '@origintrail-official/dkg-core';
-import { asGraphWriteRevisionSource, type TripleStore } from '@origintrail-official/dkg-storage';
+import { asGraphWriteRevisionSource, supportsBoundedExactGraphExport, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { GraphMembershipSnapshot } from '../graph-membership-snapshot.js';
 import type { ExactGraphReadMode } from './durable-data-request-policy.js';
 import { createSessionPlanMemo, createPageOnlySessionPlanMemo, type SessionPlanMemo } from './session-plan-memo.js';
@@ -204,6 +204,7 @@ class ExactDataSessionOwner implements ExactDataSession {
     private readonly limits: ExactGraphSnapshotLimits, private readonly fences: readonly ExactDataRevisionFence[],
     byteBounded: boolean, exportScope: ExactPageExportScope | undefined, requiresVerifiedExport: boolean) {
     if (byteBounded) this.reader = new ExactPageSessionReader({ totalRows: graphPlan.totalRows,
+      boundedResponse: supportsBoundedExactGraphExport(store),
       readRows: (offset, limit, maxResponseBytes, signal) => readRowsPageFromExactGraphPlan(
         this.store, this.graphPlan, offset, limit, { ...this.limits, maxPageResponseBytes: maxResponseBytes }, signal),
       rememberReturnedPrefix: (offset, rows) => rememberExactGraphReturnedPrefix(this.graphPlan, offset, rows),

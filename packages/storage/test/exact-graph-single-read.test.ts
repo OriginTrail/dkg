@@ -19,6 +19,21 @@ describe('bounded exact graph verification', () => {
     return { store, query };
   }
 
+  it.each([16_000, 20_000])('reads %i embedded rows without repeated sorts', async count => {
+    const store = new OxigraphStore();
+    try {
+      await store.insert(Array.from({ length: count }, (_, i) =>
+        ({ subject: 'urn:s:' + i, predicate: row.p, object: row.o, graph })));
+      const query = vi.spyOn(store, 'query');
+      const rows = await readExactGraph(store, graph, {
+        expectedQuadCount: count, profile: 'bounded-single-result', askSizeFirst: true,
+      });
+      expect(new Set(rows.map(q => q.subject)).size).toBe(count);
+      expect(query.mock.calls.filter(([q]) => !q.includes('COUNT('))).toHaveLength(1);
+      expect(query.mock.calls.some(([q]) => /ORDER BY/.test(q))).toBe(false);
+    } finally { await store.close(); }
+  }, 30_000);
+
   it('verifies a bounded payload then checks the live count without a preflight scan', async () => {
     const { store, query } = fixture([row]);
     await expect(readExactGraph(store, graph, { expectedQuadCount: 1, profile: 'bounded-single-result' }))

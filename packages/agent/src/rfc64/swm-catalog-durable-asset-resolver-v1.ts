@@ -20,7 +20,7 @@ import {
 import {
   ExactGraphReadError,
   GraphManager,
-  readExactGraphPaged,
+  readExactGraph,
   type Quad,
   type TripleStore,
 } from '@origintrail-official/dkg-storage';
@@ -254,7 +254,8 @@ async function resolveFinalizedVmProjectionQuadsV1(
   }
   const quads = await observeCatalogRepairStageV1('vm_projection', async () => {
     try {
-      return await readExactGraphPaged(params.store, vmGraph, {
+      return await readExactGraph(params.store, vmGraph, {
+        profile: 'bounded-single-result', askSizeFirst: true,
         expectedQuadCount: Number(seal.publicTripleCount),
         outputGraph: '',
         queryOptions: { source, signal: params.signal },

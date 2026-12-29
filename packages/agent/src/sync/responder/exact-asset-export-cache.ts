@@ -5,6 +5,7 @@ import { EXACT_EXPORT_METADATA_OPERATION, EXACT_EXPORT_PAYLOAD_OPERATION,
 import { assertSafeIri, compareCodePoint, type KeepsContextGraphId } from '@origintrail-official/dkg-core';
 import { ownsStoredGraph } from '../owned-graphs.js';
 import {
+  EXACT_GRAPH_EXPORT_MAX_ROWS,
   StoreResponseTooLargeError,
   ExactGraphReadError,
   asGraphWriteRevisionSource,
@@ -32,7 +33,7 @@ import { serializeResponderRows } from './row-serialization.js';
 import { parseResponderAssetMetadata, type ResponderAssetMetadataBinding } from './asset-metadata.js';
 
 /** Separate from the broad snapshot loader: unsigned public hints cannot raise these. */
-export const EXACT_ASSET_EXPORT_MAX_ROWS = 16_384;
+export const EXACT_ASSET_EXPORT_MAX_ROWS = EXACT_GRAPH_EXPORT_MAX_ROWS;
 export const EXACT_ASSET_EXPORT_MAX_STORE_BYTES = 8 * 1024 * 1024;
 export const EXACT_ASSET_EXPORT_MAX_HEAP_BYTES = 32 * 1024 * 1024;
 export const EXACT_ASSET_EXPORT_CANONICAL_BYTES = 4 * 1024 * 1024;

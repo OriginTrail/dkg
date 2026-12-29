@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryLayer, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
 import { computeFlatKCRootV10, generateGraphKnowledgeAssetMetadata } from '@origintrail-official/dkg-publisher';
-import { SparqlHttpStore, type Quad } from '@origintrail-official/dkg-storage';
+import { EXACT_GRAPH_EXPORT_MAX_ROWS, SparqlHttpStore, type Quad } from '@origintrail-official/dkg-storage';
 import { startOxigraphSparqlEndpoint } from '../../storage/test/helpers/oxigraph-sparql-endpoint.js';
 import { createBoundedExactAssetExportCache } from '../src/sync/responder/exact-asset-export-cache.js';
 import { createSyncResponderSnapshotBudget } from '../src/sync/responder/snapshot-budget.js';
@@ -173,7 +173,7 @@ describe('exact export recovery after an indeterminate unscoped HTTP update', ()
     const f = await fixture();
     try {
       const a = asset(`recovery-profile-${countProfile}`, 9, 10); f.seed(a); await f.fail();
-      const value = countProfile === 'non-canonical' ? '10.0' : '16385';
+      const value = countProfile === 'non-canonical' ? '10.0' : String(EXACT_GRAPH_EXPORT_MAX_ROWS + 1);
       f.endpoint.store.update(`DELETE WHERE { GRAPH <${a.meta[0]!.graph}> { <${a.ual}> <http://dkg.io/ontology/publicTripleCount> ?o } };\nINSERT DATA { GRAPH <${a.meta[0]!.graph}> { <${a.ual}> <http://dkg.io/ontology/publicTripleCount> "${value}" } }`);
       if (countProfile === 'non-canonical') await expect(f.page(a, 'invalid-count')).rejects.toThrow(/invalid publicTripleCount/);
       else await expect(f.page(a, 'over-profile')).rejects.toMatchObject({ code: 'SYNC_EXACT_EXPORT_UNAVAILABLE' });

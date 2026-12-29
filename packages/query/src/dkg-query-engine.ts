@@ -32,7 +32,7 @@ import type {
 import {
   ExactGraphReadError,
   GraphManager,
-  readExactGraphPaged,
+  readExactGraph,
   resolveGraphScopedOrLegacyMetadata,
 } from '@origintrail-official/dkg-storage';
 import { rdfLiteralBody } from '@origintrail-official/dkg-rdf-utils';
@@ -935,7 +935,8 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
 
     let quads: Quad[];
     try {
-      quads = await readExactGraphPaged(this.store, expectedGraph, {
+      quads = await readExactGraph(this.store, expectedGraph, {
+        profile: 'bounded-single-result', askSizeFirst: true,
         expectedQuadCount: metadata.publicTripleCount,
         queryOptions: { source: 'query.resolveKnowledgeAsset' },
       });

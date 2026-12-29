@@ -19,6 +19,18 @@ function lease() {
 const request = { offset: 0, limit: 64, maxBytes: 4096 };
 
 describe('exact page reader response ownership', () => {
+  it.each([true, false])('uses one full wire window only for byte-limited stores (%s)', async boundedResponse => {
+    const readRows = vi.fn(async (offset: number, limit: number) =>
+      Array.from({ length: limit }, (_, i) => ({ ...row, s: 'urn:s:' + (offset + i) })));
+    const reader = new ExactPageSessionReader({
+      boundedResponse, totalRows: 20_000, readRows, rememberReturnedPrefix: vi.fn(),
+    }, undefined, false);
+    const result = await reader.read({ offset: 512, limit: 512, maxBytes: 1_000_000 });
+    expect(readRows).toHaveBeenCalledTimes(boundedResponse ? 1 : 8);
+    expect(result.rows).toHaveLength(512);
+    expect(result.rows.at(-1)?.s).toBe('urn:s:1023');
+  });
+
   it('returns the lease explicitly and retains its charge until the response releases it', async () => {
     const first = lease(), f = fixture(vi.fn(async () => first.value));
     const page = await new ExactPageSessionReader(f.store, f.scope).read(request);

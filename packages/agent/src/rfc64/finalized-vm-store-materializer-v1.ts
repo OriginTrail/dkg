@@ -12,8 +12,8 @@ import {
 } from '@origintrail-official/dkg-core';
 import {
   quadsToNQuads,
-  readExactGraphPaged,
-  readExactGraphPagedWithDiscoveredCount,
+  readExactGraph,
+  readExactGraphWithDiscoveredCount,
   tryReplaceGraphAndSubjectAtomically,
   type Quad,
   type TripleStore,
@@ -198,7 +198,8 @@ export function createFinalizedVmStoreMaterializerV1(
       identity.kaNumber,
       subGraphName,
     );
-    const graphlessProjection = listedContentOfKeptRowV1(request.placement.sealBinding) ?? await readExactGraphPaged(store, swmGraph, {
+    const graphlessProjection = listedContentOfKeptRowV1(request.placement.sealBinding) ?? await readExactGraph(store, swmGraph, {
+      profile: 'bounded-single-result', askSizeFirst: true,
       expectedQuadCount: publicTripleCount,
       maxQuadCount: publicTripleCount,
       maxNQuadsBytes:
@@ -321,7 +322,8 @@ export function createFinalizedVmStoreMaterializerV1(
       }
       request.signal.throwIfAborted();
 
-      const postRead = await readExactGraphPaged(store, vmGraph, {
+      const postRead = await readExactGraph(store, vmGraph, {
+        profile: 'bounded-single-result', askSizeFirst: true,
         expectedQuadCount: publicTripleCount,
         maxQuadCount: publicTripleCount,
         maxNQuadsBytes:
@@ -416,7 +418,8 @@ async function snapshotFinalizedVmStoreStateV1(
   store: TripleStore,
   asset: Pick<VerifiedGraphScopedAsset, 'assertionGraph' | 'metaGraph' | 'ual'>,
 ): Promise<FinalizedVmStoreStateV1> {
-  const graphQuads = await readExactGraphPagedWithDiscoveredCount(store, asset.assertionGraph, {
+  const graphQuads = await readExactGraphWithDiscoveredCount(store, asset.assertionGraph, {
+    askSizeFirst: true,
     maxQuadCount: DEFAULT_CG_SHARED_PROJECTION_VERIFICATION_LIMITS_V1.maxPublicTriples,
     maxNQuadsBytes: DEFAULT_CG_SHARED_PROJECTION_VERIFICATION_LIMITS_V1.maxProjectionBytes,
     queryOptions: { source: 'rfc64-finalized-vm-rollback-graph-snapshot' },
@@ -501,7 +504,8 @@ async function hasExactFinalizedMaterialization(
 ): Promise<boolean> {
   let currentProjection: Quad[];
   try {
-    currentProjection = await readExactGraphPaged(store, asset.assertionGraph, {
+    currentProjection = await readExactGraph(store, asset.assertionGraph, {
+      profile: 'bounded-single-result', askSizeFirst: true,
       expectedQuadCount: graphlessProjection.length,
       maxQuadCount: graphlessProjection.length,
       maxNQuadsBytes:

@@ -754,7 +754,7 @@ describe('DKGQueryEngine', () => {
       await expect(engine.resolveKnowledgeAsset(UAL)).rejects.toThrow(/KA not found/);
     });
 
-    it('pages exact-graph reads before materializing the resolved payload', async () => {
+    it('checks the exact-graph size and resolves a fitting payload without repeated sorts', async () => {
       const scope = createGraphKnowledgeAssetScope(UAL, '1');
       const vmGraph = knowledgeAssetLayerGraphUri(
         CONTEXT_GRAPH,
@@ -776,15 +776,17 @@ describe('DKGQueryEngine', () => {
       const exactReads = trackedQuery.calls
         .map(([sparql]) => sparql)
         .filter((sparql) =>
-          sparql.includes(`GRAPH <${vmGraph}>`) && sparql.includes('ORDER BY ?s ?p ?o'));
+          sparql.includes(`GRAPH <${vmGraph}>`) && sparql.includes('SELECT ?s ?p ?o'));
       const exactCounts = trackedQuery.calls
         .map(([sparql]) => sparql)
         .filter((sparql) =>
           sparql.includes(`GRAPH <${vmGraph}>`) && sparql.includes('COUNT(*)'));
-      expect(exactReads).toHaveLength(2);
+      expect(exactReads).toHaveLength(1);
+      expect(exactReads[0]).toContain('LIMIT 258');
+      expect(exactReads[0]).not.toContain('ORDER BY');
       expect(exactCounts).toHaveLength(2);
-      expect(exactReads[0]).toMatch(/LIMIT 256\s+OFFSET 0/);
-      expect(exactReads[1]).toMatch(/LIMIT 2\s+OFFSET 256/);
+      expect(exactCounts[0]).toContain('STRLEN');
+      expect(exactCounts[1]).not.toContain('STRLEN');
     });
 
     it('rejects a declared exact graph that exceeds the cumulative quad budget', async () => {

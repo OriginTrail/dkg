@@ -16,7 +16,7 @@ const DEFAULT_EXACT_GRAPH_MAX_QUADS = 100_000;
 const DEFAULT_EXACT_GRAPH_MAX_NQUADS_BYTES = DEFAULT_MAX_READ_BYTES - 1024;
 const UTF8_ENCODER = new TextEncoder();
 /** Strategy ceilings do not expand the caller's accepted graph size. */
-export const EXACT_GRAPH_EXPORT_MAX_ROWS = 16_384;
+export const EXACT_GRAPH_EXPORT_MAX_ROWS = 32_768;
 export const EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const EXACT_GRAPH_EXPORT_MAX_HEAP_BYTES = 32 * 1024 * 1024;
 

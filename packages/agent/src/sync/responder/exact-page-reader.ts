@@ -1,5 +1,5 @@
 import { StoreResponseTooLargeError } from '@origintrail-official/dkg-storage';
-import { SYNC_BYTE_BUDGET_RESPONSE_BYTES, SYNC_REQUEST_SAFE_PAGE_SIZE } from '../../dkg-agent-constants.js';
+import { SYNC_BYTE_BUDGET_EXACT_MAX_ROWS, SYNC_BYTE_BUDGET_RESPONSE_BYTES, SYNC_REQUEST_SAFE_PAGE_SIZE } from '../../dkg-agent-constants.js';
 import type { ExactAssetExportCache, ExactAssetExportLease } from './exact-asset-export-cache.js';
 import type { SyncRow } from './snapshot-cache.js';
 import { SyncRowSnapshotBudgetError } from './snapshot-budget.js';
@@ -20,6 +20,8 @@ export interface ExactPageReadRequest {
 
 export interface ExactPageStoreSource {
   readonly totalRows: number;
+  /** The store stops reading at maxResponseBytes, before materializing bindings. */
+  readonly boundedResponse?: boolean;
   readRows(offset: number, limit: number, maxResponseBytes: number, signal?: AbortSignal): Promise<SyncRow[]>;
   /** Only the store reader records keyset boundaries for a byte-truncated prefix. */
   rememberReturnedPrefix(offset: number, rows: readonly SyncRow[]): void;
@@ -106,7 +108,10 @@ class StoreExactPageReader implements ExactPageReaderOwner {
   async read(request: ExactPageReadRequest): Promise<ExactPageReadResult> {
     const rows: SyncRow[] = [];
     let bytes = 0;
-    let storePageRows = SYNC_REQUEST_SAFE_PAGE_SIZE;
+    // Avoid sorting the entire graph eight times for one 512-row wire page.
+    // Embedded stores retain the conservative row bound. Oversize responses
+    // still halve the window and retry from the same offset.
+    let storePageRows = this.source.boundedResponse ? SYNC_BYTE_BUDGET_EXACT_MAX_ROWS : SYNC_REQUEST_SAFE_PAGE_SIZE;
     const offset = Math.max(0, Math.floor(request.offset));
     const limit = Math.max(0, Math.floor(request.limit));
     while (rows.length < limit && offset + rows.length < this.source.totalRows) {
