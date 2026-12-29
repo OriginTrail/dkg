@@ -480,6 +480,7 @@ export default defineConfig({
           // Release 2 — managed local Oxigraph server (opt-in). Pure logic
           // + injected fetch/spawn/fs; no network, no real binary.
           'test/oxigraph-binary.test.ts',
+          'test/oxigraph-former-release.test.ts',
           'test/oxigraph-listen-port.test.ts',
           'test/daemon-startup-wait.test.ts',
           'test/oxigraph-server.test.ts',
