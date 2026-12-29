@@ -8,7 +8,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { MockChainAdapter, NoChainAdapter } from '@origintrail-official/dkg-chain';
-import { PROTOCOL_MARKETPLACE_QUOTE, PROTOCOL_MARKETPLACE_SERVE } from '@origintrail-official/dkg-core';
+import { PROTOCOL_MARKETPLACE_QUOTE, PROTOCOL_MARKETPLACE_SERVE, PROTOCOL_MARKETPLACE_SERVE_LARGE, type InboundReadGrants } from '@origintrail-official/dkg-core';
 import {
   MarketplaceAgentMethods,
   type MarketplaceHandler,
@@ -20,12 +20,13 @@ const SELLER = '12D3KooWMarketplaceSellerPeer';
 const PROTOCOL: Record<MarketplaceMessage, string> = {
   quote: PROTOCOL_MARKETPLACE_QUOTE,
   serve: PROTOCOL_MARKETPLACE_SERVE,
+  'serve-large': PROTOCOL_MARKETPLACE_SERVE_LARGE,
 };
 
 interface GroupEntry {
   protocolId: string;
   handler: MarketplaceHandler;
-  options?: { maxWireBytes?: number };
+  options?: { maxWireBytes?: number | InboundReadGrants };
 }
 
 interface SendOpts {
@@ -83,10 +84,25 @@ describe('the handlers a seller registers', () => {
     expect(entries?.[0]?.handler).toBe(quote);
     expect(entries?.[1]?.handler).toBe(serve);
   });
+
+  it('registers large calls on their own protocol, with what each stream may send, only for a seller that takes them', () => {
+    const registerGroup = vi.fn((_entries: readonly GroupEntry[]) => vi.fn());
+    const handler: MarketplaceHandler = async () => new Uint8Array([3]);
+    const grants: InboundReadGrants = () => ({ maxBytes: 1 });
+    methods.registerMarketplaceHandlers.call(
+      { messenger: { registerGroup } } as never,
+      { quote: handler, serve: handler },
+      { quote: 4_096, serve: 524_288 },
+      { handler, grants },
+    );
+    const entries = registerGroup.mock.calls[0]?.[0];
+    expect(entries?.map((e) => e.protocolId)).toEqual([PROTOCOL_MARKETPLACE_QUOTE, PROTOCOL_MARKETPLACE_SERVE, PROTOCOL_MARKETPLACE_SERVE_LARGE]);
+    expect(entries?.[2]).toMatchObject({ handler, options: { maxWireBytes: grants } });
+  });
 });
 
 describe('a marketplace message to a seller', () => {
-  it.each(['quote', 'serve'] as const)(
+  it.each(['quote', 'serve', 'serve-large'] as const)(
     "sends a %s request-owned on its own protocol and answers with the seller's response",
     async (kind) => {
       const response = new Uint8Array([9, 9]);

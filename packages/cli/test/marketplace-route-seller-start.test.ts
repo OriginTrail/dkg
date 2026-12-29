@@ -25,11 +25,13 @@ const service = (backend: Record<string, unknown> = {}) => ({
   backend: { kind: 'openai', baseUrl: 'http://127.0.0.1:9/v1', model: 'synthetic', ...backend },
 });
 
-type Handlers = { serve(payload: Uint8Array, peerId: string): Promise<Uint8Array> };
+type Large = { handler(payload: Uint8Array, peerId: string): Promise<Uint8Array>; grants(peerId: string, abort: (reason: Error) => void): { maxBytes: number } };
+type Handlers = { quote(payload: Uint8Array, peerId: string): Promise<Uint8Array>; serve(payload: Uint8Array, peerId: string): Promise<Uint8Array> };
 
 let dir: string;
 let agent: Record<string, unknown>;
 let handlers: Handlers | undefined;
+let large: Large | undefined;
 let log: ReturnType<typeof vi.fn>;
 
 const start = (services: unknown[] = [service()]) => startMarketplaceSeller({
@@ -48,8 +50,9 @@ beforeEach(async () => {
   agent = {
     peerId: 'node-peer',
     marketplaceChain: () => chain,
-    registerMarketplaceHandlers: (registered: Handlers) => {
+    registerMarketplaceHandlers: (registered: Handlers, _limits: unknown, forLarge?: Large) => {
       handlers = registered;
+      large = forLarge;
       return () => undefined;
     },
   };
@@ -137,6 +140,27 @@ describe("the daemon's seller at boot", () => {
     await parts.marketplaceSeller!.stop();
   });
 
+  it('takes large calls on their own protocol once a service names its context, and leaves selling off for one it cannot be', async () => {
+    const plain = await start();
+    expect(large).toBeUndefined();
+    await plain!.stop();
+
+    const runtime = await start([{ ...service(), contextTokens: 200_000 }]);
+    expect(large).toBeDefined();
+    const serve = vi.spyOn(Seller.prototype, 'serve').mockResolvedValue({ ok: false, code: 'Unavailable', retry: true });
+    await large!.handler(encodeMessage({ any: 'call' }), 'buyer-peer');
+    expect(serve).toHaveBeenCalledWith({ any: 'call' }, 'buyer-peer', true);
+    // A peer that asked for no place may send next to nothing.
+    expect(large!.grants('buyer-peer', () => undefined).maxBytes).toBe(64 * 1024);
+    const quote = vi.spyOn(Seller.prototype, 'quote').mockResolvedValue({ seller: '1', epoch: 1, offers: [] } as never);
+    await handlers!.quote(encodeMessage({ services: [] }), 'buyer-peer');
+    expect(quote).toHaveBeenCalledWith({ services: [] }, 'buyer-peer');
+    await runtime!.stop();
+
+    expect(await start([{ ...service(), contextTokens: 2_000_000 }])).toBeUndefined();
+    expect(log).toHaveBeenLastCalledWith("[marketplace] marketplace.seller.services[0].contextTokens must be the model's context in tokens, from 1 to 1048576: a model with a longer context can't take large calls yet: selling stays off");
+  });
+
   it('passes each serve the peer that sent it, and answers a payload that is not JSON itself', async () => {
     const runtime = await start();
     expect(runtime).toBeDefined();
@@ -144,7 +168,7 @@ describe("the daemon's seller at boot", () => {
     const serve = vi.spyOn(Seller.prototype, 'serve').mockResolvedValue(refused);
     const raw = { request: { nonce: '0' }, signature: '0x00', body: { messages: [] } };
     expect(decodeMessage(await handlers!.serve(encodeMessage(raw), 'buyer-peer'))).toEqual(refused);
-    expect(serve).toHaveBeenCalledWith(raw, 'buyer-peer');
+    expect(serve).toHaveBeenCalledWith(raw, 'buyer-peer', false);
     expect(decodeMessage(await handlers!.serve(new TextEncoder().encode('not json'), 'buyer-peer'))).toMatchObject({ ok: false, code: 'BadRequest' });
     expect(serve).toHaveBeenCalledTimes(1);
     await runtime!.stop();

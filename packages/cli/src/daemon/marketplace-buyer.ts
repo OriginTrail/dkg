@@ -149,7 +149,7 @@ export async function startMarketplaceGateway(options: MarketplaceGatewayOptions
     offers,
     callOffers,
     // The router reads the answer as a quote.
-    quote: async (peerId, services) => decodeMessage(await agent.sendMarketplaceMessage(peerId, 'quote', encodeMessage({ services }), {
+    quote: async (peerId, services, large) => decodeMessage(await agent.sendMarketplaceMessage(peerId, 'quote', encodeMessage({ services, ...(large ? { large } : {}) }), {
       timeoutMs: PEER_LIMITS.quoteTimeoutMs, maxReadBytes: PEER_LIMITS.quoteResponseBytes,
     })),
     // The sellers the plan in force for a call's epoch pins: a plan saved for a later epoch moves no call before then.
@@ -172,6 +172,12 @@ export async function startMarketplaceGateway(options: MarketplaceGatewayOptions
     send: (peerId, payload, messageId) => agent.sendMarketplaceMessage(peerId, 'serve', payload, {
       timeoutMs: PEER_LIMITS.serveTimeoutMs, maxReadBytes: PEER_LIMITS.serveResponseBytes, messageId,
     }),
+    large: {
+      peerId: agent.peerId,
+      send: (peerId, payload, messageId, timeoutMs) => agent.sendMarketplaceMessage(peerId, 'serve-large', payload, {
+        timeoutMs, maxReadBytes: PEER_LIMITS.serveResponseBytes, messageId,
+      }),
+    },
     modelOf: async (serviceId, epoch) => (await router.offersOf([epoch])).find((o) => o.serviceId === serviceId)?.model,
     fx,
     ...(options.log ? { log: options.log } : {}),

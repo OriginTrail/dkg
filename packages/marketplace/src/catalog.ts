@@ -15,13 +15,19 @@
 import { SERVICE_CLASS_QUERY, subscriptionIdOf } from '@origintrail-official/dkg-chain';
 import { MarketplaceRefusal } from './buyer.js';
 import type { Gateway } from './gateway.js';
+import { largestBodyFor } from './large-calls.js';
 import type { Offer } from './offers.js';
 import { gateView } from './operate.js';
 import { sellerName } from './seller-names.js';
 import { amount } from './views.js';
+import type { LargeTerms } from './wire.js';
 
 /** How many epochs a storefront shows: the current one and those before it. */
 const RECENT_EPOCHS = 6;
+
+/** The largest body a seller takes, and its model's context when it states one, for a seller that has quoted. */
+export const sizeOf = (large: LargeTerms | undefined) =>
+  ({ maxRequestBytes: largestBodyFor(large), ...(large ? { contextTokens: large.contextTokens } : {}) });
 
 /** This epoch's offers, one per seller and service, and the next epoch's by the same key. */
 interface Offers {
@@ -68,7 +74,7 @@ async function offerView(gateway: Gateway, offers: Offers, o: Offer) {
     ...(next ? amount('nextPricePerUnit', next.pricePerUnit) : {}),
     provenance: o.provenance,
     available: quote ? quote.available : null,
-    ...(quote ? { quotedAt: quote.at } : {}),
+    ...(quote ? { quotedAt: quote.at, ...sizeOf(quote.large) } : {}),
     measured: { latencyMs: gateway.router.latencyOf(o.seller), tokensPerSecond: null },
   };
 }

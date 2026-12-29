@@ -20,7 +20,6 @@
 
 import type { IncomingMessage } from 'node:http';
 import {
-  PEER_LIMITS,
   PlanError,
   agentPurchasesOf,
   agentRefusalOf,
@@ -37,9 +36,10 @@ import {
 } from '@origintrail-official/dkg-marketplace';
 import { isHubBindingNotFoundError } from '@origintrail-official/dkg-chain';
 import { canAdministerNode } from '../../auth.js';
-import { isPayloadTooLargeError, jsonResponse, readBody, respondIfChainRpcTransportError, sanitizeRpcMessage, SMALL_BODY_BYTES } from '../http-utils.js';
+import { jsonResponse, readBody, respondIfChainRpcTransportError, sanitizeRpcMessage, SMALL_BODY_BYTES } from '../http-utils.js';
 import { runningMarketplaceBlock } from '../marketplace-saved-config.js';
 import type { RequestContext } from './context.js';
+import { readChatBody } from './marketplace-chat-body.js';
 import { clientSignal, sendChatAnswer } from './marketplace-gateway.js';
 
 const PREFIX = '/api/marketplace/agent';
@@ -72,6 +72,7 @@ const STATUS: Readonly<Record<string, number>> = {
   CallKeyUnusable: 403,
   ServiceNotOffered: 404,
   request_too_large: 413,
+  large_calls_busy: 503,
   AgentSettingsInvalid: 503,
   MarketplaceOff: 503,
   PurchaseOutcomeUnknown: 503,
@@ -117,23 +118,21 @@ async function chat(ctx: RequestContext, gateway: Gateway, settings: AgentSettin
       `the access key named in marketplace.agents.callKey (${settings.callKey}) is ${KEY_STATE[check.code] ?? check.code}; the node operator names a live key of this node there ${RESTART}`,
       { args: [settings.callKey, check.code] });
   }
-  // As the gateway's own route: no more than a seller takes in one message.
-  let body: unknown;
-  try {
-    body = JSON.parse((await readBody(req, PEER_LIMITS.serveRequestBytes)) || '{}');
-  } catch (err) {
-    if (!isPayloadTooLargeError(err)) throw new PlanError('the body must be JSON');
-    return refuse(ctx, 'request_too_large',
-      `the body is larger than ${PEER_LIMITS.serveRequestBytes / 1024} KiB: send a shorter conversation`);
+  // As the gateway's own route reads it.
+  const read = await readChatBody(req, gateway.largeRoom, '{}');
+  if (!read.ok) {
+    if (read.status === 400) throw new PlanError(read.message);
+    return refuse(ctx, read.code, read.message);
   }
   const client = clientSignal(req, res);
   try {
-    const answer = await gateway.chatCompletion({ key: check.key }, body, { signal: client.signal });
+    const answer = await gateway.chatCompletion({ key: check.key }, read.body, { signal: client.signal });
     // Nobody is left to read it.
     if (client.signal.aborted || res.destroyed) return;
     return sendChatAnswer(res, answer);
   } finally {
     client.dispose();
+    read.release();
   }
 }
 

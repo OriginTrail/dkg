@@ -9,7 +9,7 @@
 import { describe, expect, it } from 'vitest';
 import { ethers } from 'ethers';
 import { requestDomain, type MarketplaceContracts } from '@origintrail-official/dkg-chain';
-import { CALL_RETRY_MS, QUOTES_PER_PICK, Router, UNREACHABLE_MS, hashServiceOffer, serviceIdOf, type ServiceOffer } from '../src/index.js';
+import { CALL_RETRY_MS, QUOTES_PER_PICK, Router, UNREACHABLE_MS, hashServiceOffer, largeTermsOf, serviceIdOf, type ServiceOffer } from '../src/index.js';
 
 const MODEL = 'urn:test:model:router-demotion';
 const SERVICE = serviceIdOf(MODEL);
@@ -210,5 +210,74 @@ describe('a call with tools among sellers that take them and sellers that do not
     down.clear();
     clock += 10 * 60_000;
     expect(await router.pickFor(SERVICE, 1, 100n, { tools: true })).toMatchObject({ route: { seller: 2n } });
+  });
+});
+
+describe('a call among sellers that take different sizes', () => {
+  const domain = requestDomain(31337, ethers.Wallet.createRandom().address);
+  const wallets = new Map<bigint, ethers.HDNodeWallet>();
+  const offer = (seller: bigint): ServiceOffer => {
+    if (!wallets.has(seller)) wallets.set(seller, ethers.Wallet.createRandom());
+    const unsigned = {
+      seller, serviceId: SERVICE, serviceClass: 1, unit: 'token' as const, model: MODEL, provenance: 'upstream-claimed' as const, capacity: null,
+      peerId: `peer-${seller}`, pricePerUnit: seller, priceEpoch: 1, validUntilEpoch: 12, withdrawn: false, signedAt: 1,
+    };
+    return { ...unsigned, signature: wallets.get(seller)!.signingKey.sign(hashServiceOffer(domain, unsigned)).serialized };
+  };
+  /** Sellers 1.. in the order of `contexts`, each with the context it states, `null` for one that takes no large calls. */
+  function routerOf(contexts: Array<number | null>, down = new Set<bigint>(), clock?: () => number) {
+    const offers = contexts.map((_, i) => offer(BigInt(i + 1)));
+    return new Router({
+      chain: {
+        isShardingTableMember: async () => true,
+        getMarketplaceContracts: async () => ({ requestDomain: domain }) as MarketplaceContracts,
+        getIdentityIdForAddress: async (address) => [...wallets].find(([, w]) => w.address === address)?.[0] ?? 0n,
+      },
+      offers: async () => offers,
+      quote: async (peer, services) => {
+        const seller = BigInt(peer.slice(5));
+        if (down.has(seller)) throw new Error('unreachable');
+        const context = contexts[Number(seller) - 1]!;
+        return {
+          seller: seller.toString(), epoch: 1,
+          offers: services.map((s) => ({
+            serviceId: s, pricePerUnit: seller.toString(), available: true, capacity: null, ...(context ? { large: largeTermsOf(context) } : {}),
+          })),
+        };
+      },
+      ...(clock ? { clock } : {}),
+    });
+  }
+  const sized = (bytes: number, more: object = {}) => ({ tools: false, size: { bytes, messages: 1 }, ...more });
+
+  it('goes to the cheapest that takes its size, past more sellers that take less than one pick reads', async () => {
+    const router = routerOf([null, null, null, null, 200_000, 1_000_000]);
+    expect(await router.pickFor(SERVICE, 1, 100n, sized(900_000))).toMatchObject({ route: { seller: 5n, large: { contextTokens: 200_000 } } });
+    expect(await router.pickFor(SERVICE, 1, 100n, sized(3_000_000))).toMatchObject({ route: { seller: 6n } });
+    expect(await routerOf([null, 200_000]).pickFor(SERVICE, 1, 100n, sized(1_000))).toMatchObject({ route: { seller: 1n } });
+  });
+
+  it('is told the most any of them takes when none takes it, and that none serves when none answers', async () => {
+    expect(await routerOf([null, 200_000, 400_000]).pickFor(SERVICE, 1, 100n, sized(3_000_000)))
+      .toEqual({ route: null, reason: 'too_large', largest: largeTermsOf(400_000) });
+    expect(await routerOf([null]).pickFor(SERVICE, 1, 100n, sized(900_000))).toEqual({ route: null, reason: 'too_large', largest: undefined });
+    expect(await routerOf([200_000]).pickFor(SERVICE, 1, 100n, sized(900_000, { noLarge: true }))).toEqual({ route: null, reason: 'too_large', largest: undefined });
+    expect(await routerOf([200_000], new Set([1n])).pickFor(SERVICE, 1, 100n, sized(3_000_000))).toEqual({ route: null, reason: 'no_seller' });
+  });
+
+  it('goes elsewhere for a while after its seller had no place, and to none it is told to leave out', async () => {
+    let clock = 0;
+    const router = routerOf([200_000, 200_000], new Set(), () => clock);
+    router.demote(1n, 30_000);
+    expect(await router.pickFor(SERVICE, 1, 100n, sized(900_000))).toMatchObject({ route: { seller: 2n } });
+    expect(await router.pickFor(SERVICE, 1, 100n, sized(900_000, { not: new Set([2n]) }))).toMatchObject({ route: { seller: 1n } });
+  });
+
+  it('is looked up for the list of models without leaving a seller out that did not answer', async () => {
+    const down = new Set([2n]);
+    const router = routerOf([200_000, 400_000], down);
+    expect(await router.largestOf(SERVICE, 1, 100n)).toEqual(largeTermsOf(200_000));
+    down.clear();
+    expect(await router.pickFor(SERVICE, 1, 100n, sized(1_900_000))).toMatchObject({ route: { seller: 2n } });
   });
 });

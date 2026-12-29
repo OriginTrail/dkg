@@ -75,6 +75,8 @@ export const PROTOCOL_QUERY_REMOTE = '/dkg/10.0.1/query-remote';
 // live terms (`quote`) and one paid call (`serve`), each request and response.
 export const PROTOCOL_MARKETPLACE_QUOTE = '/dkg/10.0.1/marketplace-quote';
 export const PROTOCOL_MARKETPLACE_SERVE = '/dkg/10.0.1/marketplace-serve';
+// A call past `serve`'s size or messages, sent only to a seller that says it takes such calls.
+export const PROTOCOL_MARKETPLACE_SERVE_LARGE = '/dkg/10.0.1/marketplace-serve-large';
 // rc.9 PR-8: bumped from /dkg/10.0.0/swm-sender-key to opt into the
 // Universal Messenger substrate (same rationale as PROTOCOL_ACCESS).
 // SWM sender-key send sites in dkg-agent.ts route through

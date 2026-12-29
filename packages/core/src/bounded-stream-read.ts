@@ -9,6 +9,16 @@ export class ProtocolReadLimitError extends Error {
   }
 }
 
+/** What one inbound stream may send, decided as it opens. */
+export interface InboundReadGrant {
+  maxBytes: number;
+  /** Called once, when the stream is done with: its answer sent, or its reading or its handler ended. */
+  release?(): void;
+}
+
+/** Decides an inbound stream's `InboundReadGrant` from the peer that opened it. `abort` ends the stream. */
+export type InboundReadGrants = (remotePeer: string, abort: (reason: Error) => void) => InboundReadGrant;
+
 export async function readBoundedStream(
   stream: Stream | AsyncIterable<Uint8Array>,
   maxBytes: number,
