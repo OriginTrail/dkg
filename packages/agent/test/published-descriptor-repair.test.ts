@@ -82,6 +82,28 @@ describe('targeted published descriptor repair', () => {
     expect(writer).not.toHaveBeenCalled(); expect(await h.all()).toEqual(before);
   });
 
+  it('completes a first publication that an earlier version left without its state and what it wrote after that', async () => {
+    const h = await fixture();
+    const own = (p: string, o: string) => JSON.stringify({ g: h.graph, s: h.subject, p: DKG + p, o });
+    const [draft, sharedCopy] = [MemoryLayer.WorkingMemory, MemoryLayer.SharedWorkingMemory]
+      .map(layer => contextGraphLayerUri(h.input.contextGraphId, layer, AUTHOR, 402n)) as [string, string];
+    // That version removed the old state first. It wrote the published UAL, the graph and the layer of the draft's graph after the new one.
+    for (const p of ['publishedUal', 'assertionGraph']) await h.store.deleteByPattern({ graph: h.graph, subject: h.subject, predicate: DKG + p });
+    await h.store.deleteByPattern({ graph: h.graph, subject: draft, predicate: DKG + 'memoryLayer' });
+    await h.store.insert([{ graph: h.graph, subject: h.subject, predicate: DKG + 'assertionGraph', object: sharedCopy }]);
+    const before = await h.all();
+    expect(before).toContain(own('assertionGraph', sharedCopy));
+    for (const p of ['state', 'publishedUal']) expect(before.filter(r => JSON.parse(r).p === DKG + p)).toEqual([]);
+    expect(before.filter(r => JSON.parse(r).s === draft)).toEqual([]);
+
+    await expect(repairPublishedDescriptor(h.host, { ...h.input, dryRun: false })).resolves.toMatchObject({ status: 'repaired' });
+    expect(await h.all()).toEqual([
+      ...before.filter(r => r !== own('assertionGraph', sharedCopy)),
+      own('assertionGraph', h.vm), own('publishedUal', JSON.stringify(h.input.kaUal)), own('state', '"published"'),
+      JSON.stringify({ g: h.graph, s: draft, p: DKG + 'memoryLayer', o: '"VM"' }),
+    ].sort());
+  });
+
   it.each([
     ['adds the new state', ['promoted']], ['removes the old state', ['promoted', 'published']],
   ])('completes the record when the actual first-publication writer stops before it %s', async (_step, left) => {
