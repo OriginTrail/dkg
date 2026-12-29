@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { DKG_ONTOLOGY as D } from '@origintrail-official/dkg-core';
+import type { Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { duringAuthorityLook, isAuthorityLookRunning, lookAgainWhileListsDiffer } from '../src/internal/authority-looks.js';
 import { beginMemberListWatch, forgetMemberList, memberListFacts, watchMemberLists } from '../src/internal/member-list-watch.js';
 import { endReplaySchedule, noteReplayAnswer } from '../src/internal/refused-replay-peers.js';
 import { Rfc64PeerRefusedReplayErrorV1 } from '../src/rfc64/public-catalog-transport-v1.js';
@@ -115,11 +117,11 @@ describe('a changed member list of a private graph that is not registered', () =
 });
 
 /**
- * The member's node after the graph was registered on chain, once it has accepted the member list and nothing is
- * looked at any more. `chain.members` is the list the contract answers with, `chain.final` the one in the node's index.
+ * The member's node after the graph was registered on chain. `chain.members` is the list the contract answers with,
+ * `chain.final` the one in the node's index. `chain.read` is called before each answer of the contract.
  */
-async function settledRegisteredMember(others: string[] = []) {
-  const chain = { members: [] as string[], final: [] as string[], revision: 'one', reads: 0 };
+async function registeredMember(others: string[] = []) {
+  const chain = { members: [] as string[], final: [] as string[], revision: 'one', reads: 0, read: () => undefined as void };
   const snapshot = () => ({
     chainId: '20430', governanceContract: `0x${'33'.repeat(20)}`, contextGraphId: '9', owner: OWNER, active: true,
     accessPolicy: 1, publishPolicy: 0, publishAuthority: OWNER, publishAuthorityAccountId: '0',
@@ -130,6 +132,7 @@ async function settledRegisteredMember(others: string[] = []) {
   const node = await startPrivateMember(h, {
     getContextGraphLiveAuthority: async () => {
       chain.reads += 1;
+      chain.read();
       return { owner: OWNER, active: true, accessPolicy: 1, participantAgents: chain.members };
     },
     contextGraphAuthorityIndexRevisionReader: {
@@ -141,25 +144,37 @@ async function settledRegisteredMember(others: string[] = []) {
   });
   const { agent, member } = node;
   chain.members = chain.final = [OWNER, member, ...others];
-  const receive = (rows: [string, string][]) => Reflect.get(agent, 'insertSyncedQuadsAndInvalidateListCache')
-    .call(agent, node.rootFacts(rows), { fromPeerId: CURATOR_PEER });
+  const receivePage = (quads: Quad[]) => Reflect.get(agent, 'insertSyncedQuadsAndInvalidateListCache')
+    .call(agent, quads, { fromPeerId: CURATOR_PEER });
+  const receive = (rows: [string, string][]) => receivePage(node.rootFacts(rows));
   await receive(others.map((address) => [D.DKG_ALLOWED_AGENT, `"${address}"`]));
-  Reflect.get(agent, 'subscribedContextGraphs').set(GRAPH, {
-    subscribed: true, metaSynced: true, synced: false, syncMode: 'always-on', onChainId: '9', onChainHash: snapshot().nameHash,
-  });
-  agent.subscribeToContextGraph(GRAPH);
+  const follow = () => {
+    Reflect.get(agent, 'subscribedContextGraphs').set(GRAPH, {
+      subscribed: true, metaSynced: true, synced: false, syncMode: 'always-on', onChainId: '9', onChainHash: snapshot().nameHash,
+    });
+    agent.subscribeToContextGraph(GRAPH);
+  };
   const members = (): string[] => Reflect.get(agent, 'rfc64PublicCatalogServiceV1')
     .acceptedPolicySnapshot(RFC64_ROLLOUT_DEPLOYMENT.networkId, GRAPH)
     ?.roster?.members.map(({ agentAddress }: { agentAddress: string }) => agentAddress) ?? [];
-  await vi.waitFor(() => expect(members()).toEqual(expect.arrayContaining([member, ...others])), 20_000);
   /** How often the member list was read from the chain within a second and a half. */
   const reads = async () => {
     chain.reads = 0;
     await new Promise((resolve) => { setTimeout(resolve, 1_500); });
     return chain.reads;
   };
-  await vi.waitFor(async () => expect(await reads()).toBe(0), 20_000);
-  return { ...node, chain, members, receive, reads };
+  const nextPass = () => Reflect.get(agent, 'rfc64PublicCatalogOwnerV1').requestAuthorityRefresh();
+  const followed = () => agent.readRfc64CatalogResponsibilityV1(GRAPH).responsible;
+  return { ...node, chain, members, receivePage, receive, reads, follow, nextPass, followed };
+}
+
+/** The same once it has accepted the member list and nothing is looked at any more. */
+async function settledRegisteredMember(others: string[] = []) {
+  const node = await registeredMember(others);
+  node.follow();
+  await vi.waitFor(() => expect(node.members()).toEqual(expect.arrayContaining([node.member, ...others])), 20_000);
+  await vi.waitFor(async () => expect(await node.reads()).toBe(0), 20_000);
+  return node;
 }
 
 describe('a changed member list of a private graph that is registered', () => {
@@ -181,13 +196,98 @@ describe('a changed member list of a private graph that is registered', () => {
 
   it('takes effect with the next look at the index, also when it is this node\'s own agent that left', async () => {
     const node = await settledRegisteredMember([LATE]);
-    const followed = () => node.agent.readRfc64CatalogResponsibilityV1(GRAPH).responsible;
-    expect(followed()).toBe(true);
+    expect(node.followed()).toBe(true);
     node.chain.members = node.chain.final = [OWNER, LATE];
     node.chain.revision = 'two';
-    Reflect.get(node.agent, 'rfc64PublicCatalogOwnerV1').requestAuthorityRefresh();
+    node.nextPass();
     await vi.waitFor(() => expect(node.members()).not.toContain(node.member), soon);
-    await vi.waitFor(() => expect(followed()).toBe(false), soon);
+    await vi.waitFor(() => expect(node.followed()).toBe(false), soon);
+  });
+
+  it('decides about following again when the very first look finds that its own agent has left', async () => {
+    const node = await registeredMember([LATE]);
+    const commit = Reflect.get(node.agent, 'commitRfc64CatalogResponsibilityV1');
+    const decided = vi.spyOn(node.agent, 'commitRfc64CatalogResponsibilityV1' as never).mockImplementation(((...args: unknown[]) => {
+      // It leaves between the decision to follow the graph and the first look.
+      if (args[1] === 'private-membership') node.chain.members = node.chain.final = [OWNER, LATE];
+      return commit.apply(node.agent, args);
+    }) as never);
+    node.follow();
+    await vi.waitFor(() => expect(decided).toHaveBeenCalledWith(GRAPH, 'private-membership'), 20_000);
+    await vi.waitFor(() => expect(node.followed()).toBe(false), soon);
+  });
+
+  it('takes effect at once when the owner takes a member back', async () => {
+    const node = await settledRegisteredMember([LATE]);
+    const at = Date.now() - 60_000;
+    const time = (name: string, atMs: number): [string, string] => [`https://dkg.network/ontology#${name}`, `"${LATE} ${atMs}"`];
+    await node.receive([[D.DKG_REVOKED_AGENT, `"${LATE}"`], time('revokedAgentAt', at)]);
+    await vi.waitFor(() => expect(node.members()).not.toContain(LATE), soon);
+    // The store takes a while to end the removal, and the owner's list is already compared by then.
+    const { store } = node.agent;
+    const update = store.update!.bind(store);
+    vi.spyOn(store, 'update').mockImplementation(async (...args) => {
+      await new Promise((resolve) => { setTimeout(resolve, 500); });
+      return update(...args);
+    });
+    await node.receivePage([...node.definition([LATE], 2), ...node.rootFacts([time('readmittedAgentAt', at + 1)])]);
+    await vi.waitFor(() => expect(node.members()).toContain(LATE), soon);
+  });
+
+  it('takes effect when it was stored while this node did not follow the graph for a moment', async () => {
+    const node = await settledRegisteredMember([LATE]);
+    const decide = Reflect.get(node.agent, 'commitRfc64CatalogResponsibilityV1').bind(node.agent, GRAPH);
+    decide(null);
+    await node.receive([[D.DKG_REVOKED_AGENT, `"${LATE}"`]]);
+    decide('private-membership');
+    await vi.waitFor(() => expect(node.members()).not.toContain(LATE), soon);
+  });
+
+  it('is read again with the next pass when a look that somebody else had asked for came to nothing', async () => {
+    const node = await settledRegisteredMember([LATE]);
+    const active = () => node.agent.resolveRfc64CatalogServingAuthorityV1(GRAPH).active;
+    expect(active()).toBe(true);
+    const unsettled = () => node.agent.isRfc64CatalogAuthorityUnsettledV1(GRAPH);
+    const whileReading: boolean[] = [];
+    node.chain.read = () => { whileReading.push(unsettled()); throw new Error('the chain did not answer'); };
+    await expect(node.agent.reconcileRfc64CatalogAccessAuthorityV1(GRAPH)).rejects.toThrow();
+    expect([active(), unsettled(), ...whileReading]).toEqual([false, true, false]);
+    node.chain.read = () => undefined;
+    node.nextPass();
+    await vi.waitFor(() => expect(active()).toBe(true), soon);
+    expect(unsettled()).toBe(false);
+  });
+
+  it('is read again while the index and the contract name different members', async () => {
+    const node = await settledRegisteredMember([LATE]);
+    const { chain, member } = node;
+    const looking = () => isAuthorityLookRunning(node.agent, GRAPH);
+    // The pauses of 15 and 30 seconds that a look sets are over sooner here.
+    const wait = globalThis.setTimeout;
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((run: () => void, ms?: number, ...rest: []) => (
+      wait(run, looking() && (ms === 15_000 || ms === 30_000) ? 300 : ms, ...rest)
+    )) as typeof setTimeout);
+    // One member goes and another one comes, first in the index, and in the contract's answers with the third look.
+    chain.final = [OWNER, member, LATER];
+    chain.revision = 'two';
+    let looks = 0;
+    chain.read = () => {
+      // Asking the other members for their lists reads it as well.
+      if (!looking()) return;
+      looks += 1;
+      if (looks === 2) chain.members = [OWNER, member];
+      if (looks === 3) chain.members = chain.final;
+    };
+    node.nextPass();
+    await vi.waitFor(() => expect(looks).toBe(3), soon);
+    await node.reads();
+    expect(looks).toBe(3);
+
+    // What the owner's list has said already is no difference.
+    chain.members = [OWNER, member];
+    await node.receive([[D.DKG_REVOKED_AGENT, `"${LATER}"`]]);
+    await node.reads();
+    expect(looks).toBe(4);
   });
 
   it('is not read again when the same list arrives, nor when the node stores that it is a member', async () => {
@@ -219,6 +319,59 @@ describe('a graph whose facts are written all the time', () => {
     written = false;
     expect(reads.mock.calls.length).toBeGreaterThan(1);
     expect(reads.mock.calls.length).toBeLessThan(15);
+  });
+});
+
+describe('the looks at a graph', () => {
+  it('are running until the last one has ended', async () => {
+    const agent = {};
+    const ends: (() => void)[] = [];
+    const looks = [1, 2].map(() => duringAuthorityLook(agent, GRAPH, () => new Promise<void>((resolve) => { ends.push(resolve); })));
+    const running = () => isAuthorityLookRunning(agent, GRAPH);
+    expect([running(), isAuthorityLookRunning(agent, 'another')]).toEqual([true, false]);
+    ends[0]!();
+    await looks[0];
+    expect(running()).toBe(true);
+    ends[1]!();
+    await looks[1];
+    expect(running()).toBe(false);
+    await expect(duringAuthorityLook(agent, GRAPH, async () => { throw new Error('no answer'); })).rejects.toThrow('no answer');
+    expect(running()).toBe(false);
+  });
+});
+
+describe('a look whose two member lists differ', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('is repeated after growing pauses until they are the same', () => {
+    vi.useFakeTimers();
+    const agent = {};
+    let looks = 0;
+    const look = (differ: boolean) => lookAgainWhileListsDiffer(agent, GRAPH, differ, () => { looks += 1; });
+    /** The looks that came a second before the pause is over, and at its end. */
+    const during = (seconds: number) => {
+      vi.advanceTimersByTime(seconds * 1_000 - 1_000);
+      const before = looks;
+      vi.advanceTimersByTime(1_000);
+      return [before, looks];
+    };
+    look(false);
+    expect(during(3_600)).toEqual([0, 0]);
+    look(true);
+    vi.advanceTimersByTime(5_000);
+    // One that somebody else asked for meanwhile puts nothing off.
+    look(true);
+    expect(during(10)).toEqual([0, 1]);
+    expect(during(3_600)).toEqual([1, 1]);
+    for (const [repeat, seconds] of [30, 60, 120, 240, 300, 300].entries()) {
+      look(true);
+      expect(during(seconds), `${seconds} s`).toEqual([repeat + 1, repeat + 2]);
+    }
+    look(true);
+    look(false);
+    expect(during(3_600)).toEqual([7, 7]);
+    look(true);
+    expect(during(15)).toEqual([7, 8]);
   });
 });
 
@@ -256,19 +409,33 @@ describe('the watch of the stored member lists', () => {
 
   it('compares the first write with what was stored when the node began to follow the graph', async () => {
     const { agent, node, write } = watch();
-    beginMemberListWatch(agent, GRAPH);
+    beginMemberListWatch(agent, GRAPH, true);
     await vi.waitFor(() => expect(node.reads).toBe(1));
     expect(await write()).toBe(0);
-    beginMemberListWatch(agent, GRAPH);
+    beginMemberListWatch(agent, GRAPH, false);
     node.facts = 'two';
     expect(await write()).toBe(1);
     expect(node.reads).toBe(3);
   });
 
+  it('compares once more when the node follows the graph again', async () => {
+    const { agent, node, write } = watch();
+    beginMemberListWatch(agent, GRAPH, true);
+    await vi.waitFor(() => expect(node.reads).toBe(1));
+    beginMemberListWatch(agent, GRAPH, true);
+    await vi.waitFor(() => expect(node.reads).toBe(2));
+    node.watched = false;
+    node.facts = 'two';
+    expect(await write()).toBe(0);
+    node.watched = true;
+    beginMemberListWatch(agent, GRAPH, true);
+    await vi.waitFor(() => expect(node.refreshes).toBe(1));
+  });
+
   it('refreshes when the first write arrives during that first reading', async () => {
     const { agent, node, written } = watch();
     node.whileReading = () => { node.whileReading = () => undefined; written(GRAPH); };
-    beginMemberListWatch(agent, GRAPH);
+    beginMemberListWatch(agent, GRAPH, true);
     await vi.waitFor(() => expect(node.refreshes).toBe(1));
   });
 

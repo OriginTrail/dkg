@@ -724,7 +724,7 @@ describe('RFC-64 catalog authority refresh loop', () => {
     const { scheduled, scheduler } = createSchedulerHarness();
     const node = {
       revisions: new Map([['cg-a', 'a-1'], ['cg-b', 'b-1']]),
-      attempts: [] as string[], reads: [] as string[], refresh: async () => undefined as void,
+      attempts: [] as string[], reads: [] as string[], refresh: async (): Promise<'superseded' | void> => undefined,
     };
     const loop = new Rfc64CatalogAuthorityRefreshLoopV1({
       readActiveContextGraphIds: () => ['cg-a', 'cg-b'],
@@ -735,8 +735,7 @@ describe('RFC-64 catalog authority refresh loop', () => {
       }),
       refreshContextGraph: async (contextGraphId) => {
         node.attempts.push(contextGraphId);
-        await node.refresh();
-        return COMMITTED;
+        return await node.refresh() ?? COMMITTED;
       },
       onRefreshFailure: () => undefined,
       scheduler,
@@ -923,6 +922,58 @@ describe('RFC-64 catalog authority refresh loop', () => {
     }
     expect(refreshes).toEqual(['cg-a', 'cg-a']);
     await loop.close();
+  });
+
+  it('refreshes with the next pass a graph that has lost its accepted authority, whoever asked for that refresh', async () => {
+    const unsettled = new Set<string>();
+    const { loop, refreshed } = indexedLoop({ isUnsettled: (contextGraphId) => unsettled.has(contextGraphId) });
+    const nextPass = async () => { loop.trigger(); return refreshed(); };
+    loop.start();
+    expect(await refreshed()).toEqual(['cg-a', 'cg-b']);
+    expect(await nextPass()).toEqual([]);
+    unsettled.add('cg-b');
+    expect([await nextPass(), await nextPass()]).toEqual([['cg-b'], ['cg-b']]);
+    unsettled.clear();
+    expect(await nextPass()).toEqual([]);
+    await loop.close();
+  });
+
+  it('asks once for a graph without accepted authority while its refresh is running', async () => {
+    const { loop, node, refreshed } = indexedLoop({ isUnsettled: () => true, readActiveContextGraphIds: () => ['cg-a'] });
+    loop.start();
+    await refreshed();
+    let finish = () => undefined as void;
+    node.refresh = () => new Promise((resolve) => { finish = resolve; });
+    loop.trigger();
+    await vi.waitFor(() => expect(node.attempts).toEqual(['cg-a']));
+    const reads = node.reads.length;
+    for (let nudge = 1; nudge <= 3; nudge += 1) {
+      loop.trigger();
+      await vi.waitFor(() => expect(node.reads).toHaveLength(reads + nudge));
+    }
+    node.refresh = async () => undefined;
+    finish();
+    expect(await refreshed()).toEqual(['cg-a']);
+    await loop.close();
+  });
+
+  it('refreshes a graph whose revision is the earlier one again, once a refresh of the newer one came to nothing', async () => {
+    const outcomes: (() => Promise<'superseded' | void>)[] = [
+      async () => { throw new Error('the chain did not answer'); }, async () => 'superseded',
+    ];
+    for (const outcome of outcomes) {
+      const { loop, node, refreshed } = indexedLoop();
+      const nextPass = async () => { loop.trigger(); return refreshed(); };
+      loop.start();
+      await refreshed();
+      node.revisions.set('cg-a', 'a-2');
+      node.refresh = outcome;
+      expect(await nextPass()).toEqual(['cg-a']);
+      node.revisions.set('cg-a', 'a-1');
+      node.refresh = async () => undefined;
+      expect([await nextPass(), await nextPass()]).toEqual([['cg-a'], []]);
+      await loop.close();
+    }
   });
 
   it('keeps unindexed responsibilities on the legacy every-pass path', async () => {
