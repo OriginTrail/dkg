@@ -33,12 +33,13 @@ export async function takeOverDigestOfDescriptor(
   const { locator } = descriptor.snapshotSource;
   if (!systemHasItsOwnOrder() || locator.kind !== 'store' || locator.ref !== descriptor.publicQuadsDigest) return;
   const metaGraph = assertSafeIri(descriptor.metaGraph);
+  // The digest is asked for in each branch: after the UNION, Oxigraph reads it for every operation of the graph.
+  const digestOfOperation = `?op <${DKG}publicQuadsDigest> ?digest`;
   const found = await store.query(
     `SELECT DISTINCT ?op ?digest WHERE { GRAPH <${metaGraph}> { `
-    + `{ <${assertSafeIri(descriptor.headSubject)}> <${DKG}shareOperationId> ?id . ?op <${DKG}shareOperationId> ?id } `
-    + `UNION { ?op <${DKG}kaUal> <${assertSafeIri(descriptor.kaUal)}> ; <${DKG}assertionVersion> ?version `
-    + `FILTER(STR(?version) = ${sparqlString(descriptor.assertionVersion)}) } `
-    + `?op <${DKG}publicQuadsDigest> ?digest } }`,
+    + `{ <${assertSafeIri(descriptor.headSubject)}> <${DKG}shareOperationId> ?id . ?op <${DKG}shareOperationId> ?id . ${digestOfOperation} } `
+    + `UNION { ?op <${DKG}kaUal> <${assertSafeIri(descriptor.kaUal)}> ; <${DKG}assertionVersion> ?version . ${digestOfOperation} `
+    + `FILTER(STR(?version) = ${sparqlString(descriptor.assertionVersion)}) } } }`,
     { priority: 'background', source: 'agent.sharedMemorySync.earlierDigest.read' },
   );
   if (found.type !== 'bindings') return;
