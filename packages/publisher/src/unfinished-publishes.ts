@@ -44,10 +44,10 @@ export const queuedPublishPattern = (shareOperationIds: readonly string[]): stri
   `{ VALUES ?queuedShare { ${shareOperationIds.map(sparqlString).join(' ')} } GRAPH <${DEFAULT_CONTROL_GRAPH_URI}> {
       ?request <${CONTROL_SHARE_OPERATION_ID}> ?queuedShare . ?queued <${CONTROL_HAS_REQUEST}> ?request } }`;
 
-/** The share operation ids of all queued publishes that are not finished, or those of `among`. */
-export async function readUnfinishedPublishShares(store: TripleStore, source: string, among?: readonly string[]): Promise<string[]> {
+/** The share operation ids of all queued publishes that are not finished, or those of `among`. Asked in the lane of the caller. */
+export async function readUnfinishedPublishShares(store: TripleStore, among?: readonly string[]): Promise<string[]> {
   if (among?.length === 0) return [];
-  const found = await store.query(`SELECT DISTINCT ?shareInUse WHERE { ${unfinishedPublishPattern(among)} }`, { source });
+  const found = await store.query(`SELECT DISTINCT ?shareInUse WHERE { ${unfinishedPublishPattern(among)} }`, { source: 'publisher.asyncLift.unfinishedShares' });
   if (found.type !== 'bindings') throw new Error('The queued publishes cannot be read');
   return [...new Set(found.bindings.flatMap(row => stripOptionalLiteral(row['shareInUse']) ?? []))];
 }

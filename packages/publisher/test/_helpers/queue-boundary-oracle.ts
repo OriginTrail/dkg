@@ -235,6 +235,13 @@ export const PUBLISHER_TAGGING_ROWS: readonly TaggingRow[] = [
     sources: ['listPage', 'stats', 'hasIncludedJobs'].map((name) => `${LIFT}${name}`),
   },
   {
+    // It holds no lock of the queue, and the clean-up that asks it waits for nothing: it keeps the lane of its caller.
+    id: 'unfinished-shares',
+    row: 'The shares that queued publishes still need, asked before expired shares are removed: the caller\'s lane',
+    lane: 'normal',
+    sources: [`${LIFT}unfinishedShares`],
+  },
+  {
     // P11: the retention candidate scan runs outside the claim lock and is not queue control work, so it is the one background row of the sweep.
     id: 'retention-scan',
     row: 'Publisher retention candidate scan (P11): outside the claim lock, explicit background lane, no control tag',

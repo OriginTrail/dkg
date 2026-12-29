@@ -128,6 +128,25 @@ describe('a copy that a core signed for', () => {
     expect(await isHere(store, signed)).toBe(false);
   });
 
+  // The question about a copy also asks for open publishes. On Blazegraph the version that was published is only
+  // found with these beside the conditions of the retention: a union around them loses it.
+  it('goes once it is published here, also while publishes of other assets are open, and one still owed stays', async () => {
+    const store = await open();
+    const published = await copy(store, 7, 400 * DAY, 'with a target');
+    const owed = await copy(store, 8, 400 * DAY, 'with a target');
+    const unsettled = await copy(store, 9, 400 * DAY, 'with a target');
+    const confirmed = [published, unsettled].flatMap(({ kaUal }) => [
+      quad(contextGraphMetaUri(CG), kaUal, `${DKG}status`, '"confirmed"'),
+      quad(contextGraphMetaUri(CG), kaUal, `${DKG}assertionVersion`, '"1"^^<http://www.w3.org/2001/XMLSchema#integer>'),
+    ]);
+    const transactions = 'urn:dkg:local:unconfirmed-publishes';
+    await store.insert([...confirmed, quad(transactions, `${transactions}:0x9`, `${transactions}:ual`, `"${unsettled.kaUal}"`)]);
+
+    await expect(cleanUp(store, 30)).resolves.toBe(1);
+
+    expect([await isHere(store, published), await isHere(store, owed), await isHere(store, unsettled)]).toEqual([false, true, true]);
+  });
+
   it.each<[string, object]>([
     ['runs as an Edge', { nodeRole: 'edge' }],
     ['has the VM reconciler switched off', { vmReconcilerEnabled: false }],

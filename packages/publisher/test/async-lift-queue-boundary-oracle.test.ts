@@ -37,6 +37,7 @@ import {
   runPublisherPagingScenario,
   runPublisherWakeScenario,
   runPublisherWorkload,
+  runUnfinishedSharesScenario,
   type PublisherStack,
 } from './_helpers/publisher-queue-scenarios.js';
 
@@ -55,7 +56,9 @@ const BOUNDED_READ_SOURCES = ['publisher.asyncLift.listPage', 'publisher.asyncLi
 const RETENTION_ONLY_SOURCES = ['scan', 'siblings', 'verify', 'walletLocks'].map((name) => `publisher.asyncLift.retention.${name}`);
 // The startup probe runs in the worker wake scenario below.
 const STARTUP_PROBE = 'publisher.asyncLift.hasIncludedJobs';
-const PAGE_ONLY_SOURCES = [STARTUP_PROBE, 'publisher.asyncLift.listPage', ...RETENTION_ONLY_SOURCES];
+/** The read of the shares that queued publishes still need. It has a scenario of its own below. */
+const UNFINISHED_SHARES = 'publisher.asyncLift.unfinishedShares';
+const PAGE_ONLY_SOURCES = [STARTUP_PROBE, 'publisher.asyncLift.listPage', UNFINISHED_SHARES, ...RETENTION_ONLY_SOURCES];
 
 const synthetic = (over: Partial<RecordedStoreCall>): RecordedStoreCall => ({
   index: 0,
@@ -260,6 +263,23 @@ describe.each(STACKS)('publisher queue boundary oracle: bounded page reads (P9a)
     const admission = run.calls.filter((call) => call.source === 'publisher.asyncLift.findActiveVmPublish');
     expect(admission.length).toBe(3);
     for (const call of admission) expect(selectStoreScheduler(externalStorePriorityScheduler, call.options)).toBe(on.publisher);
+  });
+});
+
+describe.each(STACKS)('publisher queue boundary oracle: the shares that queued publishes still need, %s stack', (stack) => {
+  it.each([undefined, 'background'] as const)('names the queued and the open one, not the settled one, in the lane of the caller (ambient %s)', async (ambient) => {
+    const run = await runUnfinishedSharesScenario(stack, { ambient });
+    expect(run.all).toEqual(['share-open', 'share-queued']);
+    expect(run.among).toEqual(['share-open']);
+    for (const pathOn of [true, false]) expect(auditPublisherCalls(run.calls, { pathOn }).violations).toEqual([]);
+    const reads = run.calls.filter((call) => call.source === UNFINISHED_SHARES);
+    expect(reads).toHaveLength(2);
+    for (const call of reads) {
+      expect(call.graphs).toEqual(['job']);
+      expect(call.options).toEqual({ source: UNFINISHED_SHARES });
+      expect(resolveLane(call, true)).toBe(ambient ?? 'normal');
+      expect(resolveLane(call, false)).toBe(ambient ?? 'normal');
+    }
   });
 });
 

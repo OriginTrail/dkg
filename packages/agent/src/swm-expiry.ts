@@ -124,7 +124,7 @@ export async function removeExpiredSwmOperations(
     // The others have no lock, and are asked for together.
     const others = free.filter(operation => !lockedAsset(operation));
     const needed = new Set(await readUnfinishedPublishShares(
-      store, 'agent.openPublishes.otherShares', others.flatMap(operation => operation.shareOperationIds)));
+      store, others.flatMap(operation => operation.shareOperationIds)));
     for (const operation of others) {
       if (operation.shareOperationIds.some(id => needed.has(id))) { used.push(operation.subject); continue; }
       if (operation.scopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION) await dropGraph(store, operation.snapshotGraph);
@@ -293,7 +293,7 @@ async function removeSharesOfAsset(scope: SwmExpiryScope, kaUal: string, operati
       if (rows.length === 0) continue;
       // Hardly any expired share has a job. What became of it takes a larger question, and is asked by itself.
       if (rows.some(row => row['queued'])
-        && (await readUnfinishedPublishShares(store, 'agent.openPublishes.queuedShare', operation.shareOperationIds)).length > 0) continue;
+        && (await readUnfinishedPublishShares(store, operation.shareOperationIds)).length > 0) continue;
       goes.push(operation);
       for (const { opId, assertionGraph: graph } of rows) {
         if (opId && !onHead.some(({ id }) => id === opId)) onHead.push({ subject: operation.subject, id: opId });
