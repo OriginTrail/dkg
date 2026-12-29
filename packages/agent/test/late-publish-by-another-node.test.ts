@@ -4,7 +4,9 @@
  * here before this node knows how its own transaction or publish ends. Without either: own-asset-published-elsewhere.
  */
 import { createRpcTimeoutError } from '@origintrail-official/dkg-chain';
-import { createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, MemoryLayer } from '@origintrail-official/dkg-core';
+import {
+  ASSERTION_PUBLISH_RECEIPT_PREDICATES, contextGraphAssertionUri, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, MemoryLayer,
+} from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { settleUnconfirmedPublishes } from '../src/late-publish-record.js';
@@ -338,18 +340,20 @@ describe('a version that another node publishes while this node waits for its ow
     await store.deleteByPattern({ graph: RECORDS });
     return { node, sealed, input: recovery.mock.calls[0]![0] };
   }
-  const expectReceipt = async () =>
-    expect(await store.query(`ASK { GRAPH <${META}> { ?asset ?p "${txHash}" } }`)).toMatchObject({ value: true });
+  /** The transactions that the asset itself has as its receipt. */
+  const receipt = () => store.query(`SELECT ?tx WHERE { GRAPH <${META}> {
+    <${contextGraphAssertionUri(contextGraphId, wallet.address, name)}> <${ASSERTION_PUBLISH_RECEIPT_PREDICATES.PUBLISHED_AT_TX}> ?tx } }`);
 
   it('is recorded before the recovery of its queue job, which then adds its receipt', async () => {
     const { node, sealed, input } = await publishJob();
     await reconcile(node, sealed);
     expect(await node.history()).toMatchObject({ state: 'published' });
+    expect(await receipt()).toMatchObject({ bindings: [] });
 
     await node.agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish(input);
 
     await expectRecorded(node, sealed);
-    await expectReceipt();
+    expect(await receipt()).toMatchObject({ bindings: [{ tx: `"${txHash}"` }] });
   });
 
   it.each([['names its author', wallet.address], ['is of the default agent', undefined]])(
@@ -360,6 +364,7 @@ describe('a version that another node publishes while this node waits for its ow
       // The first attempt confirms the version here, and stops before it records it. The next one says that it is confirmed.
       vi.spyOn(agent, '_writeQueuedKnowledgeAssetVmPublishReceipt').mockRejectedValueOnce(new Error('store is busy'));
       await expect(recover()).rejects.toThrow('store is busy');
+      expect(await receipt()).toMatchObject({ bindings: [] });
       const handler = agent.getOrCreateFinalizationHandler();
       const confirm = handler.handleChainReconciledKC.bind(handler);
       const looked = vi.spyOn(agent, 'recordPublishesElsewhere');
@@ -382,7 +387,7 @@ describe('a version that another node publishes while this node waits for its ow
       // The look saw that the recovery has the asset, and left it alone.
       expect(during.mock.calls).toEqual([[{ looks: 1, chainReads: 0, state: 'promoted' }]]);
       expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: ethers.hexlify(sealed.merkleRoot).slice(2) });
-      await expectReceipt();
+      expect(await receipt()).toMatchObject({ bindings: [{ tx: `"${txHash}"` }] });
       await agent['workLifetime'].drain();
     });
 });

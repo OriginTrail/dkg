@@ -137,8 +137,8 @@ export async function findOwnAsset(
   const authors = addressesOf(ownAuthors());
   // Most of what is confirmed here belongs to others, and that needs no look at the store.
   if (!authors.has(parseDeterministicKnowledgeAssetUal(ual).agentAddress.toLowerCase())) return undefined;
-  const { assets, states, published } = await readClaims(store, contextGraphId, ual, authors);
-  return assets.length === 1 && !isRecorded({ states, published }, bareRoot(merkleRoot)) ? assets[0] : undefined;
+  const [claim, ...others] = await readClaims(store, contextGraphId, ual, authors);
+  return claim && others.length === 0 && !isRecorded(claim, bareRoot(merkleRoot)) ? claim.asset : undefined;
 }
 
 /**
@@ -148,11 +148,13 @@ export async function findOwnAsset(
 export async function isClaimedTwice(
   store: TripleStore, contextGraphId: string, ual: string, ownAuthors: () => Iterable<string | undefined>,
 ): Promise<boolean> {
-  return (await readClaims(store, contextGraphId, ual, addressesOf(ownAuthors()))).assets.length > 1;
+  return (await readClaims(store, contextGraphId, ual, addressesOf(ownAuthors()))).length > 1;
 }
 
-/** The own assets that reserve a UAL, with what their records say together. */
-async function readClaims(store: TripleStore, contextGraphId: string, ual: string, authors: ReadonlySet<string>) {
+interface Claim { readonly asset: OwnAsset; readonly states: Set<string | undefined>; readonly published: Set<string | undefined> }
+
+/** The own assets that reserve a UAL, each with what its record says. A record of another author can name the UAL too. */
+async function readClaims(store: TripleStore, contextGraphId: string, ual: string, authors: ReadonlySet<string>): Promise<Claim[]> {
   const graph = contextGraphMetaUri(contextGraphId);
   const result = await store.query(
     `SELECT ?record ?state ?published WHERE { GRAPH ${sparqlIri(graph)} { ?record <${RESERVED_UAL_PRED}> ${sparqlString(ual)} .
@@ -160,12 +162,16 @@ async function readClaims(store: TripleStore, contextGraphId: string, ual: strin
     { source: 'agent.ownAssetRecords.byUal' },
   );
   if (result.type !== 'bindings') throw new Error('Cannot read the record of the own asset');
-  const records = new Set(result.bindings.map(({ record }) => record ?? ''));
-  return {
-    assets: [...records].flatMap(subject => ownRows({ graph, subject }, authors)?.asset ?? []),
-    states: new Set(result.bindings.map(({ state }) => stripLifecycleLiteral(state))),
-    published: new Set(result.bindings.map(row => rootOf(row.published))),
-  };
+  const claims = new Map<string, Claim>();
+  for (const { record: subject = '', state, published } of result.bindings) {
+    const asset = ownRows({ graph, subject }, authors)?.asset;
+    if (!asset) continue;
+    const claim = claims.get(subject) ?? { asset, states: new Set(), published: new Set() };
+    claims.set(subject, claim);
+    claim.states.add(stripLifecycleLiteral(state));
+    claim.published.add(rootOf(published));
+  }
+  return [...claims.values()];
 }
 
 const addressesOf = (authors: Iterable<string | undefined>) => new Set([...authors].flatMap(author => author ? [author.toLowerCase()] : []));

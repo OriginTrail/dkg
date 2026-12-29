@@ -11,7 +11,9 @@ import {
   MemoryLayer, TypedEventBus, assertionLifecycleUri, contextGraphAssertionUri, contextGraphLayerUri, contextGraphMetaUri,
   createGraphKnowledgeAssetScope, createOperationContext, generateEd25519Keypair, knowledgeAssetLayerGraphUri,
 } from '@origintrail-official/dkg-core';
-import { DKGPublisher, assertionLifecycleWriteLockKey, withKeyedLocks } from '@origintrail-official/dkg-publisher';
+import {
+  DKGPublisher, VM_CURRENT_ASSERTION_PRED, assertionLifecycleWriteLockKey, withKeyedLocks,
+} from '@origintrail-official/dkg-publisher';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
@@ -337,9 +339,13 @@ describe('an own asset that another node publishes', () => {
     const claimAs = (author: string): Quad => ({
       graph: META, subject: assertionLifecycleUri(CG, author, 'monthly-report'), predicate: `${DKG}reservedUal`, object: `"${first.kaUal}"`,
     });
-    // A record of another author has no say in it.
-    await node.store.insert([claimAs(AUTHOR), claimAs(CURATOR)]);
     const version = await node.publishElsewhere(first, 1, 'elsewhere');
+    // A record of another author has no say in it, also when it names the version as published already.
+    const foreign = claimAs(CURATOR);
+    await node.store.insert([
+      claimAs(AUTHOR), foreign, { ...foreign, predicate: `${DKG}state`, object: '"published"' },
+      { ...foreign, predicate: VM_CURRENT_ASSERTION_PRED, object: `"${root(version)}"` },
+    ]);
     const names = [NAME, 'monthly-report'];
     const records = () => Promise.all(names.map(node.record));
     const before = await records();
