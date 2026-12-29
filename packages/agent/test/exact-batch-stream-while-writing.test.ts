@@ -75,7 +75,8 @@ describe.each(['every graph', 'the metadata'] as const)('a node that goes on wri
     try {
       await expect(run(f, wire)).rejects.toMatchObject({ code: 'EXACT_BATCH_PARTIAL', cause: { code: 'SYNC_EXACT_EXPORT_CHANGED' } });
       expect(looks).toBe(expected);
-      expect(f.exportCache.stats()).toMatchObject(form === 'rows' ? { cacheHits: 1 } : { encodedCacheHits: 1 });
+      // The kept copy was looked at and given up: it wasn't handed out, and no other was made.
+      expect(f.exportCache.stats()).toMatchObject({ exports: 1, cacheHits: 0, encodedCacheHits: 0 });
       expect(wire.sent[1]).toEqual([]);
     } finally { wire.abort(); await f.close(); }
   });
