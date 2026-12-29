@@ -441,6 +441,20 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
       expect(chain.sent).toHaveLength(1);
     });
 
+    it('keeps its private part beside a direct update that comes once a sync has brought its version: that is the next one', async () => {
+      const { second, ...node } = await timedOutUpdate();
+      later(3 * MINUTE);
+      await timerTurn(node.agent); // No node knows the transaction, so other content no longer waits for it.
+      chain.has(second, 2n);
+      await holdFromElsewhere(second.kaUal, second.reservedKaId!, 2, second.merkleRoot, 'second');
+      await expect(updateDirectly(node, second.reservedKaId!, 'third', 'secret third')).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(2) });
+      const secrets = new PrivateContentStore(store, new GraphManager(store));
+      const secretsOf = async (version: number) => (await secrets.getKnowledgeAssetPrivateTriples(
+        contextGraphId, createGraphKnowledgeAssetScope(second.kaUal, version))).map(({ object }) => object);
+      expect(await secretsOf(2)).toEqual(['"secret second"']);
+      expect(await secretsOf(3)).toEqual(['"secret third"']);
+    });
+
     it('is still open to a sync when it is mined after new content no longer waited for it, and its private part is missing', async () => {
       const { second, ...node } = await timedOutUpdate();
       later(3 * MINUTE);

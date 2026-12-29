@@ -39,7 +39,7 @@ import { canBeMinedByNow } from './internal/mined-by-now.js';
 import type { ChainSays } from './finish-confirmed-publish.js';
 import { succeedsWithin } from './internal/succeeds-within.js';
 import { lookBesideOtherWork } from './internal/published-elsewhere-queue.js';
-import { recordElsewhereThenForget } from './internal/settled-publish-look.js';
+import { recordElsewhereThenForget, type ReleasedState } from './internal/settled-publish-look.js';
 import { forgetTransaction, keepTransaction, readRecords, type UnconfirmedPublish } from './internal/unconfirmed-publish-records.js';
 
 /** The same direct update again is a repeat for this long after a late record: its caller may not know of that. */
@@ -69,9 +69,8 @@ type Settlement =
   | { readonly state: 'confirmed-only'; readonly error: ConfirmedOnlyError }
   /** Confirmed, but the chain has a newer version, which this node does not hold yet: this one is never recorded. */
   | { readonly state: 'overtaken'; readonly newestRoot: string; readonly error: Error }
-  /** Nothing to wait for: never mined, or a newer version has replaced this one. `isOver`: nor to ask about ever again. */
-  | { readonly state: 'gone'; readonly isOver: IsOver };
-type IsOver = boolean | 'replaced';
+  /** Nothing to wait for: never mined, or a newer version has replaced this one. */
+  | { readonly state: 'gone'; readonly left: ReleasedState };
 
 /** The transaction is confirmed, and its content is not recorded as published yet. */
 type ConfirmedOnlyError = Error & { readonly confirmedOnly: true };
@@ -88,8 +87,8 @@ interface Runtime {
   }>;
   /** By asset: its last confirmed direct update. `late`: it was recorded after its call had ended without a result. */
   readonly lastDirect: Map<string, { readonly request: DirectUpdateRequest; readonly publish: OnChainPublishResult; readonly atMs: number; readonly late: boolean }>;
-  /** The kept transactions that new content no longer waits for, by {@link openKeyOf}, and whether each is over, by the last answer of the chain. */
-  readonly released: Map<string, IsOver>;
+  /** The kept transactions that new content no longer waits for, by {@link openKeyOf}, by the last answer of the chain. */
+  readonly released: Map<string, ReleasedState>;
   storeIsEmpty: boolean;
   settling: boolean;
   turns: number;
@@ -222,7 +221,7 @@ export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning:
     if (released.get(key) === 'replaced' || await isPrivatePartHere(agent, record.request)) continue;
     if (!released.has(key)) return true;
     if (!await chainSays(record.txHash, signal => canBeMinedByNow(agent['chain'], record.txHash, signal))) continue;
-    released.set(key, false); // Not over after all.
+    released.set(key, 'retry'); // Not over after all.
     return true;
   }
   return false;
@@ -547,9 +546,9 @@ async function settle(agent: DKGAgent, record: UnconfirmedPublish, timer?: { rea
   const { released } = runtimeOf(agent);
   const key = openKeyOf(record);
   if (isAwaited) released.delete(key);
-  else released.set(key, settlement.state === 'gone' && settlement.isOver);
+  else released.set(key, settlement.state === 'gone' ? settlement.left : 'retry');
   if (isAwaited) return settlement;
-  const look = () => recordElsewhereThenForget(agent, record, () => !!released.get(key), agent['workLifetime'].signal);
+  const look = () => recordElsewhereThenForget(agent, record, () => released.get(key), agent['workLifetime'].signal);
   if (timer) lookBesideOtherWork(agent, key, () => look().catch(() => undefined)); // One that is still kept is settled again.
   else await look();
   return settlement;
@@ -568,7 +567,7 @@ async function settleTransaction(agent: DKGAgent, record: UnconfirmedPublish, si
     if (resolution.status === 'not-found' && Date.now() - signedAtMs < HOLD_BACK_NOT_FOUND_MS) {
       return { state: 'pending', retryAtMs: signedAtMs + HOLD_BACK_NOT_FOUND_MS };
     }
-    return { state: 'gone', isOver: resolution.status === 'reverted' || Date.now() - signedAtMs > FORGET_UNKNOWN_AFTER_MS };
+    return { state: 'gone', left: resolution.status === 'reverted' || Date.now() - signedAtMs > FORGET_UNKNOWN_AFTER_MS ? 'forgettable' : 'retry' };
   }
   let receipt = resolution.status === 'confirmed' ? resolution.canonicalReceipt : undefined;
   if (!receipt) {
@@ -576,7 +575,7 @@ async function settleTransaction(agent: DKGAgent, record: UnconfirmedPublish, si
     if (minedUpdate && canonical?.status === 'rejected' && Date.now() >= pending.retryAtMs) {
       // The endpoint that answered has no state of that block, so it cannot prove which version the update wrote. Such
       // an answer does not move on to the next endpoint: hold nothing back for that.
-      return { state: 'gone', isOver: Date.now() - signedAtMs > FORGET_UNKNOWN_AFTER_MS };
+      return { state: 'gone', left: Date.now() - signedAtMs > FORGET_UNKNOWN_AFTER_MS ? 'forgettable' : 'retry' };
     }
     if (canonical?.status !== 'confirmed') return pending;
     receipt = canonical.receipt;
@@ -590,7 +589,7 @@ async function settleTransaction(agent: DKGAgent, record: UnconfirmedPublish, si
     if (await isReplacedByNewerVersion(agent, request, receipt.kaId, signal)) {
       agent['log'].info(createOperationContext('publishFromSWM'),
         `Publish transaction ${txHash} is no longer kept: a newer version of ${request.kaUal} is published`);
-      return { state: 'gone', isOver: 'replaced' };
+      return { state: 'gone', left: 'replaced' };
     }
     await assertPrivatePartIsHere(agent, record.request);
     if (request.name === undefined) {
@@ -616,7 +615,7 @@ async function settleTransaction(agent: DKGAgent, record: UnconfirmedPublish, si
     if (newest && newest.rootCount > BigInt(request.assertionVersion!)) {
       const isHere = await holdsVersion(agent, request, newest);
       if (!isHere && Date.now() - signedAtMs > FORGET_UNKNOWN_AFTER_MS) await forgetTransaction(agent.store, txHash);
-      return isHere ? { state: 'gone', isOver: 'replaced' } : { state: 'overtaken', newestRoot: newest.latestRoot, error: staleError(
+      return isHere ? { state: 'gone', left: 'replaced' } : { state: 'overtaken', newestRoot: newest.latestRoot, error: staleError(
         `Version ${request.assertionVersion} of ${request.kaUal} is confirmed with transaction ${txHash}, but the chain already `
           + `has version ${newest.rootCount}, which this node does not hold yet. Nothing was sent. Once the node has that version, `
           + (request.name === undefined ? 'send your content as the next one.' : 'finalize, share and publish your content as the next one.')) };

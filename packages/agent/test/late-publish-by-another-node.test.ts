@@ -7,6 +7,8 @@ import { createRpcTimeoutError } from '@origintrail-official/dkg-chain';
 import {
   ASSERTION_PUBLISH_RECEIPT_PREDICATES, contextGraphAssertionUri, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, MemoryLayer,
 } from '@origintrail-official/dkg-core';
+import { assertionLifecycleWriteLockKey } from '@origintrail-official/dkg-publisher';
+import { GraphManager, PrivateContentStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { readRecords } from '../src/internal/unconfirmed-publish-records.js';
@@ -18,7 +20,7 @@ import { MINUTE, RECORDS, contextGraphId, latePublishFixture, name, replacedBy, 
 describe('a version that another node publishes while this node waits for its own transaction', () => {
   const late = latePublishFixture();
   const {
-    later, records, META, ownSettings, sealAndShare, reopen, edit, reconcile, expectNextPublishIsUpdate, sharedAsset, startNode, timedOutPublish, expectRecorded,
+    later, records, META, ownSettings, seal, sealAndShare, reopen, edit, reconcile, expectNextPublishIsUpdate, sharedAsset, startNode, timedOutPublish, expectRecorded,
   } = late;
   let { store, chain } = late;
   beforeEach(() => { ({ store, chain } = late); });
@@ -387,6 +389,65 @@ describe('a version that another node publishes while this node waits for its ow
     await reconcile(node, sealed);
     expect(await node.history()).toMatchObject({ state: 'published' });
     expect(await records()).toHaveLength(1);
+  });
+
+  describe('while its own transaction is open and a draft with another private part is there', () => {
+    async function draftBeside() {
+      const { sealed, ...node } = await timedOutPublish();
+      later(16 * MINUTE); // New content no longer waits for the transaction.
+      await reopen(node);
+      await node.agent.assertion.write(contextGraphId, name, { public: { '@id': 'urn:asset', 'urn:label': 'second' },
+        private: { '@id': 'urn:asset', 'urn:secret': 'edited' } } as never);
+      const isMined = () => chain.confirm(sealed);
+      isMined();
+      chain.answers.set(txHash, { status: 'pending-mempool' });
+      const secrets = new PrivateContentStore(store, new GraphManager(store));
+      const secretsOf = async (version: number) => (await secrets.getKnowledgeAssetPrivateTriples(
+        contextGraphId, createGraphKnowledgeAssetScope(sealed.kaUal, version))).map(({ object }) => object);
+      return { ...node, sealed, isMined, secretsOf, root: ethers.hexlify(sealed.merkleRoot).slice(2) };
+    }
+
+    it('is recorded with its private part: a finalize that comes after the look at that waits, and writes the next version', async () => {
+      const { sealed, secretsOf, root, ...node } = await draftBeside();
+      const write = node.agent['publishedNamedKaVmLifecycleWriter'];
+      const [reached, goOn] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+      Object.assign(node.agent, { publishedNamedKaVmLifecycleWriter: async (...input: Parameters<typeof write>) => {
+        reached.resolve();
+        await goOn.promise;
+        return write(...input);
+      } });
+      const recording = reconcile(node, sealed);
+      await reached.promise;
+      const locks = node.agent['writeLocks'];
+      const key = assertionLifecycleWriteLockKey(contextGraphId, name, wallet.address);
+      const held = locks.get(key);
+      expect(held, 'the lock of the asset').toBeDefined();
+      const sealing = seal(node);
+      await vi.waitFor(() => expect(locks.get(key), 'the finalize is in the queue').not.toBe(held));
+      expect(await secretsOf(1)).toEqual(['"hidden"']);
+      expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
+
+      goOn.resolve();
+      await Promise.all([recording, sealing]);
+      expect(await node.history()).toMatchObject({ vmCurrentAssertion: root });
+      expect(await secretsOf(1)).toEqual(['"hidden"']);
+      expect(await secretsOf(2)).toContain('"edited"');
+    });
+
+    it('is not recorded once that is finalized under its number, until its own private part is back', async () => {
+      const { sealed, isMined, secretsOf, root, ...node } = await draftBeside();
+      await seal(node);
+      expect(await secretsOf(1)).toContain('"edited"');
+      await reconcile(node, sealed);
+      expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
+      expect(await records()).toHaveLength(1);
+
+      isMined();
+      await setPrivatePart('hidden');
+      await timerTurn(node.agent);
+      expect(await node.history()).toMatchObject({ vmCurrentAssertion: root });
+      expect(await records()).toEqual([]);
+    });
   });
 
   it.each(['reverted', 'not-found'] as const)('is recorded without the private part once its own transaction is no longer open, and without another sync: %s', async (status) => {
