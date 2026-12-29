@@ -22,7 +22,7 @@
  * uses `DROP ALL` (the local RocksDB is owned end-to-end by this daemon),
  * matching the Blazegraph-Docker provisioner's contract.
  */
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import {
   createManagedOxigraphRuntimeStoreConfigV1,
   DEFAULT_SPARQL_HTTP_TIMEOUT_MS,
@@ -31,11 +31,14 @@ import {
   type StoreOperation,
 } from '@origintrail-official/dkg-storage';
 import {
+  FORMER_OXIGRAPH_VERSION,
   OXIGRAPH_VERSION,
   oxigraphBinaryLocations,
+  oxigraphFileName,
   resolveOxigraphBinary,
   type OxigraphBinaryIo,
 } from './oxigraph-binary.js';
+import { readOxigraphOwnerRecord } from './oxigraph-owner-record.js';
 import { createOxigraphStoreOwnership } from './oxigraph-store-ownership.js';
 import {
   startOxigraphServer,
@@ -115,6 +118,28 @@ function resolveManagedOxigraphStartupCacheDir(
   return config.store?.backend === MANAGED_OXIGRAPH_BACKEND
     ? resolveManagedOxigraphCacheDir(config.store.options, dataDir)
     : null;
+}
+
+function resolveManagedOxigraphLocation(
+  options: Record<string, unknown> | undefined,
+  dataDir: string,
+): string {
+  return typeof options?.location === 'string' && options.location.trim()
+    ? options.location
+    : join(dataDir, 'oxigraph-data');
+}
+
+/**
+ * Whether the former release may open this store: it was the last one that
+ * did, by the store's owner record, which names the binary of the last launch.
+ * Without a record (none is written on Windows) the answer is yes, and the
+ * resolver goes by its cache alone. With one that cannot be read it is no.
+ */
+async function mayOpenWithFormerRelease(location: string, platform?: NodeJS.Platform): Promise<boolean> {
+  const last = await readOxigraphOwnerRecord(location);
+  if (last.kind === 'absent') return true;
+  return last.kind === 'v1'
+    && basename(last.record.binaryPath) === oxigraphFileName(FORMER_OXIGRAPH_VERSION, platform);
 }
 
 interface ManagedOxigraphTimeoutCapabilities {
@@ -313,10 +338,7 @@ export function planManagedOxigraph(
     highMiB: options.memoryHighMiB,
     maxMiB: options.memoryMaxMiB,
   });
-  const location =
-    typeof options.location === 'string' && options.location.trim()
-      ? options.location
-      : join(dataDir, 'oxigraph-data');
+  const location = resolveManagedOxigraphLocation(options, dataDir);
   // Honour an operator `cacheDir` override (preserved by the wizard/flag flow)
   // the same way `location` is; fall back to the default binary cache dir.
   const cacheDir = resolveManagedOxigraphCacheDir(options, dataDir);
@@ -396,8 +418,9 @@ export interface StartManagedOxigraphOptions {
  * Start the managed server if configured. Returns null when the node uses
  * a different backend (so callers can `const m = await start(...); if (m)
  * { config.store = m.storeConfig; ... }`). Throws if the binary can't be
- * fetched/verified or the server never becomes ready — boot should treat
- * that as fatal (a misconfigured store is not safe to run half-up).
+ * fetched/verified and the release pinned before can't stand in for it, or if
+ * the server never becomes ready — boot should treat that as fatal (a
+ * misconfigured store is not safe to run half-up).
  *
  * A start never adopts or reuses a server that is already running: it stops
  * an earlier one the orphan reclaim recognises, fails while the store's LOCK
@@ -423,6 +446,9 @@ export async function startManagedOxigraph(
     arch: opts.arch,
     log,
     io: opts.binaryIo,
+    mayRunFormerRelease: () => mayOpenWithFormerRelease(
+      resolveManagedOxigraphLocation(opts.config.store?.options, opts.dataDir), opts.platform,
+    ),
   });
   // PATH fallbacks are operator-installed and may not match the bundled
   // release. Resolve timeout capabilities only after the executable itself
