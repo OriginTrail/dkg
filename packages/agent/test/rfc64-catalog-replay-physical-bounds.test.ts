@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createCatalogReplayTransportV1 } from '../src/rfc64/catalog-replay-transport-v1.js';
 import { describe, expect, it, vi } from 'vitest';
 import { Rfc64CatalogReplayRecoveryRuntimeV1 } from '../src/rfc64/catalog-replay-recovery-runtime-v1.js';
@@ -205,6 +206,18 @@ describe('physical catalog replay capacity', () => {
     const next = vi.fn(async () => {}); const following = lane.run('a', undefined, next);
     await Promise.resolve(); expect(next).not.toHaveBeenCalled(); expect(skipped).not.toHaveBeenCalled();
     held.resolve(); await first; await following; expect(next).toHaveBeenCalledOnce();
+  });
+
+  it('runs a waiting operation with the settings of its own caller', async () => {
+    const lane = new CatalogReplayPeerLaneV1();
+    const caller = new AsyncLocalStorage<string>();
+    const held = deferred();
+    const running = ['a', 'b'].map(peer => caller.run(`caller of ${peer}`, () =>
+      lane.run(peer, undefined, async () => { await held.promise; return caller.getStore(); })));
+    // Both places are taken, so the end of another operation starts this one.
+    const waiting = caller.run('caller of c', () => lane.run('c', undefined, async () => caller.getStore()));
+    held.resolve();
+    expect(await Promise.all([...running, waiting])).toEqual(['caller of a', 'caller of b', 'caller of c']);
   });
 });
 
