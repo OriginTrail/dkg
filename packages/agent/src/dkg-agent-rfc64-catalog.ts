@@ -4,6 +4,7 @@ export type { Rfc64CatalogSelectionV1, Rfc64CatalogConnectionReplayStatusV1, Rfc
 import { selectCatalogReplayGraphsV1, resolveCatalogReplayRolesV1, type CatalogReplayRolesV1 } from './rfc64/catalog-replay-selection-v1.js';
 import { forgetRefusingPeer, forgetReplayRefusals, noteReplayAnswer } from './internal/refused-replay-peers.js';
 import { scheduleAcceptedCatalogRecovery } from './internal/accepted-catalog-recovery.js';
+import { duringAuthorityLook, endRepeatedLooks, isAuthorityLookRunning, lookAgainWhileListsDiffer } from './internal/authority-looks.js';
 import { beginMemberListWatch, forgetMemberList, memberListFacts, watchMemberLists } from './internal/member-list-watch.js';
 import { createCatalogReplayTransportV1, type CatalogReplayTransportV1 } from './rfc64/catalog-replay-transport-v1.js';
 import { Rfc64CatalogReplayRunReporterV1 } from './rfc64/catalog-replay-run-reporter-v1.js';
@@ -2083,7 +2084,14 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     const transition = registry.setResponsibility(contextGraphId, reason);
     if (!transition.next.active) forgetReplayRefusals(this, contextGraphId);
     if (!this.subscribedContextGraphs.has(contextGraphId)) forgetMemberList(this, contextGraphId);
-    else if (transition.next.responsibilityReason === 'private-membership') beginMemberListWatch(this, contextGraphId);
+    else if (transition.next.responsibilityReason === 'private-membership') {
+      const unwatchedBefore = transition.previous.responsibilityReason !== 'private-membership';
+      beginMemberListWatch(this, contextGraphId, unwatchedBefore, !this.isRfc64CatalogAuthorityUnsettledV1(contextGraphId));
+      // The index and the contract still named different members when this node stopped following the graph.
+      if (unwatchedBefore && endRepeatedLooks(this, contextGraphId)) {
+        this.rfc64PublicCatalogOwnerV1.requestAuthorityRefresh(contextGraphId);
+      }
+    }
     publishSelection?.(transition);
     // Authority acceptance has its own wake; responsibility only wakes on activation.
     if (transition.changed && transition.next.active && transition.next.mode !== 'legacy') {
@@ -2765,25 +2773,33 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     signal?: AbortSignal,
     authorityRequest: Rfc64CatalogAuthorityRefreshRequestV1 = Object.freeze({ kind: 'auto' }),
   ): Promise<Rfc64ReleaseNativeAuthoritySnapshotV1 | null> {
-    for (let retry = 0; ; retry += 1) {
-      const outcome = await this.composeRfc64CatalogAccessAuthorityV1(contextGraphId, signal, authorityRequest);
-      if (!(outcome instanceof Rfc64AuthorityFactsMovedV1)) return outcome;
-      const retryDelayMs = RFC64_AUTHORITY_FACTS_MOVED_RETRY_DELAYS_MS_V1[retry];
-      if (retryDelayMs === undefined) {
-        this.log.warn(
-          createOperationContext('system'),
-          `RFC-64 authority refresh for "${contextGraphId}" was discarded ${retry + 1} times because local authority facts kept changing; the next refresh pass retries it`,
-        );
-        return null;
+    return duringAuthorityLook(this, contextGraphId, async () => {
+      for (let retry = 0; ; retry += 1) {
+        const outcome = await this.composeRfc64CatalogAccessAuthorityV1(contextGraphId, signal, authorityRequest);
+        if (!(outcome instanceof Rfc64AuthorityFactsMovedV1)) return outcome;
+        const retryDelayMs = RFC64_AUTHORITY_FACTS_MOVED_RETRY_DELAYS_MS_V1[retry];
+        if (retryDelayMs === undefined) {
+          this.log.warn(
+            createOperationContext('system'),
+            `RFC-64 authority refresh for "${contextGraphId}" was discarded ${retry + 1} times because local authority facts kept changing; the next refresh pass retries it`,
+          );
+          return null;
+        }
+        await waitForRfc64AuthorityFactsMovedRetryV1(retryDelayMs, signal);
+        // A composition that started during the wait owns the outcome now.
+        if (!isCurrentRfc64CatalogAuthorityRevisionV1(
+          this,
+          contextGraphId,
+          outcome.authorityRevision,
+        )) return null;
       }
-      await waitForRfc64AuthorityFactsMovedRetryV1(retryDelayMs, signal);
-      // A composition that started during the wait owns the outcome now.
-      if (!isCurrentRfc64CatalogAuthorityRevisionV1(
-        this,
-        contextGraphId,
-        outcome.authorityRevision,
-      )) return null;
-    }
+    });
+  }
+
+  /** Whether the graph has no accepted authority, and nobody is looking at it. */
+  isRfc64CatalogAuthorityUnsettledV1(this: DKGAgent, contextGraphId: string): boolean {
+    return rfc64CatalogAuthorityProgressV1.get(this)?.get(contextGraphId)?.state !== 'accepted'
+      && !isAuthorityLookRunning(this, contextGraphId);
   }
 
   /** One composition; see {@link reconcileRfc64CatalogAccessAuthorityV1}. */
@@ -3009,6 +3025,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       // refuse to accept a composed snapshot if owner, policy, revocation, or
       // membership facts changed in the meantime.
       let metadataAuthorityRevision: string | null = null;
+      let memberListsDiffer = false;
       if (registeredAuthorityRead !== null) {
         const { expectedNameHash, snapshot } = registeredAuthorityRead;
         if (signal?.aborted) throw signal.reason;
@@ -3046,6 +3063,9 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
             (await this.getCgMeta(contextGraphId)).revokedAgents
               .map((address) => address.toLowerCase()),
           );
+          const indexed = new Set<string>(snapshot.participantAgents.filter((address) => !revokedAgents.has(address)));
+          const current = localRoster.filter((address) => !revokedAgents.has(address));
+          memberListsDiffer = current.length !== indexed.size || current.some((address) => !indexed.has(address));
           const localRosterVersion = await this.readRfc64PrivateRosterVersionV1(contextGraphId);
           authoritativeSnapshot = Object.freeze({
             ...snapshot,
@@ -3287,6 +3307,18 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
         reason: null,
         updatedAtMs: Date.now(),
       });
+      lookAgainWhileListsDiffer(this, contextGraphId, memberListsDiffer,
+        () => this.rfc64PublicCatalogOwnerV1.requestAuthorityRefresh(contextGraphId));
+      // When an agent of this node has left the list or none is on it, decide anew whether to follow the graph. Once for
+      // each new list: a decision to go on following ends in another look at the same list.
+      const [before, members] = [previousAuthority, acceptedAuthority].map((snapshot) => (
+        snapshot?.roster?.members.map(({ agentAddress }) => agentAddress) ?? []));
+      if (authority.source === 'finalized-chain' && acceptedAuthority.roster !== null
+        && (previousAuthority === null || authorityGenerationChanged)
+        && (!this.hasLocalAgentInGate(members) || this.hasLocalAgentInGate(before.filter((address) => !members.includes(address))))
+        && this.readRfc64CatalogResponsibilityV1(contextGraphId).responsibilityReason === 'private-membership') {
+        this.scheduleRfc64CatalogResponsibilityReconciliationV1(contextGraphId);
+      }
       // Restart can restore all applied heads without a receiver completion.
       // Fresh accepted authority must also wake the live readiness verifier.
       if (approvedPrivateReplicaAuthority !== null) {
@@ -3792,10 +3824,10 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     this.contextGraphMetaProjection.onFactsWritten = watchMemberLists(this, {
       watches: (contextGraphId) => {
         const row = this.subscribedContextGraphs.get(contextGraphId);
-        return row !== undefined && row.onChainId === undefined && (this.localApprovedAgentByCG.has(contextGraphId)
-          || rfc64CatalogResponsibilityRegistryForV1(this, this.config.rfc64CatalogExecutionPlan)
-            .read(contextGraphId).responsibilityReason === 'private-membership'
-          || this.readAcceptedRfc64CatalogAccessPolicyV1(contextGraphId) === 'private');
+        return row !== undefined && (rfc64CatalogResponsibilityRegistryForV1(this, this.config.rfc64CatalogExecutionPlan)
+          .read(contextGraphId).responsibilityReason === 'private-membership'
+          || (row.onChainId === undefined && (this.localApprovedAgentByCG.has(contextGraphId)
+            || this.readAcceptedRfc64CatalogAccessPolicyV1(contextGraphId) === 'private')));
       },
       schedule: (workKey, work) => { this.rfc64BackgroundWorkDispatcherV1.scheduleKeyed(workKey, work); },
       readFacts: async (contextGraphId, signal) => {
@@ -3806,7 +3838,12 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           approvedAgent && await this.readRequesterJoinRequestState(contextGraphId, approvedAgent, { signal }),
         );
       },
-      refresh: (contextGraphId) => { this.scheduleRfc64CatalogResponsibilityReconciliationV1(contextGraphId); },
+      refresh: (contextGraphId) => {
+        // For a graph on chain the refresh loop goes by the chain's index, which shows no change here.
+        if (this.subscribedContextGraphs.get(contextGraphId)?.onChainId !== undefined) {
+          this.rfc64PublicCatalogOwnerV1.requestAuthorityRefresh(contextGraphId);
+        } else this.scheduleRfc64CatalogResponsibilityReconciliationV1(contextGraphId);
+      },
     });
   }
 
