@@ -177,9 +177,12 @@ async function readClaims(store: TripleStore, contextGraphId: string, ual: strin
 const addressesOf = (authors: Iterable<string | undefined>) => new Set([...authors].flatMap(author => author ? [author.toLowerCase()] : []));
 const rootOf = (literal?: string) => bareRoot(stripLifecycleLiteral(literal));
 
-/** Whether a record is done with the version: it names the root, and then takes the asset off the shared ones. Its writer does that last. */
+/**
+ * Whether a record is done with the version: it names this root and no other, and then takes the asset off the shared
+ * ones. Its writer does that last. A record that names several says nothing to its readers, so it is written again.
+ */
 const isRecorded = ({ states, published }: { states: ReadonlySet<string | undefined>; published: ReadonlySet<string | undefined> }, root?: string) =>
-  root !== undefined && published.has(root) && !states.has('promoted');
+  root !== undefined && published.size === 1 && published.has(root) && !states.has('promoted');
 
 /** Those of `quads`, all in metadata graphs, that the store does not have. */
 async function missingRows(store: TripleStore, quads: readonly Quad[], options: QueryOptions): Promise<ReadonlySet<Quad>> {

@@ -12,7 +12,7 @@ import {
   createGraphKnowledgeAssetScope, createOperationContext, generateEd25519Keypair, knowledgeAssetLayerGraphUri,
 } from '@origintrail-official/dkg-core';
 import {
-  DKGPublisher, VM_CURRENT_ASSERTION_PRED, assertionLifecycleWriteLockKey, tryWithKeyedLocks, withKeyedLocks,
+  DKGPublisher, VM_CURRENT_ASSERTION_PRED, assertionLifecycleWriteLockKey, tryWithKeyedLocks, withKeyedLocks, type PublishResult,
 } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
@@ -938,39 +938,59 @@ describe('an own asset that another node publishes', () => {
       expect(await node.history()).toMatchObject({ state: 'published' });
     });
 
+    /** What each kind of publish needs for real here, up to its send. Returns what starts it. */
+    const publishes: [string, (node: Node, send: (merkleRoot: Uint8Array) => Promise<PublishResult>) => Promise<() => Promise<unknown>>][] = [
+      ['a publish', async (node, send) => {
+        node.agent.publishFromSharedMemory = async (...[, , options]: Parameters<DKGAgent['publishFromSharedMemory']>) => (
+          send(options!.precomputedAttestation!.expectedMerkleRoot!));
+        return () => node.agent.publishFromFinalizedAssertion(CG, NAME);
+      }],
+      ['a queued publish', async (node, send) => {
+        Object.assign(node.agent, {
+          contextGraphBindingState: { isWithheld: () => false }, getContextGraphOnChainId: async () => '42',
+          _resolveInlineEncryption: async () => ({}), createV10ACKProvider: () => undefined,
+          gossipSession: { requireManager: () => ({ publish: async () => {} }) },
+        });
+        vi.spyOn(node.publisher, 'publish').mockImplementation(async options => send(options.precomputedAttestation!.expectedMerkleRoot!));
+        const request = await node.agent.resolveFinalizedAssertionVmPublishIntent(CG, NAME);
+        return () => node.agent.publishQueuedKnowledgeAssetVmPublish(request, { quads: [REPORT('first')] });
+      }],
+    ];
+
     // That publish did not send this version, which was here before it began. Its result comes with the lock, so after this.
-    it.each([running[0]!, running[2]!].flatMap(([kind, run]) => [[kind, 'succeeds', run], [kind, 'fails', run]] as const))(
-      'is recorded before the result of %s of this node that begins after the last look for one, also when that %s', async (_kind, result, run) => {
+    it.each(publishes.flatMap(([kind, prepare]) => [[kind, 'succeeds', prepare], [kind, 'fails', prepare]] as const))(
+      'is recorded before the result of %s of this node that begins after the last look for one, also when that %s', async (_kind, result, prepare) => {
       const { node, first } = await shared();
-      await node.reopen('swm');
       const one = await node.publishElsewhere(first, 1, 'elsewhere');
-      const second: Seal = { ...first, assertionVersion: '2', merkleRoot: new Uint8Array(32).fill(7) };
       const query = node.store.query.bind(node.store);
       const reads = node.chainReads();
       const { writeLocks, publishedNamedKaVmLifecycleWriter: write } = node.agent;
       const order: string[] = [];
       node.agent.publishedNamedKaVmLifecycleWriter = async (input: Parameters<typeof write>[0]) => {
-        await new Promise(resolve => { setImmediate(resolve); }); // Whoever could have the lock by now has it.
         await write(input);
-        order.push(`written: ${input.merkleRoot}`);
+        order.push(`written: ${input.merkleRoot.replace(/^0x/, '')}`);
       };
+      const start = await prepare(node, async merkleRoot => {
+        order.push('sent');
+        if (result === 'fails') throw new Error('no node takes the transaction');
+        return {
+          kaId: first.reservedKaId, ual: first.kaUal, merkleRoot, kaManifest: [], status: 'confirmed',
+          onChainResult: { txHash: `0x${'ab'.repeat(32)}`, blockNumber: 501, batchId: first.reservedKaId, publisherAddress: AUTHOR } as never,
+        };
+      });
       let publish: Promise<unknown> | undefined;
+      let hasBegun = false;
       vi.spyOn(node.store, 'query').mockImplementation(async (text, ...options) => {
-        if (!publish && reads.mock.calls.length > 0 && options[0]?.source === 'agent.ownAssetRecords.byUal') {
+        if (!hasBegun && reads.mock.calls.length > 0 && options[0]?.source === 'agent.ownAssetRecords.byUal') {
+          hasBegun = true;
           const gate = writeLocks.get(key);
-          publish = run(node, first, async () => {
-            if (result === 'fails') throw new Error('no node takes the transaction');
-            await withKeyedLocks(writeLocks, [key], async () => {
-              order.push('the publish has the lock');
-              await node.agent._stampQueuedKnowledgeAssetVmPublishedLifecycle(
-                { contextGraphId: CG, name: NAME, agentAddress: AUTHOR, sealMerkleRoot: ethers.hexlify(second.merkleRoot) } as never,
-                second.kaUal, { packedKaId: second.reservedKaId, priorAssertion: root(one) });
-            });
-          }).catch((error: unknown) => error);
-          // The lock is taken, and the publish is in line for it before this goes on.
-          expect(gate).toBeDefined();
-          if (result === 'succeeds') await vi.waitFor(() => expect(writeLocks.get(key)).not.toBe(gate));
-          expect(order).toEqual([]);
+          expect(gate, 'the lock is taken').toBeDefined();
+          publish = start().catch((error: unknown) => error);
+          // It goes on until it is in line for the lock, or has written its result without it.
+          await vi.waitFor(() => {
+            expect(order).toContain('sent');
+            if (result === 'succeeds') expect(writeLocks.get(key) !== gate || order.length > 1).toBe(true);
+          });
         }
         return query(text, ...options);
       });
@@ -979,13 +999,30 @@ describe('an own asset that another node publishes', () => {
       const ended = await publish;
       await node.agent.workLifetime.drain();
 
-      if (result === 'fails') expect(ended).toMatchObject({ message: 'no node takes the transaction' });
-      const recorded = `written: ${ethers.hexlify(one.merkleRoot)}`;
-      expect(order).toEqual(result === 'fails' ? [recorded]
-        : [recorded, 'the publish has the lock', `written: ${ethers.hexlify(second.merkleRoot)}`]);
-      expect(await node.history()).toMatchObject({ vmCurrentAssertion: root(result === 'fails' ? one : second) });
+      expect(ended).toMatchObject(result === 'fails' ? { message: 'no node takes the transaction' } : { status: 'confirmed' });
+      expect(order).toEqual(['sent', `written: ${root(one)}`, ...(result === 'fails' ? [] : [`written: ${root(first)}`])]);
+      expect(await node.history()).toMatchObject({ vmCurrentAssertion: root(result === 'fails' ? one : first) });
       expect(node.warnings).toEqual([]);
     });
+  });
+
+  it.each([
+    ['is confirmed again', (node: Node, version: Seal) => node.syncHeld(version)],
+    ['comes with a page of a member', (node: Node, version: Seal) => node.syncPage(node.servedBy(version))],
+  ] as const)('is the only version that the record names once it %s, also when that named another one beside it', async (_when, sync) => {
+    const { node, first } = await shared();
+    await node.syncNew(first, 'first');
+    const record = await node.record();
+    const other = 'ee'.repeat(32);
+    await node.store.insert([{ graph: META, subject: node.lifecycle, predicate: `${DKG}vmCurrentAssertion`, object: `"${other}"` }]);
+    const named = async () => (await node.record()).filter(row => row.startsWith('vmCurrentAssertion '));
+    expect(await named()).toHaveLength(2);
+
+    await sync(node, first);
+
+    expect(await named()).toEqual([`vmCurrentAssertion "${root(first)}"`]);
+    expect(await node.record()).toEqual(record);
+    expect(node.warnings).toEqual([]);
   });
 
   it('is recorded with the next sync when the store fails', async () => {
