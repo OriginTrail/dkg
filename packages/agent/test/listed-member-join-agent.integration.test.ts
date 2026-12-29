@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { generateKeyPair } from '@libp2p/crypto/keys';
 import { peerIdFromPrivateKey } from '@libp2p/peer-id';
 import { ethers } from 'ethers';
+import type { TripleStore } from '@origintrail-official/dkg-storage';
 import type { DKGAgent } from '../src/index.js';
 import { curatorPeerCandidates } from '../src/curator-peer-candidates.js';
 import { JOIN_DELEGATION_VALIDITY_MS } from '../src/dkg-agent-constants.js';
@@ -194,7 +195,9 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(await storedJoinState(agent, graph, address)).toBeNull();
   }, 60_000);
 
-  it('keeps no request of an earlier version by the hash with capitals once it is stored again', async () => {
+  it.each([
+    'cleared by the hash in small letters', 'approved by the same hash and cleared', 'replaced by the hash in small letters and cleared',
+  ])('keeps no request of an earlier version by the hash with capitals once it is %s', async (how) => {
     const chain = sharedChain();
     const saved = savedRows();
     let member = await startNode('Member', chain, saved);
@@ -202,8 +205,12 @@ describe('the agent\'s side of a listed member\'s join', () => {
     const [capitals, hash] = [`0x${'AB'.repeat(32)}`, `0x${'ab'.repeat(32)}`];
     const generation = `0x${'a'.repeat(64)}`;
     await storeAsEarlierVersion(member.agent, capitals, address, 'pending', generation);
-    expect(await member.agent.decideRequesterJoinRequest(capitals, address, generation, 'approved', 'curator')).toMatchObject({ kind: 'approved' });
-    expect(await storedJoinState(member.agent, hash, address)).toMatchObject({ status: 'approved' });
+    if (how.startsWith('approved')) {
+      expect(await member.agent.decideRequesterJoinRequest(capitals, address, generation, 'approved', 'curator')).toMatchObject({ kind: 'approved' });
+      expect(await storedJoinState(member.agent, hash, address)).toMatchObject({ status: 'approved' });
+    } else if (how.startsWith('replaced')) {
+      await member.agent.setRequesterJoinRequestPending(hash, address, `0x${'b'.repeat(64)}`, 'curator');
+    }
     await member.agent.clearRequesterJoinRequestState(hash, address);
     member = await restartNode(member, chain, saved);
     expect(await joinState(member.agent, capitals, address)).toBeNull();
@@ -224,6 +231,24 @@ describe('the agent\'s side of a listed member\'s join', () => {
       return { ...found, bindings: found.bindings?.toReversed() };
     });
     expect(await storedJoinState(agent, capitals, address)).toMatchObject({ requestGeneration });
+  }, 60_000);
+
+  it.each([1, 2])('still goes by the newer one when clearing both fails at write %i', async (failing) => {
+    const { agent, address } = await startNode('Member', sharedChain());
+    const [capitals, hash] = [`0x${'AB'.repeat(32)}`, `0x${'ab'.repeat(32)}`];
+    const requestGeneration = `0x${'b'.repeat(64)}`;
+    await agent.setRequesterJoinRequestPending(hash, address, requestGeneration, 'curator');
+    await storeAsEarlierVersion(agent, capitals, address, 'pending', `0x${'a'.repeat(64)}`);
+    const store = Reflect.get(agent, 'store') as Required<Pick<TripleStore, 'deleteByPatternWithoutCount'>>;
+    const remove = store.deleteByPatternWithoutCount.bind(store);
+    let writes = 0;
+    const removals = vi.spyOn(store, 'deleteByPatternWithoutCount').mockImplementation(async (...args) => {
+      if (args[0].graph === REQUESTER_JOIN_STATE_GRAPH && ++writes === failing) throw new Error('the disk is full');
+      return remove(...args);
+    });
+    await expect(agent.clearRequesterJoinRequestState(hash, address)).rejects.toThrow('the disk is full');
+    removals.mockRestore();
+    for (const id of [hash, capitals]) expect(await storedJoinState(agent, id, address)).toMatchObject({ requestGeneration });
   }, 60_000);
 
   it('has one request of an agent for a graph, however the hash of its name is written', async () => {

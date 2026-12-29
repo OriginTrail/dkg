@@ -135,11 +135,16 @@ export function requesterJoinStateSubject(contextGraphId: string, agentAddress: 
   return joinStateSubject(requesterJoinStateKey(contextGraphId, agentAddress));
 }
 
-/** That one first, and then where an earlier version has it for a hash with capitals. Only the same spelling finds that. */
+/**
+ * That one first, and then where an earlier version can have it for a hash: under the hash with capitals, and under
+ * `contextGraphId` as it is given. One that was typed with only some capitals is found by the same spelling alone.
+ */
 export function requesterJoinStateSubjects(contextGraphId: string, agentAddress: string): [string, ...string[]] {
   const subject = requesterJoinStateSubject(contextGraphId, agentAddress);
-  const asGiven = joinStateSubject(joinStateKeyAsGiven(contextGraphId, agentAddress));
-  return asGiven === subject ? [subject] : [subject, asGiven];
+  if (!NAME_HASH_RE.test(contextGraphId)) return [subject];
+  const ofEarlierVersions = [`0x${contextGraphId.slice(2).toUpperCase()}`, contextGraphId]
+    .map((spelling) => joinStateSubject(joinStateKeyAsGiven(spelling, agentAddress)));
+  return [subject, ...new Set(ofEarlierVersions.filter((other) => other !== subject))];
 }
 
 /**

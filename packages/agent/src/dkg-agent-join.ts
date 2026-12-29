@@ -1202,7 +1202,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     const key = requesterJoinStateKey(contextGraphId, agentAddress);
     const cache = this.requesterJoinStateCache();
     const previous = cache.get(key);
-    const [subject, ofEarlierVersion] = requesterJoinStateSubjects(contextGraphId, agentAddress);
+    const [subject, ...ofEarlierVersions] = requesterJoinStateSubjects(contextGraphId, agentAddress);
     const curatorPeerId = state.curatorPeerId?.trim();
     if (state.curatorPeerId !== undefined && !curatorPeerId) {
       throw new Error('Invalid requester join-state curator peer id');
@@ -1253,7 +1253,7 @@ export class JoinRequestMethods extends DKGAgentBase {
           throw error;
         }
       }
-      if (ofEarlierVersion !== undefined) await deleteByPatternWithoutCount(this.store, { graph: REQUESTER_JOIN_STATE_GRAPH, subject: ofEarlierVersion });
+      for (const old of ofEarlierVersions) await deleteByPatternWithoutCount(this.store, { graph: REQUESTER_JOIN_STATE_GRAPH, subject: old });
       await this.store.flush?.();
       cache.set(key, state);
     } catch (error) {
@@ -1284,7 +1284,8 @@ export class JoinRequestMethods extends DKGAgentBase {
     const key = requesterJoinStateKey(contextGraphId, agentAddress);
     const cache = this.requesterJoinStateCache();
     try {
-      for (const subject of requesterJoinStateSubjects(contextGraphId, agentAddress)) {
+      // The one that counts goes last: were it gone alone, an older one behind it would count again.
+      for (const subject of requesterJoinStateSubjects(contextGraphId, agentAddress).reverse()) {
         await deleteByPatternWithoutCount(this.store, { graph: REQUESTER_JOIN_STATE_GRAPH, subject });
       }
       await this.store.flush?.();

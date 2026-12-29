@@ -27,6 +27,16 @@ const STRANGER = '0x00000000000000000000000000000000000000a2';
 /** A peer that isn't there. */
 const NOBODY = '12D3KooWQz2bQbQueABKRSjV9koF8VYsXk5TdCsUmPf5zAEZg3q6';
 
+type TestNode = Awaited<ReturnType<typeof startNode>>;
+const storeFileOf = (node: TestNode) => join(node.dataDir, 'store.nq');
+const storeOnDisk = (node: TestNode) => readFile(storeFileOf(node));
+/** The node ends without a last save, and starts again with `onDisk`: a stop would save what is still in memory. */
+const crash = async (node: TestNode, onDisk: Buffer, chain: ReturnType<typeof sharedChain>, saved: ReturnType<typeof savedRows>) => {
+  await node.agent.stop();
+  await writeFile(storeFileOf(node), onDisk);
+  return startNode('Member', chain, { wallet: node.wallet, dataDir: node.dataDir, ...saved });
+};
+
 describe('an unsubscribe of a graph that a user asked to join', () => {
   it.each([
     ['a stranger', 'hash', 'which the node has resolved', { leaves: false }],
@@ -194,13 +204,14 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
     inserts.mockRestore();
 
     expect(await unsubscribe()).toEqual({ status: 200, body: { unsubscribed: hash, subscribed: false, coreHosted: false } });
+    const onDisk = await storeOnDisk(member);
     expect(isSubscribed()).toBe(true);
     await queuedWrites(member.agent);
     expect(saved.subscriptions.get(contextGraphId), 'what the next start goes by').toEqual(stored);
 
     const hasLeft = async () => (await member.agent.readGraphWish(contextGraphId)).hasLeft({});
     expect(await hasLeft()).toBe(true);
-    member = await restartNode(member, chain, saved);
+    member = await crash(member, onDisk, chain, saved);
     expect(await hasLeft(), 'only the store tells that now').toBe(true);
     expect(saved.subscriptions.get(contextGraphId)).toEqual(stored);
   }, 60_000);
@@ -221,7 +232,7 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
       expect(await startAutomatic(member.agent, capitals, member.address, generation, curatorPeer)).toMatchObject({ kind: 'started' });
       expect(await joinState(member.agent, capitals, member.address)).toMatchObject({ status: 'pending', origin: 'manual-retry' });
     } else {
-      // Only the same spelling finds that one.
+      // It is kept under the hash as it was typed.
       await storeAsEarlierVersion(member.agent, capitals, member.address, 'pending', generation, curatorPeer, 'manual-retry');
     }
     const { agentAddress: caller } = await member.agent.registerAgent('stranger', { framework: 'test' });
@@ -264,7 +275,7 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
     expect(await unsubscribe()).toMatchObject(notStored);
     expect(member.agent.subscribedContextGraphs.get(contextGraphId)?.subscribed).not.toBe(true);
     inserts.mockRestore();
-    const file = join(member.dataDir, 'store.nq');
+    const file = storeFileOf(member);
     await mkdir(`${file}.tmp`); // The store writes this file first, and cannot now.
     expect(await unsubscribe()).toMatchObject(notStored);
     await rmdir(`${file}.tmp`);
@@ -289,10 +300,7 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
     expect(steps).toEqual(['saving', 'saved', 'answered 200']);
 
     // The node crashes right then: what is on disk now is all there is.
-    const onDisk = await readFile(file);
-    await member.agent.stop();
-    await writeFile(file, onDisk);
-    member = await startNode('Member', chain, { wallet: member.wallet, dataDir: member.dataDir, ...saved });
+    member = await crash(member, await storeOnDisk(member), chain, saved);
     const { requestGeneration } = (await joinState(member.agent, contextGraphId, member.address))!;
     expect(await member.agent.decideRequesterJoinRequest(contextGraphId, member.address, requestGeneration, 'approved', curatorPeer))
       .toMatchObject({ kind: 'withdrawn' });
