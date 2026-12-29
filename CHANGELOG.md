@@ -63,7 +63,7 @@ All notable changes to the DKG V10 node are documented here. The format is based
 - The clean-up of expired shares keeps each share that a publish still needs, and
   a context graph that fails no longer ends the round for the others.
 
-## [10.2.8] - 2026-12-30
+## [10.2.8] - 2026-12-29
 
 Fixes and improvements after 10.2.7. Nothing changes on chain, so a node
 updates from 10.2.7 by restarting. If you use OpenClaw, restart it after the
