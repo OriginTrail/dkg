@@ -17,9 +17,13 @@ import {
   requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH, type RequesterJoinRequestSummary,
 } from '../src/requester-join-state-record.js';
 import {
-  always, connect, eventually, intentsOf, isApproved, joinMessagesOf, joinState, messengerOf, nextRequestOf, privateGraph, received,
+  always, connect, eventually, intentsOf, isApproved, joinMessagesOf, joinState, messengerOf, privateGraph, received,
   share, sharedChain, shareKeyWith, sleep, startAutomatic, startNode, stopNodesAfterEach, unconditionally,
 } from './_helpers/listed-member-nodes.js';
+import { nextRequestOf } from './_helpers/graph-lock-watch.js';
+
+vi.mock('../src/requester-join-locks.js', async (importOriginal) => (
+  (await import('./_helpers/graph-lock-watch.js')).watchGraphLock(await importOriginal())));
 
 stopNodesAfterEach();
 
@@ -482,20 +486,20 @@ describe('the agent\'s side of a listed member\'s join', () => {
     const remembered = () => intentsOf(agent).get(contextGraphId);
     const byUser = nextRequestOf(agent);
     // Looked at during the approval and checked after it, which takes an error in this read for a busy store.
-    const onRecord: boolean[] = [];
+    const begun: boolean[] = [];
     let asked: ReturnType<typeof agent.forwardJoinRequest> | undefined;
     const read = agent.readRequesterJoinRequestSummaries.bind(agent);
     vi.spyOn(agent, 'readRequesterJoinRequestSummaries').mockImplementationOnce(async (...args) => {
       const before = await read(...args);
       asked = agent.forwardJoinRequest(contextGraphId, byHand, 'second', curator.agent.peerId);
       await byUser.isWaiting;
-      onRecord.push(byUser.isOnRecord());
+      begun.push(byUser.hasBegun());
       return before;
     });
     await agent.rememberApprovedAgent(contextGraphId, address, () => false);
-    expect(onRecord, 'it waits for the approval').toEqual([false]);
+    expect(begun, 'it waits for the approval').toEqual([false]);
     expect(await asked).toMatchObject({ delivered: 1 });
-    expect(byUser.isOnRecord()).toBe(true);
+    expect(byUser.hasBegun()).toBe(true);
     expect(remembered()).toBe(second.toLowerCase());
   }, 60_000);
 
@@ -513,9 +517,9 @@ describe('the agent\'s side of a listed member\'s join', () => {
       expect(await agent.decideRequesterJoinRequest(contextGraphId, address, generation, 'approved', curator.agent.peerId))
         .toMatchObject({ kind: 'approved' });
       const byUser = nextRequestOf(agent);
-      // Whether the user's request was on record when the node fetched the graph.
+      // Whether the user's request had the lock when the node fetched the graph.
       const recovered: boolean[] = [];
-      vi.spyOn(agent, 'recoverPendingJoinApprovalMetadata').mockImplementation(async () => { recovered.push(byUser.isOnRecord()); });
+      vi.spyOn(agent, 'recoverPendingJoinApprovalMetadata').mockImplementation(async () => { recovered.push(byUser.hasBegun()); });
       const byHand = await agent.signJoinRequest(contextGraphId, second);
       const ask = () => agent.forwardJoinRequest(contextGraphId, byHand, 'second', curator.agent.peerId);
       const isNext = vi.fn((requests: readonly RequesterJoinRequestSummary[]) => joinRequestOfUser(requests) === undefined);
@@ -536,7 +540,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
       expect(isNext.mock.calls.map(([requests]) => requests.length)).toEqual([early ? 2 : 1]);
       expect(recovered).toEqual(early ? [] : [false]);
       if (!early) expect(await asked).toMatchObject({ delivered: 1 });
-      expect(byUser.isOnRecord()).toBe(true);
+      expect(byUser.hasBegun()).toBe(true);
       expect(intentsOf(agent).get(contextGraphId)).toBe(second.toLowerCase());
       expect(await joinState(agent, contextGraphId, second)).toMatchObject({ status: 'pending' });
       expect(await joinState(agent, contextGraphId, address)).toMatchObject({ status: 'approved', origin: 'automatic' });

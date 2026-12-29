@@ -6,9 +6,13 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   always, aMinuteLater, answerOf, connect, eventually, intentsOf, isApproved, joinMessagesOf, joinState, logOf,
-  nextRequestOf, privateGraph, proofQuestionsOf, sharedChain, startAutomatic, startNode, stopNodesAfterEach,
+  privateGraph, proofQuestionsOf, sharedChain, startAutomatic, startNode, stopNodesAfterEach,
   subscribeAndLook, unconditionally,
 } from './_helpers/listed-member-nodes.js';
+import { nextRequestOf } from './_helpers/graph-lock-watch.js';
+
+vi.mock('../src/requester-join-locks.js', async (importOriginal) => (
+  (await import('./_helpers/graph-lock-watch.js')).watchGraphLock(await importOriginal())));
 
 stopNodesAfterEach();
 
@@ -80,7 +84,7 @@ describe('the agent the user chose, across a join the node does by itself', () =
         contextGraphId, await agent.signJoinRequest(contextGraphId, second), 'second', curator.agent.peerId,
       );
       await byUser.isWaiting;
-      expect(byUser.isOnRecord(), 'it waits for its turn').toBe(false);
+      expect(byUser.hasBegun(), 'it waits for its turn').toBe(false);
       goOn();
       expect(await automatic).toEqual({ kind: 'sent' });
       expect(await byHand).toMatchObject({ delivered: 1 });

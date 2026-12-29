@@ -2280,8 +2280,10 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       ?? { kind: 'as-given' as const };
     let contextGraphId: string = requestedContextGraphId;
     const caller = { isNodeAdmin: isNodeAdminCaller(), agentAddress: requestAgentAddress };
-    let isRefused = false;
-    let isAdmitted = false;
+    // The agent also keeps that the user has left the graph, which withdraws a pending join, also without a
+    // subscription. A caller that may not do that only stops the subscription, and a refused one does nothing.
+    // Who may follow a public reference to the graph has been admitted to it; anyone else is asked for below.
+    let action: 'leave' | 'stop-only' | 'nothing' | undefined;
     if (onChainLookup.kind === 'as-given') {
       // A name hash this node resolved no longer keys any row: its subscription
       // moved to the verified cleartext id, which is what must be stopped. The
@@ -2297,9 +2299,8 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       if (alias !== null && alias !== requestedContextGraphId) {
         const follow = await admitContextGraphFollow(agent, alias, caller);
         if (follow === 'unavailable') return authorityUnavailableResponse(res);
-        isAdmitted = follow === 'allowed';
-        isRefused = !isAdmitted;
-        if (isAdmitted) contextGraphId = alias;
+        action = follow === 'allowed' ? 'leave' : 'nothing';
+        if (follow === 'allowed') contextGraphId = alias;
       }
     } else {
       const stoppable = onChainLookup.kind === 'held'
@@ -2312,13 +2313,25 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
         });
       }
       contextGraphId = onChainLookup.contextGraphId;
-      isAdmitted = onChainFollowTarget(onChainLookup) !== null;
+      if (onChainFollowTarget(onChainLookup) !== null) action = 'leave';
     }
-    // The agent also keeps that the user has left the graph, which withdraws a pending join, also without a
-    // subscription. A caller that may not do that only stops the subscription. A refused one gets no further at all.
-    if (!isRefused) {
-      if (isAdmitted || await mayLeaveContextGraph(agent, contextGraphId, caller)) agent.unsubscribeFromContextGraph(contextGraphId);
-      else agent.endContextGraphSubscription(contextGraphId);
+    action ??= await mayLeaveContextGraph(agent, contextGraphId, caller) ? 'leave' : 'stop-only';
+    if (action === 'stop-only') agent.endContextGraphSubscription(contextGraphId);
+    if (action === 'leave') {
+      try {
+        await agent.leaveContextGraph(contextGraphId);
+      } catch {
+        // The agent has logged why. The caller has to repeat it, or a restart forgets that the user left. By now an
+        // on-chain id finds no subscription here any more, so the answer says which id to repeat it with.
+        return jsonResponse(res, 503, {
+          error: `The subscription of "${contextGraphId}" has stopped, but the node could not store that you left the graph. `
+            + 'After a restart, a late approval of a join request could subscribe it again. '
+            + `Unsubscribe "${contextGraphId}" again once the store works.`,
+          code: 'CONTEXT_GRAPH_LEAVE_NOT_STORED',
+          retryable: true,
+          contextGraphId,
+        });
+      }
     }
     const sub = agent.getSubscribedContextGraphs()?.get(contextGraphId);
     return jsonResponse(res, 200, {

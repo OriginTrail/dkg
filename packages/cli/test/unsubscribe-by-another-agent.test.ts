@@ -73,4 +73,35 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
     expect(await member.agent.decideRequesterJoinRequest(contextGraphId, member.address, requestGeneration, 'approved', curatorPeer))
       .toMatchObject({ kind: leaves ? 'withdrawn' : 'approved' });
   }, 120_000);
+
+  it('is reported as done only once it is stored, and can be repeated after a write that failed', async () => {
+    const chain = sharedChain();
+    const curator = await startNode('Curator', chain);
+    const saved = savedRows();
+    let member = await startNode('Member', chain, saved);
+    await connect(member.agent, curator.agent);
+    const { contextGraphId, onChainId } = await privateGraph(curator.agent, curator.address, {});
+    const curatorPeer = curator.agent.peerId;
+    await member.agent.forwardJoinRequest(contextGraphId, await member.agent.signJoinRequest(contextGraphId), 'member', curatorPeer);
+    member.agent.subscribeToContextGraph(contextGraphId, { onChainId, syncMode: 'on-demand' });
+    expect(await member.agent.forwardAutomaticJoinRequest(contextGraphId, member.address, curatorPeer, unconditionally)).toEqual({ kind: 'sent' });
+    await queuedWrites(member.agent);
+    const unsubscribe = () => callContextGraphRoute(member.agent, 'unsubscribe', { contextGraphId }, { by: 'the operator' });
+    const store = Reflect.get(member.agent, 'store') as { insert(quads: Array<{ object: string }>): Promise<void> };
+    const insert = store.insert.bind(store);
+    let isFull = true;
+    vi.spyOn(store, 'insert').mockImplementation(async (quads) => {
+      if (isFull && quads.some(({ object }) => object === '"left"')) throw new Error('the disk is full');
+      await insert(quads);
+    });
+    expect(await unsubscribe()).toMatchObject({ status: 503, body: { code: 'CONTEXT_GRAPH_LEAVE_NOT_STORED', retryable: true, contextGraphId } });
+    expect(member.agent.subscribedContextGraphs.get(contextGraphId)?.subscribed).not.toBe(true);
+    isFull = false;
+    expect(await unsubscribe()).toMatchObject({ status: 200, body: { unsubscribed: contextGraphId, subscribed: false } });
+
+    member = await restartNode(member, chain, saved);
+    const { requestGeneration } = (await joinState(member.agent, contextGraphId, member.address))!;
+    expect(await member.agent.decideRequesterJoinRequest(contextGraphId, member.address, requestGeneration, 'approved', curatorPeer))
+      .toMatchObject({ kind: 'withdrawn' });
+  }, 60_000);
 });

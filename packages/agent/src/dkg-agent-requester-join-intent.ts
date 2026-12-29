@@ -87,6 +87,8 @@ export interface GraphWish {
   readonly hasLeft: (request: Pick<RequesterJoinRequestState, 'wantedSince'>) => boolean | undefined;
 }
 
+type UserGraphChange = 'left' | 'subscribed' | 'asked for';
+
 export class RequesterJoinIntentMethods extends DKGAgentBase {
   /** The user subscribes the graph. What the node does by itself goes through `startContextGraphSubscription`. */
   subscribeToContextGraph(this: DKGAgent, contextGraphId: string, options?: ContextGraphSubscribeOptions): ContextGraphSub {
@@ -111,6 +113,16 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
   }
 
   /**
+   * The same for a caller that tells the user it is done: resolves once it is stored that they left. Rejects when
+   * that could not be stored. The subscription has ended by then and the leave counts, but only while this process
+   * runs. Another leave then stores it.
+   */
+  async leaveContextGraph(this: DKGAgent, contextGraphId: string): Promise<void> {
+    this.endContextGraphSubscription(contextGraphId);
+    await this.storeUserGraphChange(contextGraphId, 'left');
+  }
+
+  /**
    * The user has left the graph, or wants it: they subscribed it, or asked to join
    * by hand. It counts at once for an approval that is being applied, and is
    * stored for one that arrives after a restart, which ends an on-demand
@@ -119,7 +131,12 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
    * still be the hash of the graph's name: it is the same record. Resolves once it
    * is stored, or could not be, and never rejects.
    */
-  async noteUserGraphChange(this: DKGAgent, contextGraphId: string, change: 'left' | 'subscribed' | 'asked for'): Promise<void> {
+  async noteUserGraphChange(this: DKGAgent, contextGraphId: string, change: UserGraphChange): Promise<void> {
+    await this.storeUserGraphChange(contextGraphId, change).catch(() => undefined);
+  }
+
+  /** The same, but rejects when it could not be stored. The log says so either way. */
+  private async storeUserGraphChange(this: DKGAgent, contextGraphId: string, change: UserGraphChange): Promise<void> {
     const left = change === 'left';
     const wireId = this.wireIdOfGraph(contextGraphId);
     if (wireId === undefined) return;
@@ -128,10 +145,13 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     await this.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {
       await this.storeGraphLeft(wireId, left);
       await this.saveUserGraphChanges();
-    }).catch((error: unknown) => this.log.warn(
-      createOperationContext('system'),
-      `Could not store that "${contextGraphId}" was ${change}: ${error instanceof Error ? error.message : String(error)}`,
-    ));
+    }).catch((error: unknown) => {
+      this.log.warn(
+        createOperationContext('system'),
+        `Could not store that "${contextGraphId}" was ${change}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      throw error;
+    });
   }
 
   /** The user asks to join the graph by hand. */

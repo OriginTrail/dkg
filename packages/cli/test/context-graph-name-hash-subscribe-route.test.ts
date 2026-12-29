@@ -4,7 +4,7 @@
  * job settled as "Retry once the network is healthier", which no amount of
  * retrying could satisfy.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { handleContextGraphRoutes } from '../src/daemon/routes/context-graph.js';
 import { handleQueryRoutes } from '../src/daemon/routes/query.js';
@@ -76,6 +76,8 @@ interface NameHashAgentOptions {
   subscriptions?: Map<string, { subscribed: boolean; synced: boolean; coreHosted?: boolean }>;
   /** The subscribe-path read authority for a graph (allowed unless a case says otherwise). */
   authority?: (contextGraphId: string) => Promise<AuthorityDecision>;
+  /** How the agent stores that the user left (it does unless a case says otherwise). */
+  storeLeave?: () => Promise<void>;
   /** The caller's own join request on record (none unless a case has one). */
   ownRequest?: (contextGraphId: string, agentAddress: string) => Promise<{ status: string } | null>;
 }
@@ -122,9 +124,10 @@ function nameHashAgent(options: NameHashAgentOptions = {}) {
       return { subscribed: true, synced: false, syncMode: 'always-on' as const };
     },
     // Like the agent: a literal row lookup, a no-op for an id no row is keyed by.
-    unsubscribeFromContextGraph: (contextGraphId: string) => {
+    leaveContextGraph: async (contextGraphId: string) => {
       calls.unsubscribe.push(contextGraphId);
       stopRow(contextGraphId);
+      await options.storeLeave?.();
     },
     // The same without the user leaving the graph.
     endContextGraphSubscription: (contextGraphId: string) => {
@@ -464,6 +467,26 @@ describe('managing a subscription made by name hash', () => {
       expect({ left: agent.calls.unsubscribe, stopped: agent.calls.stop }).toEqual(leaves ? { left: [key], stopped: [] } : { left: [], stopped: [key] });
       expect(agent.calls.authority).toEqual(asks ? [key] : []);
     });
+  });
+
+  it('says which id to repeat it with when it could not be stored that the user left', async () => {
+    const storeLeave = vi.fn<() => Promise<void>>().mockRejectedValueOnce(new Error('the disk is full')).mockResolvedValue();
+    const subscriptions = new Map([[NAME_HASH, { subscribed: true, synced: false }]]);
+    const agent = {
+      ...nameHashAgent({ subscriptions, storeLeave }),
+      lookupContextGraphOnChainIdReference: (asked: string) => (asked === '#33'
+        ? { kind: 'held' as const, onChainId: '33', contextGraphId: NAME_HASH, nameHash: NAME_HASH }
+        : { kind: 'as-given' as const }),
+    };
+    const route = await startRoute(agent);
+    const failed = await route.unsubscribe('#33');
+    expect(failed).toMatchObject({ status: 503, body: { code: 'CONTEXT_GRAPH_LEAVE_NOT_STORED', retryable: true, contextGraphId: NAME_HASH } });
+    expect(JSON.stringify(failed.body)).not.toContain('the disk is full');
+    expect(subscriptions.get(NAME_HASH)).toMatchObject({ subscribed: false });
+    // The subscription has stopped, so the on-chain id leads nowhere now, and that id does.
+    expect((await route.unsubscribe('#33')).status).toBe(404);
+    expect(await route.unsubscribe(failed.body.contextGraphId)).toMatchObject({ status: 200, body: { unsubscribed: NAME_HASH } });
+    expect(storeLeave).toHaveBeenCalledTimes(2);
   });
 
   it('lets anyone leave a graph for which the node sends no join request again', async () => {

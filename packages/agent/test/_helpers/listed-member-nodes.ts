@@ -273,24 +273,6 @@ export const startAutomatic = (
 );
 
 /**
- * Watches the next request the user makes: `isWaiting` settles once it is in line for the graph's lock and had the
- * chance to go on, and `isOnRecord` says whether it did.
- */
-export function nextRequestOf(agent: DKGAgent) {
-  const start = Reflect.get(agent, 'startJoinRequest') as (...args: unknown[]) => Promise<unknown>;
-  const recorded = vi.spyOn(agent, 'setRequesterJoinRequestPending');
-  recorded.mockClear();
-  const isWaiting = new Promise<void>((resolve) => {
-    vi.spyOn(agent as unknown as { startJoinRequest: typeof start }, 'startJoinRequest').mockImplementationOnce((...args) => {
-      const started = start.apply(agent, args);
-      setImmediate(resolve);
-      return started;
-    });
-  });
-  return { isWaiting, isOnRecord: () => recorded.mock.calls.length > 0 };
-}
-
-/**
  * Once its next request is on record, the node loses the connection to the curator's and has to dial it before the
  * request can go out. `isDialling` settles when it gets there, and it waits there for `goOn`.
  */
