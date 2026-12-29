@@ -659,6 +659,24 @@ describe('a lost answer among calls at once', () => {
       expect(codes(await Promise.all(running))).toEqual(Array(32).fill('seller_unreachable'));
       await restartsWithOne(32);
     });
+
+    it('the seller is out for the epoch where one more was not answered', async () => {
+      const running = await allRunning();
+      for (const call of wire) call.lose();
+      await Promise.all(running);
+      // Restarted with as many at once, it takes that one too: 128 may go unanswered then.
+      await fixture.restart();
+      const last = fixture.call();
+      await onWire(1);
+      wire[0]!.lose();
+      expect(codes([await last])).toEqual(['seller_unreachable']);
+      fixture.gatewayDeps.turns = { parallelCalls: 1 };
+      await fixture.restart();
+      fixture.behavior.carry = undefined;
+      const lines = await fixture.ledgerLines('call');
+      expect(codes([await fixture.call()])).toEqual(['no_seller']);
+      expect(await fixture.ledgerLines('call')).toEqual(lines);
+    });
   });
 });
 

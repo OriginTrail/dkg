@@ -677,3 +677,20 @@ it('counts what its own calls cost that it finds landed by number, though the ba
   // 120 used by that balance, which has none of its own calls' 240.
   expect(await call(upTo(720))).toMatchObject(refused('710'));
 });
+
+it('counts a lost call at its most by a balance by number that lacks it, whatever its nonce says', async () => {
+  await topUp(500n);
+  await servedElsewhere(1);
+  await land();
+  const older = await blockNow();
+  await lostCall();
+  await land();
+  const lines = await fixture.ledgerLines('call');
+  // Its nonce is used where that is asked for beside the balance, and not yet where the gateway looks which calls landed.
+  readOnly(fixture.gatewayChain, 'by number', async () => ({ ...(await blockNow()), budgetLeft: older.budgetLeft, budgetUsed: older.budgetUsed }));
+  vi.spyOn(fixture.gatewayChain, 'nonceWord').mockResolvedValue(0n);
+  // 120 used and up to 620 for the lost call, of 1,500: 690 is over 1,425.
+  expect(await call(upTo(690))).toMatchObject(refused('685'));
+  expect(await fixture.ledgerLines('call')).toEqual(lines);
+  await served(upTo(680));
+});

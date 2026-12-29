@@ -62,7 +62,8 @@ it.each(['newest', 'older', 'numbered'] as const)('rejects a fork change in the 
     routedHash = tip.hash;
   }
   canonical = { number: tip.number, hash: '0x' + 'cd'.repeat(32) };
-  await expect(reader.nonceWord(id, 1n, 0n)).rejects.toThrow(/orphaned|block changed/);
+  // The read itself says so, whatever the endpoint's own words were.
+  await expect(reader.nonceWord(id, 1n, 0n)).rejects.toBeInstanceOf(SettlementForked);
   await expect(reader.verifyCanonical()).rejects.toThrow('Settlement block changed');
 });
 
