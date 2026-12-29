@@ -1,0 +1,15 @@
+name: these files
+paths:
+  - devnet/publish-under-trouble/trouble-devnet.ts
+  - packages/cli/test/agent-http-auth.test.ts
+  - packages/cli/test/curator-publish-member-subgraph-share.test.ts
+  - packages/cli/test/semantic-runtime-program-page-http.test.ts
+  - packages/graph-computer/test/client.test.ts
+  - packages/publisher/test/draft-lifecycle.test.ts
+  - packages/query/test/discovery-per-request.test.ts
+  - packages/query/test/merged-view-cross-process.test.ts
+  - packages/query/test/query-engine.test.ts
+  - packages/storage/test/helpers/read-graph-build-resume.ts
+  - packages/storage/test/read-graph-builder.test.ts
+  - scripts/lib/__tests__/edge-auto-update-processes.test.mjs
+  - scripts/lib/devnet-check-run.mjs
