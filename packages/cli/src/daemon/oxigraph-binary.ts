@@ -23,6 +23,12 @@
  * as a lockfile integrity hash: we trust the value we pinned at authoring
  * time, not whatever the host happens to download later.
  *
+ * # When the download fails
+ *
+ * After an update, a node needs a release that it does not have yet. If it
+ * cannot get it, the start goes on with the release pinned before, from the
+ * cache and against its own checksum. The next start tries the download again.
+ *
  * # Caveats
  *
  * - Linux release artifacts are glibc-only (`*_linux_gnu`); there is no
@@ -54,7 +60,11 @@ import {
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-/** Pinned Oxigraph release. Bump deliberately (re-pin checksums below). */
+/**
+ * Pinned Oxigraph release. Bump deliberately: re-pin the checksums below, and
+ * move the version and checksums that were here to `FORMER_OXIGRAPH_*`, but
+ * only if that release opens a store the new one has written to.
+ */
 export const OXIGRAPH_VERSION = '0.5.14';
 export const OXIGRAPH_VERSION_PROBE_TIMEOUT_MS = 5_000;
 const OXIGRAPH_VERSION_PROBE_KILL_GRACE_MS = 250;
@@ -99,6 +109,24 @@ export const OXIGRAPH_ASSETS: Readonly<Record<string, OxigraphAsset>> = {
   },
 };
 
+/**
+ * The release that was pinned before this one. It is never downloaded: a node
+ * that ran it still has it in its cache. A node may go back to it after the
+ * new one has run: 0.5.8 reads and writes the stores of 0.5.14, which have the
+ * same file format (measured with four million rows, and after hard stops).
+ */
+export const FORMER_OXIGRAPH_VERSION = '0.5.8';
+
+/** Host (`${platform}-${arch}`) → SHA-256 of the former release's asset. */
+export const FORMER_OXIGRAPH_CHECKSUMS: Readonly<Record<string, string>> = {
+  'darwin-arm64': '8ea2c129395b6ff5e98b754f868eefef2eb6bf0d93c64d3f281c0aa1e7fe7dbf',
+  'darwin-x64': '7d23bc08eeb3f30b2d9f880a173ff2686999091c52ca9ea15e00bf92433e4f59',
+  'linux-arm64': 'f4970b1b145ef280410f2334690017004983dd57a1fa449b188415730b3a6147',
+  'linux-x64': 'c0cb0a3e747cfbc4a5b72ffc20b3eb9ebebf7f21f7b3deb447af3fd7abdcb112',
+  'win32-arm64': 'e549d8705200c0cd6466cf822f7bbae4da07ede8fedad2351390141a58fdb1e3',
+  'win32-x64': '9c847300f440e4571a41957d9f9d54272a52baa703b27267a1ab0ede2ca513f6',
+};
+
 const RELEASE_BASE = `https://github.com/oxigraph/oxigraph/releases/download/v${OXIGRAPH_VERSION}`;
 
 export interface ResolvedOxigraphAsset {
@@ -107,6 +135,11 @@ export interface ResolvedOxigraphAsset {
   url: string;
   /** Cache filename (stable across boots, version-stamped). */
   fileName: string;
+}
+
+/** The name of a release's executable in the managed cache. */
+export function oxigraphFileName(version: string, platform: NodeJS.Platform = process.platform): string {
+  return `oxigraph-v${version}${platform === 'win32' ? '.exe' : ''}`;
 }
 
 /**
@@ -127,12 +160,11 @@ export function resolveOxigraphAsset(
         `(store.backend: 'sparql-http').`,
     );
   }
-  const isWindows = platform === 'win32';
   return {
     asset: entry.asset,
     sha256: entry.sha256,
     url: `${RELEASE_BASE}/${entry.asset}`,
-    fileName: `oxigraph-v${OXIGRAPH_VERSION}${isWindows ? '.exe' : ''}`,
+    fileName: oxigraphFileName(OXIGRAPH_VERSION, platform),
   };
 }
 
@@ -377,6 +409,55 @@ async function downloadBinary(
 }
 
 /**
+ * Download the pinned release, verify it and put it in place. Written to a
+ * temp sibling and then renamed, so a crash mid-write never leaves a truncated
+ * binary that the cache-hit path would trust.
+ */
+async function installBinary(
+  resolved: ResolvedOxigraphAsset, target: string,
+  opts: ResolveOxigraphBinaryOptions, io: OxigraphBinaryIo, log: (msg: string) => void,
+): Promise<void> {
+  await io.mkdir(opts.cacheDir, { recursive: true });
+  log(`Downloading Oxigraph ${OXIGRAPH_VERSION} (${resolved.asset})…`);
+  const bytes = await downloadBinary(resolved.url, io.fetch, {
+    signal: AbortSignal.timeout(opts.timeoutMs ?? 120_000),
+    retryPausesMs: opts.retryPausesMs ?? [1_000, 5_000],
+    log,
+  });
+  const digest = sha256Hex(bytes);
+  if (digest !== resolved.sha256) {
+    throw new Error(
+      `Oxigraph binary checksum mismatch for ${resolved.asset}: ` +
+        `expected ${resolved.sha256}, got ${digest}. Refusing to run an unverified binary.`,
+    );
+  }
+
+  const tmp = `${target}.${process.pid}.tmp`;
+  await io.writeFile(tmp, bytes);
+  await io.chmod(tmp, 0o755);
+  await io.clearQuarantine(tmp);
+  // rename() is not overwrite-safe on Windows: if `target` already exists
+  // (e.g. a checksum-failed cache hit we're replacing) the rename throws and
+  // the node can never self-heal a corrupt cache. Remove any stale target
+  // first (best-effort; absent target is the common, fine case).
+  await io.rm(target, { force: true }).catch(() => {});
+  await io.rename(tmp, target);
+  log(`Oxigraph ${OXIGRAPH_VERSION} binary verified and installed at ${target}`);
+}
+
+/** The former release from the cache, if it is there and its checksum is right. */
+async function formerBinary(
+  opts: ResolveOxigraphBinaryOptions, platform: NodeJS.Platform, io: OxigraphBinaryIo,
+): Promise<ResolvedOxigraphBinary | null> {
+  const sha256 = FORMER_OXIGRAPH_CHECKSUMS[`${platform}-${opts.arch ?? process.arch}`];
+  if (sha256 === undefined) return null;
+  const path = join(opts.cacheDir, oxigraphFileName(FORMER_OXIGRAPH_VERSION, platform));
+  const bytes = await io.readFile(path).catch(() => null);
+  if (bytes === null || sha256Hex(bytes as Uint8Array) !== sha256) return null;
+  return { path, source: 'bundled', version: FORMER_OXIGRAPH_VERSION };
+}
+
+/**
  * Resolve the executable plus the version metadata required for launch
  * capabilities. Pinned assets carry their pinned version; PATH fallbacks are
  * probed before they may be launched. Cached/downloaded assets are checksum
@@ -437,34 +518,17 @@ export async function resolveOxigraphBinary(
     // Not present — fall through to download.
   }
 
-  await io.mkdir(opts.cacheDir, { recursive: true });
-  log(`Downloading Oxigraph ${OXIGRAPH_VERSION} (${resolved.asset})…`);
-  const bytes = await downloadBinary(resolved.url, io.fetch, {
-    signal: AbortSignal.timeout(opts.timeoutMs ?? 120_000),
-    retryPausesMs: opts.retryPausesMs ?? [1_000, 5_000],
-    log,
-  });
-  const digest = sha256Hex(bytes);
-  if (digest !== resolved.sha256) {
-    throw new Error(
-      `Oxigraph binary checksum mismatch for ${resolved.asset}: ` +
-        `expected ${resolved.sha256}, got ${digest}. Refusing to run an unverified binary.`,
+  try {
+    await installBinary(resolved, target, opts, io, log);
+  } catch (failure) {
+    const former = await formerBinary(opts, platform, io);
+    if (former === null) throw failure;
+    log(
+      `Could not get Oxigraph ${OXIGRAPH_VERSION} (${failure instanceof Error ? failure.message : String(failure)}). `
+      + `This start goes on with the former version ${former.version} at ${former.path}; the next start tries the download again.`,
     );
+    return former;
   }
-
-  // Write to a temp sibling then atomically rename so a crash mid-write
-  // never leaves a truncated binary that the cache-hit path would trust.
-  const tmp = `${target}.${process.pid}.tmp`;
-  await io.writeFile(tmp, bytes);
-  await io.chmod(tmp, 0o755);
-  await io.clearQuarantine(tmp);
-  // rename() is not overwrite-safe on Windows: if `target` already exists
-  // (e.g. a checksum-failed cache hit we're replacing) the rename throws and
-  // the node can never self-heal a corrupt cache. Remove any stale target
-  // first (best-effort; absent target is the common, fine case).
-  await io.rm(target, { force: true }).catch(() => {});
-  await io.rename(tmp, target);
-  log(`Oxigraph ${OXIGRAPH_VERSION} binary verified and installed at ${target}`);
   return { path: target, source: 'bundled', version: OXIGRAPH_VERSION };
 }
 
