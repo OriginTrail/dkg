@@ -6,7 +6,9 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import type { DKGAgent } from '../src/index.js';
-import { encoded, messengerOf, queuedWrites, sharedChain, sleep, startNode, stopNodesAfterEach } from './_helpers/listed-member-nodes.js';
+import {
+  encoded, messengerOf, queuedWrites, sharedChain, sleep, startNode, stopNodesAfterEach, unconditionally,
+} from './_helpers/listed-member-nodes.js';
 
 stopNodesAfterEach();
 
@@ -103,6 +105,40 @@ describe('an agent that leaves a graph as the only one that asks to join it', ()
     if (outcome === 'cannot be put on record') expect(answer).toMatchObject({ message: 'store busy' });
     else expect(answer).toMatchObject({ delivered: 0 });
     expect(await agent.leaveAsOnlyJoinRequester(name, own)).toBe(true);
+  }, 60_000);
+
+  it.each(['name', 'hash'] as const)('has left before the node sends a request by itself for another agent, by the %s, that comes while it looks', async (id) => {
+    const { agent, own, other, graph } = await twoAgents();
+    const ids = graph();
+    await agent.setRequesterJoinRequestPending(ids.name, own, generation(1), 'curator');
+    const send = vi.spyOn(messengerOf(agent), 'sendReliable').mockResolvedValue({ delivered: true, response: encoded({ ok: true, status: 'pending' }) });
+    const start = vi.spyOn(agent, 'startJoinRequest');
+    const recorded = vi.spyOn(agent, 'setRequesterJoinRequestPending');
+    const read = agent.readRequesterJoinRequestSummaries.bind(agent);
+    const { promise: mayGoOn, resolve: goOn } = Promise.withResolvers<void>();
+    const looks = vi.spyOn(agent, 'readRequesterJoinRequestSummaries');
+    for (let ofBothIds = 0; ofBothIds < 2; ofBothIds++) {
+      looks.mockImplementationOnce(async (...args) => {
+        const found = await read(...args);
+        await mayGoOn;
+        return found;
+      });
+    }
+
+    const left = agent.leaveAsOnlyJoinRequester(ids.name, own);
+    await vi.waitFor(() => expect(looks).toHaveBeenCalledTimes(2));
+    const sent = agent.forwardAutomaticJoinRequest(ids[id], other, 'curator', unconditionally);
+    try {
+      await vi.waitFor(() => expect(start).toHaveBeenCalledOnce());
+      await sleep(100);
+      expect(recorded, 'nothing comes between the look and the leave').not.toHaveBeenCalled();
+    } finally {
+      goOn();
+    }
+    expect(await left).toBe(true);
+    expect(await sent).toEqual({ kind: 'sent' });
+    expect(recorded).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledOnce();
   }, 60_000);
 
   it('does not keep a request of another agent waiting for the store', async () => {
