@@ -45,6 +45,7 @@ import {
   type RecoveryExecutionGuard,
 } from './recovery-execution-guard.js';
 import { canonicalQuadKey } from './quad-key.js';
+import { SharesLeftOut } from './shares-left-out.js';
 import type { PrivateSwmRecoveryWindow } from './private-swm-recovery-budget.js';
 import {
   composeSyncWorkAdmission,
@@ -468,6 +469,7 @@ async function recoverContextGraphSwmUnlocked(
   }
   const verifiedMetaKeys = new Set(metadataOnlyProcessed.verifiedMeta.map(canonicalQuadKey));
   let contextGraphEnsured = false;
+  const leftOut = new SharesLeftOut(deps.contextGraphId, deps.snapshotMaterializer, (message) => deps.logWarn?.(deps.ctx, message));
 
   const materializeReadySnapshot = async (snapshotRef: string): Promise<void> => {
     for (const descriptor of snapshotDescriptorsByRef.get(snapshotRef) ?? []) {
@@ -527,7 +529,7 @@ async function recoverContextGraphSwmUnlocked(
       // Admit the retry-safe graph+metadata sequence once. A lease revoked
       // before admission prevents every mutation; one revoked after graph
       // replacement starts cannot interrupt the related witness/meta writes.
-      const written = await boundary.admitAsyncMutation(async () => {
+      const written = await leftOut.unlessRefused(descriptor, boundary, () => boundary.admitAsyncMutation(async () => {
         if (!contextGraphEnsured) {
           await deps.ensureContextGraph(deps.contextGraphId);
           contextGraphEnsured = true;
@@ -551,8 +553,8 @@ async function recoverContextGraphSwmUnlocked(
         if (leftForPublish || publishedHere) leftGraphKeys.set(graphKey, publishedHere ? 'published-here' : 'left-for-publish');
         // The store has a newer share. Its head must not name this one as well.
         return withholdRows.length === 0;
-      });
-      incrementallyReadyGraphs.add(graphKey);
+      }));
+      if (written !== undefined) incrementallyReadyGraphs.add(graphKey);
       if (!written) continue;
       rewrittenGraphKeys.add(graphKey);
       incrementallyReplacedGraphs += 1;
@@ -633,7 +635,7 @@ async function recoverContextGraphSwmUnlocked(
       executionBoundary: boundary,
       onSnapshotReady: async (snapshot) => {
         await materializeReadySnapshot(snapshot.ref);
-        snapshotWalkProgress?.markResolved(snapshot.ref);
+        if (!snapshotDescriptorsByRef.get(snapshot.ref)?.some((share) => leftOut.has(share))) snapshotWalkProgress?.markResolved(snapshot.ref);
       },
     });
     snapshotProgress = {
@@ -715,6 +717,7 @@ async function recoverContextGraphSwmUnlocked(
 
   const graphAssets: VerifiedSwmRecoveryGraphApply[] = [];
   for (const descriptor of graphScopedDescriptors) {
+    if (leftOut.has(descriptor)) continue;
     const graphKey = `${descriptor.metaGraph}\u0000${descriptor.assertionGraph}`;
     const retainedSnapshotRef = descriptor.snapshotSource.locator.kind === 'store'
       ? descriptor.snapshotSource.locator.ref
@@ -748,7 +751,7 @@ async function recoverContextGraphSwmUnlocked(
     rootData: processed.verifiedData,
     roots: processed.entityCreators,
     graphAssets,
-    verifiedMeta: processed.verifiedMeta,
+    verifiedMeta: leftOut.withoutTheirRows(processed.verifiedMeta),
   });
   const applied = await applyVerifiedSwmRecoveryPlan({
     plan: applyPlan,
@@ -759,11 +762,10 @@ async function recoverContextGraphSwmUnlocked(
       replaceMetaForRoots: deps.replaceMetaForRoots,
       replaceMetaForGraphAssets: deps.replaceMetaForGraphAssets,
       snapshotMaterializer: deps.snapshotMaterializer,
-      ...(deps.resolveRootAtomicCompanion === undefined
-        ? {}
-        : { resolveRootAtomicCompanion: deps.resolveRootAtomicCompanion }),
+      ...(deps.resolveRootAtomicCompanion === undefined ? {} : { resolveRootAtomicCompanion: deps.resolveRootAtomicCompanion }),
       ensureOwnedMap: deps.ensureOwnedMap,
     },
+    unlessRefused: (descriptor, write) => leftOut.unlessRefused(descriptor, boundary, write),
   });
   // The admitted mutation sequence must drain after revocation, but a stale
   // invocation must never be accounted as a completed recovery target.
@@ -783,7 +785,7 @@ async function recoverContextGraphSwmUnlocked(
     `${applied.insertedMetaQuads} meta triples`,
   );
 
-  return {
+  return leftOut.endRound({
     replacedRoots: applied.replacedRoots,
     replacedGraphs: applied.replacedGraphs,
     insertedDataQuads: applied.insertedRootQuads + applied.insertedGraphQuads,
@@ -793,5 +795,5 @@ async function recoverContextGraphSwmUnlocked(
     leftForPublish: applied.leftForPublish,
     ...snapshotProgress,
     completed: true,
-  };
+  });
 }

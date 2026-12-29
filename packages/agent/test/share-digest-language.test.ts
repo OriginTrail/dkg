@@ -242,7 +242,7 @@ describe('a node with another system language', () => {
     expect(await digestsOf(store)).toEqual({ 'queued-share': EVERYWHERE });
   });
 
-  it.each([['da-DK', true], ['en-US', false]])('takes that lock for the look at an asset only if its language needs it: %s', async (language, needsIt) => {
+  it.each(['da-DK', 'en-US'])('takes that lock for the look at an asset under every language: %s', async (language) => {
     system = useSystemLanguage(language);
     const asset = descriptorOf(shareNow('queued-share'));
     let locked = false;
@@ -256,7 +256,7 @@ describe('a node with another system language', () => {
         isGraphAssetMaterialized: async () => { seen(locked); return true; },
       }, CG, asset);
     });
-    expect(await lockedDuringLook).toBe(needsIt);
+    expect(await lockedDuringLook).toBe(true);
   });
 
   const publisherOf = async (store: OxigraphStore) => {
@@ -335,7 +335,7 @@ describe('a node with another system language', () => {
     expect(await newerStoredHeadIsMaterialized(other, CG, withoutFile)).toBe(true);
   });
 
-  it.each([['da-DK', 1], ['en-US', 0], ['und', 0]])('reads the held rows to compare two digests only if its language needs it: %s', async (language, reads) => {
+  it.each(['da-DK', 'en-US', 'und'])('reads the held rows once to compare two digests: %s', async (language) => {
     // An empty `LANG` gives `und`, which no text can be sorted by on purpose.
     const empty = language === 'und' ? vi.spyOn(Intl, 'Collator').mockImplementation(function collator() {
       return { resolvedOptions: () => ({ locale: 'und' }) };
@@ -346,7 +346,7 @@ describe('a node with another system language', () => {
       const store = await nodeWith([...own.meta, ...inGraph(own)]);
       const query = vi.spyOn(store, 'query');
       expect(await newerStoredHeadIsMaterialized(store, CG, descriptorOf(shareNow('later-copy', 1, LATER)))).toBe(false);
-      expect(query.mock.calls.filter(([text]) => text.includes(`GRAPH <${own.assertionGraph}>`))).toHaveLength(reads);
+      expect(query.mock.calls.filter(([text]) => text.includes(`GRAPH <${own.assertionGraph}>`))).toHaveLength(1);
     } finally {
       empty?.mockRestore();
     }

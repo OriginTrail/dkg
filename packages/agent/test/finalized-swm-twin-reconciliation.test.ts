@@ -9,6 +9,7 @@ import {
 import {
   computeFlatKCRootV10,
   generateKnowledgeAssetShareMetadata,
+  rowsForEveryStore,
   swmKaWriteLockKey,
   withKeyedLocks,
   workspacePublicQuadsDigest,
@@ -26,6 +27,8 @@ import { commitmentFromVmAsset } from '../src/sync/requester/finalized-vm-asset-
 import { parseGraphScopedSwmRecoveryDescriptors } from '../src/sync/graph-scoped-swm-recovery.js';
 import type { VerifiedGraphScopedAsset } from '../src/sync/requester/graph-scoped-materialization.js';
 import { digestInOrderOf, languageDependentRows, useSystemLanguage } from '../../../scripts/testing/system-language.js';
+import { asBlazegraphAnswers, BlazegraphTextStore, ROWS_WITH_LETTERS } from './_helpers/blazegraph-text-store.js';
+import { openLaneStore } from './_helpers/lane-store.js';
 
 const CG = 'durable-vm-swm-twin';
 const AUTHOR = '0x1111111111111111111111111111111111111111';
@@ -294,6 +297,22 @@ describe('durable VM / SWM tier reconciliation', () => {
       expect(await reconcile()).toBe('swm-commitment-mismatch');
     } finally { system.end(); }
   });
+
+  it.each([['letters', ROWS_WITH_LETTERS], ['ASCII', asBlazegraphAnswers(ROWS_WITH_LETTERS)]] as const)(
+    'retires the copy of a share whose author named it by its text in %s, with either store', async (_text, rows) => {
+      const lane = await openLaneStore();
+      try {
+        for (const store of [new OxigraphStore(), new BlazegraphTextStore(), lane.store]) {
+          const input = fixture(undefined, undefined, rows), retire = vi.fn(async () => {});
+          await seedTwin({ insert: (quads: Quad[]) => store.insert(rowsForEveryStore(quads)) } as OxigraphStore, input);
+          expect(await reconcileFinalizedSwmTwin({ store, writeLocks: new Map(), asset: input.asset, retire })).toBe('retired');
+          await store.delete([{ ...ROWS_WITH_LETTERS[0]!, graph: input.swmGraph }]);
+          await store.insert([{ ...rows[0]!, object: '"cafe"', graph: input.swmGraph }]);
+          expect(await reconcileFinalizedSwmTwin({ store, writeLocks: new Map(), asset: input.asset, retire })).toBe('content-mismatch');
+          expect(retire).toHaveBeenCalledTimes(1);
+        }
+      } finally { await lane.close(); }
+    });
 
   it.each([undefined, 'code'])('does not reread finalized VM when no SWM head exists for subgraph %s', async (subGraphName) => {
     const store = new OxigraphStore();
