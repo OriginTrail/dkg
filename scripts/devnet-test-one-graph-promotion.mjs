@@ -125,10 +125,10 @@
 //      transfer is many short admissions (`durable:<graph>:<peer>`, one or a
 //      few assets each). A report, which arrives through gossip, must land
 //      while one of them holds the slot, so edgeA shares again, up to 6 times
-//      while the transfer runs, until one does. Of the promotions, whose
-//      delivery needs the slot itself, one at least must have contended with
-//      the transfer: a reading between the promotion and the receipt shows it
-//      in the slot. Without that evidence the case fails as not exercised. edgeB must
+//      while the transfer runs, until one does. One of the promotions at least
+//      must have met the transfer in the slot: a reading between the promotion
+//      and the receipt shows it there, or it held the slot all through the
+//      delivery. Without that evidence the case fails as not exercised. edgeB must
 //      also get the whole large graph, and never pause for more than 30 s
 //      while it does (scripts/lib/one-graph/busy-transfer.mjs)
 //   7  the late Edge: its subscription checks as in case 2; it recovers both

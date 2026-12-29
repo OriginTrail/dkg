@@ -335,7 +335,7 @@ test('a promotion\'s delivery to the busy Edge counts once the transfer held the
   // So does one that arrives during the transfer without having met it in the slot. A report still has to.
   const paused = { received: receivedAt, life, held: idle, delivery: true, deliveredDuring: true };
   assert.deepEqual(busyReceiptOutcome(result, paused), {
-    outcome: 'pass', text: `${result.text}, during the transfer; it met no admission of the transfer in the general slot, but another promotion did`,
+    outcome: 'pass', text: `${result.text}, during the transfer; it met no admission of the transfer in the general slot, but a promotion did`,
   });
   assert.match(busyReceiptOutcome(result, { ...paused, delivery: false }).text, /; not exercised: no reading shows the transfer holding the general slot/);
 });
@@ -678,7 +678,7 @@ test('a promotion that arrives while the transfer has left the slot counts once 
   const [one, none] = await Promise.all([run(4500), run(1200)]);
   assert.equal(one.length, 4, one.join('\n'));
   assert.deepEqual(one.filter(line => line.startsWith('[FAIL]')), []);
-  assert.equal(one.filter(line => /"earlier \(1\)" .*; it met no admission of the transfer in the general slot, but another promotion did$/.test(line)).length, 2, one.join('\n'));
+  assert.equal(one.filter(line => /"earlier \(1\)" .*; it met no admission of the transfer in the general slot, but a promotion did$/.test(line)).length, 2, one.join('\n'));
   assert.equal(one.filter(line => /"earlier \(2\)" .*, after contending with the transfer for the general slot$/.test(line)).length, 2, one.join('\n'));
   // With both in the pause nothing shows that a delivery and the transfer wanted the slot at the same time.
   assert.equal(none.filter(line => line.startsWith('[FAIL]') && line.includes('not exercised: the transfer never held the general slot between the promotion and the delivery')).length, 4, none.join('\n'));
