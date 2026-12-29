@@ -6,6 +6,21 @@ import { forgetRecord, keepAnew, keepTransaction, readAllRecords, readRecords, t
 const kaUal = 'did:dkg:mock:31337/0x1111111111111111111111111111111111111111/1';
 const sent = (txHash: string, signedAtMs: number) => ({ txHash, signedAtMs, request: { kaUal, name: 'asset' } }) as UnconfirmedPublish;
 
+it.each([['a publish', 'record', { kaUal, name: 'asset' }], ['a direct update', 'direct-record', { kaUal }]])('reads and forgets %s as earlier releases have stored it', async (_what, kind, request) => {
+  const store = new OxigraphStore();
+  const graph = 'urn:dkg:local:unconfirmed-publishes'; // As text: the names in the code can change with the code.
+  const record = { txHash: '0xaa', signedAtMs: 1, request };
+  await store.insert([
+    { graph, subject: `${graph}:0xaa`, predicate: `${graph}:ual`, object: `"${kaUal}"` },
+    { graph, subject: `${graph}:0xaa`, predicate: `${graph}:${kind}`, object: `"${Buffer.from(JSON.stringify(record)).toString('base64url')}"` },
+  ]);
+  expect(await readRecords(store, kaUal)).toEqual([record]);
+  expect(await readAllRecords(store)).toEqual([record]);
+  await forgetRecord(store, record as UnconfirmedPublish);
+  expect(await store.query(`SELECT ?s WHERE { GRAPH <${graph}> { ?s ?p ?o } }`)).toMatchObject({ bindings: [] });
+  await store.close();
+});
+
 it('forgets one transaction of an asset, and not one that was signed again under its hash', async () => {
   const store = new OxigraphStore();
   const [failed, again, other] = [sent('0xaa', 1), sent('0xaa', 2), sent('0xbb', 1)];

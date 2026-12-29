@@ -452,7 +452,7 @@ describe('a version that another node publishes while this node waits for its ow
       vi.spyOn(node.agent, 'recordVersionConfirmed').mockResolvedValue(false);
       for (let turn = 0; turn < 10; turn++) await timerTurn(node.agent);
       chain.answers.set(txHash, confirmed);
-      const ask = (signal: AbortSignal) => isPublishOpen(node.agent, sealed.kaUal, vi.fn(), (_, question) => question(signal));
+      const ask = (signal: AbortSignal) => isPublishOpen(node.agent, sealed.kaUal, vi.fn(), async (_, question) => (await question(signal))()!);
       await ask(AbortSignal.abort());
       expect(await hasOpenPublish(node.agent, sealed.kaUal)).toBe(false);
       await ask(new AbortController().signal);

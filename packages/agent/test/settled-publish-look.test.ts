@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { describe, expect, it, vi } from 'vitest';
-import { askAndNote, noteMined, noteState, type ReleasedState } from '../src/internal/settled-publish-look.js';
+import { askAndNote, dropNotes, noteMined, noteState, watchOpen, type ConfirmedOnlyError, type ReleasedState, type Settlement } from '../src/internal/settled-publish-look.js';
 import { keepTransaction, openKeyOf, readRecords, type UnconfirmedPublish } from '../src/internal/unconfirmed-publish-records.js';
 
 const record = { txHash: '0xaa', signedAtMs: 1, request: { kaUal: 'did:dkg:mock:31337/0x1111111111111111111111111111111111111111/1', name: 'asset' } } as UnconfirmedPublish;
@@ -43,9 +43,9 @@ it('a transaction that is still in the store is there once', async () => {
 });
 
 describe('two questions about a transaction at the same time', () => {
-  type Answer = { state: string; left?: ReleasedState; retryAtMs?: number };
-  const gone: Answer = { state: 'gone', left: 'forgettable' };
-  const pending: Answer = { state: 'pending', retryAtMs: 0 };
+  const gone: Settlement = { state: 'gone', left: 'forgettable' };
+  const pending: Settlement = { state: 'pending', retryAtMs: 0 };
+  const confirmed: Settlement = { state: 'confirmed-only', error: new Error('its content is not here') as ConfirmedOnlyError };
   const other = { ...record, txHash: '0xbb' };
 
   function setUp() {
@@ -53,18 +53,18 @@ describe('two questions about a transaction at the same time', () => {
     const runtime = { released: new Map<string, ReleasedState>(), storeIsEmpty: false };
     /** A question whose answers come when the test says so. */
     const question = (about = record) => {
-      const waiting: { resolve: (answer: Answer) => void; reject: (error: Error) => void }[] = [];
-      const ask = vi.fn(() => new Promise<Answer>((resolve, reject) => { waiting.push({ resolve, reject }); }));
+      const waiting: { resolve: (answer: Settlement) => void; reject: (error: Error) => void }[] = [];
+      const ask = vi.fn(() => new Promise<Settlement>((resolve, reject) => { waiting.push({ resolve, reject }); }));
       const result = askAndNote(store, runtime, about, ask);
       result.catch(() => {}); // Each test looks at it itself.
-      return { ask, result, answer: (answer: Answer) => waiting.at(-1)!.resolve(answer), fail: (error: Error) => waiting.at(-1)!.reject(error) };
+      return { ask, result, answer: (answer: Settlement) => waiting.at(-1)!.resolve(answer), fail: (error: Error) => waiting.at(-1)!.reject(error) };
     };
     return { store, runtime, question };
   }
 
-  it.each<[string, Answer | 'mined', again: Answer, ReleasedState | undefined]>([
+  it.each<[string, Settlement | 'mined', again: Settlement, ReleasedState | undefined]>([
     ['pending', pending, pending, 'retry'], ['pending, and awaited by new content', { state: 'pending', retryAtMs: Infinity }, pending, 'retry'],
-    ['confirmed', { state: 'confirmed-only' }, { state: 'confirmed-only' }, undefined], ['mined', 'mined', pending, 'retry'],
+    ['confirmed', confirmed, confirmed, undefined], ['mined', 'mined', pending, 'retry'],
     ['pending, and it is gone now', pending, gone, 'forgettable'],
   ])('asks again when "gone" comes after another one has found it %s', async (_what, found, again, state) => {
     const { store, runtime, question } = setUp();
@@ -117,6 +117,14 @@ describe('two questions about a transaction at the same time', () => {
     await vi.waitFor(() => expect(older.ask).toHaveBeenCalledTimes(2));
     older.answer(pending);
     expect((await older.result).state).toBe('retry');
+    await store.close();
+  });
+
+  it('no longer counts "gone" when its note was dropped meanwhile, and counts it for one that is still kept', async () => {
+    const { store, runtime } = setUp();
+    const [stillCounts, ofOther] = [watchOpen(runtime, record), watchOpen(runtime, other)];
+    dropNotes(runtime, new Set([key]));
+    expect([stillCounts(), ofOther()]).toEqual([true, false]);
     await store.close();
   });
 
