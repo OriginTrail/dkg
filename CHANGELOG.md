@@ -18,6 +18,8 @@ All notable changes to the DKG V10 node are documented here. The format is based
 - A node's first start no longer fails when the download of its Oxigraph server
   meets a busy server or a broken connection. The node asks up to three times.
   (#4571)
+- A node with an external signer no longer loses a signing request because the
+  signer closes an idle connection at that very moment. (#4573)
 
 ## [10.2.8] - 2026-12-30
 
