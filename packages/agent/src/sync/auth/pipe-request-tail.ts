@@ -131,3 +131,14 @@ export function decodePipeSyncRequestTail(parts: readonly string[]): PipeSyncReq
     assetUals,
   };
 }
+
+/** The encoding that a request as sent names for its answer. */
+export function responseEncodingNamedBy(request: Uint8Array): typeof EXACT_SYNC_GZIP_ENCODING | undefined {
+  const text = new TextDecoder().decode(request).trim();
+  if (!text.startsWith('{')) return decodePipeSyncRequestTail(text.split('|')).responseEncoding;
+  try {
+    return normalizeExactSyncResponseEncoding((JSON.parse(text) as { responseEncoding?: unknown }).responseEncoding);
+  } catch {
+    return undefined;
+  }
+}

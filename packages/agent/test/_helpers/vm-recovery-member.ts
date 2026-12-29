@@ -77,7 +77,7 @@ export async function createMember(options: {
   readonly privateGraph?: boolean;
   readonly ownerStore?: TripleStore;
   /** What the owner's node answers instead of its own answer. */
-  readonly answer?: (request: SyncRequestEnvelope, own: () => Promise<Uint8Array>) => Promise<Uint8Array>;
+  readonly answer?: (request: SyncRequestEnvelope, own: (asIf?: Partial<SyncRequestEnvelope>) => Promise<Uint8Array>) => Promise<Uint8Array>;
 }) {
   const assets = Array.from({ length: options.assets }, (_, ordinal) => makeAsset(
     ordinal, options.rowsOf?.(ordinal) ?? 30, (row) => options.valueOf?.(ordinal, row) ?? String(row)));
@@ -167,7 +167,7 @@ export async function createMember(options: {
     if (peerId !== OWNER) throw new Error(`nobody else is asked, but ${peerId} was`);
     exchanges.at(-1)!.requests += 1;
     const request = internal.parseSyncRequest(bytes) as SyncRequestEnvelope;
-    const own = () => owner(new TextEncoder().encode(JSON.stringify(request)), self);
+    const own = (asIf: Partial<SyncRequestEnvelope> = {}) => owner(new TextEncoder().encode(JSON.stringify({ ...request, ...asIf })), self);
     return options.answer ? options.answer(request, own) : own();
   } };
 

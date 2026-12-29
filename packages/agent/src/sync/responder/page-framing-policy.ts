@@ -5,7 +5,7 @@ import {
   SYNC_BYTE_BUDGET_PAGE_MODE,
   SYNC_BYTE_BUDGET_RESPONSE_BYTES,
 } from '../../dkg-agent-constants.js';
-import { resolveExactSyncGzipProfile } from '../wire-compression.js';
+import { resolveExactSyncGzipProfile, resolveExactSyncPageGzip } from '../wire-compression.js';
 import { serializeResponderRows, serializeResponderRowsWithinByteBudget } from './row-serialization.js';
 import type { DurableDataRequestPolicy } from './durable-data-request-policy.js';
 
@@ -54,7 +54,7 @@ export function resolveSyncResponderRequestProfile(params: SyncResponderRequestP
     maxPageBytes,
     usesExactAssetExport: usesCompressedData,
   });
-  return Object.freeze({ framing, durableData, compression });
+  return Object.freeze({ framing, durableData, compression, pageCompression: compression ?? resolveExactSyncPageGzip(params) });
 }
 
 export type SyncResponderRequestProfile = ReturnType<typeof resolveSyncResponderRequestProfile>;

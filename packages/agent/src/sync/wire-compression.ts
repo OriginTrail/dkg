@@ -13,7 +13,12 @@ const EXACT_SYNC_GZIP_PROFILE = Object.freeze({
   maxRows: EXACT_SYNC_GZIP_MAX_ROWS,
   maxHeapBytesEstimate: EXACT_SYNC_GZIP_MAX_HEAP_BYTES_ESTIMATE,
 });
-export type ExactSyncGzipProfile = typeof EXACT_SYNC_GZIP_PROFILE;
+/** For one finished page with rows of several assets. It is read and cut as a plain page, and has no other limits. */
+const EXACT_SYNC_GZIP_SEVERAL_PROFILE = Object.freeze({
+  ...EXACT_SYNC_GZIP_PROFILE, maxInflatedBytes: EXACT_SYNC_GZIP_MAX_COMPRESSED_BYTES, plainBeyondLimits: true,
+});
+export type ExactSyncGzipProfile = Readonly<Omit<typeof EXACT_SYNC_GZIP_PROFILE, 'maxInflatedBytes'>
+  & { maxInflatedBytes: number; plainBeyondLimits?: boolean }>;
 const MAGIC = new TextEncoder().encode('DKGZQ01\n');
 export const EXACT_SYNC_GZIP_HEADER_BYTES = 20;
 const CODEC_TIMEOUT_MS = 5_000;
@@ -30,6 +35,12 @@ export function negotiatesExactSyncGzip(request: CompressionRequest): boolean {
 /** One negotiated encoding decision and its fixed resource ceilings. */
 export function resolveExactSyncGzipProfile(request: CompressionRequest): typeof EXACT_SYNC_GZIP_PROFILE | undefined {
   return negotiatesExactSyncGzip(request) ? EXACT_SYNC_GZIP_PROFILE : undefined;
+}
+/** How a page for a selection of assets may be compressed. Limits and reading of the page do not follow from it. */
+export function resolveExactSyncPageGzip(request: CompressionRequest): ExactSyncGzipProfile | undefined {
+  const count = request.assetUals?.length ?? 0;
+  if (count < 2) return resolveExactSyncGzipProfile(request);
+  return negotiatesExactSyncGzip({ ...request, assetUals: request.assetUals!.slice(0, 1) }) ? EXACT_SYNC_GZIP_SEVERAL_PROFILE : undefined;
 }
 export function isExactSyncGzipFrame(bytes: Uint8Array): boolean {
   return bytes.byteLength >= MAGIC.length && MAGIC.every((byte, index) => bytes[index] === byte);
@@ -56,6 +67,7 @@ export async function encodeResolvedExactSyncResponse(bytes: Uint8Array, options
   const profile = options.profile;
   if (!profile || bytes.byteLength === 0) return bytes;
   if (bytes.byteLength > profile.maxInflatedBytes || lines(bytes) > profile.maxRows) {
+    if (profile.plainBeyondLimits) return bytes;
     throw new RangeError('Exact sync decoded page exceeds bounded transport profile');
   }
   let compressed: Uint8Array;

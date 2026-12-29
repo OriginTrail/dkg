@@ -586,6 +586,7 @@ export default defineConfig({
       "test/vm-recovery-named-owner-first.test.ts",
       "test/vm-recovery-member-batch-exchange.test.ts",
       "test/durable-exact-data-end.test.ts",
+      "test/sync-exact-gzip-several.test.ts",
       "test/vm-recovery-microbatch-host.test.ts",
       "test/vm-recovery-footprint-bridge.test.ts",
       "test/vm-recovery-footprint-bridge-adversarial.test.ts",

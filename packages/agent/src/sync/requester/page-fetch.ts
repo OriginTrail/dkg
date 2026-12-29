@@ -28,7 +28,8 @@ import { syncPlaneFor } from '../attempt-telemetry.js';
 import { appendInPlace } from '../append-in-place.js';
 import type { SyncPhase } from '../auth/request-build.js';
 import { exactAssetFilterKey } from '../exact-assets.js';
-import { decodeNegotiatedExactSyncResponse, EXACT_SYNC_GZIP_ENCODING, resolveExactSyncGzipProfile } from '../wire-compression.js';
+import { responseEncodingNamedBy } from '../auth/pipe-request-tail.js';
+import { decodeNegotiatedExactSyncResponse, type EXACT_SYNC_GZIP_ENCODING, type ExactSyncGzipProfile, isExactSyncGzipFrame, resolveExactSyncGzipProfile, resolveExactSyncPageGzip } from '../wire-compression.js';
 import {
   getSyncCheckpointKey,
   type DurableManifestDigest,
@@ -657,6 +658,9 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
 
   const profile = resolveExactSyncGzipProfile({ responseEncoding, includeSharedMemory, phase, assetUals });
   const usesExactGzip = profile !== undefined;
+  // A request for several assets may name gzip, too: the request as sent decides. A plain answer to it is read as before.
+  const severalGzipOf = (request: Uint8Array) => assetUals === undefined || assetUals.length < 2 ? undefined
+    : resolveExactSyncPageGzip({ responseEncoding: responseEncodingNamedBy(request), includeSharedMemory, phase, assetUals });
   const admittedByteLimit = profile ? Math.min(maxAcceptedBytes ?? profile.maxInflatedBytes,
     profile.maxInflatedBytes) : maxAcceptedBytes;
   const admittedHeapLimit = profile ? Math.min(maxAcceptedHeapBytesEstimate ?? profile.maxHeapBytesEstimate,
@@ -742,9 +746,10 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
   let bytesReceived = 0;
   let decodedBytesReceived = 0;
   let decodedRowsReceived = 0;
-  const decodePage = async (page: { bytes: Uint8Array; body: string }) => {
-    const decoded = await decodeNegotiatedExactSyncResponse(page.bytes, { allowCompression: usesExactGzip, signal,
-      maxInflatedBytes: usesExactGzip ? Math.max(0, admittedByteLimit! - decodedBytesReceived) : undefined });
+  const decodePage = async (page: { bytes: Uint8Array; body: string; severalGzip?: ExactSyncGzipProfile }) => {
+    const inflatesSeveral = page.severalGzip !== undefined && isExactSyncGzipFrame(page.bytes);
+    const decoded = await decodeNegotiatedExactSyncResponse(page.bytes, { allowCompression: usesExactGzip || inflatesSeveral, signal,
+      maxInflatedBytes: usesExactGzip ? Math.max(0, admittedByteLimit! - decodedBytesReceived) : page.severalGzip?.maxInflatedBytes });
     const nextDecodedBytes = decodedBytesReceived + decoded.bytes.byteLength;
     if (admittedByteLimit !== undefined && nextDecodedBytes > admittedByteLimit) {
       throw new SyncPageAccumulationLimitError('bytes', nextDecodedBytes, admittedByteLimit);
@@ -868,6 +873,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     const admission = page.hold;
     let sentAt = Date.now();
     let decodedBody: string | undefined;
+    let severalGzip: ExactSyncGzipProfile | undefined;
     const sendPage = () => sendSyncRequest({
       assertPageAvailable: () => {
         admission?.assertAvailable();
@@ -908,6 +914,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         );
         throwIfAborted(signal);
         sentAt = Date.now();
+        severalGzip = severalGzipOf(request);
         return request;
       },
       send: sendTellingEachAttempt,
@@ -934,7 +941,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       responderSession.expiresAt = base + DURABLE_DATA_SYNC_SESSION_TTL_MS;
     }
     return {
-      bytes, body: decodedBody,
+      bytes, body: decodedBody, severalGzip,
       accepted: (rows: number | 'eof') => {
         if (admission && rows === 0) throw toSyncPeerRespondedError(new Error('Invalid DATA probe with no parsed rows'));
         admission?.served();
