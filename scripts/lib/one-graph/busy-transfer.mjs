@@ -2,8 +2,8 @@
 // (scripts/devnet-test-one-graph-promotion.mjs): edgeB subscribes to a large
 // graph whose Verified Memory the curator has published, and while that
 // transfer holds edgeB's only general sync slot, a report arrives in the
-// graph's sub-graph and the curator promotes others. The judgements are in
-// ../qa/one-graph-promotion.mjs.
+// graph's sub-graph and reports that the curator promotes arrive too. The
+// judgements are in ../qa/one-graph-promotion.mjs.
 //
 // The evidence is edgeB's own. Its log names each admission to its sync slots
 // with the general pool's policy (`Sync backpressure running <label> (global
@@ -31,10 +31,14 @@
 // slot at some reading between the promotion and the last read that still
 // missed the delivery (the delivery contended with it), or held it throughout
 // the delivery's window; the watch of each promotion starts before its publish
-// request, so that a fast delivery is dated too. One that arrives while the
-// transfer has left the slot counts as well once a promotion met it there.
-// Either receipt must fall within the transfer's life; one that does not, or
-// lacks that evidence, leaves the case not exercised. The transfer itself must
+// request, so that a fast delivery is dated too. Nobody knows beforehand when
+// the transfer begins (14 to 34 s after the subscribe), how long it takes (31 s
+// and more) and how long a promotion needs (8 to 45 s). So the curator starts
+// with the subscribe and promotes one report every PROMOTE_EVERY_MS. One of
+// them must arrive within the transfer's life with that evidence. The others
+// are ordinary deliveries then, whether they come before, during or after it.
+// The report of edgeA must fall within the transfer's life as well. Without
+// that evidence the case is not exercised. The transfer itself must
 // go on as well: the case watches it until edgeB has the whole large graph, by
 // the count edgeB logs at the end of each of its passes, and fails when it
 // stands still for longer than STANDSTILL_MS before that. The readings are kept
@@ -51,6 +55,10 @@ import {
 import { settled } from './reports.mjs';
 
 const secs = ms => Math.round(ms / 1000);
+// How often the curator promotes a report, from edgeB's subscribe to the large graph on.
+const PROMOTE_EVERY_MS = 8_000;
+// How long the case waits for the first admission of the transfer.
+const START_MS = 90_000;
 // How often edgeA shares a report during the transfer, at most, until edgeB
 // receives one while an admission of the transfer holds its slot.
 const SHARE_ATTEMPTS = 6;
@@ -110,14 +118,16 @@ function readSlots(devnet, node) {
 }
 
 /**
- * The case. `ctx` is { devnet, edges, graphs, io, report, caseId, boundMs, transferGapMs, standstillMs,
- * transferMs, stamp, ensureDefinition, promote }; `main` is the graph, `large` the large
- * graph with the number of its published `assets`, `promotions` the reports the curator promotes while the
- * transfer runs. `ensureDefinition(node, graph, caseId)` is the suite's
+ * The case. `ctx` is { devnet, edges, graphs, io, report, caseId, boundMs, startMs, promoteEveryMs,
+ * transferGapMs, standstillMs, transferMs, stamp, ensureDefinition, promote }; `main` is the graph, `large`
+ * the large graph with the number of its published `assets`, `promotions` the reports the curator promotes
+ * from the subscribe on. `ensureDefinition(node, graph, caseId)` is the suite's
  * remedy for a subscriber that holds no definition of a graph, and
  * `promote(caseId, record)` its promotion check (which applies the known
  * gaps), resolving to when the promotion was confirmed, or null;
- * `transferGapMs` is how long, after a receipt that does not count, edgeA
+ * `startMs` is how long the case waits for the transfer to begin (default START_MS),
+ * `promoteEveryMs` the time from one promotion to the next (default PROMOTE_EVERY_MS),
+ * `transferGapMs` how long, after a receipt that does not count, edgeA
  * waits for another admission of the transfer before taking it as ended
  * (default TRANSFER_GAP_MS), `standstillMs` how long the transfer may stand
  * still with assets missing (default STANDSTILL_MS), and `transferMs` how long
@@ -133,39 +143,15 @@ export async function busyEdge(ctx, main, large, promotions) {
   // However the case ends, the readings of edgeB's slots end with it.
   try {
     const subscribedAt = await graphs.subscribe(edgeB, large);
-    const isTransfer = admission => admission.label.startsWith(`durable:${large.id}:`);
-    const admissions = () => parseAdmissions(devnet.logSince(edgeB, offset));
-    const started = () => waitFor(async () => {
-      const holder = slotHolder(slots.readings.at(-1), admissions(), isTransfer);
-      return { ok: holder.state === 'transfer', ...holder };
-    }, 90_000, 500);
-    let seen = await started();
-    if (!seen.ok) {
-      const listed = await io.listingEntry(edgeB, large);
-      if (listed.readable && !listed.defined) {
-        report.note(`case ${caseId}: no transfer of the large graph in ${edgeB.label}'s general slot within 90 s of its subscribe, and it holds no definition of that graph`);
-        await ctx.ensureDefinition(edgeB, large, caseId);
-        seen = await started();
-      }
-    }
-    if (!seen.ok) {
-      await slots.stop();
-      report.fail(caseId, `not exercised: ${edgeB.label}'s transfer of the large graph was never seen in its general sync slot (last reading: ${seen.state}); raise ONE_GRAPH_LARGE_ASSETS / ONE_GRAPH_LARGE_TRIPLES`);
-      return { shared: [], promoted: [] };
-    }
-    const policy = admissionPolicyProblem(seen.admission);
-    if (policy) report.fail(caseId, `${edgeB.label} does not run the profile's sync policy: ${policy} (its admission ${seen.admission.label})`);
-    report.note(`case ${caseId}: ${edgeB.label} runs ${seen.admission.label} in its general sync slot, ${secs(seen.admission.at - subscribedAt)} s after it subscribed to the large graph`);
-
-    const from = Date.now();
-    // The promotions run beside the reports. Each one's watch starts before its
+    // The promotions begin with the subscribe and run beside the reports. Each one's watch starts before its
     // publish request (edgeB may finalize the report locally from gossip before
     // the curator's answer comes, and its reads date that too); its bound starts
     // when the promotion is confirmed on chain.
     const promoting = (async () => {
       const watches = [];
       const done = [];
-      for (const record of promotions) {
+      for (const [index, record] of promotions.entries()) {
+        await sleep(Math.max(0, subscribedAt + index * (ctx.promoteEveryMs ?? PROMOTE_EVERY_MS) - Date.now()));
         const options = { pending: true, notBefore: Date.now(), fromWhat: 'promotion' };
         const handle = io.watch([
           ...io.pairs(caseId, record, [edgeB], 'vm', { ...options, everyMs: 250 }),
@@ -190,6 +176,33 @@ export async function busyEdge(ctx, main, large, promotions) {
       }
       return { promoted: done, pairs: await settled(watches) };
     })();
+    // Awaited further down; a failure until then is reported there.
+    promoting.catch(() => {});
+    const isTransfer = admission => admission.label.startsWith(`durable:${large.id}:`);
+    const admissions = () => parseAdmissions(devnet.logSince(edgeB, offset));
+    const started = () => waitFor(async () => {
+      const holder = slotHolder(slots.readings.at(-1), admissions(), isTransfer);
+      return { ok: holder.state === 'transfer', ...holder };
+    }, ctx.startMs ?? START_MS, 500);
+    let seen = await started();
+    if (!seen.ok) {
+      const listed = await io.listingEntry(edgeB, large);
+      if (listed.readable && !listed.defined) {
+        report.note(`case ${caseId}: no transfer of the large graph in ${edgeB.label}'s general slot within ${secs(ctx.startMs ?? START_MS)} s of its subscribe, and it holds no definition of that graph`);
+        await ctx.ensureDefinition(edgeB, large, caseId);
+        seen = await started();
+      }
+    }
+    if (!seen.ok) {
+      await slots.stop();
+      report.fail(caseId, `not exercised: ${edgeB.label}'s transfer of the large graph was never seen in its general sync slot (last reading: ${seen.state}); raise ONE_GRAPH_LARGE_ASSETS / ONE_GRAPH_LARGE_TRIPLES`);
+      return { shared: [], promoted: (await promoting).promoted };
+    }
+    const policy = admissionPolicyProblem(seen.admission);
+    if (policy) report.fail(caseId, `${edgeB.label} does not run the profile's sync policy: ${policy} (its admission ${seen.admission.label})`);
+    report.note(`case ${caseId}: ${edgeB.label} runs ${seen.admission.label} in its general sync slot, ${secs(seen.admission.at - subscribedAt)} s after it subscribed to the large graph`);
+
+    const from = Date.now();
     // A report reaches edgeB at once through gossip, often between two of the
     // transfer's admissions. edgeA shares again, up to SHARE_ATTEMPTS times while
     // the transfer runs, until edgeB receives a report while an admission of the
@@ -271,7 +284,7 @@ export async function busyEdge(ctx, main, large, promotions) {
     };
     const pairs = [...reportPairs, ...promotionPairs];
     const receipts = new Map(pairs.filter(pair => pair.node === edgeB).map(pair => [pair, met(pair)]));
-    // One promotion that arrived during the transfer shows that edgeB serves another graph meanwhile.
+    // One promotion that met the transfer and arrived during it shows that edgeB serves another graph meanwhile.
     const deliveredDuring = [...receipts].some(([pair, evidence]) => pair.kind === 'vm' && receivedDuring(evidence));
     // Of the shares, the last decides; an earlier one is noted. The other Edges'
     // pairs are ordinary delivery checks.
