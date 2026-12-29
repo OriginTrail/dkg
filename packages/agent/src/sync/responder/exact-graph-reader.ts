@@ -661,6 +661,7 @@ export async function readRowsPageFromExactGraphPlan(
             FILTER(${rowsFrom(seek)})
           }`
         : `GRAPH <${assertSafeIri(entry.graph)}> { ?s ?p ?o }`;
+      // sparql-scan-allow: R3 -- one exact graph of a counted size; after a cursor only the rows sent of its last subject and property are skipped, and LIMIT is the rest of the page
       const result = await store.query(`
         SELECT ?s ?p ?o WHERE {
           ${graphPattern}
