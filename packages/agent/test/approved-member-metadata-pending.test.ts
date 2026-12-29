@@ -321,7 +321,7 @@ describe('a join approval whose member list is pending (#3421)', () => {
     it.each([
       ['has not arrived', 'says so', { approvedMetadataPending: true }],
       ['has arrived', 'only says that the agent is a member', {}],
-      ['cannot be read', 'only says that the agent is a member', {}],
+      ['cannot be read', 'takes it for missing', { approvedMetadataPending: true }],
     ] as const)('answers a request that was approved before its rejection came back: when the member list %s, it %s', async (list, _says, more) => {
       const { member, address } = await approvedMember({ approve: false });
       const sent = curatorAnswers(member, async ({ requestGeneration }) => {

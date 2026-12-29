@@ -379,6 +379,9 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     ['is rejected', 'unsubscribes', 'withdrawn'], ['is rejected', 'clears all', 'withdrawn'],
     ['was rejected by a notice before that', 'unsubscribes', 'withdrawn'], ['was rejected by a notice before that', 'clears all', 'withdrawn'],
     ['was approved by a notice before that', 'unsubscribes', 'approved'],
+    ['is pending, after a notice that it was rejected', 'unsubscribes', 'withdrawn'],
+    ['is pending, after a notice that it was rejected', 'clears all', 'withdrawn'],
+    ['is pending, after a notice that it was approved', 'unsubscribes', 'approved'],
   ] as const)('goes by the decision on a new request for another agent, when the answer says that it %s: a user who %s', async (decision, does, kind) => {
     const chain = sharedChain();
     const saved = savedRows();
@@ -400,7 +403,7 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
       }
       const status = kind === 'approved' ? 'approved' : 'rejected';
       expect(await member.agent.decideRequesterJoinRequest(graph, second, requestGeneration, status, 'curator')).toMatchObject({ kind: status });
-      return { delivered: true, response: encoded({ ok: false, error: 'not open' }) };
+      return { delivered: true, response: encoded(decision.startsWith('is pending') ? { ok: true, status: 'pending' } : { ok: false, error: 'not open' }) };
     });
     await member.agent.forwardJoinRequest(graph, await member.agent.signJoinRequest(graph, second), undefined, 'curator');
     expect(await joinState(member.agent, graph, second)).toMatchObject({ status: kind === 'approved' ? 'approved' : 'rejected' });

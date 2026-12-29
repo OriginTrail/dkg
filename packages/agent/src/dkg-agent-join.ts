@@ -3173,9 +3173,9 @@ export class JoinRequestMethods extends DKGAgentBase {
         : await answerJoinFromHeldApproval(this, contextGraphId, delegation.agentAddress, curatorPeerId))
         ?? this.startJoinRequest(contextGraphId, delegation, curatorPeerId, manualJoinRequest, asking));
       if (!('kind' in start)) return start;
-      // Without an answer to that, only what is certain is said: the agent is a member.
-      return manualJoinRequestResult(await this.deliverJoinRequest(contextGraphId, agentName, curatorPeerId, start), async () => (
-        await readApprovedMemberMetadataPending(this, contextGraphId, delegation.agentAddress).catch(() => undefined)) !== undefined);
+      // Metadata that cannot be read counts as missing: nobody is told that the graph is ready before that is certain.
+      return manualJoinRequestResult(await this.deliverJoinRequest(contextGraphId, agentName, curatorPeerId, start), () => (
+        readApprovedMemberMetadataPending(this, contextGraphId, delegation.agentAddress).then((pending) => pending !== undefined, () => true)));
     });
     // Unless it was taken back. Who is told that the request went out can count on it, also after a crash.
     await asking.keep();
@@ -3422,15 +3422,19 @@ export class JoinRequestMethods extends DKGAgentBase {
       errors: ['Curator peer id resolves to this node; submit the join request locally.'],
     };
     } finally {
-      if (!acceptedForDelivery) {
+      const onRecord = () => this.readRequesterJoinRequestState(contextGraphId, delegation.agentAddress).catch(() => null);
+      if (acceptedForDelivery) {
+        // A notice of its rejection can have come before the answer that the curator has it. Then it brings nothing back either.
+        const state = asking && await onRecord();
+        if (state?.status === 'rejected' && state.requestGeneration === requestGeneration) asking?.takeBack();
+      } else {
         // An approval that is being stored may still go, and the request is open again then: it is looked at after that.
         await withJoinApprovalLock(this, requesterJoinStateKey(contextGraphId, delegation.agentAddress), () => (
           this.restoreRequesterJoinStateAfterFailedForward(
             contextGraphId, delegation.agentAddress, requestGeneration, previousRequesterState,
           ).then(async (restored) => {
             // The curator can have decided on it meanwhile. After a rejection the user has nothing more with it either.
-            if (asking && (restored || (await this.readRequesterJoinRequestState(contextGraphId, delegation.agentAddress)
-              .catch(() => null))?.status !== 'approved')) asking.takeBack();
+            if (asking && (restored || (await onRecord())?.status !== 'approved')) asking.takeBack();
             return restored ? forgetIntent() : undefined;
           }).catch(async (error: unknown) => {
             await forgetIntent(true);
