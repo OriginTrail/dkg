@@ -20,7 +20,7 @@ import { StringDecoder } from 'node:string_decoder';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import { withSnapshotSource, readSnapshotSource, readSnapshotFileIdentity, sameSnapshotFileIdentity, snapshotPath, SnapshotSourceChangedError, type OpenedSnapshotSource, type SnapshotFileIdentity, type SnapshotFileReader } from './workspace-snapshot-source.js';
 import { BoundedLruCache } from '@origintrail-official/dkg-core';
-import { snapshotHash, snapshotLifecycleGate, type WorkspaceSnapshotLifecycle } from './workspace-snapshot-lifecycle.js';
+import { withClientDeadline, snapshotHash, snapshotLifecycleGate, type WorkspaceSnapshotLifecycle } from './workspace-snapshot-lifecycle.js';
 export interface SharedMemoryPublicSnapshotStorageConfig {
   enabled?: boolean;
   directory?: string;
@@ -442,7 +442,11 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
         : result;
     }
 
-    const run = this.collectGarbageOnce(requiredWriteBytes).then(result => {
+    const run = this.collectGarbageOnce(requiredWriteBytes);
+    this.garbageCollectionRequiredWriteBytes = requiredWriteBytes;
+    this.garbageCollectionRun = run;
+    try {
+      const result = await run;
       // A pass may have inspected only a retained prefix. Let later passes
       // resume the collector, but do not rescan the volume on every write.
       if (result.triggered) {
@@ -450,11 +454,6 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
           ? this.now() + Math.min(30_000, this.gcConfig.intervalMs) : 0;
       }
       return result;
-    });
-    this.garbageCollectionRequiredWriteBytes = requiredWriteBytes;
-    this.garbageCollectionRun = run;
-    try {
-      return await run;
     } finally {
       if (this.garbageCollectionRun === run) {
         this.garbageCollectionRun = undefined;
@@ -579,15 +578,16 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
 
     // The store owns one ongoing pass, including after an admission stops
     // waiting. Never cancel a reference check or release its lifecycle lease.
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const pass = this.collectGarbage({ requiredWriteBytes });
+    const expired = new Error('Snapshot write stopped waiting for collection');
     let result: SnapshotGarbageCollectionResult | undefined;
     try {
-      result = await Promise.race([
-        this.collectGarbage({ requiredWriteBytes }),
-        new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), hard ? 1_000 : 250); }),
-      ]);
-    } finally {
-      clearTimeout(timer);
+      result = await withClientDeadline(pass, hard ? 1_000 : 250, expired);
+    } catch (error) {
+      if (error !== expired) throw error;
+      void pass.catch(cause => this.log?.(
+        `[SWM-SNAPSHOT-GC] collection failed after write deadline: ${errorMessage(cause)}`,
+      ));
     }
     // Admission is based on a fresh filesystem reading, not projected file
     // sizes: an unlinked file held open by another process may not have

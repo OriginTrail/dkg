@@ -271,13 +271,13 @@ export function snapshotOperation<Params extends { publicSnapshotStore?: Workspa
  * the store process even when the query already finished (the store layer's own
  * deadline governs the query itself), so the limit is applied on the client side only.
  */
-export async function withClientDeadline<T>(operation: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+export async function withClientDeadline<T>(operation: Promise<T>, timeoutMs: number, message: string | Error): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       operation,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+        timer = setTimeout(() => reject(typeof message === 'string' ? new Error(message) : message), timeoutMs);
         timer.unref();
       }),
     ]);

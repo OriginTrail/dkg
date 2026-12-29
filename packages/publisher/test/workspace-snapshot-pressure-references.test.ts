@@ -158,6 +158,47 @@ describe('pressure eviction respects live references without a retirement marker
     }
   }, 4_000);
 
+  it.each([true, false])('admits a write after the deadline with space available (hard=%s)', async hard => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const f = await fixture(async () => { entered.resolve(); await release.promise; return true; });
+    const collect = vi.spyOn(f.store, 'collectGarbage');
+    const put = (tag: string) => {
+      const rows = makeQuads(1, tag);
+      return f.store.putSnapshot({ digest: workspacePublicQuadsDigest(rows), quads: rows });
+    };
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      f.setFree((hard ? 1 : 10) * GIB);
+      const first = put('deadline');
+      await entered.promise;
+      if (hard) f.setFree(10 * GIB);
+      await vi.advanceTimersByTimeAsync(hard ? 1_000 : 250);
+      await first;
+      await put('still-running');
+      expect(collect).toHaveBeenCalledOnce();
+    } finally {
+      release.resolve();
+      await collect.mock.results[0]?.value;
+    }
+  }, 5_000);
+
+  it('reports a late collection error once and propagates an early one', async () => {
+    const f = await fixture(async () => true);
+    f.setFree(10 * GIB);
+    const late = Promise.withResolvers<never>();
+    const error = new Error('volume offline');
+    vi.spyOn(f.store, 'collectGarbage').mockReturnValueOnce(late.promise).mockRejectedValueOnce(error);
+    const rows = makeQuads(1, 'late');
+    await f.store.putSnapshot({ digest: workspacePublicQuadsDigest(rows), quads: rows });
+    late.reject(error);
+    await Promise.resolve();
+    expect(f.logs).toEqual(['[SWM-SNAPSHOT-GC] collection failed after write deadline: volume offline']);
+    const other = makeQuads(1, 'early');
+    await expect(f.store.putSnapshot({ digest: workspacePublicQuadsDigest(other), quads: other })).rejects.toBe(error);
+    expect(f.logs).toHaveLength(1);
+  });
+
   it('times out a stuck reference query and ignores its late unreferenced answer', async () => {
     let release!: () => void;
     const held = new Promise<void>(resolve => { release = resolve; });
