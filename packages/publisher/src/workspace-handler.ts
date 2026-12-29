@@ -60,7 +60,7 @@ import { computeFlatKCRootV10 } from './merkle.js';
 import { isOwnerTieOfferRequest } from './owner-tie-offer-request.js';
 import { SharedMemoryAuthorSealKeeper } from './shared-memory-author-seal.js';
 import { proveShareAuthor, type ContractAuthorSealOracle } from './share-author-proof.js';
-import { dropShareAuthorProof, isSignedLater, shareAuthorProofRow, shareGivesWayToItsAuthor } from './share-author-record.js';
+import { dropShareAuthorProof, shareAuthorProofRow, shareGivesWay } from './share-author-record.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
 import { storageAckOwedCopiesByScopeQuery } from './storage-ack-ledger.js';
 import {
@@ -1631,13 +1631,14 @@ export class SharedMemoryHandler {
               await this.authorSeals.keep(ctx, sealedShare, contentScope, contentRoot, { envelope, signedPayload, signer: author.signer });
               return swmWriteApplied;
             }
-            // A share its author signed can replace one that the author did not sign, unless that copy is owed or published
-            // or came with a sync and may be the author's later share.
+            // The later share stays, see shareGivesWay; a published one always does, and so does an owed one with the
+            // same content. An owed one with other content is left to the check below: there the share gets a later try.
             const sameContent = currentHead.publicQuadsDigest === publicDigest && currentHead.privateMerkleRoot?.toLowerCase() === incomingPrivateRootHex;
-            const givesWay = author.signedByAuthor
-              && await shareGivesWayToItsAuthor(this.store, metaGraph, contextGraphId, currentHead.shareOperationIds, contentScope.agentAddress,
-                { sameContent, signedLater: isSignedLater(operationTimestamp, currentHead.operationAliases) })
-              && !await this.headIsUnpromotedOwedAckCopy(contextGraphId, currentHead, currentVersion, subGraphName)
+            const givesWay = author.signer !== undefined
+              && await shareGivesWay(this.store, metaGraph, contextGraphId, currentHead, {
+                author: contentScope.agentAddress, signer: author.signer, signedByAuthor: author.signedByAuthor === true,
+                samePublisher: currentHead.publisherPeerId === publisherPeerId, sameContent, signedAt: operationTimestamp })
+              && !(sameContent && await this.headIsUnpromotedOwedAckCopy(contextGraphId, currentHead, currentVersion, subGraphName))
               && !await this.holdsPublishedVersion(contextGraphId, contentScope.ual, currentVersion, 'publisher.swm.graphScoped.publishedSameVersion');
             if (!givesWay) {
               const reason = `CONFLICTING_KA_ASSERTION_VERSION: ${contentScope.ual} version ${incomingVersion} is already bound to a different operation or content digest`;

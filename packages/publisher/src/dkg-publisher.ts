@@ -13,7 +13,7 @@ import { verifyCompletedLegacyPromote } from './completed-legacy-promote.js';
 import { snapshotPublisherPromoteOptions, type PublisherAssertionPromoteOptions, type AssertionPromoteResult } from './assertion-promote-types.js';
 export type { PublisherAssertionPromoteOptions } from './assertion-promote-types.js';
 import { tryCreateShareCompletionEvidence } from './share-completion-evidence.js';
-import { preparePromoteRecoveryBinding, assertPromoteRecoveryBinding, namedAccessOfShare, type PromoteRecoveryAdmission } from './promote-recovery-binding.js';
+import { preparePromoteRecoveryBinding, assertPromoteRecoveryBinding, namedAccessOfShare, timeOfNextShare, type PromoteRecoveryAdmission } from './promote-recovery-binding.js';
 import { throwIfCatalogFloorAuthorityUnavailable } from './catalog-floor-authority-error.js';
 import { readAssertionLifecycleRecord, resolveAssertionReadAuthor, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { resetAssertionLifecycle } from './assertion-lifecycle-reset.js';
@@ -8353,7 +8353,7 @@ export class DKGPublisher implements Publisher {
 
     const operationIntent = durablePromoteIntent ?? opts?.recoveryBinding?.intent ?? createPromoteOperationIntent({
       operationId,
-      timestampMs: Date.now(),
+      timestampMs: await timeOfNextShare(this.store, { contextGraphId, subGraphName: opts?.subGraphName, ual: contentScope.ual }),
       publisherPeerId: opts?.publisherPeerId,
       confirmationRequired: opts?.confirmBeforeCommit !== undefined,
       accessPolicy: opts?.accessPolicy ?? (normalizedPrivateQuads.length > 0 ? 'ownerOnly' : 'public'),
