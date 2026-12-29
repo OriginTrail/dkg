@@ -102,6 +102,18 @@ export function coercePublisherAddress(value: unknown): string | undefined {
   return normalized === ethers.ZeroAddress ? undefined : normalized;
 }
 
+export function normalizePublisherAddress(address: string | undefined): string | undefined {
+  if (address === undefined) return undefined;
+  if (!ethers.isAddress(address)) {
+    throw new Error(`Invalid publisherAddress: "${address}" is not a valid EVM address`);
+  }
+  const normalized = ethers.getAddress(address);
+  if (normalized === ethers.ZeroAddress) {
+    throw new Error('Invalid publisherAddress: zero address is not a valid publisher');
+  }
+  return normalized;
+}
+
 /**
  * Owns local, legacy, and adapter-backed publish planning. The caller prepares
  * one opaque boundary early and finalizes it only after exact byte size exists.

@@ -177,6 +177,7 @@ import { PublishLifecycleLogger } from './publish-lifecycle-logger.js';
 import {
   PublisherPlanner,
   coercePublisherAddress,
+  normalizePublisherAddress,
   type PublisherAddressResolution,
   type PublisherSigner,
 } from './publisher-planning.js';
@@ -514,18 +515,6 @@ export type { WorkspaceSenderKeyEncryptInput, WorkspaceSenderKeyEncryptor } from
 interface PublisherAddressResolutionOptions {
   includeReservingPublisherProbe?: boolean;
   includeGenericSignMessageProbe?: boolean;
-}
-
-function normalizePublisherAddress(address: string | undefined): string | undefined {
-  if (address === undefined) return undefined;
-  if (!ethers.isAddress(address)) {
-    throw new Error(`Invalid publisherAddress: "${address}" is not a valid EVM address`);
-  }
-  const normalized = ethers.getAddress(address);
-  if (normalized === ethers.ZeroAddress) {
-    throw new Error('Invalid publisherAddress: zero address is not a valid publisher');
-  }
-  return normalized;
 }
 
 function resolvePublishEpochsOverride(value: number | undefined): number | undefined {
