@@ -498,7 +498,7 @@ interface FetchSyncPagesParams {
   /** Retained V8 heap estimate; checked before each parsed page is appended. */
   maxAcceptedHeapBytesEstimate?: number;
   /** Soft, progress-only page boundary; never interrupts an in-flight request. */
-  shouldStopAfterPage?: (progress: SyncPageProgress) => boolean;
+  shouldStopAfterPage?: (progress: SyncPageProgress) => boolean | 'complete';
   pageHold?: ReturnType<typeof trackSyncWalk>['page'];
   onRowsAccepted?: (rows: number) => void;
   /**
@@ -1113,8 +1113,9 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       // probes upward only after sustained success, at most doubling each time.
       adaptivePageSizer.onPageSuccess();
 
-      if (shouldStopAfterPage?.({ resumedFromOffset, nextOffset: offset, acceptedQuads: allQuads.length, acceptedHeapBytesEstimate, pageQuads: parsed.quads })) {
-        yielded = true;
+      const stop = shouldStopAfterPage?.({ resumedFromOffset, nextOffset: offset, acceptedQuads: allQuads.length, acceptedHeapBytesEstimate, pageQuads: parsed.quads });
+      if (stop) {
+        yielded = stop !== 'complete';
         break;
       }
 

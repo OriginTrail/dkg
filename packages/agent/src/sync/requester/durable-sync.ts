@@ -167,7 +167,7 @@ export interface DurableSyncFetchRequest {
    */
   readonly forceFreshSession?: boolean;
   /** Soft, progress-only page boundary supplied by a recovery owner. */
-  readonly shouldStopAfterPage?: (progress: SyncPageProgress) => boolean;
+  readonly shouldStopAfterPage?: (progress: SyncPageProgress) => boolean | 'complete';
   readonly returnAcceptedPrefixOnRetryableTransportFailure?: boolean;
   readonly requesterScope?: SyncCheckpointScope;
   /** Proof bytes own an invocation-local page/session store with terminal cleanup. */

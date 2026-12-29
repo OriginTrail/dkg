@@ -20,7 +20,7 @@ describe('what a pass asks the owner for', () => {
     await m.pass();
     expect(await m.held()).toEqual(upTo(10));
     expect(m.asked()).toEqual([[0], upTo(10, 1)]);
-    expect(m.requests()).toBe(8);
+    expect(m.requests()).toBe(6);
   });
 
   it('sends an owner of an older version nothing that a request for one asset does not have', async () => {
@@ -37,7 +37,7 @@ describe('what a pass asks the owner for', () => {
     const m = await createMember({ assets: 30 });
     expect(await m.passes(3)).toBe(3);
     expect(await m.held()).toEqual(upTo(30));
-    expect(m.requests()).toBe(24);
+    expect(m.requests()).toBe(18);
     // One by one: 147 reads in 87 requests.
     expect(reads(m)).toBeLessThanOrEqual(147);
     expect(m.chainReads.requests).toBeLessThanOrEqual(87);
@@ -50,12 +50,12 @@ describe('what a pass asks the owner for', () => {
     expect(m.asked()).toEqual([[0], [1, 2, 3, 4], [5, 6, 7, 8], [9]]);
   });
 
-  it.each([1, 2])('takes four requests an asset and reads no size when %s is missing', async (assets) => {
+  it.each([1, 2])('takes three requests an asset and reads no size when %s is missing', async (assets) => {
     const m = await createMember({ assets });
     await m.pass();
     expect(await m.held()).toEqual(upTo(assets));
     expect(m.asked()).toEqual(upTo(assets).map((ordinal) => [ordinal]));
-    expect(m.requests()).toBe(4 * assets);
+    expect(m.requests()).toBe(3 * assets);
     expect(m.chainReads.calls.get('size') ?? 0).toBe(0);
   });
 
