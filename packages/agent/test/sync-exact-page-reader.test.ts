@@ -1,3 +1,4 @@
+import { StoreResponseTooLargeError } from '@origintrail-official/dkg-storage';
 import { describe, expect, it, vi } from 'vitest';
 import { ExactPageSessionReader, type ExactPageStoreSource } from '../src/sync/responder/exact-page-reader.js';
 import type { ExactAssetExportCache, ExactAssetExportLease } from '../src/sync/responder/exact-asset-export-cache.js';
@@ -6,7 +7,7 @@ import { serializedResponderRowByteLength } from '../src/sync/responder/row-seri
 const row = { s: 'urn:subject', p: 'urn:predicate', o: '"value"', g: 'urn:graph' };
 function fixture(acquire: ExactAssetExportCache['acquire']) {
   const readRows = vi.fn(async () => [row]);
-  const store: ExactPageStoreSource = { totalRows: 1, readRows, rememberReturnedPrefix: vi.fn() };
+  const store: ExactPageStoreSource = { totalRows: 1, readRows, rememberReturnedPrefix: vi.fn(), mostRowsPerRead: async () => Infinity };
   const cache = { acquire } as ExactAssetExportCache;
   const scope = { contextGraphId: 'public-graph', assetUal: 'urn:asset', graph: row.g, expectedRows: 1, cache };
   return { store, scope, readRows };
@@ -56,5 +57,57 @@ describe('exact page reader response ownership', () => {
     await expect(reader.read(request)).rejects.toThrow('identity changed');
     await expect(reader.read(request)).rejects.toThrow('identity changed');
     expect(acquire).toHaveBeenCalledOnce(); expect(f.readRows).not.toHaveBeenCalled();
+  });
+});
+
+describe('exact page reader store reads', () => {
+  /** An answer holds at most `mostBytes`, and one read stays within its part: `parts` are the ends of them. */
+  function sorted(lengths: readonly number[], { mostBytes = Infinity, parts = [lengths.length], smallReads = Infinity } = {}) {
+    const rows = lengths.map((length, index) => ({ ...row, s: `urn:subject:${index}`, o: `"${'x'.repeat(length)}"` }));
+    const asked: string[] = [];
+    const reader = new ExactPageSessionReader({ totalRows: rows.length, rememberReturnedPrefix: vi.fn(),
+      mostRowsPerRead: async offset => Math.min(smallReads, parts.find(end => end > offset)! - offset),
+      readRows: async (offset, limit) => {
+        asked.push(`${limit} from ${offset}`);
+        const answer = rows.slice(offset, offset + limit);
+        if (answer.reduce((bytes, one) => bytes + serializedResponderRowByteLength(one) + 1, 0) > mostBytes) throw new StoreResponseTooLargeError(1, 2);
+        return answer;
+      } });
+    return async (limit: number, maxBytes = 4 * 1024 * 1024) => {
+      const read = [];
+      while (read.length < rows.length) read.push(...(await reader.read({ offset: read.length, limit, maxBytes })).rows);
+      expect(read).toEqual(rows);
+      return asked;
+    };
+  }
+  const rowsOf = (count: number, length: number): number[] => Array(count).fill(length);
+
+  it('asks for a whole page at once', async () => {
+    expect(await sorted(rowsOf(20_000, 1))(8_192)).toEqual(['8192 from 0', '8192 from 8192', '3616 from 16384']);
+  });
+
+  it('asks for no more than one read may have, and goes on until the page is full', async () => {
+    expect(await sorted(rowsOf(200, 1), { smallReads: 64 })(150)).toEqual(['64 from 0', '64 from 64', '22 from 128', '50 from 150']);
+    expect(await sorted(rowsOf(300, 1), { parts: [100, 200, 300] })(250)).toEqual(['100 from 0', '100 from 100', '50 from 200', '50 from 250']);
+  });
+
+  it('asks for half as many rows when they are too long, also for the pages after that', async () => {
+    // Four rows are 4 MB, and the answer of the store may be 8 MB.
+    expect(await sorted(rowsOf(16, 1_000_000), { mostBytes: 8 * 1024 * 1024 })(512)).toEqual([
+      '16 from 0', '8 from 0', '8 from 4', '8 from 8', '4 from 12',
+    ]);
+  });
+
+  it('asks for more rows again when the long ones are over', async () => {
+    const asked = await sorted([...rowsOf(24, 400_000), ...rowsOf(8_000, 100)], { mostBytes: 8 * 1024 * 1024 })(8_192);
+    expect(asked).toEqual(['8024 from 0', '4012 from 0', '2006 from 0', '1003 from 0', '501 from 0', '250 from 0', '125 from 0',
+      '62 from 0', '31 from 0', '15 from 0', '15 from 10', '15 from 20', '30 from 35', '60 from 65', '120 from 125', '240 from 245',
+      '480 from 485', '960 from 965', '1920 from 1925', '3840 from 3845', '339 from 7685']);
+  });
+
+  it('never asks for more rows than one read may have, however short they are', async () => {
+    const asked = await sorted([...rowsOf(8, 1_000_000), ...rowsOf(300, 1)], { mostBytes: 8 * 1024 * 1024, smallReads: 64 })(512);
+    expect(Math.max(...asked.map(one => parseInt(one, 10)))).toBe(64);
+    expect(asked.at(-2)).toMatch(/^64 from /);
   });
 });
