@@ -19,8 +19,9 @@ export function publishedContentFilter(predicate: `?${string}`): string {
 }
 type Presence =
   | { status: 'unknown' }
-  | { status: 'unmarked' | 'missing'; allowShare: boolean }
-  | { status: 'present'; allowShare: boolean; publishedGraphs: readonly string[] };
+  // A legacy label alone can locate a replica but cannot authenticate
+  // a promotion. An empty list allows a share without a replica to compare.
+  | { status: 'unmarked' | 'missing' | 'present'; shareCheck?: { publishedGraphs: readonly string[] } };
 
 /** UALs without an author and number have no per-asset layer graph. */
 export function legacyLayerGraphs({ contextGraphId, ual, subGraphName }: {
@@ -64,7 +65,7 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
     const marked = await store.query(`ASK { ${marker} }`,
       { source: 'agent.finalization.alreadyConfirmed' });
     if (marked.type !== 'boolean') return { status: 'unknown' };
-    if (!marked.value) return { status: 'unmarked', allowShare: true };
+    if (!marked.value) return { status: 'unmarked', shareCheck: { publishedGraphs: [] } };
     // This fallback is only for an already marked legacy asset. A UAL
     // label cannot establish an authenticated graph-scoped namespace.
     const labels = union(meta, `<${ual}> <${DKG}subGraphName> ?name`);
@@ -120,43 +121,50 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
       // Legacy metadata records a private root for mixed members too. Only
       // a verified whole collection can explain a missing public subject.
       const anchor = union(meta, `<${ual}> <${DKG}merkleRoot> ?stored`);
-      const verified = await verifyPrivateMembers(store, {
-        marker, namespaceGuard, links, payload, commitments, anchor, expected: asset.merkleRoot,
+      // The publisher includes skolemized blank nodes in a root's public
+      // statements. Select descendants by a full boundary, and project the
+      // actual subject once even when metadata or replicas are duplicated.
+      const children = union(data, `?child ?p ?o
+        ${publishedContentFilter('?p')}
+        FILTER(CONTAINS(STR(?child), "/.well-known/genid/"))`);
+      const snapshot = await store.query(`SELECT DISTINCT ?root ?child ?p ?o ?paired ?priv ?stored WHERE {
+        FILTER EXISTS { ${marker} }
+        ${namespaceGuard}
+        { { ${links} } OPTIONAL { ${payload} } }
+        UNION {
+          { ${children} }
+          FILTER EXISTS {
+            { ${links} }
+            FILTER(STRSTARTS(STR(?child), CONCAT(STR(?root), "/.well-known/genid/")))
+          }
+        }
+        UNION { ${commitments} }
+        UNION { ${anchor} }
+      } LIMIT ${EXACT_GRAPH_EXPORT_MAX_ROWS + 1}`, {
+        source: 'agent.finalization.legacyPrivateMembers', maxResponseBytes: EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES,
       });
+      if (snapshot.type !== 'bindings') return { status: 'unknown' };
+      const verified = verifyPrivateMembers(snapshot.bindings, asset.merkleRoot);
       if (verified === undefined) return { status: 'unknown' };
       complete = verified;
     }
-    return complete
-      ? { status: 'present', publishedGraphs: data, allowShare }
-      : { status: 'missing', allowShare };
+    return {
+      status: complete ? 'present' : 'missing',
+      shareCheck: allowShare ? { publishedGraphs: complete ? data : [] } : undefined,
+    };
   } catch {
     return { status: 'unknown' };
   }
 }
 
-/** Read only this collection's public statements and published commitments.
- * Recheck the routing evidence and membership in the same bounded result.
- * A UAL-level private root is unambiguous only for a single member. */
-async function verifyPrivateMembers(store: TripleStore, input: {
-  marker: string; namespaceGuard: string; links: string; payload: string;
-  commitments: string; anchor: string; expected?: Uint8Array;
-}): Promise<boolean | undefined> {
-  const { marker, namespaceGuard, links, payload, commitments, anchor, expected } = input;
-  const result = await store.query(`SELECT DISTINCT ?root ?p ?o ?paired ?priv ?stored WHERE {
-    FILTER EXISTS { ${marker} }
-    ${namespaceGuard}
-    { { ${links} } OPTIONAL { ${payload} } }
-    UNION { ${commitments} }
-    UNION { ${anchor} }
-  } LIMIT ${EXACT_GRAPH_EXPORT_MAX_ROWS + 1}`, {
-    source: 'agent.finalization.legacyPrivateMembers', maxResponseBytes: EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES,
-  });
-  if (result.type !== 'bindings' || !result.bindings.length || result.bindings.length > EXACT_GRAPH_EXPORT_MAX_ROWS) return;
+/** A UAL-level private root is unambiguous only for a single member. */
+function verifyPrivateMembers(rows: readonly Record<string, string>[], expected?: Uint8Array): boolean | undefined {
+  if (!rows.length || rows.length > EXACT_GRAPH_EXPORT_MAX_ROWS) return;
   const members = new Set<string>(), published = new Set<string>(), paired = new Set<string>();
   const privateRoots = new Set<string>(), anchors = new Set<string>();
   const quads: Quad[] = [];
   let bytes = 0;
-  for (const row of result.bindings) {
+  for (const row of rows) {
     for (const term of Object.values(row)) bytes += Buffer.byteLength(term);
     if (bytes > EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES) return;
     if (row.root) {
@@ -165,6 +173,8 @@ async function verifyPrivateMembers(store: TripleStore, input: {
         published.add(row.root);
         quads.push({ subject: row.root, predicate: row.p, object: row.o, graph: '' });
       }
+    } else if (row.child && row.p && row.o) {
+      quads.push({ subject: row.child, predicate: row.p, object: row.o, graph: '' });
     } else if (row.priv || row.stored) {
       const hex = stripLiteral(row.priv ?? row.stored!).replace(/^0x/i, '').toLowerCase();
       if (!/^[a-f0-9]{64}$/.test(hex)) return false;

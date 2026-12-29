@@ -369,9 +369,10 @@ describe('a published asset held only as an old share', () => {
     const graph = contextGraphMetaUri(CG, ON_CHAIN_CG.toString());
     const privateRoot = new Uint8Array(32).fill(17);
     const data = contextGraphDataUri(CG, ON_CHAIN_CG.toString());
-    const pub = { ...ROWS[0]!, graph: data };
+    const child = { ...ROWS[0]!, subject: ROWS[0]!.subject + '/.well-known/genid/0', graph: data };
+    const pub = { ...ROWS[0]!, object: child.subject, graph: data };
     const priv = { subject: UAL + '/2', predicate: DKG + 'privateMerkleRoot', object: `"${ethers.hexlify(privateRoot)}"`, graph };
-    chain.root = computeFlatKCRootV10([pub], [privateRoot]);
+    chain.root = computeFlatKCRootV10([pub, child], [privateRoot]);
     await store.insert([
       { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph: contextGraphMetaUri(CG) },
       { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(chain.root)}"`, graph },
@@ -379,13 +380,22 @@ describe('a published asset held only as an old share', () => {
       { subject: UAL + '/1', predicate: DKG + 'rootEntity', object: pub.subject, graph },
       { subject: UAL + '/2', predicate: DKG + 'partOf', object: UAL, graph },
       { subject: UAL + '/2', predicate: DKG + 'rootEntity', object: ROWS[1]!.subject, graph },
-      priv, pub,
+      priv, pub, child,
+      { ...child, subject: ROWS[0]!.subject + '0/.well-known/genid/0' },
       ...(layout === 'both' ? [
         { ...priv, subject: UAL },
         ...ROWS.slice(0, 2).map(row => ({ subject: UAL, predicate: DKG + 'entity', object: row.subject, graph })),
       ] : []),
     ]);
     const target = handler();
+    await expectLegacyCopy(target);
+    await store.delete([child]);
+    await expectMissing(target);
+    const stale = { ...child, object: '"stale"' };
+    await store.insert([stale]);
+    await expectMissing(target);
+    await store.delete([stale]);
+    await store.insert([child]);
     await expectLegacyCopy(target);
     await store.delete([pub]);
     await expectMissing(target);

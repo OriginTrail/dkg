@@ -2500,12 +2500,8 @@ export class FinalizationHandler {
     const presence = await legacyPublishedPresence(this.store, exact.input);
     if (presence.status === 'unknown') return 'unverified';
     const input = exact.input;
-    // A legacy label tells us where to read a replica. Only the exact
-    // resolver can supply a namespace for a materialization that persists
-    // an authenticated route. A matching chain root proves content alone.
-    if (presence.allowShare) {
-      const publishedGraphs = presence.status === 'present' ? presence.publishedGraphs : [];
-      const share = await findPublishedContentInOldShare(this.store, this.chain, { ...input, publishedGraphs }, this.unmatchedOldShares);
+    if (presence.shareCheck) {
+      const share = await findPublishedContentInOldShare(this.store, this.chain, { ...input, ...presence.shareCheck }, this.unmatchedOldShares);
       if (share.status === 'unknown') {
         this.log.info(ctx, `Chain-reconcile: old share of ${ual} not checked, next pass tries again: ${share.reason}`);
         return 'unverified';
