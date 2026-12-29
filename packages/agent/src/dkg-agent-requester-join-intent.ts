@@ -54,7 +54,7 @@ export interface UserGraphRequest {
   readonly isWanted: () => boolean;
   /** It went out: they want the graph from now on. */
   readonly keep: () => void;
-  /** It did not go out, and there is nothing to keep. */
+  /** It did not go out, or was rejected at once, and there is nothing to keep. */
   readonly takeBack: () => void;
 }
 

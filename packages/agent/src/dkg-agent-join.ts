@@ -3419,10 +3419,11 @@ export class JoinRequestMethods extends DKGAgentBase {
       if (!acceptedForDelivery) {
         await this.restoreRequesterJoinStateAfterFailedForward(
           contextGraphId, delegation.agentAddress, requestGeneration, previousRequesterState,
-        ).then((restored) => {
-          if (!restored) return undefined;
-          asking?.takeBack();
-          return forgetIntent();
+        ).then(async (restored) => {
+          // The curator can have decided on it meanwhile. After a rejection the user has nothing more with it either.
+          if (asking && (restored || (await this.readRequesterJoinRequestState(contextGraphId, delegation.agentAddress)
+            .catch(() => null))?.status !== 'approved')) asking.takeBack();
+          return restored ? forgetIntent() : undefined;
         }).catch(async (error: unknown) => {
           await forgetIntent(true);
           throw error;

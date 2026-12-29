@@ -7,6 +7,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { PROTOCOL_JOIN_REQUEST } from '@origintrail-official/dkg-core';
+import type { TripleStore } from '@origintrail-official/dkg-storage';
 import type { DKGAgent } from '../src/index.js';
 import {
   aMinuteLater, answerOf, connect, decoded, encoded, eventually, intentsOf, isApproved, joinMessagesOf, joinState, logOf,
@@ -589,12 +590,21 @@ describe('the requests of a join the node does by itself, and the decisions on t
     vi.spyOn(curator.agent, 'notifyJoinRejection').mockImplementation(async () => {});
     await curator.agent.rejectJoinRequest(contextGraphId, member.address, curator.address);
     const rejections = rejectionsTold(member.agent);
-    vi.spyOn(member.agent, 'decideRequesterJoinRequest').mockRejectedValueOnce(new Error('store busy'));
+    const store = Reflect.get(member.agent, 'store') as Required<Pick<TripleStore, 'update'>>;
+    const update = store.update.bind(store);
+    const failed = vi.fn();
+    vi.spyOn(store, 'update').mockImplementation(async (...args) => {
+      if (failed.mock.calls.length > 0 || !args[0].includes('"rejected"')) return update(...args);
+      failed();
+      throw new Error('store busy');
+    });
     forwarded.mockClear();
     aMinuteLater();
     member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
     // Nothing is decided here: what is on record is still the open request.
     expect(await answerOf(forwarded)).toEqual({ kind: 'rejection-not-stored' });
+    expect(failed).toHaveBeenCalledOnce();
+    member.agent.requesterJoinStateCache().clear(); // So that this comes from the store.
     expect(await state()).toEqual(first);
     expect(rejections()).toEqual([]);
     // Nobody asks for the next attempt.
