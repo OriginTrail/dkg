@@ -122,7 +122,10 @@ describe.each<[Kind, Kind]>([['ASCII', 'letters'], ['letters', 'ASCII'], ['ASCII
       const records = await to.records();
       expect(records.filter(({ predicate }) => /wasAttributedTo|claimedAuthor|authorProof/.test(predicate)).map(({ object }) => object))
         .toEqual([`did:dkg:agent:${AUTHOR.address.toLowerCase()}`]);
-      const rows = (quads: Quad[]) => quads.map(({ subject, predicate, object }) => `${subject} ${predicate} ${object}`).sort();
+      // The time as a moment: Blazegraph gives 35.8Z for 35.800Z.
+      const valueOf = ({ predicate, object }: Quad) => (predicate === `${DKG}publishedAt` ? Date.parse(object.split('"')[1]!) : object);
+      const rows = (quads: Quad[]) => quads.map((quad) => `${quad.subject} ${quad.predicate} ${valueOf(quad)}`).sort();
+      expect(rows(records).join()).not.toContain('NaN');
       expect(rows(records)).toEqual(rows(await member.records()));
       // Nothing is fetched or written again.
       const writes = (['insert', 'delete', 'update', 'replaceGraph', 'dropGraph'] as const).filter((name) => to.store[name]).map((name) => vi.spyOn(to.store, name as 'insert'));
