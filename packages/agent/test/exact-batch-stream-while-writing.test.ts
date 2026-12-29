@@ -58,4 +58,24 @@ describe.each(['every graph', 'the metadata'] as const)('a node that goes on wri
         expect(f.applied).not.toContain(f.receiver.assetUals[1]);
       } finally { wire.abort(); await f.close(); }
     });
+
+  it.each([['before it sends an asset', 1], ['before it ends one', 2]] as const)(
+    'tells the other node to come back later when it stops serving the graph during the check %s', async (_when, check) => {
+      const { f, write } = await writing(3), wire = duplex(f.receiver.assetUals), last = f.receiver.assetUals[2]!;
+      const acquire = f.exportCache.acquireEncoded.bind(f.exportCache);
+      vi.spyOn(f.exportCache, 'acquireEncoded').mockImplementation(async request => {
+        const lease = await acquire(request);
+        if (!lease || request.assetUal !== last) return lease;
+        let checks = 0; // The graph stays public and the asset as it was, so the check itself passes.
+        return { ...lease, assertCurrent: async () => { write(); await lease.assertCurrent(); if (++checks === check) f.withheld.mockReturnValue(true); } };
+      });
+      try {
+        await expect(run(f, wire)).rejects.toMatchObject({ code: 'EXACT_BATCH_PARTIAL', refusalObservation: { code: 'BUSY' } });
+        const kinds = new Set(wire.sent[1]!.filter(frame => frame.assetIndex === 2 && frame.kind !== K.REFUSE).map(frame => frame.kind));
+        expect([...kinds]).toEqual(check === 1 ? [] : [K.META, K.DATA]);
+        expect(f.applied).not.toContain(last);
+        const { maxRows, maxBytesEstimate } = f.resources.snapshotBudget.limits();
+        expect(f.resources.snapshotBudget.headroom()).toEqual({ maxRows, maxBytesEstimate });
+      } finally { wire.abort(); await f.close(); }
+    });
 });

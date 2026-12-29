@@ -74,6 +74,29 @@ describe('100 MB encoded envelope and bounded credits', () => {
       metadata:new Uint8Array([1]),plainBytes:1,encodingDurationMs:0,assertCurrent:async()=>{},release:()=>{}})}} satisfies PublicAssetServingOptions;
     await expect(servePublicBulkChunk(request,session,options,prepareAhead)).rejects.toThrow('durable acknowledgement');
   });
+  it.each([[1, false], [1, true], [2, false], [2, true]])(
+    'stops when the node holds the graph back during check %i of an asset (prepares ahead: %s)', async (check, prepareAhead) => {
+      let withheld = false, acquired = 0, released = 0;
+      const sent: BulkGraphFrame[] = [];
+      const request: BulkGraphRequest = { version: 1, contextGraphId: 'boundary', snapshotDigest: 'a'.repeat(64), assetUals: ['fixture-0', 'fixture-1'] };
+      const session = { signal: new AbortController().signal,
+        send: async (frame: BulkGraphFrame) => { sent.push(frame); },
+        next: async () => { throw new Error('No answer is needed'); },
+      } satisfies Pick<BulkGraphSession, 'signal' | 'send' | 'next'>;
+      const options = { isPublicContextGraph: async () => true, servingWithheld: () => withheld,
+        exportCache: { acquireEncoded: async () => {
+          const index = acquired++;
+          let checks = 0;
+          return { identity: 'fixture', wholePayloadExports: 0, encodingDurationMs: 0, body: new Uint8Array([1]), metadata: new Uint8Array([1]), plainBytes: 1,
+            assertCurrent: async () => { if (++checks === check && index === 1) withheld = true; },
+            release: () => { released++; } };
+        } },
+      } satisfies PublicAssetServingOptions;
+      await expect(servePublicBulkChunk(request, session, options, prepareAhead)).rejects.toThrow('public authority changed');
+      expect(sent.filter(frame => frame.index === 0).map(frame => frame.kind)).toEqual([K.META, K.DATA, K.ASSET_END]);
+      expect(sent.filter(frame => frame.index === 1).map(frame => frame.kind)).toEqual(check === 1 ? [] : [K.META, K.DATA]);
+      expect(released).toBe(2);
+    });
   it.each([[true, false], [true, true], [false, false], [false, true]])(
     'with the real copies and a write after each part, ends an asset while the graph is public: %s (prepares ahead: %s)', async (stays, prepareAhead) => {
       const writes = new GraphWriteGenTracker(), f = await publicAssetsInStore(2, 20, prefix => writes.getWriteRevision(prefix));

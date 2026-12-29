@@ -27,6 +27,7 @@ export async function fixture(assetCount = 10, rows = 2000, countWrites?: CountW
   const authorize = vi.fn((request, peer, options) => ContextGraphResolveMethods.prototype.authorizeSyncRequest.call(publicAgent as never, request, peer, options));
   const authority = vi.fn(async (cg: string): Promise<'public' | 'non-public' | 'unavailable'> =>
     cg === contextGraphId ? 'public' : 'non-public');
+  const withheld = vi.fn((_cg: string) => false);
   let resources!: ExperimentalExactBatchResponderResources;
   let legacyHandler!: (bytes: Uint8Array, peer: string, options?: { signal?: AbortSignal }) => Promise<Uint8Array>;
   registerSyncHandler({ register: (_protocol, handler) => { legacyHandler = handler; }, protocolSync: '/fixture/legacy-sync', syncDeniedResponse: 'denied', syncPageSize: 500,
@@ -38,7 +39,7 @@ export async function fixture(assetCount = 10, rows = 2000, countWrites?: CountW
   const responderStage = vi.fn((_stage: string, _assetIndex: number, _durationMs: number, _context: OperationContext) => {});
   const responderFallback = vi.fn((_reason: string, _assetIndex: number, _context: unknown, _budgetReason?: string) => {});
   // The exact SAME legacy cache and admission limiter guard this binding.
-  const binding = createExactBatchResponderBinding({ localPeerId: 'source', store, exportCache, parseSyncRequest: parse, authorizeSyncRequest: authorize, resolvePublicContextGraphAuthority: authority,
+  const binding = createExactBatchResponderBinding({ localPeerId: 'source', store, exportCache, parseSyncRequest: parse, authorizeSyncRequest: authorize, resolvePublicContextGraphAuthority: authority, servingWithheld: withheld,
     admission: resources, onStage: responderStage, onFallback: responderFallback,
     onExport: (_index, count) => exportCounts.push(count),
     onPayload: (_index, plain, encoded) => payloadSizes.push({ plain, encoded }) });
@@ -68,7 +69,7 @@ export async function fixture(assetCount = 10, rows = 2000, countWrites?: CountW
       if (outcome === 'applied') applied.push(asset.ual); return outcome;
     },
   } satisfies Parameters<typeof consumeExactBatchVerifiedSession>[1];
-  return { items, contextGraphId, backing, store, target, binding, signed, receiver, reads, chainReads, applied, exportCache, authorize, parse, authority, resources, legacyHandler, exportCounts, payloadSizes, responderStage, responderFallback,
+  return { items, contextGraphId, backing, store, target, binding, signed, receiver, reads, chainReads, applied, exportCache, authorize, parse, authority, withheld, resources, legacyHandler, exportCounts, payloadSizes, responderStage, responderFallback,
     async close() { await worker.close(); vi.restoreAllMocks(); await assets.close(); await target.close(); } };
 }
 
