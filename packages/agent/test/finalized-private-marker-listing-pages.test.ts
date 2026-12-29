@@ -56,38 +56,46 @@ async function openedWith(markers: readonly Marker[]) {
   raw.close();
   const inventory = await openInventoryV1(dataDir);
   cleanups.push(() => inventory.close());
-  return { inventory, store: createRfc64FinalizedPrivatePlacementRepairStoreV1(inventory) };
+  return { path, inventory, store: createRfc64FinalizedPrivatePlacementRepairStoreV1(inventory) };
 }
 
 /**
  * Records every listing statement with its row count and the turn of the event loop it ran in.
- * `afterRead(n, act)` runs `act` in the first turn after the n-th of them.
+ * `atRead(n, act)` runs `act` as soon as the n-th of them has its rows, `afterRead(n, act)` in the
+ * next turn. `acted()` waits for these actions, and fails at once if a read they wait for never came.
  */
 function watchReads() {
   const reads: Array<{ rows: number; turn: number }> = [];
-  const due: Array<{ count: number; act: () => void }> = [];
+  const waiting = new Map<number, () => void>();
+  const running: Promise<void>[] = [];
   let turn = 0;
-  let watching = true;
-  const tick = (): void => {
-    if (!watching) return;
-    turn += 1;
-    while (due.length > 0 && reads.length >= due[0]!.count) due.shift()!.act();
-    setImmediate(tick);
-  };
-  setImmediate(tick);
-  cleanups.push(() => { watching = false; });
   const all = StatementSync.prototype.all;
   vi.spyOn(StatementSync.prototype, 'all').mockImplementation(function (this: StatementSync, ...args: unknown[]) {
     const rows = Reflect.apply(all, this, args);
-    if (this.sourceSQL.includes('ORDER BY repair_digest')) reads.push({ rows: rows.length, turn });
+    if (this.sourceSQL.includes('ORDER BY repair_digest')) {
+      reads.push({ rows: rows.length, turn });
+      setImmediate(() => { turn += 1; });
+      waiting.get(reads.length)?.();
+      waiting.delete(reads.length);
+    }
     return rows;
   } as typeof all);
+  const rowCounts = (): number[] => reads.map(({ rows }) => rows);
   return {
     reads,
-    rowCounts: () => reads.map(({ rows }) => rows),
-    afterRead: (count: number, act: () => void | Promise<void>): Promise<void> => new Promise((resolve, reject) => {
-      due.push({ count, act: () => { Promise.resolve().then(act).then(resolve, reject); } });
-    }),
+    rowCounts,
+    atRead: (count: number, act: () => void): void => { waiting.set(count, act); },
+    afterRead: (count: number, act: () => void | Promise<void>): void => {
+      waiting.set(count, () => {
+        const run = new Promise<void>((resolve) => { setImmediate(resolve); }).then(act);
+        run.catch(() => {}); // acted() reports it.
+        running.push(run);
+      });
+    },
+    acted: async (): Promise<void> => {
+      expect([...waiting.keys()], `reads that never came, after reads of ${JSON.stringify(rowCounts())} rows`).toEqual([]);
+      await Promise.all(running);
+    },
     turns: async (count: number): Promise<void> => {
       for (let i = 0; i < count; i += 1) await new Promise((resolve) => setImmediate(resolve));
     },
@@ -121,6 +129,23 @@ describe('a listing of the durable markers in pages', () => {
     expect(new Set(watch.reads.map(({ turn }) => turn)).size).toBe(watch.reads.length);
   });
 
+  it('lists one snapshot when it does not wait, whatever another connection commits between its pages', async () => {
+    const markers = markersV1(300);
+    const { path, store } = await openedWith(markers);
+    const other = new DatabaseSync(path);
+    cleanups.push(() => other.close());
+    const deleted = markers[280]!;
+    const watch = watchReads();
+    watch.atRead(1, () => {
+      const remove = other.prepare('DELETE FROM rfc64_finalized_private_placement_repairs_v1 WHERE repair_digest = ?');
+      expect(remove.run(Buffer.from(digestOf(deleted), 'hex')).changes).toBe(1);
+    });
+    expect(store.list().map(digestOf)).toEqual(markers.map(digestOf));
+    await watch.acted();
+    expect(watch.rowCounts()).toEqual([256, 44]);
+    expect(store.list().map(digestOf)).toEqual(markers.filter((marker) => marker !== deleted).map(digestOf));
+  });
+
   it('starts before every possible digest, an all-zero one included', () => {
     const db = new DatabaseSync(':memory:');
     cleanups.push(() => db.close());
@@ -143,7 +168,7 @@ describe('a listing of the durable markers in pages', () => {
     const before = all.filter((marker) => marker !== writtenBehind && marker !== writtenAhead);
     const { store } = await openedWith(before);
     const watch = watchReads();
-    const acted = watch.afterRead(1, async () => {
+    watch.afterRead(1, async () => {
       expect(watch.reads).toHaveLength(1);
       await store.put(writtenBehind);
       await store.put(writtenAhead);
@@ -151,7 +176,7 @@ describe('a listing of the durable markers in pages', () => {
       await store.delete(deletedAhead);
     });
     const listed = await store.listAsync(signal());
-    await acted;
+    await watch.acted();
     expect(listed.map(digestOf)).toEqual(all
       .filter((marker) => marker !== writtenBehind && marker !== deletedAhead).map(digestOf));
     const next = await store.listAsync(signal());
@@ -164,9 +189,9 @@ describe('a listing of the durable markers in pages', () => {
     const whole = await store.listAsync(signal());
     const watch = watchReads();
     const controller = new AbortController();
-    const acted = watch.afterRead(1, () => controller.abort(new Error('the owner closes')));
+    watch.afterRead(1, () => controller.abort(new Error('the owner closes')));
     await expect(store.listAsync(controller.signal)).rejects.toThrow('the owner closes');
-    await acted;
+    await watch.acted();
     await watch.turns(10);
     expect(watch.rowCounts()).toEqual([PAGE_ROWS]);
     const next = await store.listAsync(signal());
@@ -177,18 +202,19 @@ describe('a listing of the durable markers in pages', () => {
   it('rejects when the store closes between two pages', async () => {
     const { inventory, store } = await openedWith(markersV1(700));
     const watch = watchReads();
-    const acted = watch.afterRead(1, () => inventory.close());
+    watch.afterRead(1, () => inventory.close());
     await expect(store.listAsync(signal())).rejects.toThrow(/closed/);
-    await acted;
+    await watch.acted();
     await watch.turns(10);
     expect(watch.rowCounts()).toEqual([PAGE_ROWS]);
   });
 
-  it('rejects when the store reopens between two pages, and lists everything afterwards', async () => {
+  it('lists every marker once when the store reopens between two pages', async () => {
     const markers = markersV1(700);
     const { store } = await openedWith(markers);
     const watch = watchReads();
-    const acted = watch.afterRead(1, () => {
+    const close = vi.spyOn(DatabaseSync.prototype, 'close');
+    watch.afterRead(1, () => {
       // One read of another caller outlasts the statement budget: the store reopens itself.
       let late = 0;
       const now = performance.now.bind(performance);
@@ -201,13 +227,13 @@ describe('a listing of the durable markers in pages', () => {
       try {
         expect(() => store.readFailure(markers[0]!)).toThrow(/latency budget/);
       } finally { slow.mockRestore(); clock.mockRestore(); }
+      expect(watch.reads).toHaveLength(1);
+      expect(close).toHaveBeenCalledOnce();
     });
-    await expect(store.listAsync(signal())).rejects.toMatchObject({
-      code: 'candidate-database-error', message: expect.stringContaining('interrupted by a store reopen'),
-    });
-    await acted;
-    expect(watch.rowCounts()).toEqual([PAGE_ROWS]);
-    expect((await store.listAsync(signal())).map(digestOf)).toEqual(markers.map(digestOf));
+    const listed = await store.listAsync(signal());
+    await watch.acted();
+    expect(watch.rowCounts()).toEqual([256, 256, 188]);
+    expect(listed.map(digestOf)).toEqual(markers.map(digestOf));
   });
 });
 
@@ -246,7 +272,7 @@ describe('a supervisor pass over a listing in pages', () => {
     const f = await supervised(parked, parked);
     const watch = watchReads();
     let attemptsAtRelease: string[] | undefined;
-    const acted = watch.afterRead(1, async () => {
+    watch.afterRead(1, async () => {
       await f.store.put(late);
       const request = f.owner.requestFinalizedPrivate({ repair: late, ctx, observer: {
         cooldownSkipped: () => {}, released: () => { attemptsAtRelease ??= [...f.attempts]; },
@@ -254,8 +280,8 @@ describe('a supervisor pass over a listing in pages', () => {
       expect(request.accepted).toBe(true);
     });
     f.owner.start(ctx);
-    await acted;
     await f.owner.whenIdle();
+    await watch.acted();
     // The first pass did not list it: its request got it a second one.
     expect(watch.rowCounts().slice(0, 6)).toEqual([256, 256, 188, 256, 256, 189]);
     expect(f.attempts).toEqual([digestOf(late)]);
@@ -272,14 +298,14 @@ describe('a supervisor pass over a listing in pages', () => {
     await f.owner.whenIdle();
     expect(f.attempts).toEqual([]);
     const watch = watchReads();
-    const deleted = watch.afterRead(1, () => f.store.delete(again));
-    const acted = watch.afterRead(2, async () => {
+    watch.afterRead(1, () => f.store.delete(again));
+    watch.afterRead(2, async () => {
       await f.store.put(again);
       expect(f.owner.requestFinalizedPrivate({ repair: again, ctx }).accepted).toBe(true);
     });
     f.owner.start(ctx);
-    await Promise.all([deleted, acted]);
     await f.owner.whenIdle();
+    await watch.acted();
     expect(watch.rowCounts().slice(0, 6)).toEqual([256, 256, 187, 256, 256, 188]);
     expect(f.attempts).toEqual([digestOf(again)]);
     expect(f.queue()).toMatchObject({ waiters: 0, failures: { parkedMarkers: 699 } });
@@ -290,10 +316,10 @@ describe('a supervisor pass over a listing in pages', () => {
     const [gone, owed] = [all[600]!, all[601]!];
     const f = await supervised(all, all.filter((marker) => marker !== gone && marker !== owed));
     const watch = watchReads();
-    const acted = watch.afterRead(1, () => f.store.delete(gone));
+    watch.afterRead(1, () => f.store.delete(gone));
     f.owner.start(ctx);
-    await acted;
     await f.owner.whenIdle();
+    await watch.acted();
     expect(f.attempts).toEqual([digestOf(owed)]);
     expect(f.queue()).toMatchObject({ depth: 699, pending: 698, failures: { failedMarkers: 698 } });
     expect(f.store.list().map(digestOf)).toEqual(all
@@ -309,7 +335,7 @@ describe('a supervisor pass over a listing in pages', () => {
       await f.owner.whenIdle();
     }
     const watch = watchReads();
-    const acted = watch.afterRead(1, () => {
+    watch.afterRead(1, () => {
       for (const active of [false, true]) {
         f.state.active = active;
         f.owner.observeLaneAvailability(BACKLOG_GRAPH);
@@ -317,8 +343,8 @@ describe('a supervisor pass over a listing in pages', () => {
       expect(f.resets).toEqual([]);
     });
     f.owner.start(ctx);
-    await acted;
     await f.owner.whenIdle();
+    await watch.acted();
     expect(f.resets).toEqual([700]);
     expect(new Set(f.attempts).size).toBe(700);
     expect(f.store.list()).toEqual([]);
@@ -329,9 +355,10 @@ describe('a supervisor pass over a listing in pages', () => {
     const f = await supervised(all, []);
     const watch = watchReads();
     let closed: Promise<void> | undefined;
-    const acted = watch.afterRead(1, () => { closed = f.owner.close(); });
+    watch.afterRead(1, () => { closed = f.owner.close(); });
     f.owner.start(ctx);
-    await acted;
+    await f.owner.whenIdle();
+    await watch.acted();
     await closed;
     await watch.turns(10);
     expect(watch.rowCounts()).toEqual([PAGE_ROWS]);

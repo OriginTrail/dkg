@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createMainThreadTimeSlice, yieldMainThread } from '../../main-thread-time-slice.js';
-import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import type { StatementSync } from 'node:sqlite';
 import {
   decodeStoredRfc64FinalizedPrivatePlacementRepairV1,
   digestRfc64FinalizedPrivatePlacementRepairV1,
@@ -23,9 +23,6 @@ interface Host {
     resolve(result: T): 'committed' | 'not-committed'; retry(result: T): T;
   }): T;
   corrupt(message: string): Error;
-  /** The current connection: only to notice a reopen between two pages of a listing. */
-  db(): DatabaseSync;
-  interrupted(message: string): Error;
 }
 
 /**
@@ -69,12 +66,12 @@ export class FinalizedPrivateRepairPersistenceV1 {
    *   is missing here, and the request its writer makes after the durable write gets it a pass;
    * - a marker deleted meanwhile is left out if the cursor has not reached it. Otherwise it is
    *   listed once more, as a snapshot would list it.
-   * An abort, a close or a reopen between two pages rejects: part of a listing is never returned.
+   * An abort or a close between two pages rejects: part of a listing is never returned. A reopen
+   * is the same file again and never an empty one, so the next page follows the same digest.
    */
   async listFinalizedPrivatePlacementRepairsAsync(signal: AbortSignal): Promise<readonly Readonly<Rfc64FinalizedPrivatePlacementRepairV1>[]> {
     this.host.assertOpen();
     signal.throwIfAborted();
-    const connection = this.host.db();
     const repairs: Rfc64FinalizedPrivatePlacementRepairV1[] = [];
     const decoded = new Map<string, DecodedRowV1>();
     let after: Uint8Array | null = null;
@@ -94,9 +91,6 @@ export class FinalizedPrivateRepairPersistenceV1 {
       if (after !== null) await yieldMainThread();
       signal.throwIfAborted();
       this.host.assertOpen();
-      if (this.host.db() !== connection) {
-        throw this.host.interrupted('finalized-private placement repair listing was interrupted by a store reopen');
-      }
     } while (after !== null);
     this.#decoded = decoded;
     return Object.freeze(repairs);
