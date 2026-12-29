@@ -56,7 +56,7 @@ import { resolveWorkspaceEncryptionRequirement } from './workspace-encryption-po
 import { legacyApplyDeclineReason, type LegacyApplyDecision } from './legacy-apply-decision.js';
 import { AGENT_ENVELOPE_INVALID, admitAgentSigner, retryAgentEnvelopeWithRefreshedGate } from './swm-write-gate-refresh.js';
 import type { AdmissionMetadata, AgentEnvelopeVerdict, SwmAgentGateRefreshOracle } from './swm-write-gate-refresh.js';
-import { computeFlatKCRootV10 } from './merkle.js';
+import { holdsPublishedVersion, isPublishedContentHere, readPublishedVersionHere, shareContentRoot } from './published-version-here.js';
 import { isOwnerTieOfferRequest } from './owner-tie-offer-request.js';
 import { SharedMemoryAuthorSealKeeper } from './shared-memory-author-seal.js';
 import { proveShareAuthor, type ContractAuthorSealOracle } from './share-author-proof.js';
@@ -853,20 +853,7 @@ export class SharedMemoryHandler {
       source: 'publisher.swm.graphScoped.owedAckCopy',
     });
     if (owed.type !== 'bindings' || owed.bindings.length === 0) return false;
-    return !await this.holdsPublishedVersion(contextGraphId, head.kaUal, version, 'publisher.swm.graphScoped.owedAckCopyPromoted');
-  }
-
-  /** Whether this node holds this published version of the asset, or a later one. */
-  private async holdsPublishedVersion(contextGraphId: string, kaUal: string, atLeast: bigint, source: string): Promise<boolean> {
-    const published = await this.store.query(
-      `ASK { GRAPH <${contextGraphMetaUri(contextGraphId)}> {
-        <${kaUal}> <http://dkg.io/ontology/status> "confirmed" ;
-          <http://dkg.io/ontology/assertionVersion> ?version .
-        FILTER(?version >= ${atLeast})
-      } }`,
-      { source },
-    );
-    return published.type === 'boolean' && published.value;
+    return !await holdsPublishedVersion(this.store, contextGraphId, head.kaUal, version, 'publisher.swm.graphScoped.owedAckCopyPromoted');
   }
 
   /**
@@ -1239,7 +1226,7 @@ export class SharedMemoryHandler {
     let ctx = context.ctx;
     let verifiedLifecycleFields: SharedMemoryLifecycleFields | undefined;
     type SwmWriteDecision =
-      | { readonly applied: true }
+      | { readonly applied: true; readonly alreadyPublished?: true }
       | { readonly applied: false; readonly kind: 'validation' | 'cas' | 'corrupt-head' | 'deferred' | 'authority'; readonly reason?: string };
     const swmWriteApplied: SwmWriteDecision = { applied: true };
     const rejectWithinLocks = (
@@ -1530,10 +1517,7 @@ export class SharedMemoryHandler {
         const metaGraph = this.graphManager.sharedMemoryMetaUri(contextGraphId, subGraphName);
         let replacedPublisher: string | undefined;
         let root: Uint8Array | undefined;
-        const contentRoot = (): Uint8Array => root ??= computeFlatKCRootV10(
-          normalized.map((quad) => ({ ...quad, graph: '' })),
-          privateMerkleRoot?.length ? [privateMerkleRoot] : [],
-        );
+        const contentRoot = (): Uint8Array => root ??= shareContentRoot(normalized, privateMerkleRoot);
         const persistLocallyTrustedControls = async (): Promise<void> => {
           // A version whose private part is here was written by this node, and so are its controls.
           if ((privateTripleCount ?? 0) > 0 && await this.privateAccess.holds({ contextGraphId, scope: contentScope, subGraphName })) return;
@@ -1639,7 +1623,7 @@ export class SharedMemoryHandler {
                 author: contentScope.agentAddress, signer: author.signer, signedByAuthor: author.signedByAuthor === true,
                 samePublisher: currentHead.publisherPeerId === publisherPeerId, sameContent, signedAt: operationTimestamp })
               && !(sameContent && await this.headIsUnpromotedOwedAckCopy(contextGraphId, currentHead, currentVersion, subGraphName))
-              && !await this.holdsPublishedVersion(contextGraphId, contentScope.ual, currentVersion, 'publisher.swm.graphScoped.publishedSameVersion');
+              && !await holdsPublishedVersion(this.store, contextGraphId, contentScope.ual, currentVersion, 'publisher.swm.graphScoped.publishedSameVersion');
             if (!givesWay) {
               const reason = `CONFLICTING_KA_ASSERTION_VERSION: ${contentScope.ual} version ${incomingVersion} is already bound to a different operation or content digest`;
               this.log.warn(ctx, `SWM validation rejected: ${reason}`);
@@ -1670,13 +1654,21 @@ export class SharedMemoryHandler {
             return rejectWithinLocks('deferred', reason);
           }
         }
-        // The shares that waited for a node while it was off can arrive after the published state. An older version
-        // would then stand beside the published one until a cleanup finds it.
+        // The shares that waited for a node while it was off can arrive after the published state. An older version, or
+        // a copy of the published one, would then stand beside it until a cleanup finds it.
         const incoming = BigInt(contentScope.assertionVersion);
-        if (await this.holdsPublishedVersion(contextGraphId, contentScope.ual, incoming + 1n, 'publisher.swm.graphScoped.overtakenShare')) {
+        const published = await readPublishedVersionHere(this.store, contextGraphId, contentScope.ual,
+          'publisher.swm.graphScoped.overtakenShare');
+        if (published !== undefined && published.version > incoming) {
           const reason = `STALE_KA_ASSERTION_VERSION: incoming=${incoming}, and a later version is published`;
           this.log.info(ctx, `SWM share not stored: ${reason}`);
           return rejectWithinLocks('validation', reason);
+        }
+        if (!currentHead && await isPublishedContentHere(this.store, published, {
+          contextGraphId, subGraphName, kaUal: contentScope.ual, assertionVersion: contentScope.assertionVersion, publicTriples: normalized.length, merkleRoot: contentRoot,
+        }, 'publisher.swm.graphScoped.publishedContent')) {
+          this.log.info(ctx, `SWM share not stored: ${contentScope.ual} version ${incoming} is published here with this content`);
+          return { applied: true, alreadyPublished: true };
         }
 
         if (casConditions && casConditions.length > 0) {
@@ -1783,6 +1775,8 @@ export class SharedMemoryHandler {
       });
 
       onPhase?.('store', 'end');
+      // The node has the content, so the sender is done. Nothing changed here that anybody waits to hear of.
+      if (decision.applied && decision.alreadyPublished) return appliedSharedMemoryOutcome(verifiedFields, 0);
       if (decision.applied) {
         // PR-A R1: only record the observation after the apply actually
         // succeeded — passing allowlist + sub-graph validation + CAS +

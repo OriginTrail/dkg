@@ -32,7 +32,9 @@ import {
 import type { GraphScopedSwmRecoveryDescriptor } from '../graph-scoped-swm-recovery.js';
 import { operationIdentityKey } from '../graph-scoped-swm-recovery.js';
 import { createSwmMaterializationMemo } from './swm-materialization-memo.js';
-import { newerStoredHeadIsMaterialized } from './swm-stored-head-proof.js';
+import { contentIsPublished, newerStoredHeadIsMaterialized } from './swm-stored-head-proof.js';
+import { readStoredWorkspaceHead, type StoredWorkspaceHeadState } from './swm-stored-head-read.js';
+export type { StoredWorkspaceHeadState } from './swm-stored-head-read.js';
 import { isDecodableWorkspaceOperationRows } from '@origintrail-official/dkg-publisher';
 
 const DKG = 'http://dkg.io/ontology/';
@@ -84,36 +86,6 @@ function storedWinnerHasResponderType(storedRows: readonly Quad[]): boolean {
 }
 
 
-/** What the local store currently records on one KA's SWM head subject. */
-export interface StoredWorkspaceHeadState {
-  /**
-   * The NEWEST assertionVersion on the head subject (MAX, not an arbitrary
-   * binding), or null when no version/operation row pair exists. MAX matters
-   * because the append-style meta insert can leave several version rows on one
-   * subject; reading an arbitrary one would let an older row veto — or worse,
-   * authorize — a replace decision.
-   */
-  version: string | null;
-  /**
-   * True when the head subject carries rows from more than one assertion
-   * version or share operation — the residue a union-style meta insert leaves
-   * behind. Such a head is ambiguous for LIMIT-1 readers
-   * (`resolveKnowledgeAssetWorkspaceHead`) and must be collapsed back to
-   * exactly one version's rows via `replaceHeadMetadata`.
-   */
-  needsRepair: boolean;
-  /**
-   * GH#2273 — the head's single shareOperationId, or null when the head is
-   * absent OR carries more than one distinct id. Non-null ONLY in the
-   * unambiguous case, because its consumer is the prefer-local decision: a
-   * queued VM-publish job froze this id at admission, and catch-up must not
-   * replace it with a peer's equivalent id. SAMPLE over a multi-valued head
-   * would be an arbitrary pick — exactly the failure this field exists to
-   * prevent — so ambiguity reads as null and routes through repair instead.
-   */
-  shareOperationId: string | null;
-}
-
 /**
  * Everything `runSharedMemorySync` needs to MATERIALIZE verified public SWM
  * snapshots into the triple store, as ONE cohesive dependency.
@@ -140,12 +112,18 @@ export interface SharedMemorySnapshotMaterializer {
     fn: () => Promise<T>,
   ): Promise<T>;
   /**
-   * Read the KA's stored head state (newest version + ambiguity flag). Read
+   * Read the KA's stored head state (newest version + ambiguity flag), and the
+   * version of it that is published here (`swm-stored-head-read.ts`). Read
    * INSIDE the lock: a lock prevents interleaving but not overwriting-with-
    * older, and gossip may have committed a newer version while catch-up
    * waited.
    */
   readStoredHead(descriptor: GraphScopedSwmRecoveryDescriptor): Promise<StoredWorkspaceHeadState>;
+  /**
+   * Whether these quads are the published version (`contentIsPublished`); without them, whether the descriptor's content is.
+   * Asks the store only when a version with this number is published here.
+   */
+  isPublishedContent(stored: StoredWorkspaceHeadState, descriptor: GraphScopedSwmRecoveryDescriptor, publicQuads?: readonly Quad[]): Promise<boolean>;
   /**
    * True only when the KA's assertion graph CONTENT equals the descriptor's:
    * same quad count AND same public-quads digest. A marker-only predicate
@@ -414,40 +392,7 @@ export function createSharedMemorySnapshotMaterializer(deps: {
     return subjects;
   };
 
-  const readStoredHead: SharedMemorySnapshotMaterializer['readStoredHead'] = async (descriptor) => {
-    // Aggregates over ONE bound subject in the KA's meta graph: bounded by
-    // that subject's row count. COUNT(DISTINCT …) doubles as the duplicate
-    // detector — more than one version or operation value on the head is the
-    // union-insert residue that must be repaired.
-    const result = await deps.store.query(
-      `SELECT (MAX(?v) AS ?maxVersion) (COUNT(DISTINCT ?v) AS ?versions) `
-      + `(COUNT(DISTINCT ?op) AS ?operations) (SAMPLE(?op) AS ?anyOp) WHERE { `
-      + `GRAPH <${assertSafeIri(descriptor.metaGraph)}> { `
-      + `<${assertSafeIri(descriptor.headSubject)}> `
-      + `<${DKG}assertionVersion> ?v ; `
-      + `<${DKG}shareOperationId> ?op } }`,
-      { priority: 'background', source: 'agent.sharedMemorySync.snapshotMaterializer.readStoredHead' },
-    );
-    if (result.type !== 'bindings' || result.bindings.length === 0) {
-      return { version: null, needsRepair: false, shareOperationId: null };
-    }
-    const row = result.bindings[0];
-    const version = literalValue(row?.['maxVersion']);
-    const versions = parseCount(row?.['versions']);
-    const operations = parseCount(row?.['operations']);
-    // SAMPLE is deterministic only when there is exactly one distinct id;
-    // with more, ANY pick would be arbitrary, so the id reads as null and
-    // `needsRepair` routes the decision through repair instead.
-    const sampledOperationId = literalValue(row?.['anyOp']);
-    return {
-      version: version && version.length > 0 ? version : null,
-      needsRepair: versions > 1 || operations > 1,
-      shareOperationId:
-        operations === 1 && sampledOperationId && sampledOperationId.length > 0
-          ? sampledOperationId
-          : null,
-    };
-  };
+  const readStoredHead: SharedMemorySnapshotMaterializer['readStoredHead'] = descriptor => readStoredWorkspaceHead(deps.store, descriptor);
 
   /** One bounded head join acquires the complete candidate model for both consumers. */
   const loadStoredOperationCandidates = async (
@@ -634,6 +579,7 @@ export function createSharedMemorySnapshotMaterializer(deps: {
       withKeyedLocks(deps.writeLocks, [swmKaWriteLockKey(contextGraphId, subGraphName, kaUal)], fn),
 
     readStoredHead,
+    isPublishedContent: (stored, descriptor, publicQuads) => contentIsPublished(deps.store, stored, descriptor, publicQuads),
 
     isNewerStoredHeadMaterialized: (contextGraphId, descriptor) => newerStoredHeadIsMaterialized(deps.store, contextGraphId, descriptor),
 
@@ -919,9 +865,4 @@ function literalValue(binding: string | undefined): string | undefined {
   if (binding === undefined) return undefined;
   const literal = /^"([^"]*)"/.exec(binding);
   return literal ? literal[1] : binding;
-}
-
-function parseCount(binding: string | undefined): number {
-  const parsed = Number.parseInt(literalValue(binding) ?? '0', 10);
-  return Number.isFinite(parsed) ? parsed : 0;
 }

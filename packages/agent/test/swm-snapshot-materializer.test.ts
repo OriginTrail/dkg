@@ -438,6 +438,32 @@ describe('createSharedMemorySnapshotMaterializer against a real OxigraphStore', 
       // ambiguity reads as null and the decision routes through repair.
       expect(await materializer.readStoredHead(descriptorFor(v2))).toEqual({ version: '2', needsRepair: true, shareOperationId: null });
     });
+
+    it('tells of the published version that is here, in the same read', async () => {
+      const store = new OxigraphStore();
+      const { materializer } = materializerFor(store);
+      const row = (predicate: string, object: string) => ({ subject: UAL, predicate: `${DKG}${predicate}`, object, graph: `did:dkg:context-graph:${CG}/_meta` });
+      const root = `0x${'ab'.repeat(32)}`;
+      const query = vi.spyOn(store, 'query');
+      const read = async () => {
+        query.mockClear();
+        const state = await materializer.readStoredHead(descriptorFor(v1));
+        expect(query).toHaveBeenCalledTimes(1);
+        return state;
+      };
+
+      // Not confirmed yet: nothing is published.
+      await store.insert([row('assertionVersion', `"2"^^<${XSD_INTEGER}>`), row('status', '"tentative"')]);
+      expect((await read()).published).toBeUndefined();
+      await store.deleteByPattern({ graph: `did:dkg:context-graph:${CG}/_meta`, subject: UAL, predicate: `${DKG}status` });
+      await store.insert([row('status', '"confirmed"'), row('merkleRoot', `"${root}"`)]);
+      const published = { version: 2n, merkleRoot: root };
+      expect(await read()).toEqual({ version: null, needsRepair: false, shareOperationId: null, published });
+
+      // A stored head stands beside it; two roots name no content.
+      await store.insert([...v1.meta, row('merkleRoot', `"0x${'cd'.repeat(32)}"`)]);
+      expect(await read()).toEqual({ version: '1', needsRepair: false, shareOperationId: 'op-v1', published: { version: 2n } });
+    });
   });
 
   describe('replaceHeadMetadata', () => {

@@ -100,6 +100,19 @@ function share(subGraph: string | null = SUB) {
 
 type Share = ReturnType<typeof share>;
 
+const VM_GRAPH = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(UAL, 1), SUB);
+
+/** What a node stores of the share's content once its publication has ended. */
+const publishedRows = (shared: Share): Quad[] => [
+  ...shared.payload.map((quad) => ({ ...quad, graph: VM_GRAPH })),
+  { subject: UAL, predicate: `${DKG}assertionVersion`, object: `"1"^^<${XSD_INTEGER}>`, graph: META },
+  { subject: UAL, predicate: `${DKG}assertionGraph`, object: VM_GRAPH, graph: META },
+  { subject: UAL, predicate: `${DKG}status`, object: '"confirmed"', graph: META },
+  { subject: UAL, predicate: `${DKG}publicTripleCount`, object: `"${shared.payload.length}"^^<${XSD_INTEGER}>`, graph: META },
+  { subject: UAL, predicate: `${DKG}privateTripleCount`, object: `"0"^^<${XSD_INTEGER}>`, graph: META },
+  { subject: UAL, predicate: `${DKG}merkleRoot`, object: `"${ethers.hexlify(computeFlatKCRootV10(shared.payload, []))}"`, graph: META },
+];
+
 function snapshotStoreFor(shared: Share): WorkspacePublicSnapshotStore {
   return {
     putSnapshot: async (input) => ({ ref: input.digest, byteLength: 0 }),
@@ -397,17 +410,12 @@ describe('a sub-graph share that a member receives only by sync (#1611)', () => 
   it('registers the sub-graph of a finalized twin it holds, after the round that retired it could not', async () => {
     const store = newStore();
     const shared = share();
-    // Verified Memory already holds the share's content, finalized: the round that syncs it retires the twin.
-    const vmGraph = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(UAL, 1), SUB);
-    await store.insert([
-      ...shared.payload.map((quad) => ({ ...quad, graph: vmGraph })),
-      { subject: UAL, predicate: `${DKG}assertionVersion`, object: `"1"^^<${XSD_INTEGER}>`, graph: META },
-      { subject: UAL, predicate: `${DKG}assertionGraph`, object: vmGraph, graph: META },
-      { subject: UAL, predicate: `${DKG}status`, object: '"confirmed"', graph: META },
-      { subject: UAL, predicate: `${DKG}publicTripleCount`, object: `"${shared.payload.length}"^^<${XSD_INTEGER}>`, graph: META },
-      { subject: UAL, predicate: `${DKG}privateTripleCount`, object: `"0"^^<${XSD_INTEGER}>`, graph: META },
-      { subject: UAL, predicate: `${DKG}merkleRoot`, object: `"${ethers.hexlify(computeFlatKCRootV10(shared.payload, []))}"`, graph: META },
-    ]);
+    // The publication ends once the round has written the share: Verified Memory holds its content, and the round retires the twin.
+    const replaceGraph = store.replaceGraph.bind(store);
+    vi.spyOn(store, 'replaceGraph').mockImplementationOnce(async (...args) => {
+      await replaceGraph(...args);
+      await store.insert(publishedRows(shared));
+    });
     const swmRows = async () => (await store.countQuads(shared.assertionGraph))
       + (await store.countQuads(shared.metaGraph));
     const headRows = async () => {
@@ -447,7 +455,18 @@ describe('a sub-graph share that a member receives only by sync (#1611)', () => 
     // Its retired shared memory stays as the retirement left it.
     expect(await swmRows()).toBe(swmRowsAfterRetirement);
     expect(await headRows()).toBe(0);
-    expect(await partitionsHolding(store, 'urn:member-one:note')).toEqual([vmGraph]);
+    expect(await partitionsHolding(store, 'urn:member-one:note')).toEqual([VM_GRAPH]);
+  });
+
+  it('registers the sub-graph of a published asset whose shared copy it does not store', async () => {
+    const store = newStore();
+    const shared = share();
+    await store.insert(publishedRows(shared));
+    const m = member(store, shared);
+    expect(await syncFromOwner(m.executor())).toMatchObject({ failedPhases: 0, alreadyHeldAssets: 1 });
+    expect(await store.countQuads(shared.assertionGraph)).toBe(0);
+    expect(m.logInfo).toHaveBeenCalledWith(expect.anything(), AUTO_REGISTERED);
+    expect(await partitionsHolding(store, 'urn:member-one:note')).toEqual([VM_GRAPH]);
   });
 });
 
