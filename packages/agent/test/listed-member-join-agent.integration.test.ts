@@ -251,7 +251,10 @@ describe('the agent\'s side of a listed member\'s join', () => {
     });
     await expect(agent.clearRequesterJoinRequestState(hash, address)).rejects.toThrow('the disk is full');
     removals.mockRestore();
-    for (const id of [hash, capitals]) expect(await storedJoinState(agent, id, address)).toMatchObject({ requestGeneration });
+    // The node that still runs goes by the same one as after a restart.
+    for (const read of [joinState, storedJoinState]) {
+      for (const id of [hash, capitals]) expect(await read(agent, id, address)).toMatchObject({ requestGeneration });
+    }
   }, 60_000);
 
   it('has one request of an agent for a graph, however the hash of its name is written', async () => {
