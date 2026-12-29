@@ -34,7 +34,8 @@ function body(count: number): Quad[] {
 function httpStore(quads: Quad[], options: {
   count?: string;
   replaceRows?: Array<Record<string, string>>;
-  rejectLargeRead?: boolean;
+  /** The most rows that fit into one answer. */
+  largestAnswer?: number;
 } = {}) {
   const store = new BlazegraphStore('http://127.0.0.1:1/namespace/unused/sparql');
   const query = vi.spyOn(store, 'query').mockImplementation(async (sparql): Promise<QueryResult> => {
@@ -43,7 +44,7 @@ function httpStore(quads: Quad[], options: {
     }
     const offset = Number(/OFFSET\s+(\d+)/.exec(sparql)?.[1] ?? 0);
     const limit = Number(/LIMIT\s+(\d+)/.exec(sparql)?.[1] ?? quads.length + 1);
-    if (options.rejectLargeRead && !sparql.includes('ORDER BY')) {
+    if (options.largestAnswer !== undefined && Math.min(limit, quads.length - offset) > options.largestAnswer) {
       throw new StoreResponseTooLargeError(EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES, EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES + 1);
     }
     return {
@@ -130,17 +131,17 @@ describe('bounded exact graph export', () => {
     await expect(verify(invalidCount.store, body(1))).rejects.toMatchObject({ code: 'INVALID_QUERY_RESULT' });
   });
 
-  it('retains the paged reader for an oversized HTTP response', async () => {
-    const quads = body(500);
-    const { store, query } = httpStore(quads, { rejectLargeRead: true });
+  it('reads an HTTP response that is too large for one answer in sorted pages, with fewer rows until a page fits', async () => {
+    const quads = body(1_000);
+    const { store, query } = httpStore(quads, { largestAnswer: 300 });
     expect((await verify(store, quads)).status).toBe('verified');
-    expect(query.mock.calls.filter(([sparql]) => sparql.includes('ORDER BY'))).toHaveLength(2);
-    for (const [sparql] of query.mock.calls.filter(([sparql]) => sparql.includes('ORDER BY'))) {
-      expect(Number(/LIMIT\s+(\d+)/.exec(sparql)?.[1])).toBeLessThanOrEqual(256);
-    }
+    const pages = query.mock.calls.map(([sparql]) => sparql).filter(sparql => sparql.includes('ORDER BY'))
+      .map(sparql => [/LIMIT\s+(\d+)/.exec(sparql)?.[1], /OFFSET\s+(\d+)/.exec(sparql)?.[1]].join(' from '));
+    // All that is left and one more, then half as many at the same place. A page of 256 rows fits.
+    expect(pages).toEqual(['1001 from 0', '500 from 0', '256 from 0', '256 from 256', '256 from 512', '233 from 768']);
   });
 
-  it('refuses unknown adapters and over-profile counts without issuing a large query', async () => {
+  it('refuses unknown adapters, and reads an over-profile count in sorted pages of the profile\'s size', async () => {
     const unknown = { query: vi.fn() } as unknown as TripleStore;
     expect(supportsBoundedExactGraphExport(unknown)).toBe(false);
     expect(unknown.query).not.toHaveBeenCalled();
@@ -151,17 +152,26 @@ describe('bounded exact graph export', () => {
     })).rejects.toMatchObject({ code: 'QUAD_COUNT_MISMATCH' });
     const payloads = query.mock.calls.filter(([sparql]) => !sparql.includes('COUNT(*)'));
     expect(payloads).toHaveLength(1);
-    expect(payloads[0]![0]).toMatch(/ORDER BY[\s\S]+LIMIT 256[\s\S]+OFFSET 0/);
+    expect(payloads[0]![0]).toMatch(new RegExp(`ORDER BY[\\s\\S]+LIMIT ${EXACT_GRAPH_EXPORT_MAX_ROWS}\\s+OFFSET 0`));
+    expect(payloads[0]![1]?.maxResponseBytes).toBe(EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES);
   });
 
-  it('retains the original reader for embedded stores', async () => {
-    const store = new OxigraphStore();
-    const quads = body(300);
-    await store.insert(quads.map((quad) => ({ ...quad, graph })));
-    const query = vi.spyOn(store, 'query');
-    expect((await verify(store, quads)).status).toBe('verified');
-    expect(query.mock.calls.filter(([sparql]) => sparql.includes('OFFSET'))).toHaveLength(2);
-    await store.close();
+  it('asks an embedded store for the size first: a graph that fits comes in one answer, any other in small pages', async () => {
+    const read = async (quads: Quad[]) => {
+      const store = new OxigraphStore();
+      await store.insert(quads.map((quad) => ({ ...quad, graph })));
+      const query = vi.spyOn(store, 'query');
+      expect((await verify(store, quads)).status).toBe('verified');
+      const asked = query.mock.calls.map(([sparql]) => sparql);
+      await store.close();
+      expect(asked[0]).toMatch(/COUNT\(\*\)[\s\S]+STRLEN/);
+      return { answers: asked.filter(sparql => sparql.includes('?s ?p ?o WHERE') && !sparql.includes('OFFSET')).length,
+        pages: asked.filter(sparql => sparql.includes('OFFSET')).length };
+    };
+    expect(await read(body(300))).toEqual({ answers: 1, pages: 0 });
+    // 300 rows of 30,000 characters each are more than one answer may hold.
+    const long = body(300).map((quad, index) => ({ ...quad, object: `"${index}${'x'.repeat(30_000)}"` }));
+    expect(await read(long)).toEqual({ answers: 0, pages: 2 });
   });
 
   it('forwards the operation cancellation signal to every physical query', async () => {
