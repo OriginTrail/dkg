@@ -339,6 +339,25 @@ describe('a published asset held only as an old share', () => {
     await expect(reconcile(target)).resolves.toBe('already-confirmed');
   });
 
+  it.each(['classify', 'reconcile'])('does not settle after losing the last link during %s', async operation => {
+    const graph = contextGraphMetaUri(CG);
+    const link = { subject: UAL, predicate: DKG + 'entity', object: ROWS[0]!.subject, graph };
+    await store.insert([{ subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph }, link]);
+    await insert(contextGraphDataUri(CG), ROWS);
+    const query = store.query.bind(store);
+    let removed = false;
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
+      if (!removed && opts?.source === 'agent.finalization.legacyPresence') {
+        removed = true;
+        await store.delete([link]);
+      }
+      return query(sparql, opts);
+    });
+    if (operation === 'classify') await expect(classify(handler())).resolves.toEqual({ kind: 'none' });
+    else await expect(reconcile(handler())).resolves.toBe('no-swm');
+    expect(removed).toBe(true);
+  });
+
   it('defers an inconclusive legacy read without settling the ordinal', async () => {
     await listInOlderLayout();
     const query = store.query.bind(store);

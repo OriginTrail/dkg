@@ -37,17 +37,15 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
     const links = union(meta, `{ <${ual}> ${ENTITY_PRED_ALT} ?root } UNION {
       ?token <${DKG}partOf> <${ual}> ; ${ENTITY_PRED_ALT} ?root
     }`);
-    const roots = await store.query(`ASK { ${links} }`, { source: 'agent.finalization.legacyRoots' });
-    if (roots.type !== 'boolean') return 'unknown';
-    if (!roots.value) return 'missing';
-
-    // ASK is insensitive to duplicate links. Keep the root correlated across
-    // both data partitions without collecting or paging the member list.
+    // Test membership and completeness in one store snapshot. During a
+    // replacement the marker can survive deletion of the last entity link.
     const payload = union(data, `?root ?p ?o ${PUBLISHED_CONTENT_FILTER}`);
-    const missing = await store.query(`ASK { { ${links} } FILTER NOT EXISTS { ${payload} } }`,
-      { source: 'agent.finalization.legacyPresence' });
-    if (missing.type !== 'boolean') return 'unknown';
-    return missing.value ? 'missing' : 'present';
+    const complete = await store.query(`ASK {
+      FILTER EXISTS { ${links} }
+      FILTER NOT EXISTS { { ${links} } FILTER NOT EXISTS { ${payload} } }
+    }`, { source: 'agent.finalization.legacyPresence' });
+    if (complete.type !== 'boolean') return 'unknown';
+    return complete.value ? 'present' : 'missing';
   } catch {
     return 'unknown';
   }
