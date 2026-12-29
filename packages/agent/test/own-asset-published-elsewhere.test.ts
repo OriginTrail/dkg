@@ -21,7 +21,8 @@ import { DKGAgent } from '../src/dkg-agent.js';
 import type { DurableRecoveryHost } from '../src/durable-recovery-host.js';
 import { createAgentStoreComposition } from '../src/internal/agent-store-composition.js';
 import { whileOwnPublishRuns } from '../src/internal/left-to-own-publish.js';
-import { onePublishAtATime, runQueuedPublish } from '../src/late-publish-record.js';
+import { keepTransaction, readRecords } from '../src/internal/unconfirmed-publish-records.js';
+import { onePublishAtATime, runQueuedPublish, settleUnconfirmedPublishes } from '../src/late-publish-record.js';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
 import { createGraphScopedDurableManifestPlan } from '../src/sync/durable-integrity.js';
 import { stubAgent } from './_helpers/foreign-author-resolution-fixtures.js';
@@ -438,7 +439,7 @@ describe('an own asset that another node publishes', () => {
 
   describe('together with five others, while the chain does not answer', () => {
     const names = Array.from({ length: 6 }, (_, at) => `report-${at}`);
-    type How = 'in one page' | 'in a page each' | 'as versions that are confirmed here' | 'in the same page again and again';
+    type How = 'in one page' | 'only the first four, in one page' | 'in a page each' | 'as versions that are confirmed here' | 'in the same page again and again';
     async function sixPublished(how: How = 'in one page') {
       const node = await open();
       const versions: Seal[] = [];
@@ -451,10 +452,15 @@ describe('an own asset that another node publishes', () => {
         await node.store.dropGraph(node.graphOf(version, MemoryLayer.SharedWorkingMemory)); // Used up, as after a publish.
         versions.push(version);
       }
-      const { promise: answered, resolve: answer, reject: fail } = Promise.withResolvers<void>();
+      const answers = versions.map(() => Promise.withResolvers<void>());
+      for (const { promise } of answers) promise.catch(() => undefined); // Not all are waited for.
+      /** For all of them, or for these. The adapter goes on until then, whatever the node says. */
+      const answer = (...which: number[]) => { answers.forEach(({ resolve }, at) => { if (which.length === 0 || which.includes(at)) resolve(); }); };
+      const fail = (error: Error) => { for (const { reject } of answers) reject(error); };
       const reads = node.chainReads().mockImplementation(async (knowledgeAssetId) => {
-        await answered;
-        const { merkleRoot } = versions.find(({ reservedKaId }) => reservedKaId === knowledgeAssetId)!;
+        const at = versions.findIndex(({ reservedKaId }) => reservedKaId === knowledgeAssetId);
+        await answers[at]!.promise;
+        const { merkleRoot } = versions[at]!;
         return { knowledgeAssetId, latestRoot: ethers.hexlify(merkleRoot), rootCount: 1n };
       });
       const confirmed = versions.map(({ kaUal, merkleRoot }) => ({ contextGraphId: CG, ual: kaUal, merkleRoot: ethers.hexlify(merkleRoot) }));
@@ -462,7 +468,7 @@ describe('an own asset that another node publishes', () => {
       // The syncs go on without the answers.
       if (how === 'as versions that are confirmed here') for (const version of confirmed) node.agent.onVersionConfirmed(version);
       else {
-        const synced = { 'in one page': [pages.flat()], 'in a page each': pages, 'in the same page again and again': Array.from({ length: 5 }, () => pages.flat()) };
+        const synced = { 'in one page': [pages.flat()], 'only the first four, in one page': [pages.slice(0, 4).flat()], 'in a page each': pages, 'in the same page again and again': Array.from({ length: 5 }, () => pages.flat()) };
         for (const page of synced[how]) await node.agent.insertSyncedQuadsAndInvalidateListCache(page);
       }
       await vi.waitFor(() => expect(reads.mock.calls.length).toBeGreaterThanOrEqual(4));
@@ -470,7 +476,7 @@ describe('an own asset that another node publishes', () => {
       expect(reads).toHaveBeenCalledTimes(4);
       const states = () => Promise.all(names.map(async name => (await node.history(name)).state));
       expect(await states()).toEqual(names.map(() => 'promoted'));
-      return { node, page: pages.flat(), confirmed, reads, answer, fail, states };
+      return { node, page: pages.flat(), versions, confirmed, reads, answer, fail, states };
     }
 
     it.each<How>([
@@ -492,6 +498,55 @@ describe('an own asset that another node publishes', () => {
       expect(reads).toHaveBeenCalledTimes(4 + 6);
       expect(node.warnings).toHaveLength(4 + 6);
       expect(await states()).toEqual(names.map(() => 'promoted'));
+    });
+
+    it('shares that limit with the timer: its asset waits for a place too, and keeps its failed transaction until then', async () => {
+      const { node, versions, reads, answer, states } = await sixPublished('only the first four, in one page');
+      const { kaUal, merkleRoot, assertionVersion } = versions[4]!;
+      await keepTransaction(node.store, {
+        txHash: `0x${'ab'.repeat(32)}`, signedAtMs: Date.now(),
+        request: { contextGraphId: CG, name: names[4], kaUal, assertionVersion, sealMerkleRoot: ethers.hexlify(merkleRoot) } as never,
+      });
+      Object.assign(node.agent.chain, { resolvePublishTransaction: async () => ({ status: 'reverted' }) });
+
+      await settleUnconfirmedPublishes(node.agent);
+      await new Promise(resolve => { setTimeout(resolve, 50); }); // Time for a fifth read, which must not come.
+      expect(reads).toHaveBeenCalledTimes(4);
+      expect(await readRecords(node.store)).toHaveLength(1);
+
+      answer(0, 4); // The first one, which makes room, and the one of the timer.
+      await vi.waitFor(async () => expect(await readRecords(node.store)).toEqual([]));
+      expect(await states()).toEqual(['published', 'promoted', 'promoted', 'promoted', 'published', 'promoted']);
+      expect(reads).toHaveBeenCalledTimes(5);
+      answer();
+      await node.agent.workLifetime.drain();
+    });
+
+    it('makes room for the others when the time for its answer is over, although the adapter goes on, and takes no late answer', async () => {
+      const limits: AbortController[] = [];
+      const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => {
+        limits.push(new AbortController());
+        return limits.at(-1)!.signal;
+      });
+      try {
+        const { node, page, reads, answer, states } = await sixPublished();
+        const end = () => { for (const limit of limits.splice(0)) limit.abort(new Error('no answer in time')); };
+        end();
+        await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(6));
+        end();
+        await node.agent.workLifetime.drain();
+        expect(timeout.mock.calls).toEqual(names.map(() => [10_000]));
+        expect(node.warnings.splice(0)).toEqual(names.map(name => `"${name}" is not recorded as published yet: no answer in time`));
+
+        answer();
+        await new Promise(resolve => { setTimeout(resolve, 50); }); // Time for the late answers to do something.
+        expect(await states()).toEqual(names.map(() => 'promoted'));
+        await node.syncPage(page);
+        expect(await states()).toEqual(names.map(() => 'published'));
+        expect(node.warnings).toEqual([]);
+      } finally {
+        timeout.mockRestore();
+      }
     });
 
     it('does not queue behind them for a caller that waits for the result', async () => {
