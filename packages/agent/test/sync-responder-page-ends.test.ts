@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sparqlEngineOf, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
-import { linesFromNquads, registerTestSyncHandler } from './_helpers/sync-responder.js';
+import { DKG_NS, linesFromNquads, registerTestSyncHandler, subGraphRegistrationQuads } from './_helpers/sync-responder.js';
 import { openLaneStore } from './_helpers/lane-store.js';
 
 /*
@@ -14,6 +14,11 @@ const XSD = 'http://www.w3.org/2001/XMLSchema#';
 const KINDS = [
   '"1"', '"1"@en', `"1"^^<${XSD}integer>`, '"two\\nlines and a \\"quote\\""', '"Größe 🙂"',
   `"2026-12-29"^^<${XSD}date>`, '"x"^^<urn:own-kind>', 'urn:value', 'https://example.org/?a=1&b=2',
+];
+/** The same values as an answer writes them: by their letters, and those with the same letters by their datatype. */
+const BY_LETTERS = [
+  '"1"@en', `"1"^^<${XSD}integer>`, '"1"', `"2026-12-29"^^<${XSD}date>`, '"Größe 🙂"',
+  '<https://example.org/?a=1&b=2>', String.raw`"two\nlines and a \"quote\""`, '<urn:value>', '"x"^^<urn:own-kind>',
 ];
 /** Sorted by value, none of these has a place of its own. Blazegraph keeps the three times as one. */
 const EQUAL = [
@@ -35,19 +40,21 @@ let close: () => Promise<unknown>;
 beforeEach(async () => { ({ store, close } = await openLaneStore()); });
 afterEach(async () => { vi.restoreAllMocks(); await close(); });
 
+type Asked = Partial<Parameters<ReturnType<typeof registerTestSyncHandler>['invoke']>[0]>;
+
 /** A peer: gives the rows of a page that begins at a row. */
-function askAsPeer(limit: number): (offset: number) => Promise<string[]> {
+function askAsPeer(limit: number, request: Asked = {}): (offset: number) => Promise<string[]> {
   const peer = registerTestSyncHandler(store, {
     syncPageSize: limit,
     snapshotBudget: { maxRows: 1_000, maxBytesEstimate: 10_000_000, maxSnapshotRows: 1, maxSnapshotBytesEstimate: 10_000_000 },
   });
   return async offset => linesFromNquads(await peer.invoke({
-    contextGraphId: CG, includeSharedMemory: false, phase: 'data', offset, limit, syncSessionId: `pages of ${limit}`,
+    contextGraphId: CG, includeSharedMemory: false, phase: 'data', offset, limit, syncSessionId: `pages of ${limit}`, ...request,
   }));
 }
 
-async function pull(limit: number): Promise<string[]> {
-  const page = askAsPeer(limit);
+async function pull(limit: number, request?: Asked): Promise<string[]> {
+  const page = askAsPeer(limit, request);
   const got: string[] = [];
   for (;;) {
     const some = await page(got.length);
@@ -89,5 +96,42 @@ describe('a peer that gets a large graph in pages', () => {
     const all = await pull(500);
     expect(new Set(all).size).toBe(blank.length);
     for (const limit of [1, 2, 3, 5]) expect(await pull(limit)).toEqual(all);
+  });
+});
+
+/*
+ * Two requests that don't have a plan of their graphs: what a node that keeps its
+ * shares for ever knows about them, and what came since a batch.
+ */
+describe('a peer that gets rows of several graphs in one page', () => {
+  const root = `did:dkg:context-graph:${CG}`;
+  const about = [`${root}/_shared_memory_meta`, `${root}/notes/_shared_memory_meta`];
+  const named = (graphs: readonly string[], subject: string, objects: readonly string[]): Quad[] =>
+    graphs.flatMap(name => objects.map(object => ({ graph: name, subject, predicate: 'urn:kinds', object })));
+  const batch = (asset: string, entity: string, number: number): Quad[] => [
+    { graph: `${root}/_meta`, subject: asset, predicate: `${DKG_NS}rootEntity`, object: entity },
+    { graph: `${root}/_meta`, subject: asset, predicate: `${DKG_NS}batchId`, object: `"${number}"^^<${XSD}integer>` },
+  ];
+
+  it.each<[string, Asked, readonly string[]]>([
+    ['about shares', { includeSharedMemory: true, phase: 'meta' }, about],
+    ['since a batch', { sinceBatchId: '5' }, [graph(1), graph(2)]],
+  ])('gets the rows %s once and in the same order from every store', async (_what, request, graphs) => {
+    await store.insert([
+      ...subGraphRegistrationQuads(CG, 'notes'),
+      ...named(graphs, 'urn:entity:new', KINDS),
+      ...named(graphs, 'urn:entity:numbers', EQUAL[0][1]),
+      ...batch('urn:asset:new', 'urn:entity:new', 7),
+      // Older than the batch, so only the request about shares gets it.
+      ...named(graphs, 'urn:entity:old', ['"old"']),
+      ...batch('urn:asset:old', 'urn:entity:old', 3),
+    ]);
+    const all = await pull(500, request);
+    expect(all.filter(line => line.startsWith('<urn:entity:new>'))).toEqual(
+      graphs.flatMap(name => BY_LETTERS.map(object => `<urn:entity:new> <urn:kinds> ${object} <${name}> .`)),
+    );
+    expect(all.filter(line => line.startsWith('<urn:entity:numbers>')).length).toBe(2 * EQUAL[0][1].length);
+    expect(all.some(line => line.startsWith('<urn:entity:old>'))).toBe(request.sinceBatchId === undefined);
+    for (const limit of [1, 2, 3, 5, 7]) expect(await pull(limit, request), `pages of ${limit}`).toEqual(all);
   });
 });
