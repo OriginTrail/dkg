@@ -124,6 +124,7 @@ export default defineConfig({
       "test/ask-back-for-lists.test.ts",
       "test/swm-expiry.test.ts",
       "test/swm-expiry-in-use.test.ts",
+      "test/listed-copy-content-is-back.test.ts",
       "test/swm-cleanup-round.test.ts",
       "test/storage-ack-retention-target.test.ts",
       "test/expired-share-name.test.ts",

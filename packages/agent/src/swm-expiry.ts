@@ -23,6 +23,7 @@ import {
   swmKaWriteLockKey, unfinishedPublishPattern, withKeyedLocks, xsdDateTimeLiteral,
 } from '@origintrail-official/dkg-publisher';
 import { stripLiteral } from './dkg-agent-utils.js';
+import { holdsAnotherShareThanItsHead, laterSealPattern } from './internal/later-listed-share.js';
 import { recordsInMemory } from './late-publish-store.js';
 import { unsettledTransactionPattern } from './open-publish-retention.js';
 import type { RunningPublishes } from './running-publishes.js';
@@ -59,6 +60,8 @@ export interface SwmExpiryScope {
   readonly storageAckNotRetained: (binding: string, opVar: string, tsVar: string, suffix: string) => string;
   /** The assets that this node publishes at this moment. */
   readonly running: RunningPublishes<unknown>;
+  /** Hears of each asset whose current copy was removed. */
+  readonly onCopyRemoved?: (kaUal: string) => void;
 }
 
 interface ExpiredOperation {
@@ -287,6 +290,7 @@ async function removeSharesOfAsset(scope: SwmExpiryScope, kaUal: string, operati
     const goes: ExpiredOperation[] = [];
     const onHead: Array<{ readonly subject: string; readonly id: string }> = [];
     let assertionGraph: string | undefined;
+    let isSealedLater = false;
     for (const operation of operations) {
       const rows = await askWhetherItGoes(scope, kaUal, operation);
       if (rows.some(row => row['unsettled'])) return [];
@@ -295,19 +299,25 @@ async function removeSharesOfAsset(scope: SwmExpiryScope, kaUal: string, operati
       if (rows.some(row => row['queued'])
         && (await readUnfinishedPublishShares(store, operation.shareOperationIds)).length > 0) continue;
       goes.push(operation);
-      for (const { opId, assertionGraph: graph } of rows) {
+      for (const { opId, assertionGraph: graph, sealedLater } of rows) {
+        if (sealedLater) isSealedLater = true;
         if (opId && !onHead.some(({ id }) => id === opId)) onHead.push({ subject: operation.subject, id: opId });
         assertionGraph ??= graph;
       }
     }
     const subjects = goes.map(({ subject }) => subject);
     const heir = onHead.length > 0 ? await otherOperationWithTheCopy(scope, kaUal, onHead[0]!.subject, subjects) : undefined;
+    // What a list has written there since stays, without the head that describes the expired share.
+    const staysAsListed = isSealedLater && !heir && assertionGraph !== undefined && await holdsAnotherShareThanItsHead(store, scope, kaUal, assertionGraph);
     // Last, with no wait in between: a publish that starts from here on finds no share. One that has ended
     // since the question may have sent a transaction that the answer does not have.
     // A publish that is only queued since the answer is not seen: it fails, as its share has expired.
     if (goes.length === 0 || hasRun()) return [];
     if (heir) await passHeadOn(scope, headSubject, onHead.map(({ id }) => id), heir);
-    else if (onHead.length > 0) await dropGraph(store, assertionGraph);
+    else if (onHead.length > 0 && !staysAsListed) {
+      await dropGraph(store, assertionGraph);
+      scope.onCopyRemoved?.(kaUal);
+    }
     for (const { snapshotGraph } of goes) await dropGraph(store, snapshotGraph);
     // Last: until these rows are gone, a run that was cut short finds the operations again.
     await deleteAssetRows(store, metaGraph, heir || onHead.length === 0 ? undefined : headSubject,
@@ -328,7 +338,7 @@ async function removeSharesOfAsset(scope: SwmExpiryScope, kaUal: string, operati
 async function askWhetherItGoes(scope: SwmExpiryScope, kaUal: string, { subject, shareOperationIds }: ExpiredOperation): Promise<Array<Record<string, string>>> {
   const headSubject = `${kaUal}#dkg-swm-head`;
   return rowsOf(await scope.store.query(
-    `SELECT ?opTs ?opId ?assertionGraph ?unsettled ?queued WHERE {
+    `SELECT ?opTs ?opId ?assertionGraph ?unsettled ?queued ?sealedLater WHERE {
       GRAPH <${scope.metaGraph}> {
         <${subject}> <${DKG}publishedAt> ?opTs .
         OPTIONAL {
@@ -340,6 +350,7 @@ async function askWhetherItGoes(scope: SwmExpiryScope, kaUal: string, { subject,
       }
       ${scope.storageAckNotRetained('', `<${subject}>`, '?opTs', 'Owned')}
       OPTIONAL ${unsettledTransactionPattern(kaUal)}
+      ${laterSealPattern(scope, kaUal)}
       ${shareOperationIds.length > 0 ? `OPTIONAL ${queuedPublishPattern(shareOperationIds)}` : ''}
     }`,
     { source: 'agent.swmCleanup.currentHeadOwner' },
