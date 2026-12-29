@@ -34,6 +34,12 @@ it('reads both published and private members in one native Blazegraph snapshot',
       }]);
       const asset = { contextGraphId, onChainCgId: '42', ual, merkleRoot };
       expect((await legacyPublishedPresence(store, asset)).status).toBe('present');
+      const links = metadata.filter(row => row.object === 'urn:two');
+      expect(links.length).toBeGreaterThan(0);
+      await store.delete(links);
+      expect((await legacyPublishedPresence(store, asset)).status).toBe('missing');
+      await store.insert(links);
+      expect((await legacyPublishedPresence(store, asset)).status).toBe('present');
       await store.delete([child]);
       expect((await legacyPublishedPresence(store, asset)).status).toBe('missing');
     } finally {

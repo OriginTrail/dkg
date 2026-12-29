@@ -682,6 +682,50 @@ describe('a published asset held only as an old share', () => {
     expect(await query(`ASK { ${copy(ROWS[1]!)} }`)).toEqual({ type: 'boolean', value: true });
   });
 
+  it.each(['before', 'member', 'marker', 'namespace'])(
+    'rechecks a private member and its routing evidence in the last snapshot (%s)', async change => {
+      const graph = contextGraphMetaUri(CG);
+      const marker = { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph };
+      const label = { subject: UAL, predicate: DKG + 'subGraphName', object: '"other"', graph };
+      const member = UAL + '/2';
+      const privateRoot = new Uint8Array(32).fill(23);
+      const priv = { subject: member, predicate: DKG + 'privateMerkleRoot', object: `"${ethers.hexlify(privateRoot)}"`, graph };
+      const linked = { subject: member, predicate: DKG + 'entity', object: ROWS[1]!.subject, graph };
+      const pub = { ...ROWS[0]!, graph: contextGraphDataUri(CG) };
+      chain.root = computeFlatKCRootV10([pub], [privateRoot]);
+      await store.insert([
+        pub, marker, linked, priv, { ...priv, subject: UAL },
+        { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(chain.root)}"`, graph },
+        { subject: UAL, predicate: DKG + 'rootEntity', object: pub.subject, graph },
+        { subject: member, predicate: DKG + 'partOf', object: UAL, graph },
+      ]);
+      const target = handler();
+      await expectLegacyCopy(target);
+      if (change === 'before') {
+        await store.delete([linked]);
+        await expectMissing(target);
+        return;
+      }
+      const query = store.query.bind(store);
+      let changed = false;
+      vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
+        if (!changed && opts?.source === 'agent.finalization.legacyPrivateMembers') {
+          changed = true;
+          if (change === 'namespace') await store.insert([label]);
+          else await store.delete([change === 'marker' ? marker : linked]);
+        }
+        return query(sparql, opts);
+      });
+      await expect(classify(target)).resolves.toEqual({ kind: change === 'member' ? 'none' : 'present' });
+      expect(changed).toBe(true);
+      await store.delete([label]);
+      await store.insert([marker, linked]);
+      changed = false;
+      await expect(reconcile(target)).resolves.toBe(change === 'member' ? 'no-swm' : 'unverified');
+      expect(changed).toBe(true);
+    },
+  );
+
   it.each(['marker', 'renamed', 'added', 'removed', 'ambiguous'])(
     'defers if the marker or inferred namespace changes before the final read (%s)', async change => {
       const graph = contextGraphMetaUri(CG);

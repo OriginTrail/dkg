@@ -101,6 +101,11 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
       union(meta, `${entity} ?token <${DKG}partOf> <${ual}> ; ?entityPredicate ${variable}`),
     ].join(' UNION ');
     const links = memberLinks('?root');
+    // A surviving token must still name its entity in the same graph as
+    // partOf. Losing its link would otherwise shrink the set we check.
+    const orphaned = union(meta, `?entry <${DKG}partOf> <${ual}> .
+      FILTER NOT EXISTS { ?entry <${DKG_ENTITY}> ?named }
+      FILTER NOT EXISTS { ?entry <${DKG_ROOT_ENTITY_LEGACY}> ?named }`);
     // Test membership and completeness in one store snapshot. During a
     // replacement the marker can survive deletion of the last entity link.
     const payload = union(data, `?root ?p ?o ${publishedContentFilter('?p')}`);
@@ -118,6 +123,7 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
       OPTIONAL { FILTER EXISTS { ${commitments} } BIND(1 AS ?hasPrivate) }
       OPTIONAL {
         FILTER EXISTS { ${links} }
+        FILTER NOT EXISTS { ${orphaned} }
         FILTER NOT EXISTS { { ${links} } FILTER NOT EXISTS { ${payload} } }
         BIND(1 AS ?complete)
       }
@@ -141,7 +147,7 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
       // token metadata independently so that losing a token's commitment
       // cannot silently switch the collection to the collapsed policy.
       const tokens = union(meta, `?entry <${DKG}partOf> <${ual}> . BIND(1 AS ?tokenLayout)`);
-      const snapshot = await store.query(`SELECT DISTINCT ?root ?child ?p ?o ?paired ?priv ?stored ?tokenLayout WHERE {
+      const snapshot = await store.query(`SELECT DISTINCT ?root ?child ?p ?o ?paired ?priv ?stored ?tokenLayout ?orphan WHERE {
         FILTER EXISTS { ${marker} }
         ${namespaceGuard}
         { { ${links} } OPTIONAL { ${payload} } }
@@ -153,6 +159,7 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
         UNION ${commitments}
         UNION ${anchor}
         UNION ${tokens}
+        UNION { { ${orphaned} } BIND(1 AS ?orphan) }
       } LIMIT ${MEMBER_SNAPSHOT_MAX_ROWS + 1}`, {
         source: 'agent.finalization.legacyPrivateMembers', maxResponseBytes: EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES,
       }).catch(error => {
@@ -187,6 +194,7 @@ function verifyPrivateMembers(rows: readonly Record<string, string>[], expected?
   for (const row of rows) {
     for (const term of Object.values(row)) bytes += Buffer.byteLength(term);
     if (bytes > EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES) return false;
+    if (row.orphan) return false;
     if (row.tokenLayout) {
       tokenLayout = true;
     } else if (row.root) {
