@@ -10,8 +10,10 @@ import type { SharedMemorySnapshotMaterializer } from './swm-snapshot-materializ
 const DKG = 'http://dkg.io/ontology/';
 
 /** Whether this node would take over the digest of `descriptor`: only with another system language, and for a digest that names a file. */
-export function takesOverDigestOf({ snapshotSource: { locator }, publicQuadsDigest }: GraphScopedSwmRecoveryDescriptor): boolean {
-  return systemHasItsOwnOrder() && locator.kind === 'store' && locator.ref === publicQuadsDigest;
+export function takesOverDigestOf(descriptor: GraphScopedSwmRecoveryDescriptor): boolean {
+  if (!systemHasItsOwnOrder()) return false;
+  const { snapshotSource: { locator }, publicQuadsDigest } = descriptor;
+  return locator.kind === 'store' && locator.ref === publicQuadsDigest;
 }
 
 /**
