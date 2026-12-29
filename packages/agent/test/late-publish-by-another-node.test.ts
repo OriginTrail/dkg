@@ -341,6 +341,57 @@ describe('a version that another node publishes while this node waits for its ow
         await expectRecorded(node, sealed);
       });
 
+    it.each([
+      ['looks for it in the store', 'confirmed'], ['looks for it in the store', 'pending-mempool'],
+      ['deletes it', 'confirmed'], ['deletes it', 'pending-mempool'],
+    ] as const)('keeps the transaction that no node has known for a week, when the timer finds it while its clean-up %s: %s', async (step, status) => {
+      const { sealed, confirmed, ...node } = await letGo('it stays open');
+      later(8 * 24 * 60 * MINUTE);
+      chain.answers.set(txHash, { status: 'not-found' });
+      vi.spyOn(node.agent, 'recordVersionConfirmed').mockResolvedValueOnce(true);
+      const { promise: isThere, resolve: arrives } = Promise.withResolvers<void>();
+      const { promise: mayGoOn, resolve: goOn } = Promise.withResolvers<void>();
+      const [query, remove] = [store.query.bind(store), store.deleteByPattern.bind(store)];
+      const held = async () => { arrives(); await mayGoOn; };
+      if (step === 'deletes it') {
+        vi.spyOn(store, 'deleteByPattern').mockImplementationOnce(async (pattern) => {
+          expect(pattern).toMatchObject({ graph: RECORDS });
+          await held();
+          return remove(pattern);
+        });
+      } else {
+        let holds = true;
+        vi.spyOn(store, 'query').mockImplementation(async (text, ...options) => {
+          const found = await query(text, ...options);
+          if (holds && text.includes(`<${RECORDS}>`) && text.includes(sealed.kaUal!)) {
+            holds = false;
+            await held();
+          }
+          return found;
+        });
+      }
+      const tenTurns = async () => { for (let turn = 0; turn < 10; turn++) await settleUnconfirmedPublishes(node.agent); };
+      await tenTurns();
+      await isThere;
+
+      chain.answers.set(txHash, status === 'confirmed' ? confirmed : { status });
+      // The last question before the timer knows: with a confirmed one, whether a newer version is the reason that it can't be recorded.
+      const last = status === 'confirmed' ? vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot') : vi.spyOn(chain, 'resolvePublishTransaction');
+      const found = tenTurns();
+      await vi.waitFor(() => expect(last).toHaveBeenCalled());
+      await new Promise((resolve) => { setImmediate(resolve); });
+      goOn();
+      await found;
+      await node.agent['workLifetime'].drain();
+      expect(await records()).toHaveLength(1);
+
+      chain.answers.set(txHash, confirmed);
+      await setPrivatePart('hidden');
+      await tenTurns();
+      await node.agent['workLifetime'].drain();
+      await expectRecorded(node, sealed);
+    });
+
     it.each(['reverted', 'unrecognized', 'not-found'] as const)('is recorded by a sync when the chain says that it is %s', async (status) => {
       const { sealed, ...node } = await letGo('no node knows it');
       chain.answers.set(txHash, { status });
@@ -567,6 +618,32 @@ describe('a version that another node publishes while this node waits for its ow
     chain.confirm(sealed);
     await timerTurn(node.agent);
     await expectRecorded(node, sealed);
+  });
+
+  it('is recorded once, and its failed transaction forgotten by the next turn when the store did not delete it', async () => {
+    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
+    chain.confirm(sealed);
+    chain.answers.set(txHash, { status: 'pending-mempool' });
+    await reconcile(node, sealed);
+    chain.answers.set(txHash, { status: 'reverted' });
+    const written = vi.spyOn(node.agent as unknown as { publishedNamedKaVmLifecycleWriter(input: unknown): Promise<unknown> }, 'publishedNamedKaVmLifecycleWriter');
+    const remove = store.deleteByPattern.bind(store);
+    let failures = 1;
+    vi.spyOn(store, 'deleteByPattern').mockImplementation(async (pattern) => {
+      if (pattern.graph === RECORDS && failures-- > 0) throw new Error('store is busy');
+      return remove(pattern);
+    });
+    await timerTurn(node.agent);
+    expect(failures).toBe(0);
+    expect(await records()).toHaveLength(1);
+    const history = await node.history();
+    expect(history).toMatchObject({ state: 'published' });
+    expect(written).toHaveBeenCalledOnce();
+
+    await timerTurn(node.agent);
+    await expectRecorded(node, sealed);
+    expect(await node.history()).toEqual(history);
+    expect(written).toHaveBeenCalledOnce();
   });
 
   it('is recorded, and its own transaction forgotten, when no node has known that for a week', async () => {

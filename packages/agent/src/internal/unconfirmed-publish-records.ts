@@ -47,11 +47,16 @@ export async function forgetTransaction(store: TripleStore, txHash: string): Pro
   await deleteByPatternWithoutCount(store, { graph: GRAPH, subject: subjectOf(txHash) });
 }
 
-/** Forget this one, unless a publish that was signed again meanwhile is kept under the same hash. */
-export async function forgetRecord(store: TripleStore, { txHash, signedAtMs, request }: UnconfirmedPublish): Promise<void> {
+/**
+ * Forget this one, unless a publish that was signed again meanwhile is kept under the same hash. `isStillOver` is asked
+ * right before the delete, which waits for the lock and for the store.
+ */
+export async function forgetRecord(
+  store: TripleStore, { txHash, signedAtMs, request }: UnconfirmedPublish, isStillOver: () => boolean = () => true,
+): Promise<void> {
   await withRecordLock(store, txHash, async () => {
     const kept = (await readRecords(store, request.kaUal)).find((record) => record.txHash === txHash);
-    if (kept?.signedAtMs === signedAtMs) await forgetTransaction(store, txHash);
+    if (kept?.signedAtMs === signedAtMs && isStillOver()) await forgetTransaction(store, txHash);
   });
 }
 

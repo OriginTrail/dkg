@@ -39,7 +39,7 @@ import { canBeMinedByNow } from './internal/mined-by-now.js';
 import type { ChainSays } from './finish-confirmed-publish.js';
 import { succeedsWithin } from './internal/succeeds-within.js';
 import { lookBesideOtherWork } from './internal/published-elsewhere-queue.js';
-import { isOver, recordElsewhereThenForget, type ReleasedState } from './internal/settled-publish-look.js';
+import { isOver, noteState, recordElsewhereThenForget, type ReleasedState } from './internal/settled-publish-look.js';
 import { forgetRecord, forgetTransaction, keepTransaction, openKeyOf, readRecords, type UnconfirmedPublish } from './internal/unconfirmed-publish-records.js';
 
 /** The same direct update again is a repeat for this long after a late record: its caller may not know of that. */
@@ -219,7 +219,7 @@ export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning:
     if (released.get(key) === 'replaced' || await isPrivatePartHere(agent, record.request)) continue;
     if (!released.has(key)) return true;
     if (!await chainSays(record.txHash, signal => canBeMinedByNow(agent['chain'], record.txHash, signal))) continue;
-    released.set(key, 'retry'); // Not over after all.
+    await noteState(agent.store, runtimeOf(agent), record, 'retry'); // Not over after all.
     return true;
   }
   return false;
@@ -546,8 +546,8 @@ async function settle(agent: DKGAgent, record: UnconfirmedPublish, timer?: { rea
   const isAwaited = settlement.state === 'pending' ? settlement.retryAtMs > Date.now() : settlement.state !== 'gone';
   const { released } = runtimeOf(agent);
   const key = openKeyOf(record);
-  if (isAwaited) released.delete(key);
-  else released.set(key, settlement.state === 'gone' ? settlement.left : 'retry');
+  const state = settlement.state === 'gone' ? settlement.left : isAwaited ? undefined : 'retry';
+  await noteState(agent.store, runtimeOf(agent), record, state, settlement.state === 'recorded');
   if (isAwaited) return settlement;
   const look = () => recordElsewhereThenForget(agent, record, () => released.get(key), agent['workLifetime'].signal);
   if (timer) lookBesideOtherWork(agent, key, () => look().catch(() => undefined)); // One that is still kept is settled again.
