@@ -8,8 +8,8 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  MemoryLayer, TypedEventBus, assertionLifecycleUri, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext,
-  generateEd25519Keypair, knowledgeAssetLayerGraphUri,
+  MemoryLayer, TypedEventBus, assertionLifecycleUri, contextGraphAssertionUri, contextGraphLayerUri, contextGraphMetaUri,
+  createGraphKnowledgeAssetScope, createOperationContext, generateEd25519Keypair, knowledgeAssetLayerGraphUri,
 } from '@origintrail-official/dkg-core';
 import { DKGPublisher, assertionLifecycleWriteLockKey, withKeyedLocks } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
@@ -187,8 +187,13 @@ describe('an own asset that another node publishes', () => {
     const { node, first } = await shared();
     await node.reopen('swm');
 
+    const layer = async () => (await node.rows(contextGraphAssertionUri(CG, AUTHOR, NAME))).filter(row => row.startsWith('memoryLayer '));
+    const before = await layer();
+    expect(before).not.toContain('memoryLayer "VM"');
+
     await node.look(first);
 
+    expect(await layer()).toEqual(before);
     expect(await node.history()).toMatchObject({ state: 'created', memoryLayer: 'WM', vmCurrentAssertion: root(first), publishedUal: first.kaUal });
     expect(await node.share('second')).toMatchObject({ kaUal: first.kaUal, assertionVersion: '2' });
     expect(await node.history()).toMatchObject({ state: 'promoted', memoryLayer: 'SWM', vmCurrentAssertion: root(first) });
@@ -767,6 +772,11 @@ describe('an own asset that another node publishes', () => {
       await node.reopen('vm');
       const second = await node.share('second');
       if (own === 'a draft') await node.reopen('swm');
+      const kaNumber = second.reservedKaId & ((1n << 96n) - 1n);
+      /** The writer also moves the assertion and the graph of its draft to another layer. */
+      const layers = () => Promise.all([contextGraphAssertionUri(CG, AUTHOR, NAME), contextGraphLayerUri(CG, MemoryLayer.WorkingMemory, AUTHOR, kaNumber)]
+        .map(async subject => (await node.rows(subject)).filter(row => row.startsWith('memoryLayer '))));
+      const layersBefore = await layers();
       const write = node.agent.publishedNamedKaVmLifecycleWriter;
       let writes = 0;
       const failing = new Proxy(node.store, { get(target, key) {
@@ -794,6 +804,7 @@ describe('an own asset that another node publishes', () => {
         isWhole, writes, state: (await node.history()).state, first, second, record: (await node.record()).filter(row => fields.test(row)),
         // What the record names as the version before is a subject of its own, with its root.
         before: await node.rows(`${node.lifecycle}#assertion-${root(first)}`),
+        layersBefore, layers: await layers(),
       };
     };
 
@@ -804,10 +815,13 @@ describe('an own asset that another node publishes', () => {
       expect.stringMatching(new RegExp(`wasRevisionOf .*#assertion-${root(whole.first)}$`)),
     ]));
     expect(whole.before).toEqual([`vmCurrentAssertion "${root(whole.first)}"`]);
+    expect(whole.layersBefore).not.toEqual([['memoryLayer "VM"'], ['memoryLayer "VM"']]);
+    expect(whole.layers).toEqual(own === 'a draft' ? whole.layersBefore : [['memoryLayer "VM"'], ['memoryLayer "VM"']]);
     expect(whole.writes).toBeGreaterThan(4);
     for (let failAt = 1; failAt <= whole.writes; failAt += 1) {
-      const { isWhole, record, before } = await recordWith(failAt);
-      expect({ failAt, isWhole, record, before }).toEqual({ failAt, isWhole: false, record: whole.record, before: whole.before });
+      const { isWhole, record, before, layers } = await recordWith(failAt);
+      expect({ failAt, isWhole, record, before, layers })
+        .toEqual({ failAt, isWhole: false, record: whole.record, before: whole.before, layers: whole.layers });
     }
   });
 

@@ -562,6 +562,8 @@ async function settleTransaction(agent: DKGAgent, record: UnconfirmedPublish, si
     }
     return { state: 'gone' };
   }
+  // Mined after all: what the chain said before no longer counts, also when a step from here on fails.
+  runtimeOf(agent).released.delete(openKeyOf(record));
   let receipt = resolution.status === 'confirmed' ? resolution.canonicalReceipt : undefined;
   if (!receipt) {
     const canonical = await agent['chain'].resolveCanonicalFinalizationReceipt?.(txHash, { signal, includeKnowledgeAssetUpdates: isUpdate });

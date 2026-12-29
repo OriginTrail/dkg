@@ -196,6 +196,31 @@ describe('a version that another node publishes while this node waits for its ow
     await expectRecorded(node, sealed);
   });
 
+  it.each(['its receipt cannot be read', 'the store does not tell what is here'])(
+    'is not recorded by a sync while a transaction is confirmed that no node knew before, whose private part is missing, when %s', async (problem) => {
+      const { sealed, ...node } = await timedOutPublish();
+      later(3 * MINUTE);
+      await settleUnconfirmedPublishes(node.agent); // No node knows it, so new content no longer waits for it.
+      await setPrivatePart('other');
+      chain.confirm(sealed);
+      const confirmed = chain.answers.get(txHash)!;
+      if (problem === 'its receipt cannot be read') {
+        chain.answers.set(txHash, { ...confirmed, canonicalReceipt: undefined } as typeof confirmed);
+        vi.spyOn(chain, 'resolveCanonicalFinalizationReceipt').mockRejectedValue(new Error('the node is busy'));
+      } else {
+        vi.spyOn(node.agent.assertion, 'history').mockRejectedValueOnce(new Error('the store is busy'));
+      }
+      await settleUnconfirmedPublishes(node.agent);
+      await reconcile(node, sealed);
+      expect(await node.history()).toMatchObject({ state: 'promoted' });
+      expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
+
+      chain.answers.set(txHash, confirmed);
+      await setPrivatePart('hidden');
+      await settleUnconfirmedPublishes(node.agent);
+      await expectRecorded(node, sealed);
+    });
+
   it('is recorded by a sync a quarter of an hour after its transaction, when the private part of that is here', async () => {
     const { sealed, ...node } = await timedOutPublish();
     chain.confirm(sealed);
