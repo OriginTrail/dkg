@@ -23,10 +23,10 @@ update.
   node still asks the chain every time whether the graph has been registered
   meanwhile, now in two requests at the same time instead of several one after
   the other. It also makes fewer chain requests in the background.
-- Publishing and updating answer sooner on chains with fast blocks, often
-  within about half a second of sending. Nodes whose chain endpoints are a
-  little behind now take over new assets and public updates within about three
-  seconds.
+- When a transaction isn't confirmed at the first look, the node looks again
+  after a quarter, a half and one second instead of two, on chains with fast
+  blocks. Nodes whose chain endpoints are a little behind now take over new
+  assets and public updates within about three seconds.
 - Each stored graph name now belongs to exactly one context graph, and every
   read, write and signature follows that graph's policy. A context graph can
   have an id inside another one's, such as `library/drafts` beside `library`,
@@ -65,6 +65,9 @@ update.
   minutes a node asks for it again after about 10, 20, 40, 80 and 160 seconds,
   on its own timer. It no longer waits for the graph's next event, or for the
   one-minute pause after a download that brought nothing. (#4559)
+- A new member of a private context graph asks the owner's node for new assets
+  from the start. Before, it could ask nodes that don't have them for up to
+  40 seconds after joining.
 - Publishing a new asset into a private context graph that is registered on
   chain no longer holds up the node. For each such publish the node read
   through its whole log of chain events; now it reads the events of that one
