@@ -34,6 +34,8 @@ export const FINALIZED_VM_HELD_COPY_MEMORY_MAX_ENTRIES_V1 = 10_240;
 const ASSETS_PER_REQUEST_V1 = 100;
 /** Triples counted in one request: a store may read each of them, and a request has a time limit. A larger asset is counted alone. */
 const TRIPLES_PER_COUNT_V1 = 2_000_000;
+/** The size up to which assets are counted in one go. For a count of its own Blazegraph takes as long as for reading this many triples, some ten milliseconds. */
+const TRIPLES_COUNTED_TOGETHER_V1 = 10_000;
 
 export interface FinalizedVmHeldCopyV1 {
   readonly contextGraphId: string;
@@ -83,10 +85,10 @@ export class FinalizedVmHeldCopyMemoryV1 {
           : [];
       });
       for (const group of withinCountLimit(unchanged)) {
-        const counts = await countGraphs(store, group.map(({ envelope }) => envelope.assertionGraph), signal);
-        group.forEach(({ copy, envelope }, index) => {
-          if (counts[index] === envelope.publicTripleCount) held.add(copy);
-        });
+        const counts = await countGraphs(store, group, signal);
+        for (const { copy, envelope } of group) {
+          if ((counts.get(envelope.assertionGraph) ?? 0) === envelope.publicTripleCount) held.add(copy);
+        }
       }
       for (const copy of part) if (!held.has(copy)) this.#proved.delete(assetKey(copy));
     }
@@ -144,22 +146,36 @@ function* withinCountLimit<Item extends { readonly envelope: Readonly<ConfirmedG
   if (group.length > 0) yield group;
 }
 
-/** The number of triples in each of these graphs, each counted by itself as `countQuads` does. */
+/** The number of triples in the graph of each of these assets. A graph without any may be left out. */
 async function countGraphs(
   store: TripleStore,
-  graphs: readonly string[],
+  assets: readonly { readonly envelope: Readonly<ConfirmedGraphKnowledgeAssetMetadataEnvelope> }[],
   signal: AbortSignal | undefined,
-): Promise<readonly (number | undefined)[]> {
-  const counts = graphs.map((graph, index) =>
-    `{ SELECT (COUNT(*) AS ?c${index}) WHERE { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } } }`);
-  const result = await store.query(`SELECT * WHERE { ${counts.join(' UNION ')} }`, {
-    source: 'rfc64-finalized-vm-held-copy-count', signal,
-  });
-  if (result.type !== 'bindings') throw new Error('held copy count SELECT expected a bindings result');
-  return graphs.map((_graph, index) => {
-    const digits = result.bindings.map((row) => row[`c${index}`]).find((cell) => cell)?.match(/\d+/)?.[0];
-    return digits === undefined ? undefined : Number(digits);
-  });
+): Promise<ReadonlyMap<string, number>> {
+  const together = new Set<string>();
+  const alone = new Set<string>();
+  for (const { envelope: { assertionGraph, publicTripleCount } } of assets) {
+    (publicTripleCount > TRIPLES_COUNTED_TOGETHER_V1 ? alone : together).add(`<${assertSafeIri(assertionGraph)}>`);
+  }
+  const counts = new Map<string, number>();
+  const count = async (sparql: string): Promise<void> => {
+    const result = await store.query(sparql, { source: 'rfc64-finalized-vm-held-copy-count', signal });
+    if (result.type !== 'bindings') throw new Error('held copy count SELECT expected a bindings result');
+    for (const { g, n } of result.bindings) {
+      const digits = n?.match(/\d+/)?.[0];
+      if (g !== undefined && digits !== undefined) counts.set(g, Number(digits));
+    }
+  };
+  if (together.size > 0) {
+    // Counted right beside VALUES, Blazegraph would lose the groups.
+    // sparql-scan-allow: R2 -- at most 100 exact graph names, each of at most 10,000 triples by its record
+    await count(`SELECT ?g (COUNT(*) AS ?n) WHERE { { SELECT ?g ?s ?p ?o WHERE { VALUES ?g { ${[...together].join(' ')} } GRAPH ?g { ?s ?p ?o } } } } GROUP BY ?g`);
+  }
+  if (alone.size > 0) {
+    await count(`SELECT ?g ?n WHERE { ${[...alone].map((graph) =>
+      `{ SELECT (${graph} AS ?g) (COUNT(*) AS ?n) WHERE { GRAPH ${graph} { ?s ?p ?o } } }`).join(' UNION ')} }`);
+  }
+  return counts;
 }
 
 function assetKey(copy: Readonly<FinalizedVmHeldCopyV1>): string {
