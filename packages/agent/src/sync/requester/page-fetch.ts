@@ -174,6 +174,15 @@ export function isSyncResponderSessionInvalidError(err: unknown): boolean {
   );
 }
 
+/**
+ * Whether the peer has dropped the session, so that asking for the same page
+ * again fails again. When it only has no room for the asset at the moment, it
+ * keeps the session.
+ */
+function hasDroppedResponderSession(err: unknown): boolean {
+  return isSyncResponderSessionInvalidError(err) && !(err as Error).message.includes('export unavailable');
+}
+
 function usesResponderSession(includeSharedMemory: boolean, phase: SyncPhase): boolean {
   void includeSharedMemory;
   return phase !== 'snapshot';
@@ -918,6 +927,9 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
           throw makeLegacySyncBusyError(remotePeerId, contextGraphId, phase);
         }
       },
+      // Past the first page the peer only goes on with a session it still has.
+      // Once it has dropped this one, a new session has to start at the first row.
+      failsAgain: (error) => requestOffset > 0 && hasDroppedResponderSession(error),
       onRetry,
     });
     const bytes = await sendPage().catch(error => {
