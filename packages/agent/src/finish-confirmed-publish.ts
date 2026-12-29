@@ -191,7 +191,11 @@ async function readConfirmed(store: TripleStore, asset: NamedAsset, record: Life
   readonly action:
     /** The asset counts as shared, and its active seal commits to this very version: mark it as published. */
     | 'finishShare'
-    /** Nothing. The record names this version as published, or a later one that was sealed here. */
+    /**
+     * Nothing. The record names this version as published, or a later one that was sealed here. Or the author has since
+     * shared under a higher number, and a publish of that share may be queued against what the record names now: a direct
+     * update leaves the record as it was.
+     */
     | 'none'
     /** Name this version, beside whatever else the author has now. */
     | 'nameVersion';
@@ -209,8 +213,9 @@ async function readConfirmed(store: TripleStore, asset: NamedAsset, record: Life
   const { publishedRoots } = record;
   const before = publishedRoots.length === 1 ? publishedRoots[0] : undefined;
   // The number is that of the version that was sealed last. For an asset that counts as published this is the published
-  // one. Otherwise it can be a draft that was given up, and says nothing.
-  const isPast = record.isPublished && Number(record.only('assertionVersion')) > Number(scope.assertionVersion);
+  // one, and for one that counts as shared it is the share. Otherwise it can be a draft that was given up, and says nothing.
+  const isPast = Number(record.only('assertionVersion')) > Number(scope.assertionVersion)
+    && (record.isPublished || (record.isShared && before !== undefined));
   // The share goes first: its root can be on record already, after a write that stopped before the state.
   const isShare = record.isShared && await isActiveSeal(store, contextGraphMetaUri(contextGraphId), subject, scope, root);
   return {

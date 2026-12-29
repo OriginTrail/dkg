@@ -42,9 +42,8 @@ import {
   openRfc64PersistenceV1,
   type Rfc64PersistenceV1,
 } from './rfc64/persistence-v1.js';
-import {
-  openSqliteFinalizationRecoveryStore,
-} from './finalization-recovery-sqlite-store.js';
+import { openSqliteFinalizationRecoveryStore } from './finalization-recovery-sqlite-store.js';
+import { keepsContextGraphId } from './context-graph-names.js';
 import type { FinalizationRecoveryHealth } from './finalization-recovery-store.js';
 import { FinalizationRuntime } from './finalization-runtime.js';
 import type { Rfc64PublicCatalogServiceV1 } from './rfc64/public-catalog-service-v1.js';
@@ -334,7 +333,7 @@ import { reconcileWarmCoreConnections, type WarmCoreAgent } from './p2p/warm-cor
 import { fetchSyncPages, type SyncPageResult } from './sync/requester/page-fetch.js';
 import { insertWithOversizeGuard } from './sync/oversize-filter.js';
 import { storeAgentProfileQuads } from './agent-profile-updates.js';
-import { admitPeerMetadata, askCuratorsForMembers, settlePeerMetadata, type PeerMetadataHost } from './private-graph-member-proof.js';
+import { admitPeerPage, askCuratorsForMembers, settlePeerMetadata, type PeerMetadataHost } from './private-graph-member-proof.js';
 import { withoutOwnAssetRecords } from './sync/own-asset-records.js';
 import { compactSyncedPrivateRosterGenerations } from './private-roster-version.js';
 import { OversizeTombstoneLog } from './sync/oversize-tombstones.js';
@@ -581,7 +580,7 @@ export class DKGAgentBase {
     const reconcile: DurableRecoveryHost['reconcile'] = (asset, ctx) => reconcileAfterMaterialization(cleanup, asset, ctx);
     const heldStore = createDurableHeldStore(agent.store, agent.heldStoreContentFence, (commitment, ctx) => reconcileAfterHeldAsset(cleanup, commitment, ctx), () => agent.chain.chainId === 'none' ? 'integrity-only' : 'confirmed');
     const materialization = new RecoveryMaterializationOwner({
-      chain: () => agent.chain, store: () => agent.store,
+      chain: () => agent.chain, store: () => agent.store, keepsContextGraphId: id => keepsContextGraphId(agent, id),
       isClosed: () => agent.graphScopedStoreClosed,
       subscription: id => agent.subscribedContextGraphs.get(id),
       bindingGeneration: id => agent.contextGraphBindingState.capture(id),
@@ -649,7 +648,7 @@ export class DKGAgentBase {
       },
       storeInsert: ({ quads, signal, fromPeerId }) => agent.insertSyncedQuadsAndInvalidateListCache(quads,
         { priority: 'background', source: 'agent.durableSync.storeInsert', signal, fromPeerId }),
-      heldStore,
+      heldStore, keepsContextGraphId: id => keepsContextGraphId(agent, id),
       materialization: scope => materialization.forOperation(scope),
       checkpoints: {
         deleteCheckpoint: key => deleteSyncPageCheckpoint(agent.syncCheckpoints, key),
@@ -1595,7 +1594,7 @@ export class DKGAgentBase {
   /** Sync-ingest store insert (durable sync + registry meta pulls). Guarded by the oversize filter (OT-RFC-56): quads with
    * a literal over the protocol size limit are dropped + tombstoned BEFORE the insert, so the sync cursor can pass them. */
   protected async insertSyncedQuadsAndInvalidateListCache(quads: Quad[], { fromPeerId, ...options }: QueryOptions & { fromPeerId?: string } = {}): Promise<void> {
-    const admitted = await admitPeerMetadata(this as unknown as PeerMetadataHost, quads, fromPeerId);
+    const admitted = await admitPeerPage(this as unknown as PeerMetadataHost, quads, fromPeerId);
     const { quads: kept, publishedElsewhere } = await withoutOwnAssetRecords(this.store, await admitRootScopedMetadata(this.store, admitted.quads, options), () => this.ownAuthors(), options);
     const inserted = await storeAgentProfileQuads(this.store, kept, (writes) => insertWithOversizeGuard(
       (kept) => this.store.insert(kept, options),

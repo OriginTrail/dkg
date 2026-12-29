@@ -1093,6 +1093,8 @@ describe('Phase D — recordCoreHostedPublicCg', () => {
       object: '"5"',
       graph: contextGraphDataGraphUri(SYSTEM_CONTEXT_GRAPHS.ONTOLOGY),
     }]);
+    // The number of its own registration, which is what lets it bind.
+    internals.contextGraphBindingState.release(localCgId);
     internals.subscribedContextGraphs.set(localCgId, {
       subscribed: true, onChainId: '5', lastReconciledOrdinal: 4,
     });

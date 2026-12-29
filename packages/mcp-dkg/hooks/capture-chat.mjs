@@ -58,8 +58,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 import { notSentNote, readTokenFile } from './workspace-token.mjs';
+import { startedDirectly } from './started-directly.mjs';
 import { mayReceiveFileToken } from './token-address.mjs';
 import {
   PRIVACY, findConfigFile, isMap, isThere, readAutoShare, readConfigFile, readPrivacy,
@@ -756,16 +756,7 @@ async function handleAfterAgentResponse(cfg, payload) {
 //
 // Self-execute only when invoked directly (avoids running the IIFE
 // when the module is imported by a test).
-const isMainModule = (() => {
-  try {
-    if (!process.argv[1]) return false;
-    return fileURLToPath(import.meta.url) === path.resolve(process.argv[1]);
-  } catch {
-    return false;
-  }
-})();
-
-if (isMainModule) (async () => {
+if (startedDirectly(import.meta.url)) (async () => {
   const payload = await readStdinJson();
   const cfg = EVENT === 'beforeSubmitPrompt' || EVENT === 'UserPromptSubmit' ? null : loadConfig();
   if (cfg) log(`cfg: api=${cfg.api} project=${cfg.project} agent=${cfg.agent} token=${cfg.token ? '[set]' : '[empty]'} autoShare=${cfg.autoShare}${cfg.problem ? `; ${cfg.problem}` : ''}`);

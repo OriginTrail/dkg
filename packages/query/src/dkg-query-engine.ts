@@ -246,7 +246,12 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
 
   private queryScoped(scope: PreparedGraphScope, options: QueryOptions | undefined,
     plan: ScopedQueryReadPlan, reads: QueryStoreReadContext): Promise<QueryResult> {
-    const execute = (discovery: ScopedContentGraphDiscoverySnapshot | null) => {
+    const { contextGraphId, subGraphName } = plan.policy;
+    const execute = async (discovery: ScopedContentGraphDiscoverySnapshot | null) => {
+      // As in a view, the graphs of a known child context graph are never a sub-graph's.
+      if (subGraphName && discovery?.childContextGraphs?.has(contextGraphDataUri(`${contextGraphId}/${subGraphName}`))) {
+        return emptyResultForSparql(scope.source);
+      }
       const lane = discovery ? { query: reads.query,
         listGraphsByPrefix: async (prefix: string) => filterRouteGraphsByPrefix(discovery.inventory, prefix) } : reads;
       const { policy } = plan;
@@ -841,7 +846,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
         catalog.subGraphs, catalog.assertionGraphs, catalog.childContextGraphs);
       if (partition) partitions.push(partition);
     }
-    return { snapshot: { inventory, partitions }, byteCount: estimateMaterializedBytes(inventory) };
+    return { snapshot: { inventory, partitions, childContextGraphs: catalog.childContextGraphs }, byteCount: estimateMaterializedBytes(inventory) };
   }
 
   /**

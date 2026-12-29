@@ -355,6 +355,31 @@ describe('context-graph write-path validation — real daemon route wiring', () 
   }
 
   // ── every write route rejects an unknown contextGraphId before mutating ──
+  it('says with its own code why an id cannot be used for a new context graph', async () => {
+    const create = (id: string) => postJson(daemon, '/api/context-graph/create', { id, name: id });
+    const expectRefusal = async (id: string, status: number, reason: string) => {
+      const answer = await create(id);
+      expect(answer.status, JSON.stringify(answer.body)).toBe(status);
+      expect(answer.body.error).toContain(reason);
+    };
+    await expectRefusal(`${LOCAL_CG}/context/7`, 400, 'numbered part');
+
+    // An owner's graph from another node: the operator can make a copy of it here, a further agent can't.
+    const elsewhere = { id: `0x${'5b'.repeat(20)}/notes`, name: 'Notes', accessPolicy: 1 };
+    const furtherAgent = await registerAgentClient('further agent');
+    const refused = await furtherAgent.post('/api/context-graph/create', elsewhere);
+    expect(refused.status, JSON.stringify(refused.body)).toBe(403);
+    expect(refused.body.error).toContain('uses wallet namespace');
+    const copy = await postJson(daemon, '/api/context-graph/create', elsewhere);
+    expect(copy.status, JSON.stringify(copy.body)).toBeLessThan(300);
+
+    const subGraph = await postJson(daemon, '/api/sub-graph/create', { contextGraphId: LOCAL_CG, subGraphName: 'notes' });
+    expect(subGraph.status, JSON.stringify(subGraph.body)).toBeLessThan(300);
+    await expectRefusal(`${LOCAL_CG}/notes`, 409, `for example "${LOCAL_CG}-notes"`);
+    const beside = await create(`${LOCAL_CG}/plans`);
+    expect(beside.status, JSON.stringify(beside.body)).toBeLessThan(300);
+  });
+
   it('rejects unknown wm/write targets with CONTEXT_GRAPH_NOT_FOUND before mutation', async () => {
     const res = await postJson(daemon, '/api/knowledge-assets/draft/wm/write', { contextGraphId: 'missing-cg', quads: QUADS });
     expect(

@@ -220,7 +220,7 @@ describe('VM recovery under node-local admission pressure', () => {
       expect(passes).toEqual([localCgId, 'waiting-graph', localCgId, localCgId]);
       // The second slice asked to yield, found nobody waiting, and continued.
       expect(yielded.mock.results.map((result) => result.value)).toEqual([true, false]);
-      expect(continued.mock.calls).toEqual([[localCgId]]);
+      expect(continued.mock.calls).toEqual([[localCgId, 'live']]);
       expect(watermarks.at(-1)).toBe(6);
       expect(getSyncBackpressureSnapshot().inflight).toBe(0);
     } finally {

@@ -1,4 +1,4 @@
-import { DURABLE_HOLDINGS_SCAN_BUDGET_MS } from '../src/sync/requester/durable-prefix-proof.js';
+import { HELD_CHECK_IDLE_LIMIT_MS } from '../src/sync/requester/stored-graph-assets.js';
 import { readHeldGraphScopedAssets } from './_helpers/held-asset-membership.js';
 import * as contentVerifier from '../src/exact-graph-content-verifier.js';
 import { createAdmittedGraphHarness } from './_helpers/durable-recovery-admitted-graph.js';
@@ -391,9 +391,9 @@ it('a slow holdings scan leaves time for a bounded DATA round to advance its che
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   try {
     const round = core.round(checkpoints, PEER, { settlementSliceDeadline: Date.now(),
-      recovery: { meta: { requesterScope: 'durable-recovery-meta:budget-test' }, holdings: { ownerFetchesMissingAssets: true } } });
+      recovery: { meta: { requesterScope: 'durable-recovery-meta:budget-test' }, holdings: { ownerFetchesMissingAssets: false } } });
     await Promise.race([started, round.then(() => { throw new Error('round completed without starting holdings preflight'); })]);
-    await vi.advanceTimersByTimeAsync(DURABLE_HOLDINGS_SCAN_BUDGET_MS);
+    await vi.advanceTimersByTimeAsync(HELD_CHECK_IDLE_LIMIT_MS);
     const outcome = await round;
     expect(outcome.result.complete).toBe(false);
     expect(core.writes.length).toBeGreaterThan(priorWrites);

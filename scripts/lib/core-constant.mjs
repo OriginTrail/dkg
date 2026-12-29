@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 
-import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { startedDirectly } from './started-directly.mjs';
 
 const DEFAULT_CORE_MODULE_URL = new URL('../../packages/core/dist/index.js', import.meta.url);
 
@@ -32,10 +31,7 @@ async function main() {
   process.stdout.write(await resolveCoreStringConstant(exportName));
 }
 
-const invokedPath = process.argv[1]
-  ? pathToFileURL(resolve(process.argv[1])).href
-  : undefined;
-if (invokedPath === import.meta.url) {
+if (startedDirectly(import.meta.url)) {
   main().catch((error) => {
     const message = error instanceof Error ? error.message : String(error);
     console.error(`[core-constant] ${message}`);

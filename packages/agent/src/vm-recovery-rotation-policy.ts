@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { rememberBounded } from './bounded-map.js';
 import type { OrdinalRecoveryTarget } from './chain-reconciler.js';
+import { VmRecoveryNewAssets } from './internal/vm-recovery-new-assets.js';
 import { VmRecoveryPeerAgents } from './internal/vm-recovery-peer-agents.js';
 import { VmRecoveryMissingAssets } from './vm-recovery-missing-assets.js';
 import type { StoreMutation } from './internal/store-mutation.js';
@@ -106,6 +107,8 @@ export class VmRecoveryRotationPolicy {
   /** The peer that last delivered an asset of a graph, and since when it is the one. */
   private readonly deliveredBy = new Map<string, Readonly<{ peerId: string; since: number }>>();
   private readonly missing: VmRecoveryMissingAssets | undefined;
+  /** Told by the chain's events which assets are new. */
+  readonly newAssets: VmRecoveryNewAssets;
   readonly inspection: Pick<ReadonlyMap<string, VmReconcileRotationRecord>, 'size' | 'get' | 'has' | 'values' | 'entries'>;
 
   constructor(private readonly options: RotationOptions) {
@@ -113,6 +116,7 @@ export class VmRecoveryRotationPolicy {
       const agents = new VmRecoveryPeerAgents({ now: options.now, closed: options.closed, read: options.missingInTurns.agentsOnPeer });
       this.missing = new VmRecoveryMissingAssets({ now: options.now, agentsOnPeer: (peerId) => agents.of(peerId) });
     }
+    this.newAssets = new VmRecoveryNewAssets({ now: options.now, maxEntries: options.maxEntries });
     const records = this.records;
     // A live inspection surface exposes no map mutation operations.
     this.inspection = Object.freeze({
@@ -123,12 +127,15 @@ export class VmRecoveryRotationPolicy {
   }
 
   /** Snapshot admission before network work; finish once the authoritative roster is known. */
-  beginBatch(currentTargets: readonly VmRecoveryRotationTarget[], observedCandidatePeerIds: readonly string[]): {
+  beginBatch(targets: readonly VmRecoveryRotationTarget[], observedCandidatePeerIds: readonly string[]): {
     readonly firstEligibleOrdinal: number | undefined;
     readonly suppressedRecords: readonly VmReconcileRotationRecord[];
     finish(orderedPeerIds: readonly string[], curatorRosterConfirmed: boolean): readonly VmRecoveryExecutionEntry[];
   } {
-    if (currentTargets.length === 0) return { firstEligibleOrdinal: undefined, suppressedRecords: [], finish: () => [] };
+    // A new asset is asked for in its own rounds alone, whatever becomes of its record between them (#4550).
+    const currentTargets = targets.filter((target) => !this.newAssets.waits(target));
+    const waiting = targets.flatMap((target) => this.newAssets.waits(target) ? this.current(target) ?? [] : []);
+    if (currentTargets.length === 0) return { firstEligibleOrdinal: undefined, suppressedRecords: waiting, finish: () => [] };
     const localCgId = currentTargets[0]!.localCgId;
     const admissionCursor = (
       this.admissionCursors.get(localCgId) ?? 0
@@ -199,8 +206,8 @@ export class VmRecoveryRotationPolicy {
       .sort((left, right) => left.index - right.index);
     let finished = false;
     const firstEligibleOrdinal = initialPreparations.find(entry => !entry.prepared.suppressed)?.target.ordinal;
-    const suppressedRecords = initialPreparations.flatMap(({ prepared }) =>
-      prepared.suppressed && prepared.record ? [prepared.record] : []);
+    const suppressedRecords = [...waiting, ...initialPreparations.flatMap(({ prepared }) =>
+      prepared.suppressed && prepared.record ? [prepared.record] : [])];
     return { firstEligibleOrdinal, suppressedRecords, finish: (orderedPeerIds, curatorRosterConfirmed) => {
       if (finished) throw new Error('VM recovery batch admission already finished');
       finished = true;
@@ -305,6 +312,11 @@ export class VmRecoveryRotationPolicy {
     };
   }
 
+  /** The same for a pass that asks for new assets only (#4550). */
+  restingForNewAssets(localCgId: string, onChainCgId: bigint): (ordinal: number) => boolean {
+    return (ordinal) => this.newAssets.rests({ localCgId, onChainCgId: onChainCgId.toString(), ordinal });
+  }
+
   /** An operator starts a pass: the graph's assets count as newly missing. */
   startAgain(localCgId: string): () => boolean {
     this.missing?.forgetGraph(localCgId);
@@ -323,6 +335,7 @@ export class VmRecoveryRotationPolicy {
   /** This node holds the asset at the position. */
   held(slot: Pick<VmRecoveryRotationTarget, 'localCgId' | 'onChainCgId' | 'ordinal'>): void {
     this.missing?.forget(slot);
+    this.newAssets.forget(slot);
     this.forget(slot);
   }
 
@@ -332,9 +345,32 @@ export class VmRecoveryRotationPolicy {
   /** The chain has another version of the asset. */
   wake(ual: string): void { this.missing?.wake(ual); }
 
+  /**
+   * The chain's event of an asset. A pass may have met it before that and asked too early: then it starts anew, also
+   * when it was asked for in turns. But when some peers were asked for this very version by then, the others come first.
+   * The registration of an asset sets off a pass by itself, its update only here.
+   */
+  noteEvent(kaId: string, updatedTo?: string): void {
+    for (const slot of this.newAssets.noteEvent(kaId, updatedTo)) {
+      this.missing?.forget(slot);
+      const record = this.records.get(this.slotKey(slot));
+      const halfway = record?.phase === 'collecting' && record.nextRetryAt === 0;
+      if (updatedTo !== undefined || !halfway) this.forgetSlot(this.slotKey(slot));
+      if (updatedTo !== undefined) this.newAssets.onDue?.(slot.localCgId);
+    }
+  }
+
+  /** After a fetch the chain names another version than the one asked for. True when nobody was asked for that one yet. */
+  meetsOtherVersion(target: VmRecoveryRotationTarget, named: OrdinalRecoveryTarget): boolean {
+    if (target.ual !== named.ual || !this.newAssets.noteOtherVersion(target.kaId, target.merkleRoot, named.merkleRoot)) return false;
+    this.wake(target.ual);
+    return true;
+  }
+
   forgetGraph(localCgId: string): void {
     this.deliveredBy.delete(localCgId);
     this.missing?.forgetGraph(localCgId);
+    this.newAssets.forgetGraph(localCgId);
     this.admissionCursors.delete(localCgId);
     this.reportedPauses.delete(localCgId);
     const prefix = `${localCgId}\0`;
@@ -345,6 +381,7 @@ export class VmRecoveryRotationPolicy {
   clear(): void {
     for (const state of [this.records, this.admissionCursors, this.deliveredBy, this.unconfirmedPauses, this.reportedPauses]) state.clear();
     this.missing?.clear();
+    this.newAssets.clear();
   }
 
   recordAttempt(target: VmRecoveryRotationTarget, peerId: string, capturedRecord: VmReconcileRotationRecord): void {
@@ -548,12 +585,13 @@ export class VmRecoveryRotationPolicy {
     return { slotKey, record, suppressed: false };
   }
 
-  private enterBackoff(slotKey: string, record: MutableRotationRecord, kind: NonNullable<VmReconcileRotationRecord['backoffKind']> = 'clean-absence'): void {
+  private enterBackoff(target: VmRecoveryRotationTarget, record: MutableRotationRecord, kind: NonNullable<VmReconcileRotationRecord['backoffKind']>): void {
+    const slotKey = this.slotKey(target);
     record.failures += 1;
     record.phase = 'backoff';
     record.backoffKind = kind;
     record.collectionDeadlineAt = 0;
-    record.nextRetryAt = this.options.now() + this.retryPauseMs(slotKey, record, record.failures);
+    record.nextRetryAt = this.newAssets.nextRoundAt(target, this.options.now() + this.retryPauseMs(slotKey, record, record.failures));
   }
 
   /** The base pause, grown with every failure up to the longest, spread by up to a fifth either way. */
@@ -716,12 +754,12 @@ export class VmRecoveryRotationPolicy {
       return;
     }
     if (cleanAbsentFromEveryPeer && record.curatorRosterConfirmed) {
-      this.enterBackoff(slotKey, record, 'clean-absence');
+      this.enterBackoff(target, record, 'clean-absence');
     } else if (scheduledEveryPeer && record.curatorRosterConfirmed) {
       // This is retry suppression only, never absence proof. It prevents a
       // legacy peer that ignores the exact filter from replaying the same
       // bounded prefix at elevated priority every sweep.
-      this.enterBackoff(slotKey, record, 'incomplete-cycle');
+      this.enterBackoff(target, record, 'incomplete-cycle');
     } else if (!record.curatorRosterConfirmed && record.nextRetryAt === 0
       && [...record.candidatePeerIds].every((candidatePeerId) => record.attemptedPeerIds.has(candidatePeerId))) {
       // A peer asked just after a publish may not hold the asset yet, so ask
@@ -729,10 +767,10 @@ export class VmRecoveryRotationPolicy {
       // the ordinary maximum then, or taking turns in the slots would multiply
       // the requests to the same few peers.
       record.pauseIsNew = true;
-      record.nextRetryAt = this.options.now() + (this.records.size >= this.options.maxEntries
+      record.nextRetryAt = this.newAssets.nextRoundAt(target, this.options.now() + (this.records.size >= this.options.maxEntries
         ? this.options.maxBackoffMs
         : this.retryPauseMs(slotKey, record, this.endedPauses(slotKey, record.fingerprint) + 1,
-          UNCONFIRMED_PAUSE_GROWTH, UNCONFIRMED_LONGEST_PAUSE_FACTOR * this.options.maxBackoffMs));
+          UNCONFIRMED_PAUSE_GROWTH, UNCONFIRMED_LONGEST_PAUSE_FACTOR * this.options.maxBackoffMs)));
     }
     this.touch(slotKey, record);
   }

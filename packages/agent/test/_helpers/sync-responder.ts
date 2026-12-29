@@ -53,6 +53,8 @@ export function registerTestSyncHandler(
     parseSyncRequest?: (data: Uint8Array) => SyncRequestEnvelope;
     logDebug?: (ctx: OperationContext, message: string) => void;
     publicSnapshotStore?: WorkspacePublicSnapshotStore;
+    keepsContextGraphId?: (contextGraphId: string) => boolean;
+    keptIdsInside?: (contextGraphId: string) => readonly string[];
   } = {},
 ): CapturedSyncHandler {
   const cap = captureSyncHandler();
@@ -64,6 +66,8 @@ export function registerTestSyncHandler(
     sharedMemoryTtlMs: options.sharedMemoryTtlMs ?? 0,
     store,
     publicSnapshotStore: options.publicSnapshotStore,
+    keepsContextGraphId: options.keepsContextGraphId,
+    keptIdsInside: options.keptIdsInside,
     peerId: 'self-peer',
     parseSyncRequest: options.parseSyncRequest ??
       ((data) => JSON.parse(new TextDecoder().decode(data)) as SyncRequestEnvelope),

@@ -25,6 +25,12 @@ export class HttpError extends Error {
   }
 }
 
+/** Shown in place of what the node answers to its operator only. */
+export const OPERATOR_ONLY_MESSAGE = 'Only the node’s operator can see this.';
+
+/** The node refused the read for the token in use: trying again gives the same answer. */
+export const isForbidden = (error: unknown): boolean => error instanceof HttpError && error.status === 403;
+
 export async function fetchWithTimeout(input: string, init: RequestInit = {}, timeoutMs = 10000): Promise<Response> {
   try {
     return await fetch(input, { ...init, signal: AbortSignal.timeout(timeoutMs) });

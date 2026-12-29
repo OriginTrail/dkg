@@ -159,7 +159,7 @@ async function readClaims(store: TripleStore, contextGraphId: string, ual: strin
   const result = await store.query(
     `SELECT ?record ?state ?published WHERE { GRAPH ${sparqlIri(graph)} { ?record <${RESERVED_UAL_PRED}> ${sparqlString(ual)} .
       OPTIONAL { ?record <${DKG}state> ?state } OPTIONAL { ?record <${VM_CURRENT_ASSERTION_PRED}> ?published } } }`,
-    { source: 'agent.ownAssetRecords.byUal' },
+    { priority: 'background', source: 'agent.ownAssetRecords.byUal' },
   );
   if (result.type !== 'bindings') throw new Error('Cannot read the record of the own asset');
   const claims = new Map<string, Claim>();

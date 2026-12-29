@@ -103,6 +103,7 @@ import {
   isAutomaticallyRetryableLiftJob,
   isClearableTerminalLiftJob,
   isTargetedClearableLiftJob,
+  ownsLiftJobAdmissionLane,
   needsPendingTransactionOverride,
   decideChainProofDisposition,
   resolveHeldJobSettlementCapability,
@@ -2878,6 +2879,9 @@ export class TripleStoreAsyncLiftPublisher
         }
         if (transaction.kind === 'unknown') return { outcome: 'rejected', reason: 'unknown' };
         const { current: job, scope } = transaction;
+        if (options.callerAgentAddress !== undefined && !ownsLiftJobAdmissionLane(job, options.callerAgentAddress)) {
+          return { outcome: 'rejected', reason: 'unknown' };
+        }
         // GH#2270 follow-up (🔴 3824098476, 🟡 3824098494) — authorization against the job is
         // resolved HERE, not at the route. Doing it at the route meant an unsafe jobId reached a
         // `getStatus` query before this method's `isSafeJobId` guard ran, and the ownership read

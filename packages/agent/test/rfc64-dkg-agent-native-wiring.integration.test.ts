@@ -2605,7 +2605,7 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
     await expect(author.reconcileRfc64PublicCatalogFromSwmInventoryV1({
       contextGraphId: CONTEXT_GRAPH_ID,
       authorAddress: AUTHOR,
-    })).rejects.toThrow(/durable catalog asset could not be resolved/u);
+    })).resolves.toMatchObject({ status: 'empty', targetAssetCount: 0, unlistableShares: 1 });
     expect(author.readRfc64AppliedCatalogHeadV1({
       catalogScopeDigest: catalogScopeDigest(),
       authorAddress: AUTHOR,

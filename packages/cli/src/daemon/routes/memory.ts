@@ -777,7 +777,7 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
         ? (agent as any).syncDurableRecoveryContextGraph(cgId, {
             candidatePeerIds: durableSelectedPeers,
             restrictToCandidatePeerIds: true,
-            candidatesAreSyncCapable: true,
+            candidatesAreSyncCapable: true, callerWaits: true,
           })
         : undefined;
       const directSelectedPeers = coordinatedDurablePromise
@@ -1538,7 +1538,7 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
       targetGraph = await writeMemoryTurnAssertion(agent.assertion, {
         contextGraphId: resolvedContextGraphId, assertionName, quads, subGraphName,
         agentAddress: writePreflightCallerAgentAddress,
-      });
+      }, { store: agent.store, hash: fileEntry.keccak256, agentAddress: requestAgentAddress });
     } catch (err: any) {
       if (err?.code === "OVERSIZED_RDF_LITERAL") {
         return jsonResponse(res, 400, oversizedRdfLiteralResponseBody(err));

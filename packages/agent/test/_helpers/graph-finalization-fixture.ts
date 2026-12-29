@@ -4,6 +4,7 @@
  * version 1, with a finalization handler over a stub chain. Shared by the
  * suites that drive the handler through its public entry points.
  */
+import { ethers } from 'ethers';
 import { expect } from 'vitest';
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION,
@@ -25,7 +26,8 @@ import {
 } from './staged-knowledge-asset.js';
 
 export const CG = 'rootless-finalization';
-export const AUTHOR = '0x1111111111111111111111111111111111111111';
+export const AUTHOR_WALLET = new ethers.Wallet(`0x${'11'.repeat(32)}`);
+export const AUTHOR = AUTHOR_WALLET.address.toLowerCase();
 export const PUBLISHER = '0x2222222222222222222222222222222222222222';
 export const UAL = `did:dkg:otp:20430/${AUTHOR}/7`;
 export const SHARE_ID = 'graph-finalization-share';

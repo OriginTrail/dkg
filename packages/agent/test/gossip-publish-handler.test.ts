@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   encodePublishRequest,
   DKG_ONTOLOGY,
@@ -11,7 +11,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { GraphManager, PrivateContentStore } from '@origintrail-official/dkg-storage';
-import type { ChainAdapter } from '@origintrail-official/dkg-chain';
+import { MockChainAdapter, NoChainAdapter, type ChainAdapter } from '@origintrail-official/dkg-chain';
 import {
   computeFlatKCRootV10,
   generateKCMetadata,
@@ -74,7 +74,8 @@ function createHandler(store?: OxigraphStore, callbacks?: Partial<{
   setContextGraphSubscription: (id: string, next: ContextGraphSub) => void;
   recordDiscoveredContextGraph: (id: string, metadata: ContextGraphDiscoveryMetadata) => void;
   getContextGraphOnChainId: (id: string) => Promise<string | null>;
-}>) {
+  isKnownRegistered: (id: string) => Promise<boolean>;
+}>, chain?: ChainAdapter) {
   const s = store ?? new OxigraphStore();
   const subscriptions = new Map<string, ContextGraphSub>();
   return {
@@ -82,7 +83,7 @@ function createHandler(store?: OxigraphStore, callbacks?: Partial<{
     subscriptions,
     handler: new GossipPublishHandler(
       s,
-      undefined,
+      chain,
       subscriptions,
       {
         contextGraphExists: callbacks?.contextGraphExists ?? (async () => false),
@@ -99,14 +100,145 @@ function createHandler(store?: OxigraphStore, callbacks?: Partial<{
         ...(callbacks?.getContextGraphOnChainId
           ? { getContextGraphOnChainId: callbacks.getContextGraphOnChainId }
           : {}),
+        ...(callbacks?.isKnownRegistered ? { isKnownRegistered: callbacks.isKnownRegistered } : {}),
       },
     ),
   };
 }
 
+describe('a publish in the old format, on a node with a chain', () => {
+  const { AGENTS, ONTOLOGY } = SYSTEM_CONTEXT_GRAPHS;
+  const GRAPH_URI = `did:dkg:context-graph:${CONTEXT_GRAPH}`;
+  const manifest = {
+    ual: 'did:dkg:mock:31337/0x3333333333333333333333333333333333333333/9',
+    kas: [{ tokenId: 1, rootEntity: 'http://s', privateMerkleRoot: new Uint8Array(0), privateTripleCount: 0 }],
+  };
+  const PUBLISHER = '12D3KooWPublisher';
+  const chain = new MockChainAdapter();
+  const known = { isKnownRegistered: async () => true };
+  const free = { isKnownRegistered: async () => false };
+  const quadsIn = async (store: OxigraphStore) => {
+    const result = await store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } }');
+    return result.type === 'bindings' ? result.bindings : [];
+  };
+  const forms: Array<[string, Parameters<typeof makePublishMessage>[0], string]> = [
+    ['with a UAL and a manifest', manifest, GRAPH_URI],
+    ['with a UAL only', { ual: manifest.ual }, GRAPH_URI],
+    ['with triples only', {}, GRAPH_URI],
+    ['into a sub-graph', { ...manifest, subGraphName: 'invoices' }, `${GRAPH_URI}/invoices`],
+    ['that names no graph', { ...manifest, contextGraphId: '' }, GRAPH_URI],
+  ];
+
+  it.each(forms)('%s is stored in a graph without a registration', async (_label, message, graph) => {
+    const { store, handler } = createHandler(undefined, free, chain);
+    await handler.handlePublishMessage(makePublishMessage(message), CONTEXT_GRAPH, undefined, PUBLISHER);
+    expect(await quadsIn(store)).toContainEqual({ g: graph, s: 'http://s', p: 'http://p', o: 'http://o' });
+  });
+
+  it.each(forms)('%s is not stored in a registered graph', async (_label, message) => {
+    const { store, subscriptions, handler } = createHandler(undefined, known, chain);
+    const verify = vi.spyOn(handler as unknown as { verifyGossipOnChain(): Promise<boolean> }, 'verifyGossipOnChain')
+      .mockResolvedValue(true);
+    await handler.handlePublishMessage(makePublishMessage(message), CONTEXT_GRAPH, undefined, PUBLISHER);
+    await expect(quadsIn(store)).resolves.toEqual([]);
+    expect(subscriptions.size).toBe(0);
+    expect(verify).not.toHaveBeenCalled();
+  });
+
+  it('in a graph with a member list and no registration is stored from a member only', async () => {
+    const { store, handler } = createHandler(undefined, free, chain);
+    const members = {
+      subject: GRAPH_URI, predicate: DKG_ONTOLOGY.DKG_ALLOWED_PEER, object: `"${PUBLISHER}"`, graph: `${GRAPH_URI}/_meta`,
+    };
+    await store.insert([members]);
+    for (const sender of ['12D3KooWOther', undefined]) {
+      await handler.handlePublishMessage(makePublishMessage(manifest), CONTEXT_GRAPH, undefined, sender);
+      expect(await quadsIn(store)).toHaveLength(1);
+    }
+    await handler.handlePublishMessage(makePublishMessage(manifest), CONTEXT_GRAPH, undefined, PUBLISHER);
+    expect(await quadsIn(store)).toContainEqual({ g: GRAPH_URI, s: 'http://s', p: 'http://p', o: 'http://o' });
+  });
+
+  it('is ignored from the registration on, and what the graph holds by then stays', async () => {
+    let registered = false;
+    const { store, handler } = createHandler(undefined, { isKnownRegistered: async () => registered }, chain);
+    await handler.handlePublishMessage(makePublishMessage(manifest), CONTEXT_GRAPH, undefined, PUBLISHER);
+    const before = await quadsIn(store);
+    expect(before).toContainEqual({ g: GRAPH_URI, s: 'http://s', p: 'http://p', o: 'http://o' });
+
+    registered = true;
+    await handler.handlePublishMessage(makePublishMessage({
+      ual: `${manifest.ual}9`, nquads: '<http://later> <http://p> <http://o> .', kas: [{ ...manifest.kas[0]!, rootEntity: 'http://later' }],
+    }), CONTEXT_GRAPH, undefined, PUBLISHER);
+    expect(await quadsIn(store)).toEqual(before);
+  });
+
+  it('is decided without a question to the chain', async () => {
+    const asked: string[] = [];
+    const watched = new Proxy(chain, {
+      get(target, property) {
+        const value = Reflect.get(target, property, target);
+        if (typeof value === 'function') asked.push(String(property));
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const getContextGraphOnChainId = vi.fn(async () => '1');
+    for (const registration of [known, free]) {
+      const { handler } = createHandler(undefined, { ...registration, getContextGraphOnChainId }, watched);
+      await handler.handlePublishMessage(makePublishMessage(manifest), CONTEXT_GRAPH, undefined, PUBLISHER);
+    }
+    expect(asked).toEqual([]);
+    expect(getContextGraphOnChainId).not.toHaveBeenCalled();
+  });
+
+  it('is still stored in the ontology and, for an agent profile, in the agent registry', async () => {
+    const { store, handler } = createHandler(undefined, known, chain);
+    await handler.handlePublishMessage(makePublishMessage({ contextGraphId: ONTOLOGY }), ONTOLOGY);
+    await expect(quadsIn(store)).resolves.toMatchObject([{ g: `did:dkg:context-graph:${ONTOLOGY}`, s: 'http://s' }]);
+
+    const { quads, rootEntity } = buildAgentProfile({
+      peerId: 'peer-1', name: 'Agent', skills: [], agentAddress: '0x1111111111111111111111111111111111111111',
+      lastSeen: new Date().toISOString(),
+    });
+    await handler.handlePublishMessage(makePublishMessage({
+      ual: manifest.ual,
+      contextGraphId: AGENTS,
+      nquads: quads.map(({ subject, predicate, object }) => (
+        `<${subject}> <${predicate}> ${object.startsWith('"') ? object : `<${object}>`} .`
+      )).join('\n'),
+      kas: [{ ...manifest.kas[0]!, rootEntity }],
+    }), AGENTS, undefined, 'peer-1');
+    expect((await quadsIn(store)).filter((row) => row['g'] === `did:dkg:context-graph:${AGENTS}`).length)
+      .toBeGreaterThan(0);
+  });
+
+  it.each([AGENTS, ONTOLOGY])('is stored in no other graph when it comes over the topic of %s', async (system) => {
+    const { store, handler } = createHandler(undefined, known, chain);
+    await handler.handlePublishMessage(makePublishMessage({ contextGraphId: CONTEXT_GRAPH }), system);
+    await expect(quadsIn(store)).resolves.toEqual([]);
+    // The same holds for a graph named in the triples.
+    await handler.handlePublishMessage(makePublishMessage({
+      contextGraphId: system, nquads: `<http://s> <http://p> <http://o> <${GRAPH_URI}> .`,
+    }), system);
+    expect((await quadsIn(store)).map((row) => row['g'])).not.toContain(GRAPH_URI);
+  });
+
+  it.each([['without a chain', undefined], ['with no chain configured', new NoChainAdapter()]] as const)(
+    'is the only format of a node %s, which still stores it',
+    async (_label, noChain) => {
+      const { store, handler } = createHandler(undefined, known, noChain);
+      await handler.handlePublishMessage(makePublishMessage({}), CONTEXT_GRAPH);
+      await expect(quadsIn(store)).resolves.toMatchObject([{ g: GRAPH_URI, s: 'http://s' }]);
+    },
+  );
+});
+
 describe('GossipPublishHandler', () => {
-  it('materializes a graph-scoped KA into one exact VM graph without root metadata', async () => {
-    const { store, handler } = createHandler();
+  it.each([
+    ['without a chain', undefined],
+    ['with a chain', new MockChainAdapter()],
+  ])('materializes a graph-scoped KA into one exact VM graph without root metadata (%s)', async (_label, chain) => {
+    const { store, handler } = createHandler(undefined, undefined, chain);
     const author = '0x70997970c51812dc3a010c7d01b50e0d17dc79c8';
     const kaNumber = 41n;
     const packedKaId = (BigInt(author) << 96n) | kaNumber;

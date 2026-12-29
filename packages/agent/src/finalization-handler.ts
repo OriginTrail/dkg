@@ -191,6 +191,8 @@ function normalizedHex(value: string): string {
 export interface FinalizationHandlerOptions {
   eventBus?: EventBus;
   resolveContextGraphOnChainId?: ResolveContextGraphOnChainId;
+  /** Whether `<id>[/<sub-graph>]` is stored under a name of another context graph. */
+  namesForeignStorage?: (contextGraphId: string, subGraphName: string | undefined) => Promise<boolean>;
   markContextGraphMetaDirtyFromQuads?: MarkContextGraphMetaDirtyFromQuads;
   retireConfirmedGraphScopedSwmTwinIfOrphaned?:
     RetireConfirmedGraphScopedSwmTwinIfOrphaned;
@@ -337,6 +339,7 @@ export class FinalizationHandler {
   private readonly store: TripleStore;
   private readonly chain: ChainAdapter | undefined;
   private readonly eventBus: EventBus | undefined;
+  private readonly namesForeignStorage?: FinalizationHandlerOptions['namesForeignStorage'];
   private readonly resolveContextGraphOnChainId: ResolveContextGraphOnChainId | undefined;
   private readonly markContextGraphMetaDirtyFromQuads: MarkContextGraphMetaDirtyFromQuads | undefined;
   private readonly retireConfirmedGraphScopedSwmTwinIfOrphaned:
@@ -389,6 +392,7 @@ export class FinalizationHandler {
     this.chain = chain;
     this.eventBus = options.eventBus;
     this.resolveContextGraphOnChainId = options.resolveContextGraphOnChainId;
+    this.namesForeignStorage = options.namesForeignStorage;
     this.markContextGraphMetaDirtyFromQuads = options.markContextGraphMetaDirtyFromQuads;
     this.retireConfirmedGraphScopedSwmTwinIfOrphaned =
       options.retireConfirmedGraphScopedSwmTwinIfOrphaned;
@@ -447,11 +451,12 @@ export class FinalizationHandler {
   }
 
   startRecoveryWorker(): void {
+    this.recovery.startLookingAgain();
     this.recoveryWorker.start();
   }
 
-  stopRecoveryWorker(): Promise<void> {
-    return this.recoveryWorker.stop();
+  async stopRecoveryWorker(): Promise<void> {
+    await Promise.all([this.recovery.stopLookingAgain(), this.recoveryWorker.stop()]);
   }
 
   async handleFinalizationMessage(
@@ -470,7 +475,8 @@ export class FinalizationHandler {
     if (liveAdmission.status === 'admitted') {
       const liveCandidate = liveAdmission.input.candidate;
       candidate = liveCandidate;
-      const recoveryEligible = await this.finalizationRecoveryEligibility({
+      const foreign = await this.namesForeignStorage?.(contextGraphId, liveCandidate.msg.subGraphName || undefined);
+      const recoveryEligible = !foreign && await this.finalizationRecoveryEligibility({
         contextGraphId,
         ual: liveCandidate.scope.ual,
         subGraphName: liveCandidate.msg.subGraphName || undefined,

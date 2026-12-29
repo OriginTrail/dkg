@@ -146,6 +146,9 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // Optional: reads who a conviction account's allocation went to, for a publish result that carries
   // `convictionCostCovered`. The mock's results never do; the routes leave the field out without it.
   'readPublishAttribution',
+  // Optional: the views of several assets in one Multicall3 request. The mock sends no requests that
+  // could be shared; without the method its callers read one asset at a time.
+  'readKnowledgeAssetChainViews',
   // Optional: who signed an earlier version. The mock keeps only an asset's latest version; without
   // the method its callers go by the author named in the UAL.
   'getKnowledgeAssetVersionAuthor',

@@ -13,9 +13,15 @@ export class DurableRecoveryFetchPolicy {
   private pending: Extract<DurableRecoveryAction, { kind: 'exact-batch' }>[] = [];
   private readonly fetched = new Set<string>();
   private fullGraph = false;
+  private unchecked: number | undefined;
+  private undecided = false;
 
-  holdings(exactAvailable: boolean): DurableHoldingsOptions {
-    return { ownerFetchesMissingAssets: exactAvailable && !this.fullGraph, skipHoldingsPreflight: this.fullGraph };
+  /** A check without a result led to a full round of this recovery. */
+  get fetchedUndecided(): boolean { return this.undecided; }
+
+  holdings(exactAvailable: boolean, confirmedByDownload?: string): DurableHoldingsOptions {
+    return { ownerFetchesMissingAssets: exactAvailable && !this.fullGraph, skipHoldingsPreflight: this.fullGraph,
+      uncheckedBefore: this.unchecked, confirmedByDownload };
   }
 
   nextExact(): Extract<DurableRecoveryAction, { kind: 'exact-batch' }> | undefined {
@@ -31,8 +37,15 @@ export class DurableRecoveryFetchPolicy {
     return repeated;
   }
 
+  /** Every graph round, whatever became of it. */
+  recordDecision(decision: DurableRecoveryRoundDecision): void {
+    // The next check also has to read what is fetched now.
+    if (decision.strategy === 'exact-missing') this.unchecked = decision.unchecked && decision.unchecked.assets + decision.batches.flat().length;
+    if (decision.strategy === 'full' && decision.continuation !== 'full-graph') this.undecided = true;
+  }
+
   recordRound(decision: DurableRecoveryRoundDecision, advanced: boolean): void {
-    if (advanced && decision.strategy === 'full' && decision.continuation === 'full-graph') this.useFullGraph();
+    if (advanced && decision.strategy === 'full' && decision.continuation !== 'reconsider-holdings') this.useFullGraph();
   }
 
   recordExact(complete: boolean): void {

@@ -29,7 +29,11 @@ import { computePrivateRootV10 as computePrivateRoot } from './merkle.js';
 import { PrivateContentAccessRecords } from './private-content-access.js';
 import type { PrivateContentOpenToAll } from './private-content-open-to-all.js';
 import { isSkolemizedUri } from './skolemize.js';
-import { resolveKnowledgeAssetWorkspaceHead } from './workspace-resolution.js';
+import {
+  isKnowledgeAssetWorkspaceHeadCorruptError,
+  resolveKnowledgeAssetWorkspaceHead,
+  type KnowledgeAssetWorkspaceHead,
+} from './workspace-resolution.js';
 
 const DKG_NS = 'http://dkg.io/ontology/';
 const PROV_NS = 'http://www.w3.org/ns/prov#';
@@ -391,21 +395,11 @@ export class AccessHandler {
       throw new Error(`Graph-scoped KA ${scope.ual} has ambiguous durable workspace heads`);
     }
     const graph = result.bindings[0]?.['g'] ?? '';
-    const match = graph.match(
-      /^did:dkg:context-graph:([^/]+)(?:\/([^/]+))?\/_shared_memory_meta$/,
-    );
-    if (!match) {
+    const place = /^did:dkg:context-graph:(.+)\/_shared_memory_meta$/.exec(graph)?.[1];
+    if (!place) {
       throw new Error(`Graph-scoped KA ${scope.ual} has an invalid durable workspace-head graph`);
     }
-    const contextGraphId = match[1]!;
-    const subGraphName = match[2];
-    const head = await resolveKnowledgeAssetWorkspaceHead({
-      store: this.store,
-      graphManager: this.graphManager,
-      contextGraphId,
-      kaUal: scope.ual,
-      subGraphName,
-    });
+    const { head, contextGraphId, subGraphName } = await this.resolveWorkspaceHead(scope.ual, place);
     if (!head) return null;
     return {
       contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
@@ -418,6 +412,30 @@ export class AccessHandler {
         : undefined,
       privateTripleCount: head.privateTripleCount,
     };
+  }
+
+  /**
+   * The head of a shared draft, and where the draft is: in a context graph, or in a sub-graph of one.
+   *
+   * The id of a context graph can contain a slash (`0x…/name`), so `<id>/<name>` alone does not tell which. The share
+   * operation that the head points to is named after the id, so a head can only be read in the right place.
+   */
+  private async resolveWorkspaceHead(kaUal: string, place: string): Promise<{
+    head: KnowledgeAssetWorkspaceHead | undefined;
+    contextGraphId: string;
+    subGraphName?: string;
+  }> {
+    const read = async (at: { contextGraphId: string; subGraphName?: string }) => ({
+      ...at,
+      head: await resolveKnowledgeAssetWorkspaceHead({ store: this.store, graphManager: this.graphManager, kaUal, ...at }),
+    });
+    const slash = place.lastIndexOf('/');
+    try {
+      return await read({ contextGraphId: place });
+    } catch (error) {
+      if (slash < 1 || !isKnowledgeAssetWorkspaceHeadCorruptError(error)) throw error;
+      return read({ contextGraphId: place.slice(0, slash), subGraphName: place.slice(slash + 1) });
+    }
   }
 
   private graphScopedKAMeta(

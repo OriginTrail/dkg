@@ -1,3 +1,4 @@
+import { isStoredNameWord } from './context-graph-name-owner.js';
 import { MemoryLayer, memoryLayerSlug } from './memory-model.js';
 import { STORAGE_ACK_MAX_STAGING_BYTES } from './protocol-limits.js';
 import { assertSafeIri } from './sparql-safe.js';
@@ -750,16 +751,13 @@ export function deriveCuratorDidFromCgId(contextGraphId: string): string | null 
   return `did:dkg:agent:${match[1]}`;
 }
 
-/**
- * Validates a sub-graph name: must be non-empty, no leading underscore
- * (reserved for protocol graphs), no slashes (flat namespace), and safe for IRIs.
- */
+/** Validates a sub-graph name: non-empty, no slash, safe for IRIs, and no word that stored names use. */
 export function validateSubGraphName(name: string): { valid: boolean; reason?: string } {
   if (!name || name.length === 0) return { valid: false, reason: 'Sub-graph name cannot be empty' };
   if (name.startsWith('_')) return { valid: false, reason: 'Sub-graph names starting with "_" are reserved for protocol graphs' };
   if (name.includes('/')) return { valid: false, reason: 'Sub-graph names cannot contain "/"' };
   if (/[<>"{}|^`\\\s]/.test(name)) return { valid: false, reason: 'Sub-graph name contains characters unsafe for IRIs' };
-  if (name === 'context' || name === 'assertion' || name === 'draft') return { valid: false, reason: `"${name}" is a reserved path segment` };
+  if (isStoredNameWord(name)) return { valid: false, reason: `"${name}" is a reserved path segment` };
   return { valid: true };
 }
 

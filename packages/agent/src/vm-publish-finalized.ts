@@ -16,7 +16,7 @@ import { finishConfirmedPublish, recordPublishElsewhere } from './finish-confirm
 import { findOwnAsset, type ConfirmedVersionRef, type OwnAsset } from './sync/own-asset-records.js';
 import { leaveToOwnPublish, whileOwnPublishRuns } from './internal/left-to-own-publish.js';
 import { lookBesideOtherWork } from './internal/published-elsewhere-queue.js';
-import { waitForOpenPublish, type NewContent } from './internal/open-publish-wait.js';
+import { isAnyPublishOpen, waitForOpenPublish, type NewContent } from './internal/open-publish-wait.js';
 import { stampPublishedVersion } from './named-ka-vm-lifecycle.js';
 import { keepCatalogShareAuthorSeal } from './catalog-share-author-seal.js';
 
@@ -33,6 +33,11 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
 
   private confirmedPublishHost(this: DKGAgent) {
     return { store: this.store, writeLocks: this.writeLocks, stampPublishedLifecycle: this.publishedNamedKaVmLifecycleWriter };
+  }
+
+  /** Whether a publish of the asset runs on this node, or has sent a transaction whose result is not known. */
+  isAnyPublishOpen(this: DKGAgent, contextGraphId: string, kaUal: string): Promise<boolean> {
+    return isAnyPublishOpen(this, contextGraphId, kaUal);
   }
 
   /**
