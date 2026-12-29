@@ -1,9 +1,10 @@
 import { assertSafeIri } from '@origintrail-official/dkg-core';
-import { isSparqlKeyword, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
+import {
+  isSparqlKeyword, readBindAssignment, readFilterExpressionEnd, readSparqlAssignment, type PreparedSparqlQuery,
+} from '@origintrail-official/dkg-rdf-utils/sparql';
 import { transitionGraphScope } from './sparql-query-transition.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
 import { createBlankNodeRenamer, createVariableAllocator } from './sparql-rewrite-names.js';
-import { readBindAssignment, readFilterExpressionEnd, readSparqlAssignment } from './sparql-expression-readers.js';
 import { graphBlockNeedsList } from './sparql-graph-block.js';
 
 /** The most constant graph branches a read gets in place of a graph variable. */

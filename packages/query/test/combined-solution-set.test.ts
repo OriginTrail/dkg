@@ -313,6 +313,16 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await rows(text.replace('"published"', '"shared"'), scope)).toEqual([{ s: 'urn:both' }]);
   });
 
+  it('projects variables introduced only in trailing VALUES through a sliced wildcard join', async () => {
+    const text = `SELECT ?s ?via WHERE {
+      { SELECT * WHERE { ?s <${VIA}> "shared" } ORDER BY ?s LIMIT 1 VALUES ?via { "extra" } }
+      { SELECT ?s WHERE { ?s <${NOTE}> ?note } }
+    } ORDER BY ?s`;
+    const scope = { contextGraphId: PROJECTED };
+    expect(await rows(text, scope)).toEqual([{ s: 'urn:both', via: 'extra' }]);
+    expect(await rows(text.replace('"shared"', '"published"'), scope)).toEqual([]);
+  });
+
   it.each(['(UUID() AS ?id)', '?id'])('keeps a volatile projection bound across sibling joins (%s)', async projection => {
     const bind = projection === '?id' ? 'BIND(UUID() AS ?id)' : '';
     const text = `SELECT ?s ?id WHERE {
