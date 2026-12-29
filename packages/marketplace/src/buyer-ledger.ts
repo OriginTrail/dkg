@@ -345,12 +345,12 @@ export class BuyerLedger {
 
   /** A call seen landed: out of the value its budget's calls may still cost, in memory, with all signed under its nonce. */
   landed(r: HeldReceipt): void {
-    this.settle(r.keyId, this.calls.landed(r));
+    this.settle(...this.calls.landed(r));
   }
 
   /** A call of an ended epoch that did not land: what its nonce still reserved of its key's budget given back, once. */
   releaseCall(r: HeldReceipt): void {
-    this.settle(r.keyId, this.calls.release(r));
+    this.settle(...this.calls.release(r));
   }
 
   /** One more call its seller refused or never answered in its epoch: how many so far, until the epoch is made final. */

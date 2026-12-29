@@ -197,17 +197,18 @@ export class CallBook {
 
   /**
    * A call whose nonce is seen landed: out of the value its budget's calls may still cost, with every other call under
-   * that nonce, none of which can cost anything any more. Answers by how much its key's reservation changes.
+   * that nonce, none of which can cost anything any more. Answers whose key's reservation changes, and by how much: the
+   * key of the call as kept, whatever `r` names.
    */
-  landed(r: HeldReceipt): bigint {
+  landed(r: HeldReceipt): [keyId: string, change: bigint] {
     const kept = this.kept(r);
-    return kept ? this.change(kept.nonce, budgetOf(kept.call), () => { kept.nonce.landed = true; }) : 0n;
+    return kept ? [kept.call.keyId, this.change(kept.nonce, budgetOf(kept.call), () => { kept.nonce.landed = true; })] : [r.keyId, 0n];
   }
 
-  /** What a call's nonce still reserves of its key's budget, let go: by how much the reservation changes. */
-  release(r: HeldReceipt): bigint {
+  /** What a call's nonce still reserves of its key's budget, let go: whose reservation changes, and by how much, as `landed`. */
+  release(r: HeldReceipt): [keyId: string, change: bigint] {
     const kept = this.kept(r);
-    return kept ? this.change(kept.nonce, budgetOf(kept.call), () => { kept.nonce.holdsKey = false; }) : 0n;
+    return kept ? [kept.call.keyId, this.change(kept.nonce, budgetOf(kept.call), () => { kept.nonce.holdsKey = false; })] : [r.keyId, 0n];
   }
 
   /** One more call its seller refused or never answered in its epoch: how many so far. */

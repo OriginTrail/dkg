@@ -363,6 +363,23 @@ describe('a call whose cost is not known', () => {
     ledger.releaseCall(call);
     expect(ledger.reservedOf(KEY.keyId)).toBe(100n);
   });
+
+  it('is seen landed at the key of the call as the ledger kept it, with what a served call left reserved', async () => {
+    const ledger = new BuyerLedger(dir);
+    await ledger.makeKey(KEY);
+    // Refused, up to 100, then served at 7 under the same nonce: the key is charged 7 and still reserves 93.
+    expect(await ledger.reserve(KEY.keyId, 100n)).toBe(true);
+    await ledger.recordSent(callOf(1, SUB(1), 0));
+    const next = { ...callOf(1, SUB(1), 0), callId: SUB(9) };
+    await ledger.recordSent(next, 0n);
+    const kept = { ...keptOf(1, SUB(1), 0, 7n), callId: next.callId };
+    await ledger.recordAccepted(kept, 2);
+    expect(ledger.reservedOf(KEY.keyId)).toBe(93n);
+    ledger.landed({ ...kept, keyId: 'dkgmk_none' });
+    expect([ledger.reservedOf(KEY.keyId), ledger.reservedOf('dkgmk_none')]).toEqual([0n, 0n]);
+    ledger.landed(kept);
+    expect(ledger.reservedOf(KEY.keyId)).toBe(0n);
+  });
 });
 
 describe('the keys the ledger hands out', () => {
