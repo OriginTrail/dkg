@@ -1,8 +1,9 @@
 import { assertSafeIri, compareCodePoint } from '@origintrail-official/dkg-core';
+import { servedShareAuthorPredicate } from '@origintrail-official/dkg-publisher';
 import type { SyncRow } from './snapshot-cache.js';
 
 export function serializeResponderRow(row: SyncRow): string {
-  return `${formatTerm(row.s)} <${assertSafeIri(row.p)}> ${formatTerm(row.o)} <${assertSafeIri(row.g)}> .`;
+  return `${formatTerm(row.s)} <${assertSafeIri(servedShareAuthorPredicate(row.p))}> ${formatTerm(row.o)} <${assertSafeIri(row.g)}> .`;
 }
 
 export function serializeResponderRows(rows: readonly SyncRow[]): string {

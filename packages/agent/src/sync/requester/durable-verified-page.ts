@@ -33,7 +33,7 @@ export async function verifyDurablePage(context: VerificationContext,
 }
 
 export function prepareDurableVerifiedPage(
-  context: Pick<DurableSyncContext, 'admitVerifiedPage'>, contextGraphId: string,
+  context: Pick<DurableSyncContext, 'admitVerifiedPage' | 'ownRows'>, contextGraphId: string,
   processed: Awaited<ReturnType<DurableSyncContext['processDurableBatchInWorker']>>,
   input: PreparedDurableVerificationInput,
 ) {
@@ -45,7 +45,12 @@ export function prepareDurableVerifiedPage(
     throw new Error('Held metadata verification unexpectedly selected unfetched DATA');
   }
   context.admitVerifiedPage?.(partitioned);
-  return partitioned;
+  const { ownRows } = context;
+  return ownRows === undefined ? partitioned : {
+    ...partitioned,
+    remainingData: ownRows(contextGraphId, partitioned.remainingData, input.metaResult.quads),
+    remainingMeta: ownRows(contextGraphId, partitioned.remainingMeta, input.metaResult.quads),
+  };
 }
 
 export async function persistDurableRemainingMetadata(

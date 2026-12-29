@@ -26,9 +26,11 @@ const LINE_MS = 5 * 60_000;
  * holds. `empty` is a peer that has nothing for the graph. `refuses boundary`: its rows did not
  * fit where the slice resumed, so it is asked again from the start. `excluded`: this node does
  * not sync the graph this way. `fails`: the slice throws once its work has started. `never starts`:
- * it throws before that.
+ * it throws before that. `checks on` and `waits`: the store was too slow to say of every asset whether the node holds
+ * it. After `waits` the attempt ends, because a full download found the graph complete a while ago.
  */
-type Outcome = 'short' | 'done' | 'reads' | 'empty' | 'denied' | 'rejected' | 'fails' | 'never starts' | 'missing' | 'refuses boundary' | 'excluded';
+type Outcome = 'short' | 'done' | 'reads' | 'empty' | 'denied' | 'rejected' | 'fails' | 'never starts' | 'missing' | 'refuses boundary' | 'excluded'
+  | 'checks on' | 'waits';
 /**
  * One slice. `stores` is the number of assets it writes that the node lacked, as the store step
  * reports them (durable-recovery-held-copy.test.ts covers that step).
@@ -95,6 +97,7 @@ function node(options: {
         strategy: 'full', continuation: 'full-graph', resumeRejection: { manifestDigest: `sha256:${'a'.repeat(64)}`, offset: 1 },
       });
       case 'missing': return round({}, { strategy: 'exact-missing', batches: [[{ ual: 'did:dkg:test/1/2', assertionVersion: '1' }]] });
+      case 'checks on': case 'waits': return round({}, { strategy: 'exact-missing', batches: [], unchecked: { assets: 3, wait: outcome === 'waits' } });
       case 'done': case 'empty': return round({ complete: true, emptyResponses: outcome === 'empty' ? 1 : 0 }, { strategy: 'legacy' });
       default: return round({}, { strategy: 'full', continuation: 'full-graph' });
     }
@@ -410,6 +413,33 @@ describe('graphs recovering', () => {
     expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: 1 });
   });
 
+  it('does not count a complete graph that a slow store cannot confirm, also when its metadata takes several slices', async () => {
+    const { recover } = node();
+    await recover('g', { stores: 1, outcome: 'done' });
+    takeLine();
+    for (const steps of [['waits'], ['checks on', 'waits'], ['reads', 'waits'], ['reads', 'checks on', 'waits']] satisfies Step[][]) {
+      expect((await recover('g', ...steps)).outcome).toBe('no-progress');
+      expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: 0, assetsStored: 0 });
+    }
+    // An earlier failure counts no longer: a peer served the graph since, and nothing is known to be missing.
+    await recover('g', 'fails');
+    expect(recovering()).toBe(1);
+    await recover('g', 'waits');
+    expect(recovering()).toBe(0);
+  });
+
+  it('counts a graph with missing assets that it stored until a slow store has confirmed it', async () => {
+    const { recover } = node();
+    await recover('g', { stores: 1, outcome: 'done' });
+    takeLine();
+    expect((await recover('g', 'missing', 'waits')).outcome).toBe('no-progress');
+    expect(takeLine()).toMatchObject({ graphsRecovering: 1, graphsReached: 0, assetsStored: 1 });
+    await recover('g', 'waits');
+    expect(recovering()).toBe(1);
+    await recover('g', 'checks on', 'done');
+    expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: 1 });
+  });
+
   it('leaves out a graph this node does not sync this way', async () => {
     const { recover } = node();
     await recover('excluded', 'excluded', 'excluded');
@@ -451,6 +481,7 @@ it.each<{ name: string; steps: Step[]; ended: DurableRecoveryExecutionOutcome | 
   { name: 'found the graph complete', steps: ['done'], ended: 'terminal' },
   { name: 'was answered by a peer without the graph', steps: ['empty'], ended: 'terminal' },
   { name: 'ended short', steps: ['short'], ended: 'no-progress' },
+  { name: 'left a graph as it is that a slow store cannot confirm', steps: ['waits'], ended: 'no-progress' },
   { name: 'was put off', steps: [], slot: false, ended: 'deferred' },
   { name: 'was broken off', steps: ['done'], admit: async () => { throw nodeStops; }, ended: undefined },
 ])('ends an attempt that $name once, with its outcome', async ({ steps, ended, slot = true, admit }) => {
@@ -486,6 +517,7 @@ it.each<{ name: string; steps: Step[]; exact?: ExactRequest; showed: RecoveryObs
   { name: 'a graph that is not synced this way', steps: ['excluded'], showed: ['no-verdict'] },
   { name: 'a peer that is asked again from the start', steps: ['refuses boundary', 'short'], showed: ['no-verdict', 'failed'] },
   { name: 'a peer that has nothing', steps: ['empty'], showed: ['empty'] },
+  { name: 'a store too slow for the whole check, which goes on and then waits', steps: ['checks on', 'waits'], showed: ['no-verdict', 'unconfirmed'] },
 ])('says of every action what it showed: $name', async ({ steps, exact, showed }) => {
   const reported = observations();
   await node({ exact }).recover('g', ...steps);

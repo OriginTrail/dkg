@@ -204,7 +204,8 @@ export class GraphScopedACKPersistence {
       ...(graphPublish.accessPolicy === undefined
         ? {}
         : { accessPolicy: graphPublish.accessPolicy, allowedPeers: graphPublish.allowedPeers }),
-      agentAddress: graphPublish.scope.agentAddress,
+      // Another node's request only names the author.
+      [request.context.kind === 'local' ? 'agentAddress' : 'claimedAgentAddress']: graphPublish.scope.agentAddress,
       subGraphName: graphPublish.subGraphName,
       timestamp: new Date(),
     }, metaGraph);

@@ -2,7 +2,7 @@ import { exactRecoveryActionOutcome } from '../../src/sync/durable-recovery-acti
 import { createRpcTimeoutError } from '@origintrail-official/dkg-chain';
 import { MemorySyncCheckpointStore } from '../../src/sync/checkpoint/state.js';
 import { createUalOnlyExactAssetSelection } from '../../src/sync/exact-assets.js';
-import { DurableRecoveryRunner, type DurableRecoveryRunnerDependencies } from '../../src/sync/durable-recovery-runner.js';
+import { DurableRecoveryRunner, type DurableRecoveryRunnerDependencies, type DurableRecoveryRunOptions } from '../../src/sync/durable-recovery-runner.js';
 import { HeldAssetsConfirmationRun } from '../../src/sync/requester/durable-data-holdings.js';
 import type { GraphOwnedRecoveryContext } from '../../src/sync/requester/graph-owned-recovery.js';
 import { runDurableSyncDetailed, runGraphOwnedDurableSyncDetailed, type DurableSyncContext } from '../../src/sync/requester/durable-sync.js';
@@ -49,11 +49,11 @@ export function createRequesterHarness(serving: RecoveryPeers, options: Requeste
     const context = {
       ...fixture.pagingPorts(checkpointStore, remotePeerId), ...ordinaryOptions,
       contentProofs: fixture.heldStore() ? { assertOwnership: fence.assertCurrent,
-        prove: async request => {
+        prove: async (request, proofOptions) => {
           if (recovery && options.holdings?.enabled !== false && !options.noChain) {
             if (holdingsUnreadable) throw new Error('store queue wait timeout');
           }
-          return fixture.heldStore()!.prove(request);
+          return fixture.heldStore()!.prove(request, proofOptions);
         } } : undefined,
     } satisfies DurableSyncContext;
     if (!recovery) return runDurableSyncDetailed(context);
@@ -111,7 +111,7 @@ export function createRequesterHarness(serving: RecoveryPeers, options: Requeste
     const runner = new DurableRecoveryRunner();
     return {
       checkpointStore,
-      recover: () => runner.run({ contextGraphId: CG, dependencies }),
+      recover: (options?: DurableRecoveryRunOptions) => runner.run({ contextGraphId: CG, options, dependencies }),
     };
   };
   const failHoldingsReads = (fail: boolean) => { holdingsUnreadable = fail; };

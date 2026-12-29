@@ -1,4 +1,5 @@
 import { prepareGraphScopedChainViewRead, validateGraphScopedChainEvidence, type GraphScopedChainEvidence, type VerifyContextGraphBinding } from './graph-scoped-chain-views.js';
+import type { ExchangeChainViews } from './exchange-chain-views.js';
 import { packKnowledgeAssetIdFromIdentity } from '../../ka-identity.js';
 import { executeGraphScopedPublication, type GraphScopedPublicationResult, type HeldCopyPolicy } from './graph-scoped-publication.js';
 import {
@@ -163,7 +164,7 @@ export async function authenticateVerifiedGraphScopedAsset(
   asset: VerifiedGraphScopedAsset,
   verifyContextGraphBinding?: VerifyContextGraphBinding,
   receivedAt = new Date(),
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; sharedViews?: ExchangeChainViews } = {},
 ): Promise<AuthenticatedGraphScopedAsset> {
   const receivedAtMs = receivedAt.getTime();
   if (!Number.isFinite(receivedAtMs)) {
@@ -196,8 +197,15 @@ export async function authenticateVerifiedGraphScopedAsset(
   // that leaves it unawaited, so its rejection is observed here.
   const provenance = resolveProvenance(chain, asset, options.signal);
   provenance.catch(() => undefined);
-  const { latestRoot, rootCount, boundContextGraphId } = await views.read();
-  const evidence = await validateGraphScopedChainEvidence(asset, { latestRoot, rootCount, boundContextGraphId }, verifyContextGraphBinding, options.signal);
+  const compare = async (read: Awaited<ReturnType<typeof views.read>>) => ({
+    boundContextGraphId: read.boundContextGraphId,
+    evidence: await validateGraphScopedChainEvidence(asset, read, verifyContextGraphBinding, options.signal),
+  });
+  // A shared answer only accepts. One that does not match may be older than the asset, so the asset's own views decide.
+  const shared = options.sharedViews && await options.sharedViews.viewsFor(kaId, options.signal);
+  let compared = shared && await compare(shared);
+  if (compared?.evidence.kind !== 'match') compared = await compare(await views.read());
+  const { boundContextGraphId, evidence } = compared;
   if (evidence.kind === 'mismatch') throw Object.assign(new Error(evidence.message), { code: evidence.code });
   const claimed = await provenance;
 

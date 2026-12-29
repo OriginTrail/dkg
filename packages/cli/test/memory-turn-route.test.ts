@@ -88,6 +88,7 @@ describe('/api/memory/turn route', () => {
         return contextGraphId === 'cg';
       },
       assertion: { create, write },
+      store: { insert: vi.fn(async () => undefined) },
     };
     const { ctx, res } = buildTurnCtx({
       contextGraphId: 'cg',
@@ -119,6 +120,11 @@ describe('/api/memory/turn route', () => {
       ]),
       { subGraphName: 'team-memory', agentAddress: requestAgentAddress },
     );
+    // Whose file it is.
+    expect(agent.store.insert).toHaveBeenCalledExactlyOnceWith([{
+      subject: `did:dkg:context-graph:cg/team-memory/assertion/${requestAgentAddress}/${body.assertionName}`,
+      predicate: 'http://dkg.io/ontology/mdIntermediateHash', object: '"abc123"', graph: 'did:dkg:context-graph:cg/_meta',
+    }]);
   });
 
   it.each([

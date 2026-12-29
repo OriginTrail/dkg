@@ -37,7 +37,9 @@ export type RecoveryActionDecision =
   /** `unchanged`: the same peer is asked again, from its own state. */
   | { readonly next: 'continue'; readonly accounting: 'success' | 'partial-progress' | 'failure' | 'unchanged' }
   | { readonly next: 'next-peer'; readonly accounting: 'failure' }
-  | { readonly next: 'deferred'; readonly accounting: 'unchanged' };
+  | { readonly next: 'deferred'; readonly accounting: 'unchanged' }
+  /** The store is too slow to check the whole graph, and a full download found it complete a while ago: the round ends. */
+  | { readonly next: 'wait'; readonly accounting: 'unchanged' };
 
 /** An ended action: what the round does next, and how far local admission let its request go. */
 export type EndedRecoveryAction = RecoveryActionDecision & { readonly admission: DurableSyncAdmissionOutcome };
@@ -49,12 +51,15 @@ export type RecoveryActionOutcome = EndedRecoveryAction & { readonly diagnostics
  * - `answered` or `failed`: whether the peer that was asked served the graph. More is to come.
  * - `complete`: this node holds everything that the peer lists for the graph.
  * - `empty`: the peer lists nothing for the graph.
+ * - `unconfirmed`: nothing that the peer lists is known to be missing here. The store is too slow to check all of it, and a
+ *   full download found the graph complete a while ago. The attempt ends with this.
  */
-export type RecoveryObservation = 'no-verdict' | 'answered' | 'failed' | 'complete' | 'empty';
+export type RecoveryObservation = 'no-verdict' | 'answered' | 'failed' | 'complete' | 'empty' | 'unconfirmed';
 
 /** The one place that says it. The owner loop asks once per action, when it has ended. */
 export function observationOf(action: EndedRecoveryAction): RecoveryObservation {
   if (action.next === 'terminal') return action.boundary;
+  if (action.next === 'wait') return 'unconfirmed';
   if (action.admission !== 'work-started' || action.accounting === 'unchanged') return 'no-verdict';
   return action.accounting === 'failure' ? 'failed' : 'answered';
 }

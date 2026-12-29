@@ -750,6 +750,8 @@ export type ContextGraphSubInput = Omit<ContextGraphSub, 'syncMode'> & {
  */
 export interface ContextGraphDiscoveryMetadata {
   name?: string;
+  /** The address that registered the name on chain, when chain discovery found it. Never stored in the row. */
+  creator?: string;
   onChainId?: string;
   onChainHash?: string;
   participantAgents?: string[];

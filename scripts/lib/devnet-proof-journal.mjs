@@ -18,7 +18,7 @@
 //     their period: what the core's own counter must have grown by at least.
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { startedDirectly } from './started-directly.mjs';
 
 const READ_ATTEMPTS = 3;
 const STEPS = ['challenge', 'extracted', 'built', 'submitted'];
@@ -115,7 +115,7 @@ async function check(devnetDir, { afterBlock, lines }, wantedKa, everyCore) {
   return { done, answer: { ...verdict, proofs, submitted, last } };
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (startedDirectly(import.meta.url)) {
   const [command, devnetDir, ...rest] = process.argv.slice(2);
   try {
     if (command === 'baseline' && rest.length > 0) {

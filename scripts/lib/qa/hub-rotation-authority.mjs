@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { setTimeout as wait } from 'node:timers/promises';
+import { startedDirectly } from '../started-directly.mjs';
 import { readListing } from './context-graph-listing.mjs';
 import { parseObservation } from './query-observation.mjs';
 
@@ -170,6 +170,6 @@ async function main() {
         + ` (a node last asked for another try ${Math.round(lastAskedAgainAt / 1000)} s after the first question)`);
   }
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (startedDirectly(import.meta.url)) {
   main().catch(error => { console.error(error.message); process.exitCode = 1; });
 }

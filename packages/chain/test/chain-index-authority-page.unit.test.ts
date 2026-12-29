@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { ethers } from 'ethers';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { ChainEventDecoderRegistry } from '../src/chain-index/chain-event-decoders.js';
 import { createChainIndexAuthorityPageSource } from
@@ -18,19 +18,8 @@ const OTHER_STORAGE = `0x${'ef'.repeat(20)}`.toLowerCase();
 const hash = (seed: number): string => `0x${seed.toString(16).padStart(2, '0').repeat(32)}`;
 const storageInterface = new ethers.Interface(loadAbi('ContextGraphStorage'));
 
-function creationRow(blockNumber: number, contextGraphId: bigint) {
-  const fragment = storageInterface.getEvent('ContextGraphCreated')!;
-  const encoded = storageInterface.encodeEventLog(fragment, [
-    contextGraphId,
-    `0x${'11'.repeat(20)}`,
-    `0x${'22'.repeat(32)}`,
-    [`0x${'11'.repeat(20)}`],
-    `0x${'33'.repeat(32)}`,
-    1,
-    0,
-    `0x${'44'.repeat(20)}`,
-    7n,
-  ]);
+function storageRow(blockNumber: number, name: string, args: readonly unknown[]) {
+  const encoded = storageInterface.encodeEventLog(storageInterface.getEvent(name)!, args);
   return {
     blockNumber,
     blockHash: hash(blockNumber),
@@ -41,6 +30,20 @@ function creationRow(blockNumber: number, contextGraphId: bigint) {
     data: encoded.data,
     settled: true,
   };
+}
+
+function creationRow(blockNumber: number, contextGraphId: bigint) {
+  return storageRow(blockNumber, 'ContextGraphCreated', [
+    contextGraphId,
+    `0x${'11'.repeat(20)}`,
+    `0x${'22'.repeat(32)}`,
+    [`0x${'11'.repeat(20)}`],
+    `0x${'33'.repeat(32)}`,
+    1,
+    0,
+    `0x${'44'.repeat(20)}`,
+    7n,
+  ]);
 }
 
 function seeded(coverage: { from: number; through: number }): MemoryChainEventLogStore {
@@ -71,12 +74,16 @@ function seeded(coverage: { from: number; through: number }): MemoryChainEventLo
   return store;
 }
 
-function source(store: MemoryChainEventLogStore, contractAddress = STORAGE) {
+function source(
+  store: MemoryChainEventLogStore,
+  contractAddress = STORAGE,
+  registry = new ChainEventDecoderRegistry()
+    .registerContextGraphAuthority(STORAGE, storageInterface),
+) {
   return createChainIndexAuthorityPageSource({
     scope: SCOPE,
     store,
-    registry: new ChainEventDecoderRegistry()
-      .registerContextGraphAuthority(STORAGE, storageInterface),
+    registry,
     contractAddress,
     readBlockHash: async () => null,
   });
@@ -119,6 +126,72 @@ describe('chain index authority page source', () => {
       100,
       new AbortController().signal,
     )).resolves.toEqual([]);
+  });
+
+  it('point-reads by the decoder\'s own topics, so no registration of the graph is read', async () => {
+    const store = seeded({ from: 10, through: 100 });
+    store.seed(SCOPE, (await store.load(SCOPE))!, [
+      creationRow(20, 7n),
+      storageRow(21, 'KnowledgeAssetRegisteredToContextGraph', [7n, 1n]),
+      storageRow(22, 'KnowledgeAssetRegisteredToContextGraph', [7n, 2n]),
+      storageRow(23, 'ContextGraphDeactivated', [7n]),
+      storageRow(24, 'ContextGraphDeactivated', [8n]),
+    ]);
+    const unfiltered = await store.readEvents(SCOPE, {
+      fromBlockNumber: 10,
+      throughBlockNumber: 100,
+      addresses: [STORAGE],
+      topic1: [`0x${'07'.padStart(64, '0')}`],
+    });
+    expect(unfiltered).toHaveLength(4);
+    const readEvents = vi.spyOn(store, 'readEvents');
+    // Both families on the one contract, as the runtime registers them.
+    const registry = new ChainEventDecoderRegistry()
+      .registerContextGraphAuthority(STORAGE, storageInterface)
+      .registerContextGraphKnowledgeAssets(STORAGE, storageInterface);
+
+    const events = await source(store, STORAGE, registry)
+      .readContextGraphEvents(7n, 10, 100, new AbortController().signal);
+
+    // One address, its topic0s and one topic1: the shape the SQLite store pins
+    // its topic index for. Without topic0 it walks the whole block range.
+    expect(readEvents.mock.calls).toEqual([[SCOPE, {
+      fromBlockNumber: 10,
+      throughBlockNumber: 100,
+      addresses: [STORAGE],
+      topic0: registry.topic0For('context-graph-authority', STORAGE),
+      topic1: [`0x${'07'.padStart(64, '0')}`],
+    }]]);
+    await expect(readEvents.mock.results[0]!.value).resolves.toHaveLength(2);
+    expect(events.map((event) => event.name))
+      .toEqual(['ContextGraphCreated', 'ContextGraphDeactivated']);
+    // Exactly what the decoder claims from the graph's unfiltered rows.
+    expect(events).toEqual(registry.decodeContextGraphAuthority(unfiltered));
+  });
+
+  it('point-reads nothing when no authority topic is registered at the address', async () => {
+    const store = seeded({ from: 10, through: 100 });
+    const readEvents = vi.spyOn(store, 'readEvents');
+
+    // `topic0: []` would reach the store as "no topic0 filter at all".
+    await expect(source(store, STORAGE, new ChainEventDecoderRegistry())
+      .readContextGraphEvents(7n, 10, 100, new AbortController().signal)).resolves.toEqual([]);
+    expect(readEvents).not.toHaveBeenCalled();
+  });
+
+  it('point-read reports a cancellation during the cursor load, not an empty answer', async () => {
+    const store = seeded({ from: 10, through: 100 });
+    const state = await store.load(SCOPE);
+    const controller = new AbortController();
+    vi.spyOn(store, 'load').mockImplementation(async () => {
+      controller.abort(new Error('cancelled'));
+      return state;
+    });
+    const readEvents = vi.spyOn(store, 'readEvents');
+
+    await expect(source(store, STORAGE, new ChainEventDecoderRegistry())
+      .readContextGraphEvents(7n, 10, 100, controller.signal)).rejects.toThrow('cancelled');
+    expect(readEvents).not.toHaveBeenCalled();
   });
 
   it('point-read refuses incomplete coverage rather than caching an empty row', async () => {

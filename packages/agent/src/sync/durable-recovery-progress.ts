@@ -88,6 +88,13 @@ export class DurableRecoveryProgress implements RecoveryAttemptObserver {
           this.boundaryReached(contextGraphId, graph);
           return;
         }
+        if (observation === 'unconfirmed') {
+          // Nothing is known to be missing, so neither this end nor an earlier failure counts. Only assets
+          // stored since the boundary do: whether the graph is complete with them was not confirmed yet.
+          graph.recovering &&= graph.stored;
+          lastPeer = undefined;
+          return;
+        }
         if (observation !== 'no-verdict') lastPeer = observation === 'failed' ? 'failed' : 'answered';
         // Something stored before the attempt counts from its first answer. Without any, this may be the check of a complete graph.
         if (lastPeer !== undefined && graph.stored) this.markRecovering(contextGraphId, graph);

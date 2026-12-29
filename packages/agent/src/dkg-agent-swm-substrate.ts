@@ -104,7 +104,7 @@ import {
   canonicalPublishPayload,
   resolveLiftWorkspaceSlice,
   validateLiftPublishPayload,
-  subtractFinalizedExactQuads,
+  subtractFinalizedExactQuads, contractAuthorSealOracle,
   TripleStoreAsyncLiftPublisher,
   TripleStoreAsyncPromoteQueue,
   FileWorkspacePublicSnapshotStore,
@@ -403,7 +403,7 @@ import { rfc64ExecutionPlanAllowsLegacySyncV1 } from
 import { projectRfc64CatalogTransportStateV1 } from
   './rfc64/catalog-rollout-authority-v1.js';
 import { rfc64CatalogAuthorityRetainedDuringRefreshV1 } from './dkg-agent-rfc64-catalog.js';
-
+import { namesForeignStorage } from './context-graph-names.js';
 import type { ContextGraphSubscribeOptions, ContextGraphUnsubscribeOptions } from './context-graph-subscription-writer.js';
 export type { ContextGraphSubscribeOptions } from './context-graph-subscription-writer.js';
 
@@ -581,8 +581,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     const finalizationTopic = contextGraphFinalizationTopic(contextGraphId);
     this.gossip.subscribe(finalizationTopic);
     this.gossip.onMessage(finalizationTopic, async (_topic, data, from) => {
-      const fh = this.getOrCreateFinalizationHandler();
-      await fh.handleFinalizationMessage(data, contextGraphId, from);
+      await this.getOrCreateFinalizationHandler().handleFinalizationMessage(data, contextGraphId, from);
     });
 
     return subscription;
@@ -1247,18 +1246,18 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         this.subscribedContextGraphs,
         {
           contextGraphExists: (id) => this.contextGraphExists(id),
-          // Gossip validation compares `approvedBy`/`revokedBy` against the
-          // contextGraph owner. Those triples are emitted with `dkg:creator` (peer
-          // DID) so peers validate against the same creator-scoped DID.
-          // `dkg:curator` (wallet DID) is for local authorization only.
+          // Gossip validation compares `approvedBy`/`revokedBy` against the contextGraph owner.
+          // Those triples are emitted with `dkg:creator` (peer DID) so peers validate against the
+          // same creator-scoped DID. `dkg:curator` (wallet DID) is for local authorization only.
           getContextGraphOwner: (id) => this.getContextGraphCreator(id),
+          isKnownRegistered: (id) => this.isKnownRegisteredContextGraph(id),
           setContextGraphSubscription: (id, next, options) => this.setContextGraphSubscription(id, next, options),
           recordDiscoveredContextGraph: (id, next) => { this.recordDiscoveredContextGraph(id, next); },
           hasConfirmedMetaState: (id) => this.hasConfirmedMetaState(id),
           getCgMeta: (id) => this.getCgMeta(id),
           getContextGraphOnChainId: (id) => this.getContextGraphOnChainId(id),
           classifyOnChainSlot: (onChainId) => this.classifyOntologyBindingSlot(onChainId),
-          persistContextGraphSubscription: (id) => this.persistContextGraphSubscriptionState(id),
+          persistContextGraphSubscription: (id) => this.persistContextGraphSubscriptionState(id), namesForeignStorage: (id, subGraphName) => namesForeignStorage(this, id, subGraphName),
         },
         { requireContextGraphSubscriptionSetter: true, writeLocks: this.writeLocks },
       );
@@ -1274,7 +1273,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         localAgentAddresses: () => [...this.localAgents.keys()],
         // GH#3294 — the graph's curator publishes its members' shared assets,
         // so it keeps the author seals their shares carry; other nodes do not.
-        keepsAuthorSeals: (cgId: string) => this.isCuratorOf(cgId),
+        keepsAuthorSeals: (cgId: string) => this.isCuratorOf(cgId), contractAuthorSeal: contractAuthorSealOracle(this.chain),
         contextGraphMetaOracle: async (cgId: string) => {
           // The approved-private proof authorizes this receiver only. Another
           // member can be revoked after the metadata snapshot but before that
@@ -1325,7 +1324,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         // A private graph's root scope keeps the legacy member lane while its
         // RFC-64 authority is not active (#2858). A member's root write that only
         // an unfinished authority refresh keeps out is declined for now (`null`).
-        legacyApplyAllowedOracle: async (cgId: string, subGraphName: string | null) => (
+        legacyApplyAllowedOracle: async (cgId: string, subGraphName: string | null) => !await namesForeignStorage(this, cgId, subGraphName) && (
           this.rfc64LegacySwmApplyAllowedForScope(cgId, subGraphName)
           || (subGraphName === null && await resolvePrivateRootLegacyApply(
             () => this.resolvePrivateRootSwmLegacyLaneV1(cgId, {}, true),
@@ -1368,7 +1367,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
           localPeerId: () => this.peerId,
           localNodeIdentityId: () => this.identityId.toString(),
         },
-        publicSnapshotStore: this.publicSnapshotStore,
+        publicSnapshotStore: this.publicSnapshotStore, isPublishOpen: (cgId, kaUal) => this.isAnyPublishOpen(cgId, kaUal),
       });
     }
     return this.sharedMemoryHandler;
@@ -2067,7 +2066,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     return this.swmAckQuorum.stats();
   }
 
-  private updateHandler?: UpdateHandler;
+  /** @internal */ updateHandler?: UpdateHandler;
 
   getOrCreateUpdateHandler(this: DKGAgent): UpdateHandler {
     if (!this.updateHandler) {
@@ -2093,7 +2092,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
           // Defensive: resolve a missing pre-cd68fa689 wire CG id locally.
           resolveContextGraphOnChainId: (cgName: string) =>
             this.getContextGraphOnChainId(cgName),
-          workspaceWriteLocks: this.writeLocks,
+          workspaceWriteLocks: this.writeLocks, namesForeignStorage: (id, subGraphName) => namesForeignStorage(this, id, subGraphName),
           retireConfirmedGraphScopedSwmTwinIfOrphaned: (() => {
             const retireOrphaned = createRetireConfirmedGraphScopedSwmTwinIfOrphaned({
               store: this.store,
@@ -2146,6 +2145,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
               );
             }
           },
+          onVersionConfirmed: version => this.onVersionConfirmed(version),
           runtime: this.finalizationRuntime,
         },
       );

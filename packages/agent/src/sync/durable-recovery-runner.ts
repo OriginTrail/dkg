@@ -35,6 +35,7 @@ import { deleteSyncPageCheckpoint } from './requester/page-fetch.js';
 import type { DurableMetaContinuation } from './requester/durable-sync.js';
 import { DurableGraphResumePolicy } from './durable-recovery-boundary-seed.js';
 import { DurableRecoveryFetchPolicy, type DurableRecoveryAction } from './durable-recovery-fetch-policy.js';
+import { DurableDownloadWait } from './durable-download-wait.js';
 import { DurableRecoveryTurns, type DurableRecoveryRetry, type DurableRecoveryTurnsClock } from './durable-recovery-turns.js';
 
 /**
@@ -64,6 +65,12 @@ export interface DurableRecoveryRunOptions {
   readonly candidatePeerIds?: readonly string[];
   readonly restrictToCandidatePeerIds?: boolean;
   readonly candidatesAreSyncCapable?: boolean;
+  /**
+   * An operator or a catch-up job waits for the answer. When the check of what this node holds
+   * does not end soon, the graph is downloaded, instead of checking on for long or answering
+   * that the graph is left as it is. This also holds for a recovery that runs already.
+   */
+  readonly callerWaits?: boolean;
 }
 
 export interface DurableRecoveryRunnerDependencies {
@@ -187,6 +194,11 @@ export class DurableRecoveryRunner {
 
   private readonly resumePolicies = new Map<string, DurableGraphResumePolicy>();
 
+  private readonly downloadWait = new DurableDownloadWait();
+
+  /** Graphs whose running recovery has a caller that waits for its end. */
+  private readonly awaited = new Set<string>();
+
   private metaScopeSequence = 0;
 
   /** @internal The scheduler, which the runner alone drives. Readable for the tests that watch the graphs in line. */
@@ -247,6 +259,7 @@ export class DurableRecoveryRunner {
         return deferredExecution(input.options);
       });
     }
+    if (input.options?.callerWaits) this.awaited.add(contextGraphId);
     return this.coordinator.join({
       contextGraphId,
       runOwner: async (owner) => {
@@ -258,7 +271,7 @@ export class DurableRecoveryRunner {
           return execution;
         } finally { attempt?.attemptEnded(execution?.outcome); }
       },
-      onOwnerSettled: () => this.turns.roundEnded(contextGraphId),
+      onOwnerSettled: () => { this.awaited.delete(contextGraphId); this.turns.roundEnded(contextGraphId); },
     });
   }
 
@@ -447,6 +460,7 @@ export class DurableRecoveryRunner {
 
     type RoundStep =
       | { readonly kind: 'missing-assets'; readonly batches: readonly (readonly MissingDurableAsset[])[] }
+      | { readonly kind: 'unchecked-assets'; readonly assets: number; readonly wait: boolean }
       | { readonly kind: DurableRecoveryContinuationOutcome };
     // No free local sync slot: the slice never started, so it says nothing about the peer.
     const deferred: RecoveryActionDecision = { next: 'deferred', accounting: 'unchanged' };
@@ -492,7 +506,8 @@ export class DurableRecoveryRunner {
         }
         const recovery: GraphOwnedRecoveryInput = {
           meta: metaContinuation,
-          holdings: fetchPolicy.holdings(deps.executeExactSlice !== undefined),
+          holdings: { ...fetchPolicy.holdings(deps.executeExactSlice !== undefined, this.downloadWait.confirmedGeneration(contextGraphId)),
+            callerWaits: this.awaited.has(contextGraphId) },
           boundary: seed?.kind === 'candidate' ? seed.boundary : undefined,
           confirmation,
         };
@@ -527,7 +542,10 @@ export class DurableRecoveryRunner {
       );
       // One step per slice, acted on in one place. A round that found this node holding the rest
       // of the generation and left the missing assets to the owner comes before the slice classes.
-      const step: RoundStep = round.decision.strategy === 'exact-missing' && deps.executeExactSlice
+      fetchPolicy.recordDecision(round.decision);
+      const step: RoundStep = round.decision.strategy === 'exact-missing' && round.decision.unchecked && round.decision.batches.length === 0
+        ? { kind: 'unchecked-assets', ...round.decision.unchecked }
+        : round.decision.strategy === 'exact-missing' && deps.executeExactSlice
         ? { kind: 'missing-assets', batches: round.decision.batches }
         : { kind: classifyDurableRecoverySlice({
           terminalPersisted: result.complete === true
@@ -540,7 +558,7 @@ export class DurableRecoveryRunner {
           rejectedKcs: result.rejectedKcs ?? 0,
           dataRejectedMissingMeta: result.dataRejectedMissingMeta ?? 0,
         }) };
-      if (step.kind !== 'terminal' && step.kind !== 'missing-assets' && result.complete === true) {
+      if (step.kind !== 'terminal' && step.kind !== 'missing-assets' && step.kind !== 'unchecked-assets' && result.complete === true) {
         deps.logWarn(
           `Durable recovery for "${contextGraphId}" refused an unpersisted terminal result from ${action.peerId.slice(-8)}`,
         );
@@ -556,7 +574,18 @@ export class DurableRecoveryRunner {
           // The next round confirms the generation is held, or pulls what is still missing.
           return { ...ended, next: 'continue', accounting: 'success' };
         }
+        case 'unchecked-assets': {
+          // A caller that came while this slice ran gets the full download with the next one.
+          const wait = step.wait && !this.awaited.has(contextGraphId);
+          // No peer is responsible for a slow store, and another peer would not make it faster.
+          deps.logInfo(`Durable recovery for "${contextGraphId}" knows of no missing asset and has ${step.assets} left to check; ${
+            wait ? 'a full download just found the graph stored, so the next recovery checks again' : 'checking on'}`);
+          if (!wait) attemptedWithoutProgress.clear();
+          return { ...ended, next: wait ? 'wait' : 'continue', accounting: 'unchanged' };
+        }
         case 'terminal':
+          this.downloadWait.recordCompleted(contextGraphId, { undecided: fetchPolicy.fetchedUndecided && round.decision.strategy !== 'held',
+            insertedDataTriples: progressTotals.insertedDataTriples + (result.insertedDataTriples ?? 0), generation: owner.manifestDigest });
           deps.logInfo(
             `Durable recovery for "${contextGraphId}" reached its terminal verified boundary after ${slices} slice(s) via ${action.peerId.slice(-8)}`,
           );
@@ -621,6 +650,7 @@ export class DurableRecoveryRunner {
       accumulateProgress(progressTotals, lastDiagnostics);
       recordPeerSlice(action.peerId, lastDiagnostics);
       if (outcome.next === 'terminal') return finish('terminal');
+      if (outcome.next === 'wait') return finish({ stop: 'local', refusal: true });
       if (outcome.next === 'continue') {
         await owner.scheduleContinuation();
         // While graphs wait for a slot, take the next slice after them. A retained META prefix

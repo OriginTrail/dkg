@@ -33,7 +33,6 @@ import type { RecentSharedMemoryPullRuntime } from './recent-shared-memory-pull-
  * unchanged. The constructor is `protected` (was `private`) so subclasses can
  * be declared; external construction still goes through `DKGAgent.create`.
  */
-import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { PeerSyncSession } from './sync/peer-sync-session.js';
 import { controlPlaneRefusalSummary } from './sync/control-plane-refusals.js';
@@ -45,9 +44,8 @@ import {
   openRfc64PersistenceV1,
   type Rfc64PersistenceV1,
 } from './rfc64/persistence-v1.js';
-import {
-  openSqliteFinalizationRecoveryStore,
-} from './finalization-recovery-sqlite-store.js';
+import { openSqliteFinalizationRecoveryStore } from './finalization-recovery-sqlite-store.js';
+import { keepsContextGraphId } from './context-graph-names.js';
 import type { FinalizationRecoveryHealth } from './finalization-recovery-store.js';
 import { FinalizationRuntime } from './finalization-runtime.js';
 import type { Rfc64PublicCatalogServiceV1 } from './rfc64/public-catalog-service-v1.js';
@@ -337,7 +335,7 @@ import { reconcileWarmCoreConnections, type WarmCoreAgent } from './p2p/warm-cor
 import { deleteSyncPageCheckpoint, fetchSyncPages, type SyncPageResult } from './sync/requester/page-fetch.js';
 import { insertWithOversizeGuard } from './sync/oversize-filter.js';
 import { storeAgentProfileQuads } from './agent-profile-updates.js';
-import { admitPeerMetadata, askCuratorsForMembers, settlePeerMetadata, type PeerMetadataHost } from './private-graph-member-proof.js';
+import { admitPeerPage, askCuratorsForMembers, settlePeerMetadata, type PeerMetadataHost } from './private-graph-member-proof.js';
 import { withoutOwnAssetRecords } from './sync/own-asset-records.js';
 import { compactSyncedPrivateRosterGenerations } from './private-roster-version.js';
 import { OversizeTombstoneLog } from './sync/oversize-tombstones.js';
@@ -568,11 +566,12 @@ export class DKGAgentBase {
       retireFinalizedSwmTwinCandidate: (candidate, ctx) => agent.retireFinalizedSwmTwinCandidate(candidate, ctx),
       retireLegacySwmAfterVerifiedVmTwin: params => agent.retireLegacySwmAfterVerifiedVmTwin(params),
       hasLegacySwmMarker: (contextGraphId, kaUal) => hasRfc64LegacySwmBoundaryMarkerV1(agent, contextGraphId, kaUal),
+      onVersionConfirmed: version => agent.onVersionConfirmed(version),
     };
     const reconcile: DurableRecoveryHost['reconcile'] = (asset, ctx) => reconcileAfterMaterialization(cleanup, asset, ctx);
     const heldStore = createDurableHeldStore(agent.store, agent.heldStoreContentFence, (commitment, ctx) => reconcileAfterHeldAsset(cleanup, commitment, ctx), () => agent.chain.chainId === 'none' ? 'integrity-only' : 'confirmed');
     const materialization = new RecoveryMaterializationOwner({
-      chain: () => agent.chain, store: () => agent.store,
+      chain: () => agent.chain, store: () => agent.store, keepsContextGraphId: id => keepsContextGraphId(agent, id),
       isClosed: () => agent.graphScopedStoreClosed,
       subscription: id => agent.subscribedContextGraphs.get(id),
       bindingGeneration: id => agent.contextGraphBindingState.capture(id),
@@ -640,7 +639,7 @@ export class DKGAgentBase {
       },
       storeInsert: ({ quads, signal, fromPeerId }) => agent.insertSyncedQuadsAndInvalidateListCache(quads,
         { priority: 'background', source: 'agent.durableSync.storeInsert', signal, fromPeerId }),
-      heldStore,
+      heldStore, keepsContextGraphId: id => keepsContextGraphId(agent, id),
       materialization: scope => materialization.forOperation(scope),
       checkpoints: {
         deleteCheckpoint: key => deleteSyncPageCheckpoint(agent.syncCheckpoints, key),
@@ -1592,8 +1591,8 @@ export class DKGAgentBase {
   /** Sync-ingest store insert (durable sync + registry meta pulls). Guarded by the oversize filter (OT-RFC-56): quads with
    * a literal over the protocol size limit are dropped + tombstoned BEFORE the insert, so the sync cursor can pass them. */
   protected async insertSyncedQuadsAndInvalidateListCache(quads: Quad[], { fromPeerId, ...options }: QueryOptions & { fromPeerId?: string } = {}): Promise<void> {
-    const admitted = await admitPeerMetadata(this as unknown as PeerMetadataHost, quads, fromPeerId);
-    const { quads: kept, publishedElsewhere } = await withoutOwnAssetRecords(this.store, await admitRootScopedMetadata(this.store, admitted.quads, options), () => [...this.localAgents.keys(), this.defaultAgentAddress, this.node.peerId], options);
+    const admitted = await admitPeerPage(this as unknown as PeerMetadataHost, quads, fromPeerId);
+    const { quads: kept, publishedElsewhere } = await withoutOwnAssetRecords(this.store, await admitRootScopedMetadata(this.store, admitted.quads, options), () => this.ownAuthors(), options);
     const inserted = await storeAgentProfileQuads(this.store, kept, (writes) => insertWithOversizeGuard(
       (kept) => this.store.insert(kept, options),
       writes, { recordDrops: (drops, seam) => this.oversizeTombstoneLog.record(drops, seam) }, 'durable-sync',
@@ -1602,10 +1601,10 @@ export class DKGAgentBase {
       try { await compactSyncedPrivateRosterGenerations(this.store, inserted, options); await settlePeerMetadata(this.store, admitted); }
       finally { this.invalidateListContextGraphsCache(); }
     }
-    for (const asset of publishedElsewhere) await (this as unknown as DKGAgent).finishConfirmedPublish(asset.contextGraphId, asset.name, asset)
-      .catch((error: unknown) => this.log.warn(createOperationContext('sync'), `"${asset.name}" is not marked as published yet: ${error instanceof Error ? error.message : String(error)}`));
+    if (publishedElsewhere.length > 0) await (this as unknown as DKGAgent).recordPublishesElsewhere(publishedElsewhere);
     askCuratorsForMembers(this as unknown as PeerMetadataHost, admitted.askCurator);
   }
+  protected ownAuthors(): (string | undefined)[] { return [...this.localAgents.keys(), this.defaultAgentAddress, this.node.peerId]; }
   protected get gossipRegistered() { return this.gossipSession.gossipRegistered; }
   protected get sharedMemoryGossipRegistered() { return this.gossipSession.sharedMemoryGossipRegistered; }
 

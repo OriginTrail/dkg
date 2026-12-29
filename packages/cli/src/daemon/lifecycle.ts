@@ -236,6 +236,7 @@ import { daemonReadGraphRequests } from './routes/read-graphs.js';
 import { observeShareConnections } from './share-connection-timing.js';
 import { beginAsyncAdmissionTrace } from './async-admission-trace.js';
 import { authenticateHttpRequest, loadTokens } from '../auth.js';
+import { admitRoute } from './route-access.js';
 import { isKnownAgentKeySigner, normalizeOperatorAgentAddresses } from '../agent-http-auth.js';
 import { answerRequestOriginRules } from './request-origin-guard.js';
 import { SqliteAgentHttpNonceStore } from '../agent-http-nonce-store.js';
@@ -3449,11 +3450,10 @@ async function runDaemonInnerWithStartupOwnership(
         },
         corsOrigin: resolveCorsOrigin(req, corsAllowed),
       });
-      if (!authentication.allowed) return;
+      if (!authentication.allowed || !admitRoute(authentication, req.method, reqUrl.pathname, res)) return;
 
-      // Auth runs first and the route also requires a loopback peer. Snapshot
-      // capture is pure in-memory accounting: it never drains counters or
-      // initiates chain reconciliation/RPC.
+      // Auth runs first and the route also requires a loopback peer. Snapshot capture is pure
+      // in-memory accounting: it never drains counters or initiates chain reconciliation/RPC.
       if (handleRpcUsageSnapshotRequest({
         req,
         res,

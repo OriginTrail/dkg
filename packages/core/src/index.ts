@@ -4,6 +4,7 @@ export { workerThreadEnv } from './worker-thread-env.js';
 export * from './constants.js';
 export * from './storage-ack-protocols.js';
 export * from './context-graph-storage-uri.js';
+export * from './context-graph-name-owner.js';
 export * from './context-graph-snapshot-uri.js';
 export * from './context-graph-on-chain-binding.js';
 export * from './context-graph-metadata-placement.js';
@@ -27,11 +28,13 @@ export * from './sparql-operation.js';
 export * from './code-point-order.js';
 export { BoundedLruCache } from './bounded-lru-cache.js';
 export * from './coalescing-recurring-task.js';
+export * from './look-again.js';
 export { applyMixins } from './apply-mixins.js';
 export * from './query-result.js';
 export * from './publisher-extension.js';
 export * from './imported-artifact-bytes.js';
 export * from './imported-artifact-metadata.js';
+export * from './imported-file-records.js';
 export * from './sync-control-object.js';
 export * from './sync-checkpoint-state.js';
 export * from './cg-policy-objects.js';
@@ -411,6 +414,7 @@ export {
   assertSafeRdfTerm,
   UnsafeSparqlValueError,
 } from './sparql-safe.js';
+export { memorySearchWords, memoryRowRanker, compareMemoryRanks, unseenMemoryWords, addUnseenMemoryRows, MEMORY_SEARCH_CANDIDATES, MEMORY_SEARCH_SECOND_ROWS, type MemoryRowRank } from './memory-search-words.js';
 export {
   formatIriPrefix,
   formatSparqlTerm,

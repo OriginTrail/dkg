@@ -82,6 +82,7 @@ describe('public snapshot job ownership', () => {
     let finishPass = () => {}, openReads = () => {};
     const reads = new Promise<void>(resolve => { openReads = resolve; });
     a.vmReconcileRuntimeReady = true;
+    a.vmReconcileRotationPolicy = { newAssets: {} };
     a.ensureVmReconcileScheduling = SwmHostModeMethods.prototype.ensureVmReconcileScheduling;
     a.executeVmReconcileForCg = vi.fn(async (_id: string, source: string) => {
       order.push(`${source} pass`);

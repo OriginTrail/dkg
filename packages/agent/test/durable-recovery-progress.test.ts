@@ -169,6 +169,11 @@ describe('the end of an attempt', () => {
     { showed: ['failed', 'answered', 'no-verdict'], outcome: 'deferred', recovers: false },
     { showed: ['answered'], outcome: 'deferred', stored: true, recovers: true },
     { showed: ['no-verdict'], outcome: 'deferred', stored: true, recovers: false },
+    // The store was too slow to confirm a graph that a full download found complete: only what was stored since counts.
+    { showed: ['unconfirmed'], outcome: 'no-progress', recovers: false },
+    { showed: ['unconfirmed'], outcome: 'no-progress', stored: true, recovers: false },
+    { showed: ['failed', 'answered', 'unconfirmed'], outcome: 'no-progress', recovers: false },
+    { showed: ['answered', 'unconfirmed'], outcome: 'no-progress', stored: true, recovers: true },
     // What came before the boundary no longer matters, nor before a peer without the graph when nothing was stored.
     { showed: ['failed', 'answered', 'complete'], outcome: 'terminal', stored: true, recovers: false },
     { showed: ['failed', 'empty'], outcome: 'terminal', recovers: false },
