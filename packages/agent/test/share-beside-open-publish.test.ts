@@ -10,7 +10,7 @@ import {
   createOperationContext, encodeWorkspacePublishRequest, knowledgeAssetLayerGraphUri, type buildAuthorAttestationTypedData,
 } from '@origintrail-official/dkg-core';
 import { TripleStoreAsyncLiftPublisher, receivedShareAuthorRows, type AssertionFinalizeResult } from '@origintrail-official/dkg-publisher';
-import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DKGAgent } from '../src/dkg-agent.js';
@@ -19,6 +19,7 @@ import { NamedKaRecoveryPendingLog } from '../src/named-ka-recovery-pending-log.
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
 import { signedWorkspaceShare } from '../../publisher/test/_helpers/rootless-workspace.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
+import { openLaneStore } from './_helpers/lane-store.js';
 import { createPromotionAgentForTest } from './_helpers/promotion-agent.js';
 import { timerTurn } from './_helpers/timer-turn.js';
 
@@ -53,10 +54,11 @@ class Chain extends MockChainAdapter {
 }
 
 describe('a share of a version that this node publishes', () => {
-  let store: OxigraphStore;
+  let store: TripleStore;
+  let closeStore: () => Promise<unknown>;
   let chain: Chain;
-  beforeEach(() => { store = new OxigraphStore(); chain = new Chain(); });
-  afterEach(() => { vi.restoreAllMocks(); return store.close(); });
+  beforeEach(async () => { ({ store, close: closeStore } = await openLaneStore()); chain = new Chain(); });
+  afterEach(async () => { vi.restoreAllMocks(); await closeStore(); });
 
   /** The node holds B, its author's share, as a sync brings it: with the author as a claim. */
   async function nodeWithB() {
@@ -215,7 +217,9 @@ describe('a share of a version that this node publishes', () => {
     const node = await nodeWithB();
     const query = store.query.bind(store);
     const failing = vi.spyOn(store, 'query').mockImplementation(async (text, options) => text.includes(RECORDS) ? answer() : query(text, options));
+    const warn = vi.spyOn(node.agent.log, 'warn');
     await expectCWaits(node);
+    expect(warn).toHaveBeenCalledWith(expect.anything(), expect.stringContaining(`Cannot read whether a publish of ${node.sealed.kaUal} is open`));
     failing.mockRestore();
     await expectCTaken(node);
   });

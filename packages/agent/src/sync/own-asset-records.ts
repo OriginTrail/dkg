@@ -174,9 +174,14 @@ async function readClaims(store: TripleStore, contextGraphId: string, ual: strin
   return [...claims.values()];
 }
 
-/** Binds `?asset` to the record and the seal of an asset. Of another author's asset a node can have the seal only. */
-export const recordAndSealPattern = (contextGraphId: string, ual: string): string => `GRAPH ${sparqlIri(contextGraphMetaUri(contextGraphId))} {
-  { ?asset <${RESERVED_UAL_PRED}> ${sparqlString(ual)} } UNION { ?asset <${ASSERTION_SEAL_PREDICATES.KA_UAL}> ${sparqlIri(ual)} } }`;
+/**
+ * Binds `?asset` to the record and the seal of an asset. Of another author's asset a node can have the seal only.
+ * Two graph blocks: Blazegraph refuses a UNION that is all of a GRAPH block when that block is a branch of a UNION.
+ */
+export const recordAndSealPattern = (contextGraphId: string, ual: string): string => {
+  const graph = sparqlIri(contextGraphMetaUri(contextGraphId));
+  return `{ GRAPH ${graph} { ?asset <${RESERVED_UAL_PRED}> ${sparqlString(ual)} } } UNION { GRAPH ${graph} { ?asset <${ASSERTION_SEAL_PREDICATES.KA_UAL}> ${sparqlIri(ual)} } }`;
+};
 
 /** The assets of these authors that the records and seals belong to. */
 export function assetsOfRecords(contextGraphId: string, records: Iterable<string | undefined>, ofAuthors: Iterable<string>): OwnAsset[] {

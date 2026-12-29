@@ -33,7 +33,7 @@ import type { GraphScopedSwmRecoveryDescriptor } from '../graph-scoped-swm-recov
 import { operationIdentityKey } from '../graph-scoped-swm-recovery.js';
 import { createSwmMaterializationMemo } from './swm-materialization-memo.js';
 import { contentIsPublished, newerStoredHeadIsMaterialized } from './swm-stored-head-proof.js';
-import { readStoredWorkspaceHead, type StoredWorkspaceHeadState } from './swm-stored-head-read.js';
+import { holdsWorkspaceHeadRows, readStoredWorkspaceHead, type StoredWorkspaceHeadState } from './swm-stored-head-read.js';
 export type { StoredWorkspaceHeadState } from './swm-stored-head-read.js';
 import { isDecodableWorkspaceOperationRows } from '@origintrail-official/dkg-publisher';
 
@@ -119,6 +119,8 @@ export interface SharedMemorySnapshotMaterializer {
    * waited.
    */
   readStoredHead(descriptor: GraphScopedSwmRecoveryDescriptor): Promise<StoredWorkspaceHeadState>;
+  /** `holdsWorkspaceHeadRows`: writing these rows once more would change nothing. */
+  holdsHeadRows(descriptor: GraphScopedSwmRecoveryDescriptor, rows: readonly Quad[]): Promise<boolean>;
   /**
    * Whether these quads are the published version (`contentIsPublished`); without them, whether the descriptor's content is.
    * Asks the store only when a version with this number is published here.
@@ -579,6 +581,7 @@ export function createSharedMemorySnapshotMaterializer(deps: {
       withKeyedLocks(deps.writeLocks, [swmKaWriteLockKey(contextGraphId, subGraphName, kaUal)], fn),
 
     readStoredHead,
+    holdsHeadRows: (descriptor, rows) => holdsWorkspaceHeadRows(deps.store, descriptor, rows),
     isPublishedContent: (stored, descriptor, publicQuads) => contentIsPublished(deps.store, stored, descriptor, publicQuads),
 
     isNewerStoredHeadMaterialized: (contextGraphId, descriptor) => newerStoredHeadIsMaterialized(deps.store, contextGraphId, descriptor),

@@ -38,7 +38,11 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
 
   /** Whether a publish of the asset runs on this node, or has sent a transaction whose result is not known. */
   isAnyPublishOpen(this: DKGAgent, contextGraphId: string, kaUal: string): Promise<boolean> {
-    return isAnyPublishOpen(this, contextGraphId, kaUal);
+    return isAnyPublishOpen(this, contextGraphId, kaUal).catch((error: unknown) => {
+      // Whoever asks takes that for "yes": a store that never answers would hold back every later share, and nothing would say why.
+      this.log.warn(createOperationContext('share'), `Cannot read whether a publish of ${kaUal} is open, so its later shares wait: ${error instanceof Error ? error.message : String(error)}`);
+      throw error;
+    });
   }
 
   /**

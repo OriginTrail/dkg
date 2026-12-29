@@ -544,7 +544,7 @@ describe('Shares — a Core that is stopped for a moment', () => {
     const { graph, beforePublish } = await busy.createHostedGraph(owner, cores(), scene);
     // A Core that asks a peer for the graph's catalog follows the graph there from then on, and a share of that peer
     // then takes another way. So node 6 joins when every Core has asked, and none will again until the scene is over.
-    await busy.untilNoCoreAsks(owner, cores(), beforePublish, SCENE_MS);
+    await busy.untilNoCoreAsks(owner, cores(), graph, beforePublish, SCENE_MS);
     const joined = Date.now();
     const otherWay = (went: busy.FanOut): Error => busy.notRun(
       `a Core follows the graph at node6 by now or subscribes to it, so the share took another way, ${Math.round((Date.now() - joined) / 1_000)} s after node6 joined: ${went.line}`);
