@@ -18,8 +18,8 @@ export interface RowListCache {
 }
 
 /**
- * Session-plan getter shared by the plan-backed lanes (exact-graph and TTL SWM
- * meta), owning the one lifecycle both must agree on:
+ * Session-plan getter shared by the plan-backed lanes (exact-graph, and TTL
+ * SWM data and meta), owning the one lifecycle all must agree on:
  *
  *  - the explicit session refresh is consumed exactly ONCE, so when a snapshot
  *    build crosses its budget, the immediate page-zero fallback reuses the
@@ -28,10 +28,6 @@ export interface RowListCache {
  *  - offset>0 REQUIRES the existing plan — silently rebuilding against moved
  *    data would make the numeric offset skip or duplicate rows;
  *  - memo expiry becomes the lane's session-expired error.
- *
- * The SWM data lane intentionally does not use this helper: it has no snapshot
- * lane, so a single plan access per page means per-call refresh semantics are
- * equivalent and simpler there.
  */
 /**
  * Sessionless callers (no `syncSessionId` => no memo cache key) rebuild the
