@@ -65,9 +65,9 @@ describe('a peer that gets a large graph in pages', () => {
     expect(await pull(limit)).toEqual(all);
     const skipped = Math.max(...query.mock.calls.map(([sparql]) => Number(/OFFSET (\d+)/.exec(sparql)?.[1] ?? 0)));
     // Blazegraph skips all rows of the graph before the page. The others skip
-    // only values of the property in which the page before has ended.
+    // only values with the letters of the last one sent, such as "1", "1"@en and 1.
     if (sparqlEngineOf(store) === 'blazegraph') expect(skipped).toBeGreaterThan(LIST.length);
-    else expect(skipped).toBeLessThan(LIST.length);
+    else expect(skipped).toBeLessThan(4);
   });
 
   it('gets the same page again, and one that it asks for out of turn', async () => {
@@ -78,6 +78,29 @@ describe('a peer that gets a large graph in pages', () => {
     for (const offset of [0, 6, 6, 12, 0, 6, 63, 69, 75, 104, 110, 116, 30, 36, 110]) {
       expect(await page(offset)).toEqual(all.slice(offset, offset + 6));
     }
+  });
+
+  it.each([1, 2, 3, 5, 8])('finds its place by the letters of any value when rows before it moved (pages of %i rows)', async (limit) => {
+    // The stores sort "～" and "🙂" in two ways. The long ones begin with the same 200 letters.
+    const texts = ['', 'a', 'é', '～', '🙂', '\\\\', '\\\\u0041', '\\t', '\\"',
+      ...['\\"', '\\n', '🙂'].flatMap(end => [1, 2, 3, 4].map(i => 'x'.repeat(199) + end + i))];
+    await store.insert([
+      ...['urn:a', 'urn:b'].flatMap(subject => rows(1, subject, 'urn:value', ['"first"'])), ...entities(1),
+      ...rows(1, 'urn:list', 'urn:item', ['_:one', '_:two', ...KINDS, ...texts.map(text => `"${text}"`)]),
+    ]);
+    const all = await pull(500);
+    expect(new Set(all).size).toBe(await store.countQuads());
+    const page = askAsPeer(limit);
+    const got = await page(0);
+    if (limit === 1) got.push(...await page(1));
+
+    await store.deleteByPattern({ graph: graph(1), subject: 'urn:a' });
+    await store.insert(rows(1, 'urn:aa', 'urn:value', ['"first"']));
+    const query = vi.spyOn(store, 'query');
+    while (got.length < all.length) got.push(...await page(got.length));
+    expect(got).toEqual(all);
+    // By their number, up to a hundred rows would be skipped.
+    expect(Math.max(...query.mock.calls.map(([sparql]) => Number(/OFFSET (\d+)/.exec(sparql)?.[1] ?? 0)))).toBeLessThan(8);
   });
 
   it('gets rows about blank nodes', async () => {
@@ -118,6 +141,9 @@ describe('a peer that gets a large graph in pages while rows go and come', () =>
     ['one before', 'about entities', 'b', '', 'all'],
     ['a new one before', 'about entities', '', 'a', 'all'],
     ['one before and a new one before', 'about entities', 'b', 'a', 'all'],
+    ['one before', 'about one property', 'b', '', 'all'],
+    ['a new one before', 'about one property', '', 'a', 'all'],
+    ['one before and a new one before', 'about one property', 'b', 'aa', 'all'],
   ])('%s, %s: %j go and %j come', async (_what, shape, gone, come, end) => {
     const rowOf = SHAPES[shape]!;
     await store.insert(NAMES.map(rowOf));
@@ -128,7 +154,7 @@ describe('a peer that gets a large graph in pages while rows go and come', () =>
     const leaving = gone === 'first' ? [nameOf(got[0]!)] : [...gone];
     for (const name of leaving) await store.deleteByPattern({ graph: graph(1), object: `"${name}"` });
     if (come.startsWith('urn:')) await store.insert(rows(1, come, 'urn:value', ['"z"']));
-    else await store.insert((come === 'hh' ? [come] : [...come]).map(rowOf));
+    else await store.insert((come === 'hh' || come === 'aa' ? [come] : [...come]).map(rowOf));
 
     const rest = async (): Promise<string[]> => [...await page(4), ...await page(6), ...await page(8)];
     if (end === 'changed') {
