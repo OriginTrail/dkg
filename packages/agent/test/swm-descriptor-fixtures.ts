@@ -51,6 +51,8 @@ export interface ShareOptions {
    * place of another visible in the counters instead of cancelling out.
    */
   payloadCount?: number;
+  /** The content itself, for a test that needs particular rows. */
+  payload?: Quad[];
   privateTripleCount?: number;
   privateMerkleRoot?: Uint8Array;
   accessPolicy?: 'public' | 'ownerOnly' | 'allowList';
@@ -78,7 +80,7 @@ export function swmFixtures(contextGraphId: string) {
     );
     const operationSubject = `urn:dkg:share:${contextGraphId}:${opts.operationId}`;
     const headSubject = `${opts.ual}#dkg-swm-head`;
-    const payload: Quad[] = Array.from({ length: opts.payloadCount ?? 2 }, (_, i) => ({
+    const payload: Quad[] = opts.payload ?? Array.from({ length: opts.payloadCount ?? 2 }, (_, i) => ({
       subject: `urn:snap:${opts.marker}:${i}`,
       predicate: 'http://schema.org/status',
       object: `"${opts.marker}"`,
