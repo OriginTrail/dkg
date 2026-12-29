@@ -4,7 +4,7 @@
 // forgotten in the sweep list / pnpm-workspace / package.json (otReviewAgent #1397).
 import { describe, it, expect } from 'vitest';
 import { readdirSync, readFileSync, existsSync, statSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { relative, resolve } from 'node:path';
 import { isDevnetScript, isHarness, placementProblems, startablePrograms, uncheckedTsconfigs, type SuitePlaces } from '../../scripts/lib/qa/suite-places.mjs';
 
 const DEVNET = resolve(import.meta.dirname, '..');
@@ -111,10 +111,10 @@ describe('devnet suite manifest (suites.json) — drift guard', () => {
     });
     const connections = files(DEVNET).flatMap((file) =>
       [...readFileSync(file, 'utf8').matchAll(/\bnew (?:ethers\.)?(?:JsonRpc|GasMargin)Provider\([^;]*;/g)].map(([code]) => ({ file, code })));
-    // devnetProvider() makes one, and bootstrap.cjs, which can't import it, makes its own.
-    expect(connections.length).toBeGreaterThan(1);
-    const remembering = connections.filter(({ code }) => !code.includes('cacheTimeout: -1'));
-    expect(remembering, 'use devnetProvider() from _bootstrap/gas-margin-provider.ts').toEqual([]);
+    // devnetProvider() makes one, and bootstrap.cjs, which can't import it, makes its own. No other file does.
+    expect(connections.map(({ file }) => relative(DEVNET, file)).sort(), 'use devnetProvider() from _bootstrap/gas-margin-provider.ts')
+      .toEqual(['_bootstrap/bootstrap.cjs', '_bootstrap/gas-margin-provider.ts']);
+    expect(connections.filter(({ code }) => !code.includes('cacheTimeout: -1'))).toEqual([]);
   });
 
   // Harnesses that nobody type-checks go out of date in the same way.

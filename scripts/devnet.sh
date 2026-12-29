@@ -2557,6 +2557,21 @@ cmd_addnode() {
   log "Node $node_num up. On-chain wiring (createConviction/updateAsk) is the caller's responsibility."
 }
 
+# Ends the script unless <num> is one of this network's nodes.
+#
+# Usage: require_existing_node <command> <num>
+require_existing_node() {
+  local command="$1" node_num="$2"
+  if [ -z "$node_num" ]; then
+    echo "Usage: $0 $command <num>"
+    exit 1
+  fi
+  if [ ! -d "$DEVNET_DIR/node${node_num}" ]; then
+    echo "[devnet] node${node_num} does not exist at $DEVNET_DIR/node${node_num} — start the devnet first."
+    exit 1
+  fi
+}
+
 # Restart a single already-existing devnet node. Preserves on-chain
 # state, wallets, store backends, and CG metadata — just bounces the
 # daemon process so it picks up newly-built code.
@@ -2564,14 +2579,7 @@ cmd_addnode() {
 # Usage: devnet.sh restart-node <num>
 cmd_restart_node() {
   local node_num="${2:-}"
-  if [ -z "$node_num" ]; then
-    echo "Usage: $0 restart-node <num>"
-    exit 1
-  fi
-  if [ ! -d "$DEVNET_DIR/node${node_num}" ]; then
-    echo "[devnet] node${node_num} does not exist at $DEVNET_DIR/node${node_num} — start the devnet first."
-    exit 1
-  fi
+  require_existing_node restart-node "$node_num"
   stop_devnet_node_processes "$node_num"
   cd "$REPO_ROOT" || exit 1
   start_node "$node_num"
@@ -2583,14 +2591,7 @@ cmd_restart_node() {
 # Usage: devnet.sh start-node <num>
 cmd_start_node() {
   local node_num="${2:-}"
-  if [ -z "$node_num" ]; then
-    echo "Usage: $0 start-node <num>"
-    exit 1
-  fi
-  if [ ! -d "$DEVNET_DIR/node${node_num}" ]; then
-    echo "[devnet] node${node_num} does not exist at $DEVNET_DIR/node${node_num} — start the devnet first."
-    exit 1
-  fi
+  require_existing_node start-node "$node_num"
   start_node "$node_num"
 }
 
@@ -2602,14 +2603,7 @@ cmd_start_node() {
 # Usage: devnet.sh stop-node <num>
 cmd_stop_node() {
   local node_num="${2:-}"
-  if [ -z "$node_num" ]; then
-    echo "Usage: $0 stop-node <num>"
-    exit 1
-  fi
-  if [ ! -d "$DEVNET_DIR/node${node_num}" ]; then
-    echo "[devnet] node${node_num} does not exist at $DEVNET_DIR/node${node_num} — start the devnet first."
-    exit 1
-  fi
+  require_existing_node stop-node "$node_num"
   stop_devnet_node_processes "$node_num"
   log "Node $node_num stopped."
 }
