@@ -10,9 +10,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
-import { MockChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import { MockChainAdapter, marketplaceChainOf, subscriptionIdOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import {
-  AccessKeys, BUYER_LEDGER_FILE, Buyer, BuyerStore, Gateway, LARGE_CALLS, LargeRoom, PEER_LIMITS, Router, STRANGER_BYTES, Seller,
+  AccessKeys, BUYER_LEDGER_FILE, Buyer, BuyerStore, Gateway, LARGE_CALLS, LargeRoom, PEER_LIMITS, Router, STRANGER_BYTES, Seller, UpstreamError,
   decodeMessage, encodeMessage, largeTermsOf, serviceIdOf, signServiceOffer,
   type AccessKey, type Completion, type CompletionCall, type GatewayAnswer, type GatewayDeps, type LargeAsk, type QuoteResponse, type ServeResponse,
   type ServiceOffer,
@@ -394,6 +394,37 @@ describe('a large call that goes wrong after it was signed', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('leaves its amount to the next call when its backend refused it, small or large', async () => {
+    await setUp();
+    const { next } = backend;
+    const id = subscriptionIdOf(NODE.address, (await chain.getEpochTimes()).epoch);
+    const held = () => gateway.heldValue(id, 0);
+    const large = (BigInt(PEER_LIMITS.serveRequestBytes) + 20n) * PRICE;
+    const refuseNext = () => { backend.next = async () => { backend.next = next; throw new UpstreamError('too long', 400); }; };
+    refuseNext();
+    expect(bodyOf(await call(chat(textOf(900_000))))).toMatchObject({ sellerCode: 'BadRequest' });
+    expect(held()).toBe(large);
+    // The next one, a small one, holds nothing more; a small one refused, and a large one after it, hold the large one's.
+    expect((await call(chat('a question'))).status).toBe(200);
+    expect(held()).toBe(large);
+    refuseNext();
+    expect(bodyOf(await call(chat('a question')))).toMatchObject({ sellerCode: 'BadRequest' });
+    onLarge = async () => { throw new Error('the stream broke'); };
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], shouldAdvanceTime: true });
+    try {
+      let answer: GatewayAnswer | undefined;
+      const done = call(chat(textOf(900_000))).then((a) => { answer = a; });
+      for (let i = 0; i < 400 && !answer; i++) await vi.advanceTimersByTimeAsync(1_000);
+      await done;
+      expect(answer!.status).toBe(503);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(held()).toBe(2n * large);
+    expect([...new Set(sent.map((s) => s.request.nonce))]).toEqual(['0', '1']);
+    expect(sent.at(-1)!.request.nonce).toBe('1');
   });
 
   it('that finds only the mark of an answer sent before asks for the stored one', async () => {

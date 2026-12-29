@@ -92,6 +92,10 @@ export async function usedOf(chain: Pick<MarketplaceChainAdapter, 'nonceWord'>, 
  * other one ends the nonce, a code added later too: a call sent again, as when its line broke, is checked anew before
  * its turn, and may be refused for the time, the price or the seller's state while its first sending runs or once it
  * was served.
+ *
+ * One `BadRequest` can still come beside a serving: a call with tools runs, its seller learns from another call that
+ * the backend takes none, and the running one is sent again just then. The next call is then refused as `NonceUsed`:
+ * one call fails, the largest cap stays held as ever, and the seller is paid for the call it served.
  */
 const SURELY_NOT_SERVED: ReadonlySet<string> = new Set<ServeErrorCode>(['BadRequest', 'UpstreamError', 'UnitsTooFew', 'BudgetExhausted']);
 

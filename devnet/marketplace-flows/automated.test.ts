@@ -25,8 +25,9 @@
  *      tool's result; and streamed calls, which the gateway answers whole once
  *      they are paid. The seller lands the receipts once it has a proof score;
  *      the chain, the buyers' reconciliations and statements and the seller's
- *      earnings agree. The seller withdraws service B, and its offer leaves the
- *      catalog.
+ *      earnings agree. A call its backend refuses holds its most of the budget
+ *      until the next one, signed under the same nonce, has landed. The seller
+ *      withdraws service B, and its offer leaves the catalog.
  *   4. Mid-epoch, ServiceSubscriptions is replaced through the Hub, as a deploy
  *      on a live network replaces it. Both buyers' nodes take up the new
  *      contract; a grant consent signed for the old one and not yet sent is
@@ -672,6 +673,39 @@ describe.sequential('the marketplace on devnet nodes', () => {
     expect(keys.find((k: any) => k.keyId === accessKey.keyId), 'the key is listed, without its secret').toBeDefined();
     expect(JSON.stringify(keys)).not.toContain(accessKey.secret);
   }, 120_000);
+
+  step("3e2. a refused call's amount is free once the next one, under the same nonce, has landed, and the chain counts that one alone", async () => {
+    const budgetOfA = async () => {
+      const listed = ok(await api(buyer, 'GET', `${M}/subscriptions`), 'subscriptions').subscriptions
+        .find((s: any) => s.subscriptionId.toLowerCase() === walletSubscription.toLowerCase());
+      return listed.budgets.find((b: any) => b.serviceId.toLowerCase() === SERVICE_A);
+    };
+    await waitFor(`node${BUYER} has seen its calls land`, 60_000, 2_000, async () => ((await budgetOfA()).held === '0' ? true : null));
+    const index = (await budgetOfA()).budgetIndex;
+    const usedBefore = await chain.qis.budgetUsed(walletSubscription, index);
+    // The seller's place among the subscription's nonces: the word its next one is in, before and after.
+    const nonceBits = async () => {
+      const word = BigInt(await chain.qis.nonceWord(walletSubscription, sellerId, 0));
+      return word.toString(2).replaceAll('0', '').length;
+    };
+    const noncesBefore = await nonceBits();
+
+    stub.refuseNext('echo-a', 400);
+    const refused = await chat(buyer, accessKey.secret, MODEL_A, { max_tokens: 4_000 });
+    expect(refused, "the backend's refusal").toMatchObject({ status: 502, json: { error: { code: 'seller_refused' }, sellerCode: 'BadRequest' } });
+    const { held: most } = await budgetOfA();
+    expect(BigInt(most), "the refused call's most, more than its output limit costs").toBeGreaterThan(4_000n * PRICE);
+
+    // The next one is served, and holds nothing more.
+    await servedCall(buyer, accessKey, MODEL_A, 'wallet');
+    expect((await budgetOfA()).held).toBe(most);
+    await landAll();
+    await waitFor(`node${BUYER} holds nothing of A's budget any more`, 60_000, 2_000, async () => ((await budgetOfA()).held === '0' ? true : null));
+    expect(await chain.qis.budgetUsed(walletSubscription, index) - usedBefore, 'the chain charged the receipt alone').toBe(BigInt(UNITS_PER_CALL) * PRICE);
+    expect(await nonceBits() - noncesBefore, 'one nonce for the two calls').toBe(1);
+    await expectLandedOnChain();
+    await expectLedgersAgree();
+  }, 480_000);
 
   step('3f. the seller withdraws service B: its offer leaves the catalog, and calls to it stop', async () => {
     ok(await api(seller, 'POST', `${M}/seller/offerings/${SERVICE_B}/withdraw`), 'withdraw B');
