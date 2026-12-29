@@ -157,4 +157,36 @@ describe('two questions about a transaction at the same time', () => {
     expect(await readRecords(store)).toEqual([record]);
     await store.close();
   });
+
+  it('takes one that is mined and then fails at once, whoever has found it open since, and counts it as open', async () => {
+    const { store, runtime, question } = setUp();
+    const failed = { state: 'failed', error: new Error('the chain is not reachable') } as const;
+    const [older, newer] = [question(), question()];
+    let fail!: (answer: typeof failed) => void;
+    const ask = vi.fn(() => new Promise<typeof failed>((resolve) => { fail = resolve; }));
+    const last = askAndNote(store, runtime, record, ask);
+    newer.answer(gone);
+    await newer.result;
+    question(record).answer(confirmed);
+    await vi.waitFor(() => expect(runtime.released.size).toBe(0));
+    fail(failed);
+    expect(await last).toEqual({ answer: failed, state: undefined });
+    expect(ask).toHaveBeenCalledOnce();
+    expect(runtime.released.size).toBe(0);
+    older.answer(gone);
+    await vi.waitFor(() => expect(older.ask).toHaveBeenCalledTimes(2));
+    older.answer(confirmed);
+    await older.result;
+    expect(await readRecords(store)).toEqual([record]);
+    await store.close();
+  });
+
+  it('ends for all that ask at the same time while the chain only says that it has been pending for long', async () => {
+    const { store, runtime } = setUp();
+    const asks = [1, 2, 3, 4].map(() => vi.fn(async () => { await new Promise((resolve) => { setImmediate(resolve); }); return pending; }));
+    const results = await Promise.all(asks.map((ask) => askAndNote(store, runtime, record, ask)));
+    expect(results.map(({ state }) => state)).toEqual(['retry', 'retry', 'retry', 'retry']);
+    for (const [index, ask] of asks.entries()) expect(ask.mock.calls.length).toBeLessThanOrEqual(index + 1);
+    await store.close();
+  });
 });

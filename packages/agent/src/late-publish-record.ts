@@ -32,7 +32,7 @@ import { resolveConfirmedGraphScopedVm } from './confirmed-graph-scoped-vm-resol
 import type { DKGAgent } from './dkg-agent.js';
 import { isSameCall, materializeDirectUpdate, signerOf, type DirectUpdateRequest } from './late-direct-update.js';
 import { isChainRecorded, recordFromChain, type ChainRecordedRequest } from './late-chain-recorded-publish.js';
-import { dropFromMemory, forgetRecord, forgetTransaction, hasUnconfirmedPublish, keepTransaction, keepTransactionInMemory, openKeyOf, readAllRecords, readRecords, readRecordsIfAllAreKnown, recordsInMemory, type ShareGraph, type UnconfirmedPublish } from './late-publish-store.js';
+import { dropFromMemory, forgetRecord, forgetTransaction, hasUnconfirmedPublish, keepAnew, keepTransaction, keepTransactionInMemory, openKeyOf, readAllRecords, readRecords, readRecordsIfAllAreKnown, recordsInMemory, type ShareGraph, type UnconfirmedPublish } from './late-publish-store.js';
 import { clearSharedCopy, keepAccessSettings } from './internal/after-late-record.js';
 import { bareRoot } from './internal/bare-root.js';
 import type { FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
@@ -692,7 +692,12 @@ async function settleTransaction(agent: DKGAgent, record: UnconfirmedPublish, on
   }
   if (openObligation) throw openObligation;
   await forgetUnconfirmedPublishes(agent, request.kaUal, request.sealMerkleRoot);
-  if (isChainRecorded(request)) await agent.recordVersionConfirmed({ contextGraphId: request.contextGraphId, ual: request.kaUal });
+  if (isChainRecorded(request) && !await agent.recordVersionConfirmed({ contextGraphId: request.contextGraphId, ual: request.kaUal })) {
+    // The node's own record of the asset does not name the version yet, and with this one kept the timer comes back to
+    // that. Only now: until it was forgotten, it held that back. When the store fails, it is kept in memory.
+    runtimeOf(agent).storeIsEmpty = false;
+    await keepAnew(agent.store, record).catch(() => undefined);
+  }
   // The receipt of an update names no block time, and nobody reads it from this result.
   return { state: 'recorded', publish: resolution.status === 'confirmed' ? resolution.publish : { ...receipt, blockTimestamp: 0 } };
 }
