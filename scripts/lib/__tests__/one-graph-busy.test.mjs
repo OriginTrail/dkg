@@ -577,7 +577,7 @@ function busyDevnet({ dir, cg, large, edgeB, transfer, reportDelayMs }) {
   };
 }
 
-function busyCase({ transfer, reportDelayMs, promotions = [], boundMs = 1500, startMs, promoteEveryMs = 0, transferGapMs = 10_000, standstillMs, transferMs }) {
+function busyCase({ transfer, reportDelayMs, promotions = [], boundMs = 1500, startMs, promoteEveryMs = 0, transferGapMs = 10_000, standstillMs, transferMs, listing }) {
   const dir = mkdtempSync(join(tmpdir(), 'one-graph-busy-'));
   const cg = '0xabc/one-graph-main-1';
   const main = { key: 'main', id: cg, resolved: cg, sub: 'reports' };
@@ -589,6 +589,7 @@ function busyCase({ transfer, reportDelayMs, promotions = [], boundMs = 1500, st
   const lines = [];
   const report = createReport({ 6: 'a large Verified Memory transfer holds an Edge\'s only sync slot' }, { print: line => lines.push(line) });
   const io = createReports(scripted.devnet, { stamp: 'S', sub: 'reports', predicate: LABEL, type: 'urn:one-graph:Report', boundMs, definitionMs: 1000, syncedMs: 1000, pollMs: 100 });
+  if (listing) io.listingEntry = async () => listing;
   const records = promotions.map(({ n }) => ({ ...scripted.earlier(n, edgeA), graph: main }));
   const promoted = [];
   const requestedAt = [];
@@ -725,8 +726,8 @@ test('the curator promotes one report after another from the subscribe on: one b
   };
   const first = { n: 1, deliveredAfterMs: 600, answerAfterMs: 1500 };
   const [both, alone] = await Promise.all([run([first, { n: 2, deliveredAfterMs: 2000, answerAfterMs: 400 }]), run([first])]);
-  // One every 3 s, counted from the subscribe. Counted from the first answer, the second would be due after 4.5 s.
-  assert.ok(both.requested[0] < 1000 && both.requested[1] >= 3000 && both.requested[1] < 4500, String(both.requested));
+  // One every 3 s, counted from the subscribe; a timer can come a millisecond early. Counted from the first answer, the second would be due after 4.5 s.
+  assert.ok(both.requested[0] < 1000 && both.requested[1] > 2900 && both.requested[1] < 4400, String(both.requested));
   assert.deepEqual(both.failed, [], both.atEdgeB.join('\n'));
   assert.equal(both.atEdgeB.filter(line => /^\[PASS\] .*"earlier \(1\)" .*, before the transfer began; another promotion met the transfer /.test(line)).length, 2, both.atEdgeB.join('\n'));
   assert.equal(both.atEdgeB.filter(line => /^\[PASS\] .*"earlier \(2\)" .*, after contending with the transfer for the general slot$/.test(line)).length, 2, both.atEdgeB.join('\n'));
@@ -747,6 +748,19 @@ test('the busy case without a transfer fails, and still names the reports that w
     const failed = scenario.lines.filter(line => line.startsWith('  [FAIL] case 6: '));
     assert.equal(failed.length, 1, scenario.lines.join('\n'));
     assert.match(failed[0], /not exercised: node9 \(edgeB\)'s transfer of the large graph was never seen in its general sync slot/);
+  } finally {
+    scenario.cleanup();
+  }
+});
+
+test('a busy case that ends with an error has made all its promotions by then', { timeout: 20_000 }, async () => {
+  const scenario = busyCase({
+    transfer: [{ from: Date.now() + 60_000, until: Date.now() + 61_000 }], reportDelayMs: 300, startMs: 500, promoteEveryMs: 1500,
+    promotions: [1, 2].map(n => ({ n, deliveredAfterMs: 100, answerAfterMs: 100 })), listing: { readable: true, defined: false },
+  });
+  try {
+    await assert.rejects(scenario.run(), /no definition remedy expected/);
+    assert.deepEqual(scenario.promoted, ['earlier (1)', 'earlier (2)']);
   } finally {
     scenario.cleanup();
   }
