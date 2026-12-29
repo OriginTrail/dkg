@@ -10,6 +10,7 @@ import {
   type Quad,
   type TripleStore,
 } from '@origintrail-official/dkg-storage';
+import { countStatedRegistration } from './peer-stated-registration.js';
 
 export type LocalContextGraphRegistrationStatus =
   | 'unregistered'
@@ -317,6 +318,7 @@ export class LocalContextGraphRegistrationStatusStore {
       }
     }
     this.#markProjectionDirty(contextGraphId);
+    if (status === 'registered') await countStatedRegistration(this.#store, contextGraphId);
     await this.#store.flush?.();
   }
 }

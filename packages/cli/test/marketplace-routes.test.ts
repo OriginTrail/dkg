@@ -326,9 +326,10 @@ describe('the seller routes', () => {
       status: 200,
       body: {
         epoch, startsAt, endsAt, gate: { profile: true, shardingTable: true }, scoredThisEpoch: true,
-        offerings: [{ serviceId: SERVICE, connector: 'up', price: '10', nextPrice: '10' }], batches: [],
+        offerings: [{ serviceId: SERVICE, connector: 'up', price: '10', nextPrice: '10' }], batches: [], wallets: [{ address: null }], addressesRedacted: true,
       },
     });
+    expect((await api('GET', '/api/marketplace/seller')).body.wallets).toMatchObject([{ address: SIGNER.address }]);
     expect(await api('POST', '/api/marketplace/seller/land', {}, agent)).toMatchObject({ status: 403, body: { code: 'NodeAdminRequired' } });
     expect(await api('POST', '/api/marketplace/seller/land', {})).toMatchObject({ status: 200, body: { batches: [], stopped: 'nothing-ready' } });
     const price = `/api/marketplace/seller/offerings/${SERVICE}/price`;
@@ -496,6 +497,17 @@ describe('the marketplace routes', () => {
     expect((await api('GET', '/api/marketplace/funding')).body.accounts.map((a: any) => a.accountId)).toEqual([String(accountId)]);
     expect((await api('GET', '/api/marketplace/accounts')).body.accounts).toHaveLength(1);
     expect((await api('GET', '/api/marketplace/accounts/contracts')).body.buyerWallet).toBe(SIGNER.address);
+    // An agent's token reads the amounts and the contracts, and no wallet of the node.
+    const agentToken = requestAuthentication({ kind: 'agent', agentAddress: OTHER });
+    for (const route of ['funding', 'accounts', 'accounts/contracts']) {
+      const forOperator = await api('GET', `/api/marketplace/${route}`);
+      const forAgent = await api('GET', `/api/marketplace/${route}`, undefined, agentToken);
+      expect([route, forAgent.status, forAgent.body.addressesRedacted]).toEqual([route, 200, true]);
+      expect(JSON.stringify(forAgent.body).toLowerCase()).not.toContain(SIGNER.address.toLowerCase());
+      expect(Object.keys(forAgent.body).sort()).toEqual([...Object.keys(forOperator.body), 'addressesRedacted'].sort());
+      if (route === 'funding') expect(forAgent.body.buyerWallet).toEqual({ ...forOperator.body.buyerWallet, address: null });
+      if (route === 'accounts/contracts') expect(forAgent.body.addresses).toEqual(forOperator.body.addresses);
+    }
     expect((await api('POST', `/api/marketplace/accounts/${accountId}/service-spending`, { enabled: true })).body).toHaveProperty('txHash');
     const { now } = await chain.getEpochTimes();
     const limits = { maxCostPerEpoch: String(5n * TRAC), expiresAt: now + 86_400 };

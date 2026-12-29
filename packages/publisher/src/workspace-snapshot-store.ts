@@ -1,7 +1,7 @@
 import { observeSnapshot, type SnapshotValidationEvidence } from './workspace-snapshot-validation.js';
 import { PressureSnapshotCollector } from './pressure-snapshot-collector.js';
 import { resolveSnapshotGarbageCollectionConfig, snapshotGarbageCollectionWatermarks, DEFAULT_SNAPSHOT_GC_REFERENCE_FILESYSTEM_BYTES, type ResolvedSnapshotGarbageCollectionConfig } from './workspace-snapshot-gc-config.js';
-import { InvalidWorkspaceSnapshotError } from './workspace-snapshot-error.js';
+import { InvalidWorkspaceSnapshotError, WorkspaceSnapshotIntegrityError, parseSnapshotJson } from './workspace-snapshot-error.js';
 import { FinalizedSnapshotCollector, SNAPSHOT_RETIREMENT_PATTERN } from './finalized-snapshot-collector.js';
 import { SnapshotPageIndexSweeper } from './snapshot-page-index-sweeper.js';
 import {
@@ -687,11 +687,11 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
 }
 
 function parseLegacyJsonSnapshot(raw: string, ref: string): Quad[] | null {
-  const parsed = JSON.parse(raw) as unknown;
+  const parsed = parseSnapshotJson(raw, ref);
   if (!Array.isArray(parsed)) return null;
   return parsed.map((entry) => {
     if (!Array.isArray(entry) || entry.length < 3) {
-      throw new Error(`Invalid shared-memory public snapshot blob ${ref}`);
+      throw new WorkspaceSnapshotIntegrityError(`Invalid shared-memory public snapshot blob ${ref}`);
     }
     return {
       subject: String(entry[0]),

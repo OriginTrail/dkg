@@ -103,7 +103,8 @@ describe('SharedMemoryHandler graph-scoped KA receiver', () => {
     );
     expect(meta.type).toBe('quads');
     if (meta.type !== 'quads') throw new Error('expected metadata quads');
-    expect(meta.quads).toHaveLength(19);
+    // Nobody signed the share: one of these rows says that nothing proves its author.
+    expect(meta.quads).toHaveLength(20);
     expect(meta.quads.some((quad) => quad.predicate.endsWith('rootEntity'))).toBe(false);
     expect(meta.quads.some((quad) => quad.predicate.endsWith('workspaceOwner'))).toBe(false);
     expect(meta.quads.some(

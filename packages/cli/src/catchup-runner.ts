@@ -820,10 +820,8 @@ class WorkerCatchupRunner implements CatchupRunner {
       }
       case 'syncDurableRecovery': {
         const [peerId, contextGraphId] = args as [string, string];
-        const recovery = await this.agent.syncDurableRecoveryContextGraph(contextGraphId, {
-          candidatePeerIds: [peerId],
-          candidatesAreSyncCapable: true,
-        });
+        const options = { candidatePeerIds: [peerId], candidatesAreSyncCapable: true, callerWaits: true };
+        const recovery = await this.agent.syncDurableRecoveryContextGraph(contextGraphId, options);
         return recovery.result;
       }
       case 'syncSharedMemory': {

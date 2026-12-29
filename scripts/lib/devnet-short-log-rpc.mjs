@@ -11,7 +11,7 @@
 //   GET /up?0,1     they listen again
 import http from 'node:http';
 import { once } from 'node:events';
-import { pathToFileURL } from 'node:url';
+import { startedDirectly } from './started-directly.mjs';
 
 /** The refusal as packages/chain/test/helpers/fake-log-rpc.ts has it: HTTP 200 with this error. */
 export const TOO_OLD = Object.freeze({ code: -32602, message: 'Archive requests require a personal token' });
@@ -132,7 +132,7 @@ export async function startShortLogRpc({ upstream, blocks, ports, controlPort })
   };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (startedDirectly(import.meta.url)) {
   const [blocks, controlPort, ...ports] = process.argv.slice(2).map(Number);
   if (![blocks, controlPort, ...ports].every((value) => Number.isInteger(value) && value > 0) || ports.length === 0) {
     console.error('usage: devnet-short-log-rpc.mjs <blocks> <control port> <endpoint port> [<endpoint port> …]');

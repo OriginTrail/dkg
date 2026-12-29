@@ -20,6 +20,7 @@ export const LIVE_PARTICIPANT_MUTATION_AUTHORITY_READ = Object.freeze({
   allowCachedRoster: false,
   authorityReadMode: 'live-current',
   freshness: 'live',
+  wholeRoster: true,
 } as const);
 
 interface PreparedRegisteredParticipantMutationBase {

@@ -124,14 +124,19 @@ describe('withoutOwnAssetRecords', () => {
     expect(await kept(await nodeWith(...record, named('op-2'), ...seal), page)).toEqual(elsewhere);
   });
 
-  it.each([undefined, 'reports'])('names the shared assets that the member has as published (sub-graph: %s)', async (subGraphName) => {
+  it.each([undefined, 'reports'])('names the assets that the member has as published in a version that is not recorded here (sub-graph: %s)', async (subGraphName) => {
     const name = 'report:part-2';
     const { record } = served(OWN, subGraphName, name);
-    const published = [...record, q(record[0]!.subject, 'vmCurrentAssertion', '"ab"')];
+    const version = (root: string) => q(record[0]!.subject, 'vmCurrentAssertion', `"${root}"`);
+    const published = [...record, version('ab')];
+    const asset = { contextGraphId: CG, agentAddress: OWN, name, subGraphName };
     const elsewhere = async (rows: Quad[], page: Quad[]) => (await withoutOwnAssetRecords(await nodeWith(...rows), page, () => [OWN])).publishedElsewhere;
-    expect(await elsewhere(record, published)).toEqual([{ contextGraphId: CG, agentAddress: OWN, name, subGraphName }]);
+    expect(await elsewhere(record, published)).toEqual([asset]);
     expect(await elsewhere(record, record)).toEqual([]);
-    expect(await elsewhere(draft(OWN, subGraphName, name), published)).toEqual([]);
+    // Whatever its author has done with the asset since.
+    expect(await elsewhere(draft(OWN, subGraphName, name), published)).toEqual([asset]);
+    expect(await elsewhere([...record, version('cd')], published)).toEqual([asset]);
+    expect(await elsewhere([...record, version('0xAB')], published)).toEqual([]);
     expect(await elsewhere([], published)).toEqual([]);
   });
 

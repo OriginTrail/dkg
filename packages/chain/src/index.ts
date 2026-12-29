@@ -257,6 +257,7 @@ export {
   type RpcRequestGovernorClock,
   type RpcRequestGovernorWindow,
 } from './rpc-request-governor.js';
+export type { KnowledgeAssetChainViews, KnowledgeAssetChainViewsReader } from './evm-knowledge-asset-chain-views.js';
 export {
   drainRpcReadBatchingWindow,
   type RpcReadBatchingWindow,

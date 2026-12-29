@@ -43,6 +43,8 @@ export interface ContextGraphNameClaim {
   readonly curator: string;
   /** The wallet that signs this node's registrations. Other nodes and curators may use it too. */
   readonly wallet: string | undefined;
+  /** What this node itself would write as the publish authority: its publisher, or the owner of the graph's publishing account. */
+  readonly publishAuthorities: () => Promise<readonly (string | undefined)[]>;
   /** Every curator that the metadata on this node names, also synced metadata. */
   readonly namedCurators: () => Promise<readonly string[]>;
   readonly accessPolicy: number;
@@ -187,6 +189,11 @@ export async function findOwnContextGraphRegistration(
   return onChainId === null ? null : readOwnContextGraphRegistration(chain, claim, onChainId);
 }
 
+/** Whether a registration belongs to one of these wallets: the graph's curator, or the wallet that registers for it. */
+export function registeredByOneOf(owner: string, wallets: readonly (string | undefined)[]): boolean {
+  return wallets.some((wallet) => wallet?.toLowerCase() === owner.toLowerCase());
+}
+
 /** One registration at the settled block and at the latest one, which say the same. */
 interface ContextGraphRegistration {
   readonly entry: ContextGraphStorageEntry;
@@ -268,9 +275,8 @@ async function requireOwnRegistration(
       ' Restart the node, which drops a number that belongs to another name, and register again.',
     );
   }
-  const owner = entry.owner.toLowerCase();
-  if (owner !== claim.curator.toLowerCase()) {
-    if (owner !== claim.wallet?.toLowerCase()) {
+  if (!registeredByOneOf(entry.owner, [claim.curator])) {
+    if (!registeredByOneOf(entry.owner, [claim.wallet])) {
       throw new ContextGraphNameTakenError(
         contextGraphId,
         `its name is on chain as ${onChainId}, registered by ${entry.owner}. That is neither the graph's local ` +
@@ -290,6 +296,20 @@ async function requireOwnRegistration(
         `its name is on chain as ${onChainId}, and its id or metadata names ${another} as its curator, not ${claim.curator}.`,
       );
     }
+  }
+  // The publish authority can change the participants, who get the content of a private graph.
+  if (accessPolicy === LOCAL_ACCESS_CURATED && entry.publishAuthority !== null
+    && !registeredByOneOf(entry.publishAuthority, [claim.curator, claim.wallet])
+    && !registeredByOneOf(entry.publishAuthority, await claim.publishAuthorities().catch((error: unknown) => {
+      throw registrationLookupError(contextGraphId, error);
+    }))) {
+    throw new ContextGraphNameTakenError(
+      contextGraphId,
+      `its registration ${onChainId} names ${entry.publishAuthority} as its publish authority. That is neither the graph's local `
+      + 'curator nor what this node would name there itself.',
+      ' If a publishing account backs the graph, register again with that account. Otherwise let the owner of the registration '
+      + 'set its publish authority to the curator and register again, or create the graph under another id.',
+    );
   }
   if (entry.accessPolicy !== accessPolicy) {
     const policyName = (policy: number) => (policy === LOCAL_ACCESS_CURATED ? 'private' : 'public');

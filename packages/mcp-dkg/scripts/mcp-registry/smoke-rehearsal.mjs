@@ -2,15 +2,16 @@
 // Runs the release's npm checks (promotion.mjs check, then smoke.mjs with the
 // real npx) for a listing whose version is not on npm. A stub npm registry on
 // localhost serves a small MCP server, the tests' raw-reply.mjs, under the
-// listed name and version. Pull requests run this, so the release job is not
-// the first to use npx on a clean runner.
+// listed name and version. The checks run in a folder that holds that package
+// unbuilt, as the release job's checkout does. Pull requests run this, so the
+// release job is not the first to use npx on a clean runner.
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readReleaseTarget } from './manifest.mjs';
 
@@ -37,6 +38,12 @@ try {
   if (pack.status !== 0 || !packed) throw new Error(`npm pack failed: ${pack.stderr}`);
   const tarball = readFileSync(join(source, packed));
 
+  // What a checkout of the released version holds: the same name and version,
+  // without the built program.
+  const checkout = join(scratch, 'checkout');
+  mkdirSync(checkout);
+  writeFileSync(join(checkout, 'package.json'), JSON.stringify({ ...manifest, bin: { 'dkg-mcp': 'dist/index.js' } }));
+
   /** @type {string[]} */
   const served = [];
   stub.on('request', (req, res) => {
@@ -57,8 +64,9 @@ try {
   await once(stub, 'listening');
   const { port } = /** @type {import('node:net').AddressInfo} */ (stub.address());
 
-  for (const [script, ...args] of [[promotion, 'check', file], [smoke, file]]) {
+  for (const [script, ...args] of [[promotion, 'check', resolve(file)], [smoke, resolve(file)]]) {
     const child = spawn(process.execPath, [script, ...args], {
+      cwd: checkout,
       env: { ...process.env, npm_config_registry: `http://127.0.0.1:${port}/`, npm_config_cache: join(scratch, 'cache') },
       stdio: 'inherit',
       timeout: 120_000,

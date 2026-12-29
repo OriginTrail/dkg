@@ -11,6 +11,7 @@ export type Gate1VmChainScenario = 'valid' | 'inactive';
 const VM_RECONCILE_SOURCES = Object.freeze({
   live: true,
   manual: true,
+  'new-asset': true,
   periodic: true,
 } satisfies Record<VmReconcileSource, true>);
 const VM_RECONCILE_STATUSES = Object.freeze({

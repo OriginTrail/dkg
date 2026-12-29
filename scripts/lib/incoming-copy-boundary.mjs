@@ -9,6 +9,10 @@ export const INCOMING_COPY_ALLOWED_USERS = Object.freeze({
     // Kafka compares its submitted private RDF values with native sealed
     // readback; broker bytes/digests and advertised assertion hashes stay raw.
     'packages/kafka-source/src/asset.mjs',
+    // The author's seal commits to the terms as the author's store returns them,
+    // and the message carries them escaped. The Merkle root for that one check is
+    // computed in memory; the parsed rows stay as they came.
+    'packages/publisher/src/share-author-proof.ts',
     'packages/rdf-utils/src/index.ts',
     // Read-graph registry recognition compares the literals a write names with
     // the registry facts the store returns, in memory; it hashes nothing and

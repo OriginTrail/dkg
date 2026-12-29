@@ -1,5 +1,10 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { describe, expect, it } from 'vitest';
 import {
+  chainResetWipe,
   formatChainResetWipeOutcome,
   type ChainResetWipeResult,
 } from '../src/daemon/chain-reset-wipe.js';
@@ -46,5 +51,33 @@ describe('formatChainResetWipeOutcome', () => {
       status: 'steady', attempted: false, requiresStoreRetag: false,
       prevMarker: NEW_MARKER, removedFiles: [], backedUpFiles: [], failedFiles: [],
     }, NEW_MARKER)).toEqual([]);
+  });
+});
+
+describe('chainResetWipe on an external store', () => {
+  it.each([
+    ['clears the metadata of a graph', 'did:dkg:context-graph:invoices/_meta', 0],
+    ['clears what peers stated about registrations, with that metadata', 'urn:dkg:local:peer-stated-registrations', 0],
+    ['keeps the other graphs of this node', 'urn:dkg:local:join-encryption-key-cache', 1],
+  ])('%s', async (_label, graph, left) => {
+    const store = new OxigraphStore();
+    await store.insert([{ subject: 'did:dkg:context-graph:invoices', predicate: 'urn:p', object: '"value"', graph }]);
+    const dataDir = await mkdtemp(join(tmpdir(), 'chain-reset-graphs-'));
+    try {
+      await writeFile(join(dataDir, '.network-state.json'), JSON.stringify({ chainResetMarker: OLD_MARKER, savedAt: 1 }));
+      const result = await chainResetWipe({
+        dataDir,
+        currentMarker: NEW_MARKER,
+        storeConfig: { backend: 'blazegraph', options: { url: 'http://store.test/sparql' } },
+        fetch: async (_url, init) => {
+          await store.update(new URLSearchParams(String(init?.body)).get('update')!);
+          return new Response(null, { status: 200 });
+        },
+      });
+      expect(result.status).toBe('completed');
+      expect(await store.countQuads(graph)).toBe(left);
+    } finally {
+      await rm(dataDir, { recursive: true, force: true });
+    }
   });
 });

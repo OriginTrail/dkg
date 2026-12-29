@@ -91,6 +91,8 @@ export interface PendingOrdinalRecoveryResult {
   cooldownOnly?: boolean;
   /** No peer work ran because node-local sync admission was unavailable. */
   localAdmissionDeferred?: boolean;
+  /** The first ordinal that the per-CG cooldown held back while the pass asked for new assets alone. */
+  heldBackOrdinal?: number;
 }
 
 type PendingOrdinalRecoveryDisposition =
@@ -103,7 +105,8 @@ type PendingOrdinalRecoveryDisposition =
      */
     continuationOrdinal?: number;
   }
-  | { kind: 'provider-continuation' | 'exhausted'; continuationOrdinal?: never };
+  /** It left some only when the cooldown held them back. */
+  | { kind: 'provider-continuation' | 'exhausted'; continuationOrdinal?: number };
 
 /**
  * Normalize the recovery executor's compatibility result once at its boundary.
@@ -113,13 +116,14 @@ type PendingOrdinalRecoveryDisposition =
 function recoveryDisposition(
   result: PendingOrdinalRecoveryResult,
 ): PendingOrdinalRecoveryDisposition {
-  const { continuationOrdinal } = result;
+  const { continuationOrdinal, heldBackOrdinal } = result;
   if (result.localAdmissionDeferred === true) return { kind: 'local-admission', continuationOrdinal };
   if (result.cooldownOnly === true) return { kind: 'cooldown', continuationOrdinal };
-  if (result.attemptedOrdinals.length === 0) return { kind: 'not-attempted', continuationOrdinal };
-  if (continuationOrdinal !== undefined) return { kind: 'ordinal-continuation', continuationOrdinal };
-  if (result.hasImmediateRecoveryWork) return { kind: 'provider-continuation' };
-  return { kind: 'exhausted' };
+  // The scan treats what the cooldown held back as after a pass that it stopped altogether.
+  if (result.attemptedOrdinals.length === 0) return { kind: 'not-attempted', continuationOrdinal: heldBackOrdinal ?? continuationOrdinal };
+  if (continuationOrdinal !== undefined) return { kind: 'ordinal-continuation', continuationOrdinal: heldBackOrdinal ?? continuationOrdinal };
+  if (result.hasImmediateRecoveryWork) return { kind: 'provider-continuation', continuationOrdinal: heldBackOrdinal };
+  return { kind: 'exhausted', continuationOrdinal: heldBackOrdinal };
 }
 
 export interface ChainReconcilerDeps {
@@ -331,10 +335,7 @@ function planOrdinalPass(
         // Both lanes are full, so some candidates are always left for later passes.
         return { next: historicalContinuationOrdinal, leftOver };
       }
-      if (
-        recovery.continuationOrdinal !== undefined
-        && (recovery.kind === 'ordinal-continuation' || recovery.kind === 'cooldown')
-      ) {
+      if (recovery.continuationOrdinal !== undefined && recovery.kind !== 'not-attempted') {
         return { next: recovery.continuationOrdinal, leftOver };
       }
       return hasUnvisitedCandidates

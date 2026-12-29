@@ -725,6 +725,7 @@ describe('RFC-64 legacy SWM boundary behind the fence coordinator', () => {
         );
       },
       hasLegacySwmMarker: (contextGraphId, kaUal) => hasRfc64LegacySwmBoundaryMarkerV1(owner, contextGraphId, kaUal),
+      onVersionConfirmed: () => undefined,
       invalidateListContextGraphsCache: () => undefined,
       log: { info: () => undefined, warn: (_ctx, line) => { warnings.push(line); } },
     }, {

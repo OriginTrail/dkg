@@ -33,7 +33,7 @@ import {
   ASYNC_PROMOTE_QUEUE_MIN_AUTO_RECOVERABLE_FORMAT_VERSION,
   PromoteJobConflictError, PromoteJobCancellationConflictError,
   PromoteAdmissionUncertainError,
-  type BoundPromoteRequest, type BoundPromoteJob,
+  type BoundPromoteRequest, type BoundPromoteJob, type PromoteJobCaller,
   PromoteJobLeaseError,
   PROMOTE_JOB_STATES,
   type AsyncPromoteQueue,
@@ -66,9 +66,8 @@ import {
   jobSubject,
   normalizePromoteAgentLane,
   parseJobPayload,
-  promoteLaneConflictScope,
-  promoteLaneScopesConflict,
-  uniquenessKey,
+  promoteJobIsOpenTo,
+  promoteLaneConflictScope, promoteLaneScopesConflict, uniquenessKey,
   type PromoteUniquenessInput,
 } from './async-promote-queue-utils.js';
 
@@ -262,10 +261,10 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     });
   }
 
-  async cancel(jobId: string): Promise<void> {
+  async cancel(jobId: string, caller?: PromoteJobCaller): Promise<void> {
     await this.withMutationLock('cancel', async () => {
       await this.ensureGraph();
-      const job = await this.requireJob(jobId);
+      const job = await this.requireJob(jobId, caller);
       if (hasUnfinishedBoundObligation(job)) throw new PromoteJobCancellationConflictError(jobId, 'an unfinished durable share obligation must retain its recovery owner');
       if (job.state !== 'queued') {
         throw new PromoteJobCancellationConflictError(
@@ -284,10 +283,10 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     });
   }
 
-  async recover(jobId: string): Promise<void> {
+  async recover(jobId: string, caller?: PromoteJobCaller): Promise<void> {
     await this.withMutationLock('recover', async () => {
       await this.ensureGraph();
-      const job = await this.requireJob(jobId);
+      const job = await this.requireJob(jobId, caller);
       if (job.state !== 'failed') {
         throw new Error(
           `Cannot recover job in state '${job.state}'. Only 'failed' jobs can be recovered.`,
@@ -648,9 +647,9 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     return job;
   }
 
-  private async requireJob(jobId: string): Promise<PromoteJob> {
+  private async requireJob(jobId: string, caller?: PromoteJobCaller): Promise<PromoteJob> {
     const job = await this.readJob(jobId);
-    if (!job) throw new Error(`Promote job not found: ${jobId}`);
+    if (!job || !promoteJobIsOpenTo(job, caller)) throw new Error(`Promote job not found: ${jobId}`);
     return job;
   }
 
@@ -685,7 +684,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
    * job without the enum drop that collapses them, and the enum + terminal checks run on
    * the parsed job. Never throws / never mutates on a reject.
    */
-  async clearTerminalJob(jobId: string): Promise<TerminalJobClearOutcome> {
+  async clearTerminalJob(jobId: string, caller?: PromoteJobCaller): Promise<TerminalJobClearOutcome> {
     // Reject an empty OR SPARQL-unsafe jobId as malformed before building the jobSubject
     // IRI (defense-in-depth; the SWM route already pre-validates via decodePromoteJobId,
     // but a direct agent.assertion.clearPromoteAsync caller must be bounded too).
@@ -703,6 +702,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
       if (parsed.kind === 'malformed') return { outcome: 'rejected', reason: 'malformed' };
       const { job } = parsed;
       if (job.jobId !== jobId) return { outcome: 'rejected', reason: 'malformed' };
+      if (!promoteJobIsOpenTo(job, caller)) return { outcome: 'rejected', reason: 'unknown' };
       // Structurally-valid job whose state is a well-formed string but not a recognized enum
       // value → unknown (a missing/non-string state was already classified `malformed`). Narrow
       // to PromoteJobState only AFTER the membership check confirms it.

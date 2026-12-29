@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // Repository harness: uses the built CLI client after the soak's runtime build.
 import { appendFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { constants } from 'node:os';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { shareWithClientRule, followShareJob, recoveryWaitSec } from './devnet-soak-rs-share.mjs';
+import { startedDirectly } from './lib/started-directly.mjs';
 
 /** Preserve the CLI's structured httpError response; never infer retryability from prose. */
 export async function clientAnswer(work) {
@@ -77,7 +78,7 @@ export async function runPublisher(options, { now = Date.now, sleep = delay, sig
   }
 }
 
-if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+if (startedDirectly(import.meta.url)) {
   const [repoRoot, devnetDir, outDir, cli, intervalSec, endTs, auth, round] = process.argv.slice(2);
   const stop = new AbortController();
   for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => stop.abort());

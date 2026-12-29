@@ -282,7 +282,8 @@ export interface AccountsAnswer extends AccountListAnswer { consents?: ConsentSi
 
 export interface Funding extends AccountListAnswer {
   buyerWallet: {
-    address: string;
+    /** Null for a caller other than the node operator. */
+    address: string | null;
     eth: string;
     ethEther: string;
     trac: string;
@@ -296,7 +297,7 @@ export interface Funding extends AccountListAnswer {
 
 export interface Contracts {
   chainId: number;
-  buyerWallet: string;
+  buyerWallet: string | null;
   addresses: Record<
     'ServiceSubscriptions' | 'ServiceSubscriptionsWallet' | 'ServiceSubscriptionsStorage'
     | 'QueryInferenceSettlement' | 'QueryInferenceStorage' | 'DKGPublishingConvictionNFT' | 'Token',
@@ -443,7 +444,7 @@ export interface SellerStatus {
   identityId: number;
   gate: Gate;
   scoredThisEpoch: boolean;
-  wallets: Array<{ address: string; eth: string; ethEther: string }>;
+  wallets: Array<{ address: string | null; eth: string; ethEther: string }>;
   offerings: Offering[];
   /**
    * This epoch's receipts by the state each is in now, as the seller's ledger counts them: served and not sent yet,

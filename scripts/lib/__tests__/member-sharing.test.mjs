@@ -3,7 +3,7 @@ import test from 'node:test';
 import { classify } from '../qa/known-gaps.mjs';
 import {
   caseVerdicts, connectionsObservation, describe, foldRead, foldSubscription, freshSubscription, inScope, judgeHeld,
-  linkProblem, literalText, pairHeld, pairResult, sharedMemoryScope, subscriptionResults, topologyProblems,
+  judgeLink, judgeTopology, literalText, pairHeld, pairResult, sharedMemoryScope, subscriptionResults,
   workerEnds, workersThatLeft,
 } from '../qa/member-sharing.mjs';
 
@@ -62,16 +62,17 @@ test('the cross-partition read counts only the shared memory that was asked for'
 });
 
 test('the topology holds only on relayed links between a member and the owner and on no link between the members', () => {
-  assert.equal(linkProblem({ readable: true, total: 1, relayed: 1 }, 'relayed', 'node8', 'node7'), null);
-  assert.equal(linkProblem({ readable: true, total: 2, relayed: 2 }, 'relayed', 'node8', 'node7'), null);
-  assert.equal(linkProblem({ readable: true, total: 0, relayed: 0 }, 'relayed', 'node8', 'node7'), 'node8 holds no connection to node7');
-  assert.equal(linkProblem({ readable: true, total: 2, relayed: 1 }, 'relayed', 'node8', 'node7'), 'node8 holds 1 direct connection(s) to node7');
-  assert.equal(linkProblem({ readable: true, total: 0, relayed: 0 }, 'none', 'node8', 'node9'), null);
-  assert.equal(linkProblem({ readable: true, total: 1, relayed: 1 }, 'none', 'node8', 'node9'), 'node8 holds 1 connection(s) to node9');
+  const judge = (total, relayed, expect) => judgeLink({ readable: true, total, relayed }, expect, 'node8', 'node7');
+  const ok = { verdict: 'ok', problem: null };
+  assert.deepEqual(judge(1, 1, 'relayed'), ok);
+  assert.deepEqual(judge(2, 2, 'relayed'), ok);
+  assert.deepEqual(judge(0, 0, 'relayed'), { verdict: 'missing', problem: 'node8 holds no connection to node7' });
+  assert.deepEqual(judge(2, 1, 'relayed'), { verdict: 'direct', problem: 'node8 holds 1 direct connection(s) to node7' });
+  assert.deepEqual(judge(0, 0, 'none'), ok);
+  assert.deepEqual(judge(1, 1, 'none'), { verdict: 'forbidden', problem: 'node8 holds 1 connection(s) to node7' });
   // A list that could not be read says nothing, whichever answer was expected.
-  for (const expect of ['relayed', 'none']) {
-    assert.equal(linkProblem({ readable: false }, expect, 'node8', 'node9'), 'the connections of node8 could not be read');
-    assert.equal(linkProblem(undefined, expect, 'node8', 'node9'), 'the connections of node8 could not be read');
+  for (const expect of ['relayed', 'none']) for (const link of [{ readable: false }, undefined]) {
+    assert.deepEqual(judgeLink(link, expect, 'node8', 'node7'), { verdict: 'unreadable', problem: 'the connections of node8 could not be read' });
   }
 });
 
@@ -178,7 +179,7 @@ test('the topology is judged from one reading of each node, with the diagnostics
   const owner = { number: 7, label: 'node7 (owner)', peerId: 'peer-owner' };
   const member1 = { number: 8, label: 'node8 (member1)', peerId: 'peer-member1' };
   const member2 = { number: 9, label: 'node9 (member2)', peerId: 'peer-member2' };
-  const links = [[member1, owner, 'relayed'], [owner, member1, 'relayed'], [member2, owner, 'relayed'], [owner, member2, 'relayed'], [member1, member2, 'none'], [member2, member1, 'none']];
+  const links = [[member1, owner, 'relayed'], [member2, owner, 'relayed'], [member1, member2, 'none']];
   const known = new Set(['peer-owner', 'peer-member1', 'peer-member2', 'peer-core1', 'peer-core2']);
   const relayed = peerId => ({ peerId, transport: 'relayed' });
   const direct = peerId => ({ peerId, transport: 'direct' });
@@ -189,7 +190,9 @@ test('the topology is judged from one reading of each node, with the diagnostics
   };
   const observe = overrides => new Map(Object.entries({ ...answers, ...overrides }).map(([number, connections]) => [Number(number),
     connections === null ? connectionsObservation(503, { error: 'busy' }) : connectionsObservation(200, { connections })]));
-  const judge = overrides => topologyProblems({ observations: observe(overrides), links, members: [member1, member2], known });
+  const assess = overrides => judgeTopology({ observations: observe(overrides), links, members: [member1, member2], known });
+  const judge = overrides => assess(overrides).problems;
+  const settling = overrides => assess(overrides).settling;
   assert.deepEqual(judge({}), []);
   // A direct link to the owner, a link between the members, a stranger.
   assert.deepEqual(judge({ 8: [relayed('peer-owner'), direct('peer-owner'), relayed('peer-member2'), direct('peer-elsewhere1')] }), [
@@ -202,6 +205,16 @@ test('the topology is judged from one reading of each node, with the diagnostics
     'the connections of node9 (member2) could not be read',
     'the connections of node9 (member2) could not be read',
   ]);
+  // A link that only one side lists may still be opening: another reading tells, unless anything else is wrong.
+  const early = [relayed('peer-member1'), direct('peer-core1')];
+  assert.deepEqual(judge({ 7: early }), ['node7 (owner) holds no connection to node9 (member2)']);
+  assert.equal(settling({ 7: early }), true);
+  assert.equal(settling({}), false, 'nothing is missing');
+  assert.equal(settling({ 7: early, 9: [direct('peer-core2')] }), false, 'neither side lists it');
+  for (const unread of [{ 7: null }, { 7: early, 9: null }]) assert.equal(settling(unread), false, 'one side could not be read');
+  assert.equal(settling({ 7: early, 9: [direct('peer-owner')] }), false, 'the other side reached it directly');
+  assert.equal(settling({ 7: early, 8: [relayed('peer-owner'), relayed('peer-member2')] }), false, 'the members reach each other');
+  assert.equal(settling({ 7: early, 8: [relayed('peer-owner'), direct('peer-elsewhere1')] }), false, 'a member knows a stranger');
   assert.deepEqual(connectionsObservation(200, { connections: 'none' }), { readable: false });
   assert.deepEqual(connectionsObservation(200, null), { readable: false });
 });
