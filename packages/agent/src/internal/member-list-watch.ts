@@ -4,9 +4,10 @@ import { waitForRfc64ScheduledResponsibilityDelayV1 } from '../rfc64/abort-v1.js
 import type { ContextGraphMetaRecord } from './context-graph-meta-record.js';
 
 /**
- * The accepted authority of a private graph that is not registered on chain
- * rests on facts stored on this node: its access policy, its member list with
- * the delegations, and this node's own join. However such a fact changes (the
+ * The accepted authority of a private graph rests on facts stored on this node:
+ * its access policy, its member list with the delegations, and this node's own
+ * join. For a graph that is registered on chain the members come from there, and
+ * the owner's new list tells this node to look. However such a fact changes (the
  * owner's list was fetched, a page or a message brought it, a user changed it
  * here), the metadata projection sees the write. The authority is then refreshed
  * at once, but only when the facts differ from the last ones: storing the same
@@ -26,7 +27,7 @@ const MEMBER_LIST_SETTLE_MS = 50;
 
 interface MemberListWatch {
   written(contextGraphId: string): void;
-  begin(contextGraphId: string): void;
+  begin(contextGraphId: string, unwatchedBefore: boolean, acceptedBefore: boolean): void;
   forget(contextGraphId: string): void;
 }
 
@@ -57,8 +58,11 @@ export function watchMemberLists(agent: object, ports: MemberListWatchPorts): (c
       written.add(contextGraphId);
       read(contextGraphId);
     },
-    begin: (contextGraphId) => {
-      if (!last.has(contextGraphId) && ports.watches(contextGraphId)) read(contextGraphId);
+    begin: (contextGraphId, unwatchedBefore, acceptedBefore) => {
+      if ((last.has(contextGraphId) && !unwatchedBefore) || !ports.watches(contextGraphId)) return;
+      // Whatever was written while the graph was not watched went by unseen.
+      if (unwatchedBefore && acceptedBefore) written.add(contextGraphId);
+      read(contextGraphId);
     },
     forget: (contextGraphId) => {
       last.delete(contextGraphId);
@@ -69,11 +73,15 @@ export function watchMemberLists(agent: object, ports: MemberListWatchPorts): (c
 }
 
 /**
- * This node now follows the graph as a member, and its authority is about to be
+ * This node follows the graph as a member, and its authority is about to be
  * read: remember the facts, so that the first write is compared like any other.
+ * `unwatchedBefore`: it did not follow the graph until now, or not for a moment.
+ * `acceptedBefore`: an authority accepted at an earlier time still counts.
  */
-export function beginMemberListWatch(agent: object, contextGraphId: string): void {
-  watchByAgent.get(agent)?.begin(contextGraphId);
+export function beginMemberListWatch(
+  agent: object, contextGraphId: string, unwatchedBefore: boolean, acceptedBefore: boolean,
+): void {
+  watchByAgent.get(agent)?.begin(contextGraphId, unwatchedBefore, acceptedBefore);
 }
 
 /** This node no longer follows the graph. */
