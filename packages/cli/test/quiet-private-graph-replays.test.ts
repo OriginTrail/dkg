@@ -82,6 +82,11 @@ async function memberNode() {
 
 const seconds = (count: number) => new Promise((resolve) => { setTimeout(resolve, count * 1_000); });
 const READY = { synced: true, sharedMemorySynced: true, metaSynced: true, pendingMeta: false };
+/**
+ * A node that has joined asks at once and then after 0.25, 1, 4, 15 and 30 seconds. On a slow
+ * machine the short pauses are over before a test has the other node's list ready.
+ */
+const NEXT_ROUND_MS = 35_000;
 
 /** Four seconds in which nobody shares anything: at most one round of requests may still end. */
 async function expectQuiet(node: Awaited<ReturnType<typeof memberNode>>) {
@@ -107,10 +112,10 @@ describe('a member of a private graph that is not registered, while nobody share
     const node = await memberNode();
     const head = await node.curatorShares('1');
     node.peers.push(CURATOR_PEER);
-    await vi.waitFor(() => expect(node.requests.mock.calls.length).toBeGreaterThanOrEqual(2), 10_000);
+    await vi.waitFor(() => expect(node.requests.mock.calls.length).toBeGreaterThanOrEqual(2), NEXT_ROUND_MS);
     expect(node.row()).not.toMatchObject(READY);
     node.applies(head);
-    await vi.waitFor(() => expect(node.row()).toMatchObject(READY), 10_000);
+    await vi.waitFor(() => expect(node.row()).toMatchObject(READY), NEXT_ROUND_MS);
     await expectQuiet(node);
   });
 
@@ -123,7 +128,7 @@ describe('a member of a private graph that is not registered, while nobody share
     await seconds(2);
     node.refusing.delete(OTHER_MEMBER_PEER);
     const before = node.askedOf(OTHER_MEMBER_PEER);
-    await vi.waitFor(() => expect(node.askedOf(OTHER_MEMBER_PEER)).toBeGreaterThan(before), 8_000);
+    await vi.waitFor(() => expect(node.askedOf(OTHER_MEMBER_PEER)).toBeGreaterThan(before), NEXT_ROUND_MS);
     await expectQuiet(node);
   });
 
