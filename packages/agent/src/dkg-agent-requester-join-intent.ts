@@ -41,6 +41,12 @@ function graphsLeftOf(agent: DKGAgent): GraphsLeft {
 }
 
 /**
+ * Nodes that still have to save to disk what the user did last. It says so from before the write until a save has worked:
+ * after one that failed, the store has the value in memory alone, and the same command again finds nothing to write.
+ */
+const unsaved = new WeakSet<DKGAgent>();
+
+/**
  * A request by hand on its way. The user wants the graph with it, whatever they
  * left before. Until it went out that holds for this request alone: an approval of
  * an older one, which they had left, must not come back to life with it. It ends
@@ -111,7 +117,8 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     graphsLeftOf(this).byWireId.set(wireId, { left });
     if (!this.canHaveRepeatedJoinRequest(contextGraphId, wireId)) return;
     await this.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {
-      if (await this.storeGraphLeft(wireId, left)) await this.store.flush?.();
+      await this.storeGraphLeft(wireId, left);
+      await this.saveUserGraphChanges();
     }).catch((error: unknown) => this.log.warn(
       createOperationContext('system'),
       `Could not store that "${contextGraphId}" was ${change}: ${error instanceof Error ? error.message : String(error)}`,
@@ -147,9 +154,10 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     const row = { graph: REQUESTER_JOIN_STATE_GRAPH, subject: REQUESTER_JOIN_ALL_GRAPHS, predicate: REQUESTER_JOIN_STATE_LAST_CLEAR };
     const clearing = this.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {
       const { clears } = await readStoredWish(this.store);
+      unsaved.add(this);
       await this.store.insert([{ ...row, object: `"${randomUUID()}"` }]);
       for (const clear of clears) await deleteByPatternWithoutCount(this.store, { ...row, object: `"${clear}"` });
-      await this.store.flush?.();
+      await this.saveUserGraphChanges();
     });
     graphsLeft.set(this, {
       byWireId: new Map(), leftOthers: true, storingClear: clearing.catch(() => undefined),
@@ -192,14 +200,16 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
   }
 
   /**
-   * Whether the change has to be on disk before anybody hears of it. It is stored
-   * whether or not a request is found: its agent may not be loaded, or it is just
-   * being written. Only for a write in the lane of `REQUESTER_JOIN_STATE_GRAPH`.
+   * It is stored whether or not a request is found: its agent may not be loaded, or
+   * it is just being written. Only for a write in the lane of
+   * `REQUESTER_JOIN_STATE_GRAPH`, with `saveUserGraphChanges` after it.
    */
-  async storeGraphLeft(this: DKGAgent, wireId: string, left: boolean): Promise<boolean> {
+  async storeGraphLeft(this: DKGAgent, wireId: string, left: boolean): Promise<void> {
     const { lastClear, wantedSince: stored } = await readStoredWish(this.store, wireId);
     const value = left ? GRAPH_LEFT : lastClear;
-    if (stored.length === 1 && stored[0] === value) return false;
+    if (stored.length === 1 && stored[0] === value) return;
+    // A graph that they never left, and want: the next save of the store is soon enough. Some stores save all they hold.
+    if (left || stored.length > 0 || lastClear !== NEVER_CLEARED) unsaved.add(this);
     const row = {
       graph: REQUESTER_JOIN_STATE_GRAPH, subject: requesterJoinGraphSubject(wireId), predicate: REQUESTER_JOIN_STATE_WANTED_SINCE,
     };
@@ -207,8 +217,13 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     for (const before of stored) {
       if (before !== value) await deleteByPatternWithoutCount(this.store, { ...row, object: `"${before}"` });
     }
-    // A graph that they never left, and want: the next save of the store is soon enough. Some stores save all they hold.
-    return left || stored.length > 0 || lastClear !== NEVER_CLEARED;
+  }
+
+  /** Have on disk what must be there before anybody hears of it, also what an earlier save failed at. In the same lane. */
+  private async saveUserGraphChanges(this: DKGAgent): Promise<void> {
+    if (!unsaved.has(this)) return;
+    await this.store.flush?.();
+    unsaved.delete(this);
   }
 
   /**

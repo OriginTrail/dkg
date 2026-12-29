@@ -4,6 +4,8 @@
  * goes by and what it stores of that, across restarts, when they clear all
  * subscriptions, and beside a write that is held up or stops halfway.
  */
+import { mkdir, readFile, rmdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
@@ -22,6 +24,30 @@ stopNodesAfterEach();
 const hasLeftSince = async (agent: DKGAgent, graph: string, address: string) => (
   (await agent.readGraphWish(graph)).hasLeft((await joinState(agent, graph, address))!)
 );
+
+/** Until the writes are done that wait in the lane of what the user did with a graph. */
+const queuedWrites = (agent: DKGAgent) => agent.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {});
+
+/** What the store has at the moment a save to disk begins. */
+interface Saved { readonly clears: string[]; readonly wantedSince: (graph: string) => string[] }
+/** Every save from now on. */
+function savesOf(agent: DKGAgent): Saved[] {
+  const store = Reflect.get(agent, 'store') as TripleStore & Required<Pick<TripleStore, 'flush'>>;
+  const flush = store.flush.bind(store);
+  const saves: Saved[] = [];
+  vi.spyOn(store, 'flush').mockImplementation(async (...options) => {
+    const result = await store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> { ?s ?p ?o } }`);
+    const rows = result.type === 'bindings' ? result.bindings : [];
+    const valuesOf = (predicate: string, subject?: string) => rows
+      .flatMap(({ s, p, o }) => (p === predicate && (subject === undefined || s === subject) ? [o!] : []));
+    saves.push({
+      clears: valuesOf(REQUESTER_JOIN_STATE_LAST_CLEAR),
+      wantedSince: (graph) => valuesOf(REQUESTER_JOIN_STATE_WANTED_SINCE, requesterJoinGraphSubject(agent.contextGraphWireId(graph))),
+    });
+    return flush(...options);
+  });
+  return saves;
+}
 
 describe('a user who leaves a graph that they asked to join, or comes back to it', () => {
   it.each([
@@ -96,27 +122,28 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     await agent.setRequesterJoinRequestPending(asked, address, generation, 'curator');
     await startAutomatic(agent, asked, address, generation, 'curator');
     // To be on disk at once takes some stores a write of all they hold.
-    const saves = vi.spyOn(store as TripleStore & Required<Pick<TripleStore, 'flush'>>, 'flush');
-    const saved = () => saves.mock.calls.splice(0).length;
+    const saves = savesOf(agent);
+    /** What was stored of the graph each time that a save began. */
+    const saved = (graph: string) => saves.splice(0).map((at) => at.wantedSince(graph));
     for (const graph of [none, asked]) {
       agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
       expect(await stored(graph)).toEqual(['"never"']);
-      expect(saved(), 'they never left it').toBe(0);
+      expect(saved(graph), 'they never left it').toEqual([]);
       agent.unsubscribeFromContextGraph(graph);
       expect(await stored(graph)).toEqual(['"left"']);
-      expect(saved()).toBe(1);
+      expect(saved(graph)).toEqual([['"left"']]);
       expect(await stored(graph === none ? asked : none)).toEqual(graph === none ? [] : ['"never"']); // Each graph by itself.
       agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
       expect(await stored(graph)).toEqual(['"never"']);
-      expect(saved(), 'the leave is on disk').toBe(1);
+      expect(saved(graph), 'the leave is on disk').toEqual([['"never"']]);
       agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
       expect(await stored(graph)).toEqual(['"never"']);
-      expect(saved(), 'nothing has changed').toBe(0);
+      expect(saved(graph), 'nothing has changed').toEqual([]);
     }
     // The first that the node hears of a graph can be that they leave it, and by the hash of its name.
     agent.unsubscribeFromContextGraph(agent.contextGraphWireId(byHash));
     expect(await stored(byHash)).toEqual(['"left"']);
-    expect(saved()).toBe(1);
+    expect(saved(byHash)).toEqual([['"left"']]);
     // Nothing is read for a graph whose name has no wallet, and an id that names no graph is no error.
     const reads = vi.spyOn(agent, 'enqueueContextGraphSubscriptionPersistWrite');
     agent.noteUserGraphChange('a-public-graph', 'left');
@@ -138,6 +165,21 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     expect(said()).toHaveLength(2);
     warnings.mockClear();
     const insert = store.insert.bind(store);
+    // The store can report a failure and have the value anyway. The same command again has it saved.
+    const taken = vi.spyOn(store, 'insert').mockImplementationOnce(async (...write) => {
+      await insert(...write);
+      throw new Error('the disk is full');
+    });
+    const unheard = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    saves.length = 0;
+    agent.unsubscribeFromContextGraph(unheard);
+    expect(await stored(unheard)).toEqual(['"left"']);
+    expect([said().length, saved(unheard)]).toEqual([1, []]);
+    taken.mockRestore();
+    agent.unsubscribeFromContextGraph(unheard);
+    expect(await stored(unheard)).toEqual(['"left"']);
+    expect([said().length, saved(unheard)]).toEqual([1, [['"left"']]]);
+    warnings.mockClear();
     vi.spyOn(store, 'insert').mockImplementation(async (quads, ...rest) => {
       if (quads.some(({ subject }) => subject === requesterJoinGraphSubject(agent.contextGraphWireId(asked)))) throw new Error('the disk is full');
       return insert(quads, ...rest);
@@ -670,14 +712,61 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     expect(await agent.decideRequesterJoinRequest(graph, address, requestGeneration, 'approved', 'curator')).toEqual({ kind: 'withdrawn' });
   }, 60_000);
 
-  it('has it on disk at once that the user wants a graph after they cleared all subscriptions', async () => {
+  it('has it on disk at once that the user cleared all subscriptions, and what they do with a graph after that', async () => {
     const { agent } = await startNode('Member', sharedChain());
-    const store = Reflect.get(agent, 'store') as TripleStore & Required<Pick<TripleStore, 'flush'>>;
-    await agent.clearContextGraphSubscriptions();
-    const saves = vi.spyOn(store, 'flush');
-    agent.subscribeToContextGraph(`${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`, { syncMode: 'on-demand' });
-    await agent.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {}); // What is queued.
-    expect(saves).toHaveBeenCalledOnce();
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    const saves = savesOf(agent);
+    /** What was stored when the one save began that this takes. */
+    const savedBy = async (change: () => unknown) => {
+      await change();
+      await queuedWrites(agent);
+      expect(saves).toHaveLength(1);
+      const [{ clears, wantedSince }] = saves.splice(0) as [Saved];
+      return { clears, wantedSince: wantedSince(graph) };
+    };
+    const [first, second] = [
+      await savedBy(() => agent.clearContextGraphSubscriptions()), await savedBy(() => agent.clearContextGraphSubscriptions()),
+    ];
+    for (const at of [first, second]) expect(at).toEqual({ clears: [expect.stringMatching(/^"[\da-f-]{36}"$/u)], wantedSince: [] });
+    expect(second.clears).not.toEqual(first.clears);
+    expect(await savedBy(() => agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' })))
+      .toEqual({ clears: second.clears, wantedSince: second.clears });
+    expect(await savedBy(() => agent.unsubscribeFromContextGraph(graph))).toEqual({ clears: second.clears, wantedSince: ['"left"'] });
+  }, 60_000);
+
+  it.each([
+    ['leaves', 'withdrawn'], ['comes back to', 'approved'],
+  ] as const)('has it on disk that the user %s a graph once they say so again after a save that failed', async (does, kind) => {
+    const chain = sharedChain();
+    const saved = savedRows();
+    const { agent, address, wallet, dataDir } = await startNode('Member', chain, saved);
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    const generation = `0x${'1'.repeat(64)}`;
+    await agent.setRequesterJoinRequestPending(graph, address, generation, 'curator');
+    agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
+    await startAutomatic(agent, graph, address, generation, 'curator');
+    const change = async (to: typeof does) => {
+      if (to === 'leaves') agent.unsubscribeFromContextGraph(graph);
+      else agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
+      await queuedWrites(agent);
+    };
+    if (does === 'comes back to') await change('leaves');
+    const warnings = vi.spyOn(Reflect.get(agent, 'log') as { warn(...args: unknown[]): void }, 'warn');
+    const failures = () => warnings.mock.calls.filter(([, message]) => String(message).startsWith('Could not store that')).length;
+    const file = join(dataDir, 'store.nq');
+    await mkdir(`${file}.tmp`); // The store writes this file first, and cannot now.
+    await change(does);
+    expect(failures()).toBe(1);
+    await rmdir(`${file}.tmp`);
+    await change(does);
+    expect(failures()).toBe(1);
+
+    // The node crashes: what is on disk now is all there is.
+    const onDisk = await readFile(file);
+    await agent.stop();
+    await writeFile(file, onDisk);
+    const { agent: restarted } = await startNode('Member', chain, { wallet, dataDir, ...saved });
+    expect(await restarted.decideRequesterJoinRequest(graph, address, generation, 'approved', 'curator')).toMatchObject({ kind });
   }, 60_000);
 
   it.each([
