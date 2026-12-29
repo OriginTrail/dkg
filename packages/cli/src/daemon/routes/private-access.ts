@@ -1,4 +1,4 @@
-import { isSafeIri } from '@origintrail-official/dkg-core';
+import { assertSafeIri } from '@origintrail-official/dkg-core';
 import { isAccessError, type AccessErrorCode } from '@origintrail-official/dkg-publisher';
 import type { RequestContext } from './context.js';
 import { requireNodeAdmin } from '../node-admin-guard.js';
@@ -29,7 +29,7 @@ async function listOpenPrivate(ctx: RequestContext): Promise<void> {
   if (!requireNodeAdmin(authentication, res, 'GET /api/access/open-private', 'list who may read private content')) return;
   const cursor = url.searchParams.get('cursor') ?? undefined;
   const pageSize = Number(url.searchParams.get('pageSize') ?? DEFAULT_PAGE_SIZE);
-  if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > MAX_PAGE_SIZE || (cursor !== undefined && !isSafeIri(cursor))) {
+  if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > MAX_PAGE_SIZE || (cursor !== undefined && !canBeCursor(cursor))) {
     jsonResponse(res, 400, {
       code: 'ACCESS_INVALID_REQUEST',
       error: `"pageSize" must be 1 to ${MAX_PAGE_SIZE}, and "cursor" the nextCursor of the page before`,
@@ -44,6 +44,15 @@ async function listOpenPrivate(ctx: RequestContext): Promise<void> {
     if (!lifecycle.signal.aborted) throw error;
   } finally {
     lifecycle.dispose();
+  }
+}
+
+/** A cursor is the UAL of an asset as the store has it. That can have characters that `isSafeIri` refuses. */
+function canBeCursor(value: string): boolean {
+  try {
+    return assertSafeIri(value) === value;
+  } catch {
+    return false;
   }
 }
 

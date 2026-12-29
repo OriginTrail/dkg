@@ -156,6 +156,8 @@ describe('operator-owned private access HTTP route', () => {
     it.each([
       ['', { pageSize: 200, cursor: undefined }],
       [`?pageSize=1000&cursor=${encodeURIComponent(UAL)}`, { pageSize: 1000, cursor: UAL }],
+      // A store takes this UAL, so a page can end with it.
+      [`?cursor=${encodeURIComponent(`${UAL}\u00a0`)}`, { pageSize: 200, cursor: `${UAL}\u00a0` }],
     ])('asks for the page that the caller names: %j', async (query, expected) => {
       const f = listFixture(query);
       await handlePrivateAccessRoutes(f.ctx);

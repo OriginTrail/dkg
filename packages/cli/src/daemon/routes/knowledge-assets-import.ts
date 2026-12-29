@@ -30,6 +30,7 @@ import {
   IMPORTED_ARTIFACT_MAX_PAGE_BYTES,
   isDkgContentHash,
   verifyDkgContentHash,
+  type ImportedArtifactMetadataSource,
 } from "@origintrail-official/dkg-core";
 import { findReservedSubjectPrefix, isSkolemizedUri, snapshotAssertionScopedGraphs, createAssertionScopedGraphReplacement, type AssertionScopedGraphReplacement, subGraphRefusal } from "@origintrail-official/dkg-publisher";
 import { deleteByPatternWithoutCount, type Quad } from "@origintrail-official/dkg-storage";
@@ -62,6 +63,7 @@ import {
   isContextGraphAuthorizedReadAgent,
   type ImportedArtifactResolution,
 } from "./shared-assertion-helpers.js";
+import { mayReadLocalCopy } from "./imported-file-access.js";
 import { parseBoundary, parseMultipart, MultipartParseError } from "../../http/multipart.js";
 import { normalizeDetectedContentType, inferContentTypeFromFilename } from "../manifest.js";
 import { extractFromMarkdown, MARKITDOWN_CONTENT_TYPES } from "../../extraction/index.js";
@@ -79,6 +81,8 @@ type AssertionArtifactResolution = ImportedArtifactResolution & {
   kind: AssertionArtifactKind;
   hash: string;
   contentType: string;
+  /** What named the hash: the import record of this node, shared content, or only the request. */
+  namedBy: ImportedArtifactMetadataSource | 'request';
 };
 
 type AssertionArtifactFetchResult = Awaited<
@@ -197,6 +201,7 @@ async function resolveAssertionArtifact(
   }
 
   let artifact: ImportedArtifactResolution;
+  let namedBy: AssertionArtifactResolution['namedBy'] = 'request';
   try {
     artifact = await resolveImportedArtifactForRead(
       ctx,
@@ -205,7 +210,7 @@ async function resolveAssertionArtifact(
         fileHash: undefined,
       },
       'Import artifact bytes can only be read from imported assertions owned by the requesting agent',
-      { allowSharedMemoryFallback: true },
+      { allowSharedMemoryFallback: true, onMetadataSource: (source) => { namedBy = source; } },
     );
   } catch (err) {
     const directRemote = await resolveExplicitAuthorizedRemoteArtifact(ctx, raw, kind, requestedHash, err);
@@ -225,6 +230,7 @@ async function resolveAssertionArtifact(
     ...artifact,
     kind,
     hash: resolvedHash,
+    namedBy,
     contentType: kind === 'markdown' ? 'text/markdown' : artifact.sourceContentType,
   };
 }
@@ -271,6 +277,7 @@ async function resolveExplicitAuthorizedRemoteArtifact(
     ...(kind === 'markdown' ? { markdownHash: requestedHash } : {}),
     kind,
     hash: requestedHash,
+    namedBy: 'request',
     contentType: sourceContentType,
   };
 }
@@ -281,25 +288,18 @@ function isMissingImportMetadataError(err: unknown): boolean {
     && /No completed import metadata found for assertionUri/i.test(err.message);
 }
 
-function importedArtifactReadOwnerGuard(
-  ctx: RequestContext,
-  message: string,
-) {
-  return {
-    requestAgentAddress: ctx.requestAgentAddress,
-    message,
-    relaxOnPublicOpenCg: true,
-    relaxOnAuthorizedReadCg: true,
-  };
-}
-
 function resolveImportedArtifactForRead(
   ctx: RequestContext,
   raw: Record<string, unknown>,
   message: string,
-  opts?: { allowSharedMemoryFallback?: boolean },
+  opts?: Parameters<typeof resolveImportedArtifact>[3],
 ): Promise<ImportedArtifactResolution> {
-  return resolveImportedArtifact(ctx, raw, importedArtifactReadOwnerGuard(ctx, message), opts);
+  const guard = { requestAgentAddress: ctx.requestAgentAddress, message, relaxOnPublicOpenCg: true, relaxOnAuthorizedReadCg: true };
+  return resolveImportedArtifact(ctx, raw, guard, opts);
+}
+
+async function mayReadLocalArtifact(ctx: RequestContext, { namedBy, hash, contextGraphId, assertionAgentAddress }: AssertionArtifactResolution): Promise<boolean> {
+  return namedBy === 'durable' || mayReadLocalCopy(ctx, { hash, contextGraphId, agentAddress: assertionAgentAddress, knownFromContent: namedBy === 'shared-memory' });
 }
 
 // POST /api/knowledge-assets/import-artifact/resolve
@@ -344,7 +344,8 @@ export async function handleKaImportArtifactRead(ctx: RequestContext): Promise<v
       });
     }
 
-    const statResult = await fileStore.stat(resolved.hash);
+    // A copy the caller may not read here is asked for from the other nodes, like one that is not here.
+    const statResult = await mayReadLocalArtifact(ctx, resolved) ? await fileStore.stat(resolved.hash) : null;
     if (statResult) {
       const bytes = await fileStore.readRange(resolved.hash, offset, maxBytes);
       if (bytes) {
@@ -490,11 +491,12 @@ export async function handleKaImportArtifactReadMarkdown(ctx: RequestContext): P
   const parsed = safeParseJson(body, res);
   if (!parsed) return;
   try {
+    let namedBy: AssertionArtifactResolution['namedBy'] = 'request';
     const artifact = await resolveImportedArtifactForRead(
       ctx,
       parsed as Record<string, unknown>,
       'Import artifact Markdown can only be read from imported assertions owned by the requesting agent',
-      { allowSharedMemoryFallback: true },
+      { allowSharedMemoryFallback: true, onMetadataSource: (source) => { namedBy = source; } },
     );
     const maxBytes = normalizeMarkdownReadLimit((parsed as Record<string, unknown>).maxBytes);
     if (!artifact.markdownHash) {
@@ -503,14 +505,11 @@ export async function handleKaImportArtifactReadMarkdown(ctx: RequestContext): P
         artifact,
       });
     }
-    const bytes = await fileStore.get(artifact.markdownHash);
+    const resolved: AssertionArtifactResolution = {
+      ...artifact, kind: 'markdown', hash: artifact.markdownHash, namedBy, contentType: 'text/markdown',
+    };
+    const bytes = await mayReadLocalArtifact(ctx, resolved) ? await fileStore.get(artifact.markdownHash) : null;
     if (!bytes) {
-      const resolved: AssertionArtifactResolution = {
-        ...artifact,
-        kind: 'markdown',
-        hash: artifact.markdownHash,
-        contentType: 'text/markdown',
-      };
       const rawSourcePeerId = (parsed as Record<string, unknown>).sourcePeerId;
       const sourcePeerId = typeof rawSourcePeerId === 'string' && rawSourcePeerId.trim()
         ? rawSourcePeerId.trim()

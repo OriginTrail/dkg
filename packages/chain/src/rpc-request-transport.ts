@@ -40,8 +40,12 @@ export type RpcRequestClass = 'foreground' | 'background';
  * own class, and in the background class the request is not held by the
  * start-up delay. The request still consumes that class's ordinary rate
  * budget.
+ *
+ * `awaited` marks background work that somebody is waiting for. It may also
+ * take a permit that would otherwise go unused; see `RpcRequestGovernor`.
+ * In the foreground class it changes nothing.
  */
-export type RpcRequestAdmissionPriority = 'authority';
+export type RpcRequestAdmissionPriority = 'authority' | 'awaited';
 
 /**
  * What one deadline-bound attempt is doing at the HTTP boundary: requests still
@@ -217,11 +221,18 @@ function runOwnedRpcRequestContext<T>(
  * Run adapter-owned shared work outside every caller's request policy: no
  * inherited priority, cancellation, observer, attempt accounting or usage
  * attribution. A request that serves several callers at once has none of
- * theirs; each of them waits for it under its own.
+ * theirs; each of them waits for it under its own. Work that serves one kind
+ * of caller alone may be given that kind's priority.
  */
-export function withDetachedRpcRequestContext<T>(requestClass: RpcRequestClass, fn: () => T): T {
-  return withRpcActivityObserver(undefined, () =>
-    rpcRequestContext.run({ requestClass }, () => withRpcUsageIssuerContext({}, fn)));
+export function withDetachedRpcRequestContext<T>(
+  requestClass: RpcRequestClass,
+  fn: () => T,
+  admissionPriority?: RpcRequestAdmissionPriority,
+): T {
+  return withRpcActivityObserver(undefined, () => rpcRequestContext.run(
+    { requestClass, ...(admissionPriority === undefined ? {} : { admissionPriority }) },
+    () => withRpcUsageIssuerContext({}, fn),
+  ));
 }
 
 /**

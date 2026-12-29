@@ -31,6 +31,10 @@ function getAckProvider(): V10ACKProvider {
 }
 
 let CONTEXT_GRAPH: string = 'test-update';
+/** The graph in these tests is named by its number on chain. */
+const resolveOnChainCgId = async (contextGraphId: string) => (
+  /^[1-9]\d*$/.test(contextGraphId) ? contextGraphId : null
+);
 let _kav10Address: string;
 let _provider: ethers.JsonRpcProvider;
 const _author = new ethers.Wallet(HARDHAT_KEYS.CORE_OP);
@@ -205,7 +209,7 @@ describe('UpdateHandler', () => {
       ctx: { provider: _provider, kav10Address: _kav10Address },
       v10ACKProvider: getAckProvider(),
     });
-    handler = new UpdateHandler(store, chain, eventBus);
+    handler = new UpdateHandler(store, chain, eventBus, { resolveOnChainCgId });
   });
   afterEach(async () => {
     await revertSnapshot(_testSnapshot);
@@ -305,7 +309,7 @@ describe('UpdateHandler', () => {
     // dkg-agent.ts `update()`) against a node that learns about the update
     // from this message only and holds the version from before it.
     const receiverStore = new OxigraphStore();
-    const receiverHandler = new UpdateHandler(receiverStore, chain, new TypedEventBus());
+    const receiverHandler = new UpdateHandler(receiverStore, chain, new TypedEventBus(), { resolveOnChainCgId });
     const vmGraph = vmGraphFor(CONTEXT_GRAPH, original.kaId);
     await receiverStore.insert([
       { subject: ENTITY_A, predicate: 'http://schema.org/name', object: '"Original-pub"', graph: vmGraph },
@@ -905,7 +909,7 @@ describe('UpdateHandler', () => {
       }));
       await receiverStore.insert(quadsToInsert);
     }
-    const receiverHandler = new UpdateHandler(receiverStore, chain, new TypedEventBus());
+    const receiverHandler = new UpdateHandler(receiverStore, chain, new TypedEventBus(), { resolveOnChainCgId });
 
     const preResult = await receiverStore.query(
       `SELECT ?root WHERE { GRAPH <${META_GRAPH}> { ?ual <${DKG}merkleRoot> ?root . ?ual <${DKG}batchId> "${original.kaId}"^^<http://www.w3.org/2001/XMLSchema#integer> } }`,

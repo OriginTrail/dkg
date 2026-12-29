@@ -25,7 +25,7 @@
 //       sub-graph the asset was shared into; its assets live in graphs below it.
 //       Exit 0 present, 1 absent or partial (ask again), 4 present with another value.
 
-import { pathToFileURL } from 'node:url';
+import { startedDirectly } from '../started-directly.mjs';
 
 const XSD = 'http://www.w3.org/2001/XMLSchema#';
 const BS = String.fromCharCode(92);
@@ -220,6 +220,6 @@ function main(argv) {
   throw new Error('usage: content-shapes.mjs list | describe <key> | body ... | check <key> <sharedMemoryGraph>');
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (startedDirectly(import.meta.url)) {
   try { main(process.argv.slice(2)); } catch (error) { console.error(error.message); process.exitCode = 2; }
 }

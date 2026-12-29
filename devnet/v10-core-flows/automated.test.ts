@@ -661,11 +661,6 @@ describe('4. operator-fee accrual + withdrawal', () => {
     }
     expect(scoreNow, `node1 must have non-zero RS score in epoch ${scoreEpoch}`).toBeGreaterThan(0n);
 
-    const allScore = await state.rs.getAllNodesEpochScore(scoreEpoch);
-    const epochPool = await publishingPoolOf(state, scoreEpoch);
-    const grossNode1 = (epochPool * scoreNow) / allScore;
-    const expectedFee = (grossNode1 * 1000n) / 10000n; // 10% of gross
-
     // Warp across at least one full epoch boundary so claim() can settle
     // scoreEpoch rewards under the now-active 10% operator fee.
     const blockBeforeWarp = await state.provider.getBlock('latest');
@@ -679,6 +674,14 @@ describe('4. operator-fee accrual + withdrawal', () => {
     await state.provider.send('hardhat_mine', ['0x5', '0x0']);
     const newEpoch = await state.chronos.getCurrentEpoch();
     expect(newEpoch).toBeGreaterThan(scoreEpoch);
+
+    // The prediction, from the epoch's final scores: while the epoch runs, the other nodes hand in
+    // their proofs seconds after node1, and each of them makes node1's share smaller.
+    const finalScore = await state.rs.getNodeEpochScore(scoreEpoch, identityId);
+    const allScore = await state.rs.getAllNodesEpochScore(scoreEpoch);
+    const epochPool = await publishingPoolOf(state, scoreEpoch);
+    const grossNode1 = (epochPool * finalScore) / allScore;
+    const expectedFee = (grossNode1 * 1000n) / 10000n; // 10% of gross
 
     const feeBpsLatest = await state.profileStorage.getOperatorFee(identityId);
     // ABI returns uint16 → ethers v6 surfaces it as `bigint`. Compare with the

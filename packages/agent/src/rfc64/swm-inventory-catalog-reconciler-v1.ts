@@ -82,6 +82,8 @@ export interface Rfc64ListedKaUalsV1 {
   readonly leftOut: ReadonlySet<string>;
   /** Chosen for the catalog before, by a projection that is not finished. */
   readonly claimed: ReadonlySet<string>;
+  /** Could not be listed the last time: these get a free row after the others. */
+  readonly last?: ReadonlySet<string>;
 }
 
 export interface PrepareRfc64SwmInventoryCatalogTargetInputV1 {
@@ -101,6 +103,11 @@ export interface PrepareRfc64SwmInventoryCatalogTargetInputV1 {
    * then to the shares that have waited longest.
    */
   readonly listedKaUals?: () => Promise<Rfc64ListedKaUalsV1>;
+  /**
+   * Whether a failed read shows that the share itself is damaged. With it such a share is left out
+   * and the others are prepared; any other failure still rejects. Without it every failure does.
+   */
+  readonly isShareFault?: (failure: unknown) => boolean;
   /** Resolve the exact durable shared projection and seal named by one signed row. */
   readonly resolveAsset: (
     row: Readonly<SwmAuthorInventoryRowV1>,
@@ -114,8 +121,10 @@ export interface PreparedRfc64SwmInventoryCatalogTargetV1 {
   readonly catalogScope: Readonly<AuthorCatalogScopeV1>;
   /** Canonical inventory order, which is also mathematical packed-KA order. */
   readonly assets: readonly Readonly<Rfc64PublicCatalogSuccessorAssetInputV1>[];
-  /** Shares the catalog has no row for yet. */
-  readonly waitingShares: number;
+  /** The assets of the shares the catalog has no row for yet. */
+  readonly waiting: readonly string[];
+  /** Rows whose share is damaged, each with the failure that shows it. */
+  readonly damaged: readonly Readonly<{ row: Readonly<SwmAuthorInventoryRowV1>; failure: unknown }>[];
 }
 
 /**
@@ -137,38 +146,69 @@ export async function prepareRfc64SwmInventoryCatalogTargetV1(
     bucketCount: '1',
   }) as AuthorCatalogScopeV1;
   const listable = listableSwmInventoryRowsV1(rows);
-  const target = listable.length <= RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1 || input.listedKaUals === undefined
-    ? listable : fillCatalogRows(listable, await input.listedKaUals());
-  const assets = await mapWithConcurrencyAbortAndDrain(
-    target,
-    resolveConcurrencyV1(input.resolveConcurrency),
-    async (row, _index, signal): Promise<Rfc64PublicCatalogSuccessorAssetInputV1> => {
-      let resolved: Rfc64PublicCatalogSuccessorAssetInputV1;
-      try {
-        signal.throwIfAborted();
-        resolved = await input.resolveAsset(row, signal);
-        signal.throwIfAborted();
-      } catch (cause) {
-        fail(
-          'swm-catalog-reconcile-resolution',
-          `durable catalog asset could not be resolved for ${row.kaUal}`,
-          cause,
-        );
-      }
-      const asset = snapshotAsset(resolved);
-      assertAssetBindsInventoryRow(asset, row);
-      return asset;
-    },
-    input.signal,
-  );
+  const fill = listable.length <= RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1 || input.listedKaUals === undefined
+    ? undefined : await input.listedKaUals();
+  const read = new Map<Readonly<SwmAuthorInventoryRowV1>, Rfc64PublicCatalogSuccessorAssetInputV1>();
+  const damaged = new Map<Readonly<SwmAuthorInventoryRowV1>, unknown>();
+  const untried = (rows: readonly Readonly<SwmAuthorInventoryRowV1>[]) => rows.filter((row) => !read.has(row) && !damaged.has(row));
+  let next = fill === undefined ? listable : fillCatalogRows(listable, fill);
+  while (next.length > 0) {
+    await mapWithConcurrencyAbortAndDrain(
+      next,
+      resolveConcurrencyV1(input.resolveConcurrency),
+      async (row, _index, signal) => {
+        try {
+          read.set(row, await resolveRow(input, row, signal));
+        } catch (first) {
+          if (signal.aborted || input.isShareFault?.(first) !== true) throw first;
+          // An answer that was cut short looks like damage, too: only a second one like it counts.
+          try {
+            read.set(row, await resolveRow(input, row, signal));
+          } catch (failure) {
+            if (signal.aborted || !input.isShareFault(failure)) throw failure;
+            damaged.set(row, failure);
+          }
+        }
+      },
+      input.signal,
+    );
+    // The row of a damaged share that is not on the list goes to a share that waits.
+    next = fill === undefined ? [] : untried(fillCatalogRows(
+      listable.filter((row) => !damaged.has(row) || fill.listed.has(row.kaUal)), fill,
+    ));
+  }
 
   return Object.freeze({
     inventoryHeadObjectDigest,
     inventoryScope,
     catalogScope,
-    assets: Object.freeze(assets),
-    waitingShares: listable.length - target.length,
+    assets: Object.freeze(listable.flatMap((row) => read.get(row) ?? [])),
+    waiting: Object.freeze(untried(listable).map(({ kaUal }) => kaUal)),
+    damaged: Object.freeze([...damaged].map(([row, failure]) => Object.freeze({ row, failure }))),
   });
+}
+
+/** The asset one signed row names, checked against that row. */
+async function resolveRow(
+  input: Pick<PrepareRfc64SwmInventoryCatalogTargetInputV1, 'resolveAsset'>,
+  row: Readonly<SwmAuthorInventoryRowV1>,
+  signal: AbortSignal,
+): Promise<Rfc64PublicCatalogSuccessorAssetInputV1> {
+  let resolved: Rfc64PublicCatalogSuccessorAssetInputV1;
+  try {
+    signal.throwIfAborted();
+    resolved = await input.resolveAsset(row, signal);
+    signal.throwIfAborted();
+  } catch (cause) {
+    fail(
+      'swm-catalog-reconcile-resolution',
+      `durable catalog asset could not be resolved for ${row.kaUal}`,
+      cause,
+    );
+  }
+  const asset = snapshotAsset(resolved);
+  assertAssetBindsInventoryRow(asset, row);
+  return asset;
 }
 
 /** The rows of a snapshot, flat or in pages, with the digest of the head that signs them. */
@@ -196,10 +236,12 @@ export function listableSwmInventoryRowsV1(rows: readonly Readonly<SwmAuthorInve
  */
 function fillCatalogRows(
   listable: readonly Readonly<SwmAuthorInventoryRowV1>[],
-  { listed, leftOut, claimed }: Rfc64ListedKaUalsV1,
+  { listed, leftOut, claimed, last }: Rfc64ListedKaUalsV1,
 ): readonly Readonly<SwmAuthorInventoryRowV1>[] {
   const chosen = new Set(listable.filter(({ kaUal }) => listed.has(kaUal)));
-  const claim = ({ kaUal }: Readonly<SwmAuthorInventoryRowV1>) => leftOut.has(kaUal) ? 2 : claimed.has(kaUal) ? 1 : 0;
+  const claim = ({ kaUal }: Readonly<SwmAuthorInventoryRowV1>) => (
+    leftOut.has(kaUal) ? 2 : last?.has(kaUal) ? -1 : claimed.has(kaUal) ? 1 : 0
+  );
   const waiting = listable.filter((row) => !chosen.has(row)).sort((left, right) => (
     claim(right) - claim(left) || Number(BigInt(left.sharedAt) - BigInt(right.sharedAt))
   ));

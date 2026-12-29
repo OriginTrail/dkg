@@ -197,7 +197,7 @@ describe('a member asset that a curator publishes (GH#3134)', () => {
     expect(projectionRepair(member)).toMatchObject({ outcome: 'reconciled', consecutiveFailures: 0 });
   }, 120_000);
 
-  it('stalls on a row with no shared-memory copy and no finalized asset where shares do not expire, once per head', async () => {
+  it('keeps the listed row of a share with no shared-memory copy and no finalized asset, lists the next one, and sweeps once per head', async () => {
     const member = await startAgent('finalized-twin-heal-unfinalized');
     neverExpires(member);
     const a = await share(member, 1n, 'member-asset-a');
@@ -211,17 +211,15 @@ describe('a member asset that a curator publishes (GH#3134)', () => {
       kaNumber: 1n,
     }, createOperationContext('share'));
 
-    // A later share is never placed: every projection of the whole catalog fails on A's row.
+    // A later share gets its row, and A's stays as it was signed.
     const b = await share(member, 2n, 'member-asset-b');
-    expect(memberCatalog(member)).toEqual(catalogWithA);
-    expect(projectionRepair(member)).toMatchObject({ outcome: 'failed', diagnostic: { kind: 'integrity' } });
-    expect(projectionRepair(member)!.nextAttemptAtMs).not.toBeNull();
-    const failure = await member.reconcileRfc64PublicCatalogFromSwmInventoryV1({
-      contextGraphId: CONTEXT_GRAPH_ID,
-      authorAddress: MEMBER,
-    }).then(() => null, (error: unknown) => error);
-    expect(causes(failure).some((cause) => cause instanceof CatalogRepairIntegrityErrorV1
-      && /workspace head differs/u.test(cause.message))).toBe(true);
+    await member.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+    expect(catalogWithA).toMatchObject({ inventoryRowCount: '1' });
+    expect(memberCatalog(member)).toMatchObject({ inventoryRowCount: '2', catalogVersion: '2' });
+    expect(projectionRepair(member)).toMatchObject({ outcome: 'reconciled', nextAttemptAtMs: null });
+    await expect(member.reconcileRfc64PublicCatalogFromSwmInventoryV1({
+      contextGraphId: CONTEXT_GRAPH_ID, authorAddress: MEMBER,
+    })).resolves.toMatchObject({ status: 'existing', targetAssetCount: 2, unlistableShares: 1 });
 
     // The sweep kept both rows, and did not run again on the same inventory head.
     expect(inventoryRows(member)).toEqual([a.kaUal, b.kaUal].sort());

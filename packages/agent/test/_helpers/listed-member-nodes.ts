@@ -21,13 +21,16 @@ const NAME = 'http://schema.org/name';
 const agents: DKGAgent[] = [];
 const dirs: string[] = [];
 
+/** Stops the nodes that were started so far, and removes their folders. */
+export async function stopNodes(): Promise<void> {
+  vi.restoreAllMocks();
+  await Promise.allSettled(agents.splice(0).map((agent) => agent.stop()));
+  await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+}
+
 /** Call once in a test file: it stops the nodes that a test started, and removes their folders. */
 export function stopNodesAfterEach(): void {
-  afterEach(async () => {
-    vi.restoreAllMocks();
-    await Promise.allSettled(agents.splice(0).map((agent) => agent.stop()));
-    await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
-  }, 60_000);
+  afterEach(stopNodes, 60_000);
 }
 
 export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -50,7 +53,11 @@ export function sharedChain() {
     viewOf(signer: string): MockChainAdapter {
       const view = new MockChainAdapter('mock:31337', signer);
       Object.assign(view, { contextGraphs: Reflect.get(first, 'contextGraphs') });
-      return view;
+      // One number for each registration, whichever node makes it.
+      return Object.defineProperty(view, 'nextContextGraphId', {
+        get: () => Reflect.get(first, 'nextContextGraphId'),
+        set: (next: bigint) => { Reflect.set(first, 'nextContextGraphId', next); },
+      });
     },
   };
 }
@@ -67,9 +74,12 @@ interface NodeOptions {
   readonly wallet?: ethers.HDNodeWallet;
   readonly signer?: string;
   readonly dataDir?: string;
+  readonly nodeRole?: 'core' | 'edge';
   readonly subscriptions?: Map<string, ContextGraphSubscriptionRecord>;
   readonly memberships?: ReturnType<typeof savedRows>['memberships'];
   readonly beforeStart?: (agent: DKGAgent) => void;
+  /** Off: the node follows the publish topics of its graphs. */
+  readonly catalog?: boolean;
 }
 
 export async function startNode(name: string, chain: ReturnType<typeof sharedChain>, options: NodeOptions = {}) {
@@ -86,7 +96,9 @@ export async function startNode(name: string, chain: ReturnType<typeof sharedCha
     listenPort: 0,
     skills: [],
     dataDir,
+    ...(options.nodeRole === undefined ? {} : { nodeRole: options.nodeRole }),
     kaNumberAllocator: makeTestKaNumberAllocator(),
+    ...(options.catalog === undefined ? {} : { rfc64CatalogActivation: { enabled: options.catalog } }),
     chainConfig: { rpcUrl: 'http://127.0.0.1:0', hubAddress: ethers.ZeroAddress, operationalKeys: [wallet.privateKey] },
     ...(subscriptions === undefined ? {} : {
       contextGraphSubscriptionStore: {

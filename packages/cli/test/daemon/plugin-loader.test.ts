@@ -86,6 +86,20 @@ describe('loadRoutePlugins', () => {
     expect(warn.calls).toEqual([]);
   });
 
+  it('says at startup that a plugin without readable routes answers the node operator only', async () => {
+    const { log, warn } = makeLogger();
+    const infos: string[] = [];
+    log.info = ((_ctx: unknown, message: string) => { infos.push(message); }) as typeof log.info;
+    const withRoutes = (routes: string) => writeTempEsm('plugin.mjs', `export default { name: 'p', ${routes} handle() {} };`);
+    await loadRoutePlugins([withRoutes("routes: [{ methods: 'GET', path: '/x', access: 'token' }],")], log);
+    expect(infos).toEqual([]);
+    await loadRoutePlugins([withRoutes(''), withRoutes("routes: ['/x'],")], log);
+    expect(infos).toHaveLength(2);
+    expect(infos[0]).toMatch(/route-plugin-operator-only: .* declares no routes, so it answers the node operator only/);
+    expect(infos[1]).toMatch(/has "routes" that cannot be read/);
+    expect(warn.calls).toEqual([]);
+  });
+
   it('skips and warns on a non-existent package name', async () => {
     const { log, warn } = makeLogger();
     const plugins = await loadRoutePlugins(['definitely-not-a-real-pkg-xyz'], log);

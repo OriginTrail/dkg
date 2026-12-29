@@ -17,6 +17,11 @@ export interface StoreMutation {
   readonly removals?: readonly StoreRemoval[];
   /** It may change anything (an UPDATE, a prefix delete). */
   readonly everything?: boolean;
+  /**
+   * Every graph such a write may change: the one a prefix delete works on, or what the caller of an
+   * UPDATE declares to the store (`QueryOptions.writtenGraphs`). Absent: any graph.
+   */
+  readonly writtenGraphs?: readonly string[];
 }
 
 /**

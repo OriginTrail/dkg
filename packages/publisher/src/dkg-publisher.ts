@@ -13,7 +13,7 @@ import { verifyCompletedLegacyPromote } from './completed-legacy-promote.js';
 import { snapshotPublisherPromoteOptions, type PublisherAssertionPromoteOptions, type AssertionPromoteResult } from './assertion-promote-types.js';
 export type { PublisherAssertionPromoteOptions } from './assertion-promote-types.js';
 import { tryCreateShareCompletionEvidence } from './share-completion-evidence.js';
-import { preparePromoteRecoveryBinding, assertPromoteRecoveryBinding, namesAccessPolicy, type PromoteRecoveryAdmission } from './promote-recovery-binding.js';
+import { preparePromoteRecoveryBinding, assertPromoteRecoveryBinding, namedAccessOfShare, type PromoteRecoveryAdmission } from './promote-recovery-binding.js';
 import { throwIfCatalogFloorAuthorityUnavailable } from './catalog-floor-authority-error.js';
 import { readAssertionLifecycleRecord, resolveAssertionReadAuthor, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { resetAssertionLifecycle } from './assertion-lifecycle-reset.js';
@@ -119,8 +119,9 @@ import {
   type OnChainProvenance,
 } from './metadata.js';
 import { isPartOfRootScopedAsset } from './root-scoped-metadata.js';
+import { shareAuthorRow } from './share-author-record.js';
 import { removeCopyOfReplacedVersion } from './replaced-version-copy.js';
-import { hasSubGraphRegistration, requireSubGraphRegistration, type UnregisteredSubGraphResolver } from './sub-graph-registration.js';
+import { hasSubGraphRegistration, requireSubGraphRegistration, type ForeignSubGraphCheck, type UnregisteredSubGraphResolver } from './sub-graph-registration.js';
 import {
   resolveKnowledgeAssetOperationPublicQuads,
   resolveKnowledgeAssetWorkspaceHead,
@@ -496,6 +497,8 @@ export interface DKGPublisherConfig {
   resolveDurableRootMaterializationAtomicCompanion?: DurableRootAtomicCompanionResolver;
   /** Asked before a write into a sub-graph this node has not registered is refused (#3293). */
   resolveUnregisteredSubGraph?: UnregisteredSubGraphResolver;
+  /** Asked before every write into a sub-graph: whether its stored name belongs to another context graph. */
+  isForeignSubGraph?: ForeignSubGraphCheck;
   /**
    * RFC ka-metadata-trim Phase 3 (P3.3) — `metadata.provenanceEvents` config.
    * Default `true`. When `false` ("lite mode"), the lifecycle writers skip the
@@ -1004,6 +1007,7 @@ export class DKGPublisher implements Publisher {
   private readonly resolveDurableRootMaterializationAtomicCompanion?:
     DurableRootAtomicCompanionResolver;
   private readonly resolveUnregisteredSubGraph?: UnregisteredSubGraphResolver;
+  private readonly isForeignSubGraph?: ForeignSubGraphCheck;
   /** Authors whose allocator floor has been reconciled against the chain this process. */
   private readonly reconciledKaAuthors = new Set<string>();
   /** RFC ka-metadata-trim P3.3 — gate for the lifecycle PROV event rows (default true). */
@@ -1020,6 +1024,7 @@ export class DKGPublisher implements Publisher {
     this.resolveDurableRootMaterializationAtomicCompanion =
       config.resolveDurableRootMaterializationAtomicCompanion;
     this.resolveUnregisteredSubGraph = config.resolveUnregisteredSubGraph;
+    this.isForeignSubGraph = config.isForeignSubGraph;
     this.provenanceEvents = config.provenanceEvents !== false;
     this.eventBus = config.eventBus;
     this.keypair = config.keypair;
@@ -2578,7 +2583,7 @@ export class DKGPublisher implements Publisher {
       if (!sgValidation.valid) throw new Error(`Invalid sub-graph name: ${sgValidation.reason}`);
 
       const sgUri = contextGraphSubGraphUri(options.contextGraphId, options.subGraphName);
-      await requireSubGraphRegistration(this.store, options.contextGraphId, options.subGraphName, this.resolveUnregisteredSubGraph);
+      await requireSubGraphRegistration(this.store, options.contextGraphId, options.subGraphName, this.resolveUnregisteredSubGraph, this.isForeignSubGraph);
 
       options = {
         ...options,
@@ -5201,7 +5206,7 @@ export class DKGPublisher implements Publisher {
     // legacy update fallback was archived in
     // `archive-non-v10-contracts` (issue 0004) — adapters must now
     // provide the V10 `updateKnowledgeCollectionV10` surface.
-    let txResult: { success: boolean; hash: string; blockNumber?: number; txIndex?: number; publisherAddress?: string };
+    let txResult: { success: boolean; hash: string; blockNumber?: number; txIndex?: number; publisherAddress?: string; receiptFoundEarlyAtMs?: number };
     let earlyReturn: PublishResult | undefined;
     // GH#2270 PR-3 r4 — the same one write-ahead hook the publish path consumes; the ordering
     // contract (latch, phases first, durable callback LAST) has exactly one owner now.
@@ -5509,6 +5514,7 @@ export class DKGPublisher implements Publisher {
         blockNumber: txResult.blockNumber ?? 0,
         blockTimestamp: Math.floor(Date.now() / 1000),
         publisherAddress: effectivePublisherAddress,
+        ...(txResult.receiptFoundEarlyAtMs === undefined ? {} : { receiptFoundEarlyAtMs: txResult.receiptFoundEarlyAtMs }),
       },
     };
 
@@ -5791,7 +5797,7 @@ export class DKGPublisher implements Publisher {
   /**
    * One-shot startup migration for GH #748: rewrite SWM
    * `prov:wasAttributedTo` from peer-ID string literals to agent DID
-   * URIs (`<did:dkg:agent:0x…>`). Idempotent — each CG carries a
+   * URIs (`dkg:claimedAuthor <did:dkg:agent:0x…>`). Idempotent — each CG carries a
    * `<urn:dkg:migration:swm-attr-agent-did> dkg:appliedAt "<ts>"`
    * marker in `_meta` after a successful pass; subsequent boots skip
    * marked CGs. Best-effort: rows whose peer ID can't be resolved
@@ -5968,12 +5974,8 @@ export class DKGPublisher implements Publisher {
               subject,
               predicate: `${PROV}wasAttributedTo`,
             });
-            await this.store.insert([{
-              subject,
-              predicate: `${PROV}wasAttributedTo`,
-              object: `did:dkg:agent:${address}`,
-              graph: swmMetaGraph,
-            }]);
+            // The profile that names this agent for a peer proves nothing about the share, and a synced record can name any peer.
+            await this.store.insert([shareAuthorRow(subject, { claimedAgentAddress: address, publisherLiteral: objectLit }, swmMetaGraph)]);
             swmRewritten++;
           }
         }
@@ -6599,7 +6601,7 @@ export class DKGPublisher implements Publisher {
   ): Promise<void> {
     if (subGraphName === undefined) return;
     DKGPublisher.validateOptionalSubGraph(subGraphName);
-    await requireSubGraphRegistration(this.store, contextGraphId, subGraphName, this.resolveUnregisteredSubGraph);
+    await requireSubGraphRegistration(this.store, contextGraphId, subGraphName, this.resolveUnregisteredSubGraph, this.isForeignSubGraph);
   }
 
   clearSubGraphOwnership(ownershipKey: string): void {
@@ -8047,6 +8049,7 @@ export class DKGPublisher implements Publisher {
     );
     const seal = evidence.seal;
     assertPromoteSeal(seal, sealSubject, opts?.authorAgentAddress);
+    const named = seal.privateTripleCount === 0 ? null : namedAccessOfShare(opts);
     const contentScope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
     // A publish that waited for the same fence as this share gives way to it.
     const kaWriteLockKey = swmKaWriteLockKey(contextGraphId, opts?.subGraphName, contentScope.ual);
@@ -8471,13 +8474,11 @@ export class DKGPublisher implements Publisher {
     if (normalizedPrivateQuads.length > 0) {
       const target: PrivateContentVersion = { contextGraphId, scope: contentScope, subGraphName: opts?.subGraphName };
       const startsAnew = this.startsAnew(contentScope, promoteMetaGraph, contentScope.agentAddress, true);
-      // An operation that was claimed before has its record. A job of an earlier release does not say what was named.
-      const policyNamed = durablePromoteIntent ? undefined
-        : opts?.recoveryBinding ? opts.recoveryBinding.accessPolicyNamed : namesAccessPolicy(opts);
-      await (policyNamed === undefined
-        ? this.privateAccess.keepShare(target, promoteMetaGraph, operationIntent, startsAnew)
-        : this.privateAccess.recordShare(target, promoteMetaGraph,
-            policyNamed ? operationIntent : { publisherPeerId: operationIntent.publisherPeerId }, startsAnew));
+      // The last share that names settings decides, also when it repeats an operation that was claimed before.
+      // A job of an earlier release does not say what was named.
+      await (durablePromoteIntent || named === undefined
+        ? this.privateAccess.repeatShare(target, promoteMetaGraph, operationId, operationIntent, named, startsAnew)
+        : this.privateAccess.recordShare(target, promoteMetaGraph, { ...named, publisherPeerId: operationIntent.publisherPeerId }, startsAnew));
     }
     if (!durableShareOperationId) {
       await this.store.insert([operationIdQuad, operationIntentQuad]);

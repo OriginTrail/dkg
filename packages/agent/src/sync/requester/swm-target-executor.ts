@@ -64,6 +64,8 @@ export interface SwmTargetExecutorPortsV1 {
   readonly listSubGraphs: (
     contextGraphId: string,
   ) => Promise<Array<{ name: string; uri?: string }>>;
+  /** The kept ids inside a context graph's id, from memory: their names are no sub-graphs of it. */
+  readonly keptIdsInside?: (contextGraphId: string) => readonly string[];
   readonly createContextGraphSyncDeadline: (remainingContextGraphs: number) => number;
   readonly fetchSyncPages: SharedMemorySyncContext['fetchSyncPages'];
   readonly processSharedMemoryBatch: SharedMemorySyncContext['processSharedMemoryBatch'];
@@ -182,10 +184,7 @@ export class SwmTargetExecutorV1 {
         const { registered, excluded } = await this.#getSubGraphAdmission(contextGraphId);
         return [...registered, ...excluded];
       },
-      isKnownChildContextGraph: (contextGraphId, subGraphName) => isKnownContextGraphUri(
-        ports.store,
-        `${contextGraphDataGraphUri(contextGraphId)}/${subGraphName}`,
-      ),
+      isKnownChildContextGraph: (contextGraphId, subGraphName) => this.#isChildContextGraph(contextGraphId, subGraphName),
     });
   }
 
@@ -320,10 +319,7 @@ export class SwmTargetExecutorV1 {
       getExcludedSubGraphNames: async (contextGraphId) => (
         await this.#getSubGraphAdmission(contextGraphId)
       ).excluded,
-      isOwnContextGraph: (contextGraphId, name) => isKnownContextGraphUri(
-        this.#ports.store,
-        `${contextGraphDataGraphUri(contextGraphId)}/${name}`,
-      ),
+      isOwnContextGraph: (contextGraphId, name) => this.#isChildContextGraph(contextGraphId, name),
       includeRootScope: target.includeRootScope,
       stopOnBackoffWorthyFailure: target.stopOnBackoffWorthyFailure,
       ensureContextGraph: this.#recoveryMutation.ensureContextGraph,
@@ -493,6 +489,13 @@ export class SwmTargetExecutorV1 {
     }
   }
 
+  /** Whether `<contextGraphId>/<name>` is a context graph of its own here: kept, or declared in the store. */
+  async #isChildContextGraph(contextGraphId: string, name: string): Promise<boolean> {
+    const childId = `${contextGraphId}/${name}`;
+    return this.#ports.keptIdsInside?.(contextGraphId).includes(childId) === true
+      || await isKnownContextGraphUri(this.#ports.store, contextGraphDataGraphUri(childId));
+  }
+
   async #getSubGraphAdmission(
     contextGraphId: string,
   ): Promise<{ registered: string[]; excluded: string[] }> {
@@ -502,6 +505,7 @@ export class SwmTargetExecutorV1 {
         this.#ports.store,
         contextGraphId,
         this.#ports.listSubGraphs(contextGraphId),
+        this.#ports.keptIdsInside?.(contextGraphId) ?? [],
       );
       this.#subGraphAdmission.set(contextGraphId, current);
     }
@@ -537,12 +541,15 @@ async function getSharedMemorySubGraphAdmission(
   store: TripleStore,
   contextGraphId: string,
   subGraphsPromise: Promise<Array<{ name: string; uri?: string }>>,
+  keptIdsInside: readonly string[],
 ): Promise<{ registered: string[]; excluded: string[] }> {
   const registered: string[] = [];
-  const excluded: string[] = [];
+  // A kept id one name further is no sub-graph, listed here or not.
+  const excluded = keptIdsInside.map(id => id.slice(contextGraphId.length + 1)).filter(name => !name.includes('/'));
+  const keptNames = new Set(excluded);
   for (const subGraph of await subGraphsPromise) {
     const childContextGraphUri = `${contextGraphDataGraphUri(contextGraphId)}/${subGraph.name}`;
-    if (subGraph.uri && subGraph.uri !== childContextGraphUri) continue;
+    if (keptNames.has(subGraph.name) || (subGraph.uri && subGraph.uri !== childContextGraphUri)) continue;
     if (await isKnownContextGraphUri(store, childContextGraphUri)) {
       excluded.push(subGraph.name);
     } else {

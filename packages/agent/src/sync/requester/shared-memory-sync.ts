@@ -30,7 +30,7 @@ import {
   mergeLocalBudgetYieldEvidence,
 } from '../shared-memory-completion.js';
 import {
-  workspacePublicQuadsDigest,
+  receivedShareAuthorRows, workspacePublicQuadsDigest,
   withSnapshotScope,
   snapshotOperation,
   type WorkspaceSnapshotScope,
@@ -571,10 +571,9 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
         ? await recoveryBoundary.read(() => getExcludedSubGraphNames(pid))
         : undefined;
       const fetchedMetaQuads = includeRootScope
-        ? wsMetaResult.quads
-        : wsMetaResult.quads.filter((quad) => (
-          isNamedSubgraphSharedMemoryMetaGraph(pid, quad.graph)
-        ));
+        ? receivedShareAuthorRows(wsMetaResult.quads)
+        : receivedShareAuthorRows(wsMetaResult.quads.filter((quad) => (
+          isNamedSubgraphSharedMemoryMetaGraph(pid, quad.graph))));
       // Every lane admits the sub-graphs the responder serves (#3301).
       const verificationSubGraphNames = await recoveryBoundary.read(() => admitServedSubGraphNames({
         contextGraphId: pid, metaQuads: fetchedMetaQuads, registeredSubGraphNames, excludedSubGraphNames, isOwnContextGraph,

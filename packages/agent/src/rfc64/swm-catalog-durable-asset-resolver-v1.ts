@@ -345,9 +345,10 @@ function checkStrictSealV1(
   let seal: CanonicalGraphScopedAuthorSealV1;
   try {
     seal = canonicalGraphScopedAuthorSealFromAssertionSealV1(candidate.seal);
-  } catch (failure) {
-    // Reported as it was thrown when no other candidate is the identity's seal.
-    return Object.freeze({ ok: false, failure });
+  } catch (cause) {
+    return Object.freeze({ ok: false, failure: new CatalogRepairIntegrityErrorV1(
+      cause instanceof Error ? cause.message : `durable RFC-64 catalog asset ${identity.kaUal} has an unusable author seal`, { cause },
+    ) });
   }
   return checkCanonicalSealV1(seal, identity);
 }
