@@ -40,6 +40,13 @@ export type PrivateRecoverySkipDecision = Readonly<
   }
   | {
     kind: 'skip';
+    reason: 'not-named-owner-peer';
+    authority: 'structural';
+    structuralAgent: string;
+    ownerPeerId: string;
+  }
+  | {
+    kind: 'skip';
     reason: 'owner-not-shown';
     authority: 'structural';
     structuralAgent: string;
@@ -63,6 +70,8 @@ export interface PrivateRecoverySourcePlanInput {
   localPeerId?: string;
   isLegacyLocalCurator: () => Promise<boolean>;
   resolveStructuralCuratorPeers: (structuralAgent: string) => Promise<readonly string[]>;
+  /** The owner's peer that this node knows without the phonebook. It only words a skip; nothing is pulled because of it. */
+  namedOwnerPeer?: () => Promise<string | undefined>;
   /** Whether the peer, one of those, has not shown yet that it is the owner's and may not be pulled from before. */
   isLeftOut?: () => Promise<boolean>;
   resolveLegacyCuratorPeer: () => Promise<string | null | undefined>;
@@ -98,6 +107,11 @@ export function formatPrivateRecoverySkip(
         message: decision.authority === 'structural'
           ? `SWM recovery deferred for private CG "${contextGraphId.slice(0, 28)}": connecting peer ${remotePeerId.slice(0, 12)} is not among the curator's ${decision.curatorPeerIds.length} registered peer(s)`
           : `SWM recovery deferred for private CG "${contextGraphId.slice(0, 28)}": connecting peer is not the curator`,
+      };
+    case 'not-named-owner-peer':
+      return {
+        level: 'info',
+        message: `SWM recovery deferred for private CG "${contextGraphId.slice(0, 28)}": connecting peer ${remotePeerId.slice(0, 12)} is not the owner's (${decision.ownerPeerId.slice(0, 12)})`,
       };
     case 'owner-not-shown':
       return {
@@ -167,6 +181,10 @@ export async function planPrivateRecoverySource(
   if (structuralAgent !== undefined) {
     const curatorPeerIds = [...await input.resolveStructuralCuratorPeers(structuralAgent)];
     if (curatorPeerIds.length === 0) {
+      const ownerPeerId = await input.namedOwnerPeer?.();
+      if (ownerPeerId !== undefined && ownerPeerId !== input.remotePeerId) {
+        return { kind: 'skip', reason: 'not-named-owner-peer', authority: 'structural', structuralAgent, ownerPeerId };
+      }
       return {
         kind: 'skip',
         reason: 'curator-unresolved',

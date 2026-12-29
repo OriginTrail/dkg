@@ -23,6 +23,7 @@ import {
   type ContextGraphMembershipRecord,
   type ContextGraphSubscriptionRecord,
 } from '../src/index.js';
+import { signedPeerWalletsOf } from '../src/private-graph-member-proof.js';
 import { buildAgentProfile } from '../src/profile.js';
 import { toSyncTransportFailureError } from '../src/sync/error-tags.js';
 import { createRfc64RolloutAgentHarness, RFC64_ROLLOUT_DEPLOYMENT } from './_helpers/rfc64-rollout-agent-harness.js';
@@ -311,6 +312,28 @@ describe('pulling a private graph from the peer that approved the join', () => {
     connected = CORE_PEER;
     await h.agent.connectPrivateGraphOwner(GRAPH);
     expect(asked).toHaveBeenCalledExactlyOnceWith([OWNER], expect.anything(), 'owner');
+  });
+
+  it('says of another peer that it is not the owner\'s, and that the owner is not known only without an approval', async () => {
+    const h = await createMember();
+    await h.follow(GRAPH);
+    const notAsked = async (peerId: string) => (
+      await h.agent.planSharedMemorySyncContextGraphs(peerId, [GRAPH], createOperationContext('sync'))
+    ).notAsked;
+    expect(await notAsked(CORE_PEER)).toMatch(/does not know the peer of the private graph's owner yet/);
+    await h.approve(GRAPH);
+    expect(await notAsked(CORE_PEER)).toMatch(/this peer is not the private graph's owner/);
+    expect(await notAsked(OWNER_PEER)).toBeUndefined();
+    expect(await plan(h.agent, OWNER_PEER, [GRAPH])).toEqual([GRAPH]);
+  });
+
+  it('says it also when the owner\'s wallet signed on a peer', async () => {
+    const h = await createMember();
+    await h.follow(GRAPH);
+    signedPeerWalletsOf(h.agent).note(GRAPH, OWNER_PEER, OWNER);
+    const { notAsked, targets } = await h.agent.planSharedMemorySyncContextGraphs(CORE_PEER, [GRAPH], createOperationContext('sync'));
+    expect(targets).toEqual([]);
+    expect(notAsked).toMatch(/this peer is not the private graph's owner/);
   });
 
   it('changes nothing for a member who was listed without a join request', async () => {

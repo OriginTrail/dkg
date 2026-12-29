@@ -266,6 +266,7 @@ import type {
   SelectedSharedMemoryRequestedScope,
   SelectedSharedMemorySyncResult,
 } from './sync/shared-memory-freshness.js';
+import { namedOwnerPeer } from './private-graph-owner-peer.js';
 import {
   formatPrivateRecoverySkip,
   privateRecoveryNotAsked,
@@ -4384,6 +4385,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             }
             return curatorPeers;
           },
+          namedOwnerPeer: () => namedOwnerPeer(this, contextGraphId),
           isLeftOut: () => this.leavesOutListedOwnerPeer(contextGraphId, remotePeerId),
           resolveLegacyCuratorPeer: async () => {
             let curatorPeerId = await this.resolveCuratorPeerId(contextGraphId);
