@@ -374,8 +374,8 @@ describe('exact DATA session pagination order', () => {
       f.assertComplete([...first, ...last]);
       expect(f.acquire).toHaveBeenCalledOnce();
       const storeReads = f.query.mock.calls.filter(([, options]) => options?.source === 'sync.responder.readExactGraphRowsPage');
-      // One read for each page, and a row more at the end of the asset.
-      expect(storeReads.map(([sparql]) => Number(/LIMIT\s+(\d+)/.exec(sparql)?.[1]))).toEqual([8_192, 2]);
+      // One read for each page. The second one begins with the row before it and asks for one after the end of the asset.
+      expect(storeReads.map(([sparql]) => Number(/LIMIT\s+(\d+)/.exec(sparql)?.[1]))).toEqual([8_192, 3]);
     } finally { await f.close(); }
   });
 

@@ -137,13 +137,14 @@ describe('bounded exact DATA serving recovery', () => {
       expect(new Set(pages.flat()).size).toBe(fixture.payload.length);
       expect(reads.manifestSources).toEqual([...MANIFEST_SOURCES]);
       expect(reads.payloadSnapshots).toBe(0);
-      // One read of the store for each page. The last one asks for a row more, to see that there is none.
-      expect(limitsOf(reads.payloadQueries)).toEqual([512, 512, 177]);
+      // One read of the store for each page. Later ones begin with the row before the page.
+      // The last one asks for a row more, to see that there is none.
+      expect(limitsOf(reads.payloadQueries)).toEqual([512, 513, 178]);
       expect(reads.payloadQueries[0]!.query).toContain('OFFSET 0');
       for (const page of reads.payloadQueries.slice(1)) {
         expect(page.query).toContain('FILTER(');
-        // Only the row in which the page before has ended.
-        expect(page.query).toContain('OFFSET 1 ');
+        // The first row is the one in which the page before has ended.
+        expect(page.query).toContain('OFFSET 0 ');
       }
       for (const page of reads.payloadQueries) expect(page.maxResponseBytes).toBeLessThanOrEqual(STORE_PAGE_BYTES);
       // A transport page is not a complete Merkle-bound KA. Neither page-sized
@@ -185,7 +186,7 @@ describe('bounded exact DATA serving recovery', () => {
       expect(reads.manifestSources).toEqual([...MANIFEST_SOURCES]);
       expect(reads.payloadSnapshots).toBe(0);
       expect(reads.payloadQueries[1]!.query).toContain('FILTER(');
-      expect(reads.payloadQueries[1]!.query).toContain('OFFSET 1 ');
+      expect(reads.payloadQueries[1]!.query).toContain('OFFSET 0 ');
       expect(reads.payloadQueries.every((query) => query.maxResponseBytes! <= STORE_PAGE_BYTES)).toBe(true);
     } finally { await store.close(); }
   });
@@ -240,7 +241,8 @@ describe('bounded exact DATA serving recovery', () => {
       }
       expect(delivered).toEqual(expectedLines(fixture.payload));
       expect(reads.payloadSnapshots).toBe(0);
-      expect(Math.max(...limitsOf(reads.payloadQueries))).toBe(SYNC_REQUEST_SAFE_PAGE_SIZE);
+      // And the row before the page.
+      expect(Math.max(...limitsOf(reads.payloadQueries))).toBe(SYNC_REQUEST_SAFE_PAGE_SIZE + 1);
     } finally { await store.close(); }
   });
 
@@ -499,8 +501,10 @@ describe('adaptive exact DATA wire continuations', () => {
       }
       expect(reads.manifestSources).toEqual([...MANIFEST_SOURCES]);
       expect(reads.payloadSnapshots).toBe(0);
-      // One read for each page: what is left of the last one and a row more. Nothing is read for the request after it.
-      expect(limitsOf(reads.payloadQueries)).toEqual([...requestedSizes.slice(0, 24), 4_000 - 3_584 + 1]);
+      // One read for each page, which begins with the row before it: what is left of the last one and
+      // a row more. Nothing is read for the request after it.
+      const [firstSize, ...laterSizes] = requestedSizes.slice(0, 24);
+      expect(limitsOf(reads.payloadQueries)).toEqual([firstSize, ...laterSizes.map(rows => rows + 1), 4_000 - 3_584 + 2]);
       if (wire === 'JSON') {
         expect(signedLimits).toEqual(requestedSizes.map(rows => Math.min(rows, SYNC_PAGE_SIZE)));
         expect(rawRequests.every(raw => raw.startsWith('{'))).toBe(true);

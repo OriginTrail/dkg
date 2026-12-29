@@ -11,6 +11,7 @@ import {
 } from './_helpers/sync-responder.js';
 import { estimateStringRowHeapBytes } from '../src/sync/memory-telemetry.js';
 import { readDurableDataPage, serializeResponderRows } from '../src/sync/responder/graph-plan.js';
+import { cursorAt, type ExactGraphPageCursor } from '../src/sync/responder/exact-graph-cursor-filter.js';
 import { SyncRowSnapshotBudgetError } from '../src/sync/responder/snapshot-budget.js';
 import type { SyncRequestEnvelope } from '../src/sync/auth/request-build.js';
 
@@ -417,8 +418,8 @@ describe('oversized responder fallback is store-bounded and set-equivalent', () 
     expect(actual).toHaveLength(rows.length);
     expect(new Set(actual)).toHaveLength(rows.length);
     // Every subject has four values. Later pages seek the one in which the page
-    // before has ended, and skip only what that page has had of them.
-    const later = Array.from({ length: Math.ceil(rows.length / 37) - 1 }, (_, i) => ((i + 1) * 37) % 4 || 4);
+    // before has ended, and skip what that page has had of them but the last one.
+    const later = Array.from({ length: Math.ceil(rows.length / 37) - 1 }, (_, i) => (((i + 1) * 37) % 4 || 4) - 1);
     expect(pageQueryOffsets).toEqual([0, ...later]);
     expect(seekPageQueries).toBe(later.length);
   });
@@ -440,13 +441,12 @@ describe('oversized responder fallback is store-bounded and set-equivalent', () 
         maxSnapshotBytesEstimate: Number.MAX_SAFE_INTEGER,
       },
     });
-    const offsets: number[] = [];
+    const reads: string[] = [];
     const originalQuery = store.query.bind(store);
     store.query = (async (sparql: string, options?: Parameters<OxigraphStore['query']>[1]) => {
       const normalized = sparql.replace(/\s+/g, ' ').trim();
       if (normalized.includes(`GRAPH <${graph}>`) && normalized.includes('ORDER BY ?s ?p ')) {
-        const match = normalized.match(/OFFSET (\d+)/);
-        if (match) offsets.push(Number(match[1]));
+        reads.push(/FILTER|OFFSET.*/.exec(normalized)![0]);
       }
       return originalQuery(sparql, options);
     }) as OxigraphStore['query'];
@@ -466,7 +466,8 @@ describe('oversized responder fallback is store-bounded and set-equivalent', () 
     expect(new Set([...first, ...second])).toHaveLength(2);
     // Blank-node ordering is backend-local, so the second page must retain
     // the deterministic numeric OFFSET path rather than emit a keyset filter.
-    expect(offsets).toContain(1);
+    // It begins with the row before it. The last one looks for a row too many.
+    expect(reads).toEqual(['OFFSET 0 LIMIT 1', 'OFFSET 0 LIMIT 3']);
   });
 
   it.each([
@@ -565,14 +566,7 @@ describe('oversized responder fallback is store-bounded and set-equivalent', () 
       entries: readonly { graph: string; rowCount: number }[];
       totalRows: number;
       pagedGraphs: Set<string>;
-      cursors: Map<number, {
-        graph: string;
-        graphOffset: number;
-        s: string;
-        p: string;
-        o: string;
-        seen: number;
-      } | null>;
+      cursors: Map<number, ExactGraphPageCursor | null>;
     };
     const pageMemo = {
       snapshotLoadLimits: {
@@ -615,26 +609,12 @@ describe('oversized responder fallback is store-bounded and set-equivalent', () 
       pagedGraphs: new Set([graphA, graphB]),
       cursors,
     });
-    const cursorA0 = {
-      graph: graphA,
-      graphOffset: 1,
-      s: 'urn:a:0',
-      p: 'urn:test:p',
-      o: '"value"',
-      seen: 1,
-    };
+    const cursorA0 = cursorAt({ g: graphA, s: 'urn:a:0', p: 'urn:test:p', o: '"value"' }, 1, 1);
     const crossGraph = basePlan(new Map([[1, cursorA0]]));
     // The cursor is in graph A, but the requested page continues into graph B.
     expect(await use(crossGraph, 1, 2)).toHaveLength(2);
 
-    const cursorInLaterGraph = basePlan(new Map([[2, {
-      graph: graphB,
-      graphOffset: 1,
-      s: 'urn:b:0',
-      p: 'urn:test:p',
-      o: '"value"',
-      seen: 1,
-    }]]));
+    const cursorInLaterGraph = basePlan(new Map([[2, cursorAt({ g: graphB, s: 'urn:b:0', p: 'urn:test:p', o: '"value"' }, 1, 1)]]));
     // Earlier plan entries are skipped while the cursor's graph is found.
     expect(await use(cursorInLaterGraph, 2, 1)).toHaveLength(1);
 
@@ -642,14 +622,7 @@ describe('oversized responder fallback is store-bounded and set-equivalent', () 
       entries: [{ graph: graphB, rowCount: 2 }],
       totalRows: 2,
       pagedGraphs: new Set([graphB]),
-      cursors: new Map([[0, {
-        graph: graphA,
-        graphOffset: 1,
-        s: 'urn:a:0',
-        p: 'urn:test:p',
-        o: '"value"',
-        seen: 1,
-      }]]),
+      cursors: new Map([[0, cursorA0]]),
     } satisfies Plan;
     // A retained cursor can outlive a narrowed graph inventory; later graphs
     // still begin at row zero and remain readable.

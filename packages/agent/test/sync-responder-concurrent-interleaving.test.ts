@@ -123,6 +123,7 @@ function watchBoundedPageQuery(
   const originalQuery = store.query.bind(store);
   let observedPageQueries = 0;
   store.query = (async (sparql: string) => {
+    let limit = expectedLimit;
     const normalized = sparql.replace(/\s+/g, ' ').trim();
     const isTargetPageQuery = /^SELECT (?:DISTINCT )?\?s \?p \?o WHERE \{/.test(normalized) &&
       normalized.includes(`GRAPH <${graph}>`) && normalized.includes('ORDER BY');
@@ -142,11 +143,13 @@ function watchBoundedPageQuery(
       const usesExactGraphCursor = normalized.includes('STR(?s)') &&
         normalized.includes('?s =') && normalized.includes('FILTER');
       expect(usesExpectedOffset || usesExactGraphCursor).toBe(true);
-      expect(normalized).toContain(`LIMIT ${expectedLimit}`);
+      // A page after a cursor begins with the row of the cursor.
+      if (usesExactGraphCursor) limit += 1;
+      expect(normalized).toContain(`LIMIT ${limit}`);
     }
     const result = await originalQuery(sparql);
     if ((isTargetPageQuery || isTargetMultiGraphPageQuery) && result.type === 'bindings') {
-      expect(result.bindings.length).toBeLessThanOrEqual(expectedLimit);
+      expect(result.bindings.length).toBeLessThanOrEqual(limit);
     }
     return result;
   }) as OxigraphStore['query'];
