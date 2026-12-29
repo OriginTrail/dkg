@@ -432,7 +432,7 @@ describe('RFC-64 private catalog activation', () => {
     } as never, chainIdentity)).toMatchObject({
       enabled: false,
       selectedContextGraphs: [],
-      rollout: { killSwitch: false, defaultMode: 'catalog', contextGraphModes: {} },
+      rollout: expect.objectContaining({ killSwitch: false, defaultMode: 'catalog', contextGraphModes: {} }),
     });
     expect(resolveRfc64CatalogActivationInputV1({
       enabled: false,
@@ -443,7 +443,7 @@ describe('RFC-64 private catalog activation', () => {
     } as never, chainIdentity)).toMatchObject({
       enabled: false,
       selectedContextGraphs: [],
-      rollout: { killSwitch: false, defaultMode: 'catalog', contextGraphModes: {} },
+      rollout: expect.objectContaining({ killSwitch: false, defaultMode: 'catalog', contextGraphModes: {} }),
     });
   });
 

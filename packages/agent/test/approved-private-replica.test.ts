@@ -882,10 +882,8 @@ describe('approved private bare-name replica authorization', () => {
     const request = decodeWorkspacePublishRequest(decryptedPayloads[0]);
     expect(new TextDecoder().decode(request.nquads)).toContain(secret);
     const updateResult = await sendReliable.mock.results[updateCallIndex]!.value;
-    expect(updateResult).toMatchObject({
-      delivered: true,
-      response: new Uint8Array(),
-    });
+    expect(updateResult.delivered).toBe(true);
+    expect(updateResult.response).toEqual(new Uint8Array());
   }, 90_000);
 
   it('admits eu-open-calls after approval without the wallet-namespaced seed path', async () => {

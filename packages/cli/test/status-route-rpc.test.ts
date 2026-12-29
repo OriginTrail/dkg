@@ -1390,11 +1390,11 @@ describe('/api/status RFC-64 private recovery privacy', () => {
     expect(response.status).toBe(200);
     expect(response.body.rfc64Catalog).toMatchObject({
       enabled: false,
-      rollout: {
+      rollout: expect.objectContaining({
         killSwitch: false,
         defaultMode: 'legacy',
         contextGraphModes: {},
-      },
+      }),
     });
     expect(response.body.rfc64Catalog.configuration).toMatchObject({
       source: 'explicit-disabled',
