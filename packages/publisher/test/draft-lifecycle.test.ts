@@ -1822,8 +1822,8 @@ describe('Working Memory Assertion Lifecycle', () => {
     const confirm = vi.fn(async () => ({ applied: true }));
     const reads: string[] = [];
     store.query = async (sparql, options) => {
-      const column = sparql.includes('SELECT ?id WHERE') && sparql.includes(SHARE_OPERATION_ID_PREDICATE) ? 'id'
-        : sparql.includes('SELECT ?intent WHERE') && sparql.includes(PROMOTE_OPERATION_INTENT_PREDICATE) ? 'intent'
+      const column = sparql.includes('SELECT ?id WHERE') && sparql.includes(`<${SHARE_OPERATION_ID_PREDICATE}>`) ? 'id'
+        : sparql.includes('SELECT ?intent WHERE') && sparql.includes(`<${PROMOTE_OPERATION_INTENT_PREDICATE}>`) ? 'intent'
         : undefined;
       if (!column) return query(sparql, options);
       reads.push(column);

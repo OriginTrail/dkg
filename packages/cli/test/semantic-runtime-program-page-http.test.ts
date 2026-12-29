@@ -21,8 +21,9 @@ it('traverses approval pages with long filters over HTTP using the default heade
       res.writeHead(result.status, { 'content-type': 'application/json' });
       res.end(JSON.stringify(result.body));
     } catch (error) {
+      console.error(error);
       res.writeHead(500, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ error: String(error) }));
+      res.end('{"error":"the route failed"}');
     }
   });
   try {
