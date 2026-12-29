@@ -423,6 +423,7 @@ export default defineConfig({
       "test/sync-responder-snapshot-failure-policy.test.ts",
       "test/sync-responder-cursor.test.ts",
       "test/sync-responder-oversized-fallback.test.ts",
+      "test/sync-responder-many-shares.test.ts",
       "test/sync-responder-durable-meta-plan.test.ts",
       "test/sync-responder-serve-cooling.test.ts",
       "test/sync-peer-graph-holds.test.ts",
