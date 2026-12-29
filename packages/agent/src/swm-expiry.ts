@@ -99,7 +99,7 @@ export async function removeExpiredSwmOperations(
     const used: string[] = [];
     // First: only here is it certain that a share can go. One of an asset is asked for under the lock of that asset.
     for (const operation of free.filter(lockedAsset)) {
-      if (await deleteGraphScopedCopy(scope, operation)) goes.push(operation);
+      if (await deleteGraphScopedCopy(scope, operation, goes)) goes.push(operation);
       else used.push(operation.subject);
     }
     // The others have no lock, and are asked for together.
@@ -107,7 +107,7 @@ export async function removeExpiredSwmOperations(
     const needed = new Set(await readUnfinishedPublishShares(
       store, 'agent.openPublishes.otherShares', others.flatMap(operation => operation.shareOperationIds)));
     for (const operation of others) {
-      if (!operation.shareOperationIds.some(id => needed.has(id)) && await deleteGraphScopedCopy(scope, operation)) goes.push(operation);
+      if (!operation.shareOperationIds.some(id => needed.has(id)) && await deleteGraphScopedCopy(scope, operation, goes)) goes.push(operation);
       else used.push(operation.subject);
     }
     // An entity goes with the last operation that names it: one that stays, now
@@ -249,9 +249,10 @@ async function markKept({ store, metaGraph }: SwmExpiryScope, subjects: readonly
  * resolveKnowledgeAssetWorkspaceHead.
  *
  * Returns false, and leaves all of it, when the operation stays: it was stored
- * anew, or something needs it by now.
+ * anew, or something needs it by now. Those of `going` have had their turn, and
+ * their rows are deleted at the end of the step: none of them gets the copy.
  */
-async function deleteGraphScopedCopy(scope: SwmExpiryScope, operation: ExpiredOperation): Promise<boolean> {
+async function deleteGraphScopedCopy(scope: SwmExpiryScope, operation: ExpiredOperation, going: readonly ExpiredOperation[]): Promise<boolean> {
   const { store, metaGraph, cutoff } = scope;
   const { subject, scopeVersion, shareOperationIds, snapshotGraph } = operation;
   if (scopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION) return true;
@@ -286,7 +287,7 @@ async function deleteGraphScopedCopy(scope: SwmExpiryScope, operation: ExpiredOp
       if (found.type !== 'bindings' || found.bindings.length === 0) return false;
       if (found.bindings.some(row => row['unsettled'] || row['shareInUse'])) return false;
       const { opId, assertionGraph } = found.bindings.find(row => row['opId']) ?? {};
-      const heir = opId ? await operationThatNeedsTheCopy(scope, { subject, kaUal, headSubject }) : undefined;
+      const heir = opId ? await operationThatNeedsTheCopy(scope, { subject, kaUal, headSubject }, going.map(operation => operation.subject)) : undefined;
       // Last, with no wait in between: a publish that starts from here on finds no share. One that has ended
       // since the question may have sent a transaction that the answer does not have.
       if (hasRun()) return false;
@@ -319,7 +320,7 @@ interface HeadHeir { readonly id: string; readonly onHead: boolean }
  * join them inside a `NOT EXISTS`.
  */
 async function operationThatNeedsTheCopy(
-  scope: SwmExpiryScope, { subject, kaUal, headSubject }: { subject: string; kaUal: string; headSubject: string },
+  scope: SwmExpiryScope, { subject, kaUal, headSubject }: { subject: string; kaUal: string; headSubject: string }, going: readonly string[],
 ): Promise<HeadHeir | undefined> {
   const others = async (source: string, condition = '') => {
     const found = await scope.store.query(
@@ -349,7 +350,7 @@ async function operationThatNeedsTheCopy(
       operation: aliasOp!, id: aliasOpId!, time: Date.parse(stripLiteral(aliasTs!)), onHead: Boolean(onHead),
     }));
   };
-  const all = await others('agent.swmCleanup.headOperations');
+  const all = (await others('agent.swmCleanup.headOperations')).filter(({ operation }) => !going.includes(operation));
   const isOver = ({ time }: { time: number }) => time < Date.parse(scope.cutoff);
   // An operation can have two times. This run removes it when one of them is over and nothing keeps it.
   const over = [...new Set(all.filter(isOver).map(({ id }) => stripLiteral(id)))];

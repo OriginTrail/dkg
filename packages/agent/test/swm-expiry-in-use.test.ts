@@ -360,4 +360,30 @@ describe('an expired share that a publish needs', () => {
     const ids = await store.query(`SELECT ?id WHERE { GRAPH <${META}> { <${asset.head}> <${DKG}shareOperationId> ?id } }`);
     expect(ids).toMatchObject({ bindings: [{ id: '"queued-8"' }] });
   });
+
+  it('gives the copy to no operation that has had its turn in this run', async () => {
+    const store = await open();
+    const asset = await share(store, 15);
+    const other = generateKnowledgeAssetShareMetadata({
+      shareOperationId: 'other-15', contextGraphId: CG, kaUal: asset.kaUal, assertionVersion: 1, publicTripleCount: 1, publisherPeerId: 'peer',
+      timestamp: new Date(Date.now() - HOUR),
+    }, META);
+    const op = other[0]!.subject;
+    await store.insert([...other, ...[op, asset.op].map(subject => quad(META, subject, `${DKG}publicQuadsDigest`, '"0xcd"'))]);
+    const query = store.query.bind(store);
+    let turns = 0;
+    store.query = async (sparql, options) => {
+      const result = await query(sparql, options);
+      // The one that the head does not name goes first, and a publish of it is queued after that.
+      if (options?.source === 'agent.swmCleanup.graphScopedMetadata' && result.type === 'bindings') {
+        return { ...result, bindings: [...result.bindings].sort((a, b) => Number(b['op'] === op) - Number(a['op'] === op)) };
+      }
+      if (options?.source === 'agent.swmCleanup.currentHeadOwner' && (turns += 1) === 2) await enqueue(store, { ...asset, shareOperationId: 'other-15' });
+      return result;
+    };
+
+    await expect(host(store).run()).resolves.toBe(2);
+
+    expect([turns, await rowsOf(store, asset), await size(store, META, op)]).toEqual([2, [0, 0, 0], 0]);
+  });
 });
