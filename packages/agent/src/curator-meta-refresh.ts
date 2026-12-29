@@ -44,6 +44,7 @@ import { curatorMetaRefreshSourceKey, sameCuratorMetaRefreshSource, type Curator
 import { stripLiteral } from './dkg-agent-utils.js';
 import { isCanonicalAuthoritativeContextGraphId } from
   './context-graph-binding-state.js';
+import { namedRegistration } from './context-graph-own-registration.js';
 import { ensureCuratorConnected } from './curator-peer-connection.js';
 import {
   memberListOf,
@@ -70,6 +71,7 @@ import {
   noteCuratorRegistrationRefusal,
 } from './curator-registration-refusal.js';
 import { judgeFormerMembers, settleFormerMembers } from './member-readmission.js';
+import { countStatedRegistration, isRelayedRegistrationClaim } from './peer-stated-registration.js';
 import { unprovenDelegations } from './private-graph-member-proof.js';
 
 export interface CuratorMetaRefreshOptions {
@@ -203,6 +205,7 @@ export interface CuratorMetaRefreshAgent {
     sub: CuratorBoundSubscription,
     newOnChainId: string,
   ): void;
+  makeWayForNamedRegistration?(contextGraphId: string, named: string | undefined): Promise<void>;
   recordCgWireId?(localCgId: string, wireId: string | null): void;
   persistContextGraphSubscription?(contextGraphId: string): void;
 }
@@ -234,23 +237,6 @@ interface AuthoritativeMetaSnapshot {
 }
 
 const CURATOR_AGENT_DID_PREFIX = 'did:dkg:agent:';
-
-/**
- * Registration claims a relayed (unauthenticated-source) snapshot may not
- * carry into the local projection. `OnChainId` / `OnChainHash` are the chain
- * binding `applyCuratorRegistrationBinding` and the cgId resolver read;
- * `registrationStatus` is the local registration state machine's fence. Only
- * the `unregistered` placeholder survives: it is what the author writes for an
- * unregistered graph and it can only make metadata confirmation stricter.
- */
-function isRelayedRegistrationClaim(predicate: string, object: string): boolean {
-  if (
-    predicate === `${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}OnChainId`
-    || predicate === `${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}OnChainHash`
-  ) return true;
-  return predicate === DKG_ONTOLOGY.DKG_REGISTRATION_STATUS
-    && stripLiteral(object).trim().toLowerCase() !== 'unregistered';
-}
 
 /** Drop every root-subject chain-registration claim from a relayed snapshot. */
 export function stripRelayedRegistrationBindingQuads(
@@ -582,6 +568,7 @@ async function atomicallyReplaceCuratorMetaSnapshot(
       throw new Error('Triple store does not support atomic curator metadata replacement');
     }
     if (former.pending !== undefined) await settleFormerMembers(agent.store, contextGraphId, former.pending);
+    if (authoritative.relayedMemberList === undefined) await countStatedRegistration(agent.store, contextGraphId);
     return true;
   } finally {
     // A decorated store can commit and then throw while appending its changelog.
@@ -630,6 +617,7 @@ async function executeCuratorMetaRefresh(
         return true;
       }
     }
+    if (!options.ignoreRegistrationBinding) await agent.makeWayForNamedRegistration?.(contextGraphId, namedRegistration(contextGraphId, snapshot.quads));
     if (!preservesCuratorRegistrationBinding(agent, contextGraphId, snapshot.quads)) {
       // Counted, so a caller that retries failed refreshes does not fetch it again.
       noteCuratorRegistrationRefusal(agent, contextGraphId, curatorPeerId, refresh);

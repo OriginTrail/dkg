@@ -47,6 +47,7 @@ function createChainProofAgentFixture(input: ChainProofAgentFixtureInput): DKGAg
           : { kind: 'registered', onChainId: BigInt(onChainId), provenance: 'name-hash' };
       }),
     contextGraphExists: input.contextGraphExists ?? (async () => false),
+    staysPrivateBesideRegistration: async () => false,
     subscribedContextGraphs: new Map(),
     wireIdToLocalCgId: new Map(),
     onChainAccessPolicyCache: new Map(),

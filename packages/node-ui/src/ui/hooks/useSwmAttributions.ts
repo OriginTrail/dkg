@@ -63,6 +63,8 @@ export interface WorkspaceOperationEvent {
   agent: string;
   publishedAt: string;
   subGraph?: string;
+  /** The share names this agent, and the node has no proof of it (a share from a sync). */
+  claimed?: boolean;
 }
 
 export interface AgentPaletteEntry {
@@ -71,6 +73,8 @@ export interface AgentPaletteEntry {
   label: string;
   /** How many SWM entities this agent has promoted. */
   entityCount: number;
+  /** How many of them only name the agent, without a proof this node has. */
+  claimedCount: number;
 }
 
 export interface SwmAttributionsResult {
@@ -164,12 +168,12 @@ export function buildAttributionsQuery(): string {
   // The server resolves registered partitions and excludes child Context Graphs.
   return `PREFIX dkg: <http://dkg.io/ontology/>
 PREFIX prov: <http://www.w3.org/ns/prov#>
-SELECT ?op ?root ?agent ?publishedAt ?g WHERE {
+SELECT ?op ?root ?agent ?claimed ?publishedAt ?g WHERE {
   GRAPH ?g {
     ?op a dkg:WorkspaceOperation ;
         dkg:rootEntity ?root ;
-        dkg:publishedAt ?publishedAt ;
-        prov:wasAttributedTo ?agent .
+        dkg:publishedAt ?publishedAt .
+    { ?op prov:wasAttributedTo ?agent } UNION { ?op dkg:claimedAuthor ?agent . BIND(true AS ?claimed) }
   }
   FILTER(STRENDS(STR(?g), "/_shared_memory_meta"))
 } ORDER BY DESC(?publishedAt) LIMIT 5000`;
@@ -269,6 +273,9 @@ export function useSwmAttributions(contextGraphId: string | undefined): SwmAttri
         // because the activity feed needs every promotion as its own
         // row, while the legend wants one entry per `(root, agent)`.
         const eventLog: WorkspaceOperationEvent[] = [];
+        // An own share that came back in a sync has its author in both forms.
+        const known = new Set(rows.filter((row) => !bv(row.claimed)).map((row) => `${bv(row.op)} ${bv(row.agent)}`));
+        const knownRoots = new Set<string>();
 
         for (const row of rows) {
           const op = bv(row.op);
@@ -277,12 +284,15 @@ export function useSwmAttributions(contextGraphId: string | undefined): SwmAttri
           const ts = bv(row.publishedAt);
           const g = bv(row.g);
           if (!op || !root || !agentRaw || !ts) continue;
+          const claimed = Boolean(bv(row.claimed));
+          if (claimed && known.has(`${op} ${agentRaw}`)) continue;
           const agent = canonicaliseAgent(agentRaw);
+          if (!claimed) knownRoots.add(`${agent} ${root}`);
           const subGraph = g ? subGraphFromMetaGraphUri(g, contextGraphId) : undefined;
 
           // Raw event always recorded — preserves re-promotions
           // (same `(root, agent)` with a different `opUri` or `ts`).
-          eventLog.push({ opUri: op, rootUri: root, agent, publishedAt: ts, subGraph });
+          eventLog.push({ opUri: op, rootUri: root, agent, publishedAt: ts, subGraph, ...(claimed ? { claimed } : {}) });
 
           const entry: AgentAttribution = { agent, opUri: op, publishedAt: ts, subGraph };
           const list = attrMap.get(root);
@@ -309,6 +319,7 @@ export function useSwmAttributions(contextGraphId: string | undefined): SwmAttri
             color: agentColors.get(agent)!,
             label: agentLabel(agent),
             entityCount: roots.size,
+            claimedCount: [...roots].filter((root) => !knownRoots.has(`${agent} ${root}`)).length,
           }))
           .sort((a, b) => b.entityCount - a.entityCount);
 

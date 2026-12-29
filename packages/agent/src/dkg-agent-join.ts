@@ -1,4 +1,5 @@
 
+import { assertContextGraphNameFree } from './context-graph-names.js';
 import { verifiedDelegationKeyIds, verifyJoinEncryptionKeyBundle } from './internal/join-encryption-key-bundle.js';
 import { answerJoinFromHeldApproval, readApprovedMemberMetadataPending } from './internal/context-graph-authority/approved-member-metadata-pending.js';
 import { joinAdmissionActiveMembers, joinPolicyMemberCount } from './internal/context-graph-authority/join-admission-members.js';
@@ -1613,6 +1614,7 @@ export class JoinRequestMethods extends DKGAgentBase {
   ): Promise<SignedAgentDelegation> {
     const addr = agentAddress ?? this.defaultAgentAddress;
     if (!addr) throw new Error('No agent address available');
+    await assertContextGraphNameFree(this, contextGraphId);
 
     const agent = this.localAgents.get(addr);
     if (!agent?.privateKey) {
@@ -1627,9 +1629,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     let delegateeOpKey: string | undefined;
     try {
       delegateeOpKey = await inferAdapterPublisherAddress(this.chain);
-    } catch {
-      // Best-effort — delegateePeerId alone is sufficient.
-    }
+    } catch { /* Best-effort — delegateePeerId alone is sufficient. */ }
 
     const expiresAtMs = issuedAtMs + JOIN_DELEGATION_VALIDITY_MS;
 

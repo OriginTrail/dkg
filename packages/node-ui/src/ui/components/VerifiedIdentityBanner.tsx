@@ -188,6 +188,9 @@ export const VerifiedIdentityBanner: React.FC<VerifiedIdentityBannerProps> = ({
               {truncateId(identity.publisherPeerId, 8, 6)}
             </span>
           )}
+          {identity.publisherClaimed && (
+            <Badge size="sm" title="The share names this agent, but this node has no signature that proves it.">Not proven</Badge>
+          )}
         </div>
       )}
     </div>

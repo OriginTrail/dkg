@@ -347,6 +347,7 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
         contextGraphId, onChainCgId: '5', ual: second.kaUal, merkleRoot: second.merkleRoot, publisherAddress: wallet.address,
         kaId: second.reservedKaId!, batchId: second.reservedKaId!, versionBlock: 7, authorAddress: wallet.address,
       }, createOperationContext('system'))).resolves.toBe('promoted');
+      await node.agent['workLifetime'].drain();
       expect(await node.history()).toMatchObject({ vmCurrentAssertion: bare(first) });
       await expect(node.publish()).resolves.toMatchObject({ status: 'confirmed', onChainResult: { txHash: hashOf(1) } });
       await expectRecorded(node, first, second);
@@ -764,6 +765,7 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
           contextGraphId, onChainCgId: '5', ual: first.kaUal, merkleRoot: second.merkleRoot, publisherAddress: wallet.address,
           kaId: second.reservedKaId, batchId: second.reservedKaId, versionBlock: 7, authorAddress: wallet.address,
         }, createOperationContext('system'))).resolves.toBe('promoted');
+        await node.agent['workLifetime'].drain();
         await expect(second.send()).resolves.toMatchObject({ status: 'confirmed', onChainResult: { txHash: hashOf(1) } });
         expect(await records()).toEqual([]);
         expect(chain.sent).toHaveLength(1);

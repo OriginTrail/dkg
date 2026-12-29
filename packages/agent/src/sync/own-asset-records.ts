@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-import { MemoryLayer, assertionLifecycleUri, isSafeIri, parseContextGraphAssertionStorageUri, sparqlIri } from '@origintrail-official/dkg-core';
-import { VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
+import {
+  MemoryLayer, assertionLifecycleUri, contextGraphMetaUri, isSafeIri, parseContextGraphAssertionStorageUri, parseDeterministicKnowledgeAssetUal,
+  sparqlIri, sparqlString,
+} from '@origintrail-official/dkg-core';
+import { RESERVED_UAL_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import type { Quad, QueryOptions, TripleStore } from '@origintrail-official/dkg-storage';
 
 const DKG = 'http://dkg.io/ontology/';
@@ -11,10 +14,13 @@ const NAMES_PER_REQUEST = 128;
 interface OwnRows { readonly lifecycle: string; readonly seal: boolean; readonly event?: true; readonly asset?: OwnAsset }
 export interface OwnAsset { readonly contextGraphId: string; readonly agentAddress: string; readonly name: string; readonly subGraphName?: string }
 
+/** A version that is confirmed in this node's store. */
+export interface ConfirmedVersionRef { readonly contextGraphId: string; readonly ual: string; readonly merkleRoot?: string }
+
 export interface OwnAssetRecords {
   /** The page without the rows that this node has a record for. */
   readonly quads: Quad[];
-  /** Assets that count as shared here and that the member has as published. */
+  /** Assets that the member has as published in a version that the record here does not name as published. */
   readonly publishedElsewhere: OwnAsset[];
 }
 
@@ -29,7 +35,7 @@ export interface OwnAssetRecords {
  *
  * Whoever publishes a shared asset records that on their own node. Where that is
  * the curator, the author's node learns of it here: `publishedElsewhere` names
- * the assets, and the caller marks them once it has the confirmed version.
+ * the assets, and the caller records it once it has the confirmed version.
  */
 export async function withoutOwnAssetRecords(
   store: TripleStore, quads: Quad[], ownAuthors: () => Iterable<string | undefined>, options: QueryOptions = {},
@@ -38,7 +44,7 @@ export async function withoutOwnAssetRecords(
   const records = quads.filter(({ graph, subject }) => META_GRAPH.test(graph)
     && (subject.startsWith('urn:dkg:assertion:') || subject.includes('/assertion/')));
   if (records.length === 0) return { quads, publishedElsewhere: [] };
-  const authors = new Set([...ownAuthors()].flatMap(author => author ? [author.toLowerCase()] : []));
+  const authors = addressesOf(ownAuthors());
   const own = new Map<Quad, OwnRows>();
   const subjects = new Map<string, Set<string>>();
   for (const quad of records) {
@@ -51,28 +57,29 @@ export async function withoutOwnAssetRecords(
   }
   if (own.size === 0) return { quads, publishedElsewhere: [] };
 
-  /** The subjects this node has rows of, with their states, memory layers and shares. */
-  const held = new Map<string, { states: Set<string>; layers: Set<string>; shares: Set<string> }>();
+  /** The subjects this node has rows of, with their states, memory layers, shares and published versions. */
+  const held = new Map<string, { states: Set<string>; layers: Set<string>; shares: Set<string>; published: Set<string> }>();
   for (const [graph, wanted] of subjects) {
     const all = [...wanted];
     for (let at = 0; at < all.length; at += NAMES_PER_REQUEST) {
       // sparql-scan-allow: R4 -- one metadata graph; ?s is VALUES-bound to at most 128 exact subjects
       const result = await store.query(
-        `SELECT DISTINCT ?s ?state ?layer ?share WHERE {
+        `SELECT DISTINCT ?s ?state ?layer ?share ?published WHERE {
           VALUES ?s { ${all.slice(at, at + NAMES_PER_REQUEST).map(sparqlIri).join(' ')} }
           GRAPH ${sparqlIri(graph)} { ?s ?p ?o . OPTIONAL { ?s <${DKG}state> ?state } OPTIONAL { ?s <${DKG}memoryLayer> ?layer }
-            OPTIONAL { ?s <${SHARE_OPERATION_ID}> ?share } }
+            OPTIONAL { ?s <${SHARE_OPERATION_ID}> ?share } OPTIONAL { ?s <${VM_CURRENT_ASSERTION_PRED}> ?published } }
         }`,
         { ...options, source: 'agent.sync.ownAssetRecords' },
       );
       if (result.type !== 'bindings') throw new Error('Cannot read the records of the own assets in a synced page');
-      for (const { s, state, layer, share } of result.bindings) {
+      for (const { s, state, layer, share, published } of result.bindings) {
         if (!s) continue;
-        const rows = held.get(s) ?? { states: new Set<string>(), layers: new Set<string>(), shares: new Set<string>() };
+        const rows = held.get(s) ?? { states: new Set<string>(), layers: new Set<string>(), shares: new Set<string>(), published: new Set<string>() };
         held.set(s, rows);
         if (state) rows.states.add(state.replace(/^"|"$/g, ''));
         if (layer) rows.layers.add(layer.replace(/^"|"$/g, ''));
         if (share) rows.shares.add(share);
+        if (published) rows.published.add(bareRoot(published));
       }
     }
   }
@@ -107,7 +114,7 @@ export async function withoutOwnAssetRecords(
       // A page can end between the record and the seal of an asset that this node is getting back.
       if (!held.has(quad.subject) && (record.layers.has(MemoryLayer.SharedWorkingMemory)
         || record.layers.has(MemoryLayer.VerifiableMemory))) kept.push(quad);
-    } else if (rows.asset && quad.predicate === VM_CURRENT_ASSERTION_PRED && record.states.has('promoted')) {
+    } else if (rows.asset && quad.predicate === VM_CURRENT_ASSERTION_PRED && !record.published.has(bareRoot(quad.object))) {
       publishedElsewhere.set(rows.lifecycle, rows.asset);
     } else if (events.has(quad)) {
       // It can end between the record and its events as well. They add nothing that the record decides by.
@@ -116,6 +123,33 @@ export async function withoutOwnAssetRecords(
   }
   return { quads: [...kept, ...states], publishedElsewhere: [...publishedElsewhere.values()] };
 }
+
+/**
+ * The own asset of this node that a confirmed version belongs to. None for an asset of another author, and none when its
+ * record is up to date already: it names the root as published, and the asset does not count as shared.
+ */
+export async function findOwnAsset(
+  store: TripleStore, { contextGraphId, ual, merkleRoot }: ConfirmedVersionRef, ownAuthors: () => Iterable<string | undefined>,
+): Promise<OwnAsset | undefined> {
+  const authors = addressesOf(ownAuthors());
+  // Most of what is confirmed here belongs to others, and that needs no look at the store.
+  if (!authors.has(parseDeterministicKnowledgeAssetUal(ual).agentAddress.toLowerCase())) return undefined;
+  const graph = contextGraphMetaUri(contextGraphId);
+  const result = await store.query(
+    `SELECT ?record ?state ?published WHERE { GRAPH ${sparqlIri(graph)} { ?record <${RESERVED_UAL_PRED}> ${sparqlString(ual)} .
+      OPTIONAL { ?record <${DKG}state> ?state } OPTIONAL { ?record <${VM_CURRENT_ASSERTION_PRED}> ?published } } }`,
+    { priority: 'background', source: 'agent.ownAssetRecords.byUal' },
+  );
+  if (result.type !== 'bindings') throw new Error('Cannot read the record of the own asset');
+  if (merkleRoot !== undefined && result.bindings.every(({ state, published }) =>
+    published !== undefined && bareRoot(published) === bareRoot(merkleRoot) && state?.replace(/^"|"$/g, '') !== 'promoted')) return undefined;
+  const records = new Set(result.bindings.map(({ record }) => record ?? ''));
+  const assets = [...records].flatMap(subject => ownRows({ graph, subject }, authors)?.asset ?? []);
+  return assets.length === 1 ? assets[0] : undefined;
+}
+
+const addressesOf = (authors: Iterable<string | undefined>) => new Set([...authors].flatMap(author => author ? [author.toLowerCase()] : []));
+const bareRoot = (literal: string) => literal.replace(/^"|"$/g, '').replace(/^0x/i, '').toLowerCase();
 
 /** Those of `quads`, all in metadata graphs, that the store does not have. */
 async function missingRows(store: TripleStore, quads: readonly Quad[], options: QueryOptions): Promise<ReadonlySet<Quad>> {
@@ -141,7 +175,7 @@ async function missingRows(store: TripleStore, quads: readonly Quad[], options: 
   return missing;
 }
 
-function ownRows({ graph, subject }: Quad, authors: ReadonlySet<string>): OwnRows | undefined {
+function ownRows({ graph, subject }: Pick<Quad, 'graph' | 'subject'>, authors: ReadonlySet<string>): OwnRows | undefined {
   const contextGraphId = META_GRAPH.exec(graph)?.[1];
   if (contextGraphId === undefined || !isSafeIri(subject)) return undefined;
   const records = `urn:dkg:assertion:${contextGraphId}:`;

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomInt } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -12,7 +13,7 @@ const MARK = '.issue-3251-member-sharing';
 const RELAY1 = '/ip4/127.0.0.1/tcp/10001/p2p/relay1';
 const RELAY2 = '/ip4/127.0.0.1/tcp/10002/p2p/relay2';
 
-/** A server on `port` (0: any free one) until the test ends; null when the port is already held. */
+/** A server on `port` until the test ends; null when the port is already held. */
 async function hold(t, port, handler) {
   const server = createServer(handler);
   const listening = await new Promise((resolve, reject) => {
@@ -25,11 +26,15 @@ async function hold(t, port, handler) {
   return { port: server.address().port, close };
 }
 
-/** A free port, held by this test, with room above it for the ports tried after it. */
+/**
+ * A free port from 15,000 to 29,999, held by this test. The ports of a devnet around it go from 3,009 below it to 100
+ * above it, so up to 30,099. All of them have to stay below the ones that systems give to servers without a port of
+ * their own and to outgoing connections (from 32,768 on Linux, 49,152 on macOS): another process can take one of those.
+ */
 async function heldPort(t) {
   for (;;) {
-    const held = await hold(t, 0);
-    if (held.port < 65_000) return held;
+    const held = await hold(t, randomInt(15_000, 30_000));
+    if (held) return held;
   }
 }
 
@@ -62,16 +67,20 @@ async function devnetWithHeldPort(t) {
   return { dir, usual, apiPortBase, open, log, notes, spareOf };
 }
 
+/** Node 9's usual port, and the ports that could replace a usual one, counted from the base of the API ports. */
+const PORT_OF_NODE9 = [8];
+const SPARE_PORTS = Array.from({ length: 10 }, (_, i) => 100 + i);
+
 /**
- * The same devnet, with every port that could replace the usual one held by this
- * test too. Another test may hold one of them now and free it a moment later, so
- * only a devnet for which this test got all of them counts.
+ * The same devnet, with more of its ports held by this test. Another test may
+ * hold one of them now and free it a moment later, so only a devnet for which
+ * this test got all of them counts.
  */
-async function devnetWithoutSparePort(t) {
+async function devnetHoldingToo(t, offsets) {
   for (;;) {
     const devnet = await devnetWithHeldPort(t);
     const held = [];
-    for (let port = devnet.apiPortBase + 100; port < devnet.apiPortBase + 110; port++) held.push(await hold(t, port));
+    for (const offset of offsets) held.push(await hold(t, devnet.apiPortBase + offset));
     if (held.every(Boolean)) return devnet;
   }
 }
@@ -113,8 +122,7 @@ test('a later run finds the port of a node a killed run left in the node\'s conf
 });
 
 test('two temporary nodes get different ports, and a node with its usual port free inherits none from the caller', async t => {
-  const { dir, apiPortBase, open, log, spareOf } = await devnetWithHeldPort(t);
-  await hold(t, apiPortBase + 8); // node 9's usual port; held already is as good
+  const { dir, open, log, spareOf } = await devnetHoldingToo(t, PORT_OF_NODE9);
   const devnet = open();
   const edges = new TemporaryEdges(devnet, { stamp: 'S', log });
   edges.allocate({ explicit: '10,9,8', relay1: 'r1', relay2: 'r2' });
@@ -130,7 +138,7 @@ test('two temporary nodes get different ports, and a node with its usual port fr
 });
 
 test('a number stays taken when its libp2p port is in use, or when no other API port is free', async t => {
-  const { usual, apiPortBase, open, log, notes } = await devnetWithoutSparePort(t);
+  const { usual, apiPortBase, open, log, notes } = await devnetHoldingToo(t, SPARE_PORTS);
   const libp2p = await heldPort(t);
   const root = mkdtempSync(join(tmpdir(), 'dkg-ports-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

@@ -10,13 +10,17 @@
 // the endpoint must survive the route migration or every file preview /
 // download 404s.
 //
+// An agent reads the files of its own imports, and those of imports that were
+// shared or published in a context graph it may read. The operator reads all.
+//
 // The SAFE_PREVIEW_TYPES allowlist + nosniff/attachment hardening are
 // preserved unchanged: untrusted, user-uploaded bytes are only served
 // inline for a curated MIME allowlist (never text/html or image/svg+xml,
 // the stored-XSS vectors); everything else is forced to download as
 // opaque application/octet-stream.
 import type { RequestContext } from './context.js';
-import { jsonResponse, safeDecodeURIComponent } from '../http-utils.js';
+import { jsonResponse, respondContextGraphReadAuthorityUnavailable, safeDecodeURIComponent } from '../http-utils.js';
+import { resolveStoredFileAccess } from './imported-file-access.js';
 import { normalizeDetectedContentType } from '../manifest.js';
 
 export async function handleFileServingRoutes(ctx: RequestContext): Promise<void> {
@@ -31,7 +35,9 @@ export async function handleFileServingRoutes(ctx: RequestContext): Promise<void
       return jsonResponse(res, 400, { error: 'Missing file hash' });
     }
     const bytes = await fileStore.get(fileHash);
-    if (!bytes) {
+    const access = bytes ? await resolveStoredFileAccess(ctx, fileHash, bytes) : undefined;
+    if (access?.outcome === 'unavailable') return respondContextGraphReadAuthorityUnavailable(res, access.decision);
+    if (!bytes || access?.outcome !== 'allowed') {
       return jsonResponse(res, 404, { error: `File not found: ${fileHash}` });
     }
     const SAFE_PREVIEW_TYPES = new Set([

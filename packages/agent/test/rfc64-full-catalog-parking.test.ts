@@ -723,6 +723,56 @@ describe('share-time projection of a full author catalog', () => {
     expect(s.lines('catalog_full')).toHaveLength(1);
   });
 
+  it('names the size when the shares that wait have too many bytes together, and tries again by itself', async () => {
+    const s = supervisor(node());
+    s.reconcile.mockResolvedValue({
+      status: 'existing', appliedHead: null, successorsApplied: 0, targetAssetCount: 3, inventoryHeadObjectDigest: 'inventory-1',
+      waitingShares: 2, waitingForBytes: true,
+    } as never);
+    s.shareTimeRequest();
+    await s.owner.whenIdle();
+    expect(s.lines('catalog_full')).toEqual([expect.objectContaining({
+      waitingShares: 2, rows: 5, byteCap: 64 * 1024 * 1024, help: expect.stringContaining('64 MiB together'),
+    })]);
+    expect(s.reconcile).toHaveBeenCalledTimes(1);
+    await s.advance(65_000);
+    expect(s.reconcile).toHaveBeenCalledTimes(2);
+  });
+
+  it('tries a list that left shares out again by itself, less and less often, and only while the node serves the graph', async () => {
+    const s = supervisor(node());
+    const projected = (unlistableShares?: number) => ({
+      status: 'existing', appliedHead: null, successorsApplied: 0, targetAssetCount: 3, inventoryHeadObjectDigest: 'inventory-1',
+      ...(unlistableShares === undefined ? {} : { unlistableShares }),
+    }) as never;
+    const MINUTE = 60_000;
+    s.reconcile.mockResolvedValue(projected(1));
+    s.shareTimeRequest();
+    await s.owner.whenIdle();
+    const [repair] = s.owner.status()!.repairs;
+    expect(repair).toMatchObject({ outcome: 'reconciled', nextAttemptAtMs: null });
+    expect(repair).not.toHaveProperty('unlistableRecheck');
+    await s.advance(MINUTE - 5_000);
+    expect(s.reconcile).toHaveBeenCalledTimes(1);
+    await s.advance(10_000);
+    expect(s.reconcile).toHaveBeenCalledTimes(2);
+    await s.advance(MINUTE + 30_000);
+    expect(s.reconcile).toHaveBeenCalledTimes(2);
+
+    s.servesGraph.mockReturnValue(false);
+    await s.advance(5 * MINUTE);
+    s.servesGraph.mockImplementation(() => { throw new Error('not known yet'); });
+    await s.advance(5 * MINUTE);
+    expect(s.reconcile).toHaveBeenCalledTimes(2);
+
+    s.servesGraph.mockImplementation(() => true);
+    s.reconcile.mockResolvedValue(projected());
+    await s.advance(5_000);
+    expect(s.reconcile).toHaveBeenCalledTimes(3);
+    await s.advance(3 * HOUR);
+    expect(s.reconcile).toHaveBeenCalledTimes(3);
+  });
+
   it('writes the line for the first parked placement although the projection was named before it', async () => {
     const model = node();
     model.fill(NEW_A);

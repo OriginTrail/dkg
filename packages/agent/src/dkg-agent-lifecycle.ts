@@ -22,6 +22,8 @@ import type { PersistedNameBinding } from './context-graph-persisted-name-aliase
 import type { ExactKnowledgeAssetSyncOptions, ExactKnowledgeAssetRefreshSyncOptions, DurableSyncOptions, ExactKnowledgeAssetSyncResult, PhysicalDurableSyncResult, AdmittedDurableSyncResult, LegacyDurableContextGraphOptions } from './durable-recovery-types.js';
 export type { DurableSyncOptions, ExactKnowledgeAssetSyncResult } from './durable-recovery-types.js';
 import { registerPublicBulkGraph } from './sync/responder/bulk-graph-stream.js';
+import { keptContextGraphIdsInside, ownsStoredGraph } from './sync/owned-graphs.js';
+import { keepsContextGraphId } from './context-graph-names.js';
 import { createAbortError as asSyncFetchAbortError } from './bounded-operation.js';
 
 export { authenticateChallengePinnedGraphScopedAssetWithinDeadline } from './durable-recovery-authentication.js';
@@ -2532,7 +2534,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       preparedContentCache: this.config.preparedContentCache, dataDir: this.config.dataDir,
       peerId: this.peerId,
       parseSyncRequest: this.parseSyncRequest.bind(this),
-      authorizeSyncRequest: this.authorizeSyncRequest.bind(this),
+      authorizeSyncRequest: this.authorizeSyncRequest.bind(this), keepsContextGraphId: (id) => this.keepsContextGraphLocally(id), keptIdsInside: (id) => keptContextGraphIdsInside(this, id),
       // The peer follows the graph: a share into it goes to this peer too (read at the share, no cache).
       onSharedMemoryRequestAuthorized: (contextGraphId, remotePeerId) => {
         sharedMemoryFollowersOf(this).note(contextGraphId, remotePeerId);
@@ -3566,7 +3568,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     if (!authorized) return encodeChangelogResponse({ kind: 'denied' });
     const resp = await readChangelogDeltaPage({
       reader,
-      store: this.store,
+      store: this.store, keepsContextGraphId: (id) => this.keepsContextGraphLocally(id),
       contextGraphId: request.contextGraphId,
       sinceSeq: request.sinceSeq,
       requesterEra: request.era,
@@ -5336,6 +5338,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // control records, WM/SWM, private data, or another context graph.
     const isGraphAdmitted = (graph: string): boolean =>
       isLegacySyncGraphCandidateV1(graph, contextGraphId, 'changelog');
+    // A graph that another kept context graph owns is verified with the page and neither stored nor dropped.
+    const isGraphStored = (graph: string): boolean =>
+      isGraphAdmitted(graph) && ownsStoredGraph(contextGraphId, graph, id => keepsContextGraphId(this, id));
     const worker = this.getOrCreateSyncVerifyWorker();
 
     const outcome = await runChangelogSync({
@@ -5384,7 +5389,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       // branch). Fold its result in, and report completeness so the driver only advances
       // the cursor to headSeq when the resync verifiably fetched everything below it.
       runResync: async (dropCandidates) => {
-        const pendingDrops = [...new Set(dropCandidates)].filter(isGraphAdmitted);
+        const pendingDrops = [...new Set(dropCandidates)].filter(isGraphStored);
         let dropsReconciled = pendingDrops.length === 0;
         let curatorAuthoritative = false;
         if (pendingDrops.length > 0) {
@@ -5480,7 +5485,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           records: page.records,
           nextSeq: page.nextSeq,
           priorSeq: page.priorSeq,
-          isGraphAdmitted,
+          isGraphAdmitted: isGraphStored,
           verifiedByGraph,
           recordQuadCountByGraph,
           metaGraphsWithRoot,
@@ -7664,6 +7669,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           confirmedOnChainHash = undefined;
         }
 
+        await this.makeWayForNamedRegistration(contextGraphId, confirmedOnChainId);
+        if (!this.subscribedContextGraphs.has(contextGraphId)) continue;
         let current = this.subscribedContextGraphs.get(contextGraphId) ?? sub;
         if (confirmedOnChainId && isCanonicalAuthoritativeContextGraphId(current.onChainId) && current.onChainId !== confirmedOnChainId) {
           this.log.warn(createOperationContext('sync'), `Ignored conflicting confirmed-meta binding for ${contextGraphId}: retained ${current.onChainId}, observed ${confirmedOnChainId}`);
@@ -7730,6 +7737,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
   protected commitContextGraphSubscription(this: DKGAgent, id: string, write: SubscriptionCommit): SubscriptionWriteResult | undefined;
   protected commitContextGraphSubscription(this: DKGAgent, contextGraphId: string, write: SubscriptionCommit): SubscriptionWriteResult | undefined {
     const previous = this.subscribedContextGraphs.get(contextGraphId);
+    const withheld = this.contextGraphBindingState.isWithheld(contextGraphId);
+    if (withheld && write.action === 'host') return undefined;
+    const withoutNumber = <T extends { onChainId?: string }>(row: T): T => withheld && row.onChainId !== undefined ? { ...row, onChainId: undefined } : row;
+    const wireOnly = this.resolveWireOnlyContextGraphSubscription(contextGraphId);
     const options = write.action === 'ordinary' ? write.options : { preserveAdmittedWireBinding: true };
     const replacement = write.action === 'host'
       ? this.contextGraphBindingState.prepareAuthoritative(contextGraphId, previous, write.hosted.onChainId, 'replacement') : undefined;
@@ -7737,8 +7748,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       routeOwner: wireId => {
         const owner = this.wireIdToLocalCgId.get(wireId);
         return owner === undefined || owner === contextGraphId ? undefined : this.subscribedContextGraphs.get(owner);
-      }, wireOnlySubscription: this.resolveWireOnlyContextGraphSubscription(contextGraphId),
-      next: write.action === 'ordinary' ? write.next : write.hosted,
+      }, wireOnlySubscription: wireOnly && { ...wireOnly, subscription: withoutNumber(wireOnly.subscription) },
+      next: write.action === 'ordinary' ? withoutNumber(write.next) : write.hosted,
       hostingBlockedBy: write.action === 'ordinary' ? undefined : id => this.contextGraphSubscriptionActivations.isInstalling(id),
       localWireId: this.contextGraphNameCommitment(contextGraphId),
       normalizeWireId: hash => this.contextGraphWireId(hash), isDormantMember: id => this.contextGraphSubscriptionActivations.isDormantMember(id),
@@ -8724,6 +8735,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         );
       }
     }
+    await this.withholdOpenPrivateRegistrations(this.localContextGraphProvenance.localCreates());
     await this.rehydrateContextGraphSubscriptions(membershipRows);
   }
 

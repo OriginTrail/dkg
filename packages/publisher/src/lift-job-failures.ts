@@ -129,6 +129,11 @@ export interface LiftJobFailurePolicy {
    * persisted validated state and the publisher's never-dispatched evidence are both required.
    * The funding error code alone never establishes that no publication was sent.
    *
+   * So does a transaction refused because another one of the wallet has its nonce (#4552, ethers'
+   * `NONCE_EXPIRED` and `REPLACEMENT_UNDERPRICED`): with both proofs it was the approval or the
+   * registration before the publication, and the failure is recorded as `workspace_unavailable`.
+   * Without them the same refusal keeps its broadcast class and never retries by itself.
+   *
    * EXCLUDED, and why — `rpc_unavailable`/`nonce_conflict`/`wallet_unavailable` are allowed
    * from 'broadcast' with no pre-send producer guarantee, and `rpc_unavailable` is additionally
    * the broadcast-phase CATCH-ALL, so a transaction that landed and merely failed to record

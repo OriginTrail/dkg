@@ -15,7 +15,7 @@
 // Exit status: 0 when the inventory holds the shared assets (the summary goes to
 // stdout), 1 otherwise (the reason goes to stderr).
 import { DatabaseSync } from 'node:sqlite';
-import { pathToFileURL } from 'node:url';
+import { startedDirectly } from './lib/started-directly.mjs';
 
 const MODULES = new URL('../packages/agent/dist/rfc64/inventory-v1/', import.meta.url);
 
@@ -72,7 +72,7 @@ export async function checkPrivateInventory({ database, contextGraphId, agent, s
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (startedDirectly(import.meta.url)) {
   const [database, contextGraphId, agent, ...lines] = process.argv.slice(2);
   try {
     if (!database || !contextGraphId || !agent) {

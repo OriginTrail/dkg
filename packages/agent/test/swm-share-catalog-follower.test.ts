@@ -8,7 +8,9 @@ import type { DKGAgent } from '../src/index.js';
 import { RFC64_ROLLOUT_NETWORK_ID as networkId,
   RFC64_ROLLOUT_CONTEXT_GRAPH_ID as contextGraphId, applyOpenReplayGenesis,
   rfc64RolloutActivation, rfc64RolloutPolicyEnvelope } from './_helpers/rfc64-rollout-agent-harness.js';
+import { ethers } from 'ethers';
 import { expect, it, vi } from 'vitest';
+import { localGossipSigner } from '../src/external-author-signing.js';
 import { answerRfc64CatalogHeadReplayRequestV1 } from '../src/internal/catalog-head-replay-peers.js';
 import {
   RFC64_PUBLIC_CATALOG_HEAD_ANNOUNCEMENT_PROTOCOL_V1,
@@ -18,6 +20,7 @@ import {
 import { sharedMemoryFollowersOf } from '../src/swm/shared-memory-followers.js';
 import { agentWith, SHARE_PROTOCOL, GRAPH, PEER_B } from './_helpers/swm-share-fanout-agent.js';
 
+const AUTHOR = new ethers.Wallet(`0x${'11'.repeat(32)}`);
 const policy = `0x${'ab'.repeat(32)}`;
 assertCanonicalDigest(policy);
 assertContextGraphIdV1(GRAPH);
@@ -110,13 +113,14 @@ async function reportPair(requesterActivation: ReturnType<typeof rfc64RolloutAct
     const shareOperationId = `report-${id}`;
     const bytes = encodeRootlessWorkspaceRequest({
       contextGraphId, subGraphName, publisherPeerId: responder.peerId,
+      agentAddress: AUTHOR.address,
       shareOperationId, timestampMs: Date.now(),
       nquads: new TextEncoder().encode(
         `<${subject}> <http://schema.org/name> "Report ${id}" <${contextGraphDataUri(contextGraphId)}> .`),
     });
     const payload = createResolveCurrentWorkspaceGossipPayload(bytes, { kind: 'known', subGraphName });
     direct.mockClear();
-    await responder.publishWorkspaceGossip(contextGraphId, payload, createOperationContext('share'), null, shareOperationId);
+    await responder.publishWorkspaceGossip(contextGraphId, payload, createOperationContext('share'), localGossipSigner(AUTHOR.address, AUTHOR.privateKey), shareOperationId);
     await responder.awaitInFlightSubstrateFanOuts();
     const recipients = direct.mock.calls.filter(([, protocol]) => protocol === SHARE_PROTOCOL).map(([peer]) => peer);
     const graph = rootlessSharedMemoryGraphFromWire(bytes);

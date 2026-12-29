@@ -65,11 +65,17 @@ describe('GET /api/marketplace/accounts', () => {
     expect((await api('POST', `/api/marketplace/accounts/${accountId}/buyer-consent`, { maxCostPerEpoch: String(5n * TRAC), expiresAt: now + 30 * DAY })).status).toBe(200);
     expect((await api('POST', `/api/marketplace/accounts/${accountId}/service-spending`, { enabled: true })).status).toBe(200);
     expect((await api('POST', `/api/marketplace/accounts/${accountId}/buyers`, { maxCostPerEpoch: String(5n * TRAC), expiresAt: now + 30 * DAY })).status).toBe(200);
-    const { body } = await api('GET', '/api/marketplace/accounts', undefined, agent);
+    const { body } = await api('GET', '/api/marketplace/accounts');
     expect(body.accounts[0].buyerWallets).toEqual([expect.objectContaining({ buyer: SIGNER.address, usedThisEpoch: '0', usedThisEpochTrac: '0.0' })]);
     expect(body.accounts[0].grant).toMatchObject({ buyer: SIGNER.address, usedThisEpoch: '0' });
     // The node added the grant itself, at the nonce its consent was signed at.
     expect(body.consents).toMatchObject([{ accountId: String(accountId), state: 'added', maxCostPerEpochTrac: '5.0' }]);
+    // An agent's token reads the same account without the wallets.
+    const forAgent = await api('GET', '/api/marketplace/accounts', undefined, agent);
+    expect(forAgent.body).toEqual({
+      ...body, accounts: [{ ...body.accounts[0], grant: { ...body.accounts[0].grant, buyer: null }, buyerWallets: [], publisherWallets: [] }],
+      consents: [], addressesRedacted: true,
+    });
   });
 });
 

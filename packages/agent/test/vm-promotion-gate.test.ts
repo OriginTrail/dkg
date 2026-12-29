@@ -1098,12 +1098,12 @@ describe('core VM-promotion guarantees', () => {
         `<${quad.subject}> <${quad.predicate}> ${quad.object} <${quad.graph}> .`).join('\n'));
     }
 
-    function content(value: string, layer: MemoryLayer, version: number): Quad[] {
+    function content(value: string, layer: MemoryLayer, version: number, subGraphName?: string): Quad[] {
       return [{
         subject: 'urn:entity:e2e',
         predicate: 'http://schema.org/name',
         object: `"${value}"`,
-        graph: knowledgeAssetLayerGraphUri(NAMESPACE, layer, createGraphKnowledgeAssetScope(ual(N), version)),
+        graph: knowledgeAssetLayerGraphUri(NAMESPACE, layer, createGraphKnowledgeAssetScope(ual(N), version), subGraphName),
       }];
     }
 
@@ -1123,13 +1123,14 @@ describe('core VM-promotion guarantees', () => {
       }, new TypedEventBus());
     }
 
-    async function ack(handler: StorageACKHandler, value: string, version: number) {
+    async function ack(handler: StorageACKHandler, value: string, version: number, subGraphName?: string) {
       if (version === 1) {
-        const quads = content(value, MemoryLayer.SharedWorkingMemory, 1);
+        const quads = content(value, MemoryLayer.SharedWorkingMemory, 1, subGraphName);
         return decodeStorageACK(await handler.handler(encodePublishIntent({
           merkleRoot: computeFlatKCRootV10(quads, []),
           contextGraphId: TARGET,
           swmGraphId: NAMESPACE,
+          ...(subGraphName ? { subGraphName } : {}),
           publisherPeerId: 'publisher-peer',
           publicByteSize: wire(quads).length,
           isPrivate: false,
@@ -1147,11 +1148,12 @@ describe('core VM-promotion guarantees', () => {
         }), PEER));
       }
       // The default public update ships its payload inline from the publisher's VM graph.
-      const quads = content(value, MemoryLayer.VerifiableMemory, version);
+      const quads = content(value, MemoryLayer.VerifiableMemory, version, subGraphName);
       return decodeStorageACK(await handler.updateHandler(encodeUpdateIntent({
         kaId: kaId(N).toString(),
         contextGraphId: TARGET,
         swmGraphId: NAMESPACE,
+        ...(subGraphName ? { subGraphName } : {}),
         preUpdateMerkleRootCount: version - 1,
         newMerkleRoot: computeFlatKCRootV10(quads, []),
         newByteSize: wire(quads).length,
@@ -1235,6 +1237,127 @@ describe('core VM-promotion guarantees', () => {
       expect(vm.version).toBe('"2"^^<http://www.w3.org/2001/XMLSchema#integer>');
       expect(vm.values).toContain('"second"');
       expect(vm.values).not.toContain('"first"');
+    });
+
+    it.each([['a publish', 1], ['an update', 2]] as const)('signs %s for a sub-graph, unless its name is another context graph here', async (_label, version) => {
+      const internals = await boot({ sharedMemoryTtlMs: 60_000 });
+      await internals.ensureStorageAckLedgerReady();
+      const handler = realHandler(internals);
+      const child = `${NAMESPACE}/drafts`;
+      agent!.setContextGraphSubscription(child, { subscribed: true, synced: true, metaSynced: true });
+
+      const refused = await ack(handler, 'text', version, 'drafts');
+      expect(refused).toMatchObject({
+        declineCode: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED,
+        declineMessage: expect.stringContaining('bound to another context graph on this core'),
+      });
+      expect(await internals.store.listGraphsByPrefix!(contextGraphDataGraphUri(child))).toEqual([]);
+
+      expect(isStorageACKDecline(await ack(handler, 'text', version, 'notes'))).toBe(false);
+      expect((await internals.store.listGraphsByPrefix!(`${contextGraphDataGraphUri(NAMESPACE)}/notes`)).length).toBeGreaterThan(0);
+    });
+
+    it('signs for a graph inside the id of another one, unless its name is or may be a sub-graph there', async () => {
+      const internals = await boot();
+      const node = agent!;
+      const outer = 'gate-outer';
+      const ask = (id: string, contextGraphId: string) => internals.ensureStorageAckVmPromotion({ contextGraphId, swmGraphId: id, operation: 'publish' });
+      internals.chain.getContextGraphNameHash = async (id) => nameHash({ 60: outer, 70: `${outer}/late`, 71: `${outer}/used`, 72: `${outer}/late` }[Number(id)] ?? 'gate-early/inner');
+      node.setContextGraphSubscription(outer, { subscribed: true, synced: true, metaSynced: true, onChainId: '60' });
+      // Registered after the outer graph, whose records are not here: asked again later, nothing kept.
+      await expect(ask(`${outer}/late`, '70')).resolves.toMatchObject({ ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE });
+      expect(node.getSubscribedContextGraphs().get(`${outer}/late`)?.coreHosted).not.toBe(true);
+      const uri = contextGraphDataGraphUri(outer);
+      await internals.store.insert([{ subject: uri, predicate: DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, object: '"registered"', graph: `${uri}/_meta` }]);
+      await node.createSubGraph(outer, 'used');
+      await expect(ask(`${outer}/used`, '71')).resolves.toMatchObject({
+        ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED, message: expect.stringContaining('bound to another context graph on this core'),
+      });
+      await expect(ask(`${outer}/late`, '70')).resolves.toEqual({ ok: true });
+      // The outer graph is not registered: the registration of the inner one decides at once.
+      node.setContextGraphSubscription('gate-early', { subscribed: true, synced: false });
+      await expect(ask('gate-early/inner', '73')).resolves.toEqual({ ok: true });
+    });
+
+    it('signs for a graph inside the id of another one without its records when that one is private to others', async () => {
+      const internals = await boot();
+      const names: Record<string, string> = {
+        60: 'gate-private', 61: 'gate-public', 62: 'gate-unread', 70: 'gate-private/reports', 71: 'gate-public/reports', 72: 'gate-unread/reports', 90: 'gate-plain',
+      };
+      internals.chain.getContextGraphNameHash = async (id) => nameHash(names[id.toString()]);
+      let answers = false;
+      // One wallet owns them all: a registration can be handed on, so that decides nothing.
+      const authorities = vi.fn(async (id: bigint) => {
+        if (id === 62n && !answers) throw new Error('no answer');
+        return { owner: '0xowner', active: true, accessPolicy: id === 61n ? 0 : 1, participantAgents: [] };
+      });
+      (internals.chain as unknown as { getContextGraphLiveAuthority: unknown }).getContextGraphLiveAuthority = authorities;
+      for (const outer of ['60', '61', '62']) agent!.setContextGraphSubscription(names[outer], { subscribed: true, synced: false, onChainId: outer });
+      const ask = (contextGraphId: string) =>
+        internals.ensureStorageAckVmPromotion({ contextGraphId, swmGraphId: names[contextGraphId], operation: 'publish' });
+      const reads = (id: bigint) => authorities.mock.calls.filter(([asked]) => asked === id).length;
+      const later = { ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE };
+
+      await expect(ask('90')).resolves.toEqual({ ok: true });
+      expect(authorities).not.toHaveBeenCalled();
+      await expect(ask('70')).resolves.toEqual({ ok: true });
+      for (const answer of await Promise.all([ask('71'), ask('71')])) expect(answer).toMatchObject(later);
+      await expect(ask('71')).resolves.toMatchObject(later);
+      expect([reads(60n), reads(61n)]).toEqual([1, 1]);
+      // Without an answer it stays open, and the chain is asked again after a pause.
+      for (let i = 0; i < 2; i += 1) await expect(ask('72')).resolves.toMatchObject(later);
+      expect(reads(62n)).toBe(1);
+      answers = true;
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000);
+      await expect(ask('72')).resolves.toEqual({ ok: true });
+      clock.mockRestore();
+    });
+
+    it.each([
+      ['the outer one first', ['gate-org', 'gate-org/data']], ['the inner one first', ['gate-org/data', 'gate-org']],
+    ])('signs for the sub-graph of a registered graph when an id of that name is only announced, with %s', async (_label, order) => {
+      const internals = await boot();
+      agent!.gossip = {
+        subscribe: vi.fn(), unsubscribe: vi.fn(), onMessage: vi.fn(), offMessage: vi.fn(), publish: vi.fn(async () => undefined),
+      } as unknown as DKGAgent['gossip'];
+      internals.chain.getContextGraphNameHash = async () => nameHash('gate-org');
+      const settle = () => new Promise<void>((resolve) => { setTimeout(resolve, 50); });
+      for (const id of order) {
+        agent!.recordDiscoveredContextGraph(id, { name: id });
+        await settle();
+        const uri = contextGraphDataGraphUri(id);
+        await internals.store.insert([{ subject: uri, predicate: DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, object: '"unregistered"', graph: `${uri}/_meta` }]);
+      }
+      expect(agent!.getSubscribedContextGraphs().get('gate-org/data')?.subscribed).toBe(true);
+      agent!.recordDiscoveredContextGraph('gate-org', { name: 'gate-org', onChainId: '60' });
+      for (const subGraphName of ['data', 'other']) {
+        await expect(internals.ensureStorageAckVmPromotion({
+          contextGraphId: '60', swmGraphId: 'gate-org', operation: 'publish', subGraphName,
+        } as never), subGraphName).resolves.toEqual({ ok: true });
+      }
+    });
+
+    it('signs for an id that is only a wallet address, and for its sub-graphs only when it is known to be that wallet\'s', async () => {
+      const internals = await boot();
+      agent!.gossip = {
+        subscribe: vi.fn(), unsubscribe: vi.fn(), onMessage: vi.fn(), offMessage: vi.fn(), publish: vi.fn(async () => undefined),
+      } as unknown as DKGAgent['gossip'];
+      const [handed, followed] = ['a1', 'a2'].map((end) => `0x${'0'.repeat(38)}${end}`);
+      const names: Record<string, string> = { 80: handed, 81: followed, 82: `${handed}/reports` };
+      internals.chain.getContextGraphNameHash = async (id) => nameHash(names[id.toString()]);
+      // Registered by somebody else and handed to the wallet: the owner says nothing here.
+      (internals.chain as unknown as { getContextGraphLiveAuthority: unknown }).getContextGraphLiveAuthority =
+        async () => ({ owner: handed, active: true, accessPolicy: 0, participantAgents: [] });
+      const ask = (contextGraphId: string, subGraphName?: string) => internals.ensureStorageAckVmPromotion(
+        { contextGraphId, swmGraphId: names[contextGraphId], operation: 'publish', ...(subGraphName ? { subGraphName } : {}) } as never);
+      const refused = { ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED };
+      for (const id of ['80', '81']) await expect(ask(id), id).resolves.toEqual({ ok: true });
+      await expect(ask('80', 'reports')).resolves.toMatchObject(refused);
+      await expect(ask('81', 'notes')).resolves.toMatchObject(refused);
+      agent!.subscribeToContextGraph(followed);
+      await expect(ask('81', 'notes')).resolves.toEqual({ ok: true });
+      // The wallet's own graph of that name is signed for.
+      await expect(ask('82')).resolves.toEqual({ ok: true });
     });
 
     it('reads the latest root and its publisher together for a per-asset promotion', async () => {

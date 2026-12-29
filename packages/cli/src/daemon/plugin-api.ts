@@ -13,6 +13,7 @@ import type {
   PublisherRuntime,
   PublisherState,
 } from '../publisher-runner.js';
+import type { PluginRouteAccess } from './route-access.js';
 import { PublicRouteRequestContext, type RequestContext as DaemonRequestContext } from './routes/context.js';
 
 /**
@@ -35,8 +36,17 @@ export type RequestContext = Omit<PublicRouteRequestContext, 'publisherState'> &
   publisherAvailability: AsyncPublisherAvailability;
 };
 
+export type { PluginRouteAccess } from './route-access.js';
+
 export interface RoutePlugin {
   name: string;
+  /**
+   * The routes that callers other than the node operator may use, for example
+   * `{ methods: 'GET', path: '/my-fork/items/:id', access: 'graphRead' }`. `handle` is called for an
+   * agent-scoped token on these alone, and decides there what the caller may see or change
+   * (`ctx.requestIdentity.principal`). Without `routes` the plugin answers the node operator only.
+   */
+  routes?: readonly PluginRouteAccess[];
   handle(ctx: RequestContext): Promise<void> | void;
 }
 

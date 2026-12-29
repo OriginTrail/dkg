@@ -3,6 +3,7 @@ import { GraphManager, OxigraphStore, type Quad } from '@origintrail-official/dk
 import {
   KnowledgeAssetOperationPublicSnapshotNotFoundError,
   KnowledgeAssetWorkspaceHeadCorruptError,
+  WorkspaceSnapshotIntegrityError,
   isKnowledgeAssetWorkspaceHeadCorruptError,
   resolveKnowledgeAssetWorkspaceHead,
   resolveKnowledgeAssetWorkspaceHeadPublicQuads,
@@ -448,9 +449,25 @@ describe('graph-scoped SWM head shareOperationId cardinality', () => {
       contextGraphId: CONTEXT_GRAPH,
       head,
     }).catch((cause: unknown) => cause);
-    expect(error).toBeInstanceOf(Error);
+    expect(error).toBeInstanceOf(WorkspaceSnapshotIntegrityError);
     expect(error).not.toBeInstanceOf(KnowledgeAssetOperationPublicSnapshotNotFoundError);
     expect((error as Error).message).toContain('snapshot is missing or corrupt');
+  });
+
+  it('tells content that is not what its record names from a store that does not answer', async () => {
+    const h = makeHarness();
+    await seedHealthyHead(h);
+    const head = await resolveHead(h);
+    const locator = head!.operationAliases[0].snapshotLocator;
+    if (locator.kind !== 'graph') throw new Error('expected graph locator');
+    const read = () => resolveKnowledgeAssetWorkspaceHeadPublicQuads({
+      store: h.store, graphManager: h.graphManager, contextGraphId: CONTEXT_GRAPH, head: head!,
+    }).catch((cause: unknown) => cause);
+    await h.store.insert([{ subject: 'urn:more', predicate: 'urn:p', object: '"more"', graph: locator.graph }]);
+    expect(await read()).toMatchObject({ name: 'WorkspaceSnapshotIntegrityError' });
+    const unavailable = new Error('store unavailable');
+    h.store.query = async () => { throw unavailable; };
+    expect(await read()).toBe(unavailable);
   });
 
   it('exposes an explicit allow-list as a persisted access-envelope state', async () => {

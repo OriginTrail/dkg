@@ -99,7 +99,7 @@ export class ContextGraphDiscoveryPageApplier {
         // acknowledgement. Rebuild/flush the active row on replay instead of
         // letting the durable binding fast-path skip that write forever.
         await this.ports.record(binding.name, {
-          name: binding.name,
+          name: binding.name, creator: p.creator,
           onChainId: binding.onChainId,
           ...(registryNameHash ? { onChainHash: registryNameHash } : {}),
         }, { trackSyncScope: false });
@@ -117,7 +117,7 @@ export class ContextGraphDiscoveryPageApplier {
       });
 
       await this.ports.record(binding.name, {
-        name: binding.name,
+        name: binding.name, creator: p.creator,
         onChainId: binding.onChainId,
         ...(registryNameHash ? { onChainHash: registryNameHash } : {}),
       }, { trackSyncScope: false });

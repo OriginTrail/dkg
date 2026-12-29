@@ -132,6 +132,7 @@ function harness(options: {
       calls.push('readGraphId()');
       return '1';
     },
+    contextGraphBindingState: { isWithheld: () => false },
     _resolveInlineEncryption: async () => ({}),
     _buildPrecomputedUpdateAttestationForSeal: async () => ({}),
     update: async (...passed: unknown[]) => {
@@ -419,6 +420,19 @@ describe('the steps a queued executor reports after the confirmation', () => {
       'clearShareMarker()', 'ended:shareMarkerClear',
       'catalogObserver()', 'ended:catalogObserver',
     ]);
+  });
+
+  it.each(OPERATIONS)('ends the tail of a queued $kind at once when the receipt was found early, and announces it a second later', async ({ overrides }) => {
+    const confirmed = publishResult();
+    const foundAtMs = Date.now();
+    const { calls, execute } = harness({ publish: async () => ({
+      ...confirmed, onChainResult: { ...confirmed.onChainResult!, receiptFoundEarlyAtMs: foundAtMs },
+    }) });
+    expect((await execute(request(overrides))).localFinalizationComplete).toBe(true);
+    expect(calls).not.toContain('gossip()');
+    expect(calls).toContain('ended:catalogObserver');
+    await vi.waitFor(() => expect(calls.at(-1)).toBe('gossip()'), { timeout: 3_000 });
+    expect(Date.now() - foundAtMs).toBeGreaterThanOrEqual(995);
   });
 
   it('runs the same tail to the same result when the observer throws or is absent', async () => {

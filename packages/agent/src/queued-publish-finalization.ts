@@ -10,6 +10,7 @@ import {
   type AsyncKnowledgeAssetVmPublishRecoveryInput, type LiftJobTailStep, type LiftJobTailStepObserver, type PublishResult,
 } from '@origintrail-official/dkg-publisher';
 import type { SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
+import { announceOnChainChange } from './announce-on-chain-change.js';
 import type { ConfirmedCatalogObligationInputV1 } from './confirmed-catalog-obligation-error.js';
 import type { DKGAgent } from './dkg-agent.js';
 import type {
@@ -235,12 +236,11 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
         allowedPeers: result.allowedPeers ?? [],
       };
       const topic = contextGraphFinalizationTopic(request.contextGraphId);
-      try {
-        await agent.gossip.publish(topic, encodeFinalizationMessage(msg));
-        log.info(ctx, `Broadcast queued finalization for ${result.ual} to ${topic}${broadcastCgId ? ` (contextGraph=${broadcastCgId})` : ''}`);
-      } catch {
-        log.warn(ctx, `No peers subscribed to ${topic} yet`);
-      }
+      await announceOnChainChange(agent, {
+        topic, encode: () => encodeFinalizationMessage(msg), asset: graphScope.ual, onChain: result.onChainResult,
+        sent: () => log.info(ctx, `Broadcast queued finalization for ${result.ual} to ${topic}${broadcastCgId ? ` (contextGraph=${broadcastCgId})` : ''}`),
+        failed: () => log.warn(ctx, `No peers subscribed to ${topic} yet`),
+      });
       ended('finalizationGossip');
     }
     await required(() => publisher.clearSwmShareComplete(

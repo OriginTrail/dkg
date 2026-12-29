@@ -107,6 +107,27 @@ export async function assertCatalogTargetRevisionsV1(
     }], () => assertCatalogAssetVmBoundaryV1(store, scope, asset, requireConfirmed, signal), { signal }));
 }
 
+/** The same questions for each asset alone. Answers which ones may not enter the catalog now; a failed read still rejects. */
+export async function conflictingCatalogAssetsV1(
+  store: TripleStore, scope: AuthorCatalogScopeV1,
+  changes: readonly Readonly<{ held: Rfc64CatalogSuccessorAssetInputV1 | undefined; asset: Rfc64CatalogSuccessorAssetInputV1 }>[],
+  signal?: AbortSignal,
+): Promise<ReadonlySet<Rfc64CatalogSuccessorAssetInputV1>> {
+  const conflicting = new Set<Rfc64CatalogSuccessorAssetInputV1>();
+  const concurrency = Math.min(CATALOG_VM_PREFLIGHT_CONCURRENCY_V1,
+    storeLaneInflightLimit(store) ?? CATALOG_VM_PREFLIGHT_CONCURRENCY_V1);
+  await mapWithConcurrencyDrained(changes, concurrency, async ({ held, asset }) => {
+    try {
+      await assertCatalogTargetRevisionsV1(store, scope, held === undefined ? [] : [held], [asset], 'inventory', signal);
+    } catch (failure) {
+      if (!(failure instanceof CatalogRepairIntegrityErrorV1)
+        && !(failure instanceof CatalogRepairConditionErrorV1 && failure.kind === 'version_conflict')) throw failure;
+      conflicting.add(asset);
+    }
+  });
+  return conflicting;
+}
+
 /** Linearize each catalog delta with the node's existing VM writers through signing and CAS. */
 export function withCatalogTransitionVmAuthorizationV1<T>(
   store: TripleStore, scope: AuthorCatalogScopeV1,

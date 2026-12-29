@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useLayoutStore, maxBottomHeight } from '../../stores/layout.js';
 import { api } from '../../api-wrapper.js';
 import { formatTime, formatDuration, shortId } from '../../hooks.js';
+import { isForbidden, OPERATOR_ONLY_MESSAGE } from '../../http.js';
 import { opTone } from '../../op-type-colors.js';
 import { pressable } from '../../lib/pressable.js';
 import { OperationStatusBadge } from '../OperationStatusBadge.js';
@@ -87,6 +88,10 @@ function LoadError({ message, onRetry }: { message: string; onRetry: () => void 
   );
 }
 
+function OperatorOnly() {
+  return <div className="v10-bottom-empty">{OPERATOR_ONLY_MESSAGE}</div>;
+}
+
 // ── Node log ─────────────────────────────────────────────────────────────────
 
 function NodeLogContent() {
@@ -94,11 +99,12 @@ function NodeLogContent() {
   const [filter, setFilter] = useState('');
   const [level, setLevel] = useState<'all' | 'error' | 'warn' | 'info' | 'debug'>('all');
   const [failed, setFailed] = useState(false);
+  const [forbidden, setForbidden] = useState(false);
 
   const load = useCallback(() => {
     api.fetchNodeLog({ lines: 300, q: filter || undefined })
-      .then(({ lines: l }: any) => { setLines((l ?? []).map(stripAnsi)); setFailed(false); })
-      .catch(() => setFailed(true));
+      .then(({ lines: l }: any) => { setLines((l ?? []).map(stripAnsi)); setFailed(false); setForbidden(false); })
+      .catch((error) => { setFailed(true); setForbidden(isForbidden(error)); });
   }, [filter]);
 
   useEffect(() => { load(); const iv = setInterval(load, 3_000); return () => clearInterval(iv); }, [load]);
@@ -106,6 +112,8 @@ function NodeLogContent() {
   const visible = lines.filter(l => level === 'all' || classifyLine(l) === level);
   const lastLine = visible.length > 0 ? visible[visible.length - 1] : '';
   const scrollRef = useAutoScroll(lastLine);
+
+  if (forbidden) return <OperatorOnly />;
 
   return (
     <div className="v10-log-container">
@@ -168,6 +176,7 @@ function TransactionsContent() {
   const [ops, setOps] = useState<any[]>([]);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  const [forbidden, setForbidden] = useState(false);
 
   const load = useCallback(() => {
     const from = String(Date.now() - 6 * 60 * 60_000);
@@ -179,8 +188,9 @@ function TransactionsContent() {
         // local-first publishes/updates the operator still wants to see. (F2)
         setOps(data?.operations ?? []);
         setFailed(false);
+        setForbidden(false);
       })
-      .catch(() => setFailed(true));
+      .catch((error) => { setFailed(true); setForbidden(isForbidden(error)); });
   }, []);
 
   useEffect(() => {
@@ -188,6 +198,8 @@ function TransactionsContent() {
     const iv = setInterval(load, 10_000);
     return () => clearInterval(iv);
   }, [load]);
+
+  if (forbidden) return <OperatorOnly />;
 
   const loadError = failed && (
     <LoadError

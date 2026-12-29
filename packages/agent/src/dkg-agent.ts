@@ -1,6 +1,10 @@
 import { defaultEmbeddedStoreConfig } from '@origintrail-official/dkg-storage';
+import { followDiscoveredContextGraph, isHeldBack, needsFollowCheck, recordRegistrationOnceFree } from './context-graph-auto-follow.js';
+import { givesWayToOuter, resolveForeignSubGraphOwner } from './context-graph-names.js';
+import { keptContextGraphIdsInside } from './sync/owned-graphs.js';
 import { releaseSyncScheduler } from './sync/backpressure.js';
 import { sharedMemoryAuthorityRecheckOf } from './gossip-session.js';
+import { announceOnChainChange, sendHeldAnnouncements } from './announce-on-chain-change.js';
 import type { PublicFinalizeOptions, PublicFinalizeResult, WithFinalizeGuard, WithFinalizeOutcome } from './assertion-finalize-types.js';
 import { queryAssertionHistory } from './assertion-history-query.js';
 import { PublicSnapshotSessionMethods } from './public-snapshot-session.js';
@@ -152,7 +156,7 @@ import {
   parseWorkspacePublicSnapshotNQuads,
   type AsyncPromoteQueue, type AsyncPromoteQueueConfig,
   type PromoteRetentionOwner, type PromoteJobRetirer, type PromoteTerminalJobClearer, type PromoteShareReconciler, type TerminalJobClearOutcome,
-  type PromoteJob, type PromoteListFilter,
+  type PromoteJob, type PromoteJobCaller, type PromoteListFilter,
   wrapAsRpcPreconditionIfApplicable,
   resolveStorageAckTiming,
   type PublishOptions, type PublishResult, type PhaseCallback, type KAMetadata, type CASCondition,
@@ -869,6 +873,7 @@ export class DKGAgent extends DKGAgentBase {
       store: this.store,
       writeLocks: this.writeLocks,
       listSubGraphs: (contextGraphId) => this.listSubGraphs(contextGraphId),
+      keptIdsInside: (contextGraphId) => keptContextGraphIdsInside(this, contextGraphId),
       createContextGraphSyncDeadline: remainingContextGraphs => createContextGraphSyncDeadline({ remainingContextGraphs }),
       fetchSyncPages: (
         ctx,
@@ -1551,6 +1556,8 @@ export class DKGAgent extends DKGAgentBase {
       // A member writes into a sub-graph the graph's owner registered (#3293).
       resolveUnregisteredSubGraph: async (contextGraphId, subGraphName) =>
         await agentRef?.resolveSubGraphRegistration(contextGraphId, subGraphName) ?? { registered: false },
+      isForeignSubGraph: async (contextGraphId, subGraphName) =>
+        agentRef !== undefined && await resolveForeignSubGraphOwner(agentRef, contextGraphId, subGraphName) !== undefined,
       retainPreparedSwmObservation: async identity => {
         if (resolvedConfig.dataDir === undefined) return;
         if (!agentRef) throw new Error('Local share observation owner is unavailable');
@@ -1923,6 +1930,8 @@ export class DKGAgent extends DKGAgentBase {
        * until host-mode custody is independent (#1611).
        */
       allowCoreCompatibilityActivation?: boolean;
+      /** The id gave way to the graph around it, and its name was found free for this registration. */
+      nameChecked?: boolean;
     } = {},
   ): ContextGraphSub {
     const existing = this.subscribedContextGraphs.get(contextGraphId);
@@ -1942,10 +1951,20 @@ export class DKGAgent extends DKGAgentBase {
       );
       return existing;
     }
+    if (authoritativeOnChainId !== undefined && options.nameChecked !== true
+      && (existing?.subscribed || existing?.coreHosted) && givesWayToOuter(this, contextGraphId)) {
+      recordRegistrationOnceFree(this, contextGraphId, authoritativeOnChainId, () => {
+        this.recordDiscoveredContextGraph(contextGraphId, metadata, { trackSyncScope: options.trackSyncScope, nameChecked: true });
+      });
+      return existing;
+    }
     const next = projectDiscoveredContextGraphSubscription(
       existing, metadata, this.contextGraphSubscriptionDormancyById.get(contextGraphId),
     );
     if (next === existing) return existing;
+    const followsByItself = (this.config.nodeRole ?? 'edge') === 'core' && options.allowCoreCompatibilityActivation !== false;
+    const needsCheck = followsByItself && (!existing || isHeldBack(this, contextGraphId, existing))
+      && needsFollowCheck(this, contextGraphId);
 
     const invalidExplicitOnChainId = metadata.onChainId !== undefined
       && authoritativeOnChainId === undefined;
@@ -1964,19 +1983,18 @@ export class DKGAgent extends DKGAgentBase {
     // Only an admitted member/host's enrichment belongs in durable state.
     const persistEnrichment = options.persist !== false
       && (existing?.subscribed === true || existing?.coreHosted === true);
-    this.setContextGraphSubscription(contextGraphId, next, { persist: persistEnrichment });
+    // An id that must be checked first does not take over the hosting of its name-hash row either.
+    this.setContextGraphSubscription(contextGraphId, next, { persist: persistEnrichment, deferWireAdoption: needsCheck || undefined });
 
-    if (
-      !existing
-      && (this.config.nodeRole ?? 'edge') === 'core'
-      && options.allowCoreCompatibilityActivation !== false
-    ) {
-      this.startContextGraphSubscription(contextGraphId, {
-        activity: false,
-        trackSyncScope: options.trackSyncScope,
-        persist: options.persist,
-        syncMode: 'always-on',
-      });
+    if (followsByItself && (!existing || needsCheck)) {
+      followDiscoveredContextGraph(this, contextGraphId, metadata, needsCheck, ({ persist }) => {
+        this.startContextGraphSubscription(contextGraphId, {
+          activity: false,
+          trackSyncScope: options.trackSyncScope,
+          persist,
+          syncMode: 'always-on',
+        });
+      }, { persist: options.persist });
     }
 
     return this.subscribedContextGraphs.get(contextGraphId) ?? next;
@@ -2638,6 +2656,12 @@ export class DKGAgent extends DKGAgentBase {
   async stop(): Promise<void> {
     if (!this.started) return;
     sharedMemoryAuthorityRecheckOf(this.gossipSession).close();
+    // Held announcements go out now; the drain of the detached sends below waits for them.
+    const announced = sendHeldAnnouncements(this.gossipSession.live()?.manager);
+    if (announced) {
+      this.inFlightSubstrateFanOuts.add(announced);
+      void announced.finally(() => { this.inFlightSubstrateFanOuts.delete(announced); });
+    }
     this.graphScopedStoreClosed = true;
     this.beginShutdown();
     // Fence ACK routes, retries, and self sends before shutdown awaits.
@@ -2932,6 +2956,7 @@ export class DKGAgent extends DKGAgentBase {
       // the agent recorded about the session's gossip wiring is now stale
       // (restart contract on DKGAgentBase). Subscription intent is untouched.
       this.retireGossipSession();
+      this.updateHandler?.endWaits();
       this.finalizationRuntime.markStopped();
       // Node stop aborts active transport first; now drain the peer-serial
       // owners and release every retained selected-SWM prefix/checkpoint before
@@ -3641,12 +3666,10 @@ export class DKGAgent extends DKGAgentBase {
 
     const topic = contextGraphPublishTopic(contextGraphId);
     this.log.info(ctx, `Broadcasting to topic ${topic}`);
-    try {
-      return await this.gossip.publish(topic, msg);
-    } catch {
-      this.log.warn(ctx, `No peers subscribed to ${topic} yet`);
-      return [];
-    }
+    return announceOnChainChange(this, {
+      topic, encode: () => msg, asset: result.ual, onChain,
+      failed: () => this.log.warn(ctx, `No peers subscribed to ${topic} yet`),
+    });
   }
 
   // ── Working Memory Assertion Operations (spec §6) ───────────────────
@@ -4201,16 +4224,16 @@ export class DKGAgent extends DKGAgentBase {
       async listPromoteAsyncJobs(filter?: PromoteListFilter): Promise<PromoteJob[]> {
         return agent.promoteQueue.list(filter);
       },
-      async cancelPromoteAsync(jobId: string): Promise<void> {
-        return agent.promoteQueue.cancel(jobId);
+      async cancelPromoteAsync(jobId: string, caller?: PromoteJobCaller): Promise<void> {
+        return agent.promoteQueue.cancel(jobId, caller);
       },
-      async recoverPromoteAsync(jobId: string): Promise<void> {
-        return agent.promoteQueue.recover(jobId);
+      async recoverPromoteAsync(jobId: string, caller?: PromoteJobCaller): Promise<void> {
+        return agent.promoteQueue.recover(jobId, caller);
       },
       // #1837 — atomic by-jobId terminal clear (record removal). Distinct from
       // cancelPromoteAsync (queued abort, retains the row).
-      async clearPromoteAsync(jobId: string): Promise<TerminalJobClearOutcome> {
-        return agent.promoteQueue.clearTerminalJob(jobId);
+      async clearPromoteAsync(jobId: string, caller?: PromoteJobCaller): Promise<TerminalJobClearOutcome> {
+        return agent.promoteQueue.clearTerminalJob(jobId, caller);
       },
     };
   }
