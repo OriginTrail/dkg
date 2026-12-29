@@ -36,7 +36,7 @@
  * own; the assets in a graph it published to before are kept as they are,
  * and extended no more while another graph is the seller's.
  *
- * A run that fails for a service (no TRAC, too few ACKs, a graph that is not
+ * A run that fails for a service (no TRAC or gas, too few ACKs, a graph that is not
  * registered or has not admitted the node) leaves it as it was, says why in
  * Operate, and is tried again after a backoff: one tick, doubling up to an
  * hour. A seller without a published offer is not listed. Runs take turns,
@@ -137,7 +137,7 @@ export interface OfferKind<S extends { serviceId: string }, O extends SignedOffe
 }
 
 export type ListingProblem =
-  | 'not-core-node' | 'not-admitted' | 'no-trac' | 'no-ack-quorum' | 'graph-not-registered' | 'catalog-pending' | 'expired' | 'error';
+  | 'not-core-node' | 'not-admitted' | 'no-trac' | 'no-gas' | 'no-ack-quorum' | 'graph-not-registered' | 'catalog-pending' | 'expired' | 'error';
 
 /** A service's offer as Operate shows it (`Offering.listing`). */
 export interface Listing {
@@ -153,13 +153,17 @@ export interface Listing {
   retryAt?: number;
 }
 
-/** Why a publish, an extension or a recovery failed, by the error's code, name or revert. */
+/**
+ * Why a publish, an extension or a recovery failed, by the error's code, name or revert. `no-gas`: a wallet that may
+ * pay lacks only the gas, or an endpoint refused the paying wallet for its gas.
+ */
 export function listingProblemOf(err: unknown): ListingProblem {
-  const { code, name } = (err ?? {}) as { code?: unknown; name?: unknown };
+  const { code, name, onlyGasMissing } = (err ?? {}) as { code?: unknown; name?: unknown; onlyGasMissing?: unknown };
   if (code === 'MARKETPLACE_NOT_ADMITTED') return 'not-admitted';
   if (code === 'CONFIRMED_CATALOG_OBLIGATION_PENDING') return 'catalog-pending';
   if (code === 'CG_NOT_REGISTERED') return 'graph-not-registered';
-  if (code === 'NO_FUNDED_PUBLISHER_WALLET' || name === 'InsufficientPublisherFundsError') return 'no-trac';
+  if (code === 'NO_FUNDED_PUBLISHER_WALLET' || name === 'InsufficientPublisherFundsError') return onlyGasMissing === true ? 'no-gas' : 'no-trac';
+  if (code === 'INSUFFICIENT_FUNDS') return 'no-gas';
   if (name === 'QuorumUnmetError') return 'no-ack-quorum';
   const revert = enrichEvmError(err);
   if (revert === 'TooLowBalance' || revert === 'ERC20InsufficientBalance') return 'no-trac';

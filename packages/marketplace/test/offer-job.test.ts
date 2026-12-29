@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
-import { MockChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter, type MarketplaceDomain } from '@origintrail-official/dkg-chain';
+import { InsufficientPublisherFundsError, MockChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter, type MarketplaceDomain } from '@origintrail-official/dkg-chain';
 import {
   MARKETPLACE_NS,
   MAX_OFFER_BACKOFF_SECONDS,
@@ -558,6 +558,16 @@ describe('why an offer run failed', () => {
     const iface = new ethers.Interface([`error ${signature}`]);
     return { data: iface.encodeErrorResult(iface.fragments[0] as ethers.ErrorFragment, args) };
   };
+
+  it('is the gas when that is all the wallets lack, and the TRAC otherwise', () => {
+    const noWallet = (options?: { onlyGasMissing?: boolean }) => new InsufficientPublisherFundsError('no wallet can pay', [], options);
+    expect(listingProblemOf(noWallet({ onlyGasMissing: true }))).toBe('no-gas');
+    expect(listingProblemOf(noWallet({ onlyGasMissing: false }))).toBe('no-trac');
+    expect(listingProblemOf(noWallet())).toBe('no-trac');
+    // An endpoint's own refusal, as ethers names it. The words alone don't say it for certain.
+    expect(listingProblemOf(ethers.makeError('insufficient funds', 'INSUFFICIENT_FUNDS', { transaction: {} as never }))).toBe('no-gas');
+    expect(listingProblemOf(new Error('insufficient funds'))).toBe('error');
+  });
 
   it('is read from the code, the name or the revert of what was thrown', () => {
     expect([

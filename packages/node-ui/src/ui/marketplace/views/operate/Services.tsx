@@ -44,7 +44,7 @@ function toneOf(s: SellerService): Tone {
 
 const KIND_KEY: Record<SellerService['kind'], CopyKey> = { model: 'services.kind.model', 'catalog-query': 'services.kind.query', 'graph-operation': 'services.kind.program' };
 const PROBLEM_KEY: Record<string, CopyKey> = {
-  'no-trac': 'services.problem.no-trac', 'not-core-node': 'services.problem.not-core-node', 'not-admitted': 'services.problem.not-admitted',
+  'no-trac': 'services.problem.no-trac', 'no-gas': 'services.problem.no-gas', 'not-core-node': 'services.problem.not-core-node', 'not-admitted': 'services.problem.not-admitted',
   'no-ack-quorum': 'services.problem.no-ack-quorum', 'graph-not-registered': 'services.problem.graph-not-registered',
   'catalog-pending': 'services.problem.catalog-pending', expired: 'services.problem.expired', error: 'services.problem.error',
 };
