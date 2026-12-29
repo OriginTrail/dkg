@@ -37,7 +37,7 @@ function createAgent(
 ) {
   const subscriptions = new Map<string, Subscription>(Object.entries(initial));
   const ensureContextGraphLocal = vi.fn();
-  const subscribeToContextGraph = vi.fn((contextGraphId: string) => {
+  const startContextGraphSubscription = vi.fn((contextGraphId: string) => {
     const existing = subscriptions.get(contextGraphId);
     subscriptions.set(contextGraphId, {
       ...existing,
@@ -68,14 +68,14 @@ function createAgent(
       hasConfirmedMetaState: vi.fn(async (contextGraphId: string) =>
         confirmedMeta[contextGraphId] ?? Boolean(creators[contextGraphId])),
       getSubscribedContextGraphs: () => subscriptions,
-      subscribeToContextGraph,
+      startContextGraphSubscription,
       reconcileConfiguredContextGraphMetadata,
       markContextGraphSubscriptionState,
       store,
     } as unknown as DKGAgent,
     ensureContextGraphLocal,
     markContextGraphSubscriptionState,
-    subscribeToContextGraph,
+    startContextGraphSubscription,
     reconcileConfiguredContextGraphMetadata,
     subscriptions,
     store,
@@ -95,7 +95,7 @@ describe('configured context graph daemon bootstrap', () => {
     });
 
     expect(fixture.ensureContextGraphLocal).not.toHaveBeenCalled();
-    expect(fixture.subscribeToContextGraph).toHaveBeenCalledWith(
+    expect(fixture.startContextGraphSubscription).toHaveBeenCalledWith(
       '0x1234567890123456789012345678901234567890/private-cg',
       { syncMode: 'always-on' },
     );
@@ -127,9 +127,9 @@ describe('configured context graph daemon bootstrap', () => {
       log,
     });
 
-    expect(fixture.subscribeToContextGraph).toHaveBeenCalledWith('acme-fun-facts', { syncMode: 'always-on' });
-    expect(fixture.subscribeToContextGraph).toHaveBeenCalledWith('other-cg', { syncMode: 'always-on' });
-    expect(fixture.subscribeToContextGraph).not.toHaveBeenCalledWith(nameHash, expect.anything());
+    expect(fixture.startContextGraphSubscription).toHaveBeenCalledWith('acme-fun-facts', { syncMode: 'always-on' });
+    expect(fixture.startContextGraphSubscription).toHaveBeenCalledWith('other-cg', { syncMode: 'always-on' });
+    expect(fixture.startContextGraphSubscription).not.toHaveBeenCalledWith(nameHash, expect.anything());
     expect(log).toHaveBeenCalledWith(
       `Configured context graph ${nameHash} resolves to "acme-fun-facts" (verified name hash) — subscribing the cleartext id`,
     );
@@ -182,7 +182,7 @@ describe('configured context graph daemon bootstrap', () => {
       log: vi.fn(),
     });
 
-    expect(fixture.subscribeToContextGraph).toHaveBeenCalledWith(
+    expect(fixture.startContextGraphSubscription).toHaveBeenCalledWith(
       '0x1234567890123456789012345678901234567890/local-cg',
       { syncMode: 'always-on' },
     );
@@ -644,7 +644,7 @@ describe('configured context graph daemon bootstrap', () => {
       store: readinessStore,
       log: vi.fn(),
     });
-    fixture.subscribeToContextGraph.mockImplementation((id: string) => {
+    fixture.startContextGraphSubscription.mockImplementation((id: string) => {
       const current = fixture.subscriptions.get(id);
       fixture.subscriptions.set(id, {
         ...current,
@@ -753,8 +753,8 @@ describe('configured context graph daemon bootstrap', () => {
       log: vi.fn(),
     });
 
-    expect(fixture.subscribeToContextGraph).toHaveBeenCalledTimes(1);
-    expect(fixture.subscribeToContextGraph).toHaveBeenCalledWith(
+    expect(fixture.startContextGraphSubscription).toHaveBeenCalledTimes(1);
+    expect(fixture.startContextGraphSubscription).toHaveBeenCalledWith(
       '0x1234567890123456789012345678901234567890/remote-cg',
       { syncMode: 'always-on' },
     );
