@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
-  assertSafeIri, ENTITY_PRED_ALT, contextGraphDataUri, contextGraphMetaUri, contextGraphSubGraphUri,
+  assertSafeIri, DKG_ENTITY, DKG_ROOT_ENTITY_LEGACY, contextGraphDataUri, contextGraphMetaUri, contextGraphSubGraphUri,
   sparqlString, validateSubGraphName, MemoryLayer, contextGraphLayerUriCandidates, createGraphKnowledgeAssetScope,
   LEGACY_TRUST_LEVEL_PREDICATE, TRUST_LEVEL_PREDICATE, WORKSPACE_OWNER_PREDICATE,
 } from '@origintrail-official/dkg-core';
@@ -89,18 +89,25 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
     const data = legacyPublishedGraphs({ ...asset, subGraphName });
 
     // Both the collapsed UAL and the token + partOf layout are in use.
-    const links = union(meta, `{ <${ual}> ${ENTITY_PRED_ALT} ?root } UNION {
-      ?token <${DKG}partOf> <${ual}> ; ${ENTITY_PRED_ALT} ?root
-    }`);
+    // Blazegraph expands property paths to UNION. Nesting that UNION in
+    // another graph alternative can fail during planning. Bind the two
+    // accepted predicates explicitly and keep the alternatives flat.
+    const entity = `VALUES ?entityPredicate { <${DKG_ROOT_ENTITY_LEGACY}> <${DKG_ENTITY}> }`;
+    const memberLinks = (variable: '?root' | '?parent') => [
+      union(meta, `${entity} <${ual}> ?entityPredicate ${variable}`),
+      union(meta, `${entity} ?token <${DKG}partOf> <${ual}> ; ?entityPredicate ${variable}`),
+    ].join(' UNION ');
+    const links = memberLinks('?root');
     // Test membership and completeness in one store snapshot. During a
     // replacement the marker can survive deletion of the last entity link.
     const payload = union(data, `?root ?p ?o ${publishedContentFilter('?p')}`);
     // Resolve the marker, effective namespace, membership and all roots
     // in one snapshot. No row means the earlier routing evidence changed.
     // A bound marker alone means the copy needs recovery.
-    const commitments = union(meta, `{ <${ual}> <${DKG}privateMerkleRoot> ?priv } UNION {
-      ?member <${DKG}partOf> <${ual}> ; <${DKG}privateMerkleRoot> ?priv ; ${ENTITY_PRED_ALT} ?paired
-    }`);
+    const commitments = [
+      union(meta, `<${ual}> <${DKG}privateMerkleRoot> ?priv`),
+      union(meta, `${entity} ?member <${DKG}partOf> <${ual}> ; <${DKG}privateMerkleRoot> ?priv ; ?entityPredicate ?paired`),
+    ].join(' UNION ');
     const result = await store.query(`SELECT ?marked ?complete ?hasPrivate WHERE {
       { ${marker} }
       ${namespaceGuard}
@@ -133,13 +140,11 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
         { { ${links} } OPTIONAL { ${payload} } }
         UNION {
           { ${children} }
-          FILTER EXISTS {
-            { ${links} }
-            FILTER(STRSTARTS(STR(?child), CONCAT(STR(?root), "/.well-known/genid/")))
-          }
+          { ${memberLinks('?parent')} }
+          FILTER(STRSTARTS(STR(?child), CONCAT(STR(?parent), "/.well-known/genid/")))
         }
-        UNION { ${commitments} }
-        UNION { ${anchor} }
+        UNION ${commitments}
+        UNION ${anchor}
       } LIMIT ${EXACT_GRAPH_EXPORT_MAX_ROWS + 1}`, {
         source: 'agent.finalization.legacyPrivateMembers', maxResponseBytes: EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES,
       });

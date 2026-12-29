@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: Apache-2.0
+import { randomUUID } from 'node:crypto';
+import { expect, it } from 'vitest';
+import { contextGraphDataUri, contextGraphMetaUri } from '@origintrail-official/dkg-core';
+import { generateKCMetadata, computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
+import {
+  BlazegraphNamespaceManager, blazegraphNamespaceApiUrlFromSparqlEndpoint, BlazegraphStore,
+} from '@origintrail-official/dkg-storage';
+import { legacyPublishedPresence } from '../src/legacy-published-presence.js';
+
+it('reads both published and private members in one native Blazegraph snapshot', async () => {
+  const endpoint = process.env.BLAZEGRAPH_TEST_URL;
+  if (!endpoint) throw new Error('BLAZEGRAPH_TEST_URL is required');
+  const manager = new BlazegraphNamespaceManager({ namespaceApiUrl: blazegraphNamespaceApiUrlFromSparqlEndpoint(endpoint) });
+  const handles = await manager.acquireMany([`legacy-members-${randomUUID()}`]);
+  try {
+    const store = new BlazegraphStore(handles[0]!.sparqlUrl, { timeout: 15_000 });
+    try {
+      const contextGraphId = 'legacy-members';
+      const ual = `did:dkg:otp:20430/0x${'ab'.repeat(20)}/187`;
+      const graph = contextGraphDataUri(contextGraphId, '42');
+      const child = { subject: 'urn:one/.well-known/genid/0', predicate: 'urn:name', object: '"one"', graph };
+      const pub = { subject: 'urn:one', predicate: 'urn:child', object: child.subject, graph };
+      const privateMerkleRoot = new Uint8Array(32).fill(17);
+      const merkleRoot = computeFlatKCRootV10([pub, child], [privateMerkleRoot]);
+      const metadata = generateKCMetadata({
+        contextGraphId, ual, merkleRoot, publisherPeerId: 'fixture', timestamp: new Date(),
+      }, [
+        { kcUal: ual, rootEntity: pub.subject, tokenId: 1n, publicTripleCount: 2, privateTripleCount: 0 },
+        { kcUal: ual, rootEntity: 'urn:two', tokenId: 2n, publicTripleCount: 0, privateTripleCount: 1, privateMerkleRoot },
+      ]);
+      await store.insert([...metadata, pub, child, {
+        subject: ual, predicate: 'http://dkg.io/ontology/status', object: '"confirmed"', graph: contextGraphMetaUri(contextGraphId),
+      }]);
+      const asset = { contextGraphId, onChainCgId: '42', ual, merkleRoot };
+      expect((await legacyPublishedPresence(store, asset)).status).toBe('present');
+      await store.delete([child]);
+      expect((await legacyPublishedPresence(store, asset)).status).toBe('missing');
+    } finally {
+      await store.close();
+    }
+  } finally {
+    await manager.disposeAll(handles);
+  }
+});

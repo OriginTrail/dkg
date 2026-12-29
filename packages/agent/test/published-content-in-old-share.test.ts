@@ -401,6 +401,31 @@ describe('a published asset held only as an old share', () => {
     await expectMissing(target);
   });
 
+  it('retries a private snapshot without a local anchor and settles only against the chain', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const privateRoot = new Uint8Array(32).fill(17);
+    chain.root = computeFlatKCRootV10([], [privateRoot]);
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'rootEntity', object: ROWS[0]!.subject, graph },
+      { subject: UAL, predicate: DKG + 'privateMerkleRoot', object: `"${ethers.hexlify(privateRoot)}"`, graph },
+    ]);
+    const target = handler();
+    await expect(classify(target)).resolves.toEqual({ kind: 'present' });
+    const query = store.query.bind(store);
+    const busy = vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
+      if (opts?.source === 'agent.finalization.legacyPrivateMembers') throw new Error('busy');
+      return query(sparql, opts);
+    });
+    const { pass, visits } = passes(target);
+    await pass();
+    expect(visits).toEqual(['unverified']);
+    busy.mockRestore();
+    await pass();
+    await pass();
+    expect(visits).toEqual(['unverified', 'already-confirmed']);
+  });
+
   it('accepts a collapsed private-only asset only when its entire commitment verifies', async () => {
     const graph = contextGraphMetaUri(CG);
     const privateRoot = new Uint8Array(32).fill(29);
