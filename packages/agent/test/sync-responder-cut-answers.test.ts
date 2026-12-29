@@ -39,8 +39,7 @@ function askAsPeer(keeps: number, includeSharedMemory: boolean): (offset: number
 const LANES = {
   'a graph read page by page': { graph: DATA, row: aboutEntities, keeps: 1, withOneLess: 'all' },
   'shared memory without an expiry limit': { graph: SHARED, row: aboutEntities, keeps: 1, withOneLess: 'all' },
-  // Where a page ends inside a property, the values before it are counted.
-  'the values of one property': { graph: DATA, row: aboutOneProperty, keeps: 1, withOneLess: 'changed' },
+  'the values of one property': { graph: DATA, row: aboutOneProperty, keeps: 1, withOneLess: 'all' },
   // The page goes on into the next graph, and the node keeps a copy of the last one only. A new copy has to be as long.
   'a graph kept as one copy': { graph: DATA, row: aboutEntities, keeps: NAMES.length, withOneLess: 'changed' },
 } as const;
