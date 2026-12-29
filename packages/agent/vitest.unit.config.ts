@@ -742,6 +742,8 @@ export default defineConfig({
       "test/swm-same-version-share.test.ts",
       "test/share-digest-language.test.ts",
       "test/share-arrives-once.test.ts",
+      "test/later-share-keeps-settings.test.ts",
+      "test/expired-share-unread-transaction.test.ts",
       "test/share-text-forms.test.ts",
       "test/share-text-round-trip.test.ts",
       "test/share-the-store-refuses.test.ts",
