@@ -136,10 +136,10 @@ export function requesterJoinStateSubject(contextGraphId: string, agentAddress: 
 }
 
 /** That one first, and then where an earlier version has it for a hash with capitals. Only the same spelling finds that. */
-export function requesterJoinStateSubjects(contextGraphId: string, agentAddress: string): string[] {
-  return [...new Set([
-    requesterJoinStateSubject(contextGraphId, agentAddress), joinStateSubject(joinStateKeyAsGiven(contextGraphId, agentAddress)),
-  ])];
+export function requesterJoinStateSubjects(contextGraphId: string, agentAddress: string): [string, ...string[]] {
+  const subject = requesterJoinStateSubject(contextGraphId, agentAddress);
+  const asGiven = joinStateSubject(joinStateKeyAsGiven(contextGraphId, agentAddress));
+  return asGiven === subject ? [subject] : [subject, asGiven];
 }
 
 /**

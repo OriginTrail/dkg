@@ -3,7 +3,6 @@
  * The agent's side of a listed member's join (#2862): whom it asks, which agent
  * it joins with, how it reads its own requests, and what it remembers of them.
  */
-import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { generateKeyPair } from '@libp2p/crypto/keys';
 import { peerIdFromPrivateKey } from '@libp2p/peer-id';
@@ -17,8 +16,8 @@ import {
   requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH, type RequesterJoinRequestSummary,
 } from '../src/requester-join-state-record.js';
 import {
-  always, connect, eventually, intentsOf, isApproved, joinMessagesOf, joinState, messengerOf, privateGraph, received,
-  share, sharedChain, shareKeyWith, sleep, startAutomatic, startNode, stopNodesAfterEach, storedJoinState, unconditionally,
+  always, connect, eventually, intentsOf, isApproved, joinMessagesOf, joinState, messengerOf, privateGraph, received, restartNode, savedRows,
+  share, sharedChain, shareKeyWith, sleep, startAutomatic, startNode, stopNodesAfterEach, storeAsEarlierVersion, storedJoinState, unconditionally,
 } from './_helpers/listed-member-nodes.js';
 import { nextRequestOf } from './_helpers/graph-lock-watch.js';
 
@@ -171,21 +170,13 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(await read()).toEqual([{ agentAddress: none, status: 'pending', agentChosenByUser: true, sentAt, choice: 1 }, ...summaries]);
   }, 60_000);
 
-  // The names and values that 10.2.5 stores, spelled out: these rows outlive an update of the node.
   it.each([
     ['pending', 'its name'], ['rejected', 'its name'], ['pending', 'the hash of its name, with capitals'], ['rejected', 'the hash of its name, with capitals'],
   ] as const)('goes by a %s request that an earlier version stored for the graph by %s', async (status, by) => {
     const { agent, address } = await startNode('Member', sharedChain());
     const graph = by === 'its name' ? `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign` : `0x${'AB'.repeat(32)}`;
     const generation = `0x${'a'.repeat(64)}`;
-    const digest = createHash('sha256').update(`${graph}\u0000${address.toLowerCase()}`).digest('hex');
-    const store = Reflect.get(agent, 'store') as {
-      insert(quads: unknown[]): Promise<void>; query(...args: unknown[]): Promise<{ bindings?: unknown[] }>;
-    };
-    const name = 'urn:dkg:local:requester-join-state';
-    await store.insert([['status', status], ['generation', generation], ['curator-peer-id', 'curator']].map(
-      ([predicate, value]) => ({ graph: name, subject: `${name}:${digest}`, predicate: `${name}:${predicate}`, object: `"${value}"` }),
-    ));
+    await storeAsEarlierVersion(agent, graph, address, status, generation);
     expect(await joinState(agent, graph, address))
       .toEqual({ status, requestGeneration: generation, curatorPeerId: 'curator', origin: 'manual' });
     agent.requesterJoinStateCache().clear();
@@ -198,16 +189,41 @@ describe('the agent\'s side of a listed member\'s join', () => {
       expect(await agent.decideRequesterJoinRequest(graph, address, generation, 'approved', 'curator'))
         .toMatchObject({ kind: 'approved', subscription: { syncMode: 'always-on' } });
       expect(await storedJoinState(agent, graph, address)).toMatchObject({ status: 'approved' });
-      const query = store.query.bind(store);
-      const reversed = vi.spyOn(store, 'query').mockImplementation(async (...args) => {
-        const found = await query(...args);
-        return { ...found, bindings: found.bindings?.toReversed() };
-      });
-      expect(await storedJoinState(agent, graph, address), 'whichever row the store names first').toMatchObject({ status: 'approved' });
-      reversed.mockRestore();
     }
     await agent.clearRequesterJoinRequestState(graph, address);
     expect(await storedJoinState(agent, graph, address)).toBeNull();
+  }, 60_000);
+
+  it('keeps no request of an earlier version by the hash with capitals once it is stored again', async () => {
+    const chain = sharedChain();
+    const saved = savedRows();
+    let member = await startNode('Member', chain, saved);
+    const { address } = member;
+    const [capitals, hash] = [`0x${'AB'.repeat(32)}`, `0x${'ab'.repeat(32)}`];
+    const generation = `0x${'a'.repeat(64)}`;
+    await storeAsEarlierVersion(member.agent, capitals, address, 'pending', generation);
+    expect(await member.agent.decideRequesterJoinRequest(capitals, address, generation, 'approved', 'curator')).toMatchObject({ kind: 'approved' });
+    expect(await storedJoinState(member.agent, hash, address)).toMatchObject({ status: 'approved' });
+    await member.agent.clearRequesterJoinRequestState(hash, address);
+    member = await restartNode(member, chain, saved);
+    expect(await joinState(member.agent, capitals, address)).toBeNull();
+    expect(await joinState(member.agent, hash, address)).toBeNull();
+  }, 60_000);
+
+  it('goes by the newer request beside one of an earlier version by the hash with capitals, whichever the store names first', async () => {
+    const { agent, address } = await startNode('Member', sharedChain());
+    const [capitals, hash] = [`0x${'AB'.repeat(32)}`, `0x${'ab'.repeat(32)}`];
+    await storeAsEarlierVersion(agent, capitals, address, 'pending', `0x${'a'.repeat(64)}`);
+    const requestGeneration = `0x${'b'.repeat(64)}`;
+    await agent.setRequesterJoinRequestPending(hash, address, requestGeneration, 'curator');
+    expect(await storedJoinState(agent, capitals, address)).toMatchObject({ requestGeneration });
+    const store = Reflect.get(agent, 'store') as { query(...args: unknown[]): Promise<{ bindings?: unknown[] }> };
+    const query = store.query.bind(store);
+    vi.spyOn(store, 'query').mockImplementation(async (...args) => {
+      const found = await query(...args);
+      return { ...found, bindings: found.bindings?.toReversed() };
+    });
+    expect(await storedJoinState(agent, capitals, address)).toMatchObject({ requestGeneration });
   }, 60_000);
 
   it('has one request of an agent for a graph, however the hash of its name is written', async () => {

@@ -5,6 +5,7 @@
  * calls `stopNodesAfterEach`.
  */
 import { afterEach, expect, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -317,6 +318,18 @@ export const storedJoinState = (member: DKGAgent, contextGraphId: string, addres
   member.requesterJoinStateCache().clear();
   return joinState(member, contextGraphId, address);
 };
+/** The names and values that 10.2.5 stores for a request, spelled out: these rows outlive an update of the node. */
+export async function storeAsEarlierVersion(
+  agent: DKGAgent, contextGraphId: string, address: string, status: string, generation: string, curatorPeerId = 'curator',
+): Promise<void> {
+  const name = 'urn:dkg:local:requester-join-state';
+  const digest = createHash('sha256').update(`${contextGraphId}\u0000${address.toLowerCase()}`).digest('hex');
+  await (Reflect.get(agent, 'store') as TripleStore).insert(
+    [['status', status], ['generation', generation], ['curator-peer-id', curatorPeerId]].map(
+      ([predicate, value]) => ({ graph: name, subject: `${name}:${digest}`, predicate: `${name}:${predicate}`, object: `"${value}"` })),
+  );
+}
+
 export const isApproved = (state: { status: string } | null) => state?.status === 'approved';
 
 /** The next rejection that the node is told of can't be stored. */

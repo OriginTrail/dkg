@@ -138,7 +138,8 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
    * The same for an agent that may do it only as the one that asks to join, because it withdraws the requests of every
    * agent of this node: anyone can file a request, also one that no curator has seen yet, so it gives no say over that of
    * another agent. Resolves false, and does nothing, when another agent has a request that isn't rejected, or is making
-   * one, when this one has none, and when that can't be read. No request comes between the look and the leave: the node's
+   * one, when this one has none, and when that can't be read, also because the node could not load all of its agents at
+   * its start: requests are found by their agents. No request comes between the look and the leave: the node's
    * own ones wait for the lock, and one by hand is known from its first moment.
    *
    * A request is kept under the id it was made with, the graph's name or its hash, and a name has both. A hash alone
@@ -148,7 +149,7 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     this: DKGAgent, contextGraphId: string, agentAddress: string | undefined, options: { readonly keepSubscription?: true } = {},
   ): Promise<boolean> {
     const wireId = this.wireIdOfGraph(contextGraphId);
-    if (wireId === undefined || contextGraphId.toLowerCase() === wireId) return false;
+    if (wireId === undefined || contextGraphId.toLowerCase() === wireId || this.mayMissLocalAgents) return false;
     const leave = await withRequesterJoinGraphLock(this, wireId, async () => {
       const onRecord = await Promise.all([contextGraphId, wireId].map((id) => this.readRequesterJoinRequestSummaries(id)))
         .catch(() => undefined);

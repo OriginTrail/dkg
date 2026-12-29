@@ -13,7 +13,7 @@ vi.mock('@origintrail-official/dkg-agent', () => import('../../agent/src/index.j
 
 import {
   connect, encoded, joinState, messengerOf, privateGraph, queuedWrites, restartNode, savedRows, sharedChain, sleep, startAutomatic, startNode, stopNodesAfterEach,
-  unconditionally,
+  storeAsEarlierVersion, unconditionally,
 } from '../../agent/test/_helpers/listed-member-nodes.js';
 import { callContextGraphRoute } from './_helpers/context-graph-route-call.js';
 
@@ -192,7 +192,7 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
     expect(saved.subscriptions.get(contextGraphId)).toEqual(stored);
   }, 60_000);
 
-  it('by the name of the graph leaves the request alone that another agent made by the hash of it, with capitals', async () => {
+  it.each(['this version', 'an earlier version'])('by the name of the graph leaves the request alone that another agent made by the hash of it, with capitals, in %s', async (version) => {
     const chain = sharedChain();
     const curator = await startNode('Curator', chain);
     const saved = savedRows();
@@ -201,14 +201,20 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
     const capitals = `0x${member.agent.contextGraphWireId(contextGraphId).slice(2).toUpperCase()}`;
     const curatorPeer = curator.agent.peerId;
     const generation = `0x${'1'.repeat(64)}`;
-    // The user asked, and the node has sent that again.
-    await member.agent.setRequesterJoinRequestPending(capitals, member.address, generation, curatorPeer);
-    expect(await startAutomatic(member.agent, capitals, member.address, generation, curatorPeer)).toMatchObject({ kind: 'started' });
-    expect(await joinState(member.agent, capitals, member.address)).toMatchObject({ status: 'pending', origin: 'manual-retry' });
+    if (version === 'this version') {
+      // The user asked, and the node has sent that again.
+      await member.agent.setRequesterJoinRequestPending(capitals, member.address, generation, curatorPeer);
+      expect(await startAutomatic(member.agent, capitals, member.address, generation, curatorPeer)).toMatchObject({ kind: 'started' });
+      expect(await joinState(member.agent, capitals, member.address)).toMatchObject({ status: 'pending', origin: 'manual-retry' });
+    } else {
+      // Only the same spelling finds that one.
+      await storeAsEarlierVersion(member.agent, capitals, member.address, 'pending', generation, curatorPeer);
+    }
     const { agentAddress: caller } = await member.agent.registerAgent('stranger', { framework: 'test' });
     await member.agent.forwardJoinRequest(contextGraphId, await member.agent.signJoinRequest(contextGraphId, caller), 'stranger', NOBODY).catch(() => undefined);
     expect(await joinState(member.agent, contextGraphId, caller)).toMatchObject({ status: 'pending' });
 
+    member = await restartNode(member, chain, saved); // Now it goes by the store alone.
     expect(await callContextGraphRoute(member.agent, 'unsubscribe', { contextGraphId }, { by: caller as `0x${string}` }))
       .toMatchObject({ status: 200, body: { unsubscribed: contextGraphId, subscribed: false } });
 

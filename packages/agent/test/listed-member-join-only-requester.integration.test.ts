@@ -5,9 +5,10 @@
  * just being made. The same through the route: `unsubscribe-by-another-agent` of the CLI.
  */
 import { describe, expect, it, vi } from 'vitest';
+import type { TripleStore } from '@origintrail-official/dkg-storage';
 import type { DKGAgent } from '../src/index.js';
 import {
-  encoded, messengerOf, queuedWrites, sharedChain, sleep, startNode, stopNodesAfterEach, unconditionally,
+  encoded, messengerOf, queuedWrites, restartNode, savedRows, sharedChain, sleep, startAutomatic, startNode, stopNodesAfterEach, unconditionally,
 } from './_helpers/listed-member-nodes.js';
 
 stopNodesAfterEach();
@@ -87,6 +88,36 @@ describe('an agent that leaves a graph as the only one that asks to join it', ()
 
     expect(await agent.leaveAsOnlyJoinRequester(name, own, { keepSubscription: true })).toBe(true);
     expect([isSubscribed(agent, name), agent.knownGraphLeft(name)]).toEqual([true, true]);
+  }, 60_000);
+
+  it('leaves a request alone of an agent that the node could not load', async () => {
+    const chain = sharedChain();
+    const saved = savedRows();
+    let member = await startNode('Member', chain, saved);
+    const own = member.address;
+    const { agentAddress: other } = await member.agent.registerAgent('second', { framework: 'test' });
+    const name = `0x${'5'.repeat(40)}/graph`;
+    const { agent } = member;
+    // The other one asked, and the node has sent that again.
+    await agent.setRequesterJoinRequestPending(name, other, generation(1), 'curator');
+    expect(await startAutomatic(agent, name, other, generation(1), 'curator')).toMatchObject({ kind: 'started' });
+    await agent.setRequesterJoinRequestPending(name, own, generation(2), 'curator');
+    await agent.stop();
+
+    const { wallet, dataDir } = member;
+    member = await startNode('Member', chain, { wallet, dataDir, ...saved, beforeStart: (starting) => {
+      const store = Reflect.get(starting, 'store') as TripleStore;
+      const query = store.query.bind(store);
+      vi.spyOn(store, 'query').mockImplementation(async (text, ...options) => {
+        if (options[0]?.source === 'agent.agentKeyMigration') throw new Error('store is busy');
+        return query(text, ...options);
+      });
+    } });
+    expect(member.agent.listLocalAgents().map(({ agentAddress }) => agentAddress)).toEqual([own]);
+    expect(await member.agent.leaveAsOnlyJoinRequester(name, own)).toBe(false);
+
+    member = await restartNode(member, chain, saved);
+    expect(await member.agent.decideRequesterJoinRequest(name, other, generation(1), 'approved', 'curator')).toMatchObject({ kind: 'approved' });
   }, 60_000);
 
   it.each(['cannot be put on record', 'does not go out', 'is refused'])('is the only one again once a request of another agent %s', async (outcome) => {
