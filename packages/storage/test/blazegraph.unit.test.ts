@@ -235,9 +235,16 @@ describe('BlazegraphStore (mocked HTTP)', () => {
       String.raw`"\\u00E9"`, String.raw`"\u010D"`];
     setFetch(async () => new Response(objects.map((o, i) => `<urn:item:${i}> <urn:p> ${o} .`).join('\n'),
       { status: 200, headers: { 'Content-Type': 'text/x-nquads' } }));
-    const r = await new BlazegraphStore(baseUrl).query('CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <urn:g> { ?s ?p ?o } }');
+    const store = new BlazegraphStore(baseUrl);
+    const r = await store.query('CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <urn:g> { ?s ?p ?o } }');
     if (r.type !== 'quads') throw new Error('expected constructed graph');
     expect(r.quads.map(q => q.object)).toEqual(['"café 😀"@fr', '"🚀"^^<urn:kind>', String.raw`"\\u00E9"`, '"č"']);
+    const bindings = [{ value: 'café 😀', 'xml:lang': 'fr' }, { value: '🚀', datatype: 'urn:kind' },
+      { value: String.raw`\u00E9` }, { value: 'č' }].map(term => ({ o: { type: 'literal', ...term } }));
+    setFetch(async () => Response.json({ head: { vars: ['o'] }, results: { bindings } }));
+    const selected = await store.query('SELECT ?o WHERE { GRAPH <urn:g> { ?s ?p ?o } }');
+    if (selected.type !== 'bindings') throw new Error('expected SELECT bindings');
+    expect(selected.bindings.map(row => row.o)).toEqual(r.quads.map(q => q.object));
   });
 
   it('CONSTRUCT query carries charset=utf-8 on the request Content-Type', async () => {
