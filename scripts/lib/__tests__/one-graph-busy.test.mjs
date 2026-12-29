@@ -332,6 +332,12 @@ test('a promotion\'s delivery to the busy Edge counts once the transfer held the
   assert.match(busyReceiptOutcome(result, { ...shared, left: { missing: 3, of: 24 } }).text, /stood still by then, with 3 of its 24 assets missing$/);
   assert.match(busyReceiptOutcome(result, { ...shared, left: null }).text, /; not exercised: .* had ended by then$/);
   assert.match(busyReceiptOutcome(result, { ...shared, delivery: false }).text, /; not exercised: .* had ended by then$/);
+  // So does one that arrives during the transfer without having met it in the slot. A report still has to.
+  const paused = { received: receivedAt, life, held: idle, delivery: true, deliveredDuring: true };
+  assert.deepEqual(busyReceiptOutcome(result, paused), {
+    outcome: 'pass', text: `${result.text}, during the transfer; it met no admission of the transfer in the general slot, but another promotion did`,
+  });
+  assert.match(busyReceiptOutcome(result, { ...paused, delivery: false }).text, /; not exercised: no reading shows the transfer holding the general slot/);
 });
 
 test('successive transfer admissions around a receipt: the reading must date the running one before the receipt', () => {
@@ -613,11 +619,12 @@ test('the busy case passes a report and a promotion that reached edgeB while the
 
 test('the busy case fails as not exercised when the report reached edgeB only after the transfer had ended', { timeout: 20_000 }, async () => {
   const now = Date.now();
-  // Delivered within its bound of 4 s, 2.5 s after the share; the transfer ended at 1.2 s, and no
-  // admission of it comes within the 2 s allowed for a gap.
-  const scenario = busyCase({ transfer: [{ from: now - 300, until: now + 1200 }], reportDelayMs: 2500, boundMs: 4000, transferGapMs: 2000 });
+  // Delivered within its bound of 4 s, 2.5 s after the share; the transfer ended at 1.2 s.
+  // The graph is complete by then, so the case doesn't wait for another admission.
+  const scenario = busyCase({ transfer: [{ from: now - 300, until: now + 1200 }], reportDelayMs: 2500, boundMs: 4000, transferGapMs: 15_000 });
   try {
     await scenario.run();
+    assert.ok(Date.now() - now < 15_000, `took ${Date.now() - now} ms`);
     const failed = scenario.lines.filter(line => line.startsWith('  [FAIL] case 6: '));
     assert.equal(failed.length, 1, scenario.lines.join('\n'));
     assert.match(failed[0], /"edgeA while edgeB is busy 1 \(1\)" .* at node9 \(edgeB\): in shared memory \d+ s after the share; not exercised: the transfer of the large graph had ended by then$/);
@@ -651,6 +658,30 @@ test('a promotion that waited for the busy slot may land after the transfer once
   // With both after its end nothing shows that the Edge served the other graph meanwhile.
   const after = await run(5000);
   assert.equal(after.filter(line => line.startsWith('[FAIL]') && line.endsWith('not exercised: the transfer of the large graph had ended by then')).length, 4, after.join('\n'));
+});
+
+test('a promotion that arrives while the transfer has left the slot counts once another one met it there', { timeout: 40_000 }, async () => {
+  // The first admission is over before the first promotion is answered; the next one starts after 3.5 s.
+  const run = async secondDeliveredAfterMs => {
+    const now = Date.now();
+    const scenario = busyCase({
+      transfer: [{ from: now - 300, until: now + 600, left: 14 }, { from: now + 3500, until: now + 9000 }], reportDelayMs: 300, boundMs: 6000,
+      promotions: [{ n: 1, deliveredAfterMs: 1500, answerAfterMs: 400 }, { n: 2, deliveredAfterMs: secondDeliveredAfterMs, answerAfterMs: 400 }],
+    });
+    try {
+      await scenario.run();
+      return scenario.lines.filter(line => /^ {2}\[(PASS|FAIL)\] case 6: "earlier \(\d\)" .* at node9/.test(line)).map(line => line.trim());
+    } finally {
+      scenario.cleanup();
+    }
+  };
+  const [one, none] = await Promise.all([run(4500), run(1200)]);
+  assert.equal(one.length, 4, one.join('\n'));
+  assert.deepEqual(one.filter(line => line.startsWith('[FAIL]')), []);
+  assert.equal(one.filter(line => /"earlier \(1\)" .*; it met no admission of the transfer in the general slot, but another promotion did$/.test(line)).length, 2, one.join('\n'));
+  assert.equal(one.filter(line => /"earlier \(2\)" .*, after contending with the transfer for the general slot$/.test(line)).length, 2, one.join('\n'));
+  // With both in the pause nothing shows that a delivery and the transfer wanted the slot at the same time.
+  assert.equal(none.filter(line => line.startsWith('[FAIL]') && line.includes('not exercised: the transfer never held the general slot between the promotion and the delivery')).length, 4, none.join('\n'));
 });
 
 test('the busy case fails a transfer that stands still with assets missing, and says so of a report that came then', { timeout: 20_000 }, async () => {

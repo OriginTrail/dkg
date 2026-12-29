@@ -22,16 +22,17 @@
 // of the share) and date the arrival between the last read that missed the
 // report and the first that found it (arrivalWindow). The first reading
 // after that window must show an admission that started before the window
-// opened. Because the transfer
-// leaves the slot for moments between admissions, edgeA shares again, up to
-// SHARE_ATTEMPTS times, until a receipt lands inside one; a receipt in such a
-// gap stops the attempts only when no further admission of the transfer comes. A promotion reaches
-// edgeB through edgeB's own sync work, which needs the slot itself, or edgeB
-// finalizes it locally from gossip, which does not. Its receipt counts when
-// the transfer held the slot at some reading between the promotion and the
-// last read that still missed the delivery (the delivery contended with it),
-// or held it throughout the delivery's window; the watch of each promotion
-// starts before its publish request, so that a fast delivery is dated too.
+// opened. Because the transfer leaves the slot for moments between admissions,
+// edgeA shares again, up to SHARE_ATTEMPTS times, until a receipt lands inside
+// one; a receipt in such a gap stops the attempts only when no further
+// admission of the transfer comes. A promotion reaches edgeB through edgeB's
+// own sync work, which needs the slot itself, or edgeB finalizes it locally
+// from gossip, which does not. Its receipt counts when the transfer held the
+// slot at some reading between the promotion and the last read that still
+// missed the delivery (the delivery contended with it), or held it throughout
+// the delivery's window; the watch of each promotion starts before its publish
+// request, so that a fast delivery is dated too. One that arrives while the
+// transfer has left the slot counts as well once another one met it there.
 // Either receipt must fall within the transfer's life; one that does not, or
 // lacks that evidence, leaves the case not exercised. The transfer itself must
 // go on as well: the case watches it until edgeB has the whole large graph, by
@@ -53,10 +54,11 @@ const secs = ms => Math.round(ms / 1000);
 // How often edgeA shares a report during the transfer, at most, until edgeB
 // receives one while an admission of the transfer holds its slot.
 const SHARE_ATTEMPTS = 6;
-// The transfer is many short admissions, the slot free for moments between
-// them: after a receipt that does not count, how long edgeA waits for another
+// After a receipt that does not count, how long edgeA waits for another
 // admission of the transfer before taking the transfer as ended (default).
-const TRANSFER_GAP_MS = 10_000;
+// Between two of them edgeB checks and stores up to ten assets that the last
+// one brought, for up to 17 s with assets of 8000 triples.
+const TRANSFER_GAP_MS = 30_000;
 // How long the transfer may stand still while edgeB misses assets of the large
 // graph. Between two of its admissions lie a few seconds; a node that waits for
 // its next periodic sweep to go on stands still for up to a minute.
@@ -192,13 +194,19 @@ export async function busyEdge(ctx, main, large, promotions) {
     const shared = [];
     const reportPairs = [];
     const readingAfter = moment => waitFor(() => ({ ok: slots.readings.some(reading => (Number.isFinite(reading.sentAt) ? reading.sentAt : reading.at) >= moment) }), 5000, 200);
-    // Whether a reading sent after `moment` shows an admission of the transfer in the slot, within the gap allowed.
-    const transferResumes = moment => waitFor(() => {
-      const all = admissions();
-      return { ok: slots.readings.some(reading => (Number.isFinite(reading.sentAt) ? reading.sentAt : reading.at) >= moment && slotHolder(reading, all, isTransfer).state === 'transfer') };
-    }, ctx.transferGapMs ?? TRANSFER_GAP_MS, 500);
+    const { id: graph, assets } = large;
+    const complete = () => assetCounts(devnet.logSince(edgeB, offset), { graph, assets }).at(-1)?.missing === 0;
+    // Whether a reading from now on shows an admission of the transfer in the slot, within the gap allowed.
+    // None comes any more once edgeB has the whole graph.
+    const transferResumes = async () => {
+      const now = Date.now();
+      return (await waitFor(() => {
+        const all = admissions();
+        const resumed = slots.readings.some(reading => (Number.isFinite(reading.sentAt) ? reading.sentAt : reading.at) >= now && slotHolder(reading, all, isTransfer).state === 'transfer');
+        return { ok: resumed || complete(), resumed };
+      }, ctx.transferGapMs ?? TRANSFER_GAP_MS, 200)).resumed;
+    };
     for (let attempt = 1; attempt <= SHARE_ATTEMPTS; attempt += 1) {
-      if (attempt > 1) await sleep(1500);
       // The watches start before the report is created: it cannot be anywhere yet.
       let watches = [];
       const record = await io.share(edgeA, main, `edgeA while edgeB is busy ${attempt}`, {
@@ -217,9 +225,10 @@ export async function busyEdge(ctx, main, large, promotions) {
       const all = parseAdmissions(log);
       if (transferHeldThrough(window, slots.readings, all, isTransfer).held) break;
       // A receipt in a gap between two of the transfer's admissions is no sign
-      // that the transfer ended: share again once another admission holds the
-      // slot, and stop only when none does within the gap allowed.
-      if (!(await transferResumes(received)).ok) break;
+      // that the transfer ended: share again as soon as another admission holds
+      // the slot, for it lasts a few seconds only, and stop only when none does
+      // within the gap allowed.
+      if (!(await transferResumes())) break;
     }
     const { promoted, pairs: promotionPairs } = await promoting;
     const until = Date.now();
@@ -228,8 +237,6 @@ export async function busyEdge(ctx, main, large, promotions) {
     const judgedUntil = Date.now();
     // The reports can all be there while most of the large graph is missing: the
     // transfer is watched on until edgeB has all of it.
-    const { id: graph, assets } = large;
-    const complete = () => assetCounts(devnet.logSince(edgeB, offset), { graph, assets }).at(-1)?.missing === 0;
     await waitFor(() => ({ ok: complete() }), ctx.transferMs ?? TRANSFER_MS, 1000);
     const watchedUntil = Date.now();
     await slots.stop();

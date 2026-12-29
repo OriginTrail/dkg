@@ -256,7 +256,7 @@
       "about": "A member that was away gets all shares of a private graph from another member while the curator is offline. The scenario of the late joiner that rfc38-all leaves out" },
     { "id": "private-cg-membership-recovery", "script": "scripts/devnet-test-private-cg-membership-recovery.mjs", "minutes": 1,
       "about": "Joining a private graph around restarts: refused before the approval, and both of its assets kept afterwards while the curator is away" },
-    { "id": "one-graph-promotion", "script": "scripts/devnet-test-one-graph-promotion.mjs", "minutes": 13,
+    { "id": "one-graph-promotion", "script": "scripts/devnet-test-one-graph-promotion.mjs", "minutes": 15,
       "about": "Four Edges write into one graph and publish from it" },
     { "id": "moved-node", "script": "scripts/devnet-test-moved-node.mjs", "minutes": 2,
       "about": "A Core and an Edge get another port while the others keep running: they are found again, confirm and receive as before, and go back. Stops and restarts nodes 3, 4 and 5" },

@@ -684,10 +684,13 @@ export function receivedDuring({ received, life, held }) {
  * while it stood still (`left`, the graph's assetsMissing once the reports are
  * judged, says which: the transfer has brought nothing since such a receipt),
  * one without that evidence, or one whose readings cannot be placed leaves the
- * case not exercised and fails. One exception: a delivery that contended with
- * the transfer may land after its end, once a promotion arrived during it
- * (`deliveredDuring`). By itself such a late one could also come from an Edge
- * that serves no other graph until the transfer is through.
+ * case not exercised and fails. Two exceptions, once a promotion arrived
+ * during the transfer after contending with it (`deliveredDuring`): another
+ * delivery that contended with the transfer may land after its end, and one
+ * that lands during it needs no such evidence, since the transfer leaves the
+ * slot while the Edge stores what came. By itself neither shows anything: the
+ * late one could also come from an Edge that serves no other graph until the
+ * transfer is through, and the other one never met it.
  * A result that failed, or a pair that was never received, is returned as it is.
  */
 export function busyReceiptOutcome(result, { received, life, held, left = null, delivery = false, deliveredDuring = false }) {
@@ -700,6 +703,9 @@ export function busyReceiptOutcome(result, { received, life, held, left = null, 
     return { outcome: 'fail', text: `${result.text}; not exercised: the transfer of the large graph ${why}` };
   }
   if (!held?.held) {
+    if (delivery && deliveredDuring) {
+      return { outcome: 'pass', text: `${result.text}, during the transfer; it met no admission of the transfer in the general slot, but another promotion did` };
+    }
     const missing = delivery ? 'the transfer never held the general slot between the promotion and the delivery' : 'no reading shows the transfer holding the general slot throughout the moments the report can have arrived';
     return { outcome: 'fail', text: `${result.text}; not exercised: ${missing} (${held?.why ?? 'no reading'})` };
   }
