@@ -5,7 +5,9 @@
  * wherever an answer ends, it ends between two of its values.
  *
  * Nodes 1 and 2 keep their data in an Oxigraph server, 3 and 4 in Blazegraph.
- * The limits are two to three times what a machine with four processors needs.
+ * On a machine with four processors the publish takes 15 to 22 s, the nodes
+ * that follow it show the asset 10 to 25 s later, and a node that fetches it
+ * afterwards within 5 s. With small sorted pages it was 50 s, minutes and 33 s.
  */
 import { beforeAll, describe, expect, it } from 'vitest';
 import { queryNode, readNodeConfig, sleep, subscribeToGraph, type DevnetNode } from '../_bootstrap/harness';
@@ -15,6 +17,7 @@ import { RUN, api, createPrivateGraph, identify, joinGraph, publish, says, until
 const MINUTE = 60_000;
 const PUBLISHED_WITHIN = 40_000;
 const SHOWN_WITHIN = 90_000;
+const FETCHED_WITHIN = 25_000;
 
 const HALF = 10_000;
 const LIST = `urn:large-asset:${RUN}:list`;
@@ -50,10 +53,10 @@ async function differences(on: DevnetNode, graph: Graph): Promise<string> {
 }
 
 /** Every one of these nodes shows the whole asset within the limit, counted from `since`. */
-async function everyoneShows(readers: DevnetNode[], graph: Graph, since: number): Promise<void> {
+async function everyoneShows(readers: DevnetNode[], graph: Graph, since: number, limitMs: number): Promise<void> {
   const late = await Promise.all(readers.map(async (on) => {
     let last = 'no answer';
-    while (Date.now() - since < SHOWN_WITHIN) {
+    while (Date.now() - since < limitMs) {
       last = await differences(on, graph).catch((error: Error) => error.message.slice(0, 300));
       if (last === '') {
         say(`node${on.num} (${storeBackend(on)}) shows all of it after ${secs(Date.now() - since)}`);
@@ -63,7 +66,7 @@ async function everyoneShows(readers: DevnetNode[], graph: Graph, since: number)
     }
     return `node${on.num} (${storeBackend(on)}): ${last}`;
   }));
-  expect(late.filter(Boolean), `not shown within ${secs(SHOWN_WITHIN)}`).toEqual([]);
+  expect(late.filter(Boolean), `not shown within ${secs(limitMs)}`).toEqual([]);
 }
 
 /** Shares the asset and publishes it. Resolves to when the publish was answered. */
@@ -83,7 +86,8 @@ async function publishLarge(author: Person, graph: Graph): Promise<number> {
   await publish(author, asset);
   const took = Date.now() - asked;
   say(`node${author.num} published ${QUADS.length} triples in ${graph.label} after ${secs(took)}`);
-  expect(took, 'the publish took').toBeLessThan(PUBLISHED_WITHIN);
+  // A slow publish is an error, but whether the nodes get every row is worth knowing all the same.
+  expect.soft(took, 'the publish took').toBeLessThan(PUBLISHED_WITHIN);
   return Date.now();
 }
 
@@ -113,14 +117,14 @@ describe('an asset of 20,000 triples', () => {
     open = { id: made.json.created, label: 'open', curator: author };
     const readers = [1, 2, 3, 4].map(node);
     await Promise.all(readers.map((reader) => follow(reader, open)));
-    await everyoneShows([author, ...readers], open, await publishLarge(author, open));
+    await everyoneShows([author, ...readers], open, await publishLarge(author, open), SHOWN_WITHIN);
   });
 
   it('is on a node that follows the graph later', async () => {
     expect(open, 'published in the step before').toBeDefined();
     const since = Date.now();
     await follow(node(5), open);
-    await everyoneShows([node(5)], open, since);
+    await everyoneShows([node(5)], open, since, FETCHED_WITHIN);
   });
 
   it('is on the node of a member who joins a private graph later', async () => {
@@ -128,6 +132,6 @@ describe('an asset of 20,000 triples', () => {
     const graph = await createPrivateGraph(curator, 'large', [member]);
     await publishLarge(curator, graph);
     await joinGraph(member, graph);
-    await everyoneShows([member], graph, Date.now());
+    await everyoneShows([member], graph, Date.now(), FETCHED_WITHIN);
   });
 });
