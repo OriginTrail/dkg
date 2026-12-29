@@ -236,7 +236,8 @@ describe('an expired share that a publish needs', () => {
     await expect(run()).resolves.toBe(1);
     await expect(run()).resolves.toBe(0);
 
-    expect([await rowsOf(store, free), lines]).toEqual([[0, 0, 0], []]);
+    expect(await rowsOf(store, free)).toEqual([0, 0, 0]);
+    expect(lines).toEqual([`SWM cleanup for "${CG}": evicted 1 expired operation(s)`]);
     const left = await store.query(`SELECT DISTINCT ?op WHERE { GRAPH <${META}> { ?op <${DKG}publishedAt> ?ts } }`);
     expect(left.type === 'bindings' ? left.bindings.length : -1).toBe(inUse);
   }, 30_000);
