@@ -17,12 +17,12 @@
 
 import { createRpcTimeoutError, type OnChainPublishResult } from '@origintrail-official/dkg-chain';
 import {
-  assertionLifecycleUri, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext, knowledgeAssetLayerGraphUri, MemoryLayer,
+  assertionLifecycleUri, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext,
   ASYNC_PUBLISH_FOREIGN_AUTHOR_CODE, type AssertionSeal,
 } from '@origintrail-official/dkg-core';
 import {
   VM_CURRENT_ASSERTION_PRED, assertionLifecycleWriteLockKey, isDefinitivePreAcceptanceSendFailure,
-  readConfirmedGraphKnowledgeAssetMetadataEnvelope, replaceLocallyTrustedKnowledgeAssetControlEnvelope, withKeyedLocks,
+  readConfirmedGraphKnowledgeAssetMetadataEnvelope, withKeyedLocks,
   type DKGPublisher, type KnowledgeAssetVmPublishRequest, type PhaseCallback,
 } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
@@ -30,10 +30,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { ConfirmedCatalogObligationErrorV1 } from './confirmed-catalog-obligation-error.js';
 import { resolveConfirmedGraphScopedVm } from './confirmed-graph-scoped-vm-resolver.js';
 import type { DKGAgent } from './dkg-agent.js';
-import { clearSharedCopyAfterConfirmedUpdate } from './queued-publish-finalization.js';
 import { isSameCall, materializeDirectUpdate, signerOf, type DirectUpdateRequest } from './late-direct-update.js';
 import { isChainRecorded, recordFromChain, type ChainRecordedRequest } from './late-chain-recorded-publish.js';
-import { dropFromMemory, forgetTransaction, hasUnconfirmedPublish, keepTransaction, keepTransactionInMemory, readRecords, type DescribedRequest, type ShareGraph, type UnconfirmedPublish } from './late-publish-store.js';
+import { dropFromMemory, forgetTransaction, hasUnconfirmedPublish, keepTransaction, keepTransactionInMemory, readRecords, type ShareGraph, type UnconfirmedPublish } from './late-publish-store.js';
+import { clearSharedCopy, keepAccessSettings } from './internal/after-late-record.js';
 import { bareRoot } from './internal/bare-root.js';
 import type { FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { recoveryInput } from './internal/late-record-recovery-input.js';
@@ -709,46 +709,6 @@ async function holdsVersion(
   const local = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(agent.store, { contextGraphId, ual: kaUal });
   return local.state === 'confirmed' && BigInt(local.envelope.assertionVersion) === version.rootCount
     && bareRoot(ethers.hexlify(local.envelope.merkleRoot)) === bareRoot(version.latestRoot);
-}
-
-/**
- * Take the shared copy of a recorded direct update away, as after one that is confirmed in time: otherwise the name of
- * an earlier share stays taken. A share with other content stays, also one with the number under which the update was
- * staged. Never throws: the version is recorded.
- */
-async function clearSharedCopy(agent: DKGAgent, request: DirectUpdateRequest, stagedVersion: string): Promise<void> {
-  const { contextGraphId, subGraphName, kaUal, privateMerkleRoot } = request;
-  const ctx = createOperationContext('update');
-  try {
-    const scope = createGraphKnowledgeAssetScope(kaUal, request.assertionVersion);
-    const published = await agent.store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${
-      knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.VerifiableMemory, scope, subGraphName)}> { ?s ?p ?o } }`);
-    if (published.type !== 'quads') throw new Error('the published content could not be read');
-    await clearSharedCopyAfterConfirmedUpdate(agent, agent.publisher, agent['log'], ctx, {
-      contextGraphId, subGraphName, kaUal, assertionVersion: stagedVersion, label: kaUal,
-      sharedMemoryScope: { kind: 'named-lifecycle', identity: { agentAddress: scope.agentAddress, kaNumber: BigInt(scope.kaNumber) } },
-      confirmed: { publicQuads: published.quads, privateMerkleRoot: privateMerkleRoot && ethers.getBytes(privateMerkleRoot) },
-    });
-  } catch (error) {
-    agent['log'].warn(ctx, `The shared copy of ${kaUal} is still there after its late update: ${errorText(error)}`);
-  }
-}
-
-/**
- * Keep the access settings of the recorded version among the node's own, as a publish or an update in time does. They
- * come from the request that was kept with the transaction.
- */
-async function keepAccessSettings(agent: DKGAgent, request: DescribedRequest): Promise<void> {
-  const { kaUal, assertionVersion, sealMerkleRoot, accessPolicy, allowedPeers = [] } = request;
-  const isList = accessPolicy === 'allowList' && allowedPeers.length > 0;
-  // A share names the policy of its context graph when nobody chose one. A first publish with a private part does not
-  // take a "public" over from it, also in time.
-  const isFirst = request.name !== undefined && request.vmCurrentAssertion === undefined;
-  const isPublic = accessPolicy === 'public' && !(isFirst && (request.privateTripleCount ?? 0) > 0);
-  await replaceLocallyTrustedKnowledgeAssetControlEnvelope(
-    agent.store, kaUal, { assertionVersion: assertionVersion!, merkleRoot: ethers.getBytes(sealMerkleRoot) },
-    { accessPolicy: isList || isPublic ? accessPolicy : 'ownerOnly',
-      allowedPeers: isList ? [...allowedPeers] : [], publisherPeerId: agent.peerId });
 }
 
 /**
