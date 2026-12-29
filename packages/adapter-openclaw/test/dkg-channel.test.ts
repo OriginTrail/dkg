@@ -1977,7 +1977,7 @@ describe('DkgChannelPlugin', () => {
     expect(reply.text).toBe('Hello from agent');
     expect(reply.correlationId).toBe('corr-1');
     expect(reply.sessionKey).toBe('session-1');
-    expect(dispatched).toMatchObject({
+    expect(dispatched).toEqual(expect.objectContaining({
       ctx: expect.objectContaining({
         BodyForAgent: 'Hello',
         DkgTurnId: 'corr-1',
@@ -1990,7 +1990,7 @@ describe('DkgChannelPlugin', () => {
         onError: expect.any(Function),
       }),
       replyOptions: {},
-    });
+    }));
     expect(recordInboundSession.calls[0][0]).toEqual(expect.objectContaining({
       storePath: '/tmp/store',
       sessionKey: 'session-1',
@@ -2786,11 +2786,11 @@ describe('DkgChannelPlugin', () => {
     expect(sessionCalls[0].self).toBe(runtime.channel.session);
     expect(dispatchCalls).toHaveLength(1);
     expect(dispatchCalls[0].self).toBe(runtime.channel.reply);
-    expect(dispatchCalls[0].params).toMatchObject({
+    expect(dispatchCalls[0].params).toEqual(expect.objectContaining({
       ctx: expect.objectContaining({ BodyForAgent: 'Hello', SessionKey: 'session-1' }),
       cfg: mockCfg,
       replyOptions: {},
-    });
+    }));
   });
 
   describe('on an OpenClaw runtime that keeps the final text private unless the channel asks for it', () => {

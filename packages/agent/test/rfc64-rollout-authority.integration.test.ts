@@ -7161,12 +7161,12 @@ describe('RFC-64 rollout authority integration', () => {
         selectionSource: 'operator-override',
       }),
     );
-    expect((edge as any).config.rfc64CatalogExecutionPlan).toMatchObject({
+    expect((edge as any).config.rfc64CatalogExecutionPlan).toEqual(expect.objectContaining({
       responsibilityDefaultMode: 'legacy',
       selectedAuthority: {},
       track2ContextGraphs: [],
       standaloneTrack2Enabled: false,
-    });
+    }));
     expect((edge as any).config.rfc64CatalogBootstrap).toBeUndefined();
     expect((edge as any).config.rfc64CatalogAuthoringPolicy).toBeUndefined();
     expect((edge as any).rfc64PublicCatalogServiceV1).toBeUndefined();
@@ -7206,12 +7206,12 @@ describe('RFC-64 rollout authority integration', () => {
         selectionSource: 'operator-override',
       }),
     );
-    expect((edge as any).config.rfc64CatalogExecutionPlan).toMatchObject({
+    expect((edge as any).config.rfc64CatalogExecutionPlan).toEqual(expect.objectContaining({
       responsibilityDefaultMode: 'legacy',
       selectedAuthority: {},
       track2ContextGraphs: [],
       standaloneTrack2Enabled: false,
-    });
+    }));
     expect((edge as any).config.rfc64CatalogDeploymentProfile).toBeUndefined();
     expect((edge as any).config.rfc64CatalogAccessPolicyAuthority).toBeUndefined();
     expect((edge as any).config.rfc64CatalogAuthoringPolicy).toBeUndefined();

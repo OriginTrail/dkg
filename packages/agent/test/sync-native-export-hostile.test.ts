@@ -103,7 +103,7 @@ describe('hostile compressed exact VM pages', () => {
   it('keeps old plain responses and plain empty EOF valid under negotiation', async () => {
     const raw = nquads(payload());
     expect(await decodeNegotiatedExactSyncResponse(raw, { allowCompression: true })).toMatchObject({ bytes: raw, compressed: false });
-    expect(await decodeNegotiatedExactSyncResponse(new Uint8Array(), { allowCompression: true, maxInflatedBytes: 0 })).toMatchObject({ bytes: new Uint8Array(), compressed: false });
+    expect(await decodeNegotiatedExactSyncResponse(new Uint8Array(), { allowCompression: true, maxInflatedBytes: 0 })).toEqual(expect.objectContaining({ bytes: new Uint8Array(), compressed: false }));
   });
 
   it('does not send compressed bodies to a peer that omitted the encoding capability', async () => {
