@@ -13,13 +13,17 @@ const defaults = {
   maxBytesEstimate: SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_BYTES_ESTIMATE,
 };
 
+export function intrinsicSnapshotLimits(cache: RowListCache) {
+  return cache.memo.snapshotLoadLimits ?? defaults;
+}
+
 /**
  * Bound a candidate by what could be retained if all released entries were evicted.
  * This is a preflight, not a reservation. Concurrent loads must still pass admit().
  * Only use it for rows that actually enter the retained snapshot, never a superset
  * that a later filter may discard.
  */
-export function snapshotBuildLimits(cache: RowListCache, intrinsic = cache.memo.snapshotLoadLimits ?? defaults) {
+export function snapshotBuildLimits(cache: RowListCache, intrinsic = intrinsicSnapshotLimits(cache)) {
   const available = cache.memo.snapshotHeadroom?.(cache.key);
   const maxRows = Math.min(intrinsic.maxRows, available?.maxRows ?? Infinity);
   const maxBytesEstimate = Math.min(intrinsic.maxBytesEstimate, available?.maxBytesEstimate ?? Infinity);

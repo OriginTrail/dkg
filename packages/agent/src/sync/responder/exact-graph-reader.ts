@@ -1,5 +1,5 @@
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
-import { snapshotBuildLimits, snapshotResponseByteLimit } from './snapshot-build-limits.js';
+import { intrinsicSnapshotLimits, snapshotBuildLimits, snapshotResponseByteLimit } from './snapshot-build-limits.js';
 import type { SessionPlanMemo } from './session-plan-memo.js';
 import { assertSafeIri, compareCodePoint, GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer,
   createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, validateSubGraphName } from '@origintrail-official/dkg-core';
@@ -477,7 +477,7 @@ export async function readExactGraphPlanSnapshot(
   store: TripleStore,
   plan: ExactGraphPagePlan,
   cache: RowListCache,
-  limits: ExactGraphSnapshotLimits,
+  limits: ExactGraphSnapshotLimits = intrinsicSnapshotLimits(cache),
 ): Promise<readonly SyncRow[]> {
   const build = snapshotBuildLimits(cache, limits);
   build.checkPlan(plan.totalRows);

@@ -102,7 +102,7 @@ export type StorePageLoader = (
   signal?: AbortSignal,
 ) => Promise<SyncRow[]>;
 
-export async function loadStorePagedSnapshot(
+async function loadStorePagedSnapshot(
   cache: RowListCache,
   loadPage: StorePageLoader,
 ): Promise<readonly SyncRow[]> {
@@ -133,7 +133,7 @@ export async function loadStorePagedSnapshot(
 
 interface ResponderRowsPageOptions {
   /** Session snapshot loader; omitted phases build via the store-paged loader. */
-  loadSnapshot?: () => Promise<readonly SyncRow[]>;
+  loadSnapshot?: (paged: (load: StorePageLoader) => Promise<readonly SyncRow[]>) => Promise<readonly SyncRow[]>;
   /**
    * Extend a served page forward so it ends on a `(g, s)` subject boundary,
    * never mid-subject (#1788). Only the durable-meta lane sets this: its rows
@@ -168,7 +168,9 @@ export async function readResponderRowsPage(
   try {
     return await readCachedRowsPage(
       cache,
-      loadSnapshot ?? (() => loadStorePagedSnapshot(cache, loadStoreBoundedPage)),
+      () => loadSnapshot
+        ? loadSnapshot(load => loadStorePagedSnapshot(cache, load))
+        : loadStorePagedSnapshot(cache, loadStoreBoundedPage),
       safeOffset,
       safeLimit,
       signal,

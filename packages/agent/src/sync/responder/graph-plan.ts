@@ -70,7 +70,7 @@ import {
 import { foreignRecordSubjects, graphsOutsideOf, ownsStoredGraph } from '../owned-graphs.js';
 import {
   createSessionPlanGetter,
-  readResponderRowsPage, loadStorePagedSnapshot,
+  readResponderRowsPage,
   raceAgainstAbort,
   throwIfAborted,
   type RowListCache,
@@ -811,20 +811,17 @@ export async function readSwmDataPage(params: {
   const loadPage: StorePageLoader = async (offset, limit, signal) =>
     readFreshSwmDataRowsPageFromPlan(params.store, await getPlan(offset, signal), offset, limit, signal);
   return readResponderRowsPage(cache, loadPage, params.offset, params.limit, params.signal, {
-    loadSnapshot: cache ? async () => {
+    loadSnapshot: cache ? async paged => {
       const plan = await getPlan(0, undefined);
       // Legacy root closures can select only part of a graph. Never feed
       // those graphs into the whole-asset reader.
       if (plan.entries.some(entry => entry.roots !== null)) {
-        return loadStorePagedSnapshot(cache, (offset, limit) =>
+        return paged((offset, limit) =>
           readFreshSwmDataRowsPageFromPlan(params.store, plan, offset, limit));
       }
       return readExactGraphPlanSnapshot(params.store, {
         ...plan, pagedGraphs: new Set(), cursors: new Map(),
-      }, cache, cache.memo.snapshotLoadLimits ?? {
-        maxRows: SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_ROWS,
-        maxBytesEstimate: SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_BYTES_ESTIMATE,
-      });
+      }, cache);
     } : undefined,
   });
 }
@@ -2546,6 +2543,7 @@ async function buildFreshSwmDataGraphPlan(
     // Keep legacy closures distinct even when two roots cover the same row.
     const unions: string[] = [];
     const exact = chunk.filter(entry => entry.roots === null).map(entry => entry.graph);
+    // sparql-scan-allow: R2 -- VALUES binds ?g to this bounded chunk of admitted, exact SWM graph IRIs before grouping.
     if (exact.length) unions.push(`{
       SELECT ?g (COUNT(*) AS ?count) WHERE {
         { SELECT ?g ?s ?p ?o WHERE {

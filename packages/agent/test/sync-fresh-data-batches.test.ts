@@ -45,6 +45,7 @@ it('counts many shares together and reads one large share without sorted 500-row
     const counts = query.mock.calls.filter(([, o]) => o?.source === 'sync.responder.countFreshSwmGraphRows');
     expect(counts).toHaveLength(1);
     expect(counts[0]![0]).toContain('GROUP BY ?g');
+    expect(query.mock.calls.some(([, o]) => o?.source === 'sync.responder.readFreshSwmDataRowsPage')).toBe(false);
     const reads = query.mock.calls.filter(([, o]) => o?.source?.startsWith('sync.responder.readExactGraphSnapshot'));
     expect(reads.length).toBeGreaterThan(0);
     expect(reads.length).toBeLessThan(8);
