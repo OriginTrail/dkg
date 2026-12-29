@@ -1,3 +1,4 @@
+import { StoreResponseTooLargeError } from '@origintrail-official/dkg-storage';
 import { describe, expect, it, vi } from 'vitest';
 import { ExactPageSessionReader, type ExactPageStoreSource } from '../src/sync/responder/exact-page-reader.js';
 import type { ExactAssetExportCache, ExactAssetExportLease } from '../src/sync/responder/exact-asset-export-cache.js';
@@ -29,6 +30,20 @@ describe('exact page reader response ownership', () => {
     expect(readRows).toHaveBeenCalledTimes(boundedResponse ? 1 : 8);
     expect(result.rows).toHaveLength(512);
     expect(result.rows.at(-1)?.s).toBe('urn:s:1023');
+  });
+
+  it('retries a refused server window at the same offset and retains the smaller limit', async () => {
+    const rows = Array.from({ length: 1024 }, (_, i) => ({ ...row, s: 'urn:s:' + i }));
+    const readRows = vi.fn(async (offset: number, limit: number, bytes: number) => {
+      if (limit > 256) throw new StoreResponseTooLargeError(bytes, bytes + 1);
+      return rows.slice(offset, offset + limit);
+    });
+    const reader = new ExactPageSessionReader({
+      boundedResponse: true, totalRows: rows.length, readRows, rememberReturnedPrefix: vi.fn(),
+    }, undefined, false);
+    const result = await reader.read({ offset: 512, limit: 512, maxBytes: 1_000_000 });
+    expect(readRows.mock.calls.map(([offset, limit]) => [offset, limit])).toEqual([[512, 512], [512, 256], [768, 256]]);
+    expect(result.rows).toEqual(rows.slice(512));
   });
 
   it('returns the lease explicitly and retains its charge until the response releases it', async () => {

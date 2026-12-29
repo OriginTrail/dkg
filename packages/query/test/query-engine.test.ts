@@ -789,6 +789,23 @@ describe('DKGQueryEngine', () => {
       expect(exactCounts[1]).not.toContain('STRLEN');
     });
 
+    it('pages multibyte terms before the embedded store materializes an oversized answer', async () => {
+      const scope = createGraphKnowledgeAssetScope(UAL, '1');
+      const graph = knowledgeAssetLayerGraphUri(CONTEXT_GRAPH, MemoryLayer.VerifiableMemory, scope);
+      const literal = `"${'🌐'.repeat(8_300)}"@en`;
+      const payload = Array.from({ length: 257 }, (_, i) => q(`urn:wide:${i}`, 'urn:p', literal, graph));
+      await store.insert([...payload, ...graphScopedMetadata(UAL, '1', graph, payload.length)]);
+      const tracked = recorder(store.query.bind(store));
+      store.query = tracked;
+      const result = await engine.resolveKnowledgeAsset(UAL);
+      expect(result.quads).toHaveLength(payload.length);
+      const reads = tracked.calls.map(([text]) => text)
+        .filter(text => text.includes(`GRAPH <${graph}>`) && text.includes('SELECT ?s ?p ?o'));
+      expect(reads).toHaveLength(2);
+      expect(reads[0]).toMatch(/LIMIT 256\s+OFFSET 0/);
+      expect(reads[1]).toMatch(/LIMIT 2\s+OFFSET 256/);
+    });
+
     it('rejects a declared exact graph that exceeds the cumulative quad budget', async () => {
       const scope = createGraphKnowledgeAssetScope(UAL, '1');
       const vmGraph = knowledgeAssetLayerGraphUri(

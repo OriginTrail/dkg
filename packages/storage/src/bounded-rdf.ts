@@ -15,6 +15,7 @@ const DEFAULT_EXACT_GRAPH_PAGE_SIZE = 256;
 const DEFAULT_EXACT_GRAPH_MAX_QUADS = 100_000;
 const DEFAULT_EXACT_GRAPH_MAX_NQUADS_BYTES = DEFAULT_MAX_READ_BYTES - 1024;
 const UTF8_ENCODER = new TextEncoder();
+const EXACT_GRAPH_ORDER = 'ORDER BY ?s ?p ?o';
 /** Probe embedded stores first and fall back to pages on a bounded refusal. */
 export const BOUNDED_EXACT_READ = { profile: 'bounded-single-result', askSizeFirst: true } as const;
 
@@ -123,7 +124,7 @@ async function readGraphPayload(
   try {
     // Keep decorators in the query path so they own term translation and policy.
     result = await store.query(
-      `SELECT ?s ?p ?o WHERE { GRAPH <${graph}> { ?s ?p ?o } }${ordered ? ' ORDER BY ?s ?p ?o' : ''} LIMIT ${expected + 1}`,
+      `SELECT ?s ?p ?o WHERE { GRAPH <${graph}> { ?s ?p ?o } }${ordered ? ' ' + EXACT_GRAPH_ORDER : ''} LIMIT ${expected + 1}`,
       { ...options.queryOptions, maxResponseBytes: Math.min(
         options.queryOptions?.maxResponseBytes ?? maxResponseBytes, maxResponseBytes,
       ) },
@@ -334,7 +335,9 @@ async function askRowsOfOneAnswer(
 ): Promise<number | null> {
   const result = await store.query(
     `SELECT (COUNT(*) AS ?rows) (SUM(STRLEN(STR(?s)) + STRLEN(STR(?p)) + STRLEN(STR(?o))
-      + IF(isLITERAL(?o), STRLEN(STR(DATATYPE(?o))), 0)) AS ?characters) WHERE {
+      + IF(isLITERAL(?o), STRLEN(LANG(?o)) +
+          IF(DATATYPE(?o) = <http://www.w3.org/2001/XMLSchema#string>, 0, STRLEN(STR(DATATYPE(?o)))), 0))
+        AS ?characters) WHERE {
       GRAPH <${graph}> { ?s ?p ?o }
     }`,
     exactGraphCountOptions(options),
@@ -344,7 +347,12 @@ async function askRowsOfOneAnswer(
     const digits = /^"?([0-9]{1,15})(?:"|$)/.exec(value ?? '')?.[1];
     return digits === undefined ? Infinity : Number(digits);
   }) as [number, number];
-  return rows <= EXACT_GRAPH_EXPORT_MAX_ROWS && characters <= EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES ? rows : null;
+  // STRLEN counts code points. Allow for UTF-8 and escaped RDF inside
+  // JSON (e.g. a control escape plus its escaped backslash), binding keys,
+  // term delimiters and the result envelope. Plain strings omit xsd:string.
+  const upperBytes = 64 + rows * 64 + characters * 8;
+  const ceiling = Math.min(options.queryOptions?.maxResponseBytes ?? Infinity, EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES);
+  return rows <= EXACT_GRAPH_EXPORT_MAX_ROWS && upperBytes <= ceiling ? rows : null;
 }
 
 function exactGraphCountOptions({ queryOptions }: Pick<ReadExactGraphPagedOptions, 'queryOptions'>): QueryOptions {
@@ -449,7 +457,7 @@ async function readExactGraphPagedInternal(
       `SELECT ?s ?p ?o WHERE {
         GRAPH <${graph}> { ?s ?p ?o }
       }
-      ORDER BY ?s ?p ?o
+      ${EXACT_GRAPH_ORDER}
       LIMIT ${pageLimit}
       OFFSET ${offset}`,
       boundedQueryOptions,

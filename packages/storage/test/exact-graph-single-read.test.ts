@@ -230,8 +230,8 @@ describe('a store that cannot limit its answers, asked for the size first', () =
   });
 
   it.each([
-    ['at the limits', size(300, EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES), ['whole', 'count']],
-    ['with too many characters', size(300, EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES + 1), PAGES],
+    ['at the byte limit', size(300, (EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES - 64 * 301) / 8), ['whole', 'count']],
+    ['with too many characters', size(300, (EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES - 64 * 301) / 8 + 1), PAGES],
     ['with too many rows', size(EXACT_GRAPH_EXPORT_MAX_ROWS + 1, 10), PAGES],
     ['without a sum', size(300), PAGES],
     ['with an answer that is no number', size('many', 10), PAGES],
@@ -279,12 +279,13 @@ describe('a store that cannot limit its answers, asked for the size first', () =
     }
   });
 
-  it('reads pages when the answer is larger than its limit after all', async () => {
+  it.each([false, true])('honors a tighter caller limit even if the size changes (underreported=%s)', async underreported => {
     const long = quads(18).map((quad, n) => ({ ...quad, object: `"${String(n).padEnd(10_000, 'x')}"` }));
     const store = await embedded(long);
+    if (underreported) afterSize(store, size(long.length, 500));
     const questions = asked(store);
     expect(sorted(await unknown(store, { queryOptions: { maxResponseBytes: 100_000 }, pageSize: 5 }))).toEqual(sorted(long));
-    expect(questions()).toEqual(['size', 'whole', 'count', 'page', 'page', 'page', 'page', 'count']);
+    expect(questions()).toEqual(['size', ...(underreported ? ['whole'] : []), 'count', 'page', 'page', 'page', 'page', 'count']);
   });
 
   it('keeps the limits and the kinds of error of the pages', async () => {
