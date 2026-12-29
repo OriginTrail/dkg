@@ -452,6 +452,7 @@ async function readExactGraphPagedInternal(
     const pageLimit = Math.min(pageSize, remainingWithOverflowSentinel);
     let result: QueryResult;
     try {
+      // sparql-scan-allow: R3 -- one exact graph whose size is known and within maxQuadCount; pages are as large as one answer, so most assets need a single one
       result = await store.query(
         `SELECT ?s ?p ?o WHERE {
         GRAPH <${graph}> { ?s ?p ?o }
