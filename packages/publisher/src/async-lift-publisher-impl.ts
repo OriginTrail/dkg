@@ -113,6 +113,7 @@ import {
   type LiftJobRetryProjection,
 } from './async-lift-retry-disposition.js';
 import { recoveryBinding } from './chain-proof-binding.js';
+import { LocalRepairPauses, awaitLocalRepair, isPassingRepairFailure, noteJobRead } from './local-repair-pause.js';
 import type { TargetedLiftJobClearOptions, TerminalJobClearOutcome } from './terminal-job-clear.js';
 import type { LiftJobPage, LiftJobPageRequest } from './lift-job-page.js';
 import { isSafeJobId } from './job-id.js';
@@ -543,6 +544,7 @@ export class TripleStoreAsyncLiftPublisher
    * consumption, invalidation (hash mismatch / terminal disposition), or eviction.
    */
   private readonly chainObservations: LiftJobChainObservations;
+  private readonly repairPauses: LocalRepairPauses;
   /** Per job in flight, why the latest recovery turn could not settle it. In memory only. */
   private readonly interruptedChecks = new Map<string, { txHash: LiftJobHex; check: AsyncLiftLastChainCheck }>();
   private readonly jobSelectors: LiftJobStoreSelectors;
@@ -659,6 +661,7 @@ export class TripleStoreAsyncLiftPublisher
     this.retryJitterRatio = retryTuning.retryJitterRatio;
     this.recoveryLookupTimeoutMs = config.recoveryLookupTimeoutMs ?? TripleStoreAsyncLiftPublisher.DEFAULT_RECOVERY_LOOKUP_TIMEOUT_MS;
     this.now = config.now ?? (() => Date.now());
+    this.repairPauses = new LocalRepairPauses(store, () => this.now());
     this.journalCompletion = new AsyncLiftJournalCompletion(store, this.graphUri, () => this.now());
     this.idGenerator = config.idGenerator ?? (() => crypto.randomUUID());
     this.rand = config.rand ?? (() => Math.random());
@@ -746,6 +749,7 @@ export class TripleStoreAsyncLiftPublisher
       }
       assertGraphScopedLiftSnapshot(request);
       const existing = await this.findActiveKnowledgeAssetVmPublishJob(request);
+      if (existing) awaitLocalRepair(this.store, existing.job.jobId);
       if (existing?.compatible) {
         section.joinJob(existing.job.jobId, () => {
           if (existing.job.status === 'accepted') this.notifyWorkAvailable();
@@ -838,6 +842,7 @@ export class TripleStoreAsyncLiftPublisher
   }
 
   async getStatus(jobId: string): Promise<PersistedLiftJob | null> {
+    noteJobRead(this.store, jobId);
     await this.ensureGraph();
     return this.chainObservations.project(decodedLiftJobOrThrow(await this.readJobPayload(jobId)));
   }
@@ -1899,12 +1904,18 @@ export class TripleStoreAsyncLiftPublisher
     const request = job.request.knowledgeAssetVmPublish;
 
     let incompleteOutcome: 'unresolved' | 'repair-deferred' = 'unresolved';
+    // Only failures from here on earn a pause: the wallet is free by then. While its release fails, every pass tries.
+    let isRepaired = false;
+    const pauseAfter = (error: unknown) => {
+      if (options?.signal?.aborted || isPassingRepairFailure(error)) this.repairPauses.failed(job.jobId);
+    };
     const finalized = await scope.commitProofFinalization(async () => {
       // --- mutating phase: never raced, never abandoned ---
       // Nothing STARTS past the deadline; that is what bounds the pass in the common case.
       if (options?.signal?.aborted) return null;
       if (this.finalizationsInFlight.has(job.jobId)) return null;
       this.finalizationsInFlight.add(job.jobId);
+      this.repairPauses.started(job.jobId);
       try {
         await finalizeRecovered({
           walletId: origin.lookup.walletId,
@@ -1914,7 +1925,8 @@ export class TripleStoreAsyncLiftPublisher
           recovery: resolved,
           signal: options?.signal,
         });
-      } catch {
+      } catch (error) {
+        pauseAfter(error);
         // Local lifecycle repair is blocked for now. The caller keeps the job tx-bearing, but the
         // confirmed transaction no longer owns the wallet lock.
         incompleteOutcome = 'repair-deferred';
@@ -1935,7 +1947,11 @@ export class TripleStoreAsyncLiftPublisher
       // therefore completion, whatever the clock says by then.
 
       // --- persistence: past the deadline's reach, and deliberately so ---
+      isRepaired = true;
       return this.finalizeRecoveredJob(job, origin, resolved.inclusion, resolved.finalization);
+    }).catch((error: unknown) => {
+      if (isRepaired) pauseAfter(error);
+      throw error;
     });
     return finalized === null ? incompleteOutcome : 'finalized';
   }
@@ -2153,6 +2169,8 @@ export class TripleStoreAsyncLiftPublisher
   }
 
   private async runRecovery(owner: JournalOperation): Promise<{ reconciled: number; pendingWork: boolean }> {
+    // A start and a recovery asked for by hand try every job at once.
+    this.repairPauses.clear();
     await this.ensureGraph();
     // Inventory is intentionally outside the global claim mutex. Each candidate takes the
     // global-claim -> job-transition locks only for its own re-read/delete turn, so a slow scan
@@ -2190,17 +2208,20 @@ export class TripleStoreAsyncLiftPublisher
     // A job can also be cleared or settled by hand through another instance over the same store.
     const waiting = new Set(txBearing.map((job) => job.jobId));
     for (const jobId of this.interruptedChecks.keys()) if (!waiting.has(jobId)) this.interruptedChecks.delete(jobId);
+    this.repairPauses.keepOnly(waiting);
     // The pass deadline below may truncate this walk, and `list()` order is stable — without
     // rotation a head job behind a slow resolver would be re-asked every pass while the tail
-    // starved. Rotating the start bounds every job's wait to at most `txBearing.length` passes.
+    // starved. Rotating the start bounds every job's wait to at most `txBearing.length` passes,
+    // so it goes over all of them: the number of jobs that are due changes from pass to pass.
     // (The failed-job lane needs no rotation: its per-job due times already rotate the batch.)
     const offset = txBearing.length > 0 ? this.reconcilePassOffset++ % txBearing.length : 0;
-    const rotatedTxBearing = txBearing.slice(offset).concat(txBearing.slice(0, offset));
+    const rotatedTxBearing = txBearing.slice(offset).concat(txBearing.slice(0, offset))
+      .filter((job) => this.repairPauses.isDue(job.jobId));
 
-    // Live jobs this pass could not settle: still awaiting proof after their turn, or not
-    // reached before the deadline. Held-failed jobs are deliberately NOT counted — the
-    // failed-job dispatcher paces itself with per-job due times.
-    let remainingLive = 0;
+    // Live jobs this pass could not settle: still awaiting proof after their turn, in the pause
+    // after a failed local repair, or not reached before the deadline. Held-failed jobs are
+    // deliberately NOT counted — the failed-job dispatcher paces itself with per-job due times.
+    let remainingLive = txBearing.length - rotatedTxBearing.length;
     // Jobs the live lane settled THIS pass. A settle can be a transition INTO the held-failed
     // state (inconclusive timeout, proven revert), and the dispatcher below must see those in
     // the same pass — with only the shared start-of-pass snapshot they would wait out the idle

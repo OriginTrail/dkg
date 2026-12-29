@@ -6,6 +6,7 @@ import { hasAutomaticRecoveryExit, isHeldForChainProof } from './async-lift-retr
 import { isFailedJob, isKnowledgeAssetVmPublishJobRequest } from './async-lift-publisher-utils.js';
 import type { KnowledgeAssetVmPublishRequest, PersistedLiftJob } from './lift-job.js';
 import { LiftJobStoreSelectors } from './lift-job-store-selectors.js';
+import { awaitLocalRepair } from './local-repair-pause.js';
 
 type PublishedName = Pick<KnowledgeAssetVmPublishRequest, 'contextGraphId' | 'name' | 'subGraphName'> & { readonly agentAddress: string };
 
@@ -25,7 +26,10 @@ const hasOpenTransaction = (job: PersistedLiftJob): boolean =>
 export async function readOpenQueuedTransactions(
   store: TripleStore, asset: PublishedName,
 ): Promise<{ readonly jobId: string; readonly merkleRoot?: string; readonly sentAtMs: number }[]> {
-  return (await readPublishJobs(store, asset, 'publisher.newContent.queuedJobs')).filter(hasOpenTransaction).map(job => ({
+  const open = (await readPublishJobs(store, asset, 'publisher.newContent.queuedJobs')).filter(hasOpenTransaction);
+  // The caller has new content for the asset, which waits for these.
+  for (const { jobId } of open) awaitLocalRepair(store, jobId);
+  return open.map(job => ({
     jobId: job.jobId,
     merkleRoot: isKnowledgeAssetVmPublishJobRequest(job.request) ? job.request.knowledgeAssetVmPublish.sealMerkleRoot : undefined,
     // Not the time of the last change: the queue looks at a held job again and again.
@@ -60,6 +64,7 @@ export async function refuseBesideQueuedTransaction(
     const request = isKnowledgeAssetVmPublishJobRequest(job.request) ? job.request.knowledgeAssetVmPublish : undefined;
     if (BigInt(request?.assertionVersion ?? 0) !== BigInt(assertionVersion)) continue;
     if (!hasOpenTransaction(job)) continue;
+    awaitLocalRepair(store, job.jobId);
     throw new LiftJobPendingChainProofError(
       `The queued publish ${job.jobId} of "${asset.name}" has sent a transaction that is not settled yet. No second transaction `
         + 'was sent. The job records the asset as published once the chain confirms it; GET /api/publisher/job shows its state.'
