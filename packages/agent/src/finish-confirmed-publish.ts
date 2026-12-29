@@ -101,8 +101,9 @@ async function recordConfirmed(host: ElsewhereHost, asset: NamedAsset, chainSays
   const confirmed = await readConfirmed(host.store, asset, record);
   if (!confirmed) return;
   const { version, action } = confirmed;
-  // An answer says nothing about a version that came here after the question.
-  const ofVersion: ChainSays = (about, ask) => chainSays(`${about} of ${version.publishedUal}/${version.scope.assertionVersion}, ${version.merkleRoot}`, ask);
+  // An answer says nothing about a version that came here after the question, nor about one that the record has named since.
+  const asOf = `${version.publishedUal}/${version.scope.assertionVersion}, ${version.merkleRoot}, after ${record.publishedRoots.join()}`;
+  const ofVersion: ChainSays = (about, ask) => chainSays(`${about} of ${asOf}`, ask);
   if (await host.isPublishOpen(version.publishedUal, () => host.leaveToPublish(version.publishedUal), ofVersion)) return;
   if (action === 'none' || await isClaimedTwice(host.store, asset.contextGraphId, record.reservedUal!, host.ownAuthors)) return;
   if (!await ofVersion('current version', () => isNewest(host.chain, version))) return;

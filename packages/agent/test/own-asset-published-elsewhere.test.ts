@@ -755,6 +755,43 @@ describe('an own asset that another node publishes', () => {
       expect(await node.history()).toMatchObject({ vmCurrentAssertion: root(next) });
     });
 
+    it('gets a newer version only once the chain says that it is the current one', async () => {
+      const { node, first } = await shared();
+      await node.reopen('swm');
+      const one = await node.publishElsewhere(first, 1, 'elsewhere');
+      const before = await node.record();
+      let next!: Seal;
+
+      expect(await lookAnd(node, one, async () => {
+        next = await node.publishElsewhere(first, 2, 'elsewhere, again');
+        node.publishedOnChain({ ...next, assertionVersion: '3' });
+      })).toBe(2);
+
+      expect(await node.record()).toEqual(before);
+      node.publishedOnChain(next);
+      await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(next));
+      expect(await node.history()).toMatchObject({ vmCurrentAssertion: root(next) });
+    });
+
+    it('can be published by this node and reopened, and does not go back to the version that was asked about', async () => {
+      const { node, first } = await shared();
+      await node.reopen('swm');
+      const one = await node.publishElsewhere(first, 1, 'elsewhere');
+      let second!: Seal;
+
+      expect(await lookAnd(node, one, async () => {
+        second = { ...await node.share('second'), assertionVersion: '2' };
+        // Its record comes before its version is the confirmed one here.
+        await applyPublishedNamedKaVmLifecycle(node.store, {
+          contextGraphId: CG, agentAddress: AUTHOR, name: NAME, publishedUal: second.kaUal, merkleRoot: root(second), packedKaId: second.reservedKaId,
+        });
+        node.publishedOnChain(second);
+        await node.reopen('swm');
+      })).toBe(2);
+
+      expect(await node.history()).toMatchObject({ state: 'created', vmCurrentAssertion: root(second) });
+    });
+
     it('can be reopened by its author, whose draft stays', async () => {
       const { node, first } = await shared();
 
