@@ -186,6 +186,7 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
   private readonly gcTimer?: NodeJS.Timeout;
   private garbageCollectionRun?: Promise<SnapshotGarbageCollectionResult>;
   private garbageCollectionRequiredWriteBytes = 0;
+  private nextSoftPressureCheck = 0;
   private readonly lifecycleGate: ReturnType<typeof snapshotLifecycleGate>;
   readonly lifecycle: WorkspaceSnapshotLifecycle;
   private readonly finalizedCollector: FinalizedSnapshotCollector;
@@ -441,7 +442,15 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
         : result;
     }
 
-    const run = this.collectGarbageOnce(requiredWriteBytes);
+    const run = this.collectGarbageOnce(requiredWriteBytes).then(result => {
+      // A pass may have inspected only a retained prefix. Let later passes
+      // resume the collector, but do not rescan the volume on every write.
+      if (result.triggered) {
+        this.nextSoftPressureCheck = result.deletedSnapshotBytes + result.deletedTempBytes === 0
+          ? this.now() + Math.min(30_000, this.gcConfig.intervalMs) : 0;
+      }
+      return result;
+    });
     this.garbageCollectionRequiredWriteBytes = requiredWriteBytes;
     this.garbageCollectionRun = run;
     try {
@@ -564,17 +573,26 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
       this.gcConfig,
       filesystem.totalBytes,
     );
-    const needsCollection = availableBytes < watermarks.triggerFreeBytes
-      || availableBytes - requiredWriteBytes < watermarks.hardReserveBytes;
-    const result = needsCollection
-      ? await this.collectGarbage({ requiredWriteBytes })
-      : undefined;
+    const hard = availableBytes - requiredWriteBytes < watermarks.hardReserveBytes;
+    if (!hard && (availableBytes >= watermarks.triggerFreeBytes
+        || this.garbageCollectionRun || this.now() < this.nextSoftPressureCheck)) return;
+
+    // The store owns one ongoing pass, including after an admission stops
+    // waiting. Never cancel a reference check or release its lifecycle lease.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let result: SnapshotGarbageCollectionResult | undefined;
+    try {
+      result = await Promise.race([
+        this.collectGarbage({ requiredWriteBytes }),
+        new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), hard ? 1_000 : 250); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
     // Admission is based on a fresh filesystem reading, not projected file
     // sizes: an unlinked file held open by another process may not have
     // released its blocks yet.
-    const availableAfterCollection = result
-      ? (await this.getFilesystemSpace(this.directory)).availableBytes
-      : availableBytes;
+    const availableAfterCollection = (await this.getFilesystemSpace(this.directory)).availableBytes;
     if (availableAfterCollection - requiredWriteBytes < watermarks.hardReserveBytes) {
       throw new SnapshotStorageCapacityError(
         availableAfterCollection,

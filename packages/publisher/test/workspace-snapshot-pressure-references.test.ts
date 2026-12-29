@@ -123,6 +123,41 @@ describe('pressure eviction respects live references without a retirement marker
     for (const candidate of refs) await expect(stat(snapshotPath(f.directory, candidate))).resolves.toBeDefined();
   });
 
+  it('skips empty scans until the cooldown ends but always checks a hard reserve', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const f = await fixture(async () => true);
+    const collect = vi.spyOn(f.store, 'collectGarbage');
+    const put = (name: string) => {
+      const rows = makeQuads(1, name);
+      return f.store.putSnapshot({ digest: workspacePublicQuadsDigest(rows), quads: rows });
+    };
+    f.setFree(10 * GIB);
+    await put('first');
+    await put('second');
+    expect(collect).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(Date.now() + 31_000);
+    await put('third');
+    expect(collect).toHaveBeenCalledTimes(2);
+    f.pressure();
+    await expect(put('hard')).rejects.toBeInstanceOf(SnapshotStorageCapacityError);
+    expect(collect).toHaveBeenCalledTimes(3);
+  });
+
+  it('bounds admission behind a stalled collection and still rechecks the reserve', async () => {
+    const gate = Promise.withResolvers<void>();
+    const f = await fixture(async () => { await gate.promise; return true; });
+    try {
+      f.pressure();
+      const rows = makeQuads(1, 'stalled');
+      await expect(f.store.putSnapshot({ digest: workspacePublicQuadsDigest(rows), quads: rows }))
+        .rejects.toBeInstanceOf(SnapshotStorageCapacityError);
+      await expect(stat(f.path)).resolves.toBeDefined();
+    } finally {
+      gate.resolve();
+      await f.store.collectGarbage();
+    }
+  }, 4_000);
+
   it('times out a stuck reference query and ignores its late unreferenced answer', async () => {
     let release!: () => void;
     const held = new Promise<void>(resolve => { release = resolve; });
