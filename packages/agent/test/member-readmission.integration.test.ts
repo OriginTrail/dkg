@@ -225,4 +225,28 @@ describe('a member who is removed from a private graph and invited again', () =>
     await fetch(late, curator);
     expect(await counts(late, returning, id), 'invited while the node was off').toEqual(MEMBER);
   }, 180_000);
+
+  it('counts again at once when an invitation that broke off halfway is repeated', async () => {
+    const chain = sharedChain();
+    const curator = await startNode('Curator', chain);
+    const [id, member] = [`${curator.address.toLowerCase()}/repeated`, ethers.Wallet.createRandom().address];
+    await curator.agent.createContextGraph({ id, name: 'Repeated', accessPolicy: 1, callerAgentAddress: curator.address });
+    await curator.agent.registerContextGraph(id, { callerAgentAddress: curator.address });
+    await curator.agent.inviteAgentToContextGraph(id, member, curator.address);
+    await curator.agent.removeAgentFromContextGraph(id, member, curator.address);
+    // The contract has the member again, but the node stopped before it stored that.
+    const onChainId = (Reflect.get(curator.agent, 'subscribedContextGraphs') as Map<string, { onChainId?: string }>).get(id)!.onChainId!;
+    await (Reflect.get(curator.agent, 'chain') as MockChainAdapter).addContextGraphParticipantAgent(BigInt(onChainId), member);
+    const events: string[] = [];
+    Reflect.get(curator.agent, 'contextGraphMetaProjection').onFactsWritten = (written: string) => { events.push(`told of ${written}`); };
+    const { store } = curator.internals;
+    const update = store.update!.bind(store);
+    vi.spyOn(store, 'update').mockImplementation(async (...args) => {
+      await update(...args);
+      if (args[1]?.source === 'agent.contextGraph.readmitMember') events.push('the removal has ended');
+    });
+    await curator.agent.inviteAgentToContextGraph(id, member, curator.address);
+    expect(events).toContain('the removal has ended');
+    expect(events.slice(events.indexOf('the removal has ended') + 1)).toContain(`told of ${id}`);
+  }, 60_000);
 });
