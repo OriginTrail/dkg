@@ -13,7 +13,7 @@ import {
   requesterJoinGraphSubject, REQUESTER_JOIN_STATE_GRAPH, REQUESTER_JOIN_STATE_LAST_CLEAR, REQUESTER_JOIN_STATE_WANTED_SINCE,
 } from '../src/requester-join-state-record.js';
 import {
-  encoded, joinState, messengerOf, savedRows, sharedChain, startAutomatic, startNode, stopNodesAfterEach,
+  encoded, joinState, messengerOf, savedRows, sharedChain, startAutomatic, startNode, stopNodesAfterEach, unconditionally,
 } from './_helpers/listed-member-nodes.js';
 
 stopNodesAfterEach();
@@ -108,7 +108,7 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     // By the hash of its name the node can't tell whether there is a request.
     agent.unsubscribeFromContextGraph(agent.contextGraphWireId(none));
     expect(await stored(none)).toEqual(['"left"']);
-    // Nothing is read for a graph without another curator, and an id that names no graph is no error.
+    // Nothing is read for a graph whose name has no wallet, and an id that names no graph is no error.
     const reads = vi.spyOn(agent, 'enqueueContextGraphSubscriptionPersistWrite');
     agent.noteUserGraphChange('a-public-graph', 'left');
     expect(reads).not.toHaveBeenCalled();
@@ -638,6 +638,25 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     expect(origin).toBe('manual');
     expect(await agent.decideRequesterJoinRequest(plain, address, requestGeneration, 'approved', 'curator'))
       .toMatchObject({ kind: 'approved', subscription: { syncMode: 'always-on' } });
+  }, 60_000);
+
+  it('stores that the user left a graph whose curator has joined this node since their request went out again', async () => {
+    const chain = sharedChain();
+    const saved = savedRows();
+    let { agent, address, wallet, dataDir } = await startNode('Member', chain, saved);
+    const curator = ethers.Wallet.createRandom();
+    const graph = `${curator.address.toLowerCase()}/foreign`;
+    vi.spyOn(messengerOf(agent), 'sendReliable').mockResolvedValue({ delivered: true, response: encoded({ ok: true, status: 'pending' }) });
+    await agent.forwardJoinRequest(graph, await agent.signJoinRequest(graph, address), undefined, 'curator');
+    agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
+    expect(await agent.forwardAutomaticJoinRequest(graph, address, 'curator', unconditionally)).toEqual({ kind: 'sent' });
+    await agent.registerAgent('the curator', { publicKey: curator.signingKey.publicKey });
+    agent.unsubscribeFromContextGraph(graph);
+    await agent.stop();
+    ({ agent } = await startNode('Member', chain, { wallet, dataDir, ...saved }));
+    const { requestGeneration, origin } = (await joinState(agent, graph, address))!;
+    expect(origin).toBe('manual-retry');
+    expect(await agent.decideRequesterJoinRequest(graph, address, requestGeneration, 'approved', 'curator')).toEqual({ kind: 'withdrawn' });
   }, 60_000);
 
   it.each(['first', 'last'] as const)('counts a graph as left when the write of that stopped halfway, whichever value the store returns %s', async (place) => {

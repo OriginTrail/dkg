@@ -9,7 +9,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { createOperationContext } from '@origintrail-official/dkg-core';
+import { createOperationContext, deriveCuratorDidFromCgId } from '@origintrail-official/dkg-core';
 import { deleteByPatternWithoutCount, type TripleStore } from '@origintrail-official/dkg-storage';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
@@ -111,7 +111,7 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     const wireId = this.wireIdOfGraph(contextGraphId);
     if (wireId === undefined) return;
     graphsLeftOf(this).byWireId.set(wireId, { left });
-    if (!this.canRepeatJoinRequest(contextGraphId, wireId)) return;
+    if (!this.canHaveRepeatedJoinRequest(contextGraphId, wireId)) return;
     void this.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {
       if (await this.storeGraphLeft(contextGraphId, wireId, left)) await this.store.flush?.();
     }).catch((error: unknown) => this.log.warn(
@@ -192,14 +192,15 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
   }
 
   /**
-   * Whether the node can send a request for the graph again by itself
-   * (`requestListedMemberJoin`), which it doesn't for a name without another
-   * curator's wallet. Only the approval of such a request goes by whether the user
-   * has left: that of a request they sent counts in any case. An id that is only a
-   * hash doesn't tell.
+   * Whether the node can have sent a request for the graph again by itself
+   * (`requestListedMemberJoin`), which it never does for a name without its
+   * curator's wallet. That the wallet is one of this node's own says nothing: it can
+   * have come here since. Only the approval of such a request goes by whether the
+   * user has left: that of a request they sent counts in any case. An id that is
+   * only a hash doesn't tell.
    */
-  canRepeatJoinRequest(this: DKGAgent, contextGraphId: string, wireId: string): boolean {
-    return contextGraphId.toLowerCase() === wireId || this.isOfAnotherCurator(contextGraphId);
+  canHaveRepeatedJoinRequest(contextGraphId: string, wireId: string): boolean {
+    return contextGraphId.toLowerCase() === wireId || deriveCuratorDidFromCgId(contextGraphId) !== null;
   }
 
   /** Whether the user left the graph, or wanted it, while this process ran; undefined when they did neither. */

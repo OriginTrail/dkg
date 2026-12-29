@@ -444,6 +444,37 @@ describe('the requests of a join the node does by itself, and the decisions on t
     }
   }, 60_000);
 
+  it('goes by the rejection of a queued copy only from the peer that has the request, and only while the request stands', async () => {
+    const { agent, address } = await startNode('Member', sharedChain());
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    const rejections = rejectionsTold(agent);
+    const sent = vi.spyOn(messengerOf(agent), 'sendReliable').mockResolvedValue({ delivered: true, response: encoded({ ok: true, status: 'pending' }) });
+    const state = async () => (await joinState(agent, graph, address))!;
+    const rejectCopy = (peerId: string, requestPayload: Uint8Array) => agent.handleJoinRequestOutboxResponse({
+      peerId, requestPayload, response: encoded({ ok: false, error: 'rejected', rejectedGeneration: decoded(requestPayload)['requestGeneration'] }),
+    });
+    expect(await agent.forwardAutomaticJoinRequest(graph, address, 'curator', unconditionally)).toEqual({ kind: 'sent' });
+    const first = await state();
+    const firstCopy = sent.mock.lastCall![2];
+    expect(decoded(firstCopy)).toMatchObject({ requestGeneration: first.requestGeneration });
+    await rejectCopy('another peer', firstCopy);
+    expect(await state()).toEqual(first);
+
+    // The user asks anew by hand, and the node sends that request once more.
+    await agent.forwardJoinRequest(graph, await agent.signJoinRequest(graph, address), undefined, 'curator');
+    expect(await agent.forwardAutomaticJoinRequest(graph, address, 'curator', unconditionally)).toEqual({ kind: 'sent' });
+    const second = await state();
+    expect(second).toMatchObject({ status: 'pending', origin: 'manual-retry' });
+    expect(second.requestGeneration).not.toBe(first.requestGeneration);
+    await rejectCopy('curator', firstCopy);
+    expect(await state()).toEqual(second);
+    expect(rejections()).toEqual([]);
+
+    await rejectCopy('curator', sent.mock.lastCall![2]);
+    expect(await state()).toMatchObject({ status: 'rejected', requestGeneration: second.requestGeneration });
+    expect(rejections()).toHaveLength(1);
+  }, 60_000);
+
   it.each([['approved', 'approved'], ['rejected', 'rejected'], ['approved', 'unread'], ['approved', 'reopened'], ['approved', 'replaced']] as const)(
     'reports what one node of the curator decided when the other one answers that it has rejected the request: %s, %s', async (status, told) => {
       const { agent, address } = await startNode('Member', sharedChain());
