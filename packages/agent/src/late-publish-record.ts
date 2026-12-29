@@ -76,8 +76,7 @@ type Settlement =
   /** Confirmed, but the chain has a newer version, which this node does not hold yet: this one is never recorded. */
   | { readonly state: 'overtaken'; readonly newestRoot: string; readonly error: Error }
   /** Nothing to wait for: never mined, or a newer version has replaced this one. `isOver`: nor to ask about ever again. */
-  | { readonly state: 'gone'; readonly isOver: IsOver };
-type IsOver = boolean | 'replaced';
+  | { readonly state: 'gone'; readonly isOver: boolean | 'replaced' };
 
 /** The transaction is confirmed, and its content is not recorded as published yet. */
 type ConfirmedOnlyError = Error & { readonly confirmedOnly: true };
@@ -100,7 +99,7 @@ interface Runtime {
    * `isOver`: settled for good, and kept only until the version of another node is recorded. `isUnknown`: that, or open
    * for long enough when no endpoint knew it. A share does not wait for such a one.
    */
-  readonly released: Map<string, { readonly isOver: IsOver; readonly isUnknown: boolean }>;
+  readonly released: Map<string, { readonly isOver: boolean | 'replaced'; readonly isUnknown: boolean }>;
   storeIsEmpty: boolean;
   settling: boolean;
   turns: number;
