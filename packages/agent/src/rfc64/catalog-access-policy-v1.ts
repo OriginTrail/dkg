@@ -218,17 +218,11 @@ interface HeldCatalogAccessSnapshotV1 extends AcceptedRfc64CatalogAccessSnapshot
 }
 
 /** What the first check of a transfer went by: the accepted state, and this node's agent that is a member. */
-interface ScopedAuthorizationV1 {
-  readonly held: HeldCatalogAccessSnapshotV1;
-  readonly member: EvmAddressV1;
-}
+type ScopedAuthorizationV1 = Readonly<{ held: HeldCatalogAccessSnapshotV1; member: EvmAddressV1 }>;
 
 interface Rfc64CatalogAuthorizationScopeStoreV1 {
   active: boolean;
-  readonly generations: WeakMap<
-    Rfc64CatalogAccessPolicyRegistryV1,
-    Map<string, ScopedAuthorizationV1>
-  >;
+  readonly generations: WeakMap<Rfc64CatalogAccessPolicyRegistryV1, Map<string, ScopedAuthorizationV1>>;
 }
 
 const rfc64CatalogAuthorizationScopeV1 =
