@@ -15,13 +15,15 @@ interface Operand extends SourceSpan {
   /** Original projected domain, including any display-only variable. */
   minus?: string[];
 }
+interface ScopePlan extends SourceSpan { children: Operand[] }
 type SelectPlan = { kind: 'literal'; source: string } | {
-  head: string; projection: string; rest: number; to: number;
+  head: SourceSpan; projection: string;
 } & (
-  | { kind: 'direct'; children: Operand[] }
-  | { kind: 'once'; once: SourceSpan; names: string[]; trailing: string; sort: OriginSort }
-  | { kind: 'page'; names: string[]; match: SourceSpan & { children: Operand[]; deferred?: DeferredProjection };
-      modifiers: { before: SourceSpan; order: string; after: SourceSpan }; trailing: string }
+  | { kind: 'direct'; match: ScopePlan }
+  | { kind: 'once'; prefix: SourceSpan; body: SourceSpan; closing: SourceSpan;
+      names: string[]; trailing: SourceSpan; sort: OriginSort }
+  | { kind: 'page'; names: string[]; match: ScopePlan & { deferred?: DeferredProjection };
+      modifiers: { before: SourceSpan; order: string; after: SourceSpan }; trailing: SourceSpan }
 );
 
 type Copy = 'original' | 'match';
@@ -134,6 +136,11 @@ function originSort(scope: PreparedSparqlQuery, select: ResolvedSelect, end: num
 
 /** Keep the active graph in sibling joins, hidden from the final projection. */
 export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, allocate: VariableAllocator, access: GraphAccess): string | undefined {
+  const plan = planLocalSubqueries(scope, allocate);
+  return plan && renderLocalSubqueries(plan, scope, graph, allocate, access);
+}
+
+function planLocalSubqueries(scope: PreparedSparqlQuery, allocate: VariableAllocator): ScopePlan | undefined {
   if (!scope.where || hasAggregation(scope)) return;
   const { source, prepared: { tokens } } = scope;
   const { openEnd, close, openingTokenIndex, closingTokenIndex } = scope.where;
@@ -173,33 +180,43 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     const from = tokens[index]!.start, to = tokens[end]!.start;
     if (!where) return { kind: 'literal', source: source.slice(from, to) };
     const first = tokens[start]!;
-    const base = {
-      head: source.slice(from, first.start), projection: star ? select.outputs.map(output => output.source).join(' ') + ' ' : '',
-      rest: star ? first.end : first.start, to,
-    };
+    const head = { start: from, end: first.start };
+    const rest = star ? first.end : first.start;
+    const expanded = star ? select.outputs.map(output => output.source).join(' ') + ' ' : '';
     const planChildren = () => select.children.map(child => planOperand(child, replayed || entry.sliceOffset !== undefined));
-    if (entry.sliceOffset === undefined) return { ...base, kind: 'direct', children: planChildren() };
+    if (entry.sliceOffset === undefined) return { head, projection: expanded, kind: 'direct',
+      match: { start: rest, end: to, children: planChildren() } };
     const route = replayProjection(scope, select);
     const { names } = route;
-    const trailing = values === undefined ? '' : source.slice(tokens[values]!.start, to);
-    if (route.kind === 'once') return { ...base, ...route, trailing,
-      sort: originSort(scope, select, to - trailing.length, allocate),
-      once: { start: tokens[where.openingTokenIndex]!.end, end: tokens[where.closingTokenIndex]!.start },
+    const trailing = { start: values === undefined ? to : tokens[values]!.start, end: to };
+    const opening = tokens[where.openingTokenIndex]!, closing = tokens[where.closingTokenIndex]!;
+    if (route.kind === 'once') return { head, projection: expanded, ...route, trailing,
+      sort: originSort(scope, select, trailing.start, allocate),
+      prefix: { start: rest, end: opening.end },
+      body: { start: opening.end, end: closing.start },
+      closing: { start: closing.start, end: closing.end },
     };
     // Expansion of * has no source token for a deferred BIND target to
     // omit. Only the winning projection may introduce that variable.
     const projection = star && route.deferred
       ? select.outputs.filter(output => output.source !== route.deferred?.variable).map(output => output.source).join(' ') + ' '
-      : base.projection;
-    const matchEnd = tokens[where.closingTokenIndex]!.end;
+      : expanded;
+    const matchEnd = closing.end;
     const order = replayed && names.length ? replayOrder(entry, names) : '';
     const insert = order ? entry.sliceOffset : to;
-    return { ...base, projection, kind: 'page', names, trailing,
-      match: { start: base.rest, end: matchEnd, children: planChildren(), deferred: route.deferred },
+    return { head, projection, kind: 'page', names, trailing,
+      match: { start: rest, end: matchEnd, children: planChildren(), deferred: route.deferred },
       modifiers: { before: { start: matchEnd, end: insert }, order, after: { start: insert, end: to } },
     };
   }
 
+  return { start: openEnd, end: close, children: top.map(entry => planOperand(resolveSelectProjection(scope, entry))) };
+}
+
+function renderLocalSubqueries(
+  root: ScopePlan, scope: PreparedSparqlQuery, graph: string, allocate: VariableAllocator, access: GraphAccess,
+): string {
+  const { source } = scope;
   const replaySource = createBlankNodeRenamer(scope);
   let remaining = MAX_SUBQUERY_BRANCHES;
   function reserve(count: number, kind: string) {
@@ -241,12 +258,15 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
 
   function renderSelect(plan: SelectPlan, copy: Copy): string {
     if (plan.kind === 'literal') return plan.source;
-    const { head, projection, rest, to } = plan;
+    const part = ({ start, end }: SourceSpan) => render(start, end, [], copy);
+    const head = part(plan.head);
+    const { projection } = plan;
     if (plan.kind === 'direct') {
-      return `${head}${graph} ${projection}${render(rest, to, plan.children, copy)}`;
+      return `${head}${graph} ${projection}${render(plan.match.start, plan.match.end, plan.match.children, copy)}`;
     }
     reserve(1, 'solution pages');
-    const { names, trailing } = plan;
+    const { names } = plan;
+    const trailing = part(plan.trailing);
     if (plan.kind === 'once') {
       // Evaluate volatile filters once. Page the projected bindings with
       // their contributing graph IRIs and expand only the winning groups.
@@ -255,8 +275,7 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
       const outputs = names.join(' ');
       const origin = allocate('__dkgOrigin');
       const { bindings, aggregates, modifiers } = plan.sort;
-      const matches = render(rest, plan.once.start, [], copy)
-        + ' ' + access.origins(render(plan.once.start, plan.once.end, [], copy), origin) + ' }';
+      const matches = part(plan.prefix) + ' ' + access.origins(part(plan.body), origin) + ' ' + part(plan.closing);
       return `{ SELECT ${graph} ${outputs} WHERE {
         { SELECT ${outputs} ${aggregates} (GROUP_CONCAT(DISTINCT STR(${origin}); SEPARATOR=" ") AS ${origins}) WHERE {
           { ${head}${origin} ${bindings} ${projection}${matches} ${trailing} }
@@ -270,8 +289,7 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     const hidden = deferred?.hidden ?? [];
     const key = hidden.join(' ') + (hidden.length ? ' ' : '');
     const matchBody = (mode: Copy) => render(match.start, match.end, match.children, mode, deferred);
-    const modifier = ({ start, end }: SourceSpan) => render(start, end, [], copy);
-    const body = matchBody(copy) + modifier(modifiers.before) + modifiers.order + modifier(modifiers.after);
+    const body = matchBody(copy) + part(modifiers.before) + modifiers.order + part(modifiers.after);
     // The distinct page owns its slice. Restore the graph of each selected
     // binding by matching the same terms AND the same boundness. Otherwise
     // an unbound winner would also match a losing bound row.
@@ -291,5 +309,5 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     const projected = names.filter(name => !hidden.includes(name)).join(' ');
     return `SELECT ${graph} ${projected} ${deferred.variable} WHERE { ${joined} }`;
   }
-  return render(openEnd, close, top.map(entry => planOperand(resolveSelectProjection(scope, entry))), 'original');
+  return render(root.start, root.end, root.children, 'original');
 }
