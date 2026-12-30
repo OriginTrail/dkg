@@ -1,52 +1,217 @@
-name: Knip (dead-code baseline)
+name: Store results
+run-name: "Tests on Blazegraph: ${{ inputs.files }}, compared with ${{ inputs.old }}"
 
-# Warn-only dead-code baseline. It is intentionally scheduled rather than run
-# on every PR: --no-exit-code means it cannot protect a merge, and its output
-# otherwise adds an always-green check to every change. Once the baseline is
-# clean, replace the schedule with a required regression gate.
-#
-# Config lives in .github/knip.json and is passed with --config: knip only
-# discovers a config by itself in the repo root, and with none it reports
-# against its defaults instead of failing. The globs in the config stay
-# relative to the repo root (the working directory), not to .github/. Known
-# false-positives (e.g. Solidity-only deps that knip can't parse) belong in
-# that file's `ignoreDependencies`, not here.
-
+# Trial branch only, never merged. Test files run with a Blazegraph namespace wherever they open an embedded store, so that their own expectations check its answers.
+# The same files of the older release run the same way: a case that is red only in the new version is a failure. Nothing is written back.
 on:
-  schedule:
-    - cron: '45 4 * * 1'
   workflow_dispatch:
+    inputs:
+      old:
+        description: "Tag of the older release"
+        type: string
+        default: v10.2.8
+      files:
+        description: "changed (test files added or changed since the older release), all, or paths with spaces between them"
+        type: string
+        default: changed
+      machines:
+        description: "Machines for each version (empty: one for about 17 files; for all, 20)"
+        type: string
+        default: ''
+      parallel:
+        description: "How many machines at the same time (40 for all files at night)"
+        type: string
+        default: '20'
 
 concurrency:
-  group: knip-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: store-results-${{ github.run_id }}
+  cancel-in-progress: false
 
-# Minimum-needed token scope (see ci.yml header for rationale).
 permissions:
   contents: read
 
 jobs:
-  knip:
-    name: Knip dead-code report
+  plan:
+    name: Plan
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
+    outputs:
+      versions: ${{ steps.plan.outputs.versions }}
+      machines: ${{ steps.plan.outputs.machines }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .nvmrc
+      - name: Plan the machines
+        id: plan
+        env:
+          OLD: ${{ inputs.old }}
+          FILES: ${{ inputs.files }}
+          MACHINES: ${{ inputs.machines || (inputs.files == 'all' && '20' || '') }}
+        run: |
+          set -euo pipefail
+          [[ "$OLD" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]] || { echo "::error::the older version must be the tag of a release"; exit 1; }
+          git fetch --quiet --depth 1 --no-tags origin "refs/tags/$OLD:refs/tags/$OLD"
+          git worktree add --quiet --detach "$RUNNER_TEMP/old" "$OLD"
+          node devnet/store-results/plan.mjs "$PWD" "$(git rev-parse HEAD)" "$RUNNER_TEMP/old" "$OLD" > "$RUNNER_TEMP/plan"
+          grep -v '^jobs=' "$RUNNER_TEMP/plan" >> "$GITHUB_OUTPUT"
+          sed -n 's/^jobs=//p' "$RUNNER_TEMP/plan" > /tmp/jobs.json
+          jq -r '.[] | "\(.name): \(.files | length) files"' /tmp/jobs.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: jobs
+          path: /tmp/jobs.json
+          retention-days: 14
+          overwrite: true
 
+  build:
+    name: Build ${{ matrix.version }}
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.versions) }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.ref }}
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
         with:
           node-version-file: .nvmrc
           cache: pnpm
-
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+      - name: Set up semantic runtime build tools
+        uses: ./.github/actions/setup-semantic-runtime
+      - name: Build all Node packages
+        run: pnpm run build:packages
+        env:
+          DKG_SKIP_EVM_BUILD: "1"
+      - name: Build the dashboard that a node serves
+        run: pnpm --filter @origintrail-official/dkg-node-ui run build:ui
+      - name: Compile the contracts for the tests
+        run: pnpm --filter @origintrail-official/dkg-evm-module exec hardhat compile --config hardhat.node.config.ts
+      - name: Package the build
+        run: |
+          set -euo pipefail
+          test -d packages/semantic-runtime/generated
+          test -d packages/adapter-prime-agent/extension/dist
+          mapfile -t built < <(find packages -maxdepth 3 -type d \( -name dist -o -name dist-ui -o -name network \) | sort -u)
+          tar -czf /tmp/tests-build.tgz "${built[@]}" packages/semantic-runtime/generated packages/evm-module/artifacts packages/evm-module/cache
+          ls -l /tmp/tests-build.tgz
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: build-${{ matrix.version }}
+          path: /tmp/tests-build.tgz
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
 
-      - name: Run knip (warn-only)
-        # --config       : the config is not in the repo root, so name it
-        # --no-exit-code : never fail the job (warn-only while we burn
-        #                  down the baseline)
-        # --reporter     : compact, deterministic output, easy to diff
-        run: pnpm exec knip --config .github/knip.json --no-exit-code --reporter compact
+  lane:
+    name: ${{ matrix.machine.name }}
+    needs: [plan, build]
+    # One version is of use without the other: a machine whose build is missing stops by itself.
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.parallel || '20') }}
+      matrix:
+        machine: ${{ fromJSON(needs.plan.outputs.machines) }}
+    services:
+      blazegraph:
+        image: lyrasis/blazegraph:2.1.5@sha256:56be5edb612e981607edcd4fe1e6d4e66ba3303efc4bb3a7c5c8e6662e598125
+        ports:
+          - 9999:8080
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.machine.version == 'old' && format('refs/tags/{0}', inputs.old) || github.sha }}
+      # The older release has no such tools: they come from this commit and lie outside the checkout.
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+          path: lane-tools
+          sparse-checkout: devnet/store-results
+      - name: Put the tools aside
+        run: mv lane-tools "$RUNNER_TEMP/lane-tools"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: build-${{ matrix.machine.version }}
+          path: /tmp
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Restore the build
+        run: tar -xzf /tmp/tests-build.tgz && rm /tmp/tests-build.tgz
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: jobs
+          path: /tmp
+      - name: Wait for Blazegraph
+        run: |
+          for i in $(seq 1 60); do
+            curl -sf -o /dev/null http://127.0.0.1:9999/bigdata/status && { echo "ready after $i attempt(s)"; exit 0; }
+            sleep 2
+          done
+          echo "::error::Blazegraph did not become ready"; exit 1
+      - name: Run the tests on Blazegraph
+        env:
+          NAME: ${{ matrix.machine.name }}
+          LANE_BLAZEGRAPH: http://127.0.0.1:9999/bigdata
+          LANE_CLEAN: '1'
+          LANE_MINUTES: '130'
+          NO_COLOR: '1'
+        run: node "$RUNNER_TEMP/lane-tools/devnet/store-results/run.mjs" /tmp/jobs.json "$NAME" /tmp/lane-out /tmp/lane-work
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: lane-${{ matrix.machine.name }}
+          path: /tmp/lane-out
+          retention-days: 7
+          overwrite: true
+
+  compare:
+    name: Results
+    needs: [plan, lane]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: jobs
+          path: /tmp
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: lane-*
+          path: /tmp/lanes
+      - name: Compare
+        run: node devnet/store-results/compare.mjs /tmp/lanes /tmp/jobs.json /tmp/store-results
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: store-results
+          path: /tmp/store-results
+          retention-days: 14
+          overwrite: true
