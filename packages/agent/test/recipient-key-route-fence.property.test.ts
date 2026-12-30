@@ -13,7 +13,7 @@ import { type OxigraphStore, type Quad, type TripleStore } from '@origintrail-of
 import { RECIPIENT_KEY_ROUTE_PREDICATES } from '../src/internal/recipient-key-route-fence.js';
 import {
   AGENT, CG_DID, CONTROL_GRAPH, JOIN_CACHE, KA_GRAPH, KA_UAL, KEY_IRI, MEMORY_LAYER, META_GRAPH, NAME,
-  PROFILE_GRAPH, SWM_META_GRAPH, quad, stack,
+  PROFILE_GRAPH, SWM_META_GRAPH, keyFact, quad, stack,
 } from './_helpers/recipient-fence-stack.js';
 
 type Operation = (store: TripleStore) => Promise<unknown>;
@@ -176,6 +176,71 @@ describe('recipient key/route fence is sound over random wrapper operations (GH#
               const revisionBefore = fence.revision;
               try { await next.run(wrapper); } catch { /* it may have changed nothing, or something */ }
               if (await relevantFacts(store) !== factsBefore) expect(fence.revision).not.toBe(revisionBefore);
+            }
+          }
+        } finally {
+          await store.close();
+        }
+      }),
+      { numRuns: 2_000 },
+    );
+  }, 120_000);
+
+  it('leaves no check current whose key was removed since, however writes, scans and other checks overlap', async () => {
+    const G = 'urn:dkg:graph:new1';
+    const write = fc.constantFrom<Operation>(
+      named('dropGraph', G, (s) => s.dropGraph(G)),
+      named('deleteByPattern', G, (s) => s.deleteByPattern({ graph: G, subject: AGENT })),
+      named('insert', G, (s) => s.insert([keyFact(G)])),
+      named('update', G, (s) => s.update!(`INSERT DATA { GRAPH <${G}> { <${AGENT}> <${DKG_ONTOLOGY.DKG_PEER_ID}> "v" } }`, { writtenGraphs: [G] })),
+    );
+    // Each write comes up three times: it begins, takes effect, settles. `lost`: its answer never comes.
+    const plan = fc.array(fc.record({ run: write, lost: fc.boolean() }), { minLength: 1, maxLength: 3 }).chain((writes) => {
+      const steps = [...writes.flatMap((_, at) => [at, at, at]), 'check without a scan', 'check', 'scan'] as const;
+      return fc.record({ writes: fc.constant(writes), seeded: fc.boolean(), steps: fc.shuffledSubarray([...steps], { minLength: steps.length }) });
+    });
+    await fc.assert(
+      fc.asyncProperty(plan, async ({ writes, seeded, steps }) => {
+        interface Held { takeEffect(): Promise<void>; settle(): void }
+        let last: Held | undefined;
+        let lost = false;
+        const { wrapper, store, fence } = await stack({ inner: (inner) => new Proxy(inner, {
+          get(target, key) {
+            const value = Reflect.get(target, key, target);
+            if (typeof value !== 'function') return value;
+            if (!['dropGraph', 'deleteByPattern', 'insert', 'update'].includes(String(key))) return value.bind(target);
+            return (...args: unknown[]) => new Promise((resolve, reject) => {
+              const fails = lost;
+              let result: unknown;
+              last = { takeEffect: async () => { result = await value.apply(target, args); },
+                settle: () => (fails ? reject(new Error('timed out')) : resolve(result)) };
+            });
+          },
+        }) });
+        const facts = async () => JSON.parse(await relevantFacts(store)) as string[];
+        const held = new Map<number, Held[]>();
+        const checks: { readonly revision: number; readonly facts: string[] }[] = [];
+        try {
+          // A key from before: no scan has seen its graph yet.
+          if (seeded) { await store.insert([keyFact(G)]); fence.noteUnscopedWrite(); }
+          for (const next of steps) {
+            if (next === 'scan') await fence.ensureReady();
+            else if (typeof next === 'string') {
+              if (next === 'check') await fence.ensureReady();
+              checks.push({ revision: fence.revision, facts: await facts() });
+            } else {
+              const stages = held.get(next);
+              if (!stages) {
+                lost = writes[next]!.lost;
+                void Promise.resolve(writes[next]!.run(wrapper)).catch(() => {});
+                held.set(next, [last!]);
+              } else if (stages.length === 1) { await stages[0]!.takeEffect(); stages.push(stages[0]!); }
+              else { stages[0]!.settle(); await new Promise((resolve) => { setImmediate(resolve); }); }
+            }
+            const now = new Set(await facts());
+            for (const check of checks) {
+              if (check.facts.every((fact) => now.has(fact))) continue;
+              for (const agents of [[], [AGENT.slice('did:dkg:agent:'.length)]]) expect(fence.isCurrentFor(check.revision, agents)).toBe(false);
             }
           }
         } finally {
