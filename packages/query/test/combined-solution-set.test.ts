@@ -367,10 +367,10 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await rows(text.replace('"shared"', '"published"'), scope)).toEqual([]);
   });
 
-  it.each(['(UUID() AS ?id)', '?id'])('keeps a volatile projection bound across sibling joins (%s)', async projection => {
-    const bind = projection === '?id' ? 'BIND(UUID() AS ?id)' : '';
+  it.each(['?s (UUID() AS ?id)', '?s ?id', '*'])('keeps a volatile projection bound across sibling joins (%s)', async projection => {
+    const bind = projection.includes('UUID()') ? '' : 'BIND(UUID() AS ?id)';
     const text = `SELECT ?s ?id WHERE {
-      { SELECT ?s ${projection} WHERE { ?s <${NAME}> ?n ${bind} } ORDER BY ?s LIMIT 1 OFFSET 0 }
+      { SELECT ${projection} WHERE { ?s <${NAME}> ?n ${bind} } ORDER BY ?s LIMIT 1 OFFSET 0 }
       { SELECT ?s WHERE { ?s <${NOTE}> ?v } }
     } ORDER BY ?s`;
     expect(await rows(text)).toEqual([]);

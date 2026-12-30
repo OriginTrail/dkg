@@ -204,7 +204,12 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
       sort: originSort(scope, select, to - trailing.length, allocate),
       once: { start: tokens[where.openingTokenIndex]!.end, end: tokens[where.closingTokenIndex]!.start },
     };
-    return { ...base, ...route, children: planChildren(), matchEnd: tokens[where.closingTokenIndex]!.end,
+    // Expansion of * has no source token for a deferred BIND target to
+    // omit. Only the winning projection may introduce that variable.
+    const projection = star && route.deferred
+      ? select.outputs.filter(output => output.source !== route.deferred?.variable).map(output => output.source).join(' ') + ' '
+      : base.projection;
+    return { ...base, projection, ...route, children: planChildren(), matchEnd: tokens[where.closingTokenIndex]!.end,
       order: replayed && names.length
         ? { at: entry.sliceOffset, text: replayOrder(entry, names) } : undefined, trailing };
   }
