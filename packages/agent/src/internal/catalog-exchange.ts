@@ -30,7 +30,7 @@ const exchanges = new AsyncLocalStorage<CatalogExchange>();
 export async function withCatalogExchange<Value>(work: () => Value | Promise<Value>): Promise<Value> {
   const outer = exchanges.getStore();
   const exchange: CatalogExchange = {
-    active: true,
+    active: false,
     // One inside of another is part of it, also when the outer one ends first.
     answers: outer?.active === true ? outer.answers : new WeakMap(),
   };
