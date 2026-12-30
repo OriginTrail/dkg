@@ -93,6 +93,34 @@ describe('separate adapters writing from the same account', () => {
     }
   });
 
+  it('measures the new holder’s first observation from the oldest remaining enqueue time', async () => {
+    vi.useFakeTimers();
+    const lanes = new SignerTxLanes();
+    const options = { observeAfterMs: 20, observeIntervalMs: 10, stallAfterMs: 50 };
+    const events = vi.fn();
+    const first = lanes.create({ ...options, onObserve: vi.fn() });
+    const second = lanes.create({ ...options, observeAfterMs: 17, onObserve: events });
+    const gate = Promise.withResolvers<void>(), end = Promise.withResolvers<void>();
+    const a = first.run('0xab', () => gate.promise, 'A');
+    const b = second.run('0xab', () => end.promise, 'B');
+    const c = first.run('0xab', async () => {}, 'C');
+    try {
+      await vi.advanceTimersByTimeAsync(12);
+      gate.resolve();
+      await vi.advanceTimersByTimeAsync(4);
+      expect(events).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(events).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        holderLabel: 'B', oldestWaiterMs: 17, state: 'busy',
+      }));
+    } finally {
+      gate.resolve();
+      end.resolve();
+      await Promise.all([a, b, c]);
+      vi.useRealTimers();
+    }
+  });
+
   it('reports a long wait across short alternating holders', async () => {
     vi.useFakeTimers();
     const lanes = new SignerTxLanes();
