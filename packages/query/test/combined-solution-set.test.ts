@@ -651,6 +651,8 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     )).bindings;
     expect(await ask(12)).toEqual([{ result: 'true' }]);
     expect(await ask(13)).toEqual([{ result: 'false' }]);
+    const empty = await query(`ASK { ?s <${NAME}> ?name } ORDER BY ?s LIMIT 0 # empty page`, { contextGraphId: BUSY });
+    expect(empty.bindings).toEqual([{ result: 'false' }]);
   });
 
   it('answers ASK and CONSTRUCT with a count over both parts', async () => {
