@@ -168,14 +168,24 @@ function withPrivatePayload() {
 }
 
 describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', mode => {
-  async function transfer(scenario: 'owner' | 'other' | 'mint' | 'stamp' | 'reservation') {
+  type TransferInputs = {
+    current?: string | null;
+    chainOwner?: string;
+    kaNumber?: string;
+    reservedKaId?: bigint;
+    hasLocalCopy?: boolean;
+  };
+
+  async function transfer({
+    current: previous = prior, chainOwner, kaNumber = '7', reservedKaId = kaId, hasLocalCopy = true,
+  }: TransferInputs = {}) {
     const { secret, sealed, request } = withPrivatePayload();
     const store = new OxigraphStore();
     const signer = ethers.Wallet.createRandom();
     const address = signer.address;
     const chain = {
       chainId: 'evm:31337', getEvmChainId: async () => 31337n, getKnowledgeAssetsLifecycleAddress: async () => author,
-      getKnowledgeAssetOwner: vi.fn(async () => scenario === 'other' ? author : address),
+      getKnowledgeAssetOwner: vi.fn(async () => chainOwner ?? address),
     } as unknown as DKGAgent['chain'];
     // Both routes enter PublishMethods.update. Observe staging and stop
     // just before the publisher would submit the verified version.
@@ -197,11 +207,9 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
     });
     try {
       const metaGraph = contextGraphMetaUri(contextGraphId);
-      const current = scenario === 'mint' ? undefined : prior;
-      const reservedKaId = scenario === 'reservation' ? kaId + 1n : kaId;
-      const kaNumber = scenario === 'stamp' ? '8' : '7';
+      const current = previous ?? undefined;
       const integer = (value: number | bigint) => `"${value}"^^<http://www.w3.org/2001/XMLSchema#integer>`;
-      if (current) {
+      const materialize = async () => {
         const graph = knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, 1));
         const rows = Object.entries({
           contentScopeVersion: integer(GRAPH_KA_CONTENT_SCOPE_VERSION), kaUal: ual, assertionVersion: integer(1),
@@ -209,6 +217,7 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
         }).map(([key, object]) => ({ subject: ual, predicate: 'http://dkg.io/ontology/' + key, object, graph: metaGraph }));
         await store.insert([...rows, { ...quads[0]!, object: '"old"', graph }]);
       }
+      if (current && hasLocalCopy) await materialize();
       await store.insert([
         ...buildAssertionSealQuads({ ...sealed, authorAddress: address, reservedKaId,
           assertionUri: contextGraphAssertionUri(contextGraphId, address, name), metaGraph }),
@@ -228,7 +237,7 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
           contextGraphId, quads: quads.map(q => ({ ...q, graph: 'urn:swm' })),
           privateQuads: secret.map(q => ({ ...q, graph: 'urn:private' })),
         } as PublishOptions);
-      return { publish, accepted, submit, stage, privateWrite, owner: chain.getKnowledgeAssetOwner,
+      return { publish, materialize, accepted, submit, stage, privateWrite, owner: chain.getKnowledgeAssetOwner,
         read: () => privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope), secret,
         close: async () => { privateWrite.mockRestore(); await store.close(); } };
     } catch (error) {
@@ -239,7 +248,7 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
   }
 
   it('publishes with the new owner and preserves the sealed private part', async () => {
-    const f = await transfer('owner');
+    const f = await transfer();
     try {
       await expect(f.publish()).rejects.toBe(f.accepted);
       expect(f.owner).toHaveBeenCalledExactlyOnceWith(kaId);
@@ -250,12 +259,26 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
     } finally { await f.close(); }
   });
 
+  it('requires the previous confirmed copy before staging an update by the new owner', async () => {
+    const f = await transfer({ hasLocalCopy: false });
+    try {
+      await expect(f.publish()).rejects.toMatchObject({ code: 'ROOTLESS_KA_NOT_MATERIALIZED' });
+      expect(f.stage).not.toHaveBeenCalled();
+      expect(f.submit).not.toHaveBeenCalled();
+      expect(f.privateWrite).not.toHaveBeenCalled();
+      expect(await f.read()).toEqual(f.secret);
+      await f.materialize();
+      await expect(f.publish()).rejects.toBe(f.accepted);
+      expect(f.submit).toHaveBeenCalledExactlyOnceWith(kaId, expect.objectContaining({ kaUal: ual }));
+    } finally { await f.close(); }
+  });
+
   it.each([
-    ['mint', /does not match UAL author/],
-    ['stamp', /kaId number 8 does not match (graph-scoped )?UAL number 7/],
-    ['reservation', `reservedKaId ${kaId + 1n} does not match UAL-derived kaId ${kaId}`],
-  ] as const)('rejects %s before owner lookup', async (scenario, reason) => {
-    const f = await transfer(scenario);
+    { inputs: { current: null }, reason: /does not match UAL author/ },
+    { inputs: { kaNumber: '8' }, reason: /kaId number 8 does not match (graph-scoped )?UAL number 7/ },
+    { inputs: { reservedKaId: kaId + 1n }, reason: `reservedKaId ${kaId + 1n} does not match UAL-derived kaId ${kaId}` },
+  ])('rejects $inputs before owner lookup', async ({ inputs, reason }) => {
+    const f = await transfer(inputs);
     try {
       await expect(f.publish()).rejects.toThrow(reason);
       expect(f.owner).not.toHaveBeenCalled();
@@ -267,7 +290,7 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
   });
 
   it('rejects the wrong owner before any staging or private write', async () => {
-    const f = await transfer('other');
+    const f = await transfer({ chainOwner: author });
     try {
       await expect(f.publish()).rejects.toMatchObject({ code: 'KA_UPDATE_AUTHOR_NOT_OWNER' });
       expect(f.owner).toHaveBeenCalledExactlyOnceWith(kaId);
