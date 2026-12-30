@@ -52,7 +52,7 @@ function memberCheck(hasPrivate: boolean, shared: boolean): MemberCheck | undefi
 }
 
 type Route = {
-  data: string[]; meta: string[]; marker: string; namespaceGuard: string; namespaceEstablished: boolean;
+  data: string[]; replicas: string[]; meta: string[]; marker: string; namespaceGuard: string; namespaceEstablished: boolean;
 };
 
 type Members = { status: 'check-members'; requirement: MemberCheck };
@@ -79,10 +79,13 @@ export function legacyLayerGraphs({ contextGraphId, ual, subGraphName }: {
 
 function legacyPublishedGraphs({ contextGraphId: id, onChainCgId, subGraphName, ual }: {
   contextGraphId: string; onChainCgId: string; subGraphName?: string; ual: string;
-}): string[] {
+}): Pick<Route, 'data' | 'replicas'> {
   const replicas = subGraphName ? [contextGraphSubGraphUri(id, subGraphName)]
     : [contextGraphDataUri(id), ...(onChainCgId ? [contextGraphDataUri(id, onChainCgId)] : [])];
-  return [...replicas, ...legacyLayerGraphs({ contextGraphId: id, ual, subGraphName }, MemoryLayer.VerifiableMemory)];
+  // A per-asset VM can still hold payload when its finalization metadata is
+  // gone. Only context replicas can make a verified old share redundant.
+  const vm = legacyLayerGraphs({ contextGraphId: id, ual, subGraphName }, MemoryLayer.VerifiableMemory);
+  return { replicas, data: [...replicas, ...vm] };
 }
 
 // A copy in a context-wide graph can belong to another asset naming
@@ -110,9 +113,9 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Discovery>
   const { contextGraphId: id, onChainCgId: onChain, subGraphName: hint } = asset;
   const ual = assertSafeIri(asset.ual);
   const meta = [contextGraphMetaUri(id), ...(onChain ? [contextGraphMetaUri(id, onChain)] : [])];
-  const data = legacyPublishedGraphs(asset);
+  const publishedGraphs = legacyPublishedGraphs(asset);
   const graphs = (iris: string[]) => iris.map(iri => `<${assertSafeIri(iri)}>`).join(' ');
-  const payload = `VALUES ?d { ${graphs(data)} } GRAPH ?d { ${rootPayload} }`;
+  const payload = `VALUES ?d { ${graphs(publishedGraphs.data)} } GRAPH ?d { ${rootPayload} }`;
   const discovery = await store.query(`SELECT DISTINCT ?fact ?name WHERE {
     {
       VALUES ?g { ${graphs(meta)} }
@@ -159,7 +162,7 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Discovery>
   }
   const snapshot = memberCheck(facts.has('private'), facts.has('shared'));
   if (!snapshot && inferred === undefined && !facts.has('detail')) {
-    return published(facts.has('held') && !facts.has('missing') ? 'present' : 'missing', data, true);
+    return published(facts.has('held') && !facts.has('missing') ? 'present' : 'missing', publishedGraphs.replicas, true);
   }
   const marker = union(meta, `<${ual}> <${DKG}status> "confirmed"`);
   const labels = union(meta, `<${ual}> <${DKG}subGraphName> ?name`);
@@ -168,11 +171,11 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Discovery>
     : `FILTER EXISTS { ${labels} }
        FILTER NOT EXISTS { { ${labels} } FILTER(STR(?name) != ${sparqlString(inferred)}) }`;
   const route = { marker, meta, namespaceGuard, namespaceEstablished: hint !== undefined || inferred === undefined,
-    data: inferred === undefined ? data : legacyPublishedGraphs({ ...asset, subGraphName: inferred }) };
+    ...(inferred === undefined ? publishedGraphs : legacyPublishedGraphs({ ...asset, subGraphName: inferred })) };
   return snapshot ? { status: 'check-members', route, requirement: snapshot } : { status: 'check-public', route };
 }
 
-function presencePatterns({ meta, data, marker, namespaceGuard, namespaceEstablished }: Route, ual: string) {
+function presencePatterns({ meta, data, replicas, marker, namespaceGuard, namespaceEstablished }: Route, ual: string) {
   // Both the collapsed UAL and the token + partOf layout are in use.
   // Blazegraph expands property paths to UNION. Nesting that UNION in
   // another graph alternative can fail during planning. Bind the two
@@ -208,7 +211,7 @@ function presencePatterns({ meta, data, marker, namespaceGuard, namespaceEstabli
     union(meta, directCommitment(ual)),
     union(meta, `${entity} ?member <${DKG}partOf> <${ual}> ; <${DKG}privateMerkleRoot> ?hash ; ?entityPredicate ?paired`),
   ].join(' UNION ');
-  return { meta, data, namespaceEstablished, ual, marker, namespaceGuard, links, payload, replica, memberLinks, commitments, orphaned };
+  return { meta, replicas, namespaceEstablished, ual, marker, namespaceGuard, links, payload, replica, memberLinks, commitments, orphaned };
 }
 
 /** A marker alone cannot settle an older asset. Check all linked subjects
@@ -232,7 +235,7 @@ export async function legacyPublishedPresence(store: TripleStore, asset: Asset):
 async function checkPublicMembers(
   store: TripleStore, patterns: ReturnType<typeof presencePatterns>,
 ): Promise<Presence | Members> {
-  const { data, meta, namespaceEstablished, ual } = patterns;
+  const { replicas, meta, namespaceEstablished, ual } = patterns;
   const { marker, namespaceGuard, links, payload, commitments, orphaned } = patterns;
   const result = await store.query(`SELECT ?marked ?complete ?hasPrivate ?shared WHERE {
     { ${marker} }
@@ -253,7 +256,7 @@ async function checkPublicMembers(
   }
   const row = result.bindings[0];
   const requirement = memberCheck(row.hasPrivate !== undefined, row.shared !== undefined);
-  return requirement ? { status: 'check-members', requirement } : published(row.complete === undefined ? 'missing' : 'present', data, namespaceEstablished);
+  return requirement ? { status: 'check-members', requirement } : published(row.complete === undefined ? 'missing' : 'present', replicas, namespaceEstablished);
 }
 
 async function checkMembers(
@@ -263,7 +266,7 @@ async function checkMembers(
   const snapshot = await readPrivateSnapshot(store, patterns, requirement);
   const status = snapshot.kind === 'complete' ? verifyPrivateMembers(snapshot, requirement, expected) : snapshot.kind;
   if (status === 'unknown') return { status, reason: 'inconclusive member snapshot or anchor' };
-  return published(status, patterns.data, patterns.namespaceEstablished);
+  return published(status, patterns.replicas, patterns.namespaceEstablished);
 }
 
 type PrivateSnapshot = {

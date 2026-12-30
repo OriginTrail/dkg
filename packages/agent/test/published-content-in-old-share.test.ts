@@ -288,6 +288,20 @@ describe('a published asset held only as an old share', () => {
     await expect(store.countQuads(PUBLISHED)).resolves.toBe(ROWS.length);
   });
 
+  it('repairs absent VM metadata even if every share row survives in the per-asset graph', async () => {
+    await listInOlderLayout();
+    await insert(contextGraphDataUri(CG), [EXTRA, ...ROWS.slice(1)]);
+    await insert(PUBLISHED, ROWS);
+    const target = handler();
+    await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
+    await seedOldShare(ROWS);
+    await expect(classify(target)).resolves.toEqual({ kind: 'present' });
+    await expect(reconcile(target)).resolves.toBe('promoted');
+    await store.dropGraph(CHECKSUM_SHARE);
+    await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'graph-scoped' });
+    await expect(reconcile(target)).resolves.toBe('already-confirmed');
+  });
+
   it('verifies a matching old share when the VM still has the rows but the last entity link is gone', async () => {
     await store.insert([{ subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph: contextGraphMetaUri(CG) }]);
     await insert(PUBLISHED, ROWS);
@@ -297,6 +311,8 @@ describe('a published asset held only as an old share', () => {
     await expect(reconcile(target)).resolves.toBe('promoted');
     expect(leafCount).toHaveBeenCalled();
     await expect(store.countQuads(PUBLISHED)).resolves.toBe(ROWS.length);
+    await store.dropGraph(CHECKSUM_SHARE);
+    await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'graph-scoped' });
     await expect(reconcile(target)).resolves.toBe('already-confirmed');
   });
 
