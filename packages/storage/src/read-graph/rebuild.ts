@@ -318,7 +318,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
       try {
         return await step();
       } catch (error) {
-        if (this.kind !== 'build' || !eligible(error) || !(await this.retries(error, attempt))) throw error;
+        if (this.kind !== 'build' || !(await this.retries(error, attempt, eligible(error)))) throw error;
       }
     }
   }
@@ -418,7 +418,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
       try {
         if (!(await this.batch(inService, timed(ran, () => this.send(drop)), false))) return false;
       } catch (error) {
-        if (!(await this.retryBatch(error, attempt))) throw error;
+        if (!(await this.retries(error, attempt))) throw error;
         [attempt, limit] = [attempt + 1, Math.max(least, Math.floor(limit / 2))];
         continue;
       }
@@ -463,7 +463,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
           return fitted;
         }));
       } catch (error) {
-        if (!(await this.retryBatch(error, attempt))) throw error;
+        if (!(await this.retries(error, attempt))) throw error;
         [attempt, next] = [attempt + 1, Math.max(1, Math.floor(tried / 2))];
         continue;
       }
@@ -578,11 +578,8 @@ class ReadGraphJob extends ReadGraphLifecycle {
    * Whether a batch that failed with `error` goes again ({@link mayGoAgain}), for at most `batchAttempts` sends in all: after
    * a wait, and after foreground work that waits on the store, since a batch in the store's queue holds the read graph's lock.
    */
-  private retryBatch(error: unknown, attempt: number): Promise<boolean> | false {
-    return mayGoAgain(error, this.serialUpdates) && this.retries(error, attempt);
-  }
-
-  private async retries(error: unknown, attempt: number): Promise<boolean> {
+  private async retries(error: unknown, attempt: number, eligible = mayGoAgain(error, this.serialUpdates)): Promise<boolean> {
+    if (!eligible) return false;
     const signal = this.context.signal;
     if (signal?.aborted || attempt >= this.batching.batchAttempts) return false;
     this.trace.passed(error);
@@ -657,7 +654,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
         } catch (error) {
           // Without the lock the row can move on while it counts: the job then ends as overtaken, however the count failed.
           if (this.restarted() || !inService()) return false;
-          if (counts !== undefined || !(await this.retryBatch(error, attempt))) throw error;
+          if (counts !== undefined || !(await this.retries(error, attempt))) throw error;
           [read, attempt] = [false, attempt + 1];
         }
       }
@@ -679,7 +676,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
         copied = await this.held(inService, advance);
       } catch (error) {
         this.trace.more({ send: [attempt, this.batching.batchAttempts] });
-        if (!(await this.retryBatch(error, attempt))) throw error;
+        if (!(await this.retries(error, attempt))) throw error;
         attempt += 1;
         continue;
       }
