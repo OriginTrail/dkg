@@ -240,7 +240,7 @@ describe('an expired share that a publish needs', () => {
     expect(asked.filter(source => source === 'agent.openPublishes.expiredShares')).toHaveLength(2);
     const left = await store.query(`SELECT DISTINCT ?op WHERE { GRAPH <${META}> { ?op <${DKG}publishedAt> ?ts } }`);
     expect(left.type === 'bindings' ? left.bindings.length : -1).toBe(inUse);
-  });
+  }, 120_000); // 260 shares through the production writers take about half a minute on Blazegraph.
 
   it('takes no longer for each share when thousands of publishes are queued', async () => {
     const store = await open();
