@@ -278,7 +278,7 @@ export class Rfc64ReceiverTaskLifecycleV1<
 
   #isNewerThanSettled(task: TTask): boolean {
     const settled = this.#settledVersionByScopeKey.get(task.scopeKey);
-    return settled !== undefined && task.catalogVersion > settled && isCoalescibleAmbientHeadV1(task);
+    return settled !== undefined && task.catalogVersion >= settled && isCoalescibleAmbientHeadV1(task);
   }
 
   /**
