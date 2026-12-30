@@ -4327,7 +4327,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         contextGraphId: localCgId,
         refusal,
         automatic: source !== 'manual',
-        defer: () => this.vmReconcileScheduling?.deferForLocalRpcRefusal(localCgId, {
+        defer: () => this.vmReconcileScheduling?.deferInterruptedPass(localCgId, {
           signal: lifecycleSignal,
           isCurrent: () => isCurrent() && stillReconciled(),
           canAdmit: () => this.vmRecoverySyncAdmissionAvailable(localCgId),
@@ -4554,7 +4554,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         error: err,
         automatic: source !== 'manual',
         stillReconciled,
-        defer: () => this.vmReconcileScheduling?.deferForOvertakenPass(localCgId, {
+        defer: () => this.vmReconcileScheduling?.deferInterruptedPass(localCgId, {
           signal: lifecycleSignal,
           isCurrent: stillReconciled,
           canAdmit: () => this.vmRecoverySyncAdmissionAvailable(localCgId),

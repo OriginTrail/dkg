@@ -540,7 +540,7 @@ describe('graphs deferred for an overtaken pass, in the scheduling runtime', () 
     const answers: Array<'parked' | 'again' | undefined> = [];
     const runtime: VmReconcileSchedulingRuntime<string> = new VmReconcileSchedulingRuntime<string>(
       async (key) => {
-        answers.push(runtime.deferForOvertakenPass(key, ready));
+        answers.push(runtime.deferInterruptedPass(key, ready));
         throw new VmReconcileQueueClosedError();
       },
       vi.fn(),
@@ -579,9 +579,7 @@ describe('graphs deferred for an overtaken pass, in the scheduling runtime', () 
     const runtime: VmReconcileSchedulingRuntime<string> = new VmReconcileSchedulingRuntime<string>(
       async (key) => {
         if (ending === 'succeeds') return key;
-        answers.push(ending === 'refused'
-          ? runtime.deferForLocalRpcRefusal(key, ready)
-          : runtime.deferForOvertakenPass(key, ready));
+        answers.push(runtime.deferInterruptedPass(key, ready));
         throw new VmReconcileQueueClosedError();
       },
       vi.fn(),

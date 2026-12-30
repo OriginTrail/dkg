@@ -141,7 +141,7 @@ export function askVmReconcileAgainAfterLocalRpcRefusal(input: {
   readonly refusal: unknown;
   /** A live or periodic pass. An operator's request gets its result as it is. */
   readonly automatic: boolean;
-  /** Park the graph: `VmReconcileSchedulingRuntime.deferForLocalRpcRefusal`. */
+  /** Park the graph: `VmReconcileSchedulingRuntime.deferInterruptedPass`. */
   readonly defer: () => 'parked' | 'again' | undefined;
   readonly log: (level: 'info' | 'debug', message: string) => void;
 }): boolean {

@@ -678,29 +678,15 @@ export class VmReconcileSchedulingRuntime<T> {
     return this.localAdmissionWait.defer(key, options);
   }
 
-  /**
-   * The graph's running pass met a chain read whose attempt the node's own
-   * RPC admission refused, so that attempt was never sent. The graph waits
-   * like one whose read-authority check got no answer, and is asked again
-   * from there, while it is inside its window (see
-   * `internal/vm-reconcile-local-rpc-refusal.ts`). Undefined when the window
-   * has run out or the wait did not take the graph: the periodic sweep then
-   * retries it, as after any pass that ended this way before.
-   */
-  deferForLocalRpcRefusal(
-    key: string,
-    options: LocalAdmissionWaitOptions,
-  ): 'parked' | 'again' | undefined {
-    return this.deferInterruptedPass(key, options);
-  }
-
-  private deferInterruptedPass(key: string, options: LocalAdmissionWaitOptions): 'parked' | 'again' | undefined {
+  /** A refused RPC and an overtaken target share one bounded retry window.
+   * When it expires, leave the graph for the next periodic sweep. */
+  deferInterruptedPass(key: string, options: LocalAdmissionWaitOptions): 'parked' | 'again' | undefined {
     if (!this.retryWindow.interrupted(key)) return undefined;
     return this.localAdmissionWait.defer(key, options);
   }
 
   /**
-   * The graph's running pass met such a read and is not asked again for it.
+   * The graph's running pass met a refused read and is not asked again for it.
    * Its window stays as it is all the same: only a pass that succeeds
    * without meeting one shows the node's RPC admission open again.
    */
@@ -708,21 +694,6 @@ export class VmReconcileSchedulingRuntime<T> {
     this.retryWindow.interrupted(key);
   }
 
-  /**
-   * The graph's running pass was overtaken: its target changed under it on a
-   * node that is not shutting down (see
-   * `internal/vm-reconcile-overtaken-pass.ts`). The graph waits like one whose
-   * read was refused and is asked again from there. One window bounds both:
-   * a graph whose passes keep ending either way is left to the periodic sweep
-   * once it has run out. Undefined when it has, or when the wait did not take
-   * the graph.
-   */
-  deferForOvertakenPass(
-    key: string,
-    options: LocalAdmissionWaitOptions,
-  ): 'parked' | 'again' | undefined {
-    return this.deferInterruptedPass(key, options);
-  }
   /** Fresh evidence for the graph, such as a new binding: no earlier failure holds it back. */
   releaseLiveHold(key: string): void {
     this.absentTargets.clear(key);
