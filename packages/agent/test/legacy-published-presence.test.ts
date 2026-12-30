@@ -123,6 +123,20 @@ describe('legacy published presence', () => {
     else await expectMissing(handler());
   });
 
+  it('permits a dangling duplicate only while a complete token pair survives', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const entry = { subject: UAL + '/1', predicate: DKG + 'partOf', object: UAL, graph };
+    const link = { ...entry, predicate: DKG + 'entity', object: ROWS[0]!.subject };
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      entry, link, { ...entry, graph: contextGraphMetaUri(CG, ON_CHAIN_CG.toString()) },
+    ]);
+    await insert(contextGraphDataUri(CG), ROWS);
+    await expectLegacyCopy(handler());
+    await store.delete([entry]); // The remaining link and partOf are in different graphs.
+    await expectMissing(handler());
+  });
+
   it.each(['token', 'both', 'collapsed'])('verifies a fully private member alongside a public member (%s)', async layout => {
     const graph = contextGraphMetaUri(CG, ON_CHAIN_CG.toString());
     const privateRoot = new Uint8Array(32).fill(17);

@@ -32,7 +32,15 @@ it('reads both published and private members in one native Blazegraph snapshot',
       await store.insert([...metadata, pub, child, {
         subject: ual, predicate: 'http://dkg.io/ontology/status', object: '"confirmed"', graph: contextGraphMetaUri(contextGraphId),
       }]);
-      const asset = { contextGraphId, onChainCgId: '42', ual, merkleRoot };
+      const local = { contextGraphId, onChainCgId: '42', ual };
+      const asset = { ...local, merkleRoot };
+      const anchors = metadata.filter(row => row.subject === ual && row.predicate === 'http://dkg.io/ontology/merkleRoot');
+      expect(anchors.length).toBeGreaterThan(0);
+      const duplicate = metadata.find(row => row.predicate === 'http://dkg.io/ontology/partOf')!;
+      await store.insert([{ ...duplicate, graph: contextGraphMetaUri(contextGraphId, '42') }]);
+      expect((await legacyPublishedPresence(store, local)).status).toBe('present');
+      await store.delete(anchors);
+      expect((await legacyPublishedPresence(store, local)).status).toBe('unknown');
       expect((await legacyPublishedPresence(store, asset)).status).toBe('present');
       const links = metadata.filter(row => row.object === 'urn:two');
       expect(links.length).toBeGreaterThan(0);
