@@ -42,19 +42,19 @@ export class SignerWriteBinding {
     if (!this.bound) throw new Error('Signer network has not been resolved');
     return this.bound;
   }
-  get dynamic() { return !this.bound; }
 
   private bind(state: SignerWriteState) {
     return { serializer: state.lanes.create(this.options), sent: state.sent, spends: state.spends };
   }
 
-  async ensureBound(): Promise<void> {
+  /** No await point on an already-bound lane: callers enqueue synchronously. */
+  ensureBound(): Promise<void> | undefined {
     if (!this.discover || !this.registry) return;
     const registry = this.registry;
     this.pending ??= this.discover().then(id => {
       this.bound = this.bind(registry.forChain(id));
       this.discover = undefined;
     }).finally(() => { this.pending = undefined; });
-    await this.pending;
+    return this.pending;
   }
 }

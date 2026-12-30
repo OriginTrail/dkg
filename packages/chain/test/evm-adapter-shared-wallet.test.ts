@@ -179,6 +179,57 @@ describe('separate adapters writing from the same account', () => {
     expect(entered).toHaveBeenCalledOnce();
   });
 
+  it('binds an explicit extension wallet before checking its unmined allowance', async () => {
+    const wallet = new ethers.Wallet(HARDHAT_KEYS.DEPLOYER);
+    const registry = new SignerWriteRegistry();
+    const config = { ...makeAdapterConfig('http://127.0.0.1:59998', wallet.address, wallet.privateKey), signerWrites: registry };
+    const node = new TestAdapter(config);
+    const queue = new TestAdapter({ ...config, staticNetwork: false, chainId: 'evm:0' });
+    const discover = vi.spyOn(queue, 'getEvmChainId').mockResolvedValue(31337n);
+    const lifecycle = ethers.getAddress('0x00000000000000000000000000000000000000a1');
+    const gate = Promise.withResolvers<void>();
+    const requested = Promise.withResolvers<void>();
+    const events: string[] = [];
+    const token = { connect: () => token, allowance: async () => 10n };
+    Object.assign(queue, {
+      init: async () => {},
+      contracts: { token, knowledgeAssetStorage: {}, askStorage: {} },
+      readKnowledgeAssetUpdateContext: async () => ({ byteSize: 1024n, endEpoch: 5n }),
+      readContract: async () => 10n,
+      readContractWith: async (_token: unknown, _label: string, read: (contract: typeof token) => unknown) => read(token),
+      resolveContract: async () => ({ getAddress: async () => lifecycle }),
+      epochPaidIn: async () => 2,
+      sendContractTransaction: async (_contract: unknown, method: string) => {
+        requested.resolve();
+        await queue.run(wallet, async () => { events.push(method); });
+      },
+      marketplaceSend: async () => {
+        events.push('extend');
+        return { hash: ethers.ZeroHash, blockNumber: 7, index: 0, status: 1 };
+      },
+    });
+    const holding = node.run(wallet, async () => {
+      registry.forChain(31337n).spends.record(wallet.address, { to: lifecycle, nonce: 1 }, 1n);
+      await gate.promise;
+    });
+    const extension = queue.extendKnowledgeAssetLifetime(42n, 1, { from: wallet.address });
+    try {
+      // Ten units would suffice without the pending spend. An early
+      // completion or rejection must fail this test instead of hanging it.
+      await Promise.race([requested.promise, extension]);
+      expect(discover).toHaveBeenCalledOnce();
+      expect(events).toEqual([]);
+      gate.resolve();
+      await expect(extension).resolves.toMatchObject({ success: true, tokenAmount: 10n });
+      expect(events).toEqual(['approve', 'extend']);
+    } finally {
+      gate.resolve();
+      await Promise.allSettled([holding, extension]);
+      node.destroy();
+      queue.destroy();
+    }
+  });
+
   it('mines both sends when the queue and node start together', async () => {
     const { owner, rpcUrl } = await startHardhatNode();
     const provider = new ethers.JsonRpcProvider(rpcUrl, undefined, { cacheTimeout: -1 });

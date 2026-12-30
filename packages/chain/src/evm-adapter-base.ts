@@ -2203,7 +2203,8 @@ export class EVMChainAdapterBase {
      */
     writeLabel: string,
   ): Promise<T> {
-    if (this.signerWrites.dynamic) await this.signerWrites.ensureBound();
+    const binding = this.signerWrites.ensureBound();
+    if (binding) await binding;
     return this.signerTxSerializer.run(signer.address, (markProgress) =>
       this.unminedSpends.inLane(signer.address, () => fn({
         markProgress,
@@ -2320,6 +2321,10 @@ export class EVMChainAdapterBase {
       { policy: 'pointRead' },
     )) as bigint;
     // What this wallet's own unmined transactions will take of it is spent (unmined-spends.ts).
+    // An explicit extension wallet bypasses candidate selection and can
+    // reach its allowance check before the adapter's first serialized send.
+    const binding = this.signerWrites.ensureBound();
+    if (binding) await binding;
     const unmined = this.unminedSpends.total(signer.address, kav10Address);
     const actionFor = (allowance: bigint) => computeApprovalAction(this.approvalPolicy, tokenAmount, allowance);
     const { needsApprove: tooLittle, targetAllowance } = actionFor(currentAllowance - unmined);
@@ -2645,9 +2650,6 @@ export class EVMChainAdapterBase {
     forceRefresh = false,
     strictPcaRead = false,
   ): Promise<PublisherCandidateFundingAssessment<T>[]> {
-    // Both selector paths inspect the lane after this scan. Attach before
-    // their very first decision, even if this adapter has never sent.
-    if (this.signerWrites.dynamic && candidates.length) await this.signerWrites.ensureBound();
     const fundingModes = candidates.map(fundingFor);
     const fundings = await Promise.all(
       candidates.map((candidate, index) => {
@@ -2690,6 +2692,8 @@ export class EVMChainAdapterBase {
   ): Promise<EvmSigner> {
     // Mode-aware read: native-only selections (RS) touch only the native slot
     // so their high-frequency probes can't poison the cached TRAC balance.
+    const binding = candidates.length && this.signerWrites.ensureBound();
+    if (binding) await binding;
     const assessments = await this._scanCandidateFunding(candidates, () => funding);
     // Idle preference is a SOFT, fail-open bias: among funded candidates,
     // prefer one whose per-wallet send lock is currently free so a
@@ -2726,6 +2730,8 @@ export class EVMChainAdapterBase {
         ...policy, idleAwareSelectionDisabled: this.idleAwareSelectionDisabled,
         laneState: (address) => this.signerTxSerializer.state(address),
       });
+    const binding = candidates.length && this.signerWrites.ensureBound();
+    if (binding) await binding;
     const initial = await this._scanCandidateFunding(candidates, fundingFor);
     const selected = choose(initial);
     if (selected !== undefined) return { kind: 'funded', candidate: selected };
