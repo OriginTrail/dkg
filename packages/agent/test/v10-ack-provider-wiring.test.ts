@@ -1093,17 +1093,26 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
     });
   });
 
-  it('retains a resolved daemon deadline even if the environment changes before creation', async () => {
-    const timing = resolveStorageAckTiming(undefined, 'storageAck', 55_000, '0');
-    vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '65000');
-    try {
-      const boot = await bootProviderAgent({ storageAckTiming: timing });
-      agent = boot.agent;
-      expect(boot.internals.config.storageAckTiming).toEqual(timing);
-    } finally {
-      vi.unstubAllEnvs();
-    }
-  });
+  it.each([[0, 20_000], [55_000, 60_000]])(
+    'uses the resolved daemon deadline %i after an environment change', async (deadline, timeoutMs) => {
+      const timing = resolveStorageAckTiming(undefined, 'storageAck', 55_000, String(deadline));
+      vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '65000');
+      try {
+        const boot = await bootProviderAgent({ storageAckTiming: timing });
+        agent = boot.agent;
+        expect(boot.internals.config.storageAckTiming).toEqual(timing);
+        const sendRequestOwned = vi.fn(async () => ({ delivered: true, response: new Uint8Array([9]) }));
+        boot.internals.messenger = { sendRequestOwned };
+        boot.internals.createV10ACKProvider('test-cg');
+        const deps = capturedAckCollectorDeps[0] as ACKCollectorDepsCapture;
+        const payload = new Uint8Array([1]);
+        await deps.sendP2P!('peer-a', '/dkg/test/storage-ack', payload);
+        expect(sendRequestOwned).toHaveBeenCalledWith('peer-a', '/dkg/test/storage-ack', payload, { timeoutMs });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
 
   it.each([undefined, { maxConcurrentCollections: 2 }])(
     'validates the legacy deadline with timing %j even when the environment overrides it', async storageAckTiming => {

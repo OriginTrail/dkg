@@ -1,3 +1,4 @@
+import { resolveStorageAckTiming } from '@origintrail-official/dkg-publisher';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
@@ -113,6 +114,7 @@ describe('StorageACK endpoint and local dispatch lifecycle', () => {
   afterEach(async () => {
     if (agent) await agent.stop().catch(() => undefined);
     agent = null;
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
 
@@ -192,6 +194,8 @@ describe('StorageACK endpoint and local dispatch lifecycle', () => {
       return originalRegister.call(this, protocol, handler, options);
     });
 
+    const storageAckTiming = resolveStorageAckTiming({ handlerDeadlineMs: 55_000 });
+    vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '65000');
     agent = await DKGAgent.create({
       name: 'ACKHandlerDeadlineWiringTest',
       listenHost: '127.0.0.1',
@@ -199,7 +203,7 @@ describe('StorageACK endpoint and local dispatch lifecycle', () => {
       chainAdapter: chain,
       nodeRole: 'core',
       ackSignerKey: ackSigner.privateKey,
-      storageAckTiming: { handlerDeadlineMs: 55_000, sendTimeoutMs: 60_000 },
+      storageAckTiming,
     });
     await agent.start();
 
