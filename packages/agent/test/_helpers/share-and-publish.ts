@@ -82,6 +82,7 @@ export function shareAndPublishFixture() {
       createV10UpdateACKProvider: () => undefined, createV10ACKProvider: () => undefined, node: { peerId: 'peer' }, getContextGraphOnChainId: async () => '5',
       invalidateListContextGraphsCache: () => {}, observeRfc64ConfirmedVmV1: async () => {}, retireLegacySwmAfterVerifiedVmTwin: async () => {},
       publishedNamedKaVmLifecycleWriter: (input: Parameters<typeof applyPublishedNamedKaVmLifecycle>[1]) => applyPublishedNamedKaVmLifecycle(store, input),
+      contextGraphBindingState: { isWithheld: () => false },
       // A first publish without the network: signed, sent and, once it is mined, the published copy and its record.
       publishFromSharedMemory: async (_graph: string, _selection: string, options: any) => {
         const { kaUal: ual, assertionVersion, reservedKaId, sharedMemoryScope, publicTripleCount, privateTripleCount, privateMerkleRoot } = options;
@@ -95,9 +96,13 @@ export function shareAndPublishFixture() {
             provenance: { batchId: reservedKaId, materializedVersion: { blockNumber: 1, txIndex: 0 } } } })]);
         await publisher.clearPublishedKnowledgeAssetSwm(contextGraphId, sharedMemoryScope, undefined, createOperationContext('publishFromSWM'), ual, assertionVersion,
           { publicQuads: content, privateMerkleRoot });
-        return { kaId: reservedKaId, ual, status: 'confirmed', kaManifest: [], onChainResult: { txHash, blockNumber: 7, batchId: reservedKaId, publisherAddress: wallet.address } };
+        return { kaId: reservedKaId, ual, merkleRoot: options.precomputedAttestation.expectedMerkleRoot, status: 'confirmed', kaManifest: [], onChainResult: { txHash, blockNumber: 7, batchId: reservedKaId, publisherAddress: wallet.address } };
       },
     });
+    // The queue takes the same first publish one level lower.
+    vi.spyOn(publisher, 'publish').mockImplementation((options: any) => agent.publishFromSharedMemory(contextGraphId, 'all', {
+      ...options, reservedKaId: options.precomputedAttestation.reservedKaId,
+      sharedMemoryScope: { kind: 'named-lifecycle', identity: { agentAddress: wallet.address, kaNumber: options.precomputedAttestation.reservedKaId & ((1n << 96n) - 1n) } } }));
     return agent as DKGAgent;
   }
   const history = (agent: DKGAgent) => agent.assertion.history(contextGraphId, name, { agentAddress: wallet.address });

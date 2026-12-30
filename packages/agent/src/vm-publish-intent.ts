@@ -20,9 +20,10 @@ type AssertionRecord = NonNullable<Awaited<ReturnType<DKGAgent['assertion']['his
 
 /**
  * A share names its version on the asset's record only once it has told the other nodes. Until then, and when the node
- * stopped in between, the record of an update still names the published version as the shared one, and the queued job
- * would be refused for that. So this names it, for a share that is complete here. Whoever changes the asset right now
- * has the lock: then, and when the record no longer is that of the share, nothing is written. Returns the record.
+ * stopped in between, the record of an asset that was shared or published before still names that earlier version as the
+ * shared one, and the queued job would be refused for that. So this names it, for a share that is complete here. Whoever
+ * changes the asset right now has the lock: then, and when the record no longer is that of the share, nothing is
+ * written. Returns the record.
  */
 async function nameSharedVersion(agent: DKGAgent, found: AssertionRecord, shareOperationId: string, root: string, subGraphName?: string): Promise<AssertionRecord> {
   const { contextGraphId, name, agentAddress } = found;
@@ -222,9 +223,10 @@ export class VmPublishIntentMethods extends DKGAgentBase {
       if (requiredVersion !== undefined && requiredVersion !== BigInt(seal.assertionVersion)) {
         throw versionGapError(seal.kaUal, seal.assertionVersion, requiredVersion);
       }
-      if (bareRoot(history.swmCurrentAssertion) !== merkleBare) {
-        history = await nameSharedVersion(this, history, shareOperationId, merkleBare, opts?.subGraphName);
-      }
+    }
+    // A first share has no earlier version on the record, and needs nothing.
+    if (history.swmCurrentAssertion && bareRoot(history.swmCurrentAssertion) !== merkleBare) {
+      history = await nameSharedVersion(this, history, shareOperationId, merkleBare, opts?.subGraphName);
     }
     const sealMerkleRoot = (merkleBare.startsWith('0x') ? merkleBare : `0x${merkleBare}`) as `0x${string}`;
     const queuedSeal: LiftRequestAuthorSeal = {
