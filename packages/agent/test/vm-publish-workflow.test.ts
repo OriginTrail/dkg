@@ -5,6 +5,7 @@ import { ConfirmedCatalogObligationErrorV1 } from '../src/confirmed-catalog-obli
 import { validateVmPublishDeployment } from '../src/vm-publish-workflow.js';
 import { QueuedVmPublishMethods } from '../src/vm-publish-queued.js';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { assertionSealFromQueuedKnowledgeAssetVmPublishRequest } from '../src/internal/knowledge-asset-vm-publish-request.js';
 import { ethers } from 'ethers';
 import { createOperationContext, GRAPH_KA_CONTENT_SCOPE_VERSION, buildUpdateAuthorAttestationTypedData, MemoryLayer, assertionLifecycleUri, buildAssertionSealQuads, buildAuthorAttestationTypedData, createGraphKnowledgeAssetScope,
   contextGraphAssertionUri, contextGraphLayerUri, contextGraphMetaUri, knowledgeAssetLayerGraphUri, type AssertionSeal } from '@origintrail-official/dkg-core';
@@ -214,7 +215,7 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
   async function transfer({
     current: previous = prior, chainOwner, kaNumber = '7', reservedKaId = kaId, hasLocalCopy = true,
   }: TransferInputs = {}) {
-    const { secret, sealed, request } = withPrivatePayload();
+    const { secret, request } = withPrivatePayload();
     const store = new OxigraphStore();
     onTestFinished(() => store.close());
     const signer = ethers.Wallet.createRandom();
@@ -228,6 +229,12 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
       ...request, agentAddress: address, kaNumber, vmCurrentAssertion: current,
       seal: { ...request.seal, reservedKaId: `${reservedKaId}`, authorAddress: address as `0x${string}` },
     };
+    const parsed = assertionSealFromQueuedKnowledgeAssetVmPublishRequest(transferred);
+    if (parsed.reservedKaId === undefined) throw new Error('Transfer requires a reserved KA id');
+    const { rootEntities: _legacyRoots, ...payload } = parsed;
+    const sealed = { ...payload, reservedKaId: parsed.reservedKaId, contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
+      kaUal: transferred.kaUal, assertionVersion: transferred.assertionVersion,
+      publicTripleCount: transferred.publicTripleCount, privateTripleCount: transferred.privateTripleCount };
     const marker = vi.fn(async () => {});
     const submit = vi.fn<DKGPublisher['updateKnowledgeAssetFromStagedSharedWorkingMemoryV1']>().mockResolvedValue({
       kaId, ual, merkleRoot: sealed.merkleRoot, kaManifest: [], status: 'confirmed',
@@ -265,7 +272,7 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
     const materialize = () => materializePrevious(store, chain.chainId);
     if (current && hasLocalCopy) await materialize();
     await store.insert([
-      ...buildAssertionSealQuads({ ...sealed, authorAddress: address, reservedKaId,
+      ...buildAssertionSealQuads({ ...sealed,
         assertionUri: contextGraphAssertionUri(contextGraphId, address, name), metaGraph }),
       { subject: assertionLifecycleUri(contextGraphId, address, name),
         predicate: KA_ID_PRED, object: `"${kaNumber}"`, graph: metaGraph },
