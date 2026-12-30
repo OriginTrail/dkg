@@ -428,6 +428,44 @@ describe('legacy published presence', () => {
     await expectMissing(handler());
   });
 
+  it('retains a statement used by both the target and a neighboring publication', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const data = contextGraphDataUri(CG);
+    const x = ROWS[0]!, y = { ...x, predicate: 'urn:description' };
+    chain.root = computeFlatKCRootV10([x, y], []);
+    const mark = (subject: string, root: Uint8Array) => [
+      { subject, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject, predicate: DKG + 'entity', object: x.subject, graph },
+      { subject, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(root)}"`, graph },
+    ];
+    await store.insert([
+      ...mark(UAL, chain.root), ...mark(UAL + '1', computeFlatKCRootV10([x], [])),
+      ...mark(UAL + '2', computeFlatKCRootV10([EXTRA], [])),
+    ]);
+    await insert(data, [x, y, EXTRA]);
+    await expectLegacyCopy(handler());
+    await store.delete([{ ...y, graph: data }]);
+    await expectMissing(handler());
+  });
+
+  it('requests recovery when a missing row is masked by a multi-statement neighbor', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const data = contextGraphDataUri(CG);
+    const x = ROWS[0]!, y = { ...x, predicate: 'urn:description' };
+    const other = UAL + '1';
+    const neighbor = [EXTRA, { ...EXTRA, predicate: 'urn:title' }];
+    chain.root = computeFlatKCRootV10([x, y], []);
+    const neighborRoot = computeFlatKCRootV10(neighbor, []);
+    await store.insert([UAL, other].flatMap(subject => [
+      { subject, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject, predicate: DKG + 'entity', object: x.subject, graph },
+      { subject, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(subject === UAL ? chain.root : neighborRoot)}"`, graph },
+    ]));
+    await insert(data, [x, y, ...neighbor]);
+    await store.delete([{ ...y, graph: data }]);
+    await expectMissing(handler());
+  });
+
   it('verifies a private-only token even when another asset uses its subject', async () => {
     const graph = contextGraphMetaUri(CG);
     const secret = new Uint8Array(32).fill(27);

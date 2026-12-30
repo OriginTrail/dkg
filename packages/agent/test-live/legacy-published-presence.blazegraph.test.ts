@@ -77,6 +77,21 @@ it('reads both published and private members in one native Blazegraph snapshot',
         third,
       ]);
       expect((await legacyPublishedPresence(store, direct)).status).toBe('present');
+      await store.delete([first]);
+      expect((await legacyPublishedPresence(store, direct)).status).toBe('missing');
+      await store.insert([first]);
+      expect((await legacyPublishedPresence(store, direct)).status).toBe('present');
+
+      // The token layout uses the guarded public snapshot for the same decision.
+      await store.delete([directLink(first.subject)]);
+      const token = direct.ual + '/1';
+      await store.insert([
+        { ...directLink(first.subject), subject: token },
+        { subject: token, predicate: 'http://dkg.io/ontology/partOf', object: direct.ual, graph: meta },
+      ]);
+      expect((await legacyPublishedPresence(store, direct)).status).toBe('present');
+      await store.delete([first]);
+      expect((await legacyPublishedPresence(store, direct)).status).toBe('missing');
     } finally {
       await store.close();
     }

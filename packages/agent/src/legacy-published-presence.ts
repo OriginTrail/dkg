@@ -122,10 +122,15 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Discovery>
         UNION { ${directCommitment(ual)} . BIND(${routeFact('private')} AS ?fact) }
         UNION {
           ${directLink(ual, '?root')} .
-          BIND(IF(EXISTS { ${otherAsset(meta, ual)} }, ${routeFact('shared')},
-            IF(EXISTS { ${payload} }, ${routeFact('held')}, ${routeFact('missing')})) AS ?fact)
+          BIND(IF(EXISTS { ${payload} }, ${routeFact('held')}, ${routeFact('missing')}) AS ?fact)
         }
       }
+    }
+    UNION {
+      VALUES ?sourceGraph { ${graphs(meta)} }
+      GRAPH ?sourceGraph { ${directLink(ual, '?root')} }
+      ${otherAsset(meta, ual)}
+      BIND(${routeFact('shared')} AS ?fact)
     }
     ${hint === undefined ? `UNION {
       { SELECT DISTINCT ?name WHERE {
@@ -393,15 +398,25 @@ function verifyPrivateMembers(snapshot: PrivateSnapshot, requirement: MemberChec
   // can be separated in a linear pass. Never search arbitrary row subsets or
   // accept the remainder without checking the requested publication's root.
   if (!commitments.length && combined.size > 1) {
-    const remaining: Quad[] = [];
+    const remaining: Quad[] = [], shared: Quad[] = [];
     for (const quad of combined.values()) {
       const owner = ethers.hexlify(computeFlatKCRootV10([quad], []));
       if (members.size === 1 && members.has(quad.subject) && owner === wanted) return 'present';
-      if (!neighbors.has(owner)) remaining.push(quad);
+      if (neighbors.has(owner)) shared.push(quad);
+      else remaining.push(quad);
     }
-    if (remaining.length < combined.size && verifies(remaining)) return 'present';
-    const held = new Set(remaining.map(quad => quad.subject));
-    if (remaining.length > members.size && [...members].every(subject => held.has(subject))) return 'unknown';
+    if (shared.length && verifies(remaining)) return 'present';
+    // A statement can be owned by both assets. For a small number of
+    // independently identified neighbors, exclude one neighbor at a time,
+    // keeping any other shared statements. Cap extra full-copy checks.
+    if (shared.length > 1 && shared.length <= 4) {
+      const all = [...combined.values()];
+      for (const neighbor of shared) {
+        if (verifies(all.filter(row => row !== neighbor))) return 'present';
+      }
+    }
+    // This snapshot is complete. If provenance is still ambiguous, try
+    // verified recovery instead of retrying the same read indefinitely.
   }
   return 'missing';
 }

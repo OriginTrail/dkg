@@ -191,6 +191,8 @@ describe('a published asset held only as an old share', () => {
       { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
       ...rows.map(row => ({ subject: UAL, predicate: DKG + 'rootEntity', object: row.subject, graph })),
     ]);
+    chain.leafCount = async () => rows.length;
+    chain.root = computeFlatKCRootV10(rows, []);
     // The only bound is on distinct outcomes after testing membership,
     // never on which subjects the store happens to return first.
     const read = vi.spyOn(store, 'query');
@@ -201,8 +203,6 @@ describe('a published asset held only as an old share', () => {
       await expect(reconcile(target)).resolves.toBe('already-confirmed');
     } else {
       await expect(classify(target)).resolves.toEqual({ kind: 'none' });
-      chain.leafCount = async () => rows.length;
-      chain.root = computeFlatKCRootV10(rows, []);
       await expect(reconcile(target)).resolves.toBe('no-swm');
       await seedOldShare(rows);
       await expect(reconcile(target)).resolves.toBe('promoted');
