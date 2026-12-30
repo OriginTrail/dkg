@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { signerWalletKey } from './signer-wallet-key.js';
 
 /**
  * TRAC that this node's own transactions will take from an allowance once they are mined.
@@ -63,8 +64,8 @@ export class UnminedSpends {
    */
   record(wallet: string, transaction: ethers.TransactionRequest, amount = 0n): void {
     if (amount === 0n || transaction.nonce == null) return;
-    const spends = this.byWallet.get(wallet.toLowerCase()) ?? new Map<number, Spend>();
-    this.byWallet.set(wallet.toLowerCase(), spends.set(transaction.nonce, {
+    const spends = this.byWallet.get(signerWalletKey(wallet)) ?? new Map<number, Spend>();
+    this.byWallet.set(signerWalletKey(wallet), spends.set(transaction.nonce, {
       spender: String(transaction.to).toLowerCase(), amount, sent: false,
     }));
   }
@@ -78,7 +79,7 @@ export class UnminedSpends {
       notSent = isSurelyNotSent(err);
       throw err;
     } finally {
-      const spends = this.byWallet.get(wallet.toLowerCase());
+      const spends = this.byWallet.get(signerWalletKey(wallet));
       for (const [nonce, spend] of spends ?? []) {
         if (notSent && !spend.sent) spends!.delete(nonce);
         else spend.sent = true;
@@ -89,7 +90,7 @@ export class UnminedSpends {
   /** What this wallet's transactions without a receipt may still take from `spender`'s allowance. */
   total(wallet: string, spender: string): bigint {
     let total = 0n;
-    for (const spend of this.byWallet.get(wallet.toLowerCase())?.values() ?? []) {
+    for (const spend of this.byWallet.get(signerWalletKey(wallet))?.values() ?? []) {
       if (spend.spender === spender.toLowerCase()) total += spend.amount;
     }
     return total;
@@ -111,7 +112,7 @@ export class UnminedSpends {
   }
 
   private mined(wallet: string, nonce: number): void {
-    const spends = this.byWallet.get(wallet.toLowerCase());
+    const spends = this.byWallet.get(signerWalletKey(wallet));
     for (const spent of spends?.keys() ?? []) {
       if (spent <= nonce) spends!.delete(spent);
     }

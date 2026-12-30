@@ -58,7 +58,7 @@ describe('separate adapters writing from the same account', () => {
     const observe = vi.fn(), next = vi.fn();
     const options = { observeAfterMs: 20, observeIntervalMs: 10, stallAfterMs: 50, onObserve: observe };
     const first = pool.create(options);
-    const second = pool.create({ ...options, stallAfterMs: 25, onObserve: next });
+    const second = pool.create({ ...options, observeAfterMs: 17, observeIntervalMs: 8, stallAfterMs: 25, onObserve: next });
     const gate = Promise.withResolvers<void>(), end = Promise.withResolvers<void>();
     const a = first.run('0xab', () => gate.promise, 'A');
     const b = second.run('0xab', () => end.promise, 'B');
@@ -67,7 +67,16 @@ describe('separate adapters writing from the same account', () => {
       expect(second.state('0xab')).toBe('busy');
       gate.resolve();
       await a;
-      await vi.advanceTimersByTimeAsync(30);
+      const prior = observe.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(16);
+      expect(next).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(next).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(7);
+      expect(next).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(next).toHaveBeenCalledTimes(2);
+      expect(observe).toHaveBeenCalledTimes(prior);
       expect(first.state('0xab')).toBe('stalled');
       expect(next).toHaveBeenLastCalledWith(expect.objectContaining({ holderLabel: 'B', state: 'stalled' }));
       expect(observe).toHaveBeenLastCalledWith(expect.objectContaining({ holderLabel: 'A' }));
@@ -75,6 +84,27 @@ describe('separate adapters writing from the same account', () => {
       gate.resolve();
       end.resolve();
       await Promise.all([a, b]);
+      vi.useRealTimers();
+    }
+  });
+
+  it('reports a long wait across short alternating holders', async () => {
+    vi.useFakeTimers();
+    const lanes = new SignerTxLanes();
+    const events = vi.fn();
+    const options = { observeAfterMs: 20, observeIntervalMs: 10, stallAfterMs: 50 };
+    const a = lanes.create({ ...options, onObserve: vi.fn() });
+    const b = lanes.create({ ...options, onObserve: events });
+    const calls = [a, b, a, b, a].map((lane, n) =>
+      lane.run('0xAB', () => new Promise<void>(resolve => setTimeout(resolve, n === 3 ? 14 : 7)), String(n)));
+    try {
+      await vi.advanceTimersByTimeAsync(30);
+      expect(events).toHaveBeenCalledWith(expect.objectContaining({
+        holderLabel: '3', oldestWaiterMs: 30, state: 'busy',
+      }));
+    } finally {
+      await vi.runAllTimersAsync();
+      await Promise.all(calls);
       vi.useRealTimers();
     }
   });

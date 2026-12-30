@@ -5,10 +5,27 @@
  * What stands in for the chain and the endpoints: helpers/simulated-wallet-chain.ts.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { UnminedSpends } from '../src/unmined-spends.js';
 import { ethers } from 'ethers';
 import { COST, fakeClock, settled, simulatedWalletChain as setup } from './helpers/simulated-wallet-chain.js';
 
 const BLOCK_MS = 5_000;
+
+it('uses the same wallet across preparation, unsent cleanup and settlement', async () => {
+  const spends = new UnminedSpends();
+  const tx = { nonce: 7, to: '0xcd' };
+  const refused = { mayHaveBeenAccepted: false };
+  await expect(spends.inLane('0xaB', async () => {
+    spends.record('0xAb', tx, 12n);
+    expect(spends.total('0xAB', '0xCD')).toBe(12n);
+    throw refused;
+  })).rejects.toBe(refused);
+  expect(spends.total('0xab', '0xcd')).toBe(0n);
+  spends.record('0xab', tx, 13n);
+  expect(spends.total('0xAb', '0xcd')).toBe(13n);
+  await spends.settledBy('0xaB', 7, Promise.resolve({ status: 1 }));
+  expect(spends.total('0xab', '0xcd')).toBe(0n);
+});
 
 describe('a wallet whose last write is not mined yet', () => {
   beforeEach(() => { fakeClock(); });
