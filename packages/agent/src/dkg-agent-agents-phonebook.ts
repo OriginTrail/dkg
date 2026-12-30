@@ -208,7 +208,7 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
     }
     const wallet = ownerDid.slice(AGENT_DID_PREFIX.length);
     const local = () => localAgentKeyOf(this.localAgents, wallet) !== undefined;
-    for (let refreshed = false; ; refreshed = true) {
+    const lookup = async (refreshed: boolean): Promise<readonly string[]> => {
       signal?.throwIfAborted();
       if (local()) return [];
       const found = await this.discovery.findCurrentAgentPeerIds(wallet, {
@@ -222,7 +222,9 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
         || (!peers.isConnected(peerId) && peers.failedRecently(peerId)));
       if (!noneLeft) return peerIds;
       await this.ensureAgentsInOnDemandPhonebook([wallet], signal, need);
-    }
+      return lookup(true);
+    };
+    return lookup(false);
   }
 
   /** The memory of graph owners' peers, the same one shares use. */

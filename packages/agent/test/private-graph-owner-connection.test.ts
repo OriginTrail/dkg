@@ -196,6 +196,9 @@ describe('connecting to the owner of a private graph', () => {
     expect(legacy).not.toHaveBeenCalled();
     expect(current).toHaveBeenCalledTimes(2);
     expect(refresh).toHaveBeenCalledOnce();
+    const [first, second] = current.mock.invocationCallOrder;
+    expect(refresh.mock.invocationCallOrder[0]).toBeGreaterThan(first!);
+    expect(refresh.mock.invocationCallOrder[0]).toBeLessThan(second!);
     internals.localAgents.set(OWNER_WALLET.address, { agentAddress: OWNER_WALLET.address });
     expect(await internals.lookUpGraphOwnerPeers(GRAPH, peers)).toEqual([]);
     expect(current).toHaveBeenCalledTimes(2);
