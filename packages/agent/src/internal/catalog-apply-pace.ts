@@ -32,7 +32,7 @@ export const RFC64_CATALOG_APPLY_REST_FACTOR_V1 = 3;
  * live share has the asset only once the list is applied: the rest has to
  * leave time for that.
  */
-export const RFC64_CATALOG_APPLY_MAX_REST_MS_V1 = 15_000;
+export const RFC64_CATALOG_APPLY_MAX_REST_MS_V1 = 30_000;
 
 export interface Rfc64CatalogApplyPaceOptionsV1 {
   readonly restFactor?: number;
