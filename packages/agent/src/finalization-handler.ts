@@ -2372,30 +2372,23 @@ export class FinalizationHandler {
     }
   }
 
-  /** Advance only the O(1) ordering stamp after exact VM and metadata verification. */
+  /**
+   * Advance only the O(1) ordering stamp after exact VM and metadata verification. It never goes back, so when it is
+   * there already nobody has to wait for the lock, which the catalog holds for as long as it signs and places the asset.
+   */
   private async advanceExactGraphScopedVersion(input: {
     contextGraphId: string;
     scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
     materializedVersion: MaterializedVersion;
   }): Promise<void> {
     const metaGraph = contextGraphMetaUri(input.contextGraphId);
+    const isThere = async () => {
+      const current = await readMaterializedVersion(this.store, metaGraph, input.scope.ual);
+      return current !== null && compareMaterializedVersion(input.materializedVersion, current) <= 0;
+    };
+    if (await isThere()) return;
     await withMaterializationLock(metaGraph, input.scope.ual, async () => {
-      const current = await readMaterializedVersion(
-        this.store,
-        metaGraph,
-        input.scope.ual,
-      );
-      if (
-        !current
-        || compareMaterializedVersion(input.materializedVersion, current) > 0
-      ) {
-        await writeMaterializedVersion(
-          this.store,
-          metaGraph,
-          input.scope.ual,
-          input.materializedVersion,
-        );
-      }
+      if (!await isThere()) await writeMaterializedVersion(this.store, metaGraph, input.scope.ual, input.materializedVersion);
     });
   }
 
