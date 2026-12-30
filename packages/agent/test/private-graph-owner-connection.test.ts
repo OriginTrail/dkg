@@ -210,14 +210,36 @@ describe('connecting to the owner of a private graph', () => {
     const [first, second] = current.mock.invocationCallOrder;
     expect(refresh.mock.invocationCallOrder[0]).toBeGreaterThan(first!);
     expect(refresh.mock.invocationCallOrder[0]).toBeLessThan(second!);
+  });
+
+  it('does not search for a local wallet owner', async () => {
+    const { internals } = await createMember();
+    const current = vi.spyOn(internals.discovery, 'findCurrentAgentPeerIds');
+    const legacy = vi.spyOn(internals, 'resolveCuratorPeerIdsForCg');
     internals.localAgents.set(OWNER_WALLET.address, { agentAddress: OWNER_WALLET.address });
+    const peers = { isConnected: () => true, failedRecently: () => false };
     expect(await internals.lookUpGraphOwnerPeers(GRAPH, peers)).toEqual([]);
-    expect(current).toHaveBeenCalledTimes(2);
+    expect(current).not.toHaveBeenCalled();
     expect(legacy).not.toHaveBeenCalled();
-    legacy.mockResolvedValue({ peerIds: [MEMBER_PEER, OWNER_PEER], curatorIsLocal: false, legacyTripleResolved: true });
+  });
+
+  it('filters the local node from legacy lookup results and honors cancellation during the read', async () => {
+    const { internals } = await createMember();
+    const current = vi.spyOn(internals.discovery, 'findCurrentAgentPeerIds');
+    const legacy = vi.spyOn(internals, 'resolveCuratorPeerIdsForCg');
+    const peers = { isConnected: () => true, failedRecently: () => false };
+    const answer = { peerIds: [MEMBER_PEER, OWNER_PEER], curatorIsLocal: false, legacyTripleResolved: true };
+    legacy.mockResolvedValueOnce(answer);
     expect(await internals.lookUpGraphOwnerPeers('legacy', peers)).toEqual([OWNER_PEER]);
-    expect(legacy).toHaveBeenCalledOnce();
-    expect(current).toHaveBeenCalledTimes(2);
+    const controller = new AbortController();
+    const failure = new Error('legacy lookup cancelled');
+    legacy.mockImplementationOnce(async () => {
+      controller.abort(failure);
+      return answer;
+    });
+    await expect(internals.lookUpGraphOwnerPeers('legacy', peers, controller.signal)).rejects.toBe(failure);
+    expect(legacy).toHaveBeenCalledTimes(2);
+    expect(current).not.toHaveBeenCalled();
   });
 
   it('does not hold up a background pass, and the next one pulls from the owner', async () => {
