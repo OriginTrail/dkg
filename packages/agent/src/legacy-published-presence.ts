@@ -129,7 +129,7 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Discovery>
     UNION {
       VALUES ?sourceGraph { ${graphs(meta)} }
       GRAPH ?sourceGraph { ${directLink(ual, '?root')} }
-      ${otherAsset(meta, ual)}
+      FILTER EXISTS { ${otherAsset(meta, ual)} }
       BIND(${routeFact('shared')} AS ?fact)
     }
     ${hint === undefined ? `UNION {
