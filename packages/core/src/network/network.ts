@@ -52,8 +52,6 @@ export interface FindPeerOptions {
 }
 
 export interface PeerDialHistory {
-  /** Transport-specific routes which must prove connectivity before persistence. */
-  deferStorage?(address: Address): boolean;
   canRefresh(address: Address): boolean;
   excludeFromRefresh(address: Address): void;
   fresh(routes: readonly Address[]): Address[];
@@ -63,7 +61,10 @@ export class DialHistory implements PeerDialHistory {
   // This is the set unavailable to a second walk, including relay slots
   // which the original walk did not have the budget to try.
   private readonly excluded = new Set<Address>();
-  constructor(private readonly key: (address: Address) => string = address => address) {}
+  constructor(
+    private readonly key: (address: Address) => string = address => address,
+    private readonly prefer: (address: Address) => boolean = () => false,
+  ) {}
 
   excludeFromRefresh(address: Address): void { this.excluded.add(this.key(address)); }
   canRefresh(address: Address): boolean {
@@ -71,13 +72,13 @@ export class DialHistory implements PeerDialHistory {
     return !!key && !this.excluded.has(key);
   }
   fresh(routes: readonly Address[]): Address[] {
-    const seen = new Set<Address>();
-    return routes.filter(address => {
+    const chosen = new Map<string, Address>();
+    for (const address of routes) {
+      if (!this.canRefresh(address)) continue;
       const key = this.key(address);
-      if (seen.has(key) || !this.canRefresh(address)) return false;
-      seen.add(key);
-      return true;
-    });
+      if (!chosen.has(key) || this.prefer(address)) chosen.set(key, address);
+    }
+    return [...chosen.values()];
   }
 }
 
@@ -177,6 +178,8 @@ export interface Network {
    * Used by `PeerResolver` to push freshly-resolved multiaddrs into
    * the transport's cache before dialing.
    */
+  /** Transport-specific routes which must prove connectivity before persistence. */
+  deferStorage?(address: Address): boolean;
   addKnownAddresses(peerId: NodeIdentity, addrs: Address[]): Promise<void>;
 
   /**

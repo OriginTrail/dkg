@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createLibp2p } from 'libp2p';
 import { peerDiscoverySymbol, type PeerDiscoveryProvider } from '@libp2p/interface';
-import { withDeferredCircuits } from '../src/network/fresh-peer-lookup.js';
+import { isCircuitAddress, withDeferredCircuits } from '../src/network/fresh-peer-lookup.js';
 import { kadDHT } from '@libp2p/kad-dht';
 import { ping } from '@libp2p/ping';
 import { identify } from '@libp2p/identify';
@@ -30,13 +30,56 @@ function fakeAbortClock() {
 }
 
 function fixture() {
-  const net = makeNetwork();
+  const net = Object.assign(makeNetwork(), { deferStorage: isCircuitAddress });
   net.createDialHistory = id => new Libp2pDialHistory(id);
   const resolver = new PeerResolver({ network: net, registry: new StubNetworkStateRegistry(), agentDirectory: makeAgentDir() });
   return { net, resolver };
 }
 
 describe('stale address recovery', () => {
+  it.each([true, false])('prefers an explicitly bound fresh route in either order (first=%s)', async first => {
+    const bound = moved + '/p2p/' + peer;
+    const { net, resolver } = fixture();
+    net.__findPeerImpl = async (_, opts) => opts?.useCache === false
+      ? [old + '/p2p/' + peer, ...(first ? [bound, moved] : [moved, bound])] : [old];
+    const dial = vi.spyOn(net, 'connectPeer').mockRejectedValueOnce(new Error('moved')).mockResolvedValueOnce(undefined);
+    await resolver.connect(peer);
+    expect(dial.mock.calls.map(([, routes]) => routes)).toEqual([[old], [bound]]);
+  });
+
+  it('defers only the target until the last concurrent refresh releases it', async () => {
+    const node = await createLibp2p({
+      start: false, services: { identify: identify(), ping: ping(), dht: withDeferredCircuits(kadDHT({ clientMode: true })) },
+    });
+    try {
+      const id = peerIdFromString(peer);
+      const dht = node.services.dht;
+      const events = (dht as unknown as PeerDiscoveryProvider)[peerDiscoverySymbol];
+      const seen: string[] = [];
+      events.addEventListener('peer', event => seen.push(event.detail.id.toString()));
+      const announce = (target: typeof id) => events.dispatchEvent(new CustomEvent('peer', {
+        detail: { id: target, multiaddrs: [multiaddr(RELAY_ADDR + '/p2p-circuit/p2p/' + target)] },
+      }));
+      const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+      const pending = [...gates];
+      vi.spyOn(dht, 'findPeer').mockImplementation(async function* () {
+        await pending.shift()!.promise;
+        yield* [];
+      });
+      const calls = gates.map(() => dht.findFreshPeer(id, new AbortController().signal));
+      announce(id);
+      announce(node.peerId);
+      gates[0]!.resolve();
+      await calls[0];
+      announce(id);
+      expect(seen).toEqual([node.peerId.toString()]);
+      gates[1]!.resolve();
+      await calls[1];
+      announce(id);
+      expect(seen).toEqual([node.peerId.toString(), peer]);
+    } finally { await node.stop(); }
+  });
+
   it.each([true, false])('refreshes after exhausting a cached record (empty=%s)', async empty => {
     const { net, resolver } = fixture();
     const initial = empty ? [] : [old];
@@ -561,7 +604,7 @@ describe('stale address recovery', () => {
 
   it('bypasses a real Kademlia peer-store hit after the stale dial fails', async () => {
     const node = await createLibp2p({
-      start: false, services: { identify: identify(), ping: ping(), dht: kadDHT({ clientMode: true }) },
+      start: false, services: { identify: identify(), ping: ping(), dht: withDeferredCircuits(kadDHT({ clientMode: true })) },
     });
     try {
       const id = peerIdFromString(peer);

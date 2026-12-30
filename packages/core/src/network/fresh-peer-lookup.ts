@@ -5,31 +5,37 @@ import { peerDiscoverySymbol, type PeerDiscoveryProvider, type PeerId } from '@l
 // The DHT emits discovered peers before returning a query result. Install
 // this listener before libp2p subscribes and merges those events. Only the
 // queried target's circuit-bearing announcements need deferred persistence.
-const active = new WeakMap<KadDHT, Map<string, number>>();
+export interface RefreshableDHT extends KadDHT {
+  findFreshPeer(id: PeerId, signal: AbortSignal): Promise<string[]>;
+}
+
+export function isCircuitAddress(address: string): boolean {
+  return address.includes('/p2p-circuit');
+}
 
 export function withDeferredCircuits<T>(create: (components: T) => KadDHT) {
-  return (components: T): KadDHT => {
+  return (components: T): RefreshableDHT => {
     const dht = create(components);
     const targets = new Map<string, number>();
-    active.set(dht, targets);
     const discovery = (dht as KadDHT & PeerDiscoveryProvider)[peerDiscoverySymbol];
     discovery.addEventListener('peer', event => {
       const peer = event.detail;
-      if (targets.has(peer.id.toString()) && peer.multiaddrs.some(addr => addr.toString().includes('/p2p-circuit'))) {
+      if (targets.has(peer.id.toString()) && peer.multiaddrs.some(addr => isCircuitAddress(addr.toString()))) {
         event.stopImmediatePropagation();
       }
     });
-    return dht;
+    return Object.assign(dht, {
+      findFreshPeer: (id: PeerId, signal: AbortSignal) => findFreshPeer(dht, targets, id, signal),
+    });
   };
 }
 
-export async function findFreshPeer(dht: KadDHT, id: PeerId, signal: AbortSignal): Promise<string[]> {
+async function findFreshPeer(dht: KadDHT, targets: Map<string, number>, id: PeerId, signal: AbortSignal): Promise<string[]> {
   // The aggregate peer router always writes its winner to the peer store,
   // even with useCache=false. Read Kademlia directly so the resolver can
   // persist direct addresses now and circuits only after a successful dial.
-  const targets = active.get(dht);
   const key = id.toString();
-  targets?.set(key, (targets.get(key) ?? 0) + 1);
+  targets.set(key, (targets.get(key) ?? 0) + 1);
   try {
     for await (const event of dht.findPeer(id, { signal, useCache: false })) {
       if (event.name === 'FINAL_PEER' && event.peer.id.equals(id)) {
@@ -38,8 +44,8 @@ export async function findFreshPeer(dht: KadDHT, id: PeerId, signal: AbortSignal
     }
     return [];
   } finally {
-    const count = targets?.get(key) ?? 0;
-    if (count > 1) targets?.set(key, count - 1);
-    else targets?.delete(key);
+    const count = targets.get(key) ?? 0;
+    if (count > 1) targets.set(key, count - 1);
+    else targets.delete(key);
   }
 }

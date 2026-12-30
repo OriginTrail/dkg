@@ -12,12 +12,10 @@ import { resolveWithinAbort } from '../abort-boundary.js';
 // A connection includes both the initial dial and a possible route refresh.
 // The final peer-id suffix is optional on direct multiaddrs.
 export class Libp2pDialHistory extends DialHistory {
-  deferStorage(address: Address): boolean { return address.includes('/p2p-circuit'); }
-
   constructor(peerId: NodeIdentity) {
     const suffix = `/p2p/${peerId}`;
     super(address => address.includes('/p2p-circuit/') || !address.endsWith(suffix)
-      ? address : address.slice(0, -suffix.length));
+      ? address : address.slice(0, -suffix.length), address => address.endsWith(suffix));
   }
 }
 
@@ -346,6 +344,36 @@ export async function tryConnectLibp2pRecoveryStage(
   }
 }
 
+function dialPlan(
+  host: Libp2pConnectHost, canonicalPeerId: string, resolvedAddresses: readonly Address[], options: Libp2pPeerConnectOpts,
+) {
+  // The initial walk already considered configured relays and identity.
+  const refresh = options.phase === 'refresh';
+  const fallbackPolicy = refresh
+    ? 'none' : options.fallback ?? (options.skipIdentityFallback ? 'relays' : 'all');
+  const { candidates: planned, relayFallbackFrom } = planLibp2pPeerConnectionCandidates(
+    canonicalPeerId,
+    resolvedAddresses,
+    fallbackPolicy === 'none' ? [] : options.configuredRelayTargets,
+    options.allowResolvedPrivateDirect,
+    new Set(host.getConnections().map((connection) => connection.remotePeer.toString())),
+  );
+
+  // Only usable, distinct fresh routes participate in the time split.
+  // A short-lived hint is not a full attempt at the resolver's budget.
+  const candidates = refresh
+    ? planned.filter(candidate => options.dialContext.canRefresh(candidate.address)) : planned;
+  const cap = options.candidateTimeoutMs ?? DEFAULT_CANDIDATE_TIMEOUT_MS;
+  const candidateTimeoutMs = refresh && candidates.length
+    ? Math.min(cap, Math.max(MIN_REFRESH_CANDIDATE_MS, Math.floor(MAX_REFRESH_DIAL_MS / candidates.length)))
+    : cap;
+  // Reserve all configured circuits, even those skipped by the relay budget.
+  if (!refresh && options.dialContext) {
+    for (const candidate of planned) options.dialContext.excludeFromRefresh(candidate.address);
+  }
+  return { candidates, relayFallbackFrom, candidateTimeoutMs, fallbackPolicy };
+}
+
 /**
  * Canonical libp2p implementation of PeerConnectionNetwork.connectPeer(). Resolver output is
  * attempted in order, with private direct addresses normally left in the peer
@@ -370,29 +398,8 @@ export async function connectLibp2pPeer(
     return;
   }
 
-  // The initial walk already considered configured relays and identity.
-  const fallbackPolicy = options.phase === 'refresh'
-    ? 'none' : options.fallback ?? (options.skipIdentityFallback ? 'relays' : 'all');
-  const { candidates: planned, relayFallbackFrom } = planLibp2pPeerConnectionCandidates(
-    canonicalPeerId,
-    resolvedAddresses,
-    fallbackPolicy === 'none' ? [] : options.configuredRelayTargets,
-    options.allowResolvedPrivateDirect,
-    new Set(host.getConnections().map((connection) => connection.remotePeer.toString())),
-  );
-
-  // Only usable, distinct fresh routes participate in the time split.
-  // A short-lived hint is not a full attempt at the resolver's budget.
-  const candidates = options.phase === 'refresh'
-    ? planned.filter(candidate => options.dialContext.canRefresh(candidate.address)) : planned;
-  const cap = options.candidateTimeoutMs ?? DEFAULT_CANDIDATE_TIMEOUT_MS;
-  const candidateTimeoutMs = options.phase === 'refresh' && candidates.length
-    ? Math.min(cap, Math.max(MIN_REFRESH_CANDIDATE_MS, Math.floor(MAX_REFRESH_DIAL_MS / candidates.length)))
-    : cap;
-  // Reserve all configured circuits, even those skipped by the relay budget.
-  if (options.phase !== 'refresh' && options.dialContext) {
-    for (const candidate of planned) options.dialContext.excludeFromRefresh(candidate.address);
-  }
+  const { candidates, relayFallbackFrom, candidateTimeoutMs, fallbackPolicy } =
+    dialPlan(host, canonicalPeerId, resolvedAddresses, options);
   let relayFallbackBudgetMs = RELAY_FALLBACK_BUDGET_IN_CANDIDATE_TIMEOUTS * candidateTimeoutMs;
   let lastCandidateError: unknown;
   for (const [index, candidate] of candidates.entries()) {
