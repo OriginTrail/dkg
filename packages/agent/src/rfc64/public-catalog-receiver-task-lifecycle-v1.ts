@@ -275,7 +275,7 @@ export class Rfc64ReceiverTaskLifecycleV1<
 
   #isNewerThanSettled(task: TTask): boolean {
     const settled = this.#settledVersionByScopeKey.get(task.scopeKey);
-    return settled !== undefined && task.catalogVersion > settled && isCoalescibleAmbientHeadV1(task);
+    return settled !== undefined && task.catalogVersion >= settled && isCoalescibleAmbientHeadV1(task);
   }
 
   /** The rest of a graph is over: the follow-up head that has waited longest may run, and the others wait for their turn. */
