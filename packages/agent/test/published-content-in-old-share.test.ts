@@ -258,6 +258,25 @@ describe('a published asset held only as an old share', () => {
     },
   );
 
+  it.each(['agent.finalization.legacyRoute', 'agent.finalization.legacyPresence'])(
+    'keeps a matching share intact until %s succeeds', async source => {
+      await listInOlderLayout();
+      await seedOldShare(ROWS, LOWER_CASE_SHARE);
+      const query = store.query.bind(store);
+      const busy = vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+        if (options?.source === source) throw new Error('busy');
+        return query(sparql, options);
+      });
+      const target = handler();
+      await expect(reconcile(target)).resolves.toBe('unverified');
+      await expect(store.countQuads(LOWER_CASE_SHARE)).resolves.toBe(ROWS.length);
+      await expect(store.countQuads(PUBLISHED)).resolves.toBe(0);
+      busy.mockRestore();
+      await expect(reconcile(target)).resolves.toBe('promoted');
+      await expect(store.countQuads(PUBLISHED)).resolves.toBe(ROWS.length);
+    },
+  );
+
   it('gets its published copy although the older layout lists it, when the data is not there', async () => {
     await listInOlderLayout();
     await insert(contextGraphDataUri(CG, ON_CHAIN_CG.toString()), ROWS.slice(1));

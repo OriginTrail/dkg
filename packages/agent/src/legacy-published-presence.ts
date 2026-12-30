@@ -100,11 +100,6 @@ function otherAsset(meta: string[], ual: string): string {
 const entity = `VALUES ?entityPredicate { ${entityValues} }`;
 const directLink = (ual: string, variable: '?root' | '?parent') => `${entity} <${ual}> ?entityPredicate ${variable}`;
 const rootPayload = `?root ?p ?o ${publishedContentFilter('?p')}`;
-// Keep the same public member and payload predicates across both query
-// plans. Discovery binds a graph variable, guarded reads retain replica IDs.
-function publicMember(ual: string, inData: (pattern: string) => string) {
-  return { link: directLink(ual, '?root'), payload: inData(rootPayload) };
-}
 const directCommitment = (ual: string) => `<${ual}> <${DKG}privateMerkleRoot> ?priv`;
 
 // Most older public assets link their subjects straight from the UAL.
@@ -117,7 +112,7 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Route | Pr
   const meta = [contextGraphMetaUri(id), ...(onChain ? [contextGraphMetaUri(id, onChain)] : [])];
   const data = legacyPublishedGraphs(asset);
   const graphs = (iris: string[]) => iris.map(iri => `<${assertSafeIri(iri)}>`).join(' ');
-  const { link, payload } = publicMember(ual, pattern => `VALUES ?d { ${graphs(data)} } GRAPH ?d { ${pattern} }`);
+  const payload = `VALUES ?d { ${graphs(data)} } GRAPH ?d { ${rootPayload} }`;
   const discovery = await store.query(`SELECT DISTINCT ?fact ?name WHERE {
     VALUES ?g { ${graphs(meta)} }
     GRAPH ?g {
@@ -126,7 +121,7 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Route | Pr
       UNION { ?token <${DKG}partOf> <${ual}> . BIND(${routeFact('detail')} AS ?fact) }
       UNION { ${directCommitment(ual)} . BIND(${routeFact('private')} AS ?fact) }
       UNION {
-        ${link} .
+        ${directLink(ual, '?root')} .
         BIND(IF(EXISTS { ${otherAsset(meta, ual)} }, ${routeFact('shared')},
           IF(EXISTS { ${payload} }, ${routeFact('held')}, ${routeFact('missing')})) AS ?fact)
       }
@@ -171,16 +166,16 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Route | Pr
     data: inferred === undefined ? data : legacyPublishedGraphs({ ...asset, subGraphName: inferred }) };
 }
 
-function presencePatterns({ meta, data, marker, namespaceGuard }: Route, ual: string) {
+function presencePatterns({ meta, data, marker, namespaceGuard, namespaceEstablished }: Route, ual: string) {
   // Both the collapsed UAL and the token + partOf layout are in use.
   // Blazegraph expands property paths to UNION. Nesting that UNION in
   // another graph alternative can fail during planning. Bind the two
   // accepted predicates explicitly and keep the alternatives flat.
   const replica = (pattern: string) => data.map(graph =>
     `{ GRAPH <${assertSafeIri(graph)}> { ${pattern} } BIND(<${assertSafeIri(graph)}> AS ?copy) }`).join(' UNION ');
-  const { link, payload } = publicMember(ual, replica);
+  const payload = replica(rootPayload);
   const memberLinks = (variable: '?root' | '?parent') => [
-    union(meta, variable === '?root' ? link : directLink(ual, variable)),
+    union(meta, directLink(ual, variable)),
     union(meta, `${entity} ?token <${DKG}partOf> <${ual}> ; ?entityPredicate ${variable}`),
   ].join(' UNION ');
   const links = memberLinks('?root');
@@ -199,7 +194,7 @@ function presencePatterns({ meta, data, marker, namespaceGuard }: Route, ual: st
     union(meta, directCommitment(ual)),
     union(meta, `${entity} ?member <${DKG}partOf> <${ual}> ; <${DKG}privateMerkleRoot> ?priv ; ?entityPredicate ?paired`),
   ].join(' UNION ');
-  return { meta, ual, marker, namespaceGuard, links, payload, replica, memberLinks, commitments, orphaned };
+  return { meta, data, namespaceEstablished, ual, marker, namespaceGuard, links, payload, replica, memberLinks, commitments, orphaned };
 }
 
 /** A marker alone cannot settle an older asset. Check all linked subjects
@@ -211,20 +206,19 @@ export async function legacyPublishedPresence(store: TripleStore, asset: Asset):
     if (route.status !== 'marked') return route;
     step = 'published subjects';
     const patterns = presencePatterns(route, asset.ual);
-    const decision = route.snapshot ?? await checkPublicMembers(store, patterns, route);
+    const decision = route.snapshot ?? await checkPublicMembers(store, patterns);
     if (typeof decision !== 'string') return decision;
     step = 'member snapshot';
-    return await checkMembers(store, patterns, route, decision, asset.merkleRoot);
+    return await checkMembers(store, patterns, decision, asset.merkleRoot);
   } catch (error) {
     return { status: 'unknown', reason: `${step}: ${error instanceof Error ? error.message : String(error)}` };
   }
 }
 
 async function checkPublicMembers(
-  store: TripleStore, patterns: ReturnType<typeof presencePatterns>, route: Route,
+  store: TripleStore, patterns: ReturnType<typeof presencePatterns>,
 ): Promise<Presence | MemberCheck> {
-  const { data, meta, namespaceEstablished } = route;
-  const { ual } = patterns;
+  const { data, meta, namespaceEstablished, ual } = patterns;
   const { marker, namespaceGuard, links, payload, commitments, orphaned } = patterns;
   const result = await store.query(`SELECT ?marked ?complete ?hasPrivate ?shared WHERE {
     { ${marker} }
@@ -249,13 +243,13 @@ async function checkPublicMembers(
 }
 
 async function checkMembers(
-  store: TripleStore, patterns: ReturnType<typeof presencePatterns>, route: Route,
+  store: TripleStore, patterns: ReturnType<typeof presencePatterns>,
   requirement: MemberCheck, expected?: Uint8Array,
 ): Promise<Presence> {
   const snapshot = await readPrivateSnapshot(store, patterns);
   const status = snapshot.kind === 'complete' ? verifyPrivateMembers(snapshot, requirement, expected) : snapshot.kind;
   if (status === 'unknown') return { status, reason: 'inconclusive member snapshot or anchor' };
-  return published(status, route.data, route.namespaceEstablished);
+  return published(status, patterns.data, patterns.namespaceEstablished);
 }
 
 type PrivateSnapshot = {
