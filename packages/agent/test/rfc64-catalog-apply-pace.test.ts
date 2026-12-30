@@ -16,6 +16,11 @@ import {
 import {
   Rfc64AnnouncedCurrentHeadLaneV1,
 } from '../src/rfc64/announced-current-head-retry-v1.js';
+import {
+  Rfc64ReceiverTaskLifecycleV1,
+  rfc64ReceiverSchedulingPolicyV1,
+  type Rfc64ReceiverLifecycleTaskV1,
+} from '../src/rfc64/public-catalog-receiver-task-lifecycle-v1.js';
 import { Rfc64PublicCatalogServiceV1 } from '../src/rfc64/public-catalog-service-v1.js';
 import {
   RFC64_PUBLIC_CATALOG_HEAD_ANNOUNCEMENT_PROTOCOL_V1,
@@ -615,6 +620,50 @@ describe('lists of one graph that are quick to apply run side by side', () => {
     pace.hold(CG, BEN, Date.now());
     await pass(200_000);
     expect(woken).toEqual([50, 110]);
+  });
+
+  it('looks for the head that has waited longest once per pass, however many wait', async () => {
+    const pace = newPace();
+    const tasks = new Rfc64ReceiverTaskLifecycleV1<Rfc64ReceiverLifecycleTaskV1>(() => {}, pace);
+    let looks = 0;
+    const queue = (author: string, version: bigint) => {
+      let heldAt: number | undefined;
+      const task: Rfc64ReceiverLifecycleTaskV1 = {
+        key: `${author}@${version}`,
+        scopeKey: author,
+        contextGraphId: CG,
+        authorAddress: author,
+        catalogVersion: version,
+        schedulingPolicy: rfc64ReceiverSchedulingPolicyV1('ambient'),
+        cancellation: new AbortController(),
+        providers: new Map([['node', {}]]),
+        get heldAt() { looks += 1; return heldAt; },
+        set heldAt(at) { heldAt = at; },
+      };
+      tasks.schedule(task);
+      return task;
+    };
+    const waiting = Array.from({ length: 300 }, (_, index) => authorAt(1_000 + index));
+    for (const author of [ANA, BEN, ...waiting]) {
+      const first = queue(author, 1n);
+      tasks.finalize(first, { outcome: 'applied', providerAttempts: 1 } as never, () => {});
+    }
+    await listOf(pace)(ANA, 5_000);
+    await listOf(pace)(BEN, 300);
+    const running = queue(BEN, 2n);
+    expect(tasks.takeNextRunnable()).toBe(running);
+    tasks.begin(running);
+    // Ana's list doesn't fit beside ben's. The others would, but she has waited longer.
+    queue(ANA, 2n);
+    expect(tasks.takeNextRunnable()).toBeUndefined();
+    await pass(1_000);
+    for (const author of waiting) queue(author, 2n);
+
+    looks = 0;
+    expect(tasks.takeNextRunnable()).toBeUndefined();
+    expect(looks).toBeGreaterThanOrEqual(waiting.length);
+    expect(looks).toBeLessThan(10 * waiting.length);
+    pace.close();
   });
 
   it('counts neither the wait for leases of other graphs nor a lease that was not granted', async () => {
