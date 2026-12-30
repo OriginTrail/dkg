@@ -27,7 +27,16 @@ export type OldShareCheck = { kind: 'verify' } | { kind: 'compare'; publishedGra
 type Status = 'present' | 'missing' | 'unknown';
 type Presence =
   | { status: 'unknown'; reason: string }
-  | { status: 'unmarked' | 'missing' | 'present'; share: OldShareCheck | { kind: 'skip' } };
+  | { status: 'unmarked'; share: { kind: 'verify' } }
+  | { status: 'missing'; share: { kind: 'verify' } | { kind: 'skip' } }
+  | { status: 'present'; share: Extract<OldShareCheck, { kind: 'compare' }> | { kind: 'skip' } };
+
+function published(status: 'present' | 'missing', graphs: readonly string[], allowShare: boolean): Presence {
+  if (!allowShare) return { status, share: { kind: 'skip' } };
+  return status === 'present'
+    ? { status, share: { kind: 'compare', publishedGraphs: graphs } }
+    : { status, share: { kind: 'verify' } };
+}
 
 type Route = {
   status: 'marked'; data: string[]; meta: string[]; marker: string; namespaceGuard: string; allowShare: boolean;
@@ -103,9 +112,7 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Route | Pr
     return { status: 'unknown', reason: 'invalid legacy namespace' };
   }
   if (inferred === undefined && !facts.has('detail')) {
-    return facts.has('held') && !facts.has('missing')
-      ? { status: 'present', share: { kind: 'compare', publishedGraphs: data } }
-      : { status: 'missing', share: { kind: 'verify' } };
+    return published(facts.has('held') && !facts.has('missing') ? 'present' : 'missing', data, true);
   }
   const marker = union(meta, `<${ual}> <${DKG}status> "confirmed"`);
   const labels = union(meta, `<${ual}> <${DKG}subGraphName> ?name`);
@@ -117,6 +124,35 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Route | Pr
     data: inferred === undefined ? data : legacyPublishedGraphs({ ...asset, subGraphName: inferred }) };
 }
 
+function presencePatterns({ meta, data, marker, namespaceGuard }: Route, ual: string) {
+  // Both the collapsed UAL and the token + partOf layout are in use.
+  // Blazegraph expands property paths to UNION. Nesting that UNION in
+  // another graph alternative can fail during planning. Bind the two
+  // accepted predicates explicitly and keep the alternatives flat.
+  const entity = `VALUES ?entityPredicate { <${DKG_ROOT_ENTITY_LEGACY}> <${DKG_ENTITY}> }`;
+  const memberLinks = (variable: '?root' | '?parent') => [
+    union(meta, `${entity} <${ual}> ?entityPredicate ${variable}`),
+    union(meta, `${entity} ?token <${DKG}partOf> <${ual}> ; ?entityPredicate ${variable}`),
+  ].join(' UNION ');
+  const links = memberLinks('?root');
+  // A surviving token must still name its entity in the same graph as
+  // partOf. Losing its link would otherwise shrink the set we check.
+  const orphaned = union(meta, `?entry <${DKG}partOf> <${ual}> .
+    FILTER NOT EXISTS { ?entry <${DKG_ENTITY}> ?named }
+    FILTER NOT EXISTS { ?entry <${DKG_ROOT_ENTITY_LEGACY}> ?named }`);
+  // Test membership and completeness in one store snapshot. During a
+  // replacement the marker can survive deletion of the last entity link.
+  const payload = union(data, `?root ?p ?o ${publishedContentFilter('?p')}`);
+  // Resolve the marker, effective namespace, membership and all roots
+  // in one snapshot. No row means the earlier routing evidence changed.
+  // A bound marker alone means the copy needs recovery.
+  const commitments = [
+    union(meta, `<${ual}> <${DKG}privateMerkleRoot> ?priv`),
+    union(meta, `${entity} ?member <${DKG}partOf> <${ual}> ; <${DKG}privateMerkleRoot> ?priv ; ?entityPredicate ?paired`),
+  ].join(' UNION ');
+  return { ual, marker, namespaceGuard, links, payload, memberLinks, commitments, orphaned };
+}
+
 /** A marker alone cannot settle an older asset. Check all linked subjects
  * and revalidate the routing evidence in the snapshot that decides it. */
 export async function legacyPublishedPresence(store: TripleStore, asset: Asset): Promise<Presence> {
@@ -124,34 +160,11 @@ export async function legacyPublishedPresence(store: TripleStore, asset: Asset):
   try {
     const route = await legacyRoute(store, asset);
     if (route.status !== 'marked') return route;
-    const { data, meta, marker, namespaceGuard, allowShare } = route;
+    const { data, allowShare } = route;
     const { ual } = asset;
     step = 'published subjects';
-    // Both the collapsed UAL and the token + partOf layout are in use.
-    // Blazegraph expands property paths to UNION. Nesting that UNION in
-    // another graph alternative can fail during planning. Bind the two
-    // accepted predicates explicitly and keep the alternatives flat.
-    const entity = `VALUES ?entityPredicate { <${DKG_ROOT_ENTITY_LEGACY}> <${DKG_ENTITY}> }`;
-    const memberLinks = (variable: '?root' | '?parent') => [
-      union(meta, `${entity} <${ual}> ?entityPredicate ${variable}`),
-      union(meta, `${entity} ?token <${DKG}partOf> <${ual}> ; ?entityPredicate ${variable}`),
-    ].join(' UNION ');
-    const links = memberLinks('?root');
-    // A surviving token must still name its entity in the same graph as
-    // partOf. Losing its link would otherwise shrink the set we check.
-    const orphaned = union(meta, `?entry <${DKG}partOf> <${ual}> .
-      FILTER NOT EXISTS { ?entry <${DKG_ENTITY}> ?named }
-      FILTER NOT EXISTS { ?entry <${DKG_ROOT_ENTITY_LEGACY}> ?named }`);
-    // Test membership and completeness in one store snapshot. During a
-    // replacement the marker can survive deletion of the last entity link.
-    const payload = union(data, `?root ?p ?o ${publishedContentFilter('?p')}`);
-    // Resolve the marker, effective namespace, membership and all roots
-    // in one snapshot. No row means the earlier routing evidence changed.
-    // A bound marker alone means the copy needs recovery.
-    const commitments = [
-      union(meta, `<${ual}> <${DKG}privateMerkleRoot> ?priv`),
-      union(meta, `${entity} ?member <${DKG}partOf> <${ual}> ; <${DKG}privateMerkleRoot> ?priv ; ?entityPredicate ?paired`),
-    ].join(' UNION ');
+    const patterns = presencePatterns(route, ual);
+    const { marker, namespaceGuard, links, payload, commitments, orphaned } = patterns;
     const result = await store.query(`SELECT ?marked ?complete ?hasPrivate WHERE {
       { ${marker} }
       ${namespaceGuard}
@@ -170,13 +183,12 @@ export async function legacyPublishedPresence(store: TripleStore, asset: Asset):
     let status: Status = result.bindings[0].complete !== undefined ? 'present' : 'missing';
     if (status === 'missing' && result.bindings[0].hasPrivate !== undefined) {
       step = 'private member snapshot';
-      const snapshot = await readPrivateSnapshot(store, route, { ual, links, payload, memberLinks, commitments, orphaned });
+      const snapshot = await readPrivateSnapshot(store, route, patterns);
       step = 'private member verification';
       status = snapshot.kind === 'complete' ? verifyPrivateMembers(snapshot, asset.merkleRoot) : snapshot.kind;
       if (status === 'unknown') return { status, reason: 'inconclusive private member snapshot or anchor' };
     }
-    if (!allowShare) return { status, share: { kind: 'skip' } };
-    return { status, share: status === 'present' ? { kind: 'compare', publishedGraphs: data } : { kind: 'verify' } };
+    return published(status, data, allowShare);
   } catch (error) {
     return { status: 'unknown', reason: `${step}: ${error instanceof Error ? error.message : String(error)}` };
   }
@@ -191,11 +203,8 @@ type PrivateSnapshot = {
 type SnapshotResult = PrivateSnapshot | { kind: 'unknown' | 'missing' };
 
 async function readPrivateSnapshot(
-  store: TripleStore, { data, meta, marker, namespaceGuard }: Route,
-  { ual, links, payload, memberLinks, commitments, orphaned }: {
-    ual: string; links: string; payload: string; memberLinks: (variable: '?parent') => string;
-    commitments: string; orphaned: string;
-  },
+  store: TripleStore, { data, meta }: Route,
+  { ual, marker, namespaceGuard, links, payload, memberLinks, commitments, orphaned }: ReturnType<typeof presencePatterns>,
 ): Promise<SnapshotResult> {
   const anchor = union(meta, `<${ual}> <${DKG}merkleRoot> ?stored`);
   // The publisher includes skolemized blank nodes in a root's public

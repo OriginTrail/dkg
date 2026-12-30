@@ -200,6 +200,7 @@ describe('a published asset held only as an old share', () => {
       await expect(classify(target)).resolves.toEqual({ kind: 'none' });
       chain.leafCount = async () => rows.length;
       chain.root = computeFlatKCRootV10(rows, []);
+      await expect(reconcile(target)).resolves.toBe('no-swm');
       await seedOldShare(rows);
       await expect(reconcile(target)).resolves.toBe('promoted');
     }
