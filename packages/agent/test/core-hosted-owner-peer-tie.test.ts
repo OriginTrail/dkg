@@ -173,6 +173,14 @@ describe('readOwnerShareHeader', () => {
 });
 
 describe('OwnerTieCheckBudget', () => {
+  it('does not charge a rejected pending sender against the hosted sender reserve', () => {
+    const budget = new OwnerTieCheckBudget({ perMinute: 10, sendersMax: 10 }, () => NOW);
+    for (let i = 0; i < 9; i++) expect(budget.allow(`pending-${i}`, 'pending')).toBe(true);
+    expect(budget.allow('refused', 'pending')).toBe(false);
+    expect(budget.allow('hosted')).toBe(true);
+    expect(budget.allow('another')).toBe(false);
+  });
+
   it.each(['perSender', 'perMinute', 'sendersMax'] as const)('reserves hosted capacity at the %s limit', limit => {
     let now = NOW;
     const budget = new OwnerTieCheckBudget({ [limit]: 10 }, () => now);
