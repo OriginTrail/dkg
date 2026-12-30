@@ -1053,6 +1053,20 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
     })).rejects.toThrow(/DKGAgentConfig\.storageAckTiming must not conflict/);
   });
 
+  it.each([
+    { deadline: 55_000, nested: undefined, expected: 55_000, timeout: 60_000 },
+    { deadline: 0, nested: undefined, expected: 0, timeout: 20_000 },
+    { deadline: 55_000, nested: 12_000, expected: 12_000, timeout: 20_000 },
+  ])('uses the top-level StorageACK deadline only as a fallback ($expected ms)', async ({ deadline, nested, expected, timeout }) => {
+    const boot = await bootProviderAgent({
+      storageAckHandlerDeadlineMs: deadline,
+      ...(nested === undefined ? {} : { storageAckTiming: { handlerDeadlineMs: nested } }),
+    });
+    agent = boot.agent;
+    expect(boot.internals.config.storageAckTiming).toMatchObject({ handlerDeadlineMs: expected, sendTimeoutMs: timeout });
+    expect(boot.internals.config).not.toHaveProperty('storageAckHandlerDeadlineMs');
+  });
+
   it('preserves legacy ackHandlerDeadlineMs: 0 as a disabled handler deadline', async () => {
     const boot = await bootProviderAgent({ ackHandlerDeadlineMs: 0 });
     agent = boot.agent;

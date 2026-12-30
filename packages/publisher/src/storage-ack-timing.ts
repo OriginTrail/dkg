@@ -41,6 +41,7 @@ function requireNonNegativeSafeIntegerMs(value: unknown, label: string): number 
 export function resolveStorageAckTiming(
   storageAck?: StorageAckTimingInput | null,
   label = 'storageAck',
+  fallbackHandlerDeadlineMs?: number,
 ): StorageAckTiming {
   if (storageAck != null && (typeof storageAck !== 'object' || Array.isArray(storageAck))) {
     throw new Error(
@@ -49,7 +50,7 @@ export function resolveStorageAckTiming(
     );
   }
   const handlerOverride = requireNonNegativeSafeIntegerMs(
-    storageAck?.handlerDeadlineMs,
+    storageAck?.handlerDeadlineMs === undefined ? fallbackHandlerDeadlineMs : storageAck.handlerDeadlineMs,
     `${label}.handlerDeadlineMs`,
   );
   const sendOverride = requirePositiveSafeIntegerMs(

@@ -840,7 +840,7 @@ export interface DkgConfig extends Pick<DKGAgentConfig, 'syncResponderSnapshotLi
    * last; an explicit entry here (including 0) overrides that default.
    */
   syncContextGraphPriorities?: SyncContextGraphPriorityConfig;
-  /** StorageACK handler deadline override in milliseconds. Env DKG_STORAGE_ACK_HANDLER_DEADLINE_MS wins. */
+  /** Fallback when storageAck.handlerDeadlineMs is unset. Env DKG_STORAGE_ACK_HANDLER_DEADLINE_MS wins. */
   storageAckHandlerDeadlineMs?: number;
   /**
    * STRICT curator-ack gate (OT-RFC-49 curator-leader), default OFF. When true,

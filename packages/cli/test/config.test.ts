@@ -358,6 +358,15 @@ describe('resolveStorageAckTiming', () => {
     });
   });
 
+  it('validates the top-level fallback with the configured sender and concurrency', () => {
+    expect(resolveStorageAckTiming({ maxConcurrentCollections: 3 }, 'storageAck', 55_000)).toEqual({
+      handlerDeadlineMs: 55_000, sendTimeoutMs: 60_000, maxConcurrentCollections: 3,
+    });
+    expect(() => resolveStorageAckTiming({ sendTimeoutMs: 20_000 }, 'storageAck', 55_000)).toThrow(/sendTimeoutMs/);
+    expect(() => resolveStorageAckTiming(undefined, 'storageAck', -1)).toThrow(/handlerDeadlineMs/);
+    expect(resolveStorageAckTiming({ handlerDeadlineMs: 0 }, 'storageAck', 40_000).handlerDeadlineMs).toBe(0);
+  });
+
   it('normalizes a raised handler-only deadline by preserving the 5s send margin', () => {
     expect(resolveStorageAckTiming({ handlerDeadlineMs: 55_000 })).toEqual({
       handlerDeadlineMs: 55_000,

@@ -1503,7 +1503,7 @@ export interface DKGAgentConfig extends NodeHeldAuthorConfig, Pick<EVMAdapterCon
    * last; an explicit entry here (including 0) overrides that default.
    */
   syncContextGraphPriorities?: SyncContextGraphPriorityConfig;
-  /** StorageACK handler deadline override in milliseconds. Env DKG_STORAGE_ACK_HANDLER_DEADLINE_MS wins. */
+  /** Fallback when storageAckTiming.handlerDeadlineMs is unset. Env DKG_STORAGE_ACK_HANDLER_DEADLINE_MS wins. */
   storageAckHandlerDeadlineMs?: number;
   /**
    * When false, durable sync skips the large system `agents/_meta` graph while
