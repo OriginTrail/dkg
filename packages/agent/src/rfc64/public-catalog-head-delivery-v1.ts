@@ -454,9 +454,10 @@ export class Rfc64CatalogHeadDeliveryV1 {
         };
         try {
           if (head !== undefined) {
-            await this.#runFanout(() => withCatalogExchange(
-              () => this.#deliverHead(head, counts, releaseTurn, report),
-            ));
+            // Not in one exchange: each peer's send asks who the members are, which leaves the graph's
+            // shares time between two lists. The owner's context has no exchange either, also when
+            // the head was handed off during one.
+            await this.#runFanout(() => this.#deliverHead(head, counts, releaseTurn, report));
           }
         } catch (cause) {
           // A host that fails to run the fan-out drops this head only; the owner carries on.

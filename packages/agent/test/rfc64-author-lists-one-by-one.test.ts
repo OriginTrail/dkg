@@ -1,5 +1,5 @@
-import type { EvmAddressV1 } from '@origintrail-official/dkg-core';
-import { describe, expect, it } from 'vitest';
+import type { EvmAddressV1, ProtocolRouter } from '@origintrail-official/dkg-core';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import {
   noteOwnMemberInExchange,
@@ -7,7 +7,17 @@ import {
   withCatalogExchange,
 } from '../src/internal/catalog-exchange.js';
 import { Rfc64PublicCatalogReceiverV1 } from '../src/rfc64/public-catalog-receiver-v1.js';
-import type { Rfc64PublicCatalogHeadAnnouncementV1 } from '../src/rfc64/public-catalog-transport-v1.js';
+import { RFC64_PUBLIC_CATALOG_CURRENT_HEAD_DISCOVERY_PROTOCOL_V1 } from '../src/rfc64/public-catalog-current-head-discovery-v1.js';
+import {
+  Rfc64PublicCatalogServiceV1,
+  type Rfc64PublicCatalogServiceOptionsV1,
+} from '../src/rfc64/public-catalog-service-v1.js';
+import {
+  RFC64_PUBLIC_CATALOG_HEAD_ANNOUNCEMENT_PROTOCOL_V1,
+  encodeRfc64PublicCatalogHeadAnnouncementV1,
+  type Rfc64PublicCatalogHeadAnnouncementV1,
+} from '../src/rfc64/public-catalog-transport-v1.js';
+import { harness } from './support/rfc64-catalog-head-delivery-harness.js';
 
 const MEMBER = '0x4444444444444444444444444444444444444444' as EvmAddressV1;
 const [ANNA, BEN] = ['22', '55'].map((byte) => `0x${byte.repeat(20)}`) as [string, string];
@@ -88,5 +98,148 @@ describe('the lists of a graph that many members share into', () => {
     await take(ANNA, 3);
 
     expect(notes).toEqual(['Anna 1: in one go', 'Anna 2: in one go', 'Anna 3: step by step']);
+  });
+});
+
+/** Notes the transfers for which a node asks who the members are: all that have no answer to go by. */
+function memberQuestions() {
+  const memberList = {};
+  const asked: string[] = [];
+  const before = (transfer: string): void => {
+    if (ownMemberInExchange(memberList) === MEMBER) return;
+    asked.push(transfer);
+    noteOwnMemberInExchange(memberList, performance.now(), MEMBER);
+  };
+  return { asked, before };
+}
+
+describe('sending a list to the members of its graph', () => {
+  const peers = ['peer-a', 'peer-b', 'peer-c'];
+
+  function sender() {
+    const { asked, before } = memberQuestions();
+    const { delivery, sends } = harness({ onWire: async (peer) => { before(peer); } });
+    onTestFinished(() => delivery.close());
+    return { asked, delivery, sentTo: () => sends.map(({ peerId }) => peerId) };
+  }
+
+  it('asks for each peer when the list was handed off', async () => {
+    const { asked, delivery, sentTo } = sender();
+
+    expect(delivery.deliver({ announcement: list(ANNA, 1), peers }).status).toBe('queued');
+    await delivery.whenIdle();
+
+    expect(sentTo()).toEqual(peers);
+    expect(asked).toEqual(peers);
+  });
+
+  it('does so, too, when the list was handed off during an exchange', async () => {
+    const { asked, delivery, sentTo } = sender();
+
+    await withCatalogExchange(async () => {
+      delivery.deliver({ announcement: list(ANNA, 1), peers });
+      await delivery.whenIdle();
+    });
+
+    expect(sentTo()).toEqual(peers);
+    expect(asked).toEqual(peers);
+  });
+
+  it('asks once for a list that is announced', async () => {
+    const { asked, delivery, sentTo } = sender();
+
+    await delivery.announce(list(ANNA, 1), peers);
+
+    expect(sentTo()).toEqual(peers);
+    expect(asked).toEqual(['peer-a']);
+  });
+});
+
+describe('asking a peer for the current list of an author', () => {
+  const STEPS = ['which list is the current one', 'that list'];
+
+  /** A node whose peer names a list as the current one and then doesn't have it any more. */
+  function puller() {
+    const { asked, before } = memberQuestions();
+    const steps: string[] = [];
+    const handlers = new Map<string, (data: Uint8Array, peer: { toString(): string }) => Promise<Uint8Array>>();
+    let current: Rfc64PublicCatalogHeadAnnouncementV1;
+    const onAccelerationFailed = vi.fn();
+    const service = new Rfc64PublicCatalogServiceV1({
+      router: {
+        register: (protocol: string, handler: never) => { handlers.set(protocol, handler); },
+        unregister: (protocol: string) => { handlers.delete(protocol); },
+        send: async (_peer: string, protocol: string) => {
+          const isFirst = protocol === RFC64_PUBLIC_CATALOG_CURRENT_HEAD_DISCOVERY_PROTOCOL_V1;
+          const step = STEPS[isFirst ? 0 : 1]!;
+          steps.push(step);
+          before(step);
+          return isFirst
+            ? Uint8Array.of(1, ...encodeRfc64PublicCatalogHeadAnnouncementV1(current))
+            : Uint8Array.of(0);
+        },
+      } as unknown as ProtocolRouter,
+      controlObjects: {
+        getVerifiedObject: async () => null,
+        getVerifiedObjectByDigest: async () => null,
+      } as unknown as Rfc64PublicCatalogServiceOptionsV1['controlObjects'],
+      native: {
+        readCatalogObjectByDigest: async () => null,
+        readKaBundleByDigest: async () => null,
+        createReconciler: () => ({ isHeadSatisfied: async () => false, reconcileHead: async () => 'not-found' }),
+      },
+      currentHeadDiscovery: { readCurrentAppliedCatalogHeadDigest: async () => null },
+      announcedCurrentHeadRetry: { intervalMs: 60_000, maxAttempts: 2 },
+      onAccelerationFailed,
+      receiver: { retryBackoffMs: 0 },
+    });
+    onTestFinished(() => service.close());
+    const { networkId, contextGraphId, subGraphName, catalogEra } = list(ANNA, 1);
+    const { policyDigest } = service.acceptOpenPolicy({
+      networkId, contextGraphId, ownerAddress: '0x1111111111111111111111111111111111111111' as EvmAddressV1,
+    });
+    service.start();
+    current = { ...list(ANNA, 1), policyDigest };
+    return {
+      asked,
+      steps,
+      /** The peer announces the list, and the node's own pull for it runs to its end. */
+      announced: async () => {
+        const announce = handlers.get(RFC64_PUBLIC_CATALOG_HEAD_ANNOUNCEMENT_PROTOCOL_V1)!;
+        await announce(encodeRfc64PublicCatalogHeadAnnouncementV1(current), { toString: () => 'peer' });
+        await vi.waitFor(() => { expect(onAccelerationFailed).toHaveBeenCalledTimes(1); }, { interval: 5 });
+      },
+      catchUp: () => service.synchronizeCurrentCatalogHeadFromProviders({
+        remotePeerIds: ['peer'],
+        scope: { networkId, contextGraphId, subGraphName, authorAddress: current.authorAddress, catalogEra },
+      }),
+    };
+  }
+
+  it('asks at each step when the list was announced', async () => {
+    const { asked, steps, announced } = puller();
+
+    await announced();
+
+    expect(steps).toEqual(STEPS);
+    expect(asked).toEqual(STEPS);
+  });
+
+  it('does so, too, when the announcement arrives during an exchange', async () => {
+    const { asked, steps, announced } = puller();
+
+    await withCatalogExchange(announced);
+
+    expect(steps).toEqual(STEPS);
+    expect(asked).toEqual(STEPS);
+  });
+
+  it('asks once when the node catches up', async () => {
+    const { asked, steps, catchUp } = puller();
+
+    await expect(catchUp()).rejects.toThrow('no configured provider was reachable');
+
+    expect(steps).toEqual(STEPS);
+    expect(asked).toEqual(STEPS.slice(0, 1));
   });
 });

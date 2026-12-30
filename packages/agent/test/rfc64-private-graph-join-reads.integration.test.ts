@@ -169,7 +169,7 @@ async function storeLists(curator: DKGAgent): Promise<Rfc64PublicCatalogHeadAnno
 }
 
 describe('a private graph\'s member list', () => {
-  it('is read once per exchange while a node joins, whatever the number of peers and pieces', async () => {
+  it('is asked for a few times per list while a node joins, whatever the number of peers and pieces', async () => {
     const { chain, start, takeCount } = network();
     const curator = await start('curator', CURATOR);
     const member = await start('member', MEMBER);
@@ -205,12 +205,12 @@ describe('a private graph\'s member list', () => {
     vi.spyOn(performance, 'now').mockReturnValue(performance.now());
     expect(await askPeers()).toEqual(LISTS);
     // Two peers are asked for their lists at the same time, the others go by the same answer. Then
-    // for each list: when the member's node hears of it, when it asks for the newest version, and
-    // when it fetches the list.
-    expect(takeCount('member').asked).toBeLessThanOrEqual(2 + 3 * announcements.length);
+    // five times for each list: when the member's node hears of it, before and after it asks for the
+    // newest version, when it gets that version's head, and when it fetches the list.
+    expect(takeCount('member').asked).toBeLessThanOrEqual(2 + 5 * announcements.length);
   }, 90_000);
 
-  it('is read once for all the lists that a peer has asked for, and for all the peers of one list', async () => {
+  it('is read once for all the lists that a peer has asked for, and for all the peers that one list is announced to', async () => {
     const { agents, start, takeCount } = network();
     const curator = await start('curator', CURATOR);
     const { policyDigest } = accept(curator, '0', MEMBERS);
@@ -249,7 +249,9 @@ describe('a private graph\'s member list', () => {
     curator.deliverRfc64CatalogHeadV1({ announcement: announcements[0]!, peers });
     await curator.whenRfc64CatalogHeadDeliveryIdleV1();
     expect(told().sort()).toEqual([...members].sort());
-    expect(takeCount('curator').reads).toBe(1);
+    // A list that was handed off instead is no exchange: the node asks twice for each member, when
+    // it chooses whom to tell and when it tells them. Nothing is asked for the outsider.
+    expect(takeCount('curator').asked).toBe(2 * members.length);
   }, 60_000);
 
   it('counts as soon as another one is accepted, also between two lists for one peer', async () => {

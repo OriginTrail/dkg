@@ -151,7 +151,7 @@ import {
   type AnnouncedHeadFailureV1,
 } from './announced-current-head-retry-v1.js';
 import { CoalescingRecurringTask } from '../coalescing-recurring-task.js';
-import { withCatalogExchange } from '../internal/catalog-exchange.js';
+import { outsideCatalogExchange, withCatalogExchange } from '../internal/catalog-exchange.js';
 import { everyWithConcurrency, mapWithConcurrency } from '../map-with-concurrency.js';
 
 export {
@@ -1526,11 +1526,13 @@ export class Rfc64PublicCatalogServiceV1 {
         if (signal.aborted || remotePeerIds.size === 0) return;
         let error: unknown = null;
         try {
-          await this.synchronizeCurrentCatalogHeadFromProviders({
+          // Each step asks who the members are, which leaves the graph's shares time between two
+          // lists. A hint that arrives during an exchange starts the pass within it, so step out.
+          await outsideCatalogExchange(() => this.#synchronizeCurrentCatalogHeadFromProviders({
             remotePeerIds: [...remotePeerIds],
             scope,
             signal,
-          });
+          }));
         } catch (cause) {
           // Best-effort acceleration: the ambient task remains authoritative
           // recovery work, but the failure must neither vanish nor loop.
