@@ -1097,7 +1097,7 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
     const timing = resolveStorageAckTiming(undefined, 'storageAck', 55_000, '0');
     vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '65000');
     try {
-      const boot = await bootProviderAgent({ storageAckTiming: timing });
+      const boot = await bootProviderAgent({ storageAckTiming: { ...timing, source: 'resolved' } });
       agent = boot.agent;
       expect(boot.internals.config.storageAckTiming).toEqual(timing);
     } finally {

@@ -38,13 +38,10 @@ function requireNonNegativeSafeIntegerMs(value: unknown, label: string): number 
   return value as number;
 }
 
-// The daemon passes its normalized object straight to the agent. Recheck
-// the limits there, but never reapply a later environment to that object.
-const resolved = new WeakSet<StorageAckTimingInput>();
 const MAX_TIMER_MS = 2_147_483_647;
 
 export function resolveStorageAckTiming(
-  storageAck?: StorageAckTimingInput | null,
+  storageAck?: StorageAckTimingInput | (StorageAckTiming & { source: 'resolved' }) | null,
   label = 'storageAck',
   fallbackHandlerDeadlineMs?: number,
   environmentDeadline?: string,
@@ -57,7 +54,12 @@ export function resolveStorageAckTiming(
   }
   // Normalize the handler before deriving or validating the sender budget.
   // In particular, an explicit zero disables the deadline.
-  const raw = storageAck && resolved.has(storageAck) ? undefined : environmentDeadline?.trim();
+  const resolved = storageAck && 'source' in storageAck && storageAck.source === 'resolved';
+  if (resolved && (storageAck.handlerDeadlineMs === undefined || storageAck.sendTimeoutMs === undefined ||
+      storageAck.maxConcurrentCollections === undefined)) {
+    throw new Error(`${label} requires all resolved timing values`);
+  }
+  const raw = resolved ? undefined : environmentDeadline?.trim();
   const handlerOverride = raw ? requireNonNegativeSafeIntegerMs(
     Number(raw), 'DKG_STORAGE_ACK_HANDLER_DEADLINE_MS',
   ) : requireNonNegativeSafeIntegerMs(
@@ -89,7 +91,5 @@ export function resolveStorageAckTiming(
       `(got handlerDeadlineMs=${handlerDeadlineMs}, sendTimeoutMs=${sendTimeoutMs})`,
     );
   }
-  const timing = { handlerDeadlineMs, sendTimeoutMs, maxConcurrentCollections };
-  resolved.add(timing);
-  return timing;
+  return { handlerDeadlineMs, sendTimeoutMs, maxConcurrentCollections };
 }

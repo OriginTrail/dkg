@@ -1952,7 +1952,7 @@ async function runDaemonInnerWithStartupOwnership(
     randomSamplingWalPath: config.randomSampling?.walPath,
     randomSamplingTickIntervalMs: config.randomSampling?.tickIntervalMs,
     randomSamplingUseWorkerThread: config.randomSampling?.useWorkerThread,
-    storageAckTiming,
+    storageAckTiming: { ...storageAckTiming, source: 'resolved' },
     syncCheckpointStore: protocolStores.syncCheckpointStore,
     changelogCursorStore: protocolStores.changelogCursorStore,
     chainEventCursorStore: protocolStores.chainEventCursorStore,

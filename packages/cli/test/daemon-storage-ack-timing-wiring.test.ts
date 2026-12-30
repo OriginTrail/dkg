@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { resolveStorageAckTiming } from '@origintrail-official/dkg-publisher';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
@@ -256,6 +257,7 @@ describe('runDaemonInner StorageACK timing wiring', () => {
     const createArg = await captureCreateArg();
 
     expect(createArg.storageAckTiming).toEqual({
+      source: 'resolved',
       handlerDeadlineMs: 15_000,
       sendTimeoutMs: 20_000,
       maxConcurrentCollections: 1,
@@ -513,6 +515,7 @@ describe('runDaemonInner StorageACK timing wiring', () => {
     });
 
     expect(createArg.storageAckTiming).toEqual({
+      source: 'resolved',
       handlerDeadlineMs: 55_000,
       sendTimeoutMs: 60_000,
       maxConcurrentCollections: 1,
@@ -525,6 +528,7 @@ describe('runDaemonInner StorageACK timing wiring', () => {
     });
 
     expect(createArg.storageAckTiming).toEqual({
+      source: 'resolved',
       handlerDeadlineMs: 0,
       sendTimeoutMs: 20_000,
       maxConcurrentCollections: 1,
@@ -534,6 +538,7 @@ describe('runDaemonInner StorageACK timing wiring', () => {
   it('resolves the top-level handler deadline before creating the agent', async () => {
     const arg = await captureCreateArg({ storageAckHandlerDeadlineMs: 55_000 });
     expect(arg.storageAckTiming).toEqual({
+      source: 'resolved',
       handlerDeadlineMs: 55_000, sendTimeoutMs: 60_000, maxConcurrentCollections: 1,
     });
     expect(arg).not.toHaveProperty('storageAckHandlerDeadlineMs');
@@ -545,7 +550,9 @@ describe('runDaemonInner StorageACK timing wiring', () => {
       const arg = await captureCreateArg({
         storageAckHandlerDeadlineMs: 55_000, storageAck: { handlerDeadlineMs: 30_000 },
       });
-      expect(arg.storageAckTiming).toMatchObject({ handlerDeadlineMs, sendTimeoutMs });
+      expect(arg.storageAckTiming).toMatchObject({ handlerDeadlineMs, sendTimeoutMs, source: 'resolved' });
+      expect(resolveStorageAckTiming({ ...arg.storageAckTiming }, 'storageAck', undefined, '65000'))
+        .toEqual({ handlerDeadlineMs, sendTimeoutMs, maxConcurrentCollections: 1 });
     } finally {
       vi.unstubAllEnvs();
     }
