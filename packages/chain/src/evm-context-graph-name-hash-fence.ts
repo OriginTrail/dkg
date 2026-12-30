@@ -771,9 +771,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       usedProviders.add(page.provider);
       for (const { id, nameHash } of page.bindings) {
         if (id <= 0n || id > scannedRegistryHighWater || (nameHashFilter !== null && nameHash !== nameHashFilter)) {
-          throw new Error(
-            `resolveContextGraphIdByNameHash: invalid Context Graph id or name binding ${id.toString()} for ${nameHash}`,
-          );
+          throw new Error(`resolveContextGraphIdByNameHash: invalid Context Graph id or name binding ${id.toString()} for ${nameHash}`);
         }
         created.add(id);
         idsByHash.get(nameHash)?.add(id);

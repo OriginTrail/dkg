@@ -3604,8 +3604,9 @@ export class EVMChainAdapterBase {
         // The others were short of this page when the scan read their heads, often by a
         // block or two on a fast chain. Once the eligible ones refuse, they may have it.
         const behind = scanProviders.filter(({ backendHead }) => backendHead < hi);
-        let pageError: unknown;
-        let eligibleFailure = false;
+        let probeFailure: unknown;
+        let depthFailure: unknown;
+        let otherFailure: unknown;
         for (const { provider: candidate, backendHead } of [...ordered, ...behind]) {
           let hasPage = backendHead >= hi;
           try {
@@ -3658,15 +3659,14 @@ export class EVMChainAdapterBase {
             if (classifyRpcRetryDisposition(err) === 'retry-later') throw err;
             // Fail over to the next backend. One that isn't known to have the page
             // never hides why one that has it refused.
-            if (hasPage) {
-              // A history-only fallback needs every eligible RPC to have
-              // refused history. A later depth limit cannot hide a page
-              // span failure or a transport error on an earlier endpoint.
-              if (!eligibleFailure || historyUnavailable(pageError) || !historyUnavailable(err)) pageError = err;
-              eligibleFailure = true;
-            } else if (pageError === undefined) pageError = err;
+            if (!hasPage) probeFailure ??= err;
+            else if (historyUnavailable(err)) depthFailure = err;
+            else otherFailure = err;
           }
         }
+        // A page failure outweighs a head probe. Only unanimous depth
+        // refusals allow the caller to fall back to slot reads.
+        const pageError = otherFailure ?? depthFailure ?? probeFailure;
         // Every eligible backend failed for this page → one error/timeout outcome.
         const outcome = pageError ? this._rpcOutcomeForError(pageError) : 'error';
         metrics.chainRpcTotal.add(1, {

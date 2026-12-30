@@ -395,7 +395,7 @@ describe('a registry above the fast cap without Multicall3', () => {
     cause: new EvmLogRangeUnavailableError('historical logs unavailable', { kind: 'depth' }),
   });
 
-  function withProviders(first: 'depth' | 'span', second: 'depth' | 'span' | 'success') {
+  function withProviders(first: 'depth' | 'span', second: 'depth' | 'span' | 'success' | 'probe') {
     const scenario = longRegistry(100n, 2);
     const { adapter, resolveContractDeployBlock } = scenario;
     // Keep the adapter's actual failover, range splitting and error wrapping.
@@ -403,6 +403,7 @@ describe('a registry above the fast cap without Multicall3', () => {
     const calls: number[] = [];
     const endpoints = [first, second].map((answer, index) => ({
       ...scenario.provider,
+      ...(answer === 'probe' ? { getBlockNumber: async () => { throw new Error('probe failed'); } } : {}),
       queryFilter: async (_filter: unknown, from: number) => {
         calls.push(index);
         if (answer === 'success') return from === 100 ? unnamedCreations(100n, []) : [];
@@ -412,7 +413,7 @@ describe('a registry above the fast cap without Multicall3', () => {
     adapter.validatedRpcEndpoint = (provider: unknown) => ({ providerForRequest: async () => provider });
     adapter.contracts.contextGraphStorage.connect = (provider: unknown) => provider;
     resolveContractDeployBlock.mockResolvedValue({
-      fromBlock: 100, head: 103, scanProviders: endpoints.map(provider => ({ provider, backendHead: 103 })),
+      fromBlock: 100, head: 103, scanProviders: endpoints.map((provider, i) => ({ provider, backendHead: i === 1 && second === 'probe' ? 99 : 103 })),
     });
     return { ...scenario, calls };
   }
@@ -428,6 +429,13 @@ describe('a registry above the fast cap without Multicall3', () => {
     const { adapter, calls, slotReads } = withProviders('depth', 'depth');
     await expect(lookUp(adapter, [100n])).resolves.toEqual(new Map([[name(100n), 100n]]));
     expect(calls).toEqual([0, 1]);
+    expect(new Set(slotReads).size).toBe(100);
+  });
+
+  it('retains the depth refusal when the behind endpoint fails its probe', async () => {
+    const { adapter, calls, slotReads } = withProviders('depth', 'probe');
+    await expect(lookUp(adapter, [100n])).resolves.toEqual(new Map([[name(100n), 100n]]));
+    expect(calls).toEqual([0]);
     expect(new Set(slotReads).size).toBe(100);
   });
 
