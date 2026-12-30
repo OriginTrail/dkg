@@ -84,7 +84,12 @@ export class LibP2PNetwork implements PeerConnectionNetwork {
     });
   }
 
-  readonly deferStorage = isCircuitAddress;
+  async prepareFreshRoutes(routes: Address[], prime: (routes: Address[]) => Promise<Address[]>): Promise<Address[]> {
+    const direct = routes.filter(route => !isCircuitAddress(route));
+    if (!direct.length) return routes;
+    const saved = new Set(await prime(direct));
+    return routes.filter(route => isCircuitAddress(route) || saved.has(route));
+  }
 
   createDialHistory(peerId: NodeIdentity) { return new Libp2pDialHistory(peerId); }
 

@@ -178,9 +178,10 @@ export interface Network {
    * Used by `PeerResolver` to push freshly-resolved multiaddrs into
    * the transport's cache before dialing.
    */
-  /** Transport-specific routes which must prove connectivity before persistence. */
-  deferStorage?(address: Address): boolean;
   addKnownAddresses(peerId: NodeIdentity, addrs: Address[]): Promise<void>;
+
+  /** A transport may defer persistence of routes that still need a successful dial. */
+  prepareFreshRoutes?(routes: Address[], prime: (routes: Address[]) => Promise<Address[]>): Promise<Address[]>;
 
   /**
    * Optional: ask the transport's peer-routing layer to find addresses

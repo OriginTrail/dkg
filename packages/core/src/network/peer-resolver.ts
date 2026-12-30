@@ -573,10 +573,8 @@ export class PeerResolver {
         return await resolveWithinAbort(async step => {
           const routes = await find(peerId, { signal: step, timeoutMs, useCache: false });
           const fresh = history.fresh(routes ?? []);
-          const prime = fresh.filter(route => !network.deferStorage?.(route));
-          if (!prime.length) return fresh;
-          const saved = new Set(await this.primeRoutes(peerId, prime, 'fresh DHT', step));
-          return fresh.filter(route => network.deferStorage?.(route) || saved.has(route));
+          const prime = (batch: Address[]) => this.primeRoutes(peerId, batch, 'fresh DHT', step);
+          return network.prepareFreshRoutes ? network.prepareFreshRoutes(fresh, prime) : prime(fresh);
         }, lookup.signal) ?? [];
       } finally {
         lookup.release();

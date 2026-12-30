@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createLibp2p } from 'libp2p';
 import { peerDiscoverySymbol, type PeerDiscoveryProvider } from '@libp2p/interface';
-import { isCircuitAddress, withDeferredCircuits } from '../src/network/fresh-peer-lookup.js';
+import { withDeferredCircuits } from '../src/network/fresh-peer-lookup.js';
 import { kadDHT } from '@libp2p/kad-dht';
 import { ping } from '@libp2p/ping';
 import { identify } from '@libp2p/identify';
@@ -30,13 +30,21 @@ function fakeAbortClock() {
 }
 
 function fixture() {
-  const net = Object.assign(makeNetwork(), { deferStorage: isCircuitAddress });
+  const net = Object.assign(makeNetwork(), { prepareFreshRoutes: LibP2PNetwork.prototype.prepareFreshRoutes });
   net.createDialHistory = id => new Libp2pDialHistory(id);
   const resolver = new PeerResolver({ network: net, registry: new StubNetworkStateRegistry(), agentDirectory: makeAgentDir() });
   return { net, resolver };
 }
 
 describe('stale address recovery', () => {
+  it('preserves route order around failed direct writes and unproven circuits', async () => {
+    const circuit = RELAY_ADDR + '/p2p-circuit/p2p/' + peer;
+    const prime = vi.fn(async () => [moved]);
+    expect(await LibP2PNetwork.prototype.prepareFreshRoutes([old, circuit, moved], prime)).toEqual([circuit, moved]);
+    expect(prime).toHaveBeenCalledExactlyOnceWith([old, moved]);
+  });
+
+
   it.each([true, false])('prefers an explicitly bound fresh route in either order (first=%s)', async first => {
     const bound = moved + '/p2p/' + peer;
     const { net, resolver } = fixture();

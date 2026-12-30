@@ -639,7 +639,11 @@ describe('connectLibp2pPeer', () => {
       const relays = SEVEN_CONFIGURED_RELAYS.slice(0, 6);
       const host = {
         getConnections: () => relays.map(({ peerId }) => ({ remotePeer: { toString: () => peerId } })),
-        dial: vi.fn(async (_target: { toString(): string }) => { vi.advanceTimersByTime(50); throw new Error('offline'); }),
+        dial: vi.fn(async (target: { toString(): string }) => {
+          if (target.toString() === SEVEN_CONFIGURED_RELAYS[6]!.addresses[0]) return;
+          vi.advanceTimersByTime(50);
+          throw new Error('offline');
+        }),
         peerStore: { merge: vi.fn(async () => undefined) },
       };
       const history = new Libp2pDialHistory(TARGET);
@@ -651,16 +655,19 @@ describe('connectLibp2pPeer', () => {
       expect(host.dial).toHaveBeenCalledTimes(4);
       expect(history.canRefresh(circuitThrough(relays[4]!))).toBe(false);
       const untried = circuitThrough(relays[4]!);
-      await expect(connectLibp2pPeer(host, TARGET, [untried, TARGETLESS_DIRECT], {
+      const freshCircuit = circuitThrough(SEVEN_CONFIGURED_RELAYS[6]!);
+      expect(history.canRefresh(freshCircuit)).toBe(true);
+      await expect(connectLibp2pPeer(host, TARGET, [untried, TARGETLESS_DIRECT, freshCircuit], {
         ...options, phase: 'refresh', fallback: 'none', dialContext: {
           excludeFromRefresh: route => history.excludeFromRefresh(route),
           canRefresh: route => history.canRefresh(route),
           fresh: routes => history.fresh(routes),
         },
       })).rejects.toThrow();
-      expect(host.dial).toHaveBeenCalledTimes(5);
+      expect(host.dial).toHaveBeenCalledTimes(7);
       expect(host.dial.mock.calls.map(args => args[0].toString())).toEqual([
         ...relays.slice(0, 4).map(relay => relay.addresses[0]), TARGETLESS_DIRECT,
+        SEVEN_CONFIGURED_RELAYS[6]!.addresses[0], freshCircuit,
       ]);
     } finally { vi.useRealTimers(); }
   });
