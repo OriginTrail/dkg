@@ -442,6 +442,8 @@ export class ContextGraphAuthorityIndexProjectionCache {
   readonly #now: () => number;
   /** One state cell per scope, including every refresh currently in flight. */
   readonly #scopes = new Map<string, ContextGraphAuthorityProjectionScopeState>();
+  /** When {@link clear} last ran. Data fetched up to then are known to be out of date. */
+  clearedAtMs = Number.NEGATIVE_INFINITY;
 
   constructor(options: ContextGraphAuthorityIndexProjectionOptions = {}) {
     this.tickMs = resolveContextGraphAuthorityIndexTickMs(options.tickMs);
@@ -472,6 +474,7 @@ export class ContextGraphAuthorityIndexProjectionCache {
    * already in flight may not publish.
    */
   clear(): void {
+    this.clearedAtMs = this.#now();
     for (const [scope, state] of this.#scopes) {
       state.generation += 1;
       delete state.projection;

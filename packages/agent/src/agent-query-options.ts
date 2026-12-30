@@ -37,6 +37,12 @@ export interface AgentQueryOptions {
    * leaves out the private graphs of single assets.
    */
   includePrivate?: boolean | 'root-graph';
+  /**
+   * Let the node's own event log, up to 18 seconds old, say that the caller
+   * may read `contextGraphId`. Only for a query of this node's own user, never
+   * where the answer goes to another node or decides a publish, a share or a key.
+   */
+  readersFromEventLog?: boolean;
   /** Cancel the underlying store request when the outer caller disconnects. */
   signal?: AbortSignal;
   /** Store admission lane used by the query engine. */

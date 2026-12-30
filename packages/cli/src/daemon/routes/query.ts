@@ -645,6 +645,7 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
           // reason as `agentAuthSignature` above — DKGAgent.query on this
           // branch doesn't accept it; it's landing via the agent-side fixes.
           minTrust: minTrust as TrustLevel | undefined,
+          readersFromEventLog: true,
           operationCtx: ctx,
         });
       } finally {

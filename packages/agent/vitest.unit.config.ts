@@ -729,6 +729,7 @@ export default defineConfig({
       // A writer's own Sender Key setup while its agent gate cannot be read.
       "test/swm-sender-key-self-delivery-authority.test.ts",
       "test/approved-private-replica.test.ts",
+      "test/event-log-query-authority.test.ts",
       "test/swm-sender-key-peer-routes.test.ts",
       "test/swm-sender-key-overlapping-shares.test.ts",
       "test/swm-sender-key-receive-retry.test.ts",

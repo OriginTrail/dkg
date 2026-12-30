@@ -13,7 +13,7 @@ export type { PreBroadcastSignal, ReplacementBroadcastSignal } from './transacti
 import type { ChainEvent } from './knowledge-asset-update-identity.js';
 export type { ChainEvent } from './knowledge-asset-update-identity.js';
 import type { ContextGraphAuthorityIndexRevisionReader } from './context-graph-authority-index-reader.js';
-export type { ContextGraphAuthorityIndexRevisionReader } from './context-graph-authority-index-reader.js';
+export type { ContextGraphAuthorityIndexRevisionReader, ContextGraphEventLogReadAuthority } from './context-graph-authority-index-reader.js';
 import type { IndexedContextGraphCount, IndexedContextGraphCountReader } from './indexed-context-graph-count.js';
 export type { IndexedContextGraphCount, IndexedContextGraphCountReader } from './indexed-context-graph-count.js';
 import type { BeforeRegistrationBroadcast, ContextGraphNameLookupOptions, ContextGraphRegistrationTransactionReader } from './context-graph-registration-transaction.js';

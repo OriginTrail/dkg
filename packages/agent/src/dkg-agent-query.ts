@@ -509,7 +509,7 @@ export class QueryMethods extends DKGAgentBase {
         callerAgentAddress: callerAgentAddressStr,
         targetsSharedMemory,
         signal: opts.signal,
-        resolveAuthority: (id, options) => this.resolveContextGraphReadAuthority(id, options),
+        resolveAuthority: (id, options) => this.resolveContextGraphReadAuthority(id, { ...options, readersFromEventLog: opts.readersFromEventLog }),
         isLocalFirstUnregistered: (id) => this.isLocalFirstUnregisteredContextGraph(id),
         readCurrentBinding: (id) => this.subscribedContextGraphs.get(id),
       }), opts);
@@ -765,7 +765,7 @@ export class QueryMethods extends DKGAgentBase {
     opts: {
       callerAgentAddress?: string;
       allowSubscriptionFallback?: boolean;
-      signal?: AbortSignal;
+      signal?: AbortSignal; readersFromEventLog?: boolean;
       /**
        * Scoped query reads and the read-only host/sync/share gates consume the
        * finalized authority projection and fall back to current state when the
@@ -985,7 +985,7 @@ export class QueryMethods extends DKGAgentBase {
     opts: {
       callerAgentAddress?: string;
       allowSubscriptionFallback?: boolean;
-      signal?: AbortSignal;
+      signal?: AbortSignal; readersFromEventLog?: boolean;
     },
     plan: ContextGraphReadAuthorityPlan,
   ): Promise<ContextGraphReadAuthorityDecision> {
@@ -1004,7 +1004,7 @@ export class QueryMethods extends DKGAgentBase {
     opts: {
       callerAgentAddress?: string;
       allowSubscriptionFallback?: boolean;
-      signal?: AbortSignal;
+      signal?: AbortSignal; readersFromEventLog?: boolean;
       freshness?: 'live' | 'bounded';
       durableSubscriptionBinding?: Readonly<DurableContextGraphSubscriptionBinding>;
     },
@@ -1041,6 +1041,7 @@ export class QueryMethods extends DKGAgentBase {
               && this.isRfc64JoinDerivedAcceptedAuthorityV1?.(contextGraphId) !== true,
             allowApprovedPrivateReplicaFinalizedAbsence: true,
             authorityReadMode,
+            ...(opts.readersFromEventLog ? { acceptsEventLogRoster: (roster: readonly string[]) => (opts.callerAgentAddress ? this.isAgentAddressAllowed(opts.callerAgentAddress, roster) : this.hasLocalAgentInGate(roster)) } : {}),
             // Ordinary reads are correctable by their next read and may use a
             // bounded roster. A durable readiness commit is not self-correcting
             // and explicitly asks for live current-chain authority instead.

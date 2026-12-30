@@ -233,6 +233,11 @@ export class ContextGraphAuthorityIndex {
     return this.#projections.tickMs;
   }
 
+  /** When everything retained was last dropped, for example by this node's own change of a graph's settings. */
+  get projectionsClearedAtMs(): number {
+    return this.#projections.clearedAtMs;
+  }
+
   /**
    * A structurally valid durable prefix the one-log migration may resume above.
    *

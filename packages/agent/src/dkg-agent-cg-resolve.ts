@@ -50,7 +50,7 @@ import { finalizedAuthorityColdResolutionOf } from './finalized-authority-cold-r
 import { runBoundedOperation } from './bounded-operation.js';
 import type { ContextGraphAuthorityReadMode, RegisteredContextGraphAuthority } from './registered-context-graph-authority.js';
 import type { LiveOnChainAccessPolicyState } from './internal/context-graph-authority/context-graph-access-policy.js';
-import { resolveFinalizedOnChainAccessPolicyState } from './internal/context-graph-authority/finalized-context-graph-access-policy.js';
+import { resolveQueryOnChainAccessPolicyState, type AcceptsEventLogRoster, type QueryOnChainAccessPolicyState } from './internal/context-graph-authority/event-log-access-policy.js';
 import { resolveFinalizedContextGraphNameBindingV1 } from './internal/context-graph-authority/finalized-context-graph-binding.js';
 /** Outcome of one bounded finalized authority snapshot read for a numeric id. */
 export type FinalizedContextGraphAuthoritySnapshotReadV1 =
@@ -1115,6 +1115,12 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
        */
       requireLiveRosterForPrivate?: boolean;
       /**
+       * Set only for a query of this node's own user, with `finalized-index`:
+       * the node's event log may answer, up to 18 seconds old, when its roster
+       * lets the caller in. See `resolveQueryOnChainAccessPolicyState`.
+       */
+      acceptsEventLogRoster?: AcceptsEventLogRoster;
+      /**
        * How fresh this authority has to be. Defaults to `'live'`.
        *
        * Governs the registration binding and current-state read: the one
@@ -1150,7 +1156,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
     if (registration.kind !== 'registered') return registration;
     const { onChainId } = registration;
 
-    let accessPolicyState: LiveOnChainAccessPolicyState | undefined;
+    let accessPolicyState: LiveOnChainAccessPolicyState | QueryOnChainAccessPolicyState | undefined;
     // Only the finalized lanes consult the adapter capability; current-state
     // callers never touch it, so a receiver without a chain adapter (the
     // access-policy boundary tests) keeps the live lane untouched.
@@ -1159,7 +1165,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       const durableBinding = options.durableSubscriptionBinding?.contextGraphId === contextGraphId
         ? options.durableSubscriptionBinding
         : undefined;
-      const finalized = await resolveFinalizedOnChainAccessPolicyState(
+      const finalized = await resolveQueryOnChainAccessPolicyState(
         {
           indexReader: this.chain.contextGraphAuthorityIndexRevisionReader,
           registrationSnapshot: registration.finalizedSnapshot,
@@ -1179,6 +1185,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
           readMode,
           signal: options.signal,
           requireLiveRosterForPrivate: options.requireLiveRosterForPrivate,
+          acceptsEventLogRoster: options.acceptsEventLogRoster,
         },
       );
       if (finalized?.kind === 'unavailable') return finalized;
@@ -1283,7 +1290,8 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       seen.add(key);
       participantAgents.push(checksum);
     }
-    this.onChainParticipantAgentsCache.set(cacheKey, participantAgents);
+    // A roster from the event log can be older than the kept one, which other readers use.
+    if (!('fromEventLog' in accessPolicyState)) this.onChainParticipantAgentsCache.set(cacheKey, participantAgents);
     return this.confirmPrivateRegistrationRoster(contextGraphId, onChainId, participantAgents, { signal: options.signal, wholeRoster: options.wholeRoster });
   }
 

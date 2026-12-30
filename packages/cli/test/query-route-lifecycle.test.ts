@@ -458,6 +458,21 @@ describe('/api/query request lifecycle', () => {
     expect(res.statusCode).toBe(200);
   });
 
+  it('lets the event log say who may read, whatever the request asks for', async () => {
+    for (const asked of [{}, { readersFromEventLog: false }]) {
+      const res = new ResponseStub();
+      const query = vi.fn(async (_sparql: string, _options: Record<string, unknown>) => ({ type: 'bindings', bindings: [] }));
+      const tracker = { start: vi.fn(), startPhase: vi.fn(), completePhase: vi.fn(), complete: vi.fn(), fail: vi.fn(), cancel: vi.fn() };
+      const req = new RequestStub({ sparql: 'SELECT ?s WHERE { ?s ?p ?o }', contextGraphId: 'some-graph', ...asked });
+
+      await handleQueryRoutes(queryRouteContext(req, res, { query }, tracker));
+
+      expect(res.statusCode).toBe(200);
+      expect(query).toHaveBeenCalledOnce();
+      expect(query.mock.calls[0]![1]).toMatchObject({ contextGraphId: 'some-graph', readersFromEventLog: true });
+    }
+  });
+
   it('tracks not-started store failures as cancellation and indeterminate failures as failure', async () => {
     for (const outcome of ['not_started', 'indeterminate'] as const) {
       const req = new RequestStub();

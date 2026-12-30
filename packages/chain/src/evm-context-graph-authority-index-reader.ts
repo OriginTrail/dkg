@@ -5,6 +5,8 @@ import { createAuthorityIndexBlockReadV1, createAuthorityIndexNewestGraphReadV1 
 import { createAuthorityAnchorCheckV1 } from './evm-context-graph-authority-anchor-check.js';
 import { createNameAbsenceAdmissionV1, NameCheckEndpointError, reportConfirmedByChainV1, type IncompleteAdmissionV1 } from './evm-context-graph-name-absence.js';
 import { peekRetainedAuthoritySnapshotsV1 } from './evm-context-graph-authority-retained.js';
+import { EventLogReadAuthorityAnswersV1, readContextGraphReadAuthorityFromEventLogV1, type KnownAuthorityCoverageV1 } from './evm-context-graph-authority-event-log.js';
+import type { ContextGraphEventLogReadAuthority } from './context-graph-authority-index-reader.js';
 export { contextGraphAuthorityProjectionAnchorProvenByLogV1, contextGraphFinalizedNameAbsenceAnchorHoldsV1 } from './evm-context-graph-authority-retained.js';
 import { snapshotAuthorityRevisionTargetsV1, snapshotAuthorityNameHashTargetsV1, authoritySnapshotV1, projectAuthoritySnapshotsByNameHashesV1 } from './evm-context-graph-authority-snapshot.js';
 import { ethers, type Contract, type JsonRpcProvider } from 'ethers';
@@ -416,6 +418,8 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
     readNewestGraph: createAuthorityIndexNewestGraphReadV1(readOwner),
   });
   let ownScope: string | undefined;
+  let knownCoverage: KnownAuthorityCoverageV1 | undefined;
+  const eventLogAnswers = new EventLogReadAuthorityAnswersV1();
   let closed = false;
   const assertOpen = (): void => {
     if (closed) throw new DOMException('Context Graph authority index reader is closed', 'AbortError');
@@ -423,7 +427,9 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
   /** The lookup and the first block a log anchor must cover for it. */
   const resolveDeployment = async (address: string, scope: string, label: string) => {
     const lookup = await dependencies.resolveContractDeployBlock(address, label, 'ContextGraphStorage');
-    return { lookup, coverageFrom: await dependencies.index.deploymentCoverageFromBlockNumber(scope, lookup) };
+    const coverageFrom = await dependencies.index.deploymentCoverageFromBlockNumber(scope, lookup);
+    knownCoverage = { contractAddress: address, coverageFrom };
+    return { lookup, coverageFrom };
   };
   /**
    * Runs a read again when the index was reset under it, for example because the
@@ -935,6 +941,7 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
       async close(): Promise<void> {
         closed = true;
         ownScope = undefined;
+        knownCoverage = undefined;
         lifecycleAbort.abort(new DOMException('Context Graph authority reader lifecycle closed', 'AbortError'));
         await Promise.all([dependencies.index.close(), lifecycle.whenIdle()]);
       },
@@ -1198,6 +1205,20 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
       assertOpen();
       options.signal?.throwIfAborted();
       if (dependencies.requireContextGraphStorage().target !== contractAddress) return undefined;
+      return result;
+    },
+    async readContextGraphReadAuthorityFromEventLog(
+      contextGraphId: bigint,
+      options: ContextGraphAuthorityReadOptions = {},
+    ): Promise<ContextGraphEventLogReadAuthority | undefined> {
+      assertOpen();
+      const result = await readContextGraphReadAuthorityFromEventLogV1({
+        ...dependencies,
+        answers: eventLogAnswers,
+        currentSource: () => dependencies.chainEventLogAuthority?.(),
+        knownCoverage: () => knownCoverage,
+      }, contextGraphId, options);
+      assertOpen();
       return result;
     },
     async readContextGraphAuthorityIndexRevisions(
