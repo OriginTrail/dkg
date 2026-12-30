@@ -27,7 +27,10 @@ describe('a write after a transaction of this node', () => {
     const first = setup({ signerWrites: new SignerWriteRegistry() });
     const other = setup({ signerWrites: new SignerWriteRegistry() });
     expect((await settled(first.write())).error).toBeUndefined();
-    expect((await settled(other.write())).error).toBeUndefined();
+    const second = await settled(other.write());
+    expect(second.error).toBeUndefined();
+    expect(second.tookMs).toBeLessThan(NONCE_WAIT_MS);
+    expect(other.endpoints[0].asked.count).toBe(1);
     expect(first.sent()).toEqual(['12 other']);
     expect(other.sent()).toEqual(['12 other']);
   });
