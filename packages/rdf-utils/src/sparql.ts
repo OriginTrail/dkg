@@ -21,10 +21,14 @@ export {
 export {
   prepareSparqlQuery,
   readSparqlQueryBoundaries,
+  resolveSelectProjection,
+  type ResolvedSelect,
   type PreparedSparqlQuery,
   type SparqlQueryGroupRange,
   type SparqlQueryVariable,
   type SparqlGraphTarget,
 } from './sparql-query.js';
 
-export { boundPreparedSelect, type SparqlSolutionModifiers } from './sparql-solution-modifiers.js';
+export { boundPreparedSelect, solutionProjectionPlan, type SolutionSelect, type SparqlSolutionModifiers } from './sparql-solution-modifiers.js';
+
+export { readBindAssignment, readFilterExpressionEnd, readSparqlAssignment } from './sparql-expression-readers.js';

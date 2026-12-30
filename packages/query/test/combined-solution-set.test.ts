@@ -14,6 +14,7 @@ const ONLY_SHARED = `${ID}-only-shared`;
 const EVEN = `${ID}-even`;
 const HIDDEN = `${ID}-hidden`;
 const BUSY = `${ID}-busy`;
+const PROJECTED = `${ID}-projected`;
 const uri = (id: string) => `did:dkg:context-graph:${id}`;
 const VM = `${uri(ID)}/_verifiable_memory/a/1`;
 const SWM = `${uri(ID)}/_shared_memory/a`;
@@ -48,6 +49,14 @@ const data: Quad[] = [
   ]),
   quad('urn:h', NAME, '"same"', uri(HIDDEN)), quad('urn:h', KIND, '"same"', uri(HIDDEN)),
   quad('urn:elsewhere', SIZE, integer(1), `${uri(HIDDEN)}/_shared_memory/a/1`),
+  // Different subjects in different layers can project to one binding.
+  quad('urn:a', NAME, '"published"', uri(PROJECTED)),
+  quad('urn:b', NAME, '"published"', `${uri(PROJECTED)}/_shared_memory/a/1`),
+  quad('urn:c', NAME, '"shared"', `${uri(PROJECTED)}/_shared_memory/a/1`),
+  // One projected subject is present in both layers, only one qualifies.
+  quad('urn:both', VIA, '"published"', uri(PROJECTED)),
+  quad('urn:both', VIA, '"shared"', `${uri(PROJECTED)}/_shared_memory/a/1`),
+  quad('urn:both', NOTE, '"sibling"', `${uri(PROJECTED)}/_shared_memory/a/1`),
   // More published than shared.
   ...Array.from({ length: 12 }, (_, n) => quad(`urn:busy:${n}`, NAME, '"published"', uri(BUSY))),
   quad('urn:busy:shared', NAME, '"shared"', `${uri(BUSY)}/_shared_memory/a/1`),
@@ -111,17 +120,271 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await kinds(`${groups} LIMIT 1 OFFSET 1`)).toEqual(['urn:kind:y']);
   });
 
-  it('applies ORDER BY, LIMIT and OFFSET alone to each part, published first', async () => {
+  it('sorts and pages once across published and shared matches', async () => {
     const ordered = `SELECT ?name WHERE { ?s <${NAME}> ?name } ORDER BY ?name`;
-    expect(await names(ordered)).toEqual(['a', 'c', 'e', 'b', 'd', 'f']);
-    expect(await names(`${ordered} LIMIT 1`)).toEqual(['a', 'b']);
-    expect(await names(`${ordered} LIMIT 1 OFFSET 1`)).toEqual(['c', 'd']);
-    // A limit that the published rows fill leaves room for the shared ones, and the first row is a published one.
-    const some = await rows(`SELECT ?s ?name WHERE { ?s <${NAME}> ?name } LIMIT 5`, { contextGraphId: BUSY });
-    expect(some.map(row => row.name)).toEqual([...Array(5).fill('published'), 'shared']);
-    // A nested SELECT with a limit and no aggregate, likewise.
-    const nested = await rows(`SELECT ?s ?name WHERE { { SELECT ?s ?name WHERE { ?s <${NAME}> ?name } LIMIT 5 } }`, { contextGraphId: BUSY });
-    expect(nested.filter(row => row.name === 'shared')).toHaveLength(1);
+    expect(await names(ordered)).toEqual(['a', 'b', 'c', 'd', 'e', 'f']);
+    expect(await names(`${ordered} LIMIT 1`)).toEqual(['a']);
+    expect(await names(`${ordered} LIMIT 2 OFFSET 1`)).toEqual(['b', 'c']);
+    expect(await names(`${ordered} OFFSET 4`)).toEqual(['e', 'f']);
+    expect(await rows(`SELECT ?s ?name WHERE { ?s <${NAME}> ?name } LIMIT 5`, { contextGraphId: BUSY })).toHaveLength(5);
+    expect(await rows(`SELECT ?s ?name WHERE { ?s <${NAME}> ?name } LIMIT 5`,
+      { contextGraphId: BUSY, graphSuffix: '_shared_memory', includeSharedMemory: false }))
+      .toEqual([{ s: 'urn:busy:shared', name: 'shared' }]);
+  });
+
+  it('deduplicates projected bindings before sorting and paging', async () => {
+    const scope = { contextGraphId: PROJECTED };
+    const plain = `?name WHERE { ?s <${NAME}> ?name }`;
+    const unique = (await rows(`SELECT ${plain}`, scope)).map(row => row.name).sort();
+    expect(unique).toEqual(['published', 'shared']);
+    for (const select of ['SELECT', 'SELECT DISTINCT', 'SELECT REDUCED']) {
+      const ordered = `${select} ${plain} ORDER BY ?name`;
+      expect((await rows(ordered, scope)).map(row => row.name)).toEqual(unique);
+      expect(await rows(`${ordered} LIMIT 1 OFFSET 1`, scope)).toEqual([{ name: 'shared' }]);
+    }
+  });
+
+  it('deduplicates inside the nested page before an overlap can displace the next subject', async () => {
+    // e occurs in both layers and f occurs only in shared memory.
+    const page = (slice: string) => rows(`SELECT ?s WHERE { { SELECT ?s WHERE {
+      ?s <${NAME}> [] FILTER(?s IN (<urn:item:e>, <urn:item:f>))
+    } ORDER BY ?s ${slice} } } ORDER BY ?s`);
+    expect(await page('LIMIT 2')).toEqual([{ s: 'urn:item:e' }, { s: 'urn:item:f' }]);
+    expect(await page('LIMIT 1 OFFSET 1')).toEqual([{ s: 'urn:item:f' }]);
+  });
+
+  it('deduplicates different subjects with equal projections inside a nested page', async () => {
+    const text = `SELECT ?name WHERE { {
+      SELECT ?name WHERE { ?s <${NAME}> ?name } ORDER BY ?name LIMIT 1 OFFSET 1
+    } }`;
+    expect(await rows(text, { contextGraphId: PROJECTED })).toEqual([{ name: 'shared' }]);
+  });
+
+  it('allows an outer BIND to reuse variables hidden by EXISTS or a child projection', async () => {
+    for (const pattern of [
+      `?s <${NAME}> ?name FILTER EXISTS { ?s <${KIND}> ?tag }`,
+      `{ SELECT ?s ?name WHERE { ?s <${NAME}> ?name ; <${KIND}> ?tag } }`,
+    ]) {
+      const text = `SELECT ?s ?tag WHERE {
+        { SELECT * WHERE { ${pattern} } }
+        BIND("outer" AS ?tag)
+      } ORDER BY ?s LIMIT 1`;
+      expect(await rows(text)).toEqual([{ s: 'urn:item:a', tag: 'outer' }]);
+    }
+  });
+
+  it.each(['', 'ORDER BY ?s LIMIT 1'])('keeps disjoint MINUS projections and removes only same-graph matches (%s)', async slice => {
+    const minus = (name: string, predicate: string) => rows(`SELECT ?s WHERE {
+      { SELECT ?s WHERE { ?s <${NAME}> ?name } ${slice} }
+      MINUS { SELECT ${name} WHERE { ${name} <${predicate}> ?other } }
+    } ORDER BY ?s LIMIT 1`);
+    expect(await minus('?t', KIND)).toEqual([{ s: 'urn:item:a' }]);
+    expect(await minus('?s', KIND)).toEqual([]);
+    // The NEXT statement for a belongs to a different graph from its NAME.
+    expect(await minus('?s', NEXT)).toEqual([{ s: 'urn:item:a' }]);
+  });
+
+  it('requires a shared bound name on each side of a nested MINUS', async () => {
+    const page = `SELECT ?s WHERE {
+      { SELECT ?s ?absent WHERE { ?s <${NAME}> ?name } ORDER BY ?s LIMIT 1 }
+      MINUS { { SELECT ?t ?absent WHERE { ?t <${KIND}> ?absent } } }
+    } ORDER BY ?s`;
+    expect(await rows(page)).toEqual([{ s: 'urn:item:a' }]);
+    expect(await rows(page.replaceAll('?t', '?s'))).toEqual([]);
+    expect(await rows(page.replace('?t ?absent', '?t ?s'))).toEqual([{ s: 'urn:item:a' }]);
+  });
+
+  it('keeps sibling SELECT joins local when sorting and slicing their combined answers', async () => {
+    const siblings = `SELECT ?a ?c WHERE {
+      { SELECT ?a ?b WHERE { ?a <${NEXT}> ?b } }
+      { SELECT ?b ?c WHERE { ?b <${NOTE}> ?c } }
+    }`;
+    expect(await rows(siblings)).toEqual([]);
+    expect(await rows(siblings + ' ORDER BY ?a')).toEqual([]);
+    expect(await rows(siblings + ' ORDER BY ?a LIMIT 1')).toEqual([]);
+    expect(await rows(siblings.replace('SELECT ?a ?b', 'SELECT *') + ' ORDER BY ?a')).toEqual([]);
+    const joined = `SELECT * WHERE {
+      { SELECT * WHERE { ?s <${NAME}> ?name } }
+      { SELECT DISTINCT ?s ?kind WHERE { ?s <${KIND}> ?kind } }
+    } ORDER BY ?name LIMIT 2`;
+    expect(await rows(joined)).toEqual([
+      { s: 'urn:item:a', name: 'a', kind: 'urn:kind:x' },
+      { s: 'urn:item:b', name: 'b', kind: 'urn:kind:x' },
+    ]);
+  });
+
+  it('keeps a nested wildcard local so the outer BIND can introduce its own variable', async () => {
+    expect(await rows(`SELECT ?name ?tag WHERE {
+      { SELECT * WHERE { ?s <${NAME}> ?name } }
+      BIND("outer" AS ?tag)
+    } ORDER BY ?name LIMIT 1`)).toEqual([{ name: 'a', tag: 'outer' }]);
+  });
+
+  it.each([true, false])('keeps a single global winner local to its sibling (first=%s)', async first => {
+    const join = (page: string, other: string) => rows(`SELECT ?s WHERE {
+      ${first ? page + other : other + page}
+    } ORDER BY ?s`);
+    const split = `{ SELECT ?s ?b WHERE { ?s <${NEXT}> ?b } ORDER BY ?s LIMIT 1 }`;
+    expect(await join(split, `{ SELECT REDUCED * WHERE { ?b <${NOTE}> ?c } }`)).toEqual([]);
+    const winner = `{ SELECT ?s WHERE { ?s <${NAME}> ?name } ORDER BY ?s LIMIT 1 }`;
+    const runner = `{ SELECT ?s WHERE { ?s <${NOTE}> ?note } }`;
+    expect(await join(winner, runner)).toEqual([]);
+    expect(await join(winner.replace('LIMIT 1', 'LIMIT 1 OFFSET 1'), runner)).toEqual([{ s: 'urn:item:b' }]);
+    const page = `{ SELECT ?s WHERE { ?s <${NAME}> ?name } ORDER BY ?s LIMIT 1 OFFSET 1 }`;
+    const kind = `{ SELECT REDUCED * WHERE { ?s <${KIND}> ?kind } }`;
+    expect(await join(page, kind)).toEqual([{ s: 'urn:item:b' }]);
+    expect(await join(page.replace('OFFSET 1', 'OFFSET 5'), kind)).toEqual([{ s: 'urn:item:f' }]);
+  });
+
+  it('does not bind an unbound page winner from a losing sibling graph', async () => {
+    const page = `SELECT ?x ?y WHERE {
+      { SELECT ?x WHERE { { ?x <${NEXT}> ?v } UNION { ?s <${NOTE}> ?v } } ORDER BY ?x LIMIT 1 }
+      { SELECT ?y WHERE { ?y <${NEXT}> ?z } }
+    } ORDER BY ?y`;
+    expect(await rows(page)).toEqual([]);
+    expect(await rows(page.replace('LIMIT 1', 'LIMIT 1 OFFSET 1')))
+      .toEqual([{ x: 'urn:item:a', y: 'urn:item:a' }]);
+  });
+
+  it.each(['', 'ORDER BY ?s LIMIT 3'])('renders nested pages from complete child spans (%s)', async slice => {
+    const text = `SELECT ?s WHERE {
+      { SELECT ?s WHERE { { SELECT ?s WHERE { ?s <${NAME}> ?n } ${slice} } } ORDER BY ?s LIMIT 1 OFFSET 1 }
+      { SELECT ?s WHERE { ?s <${NOTE}> ?v } }
+    } ORDER BY ?s`;
+    expect(await rows(text)).toEqual([{ s: 'urn:item:b' }]);
+    expect(await rows(text.replace('OFFSET 1', 'OFFSET 0'))).toEqual([]);
+  });
+
+  it('does not restore a child result excluded before the parent offset', async () => {
+    const nested = (slice: string) => rows(`SELECT ?s WHERE {
+      { SELECT ?s WHERE { { SELECT ?s WHERE { ?s <${NAME}> ?n } ORDER BY ?s ${slice} } }
+        ORDER BY ?s LIMIT 1 OFFSET 1 }
+      { SELECT ?s WHERE { ?s <${NOTE}> ?v } }
+    } ORDER BY ?s`);
+    expect(await nested('LIMIT 1')).toEqual([]);
+    expect(await nested('')).toEqual([{ s: 'urn:item:b' }]);
+  });
+
+  it('groups sibling branches of a UNION and keeps query variables local', async () => {
+    const queryText = `SELECT ?s WHERE {
+      { { SELECT * WHERE { ?s <${NEXT}> ?other } } { SELECT ?other WHERE { ?other <${NOTE}> ?o } } }
+      UNION { SELECT ?s WHERE { ?s <${NAME}> "b" } }
+    } ORDER BY ?s`;
+    expect(await rows(queryText)).toEqual([{ s: 'urn:item:b' }]);
+    const single = `SELECT ?s WHERE { { SELECT * WHERE { $s <${NAME}> ?n . ?s <${NAME}> ?n } } }
+      ORDER BY ?s LIMIT 1`;
+    expect(await rows(single, { contextGraphId: ONLY_SHARED })).toEqual([{ s: 'urn:s:0' }]);
+    expect(await rows(single.replace('$s', String.raw`?\u0073`))).toEqual([{ s: 'urn:item:a' }]);
+  });
+
+  it('slices computed aliases before restoring their matching graphs', async () => {
+    const text = `SELECT ?key WHERE {
+      { SELECT (STR(?s) AS ?key) WHERE { ?s <${NAME}> ?n } ORDER BY ?s LIMIT 1 OFFSET 5 }
+      { SELECT ?key WHERE { ?t <${KIND}> ?kind BIND(STR(?t) AS ?key) } }
+    } ORDER BY ?key`;
+    expect(await rows(text)).toEqual([{ key: 'urn:item:f' }]);
+  });
+
+  it('retains child graph identity when a sliced parent hides the child sort key', async () => {
+    const text = `SELECT ?s WHERE {
+      { SELECT ?s WHERE {
+        { SELECT ?s ?v WHERE { ?s <${VIA}> ?v } ORDER BY ?v LIMIT 1 }
+      } LIMIT 1 }
+      { SELECT ?s WHERE { ?s <${NOTE}> ?note } }
+    } ORDER BY ?s`;
+    const scope = { contextGraphId: PROJECTED };
+    expect(await rows(text, scope)).toEqual([]);
+    expect(await rows(text.replace('ORDER BY ?v', 'ORDER BY DESC(?v)'), scope)).toEqual([{ s: 'urn:both' }]);
+  });
+
+  it('bounds the number of child replays for deeply nested pages', async () => {
+    let read = `?s <${NAME}> ?n`;
+    for (let i = 0; i < 9; i++) read = `{ SELECT ?s WHERE { ${read} } LIMIT 1 }`;
+    await expect(rows(`SELECT ?s WHERE { ${read} }`)).rejects.toThrow(/graph rewrite branch limit/);
+  });
+
+  it.each([true, false])('keeps ordinary neighbors of a single sliced subquery in its graph (page first = %s)', async first => {
+    const page = `{ SELECT ?s WHERE { ?s <${VIA}> "published" } ORDER BY ?s LIMIT 1 }`;
+    const sibling = `?s <${NOTE}> ?note .`;
+    const text = `SELECT ?s WHERE { ${first ? page + ' ' + sibling : sibling + ' ' + page} }`;
+    const scope = { contextGraphId: PROJECTED };
+    expect(await rows(text, scope)).toEqual([]);
+    expect(await rows(text.replace('"published"', '"shared"'), scope)).toEqual([{ s: 'urn:both' }]);
+  });
+
+  it('retains trailing VALUES when matching the graph of a winning page', async () => {
+    const text = `SELECT ?s WHERE {
+      { SELECT ?s WHERE { ?s <${VIA}> ?v } ORDER BY ?s LIMIT 1 VALUES ?v { "published" } }
+      { SELECT ?s WHERE { ?s <${NOTE}> ?b } }
+    } ORDER BY ?s`;
+    const scope = { contextGraphId: PROJECTED };
+    expect(await rows(text, scope)).toEqual([]);
+    expect(await rows(text.replace('"published"', '"shared"'), scope)).toEqual([{ s: 'urn:both' }]);
+  });
+
+  it('projects variables introduced only in trailing VALUES through a sliced wildcard join', async () => {
+    const text = `SELECT ?s ?via WHERE {
+      { SELECT * WHERE { ?s <${VIA}> "shared" } ORDER BY ?s LIMIT 1 VALUES ?via { "extra" } }
+      { SELECT ?s WHERE { ?s <${NOTE}> ?note } }
+    } ORDER BY ?s`;
+    const scope = { contextGraphId: PROJECTED };
+    expect(await rows(text, scope)).toEqual([{ s: 'urn:both', via: 'extra' }]);
+    expect(await rows(text.replace('"shared"', '"published"'), scope)).toEqual([]);
+  });
+
+  it.each(['(UUID() AS ?id)', '?id'])('keeps a volatile projection bound across sibling joins (%s)', async projection => {
+    const bind = projection === '?id' ? 'BIND(UUID() AS ?id)' : '';
+    const text = `SELECT ?s ?id WHERE {
+      { SELECT ?s ${projection} WHERE { ?s <${NAME}> ?n ${bind} } ORDER BY ?s LIMIT 1 OFFSET 0 }
+      { SELECT ?s WHERE { ?s <${NOTE}> ?v } }
+    } ORDER BY ?s`;
+    expect(await rows(text)).toEqual([]);
+    expect(await rows(text.replace('OFFSET 0', 'OFFSET 1')))
+      .toEqual([{ s: 'urn:item:b', id: expect.stringMatching(/^urn:uuid:/) }]);
+    const overlap = text.replace(`<${NOTE}>`, `<${KIND}>`).replace('OFFSET 0', 'OFFSET 5');
+    expect(await rows(overlap)).toEqual([{ s: 'urn:item:f', id: expect.stringMatching(/^urn:uuid:/) }]);
+  });
+
+  it('orders the distinct page once when a volatile tie breaker follows the subject', async () => {
+    const text = `SELECT ?s WHERE {
+      { SELECT ?s WHERE { ?s <${NAME}> ?name } ORDER BY ?s RAND() LIMIT 1 OFFSET 5 }
+      { SELECT ?s WHERE { ?s <${KIND}> ?kind } }
+    }`;
+    const sent = vi.spyOn(store, 'query');
+    try {
+      expect(await rows(text)).toEqual([{ s: 'urn:item:f' }]);
+      const reads = sent.mock.calls.map(([queryText]) => queryText).filter(queryText => queryText.includes(NAME));
+      expect(reads).toHaveLength(1);
+      expect(reads[0]).toMatch(/ORDER BY\s+\?s\s+RAND\(\)\s+LIMIT 1 OFFSET 5/i);
+      expect(reads[0]!.match(/\bRAND\s*\(/gi)).toHaveLength(1);
+    } finally { sent.mockRestore(); }
+    await expect(rows(text.replace('ORDER BY ?s RAND()', 'ORDER BY ?s').replace('?name }', '?name FILTER(RAND() > 0) }')))
+      .rejects.toThrow(/volatile expression/);
+  });
+
+  it('refuses a parent replay that would reroll the child page', async () => {
+    const page = `SELECT ?s WHERE { { SELECT ?s WHERE {
+      { SELECT ?s WHERE { ?s <${NAME}> ?o } ORDER BY RAND() LIMIT 1 }
+    } LIMIT 1 } }`;
+    await expect(rows(page)).rejects.toThrow(/volatile expression/);
+  });
+
+  it('constructs only the requested page over the two layers', async () => {
+    const built = await query(`CONSTRUCT { ?s <urn:result> ?name } WHERE { ?s <${NAME}> ?name }
+      ORDER BY ?name LIMIT 2 OFFSET 1`);
+    expect(built.quads?.map(({ subject, predicate, object }) => [subject, predicate, object]).sort()).toEqual([
+      ['urn:item:b', 'urn:result', '"b"'], ['urn:item:c', 'urn:result', '"c"'],
+    ]);
+  });
+
+  it('covers a UNION and a nested page over both parts', async () => {
+    expect(await names(`SELECT ?name WHERE {
+        { VALUES ?name { "a" "c" "e" } ?s <${NAME}> ?name }
+        UNION { VALUES ?name { "b" "d" "f" } ?s <${NAME}> ?name }
+      }
+      ORDER BY DESC(?name) LIMIT 2 OFFSET 1`)).toEqual(['e', 'd']);
+    expect(await names(`SELECT ?name WHERE { { SELECT ?s ?name WHERE { ?s <${NAME}> ?name }
+      ORDER BY ?name LIMIT 2 OFFSET 1 } }`).then(page => page.sort())).toEqual(['b', 'c']);
   });
 
   it.each([
@@ -223,7 +486,7 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await rows(`SELECT (COUNT(*) AS ?n) WHERE { ${chain} }`)).toEqual([{ n: '0' }]);
   });
 
-  it('asks questions with an aggregate in one read and all others in two, over the same graphs', async () => {
+  it('uses one read for global modifiers and keeps the ordinary two-read scope', async () => {
     const sent = vi.spyOn(store, 'query');
     const graphsRead = async (sparql: string) => {
       sent.mockClear();
@@ -234,8 +497,10 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     try {
       const plain = await graphsRead(`SELECT ?name WHERE { ?s <${NAME}> ?name }`);
       expect(plain).toEqual({ reads: 2, graphs: [uri(ID), VM, `${SWM}/2`, `${SWM}/3`].sort() });
-      for (const other of [`SELECT DISTINCT ?name WHERE { ?s <${NAME}> ?name }`, `SELECT ?name WHERE { ?s <${NAME}> ?name } ORDER BY ?name LIMIT 5 OFFSET 1`]) {
-        expect((await graphsRead(other)).reads, other).toBe(2);
+      expect((await graphsRead(`SELECT DISTINCT ?name WHERE { ?s <${NAME}> ?name }`)).reads).toBe(2);
+      expect((await graphsRead(`SELECT ?name WHERE { ?s <${NAME}> ?name FILTER(?name != "LIMIT") }`)).reads).toBe(2);
+      for (const suffix of ['ORDER BY ?name', 'LIMIT 5', 'OFFSET 1']) {
+        expect(await graphsRead(`SELECT ?name WHERE { ?s <${NAME}> ?name } ${suffix}`)).toEqual({ reads: 1, graphs: plain.graphs });
       }
       expect(await graphsRead(`SELECT (COUNT(*) AS ?n) WHERE { ?s <${NAME}> ?name }`)).toEqual({ reads: 1, graphs: plain.graphs });
     } finally { sent.mockRestore(); }
