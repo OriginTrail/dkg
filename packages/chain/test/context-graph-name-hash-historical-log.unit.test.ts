@@ -391,7 +391,7 @@ describe('a registry above the fast cap without Multicall3', () => {
     };
   }
 
-  const refused = new Error('no configured RPC could serve the log range', {
+  const refused = new EvmLogRangeUnavailableError('no configured RPC could serve the log range', { kind: 'depth' }, {
     cause: new EvmLogRangeUnavailableError('historical logs unavailable', { kind: 'depth' }),
   });
 
@@ -440,6 +440,7 @@ describe('a registry above the fast cap without Multicall3', () => {
   it('retains the depth refusal when the behind endpoint fails its probe', async () => {
     const { page, calls, probe } = withProviders('depth', 'probe');
     const error = await page().then(() => undefined, (failure: unknown) => failure);
+    expect(historyUnavailable(error)).toBe(true);
     expect(error instanceof Error && historyUnavailable(error.cause)).toBe(true);
     expect(calls).toEqual([0]);
     expect(probe).toHaveBeenCalledOnce();
@@ -480,6 +481,19 @@ describe('a registry above the fast cap without Multicall3', () => {
     await expect(lookUp(adapter, [100n, 101n])).resolves.toEqual(new Map([[name(100n), 100n], [name(101n), null]]));
     expect(new Set(slotReads).size).toBe(100);
     expect(queryEventLogsPage).toHaveBeenCalledOnce();
+  });
+
+  it('discards a partial page when the next page refuses history and reads all slots', async () => {
+    const { adapter, queryEventLogsPage, slotReads } = longRegistry(100n, 3);
+    const readPage = queryEventLogsPage.getMockImplementation()!;
+    queryEventLogsPage.mockImplementationOnce(async (...args: unknown[]) => ({
+      ...await readPage(...args), logs: unnamedCreations(1n, []),
+    })).mockRejectedValueOnce(refused);
+    await expect(lookUp(adapter, [1n, 100n, 101n])).resolves.toEqual(
+      new Map([[name(1n), 1n], [name(100n), 100n], [name(101n), null]]),
+    );
+    expect(queryEventLogsPage).toHaveBeenCalledTimes(2);
+    expect(new Set(slotReads).size).toBe(100);
   });
 
   it('does not convert a background scan to foreground-sized work', async () => {

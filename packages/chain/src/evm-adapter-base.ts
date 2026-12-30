@@ -53,7 +53,7 @@ import { floorPublishTokenAmount, withSpan, getMetrics } from '@origintrail-offi
 import { loadAbi } from './evm-adapter-abi.js';
 import { errorCode, errorMessage, errorStatus, enrichEvmError, isCausedByRemoteSigner, isHubStaleError, isInsufficientFundsError, InsufficientPublisherFundsError, PcaFundingUnknownError, formatNoFundedPublisherWalletMessage, type PublisherWalletBalance } from './evm-adapter-errors.js';
 import { collectEvmErrorText } from './evm-error-text.js';
-import { historyUnavailable, readAdaptiveEvmLogRange } from './evm-log-range.js';
+import { EvmLogRangeUnavailableError, historyUnavailable, readAdaptiveEvmLogRange } from './evm-log-range.js';
 import {
   classifyRpcRetryDisposition,
   isRpcEndpointFailoverEligible,
@@ -3675,13 +3675,12 @@ export class EVMChainAdapterBase {
         metrics.chainRpcDuration.record(Date.now() - startedAt, {
           rpc_method: 'eth_getLogs', chain_id: this.chainId,
         });
-        // Host-only: the last error can be ethers' own (the chainId preflight
-        // runs outside the range reader), which quotes the full request URL.
-        throw new Error(
-          `${label}: no configured RPC could serve the log range [${lo}, ${hi}]` +
-            `${pageError ? `: ${hostOnlyRpcText(errorMessage(pageError))}` : ''}.`,
-          pageError ? { cause: pageError } : undefined,
-        );
+        // Keep the selected cause but redact full endpoint URLs from the message.
+        const message = `${label}: no configured RPC could serve the log range [${lo}, ${hi}]` +
+          `${pageError ? `: ${hostOnlyRpcText(errorMessage(pageError))}` : ''}.`;
+        const options = pageError ? { cause: pageError } : undefined;
+        if (historyUnavailable(pageError)) throw new EvmLogRangeUnavailableError(message, { kind: 'depth' }, options);
+        throw new Error(message, options);
       },
       {
         attributes: {

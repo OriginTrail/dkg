@@ -764,7 +764,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       try {
         page = await anchoredScan.readContextGraphCreatedPage(nameHashFilter, lo, hi, preferred);
       } catch (error) {
-        if (!instead || !(historyUnavailable(error) || (error instanceof Error && historyUnavailable(error.cause)))) throw error;
+        if (!instead || !historyUnavailable(error)) throw error;
         await assertScanAndRegistryCurrent();
         return instead.readSlots();
       }
