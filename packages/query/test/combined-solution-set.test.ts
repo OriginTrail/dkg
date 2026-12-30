@@ -423,6 +423,15 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await first('DESC')).toEqual([{ s: 'urn:item:a' }]);
   });
 
+  it('assigns a generated ID once when the only page key is the unit', async () => {
+    const text = `SELECT ?id WHERE {
+      { SELECT (UUID() AS ?id) WHERE { <urn:item:b> <${NAME}> "b" } LIMIT 1 }
+      <urn:item:b> <${NOTE}> ?note
+    }`;
+    expect(await rows(text)).toEqual([{ id: expect.stringMatching(/^urn:uuid:/) }]);
+    expect(await rows(text.replace('LIMIT 1', 'LIMIT 0'))).toEqual([]);
+  });
+
   it('keeps a generated ID as the only output on a page with a sibling', async () => {
     const text = `SELECT ?id WHERE {
       { SELECT (UUID() AS ?id) WHERE { ?s <${NAME}> ?name } ORDER BY ?s OFFSET 1 LIMIT 1 }
@@ -430,9 +439,12 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     }`;
     expect(await rows(text)).toEqual([{ id: expect.stringMatching(/^urn:uuid:/) }]);
     expect(await rows(text.replace('OFFSET 1', 'OFFSET 0'))).toEqual([]);
-    for (const expression of ['STR(UUID())', 'CONCAT("key-", STR(UUID()))']) {
+    for (const [expression, prefix] of [
+      ['STR(UUID())', /^urn:uuid:/],
+      ['CONCAT("key-", STR(UUID()))', /^key-urn:uuid:/],
+    ] as const) {
       const wrapped = text.replace('UUID()', expression);
-      expect(await rows(wrapped)).toEqual([{ id: expect.stringMatching(/^(key-)?urn:uuid:/) }]);
+      expect(await rows(wrapped)).toEqual([{ id: expect.stringMatching(prefix) }]);
       expect(await rows(wrapped.replace('OFFSET 1', 'OFFSET 0'))).toEqual([]);
     }
   });

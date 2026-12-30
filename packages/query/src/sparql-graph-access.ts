@@ -35,7 +35,7 @@ export function createGraphAccess(mode: GraphAccessMode, graphs: readonly string
   if (mode === 'values' || mode === 'named') {
     const candidate = mode === 'named'
       ? (inner: string, graph: string) => `GRAPH ${graph} { ${inner} }`
-      : (inner: string, graph: string) => `VALUES ${graph} { ${values} } GRAPH ${graph} { ${inner} }`;
+      : origins;
     return {
       pureFilterPlacement, origins, expand,
       candidate,
