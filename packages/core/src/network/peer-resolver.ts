@@ -46,7 +46,7 @@ import type {
   PeerConnectOpts,
 } from './network.js';
 import { createBoundedKeyedLimiter } from '../bounded-denial-logger.js';
-import { DialHistory, PeerConnectionUnresolvedError, type PeerDialHistory } from './network.js';
+import { DEFAULT_CANDIDATE_TIMEOUT_MS, DialHistory, PeerConnectionUnresolvedError, type PeerDialHistory } from './network.js';
 import { startRequestAbortLifecycle } from '../request-abort-lifecycle.js';
 import { resolveWithinAbort } from '../abort-boundary.js';
 import type { NetworkStateRegistry } from './network-state-registry.js';
@@ -228,6 +228,10 @@ function supportsPeerConnection(network: Network): network is PeerConnectionNetw
 
 /** Below 2 s, so that a caller with 10 s for several peers keeps the 8 s it needs to try the next one (`OWNER_SEARCH_CONNECT_MIN_MS`). */
 const MAX_REFRESH_LOOKUP_MS = 1_500;
+/** For the dials to all addresses of a fresh lookup together: the answer may name many, and the caller may have no limit of its own. */
+const MAX_REFRESH_DIAL_MS = 10_000;
+/** The addresses share that time, so that silent ones leave some for a later one, but none gets less than this. */
+const MIN_REFRESH_CANDIDATE_MS = 2_000;
 
 export class PeerResolver {
   private readonly network: Network;
@@ -593,9 +597,12 @@ export class PeerResolver {
     const addresses = await this.resolve(peerId, { ...opts, signal });
     if (signal?.aborted) throw new DOMException('Peer connection aborted', 'AbortError');
     if (!network) throw new Error('Network transport does not implement the peer-connection capability');
-    const dial = async (routes: Address[], fallback: ConnectionPlan['fallback']): Promise<PeerConnectionOutcome> => {
+    const dial = async (
+      routes: Address[], fallback: ConnectionPlan['fallback'],
+      limits: Pick<PeerConnectOpts, 'signal' | 'candidateTimeoutMs'> = { signal, candidateTimeoutMs: opts.candidateTimeoutMs },
+    ): Promise<PeerConnectionOutcome> => {
       await network.connectPeer(peerId, routes, {
-        signal, candidateTimeoutMs: opts.candidateTimeoutMs, log: opts.log, dialContext,
+        ...limits, log: opts.log, dialContext,
         allowResolvedPrivateDirect, fallback,
         // Third-party transports may still implement only the original flag.
         ...(fallback === 'all' ? {} : { skipIdentityFallback: true }),
@@ -611,8 +618,19 @@ export class PeerResolver {
       const fresh = await this.freshRoutes(peerId, dialContext, opts, signal);
       signal?.throwIfAborted();
       if (fresh.length) {
-        try { return await dial(fresh, 'none'); }
-        catch (retry) {
+        const limit = AbortSignal.timeout(MAX_REFRESH_DIAL_MS);
+        const share = Math.max(MIN_REFRESH_CANDIDATE_MS, Math.floor(MAX_REFRESH_DIAL_MS / fresh.length));
+        try {
+          return await dial(fresh, 'none', {
+            signal: signal ? AbortSignal.any([limit, signal]) : limit,
+            candidateTimeoutMs: Math.min(share, opts.candidateTimeoutMs ?? DEFAULT_CANDIDATE_TIMEOUT_MS),
+          });
+        } catch (retry) {
+          // Our own limit is not the caller's: say why the peer could not be reached.
+          if (limit.aborted && !signal?.aborted) {
+            throw error instanceof PeerConnectionUnresolvedError
+              ? new Error(`None of the addresses found for ${peerId} answered in time`, { cause: retry }) : error;
+          }
           // Filtered or already-tried routes do not replace the original
           // transport error, including an honest empty-resolution outcome.
           if (signal?.aborted || !(retry instanceof PeerConnectionUnresolvedError)) throw retry;
