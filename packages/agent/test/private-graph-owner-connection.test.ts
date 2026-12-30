@@ -202,12 +202,15 @@ describe('connecting to the owner of a private graph', () => {
     listedOwnerPeersOf(agent).askedInVain(wallet, OWNER_PEER);
     const peers = { isConnected: () => true, failedRecently: () => false };
     vi.spyOn(internals, 'graphOwnerRoutePortsV1').mockReturnValue(peers);
-    vi.spyOn(internals.discovery, 'findCurrentAgentPeerIds').mockResolvedValue([OWNER_PEER, MEMBER_PEER]);
+    const lookup = vi.spyOn(internals.discovery, 'findCurrentAgentPeerIds').mockResolvedValue([OWNER_PEER, MEMBER_PEER]);
     const refresh = vi.spyOn(internals, 'ensureAgentsInOnDemandPhonebook').mockResolvedValue(undefined);
     expect(await internals.lookUpGraphOwnerPeers(GRAPH, peers, undefined, need)).toEqual([OWNER_PEER]);
     expect(refresh).toHaveBeenCalledTimes(need === 'owner' ? 1 : 0);
     const phonebook = internals.createOnDemandAgentsPhonebookDeps();
     expect(await phonebook.phonebookHasWallet(wallet, undefined, need)).toBe(need === 'peer');
+    const { isLive } = lookup.mock.calls.at(-1)![1] as { isLive: (peerId: string) => boolean };
+    expect(isLive(OWNER_PEER)).toBe(need === 'peer');
+    expect(isLive(CORE_PEER)).toBe(true);
   });
 
   it('does one current lookup per pass, including after a phonebook refresh', async () => {
