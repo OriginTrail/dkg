@@ -38,16 +38,6 @@ interface AssetInNamespace {
   readonly subGraphName?: string;
 }
 
-type OldShareCheck = { kind: 'skip' } | { kind: 'verify' } | { kind: 'compare'; publishedGraphs: readonly string[] };
-
-export function oldShareCheck(presence: Exclude<Presence, { status: 'unknown' }>): OldShareCheck {
-  if (presence.status === 'unmarked') return { kind: 'verify' };
-  if (!presence.namespaceEstablished) return { kind: 'skip' };
-  return presence.status === 'present'
-    ? { kind: 'compare', publishedGraphs: presence.graphs }
-    : { kind: 'verify' };
-}
-
 function shareGraphs(asset: AssetInNamespace): string[] {
   return legacyLayerGraphs(asset, MemoryLayer.SharedWorkingMemory);
 }
@@ -121,13 +111,14 @@ async function compareOldShares(
     readonly onChainCgId: string;
     readonly kaId: bigint;
     readonly merkleRoot: Uint8Array;
-    readonly share: OldShareCheck;
+    readonly presence: Exclude<Presence, { status: 'unknown' }>;
   },
   unmatched: UnmatchedOldShares,
 ): Promise<PublishedContentInOldShare> {
-  if (asset.share.kind === 'skip') return { status: 'none' };
+  const { presence } = asset;
+  if (presence.status !== 'unmarked' && !presence.namespaceEstablished) return { status: 'none' };
   if (typeof chain?.getMerkleLeafCount !== 'function' || typeof chain.getMerkleRootCount !== 'function') return { status: 'none' };
-  const lacking = asset.share.kind === 'verify' ? '' : asset.share.publishedGraphs
+  const lacking = presence.status !== 'present' ? '' : presence.graphs
     .map(graph => `FILTER NOT EXISTS { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } }`).join(' ');
   for (const graphUri of shareGraphs(asset)) {
     const held = await store.query(

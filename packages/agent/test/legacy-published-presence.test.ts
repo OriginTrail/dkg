@@ -357,7 +357,12 @@ describe('legacy published presence', () => {
       commitment(chain.root),
     ]);
     const target = handler();
-    await expectLegacyCopy(target);
+    const read = vi.spyOn(store, 'query');
+    await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
+    expect(read.mock.calls.map(([, opts]) => opts?.source)
+      .filter(source => source?.startsWith('agent.finalization.legacy')))
+      .toEqual(['agent.finalization.legacyRoute', 'agent.finalization.legacyPrivateMembers']);
+    await expect(reconcile(target)).resolves.toBe('already-confirmed');
     const previous = chain.root;
     chain.root = computeFlatKCRootV10([ROWS[0]!], [privateRoot]);
     await expect(reconcile(target)).resolves.toBe('no-swm');
@@ -381,7 +386,11 @@ describe('legacy published presence', () => {
       ...(layout === 'token' ? [{ subject: UAL + '/1', predicate: DKG + 'partOf', object: UAL, graph }] : []),
     ]);
     const data = contextGraphDataUri(CG);
-    await insert(data, [root, EXTRA]);
+    await insert(data, [root]);
+    await expectLegacyCopy(handler());
+    await insert(data, [EXTRA]);
+    await expectLegacyCopy(handler());
+    expect(await legacyPublishedPresence(store, { ...asset, ual: other, merkleRoot: intact })).toMatchObject({ status: 'present' });
     await store.delete([{ ...root, graph: data }]);
     await expectMissing(handler());
     expect(await legacyPublishedPresence(store, { ...asset, ual: other, merkleRoot: intact })).toMatchObject({ status: 'present' });

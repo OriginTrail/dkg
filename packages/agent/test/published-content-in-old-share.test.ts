@@ -209,7 +209,7 @@ describe('a published asset held only as an old share', () => {
     }
     const probe = read.mock.calls.find(([, options]) => options?.source === 'agent.finalization.legacyRoute')![0];
     expect(probe).toMatch(/SELECT DISTINCT \?fact \?name WHERE/i);
-    expect(probe.match(/\bLIMIT\s+\d+/gi)).toEqual(['LIMIT 6']);
+    expect(probe.match(/\bLIMIT\s+\d+/gi)).toEqual(['LIMIT 8']);
   });
 
   it('retries a private snapshot without a local anchor and settles only against the chain', async () => {

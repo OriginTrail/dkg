@@ -25,7 +25,7 @@ type Asset = {
 };
 const ENTITY_PREDICATES = [DKG_ROOT_ENTITY_LEGACY, DKG_ENTITY];
 const entityValues = ENTITY_PREDICATES.map(predicate => `<${predicate}>`).join(' ');
-const routeFacts = new Set(['marked', 'held', 'missing', 'detail']);
+const routeFacts = new Set(['marked', 'held', 'missing', 'detail', 'private', 'shared']);
 // With DISTINCT, two different labels suffice to prove a conflict.
 const routeResultLimit = routeFacts.size + 2;
 type Status = 'present' | 'missing' | 'unknown';
@@ -42,6 +42,7 @@ function published(status: 'present' | 'missing', graphs: readonly string[], nam
 }
 
 type Route = {
+  snapshot: 'private' | 'shared' | undefined;
   status: 'marked'; data: string[]; meta: string[]; marker: string; namespaceGuard: string; namespaceEstablished: boolean;
 };
 
@@ -106,10 +107,10 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Route | Pr
       { <${ual}> <${DKG}status> "confirmed" . BIND("marked" AS ?fact) }
       ${hint === undefined ? `UNION { <${ual}> <${DKG}subGraphName> ?name . BIND("label" AS ?fact) }` : ''}
       UNION { ?token <${DKG}partOf> <${ual}> . BIND("detail" AS ?fact) }
-      UNION { ${directCommitment(ual)} . BIND("detail" AS ?fact) }
+      UNION { ${directCommitment(ual)} . BIND("private" AS ?fact) }
       UNION {
         ${directLink(ual, '?root')} .
-        BIND(IF(EXISTS { ${otherAsset(meta, ual)} }, "detail",
+        BIND(IF(EXISTS { ${otherAsset(meta, ual)} }, "shared",
           IF(EXISTS { ${payload} }, "held", "missing")) AS ?fact)
       }
     }
@@ -139,7 +140,8 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Route | Pr
   if (inferred !== undefined && !validateSubGraphName(inferred).valid) {
     return published('missing', [], false);
   }
-  if (inferred === undefined && !facts.has('detail')) {
+  const snapshot = facts.has('private') ? 'private' : facts.has('shared') ? 'shared' : undefined;
+  if (!snapshot && inferred === undefined && !facts.has('detail')) {
     return published(facts.has('held') && !facts.has('missing') ? 'present' : 'missing', data, true);
   }
   const marker = union(meta, `<${ual}> <${DKG}status> "confirmed"`);
@@ -148,7 +150,7 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Route | Pr
     ? `FILTER NOT EXISTS { ${labels} }`
     : `FILTER EXISTS { ${labels} }
        FILTER NOT EXISTS { { ${labels} } FILTER(STR(?name) != ${sparqlString(inferred)}) }`;
-  return { status: 'marked', marker, meta, namespaceGuard, namespaceEstablished: hint !== undefined || inferred === undefined,
+  return { status: 'marked', snapshot, marker, meta, namespaceGuard, namespaceEstablished: hint !== undefined || inferred === undefined,
     data: inferred === undefined ? data : legacyPublishedGraphs({ ...asset, subGraphName: inferred }) };
 }
 
@@ -194,6 +196,10 @@ export async function legacyPublishedPresence(store: TripleStore, asset: Asset):
     const { ual } = asset;
     step = 'published subjects';
     const patterns = presencePatterns(route, ual);
+    if (route.snapshot) {
+      step = 'member snapshot';
+      return await checkMembers(store, patterns, route, route.snapshot === 'private', asset.merkleRoot);
+    }
     const { marker, namespaceGuard, links, payload, commitments, orphaned } = patterns;
     const result = await store.query(`SELECT ?marked ?complete ?hasPrivate ?shared WHERE {
       { ${marker} }
@@ -219,15 +225,20 @@ export async function legacyPublishedPresence(store: TripleStore, asset: Asset):
     // Shared subjects and private commitments both require a complete
     // snapshot matching the asset's own anchor.
     step = 'member snapshot';
-    const snapshot = await readPrivateSnapshot(store, patterns);
-    step = 'member verification';
-    const status = snapshot.kind === 'complete'
-      ? verifyPrivateMembers(snapshot, row.hasPrivate !== undefined, asset.merkleRoot) : snapshot.kind;
-    if (status === 'unknown') return { status, reason: 'inconclusive member snapshot or anchor' };
-    return published(status, data, namespaceEstablished);
+    return await checkMembers(store, patterns, route, row.hasPrivate !== undefined, asset.merkleRoot);
   } catch (error) {
     return { status: 'unknown', reason: `${step}: ${error instanceof Error ? error.message : String(error)}` };
   }
+}
+
+async function checkMembers(
+  store: TripleStore, patterns: ReturnType<typeof presencePatterns>, route: Route,
+  requirePrivate: boolean, expected?: Uint8Array,
+): Promise<Presence> {
+  const snapshot = await readPrivateSnapshot(store, patterns);
+  const status = snapshot.kind === 'complete' ? verifyPrivateMembers(snapshot, requirePrivate, expected) : snapshot.kind;
+  if (status === 'unknown') return { status, reason: 'inconclusive member snapshot or anchor' };
+  return published(status, route.data, route.namespaceEstablished);
 }
 
 type PrivateSnapshot = {
@@ -347,5 +358,14 @@ function verifyPrivateMembers(snapshot: PrivateSnapshot, requirePrivate: boolean
   if (commitments.length && verifies([])) return 'present';
   if (copies.size > 1 && [...copies.values()].some(verifies)) return 'present';
   // Older replicas may each hold just part of the collection.
-  return verifies([...combined.values()]) ? 'present' : 'missing';
+  if (verifies([...combined.values()])) return 'present';
+  // Two single-statement publications can use the same public subject
+  // in the same replica. Check each complete statement against this UAL's
+  // own anchor. Never infer ownership from the subject alone.
+  if (!commitments.length && members.size === 1 && combined.size > 1) {
+    for (const quad of combined.values()) {
+      if (members.has(quad.subject) && verifies([quad])) return 'present';
+    }
+  }
+  return 'missing';
 }
