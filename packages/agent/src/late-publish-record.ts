@@ -39,7 +39,7 @@ import { canBeMinedByNow } from './internal/mined-by-now.js';
 import type { ChainSays } from './finish-confirmed-publish.js';
 import { succeedsWithin } from './internal/succeeds-within.js';
 import { lookBesideOtherWork } from './internal/published-elsewhere-queue.js';
-import { askAndNote, dropNotes, isOver, noteMined, recordElsewhereThenForget, watchOpen, type ConfirmedOnlyError, type ReleasedState, type Settlement } from './internal/settled-publish-look.js';
+import { askAndNote, dropNotes, isBeingRecorded, isOver, noteMined, recordElsewhereThenForget, watchAll, watchOpen, type ConfirmedOnlyError, type ReleasedState, type Settlement } from './internal/settled-publish-look.js';
 import { forgetRecord, forgetTransaction, hasUnconfirmedPublish, keepTransaction, openKeyOf, readAllRecords, readRecords, type UnconfirmedPublish } from './internal/unconfirmed-publish-records.js';
 
 /** The same direct update again is a repeat for this long after a late record: its caller may not know of that. */
@@ -209,13 +209,15 @@ export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning:
   }
 }
 
+export const watchTransactions = (agent: DKGAgent): (() => boolean) => watchAll(runtimeOf(agent));
+
 async function isOneOpen(agent: DKGAgent, sent: readonly UnconfirmedPublish[], chainSays: ChainSays): Promise<boolean> {
   const { released } = runtimeOf(agent);
   for (const record of sent) {
     const key = openKeyOf(record);
     if (!released.has(key) && Date.now() - record.signedAtMs < HOLD_BACK_PENDING_MS) return true;
     if (released.get(key) === 'replaced' || await isPrivatePartHere(agent, record.request)) continue;
-    if (!released.has(key)) return true;
+    if (!released.has(key) || isBeingRecorded(runtimeOf(agent), record)) return true;
     if (await chainSays(key, async signal => {
       const stillCounts = watchOpen(runtimeOf(agent), record);
       const isMined = await canBeMinedByNow(agent['chain'], record.txHash, signal);

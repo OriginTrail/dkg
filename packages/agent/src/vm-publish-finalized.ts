@@ -5,7 +5,7 @@ import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from
 import { clearSharedCopyAfterConfirmedUpdate } from './queued-publish-finalization.js';
 import { planKnowledgeAssetVmPublication, type FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
-import { forgetUnconfirmedPublishes, isPublishOpen, onePublishAtATime, publishKeepingTransactions, settleBeforeReplacing, settleEarlierPublish } from './late-publish-record.js';
+import { forgetUnconfirmedPublishes, isPublishOpen, onePublishAtATime, publishKeepingTransactions, settleBeforeReplacing, settleEarlierPublish, watchTransactions } from './late-publish-record.js';
 import { storeAdmissionRetrier } from './store-admission-retry.js';
 import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, buildAssertionPublishReceiptQuads, parseAssertionSealQuads, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, type SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
@@ -49,6 +49,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     return recordPublishElsewhere({
       ...this.confirmedPublishHost(), publisher: this.publisher, chain: this.chain, ownAuthors: () => this.ownAuthors(),
       isPublishOpen: (kaUal, whenRunning, chainSays) => isPublishOpen(this, kaUal, whenRunning, chainSays),
+      watchTransactions: () => watchTransactions(this),
       leaveToPublish: runsUnder => leaveToOwnPublish(this, runsUnder, asset), signal,
     }, asset).catch((error: unknown) => {
       if (!signal.aborted) this.warnNotRecorded(asset.name, error);

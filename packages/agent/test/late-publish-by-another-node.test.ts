@@ -308,6 +308,88 @@ describe('a version that another node publishes while this node waits for its ow
       await expectRecorded(node, sealed);
     });
 
+    it.each([
+      ['whether another name claims it', 'agent.ownAssetRecords.byUal', 'is mined', 'is still shared'],
+      ['whether another name claims it', 'agent.ownAssetRecords.byUal', 'is mined', 'is a draft with other content'],
+      ['whether its shared copy is here', 'agent.finishConfirmedPublish.sharedCopy', 'is mined', 'is still shared'],
+      ['whether its shared copy is here', 'agent.finishConfirmedPublish.sharedCopy', 'is mined, and has not gone on from there', 'is still shared'],
+      ['whether its shared copy is here', 'agent.finishConfirmedPublish.sharedCopy', 'waits for its block', 'is still shared'],
+    ])('is not recorded by a sync when, while the store is asked %s (%s), the timer learns that its transaction %s, and the asset %s', async (_what, source, found, asset) => {
+      const { sealed, confirmed, ...node } = await letGo('no node knows it');
+      if (asset !== 'is still shared') {
+        await setPrivatePart('hidden');
+        await reopen(node);
+        await edit(node);
+        await setPrivatePart('other');
+      }
+      const chainIsAsked = vi.spyOn(chain, 'resolvePublishTransaction');
+      const { promise: isHeld, resolve: held } = Promise.withResolvers<void>();
+      const { promise: mayGoOn, resolve: goOn } = Promise.withResolvers<void>();
+      const query = store.query.bind(store);
+      let turn: Promise<void> | undefined;
+      let holdsTimer = false;
+      const queries = vi.spyOn(store, 'query').mockImplementation(async (text, options) => {
+        if (holdsTimer && chainIsAsked.mock.calls.length > 1) {
+          holdsTimer = false;
+          held();
+          await mayGoOn;
+        }
+        const rows = await query(text, options);
+        // The chain has just told the sync that no node knows the transaction.
+        if (!turn && options?.source === source && chainIsAsked.mock.calls.length > 0) {
+          holdsTimer = found.endsWith('from there');
+          chain.answers.set(txHash, found === 'waits for its block' ? { status: 'pending-mempool' } : confirmed);
+          turn = settleUnconfirmedPublishes(node.agent);
+          await (holdsTimer ? isHeld : turn);
+        }
+        return rows;
+      });
+      await reconcile(node, sealed);
+      expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
+      goOn();
+      expect(turn).toBeDefined();
+      await turn;
+      queries.mockRestore();
+      expect(await hasOpenPublish(node.agent, sealed.kaUal)).toBe(true);
+
+      chain.answers.set(txHash, confirmed);
+      await setPrivatePart('hidden');
+      await timerTurn(node.agent);
+      expect(await node.history()).toMatchObject({ vmCurrentAssertion: ethers.hexlify(sealed.merkleRoot).slice(2) });
+      expect(await records()).toEqual([]);
+    });
+
+    it('is not recorded by a sync that the chain tells of no transaction while the timer has found it mined and goes on with it', async () => {
+      const { sealed, confirmed, ...node } = await letGo('no node knows it');
+      chain.answers.set(txHash, confirmed);
+      const { promise: isHeld, resolve: held } = Promise.withResolvers<void>();
+      const { promise: mayGoOn, resolve: goOn } = Promise.withResolvers<void>();
+      const chainIsAsked = vi.spyOn(chain, 'resolvePublishTransaction');
+      const query = store.query.bind(store);
+      let isFirst = true;
+      vi.spyOn(store, 'query').mockImplementation(async (text, options) => {
+        if (isFirst && chainIsAsked.mock.calls.length > 0) {
+          isFirst = false;
+          held();
+          await mayGoOn;
+        }
+        return query(text, options);
+      });
+      const turn = settleUnconfirmedPublishes(node.agent);
+      await isHeld;
+      chain.answers.set(txHash, { status: 'not-found' }); // From an endpoint that is behind.
+      await reconcile(node, sealed);
+      expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
+      goOn();
+      await turn;
+      expect(await hasOpenPublish(node.agent, sealed.kaUal)).toBe(true);
+
+      chain.answers.set(txHash, confirmed);
+      await setPrivatePart('hidden');
+      await timerTurn(node.agent);
+      await expectRecorded(node, sealed);
+    });
+
     it('keeps the transaction that no node has known for a week, when it is mined while the timer looks at the version of the other node', async () => {
       const { sealed, confirmed, ...node } = await letGo('it stays open');
       await reconcile(node, sealed);
@@ -460,7 +542,18 @@ describe('a version that another node publishes while this node waits for its ow
       for (let turn = 0; turn < 10; turn++) await timerTurn(node.agent);
       chain.answers.set(txHash, confirmed);
       const ask = (signal: AbortSignal) => isPublishOpen(node.agent, sealed.kaUal, vi.fn(), async (_, question) => (await question(signal))()!);
-      await ask(AbortSignal.abort());
+      const { promise: mayAnswer, resolve: answer } = Promise.withResolvers<void>();
+      const resolve = chain.resolvePublishTransaction!.bind(chain);
+      const asked = vi.spyOn(chain, 'resolvePublishTransaction').mockImplementationOnce(async (...args) => {
+        await mayAnswer;
+        return resolve(...args);
+      });
+      const question = new AbortController();
+      const late = ask(question.signal);
+      await vi.waitFor(() => expect(asked).toHaveBeenCalledOnce());
+      question.abort();
+      answer();
+      await late;
       expect(await hasOpenPublish(node.agent, sealed.kaUal)).toBe(false);
       await ask(new AbortController().signal);
       expect(await hasOpenPublish(node.agent, sealed.kaUal)).toBe(true);
