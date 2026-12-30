@@ -33,6 +33,8 @@ interface ElsewhereHost extends PublishHost {
   readonly publisher: object; readonly chain: Pick<ChainAdapter, 'readKnowledgeAssetVersionSnapshot'>;
   leaveToPublish(runsUnder: string): void; ownAuthors(): Iterable<string | undefined>;
   isPublishOpen(kaUal: string, whenRunning: () => void, chainSays: ChainSays): Promise<boolean>;
+  /** The result says whether nobody has found a transaction of this node for the asset open or mined since. */
+  watchTransactions(kaUal: string): () => boolean;
   /** Ends a question to the chain, because the node stops. The asset stays as it is then. */
   readonly signal: AbortSignal;
 }
@@ -60,7 +62,8 @@ export async function finishConfirmedPublish(
     const record = await readRecord(host.store, asset);
     if (!record.isShared) return false;
     const confirmed = await readConfirmed(host.store, asset, record);
-    if (confirmed?.action !== 'finishShare' || !await markAsPublished(host, asset, confirmed.version)) return false;
+    if (confirmed?.action !== 'finishShare' || await isSharedCopyHere(host.store, asset, confirmed.version)) return false;
+    await markAsPublished(host, asset, confirmed.version);
     // The asset is marked, so this must not fail it. What stays is dropped by the timer.
     await host.forgetTransactions(confirmed.version.publishedUal, confirmed.version.merkleRoot).catch(() => undefined);
     return true;
@@ -129,9 +132,13 @@ async function recordConfirmed(host: ElsewhereHost, asset: NamedAsset, chainSays
   const isMined: ChainSays = async (txHash, ask) => await isCurrent() && await ofVersion(txHash, ask);
   let isLeft = false;
   const whenRunning = () => { host.leaveToPublish(version.publishedUal); isLeft = true; };
+  const noneFoundSince = host.watchTransactions(version.publishedUal);
   if (await host.isPublishOpen(version.publishedUal, whenRunning, isMined)) return !isLeft || action === 'none';
   if (action === 'none' || await isClaimedTwice(host.store, asset.contextGraphId, record.reservedUal!, host.ownAuthors)) return true;
   if (!await isCurrent()) return true;
+  if (action === 'finishShare' && await isSharedCopyHere(host.store, asset, version)) return true;
+  // The store was asked since the look at the transactions, and the timer can have found one mined meanwhile: look again.
+  if (!noneFoundSince()) return recordConfirmed(host, asset, chainSays);
   if (action === 'finishShare') await markAsPublished(host, asset, version);
   else await host.stampPublishedLifecycle({ ...version, besideNewerContent: true });
   return true;
@@ -161,21 +168,22 @@ async function isNewest(
   return true;
 }
 
-/** Not while the shared copy is there: whoever clears it away comes back to the asset. */
+/** The asset is not marked as published until it is gone: whoever clears it away comes back to the asset. */
+async function isSharedCopyHere(store: TripleStore, { contextGraphId, subGraphName }: NamedAsset, { scope }: ConfirmedVersion): Promise<boolean> {
+  const sharedCopy = assertSafeIri(knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.SharedWorkingMemory, scope, subGraphName));
+  const resident = await store.query(`ASK { GRAPH <${sharedCopy}> { ?s ?p ?o } }`, { source: 'agent.finishConfirmedPublish.sharedCopy' });
+  return resident.type !== 'boolean' || resident.value;
+}
+
 async function markAsPublished(
   host: PublishHost, { contextGraphId, name, agentAddress, subGraphName }: NamedAsset, version: ConfirmedVersion,
-): Promise<boolean> {
-  const { scope } = version;
-  const sharedCopy = assertSafeIri(knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.SharedWorkingMemory, scope, subGraphName));
-  const resident = await host.store.query(`ASK { GRAPH <${sharedCopy}> { ?s ?p ?o } }`, { source: 'agent.finishConfirmedPublish.sharedCopy' });
-  if (resident.type !== 'boolean' || resident.value) return false;
+): Promise<void> {
   // First, because the marked asset is not looked at here again: its share is used up.
   await deleteByPatternWithoutCount(host.store, {
     graph: contextGraphMetaUri(contextGraphId), subject: assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName),
     predicate: SWM_SHARE_COMPLETE_PRED,
   });
   await host.stampPublishedLifecycle(version);
-  return true;
 }
 
 type LifecycleRecord = Awaited<ReturnType<typeof readRecord>>;

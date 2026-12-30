@@ -2,7 +2,7 @@
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { describe, expect, it, vi } from 'vitest';
 import { ConfirmedCatalogObligationErrorV1 } from '../src/confirmed-catalog-obligation-error.js';
-import { askAndNote, dropNotes, noteMined, noteState, watchOpen, type ConfirmedOnlyError, type ReleasedState, type Settlement } from '../src/internal/settled-publish-look.js';
+import { askAndNote, dropNotes, isBeingRecorded, noteMined, noteState, watchAsset, watchOpen, type ConfirmedOnlyError, type ReleasedState, type Settlement } from '../src/internal/settled-publish-look.js';
 import { keepTransaction, openKeyOf, readRecords, type UnconfirmedPublish } from '../src/late-publish-store.js';
 
 const record = { txHash: '0xaa', signedAtMs: 1, request: { kaUal: 'did:dkg:mock:31337/0x1111111111111111111111111111111111111111/1', name: 'asset' } } as UnconfirmedPublish;
@@ -58,14 +58,62 @@ describe('two questions about a transaction at the same time', () => {
       const ask = vi.fn((onMined: () => void) => new Promise<Settlement>((resolve, reject) => { waiting.push({ resolve, reject, onMined }); }));
       const result = askAndNote(store, runtime, about, ask);
       result.catch(() => {}); // Each test looks at it itself.
+      const mined = () => waiting.at(-1)!.onMined();
       const fail = (error: Error, isMined = false) => {
-        if (isMined) waiting.at(-1)!.onMined();
+        if (isMined) mined();
         waiting.at(-1)!.reject(error);
       };
-      return { ask, result, answer: (answer: Settlement) => waiting.at(-1)!.resolve(answer), fail };
+      return { ask, result, answer: (answer: Settlement) => waiting.at(-1)!.resolve(answer), mined, fail };
     };
     return { store, runtime, question };
   }
+
+  it.each<[string, Settlement | Error]>([
+    ['an answer', confirmed], ['the answer that a newer version has replaced it', { state: 'gone', left: 'replaced' }], ['no answer', new Error('the chain is not reachable')],
+  ])('a mined transaction is being recorded until its question ends with %s', async (_with, end) => {
+    const { store, runtime, question } = setUp();
+    const [first, second] = [question(), question()];
+    const isRecorded = () => [record, other].map((one) => isBeingRecorded(runtime, one));
+    const stillCounts = watchAsset(runtime, record.request.kaUal);
+    expect([isRecorded(), stillCounts()]).toEqual([[false, false], true]);
+    first.mined();
+    expect([isRecorded(), stillCounts()]).toEqual([[true, false], false]);
+    second.mined();
+    if (end instanceof Error) first.fail(end);
+    else first.answer(end);
+    await first.result.catch(() => {});
+    expect(isRecorded(), 'someone else is still at it').toEqual([true, false]);
+    second.answer({ state: 'gone', left: 'replaced' });
+    if (!(end instanceof Error) && end.state === 'gone') await second.result;
+    else await vi.waitFor(() => expect(second.ask).toHaveBeenCalledTimes(2)); // The first one has found it open.
+    expect(isRecorded()).toEqual([false, false]);
+    await store.close();
+  });
+
+  it('whoever watches an asset hears of each of its transactions that is found open, of none that is gone, and of none of another asset', async () => {
+    const { store, runtime, question } = setUp();
+    const answers: [Settlement, boolean][] = [[gone, true], [pending, false], [confirmed, false]];
+    for (const [answer, stillCounts] of answers) {
+      const watched = watchAsset(runtime, record.request.kaUal);
+      const asked = question(other);
+      asked.answer(answer);
+      await asked.result;
+      expect(watched()).toBe(stillCounts);
+    }
+    const watched = watchAsset(runtime, record.request.kaUal);
+    const [otherAsset, neverFound] = ['2', '3'].map((number) => ({ ...record, txHash: `0x${number}`, request: { ...record.request, kaUal: record.request.kaUal.replace(/1$/, number) } }));
+    const watchedOther = watchAsset(runtime, otherAsset!.request.kaUal);
+    const watchedNeverFound = watchAsset(runtime, neverFound!.request.kaUal);
+    await noteMined(store, runtime, otherAsset!);
+    const asked = question(otherAsset!);
+    asked.mined();
+    expect([watched(), watchedOther(), watchedNeverFound()]).toEqual([true, false, true]);
+    asked.answer(gone);
+    await asked.result;
+    await noteMined(store, runtime, record);
+    expect([watched(), watchedNeverFound()]).toEqual([false, true]);
+    await store.close();
+  });
 
   it.each<[string, Settlement | 'mined', again: Settlement, ReleasedState | undefined]>([
     ['pending', pending, pending, 'retry'], ['pending, and awaited by new content', { state: 'pending', retryAtMs: Infinity }, pending, 'retry'],

@@ -33,23 +33,50 @@ export type ConfirmedOnlyError = Error & { readonly confirmedOnly: true };
 
 type Runtime = { readonly released: Map<string, ReleasedState>; storeIsEmpty: boolean };
 
-/** By {@link openKeyOf}: another object each time that someone finds the transaction open. */
-const lastOpenByRuntime = new WeakMap<Runtime, Map<string, object>>();
-function lastOpenOf(runtime: Runtime): Map<string, object> {
-  const lastOpen = lastOpenByRuntime.get(runtime) ?? new Map<string, object>();
-  lastOpenByRuntime.set(runtime, lastOpen);
-  return lastOpen;
+interface Finds {
+  /** By {@link openKeyOf}: another object each time that someone finds the transaction open. */
+  readonly lastOpen: Map<string, object>;
+  /** The questions of {@link askAndNote} that are not answered yet, and whether the chain is known to have that transaction. */
+  readonly asked: Set<{ readonly key: string; isMined: boolean }>;
+  /** By asset: how often one of its transactions was found open or mined. Stays until the next start, for whoever still watches. */
+  readonly ofAsset: Map<string, number>;
+}
+const findsByRuntime = new WeakMap<Runtime, Finds>();
+function findsOf(runtime: Runtime): Finds {
+  const finds = findsByRuntime.get(runtime) ?? { lastOpen: new Map(), asked: new Set(), ofAsset: new Map() };
+  findsByRuntime.set(runtime, finds);
+  return finds;
 }
 
+const countFind = ({ ofAsset }: Finds, { request: { kaUal } }: UnconfirmedPublish): void => { ofAsset.set(kaUal, (ofAsset.get(kaUal) ?? 0) + 1); };
+
 /** The chain has the transaction, or a node still waits to mine it. */
-const markOpen = (runtime: Runtime, record: UnconfirmedPublish): void => { lastOpenOf(runtime).set(openKeyOf(record), {}); };
+function markOpen(runtime: Runtime, record: UnconfirmedPublish): void {
+  const finds = findsOf(runtime);
+  finds.lastOpen.set(openKeyOf(record), {});
+  countFind(finds, record);
+}
+
+/** Whether the chain has the transaction and someone is at work to record what it published. They note what comes of it. */
+export const isBeingRecorded = (runtime: Runtime, record: UnconfirmedPublish): boolean => (
+  [...findsOf(runtime).asked].some(({ key, isMined }) => isMined && key === openKeyOf(record)));
+
+/**
+ * For whoever reads more after a look: the result says whether nobody has found a transaction of the asset open or mined
+ * since, also one that is no longer kept. Those of other assets don't count: a busy node finds them all the time.
+ */
+export function watchAsset(runtime: Runtime, kaUal: string): () => boolean {
+  const { ofAsset } = findsOf(runtime);
+  const before = ofAsset.get(kaUal);
+  return () => ofAsset.get(kaUal) === before;
+}
 
 /**
  * To be called before the chain is asked about a transaction. An answer that it is gone counts for as long as the result
  * says so: until someone else has found it open. That can be the newer answer, also when it was there first.
  */
 export function watchOpen(runtime: Runtime, record: UnconfirmedPublish): () => boolean {
-  const lastOpen = lastOpenOf(runtime);
+  const { lastOpen } = findsOf(runtime);
   const key = openKeyOf(record);
   const before = lastOpen.get(key) ?? {};
   lastOpen.set(key, before); // So that one which is dropped meanwhile differs too.
@@ -99,23 +126,29 @@ export async function whileAsked<T>(runtime: Runtime, record: UnconfirmedPublish
 export async function askAndNote(
   store: DKGAgent['store'], runtime: Runtime, record: UnconfirmedPublish, ask: (onMined: () => void) => Promise<Settlement>,
 ): Promise<{ readonly answer: Settlement; readonly state: ReleasedState | undefined }> {
+  const finds = findsOf(runtime);
   for (;;) {
     const stillCounts = watchOpen(runtime, record);
-    let isMined = false;
-    const answer = await ask(() => { isMined = true; }).catch(async (error: unknown) => {
-      // One that a newer version has replaced stays so, unless the asset has just been recorded with it.
-      const isReplaced = runtime.released.get(openKeyOf(record)) === 'replaced' && !(error instanceof ConfirmedCatalogObligationErrorV1);
-      if (isMined && !isReplaced) {
-        markOpen(runtime, record);
-        await noteState(store, runtime, record, undefined).catch(() => undefined); // Also when the store fails, it counts as kept.
-      }
-      throw error;
-    });
-    const state = leftOf(answer);
-    if (state !== undefined && !stillCounts()) continue;
-    if (answer.state !== 'gone') markOpen(runtime, record);
-    await noteState(store, runtime, record, state, answer.state === 'recorded');
-    return { answer, state };
+    const question = { key: openKeyOf(record), isMined: false };
+    finds.asked.add(question);
+    try {
+      const answer = await ask(() => { question.isMined = true; countFind(finds, record); }).catch(async (error: unknown) => {
+        // One that a newer version has replaced stays so, unless the asset has just been recorded with it.
+        const isReplaced = runtime.released.get(question.key) === 'replaced' && !(error instanceof ConfirmedCatalogObligationErrorV1);
+        if (question.isMined && !isReplaced) {
+          markOpen(runtime, record);
+          await noteState(store, runtime, record, undefined).catch(() => undefined); // Also when the store fails, it counts as kept.
+        }
+        throw error;
+      });
+      const state = leftOf(answer);
+      if (state !== undefined && !stillCounts()) continue;
+      if (answer.state !== 'gone') markOpen(runtime, record);
+      await noteState(store, runtime, record, state, answer.state === 'recorded');
+      return { answer, state };
+    } finally {
+      finds.asked.delete(question);
+    }
   }
 }
 
@@ -128,7 +161,7 @@ export function noteMined(store: DKGAgent['store'], runtime: Runtime, record: Un
 /** Only the transactions with these keys are kept: drop the notes about others, except that one was over, see {@link noteState}. */
 export function dropNotes(runtime: Runtime, kept: ReadonlySet<string>): void {
   for (const [key, state] of runtime.released) if (!kept.has(key) && !isOver(state)) runtime.released.delete(key);
-  const lastOpen = lastOpenOf(runtime);
+  const { lastOpen } = findsOf(runtime);
   for (const key of lastOpen.keys()) if (!kept.has(key)) lastOpen.delete(key);
 }
 
