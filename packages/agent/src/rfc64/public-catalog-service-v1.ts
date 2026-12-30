@@ -1526,7 +1526,8 @@ export class Rfc64PublicCatalogServiceV1 {
         if (signal.aborted || remotePeerIds.size === 0) return;
         let error: unknown = null;
         try {
-          await this.synchronizeCurrentCatalogHeadFromProviders({
+          // Outside of any exchange: a later list holds up the shares of its graph again, see `#runTask` of the receiver.
+          await this.#synchronizeCurrentCatalogHeadFromProviders({
             remotePeerIds: [...remotePeerIds],
             scope,
             signal,
