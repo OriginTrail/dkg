@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import {
-  isSparqlKeyword, readBindAssignment, readFilterExpressionEnd, type PreparedSparqlQuery,
-} from '@origintrail-official/dkg-rdf-utils/sparql';
+import { isSparqlKeyword, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
+import { readBindAssignment, readFilterExpressionEnd } from './sparql-expression-readers.js';
 import { isSubqueryGroup } from './sparql-graph-block.js';
 import { transitionGraphScope } from './sparql-query-transition.js';
 

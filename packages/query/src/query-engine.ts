@@ -34,8 +34,8 @@ export interface QueryOptions extends StoreQueryOptions {
   /**
    * When true and contextGraphId is set, query runs over both data and shared memory graphs (union).
    * Without GRAPH, aggregates, GROUP BY, ORDER BY, LIMIT and OFFSET cover both as one set, and equal rows
-   * are given once. With GRAPH, each part is asked on its own, the published rows first. A pattern outside
-   * GRAPH matches inside one graph at a time.
+   * are given once. With GRAPH, or with a nested SELECT that has no aggregate, each part is asked on its own,
+   * the published rows first. A pattern outside GRAPH matches inside one graph at a time.
    */
   includeSharedMemory?: boolean;
   /** @deprecated Use includeSharedMemory */

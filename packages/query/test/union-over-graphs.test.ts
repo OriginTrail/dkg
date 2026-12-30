@@ -317,7 +317,7 @@ describe.each(endpoint ? ['Blazegraph', 'no engine named'] : ['Oxigraph', 'Blaze
     ['a nested DISTINCT over a repeated group', inner('?k', `SELECT DISTINCT ?k WHERE { ${REPEATED} . ?s <${KIND}> ?k }`),
       [{ k: 'urn:kind:x' }], [{ k: 'urn:kind:x' }], [{ k: 'urn:kind:x' }, { k: 'urn:kind:x' }]],
     ['a nested GROUP BY over a repeated group', inner('?k ?y', `SELECT ?k (COUNT(*) AS ?y) WHERE { ${REPEATED} . ?s <${KIND}> ?k } GROUP BY ?k`), kinds(4), kinds(8), kinds(1, 3)],
-    ['a nested LIMIT over a repeated group', inner('?s', `SELECT ?s WHERE { ${REPEATED} } ORDER BY ?s LIMIT 1`), items(1), items(1), items(3, 4), items(3)],
+    ['a nested LIMIT over a repeated group', inner('?s', `SELECT ?s WHERE { ${REPEATED} } ORDER BY ?s LIMIT 1`), items(1), items(1, 3, 4), items(3, 4), items(3)],
     ['a repeated group between two fixed terms', `SELECT (COUNT(*) AS ?y) WHERE { <urn:count:3> (<${AFTER}>|<${HAS}>)+ <urn:count:4> }`, numbers(1), numbers(2), numbers(1)],
     ['a repeated group from a literal', `SELECT (COUNT(*) AS ?y) WHERE { "item 3"@en (^<${LABEL}>/<${AFTER}>)+ ?x }`, numbers(1), numbers(1), numbers(1)],
   ];

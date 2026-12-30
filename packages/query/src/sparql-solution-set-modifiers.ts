@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 import { transitionGraphScope } from './sparql-query-transition.js';
-import { solutionProjectionPlan, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
+import { hasNestedSelect } from './sparql-graph-dataset.js';
+import { isSparqlKeyword, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
 
 const AGGREGATES = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'SAMPLE', 'GROUP_CONCAT']);
 
 /**
- * True when a query or nested SELECT groups or aggregates its solutions.
- * Its answer over several parts
+ * True when a query, or a SELECT nested in it, makes one row out of several:
+ * GROUP BY, HAVING, or an aggregate function. Its answer over several parts
  * cannot be put together from the answers for each part.
  *
  * Consume the canonical prepared token stream so active UCHAR spellings are
@@ -26,23 +27,18 @@ export function hasAggregation(scope: PreparedSparqlQuery): boolean {
   });
 }
 
-/** Preserve the combined route's binding deduplication before slicing.
- * DISTINCT is applied to the caller's projection, not to the graph input.
- * Existing aggregate answers already use one read and remain unchanged. */
+/**
+ * The query to ask once over published and shared data together: one that groups, or one that sorts or slices.
+ * Two separate answers hold equal rows once, so a sorted or sliced SELECT gives DISTINCT rows of its projection.
+ * `undefined` leaves the query to a read of each part. So does a nested SELECT without an aggregate: it is
+ * answered over all graphs of the part, and its rows then join patterns in any of them.
+ */
 export function combinedSolutionScope(scope: PreparedSparqlQuery): PreparedSparqlQuery | undefined {
   if (hasAggregation(scope)) return scope;
-  const { prepared, source } = scope;
-  const { tokens } = prepared;
-  const { modified, selects } = solutionProjectionPlan(scope);
-  if (!modified) return;
-  if (scope.operation !== 'SELECT') return scope;
-  let rewritten = source;
-  // Apply edits in reverse source order to preserve all token coordinates.
-  for (const projection of selects.reverse()) {
-    if (projection.distinct || (projection.index !== prepared.prologue.endTokenIndex && !projection.sliced)) continue;
-    const select = tokens[projection.index]!;
-    const end = tokens[projection.start - 1]!.end;
-    rewritten = rewritten.slice(0, select.end) + ' DISTINCT ' + rewritten.slice(end);
-  }
-  return rewritten === source ? scope : transitionGraphScope(scope, rewritten);
+  const { hasLimit, hasOffset, hasOrderBy } = scope.solutionModifiers;
+  if ((!hasLimit && !hasOffset && !hasOrderBy) || hasNestedSelect(scope)) return undefined;
+  const { tokens, prologue: { endTokenIndex: select } } = scope.prepared;
+  if (scope.operation !== 'SELECT' || isSparqlKeyword(tokens, select + 1, 'DISTINCT')) return scope;
+  const last = tokens[isSparqlKeyword(tokens, select + 1, 'REDUCED') ? select + 1 : select];
+  return transitionGraphScope(scope, `${scope.source.slice(0, tokens[select].end)} DISTINCT ${scope.source.slice(last.end)}`);
 }

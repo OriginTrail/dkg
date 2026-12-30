@@ -1,4 +1,4 @@
-import { isSparqlKeyword, isSparqlWordPayload, type ValidPreparedSparql } from './sparql-lexical-scanner.js';
+import { isSparqlWordPayload, type ValidPreparedSparql } from './sparql-lexical-scanner.js';
 import type { PreparedSparqlQuery } from './sparql-query.js';
 import type { SparqlStructure } from './sparql-structure.js';
 
@@ -10,71 +10,17 @@ export interface SparqlSolutionModifiers {
   readonly insertionOffset: number;
 }
 
-function solutionModifierAt({ tokens }: ValidPreparedSparql, index: number) {
-  const token = tokens[index], next = tokens[index + 1];
-  if (token?.kind !== 'word' || isSparqlWordPayload(tokens, index)) return;
-  if (token.upper === 'LIMIT' || token.upper === 'OFFSET') return token.upper;
-  if (token.upper === 'ORDER' && next?.kind === 'word' && next.upper === 'BY') return 'ORDER BY';
-}
-
-export interface SolutionSelect {
-  readonly index: number;
-  readonly end: number;
-  readonly start: number;
-  readonly distinct: boolean;
-  readonly wildcard: boolean;
-  readonly children: SolutionSelect[];
-  sliced: boolean;
-  values?: number;
-}
-
-/** One lexical pass assigns each modifier to its own SELECT. Token
- * coordinates stay in the original source, including for nested pages. */
-export function solutionProjectionPlan({ prepared, structure }: PreparedSparqlQuery) {
-  const roots: SolutionSelect[] = [];
-  const selects: SolutionSelect[] = [];
-  const parents: SolutionSelect[] = [];
-  let modified = false;
-  for (const [index, token] of prepared.tokens.entries()) {
-    const depth = structure.braces.depthBefore[index]!;
-    while (parents.length && parents.at(-1)!.end <= index) parents.pop();
-    if (token.kind === 'word' && token.upper === 'SELECT' && !isSparqlWordPayload(prepared.tokens, index)) {
-      const end = depth ? structure.braces.matchingTokenIndexes[index - 1] : prepared.tokens.length;
-      if (end !== undefined && end > index) {
-        const distinct = isSparqlKeyword(prepared.tokens, index + 1, 'DISTINCT');
-        const start = index + (distinct || isSparqlKeyword(prepared.tokens, index + 1, 'REDUCED') ? 2 : 1);
-        const first = prepared.tokens[start];
-        const wildcard = first?.kind === 'symbol' && first.logicalValue === '*';
-        const entry: SolutionSelect = { index, end, sliced: false, start, distinct, wildcard, children: [] };
-        (parents.at(-1)?.children ?? roots).push(entry);
-        parents.push(entry);
-        selects.push(entry);
-      }
-    }
-    const owner = parents.at(-1);
-    const ownClause = owner && structure.braces.depthBefore[owner.index] === depth;
-    if (ownClause && isSparqlKeyword(prepared.tokens, index, 'VALUES')) owner.values = index;
-    const modifier = solutionModifierAt(prepared, index);
-    if (!modifier) continue;
-    modified = true;
-    if (ownClause && modifier !== 'ORDER BY') owner.sliced = true;
-  }
-  return { modified, roots, selects };
-}
-
 /** Syntax facts only; request ceilings and complete/page policy belong to callers. */
 export function readSolutionModifiers(prepared: ValidPreparedSparql, structure: SparqlStructure): SparqlSolutionModifiers {
   let hasLimit = false, hasOffset = false, hasOrderBy = false;
   let insertionOffset = prepared.source.length;
   for (const [index, token] of prepared.tokens.entries()) {
-    if (structure.braces.depthBefore[index] !== 0) continue;
-    if (token.kind === 'word' && token.upper === 'VALUES' && !isSparqlWordPayload(prepared.tokens, index)) {
-      insertionOffset = Math.min(insertionOffset, token.start);
-    }
-    const modifier = solutionModifierAt(prepared, index);
-    if (modifier === 'LIMIT') hasLimit = true;
-    if (modifier === 'OFFSET') hasOffset = true;
-    if (modifier === 'ORDER BY') hasOrderBy = true;
+    if (token.kind !== 'word' || structure.braces.depthBefore[index] !== 0 || isSparqlWordPayload(prepared.tokens, index)) continue;
+    if (token.upper === 'LIMIT') hasLimit = true;
+    if (token.upper === 'OFFSET') hasOffset = true;
+    if (token.upper === 'VALUES') insertionOffset = Math.min(insertionOffset, token.start);
+    const next = prepared.tokens[index + 1];
+    if (token.upper === 'ORDER' && next?.kind === 'word' && next.upper === 'BY') hasOrderBy = true;
   }
   return { hasLimit, hasOffset, hasOrderBy, insertionOffset };
 }

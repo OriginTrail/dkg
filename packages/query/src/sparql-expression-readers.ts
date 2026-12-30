@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { isSparqlKeyword } from './sparql-lexical-scanner.js';
-import type { PreparedSparqlQuery } from './sparql-query.js';
+import { isSparqlKeyword, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
 
 const symbol = (scope: PreparedSparqlQuery, index: number, value: string) => {
   const token = scope.prepared.tokens[index];

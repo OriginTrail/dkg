@@ -15,7 +15,6 @@ import {
 import { ScopedQueryViolationError } from './scoped-query-error.js';
 import { applyGraphDataset, applyEmptyGraphDataset, hasAlternatives, hasNestedSelect, hasRepeatedCompoundPath, hasRepeatedPathStep, hasUnion, withDatasetClauses, graphDatasetRewriteReady, type GraphDatasetRewriteResult } from './sparql-graph-dataset.js';
 import { MAX_CALLER_GRAPH_BRANCHES } from './sparql-caller-graph-read.js';
-import { localSubqueryPattern } from './sparql-local-subquery-pattern.js';
 import { answersDistinctRows, distinctSubselectPage, graphSubselectLimit } from './sparql-subselect-limit.js';
 import { equalRowsAreOneMatch, numberUnionBranches } from './sparql-dedup-pattern.js';
 import { buildDeduplicatedGraphPattern, projectsEveryVariable } from './sparql-dedup-graph-pattern.js';
@@ -200,10 +199,6 @@ interface ProjectedGraphPattern {
   readonly emptyProjection?: string;
 }
 
-function groupGraphAlternatives(scope: PreparedGraphScope, inner: string): string {
-  return scope.where?.hasUnion ? `{ ${inner} }` : inner;
-}
-
 function wrapWithProjectedGraphSubselect(
   scope: PreparedGraphScope,
   graphUris: readonly string[],
@@ -215,7 +210,7 @@ function wrapWithProjectedGraphSubselect(
   if (graphUris.length === 0) return ready(transitionGraphScope(scope, scope.source));
   if (!scope.where) return unsupported('missing-where');
 
-  const { openEnd, close } = scope.where;
+  const { openEnd, close, hasUnion } = scope.where;
   const inner = scope.source.slice(openEnd, close);
   const graphs = [...new Set(graphUris)];
   if (graphs.length === 1) {
@@ -224,7 +219,7 @@ function wrapWithProjectedGraphSubselect(
       `${scope.source.slice(0, openEnd)} GRAPH <${assertSafeIri(graphs[0])}> { ${inner} } ${scope.source.slice(close)}`,
     ));
   }
-  const built = buildPattern(groupGraphAlternatives(scope, inner), graphs);
+  const built = buildPattern(hasUnion ? `{ ${inner} }` : inner, graphs);
   if (!built) return unsupported('strategy-rejected');
   const { pattern, distinct, hidden = [], emptyProjection } = built;
 
@@ -322,13 +317,6 @@ export function rewriteGraphSet(
     }
     if (policy === 'deduplicated-values-union' || policy === 'distinct-values-union') {
       strategies.unshift((input, graphs) => wrapWithDeduplicatedGraphSelection(input, graphs, access, allocate, distinctRows));
-    }
-    if (policy === 'distinct-values-union' && hasNestedSelect(scope)) {
-      const graph = allocate('__dkgJoinGraph');
-      strategies.unshift((input, graphs) => wrapWithProjectedGraphSubselect(input, graphs, () => {
-        const inner = localSubqueryPattern(input, graph, allocate);
-        return inner === undefined ? null : { pattern: access.candidate(groupGraphAlternatives(input, inner), graph) };
-      }, distinctRows));
     }
     let last = unsupported('strategy-rejected');
     for (const strategy of strategies) {
