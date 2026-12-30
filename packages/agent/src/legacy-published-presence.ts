@@ -32,20 +32,20 @@ const isRouteFact = (value: string): value is RouteFact => routeFacts.some(fact 
 // With DISTINCT, two different labels suffice to prove a conflict.
 const routeResultLimit = routeFacts.length + 2;
 type Status = 'present' | 'missing' | 'unknown';
-export type OldSharePolicy =
-  | { mode: 'skip' }
-  | { mode: 'recover' }
-  | { mode: 'compare'; publishedGraphs: readonly string[] };
+type Skip = { mode: 'skip' };
+type Recover = { mode: 'recover' };
+type Compare = { mode: 'compare'; publishedGraphs: readonly string[] };
+export type OldSharePolicy = Skip | Recover | Compare;
 export type Presence =
   | { status: 'unknown'; reason: string }
-  | { status: 'unmarked' | 'present' | 'missing'; oldShare: OldSharePolicy };
+  | { status: 'unmarked'; oldShare: Recover }
+  | { status: 'missing'; oldShare: Skip | Recover }
+  | { status: 'present'; oldShare: Skip | Compare };
 
 function published(status: 'present' | 'missing', graphs: readonly string[], namespaceEstablished: boolean): Presence {
-  // An inferred namespace cannot identify the share to consume. A missing
-  // copy may recover from every row of an explicitly identified share.
-  const oldShare: OldSharePolicy = !namespaceEstablished ? { mode: 'skip' }
-    : status === 'present' ? { mode: 'compare', publishedGraphs: graphs } : { mode: 'recover' };
-  return { status, oldShare };
+  // Only an established namespace can identify the share to consume.
+  if (status === 'missing') return { status, oldShare: { mode: namespaceEstablished ? 'recover' : 'skip' } };
+  return { status, oldShare: namespaceEstablished ? { mode: 'compare', publishedGraphs: graphs } : { mode: 'skip' } };
 }
 
 type MemberCheck = 'private' | 'shared';
@@ -209,44 +209,43 @@ export async function legacyPublishedPresence(store: TripleStore, asset: Asset):
   try {
     const route = await legacyRoute(store, asset);
     if (route.status !== 'marked') return route;
-    const { data, meta, namespaceEstablished } = route;
-    const { ual } = asset;
     step = 'published subjects';
-    const patterns = presencePatterns(route, ual);
-    if (route.snapshot) {
-      step = 'member snapshot';
-      return await checkMembers(store, patterns, route, route.snapshot, asset.merkleRoot);
-    }
-    const { marker, namespaceGuard, links, payload, commitments, orphaned } = patterns;
-    const result = await store.query(`SELECT ?marked ?complete ?hasPrivate ?shared WHERE {
-      { ${marker} }
-      ${namespaceGuard}
-      BIND(1 AS ?marked)
-      OPTIONAL { FILTER EXISTS { ${commitments} } BIND(1 AS ?hasPrivate) }
-      OPTIONAL { FILTER EXISTS { { ${links} } ${otherAsset(meta, ual)} } BIND(1 AS ?shared) }
-      OPTIONAL {
-        FILTER NOT EXISTS { ${commitments} }
-        FILTER EXISTS { ${links} }
-        FILTER NOT EXISTS { ${orphaned} }
-        FILTER NOT EXISTS { { ${links} } FILTER NOT EXISTS { ${payload} } }
-        BIND(1 AS ?complete)
-      }
-    } LIMIT 1`, { source: 'agent.finalization.legacyPresence' });
-    if (result.type !== 'bindings' || !result.bindings[0]?.marked) {
-      return { status: 'unknown', reason: 'marker or namespace changed' };
-    }
-    const row = result.bindings[0];
-    const requirement = memberCheck(row.hasPrivate !== undefined, row.shared !== undefined);
-    if (!requirement) {
-      return published(row.complete === undefined ? 'missing' : 'present', data, namespaceEstablished);
-    }
-    // Shared subjects and private commitments both require a complete
-    // snapshot matching the asset's own anchor.
+    const patterns = presencePatterns(route, asset.ual);
+    const decision = route.snapshot ?? await checkPublicMembers(store, patterns, route);
+    if (typeof decision !== 'string') return decision;
     step = 'member snapshot';
-    return await checkMembers(store, patterns, route, requirement, asset.merkleRoot);
+    return await checkMembers(store, patterns, route, decision, asset.merkleRoot);
   } catch (error) {
     return { status: 'unknown', reason: `${step}: ${error instanceof Error ? error.message : String(error)}` };
   }
+}
+
+async function checkPublicMembers(
+  store: TripleStore, patterns: ReturnType<typeof presencePatterns>, route: Route,
+): Promise<Presence | MemberCheck> {
+  const { data, meta, namespaceEstablished } = route;
+  const { ual } = patterns;
+  const { marker, namespaceGuard, links, payload, commitments, orphaned } = patterns;
+  const result = await store.query(`SELECT ?marked ?complete ?hasPrivate ?shared WHERE {
+    { ${marker} }
+    ${namespaceGuard}
+    BIND(1 AS ?marked)
+    OPTIONAL { FILTER EXISTS { ${commitments} } BIND(1 AS ?hasPrivate) }
+    OPTIONAL { FILTER EXISTS { { ${links} } ${otherAsset(meta, ual)} } BIND(1 AS ?shared) }
+    OPTIONAL {
+      FILTER NOT EXISTS { ${commitments} }
+      FILTER EXISTS { ${links} }
+      FILTER NOT EXISTS { ${orphaned} }
+      FILTER NOT EXISTS { { ${links} } FILTER NOT EXISTS { ${payload} } }
+      BIND(1 AS ?complete)
+    }
+  } LIMIT 1`, { source: 'agent.finalization.legacyPresence' });
+  if (result.type !== 'bindings' || !result.bindings[0]?.marked) {
+    return { status: 'unknown', reason: 'marker or namespace changed' };
+  }
+  const row = result.bindings[0];
+  const requirement = memberCheck(row.hasPrivate !== undefined, row.shared !== undefined);
+  return requirement ?? published(row.complete === undefined ? 'missing' : 'present', data, namespaceEstablished);
 }
 
 async function checkMembers(
