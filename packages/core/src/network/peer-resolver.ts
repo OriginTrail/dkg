@@ -589,7 +589,7 @@ export class PeerResolver {
     network: PeerConnectionNetwork | undefined,
     options: DialOptions,
   ): Promise<PeerConnectionOutcome> {
-    const { signal, dialContext } = options;
+    const { signal } = options;
     const addresses = await this.resolve(peerId, { ...opts, signal });
     if (signal?.aborted) throw new DOMException('Peer connection aborted', 'AbortError');
     if (!network) throw new Error('Network transport does not implement the peer-connection capability');
@@ -603,35 +603,49 @@ export class PeerResolver {
       return await dial(addresses, options);
     } catch (error) {
       if (signal?.aborted) throw error;
-      // Transports can also report implicit attempts (configured relays).
-      for (const address of addresses) dialContext.excludeFromRefresh(address);
-      const fresh = await this.freshRoutes(peerId, dialContext, opts, signal);
-      signal?.throwIfAborted();
-      if (fresh.length) {
-        const limit = AbortSignal.timeout(MAX_REFRESH_DIAL_MS);
-        const share = Math.max(MIN_REFRESH_CANDIDATE_MS, Math.floor(MAX_REFRESH_DIAL_MS / fresh.length));
-        try {
-          return await dial(fresh, {
-            ...options, fallback: 'none',
-            signal: signal ? AbortSignal.any([limit, signal]) : limit,
-            candidateTimeoutMs: Math.min(share, options.candidateTimeoutMs ?? DEFAULT_CANDIDATE_TIMEOUT_MS),
-          });
-        } catch (retry) {
-          // Our own limit is not the caller's: say why the peer could not be reached.
-          if (limit.aborted && !signal?.aborted) {
-            throw error instanceof PeerConnectionUnresolvedError
-              ? new Error(`None of the addresses found for ${peerId} answered in time`, { cause: retry }) : error;
-          }
-          // Filtered or already-tried routes do not replace the original
-          // transport error, including an honest empty-resolution outcome.
-          if (signal?.aborted || !(retry instanceof PeerConnectionUnresolvedError)) throw retry;
-        }
-      }
-      if (addresses.length === 0 && error instanceof PeerConnectionUnresolvedError) {
-        return { status: 'unresolved', resolvedAddresses: [] };
-      }
-      throw error;
+      return this.refreshAfterFailure(peerId, opts, options, addresses, error, dial);
     }
+  }
+
+  private async refreshAfterFailure(
+    peerId: NodeIdentity,
+    opts: ConnectOpts,
+    options: DialOptions,
+    addresses: Address[],
+    error: unknown,
+    dial: (routes: Address[], options: DialOptions) => Promise<PeerConnectionOutcome>,
+  ): Promise<PeerConnectionOutcome> {
+    const { signal, dialContext } = options;
+    // Transports can also report implicit attempts (configured relays).
+    for (const address of addresses) dialContext.excludeFromRefresh(address);
+    const fresh = await this.freshRoutes(peerId, dialContext, opts, signal);
+    signal?.throwIfAborted();
+    if (fresh.length) {
+      const limit = AbortSignal.timeout(MAX_REFRESH_DIAL_MS);
+      const share = Math.max(MIN_REFRESH_CANDIDATE_MS, Math.floor(MAX_REFRESH_DIAL_MS / fresh.length));
+      const deadline = signal ? AbortSignal.any([limit, signal]) : limit;
+      try {
+        const result = await resolveWithinAbort(() => dial(fresh, {
+          ...options, phase: 'refresh', fallback: 'none', signal: deadline,
+          candidateTimeoutMs: Math.min(share, options.candidateTimeoutMs ?? DEFAULT_CANDIDATE_TIMEOUT_MS),
+        }), deadline);
+        if (!result) throw deadline.reason;
+        return result;
+      } catch (retry) {
+        // Our own limit is not the caller's: say why the peer could not be reached.
+        if (limit.aborted && !signal?.aborted) {
+          throw error instanceof PeerConnectionUnresolvedError
+            ? new Error(`None of the addresses found for ${peerId} answered in time`, { cause: retry }) : error;
+        }
+        // Filtered or already-tried routes do not replace the original
+        // transport error, including an honest empty-resolution outcome.
+        if (signal?.aborted || !(retry instanceof PeerConnectionUnresolvedError)) throw retry;
+      }
+    }
+    if (addresses.length === 0 && error instanceof PeerConnectionUnresolvedError) {
+      return { status: 'unresolved', resolvedAddresses: [] };
+    }
+    throw error;
   }
 }
 

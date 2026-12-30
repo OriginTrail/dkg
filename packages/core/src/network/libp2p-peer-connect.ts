@@ -380,7 +380,7 @@ export async function connectLibp2pPeer(
   const context = options.dialContext;
   // A single walk owns all configured circuits, including the ones it
   // cannot reach before its deadline. Never reclassify them as fresh.
-  if (context && fallbackPolicy !== 'none') {
+  if (context && options.phase !== 'refresh') {
     // Include canonicalized candidates as well as the raw resolver inputs.
     for (const candidate of candidates) context.excludeFromRefresh(candidate.address);
   }
@@ -390,7 +390,7 @@ export async function connectLibp2pPeer(
     throwIfAborted(options.signal);
     // A fresh peer lookup must not restart the configured-relay walk.
     // A short hint timeout is not a full attempt at the resolver's budget.
-    if (fallbackPolicy === 'none' && context && !context.canRefresh(candidate.address)) continue;
+    if (options.phase === 'refresh' && context && !context.canRefresh(candidate.address)) continue;
     const relayFallback = index >= relayFallbackFrom;
     if (relayFallback && relayFallbackBudgetMs <= 0) break;
     const startedAt = Date.now();

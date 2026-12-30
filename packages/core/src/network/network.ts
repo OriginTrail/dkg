@@ -86,7 +86,9 @@ export interface PeerConnectOpts {
   /** One mutable context per logical connection. Forward it unchanged so
    * the transport can carry its own dial policy across a fresh lookup. */
   dialContext?: PeerDialHistory;
-  /** A refresh may try only newly resolved routes, without transport fallbacks. */
+  /** Only a refresh filters out the routes reserved during the initial walk. */
+  phase?: 'initial' | 'refresh';
+  /** Select permitted transport fallbacks independently of history filtering. */
   fallback?: 'none' | 'relays' | 'all';
   /** One caller-owned deadline shared by resolution and every dial attempt. */
   signal?: AbortSignal;

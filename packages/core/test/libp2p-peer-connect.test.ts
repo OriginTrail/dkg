@@ -646,13 +646,13 @@ describe('connectLibp2pPeer', () => {
       const options = { dialContext: history, configuredRelayTargets: relays, candidateTimeoutMs: 50, fallback: 'relays' as const };
       await expect(connectLibp2pPeer(host, TARGET, [], options)).rejects.toThrow();
       expect(host.dial).toHaveBeenCalledTimes(4);
-      await expect(connectLibp2pPeer(host, TARGET, ['/ip4/192.168.1.20/tcp/9091'], { dialContext: options.dialContext, configuredRelayTargets: options.configuredRelayTargets, fallback: 'none' }))
+      await expect(connectLibp2pPeer(host, TARGET, ['/ip4/192.168.1.20/tcp/9091'], { dialContext: options.dialContext, configuredRelayTargets: options.configuredRelayTargets, phase: 'refresh', fallback: 'none' }))
         .rejects.toMatchObject({ code: 'PEER_CONNECTION_UNRESOLVED' });
       expect(host.dial).toHaveBeenCalledTimes(4);
       expect(history.canRefresh(circuitThrough(relays[4]!))).toBe(false);
       const untried = circuitThrough(relays[4]!);
       await expect(connectLibp2pPeer(host, TARGET, [untried, TARGETLESS_DIRECT], {
-        ...options, fallback: 'none', dialContext: {
+        ...options, phase: 'refresh', fallback: 'none', dialContext: {
           excludeFromRefresh: route => history.excludeFromRefresh(route),
           canRefresh: route => history.canRefresh(route),
           fresh: routes => history.fresh(routes),
@@ -665,6 +665,26 @@ describe('connectLibp2pPeer', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('omits even a newly configured relay when fallback is disabled', async () => {
+    const host = {
+      getConnections: () => [],
+      dial: vi.fn(async () => { throw new Error('offline'); }),
+      peerStore: { merge: vi.fn(async () => undefined) },
+    };
+    const dialContext = new Libp2pDialHistory(TARGET);
+    await expect(connectLibp2pPeer(host, TARGET, [TARGETLESS_DIRECT], {
+      dialContext, fallback: 'relays', configuredRelayTargets: [],
+    })).rejects.toThrow();
+    expect(host.dial).toHaveBeenCalledOnce();
+    host.dial.mockClear();
+    const relay = CONFIGURED_RELAYS[0]!;
+    expect(dialContext.canRefresh(circuitThrough(relay))).toBe(true);
+    await expect(connectLibp2pPeer(host, TARGET, ['/ip4/192.168.1.20/tcp/9091'], {
+      dialContext, phase: 'refresh', fallback: 'none', configuredRelayTargets: [relay],
+    })).rejects.toMatchObject({ code: 'PEER_CONNECTION_UNRESOLVED' });
+    expect(host.dial).not.toHaveBeenCalled();
+  });
+
   it('does not redial a configured relay on a filtered refresh', async () => {
     const host = {
       getConnections: () => [],
@@ -675,7 +695,7 @@ describe('connectLibp2pPeer', () => {
     await expect(connectLibp2pPeer(host, TARGET, [], options)).rejects.toThrow('relay offline');
     const calls = host.dial.mock.calls.length;
     expect(calls).toBeGreaterThan(0);
-    await expect(connectLibp2pPeer(host, TARGET, ['/ip4/192.168.1.20/tcp/9091'], { dialContext: options.dialContext, configuredRelayTargets: options.configuredRelayTargets, fallback: 'none' }))
+    await expect(connectLibp2pPeer(host, TARGET, ['/ip4/192.168.1.20/tcp/9091'], { dialContext: options.dialContext, configuredRelayTargets: options.configuredRelayTargets, phase: 'refresh', fallback: 'none' }))
       .rejects.toMatchObject({ code: 'PEER_CONNECTION_UNRESOLVED' });
     expect(host.dial).toHaveBeenCalledTimes(calls);
   });

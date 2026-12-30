@@ -14,6 +14,19 @@ import { installDialAdapter, makeAgentDir, makeNetwork, RELAY_ADDR, TARGET_PEER_
 
 const old = '/ip4/178.104.54.178/tcp/9090';
 const moved = '/ip4/178.104.54.178/tcp/9091';
+function fakeAbortClock() {
+  vi.useFakeTimers();
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new DOMException('Timed out', 'TimeoutError')), ms);
+    return controller.signal;
+  });
+  return () => {
+    timeout.mockRestore();
+    vi.useRealTimers();
+  };
+}
+
 function fixture() {
   const net = makeNetwork();
   net.createDialHistory = id => new Libp2pDialHistory(id);
@@ -135,11 +148,7 @@ describe('stale address recovery', () => {
 
   it('bounds a stalled fresh lookup even if the transport ignores cancellation', async () => {
     const { net, resolver } = fixture();
-    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
-      const controller = new AbortController();
-      setTimeout(() => controller.abort(new DOMException('Timed out', 'TimeoutError')), ms);
-      return controller.signal;
-    });
+    const restore = fakeAbortClock();
     const started = vi.fn();
     net.__findPeerImpl = async (_, opts) => {
       if (opts?.useCache !== false) return [old];
@@ -148,7 +157,6 @@ describe('stale address recovery', () => {
     };
     const error = new Error('unreachable');
     const dial = vi.spyOn(net, 'connectPeer').mockRejectedValue(error);
-    vi.useFakeTimers();
     try {
       const settled = vi.fn();
       const result = resolver.connect(peer, { perStepTimeoutMs: 50 }).finally(settled);
@@ -163,8 +171,7 @@ describe('stale address recovery', () => {
       await failure;
       expect(dial).toHaveBeenCalledOnce();
     } finally {
-      timeout.mockRestore();
-      vi.useRealTimers();
+      restore();
     }
   }, 2_000);
 
@@ -172,15 +179,10 @@ describe('stale address recovery', () => {
     [undefined, 1_500], [15_000, 1_500], [400, 400],
   ])('a refused connection ends soon when a node in the routing table does not answer (step limit %s ms: %s ms)', async (perStepTimeoutMs, limitMs) => {
     const { net, resolver } = fixture();
-    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
-      const controller = new AbortController();
-      setTimeout(() => controller.abort(new DOMException('Timed out', 'TimeoutError')), ms);
-      return controller.signal;
-    });
+    const restore = fakeAbortClock();
     net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? new Promise<string[]>(() => {}) : [old];
     const refused = new Error('connection refused');
     vi.spyOn(net, 'connectPeer').mockRejectedValue(refused);
-    vi.useFakeTimers();
     try {
       const settled = vi.fn();
       const failure = expect(resolver.connect(peer, { perStepTimeoutMs }).finally(settled)).rejects.toBe(refused);
@@ -190,15 +192,14 @@ describe('stale address recovery', () => {
       expect(settled).toHaveBeenCalledOnce();
       await failure;
     } finally {
-      timeout.mockRestore();
-      vi.useRealTimers();
+      restore();
     }
   }, 2_000);
 
   describe('the time for the addresses of a fresh lookup', () => {
     const refused = new Error('connection refused');
-    /** Fresh addresses: those in `answering` connect after 100 ms, the others stay silent. The old address refuses at once. */
-    function silentRoutes(fresh: string[], answering: string[] = [], kept: string[] = [old]) {
+    /** Fresh addresses: those in `answering` connect after a chosen delay, the others stay silent. The old address refuses at once. */
+    function silentRoutes(fresh: string[], answering: string[] = [], kept: string[] = [old], latencyMs = 100) {
       const { net, resolver } = fixture();
       net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? fresh : kept;
       const calls: string[] = [];
@@ -208,7 +209,7 @@ describe('stale address recovery', () => {
         dial: (target: { toString(): string }, { signal }: { signal: AbortSignal }) => new Promise<void>((resolve, reject) => {
           const address = target.toString();
           calls.push(address);
-          if (answering.includes(address)) setTimeout(() => { connected = true; resolve(); }, 100);
+          if (answering.includes(address)) setTimeout(() => { connected = true; resolve(); }, latencyMs);
           else if (fresh.includes(address)) signal.addEventListener('abort', () => reject(signal.reason), { once: true });
           else reject(address === peer && kept.length === 0 ? Object.assign(new Error('no address'), { name: 'NoValidAddressesError' }) : refused);
         }),
@@ -217,23 +218,47 @@ describe('stale address recovery', () => {
     }
     /** How a connection ends, and after how many milliseconds of fake time. */
     async function ended(connection: () => Promise<unknown>) {
-      vi.useFakeTimers();
-      const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
-        const controller = new AbortController();
-        setTimeout(() => controller.abort(new DOMException('Timed out', 'TimeoutError')), ms);
-        return controller.signal;
-      });
+      const restore = fakeAbortClock();
       try {
         const from = Date.now();
         const result = connection().then(value => ({ value, ms: Date.now() - from }), (error: unknown) => ({ error, ms: Date.now() - from }));
         await vi.advanceTimersByTimeAsync(60_000);
         return await result;
       } finally {
-        timeout.mockRestore();
-        vi.useRealTimers();
+        restore();
       }
     }
     const silent = Array.from({ length: 8 }, (_, i) => `/ip4/178.104.54.${100 + i}/tcp/9090`);
+
+    it.each([false, true])('settles even when the transport ignores cancellation (late=%s)', async late => {
+      const { resolver, net } = fixture();
+      net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [moved] : [old];
+      vi.spyOn(net, 'connectPeer').mockRejectedValueOnce(refused)
+        .mockImplementation(() => new Promise<void>(resolve => { if (late) setTimeout(resolve, 11_000); }));
+      expect(await ended(() => resolver.connect(peer))).toEqual({ error: refused, ms: 10_000 });
+    });
+
+    it('passes caller cancellation through a stalled fresh dial', async () => {
+      const { resolver, net } = fixture();
+      net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [moved] : [old];
+      vi.spyOn(net, 'connectPeer').mockRejectedValueOnce(refused)
+        .mockImplementation(() => new Promise<void>(() => {}));
+      const caller = new AbortController();
+      const reason = new Error('stopped early');
+      expect(await ended(() => {
+        setTimeout(() => caller.abort(reason), 800);
+        return resolver.connect(peer, { signal: caller.signal });
+      })).toEqual({ error: reason, ms: 800 });
+    });
+
+    it.each([0, 1])('shares ten seconds equally among four routes (silent=%s)', async count => {
+      const routes = silent.slice(0, 4);
+      const { resolver, calls } = silentRoutes(routes, [routes[count]!], [old], 2_200);
+      expect(await ended(() => resolver.connect(peer))).toEqual({
+        value: { status: 'connected', resolvedAddresses: routes }, ms: count * 2_500 + 2_200,
+      });
+      expect(calls).toEqual([old, peer, ...routes.slice(0, count + 1)]);
+    });
 
     it('ends after ten seconds with the first error, however many there are', async () => {
       const { resolver, calls } = silentRoutes(silent);
