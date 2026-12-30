@@ -13,6 +13,7 @@ import type { SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
 import { announceOnChainChange } from './announce-on-chain-change.js';
 import type { ConfirmedCatalogObligationInputV1 } from './confirmed-catalog-obligation-error.js';
 import type { DKGAgent } from './dkg-agent.js';
+import { recipientCleanupFor } from './internal/recipient-cleanup.js';
 import type {
   GraphScopedKnowledgeAssetVmPublishRequest, planKnowledgeAssetVmPublication,
 } from './internal/knowledge-asset-vm-publish-request.js';
@@ -72,9 +73,9 @@ export async function clearSharedCopyAfterConfirmedUpdate(
 ): Promise<void> {
   const { contextGraphId, subGraphName, sharedMemoryScope, kaUal, assertionVersion, confirmed } = update;
   try {
-    await publisher.clearPublishedKnowledgeAssetSwm(
+    await recipientCleanupFor(agent).clear(() => publisher.clearPublishedKnowledgeAssetSwm(
       contextGraphId, sharedMemoryScope, subGraphName, ctx, kaUal, assertionVersion, confirmed,
-    );
+    ));
     await retireLegacySwmAfterConfirmedLocalPublish(agent, log, contextGraphId, kaUal, assertionVersion, subGraphName, ctx);
   } catch (err) {
     log.warn(ctx, `Failed to clear SWM after confirmed update of <${update.label}>: ${err instanceof Error ? err.message : String(err)}`);
@@ -182,11 +183,11 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
     }
     const operationLabel = operationPlan.kind === 'update' ? 'update' : 'publish';
     const cleanup = await required(async () => {
-      const cleared = await publisher.clearPublishedKnowledgeAssetSwm(
+      const cleared = await recipientCleanupFor(agent).clear(() => publisher.clearPublishedKnowledgeAssetSwm(
         request.contextGraphId, sharedMemoryScope, request.subGraphName, ctx,
         graphScope.ual, graphScope.assertionVersion,
         { publicQuads: snapshotPublicQuads, privateMerkleRoot: snapshotPrivateRoot },
-      );
+      ));
       return cleared === true;
     }, `Failed to clear published SWM graph after confirmed queued ${operationLabel} of <${lifecycleUri}>`,
     'publishedGraphClear');
@@ -197,7 +198,7 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
       ), 'Failed to retire the legacy SWM boundary after confirmed local VM publish', 'legacySwmRetire');
     }
     if (request.clearSharedMemoryAfter === true) {
-      await required(async () => { await services.clearSharesOfGraph(); },
+      await required(async () => { await recipientCleanupFor(agent).clear(() => services.clearSharesOfGraph()); },
         `Failed to clear remaining SWM after confirmed queued publish of <${lifecycleUri}>`, 'remainingSwmClear');
     }
     await required(() => services.underLifecycleLock(() => agent._stampQueuedKnowledgeAssetVmPublishedLifecycle(

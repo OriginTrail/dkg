@@ -19,6 +19,7 @@ import {
   type PublishResult,
 } from '@origintrail-official/dkg-publisher';
 import type { Quad } from '@origintrail-official/dkg-storage';
+import { recipientCleanupFor } from '../src/internal/recipient-cleanup.js';
 import type { DKGAgent } from '../src/dkg-agent.js';
 import { PublishMethods } from '../src/dkg-agent-publish.js';
 import { confirmedPublicationCatalogConfigV1 } from './support/confirmed-publication-harness.js';
@@ -328,6 +329,21 @@ describe('the steps a queued executor reports after the confirmation', () => {
       expect(calls).toContain('retireLegacySwm()');
     },
   );
+
+  it('writes the receipt, and lets the last check of the recipients of another share end before both clears', async () => {
+    const { calls, execute, host } = harness();
+    const checks = recipientCleanupFor(host);
+    const last = await checks.protectLastRead();
+    const running = execute(request({ clearSharedMemoryAfter: true }));
+    await vi.waitFor(() => expect(calls).toContain('ended:receiptWrite'));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(calls.at(-1)).toBe('ended:receiptWrite');
+    const cleared = checks.observe();
+    last();
+    await running;
+    expect(cleared()).toBe(true);
+    expect(calls).toEqual(expect.arrayContaining(['clearPublishedGraph()', 'clearRemainingSharedMemory()']));
+  });
 
   it.each(['clear', 'retire'])('retains recovery after a swallowed %s failure', async (step) => {
     const fail = async () => { throw new Error('store refused cleanup'); };
