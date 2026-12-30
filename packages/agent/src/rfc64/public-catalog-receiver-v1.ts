@@ -22,7 +22,7 @@ export { normalizeRfc64PublicCatalogReceiverReconcilerV1 } from './public-catalo
 
 import { isFinalizedChainAdmissionContention } from '@origintrail-official/dkg-chain';
 
-import { withCatalogExchange } from '../internal/catalog-exchange.js';
+import { outsideCatalogExchange, withCatalogExchange } from '../internal/catalog-exchange.js';
 import {
   Rfc64CatalogProviderFailureAggregateV1,
   type Rfc64CatalogProviderTerminalFailureV1,
@@ -1186,7 +1186,10 @@ export class Rfc64PublicCatalogReceiverV1 {
           recordProviderAttempt();
           return { kind: 'already-applied', announcement: provider.announcement };
         }
-        const result = await withCatalogExchange(() => this.#reconciler.reconcileHead(
+        // Applying a list holds up the shares of its graph. So only the first list of an author since
+        // the start is fetched in one go; the ones after it leave the shares time between them.
+        const fetching = this.#tasks.hasSettled(task.scopeKey) ? outsideCatalogExchange : withCatalogExchange;
+        const result = await fetching(async () => this.#reconciler.reconcileHead(
           provider.peerId,
           provider.announcement,
           task.cancellation.signal,
