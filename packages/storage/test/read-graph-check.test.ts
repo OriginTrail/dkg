@@ -337,8 +337,8 @@ describe('read-graph checks under concurrent writes', () => {
       registries.leaveUnread(fixture.registry.contextGraphId);
       registries.set(replacement);
     });
-    const expectSkipped = async () => {
-      expect((await checkReadGraph(store, wholeVm, 'full')).outcome).toBe('skipped');
+    const expectSkipped = async (mode: 'sampled' | 'full' = 'full') => {
+      expect((await checkReadGraph(store, wholeVm, mode)).outcome).toBe('skipped');
       expect(replace).toHaveBeenCalledOnce();
       expect(mirror.get(wholeVm)).toEqual(row);
       expect(registries.get(fixture.registry.contextGraphId)).toEqual(replacement);
@@ -346,7 +346,7 @@ describe('read-graph checks under concurrent writes', () => {
     return { adapter, observer, store, wholeVm, replace, expectSkipped, fixture, registries };
   }
 
-  it('never probes members of a registry replaced during the cold read', async () => {
+  it.each(['sampled', 'full'] as const)('never probes members of a registry replaced during the %s cold read', async mode => {
     const { adapter, store, wholeVm, replace, expectSkipped, fixture, registries } = await registryRace();
     registries.clear();
     const probes: string[] = [];
@@ -354,7 +354,7 @@ describe('read-graph checks under concurrent writes', () => {
       if (!replace.mock.calls.length) replace();
       if (isMissingProbe(sparql)) probes.push(sparql);
     };
-    await expectSkipped();
+    await expectSkipped(mode);
     expect(probes).toEqual([]);
     const extra = `${fixture.root}/active`;
     adapter.cachedGraphs = [extra];
