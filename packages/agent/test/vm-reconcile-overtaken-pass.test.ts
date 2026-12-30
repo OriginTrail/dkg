@@ -19,7 +19,7 @@ import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
-import type { ChainAdapter, ContextGraphLiveAuthority } from '@origintrail-official/dkg-chain';
+import { RpcRequestGovernorQueueFullError, type ChainAdapter, type ContextGraphLiveAuthority } from '@origintrail-official/dkg-chain';
 import { VM_RECONCILE_RETRY_WINDOW_MS } from '../src/internal/vm-reconcile-retry-window.js';
 import {
   askVmReconcileAgainAfterOvertakenPass,
@@ -573,41 +573,46 @@ describe('graphs deferred for an overtaken pass, in the scheduling runtime', () 
     }
   });
 
-  it('share the one window with graphs waiting for a refused read', async () => {
-    let ending: 'refused' | 'overtaken' | 'succeeds' = 'refused';
-    const answers: Array<'parked' | 'again' | undefined> = [];
-    const runtime: VmReconcileSchedulingRuntime<string> = new VmReconcileSchedulingRuntime<string>(
-      async (key) => {
-        if (ending === 'succeeds') return key;
-        answers.push(runtime.deferInterruptedPass(key, ready));
-        throw new VmReconcileQueueClosedError();
-      },
-      vi.fn(),
-    );
-    const sweepPass = async (next: typeof ending) => {
-      ending = next;
-      await runtime.dispatch('graph', 'periodic').catch(() => undefined);
+  it('shares the refusal window with a real overtaken pass until a clean pass resets it', async () => {
+    const host = await subscribedHost();
+    const { runtime, count } = host;
+    const overtake = async () => {
+      const attempt = count.mock.calls.length + 1;
+      host.holdNextCountRead();
+      const pass = runtime.dispatch(localCgId, 'periodic').catch(error => error);
+      await host.passIsRunning(attempt);
+      host.storeNewMembers();
+      host.answer();
       await runtime.waitForIdle();
+      return pass;
     };
     useFakeClock();
     try {
-      await sweepPass('refused');
-      for (let retry = 1; retry <= WINDOW_MS / RETRY_MS; retry++) {
+      const attempts = 1 + WINDOW_MS / RETRY_MS;
+      for (let i = 0; i < attempts; i++) {
+        count.mockRejectedValueOnce(new RpcRequestGovernorQueueFullError(256));
+      }
+      runtime.triggerLive(localCgId);
+      await runtime.waitForIdle();
+      for (let i = 1; i < attempts; i++) {
         await vi.advanceTimersByTimeAsync(RETRY_MS);
         await runtime.waitForIdle();
       }
-      expect(answers.at(-1)).toBeUndefined();
+      expect(count).toHaveBeenCalledTimes(attempts);
+      expect(await overtake()).toBeInstanceOf(VmReconcileQueueClosedError);
+      await vi.advanceTimersByTimeAsync(RETRY_MS * 2);
+      await runtime.waitForIdle();
+      expect(count).toHaveBeenCalledTimes(attempts + 1);
 
-      // The window ran out on refused reads: an overtaken pass opens no other.
-      await sweepPass('overtaken');
-      expect(answers.at(-1)).toBeUndefined();
-
-      // A pass that gets through closes it for both.
-      await sweepPass('succeeds');
-      await sweepPass('overtaken');
-      expect(answers.at(-1)).toBe('parked');
+      await runtime.dispatch(localCgId, 'periodic');
+      await runtime.waitForIdle();
+      expect(await overtake()).toBeInstanceOf(VmReconcileOvertakenError);
+      await vi.advanceTimersByTimeAsync(RETRY_MS);
+      await runtime.waitForIdle();
+      expect(count).toHaveBeenCalledTimes(attempts + 4);
     } finally {
-      await runtime.close();
+      host.answer();
+      await host.close();
     }
   });
 });
