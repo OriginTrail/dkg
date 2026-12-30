@@ -423,14 +423,28 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await first('DESC')).toEqual([{ s: 'urn:item:a' }]);
   });
 
-  it.each(['STR(?v)', 'DESC(STR(?v))', 'ASC(STR(?v))'])('computes hidden %s before grouping a volatile page', async order => {
+  it.each([
+    ['STRLEN(?v)', 'a'], ['ASC(STRLEN(?v))', 'a'], ['DESC(STRLEN(?v))', 'b'],
+    ['STR(?v)', 'b'], ['DESC(STR(?v))', 'a'],
+  ])('computes hidden %s before grouping a volatile page', async (order, winner) => {
     expect(await rows(`SELECT ?s WHERE {
       { SELECT DISTINCT ?s WHERE { ?s <${NAME}> ?name
-        VALUES (?s ?v) { (<urn:item:a> "z") (<urn:item:b> "b") (<urn:item:a> "a") }
+        VALUES (?s ?v) { (<urn:item:a> "zz") (<urn:item:b> "abc") (<urn:item:a> "y") }
         FILTER(RAND() >= 0)
       } ORDER BY ${order} LIMIT 1 }
       ?s <${KIND}> ?kind
-    }`)).toEqual([{ s: 'urn:item:a' }]);
+    }`)).toEqual([{ s: `urn:item:${winner}` }]);
+  });
+
+  it('groups the actual projected value when a conditional skips a generated identifier', async () => {
+    const page = (offset: number) => rows(`SELECT DISTINCT ?id WHERE {
+      { SELECT DISTINCT (IF(true, "fixed", STR(UUID())) AS ?id) WHERE {
+        ?s <${NAME}> ?name
+      } OFFSET ${offset} LIMIT 1 }
+      ?item <${KIND}> ?kind
+    }`);
+    expect(await page(0)).toEqual([{ id: 'fixed' }]);
+    expect(await page(1)).toEqual([]);
   });
 
   it('assigns a generated ID once when the only page key is the unit', async () => {

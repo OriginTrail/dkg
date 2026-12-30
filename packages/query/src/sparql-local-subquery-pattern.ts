@@ -38,8 +38,8 @@ function deferredOutput(scope: PreparedSparqlQuery, select: ResolvedSelect, call
   const { where, entry, outputs } = select;
   if (!where || !outputs.length) return;
   const { tokens } = scope.prepared;
-  // A pure wrapper such as STR(UUID()) is part of the displayed
-  // expression. Defer the enclosing assignment, never just its call.
+  // Only a standalone fresh identifier preserves the solution key.
+  // Evaluate wrappers and conditionals before grouping by their result.
   let open = call - 1;
   while (open >= entry.start && !(tokens[open]!.raw === '(' &&
     scope.structure.parentheses.matchingTokenIndexes[open]! > call &&
@@ -47,11 +47,8 @@ function deferredOutput(scope: PreparedSparqlQuery, select: ResolvedSelect, call
   if (open < entry.start) return;
   const assignment = readSparqlAssignment(scope, open);
   if (!assignment || scope.structure.parentheses.matchingTokenIndexes[call + 1] !== call + 2) return;
-  // An expression which reads a binding or a graph must remain on its
-  // original solution. It is not a standalone display value.
-  for (let i = open + 1; i < assignment.targetIndex; i++) {
-    if (tokens[i]!.kind === 'variable' || tokens[i]!.raw === '{') return;
-  }
+  if (open + 1 !== call || assignment.targetIndex !== call + 4 ||
+      tokens[call]!.kind !== 'word' || tokens[call]!.upper === 'RAND') return;
   const close = assignment.closing;
   const variable = outputs.find(output => output.logicalName === assignment.name);
   if (!variable) return;
@@ -84,8 +81,7 @@ function replayProjection(scope: PreparedSparqlQuery, select: ResolvedSelect) {
   // ORDER BY runs only in the winner. Anything volatile in the body
   // must be evaluated once, never included in a graph-keyed DISTINCT.
   const once = calls.length > 0 && !deferred;
-  if (once && (!where || !names.length || select.children.length ||
-      calls.some(call => call < where.openingTokenIndex))) {
+  if (once && (!where || !names.length || select.children.length)) {
     throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
   }
   if (once) return { kind: 'once' as const, names };
