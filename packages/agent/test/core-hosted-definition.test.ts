@@ -1445,6 +1445,27 @@ describe('a Core asks the owner\'s node that an owner-signed share ties to a hos
     core.stop.abort();
   });
 
+  it('keeps a hosted verification available after the sender fills the pending allowance', async () => {
+    const owner = await peerNode([...OWNER_DECLARATION]);
+    const core = coreNode(peersOf([[OWNER_PEER_ID, owner]]), { connected: [], ownerNodes: [], seedPeers: [] });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+    try {
+      const max = CORE_HOSTED_OWNER_TIE_CHECKS_PER_MINUTE;
+      const pending = max - Math.floor(max / 10);
+      for (let index = 0; index <= pending; index++) {
+        const graph = `${OWNER}/pending-budget-${index}`;
+        noteCoreHostedOwnerShare(core.agent, await smallOwnerShare(graph, OWNER_PEER_ID), OWNER_PEER_ID);
+        expect(coreHostedOwnerPeerTie(core.agent, graph)).toBe(index < pending ? OWNER_PEER_ID : undefined);
+      }
+      expect(coreHostedOwnerPeerTie(core.agent, contextGraphId)).toBeUndefined();
+      noteCoreHostedOwnerShare(core.agent, await ownerShare(OWNER_PEER_ID), OWNER_PEER_ID);
+      expect(coreHostedOwnerPeerTie(core.agent, contextGraphId)).toBe(OWNER_PEER_ID);
+    } finally {
+      clock.mockRestore();
+      core.stop.abort();
+    }
+  });
+
   it(`checks at most ${CORE_HOSTED_OWNER_TIE_CHECKS_PER_MINUTE} signatures per node a minute, and none for the node a graph is tied to`, async () => {
     const owner = await peerNode([...OWNER_DECLARATION]);
     const core = coreNode(peersOf([[OWNER_PEER_ID, owner]]), { connected: [], ownerNodes: [], seedPeers: [] });
