@@ -15,7 +15,8 @@ import {
 import { ScopedQueryViolationError } from './scoped-query-error.js';
 import { applyGraphDataset, applyEmptyGraphDataset, hasAlternatives, hasNestedSelect, hasRepeatedCompoundPath, hasRepeatedPathStep, hasUnion, withDatasetClauses, graphDatasetRewriteReady, type GraphDatasetRewriteResult } from './sparql-graph-dataset.js';
 import { MAX_CALLER_GRAPH_BRANCHES } from './sparql-caller-graph-read.js';
-import { answersDistinctRows, distinctSubselectPage, graphSubselectLimit } from './sparql-subselect-limit.js';
+import { graphSubselectLimit } from './sparql-subselect-limit.js';
+import { answersDistinctRows } from './sparql-solution-set-modifiers.js';
 import { equalRowsAreOneMatch, numberUnionBranches } from './sparql-dedup-pattern.js';
 import { buildDeduplicatedGraphPattern, projectsEveryVariable } from './sparql-dedup-graph-pattern.js';
 import { hasTopLevelDefaultGraphPattern } from './sparql-default-graph-pattern.js';
@@ -203,7 +204,7 @@ function wrapWithProjectedGraphSubselect(
   scope: PreparedGraphScope,
   graphUris: readonly string[],
   buildPattern: (inner: string, graphs: readonly string[]) => ProjectedGraphPattern | null,
-  /** The query answers DISTINCT rows of plain variables: the subselect may leave that to it, and answer its LIMIT. */
+  /** The query answers DISTINCT rows of plain variables: the subselect leaves that to it. */
   distinctRows = false,
 ): GraphScopeRewriteResult {
   if (scope.hasGraphClause) return ready(transitionGraphScope(scope, scope.source));
@@ -227,14 +228,6 @@ function wrapWithProjectedGraphSubselect(
   const variables = innerVariables.length ? innerVariables.map(variable => variable.source).join(' ') : emptyProjection;
   if (!variables) return unsupported('no-projected-variables');
   const select = (projection: string, body: string) => `SELECT ${projection} WHERE { ${body} }`;
-  const page = distinctRows ? distinctSubselectPage(scope) : undefined;
-  if (page) {
-    const projection = page.projection === '*' ? variables : page.projection;
-    return ready(transitionGraphScope(
-      scope,
-      `${scope.source.slice(0, openEnd)} { ${select(`DISTINCT ${projection}`, pattern)} LIMIT ${page.limit} } ${scope.source.slice(close)}`,
-    ));
-  }
   const selected = select([distinct && !distinctRows ? 'DISTINCT' : '', variables, ...hidden].join(' ').trim(), pattern);
   const replacement = `{ ${hidden.length ? select(variables, `{ ${selected} }`) : selected}${graphSubselectLimit(scope)} }`;
   return ready(transitionGraphScope(

@@ -126,10 +126,17 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await names(`${ordered} LIMIT 1`)).toEqual(['a']);
     expect(await names(`${ordered} LIMIT 2 OFFSET 1`)).toEqual(['b', 'c']);
     expect(await names(`${ordered} OFFSET 4`)).toEqual(['e', 'f']);
-    expect(await rows(`SELECT ?s ?name WHERE { ?s <${NAME}> ?name } LIMIT 5`, { contextGraphId: BUSY })).toHaveLength(5);
     expect(await rows(`SELECT ?s ?name WHERE { ?s <${NAME}> ?name } LIMIT 5`,
       { contextGraphId: BUSY, graphSuffix: '_shared_memory', includeSharedMemory: false }))
       .toEqual([{ s: 'urn:busy:shared', name: 'shared' }]);
+  });
+
+  it('leaves a LIMIT or an OFFSET without an order to each part, so that shared rows are not crowded out', async () => {
+    const some = `SELECT ?s ?name WHERE { ?s <${NAME}> ?name }`;
+    const page = (await rows(`${some} LIMIT 5`, { contextGraphId: BUSY })).map(row => row.name);
+    expect(page).toEqual([...Array(5).fill('published'), 'shared']);
+    expect(await rows(`${some} OFFSET 1`, { contextGraphId: BUSY })).toHaveLength(11);
+    expect((await query(`CONSTRUCT { ?s <urn:result> ?name } WHERE { ?s <${NAME}> ?name } LIMIT 5`, { contextGraphId: BUSY })).quads).toHaveLength(6);
   });
 
   it('deduplicates projected bindings before sorting and paging', async () => {
@@ -144,7 +151,7 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     }
   });
 
-  it('answers a query with a nested SELECT as it does without ORDER BY and LIMIT: from each part, joined across its graphs', async () => {
+  it('answers a query with a nested SELECT from each part, joined across its graphs, also with an order or a LIMIT', async () => {
     // The name of c and the kind of a are in different published graphs from what they are joined with here.
     const found = `{ SELECT ?s ?b WHERE { ?s <${NEXT}> ?b } }`;
     const join = `SELECT ?s ?name WHERE { ${found} ?s <${NAME}> ?name }`;
@@ -156,6 +163,20 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     }
     const drawn = await rows(`SELECT ?s ?name WHERE { { SELECT ?s WHERE { ?s <${NAME}> ?n FILTER(RAND() < 2) } LIMIT 50 } ?s <${NAME}> ?name }`);
     expect(new Set(drawn.map(row => row.name)).size).toBe(6);
+  });
+
+  it('keeps the rows of a MINUS that shares no bound variable with them, and describes from each part, also with an order', async () => {
+    const kept = [`?s <${NAME}> ?name MINUS { ?other <${KIND}> ?kind }`, `?s <${NAME}> ?name OPTIONAL { ?s <${SIZE}> ?size } MINUS { ?other <${SIZE}> ?size }`];
+    for (const pattern of kept) {
+      // b and its size are only shared; d and f have no size.
+      const shared = await names(`SELECT ?name WHERE { ${pattern} } ORDER BY ?name`);
+      expect(shared.filter(name => ['d', 'f'].includes(name!)), pattern).toEqual(['d', 'f']);
+      expect(shared.sort(), pattern).toEqual((await names(`SELECT ?name WHERE { ${pattern} }`)).sort());
+    }
+    if (kind === 'Oxigraph') {
+      const described = async (tail: string) => (await query(`DESCRIBE ?s WHERE { ?s <${NEXT}> ?next }${tail}`)).quads!.map(quad => JSON.stringify(quad)).sort();
+      expect(await described(' ORDER BY ?s')).toEqual(await described(''));
+    }
   });
 
   it('constructs only the requested page over the two layers', async () => {
@@ -286,7 +307,8 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
       expect(plain).toEqual({ reads: 2, graphs: [uri(ID), VM, `${SWM}/2`, `${SWM}/3`].sort() });
       expect((await graphsRead(`SELECT DISTINCT ?name WHERE { ?s <${NAME}> ?name }`)).reads).toBe(2);
       expect((await graphsRead(`SELECT ?name WHERE { ?s <${NAME}> ?name FILTER(?name != "LIMIT") }`)).reads).toBe(2);
-      for (const suffix of ['ORDER BY ?name', 'LIMIT 5', 'OFFSET 1']) {
+      for (const suffix of ['LIMIT 5', 'OFFSET 1']) expect(await graphsRead(`SELECT ?name WHERE { ?s <${NAME}> ?name } ${suffix}`)).toEqual(plain);
+      for (const suffix of ['ORDER BY ?name', 'ORDER BY ?name LIMIT 5', 'ORDER BY ?name OFFSET 1']) {
         expect(await graphsRead(`SELECT ?name WHERE { ?s <${NAME}> ?name } ${suffix}`)).toEqual({ reads: 1, graphs: plain.graphs });
       }
       expect(await graphsRead(`SELECT (COUNT(*) AS ?n) WHERE { ?s <${NAME}> ?name }`)).toEqual({ reads: 1, graphs: plain.graphs });
@@ -294,35 +316,24 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
   });
 });
 
-it('lets the store stop at the last row of an unordered page, and removes equal rows once', async () => {
+it('removes equal rows once in a sorted page, and evaluates a value of its own once for each match', async () => {
   const sent = vi.spyOn(store, 'query');
-  const ask = async (kind: string, sparql: string, contextGraphId = ID) => {
-    sent.mockClear();
-    const { bindings } = await new DKGQueryEngine(kind === 'Oxigraph' ? store : asBlazegraph(store)).query(sparql, { contextGraphId, includeSharedMemory: true });
-    const text = sent.mock.calls.map(([query]) => query).filter(query => query.includes(NAME)).join(' ').replace(/\s+/g, ' ');
-    return { rows: bindings.map(row => Object.values(row).map(value).sort().join(' ')), limits: text.match(/LIMIT \d+/g) ?? [], distincts: text.match(/DISTINCT/g) ?? [] };
-  };
   try {
-    for (const kind of endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph']) {
-      for (const [pattern, all] of [
+    for (const engine of endpoint ? [store] : [store, asBlazegraph(store)]) {
+      const ask = (sparql: string) => new DKGQueryEngine(engine).query(sparql, { contextGraphId: ID, includeSharedMemory: true });
+      for (const [pattern, count] of [
         [`?s <${NAME}> ?name`, 6],
         [`?s <${NAME}> ?name OPTIONAL { ?s <${SIZE}> ?size }`, 6],
         [`{ ?s <${NAME}> ?name } UNION { ?s <${KIND}> ?name }`, 9],
       ] as const) {
-        for (const projection of ['?name', 'DISTINCT ?name']) for (const limit of [all - 1, all, 50]) {
-          const page = await ask(kind, `SELECT ${projection} WHERE { ${pattern} } LIMIT ${limit}`);
-          expect(new Set(page.rows).size, `${kind}: ${pattern} LIMIT ${limit}`).toBe(Math.min(limit, all));
-          expect(page.rows).toHaveLength(Math.min(limit, all));
-          expect(page.limits, `${kind}: ${pattern}`).toEqual([`LIMIT ${limit}`, `LIMIT ${limit}`]);
-        }
+        sent.mockClear();
+        expect((await ask(`SELECT ?name WHERE { ${pattern} } ORDER BY ?name LIMIT 50`)).bindings, pattern).toHaveLength(count);
+        const reads = sent.mock.calls.map(([text]) => text).filter(text => text.includes(NAME));
+        expect(reads).toHaveLength(1);
+        expect(reads[0]!.match(/DISTINCT/g), pattern).toHaveLength(1);
       }
-      // Equal names of different subjects may not use up the inner page.
-      expect((await ask(kind, `SELECT ?name WHERE { ?s <${NAME}> ?name } LIMIT 2`, PROJECTED)).rows.sort()).toEqual(['published', 'shared']);
-      expect((await ask(kind, `SELECT * WHERE { ?s <${NAME}> ?name } LIMIT 2`, PROJECTED)).rows).toHaveLength(2);
-      const sorted = await ask(kind, `SELECT ?name WHERE { ?s <${NAME}> ?name } ORDER BY DESC(?name) LIMIT 3`);
-      expect(sorted).toEqual({ rows: ['f', 'e', 'd'], limits: ['LIMIT 3'], distincts: ['DISTINCT'] });
-      // The graphs are read once per match where the query computes a value of its own.
-      expect((await ask(kind, `SELECT (UUID() AS ?id) WHERE { ?s <${NAME}> ?name } LIMIT 50`)).rows).toHaveLength(6);
+      // e is in both parts.
+      expect((await ask(`SELECT (UUID() AS ?id) WHERE { ?s <${NAME}> ?name } ORDER BY ?name`)).bindings).toHaveLength(6);
     }
   } finally { sent.mockRestore(); }
 }, 60_000);

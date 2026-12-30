@@ -301,8 +301,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       routedScope, { ...target, ...routeOptions, authorizedDataset: datasetGraphs });
     const route = plan.policy.execution;
     if (route.kind === 'combined') {
-      // Sorting or slicing two answers separately loses rows before the
-      // merge. Let the store apply modifiers over the same scope as counts.
+      // A count, a group or an order covers both parts, so it cannot be put together from two answers.
       const combined = !routedScope.hasGraphClause && combinedSolutionScope(routedScope);
       if (combined) {
         return this.execAndNormalize(await resolveCombinedRouteScope(combined, [route.data, route.sharedMemory], routeOptions), reads);

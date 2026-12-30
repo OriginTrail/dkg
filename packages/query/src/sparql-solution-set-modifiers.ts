@@ -28,17 +28,28 @@ export function hasAggregation(scope: PreparedSparqlQuery): boolean {
 }
 
 /**
- * The query to ask once over published and shared data together: one that groups, or one that sorts or slices.
- * Two separate answers hold equal rows once, so a sorted or sliced SELECT gives DISTINCT rows of its projection.
- * `undefined` leaves the query to a read of each part. So does a nested SELECT without an aggregate: it is
- * answered over all graphs of the part, and its rows then join patterns in any of them.
+ * The query to ask once over published and shared data together: one that groups, or one with an ORDER BY, whose
+ * order, LIMIT and OFFSET then cover both. Two separate answers hold equal rows once, so a sorted SELECT gives
+ * DISTINCT rows of its projection. `undefined` leaves the query to a read of each part:
+ * - A LIMIT without an ORDER BY names no rows, and callers rely on getting rows of both parts.
+ * - A nested SELECT without an aggregate is answered over all graphs of a part, and its rows join patterns in any of them.
+ * - A MINUS that shares no bound variable with a row keeps it, which a graph variable around both would change.
+ * - A DESCRIBE describes what it finds in a part from that part.
  */
 export function combinedSolutionScope(scope: PreparedSparqlQuery): PreparedSparqlQuery | undefined {
   if (hasAggregation(scope)) return scope;
-  const { hasLimit, hasOffset, hasOrderBy } = scope.solutionModifiers;
-  if ((!hasLimit && !hasOffset && !hasOrderBy) || hasNestedSelect(scope)) return undefined;
   const { tokens, prologue: { endTokenIndex: select } } = scope.prepared;
+  if (!scope.solutionModifiers.hasOrderBy || scope.operation === 'DESCRIBE' || hasNestedSelect(scope)
+    || tokens.some((_token, index) => isSparqlKeyword(tokens, index, 'MINUS'))) return undefined;
   if (scope.operation !== 'SELECT' || isSparqlKeyword(tokens, select + 1, 'DISTINCT')) return scope;
   const last = tokens[isSparqlKeyword(tokens, select + 1, 'REDUCED') ? select + 1 : select];
   return transitionGraphScope(scope, `${scope.source.slice(0, tokens[select].end)} DISTINCT ${scope.source.slice(last.end)}`);
+}
+
+/** Whether the query gives DISTINCT rows of plain variables, not grouped: equal matches then need no DISTINCT before it. */
+export function answersDistinctRows(scope: PreparedSparqlQuery): boolean {
+  if (scope.operation !== 'SELECT' || !scope.where || hasAggregation(scope)) return false;
+  const { tokens, prologue: { endTokenIndex: select } } = scope.prepared;
+  return isSparqlKeyword(tokens, select + 1, 'DISTINCT')
+    && !tokens.slice(select + 2, scope.where.openingTokenIndex).some(token => token.kind === 'symbol' && token.logicalValue === '(');
 }
