@@ -40,14 +40,11 @@ function deferredOutput(scope: PreparedSparqlQuery, select: ResolvedSelect, call
   const { tokens } = scope.prepared;
   // Only a standalone fresh identifier preserves the solution key.
   // Evaluate wrappers and conditionals before grouping by their result.
-  let open = call - 1;
-  while (open >= entry.start && !(tokens[open]!.raw === '(' &&
-    scope.structure.parentheses.matchingTokenIndexes[open]! > call &&
-    readSparqlAssignment(scope, open))) open--;
-  if (open < entry.start) return;
+  const open = call - 1;
+  if (open < entry.start || tokens[open]!.raw !== '(') return;
   const assignment = readSparqlAssignment(scope, open);
   if (!assignment || scope.structure.parentheses.matchingTokenIndexes[call + 1] !== call + 2) return;
-  if (open + 1 !== call || assignment.targetIndex !== call + 4 ||
+  if (assignment.targetIndex !== call + 4 ||
       tokens[call]!.kind !== 'word' || tokens[call]!.upper === 'RAND') return;
   const close = assignment.closing;
   const variable = outputs.find(output => output.logicalName === assignment.name);
