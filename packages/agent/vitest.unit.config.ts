@@ -200,6 +200,8 @@ export default defineConfig({
       "test/expired-share-beside-ended-publish.test.ts",
       "test/late-update-record.test.ts",
       "test/share-during-publish.test.ts",
+      "test/publish-beside-other-work.test.ts",
+      "test/queued-update-during-share.test.ts",
       "test/share-beside-open-publish.test.ts",
       "test/clear-beside-open-publish.test.ts",
       "test/sync-beside-open-publish.test.ts",
