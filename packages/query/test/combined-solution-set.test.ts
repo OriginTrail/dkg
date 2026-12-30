@@ -267,14 +267,19 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
   });
 
   it.each(['', 'ORDER BY ?kind'])('keeps a replayed child winner stable through a tied page (%s)', async order => {
-    const result = await rows(`SELECT ?s WHERE {
-      { SELECT ?s WHERE {
-        { SELECT ?s WHERE { ?s <${KIND}> ?kind FILTER(?kind = <urn:kind:x>) } ${order} LIMIT 1 }
-      } LIMIT 1 }
-      ?s <${NAME}> ?name
-    }`);
-    expect(result).toHaveLength(1);
-    expect(['urn:item:a', 'urn:item:b', 'urn:item:e']).toContain(result[0]?.s);
+    const sent = vi.spyOn(store, 'query');
+    try {
+      const result = await rows(`SELECT ?s WHERE {
+        { SELECT ?s WHERE {
+          { SELECT ?s WHERE { ?s <${KIND}> ?kind FILTER(?kind = <urn:kind:x>) } ${order} LIMIT 1 }
+        } LIMIT 1 }
+        ?s <${NAME}> ?name
+      }`);
+      expect(result).toHaveLength(1);
+      const text = sent.mock.calls.find(([query]) => query.includes(KIND))![0];
+      const expected = order ? /ORDER BY\s+\?kind\s+ASC\(\?s\)/gi : /ORDER BY\s+ASC\(\?s\)/gi;
+      expect(text.match(expected)).toHaveLength(2);
+    } finally { sent.mockRestore(); }
   });
 
   it('does not restore a child result excluded before the parent offset', async () => {
@@ -380,8 +385,24 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
       expect(reads[0]).toMatch(/ORDER BY\s+\?s\s+RAND\(\)\s+LIMIT 1 OFFSET 5/i);
       expect(reads[0]!.match(/\bRAND\s*\(/gi)).toHaveLength(1);
     } finally { sent.mockRestore(); }
-    await expect(rows(text.replace('ORDER BY ?s RAND()', 'ORDER BY ?s').replace('?name }', '?name FILTER(RAND() > 0) }')))
-      .rejects.toThrow(/volatile expression/);
+    const filtered = text.replace('ORDER BY ?s RAND()', 'ORDER BY ?s').replace('?name }', '?name FILTER(RAND() >= 0) }');
+    const single = vi.spyOn(store, 'query');
+    try {
+      const outcome = await rows(filtered);
+      expect(outcome).toEqual([{ s: 'urn:item:f' }]);
+      const read = single.mock.calls.find(([q]) => q.includes(NAME))![0];
+      expect(read.match(/\bRAND\s*\(/gi)).toHaveLength(1);
+      expect(await rows(filtered.replace('>= 0', '< 0'))).toEqual([]);
+    } finally { single.mockRestore(); }
+  });
+
+  it('keeps only the graphs passing a volatile filter for a sibling join', async () => {
+    const read = (eligible: string) => rows(`SELECT ?s WHERE {
+      { SELECT ?s WHERE { ?s <${VIA}> ?v FILTER(?v = "${eligible}" && RAND() >= 0) } LIMIT 1 }
+      ?s <${NOTE}> ?note
+    }`, { contextGraphId: PROJECTED });
+    expect(await read('published')).toEqual([]);
+    expect(await read('shared')).toEqual([{ s: 'urn:both' }]);
   });
 
   it('refuses a parent replay that would reroll the child page', async () => {

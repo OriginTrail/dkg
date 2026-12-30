@@ -2,7 +2,7 @@
 import { hasAggregation } from './sparql-solution-set-modifiers.js';
 import { createBlankNodeRenamer, type VariableAllocator } from './sparql-rewrite-names.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
-import { isSparqlKeyword, readSparqlAssignment, solutionProjectionPlan, resolveSelectProjection, type SolutionSelect, type ResolvedSelect, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
+import { isSparqlKeyword, readSparqlAssignment, resolveSelectProjection, type SolutionSelect, type ResolvedSelect, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
 
 // One budget for the entire expansion, including copies inside replays.
 const MAX_SUBQUERY_BRANCHES = 128;
@@ -17,7 +17,7 @@ type SelectPlan = { kind: 'literal'; source: string } | {
   head: string; projection: string; rest: number; to: number; children: Operand[];
 } & (
   | { kind: 'direct' }
-  | { kind: 'page'; names: string[]; matchEnd: number; order?: { at: number; text: string }; trailing: string; deferred?: DeferredProjection }
+  | { kind: 'page'; once: SourceSpan | undefined; names: string[]; matchEnd: number; order?: { at: number; text: string }; trailing: string; deferred?: DeferredProjection }
 );
 
 type Copy = 'original' | 'match';
@@ -69,10 +69,12 @@ function replayProjection(scope: PreparedSparqlQuery, select: ResolvedSelect) {
   // Never evaluate a volatile expression twice.
   // ORDER BY runs only in the winner. Anything volatile in the body
   // must be evaluated once, never included in a graph-keyed DISTINCT.
-  if (entry.sliced && calls.length && !deferred) {
+  const once = entry.sliced && calls.length > 0 && !deferred;
+  if (once && (!where || !names.length || select.children.length ||
+      calls.some(call => call < where.openingTokenIndex))) {
     throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
   }
-  return { names, deferred };
+  return { names, deferred, once };
 }
 
 /** When the parent is replayed its child pages are evaluated again.
@@ -84,11 +86,11 @@ function replayOrder(entry: SolutionSelect, names: string[]): string {
 }
 
 /** Keep the active graph in sibling joins, hidden from the final projection. */
-export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, allocate: VariableAllocator): string | undefined {
+export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, allocate: VariableAllocator, graphTerms: () => string): string | undefined {
   if (!scope.where || hasAggregation(scope)) return;
   const { source, prepared: { tokens } } = scope;
   const { openEnd, close, openingTokenIndex, closingTokenIndex } = scope.where;
-  const { modified, nested: top } = solutionProjectionPlan(scope);
+  const { modified, nested: top } = scope.solutionPlan;
   if (!modified || !top.length) return;
   // Hide the graph at a page boundary only when the page fills the whole
   // outer group. Ordinary triple patterns on either side also need its key.
@@ -123,14 +125,16 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     const { index, end, start, wildcard: star, values } = entry;
     const from = tokens[index]!.start, to = tokens[end]!.start;
     if (!where) return { kind: 'literal', source: source.slice(from, to) };
-    const { names, deferred } = replayProjection(scope, select);
+    const { names, deferred, once } = replayProjection(scope, select);
     const first = tokens[start]!;
     const base = {
       head: source.slice(from, first.start), projection: star ? names.join(' ') + ' ' : '',
       rest: star ? first.end : first.start, to, children: select.children.map(child => planOperand(child, replayed || entry.sliced)),
     };
     if (!entry.sliced) return { ...base, kind: 'direct' };
-    return { ...base, kind: 'page', names, deferred, matchEnd: tokens[where.closingTokenIndex]!.end,
+    return { ...base, kind: 'page', once: once ? {
+      start: tokens[where.openingTokenIndex]!.end, end: tokens[where.closingTokenIndex]!.start,
+    } : undefined, names, deferred, matchEnd: tokens[where.closingTokenIndex]!.end,
       order: replayed && names.length && entry.sliceOffset !== undefined
         ? { at: entry.sliceOffset, text: replayOrder(entry, names) } : undefined,
       trailing: values === undefined ? '' : source.slice(tokens[values]!.start, to) };
@@ -183,6 +187,26 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     }
     reserve(1, 'solution pages');
     const { names, deferred, matchEnd, trailing } = plan;
+    if (plan.once) {
+      // Evaluate volatile filters once. Page the projected bindings with
+      // their contributing graph IRIs and expand only the winning groups.
+      // SPARQL IRIs cannot contain literal spaces.
+      const origins = allocate('__dkgOrigins');
+      const outputs = names.join(' ');
+      const origin = allocate('__dkgOrigin');
+      const matches = render(rest, plan.once.start, [], copy)
+        + ` VALUES ${origin} { ${graphTerms()} } GRAPH ${origin} { `
+        + render(plan.once.start, plan.once.end, children, copy)
+        + ' } }';
+      const modifiers = source.slice(matchEnd, to - trailing.length);
+      return `{ SELECT ${graph} ${outputs} WHERE {
+        { SELECT ${outputs} (GROUP_CONCAT(DISTINCT STR(${origin}); SEPARATOR=" ") AS ${origins}) WHERE {
+          { ${head}${origin} ${projection}${matches} ${trailing} }
+        } GROUP BY ${outputs} ${modifiers} }
+        VALUES ${graph} { ${graphTerms()} }
+        FILTER(CONTAINS(CONCAT(" ", ${origins}, " "), CONCAT(" ", STR(${graph}), " ")))
+      } }`;
+    }
     const body = plan.order
       ? render(rest, plan.order.at, children, copy, deferred) + plan.order.text
         + render(plan.order.at, to, [], copy)

@@ -29,6 +29,6 @@ export {
   type SparqlGraphTarget,
 } from './sparql-query.js';
 
-export { boundPreparedSelect, solutionProjectionPlan, type SolutionSelect, type SparqlSolutionModifiers } from './sparql-solution-modifiers.js';
+export { boundPreparedSelect, type SolutionSelect, type SparqlSolutionModifiers } from './sparql-solution-modifiers.js';
 
 export { readBindAssignment, readFilterExpressionEnd, readSparqlAssignment } from './sparql-expression-readers.js';

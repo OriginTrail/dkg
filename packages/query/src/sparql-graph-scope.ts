@@ -208,7 +208,6 @@ function wrapWithProjectedGraphSubselect(
   scope: PreparedGraphScope,
   graphUris: readonly string[],
   buildPattern: (inner: string) => ProjectedGraphPattern | null,
-  transformBody?: (scope: PreparedGraphScope) => string | undefined,
 ): GraphScopeRewriteResult {
   if (scope.hasGraphClause) return ready(transitionGraphScope(scope, scope.source));
   if (graphUris.length === 0) return ready(transitionGraphScope(scope, scope.source));
@@ -223,9 +222,7 @@ function wrapWithProjectedGraphSubselect(
       `${scope.source.slice(0, openEnd)} GRAPH <${assertSafeIri(graphs[0])}> { ${inner} } ${scope.source.slice(close)}`,
     ));
   }
-  const body = transformBody ? transformBody(scope) : inner;
-  if (body === undefined) return unsupported('strategy-rejected');
-  const built = buildPattern(groupGraphAlternatives(scope, body));
+  const built = buildPattern(groupGraphAlternatives(scope, inner));
   if (!built) return unsupported('strategy-rejected');
   const { pattern, distinct, hidden = [], emptyProjection } = built;
 
@@ -301,9 +298,9 @@ export function rewriteGraphSet(
       const distinct = policy === 'distinct-values-union' && equalRowsAreOneMatch(scope);
       const numbered = distinct && alternatives ? numberUnionBranches(scope, allocate) : undefined;
       strategies.unshift((input, graphs) => wrapWithProjectedGraphSubselect(input, graphs, inner => ({
-        pattern: `${access.fallback(inner)}${empty?.bind ?? ''}`,
+        pattern: `${access.fallback(numbered ? groupGraphAlternatives(input, numbered.pattern) : inner)}${empty?.bind ?? ''}`,
         distinct, hidden: numbered?.variables, emptyProjection: empty?.variable,
-      }), numbered ? () => numbered.pattern : undefined));
+      })));
     }
     // A repeated path in parentheses keeps its graph for certain only with a constant graph. It gets a branch per graph,
     // up to a limit that keeps the query short: above it, the table. So does a query with a nested SELECT, whose count,
@@ -318,8 +315,11 @@ export function rewriteGraphSet(
     if (policy === 'distinct-values-union' && hasNestedSelect(scope)) {
       const graph = allocate('__dkgJoinGraph');
       strategies.unshift((input, graphs) => wrapWithProjectedGraphSubselect(
-        input, graphs, inner => ({ pattern: access.candidate(inner, graph) }),
-        prepared => localSubqueryPattern(prepared, graph, allocate),
+        input, graphs, () => {
+          const body = localSubqueryPattern(input, graph, allocate,
+            () => [...new Set(graphs)].map(uri => `<${assertSafeIri(uri)}>`).join(' '));
+          return body === undefined ? null : { pattern: access.candidate(groupGraphAlternatives(input, body), graph) };
+        },
       ));
     }
     let last = unsupported('strategy-rejected');

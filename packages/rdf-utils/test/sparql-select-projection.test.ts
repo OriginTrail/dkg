@@ -1,14 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   prepareSparql, prepareSparqlQuery, readBindAssignment, readFilterExpressionEnd,
-  readSparqlAssignment, resolveSelectProjection, solutionProjectionPlan,
+  readSparqlAssignment, resolveSelectProjection,
 } from '../src/sparql.js';
 
 function plan(source: string) {
   const prepared = prepareSparql(source);
   if (prepared.status !== 'valid') throw new Error('invalid test fixture');
   const scope = prepareSparqlQuery(prepared);
-  return { scope, ...solutionProjectionPlan(scope) };
+  return { scope, ...scope.solutionPlan };
 }
 
 describe('SELECT projection and paging scope', () => {

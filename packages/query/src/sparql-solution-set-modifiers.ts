@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { transitionGraphScope } from './sparql-query-transition.js';
-import { solutionProjectionPlan, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
+import { type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
 
 const AGGREGATES = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'SAMPLE', 'GROUP_CONCAT']);
 
@@ -33,7 +33,7 @@ export function combinedSolutionScope(scope: PreparedSparqlQuery): PreparedSparq
   if (hasAggregation(scope)) return scope;
   const { prepared, source } = scope;
   const { tokens } = prepared;
-  const { modified, selects, outer } = solutionProjectionPlan(scope);
+  const { modified, selects, outer } = scope.solutionPlan;
   if (!modified) return;
   if (scope.operation !== 'SELECT') return scope;
   let rewritten = source;

@@ -86,10 +86,6 @@ export function readSolutionAnalysis(prepared: ValidPreparedSparql, structure: S
   };
 }
 
-export function solutionProjectionPlan(scope: PreparedSparqlQuery) {
-  return scope.solutionPlan;
-}
-
 /** Add only outer SELECT modifiers, leaving nested queries and raw source intact. */
 export function boundPreparedSelect(query: PreparedSparqlQuery, limit: number, offset = 0): string {
   if (query.operation !== 'SELECT' || query.solutionModifiers.hasLimit || query.solutionModifiers.hasOffset) {
