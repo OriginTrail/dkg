@@ -2503,17 +2503,15 @@ export class FinalizationHandler {
       return 'unverified';
     }
     const input = exact.input;
-    if (presence.share.kind !== 'skip') {
-      const share = await findPublishedContentInOldShare(this.store, this.chain, { ...input, share: presence.share }, this.unmatchedOldShares);
-      if (share.status === 'unknown') {
-        this.log.info(ctx, `Chain-reconcile: old share of ${ual} not checked, next pass tries again: ${share.reason}`);
-        return 'unverified';
-      }
-      if (share.status === 'found') {
-        const stored = await this.applyPublicFinalizedMaterialization({ ...input, ...share.materialization, keepShare: true, retryAs: 'unverified', ctx });
-        if (stored === 'promoted') return giveUpOldShare(ual, () => this.reconcileConfirmedGraphScopedVmWithoutWorkspaceHead(input, ctx), (why) => this.log.info(ctx, why));
-        if (stored !== 'verified-vm-metadata-pending') return stored;
-      }
+    const share = await findPublishedContentInOldShare(this.store, this.chain, { ...input, share: presence.share }, this.unmatchedOldShares);
+    if (share.status === 'unknown') {
+      this.log.info(ctx, `Chain-reconcile: old share of ${ual} not checked, next pass tries again: ${share.reason}`);
+      return 'unverified';
+    }
+    if (share.status === 'found') {
+      const stored = await this.applyPublicFinalizedMaterialization({ ...input, ...share.materialization, keepShare: true, retryAs: 'unverified', ctx });
+      if (stored === 'promoted') return giveUpOldShare(ual, () => this.reconcileConfirmedGraphScopedVmWithoutWorkspaceHead(input, ctx), (why) => this.log.info(ctx, why));
+      if (stored !== 'verified-vm-metadata-pending') return stored;
     }
     if (presence.status === 'present') return 'already-confirmed';
     if (presence.status === 'missing') {

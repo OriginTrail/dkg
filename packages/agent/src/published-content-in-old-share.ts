@@ -115,6 +115,7 @@ async function compareOldShares(
   },
   unmatched: UnmatchedOldShares,
 ): Promise<PublishedContentInOldShare> {
+  if (asset.share.kind === 'skip') return { status: 'none' };
   if (typeof chain?.getMerkleLeafCount !== 'function' || typeof chain.getMerkleRootCount !== 'function') return { status: 'none' };
   const lacking = asset.share.kind === 'verify' ? '' : asset.share.publishedGraphs
     .map(graph => `FILTER NOT EXISTS { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } }`).join(' ');

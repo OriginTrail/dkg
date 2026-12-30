@@ -23,7 +23,9 @@ export function publishedContentFilter(predicate: `?${string}`): string {
 type Asset = {
   contextGraphId: string; onChainCgId: string; ual: string; subGraphName?: string; merkleRoot?: Uint8Array;
 };
-export type OldShareCheck = { kind: 'verify' } | { kind: 'compare'; publishedGraphs: readonly string[] };
+const ENTITY_PREDICATES = [DKG_ROOT_ENTITY_LEGACY, DKG_ENTITY];
+const entityValues = ENTITY_PREDICATES.map(predicate => `<${predicate}>`).join(' ');
+export type OldShareCheck = { kind: 'skip' } | { kind: 'verify' } | { kind: 'compare'; publishedGraphs: readonly string[] };
 type Status = 'present' | 'missing' | 'unknown';
 type Presence =
   | { status: 'unknown'; reason: string }
@@ -90,7 +92,7 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Route | Pr
       UNION { ?token <${DKG}partOf> <${ual}> . BIND("detail" AS ?fact) }
       UNION { <${ual}> <${DKG}privateMerkleRoot> ?priv . BIND("detail" AS ?fact) }
       UNION {
-        VALUES ?entity { <${DKG_ROOT_ENTITY_LEGACY}> <${DKG_ENTITY}> }
+        VALUES ?entity { ${entityValues} }
         <${ual}> ?entity ?root .
         BIND(IF(EXISTS { ${payload} }, "held", "missing") AS ?fact)
       }
@@ -129,7 +131,7 @@ function presencePatterns({ meta, data, marker, namespaceGuard }: Route, ual: st
   // Blazegraph expands property paths to UNION. Nesting that UNION in
   // another graph alternative can fail during planning. Bind the two
   // accepted predicates explicitly and keep the alternatives flat.
-  const entity = `VALUES ?entityPredicate { <${DKG_ROOT_ENTITY_LEGACY}> <${DKG_ENTITY}> }`;
+  const entity = `VALUES ?entityPredicate { ${entityValues} }`;
   const memberLinks = (variable: '?root' | '?parent') => [
     union(meta, `${entity} <${ual}> ?entityPredicate ${variable}`),
     union(meta, `${entity} ?token <${DKG}partOf> <${ual}> ; ?entityPredicate ${variable}`),
@@ -138,11 +140,14 @@ function presencePatterns({ meta, data, marker, namespaceGuard }: Route, ual: st
   // A surviving token must still name its entity in the same graph as
   // partOf. Losing its link would otherwise shrink the set we check.
   const orphaned = union(meta, `?entry <${DKG}partOf> <${ual}> .
-    FILTER NOT EXISTS { ?entry <${DKG_ENTITY}> ?named }
-    FILTER NOT EXISTS { ?entry <${DKG_ROOT_ENTITY_LEGACY}> ?named }`);
+    ${ENTITY_PREDICATES.map(predicate => `FILTER NOT EXISTS { ?entry <${predicate}> ?named }`).join(' ')}`);
   // Test membership and completeness in one store snapshot. During a
   // replacement the marker can survive deletion of the last entity link.
-  const payload = union(data, `?root ?p ?o ${publishedContentFilter('?p')}`);
+  // Retain replica identity for the private read. One complete copy can
+  // verify even when the context graph holds unrelated rows on its subjects.
+  const replica = (pattern: string) => data.map(graph =>
+    `{ GRAPH <${assertSafeIri(graph)}> { ${pattern} } BIND(<${assertSafeIri(graph)}> AS ?copy) }`).join(' UNION ');
+  const payload = replica(`?root ?p ?o ${publishedContentFilter('?p')}`);
   // Resolve the marker, effective namespace, membership and all roots
   // in one snapshot. No row means the earlier routing evidence changed.
   // A bound marker alone means the copy needs recovery.
@@ -150,7 +155,7 @@ function presencePatterns({ meta, data, marker, namespaceGuard }: Route, ual: st
     union(meta, `<${ual}> <${DKG}privateMerkleRoot> ?priv`),
     union(meta, `${entity} ?member <${DKG}partOf> <${ual}> ; <${DKG}privateMerkleRoot> ?priv ; ?entityPredicate ?paired`),
   ].join(' UNION ');
-  return { ual, marker, namespaceGuard, links, payload, memberLinks, commitments, orphaned };
+  return { ual, marker, namespaceGuard, links, payload, replica, memberLinks, commitments, orphaned };
 }
 
 /** A marker alone cannot settle an older asset. Check all linked subjects
@@ -181,7 +186,9 @@ export async function legacyPublishedPresence(store: TripleStore, asset: Asset):
       return { status: 'unknown', reason: 'marker or namespace changed' };
     }
     let status: Status = result.bindings[0].complete !== undefined ? 'present' : 'missing';
-    if (status === 'missing' && result.bindings[0].hasPrivate !== undefined) {
+    // Shared graphs may hold unrelated rows about every subject. When
+    // commitments exist, presence alone never proves this collection.
+    if (result.bindings[0].hasPrivate !== undefined) {
       step = 'private member snapshot';
       const snapshot = await readPrivateSnapshot(store, route, patterns);
       step = 'private member verification';
@@ -197,27 +204,27 @@ export async function legacyPublishedPresence(store: TripleStore, asset: Asset):
 type PrivateSnapshot = {
   kind: 'complete';
   tokenLayout: boolean;
-  members: Set<string>; published: Set<string>; paired: Set<string>;
+  members: Set<string>; paired: Set<string>;
   privateRoots: Set<string>; anchors: Set<string>; quads: Quad[];
 };
 type SnapshotResult = PrivateSnapshot | { kind: 'unknown' | 'missing' };
 
 async function readPrivateSnapshot(
-  store: TripleStore, { data, meta }: Route,
-  { ual, marker, namespaceGuard, links, payload, memberLinks, commitments, orphaned }: ReturnType<typeof presencePatterns>,
+  store: TripleStore, { meta }: Route,
+  { ual, marker, namespaceGuard, links, payload, replica, memberLinks, commitments, orphaned }: ReturnType<typeof presencePatterns>,
 ): Promise<SnapshotResult> {
   const anchor = union(meta, `<${ual}> <${DKG}merkleRoot> ?stored`);
   // The publisher includes skolemized blank nodes in a root's public
   // statements. Select descendants by a full boundary, and project the
   // actual subject once even when metadata or replicas are duplicated.
-  const children = union(data, `?child ?p ?o
+  const children = replica( `?child ?p ?o
     ${publishedContentFilter('?p')}
     FILTER(CONTAINS(STR(?child), "/.well-known/genid/"))`);
   // Older collections collapsed all commitments onto the UAL. Detect
   // token metadata independently so that losing a token's commitment
   // cannot silently switch the collection to the collapsed policy.
   const tokens = union(meta, `?entry <${DKG}partOf> <${ual}> . BIND(1 AS ?tokenLayout)`);
-  const snapshot = await store.query(`SELECT DISTINCT ?root ?child ?p ?o ?paired ?priv ?stored ?tokenLayout ?orphan WHERE {
+  const snapshot = await store.query(`SELECT DISTINCT ?copy ?root ?child ?p ?o ?paired ?priv ?stored ?tokenLayout ?orphan WHERE {
     FILTER EXISTS { ${marker} }
     ${namespaceGuard}
     { { ${links} } OPTIONAL { ${payload} } }
@@ -245,7 +252,7 @@ async function readPrivateSnapshot(
 
 function decodePrivateSnapshot(rows: readonly Record<string, string>[]): SnapshotResult {
   if (rows.length > MEMBER_SNAPSHOT_MAX_ROWS) return { kind: 'missing' };
-  const members = new Set<string>(), published = new Set<string>(), paired = new Set<string>();
+  const members = new Set<string>(), paired = new Set<string>();
   const privateRoots = new Set<string>(), anchors = new Set<string>();
   const quads: Quad[] = [];
   let tokenLayout = false;
@@ -259,11 +266,10 @@ function decodePrivateSnapshot(rows: readonly Record<string, string>[]): Snapsho
     } else if (row.root) {
       members.add(row.root);
       if (row.p && row.o) {
-        published.add(row.root);
-        quads.push({ subject: row.root, predicate: row.p, object: row.o, graph: '' });
+        quads.push({ subject: row.root, predicate: row.p, object: row.o, graph: row.copy ?? '' });
       }
     } else if (row.child && row.p && row.o) {
-      quads.push({ subject: row.child, predicate: row.p, object: row.o, graph: '' });
+      quads.push({ subject: row.child, predicate: row.p, object: row.o, graph: row.copy ?? '' });
     } else if (row.priv || row.stored) {
       const hex = stripLiteral(row.priv ?? row.stored!).replace(/^0x/i, '').toLowerCase();
       if (!/^[a-f0-9]{64}$/.test(hex)) {
@@ -276,28 +282,35 @@ function decodePrivateSnapshot(rows: readonly Record<string, string>[]): Snapsho
       if (row.paired) paired.add(row.paired);
     } else return { kind: 'unknown' };
   }
-  return { kind: 'complete', tokenLayout, members, published, paired, privateRoots, anchors, quads };
+  return { kind: 'complete', tokenLayout, members, paired, privateRoots, anchors, quads };
 }
 
 function verifyPrivateMembers(snapshot: PrivateSnapshot, expected?: Uint8Array): Status {
-  const { tokenLayout, members, published, paired, privateRoots, anchors, quads } = snapshot;
+  const { tokenLayout, members, paired, privateRoots, anchors, quads } = snapshot;
   if (!members.size || !privateRoots.size) return 'missing';
   if (!expected && (anchors.size !== 1 || anchors.has('invalid'))) return 'unknown';
-  if (tokenLayout || paired.size) {
-    // Distinct tokens can carry the same commitment. The publisher keeps
-    // their associations even though the collection counts that root once.
-    for (const subject of members) {
-      if (!published.has(subject) && !paired.has(subject)) return 'missing';
-    }
-  } else if (members.size - published.size > privateRoots.size) {
-    // Without token associations, one commitment cannot account for
-    // multiple absent subjects. Leave that ambiguity to verified recovery.
-    return 'missing';
-  }
   // Local classification has only the recorded anchor. Reconciliation
   // supplies the actual chain root and cannot settle on an older version.
   const wanted = expected ? ethers.hexlify(expected) : [...anchors][0];
   if (!wanted) return 'unknown';
-  const computed = computeFlatKCRootV10(quads, [...privateRoots].map(root => ethers.getBytes(root)));
-  return ethers.hexlify(computed) === wanted ? 'present' : 'missing';
+  const commitments = [...privateRoots].map(root => ethers.getBytes(root));
+  const verifies = (rows: Quad[]) => {
+    // Membership must hold in this candidate itself, independently of
+    // what a different replica might say about the same subject.
+    const held = new Set(rows.map(row => row.subject));
+    const absent = [...members].filter(subject => !held.has(subject));
+    if (tokenLayout || paired.size ? absent.some(subject => !paired.has(subject)) : absent.length > privateRoots.size) return false;
+    return ethers.hexlify(computeFlatKCRootV10(rows, commitments)) === wanted;
+  };
+  const copies = new Map<string, Quad[]>();
+  const combined = new Map<string, Quad>();
+  for (const quad of quads) {
+    const group = copies.get(quad.graph) ?? [];
+    group.push(quad);
+    copies.set(quad.graph, group);
+    combined.set(JSON.stringify([quad.subject, quad.predicate, quad.object]), quad);
+  }
+  if (copies.size > 1 && [...copies.values()].some(verifies)) return 'present';
+  // Older replicas may each hold just part of the collection.
+  return verifies([...combined.values()]) ? 'present' : 'missing';
 }

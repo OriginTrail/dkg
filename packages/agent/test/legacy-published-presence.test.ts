@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { MemoryLayer, contextGraphDataUri, contextGraphLayerUri, contextGraphMetaUri, contextGraphSubGraphUri } from '@origintrail-official/dkg-core';
 import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
-import { EXACT_GRAPH_EXPORT_MAX_ROWS, StoreResponseTooLargeError, type Quad } from '@origintrail-official/dkg-storage';
+import { EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES, EXACT_GRAPH_EXPORT_MAX_ROWS, StoreResponseTooLargeError, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { TRUST_LEVEL_PREDICATE, LEGACY_TRUST_LEVEL_PREDICATE, WORKSPACE_OWNER_PREDICATE } from '@origintrail-official/dkg-core';
 import { FinalizationHandler } from '../src/finalization-handler.js';
@@ -150,6 +150,11 @@ describe('legacy published presence', () => {
       await expectLegacyCopy(target);
     }
     await store.delete([child]);
+    // Every member now has some statement, but this asset lost a row.
+    const unrelated = { ...ROWS[1]!, graph: contextGraphDataUri(CG) };
+    await store.insert([unrelated]);
+    await expectMissing(target);
+    await store.delete([unrelated]);
     await expectMissing(target);
     const stale = { ...child, object: '"stale"' };
     await store.insert([stale]);
@@ -218,6 +223,50 @@ describe('legacy published presence', () => {
       await store.insert([link]);
       await expectLegacyCopy(target);
     }
+  });
+
+  it('accepts a complete per-asset copy beside unrelated rows, and a split collection', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const secret = new Uint8Array(32).fill(31);
+    const root = ROWS[0]!;
+    const more = { ...root, predicate: 'urn:other' };
+    chain.root = computeFlatKCRootV10([root, more], [secret]);
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'rootEntity', object: root.subject, graph },
+      { subject: UAL, predicate: DKG + 'privateMerkleRoot', object: `"${ethers.hexlify(secret)}"`, graph },
+      { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(chain.root)}"`, graph },
+    ]);
+    await insert(PUBLISHED, [root]);
+    await insert(contextGraphDataUri(CG), [more]);
+    const target = handler();
+    await expectLegacyCopy(target);
+    await insert(contextGraphDataUri(CG), [EXTRA]);
+    await expectMissing(target);
+    await insert(PUBLISHED, [more]);
+    await expectLegacyCopy(target);
+  });
+
+  it.each([0, 1])('enforces the byte bound on ordinary private bindings (+%i)', async extra => {
+    const graph = contextGraphMetaUri(CG);
+    const secret = new Uint8Array(32).fill(39);
+    const priv = `"${ethers.hexlify(secret)}"`;
+    const root = ROWS[0]!;
+    const width = EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES + extra
+      - Buffer.byteLength(root.subject + root.predicate + priv + priv + '""');
+    const object = `"${'x'.repeat(width)}"`;
+    chain.root = computeFlatKCRootV10([{ ...root, object }], [secret]);
+    const stored = `"${ethers.hexlify(chain.root)}"`;
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'rootEntity', object: root.subject, graph },
+      { subject: UAL, predicate: DKG + 'privateMerkleRoot', object: priv, graph },
+    ]);
+    const query = store.query.bind(store);
+    const bindings: Record<string, string>[] = [{ root: root.subject, p: root.predicate, o: object }, { priv }, { stored }];
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) =>
+      opts?.source === 'agent.finalization.legacyPrivateMembers' ? { type: 'bindings', bindings } : query(sparql, opts));
+    await (extra ? expectMissing : expectLegacyCopy)(handler());
   });
 
   it('rejects only the extra row of an otherwise verifiable private snapshot', async () => {
