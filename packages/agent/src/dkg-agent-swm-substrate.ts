@@ -143,6 +143,7 @@ import {
 import { SyncVerifyWorker } from './sync-verify-worker.js';
 import { prepareRfc64LateLegacySwmBoundaryV1 } from
   './rfc64/legacy-swm-boundary-v1.js';
+import { SharesAfterTheirListV1 } from './internal/share-after-its-list.js';
 import { bindRandomSampling, type RandomSamplingHandle, type RandomSamplingStatus } from './random-sampling-bind.js';
 import { connectToMultiaddr, ensurePeerConnected as ensurePeerConnectedAtom, primeCatchupConnections as primeCatchupConnectionsAtom } from './p2p/peer-connect.js';
 import { Messenger, type SloProtocolStats } from './p2p/messenger.js';
@@ -1267,6 +1268,10 @@ export class SwmSubstrateMethods extends DKGAgentBase {
 
   getOrCreateSharedMemoryHandler(this: DKGAgent): InstanceType<typeof SharedMemoryHandler> {
     if (!this.sharedMemoryHandler) {
+      const afterTheirList = new SharesAfterTheirListV1({
+        persistence: () => this.rfc64PersistenceV1, service: () => this.rfc64PublicCatalogServiceV1,
+        warn: (message) => this.log.warn(createOperationContext('share'), message),
+      });
       this.sharedMemoryHandler = new SharedMemoryHandler(this.store, this.eventBus, {
         sharedMemoryOwnedEntities: this.workspaceOwnedEntities,
         writeLocks: this.writeLocks,
@@ -1333,13 +1338,9 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         ),
         resolveDurableRootAtomicCompanion: (input) => {
           if (this.config.dataDir === undefined) return;
-          return prepareRfc64LateLegacySwmBoundaryV1(
-            this,
-            input.contextGraphId,
-            input.kaUal,
-            input.shareOperationId,
-            input.assertionVersion,
-          );
+          return afterTheirList.markUnlessListed(input, prepareRfc64LateLegacySwmBoundaryV1(
+            this, input.contextGraphId, input.kaUal, input.shareOperationId, input.assertionVersion,
+          ));
         },
         // OT-RFC-38 / LU-6 Phase B: chain-backed agent-allowlist
         // fallback. Cores hosting curated CGs they are NOT members
