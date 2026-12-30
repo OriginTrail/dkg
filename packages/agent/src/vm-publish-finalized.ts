@@ -262,7 +262,6 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
 
     const packedKaId = vmPublishAssetId(operationPlan.kind, graphScope, seal, stampedNumberStr);
     const newMerkleHexBare = ethers.hexlify(seal.merkleRoot).slice(2);
-    const recoveredReservedKaId = seal.reservedKaId ?? packedKaId;
     const sharedMemoryScope: SharedMemoryGraphScope = {
       kind: 'named-lifecycle',
       identity: {
@@ -340,7 +339,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
           publisherNodeIdentityIdOverride: opts?.publisherNodeIdentityIdOverride,
           publishEpochs: opts?.publishEpochs,
           pricingPolicy: operationPlan.pricingPolicy,
-          reservedKaId: recoveredReservedKaId,
+          reservedKaId: packedKaId,
           sharedMemoryScope,
           contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
           kaUal: graphScope.ual,
@@ -356,11 +355,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
             authorAddress: seal.authorAddress,
             signature: { r: seal.authorAttestationR, vs: seal.authorAttestationVS },
             schemeVersion: seal.authorSchemeVersion,
-            // §F2 — the exact packed id the seal's signature committed to. The
-            // throw above guarantees this is defined whenever the publish is
-            // going on-chain; the `?? 0n` only survives for mock/no-chain runs
-            // where it is never submitted.
-            reservedKaId: recoveredReservedKaId ?? 0n,
+            reservedKaId: packedKaId,
           },
           publisherOverride: publisher,
         },

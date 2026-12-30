@@ -6,7 +6,7 @@ import { validateVmPublishDeployment } from '../src/vm-publish-workflow.js';
 import { QueuedVmPublishMethods } from '../src/vm-publish-queued.js';
 import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
-import { createOperationContext, GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, assertionLifecycleUri, buildAssertionSealQuads, buildAuthorAttestationTypedData, createGraphKnowledgeAssetScope,
+import { createOperationContext, GRAPH_KA_CONTENT_SCOPE_VERSION, buildUpdateAuthorAttestationTypedData, MemoryLayer, assertionLifecycleUri, buildAssertionSealQuads, buildAuthorAttestationTypedData, createGraphKnowledgeAssetScope,
   contextGraphAssertionUri, contextGraphLayerUri, contextGraphMetaUri, knowledgeAssetLayerGraphUri, type AssertionSeal } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
@@ -208,15 +208,19 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
     try {
       const metaGraph = contextGraphMetaUri(contextGraphId);
       const current = previous ?? undefined;
-      const integer = (value: number | bigint) => `"${value}"^^<http://www.w3.org/2001/XMLSchema#integer>`;
       const materialize = async () => {
         const graph = knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, 1));
-        const rows = Object.entries({
-          contentScopeVersion: integer(GRAPH_KA_CONTENT_SCOPE_VERSION), kaUal: ual, assertionVersion: integer(1),
-          batchId: integer(kaId), status: '"confirmed"', contextGraph: 'did:dkg:context-graph:' + contextGraphId, assertionGraph: graph,
-        }).map(([key, object]) => ({ subject: ual, predicate: 'http://dkg.io/ontology/' + key, object, graph: metaGraph }));
-        await store.insert([...rows, { ...quads[0]!, object: '"old"', graph }]);
-      }
+        const old = { ...quads[0]!, object: '"old"', graph };
+        const rows = generateGraphKnowledgeAssetMetadata({
+          ual, contextGraphId, merkleRoot: computeFlatKCRootV10([old], []), publisherPeerId: 'peer',
+          accessPolicy: 'public', timestamp: new Date(0), assertionVersion: '1', publicTripleCount: 1,
+          privateTripleCount: 0, assertionGraph: graph,
+        }, { status: 'confirmed', confirmation: { kind: 'transaction', provenance: {
+          publisherAddress: author, chainId: chain.chainId, batchId: kaId,
+          txHash: '0x' + '12'.repeat(32), blockNumber: 1, blockTimestamp: 0,
+        } } });
+        await store.insert([...rows, old]);
+      };
       if (current && hasLocalCopy) await materialize();
       await store.insert([
         ...buildAssertionSealQuads({ ...sealed, authorAddress: address, reservedKaId,
@@ -237,7 +241,7 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
           contextGraphId, quads: quads.map(q => ({ ...q, graph: 'urn:swm' })),
           privateQuads: secret.map(q => ({ ...q, graph: 'urn:private' })),
         } as PublishOptions);
-      return { publish, materialize, accepted, submit, stage, privateWrite, owner: chain.getKnowledgeAssetOwner,
+      return { publish, materialize, address, sealed, accepted, submit, stage, privateWrite, owner: chain.getKnowledgeAssetOwner,
         read: () => privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope), secret,
         close: async () => { privateWrite.mockRestore(); await store.close(); } };
     } catch (error) {
@@ -253,6 +257,16 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
       await expect(f.publish()).rejects.toBe(f.accepted);
       expect(f.owner).toHaveBeenCalledExactlyOnceWith(kaId);
       expect(f.submit).toHaveBeenCalledExactlyOnceWith(kaId, expect.objectContaining({ kaUal: ual }));
+      const { precomputedUpdateAttestation: attestation } = f.submit.mock.calls[0]![1];
+      expect(attestation.authorAddress).toBe(f.address);
+      expect(attestation.expectedNewMerkleRoot).toEqual(f.sealed.merkleRoot);
+      const typed = buildUpdateAuthorAttestationTypedData({
+        chainId: 31337n, kav10Address: author, kaId, newMerkleRoot: f.sealed.merkleRoot,
+        authorAddress: f.address, schemeVersion: 1,
+      });
+      expect(ethers.verifyTypedData(typed.domain, typed.types, typed.message, ethers.Signature.from({
+        r: ethers.hexlify(attestation.signature.r), yParityAndS: ethers.hexlify(attestation.signature.vs),
+      }))).toBe(f.address);
       // Queued retries reuse the durable shared operation without rewriting it.
       expect(f.privateWrite).toHaveBeenCalledTimes(mode === 'direct' ? 1 : 0);
       expect(await f.read()).toEqual(f.secret);
