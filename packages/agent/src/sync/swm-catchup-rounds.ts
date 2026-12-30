@@ -62,6 +62,9 @@ export class SwmCatchupRounds {
   }
 
   /**
+   * Retain the batch API for callers of the exported SwmCatchupRounds.
+   * For incremental checks, reuse one preview() across the wave.
+   *
    * Would the public plane be proven with these rounds folded in too? Each
    * round counts exactly as `fold` would count it, into copies, and this
    * accumulator is left as it is. `authority` says whether the graph's plane
