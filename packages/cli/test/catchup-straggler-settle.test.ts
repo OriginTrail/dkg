@@ -480,6 +480,17 @@ describe('a wave that settles on proof', () => {
     await expect(wave.settled).rejects.toThrow('no proof today');
   });
 
+  it('rejects and releases its slot if proof aggregation fails on the last completion', async () => {
+    const slots = new CatchupSlots(1);
+    const wave = controlledWave(['a'], {
+      slots,
+      completed: () => { throw new Error('final proof update failed'); },
+    });
+    await wave.finish('a');
+    await expect(wave.settled).rejects.toThrow('final proof update failed');
+    expect(slots.available).toBe(1);
+  });
+
   it('settles an empty wave at once', async () => {
     const wave = controlledWave([]);
 
