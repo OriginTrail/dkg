@@ -1095,7 +1095,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     return this.swmFanoutPeerSelector;
   }
 
-  selectSwmFanoutPeersForActiveShare(this: DKGAgent, input: SelectSwmFanoutPeersInput): SelectSwmFanoutPeersResult {
+  selectSwmFanoutPeersForActiveShare(this: DKGAgent, input: SelectSwmFanoutPeersInput & { carriedByCatalog: boolean }): SelectSwmFanoutPeersResult {
     return this.getOrCreateSwmFanoutPeerSelector().select(input);
   }
 

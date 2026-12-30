@@ -71,10 +71,11 @@ describe('active SWM fanout peer selection', () => {
 
   it('expires the catalog-only refusal without forgetting a healthy subgraph route', () => {
     const selector = createSwmFanoutPeerSelector({ negativeTtlMs: 100 });
-    const base = { carriedByCatalog: false, contextGraphId: 'cg', candidatePeers: ['a'], enumerationSource: 'topic-subscribers' as const };
+    const base = { contextGraphId: 'cg', candidatePeers: ['a'], enumerationSource: 'topic-subscribers' as const };
     selector.record('cg', 'a', 'good', 0);
     selector.recordDelivery('cg', { peerId: 'a', outcome: 'rejected' }, { stage: 'initial', carriedByCatalog: true }, 1);
     expect(selector.select({ ...base, now: 99 }).knownGoodPeers).toEqual(['a']);
+    expect(selector.select({ ...base, now: 99 })).toEqual(selector.select({ ...base, carriedByCatalog: false, now: 99 }));
     expect(selector.select({ ...base, now: 100, carriedByCatalog: true }).selectedPeers).toEqual([]);
     expect(selector.select({ ...base, now: 101, carriedByCatalog: true }).selectedPeers).toEqual(['a']);
   });

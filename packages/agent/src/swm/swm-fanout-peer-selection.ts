@@ -31,7 +31,8 @@ export interface SwmFanoutPeerSelectorOptions {
 export interface SelectSwmFanoutPeersInput {
   contextGraphId: string;
   candidatePeers: readonly string[];
-  carriedByCatalog: boolean;
+  /** Omitted by pre-catalog callers, which always use the ordinary route. */
+  carriedByCatalog?: boolean;
   enumerationSource: CGMemberEnumeration['source'];
   now?: number;
   unknownProbeLimit?: number;

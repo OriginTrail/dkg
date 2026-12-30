@@ -1083,7 +1083,7 @@ export class PublishMethods extends DKGAgentBase {
         payload: wireMessage,
         enumerationSource: plan.enumerationSource,
         ...(!plan.useGossip ? { quorumThreshold: 1 } : {}),
-        ...(carriedByCatalog ? { carriedByCatalog: true } : {}),
+        carriedByCatalog,
         // Also hears of a Core that applied the share only on a later send, such as a watchdog top-up.
         onAcked: (peerId: string) => { if (holderCores.has(peerId)) noteHolderAccepted(peerId); },
         // A root write a peer declines for now (it cannot settle its authority
