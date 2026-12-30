@@ -997,7 +997,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
           if (obligation !== null) return jsonResponse(res, 207, { created: true, ...result,
             ...obligation, errors: [...errors, { phase: 'vm-publish', code: obligation.code, error: obligation.error }] });
           if (respondWithPartialStoreFailure(e, 'vm-publish')) return;
-          errors.push({ phase: "vm-publish", ...(classifyPublishStagingFence(e) ?? { error: sanitizeRpcMessage(e?.message ?? String(e)), ...(e?.code === 'CONTEXT_GRAPH_NODE_LIST_INCOMPLETE' ? { code: e.code } : {}) }) });
+          errors.push({ phase: "vm-publish", ...(classifyPublishStagingFence(e) ?? { error: sanitizeRpcMessage(e?.message ?? String(e)), ...(['CONTEXT_GRAPH_NODE_LIST_INCOMPLETE', 'KA_UPDATE_AUTHOR_NOT_OWNER'].includes(e?.code) ? { code: e.code } : {}) }) });
         }
       }
 

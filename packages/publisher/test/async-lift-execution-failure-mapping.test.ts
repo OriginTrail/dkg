@@ -103,6 +103,12 @@ const txHashBearingKeywordless = () => new RpcEndpointsExhaustedError(
   { rpcUrls: [], txHash: TX_HASH },
 );
 const nullPrototypeThrow = () => Object.create(null);
+const notCurrentOwner = () => withCode('precomputedUpdateAttestation author 0xaa is not the current owner 0xbb of Knowledge Asset 7.', {
+  code: 'KA_UPDATE_AUTHOR_NOT_OWNER',
+});
+const ownerNotRead = () => new RpcEndpointsExhaustedError(
+  'DKGKnowledgeAssets.ownerOf failed on all configured RPC endpoints: 429 Too Many Requests', { rpcUrls: [] },
+);
 
 const to = (origin: LiftJobState, code: LiftJobFailureCode, extra: { timeout?: true; message?: string } = {}) =>
   ({ origin, code, ...extra, ...(code === 'validation_unknown' ? { message: 'Publication validation failed for an unknown reason' } : {}) }) as const;
@@ -208,6 +214,9 @@ const MAPPING_ROWS: readonly MappingRow[] = [
     })),
   row('structured: author is not custodial', 'validated', 'validated',
     () => withCode('no custodial key', { code: PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE }), to('validated', 'authority_forbidden')),
+  row('structured: author is no longer the owner', 'validated', 'validated', notCurrentOwner, to('validated', 'authority_forbidden')),
+  row('structured: author is no longer the owner, reported from broadcast', 'validated', 'broadcast',
+    notCurrentOwner, to('broadcast', 'authority_forbidden'), PROVEN),
   row('structured: authority gate, transient reason', 'validated', 'validated',
     () => authorityUnavailable('authority-circuit-open'), to('validated', 'authority_unavailable')),
   row('structured: authority gate, terminal reason', 'validated', 'validated',
@@ -227,6 +236,7 @@ const MAPPING_ROWS: readonly MappingRow[] = [
     ["the adapter's write-ahead wrapper around a typed rejection", () => adapterRewrap(schedulerBusy())],
     ['a typed transient preparation exhaustion', preparationExhausted],
     ['a typed transient exhaustion with no keyword', keyedExhaustedWithoutKeywords],
+    ['an owner of the asset that no endpoint named', ownerNotRead],
     ['a full governor queue', governorQueueFull],
     ['a name lookup without a majority', nameLookupWithoutMajority],
     ['a bounded request timeout', boundedRequestTimeout],
@@ -576,6 +586,11 @@ describe('GH#2945 isKnowledgeAssetPublishPreconditionFailure: the pre-send routi
     expect(isKnowledgeAssetPublishPreconditionFailure(
       withCode('x', { code: 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS' }),
     )).toBe(true);
+  });
+
+  it('routes the refusal of a former owner, and not an owner that could not be read', () => {
+    expect(isKnowledgeAssetPublishPreconditionFailure(notCurrentOwner())).toBe(true);
+    expect(isKnowledgeAssetPublishPreconditionFailure(ownerNotRead())).toBe(false);
   });
 
   it('does not route a similar-looking code or the same words without the code', () => {
