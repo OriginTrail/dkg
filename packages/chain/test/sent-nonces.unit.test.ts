@@ -22,6 +22,23 @@ describe('a write after a transaction of this node', () => {
     vi.restoreAllMocks();
   });
 
+  it('waits across adapters after the queue drains and the second endpoint is still behind', async () => {
+    const runtime = { acquireActiveRequest: async () => {} };
+    const node = setup({ runtime });
+    const queue = setup({ runtime, ledger: node.chain });
+    expect((await settled(node.write())).error).toBeUndefined();
+    catchesUpAfter(queue.endpoints[0], 2_000);
+    const queued = await settled(queue.publish());
+    expect(queued.error).toBeUndefined();
+    expect(queued.tookMs).toBeGreaterThanOrEqual(2_000);
+    expect(queue.endpoints[0].asked.count).toBeGreaterThan(2);
+    catchesUpAfter(node.endpoints[0], 2_000);
+    const next = await settled(node.write());
+    expect(next.error).toBeUndefined();
+    expect(next.tookMs).toBeGreaterThanOrEqual(2_000);
+    expect(node.sent()).toEqual(['12 other', '13 approve', '14 publish', '15 other']);
+  });
+
   it('waits for the endpoint and approves again, when it still shows the allowance the last publish used up', async () => {
     const { chain, endpoints, publish, sent, reverted } = setup();
     expect((await settled(publish())).error).toBeUndefined();

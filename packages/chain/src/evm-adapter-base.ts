@@ -47,6 +47,7 @@ import type {
   BrowserWalletRpcMethod,
 } from './chain-adapter.js';
 import { HubResolutionCache } from './hub-resolution-cache.js';
+import { signerWritesFor, type SignerWriteState } from './signer-write-state.js';
 import { SignerTxSerializer } from './signer-tx-serializer.js';
 import { SentNonces } from './sent-nonces.js'; import { beforeReplacement, runBeforeBroadcast, type BeforeRegistrationBroadcast } from './context-graph-registration-transaction.js';
 import { floorPublishTokenAmount, withSpan, getMetrics } from '@origintrail-official/dkg-core';
@@ -668,9 +669,18 @@ export class EVMChainAdapterBase {
    * Health is based on time since meaningful progress; the receipt deadline is
    * only a floor for the observational threshold and never cancels the holder.
    */
-  protected readonly signerTxSerializer: SignerTxSerializer;
+  protected signerTxSerializer: SignerTxSerializer;
+  private dynamicWriteRuntime?: object;
 
-  protected readonly sentNonces = new SentNonces();
+  private serializer(state?: SignerWriteState) {
+    return new SignerTxSerializer({
+      observeAfterMs: TX_SERIALIZER_OBSERVE_AFTER_MS,
+      observeIntervalMs: TX_SERIALIZER_OBSERVE_INTERVAL_MS,
+      stallAfterMs: resolveTxSerializerStallAfterMs(this.receiptTimeoutMs),
+    }, state?.lanes);
+  }
+
+  protected sentNonces: SentNonces;
   /** Protected: a graph registration checks it, too (evm-adapter-context-graph.ts). */
   protected readonly unminedSpends = new UnminedSpends();
 
@@ -1300,15 +1310,12 @@ export class EVMChainAdapterBase {
     this.chainEventLogBindingSource = config.chainEventLogBindingSource;
     this.rpcUrls = resolveRpcUrls(config.rpcUrl, config.rpcUrls);
     this.receiptTimeoutMs = resolveReceiptTimeoutMs(config.receiptTimeoutMs);
-    // The node and the async queue may construct separate adapters and
-    // use different endpoints for the same EVM account.
-    const chainId = config.chainId ?? 'evm:31337';
-    this.signerTxSerializer = new SignerTxSerializer({
-      chainScope: configuredStaticChainId({ chainId })?.toString() ?? chainId,
-      observeAfterMs: TX_SERIALIZER_OBSERVE_AFTER_MS,
-      observeIntervalMs: TX_SERIALIZER_OBSERVE_INTERVAL_MS,
-      stallAfterMs: resolveTxSerializerStallAfterMs(this.receiptTimeoutMs),
-    });
+    const runtime = config.rpcRequestAdmission;
+    const network = configuredStaticChainId(config);
+    const state = runtime && network !== undefined ? signerWritesFor(runtime, network) : undefined;
+    this.dynamicWriteRuntime = network === undefined ? runtime : undefined;
+    this.signerTxSerializer = this.serializer(state);
+    this.sentNonces = state?.sent ?? new SentNonces();
     this.finalityConfirmations = resolveFinalityConfirmations(config.finalityConfirmations);
     // Strict `=== true`: an operator who has not stated an opinion, or who
     // supplied a truthy-but-not-boolean value from a config file, gets the
@@ -1386,7 +1393,7 @@ export class EVMChainAdapterBase {
     // One transport factory wires BOTH billing-exact accounting hooks (first
     // attempt at `_send` + every ethers-internal retry attempt) to the tracker —
     // see createRpcRequestProvider for the invariant.
-    this.configuredStaticChainId = configuredStaticChainId(config);
+    this.configuredStaticChainId = network;
     this.rpcEndpointPool = new ValidatedRpcEndpointPool(this.configuredStaticChainId, EVMChainAdapterBase.PREFLIGHT_TTL_MS);
     const staticNetwork = this.configuredStaticChainId == null
       ? undefined
@@ -1553,7 +1560,7 @@ export class EVMChainAdapterBase {
       throw new Error(`Invalid tokenAddress: ${config.tokenAddress}`);
     }
     this.tokenAddress = config.tokenAddress ? ethers.getAddress(config.tokenAddress) : undefined;
-    this.chainId = chainId;
+    this.chainId = config.chainId ?? 'evm:31337';
     this.feeFloor = chainFeeFloor(numericChainIdOf(this.chainId));
     this.buyerGrantScan = createBuyerGrantScan(this.chainId, config.buyerGrantsFile);
     this.contextGraphRegistryScanCursor = new ContextGraphRegistryScanCursor({
@@ -2205,6 +2212,16 @@ export class EVMChainAdapterBase {
      */
     writeLabel: string,
   ): Promise<T> {
+    if (this.dynamicWriteRuntime) {
+      const network = await this.getEvmChainId();
+      // A concurrent first write may already have attached this adapter.
+      if (this.dynamicWriteRuntime) {
+        const state = signerWritesFor(this.dynamicWriteRuntime, network);
+        this.signerTxSerializer = this.serializer(state);
+        this.sentNonces = state.sent;
+        this.dynamicWriteRuntime = undefined;
+      }
+    }
     return this.signerTxSerializer.run(signer.address, (markProgress) =>
       this.unminedSpends.inLane(signer.address, () => fn({
         markProgress,

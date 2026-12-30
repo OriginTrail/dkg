@@ -25,8 +25,6 @@ export interface SignerTxSerializerOptions {
   observeIntervalMs: number;
   /** No-progress duration after which the canonical lane state becomes stalled. */
   stallAfterMs: number;
-  /** EVM adapters sharing a chain and wallet must also share its pending nonce. */
-  chainScope?: string;
   now?: () => number;
   onObserve?: (observation: SignerTxSerializerObservation) => void;
 }
@@ -36,7 +34,10 @@ interface Waiter {
   queuedAt: number;
 }
 
+export class SignerTxLanes extends Map<string, Lane> {}
+
 interface Lane {
+  observer?: SignerTxSerializer;
   /** Authoritative FIFO tail for this lane. It never rejects. */
   tail: Promise<void>;
   /** Queued + running operations. */
@@ -49,10 +50,6 @@ interface Lane {
   repeatTimer?: ReturnType<typeof setInterval>;
 }
 
-// Only active writes keep entries. No adapter, signer or chain is retained
-// after its last queued call releases the lane.
-const activeEvmLanes = new Map<string, Lane>();
-
 /**
  * Transaction-specific, monitored FIFO serializer.
  *
@@ -63,20 +60,12 @@ const activeEvmLanes = new Map<string, Lane>();
  * later after their predecessor eventually settles.
  */
 export class SignerTxSerializer {
-  private readonly lanes: Map<string, Lane>;
-  private readonly prefix: string;
   private readonly now: () => number;
   private readonly onObserve: (observation: SignerTxSerializerObservation) => void;
 
-  constructor(private readonly options: SignerTxSerializerOptions) {
-    this.lanes = options.chainScope === undefined ? new Map() : activeEvmLanes;
-    this.prefix = options.chainScope === undefined ? '' : JSON.stringify(options.chainScope) + ':';
+  constructor(private readonly options: SignerTxSerializerOptions, private readonly lanes = new SignerTxLanes()) {
     this.now = options.now ?? Date.now;
     this.onObserve = options.onObserve ?? defaultObserve;
-  }
-
-  private laneKey(key: string): string {
-    return this.prefix ? this.prefix + key.toLowerCase() : key;
   }
 
   /**
@@ -84,23 +73,30 @@ export class SignerTxSerializer {
    * production diagnostic identifies the operation holding or waiting.
    */
   run<T>(key: string, fn: (markProgress: () => void) => Promise<T>, label: string): Promise<T> {
-    const id = this.laneKey(key);
-    let lane = this.lanes.get(id);
+    const displayKey = key;
+    key = key.toLowerCase();
+    let lane = this.lanes.get(key);
     if (!lane) {
       lane = { tail: Promise.resolve(), depth: 0, waiters: new Set() };
-      this.lanes.set(id, lane);
+      this.lanes.set(key, lane);
     }
     const currentLane = lane;
     currentLane.depth += 1;
     const waiter: Waiter = { label, queuedAt: this.now() };
     currentLane.waiters.add(waiter);
-    this.ensureObserver(key, currentLane);
 
     const execute = async (): Promise<T> => {
       currentLane.waiters.delete(waiter);
       const startedAt = this.now();
       const holder = { label, startedAt, lastProgressAt: startedAt };
       currentLane.holder = holder;
+      // Preserve normal timer cadence for a single adapter. At a change
+      // of owner the new holder supplies both observation and stall policy.
+      if (currentLane.observer !== this) {
+        this.clearObserver(currentLane);
+        currentLane.observer = this;
+        this.ensureObserver(displayKey, currentLane);
+      }
       const markProgress = () => {
         // Ignore a late callback from a holder that has already released the
         // lane; it must never refresh the health of its successor.
@@ -126,10 +122,10 @@ export class SignerTxSerializer {
       if (
         currentLane.tail === tail
         && currentLane.depth === 0
-        && this.lanes.get(id) === currentLane
+        && this.lanes.get(key) === currentLane
       ) {
         this.clearObserver(currentLane);
-        this.lanes.delete(id);
+        this.lanes.delete(key);
       }
     });
     return result;
@@ -137,24 +133,23 @@ export class SignerTxSerializer {
 
   /** True while `key` has an in-flight or queued transaction. */
   isActive(key: string): boolean {
-    return this.lanes.has(this.laneKey(key));
+    return this.lanes.has(key.toLowerCase());
   }
 
   get activeKeyCount(): number {
-    if (!this.prefix) return this.lanes.size;
-    let count = 0;
-    for (const id of this.lanes.keys()) if (id.startsWith(this.prefix)) count++;
-    return count;
+    return this.lanes.size;
   }
 
   /** Queued + running transactions on `key`. */
   depth(key: string): number {
-    return this.lanes.get(this.laneKey(key))?.depth ?? 0;
+    return this.lanes.get(key.toLowerCase())?.depth ?? 0;
   }
 
   /** Canonical health classification consumed by both logs and wallet choice. */
   state(key: string): SignerTxLaneState {
-    return classifyLaneState(this.lanes.get(this.laneKey(key)), this.now(), this.options.stallAfterMs);
+    const lane = this.lanes.get(key.toLowerCase());
+    const owner = lane?.observer ?? this;
+    return classifyLaneState(lane, owner.now(), owner.options.stallAfterMs);
   }
 
   private ensureObserver(key: string, lane: Lane): void {

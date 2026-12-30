@@ -1,25 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ethers } from 'ethers';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
-import { SignerTxSerializer } from '../src/signer-tx-serializer.js';
+import { SignerTxLanes, SignerTxSerializer } from '../src/signer-tx-serializer.js';
 import { HARDHAT_KEYS, makeAdapterConfig, startHardhatNode } from './hardhat-harness.js';
 
 class TestAdapter extends EVMChainAdapter {
+  run(wallet: ethers.Wallet, work: () => Promise<void>) {
+    return this.withSerializedSignerWrite(wallet, work, 'test operation');
+  }
   send(wallet: ethers.Wallet) {
-    return this.withSerializedSignerWrite(wallet, async () => {
-      const nonce = await wallet.getNonce('pending');
-      return wallet.sendTransaction({ to: wallet.address, value: 0n, nonce });
-    }, 'local transfer');
+    const contract = new ethers.Contract(wallet.address, ['function record()'], wallet);
+    return this.withSerializedSignerWrite(wallet, ctx =>
+      ctx.sendContractTransaction(contract, 'record', [], wallet, 'local send'), 'local transfer');
   }
 }
 
 describe('separate adapters writing from the same account', () => {
   it('shares a FIFO only within one chain and account, including failures', async () => {
-    const lanes = (chainScope: string) => new SignerTxSerializer({
-      chainScope, observeAfterMs: 60_000, observeIntervalMs: 60_000, stallAfterMs: 60_000,
-    });
-    const first = lanes('1'), second = lanes('1'), other = lanes('10');
+    const lanes = (pool: SignerTxLanes) => new SignerTxSerializer({
+      observeAfterMs: 60_000, observeIntervalMs: 60_000, stallAfterMs: 60_000,
+    }, pool);
+    const shared = new SignerTxLanes();
+    const first = lanes(shared), second = lanes(shared), other = lanes(new SignerTxLanes());
     const release = Promise.withResolvers<void>();
     const writes: string[] = [];
     const holding = first.run('0xAb', async () => {
@@ -44,18 +47,72 @@ describe('separate adapters writing from the same account', () => {
     expect(second.state('0xAb')).toBe('idle');
   });
 
+  it('uses the active holder’s observation policy when the lane changes hands', async () => {
+    vi.useFakeTimers();
+    const pool = new SignerTxLanes();
+    const observe = vi.fn(), next = vi.fn();
+    const options = { observeAfterMs: 20, observeIntervalMs: 10, stallAfterMs: 50, onObserve: observe };
+    const first = new SignerTxSerializer(options, pool);
+    const second = new SignerTxSerializer({ ...options, stallAfterMs: 25, onObserve: next }, pool);
+    const gate = Promise.withResolvers<void>(), end = Promise.withResolvers<void>();
+    const a = first.run('0xab', () => gate.promise, 'A');
+    const b = second.run('0xab', () => end.promise, 'B');
+    try {
+      await vi.advanceTimersByTimeAsync(30);
+      expect(second.state('0xab')).toBe('busy');
+      gate.resolve();
+      await a;
+      await vi.advanceTimersByTimeAsync(30);
+      expect(first.state('0xab')).toBe('stalled');
+      expect(next).toHaveBeenLastCalledWith(expect.objectContaining({ holderLabel: 'B', state: 'stalled' }));
+      expect(observe).toHaveBeenLastCalledWith(expect.objectContaining({ holderLabel: 'A' }));
+    } finally {
+      gate.resolve();
+      end.resolve();
+      await Promise.all([a, b]);
+      vi.useRealTimers();
+    }
+  });
+
+  it('binds dynamic and omitted network IDs on first write, independently of the configured label', async () => {
+    const wallet = new ethers.Wallet(HARDHAT_KEYS.DEPLOYER);
+    const config = { ...makeAdapterConfig('http://127.0.0.1:59998', wallet.address, wallet.privateKey),
+      rpcRequestAdmission: { acquireActiveRequest: async () => {} } };
+    const fixed = new TestAdapter(config);
+    const same = new TestAdapter({ ...config, staticNetwork: false, chainId: 'evm:0' });
+    const other = new TestAdapter({ ...config, chainId: undefined });
+    vi.spyOn(same, 'getEvmChainId').mockResolvedValue(31337n);
+    vi.spyOn(other, 'getEvmChainId').mockResolvedValue(100n);
+    const gate = Promise.withResolvers<void>();
+    const first = fixed.run(wallet, () => gate.promise);
+    const entered = vi.fn(async () => {});
+    const second = same.run(wallet, entered);
+    try {
+      await other.run(wallet, async () => {});
+      expect(entered).not.toHaveBeenCalled();
+    } finally {
+      gate.resolve();
+      await Promise.all([first, second]);
+      fixed.destroy();
+      same.destroy();
+      other.destroy();
+    }
+    expect(entered).toHaveBeenCalledOnce();
+  });
+
   it('mines both sends when the queue and node start together', async () => {
     const { owner, rpcUrl } = await startHardhatNode();
     const provider = new ethers.JsonRpcProvider(rpcUrl, undefined, { cacheTimeout: -1 });
     const wallet = new ethers.Wallet(HARDHAT_KEYS.DEPLOYER, provider);
-    const config = makeAdapterConfig(rpcUrl, wallet.address, HARDHAT_KEYS.DEPLOYER);
+    const config = { ...makeAdapterConfig(rpcUrl, wallet.address, HARDHAT_KEYS.DEPLOYER),
+      rpcRequestAdmission: { acquireActiveRequest: async () => {} } };
     const node = new TestAdapter(config);
     const queue = new TestAdapter({ ...config, chainId: '31337' });
     try {
-      const txs = await Promise.all([node.send(wallet), queue.send(wallet)]);
-      const receipts = await Promise.all(txs.map(tx => tx.wait(1, 15_000)));
-      expect(receipts.map(receipt => receipt?.status)).toEqual([1, 1]);
-      expect(txs[1].nonce).toBe(txs[0].nonce + 1);
+      const receipts = await Promise.all([node.send(wallet), queue.send(wallet)]);
+      expect(receipts.map(receipt => receipt.status)).toEqual([1, 1]);
+      const nonces = await Promise.all(receipts.map(async receipt => (await receipt.getTransaction()).nonce));
+      expect(nonces).toEqual([0, 1]);
     } finally {
       node.destroy();
       queue.destroy();

@@ -62,14 +62,9 @@ function execute({ allowance, account }: Funds, to: string, data: string): Funds
   return left < 0n ? undefined : { account, allowance: { ...allowance, [to.toLowerCase()]: left } };
 }
 
-export function simulatedWalletChain(options: {
-  endpoints?: number;
-  approvalPolicy?: ApprovalPolicy;
-  /** What the wallet's Conviction Account can still pay. */
-  account?: bigint;
-} = {}) {
-  const chain = {
-    states: [{ next: 12, allowance: {}, minedAt: 0, account: options.account }] as State[],
+function ledger(account?: bigint) {
+  return {
+    states: [{ next: 12, allowance: {}, minedAt: 0, account }] as State[],
     /** How long a transaction sent from now on takes to be mined; never before an earlier one. */
     blockMs: 0,
     revertNext: false,
@@ -78,6 +73,17 @@ export function simulatedWalletChain(options: {
     depositReads: 0,
     accountReads: 0,
   };
+}
+
+export function simulatedWalletChain(options: {
+  ledger?: ReturnType<typeof ledger>;
+  runtime?: { acquireActiveRequest(): Promise<void> };
+  endpoints?: number;
+  approvalPolicy?: ApprovalPolicy;
+  /** What the wallet's Conviction Account can still pay. */
+  account?: bigint;
+} = {}) {
+  const chain = options.ledger ?? ledger(options.account);
   const tip = () => chain.states[chain.states.length - 1];
   const endpoints: SimulatedEndpoint[] = Array.from({ length: options.endpoints ?? 1 }, () => ({
     behind: 0, losesAnswers: false, asked: { count: 0, estimate: 0, sends: 0, allowance: 0 },
@@ -152,6 +158,7 @@ export function simulatedWalletChain(options: {
     privateKey: PRIVATE_KEY,
     hubAddress: '0x0000000000000000000000000000000000000001',
     chainId: 'gnosis:100',
+    rpcRequestAdmission: options.runtime,
     receiptTimeoutMs: 20_000,
     ...(options.approvalPolicy ? { approvalPolicy: options.approvalPolicy } : {}),
   });
