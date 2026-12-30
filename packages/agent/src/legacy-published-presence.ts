@@ -286,12 +286,11 @@ function decodePrivateSnapshot(rows: readonly Record<string, string>[]): Snapsho
     if (kind === 'token') {
       tokenLayout = true;
     } else if (kind === 'member' || kind === 'child') {
-      if (!row.root || (row.p === undefined) !== (row.o === undefined)) return { kind: 'unknown' };
+      if (!row.root) return { kind: 'unknown' };
       if (kind === 'member') members.add(row.root);
-      else if (!row.p) return { kind: 'unknown' };
-      if (row.p && row.o) {
-        quads.push({ subject: row.root, predicate: row.p, object: row.o, graph: row.copy ?? '' });
-      }
+      if (kind === 'member' && row.p === undefined && row.o === undefined && row.copy === undefined) continue;
+      if (!row.copy || !row.p || row.o === undefined) return { kind: 'unknown' };
+      quads.push({ subject: row.root, predicate: row.p, object: row.o, graph: row.copy });
     } else if (kind === 'commitment' || kind === 'anchor') {
       if (kind === 'commitment' ? !row.priv || row.stored : !row.stored || row.priv) return { kind: 'unknown' };
       const hex = stripLiteral(row.priv ?? row.stored!).replace(/^0x/i, '').toLowerCase();

@@ -254,7 +254,7 @@ describe('legacy published presence', () => {
     const priv = `"${ethers.hexlify(secret)}"`;
     const root = ROWS[0]!;
     const width = EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES + extra
-      - Buffer.byteLength(root.subject + root.predicate + priv + priv + '""membercommitmentanchor');
+      - Buffer.byteLength(PUBLISHED + root.subject + root.predicate + priv + priv + '""membercommitmentanchor');
     const object = `"é${'x'.repeat(width - Buffer.byteLength('é'))}"`;
     chain.root = computeFlatKCRootV10([{ ...root, object }], [secret]);
     const stored = `"${ethers.hexlify(chain.root)}"`;
@@ -264,10 +264,14 @@ describe('legacy published presence', () => {
       { subject: UAL, predicate: DKG + 'privateMerkleRoot', object: priv, graph },
     ]);
     const query = store.query.bind(store);
-    const bindings: Record<string, string>[] = [{ kind: 'member', root: root.subject, p: root.predicate, o: object }, { kind: 'commitment', priv }, { kind: 'anchor', stored }];
+    const bindings: Record<string, string>[] = [{ kind: 'member', copy: PUBLISHED, root: root.subject, p: root.predicate, o: object }, { kind: 'commitment', priv }, { kind: 'anchor', stored }];
     vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) =>
       opts?.source === 'agent.finalization.legacyPrivateMembers' ? { type: 'bindings', bindings } : query(sparql, opts));
     await (extra ? expectMissing : expectLegacyCopy)(handler());
+    if (extra === 0) {
+      delete bindings[0]!.copy;
+      expect(await legacyPublishedPresence(store, { ...asset, merkleRoot: chain.root })).toMatchObject({ status: 'unknown' });
+    }
   });
 
   it('rejects only the extra row of an otherwise verifiable private snapshot', async () => {
@@ -286,14 +290,16 @@ describe('legacy published presence', () => {
       { subject: UAL, predicate: DKG + 'privateMerkleRoot', object: priv, graph },
     ]);
     const bindings: Record<string, string>[] = [
-      ...rows.map(q => ({ kind: 'member', root: q.subject, p: q.predicate, o: q.object })),
+      ...rows.map(q => ({ kind: 'member', copy: PUBLISHED, root: q.subject, p: q.predicate, o: q.object })),
       { kind: 'member', root: paired }, { kind: 'commitment', paired, priv }, { kind: 'anchor', stored }, { kind: 'token' },
     ];
     const query = store.query.bind(store);
     let responseTooLarge = false;
     const limits: number[] = [];
+    const bytes: Array<number | undefined> = [];
     vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
       if (opts?.source !== 'agent.finalization.legacyPrivateMembers') return query(sparql, opts);
+      bytes.push(opts.maxResponseBytes);
       limits.push(Number(/LIMIT (\d+)\s*$/.exec(sparql)?.[1]));
       if (responseTooLarge) throw new StoreResponseTooLargeError(1024, 1025);
       return { type: 'bindings', bindings };
@@ -308,6 +314,7 @@ describe('legacy published presence', () => {
     responseTooLarge = true;
     await expectMissing(target);
     expect(limits).toEqual(Array(6).fill(capacity + 1));
+    expect(bytes).toEqual(Array(6).fill(EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES));
   }, 60_000);
 
   it('defers conflicting local anchors to the supplied chain root', async () => {
