@@ -172,6 +172,19 @@ describe('connecting to the owner of a private graph', () => {
     expect(refresh).not.toHaveBeenCalled();
   });
 
+  it('ignores usable remote peers when the owner becomes local during discovery', async () => {
+    const { internals } = await createMember();
+    const current = vi.spyOn(internals.discovery, 'findCurrentAgentPeerIds').mockImplementation(async () => {
+      internals.localAgents.set(OWNER_WALLET.address, { agentAddress: OWNER_WALLET.address });
+      return [OWNER_PEER];
+    });
+    const refresh = vi.spyOn(internals, 'ensureAgentsInOnDemandPhonebook').mockResolvedValue(undefined);
+    const peers = { isConnected: () => true, failedRecently: () => false };
+    expect(await internals.lookUpGraphOwnerPeers(GRAPH, peers)).toEqual([]);
+    expect(current).toHaveBeenCalledOnce();
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
   it('does one current lookup per pass, including after a phonebook refresh', async () => {
     const { internals } = await createMember();
     const legacy = vi.spyOn(internals, 'resolveCuratorPeerIdsForCg');
