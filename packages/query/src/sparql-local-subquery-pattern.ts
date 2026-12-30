@@ -4,7 +4,7 @@ import type { GraphAccess } from './sparql-graph-access.js';
 import { hasAggregation } from './sparql-solution-set-modifiers.js';
 import { createBlankNodeRenamer, type VariableAllocator } from './sparql-rewrite-names.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
-import { isSparqlKeyword, readOrderTerm, readSparqlAssignment, resolveSelectProjection, selectBodyVariables, type SolutionSelect, type ResolvedSelect, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
+import { isSparqlKeyword, orderExpressions, readSparqlAssignment, resolveSelectProjection, selectBodyVariables, type SolutionSelect, type ResolvedSelect, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
 
 // One budget for the entire expansion, including copies inside replays.
 const MAX_SUBQUERY_BRANCHES = 128;
@@ -55,7 +55,7 @@ function deferredOutput(scope: PreparedSparqlQuery, select: ResolvedSelect, call
   if (open < entry.start || tokens[open]!.raw !== '(') return;
   const assignment = readSparqlAssignment(scope, open);
   if (!assignment?.standaloneCall || assignment.expressionStart !== call ||
-      tokens[call]!.kind !== 'word' || tokens[call]!.upper === 'RAND') return;
+      expressionCall(scope, call) !== 'fresh') return;
   const close = assignment.closing;
   const variable = outputs.find(output => output.logicalName === assignment.name);
   if (!variable) return;
@@ -81,7 +81,8 @@ function replayCall(scope: PreparedSparqlQuery, select: ResolvedSelect): number 
   const { entry, where, children } = select;
   let call: number | undefined;
   for (let i = entry.start; i < (where?.closingTokenIndex ?? entry.end); i++) {
-    if (expressionCall(scope, i) !== 'volatile') continue;
+    const kind = expressionCall(scope, i);
+    if (kind !== 'fresh' && kind !== 'volatile') continue;
     if (call !== undefined || children.some(child => child.entry.index <= i && i < child.entry.end)) return 'unsafe';
     call = i;
   }
@@ -118,7 +119,7 @@ function replayProjection(scope: PreparedSparqlQuery, select: ResolvedSelect, re
  * independently of scan order and the hidden source graph. */
 function replayOrder(entry: SolutionSelect, names: string[]): string {
   const keys = names.map(name => `ASC(${name}) ASC(STR(${name})) ASC(LANG(${name})) ASC(STR(DATATYPE(${name})))`);
-  return ` ${entry.ordered ? '' : 'ORDER BY '}${keys.join(' ')} `;
+  return ` ${entry.orderStart !== undefined ? '' : 'ORDER BY '}${keys.join(' ')} `;
 }
 
 interface OriginSort { bindings: string; aggregates: string; modifiers: string }
@@ -130,22 +131,14 @@ function originSort(scope: PreparedSparqlQuery, select: ResolvedSelect, end: num
   const where = select.where!;
   const start = tokens[where.closingTokenIndex]!.end;
   const plain = { bindings: '', aggregates: '', modifiers: source.slice(start, end) };
-  if (!select.entry.ordered) return plain;
   const visible = new Set(select.outputs.map(output => output.logicalName));
-  const stop = select.entry.sliceOffset ?? end;
-  const orderStart = select.entry.orderStart;
-  if (orderStart === undefined) return plain;
   let hidden: { from: number; to: number; descending: boolean } | undefined;
-  for (let i = orderStart; i < select.entry.end && tokens[i]!.start < stop; i++) {
-    const token = tokens[i]!;
-    if (token.kind !== 'variable' || visible.has(token.logicalValue.slice(1))) continue;
-    const term = readOrderTerm(scope, orderStart, i);
-    if (hidden || !term || tokens[term.last]!.end > stop) {
+  for (const { variables, expression } of orderExpressions(scope, select.entry)) {
+    if (variables.every(name => visible.has(name))) continue;
+    if (hidden || !expression) {
       throw new ScopedQueryViolationError('unsupported compound hidden ordering on a volatile nested page');
     }
-    const { first, last, descending } = term;
-    hidden = { from: tokens[first]!.start, to: tokens[last]!.end, descending };
-    i = last;
+    hidden = expression;
   }
   if (!hidden) return plain;
   const { from, to, descending } = hidden;

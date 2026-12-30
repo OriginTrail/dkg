@@ -25,7 +25,6 @@ export interface SolutionSelect {
   readonly wildcard: boolean;
   readonly children: SolutionSelect[];
   sliceOffset?: number;
-  ordered?: boolean;
   orderStart?: number;
   values?: number;
 }
@@ -71,7 +70,6 @@ export function readSolutionAnalysis(prepared: ValidPreparedSparql, structure: S
     modified = true;
     if (ownClause) {
       if (modifier === 'ORDER BY') {
-        owner.ordered = true;
         owner.orderStart = index + 2;
       } else {
         owner.sliceOffset ??= token.start;

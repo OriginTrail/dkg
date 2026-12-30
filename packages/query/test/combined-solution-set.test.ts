@@ -195,6 +195,15 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await minus('?s', NEXT)).toEqual([{ s: 'urn:item:a' }]);
   });
 
+  it('restores OPTIONAL only from the winning graph and retains an unmatched winner', async () => {
+    const page = (layer: string) => rows(`SELECT ?s ?note WHERE {
+      { SELECT ?s WHERE { ?s <${VIA}> "${layer}" } LIMIT 1 }
+      OPTIONAL { ?s <${NOTE}> ?note }
+    }`, { contextGraphId: PROJECTED });
+    expect(await page('published')).toEqual([{ s: 'urn:both' }]);
+    expect(await page('shared')).toEqual([{ s: 'urn:both', note: 'sibling' }]);
+  });
+
   it('excludes only the global winner of a sliced right-hand MINUS', async () => {
     const text = `SELECT ?s WHERE {
       ?s <${NAME}> ?name

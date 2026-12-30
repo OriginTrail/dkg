@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { isSparqlKeyword } from './sparql-lexical-scanner.js';
+import type { SolutionSelect } from './sparql-solution-modifiers.js';
 import type { PreparedSparqlQuery } from './sparql-query.js';
 
 const symbol = (scope: PreparedSparqlQuery, index: number, value: string) => {
@@ -36,7 +37,7 @@ export function readBindAssignment(scope: PreparedSparqlQuery, index: number) {
 
 /** Token bounds of the ORDER BY term containing a variable. Leave the
  * direction wrapper in place when replacing the expression it orders. */
-export function readOrderTerm(scope: PreparedSparqlQuery, start: number, index: number) {
+function readOrderTerm(scope: PreparedSparqlQuery, start: number, index: number) {
   const { tokens } = scope.prepared;
   const { depthBefore, matchingTokenIndexes } = scope.structure.parentheses;
   let first = index;
@@ -53,4 +54,27 @@ export function readOrderTerm(scope: PreparedSparqlQuery, start: number, index: 
     if (kind === 'iri' || kind === 'prefixed-name' || kind === 'word') first--;
   }
   return { first, last, descending: false };
+}
+
+/** Yield variable-bearing ordering expressions once, excluding ASC/DESC wrappers.
+ * An unreadable variable still matters to callers checking for hidden terms. */
+export function* orderExpressions(scope: PreparedSparqlQuery, entry: SolutionSelect) {
+  const { orderStart, sliceOffset, values, end } = entry;
+  if (orderStart === undefined) return;
+  const { tokens } = scope.prepared;
+  const stop = sliceOffset ?? tokens[values ?? end]?.start ?? scope.source.length;
+  for (let i = orderStart; i < end && tokens[i]!.start < stop; i++) {
+    const token = tokens[i]!;
+    if (token.kind !== 'variable') continue;
+    const term = readOrderTerm(scope, orderStart, i);
+    if (!term || tokens[term.last]!.end > stop) {
+      yield { variables: [token.logicalValue.slice(1)], expression: undefined };
+      continue;
+    }
+    const { first, last, descending } = term;
+    const variables = tokens.slice(first, last + 1)
+      .filter(part => part.kind === 'variable').map(part => part.logicalValue.slice(1));
+    yield { variables, expression: { from: tokens[first]!.start, to: tokens[last]!.end, descending } };
+    i = last;
+  }
 }

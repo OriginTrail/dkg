@@ -13,7 +13,7 @@ const PURE_FUNCTIONS = new Set([
 ]);
 const EXPRESSION_WORDS = new Set(['TRUE', 'FALSE', 'IN', 'NOT']);
 
-const VOLATILE_FUNCTIONS = new Set(['RAND', 'UUID', 'STRUUID', 'BNODE']);
+const FRESH_IDENTIFIERS = new Set(['UUID', 'STRUUID', 'BNODE']);
 
 /** Query-stable NOW and extension calls are not classified as pure. */
 export function expressionCall(scope: PreparedSparqlQuery, index: number) {
@@ -23,7 +23,8 @@ export function expressionCall(scope: PreparedSparqlQuery, index: number) {
   if (token.kind === 'iri' || token.kind === 'prefixed-name') return 'extension';
   if (token.kind !== 'word') return;
   if (PURE_FUNCTIONS.has(token.upper)) return 'pure';
-  if (VOLATILE_FUNCTIONS.has(token.upper)) return 'volatile';
+  if (FRESH_IDENTIFIERS.has(token.upper)) return 'fresh';
+  if (token.upper === 'RAND') return 'volatile';
   return 'other';
 }
 
