@@ -86,7 +86,7 @@ describe('a join request while the curator cannot read its member list', () => {
       const silent = vi.spyOn(agent as any, 'resolveSwmRegisteredAuthority').mockResolvedValue(UNREAD);
       return () => silent.mockRestore();
     };
-    const failNextPreflight = (reason: typeof UNREAD.reason | 'chain-participant-authority-invalid') => {
+    const failNextPreflight = (reason: typeof UNREAD.reason | 'chain-participant-authority-invalid' | 'finalized-name-absence-unaccepted') => {
       const prepare = agent.prepareInviteAgentToContextGraph.bind(agent);
       return vi.spyOn(agent, 'prepareInviteAgentToContextGraph')
         .mockImplementationOnce(async (...args) => {
@@ -133,18 +133,19 @@ describe('a join request while the curator cannot read its member list', () => {
     expect(member.notices()).toBe(1);
   }, 30_000);
 
-  it('propagates invalid participant authority at live preflight without scheduling repair', async () => {
-    const { agent, requester, failNextPreflight } = await curator();
-    const member = await requester('invited', true);
-    const repair = vi.spyOn(agent, 'markRetryableContextGraphJoinAdmission');
-    const reason = 'chain-participant-authority-invalid';
-    const attempt = failNextPreflight(reason);
-    await expect(member.send()).resolves.toMatchObject({ ok: false, error: expect.stringContaining(reason) });
-    expect(attempt).toHaveBeenCalledOnce();
-    expect(repair).not.toHaveBeenCalled();
-    expect(await member.listed()).toBe(false);
-    expect(member.notices()).toBe(0);
-  }, 30_000);
+  it.each(['chain-participant-authority-invalid', 'finalized-name-absence-unaccepted'] as const)(
+    'propagates %s at live preflight without scheduling repair', async reason => {
+      const { agent, requester, failNextPreflight } = await curator();
+      const member = await requester('invited', true);
+      const repair = vi.spyOn(agent, 'markRetryableContextGraphJoinAdmission');
+      const attempt = failNextPreflight(reason);
+      await expect(member.send()).resolves.toMatchObject({ ok: false, error: expect.stringContaining(reason) });
+      expect(attempt).toHaveBeenCalledOnce();
+      expect(repair).not.toHaveBeenCalled();
+      expect(await member.listed()).toBe(false);
+      expect(member.notices()).toBe(0);
+    }, 30_000,
+  );
 
   it('does not refuse a request that finds no room among the pending ones', async () => {
     const { agent, requester, chainFallsSilent } = await curator();

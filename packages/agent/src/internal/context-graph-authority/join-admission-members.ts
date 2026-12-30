@@ -3,7 +3,7 @@
 import { ethers } from 'ethers';
 
 import { RETRYABLE_JOIN_ADMISSION_ERROR_NAME } from '../../context-graph-join-admission-key-read.js';
-import type { RegisteredContextGraphAuthority, RegisteredContextGraphAuthorityUnavailableReason } from '../../registered-context-graph-authority.js';
+import type { RegisteredContextGraphAuthority } from '../../registered-context-graph-authority.js';
 import { isRetryableContextGraphAuthorityUnavailableReason } from './context-graph-authority.js';
 
 /** The member-list fields of the graph's own `_meta`. */
@@ -36,7 +36,7 @@ export class JoinAdmissionMembersUnreadError extends Error {
   }
 }
 
-export function isTemporaryJoinRosterFailure(reason: RegisteredContextGraphAuthorityUnavailableReason): boolean {
+export function isTemporaryJoinRosterFailure(reason: Parameters<typeof isRetryableContextGraphAuthorityUnavailableReason>[0]): boolean {
   return reason !== 'finalized-name-absence-unaccepted' && isRetryableContextGraphAuthorityUnavailableReason(reason);
 }
 

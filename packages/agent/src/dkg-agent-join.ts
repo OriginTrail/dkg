@@ -2,7 +2,7 @@
 import { assertContextGraphNameFree } from './context-graph-names.js';
 import { verifiedDelegationKeyIds, verifyJoinEncryptionKeyBundle } from './internal/join-encryption-key-bundle.js';
 import { answerJoinFromHeldApproval } from './internal/context-graph-authority/approved-member-metadata-pending.js';
-import { ParticipantAuthorityUnavailableError } from './registered-context-graph-participant-mutation.js';
+import { isContextGraphAuthorityUnavailableMarker } from './internal/context-graph-authority/context-graph-authority.js';
 import { isTemporaryJoinRosterFailure, JoinAdmissionMembersUnreadError, joinAdmissionActiveMembers, joinPolicyMemberCount } from './internal/context-graph-authority/join-admission-members.js';
 import { applyJoinIngressLimit, decideJoinRequest } from './internal/deferred-join-requests.js';
 import type { PeerSyncConnection } from './p2p/peer-connection.js';
@@ -1068,7 +1068,7 @@ export class JoinRequestMethods extends DKGAgentBase {
           return await this.prepareInviteAgentToContextGraph(
             admissionLockToken, contextGraphId, delegation.agentAddress, ownerAgentAddress, delegation);
         } catch (error) {
-          if (error instanceof ParticipantAuthorityUnavailableError && isTemporaryJoinRosterFailure(error.reason)) {
+          if (isContextGraphAuthorityUnavailableMarker(error) && isTemporaryJoinRosterFailure(error.reason)) {
             throw new JoinAdmissionMembersUnreadError(contextGraphId, error.reason);
           }
           throw error;
