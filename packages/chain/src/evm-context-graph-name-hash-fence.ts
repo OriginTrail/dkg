@@ -748,7 +748,11 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       await this.assertScopeCurrent(scopeToken, 'historical scan');
       await this.assertHistoricalHeadCurrent(headAnchor, usedProviders);
     };
-
+    const assertScanAndRegistryCurrent = async () => {
+      await assertScanCurrent();
+      await assertHistoricalRegistryCurrent();
+      await assertScanCurrent();
+    };
     const idsByHash = new Map(normalizedNameHashes.map((name) => [name, new Set<bigint>()]));
     const created = new Set<bigint>();
     let preferred: JsonRpcProvider | undefined;
@@ -760,10 +764,8 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       try {
         page = await anchoredScan.readContextGraphCreatedPage(nameHashFilter, lo, hi, preferred);
       } catch (error) {
-        if (!instead || !historyUnavailable(error)) throw error;
-        await assertScanCurrent();
-        await assertHistoricalRegistryCurrent();
-        await assertScanCurrent();
+        if (!instead || !(historyUnavailable(error) || (error instanceof Error && historyUnavailable(error.cause)))) throw error;
+        await assertScanAndRegistryCurrent();
         return instead.readSlots();
       }
       activeRpcRequestAbortSignal()?.throwIfAborted();
@@ -802,9 +804,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       }
     }
     await this.verifyCurrentBindings(bindings, verification);
-    await assertScanCurrent();
-    await assertHistoricalRegistryCurrent();
-    await assertScanCurrent();
+    await assertScanAndRegistryCurrent();
     return bindings;
   }
 

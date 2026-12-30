@@ -440,9 +440,30 @@ describe('a registry above the fast cap without Multicall3', () => {
   it('retains the depth refusal when the behind endpoint fails its probe', async () => {
     const { page, calls, probe } = withProviders('depth', 'probe');
     const error = await page().then(() => undefined, (failure: unknown) => failure);
-    expect(historyUnavailable(error)).toBe(true);
+    expect(error instanceof Error && historyUnavailable(error.cause)).toBe(true);
     expect(calls).toEqual([0]);
     expect(probe).toHaveBeenCalledOnce();
+  });
+
+  it('stops on lost slot quorum after the anchored log page refuses history', async () => {
+    const { adapter, queryEventLogsPage, slotReads } = longRegistry(100n, 2);
+    const primary = adapter.providers[0];
+    const other = { ...primary };
+    adapter.providers = [primary, other];
+    adapter.rpcUrls.push('http://127.0.0.1:59997');
+    const connected = adapter.rebindContract();
+    const missing = vi.fn(async () => {
+      throw Object.assign(new Error('slot timed out'), { code: 'RPC_TIMEOUT' });
+    });
+    adapter.rebindContract = vi.fn((_contract: unknown, provider: unknown) =>
+      provider === other ? { ...connected, getNameHash: missing } : connected);
+    queryEventLogsPage.mockRejectedValueOnce(refused);
+    await expect(lookUp(adapter, [100n])).rejects.toThrow(/insufficient covering RPC quorum.*1 of 2/i);
+    expect(queryEventLogsPage).toHaveBeenCalledOnce();
+    expect(missing).toHaveBeenCalled();
+    expect(slotReads.length).toBeGreaterThan(0);
+    expect(slotReads.length).toBeLessThan(100);
+    expect(missing.mock.calls.length).toBeLessThan(100);
   });
 
   it('uses a successful backup instead of reading slots', async () => {
