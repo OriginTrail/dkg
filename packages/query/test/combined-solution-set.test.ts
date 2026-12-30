@@ -624,6 +624,14 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await rows('SELECT (COUNT(*) AS ?n) WHERE { { SELECT ?p WHERE { ?s ?p ?o } } }', { contextGraphId: EVEN })).toEqual([{ n: '6' }]);
   });
 
+  it('applies ASK offsets once across both layers', async () => {
+    const ask = async (skip: number) => (await query(
+      `ASK WHERE { ?s <${NAME}> ?name } OFFSET ${skip}`, { contextGraphId: BUSY },
+    )).bindings;
+    expect(await ask(12)).toEqual([{ result: 'true' }]);
+    expect(await ask(13)).toEqual([{ result: 'false' }]);
+  });
+
   it('answers ASK and CONSTRUCT with a count over both parts', async () => {
     const holds = async (count: number) => (await query(
       `ASK { { SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o } } FILTER(?n = ${count}) }`, { contextGraphId: EVEN })).bindings;
