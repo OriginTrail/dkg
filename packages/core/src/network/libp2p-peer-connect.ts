@@ -3,11 +3,21 @@ import type { PeerId } from '@libp2p/interface';
 import { multiaddr, type Component, type Multiaddr } from '@multiformats/multiaddr';
 import { isPublicLikeAddress, isUnspecifiedAddress } from './address-policy.js';
 import type { Address, NodeIdentity, PeerConnectOpts, PeerRecoveryStageOpts } from './network.js';
-import { PeerConnectionUnresolvedError } from './network.js';
+import { DialHistory, PeerConnectionUnresolvedError } from './network.js';
 import { canonicalPeerIdString, type CanonicalPeerId } from './peer-id.js';
 import type { ConfiguredRelayTarget } from './relay-target.js';
 import { startRequestAbortLifecycle } from '../request-abort-lifecycle.js';
 import { resolveWithinAbort } from '../abort-boundary.js';
+
+// A connection includes both the initial dial and a possible route refresh.
+// The final peer-id suffix is optional on direct multiaddrs.
+export class Libp2pDialHistory extends DialHistory {
+  constructor(peerId: NodeIdentity) {
+    const suffix = `/p2p/${peerId}`;
+    super(address => address.includes('/p2p-circuit/') || !address.endsWith(suffix)
+      ? address : address.slice(0, -suffix.length));
+  }
+}
 
 export interface Libp2pConnectHost {
   getConnections(): Array<{ remotePeer: { toString(): string } }>;
@@ -313,6 +323,7 @@ export async function tryConnectLibp2pRecoveryStage(
     });
     // A recovery hint may be private, but must bind to the exact requested peer.
     if (candidate.targetPeerId !== canonicalPeerId) return false;
+    stage.dialContext?.excludeFromRefresh(candidate.address);
     await connectLibp2pCandidate(host, candidate, {
       expectedPeerId: canonicalPeerId,
       signal: stage.signal,
@@ -357,19 +368,30 @@ export async function connectLibp2pPeer(
     return;
   }
 
+  const fallbackPolicy = options.fallback ?? (options.skipIdentityFallback ? 'relays' : 'all');
   const { candidates, relayFallbackFrom } = planLibp2pPeerConnectionCandidates(
     canonicalPeerId,
     resolvedAddresses,
-    options.configuredRelayTargets,
+    fallbackPolicy === 'none' ? [] : options.configuredRelayTargets,
     options.allowResolvedPrivateDirect,
     new Set(host.getConnections().map((connection) => connection.remotePeer.toString())),
   );
 
   const candidateTimeoutMs = options.candidateTimeoutMs ?? DEFAULT_CANDIDATE_TIMEOUT_MS;
+  const context = options.dialContext;
+  // A single walk owns all configured circuits, including the ones it
+  // cannot reach before its deadline. Never reclassify them as fresh.
+  if (context && fallbackPolicy !== 'none') {
+    // Include canonicalized candidates as well as the raw resolver inputs.
+    for (const candidate of candidates) context.excludeFromRefresh(candidate.address);
+  }
   let relayFallbackBudgetMs = RELAY_FALLBACK_BUDGET_IN_CANDIDATE_TIMEOUTS * candidateTimeoutMs;
   let lastCandidateError: unknown;
   for (const [index, candidate] of candidates.entries()) {
     throwIfAborted(options.signal);
+    // A fresh peer lookup must not restart the configured-relay walk.
+    // A short hint timeout is not a full attempt at the resolver's budget.
+    if (fallbackPolicy === 'none' && context && !context.canRefresh(candidate.address)) continue;
     const relayFallback = index >= relayFallbackFrom;
     if (relayFallback && relayFallbackBudgetMs <= 0) break;
     const startedAt = Date.now();
@@ -388,12 +410,14 @@ export async function connectLibp2pPeer(
       lastCandidateError = error;
       // The caller sees the last candidate's error only; say what each one hit.
       options.log?.(`Connection candidate ${candidate.address} failed: ${error instanceof Error ? error.message : String(error)}`);
-      if (relayFallback) relayFallbackBudgetMs -= Date.now() - startedAt;
+      if (relayFallback) {
+        relayFallbackBudgetMs -= Math.max(0, Date.now() - startedAt);
+      }
     }
   }
 
   throwIfAborted(options.signal);
-  if (options.skipIdentityFallback) {
+  if (fallbackPolicy !== 'all') {
     if (lastCandidateError !== undefined) throw lastCandidateError;
     throw new PeerConnectionUnresolvedError();
   }
