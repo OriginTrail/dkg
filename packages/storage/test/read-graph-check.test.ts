@@ -332,11 +332,13 @@ describe('read-graph checks under concurrent writes', () => {
     const { fixture, layer, adapter, store, wholeVm, observer } = await fullFixture();
     const { registries, mirror } = layer.runtime;
     const row = mirror.get(wholeVm);
+    const replacement = { ...fixture.registry, subGraphNames: [...fixture.registry.subGraphNames, 'active'] };
     const replace = vi.fn(() => {
       registries.leaveUnread(fixture.registry.contextGraphId);
-      registries.set(fixture.registry);
+      registries.set(replacement);
     });
     if (point === 'registry') {
+      registries.clear();
       adapter.beforeQuery = async () => { adapter.beforeQuery = undefined; replace(); };
     } else {
       observer.before(async event => { if (event.kind === 'probe' && !replace.mock.calls.length) replace(); });
@@ -344,6 +346,15 @@ describe('read-graph checks under concurrent writes', () => {
     expect((await checkReadGraph(store, wholeVm, 'full')).outcome).toBe('skipped');
     expect(replace).toHaveBeenCalledOnce();
     expect(mirror.get(wholeVm)).toEqual(row);
+    expect(registries.get(fixture.registry.contextGraphId)).toEqual(replacement);
+    if (point === 'registry') {
+      const extra = `${fixture.root}/active`;
+      adapter.cachedGraphs = [extra];
+      const probes: string[] = [];
+      adapter.beforeQuery = async sparql => { if (isMissingProbe(sparql)) probes.push(sparql); };
+      expect((await checkReadGraph(store, wholeVm, 'sampled', { counting: false, sampleSubjects: 0 })).outcome).toBe('consistent');
+      expect(probes).toContain(readGraphMissingTripleAsk(wholeVm, extra));
+    }
     expect((await checkReadGraph(store, wholeVm, 'full')).outcome).toBe('consistent');
   });
 
