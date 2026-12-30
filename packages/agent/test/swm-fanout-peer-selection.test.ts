@@ -59,11 +59,11 @@ describe('active SWM fanout peer selection', () => {
   it('expires the catalog-only refusal without forgetting a healthy subgraph route', () => {
     const selector = createSwmFanoutPeerSelector({ negativeTtlMs: 100 });
     const base = { contextGraphId: 'cg', candidatePeers: ['a'], enumerationSource: 'topic-subscribers' as const };
-    selector.recordDelivery('cg', { peerId: 'a', outcome: 'rejected' }, { stage: 'initial', carriedByCatalog: true }, 0);
-    selector.record('cg', 'a', 'good', 1);
-    expect(selector.select({ ...base, now: 99 }).selectedPeers).toEqual(['a']);
-    expect(selector.select({ ...base, now: 99, carriedByCatalog: true }).selectedPeers).toEqual([]);
-    expect(selector.select({ ...base, now: 100, carriedByCatalog: true }).selectedPeers).toEqual(['a']);
+    selector.record('cg', 'a', 'good', 0);
+    selector.recordDelivery('cg', { peerId: 'a', outcome: 'rejected' }, { stage: 'initial', carriedByCatalog: true }, 1);
+    expect(selector.select({ ...base, now: 99 }).knownGoodPeers).toEqual(['a']);
+    expect(selector.select({ ...base, now: 100, carriedByCatalog: true }).selectedPeers).toEqual([]);
+    expect(selector.select({ ...base, now: 101, carriedByCatalog: true }).selectedPeers).toEqual(['a']);
   });
 
   it('retries a skipped public peer after the negative TTL expires', () => {
