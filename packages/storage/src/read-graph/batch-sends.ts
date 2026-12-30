@@ -12,7 +12,7 @@ import type { ReadGraphBatching } from './batching.js';
  * Whether a request waited for its turn in the node's store queue for as long as it may, and was never sent. A queue
  * that takes no more requests is another matter: work in the background then backs off for longer than a batch waits.
  */
-function expiredInStoreQueue(error: unknown): boolean {
+export function expiredInStoreQueue(error: unknown): boolean {
   return isStoreSchedulerBusyError(error) && error.reason === 'queue_wait_timeout';
 }
 
@@ -21,15 +21,13 @@ function expiredInStoreQueue(error: unknown): boolean {
  * that follow. That holds for a request that expired in the store queue, a batch's counts as well as its update. It
  * holds for one the store timed out on where the engine runs updates one at a time or the send never started.
  */
-export type RetryStep = 'step' | 'probe' | 'batch';
-
-export function mayGoAgain(error: unknown, serialUpdates: boolean, step: RetryStep = 'batch'): boolean {
-  // Only batches can shrink and try again after an engine timeout.
-  // A probe has an even narrower contract: an unsent query.
-  if (step === 'probe') return expiredInStoreQueue(error) && isStoreOperationNotStarted(error, 'query');
-  if (step === 'step') return expiredInStoreQueue(error);
+export function mayGoAgain(error: unknown, serialUpdates: boolean): boolean {
   if (expiredInStoreQueue(error)) return true;
   return isStoreOperationTimeoutError(error) && (serialUpdates || isStoreOperationNotStarted(error, 'update'));
+}
+
+export function expiredUnsentQuery(error: unknown): boolean {
+  return expiredInStoreQueue(error) && isStoreOperationNotStarted(error, 'query');
 }
 
 /** The wait before a batch goes again after its send number `attempt`: it doubles with each further send. */
