@@ -42,14 +42,14 @@ const seal: AssertionSeal = { ...sealInput, rootEntities: [] };
 type HostOverrides = Partial<Pick<DKGAgent, 'update'>> &
   Partial<Pick<PublishMethods, '_loadSelectedSWMQuads' | '_resolveInlineEncryption' | '_resolveUpdateAttestationSigner'>> & {
     chain?: DKGAgent['chain'];
-    getContextGraphOnChainId?: (id: string) => Promise<bigint | null>;
+    getContextGraphOnChainId?: DKGAgent['getContextGraphOnChainId'];
     publisher?: Partial<Pick<DKGPublisher, 'clearPublishedKnowledgeAssetSwm' | 'clearSwmShareComplete'
       | 'clearRemainingSharedMemory' | 'stageKnowledgeAssetSharedWorkingMemoryV1' | 'updateKnowledgeAssetFromStagedSharedWorkingMemoryV1'>>;
     log?: Partial<Record<'info' | 'warn' | 'debug' | 'error', (...args: unknown[]) => void>>;
     gossip?: { publish: () => Promise<void> };
     node?: { peerId: { toString(): string } };
     createV10UpdateACKProvider?: () => undefined;
-    _buildPrecomputedUpdateAttestationForSeal?: (asset: bigint, seal: AssertionSeal) => Promise<unknown>;
+    _buildPrecomputedUpdateAttestationForSeal?: PublishMethods['_buildPrecomputedUpdateAttestationForSeal'];
     retireLegacySwmAfterVerifiedVmTwin?: () => Promise<void>;
     observeRfc64ConfirmedVmV1?: () => Promise<void>;
     publishedNamedKaVmLifecycleWriter?: (input: Parameters<typeof applyPublishedNamedKaVmLifecycle>[1]) =>
@@ -115,7 +115,8 @@ describe('shared named KA VM publication', () => {
       if (mode === 'direct-cleanup-failure') throw new Error('remaining cleanup unavailable');
     });
     const warn = vi.fn();
-    const attestation = { expectedMerkleRoot: root, authorAddress: author,
+    const attestation: Awaited<ReturnType<PublishMethods['_buildPrecomputedUpdateAttestationForSeal']>> = {
+      expectedNewMerkleRoot: root, authorAddress: author,
       signature: { r: seal.authorAttestationR, vs: seal.authorAttestationVS }, schemeVersion: 1 };
     const result: PublishResult = { kaId, ual, merkleRoot: root, kaManifest: [], status: 'confirmed',
       onChainResult: { txHash: '0xtx', blockNumber: 10, blockTimestamp: 0, batchId: kaId,
