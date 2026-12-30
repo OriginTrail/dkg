@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   prepareSparql, prepareSparqlQuery, readBindAssignment, readFilterExpressionEnd,
-  readSparqlAssignment, resolveSelectProjection,
+  orderExpressions, readSparqlAssignment, resolveSelectProjection,
 } from '../src/sparql.js';
 
 function plan(source: string) {
@@ -39,6 +39,33 @@ describe('SELECT projection and paging scope', () => {
     expect(root.outputs.map(out => out.logicalName)).toEqual(['s', 'label', 'v', 'via']);
     expect(root.entry.values).toBeUndefined();
     expect(scope.prepared.tokens[root.children[1]!.entry.values!]?.logicalValue).toBe('VALUES');
+  });
+
+  it('keeps order expressions, direction and dependencies scoped to their SELECT', () => {
+    const { scope, nested, outer } = plan(`SELECT ?s WHERE {
+      { SELECT ?s WHERE { ?s ?p ?o }
+        ORDER BY ?s DESC(STRLEN(STR(?o))) ASC(CONCAT(STR(?p), STR(?o))) STR(?p)
+        LIMIT 10 VALUES ?after { 42 } }
+    } ORDER BY ?s`);
+    const terms = [...orderExpressions(scope, nested[0]!)].map(({ expression, variables }) => [
+      expression && scope.source.slice(expression.from, expression.to), expression?.descending, variables,
+    ]);
+    expect(terms).toEqual([
+      ['?s', false, ['s']],
+      ['STRLEN(STR(?o))', true, ['o']],
+      ['CONCAT(STR(?p), STR(?o))', false, ['p', 'o']],
+      ['STR(?p)', false, ['p']],
+    ]);
+    expect([...orderExpressions(scope, outer!)].map(term => term.variables)).toEqual([['s']]);
+  });
+
+  it('does not treat a trailing data block or unordered page as a sort key', () => {
+    const { scope, nested } = plan(`SELECT * WHERE {
+      { SELECT ?s WHERE { ?s ?p ?o } LIMIT 1 }
+      { SELECT ?s WHERE { ?s ?p ?o } ORDER BY ?p VALUES ?after { 42 } }
+    }`);
+    expect([...orderExpressions(scope, nested[0]!)]).toEqual([]);
+    expect([...orderExpressions(scope, nested[1]!)].map(term => term.variables)).toEqual([['p']]);
   });
 
   it('omits variables read only inside constraints or expressions', () => {
