@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { MemoryLayer, contextGraphDataUri, contextGraphLayerUri, contextGraphMetaUri, contextGraphSubGraphUri } from '@origintrail-official/dkg-core';
-import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
+import { computeFlatKCRootV10, generateKCMetadata } from '@origintrail-official/dkg-publisher';
 import { EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES, EXACT_GRAPH_EXPORT_MAX_ROWS, StoreResponseTooLargeError, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { TRUST_LEVEL_PREDICATE, LEGACY_TRUST_LEVEL_PREDICATE, WORKSPACE_OWNER_PREDICATE } from '@origintrail-official/dkg-core';
@@ -468,6 +468,26 @@ describe('legacy published presence', () => {
     await insert(replica, [x, y]);
     await expectLegacyCopy(handler());
     await store.delete([{ ...y, graph: data }, { ...y, graph: replica }]);
+    await expectMissing(handler());
+  });
+
+  it.each([0, 1])('needs both distinct publisher commitments when member %i loses its root', async lost => {
+    const roots = [new Uint8Array(32).fill(15), new Uint8Array(32).fill(27)];
+    chain.root = computeFlatKCRootV10([], roots);
+    const metadata = generateKCMetadata({
+      contextGraphId: CG, ual: UAL, merkleRoot: chain.root, publisherPeerId: 'fixture', timestamp: new Date(),
+    }, roots.map((privateMerkleRoot, index) => ({
+      kcUal: UAL, rootEntity: ROWS[index]!.subject, tokenId: BigInt(index + 1),
+      publicTripleCount: 0, privateTripleCount: 1, privateMerkleRoot,
+    })));
+    await store.insert([...metadata, {
+      subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph: contextGraphMetaUri(CG),
+    }]);
+    await expectLegacyCopy(handler());
+    const removed = metadata.filter(q => q.predicate === DKG + 'privateMerkleRoot' &&
+      q.object.includes(ethers.hexlify(roots[lost]!).slice(2)));
+    expect(removed.length).toBeGreaterThan(0);
+    await store.delete(removed);
     await expectMissing(handler());
   });
 

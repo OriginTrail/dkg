@@ -82,6 +82,14 @@ it('reads both published and private members in one native Blazegraph snapshot',
       await store.insert([first]);
       expect((await legacyPublishedPresence(store, direct)).status).toBe('present');
 
+      // A neighboring token's anchor belongs to its parent UAL, even across partitions.
+      await store.delete([{ ...directLink(first.subject), subject: neighbor }]);
+      await store.insert([
+        { ...directLink(first.subject), subject: neighbor + '/1', graph: contextGraphMetaUri(contextGraphId, '42') },
+        { subject: neighbor + '/1', predicate: 'http://dkg.io/ontology/partOf', object: neighbor, graph: meta },
+      ]);
+      expect((await legacyPublishedPresence(store, direct)).status).toBe('present');
+
       // The token layout uses the guarded public snapshot for the same decision.
       await store.delete([directLink(first.subject)]);
       const token = direct.ual + '/1';

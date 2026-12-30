@@ -175,7 +175,41 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Discovery>
   return snapshot ? { status: 'check-members', route, requirement: snapshot } : { status: 'check-public', route };
 }
 
-function presencePatterns({ meta, data, replicas, marker, namespaceGuard, namespaceEstablished }: Route, ual: string) {
+/** A marker alone cannot settle an older asset. Check all linked subjects
+ * and revalidate the routing evidence in the snapshot that decides it. */
+export async function legacyPublishedPresence(store: TripleStore, asset: Asset): Promise<Presence> {
+  let step = 'legacy route';
+  try {
+    const next = await legacyRoute(store, asset);
+    if (next.status !== 'check-public' && next.status !== 'check-members') return next;
+    step = 'published subjects';
+    const { replicas, namespaceEstablished } = next.route;
+    const reader = memberReader(store, next.route, asset.ual);
+    const decision = next.status === 'check-public' ? await reader.readPublic() : next;
+    if (decision.status === 'unknown') return decision;
+    if (decision.status !== 'check-members') return published(decision.status, replicas, namespaceEstablished);
+    step = 'member snapshot';
+    const snapshot = await reader.readSnapshot(decision.requirement);
+    const status = snapshot.kind === 'complete'
+      ? verifyPrivateMembers(snapshot, decision.requirement, asset.merkleRoot) : snapshot.kind;
+    if (status === 'unknown') return { status, reason: 'inconclusive member snapshot or anchor' };
+    return published(status, replicas, namespaceEstablished);
+  } catch (error) {
+    return { status: 'unknown', reason: `${step}: ${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
+type PrivateSnapshot = {
+  kind: 'complete';
+  tokenLayout: boolean;
+  members: Set<string>; paired: Set<string>;
+  privateRoots: Set<string>; anchors: Set<string>; neighbors: Set<string>; quads: Quad[];
+};
+type SnapshotResult = PrivateSnapshot | { kind: 'unknown' | 'missing' };
+
+type PublicEvidence = Members | { status: 'present' | 'missing' } | { status: 'unknown'; reason: string };
+
+function memberReader(store: TripleStore, { meta, data, marker, namespaceGuard }: Route, ual: string) {
   // Both the collapsed UAL and the token + partOf layout are in use.
   // Blazegraph expands property paths to UNION. Nesting that UNION in
   // another graph alternative can fail during planning. Bind the two
@@ -211,119 +245,106 @@ function presencePatterns({ meta, data, replicas, marker, namespaceGuard, namesp
     union(meta, directCommitment(ual)),
     union(meta, `${entity} ?member <${DKG}partOf> <${ual}> ; <${DKG}privateMerkleRoot> ?hash ; ?entityPredicate ?paired`),
   ].join(' UNION ');
-  return { meta, replicas, namespaceEstablished, ual, marker, namespaceGuard, links, payload, replica, memberLinks, commitments, orphaned };
-}
 
-/** A marker alone cannot settle an older asset. Check all linked subjects
- * and revalidate the routing evidence in the snapshot that decides it. */
-export async function legacyPublishedPresence(store: TripleStore, asset: Asset): Promise<Presence> {
-  let step = 'legacy route';
-  try {
-    const next = await legacyRoute(store, asset);
-    if (next.status !== 'check-public' && next.status !== 'check-members') return next;
-    step = 'published subjects';
-    const patterns = presencePatterns(next.route, asset.ual);
-    const decision = next.status === 'check-public' ? await checkPublicMembers(store, patterns) : next;
-    if (decision.status !== 'check-members') return decision;
-    step = 'member snapshot';
-    return await checkMembers(store, patterns, decision.requirement, asset.merkleRoot);
-  } catch (error) {
-    return { status: 'unknown', reason: `${step}: ${error instanceof Error ? error.message : String(error)}` };
-  }
-}
-
-async function checkPublicMembers(
-  store: TripleStore, patterns: ReturnType<typeof presencePatterns>,
-): Promise<Presence | Members> {
-  const { replicas, meta, namespaceEstablished, ual } = patterns;
-  const { marker, namespaceGuard, links, payload, commitments, orphaned } = patterns;
-  const result = await store.query(`SELECT ?marked ?complete ?hasPrivate ?shared WHERE {
-    { ${marker} }
-    ${namespaceGuard}
-    BIND(1 AS ?marked)
-    OPTIONAL { FILTER EXISTS { ${commitments} } BIND(1 AS ?hasPrivate) }
-    OPTIONAL { FILTER EXISTS { { ${links} } ${otherAsset(meta, ual)} } BIND(1 AS ?shared) }
-    OPTIONAL {
-      FILTER NOT EXISTS { ${commitments} }
-      FILTER EXISTS { ${links} }
-      FILTER NOT EXISTS { ${orphaned} }
-      FILTER NOT EXISTS { { ${links} } FILTER NOT EXISTS { ${payload} } }
-      BIND(1 AS ?complete)
+  async function readPublic(): Promise<PublicEvidence> {
+    const result = await store.query(`SELECT ?marked ?complete ?hasPrivate ?shared WHERE {
+      { ${marker} }
+      ${namespaceGuard}
+      BIND(1 AS ?marked)
+      OPTIONAL { FILTER EXISTS { ${commitments} } BIND(1 AS ?hasPrivate) }
+      OPTIONAL { FILTER EXISTS { { ${links} } ${otherAsset(meta, ual)} } BIND(1 AS ?shared) }
+      OPTIONAL {
+        FILTER NOT EXISTS { ${commitments} }
+        FILTER EXISTS { ${links} }
+        FILTER NOT EXISTS { ${orphaned} }
+        FILTER NOT EXISTS { { ${links} } FILTER NOT EXISTS { ${payload} } }
+        BIND(1 AS ?complete)
+      }
+    } LIMIT 1`, { source: 'agent.finalization.legacyPresence' });
+    if (result.type !== 'bindings' || !result.bindings[0]?.marked) {
+      return { status: 'unknown', reason: 'marker or namespace changed' };
     }
-  } LIMIT 1`, { source: 'agent.finalization.legacyPresence' });
-  if (result.type !== 'bindings' || !result.bindings[0]?.marked) {
-    return { status: 'unknown', reason: 'marker or namespace changed' };
+    const row = result.bindings[0];
+    const requirement = memberCheck(row.hasPrivate !== undefined, row.shared !== undefined);
+    return requirement ? { status: 'check-members', requirement } : { status: row.complete === undefined ? 'missing' : 'present' };
   }
-  const row = result.bindings[0];
-  const requirement = memberCheck(row.hasPrivate !== undefined, row.shared !== undefined);
-  return requirement ? { status: 'check-members', requirement } : published(row.complete === undefined ? 'missing' : 'present', replicas, namespaceEstablished);
+
+  async function readSnapshot(requirement: MemberCheck): Promise<SnapshotResult> {
+    const anchor = union(meta, `<${ual}> <${DKG}merkleRoot> ?hash`);
+    // The publisher includes skolemized blank nodes in a root's public
+    // statements. Select descendants by a full boundary, and project the
+    // actual subject once even when metadata or replicas are duplicated.
+    const children = replica(`?root ?p ?o
+      ${publishedContentFilter('?p')}
+      FILTER(CONTAINS(STR(?root), "/.well-known/genid/"))`);
+    // Older collections collapsed all commitments onto the UAL. Detect
+    // token metadata independently so that losing a token's commitment
+    // cannot silently switch the collection to the collapsed policy.
+    const tokens = union(meta, `?entry <${DKG}partOf> <${ual}>`);
+    const snapshot = await store.query(`SELECT DISTINCT ?kind ?copy ?root ?p ?o ?paired ?hash WHERE {
+      FILTER EXISTS { ${marker} }
+      ${namespaceGuard}
+      { { ${links} } OPTIONAL { ${payload} } BIND("member" AS ?kind) }
+      UNION {
+        { ${children} }
+        { ${memberLinks('?parent')} }
+        FILTER(STRSTARTS(STR(?root), CONCAT(STR(?parent), "/.well-known/genid/")))
+        BIND("child" AS ?kind)
+      }
+      UNION { { ${commitments} } BIND("commitment" AS ?kind) }
+      UNION { { ${anchor} } BIND("anchor" AS ?kind) }
+      ${requirement === 'shared' ? `UNION {
+        { ${links} }
+        ${otherAsset(meta, ual)}
+        OPTIONAL {
+          VALUES ?parentGraph { ${metadata} }
+          GRAPH ?parentGraph { ?other <${DKG}partOf> ?otherUal }
+        }
+        BIND(COALESCE(?otherUal, ?other) AS ?publisher)
+        FILTER(?publisher != <${ual}>)
+        VALUES ?statusGraph { ${metadata} }
+        GRAPH ?statusGraph { ?publisher <${DKG}status> "confirmed" }
+        VALUES ?anchorGraph { ${metadata} }
+        GRAPH ?anchorGraph { ?publisher <${DKG}merkleRoot> ?hash }
+        BIND("neighbor" AS ?kind)
+      }` : ''}
+      UNION { { ${tokens} } BIND("token" AS ?kind) }
+      UNION { { ${orphaned} } BIND("orphan" AS ?kind) }
+    } LIMIT ${MEMBER_SNAPSHOT_MAX_ROWS + 1}`, {
+      source: 'agent.finalization.legacyPrivateMembers', maxResponseBytes: EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES,
+    }).catch(error => {
+      if (isStoreResponseTooLargeError(error)) return null;
+      throw error;
+    });
+    // Oversized results require normal verified recovery. Retrying the same
+    // bounded read cannot succeed. Transient failures remain inconclusive.
+    if (!snapshot) return { kind: 'missing' };
+    if (snapshot.type !== 'bindings' || !snapshot.bindings.length) return { kind: 'unknown' };
+    return decodePrivateSnapshot(snapshot.bindings);
+  }
+
+  return { readPublic, readSnapshot };
 }
 
-async function checkMembers(
-  store: TripleStore, patterns: ReturnType<typeof presencePatterns>,
-  requirement: MemberCheck, expected?: Uint8Array,
-): Promise<Presence> {
-  const snapshot = await readPrivateSnapshot(store, patterns, requirement);
-  const status = snapshot.kind === 'complete' ? verifyPrivateMembers(snapshot, requirement, expected) : snapshot.kind;
-  if (status === 'unknown') return { status, reason: 'inconclusive member snapshot or anchor' };
-  return published(status, patterns.replicas, patterns.namespaceEstablished);
-}
+type SnapshotRow =
+  | { kind: 'orphan' | 'token' }
+  | { kind: 'member'; root: string; quad?: Quad }
+  | { kind: 'child'; quad: Quad }
+  | { kind: 'commitment' | 'anchor' | 'neighbor'; hash: string; paired?: string };
 
-type PrivateSnapshot = {
-  kind: 'complete';
-  tokenLayout: boolean;
-  members: Set<string>; paired: Set<string>;
-  privateRoots: Set<string>; anchors: Set<string>; neighbors: Set<string>; quads: Quad[];
-};
-type SnapshotResult = PrivateSnapshot | { kind: 'unknown' | 'missing' };
-
-async function readPrivateSnapshot(
-  store: TripleStore,
-  { meta, ual, marker, namespaceGuard, links, payload, replica, memberLinks, commitments, orphaned }: ReturnType<typeof presencePatterns>,
-  requirement: MemberCheck,
-): Promise<SnapshotResult> {
-  const anchor = union(meta, `<${ual}> <${DKG}merkleRoot> ?hash`);
-  // The publisher includes skolemized blank nodes in a root's public
-  // statements. Select descendants by a full boundary, and project the
-  // actual subject once even when metadata or replicas are duplicated.
-  const children = replica(`?root ?p ?o
-    ${publishedContentFilter('?p')}
-    FILTER(CONTAINS(STR(?root), "/.well-known/genid/"))`);
-  // Older collections collapsed all commitments onto the UAL. Detect
-  // token metadata independently so that losing a token's commitment
-  // cannot silently switch the collection to the collapsed policy.
-  const tokens = union(meta, `?entry <${DKG}partOf> <${ual}>`);
-  const snapshot = await store.query(`SELECT DISTINCT ?kind ?copy ?root ?p ?o ?paired ?hash WHERE {
-    FILTER EXISTS { ${marker} }
-    ${namespaceGuard}
-    { { ${links} } OPTIONAL { ${payload} } BIND("member" AS ?kind) }
-    UNION {
-      { ${children} }
-      { ${memberLinks('?parent')} }
-      FILTER(STRSTARTS(STR(?root), CONCAT(STR(?parent), "/.well-known/genid/")))
-      BIND("child" AS ?kind)
-    }
-    UNION { { ${commitments} } BIND("commitment" AS ?kind) }
-    UNION { { ${anchor} } BIND("anchor" AS ?kind) }
-    ${requirement === 'shared' ? `UNION {
-      { ${links} }
-      ${otherAsset(meta, ual)}
-      GRAPH ?ownerGraph { ?other <${DKG}status> "confirmed" ; <${DKG}merkleRoot> ?hash }
-      BIND("neighbor" AS ?kind)
-    }` : ''}
-    UNION { { ${tokens} } BIND("token" AS ?kind) }
-    UNION { { ${orphaned} } BIND("orphan" AS ?kind) }
-  } LIMIT ${MEMBER_SNAPSHOT_MAX_ROWS + 1}`, {
-    source: 'agent.finalization.legacyPrivateMembers', maxResponseBytes: EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES,
-  }).catch(error => {
-    if (isStoreResponseTooLargeError(error)) return null;
-    throw error;
-  });
-  // Oversized results require normal verified recovery. Retrying the same
-  // bounded read cannot succeed. Transient failures remain inconclusive.
-  if (!snapshot) return { kind: 'missing' };
-  if (snapshot.type !== 'bindings' || !snapshot.bindings.length) return { kind: 'unknown' };
-  return decodePrivateSnapshot(snapshot.bindings);
+function snapshotRow(raw: Record<string, string>): SnapshotRow | undefined {
+  const kind = stripLiteral(raw.kind ?? '');
+  if (kind === 'orphan' || kind === 'token') return { kind };
+  if (kind === 'anchor' || kind === 'neighbor' || kind === 'commitment') {
+    return raw.hash ? { kind, hash: stripLiteral(raw.hash), paired: raw.paired } : undefined;
+  }
+  if (!raw.root || (kind !== 'member' && kind !== 'child')) return;
+  if (kind === 'member' && raw.p === undefined && raw.o === undefined && raw.copy === undefined) {
+    return { kind, root: raw.root };
+  }
+  if (!raw.copy || !raw.p || raw.o === undefined) return;
+  const quad = { subject: raw.root, predicate: raw.p, object: raw.o, graph: raw.copy };
+  return kind === 'child' ? { kind, quad } : { kind, root: raw.root, quad };
 }
 
 function decodePrivateSnapshot(rows: readonly Record<string, string>[]): SnapshotResult {
@@ -333,22 +354,20 @@ function decodePrivateSnapshot(rows: readonly Record<string, string>[]): Snapsho
   const quads: Quad[] = [];
   let tokenLayout = false;
   let bytes = 0;
-  for (const row of rows) {
-    for (const term of Object.values(row)) bytes += Buffer.byteLength(term);
+  for (const raw of rows) {
+    for (const term of Object.values(raw)) bytes += Buffer.byteLength(term);
     if (bytes > EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES) return { kind: 'missing' };
-    const kind = stripLiteral(row.kind ?? '');
+    const row = snapshotRow(raw);
+    if (!row) return { kind: 'unknown' };
+    const { kind } = row;
     if (kind === 'orphan') return { kind: 'missing' };
     if (kind === 'token') {
       tokenLayout = true;
     } else if (kind === 'member' || kind === 'child') {
-      if (!row.root) return { kind: 'unknown' };
       if (kind === 'member') members.add(row.root);
-      if (kind === 'member' && row.p === undefined && row.o === undefined && row.copy === undefined) continue;
-      if (!row.copy || !row.p || row.o === undefined) return { kind: 'unknown' };
-      quads.push({ subject: row.root, predicate: row.p, object: row.o, graph: row.copy });
+      if (row.quad) quads.push(row.quad);
     } else if (kind === 'commitment' || kind === 'anchor' || kind === 'neighbor') {
-      if (!row.hash) return { kind: 'unknown' };
-      const hex = stripLiteral(row.hash).replace(/^0x/i, '').toLowerCase();
+      const hex = row.hash.replace(/^0x/i, '').toLowerCase();
       if (!/^[a-f0-9]{64}$/.test(hex)) {
         if (kind === 'commitment') return { kind: 'missing' };
         // Invalid local anchors must not mask a supplied chain root.
