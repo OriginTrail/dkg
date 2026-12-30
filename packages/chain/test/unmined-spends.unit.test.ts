@@ -5,6 +5,7 @@
  * What stands in for the chain and the endpoints: helpers/simulated-wallet-chain.ts.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SignerWriteRegistry } from '../src/signer-write-state.js';
 import { UnminedSpends } from '../src/unmined-spends.js';
 import { ethers } from 'ethers';
 import { COST, fakeClock, settled, simulatedWalletChain as setup } from './helpers/simulated-wallet-chain.js';
@@ -208,15 +209,17 @@ describe('a wallet whose last write is not mined yet', () => {
   });
 
   describe('registering a graph', () => {
-    it('approves its deposit when an earlier registration timed out and is mined later', async () => {
-      const { chain, register, sent, reverted, leaveAllowance } = setup();
+    it.each(['same', 'second'])('accounts for a pending deposit on the %s adapter', async which => {
+      const signerWrites = new SignerWriteRegistry();
+      const { chain, register, sent, reverted, leaveAllowance } = setup({ signerWrites });
       await settled(register());
       leaveAllowance();
       chain.blockMs = 30_000; // longer than the wait for the receipt
       expect((await settled(register())).error).toMatchObject({ code: 'RPC_TIMEOUT' });
       chain.blockMs = 0;
+      const followUp = which === 'same' ? register : setup({ ledger: chain, signerWrites }).register;
       const reads = chain.depositReads;
-      expect((await settled(register())).value).toMatchObject({ success: true });
+      expect((await settled(followUp())).value).toMatchObject({ success: true });
       expect(sent()).toEqual([
         '12 approve', '13 createContextGraph', '14 createContextGraph', '15 approve', '16 createContextGraph']);
       expect(reverted()).toBe(0);
