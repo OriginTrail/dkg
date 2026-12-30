@@ -37,10 +37,20 @@ function deferredOutput(scope: PreparedSparqlQuery, select: ResolvedSelect, call
   const { where, entry, outputs } = select;
   if (!where || !outputs.length) return;
   const { tokens } = scope.prepared;
-  const open = call - 1;
+  // A pure wrapper such as STR(UUID()) is part of the displayed
+  // expression. Defer the enclosing assignment, never just its call.
+  let open = call - 1;
+  while (open >= entry.start && !(tokens[open]!.raw === '(' &&
+    scope.structure.parentheses.matchingTokenIndexes[open]! > call &&
+    readSparqlAssignment(scope, open))) open--;
+  if (open < entry.start) return;
   const assignment = readSparqlAssignment(scope, open);
-  const endCall = scope.structure.parentheses.matchingTokenIndexes[call + 1];
-  if (!assignment || endCall !== call + 2 || assignment.targetIndex !== endCall + 2) return;
+  if (!assignment || scope.structure.parentheses.matchingTokenIndexes[call + 1] !== call + 2) return;
+  // An expression which reads a binding or a graph must remain on its
+  // original solution. It is not a standalone display value.
+  for (let i = open + 1; i < assignment.targetIndex; i++) {
+    if (tokens[i]!.kind === 'variable' || tokens[i]!.raw === '{') return;
+  }
   const close = assignment.closing;
   const variable = outputs.find(output => output.logicalName === assignment.name);
   if (!variable) return;
@@ -261,23 +271,18 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     // The distinct page owns its slice. Restore the graph of each selected
     // binding by matching the same terms AND the same boundness. Otherwise
     // an unbound winner would also match a losing bound row.
-    if (!names.length) {
-      // A fixed pattern projects one empty mapping across all layers.
-      // Page a constant before restoring *all* qualifying graph IDs for
-      // sibling joins. The constant is private to this subquery.
-      const sentinel = allocate('__dkgUnit');
-      const matches = render(rest, matchEnd, children, 'match', deferred);
-      const unit = `{ ${head}(1 AS ${sentinel}) ${body} } { ${head}${graph} ${matches} ${trailing} }`;
-      return deferred ? `SELECT ${graph} ${deferred.expression} WHERE { ${unit} }` : unit;
-    }
+    // A fixed pattern pages one empty mapping. The constant gives
+    // it an internal key without making the graph part of the slice.
+    const unit = names.length ? '' : `(1 AS ${allocate('__dkgUnit')}) `;
     const flags = names.map(name => `(BOUND(${name}) AS ${allocate('__dkgBound')})`).join(' ');
     const outputs = names.join(' ');
-    const winner = `SELECT ${outputs} ${deferred?.expression ?? ''} ${flags} WHERE { { ${head}${key}${projection}${body} } }`;
+    const page = `${head}${unit}${key}${projection}${body}`;
+    const winner = names.length ? `SELECT ${outputs} ${deferred?.expression ?? ''} ${flags} WHERE { { ${page} } }` : page;
     const matches = render(rest, matchEnd, children, 'match', deferred);
-    const replayText = `SELECT ${graph} ${outputs} ${flags} WHERE {
-      { ${head}${graph} ${key}${projection}${matches} ${trailing} }
-    }`;
+    const replay = `${head}${graph} ${key}${projection}${matches} ${trailing}`;
+    const replayText = names.length ? `SELECT ${graph} ${outputs} ${flags} WHERE { { ${replay} } }` : replay;
     const joined = `{ ${winner} } { ${replayText} }`;
+    if (!names.length) return `SELECT ${graph} ${deferred?.expression ?? ''} WHERE { ${joined} }`;
     if (!deferred || !hidden.length) return joined;
     const projected = names.filter(name => !hidden.includes(name)).join(' ');
     return `SELECT ${graph} ${projected} ${deferred.variable} WHERE { ${joined} }`;

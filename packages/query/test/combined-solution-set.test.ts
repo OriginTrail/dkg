@@ -422,7 +422,11 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     }`;
     expect(await rows(text)).toEqual([{ id: expect.stringMatching(/^urn:uuid:/) }]);
     expect(await rows(text.replace('OFFSET 1', 'OFFSET 0'))).toEqual([]);
-    await expect(rows(text.replace('UUID()', 'STR(UUID())'))).rejects.toThrow(/volatile expression/);
+    for (const expression of ['STR(UUID())', 'CONCAT("key-", STR(UUID()))']) {
+      const wrapped = text.replace('UUID()', expression);
+      expect(await rows(wrapped)).toEqual([{ id: expect.stringMatching(/^(key-)?urn:uuid:/) }]);
+      expect(await rows(wrapped.replace('OFFSET 1', 'OFFSET 0'))).toEqual([]);
+    }
   });
 
   it('preserves a generated ID for each distinct subject before paging', async () => {
@@ -449,6 +453,10 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     }`, { contextGraphId: PROJECTED });
     expect(await read('published')).toEqual([]);
     expect(await read('shared')).toEqual([{ s: 'urn:both' }]);
+    expect(await rows(`SELECT ?value WHERE {
+      { SELECT ?s WHERE { ?s <${VIA}> ?v FILTER(RAND() >= 0) } LIMIT 1 }
+      ?s <${VIA}> ?value
+    } ORDER BY ?value`, { contextGraphId: PROJECTED })).toEqual([{ value: 'published' }, { value: 'shared' }]);
   });
 
   it('refuses a parent replay that would reroll the child page', async () => {
