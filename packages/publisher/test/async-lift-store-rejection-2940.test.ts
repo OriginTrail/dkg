@@ -512,28 +512,34 @@ describe('GH#2940 store-scheduler rejection vs transaction-submission timeout: c
   });
 
   describe('C. the execution outcome carries the caller proof', () => {
-    it.each(['raw', 'asset'] as const)('finalizes the %s job once even if the missing-hook warning fails', async lane => {
-      const execute = vi.fn(async () => confirmedPublishResult());
-      const publisher = h.createPublisher({
-        ...RETRY_LANE,
-        ...(lane === 'raw' ? { publishExecutor: execute } : { knowledgeAssetVmPublishHandler: { execute } }),
-      });
-      await stage();
-      const jobId = lane === 'raw'
-        ? await seedLegacyRawLiftTestJob(h.store, rawLiftRequest(), { now: () => 1_000, idGenerator: () => 'raw-job-1' })
-        : await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
-      const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation((_ctx, message) => {
-        if (message.includes('onBeforeBroadcast')) throw new Error('log unavailable');
-      });
-      try {
-        expect(await publisher.processNext('wallet-1')).toMatchObject({ jobId, status: 'finalized' });
-        expect(await publisher.processNext('wallet-2')).toBeNull();
-        expect(execute).toHaveBeenCalledOnce();
-        const warnings = warn.mock.calls.filter(([, message]) => message.includes('onBeforeBroadcast'));
-        expect(warnings).toHaveLength(1);
-        expect(JSON.stringify(warnings)).not.toContain(confirmedPublishResult().onChainResult.txHash);
-      } finally { warn.mockRestore(); }
-    });
+    it.each([['raw', true], ['asset', true], ['raw', false], ['asset', false]] as const)(
+      'finalizes the %s job once and warns only for a missing durable record (recorded=%s)', async (lane, recorded) => {
+        const execute = vi.fn(async ({ publishOptions }: Parameters<RawExecutor>[0]) => {
+          const confirmed = confirmedPublishResult();
+          if (recorded) await publishOptions.onBeforeBroadcast!({ txHash: confirmed.onChainResult.txHash });
+          return confirmed;
+        });
+        const publisher = h.createPublisher({
+          ...RETRY_LANE,
+          ...(lane === 'raw' ? { publishExecutor: execute } : { knowledgeAssetVmPublishHandler: { execute } }),
+        });
+        await stage();
+        const jobId = lane === 'raw'
+          ? await seedLegacyRawLiftTestJob(h.store, rawLiftRequest(), { now: () => 1_000, idGenerator: () => 'raw-job-1' })
+          : await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
+        const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation((_ctx, message) => {
+          if (message.includes('onBeforeBroadcast')) throw new Error('log unavailable');
+        });
+        try {
+          expect(await publisher.processNext('wallet-1')).toMatchObject({ jobId, status: 'finalized' });
+          expect(await publisher.processNext('wallet-2')).toBeNull();
+          expect(execute).toHaveBeenCalledOnce();
+          const warnings = warn.mock.calls.filter(([, message]) => message.includes('onBeforeBroadcast'));
+          expect(warnings).toHaveLength(recorded ? 0 : 1);
+          expect(JSON.stringify(warnings)).not.toContain(confirmedPublishResult().onChainResult.txHash);
+        } finally { warn.mockRestore(); }
+      },
+    );
 
     it('only warns on confirmed transactions with a hash and no durable record', () => {
       const warn = vi.spyOn(Logger.prototype, 'warn');

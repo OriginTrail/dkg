@@ -11,8 +11,9 @@ interface WriteAheadExecution<T> {
   readonly recordBeforeSend: BeforeBroadcast;
   readonly execute: (onBeforeBroadcast: BeforeBroadcast) => Promise<T>;
 }
+type WriteAheadSuccess<T> = { readonly kind: 'succeeded'; readonly value: T; readonly recordedDurable: boolean };
 type PublishExecutionResult<T> =
-  | { readonly kind: 'succeeded'; readonly value: T; readonly recordedDurable: boolean }
+  | WriteAheadSuccess<T>
   | { readonly kind: 'failed'; readonly error: unknown; readonly evidence: ExecutionFailureEvidence };
 
 /**
@@ -48,7 +49,7 @@ export function warnIfUnrecorded(recordedDurable: boolean, result: Confirmation)
 }
 
 type KnowledgeAssetVmPublishExecutionResult<T> =
-  | { readonly kind: 'succeeded'; readonly value: T; readonly recordedDurable: boolean }
+  | WriteAheadSuccess<T>
   | { readonly kind: 'ambiguousBroadcast' }
   | { readonly kind: 'terminalFailure'; readonly error: unknown; readonly evidence: ExecutionFailureEvidence };
 
