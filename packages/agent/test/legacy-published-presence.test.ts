@@ -284,7 +284,7 @@ describe('legacy published presence', () => {
       { subject: UAL, predicate: DKG + 'privateMerkleRoot', object: priv, graph },
     ]);
     const query = store.query.bind(store);
-    const bindings: Record<string, string>[] = [{ kind: 'member', copy: PUBLISHED, root: root.subject, p: root.predicate, o: object }, { kind: 'commitment', priv }, { kind: 'anchor', stored }];
+    const bindings: Record<string, string>[] = [{ kind: 'member', copy: PUBLISHED, root: root.subject, p: root.predicate, o: object }, { kind: 'commitment', hash: priv }, { kind: 'anchor', hash: stored }];
     vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) =>
       opts?.source === 'agent.finalization.legacyPrivateMembers' ? { type: 'bindings', bindings } : query(sparql, opts));
     await (extra ? expectMissing : expectLegacyCopy)(handler());
@@ -311,7 +311,7 @@ describe('legacy published presence', () => {
     ]);
     const bindings: Record<string, string>[] = [
       ...rows.map(q => ({ kind: 'member', copy: PUBLISHED, root: q.subject, p: q.predicate, o: q.object })),
-      { kind: 'member', root: paired }, { kind: 'commitment', paired, priv }, { kind: 'anchor', stored }, { kind: 'token' },
+      { kind: 'member', root: paired }, { kind: 'commitment', paired, hash: priv }, { kind: 'anchor', hash: stored }, { kind: 'token' },
     ];
     const query = store.query.bind(store);
     let responseTooLarge = false;
@@ -328,7 +328,7 @@ describe('legacy published presence', () => {
     expect(bindings).toHaveLength(capacity);
     await expectLegacyCopy(target);
     // A UAL-level copy of the token commitment contributes no new data.
-    bindings.push({ kind: 'commitment', priv });
+    bindings.push({ kind: 'commitment', hash: priv });
     await expectMissing(target);
     bindings.pop();
     responseTooLarge = true;
@@ -410,6 +410,24 @@ describe('legacy published presence', () => {
     expect(await legacyPublishedPresence(store, { ...asset, ual: other, merkleRoot: intact })).toMatchObject({ status: 'present' });
   });
 
+  it.each([0, 1])('isolates an overlapping publication and recovers after losing row %i', async index => {
+    const graph = contextGraphMetaUri(CG);
+    const data = contextGraphDataUri(CG);
+    const rows = [ROWS[0]!, { ...ROWS[0]!, predicate: 'urn:description' }];
+    chain.root = computeFlatKCRootV10(rows, []);
+    const other = UAL + '0';
+    const neighbor = computeFlatKCRootV10([EXTRA], []);
+    await store.insert([UAL, other].flatMap(subject => [
+      { subject, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject, predicate: DKG + 'entity', object: EXTRA.subject, graph },
+      { subject, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(subject === UAL ? chain.root : neighbor)}"`, graph },
+    ]));
+    await insert(data, [...rows, EXTRA]);
+    await expectLegacyCopy(handler());
+    await store.delete([{ ...rows[index]!, graph: data }]);
+    await expectMissing(handler());
+  });
+
   it('verifies a private-only token even when another asset uses its subject', async () => {
     const graph = contextGraphMetaUri(CG);
     const secret = new Uint8Array(32).fill(27);
@@ -421,9 +439,21 @@ describe('legacy published presence', () => {
       { ...link, predicate: DKG + 'partOf', object: UAL }, link,
       { ...link, predicate: DKG + 'privateMerkleRoot', object: `"${ethers.hexlify(secret)}"` },
     ]);
+    const other = UAL + '0';
+    const merkleRoot = computeFlatKCRootV10([EXTRA], []);
+    await store.insert([
+      { subject: other, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: other, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(merkleRoot)}"`, graph },
+      { subject: other, predicate: DKG + 'entity', object: EXTRA.subject, graph },
+    ]);
+    const publicCopy = () => legacyPublishedPresence(store, { ...asset, ual: other, merkleRoot });
     await insert(contextGraphDataUri(CG), [EXTRA]);
     const target = handler();
     await expectLegacyCopy(target);
+    expect((await publicCopy()).status).toBe('present');
+    await store.delete([{ ...EXTRA, graph: contextGraphDataUri(CG) }]);
+    await expectLegacyCopy(target);
+    expect((await publicCopy()).status).toBe('missing');
     chain.root = computeFlatKCRootV10([ROWS[2]!], [secret]);
     await expect(reconcile(target)).resolves.toBe('no-swm');
     await store.delete([link]);
@@ -467,21 +497,29 @@ describe('legacy published presence', () => {
 
   it.each(['classify', 'reconcile'])('does not settle after losing the last link during %s', async operation => {
     const graph = contextGraphMetaUri(CG);
-    const link = { subject: UAL, predicate: DKG + 'entity', object: ROWS[0]!.subject, graph };
-    await store.insert([{ subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph }, link]);
+    const link = { subject: UAL + '/1', predicate: DKG + 'entity', object: ROWS[0]!.subject, graph };
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { ...link, predicate: DKG + 'partOf', object: UAL }, link,
+    ]);
     await insert(contextGraphDataUri(CG), ROWS);
     const query = store.query.bind(store);
-    let removed = false;
+    const reads: string[] = [];
     vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
-      if (!removed && opts?.source === 'agent.finalization.legacyRoute') {
-        removed = true;
+      const result = await query(sparql, opts);
+      if (opts?.source === 'agent.finalization.legacyRoute') {
+        expect(result.type === 'bindings' && result.bindings.some(row => row.fact?.includes('detail'))).toBe(true);
+        const held = await query(`ASK { GRAPH <${graph}> { <${link.subject}> <${link.predicate}> <${link.object}> } }`);
+        expect(held).toEqual({ type: 'boolean', value: true });
+        reads.push('discovery');
         await store.delete([link]);
       }
-      return query(sparql, opts);
+      if (opts?.source === 'agent.finalization.legacyPresence') reads.push('presence');
+      return result;
     });
     if (operation === 'classify') await expect(classify(handler())).resolves.toEqual({ kind: 'none' });
     else await expect(reconcile(handler())).resolves.toBe('no-swm');
-    expect(removed).toBe(true);
+    expect(reads).toEqual(['discovery', 'presence']);
   });
 
   it.each(['classify', 'reconcile'])('uses membership and data from one snapshot during %s', async operation => {

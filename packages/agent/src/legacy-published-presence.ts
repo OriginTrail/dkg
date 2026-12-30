@@ -100,7 +100,7 @@ function otherAsset(meta: string[], ual: string): string {
 const entity = `VALUES ?entityPredicate { ${entityValues} }`;
 const directLink = (ual: string, variable: '?root' | '?parent') => `${entity} <${ual}> ?entityPredicate ${variable}`;
 const rootPayload = `?root ?p ?o ${publishedContentFilter('?p')}`;
-const directCommitment = (ual: string) => `<${ual}> <${DKG}privateMerkleRoot> ?priv`;
+const directCommitment = (ual: string) => `<${ual}> <${DKG}privateMerkleRoot> ?hash`;
 
 // Most older public assets link their subjects straight from the UAL.
 // Discover the marker, namespace and completeness in a single snapshot.
@@ -201,7 +201,7 @@ function presencePatterns({ meta, data, marker, namespaceGuard, namespaceEstabli
   // A bound marker alone means the copy needs recovery.
   const commitments = [
     union(meta, directCommitment(ual)),
-    union(meta, `${entity} ?member <${DKG}partOf> <${ual}> ; <${DKG}privateMerkleRoot> ?priv ; ?entityPredicate ?paired`),
+    union(meta, `${entity} ?member <${DKG}partOf> <${ual}> ; <${DKG}privateMerkleRoot> ?hash ; ?entityPredicate ?paired`),
   ].join(' UNION ');
   return { meta, data, namespaceEstablished, ual, marker, namespaceGuard, links, payload, replica, memberLinks, commitments, orphaned };
 }
@@ -255,7 +255,7 @@ async function checkMembers(
   store: TripleStore, patterns: ReturnType<typeof presencePatterns>,
   requirement: MemberCheck, expected?: Uint8Array,
 ): Promise<Presence> {
-  const snapshot = await readPrivateSnapshot(store, patterns);
+  const snapshot = await readPrivateSnapshot(store, patterns, requirement);
   const status = snapshot.kind === 'complete' ? verifyPrivateMembers(snapshot, requirement, expected) : snapshot.kind;
   if (status === 'unknown') return { status, reason: 'inconclusive member snapshot or anchor' };
   return published(status, patterns.data, patterns.namespaceEstablished);
@@ -265,15 +265,16 @@ type PrivateSnapshot = {
   kind: 'complete';
   tokenLayout: boolean;
   members: Set<string>; paired: Set<string>;
-  privateRoots: Set<string>; anchors: Set<string>; quads: Quad[];
+  privateRoots: Set<string>; anchors: Set<string>; neighbors: Set<string>; quads: Quad[];
 };
 type SnapshotResult = PrivateSnapshot | { kind: 'unknown' | 'missing' };
 
 async function readPrivateSnapshot(
   store: TripleStore,
   { meta, ual, marker, namespaceGuard, links, payload, replica, memberLinks, commitments, orphaned }: ReturnType<typeof presencePatterns>,
+  requirement: MemberCheck,
 ): Promise<SnapshotResult> {
-  const anchor = union(meta, `<${ual}> <${DKG}merkleRoot> ?stored`);
+  const anchor = union(meta, `<${ual}> <${DKG}merkleRoot> ?hash`);
   // The publisher includes skolemized blank nodes in a root's public
   // statements. Select descendants by a full boundary, and project the
   // actual subject once even when metadata or replicas are duplicated.
@@ -284,7 +285,7 @@ async function readPrivateSnapshot(
   // token metadata independently so that losing a token's commitment
   // cannot silently switch the collection to the collapsed policy.
   const tokens = union(meta, `?entry <${DKG}partOf> <${ual}>`);
-  const snapshot = await store.query(`SELECT DISTINCT ?kind ?copy ?root ?p ?o ?paired ?priv ?stored WHERE {
+  const snapshot = await store.query(`SELECT DISTINCT ?kind ?copy ?root ?p ?o ?paired ?hash WHERE {
     FILTER EXISTS { ${marker} }
     ${namespaceGuard}
     { { ${links} } OPTIONAL { ${payload} } BIND("member" AS ?kind) }
@@ -296,6 +297,12 @@ async function readPrivateSnapshot(
     }
     UNION { { ${commitments} } BIND("commitment" AS ?kind) }
     UNION { { ${anchor} } BIND("anchor" AS ?kind) }
+    ${requirement === 'shared' ? `UNION {
+      { ${links} }
+      ${otherAsset(meta, ual)}
+      GRAPH ?ownerGraph { ?other <${DKG}status> "confirmed" ; <${DKG}merkleRoot> ?hash }
+      BIND("neighbor" AS ?kind)
+    }` : ''}
     UNION { { ${tokens} } BIND("token" AS ?kind) }
     UNION { { ${orphaned} } BIND("orphan" AS ?kind) }
   } LIMIT ${MEMBER_SNAPSHOT_MAX_ROWS + 1}`, {
@@ -314,7 +321,7 @@ async function readPrivateSnapshot(
 function decodePrivateSnapshot(rows: readonly Record<string, string>[]): SnapshotResult {
   if (rows.length > MEMBER_SNAPSHOT_MAX_ROWS) return { kind: 'missing' };
   const members = new Set<string>(), paired = new Set<string>();
-  const privateRoots = new Set<string>(), anchors = new Set<string>();
+  const privateRoots = new Set<string>(), anchors = new Set<string>(), neighbors = new Set<string>();
   const quads: Quad[] = [];
   let tokenLayout = false;
   let bytes = 0;
@@ -331,24 +338,27 @@ function decodePrivateSnapshot(rows: readonly Record<string, string>[]): Snapsho
       if (kind === 'member' && row.p === undefined && row.o === undefined && row.copy === undefined) continue;
       if (!row.copy || !row.p || row.o === undefined) return { kind: 'unknown' };
       quads.push({ subject: row.root, predicate: row.p, object: row.o, graph: row.copy });
-    } else if (kind === 'commitment' || kind === 'anchor') {
-      if (kind === 'commitment' ? !row.priv || row.stored : !row.stored || row.priv) return { kind: 'unknown' };
-      const hex = stripLiteral(row.priv ?? row.stored!).replace(/^0x/i, '').toLowerCase();
+    } else if (kind === 'commitment' || kind === 'anchor' || kind === 'neighbor') {
+      if (!row.hash) return { kind: 'unknown' };
+      const hex = stripLiteral(row.hash).replace(/^0x/i, '').toLowerCase();
       if (!/^[a-f0-9]{64}$/.test(hex)) {
-        if (row.priv) return { kind: 'missing' };
+        if (kind === 'commitment') return { kind: 'missing' };
         // Invalid local anchors must not mask a supplied chain root.
-        anchors.add('invalid');
+        if (kind === 'anchor') anchors.add('invalid');
         continue;
       }
-      (row.priv ? privateRoots : anchors).add('0x' + hex);
-      if (row.paired) paired.add(row.paired);
+      if (kind === 'commitment') {
+        privateRoots.add('0x' + hex);
+        if (row.paired) paired.add(row.paired);
+      } else if (kind === 'anchor') anchors.add('0x' + hex);
+      else neighbors.add('0x' + hex);
     } else return { kind: 'unknown' };
   }
-  return { kind: 'complete', tokenLayout, members, paired, privateRoots, anchors, quads };
+  return { kind: 'complete', tokenLayout, members, paired, privateRoots, anchors, neighbors, quads };
 }
 
 function verifyPrivateMembers(snapshot: PrivateSnapshot, requirement: MemberCheck, expected?: Uint8Array): Status {
-  const { tokenLayout, members, paired, privateRoots, anchors, quads } = snapshot;
+  const { tokenLayout, members, paired, privateRoots, anchors, neighbors, quads } = snapshot;
   if (!members.size || (requirement === 'private' && !privateRoots.size)) return 'missing';
   if (!expected && !privateRoots.size && !anchors.size) return 'missing';
   if (!expected && (anchors.size !== 1 || anchors.has('invalid'))) return 'unknown';
@@ -379,13 +389,19 @@ function verifyPrivateMembers(snapshot: PrivateSnapshot, requirement: MemberChec
   if (copies.size > 1 && [...copies.values()].some(verifies)) return 'present';
   // Older replicas may each hold just part of the collection.
   if (verifies([...combined.values()])) return 'present';
-  // Two single-statement publications can use the same public subject
-  // in the same replica. Check each complete statement against this UAL's
-  // own anchor. Never infer ownership from the subject alone.
-  if (!commitments.length && members.size === 1 && combined.size > 1) {
+  // In a shared replica, independently anchored single-statement publications
+  // can be separated in a linear pass. Never search arbitrary row subsets or
+  // accept the remainder without checking the requested publication's root.
+  if (!commitments.length && combined.size > 1) {
+    const remaining: Quad[] = [];
     for (const quad of combined.values()) {
-      if (members.has(quad.subject) && verifies([quad])) return 'present';
+      const owner = ethers.hexlify(computeFlatKCRootV10([quad], []));
+      if (members.size === 1 && members.has(quad.subject) && owner === wanted) return 'present';
+      if (!neighbors.has(owner)) remaining.push(quad);
     }
+    if (remaining.length < combined.size && verifies(remaining)) return 'present';
+    const held = new Set(remaining.map(quad => quad.subject));
+    if (remaining.length > members.size && [...members].every(subject => held.has(subject))) return 'unknown';
   }
   return 'missing';
 }

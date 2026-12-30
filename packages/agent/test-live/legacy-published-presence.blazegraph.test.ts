@@ -66,6 +66,17 @@ it('reads both published and private members in one native Blazegraph snapshot',
       expect((await legacyPublishedPresence(store, direct)).status).toBe('missing');
       await store.insert([second]);
       expect((await legacyPublishedPresence(store, direct)).status).toBe('present');
+
+      const neighbor = direct.ual + '-neighbor';
+      const third = { ...first, object: '"neighbor"' };
+      await store.insert([
+        { subject: neighbor, predicate: 'http://dkg.io/ontology/status', object: '"confirmed"', graph: meta },
+        { ...directLink(first.subject), subject: neighbor },
+        { subject: neighbor, predicate: 'http://dkg.io/ontology/merkleRoot',
+          object: `"0x${Buffer.from(computeFlatKCRootV10([third], [])).toString('hex')}"`, graph: meta },
+        third,
+      ]);
+      expect((await legacyPublishedPresence(store, direct)).status).toBe('present');
     } finally {
       await store.close();
     }

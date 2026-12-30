@@ -68,6 +68,16 @@ function recordQueries(store: OxigraphStore): string[] {
   return queries;
 }
 
+function expectLegacyRootReads(queries: string[], ual: string, count: number) {
+  const roots = queries.filter(query => query.includes(ROOT_ENTITY_PRED));
+  expect(roots).toHaveLength(count);
+  for (const query of roots) {
+    expect(query).toContain(ual);
+    expect(query).not.toContain(wsMetaGraph);
+    expect(query).not.toContain(wsGraph);
+  }
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
 });
@@ -88,14 +98,7 @@ describe('chain reconcile of a KA with no local graph-scoped state', () => {
     expect(await reconcileOne(chain, fh, 941n)).toBe('no-swm');
 
     expect(queries.length).toBeGreaterThan(0);
-    // Legacy routing uses the same predicate, strictly on published metadata.
-    const roots = queries.filter(query => query.includes(ROOT_ENTITY_PRED));
-    expect(roots).toHaveLength(2);
-    for (const query of roots) {
-      expect(query).toContain(await ualFor(chain, 941n));
-      expect(query).not.toContain(wsMetaGraph);
-      expect(query).not.toContain(wsGraph);
-    }
+    expectLegacyRootReads(queries, await ualFor(chain, 941n), 2);
     expect(queries.filter((sparql) => sparql.includes(`<${wsGraph}>`))).toEqual([]);
     expect(insert).not.toHaveBeenCalled();
     const promoted = await store.query(
@@ -119,11 +122,7 @@ describe('chain reconcile of a KA with no local graph-scoped state', () => {
     const queries = recordQueries(store);
 
     expect(await reconcileOne(chain, fh, 942n)).toBe('no-swm');
-    const lookups = queries.filter(sparql => sparql.includes(ROOT_ENTITY_PRED));
-    expect(lookups).toHaveLength(1);
-    expect(lookups[0]).toContain(await ualFor(chain, 942n));
-    expect(lookups[0]).not.toContain(wsMetaGraph);
-    expect(lookups[0]).not.toContain(wsGraph);
+    expectLegacyRootReads(queries, await ualFor(chain, 942n), 1);
   });
 
   it('classifies a KA as none when only historical workspace operations exist', async () => {
@@ -138,13 +137,6 @@ describe('chain reconcile of a KA with no local graph-scoped state', () => {
       { contextGraphId: LOCAL_CG, onChainCgId: ON_CHAIN_CG.toString(), ual: await ualFor(chain, 943n), kaId: 943n },
       createOperationContext('system'),
     )).toEqual({ kind: 'none' });
-    // Legacy routing uses the same predicate, strictly on published metadata.
-    const roots = queries.filter(query => query.includes(ROOT_ENTITY_PRED));
-    expect(roots).toHaveLength(1);
-    for (const query of roots) {
-      expect(query).toContain(await ualFor(chain, 943n));
-      expect(query).not.toContain(wsMetaGraph);
-      expect(query).not.toContain(wsGraph);
-    }
+    expectLegacyRootReads(queries, await ualFor(chain, 943n), 1);
   });
 });
