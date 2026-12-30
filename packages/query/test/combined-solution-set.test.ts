@@ -270,12 +270,21 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await join(page.replace('OFFSET 1', 'OFFSET 5'), kind)).toEqual([{ s: 'urn:item:f' }]);
   });
 
+  it('keeps the ordinary left row when the OPTIONAL page wins in another graph', async () => {
+    const optional = (predicate: string) => rows(`SELECT ?s ?t WHERE {
+      ?s <${NEXT}> ?v OPTIONAL { SELECT ?t WHERE { ?t <${predicate}> ?w } LIMIT 1 }
+    } ORDER BY ?s`);
+    expect(await optional(NOTE)).toEqual([{ s: 'urn:item:a' }]);
+    expect(await optional(NEXT)).toEqual([{ s: 'urn:item:a', t: 'urn:item:a' }]);
+  });
+
   it('does not bind an unbound page winner from a losing sibling graph', async () => {
     const page = `SELECT ?x ?y WHERE {
       { SELECT ?x WHERE { { ?x <${NEXT}> ?v } UNION { ?s <${NOTE}> ?v } } ORDER BY ?x LIMIT 1 }
       { SELECT ?y WHERE { ?y <${NEXT}> ?z } }
     } ORDER BY ?y`;
     expect(await rows(page)).toEqual([]);
+    expect(await rows(page.replace(`?y <${NEXT}>`, `?y <${NOTE}>`))).toEqual([{ y: 'urn:item:b' }]);
     expect(await rows(page.replace('LIMIT 1', 'LIMIT 1 OFFSET 1')))
       .toEqual([{ x: 'urn:item:a', y: 'urn:item:a' }]);
   });
