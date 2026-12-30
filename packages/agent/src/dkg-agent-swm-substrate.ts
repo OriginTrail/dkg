@@ -165,7 +165,6 @@ import {
   type SwmAckQuorum,
 } from './swm/ack-quorum.js';
 import {
-  classifySwmFanoutPeerOutcome,
   createSwmFanoutPeerSelector,
   type SelectSwmFanoutPeersInput,
   type SelectSwmFanoutPeersResult,
@@ -1108,12 +1107,8 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     this.getOrCreateSwmFanoutPeerSelector().record(contextGraphId, peerId, outcome);
   }
 
-  recordSwmFanoutPeerRecord(this: DKGAgent, contextGraphId: string, record: FanOutPeerRecord): void {
-    this.recordSwmFanoutPeerOutcome(
-      contextGraphId,
-      record.peerId,
-      classifySwmFanoutPeerOutcome(record),
-    );
+  recordSwmFanoutPeerRecord(this: DKGAgent, contextGraphId: string, record: FanOutPeerRecord, carriedByCatalog = false): void {
+    this.getOrCreateSwmFanoutPeerSelector().recordDelivery(contextGraphId, record, carriedByCatalog);
   }
 
   getSwmFanoutPeerOutcomeForTests(this: DKGAgent, contextGraphId: string, peerId: string, now?: number): SwmFanoutPeerOutcome | undefined {
@@ -1688,6 +1683,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     if (quorumRecord?.enumerationSource === 'topic-subscribers') {
       const selection = this.selectSwmFanoutPeersForActiveShare({
         contextGraphId: cgId,
+        carriedByCatalog: quorumRecord.carriedByCatalog,
         candidatePeers: dialableMissingPeers.filter((peerId) => !direct.has(peerId)),
         enumerationSource: 'topic-subscribers',
       });
@@ -1758,7 +1754,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         });
         const classified = classifySendResult(peerId, sendResult);
         if (quorumRecord?.enumerationSource === 'topic-subscribers' && !direct.has(peerId)) {
-          this.recordSwmFanoutPeerRecord(cgId, classified);
+          this.recordSwmFanoutPeerRecord(cgId, classified, quorumRecord.carriedByCatalog);
         }
         switch (classified.outcome) {
           case 'delivered':

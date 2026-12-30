@@ -865,6 +865,7 @@ export class PublishMethods extends DKGAgentBase {
       && !(await this.isPrivateContextGraph(contextGraphId).catch(() => true));
     // A relay-only author reaches the graph's owner only as a follower, and the Cores it is connected to as holders (below).
     const publicShare = sendsToFollowers && publicGraph;
+    const carriedByCatalog = publicGraph && !sendsToFollowers;
     const ownerPeers = publicShare ? await this.routeShareToPublicGraphOwnerV1(contextGraphId, true) : [];
 
     // rc.9 PR-C (SWM reliable fan-out plan, Step 3): tier-switch
@@ -931,6 +932,7 @@ export class PublishMethods extends DKGAgentBase {
     if (plan.useSubstrate && plan.substrateMembers.length > 0) {
       fanoutSelection = this.selectSwmFanoutPeersForActiveShare({
         contextGraphId,
+        carriedByCatalog,
         candidatePeers: plan.substrateMembers,
         enumerationSource: plan.enumerationSource,
       });
@@ -1082,7 +1084,7 @@ export class PublishMethods extends DKGAgentBase {
         payload: wireMessage,
         enumerationSource: plan.enumerationSource,
         ...(!plan.useGossip ? { quorumThreshold: 1 } : {}),
-        ...(publicGraph && !sendsToFollowers ? { carriedByCatalog: true } : {}),
+        ...(carriedByCatalog ? { carriedByCatalog: true } : {}),
         // Also hears of a Core that applied the share only on a later send, such as a watchdog top-up.
         onAcked: (peerId: string) => { if (holderCores.has(peerId)) noteHolderAccepted(peerId); },
         // A root write a peer declines for now (it cannot settle its authority
@@ -1168,7 +1170,7 @@ export class PublishMethods extends DKGAgentBase {
                   && !followerPeers.has(record.peerId)
                   && classifySwmFanoutPeerOutcome(record) !== 'nonTerminal'
                 ) {
-                  this.recordSwmFanoutPeerRecord(contextGraphId, record);
+                  this.recordSwmFanoutPeerRecord(contextGraphId, record, carriedByCatalog);
                 }
                 if (
                   record.outcome === 'queued'
@@ -1186,9 +1188,11 @@ export class PublishMethods extends DKGAgentBase {
               },
             },
           });
+          const source = directFollowers.length && !holderCores.size && !substrateMembers.length
+            ? 'followers' : plan.enumerationSource;
           this.log.info(
             ctx,
-            `SWM substrate fan-out cgId=${contextGraphId} source=${plan.enumerationSource} `
+            `SWM substrate fan-out cgId=${contextGraphId} source=${source} `
             + `enumerated=${plan.enumeratedCount} `
             + `selected=${sendMembers.length} `
             + `attempted=${substrateResult.attempted} `

@@ -319,6 +319,8 @@ export interface TrackedRecordSnapshot {
   watchdogMs: number;
   deadlineHardMs: number;
   enumerationSource: CGMemberEnumeration['source'];
+  /** Keep top-up refusal accounting consistent with the original share. */
+  carriedByCatalog?: boolean;
   /** See {@link TrackInput.directMembers}. Present only when there is at least one. */
   directMembers?: readonly string[];
 }
@@ -576,6 +578,7 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
         watchdogMs: record.watchdogMs,
         deadlineHardMs: record.deadlineHardMs,
         enumerationSource: record.enumerationSource,
+        ...(record.carriedByCatalog ? { carriedByCatalog: true } : {}),
         ...(record.directMembers.length > 0 ? { directMembers: record.directMembers } : {}),
       };
     },

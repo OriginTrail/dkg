@@ -578,6 +578,32 @@ describe('a share into a public graph that has followers', () => {
   });
 
   describe('into the root', () => {
+    it.each(['initial', 'watchdog'] as const)('does not penalize a catalog refusal during %s delivery', async stage => {
+      let retry = stage === 'watchdog';
+      const { host, agent, share } = await agentWith({
+        subscribers: [PEER_A], followers: [], answer: () => retry ? RETRY_LATER : REFUSED,
+      });
+      host.rfc64LegacySwmApplyAllowedForScope = () => false;
+      expect(await share(null)).toEqual([PEER_A]);
+      if (retry) {
+        retry = false;
+        expect(agent.getSwmAckQuorumRecordSnapshotForTests('share-1')).toMatchObject({ carriedByCatalog: true });
+        await agent.invokeSwmSubstrateTopUpForTests({
+          shareOperationId: 'share-1', cgId: GRAPH, payload: new Uint8Array([1, 2, 3, 1]), missingPeers: [PEER_A],
+        });
+      }
+      expect(agent.getSwmFanoutPeerOutcomeForTests(GRAPH, PEER_A)).toBeUndefined();
+      expect(await share('reports')).toEqual([PEER_A]);
+      expect(agent.getSwmFanoutPeerOutcomeForTests(GRAPH, PEER_A)).toBe('failed');
+    });
+
+    it('still remembers a refusal on the direct root lane', async () => {
+      const { host, share } = await agentWith({ subscribers: [PEER_A], followers: [], answer: () => REFUSED });
+      host.rfc64LegacySwmApplyAllowedForScope = () => true;
+      expect(await share(null)).toEqual([PEER_A]);
+      expect(await share('reports')).toEqual([]);
+    });
+
     it('does not go to the follower when the catalog owns the root, and the next sub-graph share does', async () => {
       const { host, share } = await agentWith({ subscribers: [PEER_A], followers: [PEER_B] });
       const asked: Array<string | null> = [];
