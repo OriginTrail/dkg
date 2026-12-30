@@ -12,6 +12,18 @@ function plan(source: string) {
 }
 
 describe('SELECT projection and paging scope', () => {
+  it('separates caller projection from sibling SELECTs even with a prologue or a CONSTRUCT template', () => {
+    const body = '{ SELECT ?s WHERE { ?s ?p ?o } LIMIT 1 } { SELECT ?s WHERE { ?s ?q ?v } }';
+    const read = plan(`PREFIX a: <urn:a:> SELECT ?s WHERE { ${body} }`);
+    expect(read.outer).toBe(read.selects[0]);
+    expect(read.nested).toEqual(read.selects.slice(1));
+    expect(read.nested).toHaveLength(2);
+    const construct = plan(`CONSTRUCT { ?s <urn:p> ?s } WHERE { ${body} }`);
+    expect(construct.outer).toBeUndefined();
+    expect(construct.nested).toEqual(construct.selects);
+    expect(construct.nested).toHaveLength(2);
+  });
+
   it('assigns slicing to the correct siblings and exports only visible variables', () => {
     const { scope, roots, selects, modified } = plan(`SELECT * WHERE {
       { SELECT DISTINCT ?s (STR(?hidden) AS ?label) WHERE { ?s ?p ?hidden } ORDER BY ?s LIMIT 1 }

@@ -5,20 +5,25 @@ import { MAX_CALLER_GRAPH_BRANCHES } from './sparql-caller-graph-read.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
 import { isSparqlKeyword, readSparqlAssignment, solutionProjectionPlan, resolveSelectProjection, type SolutionSelect, type ResolvedSelect, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
 
-interface RenderPlan {
-  entry: SolutionSelect;
-  names: string[];
-  children: RenderPlan[];
-  where: PreparedSparqlQuery['where'] | undefined;
-  replay: boolean;
-  deferred?: DeferredProjection;
-  minus?: { keyword: number; close: number; names: string[] };
+interface SourceSpan { start: number; end: number }
+interface Operand extends SourceSpan {
+  plan: SelectPlan;
+  /** Original projected domain, including any display-only variable. */
+  minus?: string[];
 }
+type SelectPlan = { kind: 'literal'; source: string } | {
+  head: string; projection: string; rest: number; to: number; children: Operand[];
+} & (
+  | { kind: 'direct' }
+  | { kind: 'page'; names: string[]; matchEnd: number; trailing: string; deferred?: DeferredProjection }
+);
+
+type Copy = 'original' | 'match';
 
 interface DeferredProjection {
   variable: string;
   expression: string;
-  omit: { start: number; end: number }[];
+  omit: SourceSpan[];
 }
 
 /** A generated output used only for display belongs to the winning row.
@@ -51,11 +56,8 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
   if (!scope.where || hasAggregation(scope)) return;
   const { source, prepared: { tokens } } = scope;
   const { openEnd, close, openingTokenIndex, closingTokenIndex } = scope.where;
-  const { modified, roots } = solutionProjectionPlan(scope);
-  if (!modified) return;
-  const outer = roots.find(entry => entry.index === scope.prepared.prologue.endTokenIndex);
-  const top = (outer?.children ?? roots).filter(child => child.index > openingTokenIndex && child.end <= closingTokenIndex);
-  if (!top.length) return;
+  const { modified, nested: top } = solutionProjectionPlan(scope);
+  if (!modified || !top.length) return;
   // Hide the graph at a page boundary only when the page fills the whole
   // outer group. Ordinary triple patterns on either side also need its key.
   function operand(entry: SolutionSelect) {
@@ -71,9 +73,24 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     if (span.open === openingTokenIndex && span.close === closingTokenIndex) return;
   }
 
-  function plan(select: ResolvedSelect): RenderPlan {
+  function planOperand(select: ResolvedSelect): Operand {
+    const { entry, outputs } = select;
+    const { open, close } = operand(entry);
+    if (isSparqlKeyword(tokens, open - 1, 'MINUS')) {
+      // Replace the operator and all its braces. An empty domain can
+      // never remove a solution, so there is no right side to render.
+      const minus = outputs.map(output => output.source);
+      return { start: tokens[open - 1]!.start, end: tokens[close]!.end,
+        minus, plan: minus.length ? planSelect(select) : { kind: 'literal', source: '' } };
+    }
+    return { start: tokens[entry.index]!.start, end: tokens[entry.end]!.start, plan: planSelect(select) };
+  }
+
+  function planSelect(select: ResolvedSelect): SelectPlan {
     const { entry, outputs, where } = select;
-    const children = select.children.map(plan);
+    const { index, end, start, wildcard: star, values } = entry;
+    const from = tokens[index]!.start, to = tokens[end]!.start;
+    if (!where) return { kind: 'literal', source: source.slice(from, to) };
     // Scan the full body including descendant ORDER BY clauses. Only
     // this SELECT's own ordering is omitted when the body is replayed.
     const calls: number[] = [];
@@ -90,15 +107,37 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     if (entry.sliced && calls.length && !deferred) {
       throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
     }
-    const { open, close } = operand(entry);
-    const minus = isSparqlKeyword(tokens, open - 1, 'MINUS')
-      ? { keyword: open - 1, close, names: outputs.map(output => output.source) } : undefined;
-    return { entry, names, children, where, replay: entry.sliced && names.length > 0, deferred, minus };
+    const first = tokens[start]!;
+    const base = {
+      head: source.slice(from, first.start), projection: star ? names.join(' ') + ' ' : '',
+      rest: star ? first.end : first.start, to, children: select.children.map(planOperand),
+    };
+    if (!entry.sliced || !names.length) return { ...base, kind: 'direct' };
+    return { ...base, kind: 'page', names, deferred, matchEnd: tokens[where.closingTokenIndex]!.end,
+      trailing: values === undefined ? '' : source.slice(tokens[values]!.start, to) };
   }
+
   const replaySource = createBlankNodeRenamer(scope);
-  let copies = 0;
-  function render(from: number, to: number, children: RenderPlan[], replay: boolean, deferred?: DeferredProjection): string {
-    const slice = replay ? replaySource : (a: number, b: number) => source.slice(a, b);
+  let remaining = MAX_CALLER_GRAPH_BRANCHES;
+  function reserve(count: number, kind: string) {
+    remaining -= count;
+    if (remaining < 0) throw new ScopedQueryViolationError(`nested ${kind} exceed the graph rewrite branch limit`);
+  }
+  function renderOperand(operand: Operand, copy: Copy): string {
+    const { plan, minus } = operand;
+    if (!minus) return renderSelect(plan, copy);
+    if (!minus.length) return '';
+    reserve(minus.length, 'MINUS alternatives');
+    // Graph identity alone cannot make two disjoint domains overlap.
+    // Each emitted copy needs private marks, even inside a parent replay.
+    const domain = minus.map(name => ({ name, flag: allocate('__dkgShared') }));
+    const mark = domain.map(({ name, flag }) => `BIND(BOUND(${name}) AS ${flag})`).join(' ');
+    const choices = domain.map(({ flag }) => `{ VALUES ${flag} { true } }`).join(' UNION ');
+    const overlap = domain.map(({ name, flag }) => `(BOUND(${flag}) && BOUND(${name}))`).join(' || ');
+    return ` ${mark} MINUS { { ${renderSelect(plan, copy)} } { ${choices} } FILTER(${overlap}) } `;
+  }
+  function render(from: number, to: number, children: Operand[], copy: Copy, deferred?: DeferredProjection): string {
+    const slice = copy === 'match' ? replaySource : (a: number, b: number) => source.slice(a, b);
     const sourcePart = (a: number, b: number) => {
       let part = '';
       for (const span of deferred?.omit ?? []) {
@@ -110,65 +149,33 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     };
     let text = '', cursor = from;
     for (const child of children) {
-      const close = child.minus?.close ?? child.entry.end;
-      const start = tokens[child.minus?.keyword ?? child.entry.index]!.start;
-      const end = tokens[close]!.start;
-      if (start < cursor || end > to) continue;
-      text += sourcePart(cursor, start);
-      const pattern = renderSelect(child, replay);
-      if (child.minus) {
-        // A private graph key may not make disjoint domains overlap. For
-        // each possible shared binding mark its presence on the left. A
-        // compatible right mapping can remove it only if that variable is
-        // also bound on the right. The flags are private to this MINUS.
-        if (!child.minus.names.length) {
-          cursor = tokens[close]!.end;
-          continue;
-        }
-        copies += child.minus.names.length;
-        if (copies > MAX_CALLER_GRAPH_BRANCHES) {
-          throw new ScopedQueryViolationError('nested MINUS exceeds the graph rewrite branch limit');
-        }
-        const domain = child.minus.names.map(name => ({ name, flag: allocate('__dkgShared') }));
-        const mark = domain.map(({ name, flag }) => `BIND(BOUND(${name}) AS ${flag})`).join(' ');
-        const choices = domain.map(({ flag }) => `{ VALUES ${flag} { true } }`).join(' UNION ');
-        const overlap = domain.map(({ name, flag }) => `(BOUND(${flag}) && BOUND(${name}))`).join(' || ');
-        text += ` ${mark} MINUS { { ${pattern} } { ${choices} } FILTER(${overlap}) `;
-      } else text += pattern;
-      cursor = end;
+      if (child.start < cursor || child.end > to) continue;
+      text += sourcePart(cursor, child.start) + renderOperand(child, copy);
+      cursor = child.end;
     }
     return text + sourcePart(cursor, to);
   }
 
-  function renderSelect({ entry, where, names, children, replay, deferred }: RenderPlan, replaying: boolean): string {
-    const { index, end, start, wildcard: star, values } = entry;
-    const first = tokens[start]!;
-    const from = tokens[index]!.start, to = tokens[end]!.start;
-    if (!where) return source.slice(from, to);
-    const head = source.slice(from, first.start);
-    const projection = star ? names.join(' ') + ' ' : '';
-    const rest = star ? first.end : first.start;
-    const body = render(rest, to, children, replaying, deferred);
-    if (!replay) {
-      return `${head}${graph} ${projection}${body}`;
+  function renderSelect(plan: SelectPlan, copy: Copy): string {
+    if (plan.kind === 'literal') return plan.source;
+    const { head, projection, rest, to, children } = plan;
+    if (plan.kind === 'direct') {
+      return `${head}${graph} ${projection}${render(rest, to, children, copy)}`;
     }
+    reserve(1, 'solution pages');
+    const { names, deferred, matchEnd, trailing } = plan;
+    const body = render(rest, to, children, copy, deferred);
     // The distinct page owns its slice. Restore the graph of each selected
     // binding by matching the same terms AND the same boundness. Otherwise
     // an unbound winner would also match a losing bound row.
     const flags = names.map(name => `(BOUND(${name}) AS ${allocate('__dkgBound')})`).join(' ');
     const outputs = names.join(' ');
     const winner = `SELECT ${outputs} ${deferred?.expression ?? ''} ${flags} WHERE { { ${head}${projection}${body} } }`;
-    const trailing = values === undefined ? '' : source.slice(tokens[values]!.start, to);
-    // A parent replay must repeat each child's graph restrictions as well
-    // as its page. Bound the number of extra branches even for deep nesting.
-    if (++copies > MAX_CALLER_GRAPH_BRANCHES) {
-      throw new ScopedQueryViolationError('nested solution pages exceed the graph rewrite branch limit');
-    }
-    const matches = render(rest, tokens[where.closingTokenIndex]!.end, children, true, deferred);
+    const matches = render(rest, matchEnd, children, 'match', deferred);
     const replayText = `SELECT ${graph} ${outputs} ${flags} WHERE {
       { ${head}${graph} ${projection}${matches} ${trailing} }
     }`;
     return `{ ${winner} } { ${replayText} }`;
   }
-  return render(openEnd, close, top.map(entry => plan(resolveSelectProjection(scope, entry))), false);
+  return render(openEnd, close, top.map(entry => planOperand(resolveSelectProjection(scope, entry))), 'original');
 }

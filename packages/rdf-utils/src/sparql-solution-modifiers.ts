@@ -30,7 +30,7 @@ export interface SolutionSelect {
 
 /** One lexical pass assigns each modifier to its own SELECT. Token
  * coordinates stay in the original source, including for nested pages. */
-export function solutionProjectionPlan({ prepared, structure }: PreparedSparqlQuery) {
+export function solutionProjectionPlan({ prepared, structure, where }: PreparedSparqlQuery) {
   const roots: SolutionSelect[] = [];
   const selects: SolutionSelect[] = [];
   const parents: SolutionSelect[] = [];
@@ -59,7 +59,10 @@ export function solutionProjectionPlan({ prepared, structure }: PreparedSparqlQu
     modified = true;
     if (ownClause && modifier !== 'ORDER BY') owner.sliced = true;
   }
-  return { modified, roots, selects };
+  const outer = roots.find(entry => entry.index === prepared.prologue.endTokenIndex);
+  const nested = where ? (outer?.children ?? roots).filter(child =>
+    child.index > where.openingTokenIndex && child.end <= where.closingTokenIndex) : [];
+  return { modified, roots, selects, outer, nested };
 }
 
 /** Syntax facts only; request ceilings and complete/page policy belong to callers. */
