@@ -348,11 +348,10 @@ describe('one graph rests between two lists: the pull of announced heads', () =>
     await pass(3_000);
     expect(runs.at(-1)).toEqual(['ana@2', 8]);
     await runPass();
-    await pass(2_000);
-    await runPass();
     expect(pulls).toHaveLength(2);
-    // After the next rest the pull is free again; no attempt was counted for the wait.
-    await pass(6_000);
+    // The receiver has no head of the scope left, so the pull is free again, also while the graph
+    // rests; the service finds the head applied and asks nobody. No attempt was counted for the wait.
+    await pass(2_000);
     await runPass();
     expect(pulls.at(-1)).toBe('busy@2 held');
     expect(failure).not.toHaveBeenCalled();
@@ -387,6 +386,116 @@ describe('one graph rests between two lists: the pull of announced heads', () =>
     await pass(15_000);
     expect(stuck.holdsBackgroundPull(slow)).toBe(false);
     await stuck.close();
+  });
+
+  it('pulls a head that failed although other authors keep the graph resting', async () => {
+    const { receiver, pace, appliedByScope } = pacedReceiver({ fails: (version) => version === 2 });
+    receiver.schedule(head(1), 'ana-node');
+    await pass(2_000);
+    receiver.schedule(head(2), 'ana-node');
+    expect(receiver.holdsBackgroundPull(head(2))).toBe(true);
+    await pass(8_000);
+    expect(appliedByScope.get(`${CG}|${ANA}`)).toBe(1);
+    // Nothing of Ana's waits in the receiver any more: only a pull brings the head again.
+    expect(pace.rests(CG)).toBe(true);
+    expect(receiver.holdsBackgroundPull(head(2))).toBe(false);
+    await receiver.close();
+  });
+
+  it('pulls a failed follow-up head in the next pass while another author shares all the time, and not before it failed', async () => {
+    const failing = new Set([2]);
+    const { receiver, pace, runs, appliedByScope } = pacedReceiver({ fails: (version) => failing.has(version) });
+    const pulls: string[] = [];
+    const lane = new Rfc64AnnouncedCurrentHeadLaneV1({
+      intervalMs: 5_000, maxAttempts: 12, maxScopes: 16, maxProviders: 8,
+      holds: (scope) => receiver.holdsBackgroundPull(scope),
+    });
+    const runPass = () => lane.runPass({
+      concurrency: 4,
+      progress: () => undefined,
+      failure: () => undefined,
+      pull: async ({ announcement }) => {
+        pulls.push(`ana@${announcement.catalogVersion} at ${Date.now() - startedAt}`);
+        await receiver.scheduleVerifiedCurrentHeadAndWait([{ announcement, remotePeerId: 'node' }]);
+      },
+    });
+    const startedAt = Date.now();
+    receiver.schedule(head(1), 'ana-node');
+    receiver.schedule(head(101, BEN), 'ben-node');
+    await pass(2_000);
+    receiver.schedule(head(2), 'ana-node');
+    lane.request(head(2), 'ana-node');
+    // Ben shares every second. Ana's head rests until second 8 and fails at second 10.
+    for (let second = 3; second <= 10; second += 1) {
+      await runPass();
+      expect(pulls).toEqual([]);
+      await pass(1_000);
+      receiver.schedule(head(99 + second, BEN), 'ben-node');
+    }
+    expect(runs.filter(([name]) => name.startsWith('ana'))).toEqual([['ana@1', 0], ['ana@2', 8]]);
+    expect(pace.rests(CG)).toBe(true);
+
+    failing.clear();
+    const pulled = runPass();
+    await pass(2_000);
+    await pulled;
+    expect(pulls).toEqual(['ana@2 at 10000']);
+    expect(appliedByScope.get(`${CG}|${ANA}`)).toBe(2);
+    expect(lane.size).toBe(0);
+    await receiver.close();
+  });
+
+  it('holds the pull while the applied head runs once more, and no longer', async () => {
+    const pace = newPace();
+    // The applied head is announced again while the graph has late shares to clear: it isn't satisfied yet.
+    const receiver = new Rfc64PublicCatalogReceiverV1({
+      isHeadSatisfied: async () => false,
+      reconcileHead: async () => {
+        const dropped = pace.fenceRaised(CG);
+        await wait(1_000);
+        dropped();
+        return 'applied';
+      },
+    }, { applyPace: pace });
+    receiver.schedule(head(1), 'ana-node');
+    await pass(1_000);
+    expect(receiver.holdsBackgroundPull(head(1))).toBe(false);
+    receiver.schedule(head(1), 'ben-node');
+    await pass(500);
+    expect(receiver.stats().inFlight).toBe(1);
+    expect(receiver.holdsBackgroundPull(head(1))).toBe(true);
+    await pass(500);
+    expect(receiver.holdsBackgroundPull(head(1))).toBe(false);
+    await receiver.close();
+  });
+
+  it('takes a pull that was requested before a wait began, also when its graph begins to rest just afterwards', async () => {
+    let rests = false;
+    const lane = new Rfc64AnnouncedCurrentHeadLaneV1({
+      intervalMs: 5_000, maxAttempts: 12, maxScopes: 16, maxProviders: 8, holds: () => rests,
+    });
+    const pulls: string[] = [];
+    const runPass = () => lane.runPass({
+      concurrency: 4,
+      progress: () => undefined,
+      failure: () => undefined,
+      pull: async ({ announcement }) => { pulls.push(`${announcement.contextGraphId === CG ? 'busy' : 'other'}@${announcement.catalogVersion}`); },
+    });
+    lane.request(head(1), 'node');
+    lane.request(head(1, ANA, OTHER_CG), 'node');
+    expect(lane.endHolds(CG)).toBe(false);
+    rests = true;
+    // Whoever waits for the graph still counts this pull; nobody waits for the other graph.
+    expect(lane.outstanding(CG)).toEqual([head(1)]);
+    expect(lane.outstanding(OTHER_CG)).toEqual([]);
+    await runPass();
+    expect(pulls).toEqual(['busy@1']);
+
+    // It holds for that wait only.
+    lane.request(head(2), 'node');
+    expect(lane.outstanding(CG)).toEqual([]);
+    await runPass();
+    expect(pulls).toEqual(['busy@1']);
   });
 
   it('is wired in the service: a delivered follow-up starts neither a run nor a pull until the rest is over', async () => {

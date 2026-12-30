@@ -382,13 +382,17 @@ export class Rfc64AnnouncedCurrentHeadLaneV1 {
     return this.#targets.size > 0 ? 'rearm' : 'idle';
   }
 
-  /** Somebody waits for this graph, or for all: requested pulls held now are taken. Returns whether there are any. */
+  /**
+   * Somebody waits for this graph, or for all: the pulls requested so far are taken, also when their graph
+   * begins to rest before the next pass. Returns whether one is held now.
+   */
   endHolds(contextGraphId?: string): boolean {
     let ended = false;
     for (const target of this.#targets.values()) {
       if (contextGraphId !== undefined && target.scope.contextGraphId !== contextGraphId) continue;
-      if (!target.pullRequested || !this.#holds(target)) continue;
-      target.holdOver = true; ended = true;
+      if (!target.pullRequested) continue;
+      ended ||= this.#holds(target);
+      target.holdOver = true;
     }
     return ended;
   }

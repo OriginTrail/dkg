@@ -73,7 +73,7 @@ export interface Rfc64ReceiverLifecycleTaskV1 {
   passedOver?: boolean;
   /** It ran, rested, or somebody waits for it: it no longer waits for its graph's rest. */
   restOver?: boolean;
-  /** When the rest it waited for ended, on the clock of the pace. */
+  /** When its turn came: the rest it waited for ended, or it ran without one. On the clock of the pace. */
   restedAt?: number;
   /** Who delivered the head, by provider context key; a task without any never coalesces. */
   readonly providers?: ReadonlyMap<string, unknown>;
@@ -299,18 +299,23 @@ export class Rfc64ReceiverTaskLifecycleV1<
   }
 
   /**
-   * Whether a background pull of this scope's current head has to wait: the
-   * scope settled a head here and its graph rests, or the head that rested has
-   * its turn now. The pull would apply the same list beside the rest. A head
-   * that rested and still isn't applied after `maxRestMs` holds up no pull.
+   * Whether a background pull of this scope's current head has to wait: a
+   * follow-up head of the scope rests here, or has had its turn for less than
+   * `maxRestMs`. The pull would apply the same list beside it, and so it would
+   * beside the applied head when that was announced again and runs once more.
+   * A scope without such a head holds up no pull: when its head failed, only a
+   * pull brings it again, and with other busy authors the graph rests nearly
+   * all the time.
    */
   holdsBackgroundPull(scopeKey: string, contextGraphId: string): boolean {
     const pace = this.pace;
-    if (pace === undefined || !this.#settledVersionByScopeKey.has(scopeKey)) return false;
-    if (pace.rests(contextGraphId)) return true;
+    const settled = this.#settledVersionByScopeKey.get(scopeKey);
+    if (pace === undefined || settled === undefined) return false;
+    const graphRests = pace.rests(contextGraphId);
     for (const task of this.#pendingByKey.values()) {
-      if (task.scopeKey === scopeKey && task.restedAt !== undefined
-        && pace.now() - task.restedAt < pace.maxRestMs) return true;
+      if (task.scopeKey !== scopeKey || task.catalogVersion < settled || !isCoalescibleAmbientHeadV1(task)) continue;
+      if (task.restedAt === undefined ? graphRests && task.restOver !== true
+        : pace.now() - task.restedAt < pace.maxRestMs) return true;
     }
     return false;
   }
@@ -355,6 +360,7 @@ export class Rfc64ReceiverTaskLifecycleV1<
     this.#activeByScopeKey.set(task.scopeKey, task);
     task.running = true;
     task.restOver = true;
+    task.restedAt ??= this.pace?.now();
   }
 
   finishRunning(task: TTask): void {
