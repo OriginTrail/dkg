@@ -60,16 +60,12 @@ export class SwmFanoutPeerSelector {
 
   // A catalog receiver refuses direct root delivery by design. Cool down
   // that lane without sidelining the subscriber for other subgraphs.
-  recordDelivery(contextGraphId: string, record: FanOutPeerRecord, carriedByCatalog: boolean): void {
+  recordDelivery(contextGraphId: string, record: Pick<FanOutPeerRecord, 'outcome' | 'peerId' | 'error'>, carriedByCatalog: boolean, now = Date.now()): void {
     if (carriedByCatalog && record.outcome === 'rejected') {
-      this.recordCatalogRefusal(contextGraphId, record.peerId);
+      this.remember(catalogKey(contextGraphId, record.peerId), 'failed', now);
     } else {
-      this.record(contextGraphId, record.peerId, classifySwmFanoutPeerOutcome(record));
+      this.record(contextGraphId, record.peerId, classifySwmFanoutPeerOutcome(record), now);
     }
-  }
-
-  recordCatalogRefusal(contextGraphId: string, peerId: string, now = Date.now()): void {
-    this.remember(catalogKey(contextGraphId, peerId), 'failed', now);
   }
 
   private remember(key: string, outcome: SwmFanoutPeerOutcome, now: number): void {

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { PROTOCOL_SWM_UPDATE, type OperationContext } from '@origintrail-official/dkg-core';
 import { SwmSubstrateMethods } from '../src/dkg-agent-swm-substrate.js';
@@ -579,20 +579,23 @@ describe('a share into a public graph that has followers', () => {
 
   describe('into the root', () => {
     it.each(['initial', 'watchdog'] as const)('does not penalize a catalog refusal during %s delivery', async stage => {
-      let retry = stage === 'watchdog';
+      const answer = vi.fn(() => REFUSED);
+      if (stage === 'watchdog') answer.mockReturnValueOnce(RETRY_LATER);
       const { host, agent, share } = await agentWith({
-        subscribers: [PEER_A], followers: [], answer: () => retry ? RETRY_LATER : REFUSED,
+        subscribers: [PEER_A], followers: [], answer,
       });
       host.rfc64LegacySwmApplyAllowedForScope = () => false;
       expect(await share(null)).toEqual([PEER_A]);
-      if (retry) {
-        retry = false;
+      expect(answer).toHaveBeenCalledOnce();
+      if (stage === 'watchdog') {
         expect(agent.getSwmAckQuorumRecordSnapshotForTests('share-1')).toMatchObject({ carriedByCatalog: true });
         await agent.invokeSwmSubstrateTopUpForTests({
           shareOperationId: 'share-1', cgId: GRAPH, payload: new Uint8Array([1, 2, 3, 1]), missingPeers: [PEER_A],
         });
       }
+      expect(answer).toHaveBeenCalledTimes(stage === 'watchdog' ? 2 : 1);
       expect(agent.getSwmFanoutPeerOutcomeForTests(GRAPH, PEER_A)).toBeUndefined();
+      expect(await share(null)).toEqual([]);
       expect(await share('reports')).toEqual([PEER_A]);
       expect(agent.getSwmFanoutPeerOutcomeForTests(GRAPH, PEER_A)).toBe('failed');
     });
