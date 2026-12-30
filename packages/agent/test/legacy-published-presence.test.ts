@@ -38,12 +38,13 @@ describe('legacy published presence', () => {
     await expect(reconcile(handler())).resolves.toBe('already-confirmed');
   });
 
-  it('requires a real statement on the direct UAL root, not just bookkeeping', async () => {
+  it.each([UAL, 'urn:token'])('requires a real statement on the root identified by %s', async subject => {
     const graph = contextGraphMetaUri(CG);
     const root = ROWS[0]!.subject;
     await store.insert([
       { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
-      { subject: UAL, predicate: DKG + 'rootEntity', object: root, graph },
+      ...(subject === UAL ? [] : [{ subject, predicate: DKG + 'partOf', object: UAL, graph }]),
+      { subject, predicate: DKG + 'rootEntity', object: root, graph },
       ...[TRUST_LEVEL_PREDICATE, LEGACY_TRUST_LEVEL_PREDICATE, WORKSPACE_OWNER_PREDICATE].map(predicate =>
         ({ subject: root, predicate, object: '"local"', graph: contextGraphDataUri(CG) })),
     ]);
@@ -162,6 +163,8 @@ describe('legacy published presence', () => {
       ]),
     ]);
     const target = handler();
+    await expectLegacyCopy(target);
+    await store.insert([{ ...pub, predicate: TRUST_LEVEL_PREDICATE, object: '"local"' }]);
     await expectLegacyCopy(target);
     if (layout === 'both') {
       // A UAL-level copy must not hide damage to the token layout.
