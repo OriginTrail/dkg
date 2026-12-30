@@ -86,7 +86,7 @@ An asset that was published with 10.0.6 or an earlier release is read-only, so a
 
 Each update is an on-chain transaction, and it needs a signature of the asset's current owner for exactly its content (`precomputedUpdateAttestation`). `POST /api/update` does not reach an asset in a sub-graph: use the SDK with `subGraphName` there. Nodes that have already read the private part keep what they read.
 
-After a transfer, the new owner updates the asset with `POST /api/update`, signed by the wallet that holds the asset now ([Mixed updates](mixed-updates.md) shows how to sign); the named steps (`finalize`, `share`, `publish`) update an asset only while its first author owns it, and a publish by a former owner is refused with `KA_UPDATE_AUTHOR_NOT_OWNER`. The node that takes the update needs the asset's last published version: if it answers `ROOTLESS_KA_NOT_MATERIALIZED`, subscribe it to the context graph (`dkg subscribe <cg>`), wait until it has that version, and send the update again.
+After a transfer, the new owner updates the asset with `POST /api/update`, signed by the wallet that holds the asset now; the named steps (`finalize`, `share`, `publish`) update an asset only while its first author owns it, and a publish by a former owner is refused with `KA_UPDATE_AUTHOR_NOT_OWNER`. The node that takes the update needs the asset's last published version: if it answers `ROOTLESS_KA_NOT_MATERIALIZED`, subscribe it to the context graph (`dkg subscribe <cg>`), wait until it has that version, and send the update again.
 
 ## Synchronous share failures
 
