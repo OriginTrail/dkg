@@ -23,10 +23,34 @@ export function readSparqlAssignment(scope: PreparedSparqlQuery, opening: number
   if (closing <= opening || !isSparqlKeyword(tokens, closing - 2, 'AS') || target?.kind !== 'variable') return undefined;
   const term = tokens[opening + 1];
   const constant = closing - 2 === opening + 2 && (term?.kind === 'iri' || term?.kind === 'prefixed-name');
-  return { closing, targetIndex: closing - 1, name: target.logicalValue.slice(1),
+  const expressionStart = opening + 1, expressionEnd = closing - 2;
+  const standaloneCall = expressionStart + 3 === expressionEnd &&
+    symbol(scope, expressionStart + 1, '(') && symbol(scope, expressionStart + 2, ')');
+  return { closing, expressionStart, expressionEnd, standaloneCall, targetIndex: closing - 1, name: target.logicalValue.slice(1),
     kind: constant ? 'constant' as const : 'expression' as const };
 }
 
 export function readBindAssignment(scope: PreparedSparqlQuery, index: number) {
   return isSparqlKeyword(scope.prepared.tokens, index, 'BIND') ? readSparqlAssignment(scope, index + 1) : undefined;
+}
+
+/** Token bounds of the ORDER BY term containing a variable. Leave the
+ * direction wrapper in place when replacing the expression it orders. */
+export function readOrderTerm(scope: PreparedSparqlQuery, start: number, index: number) {
+  const { tokens } = scope.prepared;
+  const { depthBefore, matchingTokenIndexes } = scope.structure.parentheses;
+  let first = index;
+  while (first > start && depthBefore[first] !== depthBefore[start]) first--;
+  if (first === index) return { first, last: index, descending: false };
+  const last = matchingTokenIndexes[first];
+  if (last === undefined || last < index) return undefined;
+  if (first > start) {
+    const descending = isSparqlKeyword(tokens, first - 1, 'DESC');
+    if (descending || isSparqlKeyword(tokens, first - 1, 'ASC')) {
+      return { first: first + 1, last: last - 1, descending };
+    }
+    const kind = tokens[first - 1]?.kind;
+    if (kind === 'iri' || kind === 'prefixed-name' || kind === 'word') first--;
+  }
+  return { first, last, descending: false };
 }

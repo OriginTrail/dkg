@@ -424,7 +424,7 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
   });
 
   it.each([
-    ['STRLEN(?v)', 'a'], ['ASC(STRLEN(?v))', 'a'], ['DESC(STRLEN(?v))', 'b'],
+    ['STRLEN(?v)', 'a'], ['(STRLEN(?v))', 'a'], ['ASC(STRLEN(?v))', 'a'], ['DESC(STRLEN(?v))', 'b'],
     ['STR(?v)', 'b'], ['DESC(STR(?v))', 'a'],
   ])('computes hidden %s before grouping a volatile page', async (order, winner) => {
     expect(await rows(`SELECT ?s WHERE {

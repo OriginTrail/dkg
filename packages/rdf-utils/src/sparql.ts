@@ -32,4 +32,4 @@ export {
 
 export { boundPreparedSelect, type SolutionSelect, type SparqlSolutionModifiers } from './sparql-solution-modifiers.js';
 
-export { readBindAssignment, readFilterExpressionEnd, readSparqlAssignment } from './sparql-expression-readers.js';
+export { readBindAssignment, readFilterExpressionEnd, readOrderTerm, readSparqlAssignment } from './sparql-expression-readers.js';

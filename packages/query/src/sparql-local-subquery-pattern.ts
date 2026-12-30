@@ -4,7 +4,7 @@ import type { GraphAccess } from './sparql-graph-access.js';
 import { hasAggregation } from './sparql-solution-set-modifiers.js';
 import { createBlankNodeRenamer, type VariableAllocator } from './sparql-rewrite-names.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
-import { isSparqlKeyword, readSparqlAssignment, resolveSelectProjection, selectBodyVariables, type SolutionSelect, type ResolvedSelect, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
+import { isSparqlKeyword, readOrderTerm, readSparqlAssignment, resolveSelectProjection, selectBodyVariables, type SolutionSelect, type ResolvedSelect, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
 
 // One budget for the entire expansion, including copies inside replays.
 const MAX_SUBQUERY_BRANCHES = 128;
@@ -43,8 +43,7 @@ function deferredOutput(scope: PreparedSparqlQuery, select: ResolvedSelect, call
   const open = call - 1;
   if (open < entry.start || tokens[open]!.raw !== '(') return;
   const assignment = readSparqlAssignment(scope, open);
-  if (!assignment || scope.structure.parentheses.matchingTokenIndexes[call + 1] !== call + 2) return;
-  if (assignment.targetIndex !== call + 4 ||
+  if (!assignment?.standaloneCall || assignment.expressionStart !== call ||
       tokens[call]!.kind !== 'word' || tokens[call]!.upper === 'RAND') return;
   const close = assignment.closing;
   const variable = outputs.find(output => output.logicalName === assignment.name);
@@ -107,28 +106,17 @@ function originSort(scope: PreparedSparqlQuery, select: ResolvedSelect, end: num
   if (!select.entry.ordered) return plain;
   const visible = new Set(select.outputs.map(output => output.logicalName));
   const stop = select.entry.sliceOffset ?? end;
-  const { depthBefore, matchingTokenIndexes } = scope.structure.parentheses;
-  const depth = depthBefore[select.entry.index];
+  const orderStart = select.entry.orderStart;
+  if (orderStart === undefined) return plain;
   let hidden: { from: number; to: number; descending: boolean } | undefined;
-  for (let i = where.closingTokenIndex + 1; i < select.entry.end && tokens[i]!.start < stop; i++) {
+  for (let i = orderStart; i < select.entry.end && tokens[i]!.start < stop; i++) {
     const token = tokens[i]!;
     if (token.kind !== 'variable' || visible.has(token.logicalValue.slice(1))) continue;
-    // Find the outer sort expression, keeping ASC/DESC around its replacement.
-    let first = i;
-    while (first > where.closingTokenIndex && depthBefore[first] !== depth) first--;
-    let last = i;
-    let descending = false;
-    if (first < i) {
-      last = matchingTokenIndexes[first]!;
-      descending = isSparqlKeyword(tokens, first - 1, 'DESC');
-      if (descending || isSparqlKeyword(tokens, first - 1, 'ASC')) {
-        first++;
-        last--;
-      } else if (expressionCall(scope, first - 1)) first--;
-    }
-    if (hidden || last < i || tokens[last]!.end > stop) {
+    const term = readOrderTerm(scope, orderStart, i);
+    if (hidden || !term || tokens[term.last]!.end > stop) {
       throw new ScopedQueryViolationError('unsupported compound hidden ordering on a volatile nested page');
     }
+    const { first, last, descending } = term;
     hidden = { from: tokens[first]!.start, to: tokens[last]!.end, descending };
     i = last;
   }

@@ -2091,8 +2091,15 @@ describe('DKGQueryEngine', () => {
       // Both legacy reads see the same authorized GRAPH dataset. The root
       // shared-memory graph remains visible even with discovered child graphs.
       expect(page.bindings).toEqual([{ g: sharedMemoryGraph, name: '"Workspace Only"' }]);
-      expect(sent.mock.calls.filter(([text]) =>
-        text.includes('http://schema.org/name') && text.includes('LIMIT 1'))).toHaveLength(2);
+      const reads = sent.mock.calls.filter(([text]) =>
+        text.includes('http://schema.org/name') && text.includes('LIMIT 1'));
+      expect(reads).toHaveLength(2);
+      for (const [text] of reads) {
+        for (const graph of [GRAPH, sharedMemoryGraph, sharedMemoryGraph + '/a/1']) {
+          expect(text).toContain(`<${graph}>`);
+        }
+        expect(text).not.toContain('other-agent-registry');
+      }
     } finally { sent.mockRestore(); }
   });
 
