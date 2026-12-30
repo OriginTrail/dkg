@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ethers } from 'ethers';
 import { describe, expect, it, vi } from 'vitest';
+import { SignerWriteRegistry } from '../src/signer-write-state.js';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
 import { SignerTxLanes, SignerTxSerializer } from '../src/signer-tx-serializer.js';
 import { HARDHAT_KEYS, makeAdapterConfig, startHardhatNode } from './hardhat-harness.js';
 
 class TestAdapter extends EVMChainAdapter {
+  protected override async getWalletFunding() { return { native: 100n, trac: 100n }; }
+  select(candidates: ethers.Wallet[]) {
+    return this.selectFundedSigner(candidates, { kind: 'native-only', nativeFloorWei: 1n }, { preferIdle: true });
+  }
   run(wallet: ethers.Wallet, work: () => Promise<void>) {
     return this.withSerializedSignerWrite(wallet, work, 'test operation');
   }
@@ -74,10 +79,35 @@ describe('separate adapters writing from the same account', () => {
     }
   });
 
+  it('sees a busy wallet on the first selection even with a different admission wrapper', async () => {
+    const a = new ethers.Wallet(HARDHAT_KEYS.DEPLOYER);
+    const b = new ethers.Wallet(ethers.Wallet.createRandom().privateKey);
+    const config = makeAdapterConfig('http://127.0.0.1:59998', a.address, a.privateKey);
+    const signerWrites = new SignerWriteRegistry();
+    const admission = () => ({ acquireActiveRequest: async () => {} });
+    const node = new TestAdapter({ ...config, signerWrites, rpcRequestAdmission: admission() });
+    const queue = new TestAdapter({ ...config, staticNetwork: false, chainId: undefined,
+      signerWrites, rpcRequestAdmission: admission() });
+    const independent = new TestAdapter({ ...config, signerWrites: new SignerWriteRegistry(), rpcRequestAdmission: admission() });
+    vi.spyOn(queue, 'getEvmChainId').mockResolvedValue(31337n);
+    const gate = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const holding = node.run(a, () => { entered.resolve(); return gate.promise; });
+    try {
+      await entered.promise;
+      expect(await queue.select([a, b])).toBe(b);
+      await independent.run(a, async () => {});
+    } finally {
+      gate.resolve();
+      await holding;
+      for (const adapter of [node, queue, independent]) adapter.destroy();
+    }
+  });
+
   it('binds dynamic and omitted network IDs on first write, independently of the configured label', async () => {
     const wallet = new ethers.Wallet(HARDHAT_KEYS.DEPLOYER);
     const config = { ...makeAdapterConfig('http://127.0.0.1:59998', wallet.address, wallet.privateKey),
-      rpcRequestAdmission: { acquireActiveRequest: async () => {} } };
+      signerWrites: new SignerWriteRegistry(), rpcRequestAdmission: { acquireActiveRequest: async () => {} } };
     const fixed = new TestAdapter(config);
     const same = new TestAdapter({ ...config, staticNetwork: false, chainId: 'evm:0' });
     const other = new TestAdapter({ ...config, chainId: undefined });
@@ -105,7 +135,7 @@ describe('separate adapters writing from the same account', () => {
     const provider = new ethers.JsonRpcProvider(rpcUrl, undefined, { cacheTimeout: -1 });
     const wallet = new ethers.Wallet(HARDHAT_KEYS.DEPLOYER, provider);
     const config = { ...makeAdapterConfig(rpcUrl, wallet.address, HARDHAT_KEYS.DEPLOYER),
-      rpcRequestAdmission: { acquireActiveRequest: async () => {} } };
+      signerWrites: new SignerWriteRegistry(), rpcRequestAdmission: { acquireActiveRequest: async () => {} } };
     const node = new TestAdapter(config);
     const queue = new TestAdapter({ ...config, chainId: '31337' });
     try {

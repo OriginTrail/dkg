@@ -70,6 +70,7 @@ export function constructConfiguredChainAdapter(
       rpcUrl: config.chainConfig.rpcUrl,
       rpcUrls: config.chainConfig.rpcUrls,
       rpcRequestAdmission: config.chainConfig.rpcRequestAdmission,
+      signerWrites: config.chainConfig.signerWrites,
       walletRpcUrls: config.chainConfig.walletRpcUrls,
       ...source,
       hubAddress: config.chainConfig.hubAddress,

@@ -102,6 +102,7 @@ describe('publisher runtime chain config projection', () => {
     })!;
 
     expect(runtime.chainConfig?.rpcRequestAdmission).toBe(runtime.governor);
+    expect(runtime.chainConfig?.signerWrites).toBeDefined();
     const probe = await runtime.routeTransport.probeEndpoint('http://127.0.0.1:1', 0);
     expect(probe).toMatchObject({ ok: false, status: 'unhealthy' });
     expect(runtime.drainRouteRpcUsage()).toMatchObject({

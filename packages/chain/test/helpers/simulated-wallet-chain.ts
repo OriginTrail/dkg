@@ -77,7 +77,7 @@ function ledger(account?: bigint) {
 
 export function simulatedWalletChain(options: {
   ledger?: ReturnType<typeof ledger>;
-  runtime?: { acquireActiveRequest(): Promise<void> };
+  signerWrites?: import('../../src/signer-write-state.js').SignerWriteRegistry;
   endpoints?: number;
   approvalPolicy?: ApprovalPolicy;
   /** What the wallet's Conviction Account can still pay. */
@@ -158,7 +158,7 @@ export function simulatedWalletChain(options: {
     privateKey: PRIVATE_KEY,
     hubAddress: '0x0000000000000000000000000000000000000001',
     chainId: 'gnosis:100',
-    rpcRequestAdmission: options.runtime,
+    signerWrites: options.signerWrites,
     receiptTimeoutMs: 20_000,
     ...(options.approvalPolicy ? { approvalPolicy: options.approvalPolicy } : {}),
   });

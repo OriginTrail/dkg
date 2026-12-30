@@ -4,6 +4,7 @@
  * What stands in for the chain and the endpoints: helpers/simulated-wallet-chain.ts.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SignerWriteRegistry } from '../src/signer-write-state.js';
 import { NONCE_WAIT_MS } from '../src/sent-nonces.js';
 import { TRANSACTION_LOOKUP_REPEAT_MS } from '../src/transaction-lookup.js';
 import { fakeClock, settled, simulatedWalletChain as setup, type SimulatedEndpoint } from './helpers/simulated-wallet-chain.js';
@@ -22,10 +23,19 @@ describe('a write after a transaction of this node', () => {
     vi.restoreAllMocks();
   });
 
+  it('does not wait for another runtime on an independent ledger with the same chain ID', async () => {
+    const first = setup({ signerWrites: new SignerWriteRegistry() });
+    const other = setup({ signerWrites: new SignerWriteRegistry() });
+    expect((await settled(first.write())).error).toBeUndefined();
+    expect((await settled(other.write())).error).toBeUndefined();
+    expect(first.sent()).toEqual(['12 other']);
+    expect(other.sent()).toEqual(['12 other']);
+  });
+
   it('waits across adapters after the queue drains and the second endpoint is still behind', async () => {
-    const runtime = { acquireActiveRequest: async () => {} };
-    const node = setup({ runtime });
-    const queue = setup({ runtime, ledger: node.chain });
+    const signerWrites = new SignerWriteRegistry();
+    const node = setup({ signerWrites });
+    const queue = setup({ signerWrites, ledger: node.chain });
     expect((await settled(node.write())).error).toBeUndefined();
     catchesUpAfter(queue.endpoints[0], 2_000);
     const queued = await settled(queue.publish());

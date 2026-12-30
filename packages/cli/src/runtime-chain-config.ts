@@ -1,6 +1,7 @@
-import type {
-  EVMAdapterConfig,
-  RpcRequestGovernor,
+import {
+  type EVMAdapterConfig,
+  type RpcRequestGovernor,
+  SignerWriteRegistry,
 } from '@origintrail-official/dkg-chain';
 import type { ChainAuthorityReadBudgetsConfig } from '@origintrail-official/dkg-agent';
 import {
@@ -20,13 +21,13 @@ export type RuntimeEvmChainConfig = Pick<
   | 'finalityConfirmations' | 'indexTickMs' | 'boundedAuthorityReads'
   | 'maxFeePerGasWei'
   | 'minPublisherNativeWei' | 'minPublisherTracWei'
-  | 'rpcRequestAdmission'
+  | 'rpcRequestAdmission' | 'signerWrites'
 > & ChainAuthorityReadBudgetsConfig;
 
 /** Pure resolved values before the composition root attaches process state. */
 export type RuntimeEvmChainConfigProjection = Omit<
   RuntimeEvmChainConfig,
-  'rpcRequestAdmission'
+  'rpcRequestAdmission' | 'signerWrites'
 >;
 
 /** Bind an explicitly process-owned governor to a pure resolved projection. */
@@ -34,7 +35,7 @@ export function bindRuntimeRpcRequestGovernor(
   projected: RuntimeEvmChainConfigProjection,
   rpcRequestGovernor: RpcRequestGovernor,
 ): RuntimeEvmChainConfig {
-  return { ...projected, rpcRequestAdmission: rpcRequestGovernor };
+  return { ...projected, rpcRequestAdmission: rpcRequestGovernor, signerWrites: new SignerWriteRegistry() };
 }
 
 /** Neutral projection shared by the agent and every publisher adapter. */

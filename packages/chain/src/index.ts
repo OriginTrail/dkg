@@ -472,3 +472,5 @@ export {
   type ContextGraphRegistryDiscoveryOptions,
   type ContextGraphRegistryDiscoveryScan,
 } from './context-graph-registry-scan-policy.js';
+
+export { SignerWriteRegistry } from './signer-write-state.js';

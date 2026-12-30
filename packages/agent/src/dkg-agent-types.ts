@@ -74,6 +74,7 @@ import type {
   EVMAdapterConfig,
   ExternalAuthorSigners,
   RpcRequestAdmission,
+  SignerWriteRegistry,
 } from '@origintrail-official/dkg-chain';
 import type { AgentChainSignerSource, NodeHeldAuthorConfig } from './agent-chain-signer-source.js';
 import type { QueryAccessConfig } from '@origintrail-official/dkg-query';
@@ -1651,6 +1652,7 @@ export interface DKGAgentConfig extends NodeHeldAuthorConfig, Pick<EVMAdapterCon
     rpcUrls?: string[];
     /** Shared transport budget injected by the daemon composition root. */
     rpcRequestAdmission?: RpcRequestAdmission;
+    signerWrites?: SignerWriteRegistry;
     /** Public RPC URLs safe for wallet_addEthereumChain. Never use private operator RPC URLs here. */
     walletRpcUrls?: string[];
     hubAddress: string;
