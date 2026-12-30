@@ -213,6 +213,24 @@ describe('connecting to the owner of a private graph', () => {
     expect(isLive(CORE_PEER)).toBe(true);
   });
 
+  it.each([false, true])('reconsiders a recently failed owner peer when connected=%s', async connected => {
+    const { internals } = await createMember();
+    const peers = {
+      isConnected: (id: string) => id === OWNER_PEER && connected,
+      failedRecently: (id: string) => id === OWNER_PEER,
+    };
+    vi.spyOn(internals, 'graphOwnerRoutePortsV1').mockReturnValue(peers);
+    const lookup = vi.spyOn(internals.discovery, 'findCurrentAgentPeerIds').mockResolvedValue([OWNER_PEER]);
+    const refresh = vi.spyOn(internals, 'ensureAgentsInOnDemandPhonebook').mockImplementation(async () => {
+      lookup.mockResolvedValue([CORE_PEER]);
+    });
+    const phonebook = internals.createOnDemandAgentsPhonebookDeps();
+    expect(await phonebook.phonebookHasWallet(ownerOf(GRAPH), undefined, 'owner')).toBe(connected);
+    expect(await internals.lookUpGraphOwnerPeers(GRAPH, peers, undefined, 'owner'))
+      .toEqual([connected ? OWNER_PEER : CORE_PEER]);
+    expect(refresh).toHaveBeenCalledTimes(connected ? 0 : 1);
+  });
+
   it('does one current lookup per pass, including after a phonebook refresh', async () => {
     const { internals } = await createMember();
     const legacy = vi.spyOn(internals, 'resolveCuratorPeerIdsForCg');
