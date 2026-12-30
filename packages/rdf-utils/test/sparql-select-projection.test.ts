@@ -31,7 +31,7 @@ describe('SELECT projection and paging scope', () => {
     } ORDER BY ?label`);
     expect(modified).toBe(true);
     expect(roots).toHaveLength(1);
-    expect(selects.map(({ distinct, wildcard, sliced }) => [distinct, wildcard, sliced]))
+    expect(selects.map(({ distinct, wildcard, sliceOffset }) => [distinct, wildcard, sliceOffset !== undefined]))
       .toEqual([[false, true, false], [true, false, true], [false, true, true]]);
     const root = resolveSelectProjection(scope, roots[0]!);
     expect(root.children.map(c => c.outputs.map(out => out.logicalName)))

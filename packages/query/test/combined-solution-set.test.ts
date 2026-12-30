@@ -450,6 +450,14 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
   });
 
   it('preserves a generated ID for each distinct subject before paging', async () => {
+    const page = await rows(`SELECT ?kind ?id WHERE {
+      { SELECT DISTINCT ?kind (UUID() AS ?id) WHERE { ?s <${KIND}> ?kind FILTER(?kind = <urn:kind:x>) }
+        ORDER BY ?s LIMIT 2 }
+      ?item <${SIZE}> ?n
+    }`);
+    expect(page).toEqual(Array(2).fill({ kind: 'urn:kind:x', id: expect.stringMatching(/^urn:uuid:/) }));
+    expect(new Set(page.map(row => row.id)).size).toBe(2);
+
     expect(await rows(`SELECT ?kind ?id WHERE {
       { SELECT DISTINCT ?kind (UUID() AS ?id) WHERE { ?s <${KIND}> ?kind FILTER(?kind = <urn:kind:x>) }
         ORDER BY ?s OFFSET 1 LIMIT 1 }

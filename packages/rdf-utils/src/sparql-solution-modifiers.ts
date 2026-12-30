@@ -24,7 +24,6 @@ export interface SolutionSelect {
   readonly distinct: boolean;
   readonly wildcard: boolean;
   readonly children: SolutionSelect[];
-  sliced: boolean;
   sliceOffset?: number;
   ordered?: boolean;
   values?: number;
@@ -49,7 +48,7 @@ export function readSolutionAnalysis(prepared: ValidPreparedSparql, structure: S
         const start = index + (distinct || isSparqlKeyword(prepared.tokens, index + 1, 'REDUCED') ? 2 : 1);
         const first = prepared.tokens[start];
         const wildcard = first?.kind === 'symbol' && first.logicalValue === '*';
-        const entry: SolutionSelect = { index, end, sliced: false, start, distinct, wildcard, children: [] };
+        const entry: SolutionSelect = { index, end, start, distinct, wildcard, children: [] };
         (parents.at(-1)?.children ?? roots).push(entry);
         parents.push(entry);
         selects.push(entry);
@@ -72,7 +71,6 @@ export function readSolutionAnalysis(prepared: ValidPreparedSparql, structure: S
     if (ownClause) {
       if (modifier === 'ORDER BY') owner.ordered = true;
       else {
-        owner.sliced = true;
         owner.sliceOffset ??= token.start;
       }
     }

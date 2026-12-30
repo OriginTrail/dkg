@@ -39,7 +39,7 @@ export function combinedSolutionScope(scope: PreparedSparqlQuery): PreparedSparq
   let rewritten = source;
   // Apply edits in reverse source order to preserve all token coordinates.
   for (const projection of [...selects].reverse()) {
-    if (projection.distinct || (projection !== outer && !projection.sliced)) continue;
+    if (projection.distinct || (projection !== outer && projection.sliceOffset === undefined)) continue;
     const select = tokens[projection.index]!;
     const end = tokens[projection.start - 1]!.end;
     rewritten = rewritten.slice(0, select.end) + ' DISTINCT ' + rewritten.slice(end);

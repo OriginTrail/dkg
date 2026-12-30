@@ -15,11 +15,11 @@ interface Operand extends SourceSpan {
   minus?: string[];
 }
 type SelectPlan = { kind: 'literal'; source: string } | {
-  head: string; projection: string; rest: number; to: number; children: Operand[];
+  head: string; projection: string; rest: number; to: number;
 } & (
-  | { kind: 'direct' }
+  | { kind: 'direct'; children: Operand[] }
   | { kind: 'once'; once: SourceSpan; names: string[]; trailing: string; sort: OriginSort }
-  | { kind: 'page'; names: string[]; matchEnd: number; order?: { at: number; text: string }; trailing: string; deferred?: DeferredProjection }
+  | { kind: 'page'; children: Operand[]; names: string[]; matchEnd: number; order?: { at: number; text: string }; trailing: string; deferred?: DeferredProjection }
 );
 
 type Copy = 'original' | 'match';
@@ -155,7 +155,7 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     }
     return { open, close };
   }
-  if (top.length === 1 && top[0]!.sliced && !top[0]!.children.length) {
+  if (top.length === 1 && top[0]!.sliceOffset !== undefined && !top[0]!.children.length) {
     const span = operand(top[0]!);
     if (span.open === openingTokenIndex && span.close === closingTokenIndex) return;
   }
@@ -181,9 +181,10 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     const first = tokens[start]!;
     const base = {
       head: source.slice(from, first.start), projection: star ? select.outputs.map(output => output.source).join(' ') + ' ' : '',
-      rest: star ? first.end : first.start, to, children: select.children.map(child => planOperand(child, replayed || entry.sliced)),
+      rest: star ? first.end : first.start, to,
     };
-    if (!entry.sliced) return { ...base, kind: 'direct' };
+    const planChildren = () => select.children.map(child => planOperand(child, replayed || entry.sliceOffset !== undefined));
+    if (entry.sliceOffset === undefined) return { ...base, kind: 'direct', children: planChildren() };
     const route = replayProjection(scope, select);
     const { names } = route;
     const trailing = values === undefined ? '' : source.slice(tokens[values]!.start, to);
@@ -191,8 +192,8 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
       sort: originSort(scope, select, to - trailing.length, allocate),
       once: { start: tokens[where.openingTokenIndex]!.end, end: tokens[where.closingTokenIndex]!.start },
     };
-    return { ...base, ...route, matchEnd: tokens[where.closingTokenIndex]!.end,
-      order: replayed && names.length && entry.sliceOffset !== undefined
+    return { ...base, ...route, children: planChildren(), matchEnd: tokens[where.closingTokenIndex]!.end,
+      order: replayed && names.length
         ? { at: entry.sliceOffset, text: replayOrder(entry, names) } : undefined, trailing };
   }
 
@@ -237,9 +238,9 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
 
   function renderSelect(plan: SelectPlan, copy: Copy): string {
     if (plan.kind === 'literal') return plan.source;
-    const { head, projection, rest, to, children } = plan;
+    const { head, projection, rest, to } = plan;
     if (plan.kind === 'direct') {
-      return `${head}${graph} ${projection}${render(rest, to, children, copy)}`;
+      return `${head}${graph} ${projection}${render(rest, to, plan.children, copy)}`;
     }
     reserve(1, 'solution pages');
     const { names, trailing } = plan;
@@ -252,7 +253,7 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
       const origin = allocate('__dkgOrigin');
       const { bindings, aggregates, modifiers } = plan.sort;
       const matches = render(rest, plan.once.start, [], copy)
-        + ' ' + access.origins(render(plan.once.start, plan.once.end, children, copy), origin) + ' }';
+        + ' ' + access.origins(render(plan.once.start, plan.once.end, [], copy), origin) + ' }';
       return `{ SELECT ${graph} ${outputs} WHERE {
         { SELECT ${outputs} ${aggregates} (GROUP_CONCAT(DISTINCT STR(${origin}); SEPARATOR=" ") AS ${origins}) WHERE {
           { ${head}${origin} ${bindings} ${projection}${matches} ${trailing} }
@@ -261,7 +262,7 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
         FILTER(CONTAINS(CONCAT(" ", ${origins}, " "), CONCAT(" ", STR(${graph}), " ")))
       } }`;
     }
-    const { deferred, matchEnd } = plan;
+    const { deferred, matchEnd, children } = plan;
     const hidden = deferred?.hidden ?? [];
     const key = hidden.join(' ') + (hidden.length ? ' ' : '');
     const body = plan.order
