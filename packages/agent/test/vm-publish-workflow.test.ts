@@ -19,6 +19,7 @@ import type { AssertionFinalizeResult } from '../src/assertion-finalize-types.js
 import { confirmedPublicationCatalogConfigV1 } from './support/confirmed-publication-harness.js';
 import { createPromotionAgentForTest } from './_helpers/promotion-agent.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
+import { answerWithShareOfQueuedPublish, stageShareOfQueuedPublish } from './_helpers/staged-knowledge-asset.js';
 
 const author = `0x${'11'.repeat(20)}`;
 const kaId = (BigInt(author) << 96n) | 7n;
@@ -135,6 +136,7 @@ describe('shared named KA VM publication', () => {
         ...buildAssertionSealQuads({ ...sealInput, assertionUri: assertion, metaGraph: meta }),
         { subject: lifecycle, predicate: VM_CURRENT_ASSERTION_PRED, object: `"${prior}"`, graph: meta },
       ]);
+      if (mode === 'queued') await stageShareOfQueuedPublish(store, queued, quads);
       const output = mode === 'queued'
         ? QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, queued, { contextGraphId, quads } as PublishOptions)
         : FinalizedVmPublishMethods.prototype.publishFromFinalizedAssertion.call(host, contextGraphId, name,
@@ -208,7 +210,7 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
     // Both routes enter PublishMethods.update. Observe staging and stop
     // just before the publisher would submit the verified version.
     const accepted = new Error('authorized before broadcast');
-    const submit = vi.fn().mockRejectedValue(accepted);
+    const submit = vi.fn<DKGPublisher['updateKnowledgeAssetFromStagedSharedWorkingMemoryV1']>().mockRejectedValue(accepted);
     const stage = vi.fn(async () => ({
       contextGraphId, shareOperationId: 'share', kaUal: ual, assertionVersion: '2',
       swmGraph: 'urn:swm', tripleCount: quads.length, publicQuadsDigest: 'test-digest',
@@ -256,6 +258,7 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
       ...(current ? [{ subject: assertionLifecycleUri(contextGraphId, address, name),
         predicate: VM_CURRENT_ASSERTION_PRED, object: `"${current}"`, graph: metaGraph }] : []),
     ]);
+    if (mode === 'queued') await stageShareOfQueuedPublish(store, request, quads);
     await privateStore.replaceKnowledgeAssetPrivateTriples(contextGraphId, scope, secret);
     privateWrite.mockClear();
     const publish = () => mode === 'direct'
@@ -278,6 +281,7 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
     expect(f.owner).toHaveBeenCalledExactlyOnceWith(kaId);
     expect(f.submit).toHaveBeenCalledExactlyOnceWith(kaId, expect.objectContaining({ kaUal: ual }));
     const { precomputedUpdateAttestation: attestation } = f.submit.mock.calls[0]![1];
+    if (!attestation) throw new Error('missing submitted update attestation');
     expect(attestation.authorAddress).toBe(f.address);
     expect(attestation.expectedNewMerkleRoot).toEqual(f.sealed.merkleRoot);
     const typed = buildUpdateAuthorAttestationTypedData({
@@ -355,6 +359,7 @@ describe.each(['direct', 'queued'] as const)('%s verifies both parts of the seal
           contextGraphId, createGraphKnowledgeAssetScope(ual, '2'), privatePart,
         );
       }
+      if (mode === 'queued') await stageShareOfQueuedPublish(store, request, quads);
       const output = mode === 'direct'
         ? FinalizedVmPublishMethods.prototype.publishFromFinalizedAssertion.call(host, contextGraphId, name)
         : QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, request, {
@@ -385,7 +390,7 @@ describe('sealed publication deployment binding', () => {
     const store = new OxigraphStore();
     const update = vi.fn(); const publishFromSharedMemory = vi.fn();
     const host = Object.setPrototypeOf({
-      store, localAgents: new Map(), config: confirmedPublicationCatalogConfigV1(false),
+      store, localAgents: new Map(), writeLocks: new Map(), config: confirmedPublicationCatalogConfigV1(false),
       resolveFinalizedAssertionPublishAuthor: async () => author,
       publisher: { publishFromSharedMemory, hasSwmShareComplete: async () => true }, update,
       chain: { getEvmChainId: async () => mismatch === 'chain' ? 100n : 31337n,
@@ -626,7 +631,7 @@ describe('the way on from a seal for another chain or deployment', () => {
 
 describe('queued publication rejects stale work before transaction execution', () => {
   function host(history: unknown, shared = true): DKGAgent {
-    return Object.setPrototypeOf({ config: confirmedPublicationCatalogConfigV1(false), chain: {},
+    return Object.setPrototypeOf({ config: confirmedPublicationCatalogConfigV1(false), chain: {}, writeLocks: new Map(),
       store: { query: async () => ({ type: 'bindings', bindings: [] }) },
       assertion: { history: vi.fn(async () => history) },
       publisher: { hasSwmShareComplete: vi.fn(async () => shared), publish: vi.fn() },
@@ -655,6 +660,7 @@ describe('queued publication rejects stale work before transaction execution', (
     { request: { ...queued, publicTripleCount: 2 }, content: quads, reason: 'triple-count mismatch' },
   ])('refuses malformed queued execution: $reason', async ({ request, content, reason }) => {
     const agent = host({});
+    answerWithShareOfQueuedPublish(agent, queued, quads);
     await expect(QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(agent,
       request as KnowledgeAssetVmPublishRequest, { contextGraphId, quads: content } as PublishOptions))
       .rejects.toThrow(reason);
