@@ -178,6 +178,8 @@ Before the first publish, a new draft under a freed name is version 1 again. A m
 
 When the same agent runs on two nodes, each node keeps the record it made first of an asset. It does not learn from a sync that the asset was shared again on the other node. It does learn that the version it shared was published, on the other node or by a curator, once it holds that published version.
 
+If you share the same version from both nodes, the later share replaces the earlier one on every node. Publish it from the node that shared last. The other node then holds that share too, but it did not make it, so it can't change or publish it: it answers `409 KA_PROMOTE_RECOVERY_REQUIRED` when you try to edit the asset. Once the version is published and has reached that node, create the asset again there under its name. Your next share from that node is then the next version.
+
 ## Command Reference
 
 | Command | Purpose |
