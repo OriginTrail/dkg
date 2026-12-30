@@ -260,6 +260,18 @@ describe('a read-graph build that fails says where', () => {
     expect(probes).toBe(1);
   });
 
+  it('rechecks the operation on every retry of a drop probe', async () => {
+    const { adapter, context, vm, wholeVm } = await open();
+    const retrying = { ...context, batching: { ...context.batching, batchAttempts: 3 } };
+    let probes = 0;
+    adapter.failQuery = sparql => {
+      if (sparql !== readGraphHoldsTripleAsk(wholeVm)) return undefined;
+      return ++probes === 1 ? queuedProbeTimeout() : expired('update');
+    };
+    expect(await failure(retrying, vm)).toMatchObject({ step: 'drop', earlierCount: 1 });
+    expect(probes).toBe(2);
+  });
+
   it('bounds drop probe retries and reports the earlier queue wait', async () => {
     const { adapter, context, vm, wholeVm } = await open();
     let probes = 0;
