@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Wallet } from 'ethers';
 import { createPublisherWalletChain } from '../src/publisher-wallet-resources.js';
 import { constructConfiguredChainAdapter } from '../../agent/src/configured-chain-adapter.js';
@@ -91,37 +91,32 @@ describe('publisher runtime chain config projection', () => {
     expect(governor.snapshot().backgroundMaxRequestsPerSecond).toBeCloseTo(2.8);
   });
 
-  it('serializes a publisher wallet against the agent from the same runtime only', async () => {
+  it('binds both wallet adapters to one registry within each runtime', () => {
     const chain = { rpcUrl: 'http://127.0.0.1:8545', hubAddress: '0x1111111111111111111111111111111111111111',
       chainId: 'evm:31337' };
     const config = createDaemonRpcRuntime(chain)!.chainConfig!;
     const other = createDaemonRpcRuntime(chain)!.chainConfig!;
     expect(other.signerWrites).not.toBe(config.signerWrites);
+    const shared = vi.spyOn(config.signerWrites!, 'forChain');
+    const separate = vi.spyOn(other.signerWrites!, 'forChain');
     const wallet = Wallet.createRandom();
     const { chain: agent } = constructConfiguredChainAdapter({ chainConfig: {
       ...config, operationalKeys: [wallet.privateKey],
     } });
     const publisher = createPublisherWalletChain(config, wallet.privateKey);
     const peer = createPublisherWalletChain(other, wallet.privateKey);
-    const run = (adapter: unknown, work: () => Promise<void>) =>
-      (adapter as { withSerializedSignerWrite(w: typeof wallet, f: typeof work, label: string): Promise<void> })
-        .withSerializedSignerWrite(wallet, work, 'runtime test');
-    const entered = Promise.withResolvers<void>();
-    const gate = Promise.withResolvers<void>();
-    const first = run(agent, () => { entered.resolve(); return gate.promise; });
-    let started = false;
-    let second: Promise<void> | undefined;
     try {
-      await entered.promise;
-      second = run(publisher, async () => { started = true; });
-      await run(peer, async () => {});
-      expect(started).toBe(false);
+      expect(shared).toHaveBeenCalledTimes(2);
+      expect(shared).toHaveBeenNthCalledWith(1, 31337n);
+      expect(shared).toHaveBeenNthCalledWith(2, 31337n);
+      expect(separate).toHaveBeenCalledExactlyOnceWith(31337n);
+      expect(shared.mock.results[0]!.value).toBe(shared.mock.results[1]!.value);
+      expect(shared.mock.results[0]!.value).not.toBe(separate.mock.results[0]!.value);
     } finally {
-      gate.resolve();
-      await Promise.all([first, second]);
+      shared.mockRestore();
+      separate.mockRestore();
       for (const adapter of [agent, publisher, peer]) if ('destroy' in adapter && typeof adapter.destroy === 'function') adapter.destroy();
     }
-    expect(started).toBe(true);
   });
 
   it('assembles adapter, route admission, and telemetry from one process runtime', async () => {

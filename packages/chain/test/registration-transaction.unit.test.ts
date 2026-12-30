@@ -11,6 +11,7 @@ import { classifyContextGraphRegistrationFailure } from '../src/context-graph-re
 import { isContextGraphNameHashOvertaken } from '../src/context-graph-name-hash-resolver.js';
 import { runBeforeBroadcast, type SentContextGraphRegistration, type SentContextGraphRegistrationCall } from '../src/context-graph-registration-transaction.js';
 import { fixture, historicalFixture, minimalConfig, NAME_HASH, OTHER_HASH } from './context-graph-name-hash-reverse-resolution.fixtures.js';
+import { SignerWriteRegistry } from '../src/signer-write-state.js';
 import { SentNonces } from '../src/sent-nonces.js';
 import { rpcRefusal } from './helpers/rpc-refusal.js';
 import { fakeClock, settled, simulatedWalletChain } from './helpers/simulated-wallet-chain.js';
@@ -72,7 +73,8 @@ describe('a registration that is sent again', () => {
   /** The create got an accepted answer and was then lost. `held`: the endpoint still counts it. `keeps`: how many versions can be stored. */
   async function lost({ held = false, baseFeePerGas = 100n, keeps = Infinity } = {}) {
     fakeClock();
-    const sim = simulatedWalletChain();
+    const signerWrites = new SignerWriteRegistry();
+    const sim = simulatedWalletChain({ signerWrites });
     const { adapter, chain } = sim;
     const provider = adapter.providers[0];
     const { broadcastTransaction, getTransactionCount, getBlock } = provider;
@@ -107,7 +109,7 @@ describe('a registration that is sent again', () => {
     expect(sim.sent()).toEqual(['12 approve']);
     state.swallow = false;
     return {
-      ...sim, state, swallowed, kept, keep, sentUnkept, mine: broadcastTransaction as (signedTx: string) => Promise<unknown>,
+      ...sim, signerWrites, state, swallowed, kept, keep, sentUnkept, mine: broadcastTransaction as (signedTx: string) => Promise<unknown>,
       again: (sent = kept.at(-1)!, hook = keep, requireCurrent: (call: SentContextGraphRegistrationCall | undefined) => Promise<void> = current) => (
         settled<bigint>(adapter.resendContextGraphRegistration(sent, hook, requireCurrent))),
     };
@@ -226,8 +228,11 @@ describe('a registration that is sent again', () => {
     expect(sent()).toEqual(['12 approve', '13 other']);
   });
 
-  it('does not push out a write of this node that has got the nonce', async () => {
-    const { again, write, sent, endpoints: [endpoint] } = await lost();
+  it.each(['original', 'publisher'] as const)('does not replace an intervening write from the %s adapter', async source => {
+    const node = await lost();
+    const { again, sent, endpoints: [endpoint] } = node;
+    const { write } = source === 'original' ? node
+      : simulatedWalletChain({ ledger: node.chain, signerWrites: node.signerWrites });
     // It waits for the first registration to be counted, and then takes the free nonce.
     expect((await settled(write())).error).toBeUndefined();
     const sends = endpoint!.asked.sends;
