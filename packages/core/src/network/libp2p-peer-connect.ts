@@ -3,7 +3,7 @@ import type { PeerId } from '@libp2p/interface';
 import { multiaddr, type Component, type Multiaddr } from '@multiformats/multiaddr';
 import { isPublicLikeAddress, isUnspecifiedAddress } from './address-policy.js';
 import type { Address, NodeIdentity, PeerConnectOpts, PeerRecoveryStageOpts } from './network.js';
-import { DEFAULT_CANDIDATE_TIMEOUT_MS, DialHistory, PeerConnectionUnresolvedError } from './network.js';
+import { DEFAULT_CANDIDATE_TIMEOUT_MS, MAX_REFRESH_DIAL_MS, DialHistory, PeerConnectionUnresolvedError } from './network.js';
 import { canonicalPeerIdString, type CanonicalPeerId } from './peer-id.js';
 import type { ConfiguredRelayTarget } from './relay-target.js';
 import { startRequestAbortLifecycle } from '../request-abort-lifecycle.js';
@@ -54,10 +54,11 @@ function trimTrailingSlashes(value: string): string {
   return end === value.length ? value : value.slice(0, end);
 }
 
-export interface Libp2pPeerConnectOpts extends PeerConnectOpts {
+const MIN_REFRESH_CANDIDATE_MS = 2_000;
+export type Libp2pPeerConnectOpts = PeerConnectOpts & {
   /** Canonical relay targets owned by the libp2p transport. */
   configuredRelayTargets?: readonly ConfiguredRelayTarget[];
-}
+};
 
 function targetPeerId(components: readonly Component[], start = 0): string | undefined {
   return components
@@ -368,7 +369,7 @@ export async function connectLibp2pPeer(
   }
 
   const fallbackPolicy = options.fallback ?? (options.skipIdentityFallback ? 'relays' : 'all');
-  const { candidates, relayFallbackFrom } = planLibp2pPeerConnectionCandidates(
+  const { candidates: planned, relayFallbackFrom } = planLibp2pPeerConnectionCandidates(
     canonicalPeerId,
     resolvedAddresses,
     fallbackPolicy === 'none' ? [] : options.configuredRelayTargets,
@@ -376,21 +377,22 @@ export async function connectLibp2pPeer(
     new Set(host.getConnections().map((connection) => connection.remotePeer.toString())),
   );
 
-  const candidateTimeoutMs = options.candidateTimeoutMs ?? DEFAULT_CANDIDATE_TIMEOUT_MS;
-  const context = options.dialContext;
-  // A single walk owns all configured circuits, including the ones it
-  // cannot reach before its deadline. Never reclassify them as fresh.
-  if (context && options.phase !== 'refresh') {
-    // Include canonicalized candidates as well as the raw resolver inputs.
-    for (const candidate of candidates) context.excludeFromRefresh(candidate.address);
+  // Only usable, distinct fresh routes participate in the time split.
+  // A short-lived hint is not a full attempt at the resolver's budget.
+  const candidates = options.phase === 'refresh'
+    ? planned.filter(candidate => options.dialContext.canRefresh(candidate.address)) : planned;
+  const cap = options.candidateTimeoutMs ?? DEFAULT_CANDIDATE_TIMEOUT_MS;
+  const candidateTimeoutMs = options.phase === 'refresh' && candidates.length
+    ? Math.min(cap, Math.max(MIN_REFRESH_CANDIDATE_MS, Math.floor(MAX_REFRESH_DIAL_MS / candidates.length)))
+    : cap;
+  // Reserve all configured circuits, even those skipped by the relay budget.
+  if (options.phase !== 'refresh' && options.dialContext) {
+    for (const candidate of planned) options.dialContext.excludeFromRefresh(candidate.address);
   }
   let relayFallbackBudgetMs = RELAY_FALLBACK_BUDGET_IN_CANDIDATE_TIMEOUTS * candidateTimeoutMs;
   let lastCandidateError: unknown;
   for (const [index, candidate] of candidates.entries()) {
     throwIfAborted(options.signal);
-    // A fresh peer lookup must not restart the configured-relay walk.
-    // A short hint timeout is not a full attempt at the resolver's budget.
-    if (options.phase === 'refresh' && context && !context.canRefresh(candidate.address)) continue;
     const relayFallback = index >= relayFallbackFrom;
     if (relayFallback && relayFallbackBudgetMs <= 0) break;
     const startedAt = Date.now();
@@ -400,7 +402,7 @@ export async function connectLibp2pPeer(
         signal: options.signal,
         timeoutMs: relayFallback
           ? Math.min(candidateTimeoutMs, relayFallbackBudgetMs)
-          : options.candidateTimeoutMs,
+          : candidateTimeoutMs,
         log: options.log,
       });
       return;

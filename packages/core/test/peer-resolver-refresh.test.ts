@@ -260,6 +260,27 @@ describe('stale address recovery', () => {
       expect(calls).toEqual([old, peer, ...routes.slice(0, count + 1)]);
     });
 
+    it('does not charge filtered private listeners against a reachable public route', async () => {
+      const privateRoutes = [1, 2, 3, 4].map(n => `/ip4/192.168.0.${n}/tcp/9090`);
+      const routes = [...privateRoutes, moved];
+      const { resolver, calls } = silentRoutes(routes, [moved], [old], 2_200);
+      expect(await ended(() => resolver.connect(peer))).toMatchObject({ value: { status: 'connected' }, ms: 2_200 });
+      expect(calls).toEqual([old, peer, moved]);
+    });
+
+    it('keeps the recovery deadline across the first refusal and a stalled fresh dial', async () => {
+      const { resolver, net } = fixture();
+      net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [moved] : [old];
+      net.tryConnectRecoveryStage = async () => false;
+      const dial = vi.spyOn(net, 'connectPeer')
+        .mockImplementationOnce(() => new Promise<void>((_, reject) => setTimeout(() => reject(refused), 1_200)))
+        .mockImplementation(() => new Promise<void>(() => {}));
+      const result = await ended(() => resolver.connect(peer, { recovery: { resolverTimeoutMs: 3_000 } }));
+      expect(result).toMatchObject({ error: expect.anything(), ms: 3_000 });
+      expect(dial).toHaveBeenCalledTimes(2);
+      expect(dial.mock.calls[1]![2]?.signal?.aborted).toBe(true);
+    });
+
     it('ends after ten seconds with the first error, however many there are', async () => {
       const { resolver, calls } = silentRoutes(silent);
       expect(await ended(() => resolver.connect(peer))).toEqual({ error: refused, ms: 10_000 });

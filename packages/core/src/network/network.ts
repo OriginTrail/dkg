@@ -82,12 +82,11 @@ export class DialHistory implements PeerDialHistory {
 /** The time one address gets when the caller names none. */
 export const DEFAULT_CANDIDATE_TIMEOUT_MS = 5_000;
 
-export interface PeerConnectOpts {
-  /** One mutable context per logical connection. Forward it unchanged so
-   * the transport can carry its own dial policy across a fresh lookup. */
-  dialContext?: PeerDialHistory;
-  /** Only a refresh filters out the routes reserved during the initial walk. */
-  phase?: 'initial' | 'refresh';
+export const MAX_REFRESH_DIAL_MS = 10_000;
+export type PeerConnectOpts = (
+  | { phase?: 'initial'; dialContext?: PeerDialHistory }
+  | { phase: 'refresh'; dialContext: PeerDialHistory }
+) & {
   /** Select permitted transport fallbacks independently of history filtering. */
   fallback?: 'none' | 'relays' | 'all';
   /** One caller-owned deadline shared by resolution and every dial attempt. */
@@ -100,7 +99,7 @@ export interface PeerConnectOpts {
   skipIdentityFallback?: boolean;
   /** Explicitly try resolved, terminal target-bound private direct routes. */
   allowResolvedPrivateDirect?: boolean;
-}
+};
 
 interface PeerRecoveryStageBase {
   dialContext?: PeerDialHistory;
