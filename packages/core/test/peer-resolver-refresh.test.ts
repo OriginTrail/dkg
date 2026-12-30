@@ -164,6 +164,33 @@ describe('stale address recovery', () => {
     }
   }, 2_000);
 
+  it.each([
+    [undefined, 1_500], [15_000, 1_500], [400, 400],
+  ])('a refused connection ends soon when a node in the routing table does not answer (step limit %s ms: %s ms)', async (perStepTimeoutMs, limitMs) => {
+    const { net, resolver } = fixture();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException('Timed out', 'TimeoutError')), ms);
+      return controller.signal;
+    });
+    net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? new Promise<string[]>(() => {}) : [old];
+    const refused = new Error('connection refused');
+    vi.spyOn(net, 'connectPeer').mockRejectedValue(refused);
+    vi.useFakeTimers();
+    try {
+      const settled = vi.fn();
+      const failure = expect(resolver.connect(peer, { perStepTimeoutMs }).finally(settled)).rejects.toBe(refused);
+      await vi.advanceTimersByTimeAsync(limitMs - 1);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toHaveBeenCalledOnce();
+      await failure;
+    } finally {
+      timeout.mockRestore();
+      vi.useRealTimers();
+    }
+  }, 2_000);
+
   it('filters the implicit configured relay and carries dial history into the fresh attempt', async () => {
     const { net, resolver } = fixture();
     const circuit = '/ip4/178.104.54.179/tcp/9091/p2p-circuit/p2p/' + peer;

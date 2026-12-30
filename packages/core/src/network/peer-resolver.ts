@@ -226,6 +226,9 @@ function supportsPeerConnection(network: Network): network is PeerConnectionNetw
   return typeof (network as { connectPeer?: unknown }).connectPeer === 'function';
 }
 
+/** Below 2 s, so that a caller with 10 s for several peers keeps the 8 s it needs to try the next one (`OWNER_SEARCH_CONNECT_MIN_MS`). */
+const MAX_REFRESH_LOOKUP_MS = 1_500;
+
 export class PeerResolver {
   private readonly network: Network;
   // Failed peers are often retried by several consumers at once. Spend at
@@ -566,8 +569,9 @@ export class PeerResolver {
     try {
       // Unlike ordinary resolution, a speculative retry always has a
       // deadline, even if the transport ignores the cancellation signal.
-      const timeoutMs = opts.perStepTimeoutMs && opts.perStepTimeoutMs > 0
+      const perStepMs = opts.perStepTimeoutMs && opts.perStepTimeoutMs > 0
         ? opts.perStepTimeoutMs : this.defaultPerStepTimeoutMs;
+      const timeoutMs = Math.min(perStepMs, MAX_REFRESH_LOOKUP_MS);
       const find = network.findPeer.bind(network);
       return await resolveWithinAbort(async step => {
         const routes = await find(peerId, { signal: step, timeoutMs, useCache: false });
