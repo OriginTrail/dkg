@@ -762,6 +762,8 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       } catch (error) {
         if (!instead || !historyUnavailable(error)) throw error;
         await assertScanCurrent();
+        await assertHistoricalRegistryCurrent();
+        await assertScanCurrent();
         return instead.readSlots();
       }
       activeRpcRequestAbortSignal()?.throwIfAborted();

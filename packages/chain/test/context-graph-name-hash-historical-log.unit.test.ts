@@ -11,6 +11,7 @@ import {
   deferred,
   fixture,
   historicalFixture,
+  unnamedCreations,
   NAME_HASH,
   OTHER_HASH,
 } from './context-graph-name-hash-reverse-resolution.fixtures.js';
@@ -394,6 +395,50 @@ describe('a registry above the fast cap without Multicall3', () => {
     cause: new EvmLogRangeUnavailableError('historical logs unavailable', { kind: 'depth' }),
   });
 
+  function withProviders(first: 'depth' | 'span', second: 'depth' | 'span' | 'success') {
+    const scenario = longRegistry(100n, 2);
+    const { adapter, resolveContractDeployBlock } = scenario;
+    // Keep the adapter's actual failover, range splitting and error wrapping.
+    delete adapter.queryEventLogsPage;
+    const calls: number[] = [];
+    const endpoints = [first, second].map((answer, index) => ({
+      ...scenario.provider,
+      queryFilter: async (_filter: unknown, from: number) => {
+        calls.push(index);
+        if (answer === 'success') return from === 100 ? unnamedCreations(100n, []) : [];
+        throw new Error(answer === 'span' ? 'block range too large' : 'historical logs are not available on this node');
+      },
+    }));
+    adapter.validatedRpcEndpoint = (provider: unknown) => ({ providerForRequest: async () => provider });
+    adapter.contracts.contextGraphStorage.connect = (provider: unknown) => provider;
+    resolveContractDeployBlock.mockResolvedValue({
+      fromBlock: 100, head: 103, scanProviders: endpoints.map(provider => ({ provider, backendHead: 103 })),
+    });
+    return { ...scenario, calls };
+  }
+
+  it.each([['span', 'depth'], ['depth', 'span']] as const)('does not read slots after mixed %s and %s errors', async (first, second) => {
+    const { adapter, calls, slotReads } = withProviders(first, second);
+    await expect(lookUp(adapter, [100n])).rejects.toThrow(/no configured RPC could serve/);
+    expect(new Set(calls)).toEqual(new Set([0, 1]));
+    expect(slotReads).toEqual([]);
+  });
+
+  it('uses slots only after both endpoints refuse history', async () => {
+    const { adapter, calls, slotReads } = withProviders('depth', 'depth');
+    await expect(lookUp(adapter, [100n])).resolves.toEqual(new Map([[name(100n), 100n]]));
+    expect(calls).toEqual([0, 1]);
+    expect(new Set(slotReads).size).toBe(100);
+  });
+
+  it('uses a successful backup instead of reading slots', async () => {
+    const { adapter, calls, slotReads } = withProviders('depth', 'success');
+    await expect(lookUp(adapter, [101n])).resolves.toEqual(new Map([[name(101n), null]]));
+    expect(calls).toContain(0);
+    expect(calls).toContain(1);
+    expect(slotReads).toEqual([]);
+  });
+
   it('uses current slots if the shorter log scan runs out of history', async () => {
     const { adapter, queryEventLogsPage, slotReads } = longRegistry(100n, 2);
     queryEventLogsPage.mockRejectedValueOnce(refused);
@@ -425,7 +470,7 @@ describe('a registry above the fast cap without Multicall3', () => {
       register();
       throw refused;
     });
-    await expect(lookUp(adapter, [101n])).rejects.toThrow('registry advanced from 100 to 101');
+    await expect(lookUp(adapter, [101n])).rejects.toThrow('registry high-water changed from 100 to 101');
     expect(slotReads).toEqual([]);
   });
 

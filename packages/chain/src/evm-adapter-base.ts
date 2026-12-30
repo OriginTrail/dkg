@@ -53,7 +53,7 @@ import { floorPublishTokenAmount, withSpan, getMetrics } from '@origintrail-offi
 import { loadAbi } from './evm-adapter-abi.js';
 import { errorCode, errorMessage, errorStatus, enrichEvmError, isCausedByRemoteSigner, isHubStaleError, isInsufficientFundsError, InsufficientPublisherFundsError, PcaFundingUnknownError, formatNoFundedPublisherWalletMessage, type PublisherWalletBalance } from './evm-adapter-errors.js';
 import { collectEvmErrorText } from './evm-error-text.js';
-import { readAdaptiveEvmLogRange } from './evm-log-range.js';
+import { historyUnavailable, readAdaptiveEvmLogRange } from './evm-log-range.js';
 import {
   classifyRpcRetryDisposition,
   isRpcEndpointFailoverEligible,
@@ -3605,6 +3605,7 @@ export class EVMChainAdapterBase {
         // block or two on a fast chain. Once the eligible ones refuse, they may have it.
         const behind = scanProviders.filter(({ backendHead }) => backendHead < hi);
         let pageError: unknown;
+        let eligibleFailure = false;
         for (const { provider: candidate, backendHead } of [...ordered, ...behind]) {
           let hasPage = backendHead >= hi;
           try {
@@ -3657,7 +3658,13 @@ export class EVMChainAdapterBase {
             if (classifyRpcRetryDisposition(err) === 'retry-later') throw err;
             // Fail over to the next backend. One that isn't known to have the page
             // never hides why one that has it refused.
-            if (hasPage || pageError === undefined) pageError = err;
+            if (hasPage) {
+              // A history-only fallback needs every eligible RPC to have
+              // refused history. A later depth limit cannot hide a page
+              // span failure or a transport error on an earlier endpoint.
+              if (!eligibleFailure || historyUnavailable(pageError) || !historyUnavailable(err)) pageError = err;
+              eligibleFailure = true;
+            } else if (pageError === undefined) pageError = err;
           }
         }
         // Every eligible backend failed for this page → one error/timeout outcome.
