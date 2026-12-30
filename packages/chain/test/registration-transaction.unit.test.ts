@@ -329,7 +329,7 @@ describe('a registration that is sent again', () => {
     // The approval is gone, too, and the node was started again since.
     Object.assign(chain.states.at(-1)!, { next: 12 });
     chain.sent.length = 0;
-    adapter.sentNonces = new SentNonces();
+    Object.defineProperty(adapter, 'sentNonces', { value: new SentNonces() });
     const provider = adapter.providers[0];
     const { broadcastTransaction } = provider;
     const queued: number[] = [];

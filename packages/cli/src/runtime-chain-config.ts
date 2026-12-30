@@ -1,7 +1,7 @@
 import {
   type EVMAdapterConfig,
   type RpcRequestGovernor,
-  SignerWriteRegistry,
+  type SignerWriteRegistry,
 } from '@origintrail-official/dkg-chain';
 import type { ChainAuthorityReadBudgetsConfig } from '@origintrail-official/dkg-agent';
 import {
@@ -34,8 +34,9 @@ export type RuntimeEvmChainConfigProjection = Omit<
 export function bindRuntimeRpcRequestGovernor(
   projected: RuntimeEvmChainConfigProjection,
   rpcRequestGovernor: RpcRequestGovernor,
+  signerWrites: SignerWriteRegistry,
 ): RuntimeEvmChainConfig {
-  return { ...projected, rpcRequestAdmission: rpcRequestGovernor, signerWrites: new SignerWriteRegistry() };
+  return { ...projected, rpcRequestAdmission: rpcRequestGovernor, signerWrites };
 }
 
 /** Neutral projection shared by the agent and every publisher adapter. */

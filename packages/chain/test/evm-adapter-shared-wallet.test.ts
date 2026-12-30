@@ -104,6 +104,25 @@ describe('separate adapters writing from the same account', () => {
     }
   });
 
+  it('retries failed chain discovery and joins a simultaneous first selection and write', async () => {
+    const wallet = new ethers.Wallet(HARDHAT_KEYS.DEPLOYER);
+    const adapter = new TestAdapter({
+      ...makeAdapterConfig('http://127.0.0.1:59998', wallet.address, wallet.privateKey),
+      chainId: undefined, signerWrites: new SignerWriteRegistry(),
+    });
+    const discover = vi.spyOn(adapter, 'getEvmChainId')
+      .mockRejectedValueOnce(new Error('offline')).mockResolvedValue(31337n);
+    const work = vi.fn(async () => {});
+    try {
+      await expect(adapter.run(wallet, work)).rejects.toThrow('offline');
+      expect(work).not.toHaveBeenCalled();
+      const [selected] = await Promise.all([adapter.select([wallet]), adapter.run(wallet, work)]);
+      expect(selected).toBe(wallet);
+      expect(work).toHaveBeenCalledOnce();
+      expect(discover).toHaveBeenCalledTimes(2);
+    } finally { adapter.destroy(); }
+  });
+
   it('binds dynamic and omitted network IDs on first write, independently of the configured label', async () => {
     const wallet = new ethers.Wallet(HARDHAT_KEYS.DEPLOYER);
     const config = { ...makeAdapterConfig('http://127.0.0.1:59998', wallet.address, wallet.privateKey),

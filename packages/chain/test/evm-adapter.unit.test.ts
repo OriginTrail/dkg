@@ -5959,13 +5959,13 @@ describe('createKnowledgeAssets — funding-aware wallet selection', () => {
         (a as any).rpcUrls.length,
       );
       const Ctor = (a as any).signerTxSerializer.constructor;
-      (a as any).signerTxSerializer = new Ctor({
+      vi.spyOn(a as any, 'signerTxSerializer', 'get').mockReturnValue(new Ctor({
         observeAfterMs: 30_000,
         observeIntervalMs: 60_000,
         stallAfterMs,
         now: () => clock,
         onObserve: () => {},
-      });
+      }));
 
       let releaseA!: () => void; let releaseB!: () => void;
       const gA = new Promise<void>((r) => { releaseA = r; });

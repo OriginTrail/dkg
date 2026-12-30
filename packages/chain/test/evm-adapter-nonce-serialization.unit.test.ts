@@ -131,11 +131,11 @@ describe('dispatchSerializedV10Write — per-wallet nonce serialization (#953)',
     try {
       const a = new EVMChainAdapter(minimalConfig());
       const signer = new ethers.Wallet(DEPLOYER_PK);
-      (a as any).signerTxSerializer = new SignerTxSerializer({
+      vi.spyOn(a as any, 'signerTxSerializer', 'get').mockReturnValue(new SignerTxSerializer({
         observeAfterMs: 1_000,
         observeIntervalMs: 1_000,
         stallAfterMs: 2_000,
-      });
+      }));
       (a as any).broadcastSignedTransactionWithRetries = recorder(async () => undefined);
       (a as any).waitForReceiptWithFailover = recorder(
         async (txHash: string) => fakeReceipt(txHash),

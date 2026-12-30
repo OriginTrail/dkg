@@ -10,6 +10,7 @@ import {
   numericChainIdOf,
   resolveRpcUrls,
   RpcRequestGovernor as ProcessRpcRequestGovernor,
+  SignerWriteRegistry,
   withRpcRequestContext,
   withRpcRequestTimeout,
 } from '@origintrail-official/dkg-chain';
@@ -183,7 +184,7 @@ export function createDaemonRpcRuntime(
     governor,
     ...(projected === undefined
       ? {}
-      : { chainConfig: bindRuntimeRpcRequestGovernor(projected, governor) }),
+      : { chainConfig: bindRuntimeRpcRequestGovernor(projected, governor, new SignerWriteRegistry()) }),
     routeTransport: Object.freeze({ withProvider, probeEndpoint, snapshotGovernor: () => governor.snapshot() }),
     drainRouteRpcUsage: () => usage.drainRpcUsage(),
   });

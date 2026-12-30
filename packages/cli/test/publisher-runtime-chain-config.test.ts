@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { RpcRequestGovernor } from '@origintrail-official/dkg-chain';
+import { Wallet } from 'ethers';
+import { createPublisherWalletChain } from '../src/publisher-wallet-resources.js';
+import { constructConfiguredChainAdapter } from '../../agent/src/configured-chain-adapter.js';
+import { RpcRequestGovernor, SignerWriteRegistry } from '@origintrail-official/dkg-chain';
 import {
   bindRuntimeRpcRequestGovernor,
   projectRuntimeEvmChainConfig,
@@ -74,8 +77,9 @@ describe('publisher runtime chain config projection', () => {
       maxQueueSize: 13,
       startupJitterMs: 0,
     });
-    const agentConfig = bindRuntimeRpcRequestGovernor(projected!, governor);
-    const publisherConfig = bindRuntimeRpcRequestGovernor(projected!, governor);
+    const signerWrites = new SignerWriteRegistry();
+    const agentConfig = bindRuntimeRpcRequestGovernor(projected!, governor, signerWrites);
+    const publisherConfig = bindRuntimeRpcRequestGovernor(projected!, governor, signerWrites);
 
     expect(agentConfig.rpcRequestAdmission).toBe(governor);
     expect(publisherConfig.rpcRequestAdmission).toBe(governor);
@@ -85,6 +89,39 @@ describe('publisher runtime chain config projection', () => {
       startupDelayRemainingMs: 0,
     });
     expect(governor.snapshot().backgroundMaxRequestsPerSecond).toBeCloseTo(2.8);
+  });
+
+  it('serializes a publisher wallet against the agent from the same runtime only', async () => {
+    const chain = { rpcUrl: 'http://127.0.0.1:8545', hubAddress: '0x1111111111111111111111111111111111111111',
+      chainId: 'evm:31337' };
+    const config = createDaemonRpcRuntime(chain)!.chainConfig!;
+    const other = createDaemonRpcRuntime(chain)!.chainConfig!;
+    expect(other.signerWrites).not.toBe(config.signerWrites);
+    const wallet = Wallet.createRandom();
+    const { chain: agent } = constructConfiguredChainAdapter({ chainConfig: {
+      ...config, operationalKeys: [wallet.privateKey],
+    } });
+    const publisher = createPublisherWalletChain(config, wallet.privateKey);
+    const peer = createPublisherWalletChain(other, wallet.privateKey);
+    const run = (adapter: unknown, work: () => Promise<void>) =>
+      (adapter as { withSerializedSignerWrite(w: typeof wallet, f: typeof work, label: string): Promise<void> })
+        .withSerializedSignerWrite(wallet, work, 'runtime test');
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const first = run(agent, () => { entered.resolve(); return gate.promise; });
+    let started = false;
+    let second: Promise<void> | undefined;
+    try {
+      await entered.promise;
+      second = run(publisher, async () => { started = true; });
+      await run(peer, async () => {});
+      expect(started).toBe(false);
+    } finally {
+      gate.resolve();
+      await Promise.all([first, second]);
+      for (const adapter of [agent, publisher, peer]) if ('destroy' in adapter && typeof adapter.destroy === 'function') adapter.destroy();
+    }
+    expect(started).toBe(true);
   });
 
   it('assembles adapter, route admission, and telemetry from one process runtime', async () => {
