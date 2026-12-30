@@ -92,7 +92,6 @@ import { emitPublicProjection, buildPublicProjection } from './context-graph-pub
 import { chooseFanOutTier, executeSubstrateFanOut, classifySendResult, type FanOutPeerRecord, type FanOutPlan } from './swm/substrate-fanout.js';
 import { type SwmAckQuorum } from './swm/ack-quorum.js';
 import {
-  classifySwmFanoutPeerOutcome,
   type SelectSwmFanoutPeersResult,
 } from './swm/swm-fanout-peer-selection.js';
 import { sharedMemoryFollowersOf, type WorkspaceShareScope } from './swm/shared-memory-followers.js';
@@ -1153,24 +1152,8 @@ export class PublishMethods extends DKGAgentBase {
                   if (trackedQuorum && shareOperationId) trackedQuorum.dropPeer(shareOperationId, record.peerId);
                   shareHolderRefusalsOf(this).noteRefused(contextGraphId, subGraphName, record.peerId);
                 }
-                // #1227 regression fix: only feed TERMINAL initial-fanout
-                // outcomes (delivered→good, failed/rejected→failed/
-                // unsupported) into the active-fanout churn selector. A
-                // transient `queued`/`retryable`/`inFlight` outcome
-                // classifies as `nonTerminal` and would be cached with the
-                // negative TTL (2m) — which is longer than the watchdog
-                // interval (30s), so it suppressed the SAME share's first
-                // watchdog top-up of that very peer (the watchdog exists
-                // precisely to retry those queued/transient peers). Cross-
-                // share churn limiting still works: a genuinely failed/
-                // unsupported peer is remembered, and the top-up path
-                // (swmSubstrateTopUp) keeps feeding its own outcomes.
-                if (
-                  plan.enumerationSource === 'topic-subscribers'
-                  && !followerPeers.has(record.peerId)
-                  && classifySwmFanoutPeerOutcome(record) !== 'nonTerminal'
-                ) {
-                  this.recordSwmFanoutPeerRecord(contextGraphId, record, carriedByCatalog);
+                if (plan.enumerationSource === 'topic-subscribers' && !followerPeers.has(record.peerId)) {
+                  this.recordSwmFanoutPeerRecord(contextGraphId, record, { stage: 'initial', carriedByCatalog });
                 }
                 if (
                   record.outcome === 'queued'

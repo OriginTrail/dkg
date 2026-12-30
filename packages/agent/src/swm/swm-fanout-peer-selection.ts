@@ -16,6 +16,11 @@ interface SwmFanoutPeerEntry {
   updatedAt: number;
 }
 
+export interface SwmDeliveryAttempt {
+  stage: 'initial' | 'watchdog';
+  carriedByCatalog?: boolean;
+}
+
 export interface SwmFanoutPeerSelectorOptions {
   goodTtlMs?: number;
   negativeTtlMs?: number;
@@ -60,11 +65,15 @@ export class SwmFanoutPeerSelector {
 
   // A catalog receiver refuses direct root delivery by design. Cool down
   // that lane without sidelining the subscriber for other subgraphs.
-  recordDelivery(contextGraphId: string, record: Pick<FanOutPeerRecord, 'outcome' | 'peerId' | 'error'>, carriedByCatalog: boolean, now = Date.now()): void {
-    if (carriedByCatalog && record.outcome === 'rejected') {
+  recordDelivery(contextGraphId: string, record: Pick<FanOutPeerRecord, 'outcome' | 'peerId' | 'error'>, attempt: SwmDeliveryAttempt, now = Date.now()): void {
+    const outcome = classifySwmFanoutPeerOutcome(record);
+    // #1227 A queued initial delivery must remain eligible for the first
+    // watchdog retry. Only subsequent attempts incur the negative TTL.
+    if (attempt.stage === 'initial' && outcome === 'nonTerminal') return;
+    if (attempt.carriedByCatalog && record.outcome === 'rejected') {
       this.remember(catalogKey(contextGraphId, record.peerId), 'failed', now);
     } else {
-      this.record(contextGraphId, record.peerId, classifySwmFanoutPeerOutcome(record), now);
+      this.record(contextGraphId, record.peerId, outcome, now);
     }
   }
 
