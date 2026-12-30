@@ -132,7 +132,7 @@ function planLibp2pPeerConnectionCandidates(
   peerId: NodeIdentity,
   resolvedAddresses: readonly Address[],
   configuredRelayTargets: readonly ConfiguredRelayTarget[] = [],
-  allowResolvedPrivateDirect = false,
+  allowResolvedPrivateDirect: boolean | 'bound' = false,
   connectedPeerIds: ReadonlySet<string> = new Set(),
 ): { candidates: Libp2pConnectCandidate[]; relayFallbackFrom: number } {
   const canonicalPeerId = peerIdFromString(peerId).toString();
@@ -148,7 +148,9 @@ function planLibp2pPeerConnectionCandidates(
         && candidate.targetPeerId !== canonicalPeerId
       ) return undefined;
       if (candidate.kind === 'direct' && !isPublicLikeAddress(candidate.address)) {
-        if (!allowResolvedPrivateDirect) return undefined;
+        // On an ordinary refresh accept only a listener already bound
+        // to this exact target. Recovery may also bind targetless hints.
+        if (!allowResolvedPrivateDirect || (allowResolvedPrivateDirect === 'bound' && !candidate.targetPeerId)) return undefined;
         // Resolver results are keyed to the requested peer when written to the
         // peer store, but libp2p routing commonly returns targetless private
         // listeners. Bind those listeners before dialing so identity remains
@@ -373,7 +375,7 @@ export async function connectLibp2pPeer(
     canonicalPeerId,
     resolvedAddresses,
     fallbackPolicy === 'none' ? [] : options.configuredRelayTargets,
-    options.allowResolvedPrivateDirect,
+    options.allowResolvedPrivateDirect ?? (options.phase === 'refresh' ? 'bound' : false),
     new Set(host.getConnections().map((connection) => connection.remotePeer.toString())),
   );
 

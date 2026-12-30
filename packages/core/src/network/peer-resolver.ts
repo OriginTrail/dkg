@@ -568,10 +568,15 @@ export class PeerResolver {
         ? opts.perStepTimeoutMs : this.defaultPerStepTimeoutMs;
       const timeoutMs = Math.min(perStepMs, MAX_REFRESH_LOOKUP_MS);
       const find = network.findPeer.bind(network);
-      return await resolveWithinAbort(async step => {
-        const routes = await find(peerId, { signal: step, timeoutMs, useCache: false });
-        return this.primeRoutes(peerId, history.fresh(routes ?? []), 'fresh DHT', step);
-      }, lookupSignal(signal, timeoutMs)) ?? [];
+      const lookup = startRequestAbortLifecycle(timeoutMs, [signal]);
+      try {
+        return await resolveWithinAbort(async step => {
+          const routes = await find(peerId, { signal: step, timeoutMs, useCache: false });
+          return this.primeRoutes(peerId, history.fresh(routes ?? []), 'fresh DHT', step);
+        }, lookup.signal) ?? [];
+      } finally {
+        lookup.release();
+      }
     } catch (error) {
       this.logger.debug?.(`Fresh peer lookup for ${peerId} failed: ${errMsg(error)}`);
       return [];
@@ -602,8 +607,8 @@ export class PeerResolver {
       const fresh = await this.freshRoutes(peerId, dialContext, opts, signal);
       signal?.throwIfAborted();
       if (fresh.length) {
-        const limit = AbortSignal.timeout(MAX_REFRESH_DIAL_MS);
-        const deadline = signal ? AbortSignal.any([limit, signal]) : limit;
+        const attempt = startRequestAbortLifecycle(MAX_REFRESH_DIAL_MS, [signal]);
+        const deadline = attempt.signal;
         try {
           const result = await resolveWithinAbort(() => dial(fresh, {
             ...options, phase: 'refresh', fallback: 'none', signal: deadline,
@@ -612,13 +617,15 @@ export class PeerResolver {
           return result;
         } catch (retry) {
           // Our own limit is not the caller's: say why the peer could not be reached.
-          if (limit.aborted && !signal?.aborted) {
+          if (attempt.deadline.aborted && !signal?.aborted) {
             throw error instanceof PeerConnectionUnresolvedError
               ? new Error(`None of the addresses found for ${peerId} answered in time`, { cause: retry }) : error;
           }
           // Filtered or already-tried routes do not replace the original
           // transport error, including an honest empty-resolution outcome.
           if (signal?.aborted || !(retry instanceof PeerConnectionUnresolvedError)) throw retry;
+        } finally {
+          attempt.release();
         }
       }
       if (addresses.length === 0 && error instanceof PeerConnectionUnresolvedError) {

@@ -260,6 +260,13 @@ describe('stale address recovery', () => {
       expect(calls).toEqual([old, peer, ...routes.slice(0, count + 1)]);
     });
 
+    it('uses a new target-bound LAN route without a second identity attempt', async () => {
+      const lan = `/ip4/192.168.0.42/tcp/9090/p2p/${peer}`;
+      const { resolver, calls } = silentRoutes([lan], [lan]);
+      expect(await ended(() => resolver.connect(peer))).toMatchObject({ value: { status: 'connected' } });
+      expect(calls).toEqual([old, peer, lan]);
+    });
+
     it('does not charge filtered private listeners against a reachable public route', async () => {
       const privateRoutes = [1, 2, 3, 4].map(n => `/ip4/192.168.0.${n}/tcp/9090`);
       const routes = [...privateRoutes, moved];
