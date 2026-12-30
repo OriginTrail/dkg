@@ -454,9 +454,8 @@ export class Rfc64CatalogHeadDeliveryV1 {
         };
         try {
           if (head !== undefined) {
-            await this.#runFanout(() => withCatalogExchange(
-              () => this.#deliverHead(head, counts, releaseTurn, report),
-            ));
+            // Outside of any exchange: a later list holds up the shares of its graph again, see `#runTask` of the receiver.
+            await this.#runFanout(() => this.#deliverHead(head, counts, releaseTurn, report));
           }
         } catch (cause) {
           // A host that fails to run the fan-out drops this head only; the owner carries on.
