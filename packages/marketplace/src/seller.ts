@@ -569,10 +569,10 @@ export class Seller {
     } catch (err) {
       // The backend's detail (a missing key's variable, an address, its own words) stays in the log.
       this.deps.log?.(`[marketplace] the backend of ${service.model} failed: ${err instanceof UpstreamError ? err.message : String(err)}`);
-      const status = err instanceof UpstreamError ? err.status : undefined;
+      const { status, tooLong } = err instanceof UpstreamError ? err : { status: undefined, tooLong: false };
       // No answer, or one about the seller's key, quota or load: the call may be served later.
       if (status === undefined || !CALL_REFUSED.has(status)) return failedOnce(refusal('UpstreamError'));
-      return failedOnce(refusal('BadRequest', `the service's backend refused the call (${status})`));
+      return failedOnce({ ...refusal('BadRequest', `the service's backend refused the call (${status})`), ...(tooLong ? { tooLong } : {}) });
     }
     try {
       const input = BigInt(completion.promptTokens);

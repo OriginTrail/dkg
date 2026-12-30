@@ -98,7 +98,7 @@ import { serviceIdOf } from './offers.js';
 import { chatShape, type GatewayChatAnswer } from './gateway-chat.js';
 import { SellerTurns, askForPlace, largeSizeAt, noRoute, sellerTurn, sendLargeCall, serveMessage } from './gateway-large.js';
 import {
-  epochEnding, fail, gone, tooLarge,
+  epochEnding, fail, gone, tooLarge, tooManyTokens,
   type CallOptions, type CallShape, type GatewayAnswer, type GatewayCaller, type PaidAnswer, type PreparedCall,
   type ServedForCaller, type ShapedResponse,
 } from './gateway-types.js';
@@ -650,11 +650,13 @@ export class Gateway {
     router.measured(route.seller, Date.now() - started);
     if (!answer.ok) {
       if (answer.code === 'WrongPrice') router.requote(route.seller);
+      // Also for a call too long for its model: another seller of it may have a larger context, and goes first then.
       else if (!answer.retry) router.demote(route.seller);
       // A call service's refusal to retry leaves its seller out for a short while; a model's, for ten minutes.
       else if (answer.code !== 'EpochEnding' && c.shape.needs.call) router.unreachable(route.seller, CALL_RETRY_MS);
       else if (answer.code !== 'EpochEnding') router.unreachable(route.seller);
       await this.keepUnsettled({ ...kept, problem: answer.code });
+      if (answer.tooLong && !c.shape.needs.call) return tooManyTokens(route.large?.contextTokens);
       return fail(502, 'seller_refused', `the seller refused the call: ${answer.code}`, { sellerCode: answer.code, retry: answer.retry });
     }
     const checked = await this.checkReceipt(domain, request, kept.callId, c.budgetIndex, answer, c.shape);

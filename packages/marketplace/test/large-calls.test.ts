@@ -433,6 +433,43 @@ describe('a large call that goes wrong after it was signed', () => {
     expect(sent.at(-1)!.request.nonce).toBe('1');
   });
 
+  it('is answered 413 when it has more tokens than its model takes, in both protocols, and the next call takes its place', async () => {
+    await setUp();
+    const { next } = backend;
+    const id = subscriptionIdOf(NODE.address, (await chain.getEpochTimes()).epoch);
+    const refuseNext = () => { backend.next = async () => { backend.next = next; throw new UpstreamError('too long', 400, true); }; };
+    const tooLong = {
+      error: { code: 'request_too_large', type: 'marketplace',
+        message: `the call has more tokens than the model takes: this model's maximum context length is ${CONTEXT} tokens; send a shorter conversation or a lower max_tokens` },
+      context_length: CONTEXT, sellerCode: 'BadRequest', retry: false,
+    };
+    for (const content of [textOf(900_000), 'a question']) {
+      refuseNext();
+      expect(await call(chat(content))).toMatchObject({ kind: 'refusal', status: 413, body: tooLong });
+    }
+    expect(sent.map((s) => s.kind)).toEqual(['serve-large', 'serve']);
+    // Shorter, it is served under the same nonce, and nothing more is held.
+    const held = gateway.heldValue(id, 0);
+    expect((await call(chat('a shorter question'))).status).toBe(200);
+    expect(sent.map((s) => s.request.nonce)).toEqual(['0', '0', '0']);
+    expect(gateway.heldValue(id, 0)).toBe(held);
+    expect((await gateway.activity()).calls.flatMap((c) => c.problem ?? [])).toEqual(['BadRequest', 'BadRequest']);
+  });
+
+  it('is answered 413 without a context its seller does not state, and stays 502 for a seller that does not say why', async () => {
+    await setUp({ contextTokens: undefined });
+    const { next } = backend;
+    backend.next = async () => { throw new UpstreamError('too long', 400, true); };
+    const refused = await call(chat('a question'));
+    expect(refused).toMatchObject({ status: 413, body: { error: { code: 'request_too_large', message: expect.stringContaining("than the model's maximum context length; send a shorter conversation") } } });
+    expect(refused.body).not.toHaveProperty('context_length');
+    // As a seller before this one answers: the same code, without the field.
+    backend.next = async () => { throw new UpstreamError('too long', 400); };
+    expect(await call(chat('a question'))).toMatchObject({ status: 502, body: { error: { code: 'seller_refused' }, sellerCode: 'BadRequest', retry: false } });
+    backend.next = next;
+    expect((await call(chat('a question'))).status).toBe(200);
+  });
+
   it('that finds only the mark of an answer sent before asks for the stored one', async () => {
     await setUp();
     let tries = 0;

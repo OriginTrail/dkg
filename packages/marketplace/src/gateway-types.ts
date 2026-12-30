@@ -82,5 +82,12 @@ export const gone = (): Refusal => fail(499, 'client_gone', 'the client went awa
 export const tooLarge = (largest: LargeTerms | undefined): Refusal =>
   fail(413, 'request_too_large', `the call is larger than a seller takes: send at most ${largestBodyFor(largest)} bytes`,
     { max_request_bytes: largestBodyFor(largest) });
+/**
+ * A call with more tokens than the model takes, as its seller's backend counted them; `context` is the model's, when
+ * its seller states it. The words are those that clients look for before they shorten a conversation.
+ */
+export const tooManyTokens = (context: number | undefined): Refusal =>
+  fail(413, 'request_too_large', `the call has more tokens than ${context ? `the model takes: this model's maximum context length is ${context} tokens` : "the model's maximum context length"}; send a shorter conversation or a lower max_tokens`,
+    { ...(context ? { context_length: context } : {}), sellerCode: 'BadRequest', retry: false });
 /** What a node without room for one more large call answers, before anything is signed. */
 export const largeBusy = (message: string): Refusal => fail(503, 'large_calls_busy', message, {}, { 'Retry-After': '15' });

@@ -63,8 +63,9 @@ export interface ServiceBackendSettings {
   timeoutMs: number;
 }
 
+/** A call refused as too long for the model says nothing of its tools. */
 const refusedAsMade = (err: unknown): err is UpstreamError =>
-  err instanceof UpstreamError && err.status !== undefined && CALL_INVALID.has(err.status);
+  err instanceof UpstreamError && err.status !== undefined && CALL_INVALID.has(err.status) && !err.tooLong;
 
 export class ServiceBackend {
   private answered: 'up' | 'down' = 'up';

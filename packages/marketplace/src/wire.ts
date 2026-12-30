@@ -227,6 +227,11 @@ export interface ServeRefusal {
   /** Whether the same call may succeed later: after a new quote, at the next epoch, or once the seller is free. */
   retry: boolean;
   message?: string;
+  /**
+   * On a `BadRequest`: the call has more tokens than the model takes. A field, not a code of its own: a buyer before
+   * 10.2.9 leaves it unread, while a code it does not know is no answer to it.
+   */
+  tooLong?: true;
 }
 
 export type ServeResponse = ServeAnswer | ServeRefusal;
@@ -573,7 +578,10 @@ export function refusalFromWire(raw: unknown): ServeRefusal | undefined {
     throw new WireError('a refusal must have a known code and say whether to retry');
   }
   if (raw.message !== undefined && typeof raw.message !== 'string') throw new WireError('a refusal message must be text');
-  return { ok: false, code: raw.code as ServeErrorCode, retry: raw.retry, ...(raw.message === undefined ? {} : { message: raw.message }) };
+  return {
+    ok: false, code: raw.code as ServeErrorCode, retry: raw.retry, ...(raw.message === undefined ? {} : { message: raw.message }),
+    ...(raw.code === 'BadRequest' && raw.tooLong === true ? { tooLong: true } : {}),
+  };
 }
 
 /** A served call's usage, or `undefined` when it has none that reads as one: it is not signed. */
