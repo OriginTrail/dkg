@@ -254,7 +254,10 @@ export class Rfc64ReceiverTaskLifecycleV1<
       return false;
     });
     if (index < 0) return undefined;
-    const [task] = this.#queue.splice(this.#newestAmbientHeadOfScopeAt(index), 1);
+    // Its graph doesn't rest, so the turn goes to whichever of its follow-up heads has waited longest.
+    const first = this.#queue[index]!;
+    const next = this.#isFollowUp(first) ? this.#longestHeld(first.contextGraphId) ?? first : first;
+    const [task] = this.#queue.splice(this.#newestAmbientHeadOfScopeAt(this.#queue.indexOf(next)), 1);
     return task;
   }
 
@@ -278,10 +281,30 @@ export class Rfc64ReceiverTaskLifecycleV1<
     return settled !== undefined && task.catalogVersion > settled && isCoalescibleAmbientHeadV1(task);
   }
 
-  /** The rest of a graph is over: the follow-up head that has waited longest may run, and the others wait for their turn. */
-  nextTurn(contextGraphId: string): void {
-    const next = this.#queue.find((task) => task.contextGraphId === contextGraphId && this.#isFollowUp(task));
-    if (next !== undefined) this.#endRestOf(next);
+  /**
+   * The rest of a graph is over, and the queue gives the turn to the follow-up
+   * head that has waited longest. Or that head has waited too long, and it may
+   * run although the graph rests. When neither is so, the head that the
+   * wake-up was for is gone, and nobody runs. Returns whether one may run.
+   */
+  nextTurn(contextGraphId: string): boolean {
+    const next = this.#longestHeld(contextGraphId);
+    if (next === undefined) return false;
+    if (!this.#rests(next)) return true;
+    if (this.pace?.waitedTooLong(next.heldAt!) !== true) return false;
+    this.#endRestOf(next);
+    return true;
+  }
+
+  /** Not the first one queued: a head behind a running one of its author waits only from the end of that run on. */
+  #longestHeld(contextGraphId: string): TTask | undefined {
+    let longest: TTask | undefined;
+    for (const task of this.#queue) {
+      if (task.contextGraphId !== contextGraphId || task.heldAt === undefined || !this.#isFollowUp(task)
+        || this.#activeByScopeKey.has(task.scopeKey)) continue;
+      if (longest === undefined || task.heldAt < longest.heldAt!) longest = task;
+    }
+    return longest;
   }
 
   /** Every follow-up head queued now may run, in all graphs. */

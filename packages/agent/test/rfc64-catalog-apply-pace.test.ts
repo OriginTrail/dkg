@@ -55,6 +55,8 @@ const newPace = () => new Rfc64CatalogApplyPaceV1({ now: () => Date.now() });
 function pacedReceiver(options: {
   fenceMs?: number | ((version: number, author: string) => number);
   fails?: (version: number) => boolean;
+  /** Before the lease is asked for. */
+  before?: (name: string) => void;
   receiver?: Rfc64PublicCatalogReceiverOptionsV1;
 } = {}) {
   const startedAt = Date.now();
@@ -69,6 +71,7 @@ function pacedReceiver(options: {
       Number(h.catalogVersion) <= (appliedByScope.get(`${h.contextGraphId}|${h.authorAddress}`) ?? 0)),
     reconcileHead: async (_peerId, h) => {
       const version = Number(h.catalogVersion);
+      options.before?.(`${nameOf(h)}@${version}`);
       const lease = await pace.duringLease(h, async () => ({ release: () => undefined }));
       runs.push([`${nameOf(h)}@${version}`, (Date.now() - startedAt) / 1_000]);
       try {
@@ -117,13 +120,13 @@ describe('one graph rests between two lists: the receiver', () => {
     expect(runs.at(-1)).toEqual(['ana@3', 5.1]);
   });
 
-  it('never rests longer than 15 s', async () => {
+  it('never rests longer than 30 s', async () => {
     const { receiver, runs } = pacedReceiver({ fenceMs: 20_000 });
     receiver.schedule(head(1), 'ana-node');
     await pass(19_000);
     receiver.schedule(head(2), 'ana-node');
-    await pass(17_000);
-    expect(runs).toEqual([['ana@1', 0], ['ana@2', 35]]);
+    await pass(32_000);
+    expect(runs).toEqual([['ana@1', 0], ['ana@2', 50]]);
   });
 
   it('counts two lists that run one behind the other as one time under the fence', async () => {
@@ -134,22 +137,113 @@ describe('one graph rests between two lists: the receiver', () => {
     receiver.schedule(head(2, ANA), 'ana-node');
     receiver.schedule(head(2, BEN), 'ben-node');
     await pass(30_000);
-    // The fence was up for 3 s in all, not for 1 s: the rest lasts 9 s, and both authors run after it.
-    expect(runs).toEqual([['ana@1', 0], ['ben@1', 0], ['ana@2', 12], ['ben@2', 12]]);
+    // The fence was up for 3 s in all, not for 1 s: the rest lasts 9 s. Then ana has a turn, and ben after the 3 s that follow it.
+    expect(runs).toEqual([['ana@1', 0], ['ben@1', 0], ['ana@2', 12], ['ben@2', 16]]);
   });
 
-  it('gives every author that waits a turn after one rest, also with more authors than slots', async () => {
+  it('gives the authors that wait one turn after the other, each with a rest behind it', async () => {
     const { receiver, runs } = pacedReceiver({ fenceMs: 1_000 });
-    for (let author = 1; author <= 20; author += 1) receiver.schedule(head(1, authorAt(author)), 'node');
+    for (let author = 1; author <= 5; author += 1) receiver.schedule(head(1, authorAt(author)), 'node');
     await pass(5_000);
-    expect(runs).toHaveLength(20);
-    for (let author = 1; author <= 20; author += 1) receiver.schedule(head(2, authorAt(author)), 'node');
-    await pass(14_999);
-    expect(runs).toHaveLength(20);
-    // Five rounds of four slots, one behind the other, without a rest between them.
-    await pass(1 + 5_000);
-    expect(runs).toHaveLength(40);
-    expect(runs.slice(20).map(([, at]) => at)).toEqual([20, 21, 22, 23, 24].flatMap((at) => [at, at, at, at]));
+    for (let author = 1; author <= 5; author += 1) receiver.schedule(head(2, authorAt(author)), 'node');
+    await pass(25_000);
+    expect(runs.slice(5)).toEqual([
+      ['author1@2', 8], ['author2@2', 12], ['author3@2', 16], ['author4@2', 20], ['author5@2', 24],
+    ]);
+  });
+
+  it('ends every wait after 60 s when a graph has more authors than turns in that time', async () => {
+    const { receiver, runs } = pacedReceiver({ fenceMs: 1_000 });
+    for (let author = 101; author <= 120; author += 1) receiver.schedule(head(1, authorAt(author)), 'node');
+    await pass(5_000);
+    for (let author = 101; author <= 120; author += 1) receiver.schedule(head(2, authorAt(author)), 'node');
+    await pass(65_000);
+    // Twelve turns from second 20 to 64. The others have waited since second 5 and get the four slots at second 65.
+    const turns = Array.from({ length: 12 }, (_, turn) => 20 + 4 * turn);
+    expect(runs.slice(20).map(([, at]) => Math.floor(at))).toEqual([...turns, 65, 65, 65, 65, 66, 66, 66, 66]);
+    expect(receiver.stats()).toMatchObject({ queued: 0, inFlight: 0, applied: 40, restsEnded: 20 });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('never runs follow-up heads of two busy authors side by side', async () => {
+    const { receiver, runs } = pacedReceiver();
+    for (let version = 1; version <= 48; version += 1) {
+      receiver.schedule(head(version, ANA), 'ana-node');
+      receiver.schedule(head(version, BEN), 'ben-node');
+      await pass(1_000);
+    }
+    expect(runs.slice(2).map(([name, at]) => [name.split('@')[0], at])).toEqual([
+      ['ana', 8], ['ben', 16], ['ana', 24], ['ben', 32], ['ana', 40], ['ben', 48],
+    ]);
+  });
+
+  it('gives the turn to the author that has waited longest, not to the head that was queued first', async () => {
+    const { receiver, runs } = pacedReceiver();
+    receiver.schedule(head(1, ANA), 'ana-node');
+    receiver.schedule(head(1, BEN), 'ben-node');
+    await pass(3_000);
+    receiver.schedule(head(2, ANA), 'ana-node');
+    await pass(5_500);
+    // Ana's next head comes while hers runs, before ben's.
+    receiver.schedule(head(3, ANA), 'ana-node');
+    await pass(500);
+    receiver.schedule(head(2, BEN), 'ben-node');
+    await pass(20_000);
+    expect(runs.slice(2)).toEqual([['ana@2', 8], ['ben@2', 16], ['ana@3', 24]]);
+  });
+
+  it('does not let a head run early because another one had waited long before it was gone', async () => {
+    const { receiver, runs } = pacedReceiver({ fenceMs: 3_000 });
+    receiver.schedule(head(1, ANA), 'ana-node');
+    receiver.schedule(head(1, BEN), 'ben-node');
+    await pass(3_000);
+    receiver.schedule(head(2, ANA), 'ana-node');
+    await pass(1_000);
+    const pulled = receiver.scheduleVerifiedCurrentHeadAndWait([{ announcement: head(3, ANA), remotePeerId: 'ana-node' }]);
+    // First heads of other authors keep the fence up all the time.
+    for (let second = 4; second < 110; second += 2) {
+      receiver.schedule(head(1, authorAt(100 + second)), 'node');
+      if (second === 40) receiver.schedule(head(2, BEN), 'ben-node');
+      await pass(2_000);
+    }
+    await expect(pulled).resolves.toMatchObject({ outcome: 'applied' });
+    // Ana's head had waited since second 3; ben's has waited 60 s at second 100, not at second 63.
+    expect(runs.filter(([name]) => /^(ana|ben)@[23]$/u.test(name))).toEqual([['ana@3', 4], ['ben@2', 100]]);
+  });
+
+  it.each([
+    ['fails', { maxAttempts: 1 }, 8, []],
+    ['is deferred', { isDeferrableError: () => true, admissionDeferralMs: 5_000 }, 8, [['ana@2', 13]]],
+  ] as const)('gives the turn back when a run %s before it has a lease', async (_what, options, benAt, later) => {
+    let refused = 0;
+    const { receiver, runs } = pacedReceiver({
+      before: (name) => {
+        if (name !== 'ana@2' || refused > 0) return;
+        refused += 1;
+        throw new Error('the chain is busy');
+      },
+      receiver: options,
+    });
+    receiver.schedule(head(1, ANA), 'ana-node');
+    receiver.schedule(head(1, BEN), 'ben-node');
+    await pass(3_000);
+    receiver.schedule(head(2, ANA), 'ana-node');
+    receiver.schedule(head(2, BEN), 'ben-node');
+    await pass(30_000);
+    expect(refused).toBe(1);
+    expect(runs.slice(2)).toEqual([['ben@2', benAt], ...later]);
+    expect(receiver.stats()).toMatchObject({ queued: 0, inFlight: 0, deferred: 0 });
+  });
+
+  it('gives the turn back when a run fails under its lease, after the rest that the lease costs', async () => {
+    const { receiver, runs } = pacedReceiver({ fails: (version) => version === 2 });
+    receiver.schedule(head(1, ANA), 'ana-node');
+    receiver.schedule(head(1, BEN), 'ben-node');
+    await pass(3_000);
+    receiver.schedule(head(2, ANA), 'ana-node');
+    receiver.schedule(head(3, BEN), 'ben-node');
+    await pass(30_000);
+    expect(runs.slice(2)).toEqual([['ana@2', 8], ['ben@3', 16]]);
   });
 
   it('never lets the first head of an author wait, and carries on with what was left of the rest', async () => {
@@ -163,16 +257,16 @@ describe('one graph rests between two lists: the receiver', () => {
     expect(runs).toEqual([['ana@1', 0], ['ben@7', 3], ['ana@2', 16]]);
   });
 
-  it('ends a wait after 15 s although first heads keep the fence up', async () => {
+  it('ends a wait after 60 s although first heads keep the fence up', async () => {
     const { receiver, runs } = pacedReceiver({ fenceMs: 3_000 });
     receiver.schedule(head(1, ANA), 'ana-node');
     await pass(3_000);
     receiver.schedule(head(2, ANA), 'ana-node');
-    for (let author = 1; author <= 12; author += 1) {
+    for (let author = 101; author <= 135; author += 1) {
       receiver.schedule(head(1, authorAt(author)), 'node');
       await pass(2_000);
     }
-    expect(runs.find(([name]) => name === 'ana@2')).toEqual(['ana@2', 18]);
+    expect(runs.find(([name]) => name === 'ana@2')).toEqual(['ana@2', 63]);
   });
 
   it('never lets an awaited or a verified current head wait', async () => {
@@ -250,6 +344,28 @@ describe('one graph rests between two lists: the receiver', () => {
     receiver.schedule(head(4), 'ana-node');
     await pass(0);
     expect(runs).toEqual([['ana@1', 0], ['ana@3', 3]]);
+  });
+
+  it('starts anew when the graph is left and joined again in the middle of a turn', async () => {
+    const { receiver, pace, runs } = pacedReceiver();
+    receiver.schedule(head(1, ANA), 'ana-node');
+    receiver.schedule(head(1, BEN), 'ben-node');
+    await pass(3_000);
+    receiver.schedule(head(2, ANA), 'ana-node');
+    receiver.schedule(head(2, BEN), 'ben-node');
+    await pass(6_000);
+    expect(runs.at(-1)).toEqual(['ana@2', 8]);
+    receiver.cancelContextGraph(CG);
+    expect(pace.rests(CG)).toBe(false);
+    // What is left of the old run, and its lease, count no more.
+    receiver.schedule(head(3, BEN), 'ben-node');
+    await pass(1_500);
+    receiver.schedule(head(4, BEN), 'ben-node');
+    await pass(30_000);
+    expect(runs.slice(3)).toEqual([['ben@3', 9], ['ben@4', 17]]);
+    expect(pace.rests(CG)).toBe(false);
+    expect(receiver.stats()).toMatchObject({ queued: 0, inFlight: 0 });
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('closes while a head rests, without a timer and without a run', async () => {
@@ -358,7 +474,7 @@ describe('one graph rests between two lists: the pull of announced heads', () =>
     expect(lane.size).toBe(0);
   });
 
-  it('pulls beside a head that rested and is still not applied after 15 s', async () => {
+  it('pulls beside a head that rested and is still not applied after 30 s', async () => {
     const slow = head(2);
     const pace = newPace();
     let applied = 0;
@@ -383,7 +499,7 @@ describe('one graph rests between two lists: the pull of announced heads', () =>
     await pass(2_500);
     expect(stuck.stats().inFlight).toBe(1);
     expect(stuck.holdsBackgroundPull(slow)).toBe(true);
-    await pass(15_000);
+    await pass(30_000);
     expect(stuck.holdsBackgroundPull(slow)).toBe(false);
     await stuck.close();
   });

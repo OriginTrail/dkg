@@ -143,6 +143,11 @@ export class Rfc64CatalogApplyPaceV1 {
     return graph.turns > 0 || graph.leases > 0 || this.now() < graph.restUntil;
   }
 
+  /** Whether a head that has been held back since then runs now, whatever its graph does. */
+  waitedTooLong(since: number): boolean {
+    return this.now() - since >= this.#maxWaitMs;
+  }
+
   /** A follow-up head has been held back since then: wake its owner when the rest is over, or it has waited too long. */
   hold(contextGraphId: string, since: number): void {
     const graph = this.#graphs.get(contextGraphId);
