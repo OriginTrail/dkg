@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { OnChainPublishResult } from '@origintrail-official/dkg-chain';
+import { ConfirmedCatalogObligationErrorV1 } from '../confirmed-catalog-obligation-error.js';
 import type { DKGAgent } from '../dkg-agent.js';
 import { forgetRecord, keepAnew, openKeyOf, type UnconfirmedPublish } from '../late-publish-store.js';
 
@@ -30,9 +31,6 @@ export type Settlement =
 /** The transaction is confirmed, and its content is not recorded as published yet. */
 export type ConfirmedOnlyError = Error & { readonly confirmedOnly: true };
 
-/** The chain has the transaction, and what was asked or done after that has failed. */
-export type FailedOnceMined = { readonly state: 'failed'; readonly error: unknown };
-
 type Runtime = { readonly released: Map<string, ReleasedState>; storeIsEmpty: boolean };
 
 /** By {@link openKeyOf}: another object each time that someone finds the transaction open. */
@@ -59,11 +57,11 @@ export function watchOpen(runtime: Runtime, record: UnconfirmedPublish): () => b
 }
 
 /** What is left to do about the transaction, if new content no longer waits for it. */
-function leftOf(settlement: Settlement | FailedOnceMined): ReleasedState | undefined {
+function leftOf(settlement: Settlement): ReleasedState | undefined {
   switch (settlement.state) {
     case 'gone': return settlement.left;
     case 'pending': return settlement.retryAtMs <= Date.now() ? 'retry' : undefined;
-    case 'recorded': case 'confirmed-only': case 'overtaken': case 'failed': return undefined;
+    case 'recorded': case 'confirmed-only': case 'overtaken': return undefined;
     default: return settlement satisfies never;
   }
 }
@@ -94,13 +92,25 @@ export async function whileAsked<T>(runtime: Runtime, record: UnconfirmedPublish
  * content can ask at the same time, and the older answer can come last. So one that lets new content in, because the
  * transaction is gone or has been pending for long, counts only as long as {@link watchOpen} says. Else the chain is asked
  * again. One that keeps new content waiting always counts.
+ *
+ * `ask` calls `onMined` once the chain has the transaction. When something fails after that, there is no answer, but the
+ * transaction is not over: its asset, or only the catalog update of that, is still to be recorded.
  */
-export async function askAndNote<Answer extends Settlement | FailedOnceMined>(
-  store: DKGAgent['store'], runtime: Runtime, record: UnconfirmedPublish, ask: () => Promise<Answer>,
-): Promise<{ readonly answer: Answer; readonly state: ReleasedState | undefined }> {
+export async function askAndNote(
+  store: DKGAgent['store'], runtime: Runtime, record: UnconfirmedPublish, ask: (onMined: () => void) => Promise<Settlement>,
+): Promise<{ readonly answer: Settlement; readonly state: ReleasedState | undefined }> {
   for (;;) {
     const stillCounts = watchOpen(runtime, record);
-    const answer = await ask();
+    let isMined = false;
+    const answer = await ask(() => { isMined = true; }).catch(async (error: unknown) => {
+      // One that a newer version has replaced stays so, unless the asset has just been recorded with it.
+      const isReplaced = runtime.released.get(openKeyOf(record)) === 'replaced' && !(error instanceof ConfirmedCatalogObligationErrorV1);
+      if (isMined && !isReplaced) {
+        markOpen(runtime, record);
+        await noteState(store, runtime, record, undefined).catch(() => undefined); // Also when the store fails, it counts as kept.
+      }
+      throw error;
+    });
     const state = leftOf(answer);
     if (state !== undefined && !stillCounts()) continue;
     if (answer.state !== 'gone') markOpen(runtime, record);

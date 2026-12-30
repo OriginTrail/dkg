@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AssertionFinalizeResult } from '../src/assertion-finalize-types.js';
 import type { DKGAgent } from '../src/dkg-agent.js';
 import { clearSharesOfGraph } from '../src/internal/clear-shares-beside-publish.js';
-import { isPublishOpen, runQueuedPublish, settleUnconfirmedPublishes } from '../src/late-publish-record.js';
+import { hasOpenPublish, isPublishOpen, runQueuedPublish, settleUnconfirmedPublishes } from '../src/late-publish-record.js';
 import { keepTransaction, readRecords } from '../src/late-publish-store.js';
 import { NamedKaRecoveryPendingLog } from '../src/named-ka-recovery-pending-log.js';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
@@ -557,11 +557,31 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
         return ask(hash);
       });
       await timerTurn(node.agent);
-      expect(await readRecords(store, second.kaUal)).toContainEqual(again);
+      expect(await readRecords(store, second.kaUal)).toEqual([again]);
+      expect(await hasOpenPublish(node.agent, second.kaUal), 'this node still waits for it').toBe(true);
       later(8 * 24 * 60 * MINUTE);
       await timerTurn((await startNode()).agent); // The first turn after a start also asks about old ones.
       expect(await records()).toEqual([]);
     });
+  });
+
+  it('is not forgotten as failed when it is mined meanwhile and its receipt cannot be read', async () => {
+    const { second, ...node } = await timedOutUpdate();
+    chain.answers.set(hashOf(1), { status: 'reverted' });
+    let goOn = () => {};
+    const look = vi.spyOn(node.agent, 'recordVersionConfirmed')
+      .mockReturnValueOnce(new Promise((resolve) => { goOn = () => resolve(true); }));
+    await settleUnconfirmedPublishes(node.agent);
+    await vi.waitFor(() => expect(look).toHaveBeenCalledOnce());
+    chain.mine(second);
+    vi.spyOn(chain, 'resolveCanonicalFinalizationReceipt').mockRejectedValueOnce(new Error('no answer'));
+    await expect(node.agent.settleOpenPublish(second.kaUal)).rejects.toThrow('no answer');
+    goOn();
+    await node.agent['workLifetime'].drain();
+    expect(await records()).toHaveLength(1);
+    await timerTurn(node.agent);
+    expect(await node.history()).toMatchObject({ vmCurrentAssertion: bare(second) });
+    expect(await records()).toEqual([]);
   });
 
   it('is recorded beside a draft that was re-opened meanwhile, whose publish is then the third version', async () => {

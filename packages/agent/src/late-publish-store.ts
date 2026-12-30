@@ -61,12 +61,15 @@ const recordQuad = (record: UnconfirmedPublish): Quad => ({
   object: `"${Buffer.from(JSON.stringify(record), 'utf8').toString('base64url')}"`,
 });
 
-export async function keepTransaction(store: Store, record: UnconfirmedPublish): Promise<void> {
-  const subject = subjectOf(record.txHash);
-  await withRecordLock(store, record.txHash, () => store.insert([
-    { graph: GRAPH, subject, predicate: UAL, object: `"${record.request.kaUal}"` }, recordQuad(record),
-  ]));
-  dropFromMemory(store, record.txHash, record.signedAtMs);
+/** `isStillNeeded` is asked right before the insert, which waits for the lock. */
+export async function keepTransaction(store: Store, record: UnconfirmedPublish, isStillNeeded: () => boolean = () => true): Promise<void> {
+  await withRecordLock(store, record.txHash, async () => {
+    if (!isStillNeeded()) return;
+    await store.insert([
+      { graph: GRAPH, subject: subjectOf(record.txHash), predicate: UAL, object: `"${record.request.kaUal}"` }, recordQuad(record),
+    ]);
+    dropFromMemory(store, record.txHash, record.signedAtMs);
+  });
 }
 
 /**
@@ -97,7 +100,8 @@ const deleteRecords = (store: Store, txHash: string): Promise<void> => (
 /** Forget every signing of the transaction: the asset is recorded with it. */
 export async function forgetTransaction(store: Store, txHash: string): Promise<void> {
   dropFromMemory(store, txHash);
-  await deleteRecords(store, txHash);
+  // After an insert of one that is on its way, which would bring it back.
+  await withRecordLock(store, txHash, () => deleteRecords(store, txHash));
 }
 
 /**
@@ -122,42 +126,75 @@ export async function forgetRecord(store: Store, record: UnconfirmedPublish, isS
 export const recordsPattern = (kaUal?: string): string =>
   `GRAPH <${GRAPH}> { ?tx <${RECORD}>|<${DIRECT_RECORD}>|<${CHAIN_RECORDED}> ?record ; <${UAL}> ${kaUal ? `"${kaUal}"` : '?ual'} }`;
 
-export const recordOf = (binding: string): UnconfirmedPublish =>
-  JSON.parse(Buffer.from(binding.split('"')[1]!, 'base64url').toString('utf8')) as UnconfirmedPublish;
+/** Undefined for one that this version cannot read. */
+function readableRecordOf(binding: string | undefined): UnconfirmedPublish | undefined {
+  try {
+    const record = JSON.parse(Buffer.from(binding!.split('"')[1]!, 'base64url').toString('utf8')) as UnconfirmedPublish;
+    const isWhole = typeof record.txHash === 'string' && typeof record.signedAtMs === 'number' && typeof record.request.kaUal === 'string';
+    return isWhole ? record : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const unreadable = (kaUal?: string): string => `A publish transaction that this node keeps${kaUal ? ` for ${kaUal}` : ''} cannot be read`;
+
+/** Throws for one that this version cannot read. */
+export function recordOf(binding: string, kaUal?: string): UnconfirmedPublish {
+  const record = readableRecordOf(binding);
+  if (!record) throw new Error(unreadable(kaUal));
+  return record;
+}
 
 export const recordsInMemory = (store: object, kaUal?: string): UnconfirmedPublish[] =>
   [...inMemory.get(store)?.values() ?? []].map(({ record }) => record).filter(({ request }) => kaUal === undefined || request.kaUal === kaUal);
 
-/** Newest first. */
-export async function readRecords(store: Store, kaUal?: string): Promise<UnconfirmedPublish[]> {
-  const found = await store.query(`SELECT ?record WHERE { ${recordsPattern(kaUal)} }`, { source: 'agent.latePublish.records' });
-  return withThoseInMemory(store, found.type !== 'bindings' ? [] : found.bindings, kaUal);
+/** Newest first. Rejects when one of them cannot be read; with `onUnreadable`, that gets the reason, and the others are returned. */
+export async function readRecords(store: Store, kaUal?: string, onUnreadable?: (why: string) => void): Promise<UnconfirmedPublish[]> {
+  const before = recordsInMemory(store, kaUal);
+  const found = await store.query(
+    `SELECT ${kaUal ? '' : '?ual '}?record WHERE { ${recordsPattern(kaUal)} }`, { source: 'agent.latePublish.records' });
+  const stored = (found.type === 'bindings' ? found.bindings : []).flatMap((row) => {
+    const record = readableRecordOf(row['record']);
+    if (record) return [record];
+    const why = unreadable(kaUal ?? row['ual']?.split('"')[1]);
+    if (!onUnreadable) throw new Error(why);
+    onUnreadable(why);
+    return [];
+  });
+  return withThoseInMemory(store, stored, before, kaUal);
 }
 
 /** The same for an asset; `undefined` when one of its transactions is kept in a form that this version does not know. */
 export async function readRecordsIfAllAreKnown(store: Store, kaUal: string): Promise<UnconfirmedPublish[] | undefined> {
+  const before = recordsInMemory(store, kaUal);
   const found = await store.query(
     `SELECT ?kind ?record WHERE { GRAPH <${GRAPH}> { ?tx <${UAL}> "${kaUal}" OPTIONAL { ?tx ?kind ?record FILTER(?kind != <${UAL}>) } } }`,
     { source: 'agent.latePublish.allRecords' },
   );
   const isKnown = ({ kind }: Record<string, string>): boolean => kind === RECORD || kind === DIRECT_RECORD || kind === CHAIN_RECORDED;
-  return found.type === 'bindings' && found.bindings.every(isKnown) ? withThoseInMemory(store, found.bindings, kaUal) : undefined;
+  if (found.type !== 'bindings' || !found.bindings.every(isKnown)) return undefined;
+  return withThoseInMemory(store, found.bindings.map((row) => recordOf(row['record']!, kaUal)), before, kaUal);
 }
 
-function withThoseInMemory(store: Store, rows: readonly Record<string, string>[], kaUal?: string): UnconfirmedPublish[] {
-  const stored = rows.map((row) => recordOf(row['record']!));
-  // One can be in both when the store took it although it gave an error.
-  const others = recordsInMemory(store, kaUal).filter(({ txHash, signedAtMs }) => !stored.some((record) => record.txHash === txHash && record.signedAtMs === signedAtMs));
-  return [...stored, ...others].sort((a, b) => b.signedAtMs - a.signedAtMs);
+/**
+ * One can be in both when the store took it although it gave an error. `before`: what was in memory before the store was
+ * asked. The store can take one meanwhile, which is then in neither its answer nor the memory.
+ */
+function withThoseInMemory(store: Store, stored: readonly UnconfirmedPublish[], before: readonly UnconfirmedPublish[], kaUal?: string): UnconfirmedPublish[] {
+  const all = new Map<string, UnconfirmedPublish>();
+  for (const record of [...before, ...recordsInMemory(store, kaUal)]) all.set(openKeyOf(record), record);
+  for (const { txHash, signedAtMs } of stored) all.delete(openKeyOf({ txHash, signedAtMs }));
+  return [...stored, ...all.values()].sort((a, b) => b.signedAtMs - a.signedAtMs);
 }
 
-/** The same for all assets, after another try to store what {@link keepAnew} could not. */
-export async function readAllRecords(store: Store): Promise<UnconfirmedPublish[]> {
+/** The same for all assets, after another try to store what {@link keepAnew} could not. One that cannot be read stops none of the others. */
+export async function readAllRecords(store: Store, onUnreadable: (why: string) => void = () => undefined): Promise<UnconfirmedPublish[]> {
   // Not a copy of the list: one that is forgotten while another is stored does not come back.
-  for (const { record, isOwed } of inMemory.get(store)?.values() ?? []) {
-    if (isOwed) await keepTransaction(store, record).catch(() => undefined);
+  for (const [key, { record, isOwed }] of inMemory.get(store) ?? []) {
+    if (isOwed) await keepTransaction(store, record, () => inMemory.get(store)?.has(key) === true).catch(() => undefined);
   }
-  return readRecords(store);
+  return readRecords(store, undefined, onUnreadable);
 }
 
 /** Whether any transaction of the asset is kept, also one that is over and only waits to be forgotten. */

@@ -22,6 +22,30 @@ it.each([['a publish', 'record', { kaUal, name: 'asset' }], ['a direct update', 
   await store.close();
 });
 
+it.each([
+  ['no JSON', 'damaged'], ['null', null], ['without its hash', { signedAtMs: 1, request: { kaUal } }],
+  ['without its time', { txHash: '0xbb', request: { kaUal } }], ['without its request', { txHash: '0xbb', signedAtMs: 1 }],
+  ['without its asset', { txHash: '0xbb', signedAtMs: 1, request: {} }],
+])('reads the transactions of the other assets when one is damaged (%s), and none of that asset', async (_what, damaged) => {
+  const store = new OxigraphStore();
+  const graph = 'urn:dkg:local:unconfirmed-publishes';
+  const [whole, other] = [sent('0xaa', 1), 'did:dkg:mock:31337/0x1111111111111111111111111111111111111111/2'];
+  await keepTransaction(store, whole);
+  await store.insert([
+    { graph, subject: `${graph}:0xbb`, predicate: `${graph}:ual`, object: `"${other}"` },
+    { graph, subject: `${graph}:0xbb`, predicate: `${graph}:record`,
+      object: `"${typeof damaged === 'string' ? damaged : Buffer.from(JSON.stringify(damaged)).toString('base64url')}"` },
+  ]);
+  const why = `A publish transaction that this node keeps for ${other} cannot be read`;
+  const onUnreadable = vi.fn();
+  expect(await readAllRecords(store, onUnreadable)).toEqual([whole]);
+  expect(onUnreadable.mock.calls).toEqual([[why]]);
+  expect(await readAllRecords(store)).toEqual([whole]);
+  expect(await readRecords(store, kaUal)).toEqual([whole]);
+  await expect(readRecords(store, other)).rejects.toThrow(why);
+  await store.close();
+});
+
 it('forgets one transaction of an asset, and not one that was signed again under its hash', async () => {
   const store = new OxigraphStore();
   const [failed, again, other] = [sent('0xaa', 1), sent('0xaa', 2), sent('0xbb', 1)];
@@ -130,6 +154,82 @@ it('counts one only once that the store still has and does not take again', asyn
   expect(await readRecords(store, kaUal)).toEqual([record]);
   await forgetRecord(store, record);
   expect(await readAllRecords(store)).toEqual([]);
+  await store.close();
+});
+
+it.each(['is stored by the timer', 'has to be kept anew'] as const)('finds one that %s while the store is asked', async (meanwhile) => {
+  const store = new OxigraphStore();
+  const [record, other] = [sent('0xaa', 2), sent('0xbb', 1)];
+  await keepTransaction(store, other);
+  const keepWithoutStore = async () => {
+    vi.spyOn(store, 'insert').mockRejectedValueOnce(new Error('the disk is full'));
+    await expect(keepAnew(store, record)).rejects.toThrow('the disk is full');
+  };
+  const query = store.query.bind(store);
+  for (const read of [() => readRecords(store, kaUal), () => readRecords(store)]) {
+    await forgetTransaction(store, record.txHash);
+    if (meanwhile === 'is stored by the timer') await keepWithoutStore();
+    vi.spyOn(store, 'query').mockImplementationOnce(async (...args) => {
+      const found = await query(...args);
+      if (meanwhile === 'is stored by the timer') expect(await readAllRecords(store)).toEqual([record, other]);
+      else await keepWithoutStore();
+      return found;
+    });
+    expect(await read()).toEqual([record, other]);
+    expect(await store.countQuads('urn:dkg:local:unconfirmed-publishes')).toBe(meanwhile === 'is stored by the timer' ? 4 : 2);
+  }
+  await store.close();
+});
+
+it.each([
+  ['alone', forgetRecord], ['with its transaction', (store: OxigraphStore, { txHash }: UnconfirmedPublish) => forgetTransaction(store, txHash)],
+] as const)('does not bring back one that is forgotten (%s) while the timer stores another', async (_how, forget) => {
+  const store = new OxigraphStore();
+  const [first, second] = [sent('0xaa', 2), sent('0xbb', 1)];
+  const failing = vi.spyOn(store, 'insert').mockRejectedValue(new Error('the disk is full'));
+  for (const record of [first, second]) await expect(keepAnew(store, record)).rejects.toThrow('the disk is full');
+  failing.mockRestore();
+  const insert = store.insert.bind(store);
+  vi.spyOn(store, 'insert').mockImplementationOnce(async (...args) => {
+    await forget(store, second);
+    return insert(...args);
+  });
+  expect(await readAllRecords(store)).toEqual([first]);
+  expect(await store.countQuads('urn:dkg:local:unconfirmed-publishes')).toBe(2);
+  await store.close();
+});
+
+it('does not bring back one that is being forgotten when the timer comes to store it', async () => {
+  const store = new OxigraphStore();
+  const record = sent('0xaa', 1);
+  vi.spyOn(store, 'insert').mockRejectedValueOnce(new Error('the disk is full'));
+  await expect(keepAnew(store, record)).rejects.toThrow('the disk is full');
+  const query = store.query.bind(store);
+  let turn!: Promise<unknown>;
+  vi.spyOn(store, 'query').mockImplementationOnce(async (...args) => {
+    const found = await query(...args);
+    turn = readAllRecords(store); // It waits for the lock.
+    await new Promise((resolve) => { setImmediate(resolve); });
+    return found;
+  });
+  await forgetRecord(store, record);
+  expect(await turn).toEqual([]);
+  expect(await store.countQuads('urn:dkg:local:unconfirmed-publishes')).toBe(0);
+  await store.close();
+});
+
+it('forgets a transaction whose record is on its way to the store', async () => {
+  const store = new OxigraphStore();
+  const insert = store.insert.bind(store);
+  vi.spyOn(store, 'insert').mockImplementationOnce(async (...args) => {
+    await new Promise((resolve) => { setTimeout(resolve, 20); });
+    return insert(...args);
+  });
+  const keeping = keepTransaction(store, sent('0xaa', 1));
+  await forgetTransaction(store, '0xaa');
+  await keeping;
+  expect(await readRecords(store)).toEqual([]);
+  expect(await store.countQuads('urn:dkg:local:unconfirmed-publishes')).toBe(0);
   await store.close();
 });
 
