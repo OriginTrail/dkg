@@ -318,7 +318,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
       try {
         return await step();
       } catch (error) {
-        if (this.kind !== 'build' || !(await this.retries(error, attempt, eligible(error)))) throw error;
+        if (this.kind !== 'build' || !(await this.retries(error, attempt, eligible))) throw error;
       }
     }
   }
@@ -578,10 +578,9 @@ class ReadGraphJob extends ReadGraphLifecycle {
    * Whether a batch that failed with `error` goes again ({@link mayGoAgain}), for at most `batchAttempts` sends in all: after
    * a wait, and after foreground work that waits on the store, since a batch in the store's queue holds the read graph's lock.
    */
-  private async retries(error: unknown, attempt: number, eligible = mayGoAgain(error, this.serialUpdates)): Promise<boolean> {
-    if (!eligible) return false;
+  private async retries(error: unknown, attempt: number, eligible = (failure: unknown) => mayGoAgain(failure, this.serialUpdates)): Promise<boolean> {
     const signal = this.context.signal;
-    if (signal?.aborted || attempt >= this.batching.batchAttempts) return false;
+    if (signal?.aborted || attempt >= this.batching.batchAttempts || !eligible(error)) return false;
     this.trace.passed(error);
     await waitToGoAgain(attempt, this.batching, signal);
     await this.pause(0);
