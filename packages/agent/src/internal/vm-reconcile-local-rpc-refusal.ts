@@ -28,15 +28,6 @@
 
 import { isRpcRequestGovernorQueueFullError } from '@origintrail-official/dkg-chain';
 
-/**
- * How long after its first refused pass a graph is still asked again shortly.
- * It outlasts the stretches in which a node's own start-up reads were seen to
- * keep its background reads from being admitted: about a minute on a node
- * with few graphs (#3028), four to five on one with several hundred saved
- * subscriptions (#3118).
- */
-export const VM_RECONCILE_LOCAL_RPC_REFUSAL_WINDOW_MS = 5 * 60_000;
-
 /** Whether the node's own RPC admission refused the read, so it was never sent. */
 export function isLocalRpcRefusal(error: unknown): boolean {
   return isRpcRequestGovernorQueueFullError(error);
@@ -136,65 +127,6 @@ export class VmReconcileRefusedSliceReads {
     return this.#ordinals.size === slice.visited || this.#ordinals.size === slice.outstanding
       ? this.#ordinals.values().next().value
       : undefined;
-  }
-}
-
-/**
- * The window in which each graph is asked again shortly.
- *
- * It opens with the first pass of the graph that meets a refused read and
- * stays, open or run out, until a pass of the graph succeeds without meeting
- * one. The next refusal then opens a new one. A pass that failed for another
- * reason shows nothing about the node's RPC admission and closes nothing. So
- * a graph whose reads stay refused costs its retries once, not once per
- * sweep.
- *
- * The scheduling runtime keeps a pass that was overtaken inside the same
- * window (`vm-reconcile-overtaken-pass.ts`): it is the one bound on asking a
- * graph again shortly, whatever the reason.
- */
-export class VmReconcileLocalRpcRefusalWindow {
-  /** When each graph's window opened. */
-  readonly #openedAt = new Map<string, number>();
-  /** Graphs whose running pass met a refused read. */
-  readonly #refusedPasses = new Set<string>();
-
-  constructor(
-    /**
-     * Bound on graphs remembered. Past it the window that opened first is
-     * forgotten, which at worst gives that graph a new one.
-     */
-    private readonly maxGraphs: number,
-    private readonly windowMs = VM_RECONCILE_LOCAL_RPC_REFUSAL_WINDOW_MS,
-  ) {}
-
-  /**
-   * The graph's running pass met a refused read, whether or not the graph is
-   * asked again for it. True while the graph is inside its window, so it may
-   * be asked again shortly.
-   */
-  refused(key: string): boolean {
-    const now = Date.now();
-    this.#refusedPasses.add(key);
-    let openedAt = this.#openedAt.get(key);
-    if (openedAt === undefined) {
-      if (this.#openedAt.size >= this.maxGraphs) {
-        const [first] = this.#openedAt.keys();
-        if (first !== undefined) this.#openedAt.delete(first);
-      }
-      openedAt = now;
-      this.#openedAt.set(key, openedAt);
-    }
-    return now - openedAt < this.windowMs;
-  }
-
-  /**
-   * The pass ended. One that succeeded without meeting a refused read closes
-   * the graph's window.
-   */
-  passEnded(key: string, succeeded: boolean): void {
-    const refused = this.#refusedPasses.delete(key);
-    if (succeeded && !refused) this.#openedAt.delete(key);
   }
 }
 

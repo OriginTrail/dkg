@@ -18,15 +18,14 @@ import {
 import {
   askVmReconcileAgainAfterLocalRpcRefusal,
   isLocalRpcRefusal,
-  VM_RECONCILE_LOCAL_RPC_REFUSAL_WINDOW_MS,
   VmReconcileLocalRpcRefusalError,
-  VmReconcileLocalRpcRefusalWindow,
   VmReconcileRefusedSliceReads,
 } from '../src/internal/vm-reconcile-local-rpc-refusal.js';
+import { VM_RECONCILE_RETRY_WINDOW_MS, VmReconcileRetryWindow } from '../src/internal/vm-reconcile-retry-window.js';
 import { VmReconcileSchedulingRuntime } from '../src/vm-reconcile-dispatcher.js';
 import { RETRY_MS, localCgId, notSent, reverted, scripted, subscribedHost, useFakeClock, type Step } from './_helpers/vm-refusal-host.js';
 
-const WINDOW_MS = VM_RECONCILE_LOCAL_RPC_REFUSAL_WINDOW_MS;
+const WINDOW_MS = VM_RECONCILE_RETRY_WINDOW_MS;
 
 const COUNT_NOT_SENT = 'cgStorage.getContextGraphKaCount via RPC #1 waited 4000ms for local RPC admission and was not sent';
 const waitingLine = (contextGraphId: string, refusal: string): string =>
@@ -870,15 +869,15 @@ describe('the window in which a graph is asked again', () => {
     vi.setSystemTime(now);
   }
   /** One pass of the graph that met a refused read: whether it is inside its window. */
-  function refusedPass(window: VmReconcileLocalRpcRefusalWindow, graph: string, succeeded = false): boolean {
-    const inside = window.refused(graph);
+  function refusedPass(window: VmReconcileRetryWindow, graph: string, succeeded = false): boolean {
+    const inside = window.interrupted(graph);
     window.passEnded(graph, succeeded);
     return inside;
   }
 
   it('opens with the first refused pass and runs out after its length', () => {
     useClockAt(1_000_000);
-    const window = new VmReconcileLocalRpcRefusalWindow(8, 10_000);
+    const window = new VmReconcileRetryWindow(8, 10_000);
     expect(refusedPass(window, 'graph')).toBe(true);
     vi.setSystemTime(1_000_000 + 9_999);
     expect(refusedPass(window, 'graph')).toBe(true);
@@ -891,7 +890,7 @@ describe('the window in which a graph is asked again', () => {
 
   it('closes with a pass that succeeded without meeting a refused read, and with no other', () => {
     useClockAt(1_000_000);
-    const window = new VmReconcileLocalRpcRefusalWindow(8, 10_000);
+    const window = new VmReconcileRetryWindow(8, 10_000);
     expect(refusedPass(window, 'graph')).toBe(true);
     vi.setSystemTime(1_000_000 + 60_000);
     expect(refusedPass(window, 'graph')).toBe(false);
@@ -910,7 +909,7 @@ describe('the window in which a graph is asked again', () => {
 
   it('is kept per graph', () => {
     useClockAt(1_000_000);
-    const window = new VmReconcileLocalRpcRefusalWindow(8, 10_000);
+    const window = new VmReconcileRetryWindow(8, 10_000);
     expect(refusedPass(window, 'first')).toBe(true);
     vi.setSystemTime(1_000_000 + 10_000);
     expect(refusedPass(window, 'second')).toBe(true);
@@ -922,7 +921,7 @@ describe('the window in which a graph is asked again', () => {
 
   it('remembers a bounded number of graphs and forgets the window that opened first', () => {
     useClockAt(1_000_000);
-    const window = new VmReconcileLocalRpcRefusalWindow(2, 10_000);
+    const window = new VmReconcileRetryWindow(2, 10_000);
     expect(refusedPass(window, 'first')).toBe(true);
     expect(refusedPass(window, 'second')).toBe(true);
     vi.setSystemTime(1_000_000 + 10_000);

@@ -10,7 +10,7 @@ import {
   VmReconcileAbsentTargetBackoff,
   type VmReconcileAbsentTargetBackoffOptions,
 } from './internal/vm-reconcile-absent-target-backoff.js';
-import { VmReconcileLocalRpcRefusalWindow } from './internal/vm-reconcile-local-rpc-refusal.js';
+import { VmReconcileRetryWindow } from './internal/vm-reconcile-retry-window.js';
 import type { VmReconcileSweepAdmission } from './internal/vm-reconcile-sweep-admission.js';
 import { VmReconcileSweepPlanner } from './internal/vm-reconcile-sweep.js';
 import { VmReconcileLiveCounts } from './internal/vm-reconcile-pass-head.js';
@@ -566,7 +566,7 @@ export class VmReconcileSchedulingRuntime<T> {
   private readonly planner: VmReconcileSweepPlanner;
   private readonly sweepAdmission: VmReconcileSweepAdmission<T>;
   private readonly localAdmissionWait: VmReconcileLocalAdmissionWait;
-  private readonly localRpcRefusals: VmReconcileLocalRpcRefusalWindow;
+  private readonly retryWindow: VmReconcileRetryWindow;
   private readonly deferredSweeps = new DeferredVmSweeps();
   private readonly absentTargets: VmReconcileAbsentTargetBackoff;
 
@@ -591,7 +591,7 @@ export class VmReconcileSchedulingRuntime<T> {
           if (error instanceof ContextGraphNameAbsentError) this.absentTargets.noteAbsent(key);
           throw error;
         } finally {
-          this.localRpcRefusals.passEnded(key, succeeded);
+          this.retryWindow.passEnded(key, succeeded);
           this.localAdmissionWait.passEnded(pass);
         }
       },
@@ -616,7 +616,7 @@ export class VmReconcileSchedulingRuntime<T> {
       },
       maxWaiters: options.maxPending ?? 256,
     });
-    this.localRpcRefusals = new VmReconcileLocalRpcRefusalWindow(options.maxPending ?? 256);
+    this.retryWindow = new VmReconcileRetryWindow(options.maxPending ?? 256);
     this.absentTargets = new VmReconcileAbsentTargetBackoff(options.absentTargetBackoff);
     this.planner = new VmReconcileSweepPlanner({
       discoveryBatchSize: options.discoveryBatchSize ?? 8,
@@ -691,7 +691,11 @@ export class VmReconcileSchedulingRuntime<T> {
     key: string,
     options: LocalAdmissionWaitOptions,
   ): 'parked' | 'again' | undefined {
-    if (!this.localRpcRefusals.refused(key)) return undefined;
+    return this.deferInterruptedPass(key, options);
+  }
+
+  private deferInterruptedPass(key: string, options: LocalAdmissionWaitOptions): 'parked' | 'again' | undefined {
+    if (!this.retryWindow.interrupted(key)) return undefined;
     return this.localAdmissionWait.defer(key, options);
   }
 
@@ -701,7 +705,7 @@ export class VmReconcileSchedulingRuntime<T> {
    * without meeting one shows the node's RPC admission open again.
    */
   noteLocalRpcRefusal(key: string): void {
-    this.localRpcRefusals.refused(key);
+    this.retryWindow.interrupted(key);
   }
 
   /**
@@ -717,7 +721,7 @@ export class VmReconcileSchedulingRuntime<T> {
     key: string,
     options: LocalAdmissionWaitOptions,
   ): 'parked' | 'again' | undefined {
-    return this.deferForLocalRpcRefusal(key, options);
+    return this.deferInterruptedPass(key, options);
   }
   /** Fresh evidence for the graph, such as a new binding: no earlier failure holds it back. */
   releaseLiveHold(key: string): void {

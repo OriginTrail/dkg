@@ -20,7 +20,7 @@ import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import type { ChainAdapter, ContextGraphLiveAuthority } from '@origintrail-official/dkg-chain';
-import { VM_RECONCILE_LOCAL_RPC_REFUSAL_WINDOW_MS } from '../src/internal/vm-reconcile-local-rpc-refusal.js';
+import { VM_RECONCILE_RETRY_WINDOW_MS } from '../src/internal/vm-reconcile-retry-window.js';
 import {
   askVmReconcileAgainAfterOvertakenPass,
   VmReconcileOvertakenError,
@@ -36,7 +36,7 @@ const CORE = '12D3KooWOvertakenPassCore';
 const localCgId = '0x0000000000000000000000000000000000000001/overtaken-pass';
 /** The wait's delay before a graph is asked again. */
 const RETRY_MS = 2_500;
-const WINDOW_MS = VM_RECONCILE_LOCAL_RPC_REFUSAL_WINDOW_MS;
+const WINDOW_MS = VM_RECONCILE_RETRY_WINDOW_MS;
 
 const overtakenLine = (contextGraphId: string): string =>
   `VM reconcile for "${contextGraphId}" was overtaken by a change to the graph's `
