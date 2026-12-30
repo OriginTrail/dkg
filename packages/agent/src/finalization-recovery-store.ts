@@ -381,7 +381,8 @@ export interface FinalizationRecoveryStore {
     commit: FinalizationRecoveryVerifiedEvidenceCommit,
   ): Promise<FinalizationRecoveryVerifyResult>;
   markReorged(key: string, generation: number, lastError: string): Promise<boolean>;
-  clearSettledRetry(key: string, generation: number): Promise<void>;
+  /** Ends the retry of a settled entry; with `endPublisherUpgrade` also a pending publisher upgrade. */
+  clearSettledRetry(key: string, generation: number, endPublisherUpgrade?: boolean): Promise<void>;
   rejectSettled(key: string, generation: number, lastError: string): Promise<boolean>;
   isAttemptDue(entry: FinalizationRecoveryEntry): boolean;
   /**

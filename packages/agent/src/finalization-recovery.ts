@@ -24,6 +24,7 @@ import {
 } from './finalization-recovery-comparison.js';
 import { FinalizationPublisherAuthorityObserver, type FinalizationPublisherAuthorityLiveEntry } from './finalization-publisher-authority-observer.js';
 import { replayVerifiedMemoryReader, supersedeEntryHeldInVerifiedMemory, type ResolvedVerifiedMemoryCopy, type VerifiedMemoryCopyReader, type ExactVerifiedMemoryCopyQuery } from './finalization-recovery-verified-memory.js';
+import { settledRetryIsStillDue, settledVersionStanding } from './finalization-recovery-settled.js';
 
 export type FinalizationRecoveryApplyOutcome =
   | 'applied'
@@ -708,7 +709,9 @@ export class FinalizationRecovery<
             deferredRetryDelayMs(matchingEntry.attemptCount),
           )
         : 'none';
-      if (outcome !== 'none') return outcome;
+      if (entry.state === 'SETTLED'
+        ? !await settledRetryIsStillDue(store, entry)
+        : outcome !== 'none') return outcome;
       await this.recordDeferred(
         entry,
         'background-no-match',
@@ -1443,6 +1446,7 @@ export class FinalizationRecovery<
     entry: FinalizationRecoveryEntry,
     candidate: ParsedGraphScopedFinalization,
     publisherPeerId: string,
+    newerOnChain = false,
   ): Promise<boolean> {
     try {
       const prepared = await this.materializer.prepare({
@@ -1452,6 +1456,11 @@ export class FinalizationRecovery<
         candidate,
       });
       if (prepared?.publisherPeerId === publisherPeerId) return true;
+      if (newerOnChain) {
+        // The shared copy of this version is gone, and the chain is past it: nothing is left to upgrade.
+        await this.clearSettledRetry(entry, true);
+        return false;
+      }
     } catch (error) {
       if (!this.materializer.isRetryableError(error)) throw error;
     }
@@ -1502,11 +1511,11 @@ export class FinalizationRecovery<
     return undefined;
   }
 
-  private async clearSettledRetry(entry: FinalizationRecoveryEntry): Promise<void> {
+  private async clearSettledRetry(entry: FinalizationRecoveryEntry, endPublisherUpgrade = false): Promise<void> {
     const store = this.getStore();
-    if (!store || (entry.attemptCount === 0 && entry.nextAttemptAt === undefined)) return;
+    if (!store || (!endPublisherUpgrade && entry.attemptCount === 0 && entry.nextAttemptAt === undefined)) return;
     try {
-      await store.clearSettledRetry(entry.key, entry.generation);
+      await store.clearSettledRetry(entry.key, entry.generation, endPublisherUpgrade);
     } catch (error) {
       this.log.warn(
         `Finalization recovery settled retry reset failed for ${entry.ual}: `
@@ -1784,7 +1793,8 @@ export class FinalizationRecovery<
       return 'none';
     }
 
-    const matchesReplayTarget = await this.settledMatchesReplayTarget(entry, input);
+    const standing = await settledVersionStanding(this.chain, entry, input, this.log);
+    const matchesReplayTarget = standing === 'target';
     if (!this.getStore()?.isAttemptDue(entry)) {
       return matchesReplayTarget ? 'retry-pending' : 'none';
     }
@@ -1800,6 +1810,7 @@ export class FinalizationRecovery<
           sameCanonicalFinalizationPlacement(canonical.receipt, evidence)
             ? 'trusted publisher access semantics arrived after settlement'
             : 'trusted publisher access semantics and canonical placement changed after settlement',
+          standing === 'newer-on-chain',
           deferredRetryDelay,
         );
         if (!matchesReplayTarget) return 'none';
@@ -1821,6 +1832,12 @@ export class FinalizationRecovery<
         entry,
         candidate,
         evidence,
+      }).catch((error: unknown) => {
+        // The worker came for the receipt, and that is answered. Bringing content that is missing
+        // here is the task of chain reconciliation, which asks other nodes for it.
+        if (deferredRetryDelay === undefined) throw error;
+        this.log.info(`Finalization recovery leaves the content of ${entry.ual} to chain reconciliation: ${error instanceof Error ? error.message : String(error)}`);
+        return undefined;
       });
       return replayOutcome === 'promoted'
         || replayOutcome === 'already-confirmed'
@@ -1834,6 +1851,7 @@ export class FinalizationRecovery<
           entry,
           candidate,
           'trusted publisher access semantics and canonical placement changed after settlement',
+          standing === 'newer-on-chain',
           deferredRetryDelay,
         );
         if (!matchesReplayTarget) return 'none';
@@ -1888,6 +1906,7 @@ export class FinalizationRecovery<
     entry: FinalizationRecoveryEntry,
     candidate: ParsedGraphScopedFinalization,
     reason: string,
+    newerOnChain: boolean,
     deferredRetryDelay?: number,
   ): Promise<boolean> {
     const publisherPeerId = entry.trustedPublisherPeerId;
@@ -1897,6 +1916,7 @@ export class FinalizationRecovery<
         entry,
         candidate,
         publisherPeerId,
+        newerOnChain,
       )
     ) return false;
     const recoveryInput: FinalizationRecoveryLiveInput = {
@@ -1926,27 +1946,6 @@ export class FinalizationRecovery<
       return false;
     }
     return this.settleEntry(rearmed, result.outcome);
-  }
-
-  private async settledMatchesReplayTarget(
-    entry: FinalizationRecoveryEntry,
-    input: FinalizationRecoveryReplayInput,
-  ): Promise<boolean> {
-    try {
-      if (!equalBytes(
-        ethers.getBytes(entry.merkleRoot),
-        ethers.getBytes(input.merkleRoot),
-      )) return false;
-      if (!this.chain?.getMerkleRootCount) return false;
-      const rootCount = await this.chain.getMerkleRootCount(BigInt(input.kaId));
-      return rootCount === BigInt(entry.assertionVersion);
-    } catch (error) {
-      this.log.info(
-        `Finalization recovery could not compare settled assertion version for ${entry.ual}: `
-          + `${error instanceof Error ? error.message : String(error)}`,
-      );
-      return false;
-    }
   }
 
   private async recoverSettledReorg(
