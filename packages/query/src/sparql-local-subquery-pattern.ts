@@ -20,7 +20,8 @@ type SelectPlan = { kind: 'literal'; source: string } | {
 } & (
   | { kind: 'direct'; children: Operand[] }
   | { kind: 'once'; once: SourceSpan; names: string[]; trailing: string; sort: OriginSort }
-  | { kind: 'page'; children: Operand[]; names: string[]; matchEnd: number; order?: { at: number; text: string }; trailing: string; deferred?: DeferredProjection }
+  | { kind: 'page'; names: string[]; match: SourceSpan & { children: Operand[]; deferred?: DeferredProjection };
+      modifiers: { before: SourceSpan; order: string; after: SourceSpan }; trailing: string }
 );
 
 type Copy = 'original' | 'match';
@@ -190,9 +191,13 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     const projection = star && route.deferred
       ? select.outputs.filter(output => output.source !== route.deferred?.variable).map(output => output.source).join(' ') + ' '
       : base.projection;
-    return { ...base, projection, ...route, children: planChildren(), matchEnd: tokens[where.closingTokenIndex]!.end,
-      order: replayed && names.length
-        ? { at: entry.sliceOffset, text: replayOrder(entry, names) } : undefined, trailing };
+    const matchEnd = tokens[where.closingTokenIndex]!.end;
+    const order = replayed && names.length ? replayOrder(entry, names) : '';
+    const insert = order ? entry.sliceOffset : to;
+    return { ...base, projection, kind: 'page', names, trailing,
+      match: { start: base.rest, end: matchEnd, children: planChildren(), deferred: route.deferred },
+      modifiers: { before: { start: matchEnd, end: insert }, order, after: { start: insert, end: to } },
+    };
   }
 
   const replaySource = createBlankNodeRenamer(scope);
@@ -260,13 +265,13 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
         FILTER(CONTAINS(CONCAT(" ", ${origins}, " "), CONCAT(" ", STR(${graph}), " ")))
       } }`;
     }
-    const { deferred, matchEnd, children } = plan;
+    const { match, modifiers } = plan;
+    const { deferred } = match;
     const hidden = deferred?.hidden ?? [];
     const key = hidden.join(' ') + (hidden.length ? ' ' : '');
-    const body = plan.order
-      ? render(rest, plan.order.at, children, copy, deferred) + plan.order.text
-        + render(plan.order.at, to, [], copy)
-      : render(rest, to, children, copy, deferred);
+    const matchBody = (mode: Copy) => render(match.start, match.end, match.children, mode, deferred);
+    const modifier = ({ start, end }: SourceSpan) => render(start, end, [], copy);
+    const body = matchBody(copy) + modifier(modifiers.before) + modifiers.order + modifier(modifiers.after);
     // The distinct page owns its slice. Restore the graph of each selected
     // binding by matching the same terms AND the same boundness. Otherwise
     // an unbound winner would also match a losing bound row.
@@ -277,7 +282,7 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     const outputs = names.join(' ');
     const page = `${head}${unit}${key}${projection}${body}`;
     const winner = names.length ? `SELECT ${outputs} ${deferred?.expression ?? ''} ${flags} WHERE { { ${page} } }` : page;
-    const matches = render(rest, matchEnd, children, 'match', deferred);
+    const matches = matchBody('match');
     const replay = `${head}${graph} ${key}${projection}${matches} ${trailing}`;
     const replayText = names.length ? `SELECT ${graph} ${outputs} ${flags} WHERE { { ${replay} } }` : replay;
     const joined = `{ ${winner} } { ${replayText} }`;
