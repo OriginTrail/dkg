@@ -150,6 +150,13 @@ export function ownerPeerClaimHolds(claim: OwnerPeerClaim): boolean {
  * running, another node is not checked until one of them ends.
  */
 export class OwnerTieCheckBudget {
+  // Leave the final tenth of each resource available for graphs we already
+  // host. A single shared counter still enforces each existing hard limit.
+  // Round down the reserve so a small budget can still admit a pending tie.
+  #limit(total: number, priority: 'normal' | 'pending'): number {
+    return priority === 'normal' ? total : total - Math.floor(total / 10);
+  }
+
   readonly #now: () => number;
   readonly #perSender: number;
   readonly #perMinute: number;
@@ -169,19 +176,19 @@ export class OwnerTieCheckBudget {
   }
 
   /** Counts one check for `peerId`; false when its own or the node's limit for the minute is reached. */
-  allow(peerId: string): boolean {
+  allow(peerId: string, priority: 'normal' | 'pending' = 'normal'): boolean {
     const now = this.#now();
+    if (now - this.#all.start >= MINUTE_MS) this.#all = { start: now, count: 0 };
+    if (this.#all.count >= this.#limit(this.#perMinute, priority)) return false;
     let window = this.#senders.get(peerId);
     if (window === undefined || now - window.start >= MINUTE_MS) {
       this.#senders.delete(peerId);
       this.#dropEnded(now);
-      if (this.#senders.size >= this.#sendersMax) return false;
+      if (this.#senders.size >= this.#limit(this.#sendersMax, priority)) return false;
       window = { start: now, count: 0 };
       this.#senders.set(peerId, window);
     }
-    if (window.count >= this.#perSender) return false;
-    if (now - this.#all.start >= MINUTE_MS) this.#all = { start: now, count: 0 };
-    if (this.#all.count >= this.#perMinute) return false;
+    if (window.count >= this.#limit(this.#perSender, priority)) return false;
     window.count += 1;
     this.#all.count += 1;
     return true;

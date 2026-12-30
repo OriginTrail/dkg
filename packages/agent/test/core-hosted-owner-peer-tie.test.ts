@@ -173,6 +173,19 @@ describe('readOwnerShareHeader', () => {
 });
 
 describe('OwnerTieCheckBudget', () => {
+  it.each(['perSender', 'perMinute', 'sendersMax'] as const)('reserves hosted capacity at the %s limit', limit => {
+    let now = NOW;
+    const budget = new OwnerTieCheckBudget({ [limit]: 10 }, () => now);
+    const source = (i: number) => limit === 'perSender' ? OWNER_NODE : `sender-${i}`;
+    for (let i = 0; i < 9; i++) expect(budget.allow(source(i), 'pending')).toBe(true);
+    expect(budget.allow(source(9), 'pending')).toBe(false);
+    expect(budget.allow(source(9))).toBe(true);
+    expect(budget.allow(source(10))).toBe(false);
+    now += 60_000;
+    expect(budget.allow(source(10), 'pending')).toBe(true);
+  });
+
+
   it(`allows ${OWNER_TIE_CHECKS_PER_SENDER_PER_MINUTE} checks per sender a minute, then refuses it until its minute ends`, () => {
     let now = NOW;
     const budget = new OwnerTieCheckBudget({}, () => now);
