@@ -44,15 +44,16 @@ it('reads both published and private members in one native Blazegraph snapshot',
       expect((await legacyPublishedPresence(store, asset)).status).toBe('missing');
       // Use the same payload graph and a different marker partition.
       // Data for the missing subject in an unrelated graph must not count.
-      const direct = { ...asset, ual: ual + '-direct' };
+      const first = { ...child, subject: 'urn:direct:first' };
+      const second = { ...child, subject: 'urn:direct:second' };
+      const direct = { ...asset, ual: ual + '-direct', merkleRoot: computeFlatKCRootV10([first, second], []) };
       const meta = contextGraphMetaUri(contextGraphId);
       const directLink = (object: string) => ({
         subject: direct.ual, predicate: 'http://dkg.io/ontology/entity', object, graph: meta,
       });
-      const second = { ...child, subject: 'urn:absent' };
       await store.insert([
         { subject: direct.ual, predicate: 'http://dkg.io/ontology/status', object: '"confirmed"', graph: contextGraphMetaUri(contextGraphId, '42') },
-        directLink(pub.subject), directLink(second.subject), { ...second, graph: 'urn:elsewhere' },
+        first, directLink(first.subject), directLink(second.subject), { ...second, graph: 'urn:elsewhere' },
       ]);
       expect((await legacyPublishedPresence(store, direct)).status).toBe('missing');
       await store.insert([second]);

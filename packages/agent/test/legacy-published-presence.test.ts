@@ -254,7 +254,7 @@ describe('legacy published presence', () => {
     const priv = `"${ethers.hexlify(secret)}"`;
     const root = ROWS[0]!;
     const width = EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES + extra
-      - Buffer.byteLength(root.subject + root.predicate + priv + priv + '""');
+      - Buffer.byteLength(root.subject + root.predicate + priv + priv + '""membercommitmentanchor');
     const object = `"é${'x'.repeat(width - Buffer.byteLength('é'))}"`;
     chain.root = computeFlatKCRootV10([{ ...root, object }], [secret]);
     const stored = `"${ethers.hexlify(chain.root)}"`;
@@ -264,7 +264,7 @@ describe('legacy published presence', () => {
       { subject: UAL, predicate: DKG + 'privateMerkleRoot', object: priv, graph },
     ]);
     const query = store.query.bind(store);
-    const bindings: Record<string, string>[] = [{ root: root.subject, p: root.predicate, o: object }, { priv }, { stored }];
+    const bindings: Record<string, string>[] = [{ kind: 'member', root: root.subject, p: root.predicate, o: object }, { kind: 'commitment', priv }, { kind: 'anchor', stored }];
     vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) =>
       opts?.source === 'agent.finalization.legacyPrivateMembers' ? { type: 'bindings', bindings } : query(sparql, opts));
     await (extra ? expectMissing : expectLegacyCopy)(handler());
@@ -286,8 +286,8 @@ describe('legacy published presence', () => {
       { subject: UAL, predicate: DKG + 'privateMerkleRoot', object: priv, graph },
     ]);
     const bindings: Record<string, string>[] = [
-      ...rows.map(q => ({ root: q.subject, p: q.predicate, o: q.object })),
-      { root: paired }, { paired, priv }, { stored }, { tokenLayout: "1" },
+      ...rows.map(q => ({ kind: 'member', root: q.subject, p: q.predicate, o: q.object })),
+      { kind: 'member', root: paired }, { kind: 'commitment', paired, priv }, { kind: 'anchor', stored }, { kind: 'token' },
     ];
     const query = store.query.bind(store);
     let responseTooLarge = false;
@@ -302,7 +302,7 @@ describe('legacy published presence', () => {
     expect(bindings).toHaveLength(capacity);
     await expectLegacyCopy(target);
     // A UAL-level copy of the token commitment contributes no new data.
-    bindings.push({ priv });
+    bindings.push({ kind: 'commitment', priv });
     await expectMissing(target);
     bindings.pop();
     responseTooLarge = true;

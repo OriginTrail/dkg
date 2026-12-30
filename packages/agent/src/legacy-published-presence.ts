@@ -83,6 +83,11 @@ function otherAsset(meta: string[], ual: string): string {
   }`;
 }
 
+const entity = `VALUES ?entityPredicate { ${entityValues} }`;
+const directLink = (ual: string, variable: '?root' | '?parent') => `${entity} <${ual}> ?entityPredicate ${variable}`;
+const rootPayload = `?root ?p ?o ${publishedContentFilter('?p')}`;
+const directCommitment = (ual: string) => `<${ual}> <${DKG}privateMerkleRoot> ?priv`;
+
 // Most older public assets link their subjects straight from the UAL.
 // Discover the marker, namespace and completeness in a single snapshot.
 // One missing subject wins over any number of intact subjects. Named
@@ -95,17 +100,16 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Route | Pr
   const graphs = (iris: string[]) => iris.map(iri => `<${assertSafeIri(iri)}>`).join(' ');
   // DISTINCT has four non-label outcomes and at most one valid label.
   // Six rows therefore suffice to detect ambiguity, even for large assets.
-  const payload = `VALUES ?d { ${graphs(data)} } GRAPH ?d { ?root ?p ?o ${publishedContentFilter('?p')} }`;
+  const payload = `VALUES ?d { ${graphs(data)} } GRAPH ?d { ${rootPayload} }`;
   const discovery = await store.query(`SELECT DISTINCT ?fact ?name WHERE {
     VALUES ?g { ${graphs(meta)} }
     GRAPH ?g {
       { <${ual}> <${DKG}status> "confirmed" . BIND("marked" AS ?fact) }
       ${hint === undefined ? `UNION { <${ual}> <${DKG}subGraphName> ?name . BIND("label" AS ?fact) }` : ''}
       UNION { ?token <${DKG}partOf> <${ual}> . BIND("detail" AS ?fact) }
-      UNION { <${ual}> <${DKG}privateMerkleRoot> ?priv . BIND("detail" AS ?fact) }
+      UNION { ${directCommitment(ual)} . BIND("detail" AS ?fact) }
       UNION {
-        VALUES ?entity { ${entityValues} }
-        <${ual}> ?entity ?root .
+        ${directLink(ual, '?root')} .
         BIND(IF(EXISTS { ${otherAsset(meta, ual)} }, "detail",
           IF(EXISTS { ${payload} }, "held", "missing")) AS ?fact)
       }
@@ -144,9 +148,8 @@ function presencePatterns({ meta, data, marker, namespaceGuard }: Route, ual: st
   // Blazegraph expands property paths to UNION. Nesting that UNION in
   // another graph alternative can fail during planning. Bind the two
   // accepted predicates explicitly and keep the alternatives flat.
-  const entity = `VALUES ?entityPredicate { ${entityValues} }`;
   const memberLinks = (variable: '?root' | '?parent') => [
-    union(meta, `${entity} <${ual}> ?entityPredicate ${variable}`),
+    union(meta, directLink(ual, variable)),
     union(meta, `${entity} ?token <${DKG}partOf> <${ual}> ; ?entityPredicate ${variable}`),
   ].join(' UNION ');
   const links = memberLinks('?root');
@@ -160,12 +163,12 @@ function presencePatterns({ meta, data, marker, namespaceGuard }: Route, ual: st
   // verify even when the context graph holds unrelated rows on its subjects.
   const replica = (pattern: string) => data.map(graph =>
     `{ GRAPH <${assertSafeIri(graph)}> { ${pattern} } BIND(<${assertSafeIri(graph)}> AS ?copy) }`).join(' UNION ');
-  const payload = replica(`?root ?p ?o ${publishedContentFilter('?p')}`);
+  const payload = replica(rootPayload);
   // Resolve the marker, effective namespace, membership and all roots
   // in one snapshot. No row means the earlier routing evidence changed.
   // A bound marker alone means the copy needs recovery.
   const commitments = [
-    union(meta, `<${ual}> <${DKG}privateMerkleRoot> ?priv`),
+    union(meta, directCommitment(ual)),
     union(meta, `${entity} ?member <${DKG}partOf> <${ual}> ; <${DKG}privateMerkleRoot> ?priv ; ?entityPredicate ?paired`),
   ].join(' UNION ');
   return { ual, marker, namespaceGuard, links, payload, replica, memberLinks, commitments, orphaned };
@@ -234,26 +237,27 @@ async function readPrivateSnapshot(
   // The publisher includes skolemized blank nodes in a root's public
   // statements. Select descendants by a full boundary, and project the
   // actual subject once even when metadata or replicas are duplicated.
-  const children = replica( `?child ?p ?o
+  const children = replica(`?root ?p ?o
     ${publishedContentFilter('?p')}
-    FILTER(CONTAINS(STR(?child), "/.well-known/genid/"))`);
+    FILTER(CONTAINS(STR(?root), "/.well-known/genid/"))`);
   // Older collections collapsed all commitments onto the UAL. Detect
   // token metadata independently so that losing a token's commitment
   // cannot silently switch the collection to the collapsed policy.
-  const tokens = union(meta, `?entry <${DKG}partOf> <${ual}> . BIND(1 AS ?tokenLayout)`);
-  const snapshot = await store.query(`SELECT DISTINCT ?copy ?root ?child ?p ?o ?paired ?priv ?stored ?tokenLayout ?orphan WHERE {
+  const tokens = union(meta, `?entry <${DKG}partOf> <${ual}>`);
+  const snapshot = await store.query(`SELECT DISTINCT ?kind ?copy ?root ?p ?o ?paired ?priv ?stored WHERE {
     FILTER EXISTS { ${marker} }
     ${namespaceGuard}
-    { { ${links} } OPTIONAL { ${payload} } }
+    { { ${links} } OPTIONAL { ${payload} } BIND("member" AS ?kind) }
     UNION {
       { ${children} }
       { ${memberLinks('?parent')} }
-      FILTER(STRSTARTS(STR(?child), CONCAT(STR(?parent), "/.well-known/genid/")))
+      FILTER(STRSTARTS(STR(?root), CONCAT(STR(?parent), "/.well-known/genid/")))
+      BIND("child" AS ?kind)
     }
-    UNION ${commitments}
-    UNION ${anchor}
-    UNION ${tokens}
-    UNION { { ${orphaned} } BIND(1 AS ?orphan) }
+    UNION { { ${commitments} } BIND("commitment" AS ?kind) }
+    UNION { { ${anchor} } BIND("anchor" AS ?kind) }
+    UNION { { ${tokens} } BIND("token" AS ?kind) }
+    UNION { { ${orphaned} } BIND("orphan" AS ?kind) }
   } LIMIT ${MEMBER_SNAPSHOT_MAX_ROWS + 1}`, {
     source: 'agent.finalization.legacyPrivateMembers', maxResponseBytes: EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES,
   }).catch(error => {
@@ -277,23 +281,19 @@ function decodePrivateSnapshot(rows: readonly Record<string, string>[]): Snapsho
   for (const row of rows) {
     for (const term of Object.values(row)) bytes += Buffer.byteLength(term);
     if (bytes > EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES) return { kind: 'missing' };
-    // Each UNION arm has one discriminator. Reject overlapping or
-    // incomplete rows before they can contribute positive evidence.
-    const variants = [row.orphan, row.tokenLayout, row.root, row.child, row.priv, row.stored];
-    if (variants.filter(value => value !== undefined).length !== 1
-      || (row.p === undefined) !== (row.o === undefined)
-      || (row.paired !== undefined && row.priv === undefined)) return { kind: 'unknown' };
-    if (row.orphan) return { kind: 'missing' };
-    if (row.tokenLayout) {
+    const kind = stripLiteral(row.kind ?? '');
+    if (kind === 'orphan') return { kind: 'missing' };
+    if (kind === 'token') {
       tokenLayout = true;
-    } else if (row.root) {
-      members.add(row.root);
+    } else if (kind === 'member' || kind === 'child') {
+      if (!row.root || (row.p === undefined) !== (row.o === undefined)) return { kind: 'unknown' };
+      if (kind === 'member') members.add(row.root);
+      else if (!row.p) return { kind: 'unknown' };
       if (row.p && row.o) {
         quads.push({ subject: row.root, predicate: row.p, object: row.o, graph: row.copy ?? '' });
       }
-    } else if (row.child && row.p && row.o) {
-      quads.push({ subject: row.child, predicate: row.p, object: row.o, graph: row.copy ?? '' });
-    } else if (row.priv || row.stored) {
+    } else if (kind === 'commitment' || kind === 'anchor') {
+      if (kind === 'commitment' ? !row.priv || row.stored : !row.stored || row.priv) return { kind: 'unknown' };
       const hex = stripLiteral(row.priv ?? row.stored!).replace(/^0x/i, '').toLowerCase();
       if (!/^[a-f0-9]{64}$/.test(hex)) {
         if (row.priv) return { kind: 'missing' };
