@@ -1,4 +1,4 @@
-import { EvmLogRangeUnavailableError, historyUnavailable } from '../src/evm-log-range.js';
+import { EvmLogRangeUnavailableError } from '../src/evm-log-range.js';
 import { ethers } from 'ethers';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -395,16 +395,14 @@ describe('a registry above the fast cap without Multicall3', () => {
     cause: new EvmLogRangeUnavailableError('historical logs unavailable', { kind: 'depth' }),
   });
 
-  function withProviders(first: 'depth' | 'span', second: 'depth' | 'span' | 'success' | 'probe') {
+  function withProviders(first: 'depth' | 'span', second: 'depth' | 'span' | 'success') {
     const scenario = longRegistry(100n, 2);
     const { adapter, resolveContractDeployBlock } = scenario;
     // Keep the adapter's actual failover, range splitting and error wrapping.
     delete adapter.queryEventLogsPage;
     const calls: number[] = [];
-    const probe = vi.fn(async () => { throw new Error('probe failed'); });
     const endpoints = [first, second].map((answer, index) => ({
       ...scenario.provider,
-      ...(answer === 'probe' ? { getBlockNumber: probe } : {}),
       queryFilter: async (_filter: unknown, from: number) => {
         calls.push(index);
         if (answer === 'success') return from === 100 ? unnamedCreations(100n, []) : [];
@@ -413,14 +411,9 @@ describe('a registry above the fast cap without Multicall3', () => {
     }));
     adapter.validatedRpcEndpoint = (provider: unknown) => ({ providerForRequest: async () => provider });
     adapter.contracts.contextGraphStorage.connect = (provider: unknown) => provider;
-    const scanProviders = endpoints.map((provider, i) => ({ provider, backendHead: i === 1 && second === 'probe' ? 99 : 103 }));
+    const scanProviders = endpoints.map(provider => ({ provider, backendHead: 103 }));
     resolveContractDeployBlock.mockResolvedValue({ fromBlock: 100, head: 103, scanProviders });
-    // The registry fence filters providers behind its anchor before page
-    // reads. Other consumers pass all providers directly to the page reader.
-    const page = () => adapter.queryEventLogsPage(
-      adapter.contracts.contextGraphStorage, {}, 100, 103, scanProviders, new Map(), 'test page',
-    );
-    return { ...scenario, calls, probe, page };
+    return { ...scenario, calls };
   }
 
   it.each([['span', 'depth'], ['depth', 'span']] as const)('does not read slots after mixed %s and %s errors', async (first, second) => {
@@ -435,15 +428,6 @@ describe('a registry above the fast cap without Multicall3', () => {
     await expect(lookUp(adapter, [100n])).resolves.toEqual(new Map([[name(100n), 100n]]));
     expect(calls).toEqual([0, 1]);
     expect(new Set(slotReads).size).toBe(100);
-  });
-
-  it('retains the depth refusal when the behind endpoint fails its probe', async () => {
-    const { page, calls, probe } = withProviders('depth', 'probe');
-    const error = await page().then(() => undefined, (failure: unknown) => failure);
-    expect(historyUnavailable(error)).toBe(true);
-    expect(error instanceof Error && historyUnavailable(error.cause)).toBe(true);
-    expect(calls).toEqual([0]);
-    expect(probe).toHaveBeenCalledOnce();
   });
 
   it('stops on lost slot quorum after the anchored log page refuses history', async () => {

@@ -3604,9 +3604,9 @@ export class EVMChainAdapterBase {
         // The others were short of this page when the scan read their heads, often by a
         // block or two on a fast chain. Once the eligible ones refuse, they may have it.
         const behind = scanProviders.filter(({ backendHead }) => backendHead < hi);
-        let probeFailure: unknown;
-        let depthFailure: unknown;
-        let otherFailure: unknown;
+        let pageError: unknown;
+        let attemptedPage = false;
+        let onlyDepthRefusals = true;
         for (const { provider: candidate, backendHead } of [...ordered, ...behind]) {
           let hasPage = backendHead >= hi;
           try {
@@ -3659,14 +3659,15 @@ export class EVMChainAdapterBase {
             if (classifyRpcRetryDisposition(err) === 'retry-later') throw err;
             // Fail over to the next backend. One that isn't known to have the page
             // never hides why one that has it refused.
-            if (!hasPage) probeFailure ??= err;
-            else if (historyUnavailable(err)) depthFailure = err;
-            else otherFailure = err;
+            // Keep the last eligible provider's diagnostics independent
+            // of the all-provider decision to allow a slot fallback.
+            if (hasPage) {
+              attemptedPage = true;
+              onlyDepthRefusals &&= historyUnavailable(err);
+              pageError = err;
+            } else if (!attemptedPage) pageError ??= err;
           }
         }
-        // A page failure outweighs a head probe. Only unanimous depth
-        // refusals allow the caller to fall back to slot reads.
-        const pageError = otherFailure ?? depthFailure ?? probeFailure;
         // Every eligible backend failed for this page → one error/timeout outcome.
         const outcome = pageError ? this._rpcOutcomeForError(pageError) : 'error';
         metrics.chainRpcTotal.add(1, {
@@ -3679,7 +3680,7 @@ export class EVMChainAdapterBase {
         const message = `${label}: no configured RPC could serve the log range [${lo}, ${hi}]` +
           `${pageError ? `: ${hostOnlyRpcText(errorMessage(pageError))}` : ''}.`;
         const options = pageError ? { cause: pageError } : undefined;
-        if (historyUnavailable(pageError)) throw new EvmLogRangeUnavailableError(message, { kind: 'depth' }, options);
+        if (attemptedPage && onlyDepthRefusals) throw new EvmLogRangeUnavailableError(message, { kind: 'depth' }, options);
         throw new Error(message, options);
       },
       {

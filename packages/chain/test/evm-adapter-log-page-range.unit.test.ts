@@ -11,6 +11,7 @@ import { ethers } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { EVMChainAdapter } from '../src/evm-adapter.js';
+import { historyUnavailable } from '../src/evm-log-range.js';
 import { loadAbi } from '../src/evm-adapter-abi.js';
 import { RPC_READ_STALL_TIMEOUT_MS } from '../src/evm-adapter-constants.js';
 import {
@@ -314,8 +315,10 @@ describe('queryEventLogsPage on the last page of a scan', () => {
       new Map(), 'test page',
     ).catch((e: unknown) => e);
     await vi.advanceTimersByTimeAsync(RPC_READ_STALL_TIMEOUT_MS + 1_000);
-    const { message } = await failed as Error;
-
+    const error = await failed as Error;
+    expect(historyUnavailable(error)).toBe(true);
+    expect(historyUnavailable(error.cause)).toBe(true);
+    const { message } = error;
     expect(message).toContain('is beyond the history, archive or plan limit at newest.example');
     expect(message).toContain('add one with the full log history to rpcUrls');
     expect(other.requests).toHaveLength(broken.delayHead === undefined ? 1 : 2);
@@ -328,12 +331,15 @@ describe('queryEventLogsPage on the last page of a scan', () => {
     const adapter = makeAdapter([newest.provider, other.provider]);
     const storage = new ethers.Contract(CG_STORAGE, cgInterface, newest.provider);
 
-    const { message } = await adapter.queryEventLogsPage(
+    const error = await adapter.queryEventLogsPage(
       storage, storage.filters.ContextGraphCreated(), lo, HEAD,
       [{ provider: newest.provider, backendHead: HEAD }, { provider: other.provider, backendHead: HEAD - 2 }],
       new Map(), 'test page',
     ).catch((e: unknown) => e) as Error;
 
+    // The last provider gives the diagnostic. The earlier 429 must still prevent slot fallback.
+    expect(historyUnavailable(error)).toBe(false);
+    const { message } = error;
     expect(message).toContain('is beyond the history, archive or plan limit at other.example');
     expect(message).toContain('add one with the full log history to rpcUrls');
     expect(newest.logRanges()).toEqual([[lo, HEAD]]);
