@@ -37,20 +37,26 @@ interface Waiter {
 
 export class SignerTxLanes {
   readonly #lanes = new Map<string, Lane>();
+  #now?: () => number;
 
   create(options: SignerTxSerializerOptions): SignerTxSerializer {
-    return new SignerTxSerializer(options, this.#lanes);
+    // Waiter and holder timestamps must share a clock across adapter handoffs.
+    this.#now ??= options.now ?? Date.now;
+    return new SignerTxSerializer({ ...options, now: this.#now }, this.#lanes);
   }
 }
 
 interface Lane {
-  observer?: SignerTxSerializer;
+  cadence?: Pick<SignerTxSerializerOptions, 'observeAfterMs' | 'observeIntervalMs'>;
   lastObservationAt?: number;
   /** Authoritative FIFO tail for this lane. It never rejects. */
   tail: Promise<void>;
   /** Queued + running operations. */
   depth: number;
-  holder?: { label: string; startedAt: number; lastProgressAt: number };
+  holder?: {
+    label: string; startedAt: number; lastProgressAt: number;
+    stallAfterMs: number; observe: (observation: SignerTxSerializerObservation) => void;
+  };
   /** Insertion-ordered, so the first entry is the longest-waiting. */
   waiters: Set<Waiter>;
   /** Exactly one observer lifecycle per wallet lane. */
@@ -96,13 +102,15 @@ export class SignerTxSerializer {
     const execute = async (): Promise<T> => {
       currentLane.waiters.delete(waiter);
       const startedAt = this.now();
-      const holder = { label, startedAt, lastProgressAt: startedAt };
+      const { stallAfterMs, observeAfterMs, observeIntervalMs } = this.options;
+      const holder = { label, startedAt, lastProgressAt: startedAt, stallAfterMs, observe: this.onObserve };
       currentLane.holder = holder;
-      // Preserve normal timer cadence for a single adapter. At a change
-      // of owner the new holder supplies both observation and stall policy.
-      if (currentLane.observer !== this) {
+      // A timer serves the whole lane, including later holders from other
+      // adapters. Only a change in observation cadence needs a new timer.
+      const cadence = currentLane.cadence;
+      if (cadence?.observeAfterMs !== observeAfterMs || cadence.observeIntervalMs !== observeIntervalMs) {
         this.clearObserver(currentLane);
-        currentLane.observer = this;
+        currentLane.cadence = { observeAfterMs, observeIntervalMs };
         this.ensureObserver(displayKey, currentLane);
       }
       const markProgress = () => {
@@ -156,8 +164,7 @@ export class SignerTxSerializer {
   /** Canonical health classification consumed by both logs and wallet choice. */
   state(key: string): SignerTxLaneState {
     const lane = this.lanes.get(signerWalletKey(key));
-    const owner = lane?.observer ?? this;
-    return classifyLaneState(lane, owner.now(), owner.options.stallAfterMs);
+    return classifyLaneState(lane, this.now(), lane?.holder?.stallAfterMs ?? this.options.stallAfterMs);
   }
 
   private ensureObserver(key: string, lane: Lane): void {
@@ -209,7 +216,7 @@ export class SignerTxSerializer {
       && (oldestWaiterMs ?? 0) < this.options.observeAfterMs
     ) return;
     lane.lastObservationAt = now;
-    this.onObserve({
+    holder.observe({
       key,
       depth: lane.depth,
       waiting: lane.waiters.size,
@@ -218,7 +225,7 @@ export class SignerTxSerializer {
       progressElapsedMs,
       oldestWaiterLabel: oldest?.label,
       oldestWaiterMs,
-      state: classifyLaneState(lane, now, this.options.stallAfterMs),
+      state: classifyLaneState(lane, now, holder.stallAfterMs),
     });
   }
 }
