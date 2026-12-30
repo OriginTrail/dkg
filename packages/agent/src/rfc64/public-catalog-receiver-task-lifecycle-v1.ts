@@ -247,10 +247,13 @@ export class Rfc64ReceiverTaskLifecycleV1<
    *   lock already made every head of a scope wait for each one before it.
    */
   takeNextRunnable(): TTask | undefined {
+    // Looked up once per graph and pass: a head held back during this pass has waited shorter than one held before it.
+    const longestHeld = new Map<string, TTask | undefined>();
     const index = this.#queue.findIndex((task) => {
       if (this.#activeByScopeKey.has(task.scopeKey)) return false;
-      if (!this.#rests(task)) return true;
+      if (!this.#rests(task, longestHeld)) return true;
       task.heldAt ??= this.pace!.now();
+      if (longestHeld.get(task.contextGraphId) === undefined) longestHeld.delete(task.contextGraphId);
       this.pace!.hold(task.contextGraphId, task.authorAddress, task.heldAt);
       return false;
     });
@@ -269,15 +272,19 @@ export class Rfc64ReceiverTaskLifecycleV1<
    * first head of a scope, a head a caller awaits, and a verified current head
    * never rest, and neither does a head that a newer one was tried in place of.
    */
-  #rests(task: TTask): boolean {
-    return this.#isFollowUp(task) && this.#hasNoTurnFor(task);
+  #rests(task: TTask, longestHeld?: Map<string, TTask | undefined>): boolean {
+    return this.#isFollowUp(task) && this.#hasNoTurnFor(task, longestHeld);
   }
 
   /** Nobody overtakes the head that has waited longest: while that one has no turn, quick lists of others would prolong its wait. */
-  #hasNoTurnFor({ contextGraphId, authorAddress }: TTask): boolean {
+  #hasNoTurnFor(
+    { contextGraphId, authorAddress }: TTask,
+    longestHeld = new Map<string, TTask | undefined>(),
+  ): boolean {
     if (this.pace === undefined) return false;
     if (this.pace.rests(contextGraphId, authorAddress)) return true;
-    const longest = this.#longestHeld(contextGraphId);
+    if (!longestHeld.has(contextGraphId)) longestHeld.set(contextGraphId, this.#longestHeld(contextGraphId));
+    const longest = longestHeld.get(contextGraphId);
     return longest !== undefined && this.pace.rests(contextGraphId, longest.authorAddress);
   }
 
