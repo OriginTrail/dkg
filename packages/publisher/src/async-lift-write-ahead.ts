@@ -1,10 +1,10 @@
 import { Logger, createOperationContext } from '@origintrail-official/dkg-core';
 import { StaleLiftJobClaimError, type ExecutionFailureEvidence } from './async-lift-publisher-types.js';
-import type { PreBroadcastRecord } from './publisher.js';
+import type { PreBroadcastRecord, PublishResult } from './publisher.js';
 import { isDefinitivePreAcceptanceSendFailure } from './async-lift-pre-acceptance.js';
 
 const log = new Logger('AsyncLiftPublisher');
-type Confirmation = { status: string; onChainResult?: { txHash?: string } };
+type Confirmation = Pick<PublishResult, 'status' | 'onChainResult'>;
 
 type BeforeBroadcast = (record: PreBroadcastRecord) => Promise<void>;
 interface WriteAheadExecution<T> {

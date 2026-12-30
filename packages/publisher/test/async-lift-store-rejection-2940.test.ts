@@ -541,11 +541,36 @@ describe('GH#2940 store-scheduler rejection vs transaction-submission timeout: c
       },
     );
 
+    it('reports a confirmation returned before a pending hook becomes durable', async () => {
+      const pending = Promise.withResolvers<void>();
+      let write: Promise<void> | undefined;
+      const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => {});
+      try {
+        const result = await executePublishWithWriteAhead({
+          recordBeforeSend: () => pending.promise,
+          execute: async before => {
+            const confirmed = confirmedPublishResult();
+            write = before({ txHash: confirmed.onChainResult.txHash });
+            return confirmed;
+          },
+        });
+        if (result.kind !== 'succeeded') throw result.error;
+        expect(result.recordedDurable).toBe(false);
+        warnIfUnrecorded(result.recordedDurable, result.value);
+        expect(warn).toHaveBeenCalledOnce();
+        expect(warn.mock.calls[0]![1]).toContain('onBeforeBroadcast');
+      } finally {
+        pending.resolve();
+        await write;
+        warn.mockRestore();
+      }
+    });
+
     it('only warns on confirmed transactions with a hash and no durable record', () => {
       const warn = vi.spyOn(Logger.prototype, 'warn');
       try {
         warnIfUnrecorded(true, confirmedPublishResult());
-        warnIfUnrecorded(false, { ...confirmedPublishResult(), status: 'pending' });
+        warnIfUnrecorded(false, { ...confirmedPublishResult(), status: 'tentative' });
         warnIfUnrecorded(false, { status: 'confirmed' });
         expect(warn).not.toHaveBeenCalled();
       } finally { warn.mockRestore(); }
