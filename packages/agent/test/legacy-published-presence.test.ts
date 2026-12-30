@@ -1,0 +1,465 @@
+import { describe, expect, it, vi } from 'vitest';
+import { MemoryLayer, contextGraphDataUri, contextGraphLayerUri, contextGraphMetaUri, contextGraphSubGraphUri } from '@origintrail-official/dkg-core';
+import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
+import { EXACT_GRAPH_EXPORT_MAX_ROWS, StoreResponseTooLargeError, type Quad } from '@origintrail-official/dkg-storage';
+import { ethers } from 'ethers';
+import { TRUST_LEVEL_PREDICATE, LEGACY_TRUST_LEVEL_PREDICATE, WORKSPACE_OWNER_PREDICATE } from '@origintrail-official/dkg-core';
+import { FinalizationHandler } from '../src/finalization-handler.js';
+import {
+  useLegacyAsset, CG, ON_CHAIN_CG, AUTHOR, NUMBER, UAL, DKG, PUBLISHED, ROWS, EXTRA, store, chain, handler, insert, listInOlderLayout, classify, reconcile,
+} from './_helpers/legacy-asset.js';
+
+useLegacyAsset();
+
+describe('legacy published presence', () => {
+  async function expectMissing(target: FinalizationHandler, name?: string) {
+    await expect(classify(target, name)).resolves.toEqual({ kind: 'none' });
+    await expect(reconcile(target, name)).resolves.toBe('no-swm');
+  }
+
+  async function expectLegacyCopy(target: FinalizationHandler, name?: string) {
+    await expect(classify(target, name)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
+    await expect(reconcile(target, name)).resolves.toBe('already-confirmed');
+  }
+
+  it('settles all direct public roots with just one read of marker, namespace and payload', async () => {
+    const graph = contextGraphMetaUri(CG);
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph: contextGraphMetaUri(CG, ON_CHAIN_CG.toString()) },
+      ...ROWS.map(row => ({ subject: UAL, predicate: DKG + 'entity', object: row.subject, graph })),
+    ]);
+    await insert(contextGraphDataUri(CG), ROWS);
+    const query = vi.spyOn(store, 'query');
+    await expect(classify(handler())).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
+    expect(query.mock.calls.map(([, opts]) => opts?.source)
+      .filter(source => source?.startsWith('agent.finalization.legacy'))).toEqual(['agent.finalization.legacyRoute']);
+  });
+
+  it('requires a real statement on the direct UAL root, not just bookkeeping', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const root = ROWS[0]!.subject;
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'rootEntity', object: root, graph },
+      ...[TRUST_LEVEL_PREDICATE, LEGACY_TRUST_LEVEL_PREDICATE, WORKSPACE_OWNER_PREDICATE].map(predicate =>
+        ({ subject: root, predicate, object: '"local"', graph: contextGraphDataUri(CG) })),
+    ]);
+    const target = handler();
+    await expectMissing(target);
+    await insert(contextGraphDataUri(CG), ROWS.slice(0, 1));
+    await expectLegacyCopy(target);
+  });
+
+  it.each([UAL, 'urn:token'])('requires entity-only members and accepts dual links from %s', async subject => {
+    const graph = contextGraphMetaUri(CG);
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      ...(subject === UAL ? [] : [{ subject, predicate: DKG + 'partOf', object: UAL, graph }]),
+      { subject, predicate: DKG + 'entity', object: ROWS[0]!.subject, graph },
+      { subject, predicate: DKG + 'rootEntity', object: ROWS[0]!.subject, graph },
+      { subject, predicate: DKG + 'entity', object: ROWS[1]!.subject, graph },
+    ]);
+    const target = handler();
+    await insert(contextGraphDataUri(CG), ROWS.slice(0, 1));
+    await expectMissing(target);
+    await insert(contextGraphDataUri(CG), ROWS.slice(1, 2));
+    await expectLegacyCopy(target);
+  });
+
+  it('requires a named asset in its own subgraph even when other graphs contain every root', async () => {
+    await listInOlderLayout();
+    await insert(contextGraphDataUri(CG), ROWS);
+    await insert(contextGraphDataUri(CG, ON_CHAIN_CG.toString()), ROWS);
+    await insert(contextGraphSubGraphUri(CG, 'other'), ROWS);
+    const target = handler();
+    const name = 'requested';
+    await expectMissing(target, name);
+    await insert(contextGraphSubGraphUri(CG, name), ROWS);
+    await expectLegacyCopy(target, name);
+  });
+
+  it.each(['replica', 'author', 'checksummed author'])('resolves a partition-only legacy name for an unhinted %s', async layout => {
+    const name = 'requested';
+    await listInOlderLayout();
+    await store.insert([{ subject: UAL, predicate: DKG + 'subGraphName', object: '"requested"',
+      graph: contextGraphMetaUri(CG, ON_CHAIN_CG.toString()) }]);
+    await insert(contextGraphDataUri(CG), ROWS);
+    await insert(PUBLISHED, ROWS);
+    const target = handler();
+    await expectMissing(target);
+    const vm = contextGraphLayerUri(CG, MemoryLayer.VerifiableMemory, AUTHOR, NUMBER, name);
+    const graph = layout === 'replica' ? contextGraphSubGraphUri(CG, name)
+      : layout === 'author' ? vm : vm.replace(AUTHOR.toLowerCase(), AUTHOR);
+    await insert(graph, ROWS);
+    await expectLegacyCopy(target);
+  });
+
+  it('defers ambiguous legacy namespaces instead of accepting default data', async () => {
+    await listInOlderLayout();
+    await insert(contextGraphDataUri(CG), ROWS);
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'subGraphName', object: '"one"', graph: contextGraphMetaUri(CG) },
+      { subject: UAL, predicate: DKG + 'subGraphName', object: '"two"', graph: contextGraphMetaUri(CG, ON_CHAIN_CG.toString()) },
+    ]);
+    await expect(reconcile(handler())).resolves.toBe('unverified');
+  });
+
+  it.each([true, false])('counts only token roots belonging to this UAL (own payload=%s)', async own => {
+    const graph = contextGraphMetaUri(CG);
+    await store.insert([UAL, UAL + '0'].flatMap((subject, i) => [
+      { subject, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: subject + ':token', predicate: DKG + 'partOf', object: subject, graph },
+      { subject: subject + ':token', predicate: DKG + 'rootEntity', object: ROWS[i]!.subject, graph },
+    ]));
+    await insert(contextGraphDataUri(CG), [ROWS[own ? 0 : 1]!]);
+    if (own) await expectLegacyCopy(handler());
+    else await expectMissing(handler());
+  });
+
+  it.each(['token', 'both', 'collapsed'])('verifies a fully private member alongside a public member (%s)', async layout => {
+    const graph = contextGraphMetaUri(CG, ON_CHAIN_CG.toString());
+    const privateRoot = new Uint8Array(32).fill(17);
+    const data = contextGraphDataUri(CG, ON_CHAIN_CG.toString());
+    const child = { ...ROWS[0]!, subject: ROWS[0]!.subject + '/.well-known/genid/0', graph: data };
+    const pub = { ...ROWS[0]!, object: child.subject, graph: data };
+    const priv = { subject: UAL + '/2', predicate: DKG + 'privateMerkleRoot', object: `"${ethers.hexlify(privateRoot)}"`, graph };
+    chain.root = computeFlatKCRootV10([pub, child], [privateRoot]);
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph: contextGraphMetaUri(CG) },
+      { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(chain.root)}"`, graph },
+      pub, child, { ...child, subject: ROWS[0]!.subject + '0/.well-known/genid/0' },
+      ...(layout === 'collapsed' ? [] : [
+        { subject: UAL + '/1', predicate: DKG + 'partOf', object: UAL, graph },
+        { subject: UAL + '/1', predicate: DKG + 'rootEntity', object: pub.subject, graph },
+        { subject: UAL + '/2', predicate: DKG + 'partOf', object: UAL, graph },
+        { subject: UAL + '/2', predicate: DKG + 'rootEntity', object: ROWS[1]!.subject, graph },
+        priv,
+      ]),
+      ...(layout === 'token' ? [] : [
+        { ...priv, subject: UAL },
+        ...ROWS.slice(0, 2).map(row => ({ subject: UAL, predicate: DKG + 'entity', object: row.subject, graph })),
+      ]),
+    ]);
+    const target = handler();
+    await expectLegacyCopy(target);
+    if (layout === 'both') {
+      // A UAL-level copy must not hide damage to the token layout.
+      await store.delete([priv]);
+      await expectMissing(target);
+      await store.insert([priv]);
+      await expectLegacyCopy(target);
+    }
+    await store.delete([child]);
+    await expectMissing(target);
+    const stale = { ...child, object: '"stale"' };
+    await store.insert([stale]);
+    await expectMissing(target);
+    await store.delete([stale]);
+    await store.insert([child]);
+    await expectLegacyCopy(target);
+    await store.delete([pub]);
+    await expectMissing(target);
+    if (layout === 'collapsed') {
+      await store.insert([pub]);
+      // A single unpaired commitment cannot explain two absent subjects.
+      await store.insert([{ subject: UAL, predicate: DKG + 'entity', object: ROWS[2]!.subject, graph }]);
+      await expectMissing(target);
+    }
+  });
+
+  it('retains a full page of public data beside private metadata and detects a lost row', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const privateRoot = new Uint8Array(32).fill(29);
+    const data = contextGraphDataUri(CG);
+    const rows = Array.from({ length: EXACT_GRAPH_EXPORT_MAX_ROWS }, (_, i) =>
+      ({ ...ROWS[0]!, graph: data, object: `"v${i}"` }));
+    chain.root = computeFlatKCRootV10(rows, [privateRoot]);
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(chain.root)}"`, graph },
+      { subject: UAL, predicate: DKG + 'rootEntity', object: ROWS[0]!.subject, graph },
+      { subject: UAL + '/2', predicate: DKG + 'partOf', object: UAL, graph },
+      { subject: UAL + '/2', predicate: DKG + 'rootEntity', object: ROWS[1]!.subject, graph },
+      { subject: UAL + '/2', predicate: DKG + 'privateMerkleRoot', object: `"${ethers.hexlify(privateRoot)}"`, graph },
+      ...rows,
+    ]);
+    const target = handler();
+    await expect(reconcile(target)).resolves.toBe('already-confirmed');
+    await store.delete([rows[0]!]);
+    await expect(reconcile(target)).resolves.toBe('no-swm');
+  }, 30_000);
+
+  it.each([1, 2])('requires every token association for %i private members with one commitment', async count => {
+    const graph = contextGraphMetaUri(CG);
+    const root = new Uint8Array(32).fill(12);
+    chain.root = computeFlatKCRootV10([], [root]);
+    const commitment = (subject: string) => ({
+      subject, predicate: DKG + 'privateMerkleRoot', object: `"${ethers.hexlify(root)}"`, graph,
+    });
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(chain.root)}"`, graph },
+      commitment(UAL),
+      ...ROWS.slice(0, count).flatMap(({ subject: member }, i) => {
+        const subject = UAL + '/' + (i + 1);
+        return [
+          { subject, predicate: DKG + 'partOf', object: UAL, graph },
+          { subject, predicate: DKG + 'rootEntity', object: member, graph },
+          commitment(subject),
+        ];
+      }),
+    ]);
+    const target = handler();
+    await expectLegacyCopy(target);
+    for (let i = 1; i <= count; i++) {
+      const link = commitment(UAL + '/' + i);
+      await store.delete([link]);
+      await expectMissing(target);
+      await store.insert([link]);
+      await expectLegacyCopy(target);
+    }
+  });
+
+  it('rejects only the extra row of an otherwise verifiable private snapshot', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const privateRoot = new Uint8Array(32).fill(11);
+    const priv = `"${ethers.hexlify(privateRoot)}"`;
+    const capacity = 2 * EXACT_GRAPH_EXPORT_MAX_ROWS;
+    const rows = Array.from({ length: capacity - 4 }, (_, i) =>
+      ({ ...ROWS[0]!, object: `"v${i}"` }));
+    chain.root = computeFlatKCRootV10(rows, [privateRoot]);
+    const paired = ROWS[1]!.subject;
+    const stored = `"${ethers.hexlify(chain.root)}"`;
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'rootEntity', object: paired, graph },
+      { subject: UAL, predicate: DKG + 'privateMerkleRoot', object: priv, graph },
+    ]);
+    const bindings: Record<string, string>[] = [
+      ...rows.map(q => ({ root: q.subject, p: q.predicate, o: q.object })),
+      { root: paired }, { paired, priv }, { stored }, { tokenLayout: "1" },
+    ];
+    const query = store.query.bind(store);
+    let responseTooLarge = false;
+    const limits: number[] = [];
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
+      if (opts?.source !== 'agent.finalization.legacyPrivateMembers') return query(sparql, opts);
+      limits.push(Number(/LIMIT (\d+)\s*$/.exec(sparql)?.[1]));
+      if (responseTooLarge) throw new StoreResponseTooLargeError(1024, 1025);
+      return { type: 'bindings', bindings };
+    });
+    const target = handler();
+    expect(bindings).toHaveLength(capacity);
+    await expectLegacyCopy(target);
+    // A UAL-level copy of the token commitment contributes no new data.
+    bindings.push({ priv });
+    await expectMissing(target);
+    bindings.pop();
+    responseTooLarge = true;
+    await expectMissing(target);
+    expect(limits).toEqual(Array(6).fill(capacity + 1));
+  }, 60_000);
+
+  it('defers conflicting local anchors to the supplied chain root', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const privateRoot = new Uint8Array(32).fill(31);
+    chain.root = computeFlatKCRootV10([], [privateRoot]);
+    const other = computeFlatKCRootV10([ROWS[0]!], [privateRoot]);
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'rootEntity', object: ROWS[0]!.subject, graph },
+      { subject: UAL, predicate: DKG + 'privateMerkleRoot', object: `"${ethers.hexlify(privateRoot)}"`, graph },
+      { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(other)}"`, graph },
+      { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(chain.root)}"`,
+        graph: contextGraphMetaUri(CG, ON_CHAIN_CG.toString()) },
+    ]);
+    const target = handler();
+    await expect(classify(target)).resolves.toEqual({ kind: 'present' });
+    await expect(reconcile(target)).resolves.toBe('already-confirmed');
+    chain.root = other;
+    await expect(reconcile(target)).resolves.toBe('no-swm');
+  });
+
+  it('accepts a collapsed private-only asset only when its entire commitment verifies', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const privateRoot = new Uint8Array(32).fill(29);
+    chain.root = computeFlatKCRootV10([], [privateRoot]);
+    const commitment = (root: Uint8Array) => ({
+      subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(root).slice(2)}"`, graph,
+    });
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'rootEntity', object: ROWS[0]!.subject, graph },
+      { subject: UAL, predicate: DKG + 'privateMerkleRoot', object: `"${ethers.hexlify(privateRoot).slice(2)}"`, graph },
+      commitment(chain.root),
+    ]);
+    const target = handler();
+    await expectLegacyCopy(target);
+    const previous = chain.root;
+    chain.root = computeFlatKCRootV10([ROWS[0]!], [privateRoot]);
+    await expect(reconcile(target)).resolves.toBe('no-swm');
+    await store.delete([commitment(previous)]);
+    await store.insert([commitment(chain.root)]);
+    await expectMissing(target);
+  });
+
+  it('checks only the requested asset when two UALs share metadata and data graphs', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const other = UAL + '0';
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'entity', object: ROWS[0]!.subject, graph },
+      { subject: other, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: other, predicate: DKG + 'entity', object: ROWS[1]!.subject, graph },
+      { subject: other, predicate: DKG + 'entity', object: ROWS[2]!.subject, graph },
+    ]);
+    await insert(contextGraphDataUri(CG), ROWS.slice(1, 2));
+    const target = handler();
+    await expectMissing(target);
+    await insert(contextGraphDataUri(CG), ROWS.slice(0, 1));
+    await expectLegacyCopy(target);
+  });
+
+  it('does not settle a mixed layout on token roots alone', async () => {
+    await listInOlderLayout();
+    await insert(contextGraphDataUri(CG), ROWS.slice(1));
+    await expect(classify(handler())).resolves.toEqual({ kind: 'none' });
+    await expect(reconcile(handler())).resolves.toBe('no-swm');
+  });
+
+  it('requests missing legacy data without a share and settles only after every root arrives', async () => {
+    await listInOlderLayout();
+    const target = handler();
+    await insert(contextGraphDataUri(CG), [{ ...EXTRA, subject: 'urn:other' }]);
+    await expectMissing(target);
+    await insert(contextGraphDataUri(CG), ROWS.slice(0, 1));
+    await expect(classify(target)).resolves.toEqual({ kind: 'none' });
+    await insert(contextGraphDataUri(CG, ON_CHAIN_CG.toString()), ROWS.slice(1));
+    await expectLegacyCopy(target);
+  });
+
+  it.each(['classify', 'reconcile'])('does not settle after losing the last link during %s', async operation => {
+    const graph = contextGraphMetaUri(CG);
+    const link = { subject: UAL, predicate: DKG + 'entity', object: ROWS[0]!.subject, graph };
+    await store.insert([{ subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph }, link]);
+    await insert(contextGraphDataUri(CG), ROWS);
+    const query = store.query.bind(store);
+    let removed = false;
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
+      if (!removed && opts?.source === 'agent.finalization.legacyRoute') {
+        removed = true;
+        await store.delete([link]);
+      }
+      return query(sparql, opts);
+    });
+    if (operation === 'classify') await expect(classify(handler())).resolves.toEqual({ kind: 'none' });
+    else await expect(reconcile(handler())).resolves.toBe('no-swm');
+    expect(removed).toBe(true);
+  });
+
+  it.each(['classify', 'reconcile'])('uses membership and data from one snapshot during %s', async operation => {
+    const meta = contextGraphMetaUri(CG);
+    const data = contextGraphDataUri(CG);
+    const copy = (row: Quad) => `
+      GRAPH <${meta}> { <${UAL}> <${DKG}entity> <${row.subject}> }
+      GRAPH <${data}> { <${row.subject}> <${row.predicate}> ${row.object} }`;
+    await store.insert([{ subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph: meta }]);
+    await store.update(`INSERT DATA { ${copy(ROWS[0]!)} }`);
+    const query = store.query.bind(store);
+    let replaced = false;
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
+      const result = await query(sparql, opts);
+      if (!replaced && sparql.includes(UAL) && sparql.includes(DKG + 'rootEntity')) {
+        replaced = true;
+        // Replace membership and payload together. A second read of the old
+        // root would now see no data, even though both copies are complete.
+        await store.update(`DELETE { ${copy(ROWS[0]!)} } INSERT { ${copy(ROWS[1]!)} } WHERE {}`);
+      }
+      return result;
+    });
+    const target = handler();
+    for (let visit = 0; visit < 2; visit++) {
+      if (operation === 'classify') await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
+      else await expect(reconcile(target)).resolves.toBe('already-confirmed');
+      expect(replaced).toBe(true);
+    }
+    expect(await query(`ASK { ${copy(ROWS[0]!)} }`)).toEqual({ type: 'boolean', value: false });
+    expect(await query(`ASK { ${copy(ROWS[1]!)} }`)).toEqual({ type: 'boolean', value: true });
+  });
+
+  it.each(['before', 'member', 'marker', 'namespace'])(
+    'rechecks a private member and its routing evidence in the last snapshot (%s)', async change => {
+      const graph = contextGraphMetaUri(CG);
+      const marker = { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph };
+      const label = { subject: UAL, predicate: DKG + 'subGraphName', object: '"other"', graph };
+      const member = UAL + '/2';
+      const privateRoot = new Uint8Array(32).fill(23);
+      const priv = { subject: member, predicate: DKG + 'privateMerkleRoot', object: `"${ethers.hexlify(privateRoot)}"`, graph };
+      const linked = { subject: member, predicate: DKG + 'entity', object: ROWS[1]!.subject, graph };
+      const pub = { ...ROWS[0]!, graph: contextGraphDataUri(CG) };
+      chain.root = computeFlatKCRootV10([pub], [privateRoot]);
+      await store.insert([
+        pub, marker, linked, priv, { ...priv, subject: UAL },
+        { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(chain.root)}"`, graph },
+        { subject: UAL, predicate: DKG + 'rootEntity', object: pub.subject, graph },
+        { subject: member, predicate: DKG + 'partOf', object: UAL, graph },
+      ]);
+      const target = handler();
+      await expectLegacyCopy(target);
+      if (change === 'before') {
+        await store.delete([linked]);
+        await expectMissing(target);
+        return;
+      }
+      const query = store.query.bind(store);
+      let changed = false;
+      vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
+        if (!changed && opts?.source === 'agent.finalization.legacyPrivateMembers') {
+          changed = true;
+          if (change === 'namespace') await store.insert([label]);
+          else await store.delete([change === 'marker' ? marker : linked]);
+        }
+        return query(sparql, opts);
+      });
+      await expect(classify(target)).resolves.toEqual({ kind: change === 'member' ? 'none' : 'present' });
+      expect(changed).toBe(true);
+      await store.delete([label]);
+      await store.insert([marker, linked]);
+      changed = false;
+      await expect(reconcile(target)).resolves.toBe(change === 'member' ? 'no-swm' : 'unverified');
+      expect(changed).toBe(true);
+    },
+  );
+
+  it.each(['marker', 'renamed', 'added', 'removed', 'ambiguous'])(
+    'defers if the marker or inferred namespace changes before the final read (%s)', async change => {
+      const graph = contextGraphMetaUri(CG);
+      const label = { subject: UAL, predicate: DKG + 'subGraphName', object: '"original"', graph };
+      const marker = { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph: contextGraphMetaUri(CG, ON_CHAIN_CG.toString()) };
+      await listInOlderLayout();
+      if (change !== 'added') await store.insert([label]);
+      await insert(contextGraphSubGraphUri(CG, 'original'), ROWS);
+      await insert(contextGraphDataUri(CG), ROWS);
+      const query = store.query.bind(store);
+      let changed = false;
+      vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
+        if (!changed && opts?.source === 'agent.finalization.legacyPresence') {
+          changed = true;
+          if (change === 'marker') await store.delete([marker]);
+          if (change === 'removed' || change === 'renamed') await store.delete([label]);
+          if (change !== 'marker' && change !== 'removed') await store.insert([{ ...label, object: '"other"' }]);
+        }
+        return query(sparql, opts);
+      });
+      const target = handler();
+      await expect(classify(target)).resolves.toEqual({ kind: 'present' });
+      expect(changed).toBe(true);
+      // Reinstate the original snapshot and make the same change during reconciliation.
+      await store.delete([{ ...label, object: '"other"' }]);
+      await store.insert(change === 'added' ? [marker] : [marker, label]);
+      changed = false;
+      await expect(reconcile(target)).resolves.toBe('unverified');
+      expect(changed).toBe(true);
+    },
+  );
+});

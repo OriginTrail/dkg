@@ -359,7 +359,10 @@ describe('FinalizationHandler.handleChainReconciledKC (Phase B)', () => {
     const outcome = await handler.handleChainReconciledKC(input(merkleRoot), createOperationContext('system'));
     expect(outcome).toBe('no-swm');
     expect(sharedMemoryReads).toHaveLength(0);
-    expect(operationReads).toHaveLength(0);
+    expect(operationReads).toHaveLength(1);
+    expect(operationReads[0]).toContain(UAL);
+    expect(operationReads[0]).not.toContain(contextGraphWorkspaceMetaGraphUri(CONTEXT_GRAPH));
+    expect(operationReads[0]).not.toContain(contextGraphWorkspaceGraphUri(CONTEXT_GRAPH));
 
     const perCgGraph = `did:dkg:context-graph:${CONTEXT_GRAPH}/context/${ON_CHAIN_CG}`;
     const promoted = await store.query(

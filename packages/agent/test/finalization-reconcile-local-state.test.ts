@@ -88,7 +88,14 @@ describe('chain reconcile of a KA with no local graph-scoped state', () => {
     expect(await reconcileOne(chain, fh, 941n)).toBe('no-swm');
 
     expect(queries.length).toBeGreaterThan(0);
-    expect(queries.filter((sparql) => sparql.includes(ROOT_ENTITY_PRED))).toEqual([]);
+    // Legacy routing uses the same predicate, strictly on published metadata.
+    const roots = queries.filter(query => query.includes(ROOT_ENTITY_PRED));
+    expect(roots).toHaveLength(2);
+    for (const query of roots) {
+      expect(query).toContain(await ualFor(chain, 941n));
+      expect(query).not.toContain(wsMetaGraph);
+      expect(query).not.toContain(wsGraph);
+    }
     expect(queries.filter((sparql) => sparql.includes(`<${wsGraph}>`))).toEqual([]);
     expect(insert).not.toHaveBeenCalled();
     const promoted = await store.query(
@@ -131,6 +138,13 @@ describe('chain reconcile of a KA with no local graph-scoped state', () => {
       { contextGraphId: LOCAL_CG, onChainCgId: ON_CHAIN_CG.toString(), ual: await ualFor(chain, 943n), kaId: 943n },
       createOperationContext('system'),
     )).toEqual({ kind: 'none' });
-    expect(queries.filter((sparql) => sparql.includes(ROOT_ENTITY_PRED))).toEqual([]);
+    // Legacy routing uses the same predicate, strictly on published metadata.
+    const roots = queries.filter(query => query.includes(ROOT_ENTITY_PRED));
+    expect(roots).toHaveLength(1);
+    for (const query of roots) {
+      expect(query).toContain(await ualFor(chain, 943n));
+      expect(query).not.toContain(wsMetaGraph);
+      expect(query).not.toContain(wsGraph);
+    }
   });
 });

@@ -2498,10 +2498,13 @@ export class FinalizationHandler {
     if (!exact.legacyMarkerEligible) return exact.outcome;
     const { ual } = exact.input;
     const presence = await legacyPublishedPresence(this.store, exact.input);
-    if (presence.status === 'unknown') return 'unverified';
+    if (presence.status === 'unknown') {
+      this.log.debug(ctx, `Chain-reconcile: retrying legacy ${ual}: ${presence.reason}`);
+      return 'unverified';
+    }
     const input = exact.input;
-    if (presence.shareCheck) {
-      const share = await findPublishedContentInOldShare(this.store, this.chain, { ...input, ...presence.shareCheck }, this.unmatchedOldShares);
+    if (presence.share.kind !== 'skip') {
+      const share = await findPublishedContentInOldShare(this.store, this.chain, { ...input, share: presence.share }, this.unmatchedOldShares);
       if (share.status === 'unknown') {
         this.log.info(ctx, `Chain-reconcile: old share of ${ual} not checked, next pass tries again: ${share.reason}`);
         return 'unverified';
@@ -2611,9 +2614,12 @@ export class FinalizationHandler {
     }
     if (await hasGraphScopedMetadata(this.store, { contextGraphId, ual, subGraphName }, true)) return LOCAL_CANDIDATE_PRESENT;
 
-    const { status: legacy } = await legacyPublishedPresence(this.store, input);
-    if (legacy === 'unknown') return LOCAL_CANDIDATE_PRESENT;
-    if (legacy === 'present') return { kind: 'confirmed-vm', layout: 'legacy' };
+    const presence = await legacyPublishedPresence(this.store, input);
+    if (presence.status === 'unknown') {
+      this.log.debug(ctx, `Chain-reconcile: deferring legacy ${input.ual}: ${presence.reason}`);
+      return LOCAL_CANDIDATE_PRESENT;
+    }
+    if (presence.status === 'present') return { kind: 'confirmed-vm', layout: 'legacy' };
     return { kind: 'none' };
   }
 
