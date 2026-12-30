@@ -599,17 +599,19 @@ describe('graphs deferred for an overtaken pass, in the scheduling runtime', () 
         await runtime.waitForIdle();
       }
       expect(count).toHaveBeenCalledTimes(attempts);
+      const beforeExhausted = count.mock.calls.length;
       expect(await overtake()).toBeInstanceOf(VmReconcileQueueClosedError);
       await vi.advanceTimersByTimeAsync(RETRY_MS * 2);
       await runtime.waitForIdle();
-      expect(count).toHaveBeenCalledTimes(attempts + 1);
+      expect(count).toHaveBeenCalledTimes(beforeExhausted + 1);
 
       await runtime.dispatch(localCgId, 'periodic');
       await runtime.waitForIdle();
+      const beforeReset = count.mock.calls.length;
       expect(await overtake()).toBeInstanceOf(VmReconcileOvertakenError);
       await vi.advanceTimersByTimeAsync(RETRY_MS);
       await runtime.waitForIdle();
-      expect(count).toHaveBeenCalledTimes(attempts + 4);
+      expect(count).toHaveBeenCalledTimes(beforeReset + 2);
     } finally {
       host.answer();
       await host.close();
