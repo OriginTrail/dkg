@@ -69,6 +69,7 @@ describe('stale address recovery', () => {
     net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [circuit] : [old];
     const save = vi.spyOn(net, 'addKnownAddresses');
     let reached = false;
+    const dialled = Promise.withResolvers<void>();
     const merge = vi.fn(async () => { expect(reached).toBe(true); });
     const adapter = new LibP2PNetwork({
       libp2p: {
@@ -76,7 +77,7 @@ describe('stale address recovery', () => {
         dial: async (target: { toString(): string }) => {
           if (target.toString() === RELAY_ADDR) return;
           if (target.toString() !== circuit || !success) throw new Error('not reachable');
-          reached = true;
+          dialled.resolve();
         },
         peerStore: { merge },
       },
@@ -85,10 +86,29 @@ describe('stale address recovery', () => {
     net.createDialHistory = adapter.createDialHistory.bind(adapter);
     net.connectPeer = adapter.connectPeer.bind(adapter);
     const result = resolver.connect(peer);
-    if (success) await expect(result).resolves.toMatchObject({ status: 'connected' });
-    else await expect(result).rejects.toThrow('not reachable');
+    if (success) {
+      await dialled.promise;
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(merge).not.toHaveBeenCalled();
+      reached = true;
+      await expect(result).resolves.toMatchObject({ status: 'connected' });
+    } else await expect(result).rejects.toThrow('not reachable');
     expect(save.mock.calls.map(([, routes]) => routes)).toEqual([[old]]);
     expect(merge).toHaveBeenCalledTimes(success ? 1 : 0);
+  });
+
+  it('preserves fresh circuit order when a direct address cannot be stored', async () => {
+    const { net, resolver } = fixture();
+    const circuit = RELAY_ADDR + '/p2p-circuit/p2p/' + peer;
+    net.createDialHistory = id => new Libp2pDialHistory(id);
+    net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? ['bad', circuit, moved] : [old];
+    const save = vi.spyOn(net, 'addKnownAddresses').mockImplementation(async (_, addresses) => {
+      if (addresses.includes('bad')) throw new Error('invalid');
+    });
+    const dial = vi.spyOn(net, 'connectPeer').mockRejectedValueOnce(new Error('moved')).mockResolvedValueOnce(undefined);
+    await expect(resolver.connect(peer)).resolves.toMatchObject({ resolvedAddresses: [circuit, moved] });
+    expect(save.mock.calls.flatMap(([, addresses]) => addresses)).not.toContain(circuit);
+    expect(dial.mock.calls[1]?.[1]).toEqual([circuit, moved]);
   });
 
   it('retries a complete circuit after an unusable targetless circuit', async () => {
@@ -137,6 +157,7 @@ describe('stale address recovery', () => {
   it('throttles misses and never retries an unchanged route or skips a caller opt-out', async () => {
     const { net, resolver } = fixture();
     let walks = 0;
+    const lookup = vi.spyOn(net, 'findPeer');
     net.__findPeerImpl = async (_, opts) => {
       if (opts?.useCache === false) walks++;
       return [old];
@@ -145,6 +166,7 @@ describe('stale address recovery', () => {
     vi.useFakeTimers();
     try {
       await expect(resolver.connect(peer, { skipDht: true })).rejects.toThrow('offline');
+      expect(lookup).not.toHaveBeenCalled();
       expect(walks).toBe(0);
       for (let i = 0; i < 2; i++) await expect(resolver.connect(peer)).rejects.toThrow('offline');
       expect(walks).toBe(1);
@@ -263,7 +285,9 @@ describe('stale address recovery', () => {
       net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [moved] : [old];
       vi.spyOn(net, 'connectPeer').mockRejectedValueOnce(refused)
         .mockImplementation(() => new Promise<void>(resolve => { if (late) setTimeout(resolve, 11_000); }));
-      expect(await ended(() => resolver.connect(peer))).toEqual({ error: refused, ms: 10_000 });
+      expect(await ended(() => resolver.connect(peer))).toMatchObject({
+        error: { name: 'TimeoutError', cause: refused }, ms: 10_000,
+      });
     });
 
     it('passes caller cancellation through a stalled fresh dial', async () => {
@@ -322,16 +346,18 @@ describe('stale address recovery', () => {
       expect(dial.mock.calls[1]![2]?.signal?.aborted).toBe(true);
     });
 
-    it('ends after ten seconds with the first error, however many there are', async () => {
+    it('reports a refresh timeout with the initial refusal as its cause', async () => {
       const { resolver, calls } = silentRoutes(silent);
-      expect(await ended(() => resolver.connect(peer))).toEqual({ error: refused, ms: 10_000 });
+      expect(await ended(() => resolver.connect(peer))).toMatchObject({
+        error: { name: 'TimeoutError', cause: refused }, ms: 10_000,
+      });
       expect(calls).toEqual([old, peer, ...silent.slice(0, 5)]);
     });
 
     it('does not say that nothing was found when the addresses did not answer in time', async () => {
       const { resolver } = silentRoutes(silent, [], []);
       expect(await ended(() => resolver.connect(peer))).toEqual({
-        error: expect.objectContaining({ name: 'Error', message: `None of the addresses found for ${peer} answered in time` }), ms: 10_000,
+        error: expect.objectContaining({ name: 'TimeoutError', message: `None of the addresses found for ${peer} answered in time` }), ms: 10_000,
       });
     });
 

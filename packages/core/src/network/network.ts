@@ -52,6 +52,8 @@ export interface FindPeerOptions {
 }
 
 export interface PeerDialHistory {
+  /** Transport-specific routes which must prove connectivity before persistence. */
+  deferStorage?(address: Address): boolean;
   canRefresh(address: Address): boolean;
   excludeFromRefresh(address: Address): void;
   fresh(routes: readonly Address[]): Address[];
@@ -84,11 +86,9 @@ export const DEFAULT_CANDIDATE_TIMEOUT_MS = 5_000;
 
 export const MAX_REFRESH_DIAL_MS = 10_000;
 export type PeerConnectOpts = (
-  | { phase?: 'initial'; dialContext?: PeerDialHistory }
-  | { phase: 'refresh'; dialContext: PeerDialHistory }
+  | { phase?: 'initial'; dialContext?: PeerDialHistory; fallback?: 'none' | 'relays' | 'all' }
+  | { phase: 'refresh'; dialContext: PeerDialHistory; fallback?: 'none' }
 ) & {
-  /** Initial walk only. A refresh never adds configured relays or a peer-ID fallback. */
-  fallback?: 'none' | 'relays' | 'all';
   /** One caller-owned deadline shared by resolution and every dial attempt. */
   signal?: AbortSignal;
   /** Per-candidate cap so one stale route cannot starve later candidates. */

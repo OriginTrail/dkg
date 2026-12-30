@@ -12,6 +12,8 @@ import { resolveWithinAbort } from '../abort-boundary.js';
 // A connection includes both the initial dial and a possible route refresh.
 // The final peer-id suffix is optional on direct multiaddrs.
 export class Libp2pDialHistory extends DialHistory {
+  deferStorage(address: Address): boolean { return address.includes('/p2p-circuit'); }
+
   constructor(peerId: NodeIdentity) {
     const suffix = `/p2p/${peerId}`;
     super(address => address.includes('/p2p-circuit/') || !address.endsWith(suffix)

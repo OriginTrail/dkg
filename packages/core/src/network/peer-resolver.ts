@@ -512,7 +512,7 @@ export class PeerResolver {
     const lifecycle = startRequestAbortLifecycle(recovery.resolverTimeoutMs ?? 15_000, [opts.signal]);
     try {
       const outcome = await this.resolveAndConnect(peerId, opts, network, {
-        ...options, signal: lifecycle.signal,
+        ...options, phase: 'initial', signal: lifecycle.signal,
         ...(recoveryNetwork ? { fallback: 'relays', allowResolvedPrivateDirect: true } : {}),
       });
       if (lifecycle.signal.aborted) throw lifecycle.signal.reason;
@@ -573,12 +573,10 @@ export class PeerResolver {
         return await resolveWithinAbort(async step => {
           const routes = await find(peerId, { signal: step, timeoutMs, useCache: false });
           const fresh = history.fresh(routes ?? []);
-          // A circuit is only a hint until the transport sees the target.
-          // Never poison the peer store with a failed relay reservation.
-          const direct = fresh.filter(route => !route.includes('/p2p-circuit'));
-          if (!direct.length) return fresh;
-          const saved = new Set(await this.primeRoutes(peerId, direct, 'fresh DHT', step));
-          return fresh.filter(route => route.includes('/p2p-circuit') || saved.has(route));
+          const prime = fresh.filter(route => !history.deferStorage?.(route));
+          if (!prime.length) return fresh;
+          const saved = new Set(await this.primeRoutes(peerId, prime, 'fresh DHT', step));
+          return fresh.filter(route => history.deferStorage?.(route) || saved.has(route));
         }, lookup.signal) ?? [];
       } finally {
         lookup.release();
@@ -611,8 +609,9 @@ export class PeerResolver {
       } catch (retry) {
         // Our own limit is not the caller's: say why the peer could not be reached.
         if (attempt.deadline.aborted && !signal?.aborted) {
-          throw error instanceof PeerConnectionUnresolvedError
-            ? new Error(`None of the addresses found for ${peerId} answered in time`, { cause: retry }) : error;
+          throw Object.assign(new Error(`None of the addresses found for ${peerId} answered in time`, {
+            cause: error,
+          }), { name: 'TimeoutError' });
         }
         // Filtered or already-tried routes do not replace the original
         // transport error, including an honest empty-resolution outcome.
