@@ -383,6 +383,71 @@ describe('RecipientKeyRouteFence (GH#3067)', () => {
       expect(moved(fence, () => fence.noteRemoval({ graph: DATA_GRAPH }))).toBe(true);
     });
 
+    describe('after an update of unknown outcome that named its graphs', () => {
+      const OTHER_GRAPH = 'urn:dkg:never-held-keys';
+      const update = (...writtenGraphs: string[]) => ({ everything: true, writtenGraphs });
+
+      it('counts those as key graphs for good, and trusts the next scan for the others', async () => {
+        const { store, query } = scanStore([PROFILE_GRAPH]);
+        const fence = new RecipientKeyRouteFence(store);
+        await fence.ensureReady();
+        expect(moved(fence, () => fence.begin(update(DATA_GRAPH, 'urn:dkg:second'))('indeterminate'))).toBe(true);
+        expect(moved(fence, () => fence.noteRemoval({ graph: OTHER_GRAPH })), 'before a scan').toBe(true);
+        for (const scans of [2, 3]) {
+          await fence.ensureReady();
+          expect(query).toHaveBeenCalledTimes(scans);
+          expect(moved(fence, () => fence.noteRemoval({ graph: OTHER_GRAPH }))).toBe(false);
+          for (const graph of [DATA_GRAPH, 'urn:dkg:second', PROFILE_GRAPH]) expect(moved(fence, () => fence.noteRemoval({ graph }))).toBe(true);
+          fence.begin(update(OTHER_GRAPH))('changed');
+        }
+        // What was read before the late commit is not kept.
+        await fence.ensureReady();
+        expect(fence.cacheable).toBe(false);
+      });
+
+      it('trusts no scan that ran beside it, and none while another update is open', async () => {
+        let finishScan!: () => void;
+        const scanning = new Promise<void>((resolve) => { finishScan = resolve; });
+        const query = vi.fn(async () => { await scanning; return { type: 'bindings' as const, bindings: [{ g: PROFILE_GRAPH }] }; });
+        const fence = new RecipientKeyRouteFence({ query } as unknown as TripleStore);
+        const [first, second] = [fence.begin(update(DATA_GRAPH)), fence.begin(update('urn:dkg:second'))];
+        const ready = fence.ensureReady();
+        first('indeterminate');
+        finishScan();
+        await ready;
+        expect(moved(fence, () => fence.noteRemoval({ graph: OTHER_GRAPH }))).toBe(true);
+        await fence.ensureReady();
+        expect(moved(fence, () => fence.noteRemoval({ graph: OTHER_GRAPH }))).toBe(true);
+        second('indeterminate');
+        await fence.ensureReady();
+        expect(moved(fence, () => fence.noteRemoval({ graph: OTHER_GRAPH }))).toBe(false);
+        for (const graph of [DATA_GRAPH, 'urn:dkg:second']) expect(moved(fence, () => fence.noteRemoval({ graph }))).toBe(true);
+      });
+
+      it('counts a removal of such a graph that is in flight', async () => {
+        const fence = await readyFence();
+        const settleRemoval = fence.begin({ removals: [{ graph: DATA_GRAPH }] });
+        expect(fence.hasPendingWrites).toBe(false);
+        fence.begin(update(DATA_GRAPH))('indeterminate');
+        await fence.ensureReady();
+        expect(fence.hasPendingWrites).toBe(true);
+        expect(moved(fence, settleRemoval)).toBe(true);
+        expect(fence.hasPendingWrites).toBe(false);
+      });
+
+      it.each([
+        ['no graph', update()],
+        ['a graph in brackets', update(DATA_GRAPH, `<${OTHER_GRAPH}>`)],
+        ['an empty name', update(DATA_GRAPH, '')],
+        ['quads beside its graphs', { ...update(DATA_GRAPH), quads: [quad('urn:x:s', MEMORY_LAYER, OTHER_GRAPH)] }],
+      ])('never trusts a scan again when it named %s', async (_label, mutation) => {
+        const fence = await readyFence();
+        fence.begin(mutation)('indeterminate');
+        await fence.ensureReady();
+        expect(moved(fence, () => fence.noteRemoval({ graph: OTHER_GRAPH }))).toBe(true);
+      });
+    });
+
     it('keeps trusting the scan after a write that named every graph and whose outcome is unknown', async () => {
       const fence = await readyFence([PROFILE_GRAPH]);
       fence.begin({ quads: [quad(AGENT, DKG_ONTOLOGY.DKG_PEER_ID, DATA_GRAPH)] })('indeterminate');

@@ -126,6 +126,66 @@ describe('recipient key/route fence is sound over random wrapper operations (GH#
     );
   }, 120_000);
 
+  it('moves whenever an operation changes a key or route fact, also beside updates that time out and commit later', async () => {
+    // Few graphs and mostly key facts, so that a removal often meets what an update added late.
+    const graph = iri([KA_GRAPH, 'urn:dkg:graph:new1', 'urn:dkg:graph:new2']);
+    const source = fc.oneof(graph, fc.constant(PROFILE_GRAPH));
+    const row = fc.constantFrom(`<${AGENT}> <${DKG_ONTOLOGY.DKG_PEER_ID}> "late"`, `<${KEY_IRI}> <${DKG_ONTOLOGY.DKG_REVOKED_AT}> "late"`, `<urn:x:other> <${NAME}> "late"`);
+    const removal = fc.oneof(
+      graph.map((g): Operation => named('dropGraph', g, (s) => s.dropGraph(g))),
+      graph.map((g): Operation => named('replaceGraph', g, (s) => s.replaceGraph!(g, []))),
+      graph.map((g): Operation => named('deleteByPattern', g, (s) => s.deleteByPattern({ graph: g }))),
+    );
+    const lateUpdate = fc.oneof(
+      fc.tuple(graph, row).map(([g, r]) => ({ graphs: [g], sparql: `INSERT DATA { GRAPH <${g}> { ${r} } }` })),
+      fc.tuple(graph, row).map(([g, r]) => ({ graphs: [g], sparql: `DROP SILENT GRAPH <${g}>; INSERT DATA { GRAPH <${g}> { ${r} } }` })),
+      graph.map((g) => ({ graphs: [g], sparql: `DELETE WHERE { GRAPH <${g}> { ?s ?p ?o } }` })),
+      fc.tuple(source, graph).map(([from, to]) => ({ graphs: [to], sparql: `INSERT { GRAPH <${to}> { ?s ?p ?o } } WHERE { GRAPH <${from}> { ?s ?p ?o } }` })),
+      fc.tuple(source, graph).map(([from, to]) => ({ graphs: [from, to],
+        sparql: `DELETE { GRAPH <${from}> { ?s ?p ?o } } INSERT { GRAPH <${to}> { ?s ?p ?o } } WHERE { GRAPH <${from}> { ?s ?p ?o } }` })),
+    );
+    const step = fc.oneof(
+      { weight: 6, arbitrary: removal.map((run) => ({ kind: 'operation' as const, run })) },
+      { weight: 1, arbitrary: operations(KEY_UNIVERSE).map((run) => ({ kind: 'operation' as const, run })) },
+      { weight: 3, arbitrary: lateUpdate.map((update) => ({ kind: 'times out' as const, update })) },
+      { weight: 3, arbitrary: fc.constant({ kind: 'commits' as const }) },
+      { weight: 3, arbitrary: fc.constant({ kind: 'scan' as const }) },
+    );
+    await fc.assert(
+      fc.asyncProperty(fc.array(step, { minLength: 4, maxLength: 24 }), async (steps) => {
+        let timesOut = false;
+        const { wrapper, store, fence } = await stack({ inner: (inner) => new Proxy(inner, {
+          get(target, key) {
+            if (key === 'update' && timesOut) return async () => { throw new Error('timed out'); };
+            const value = Reflect.get(target, key, target);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        }) });
+        const open: string[] = [];
+        try {
+          for (const next of steps) {
+            if (next.kind === 'scan') await fence.ensureReady();
+            else if (next.kind === 'commits') { const sparql = open.shift(); if (sparql) await store.update(sparql); }
+            else if (next.kind === 'times out') {
+              timesOut = true;
+              await expect(wrapper.update!(next.update.sparql, { writtenGraphs: next.update.graphs })).rejects.toThrow('timed out');
+              timesOut = false;
+              open.push(next.update.sparql);
+            } else {
+              const factsBefore = await relevantFacts(store);
+              const revisionBefore = fence.revision;
+              try { await next.run(wrapper); } catch { /* it may have changed nothing, or something */ }
+              if (await relevantFacts(store) !== factsBefore) expect(fence.revision).not.toBe(revisionBefore);
+            }
+          }
+        } finally {
+          await store.close();
+        }
+      }),
+      { numRuns: 2_000 },
+    );
+  }, 120_000);
+
   it('does not move for operations built only from harmless graphs, subjects, predicates and payloads', async () => {
     const harmlessGraph = iri([META_GRAPH, SWM_META_GRAPH, CONTROL_GRAPH, KA_GRAPH, 'urn:dkg:graph:new1']);
     const harmlessSubject = iri(['urn:dkg:share:s1', 'urn:dkg:promote-queue:job:j1', KA_UAL, 'urn:x:other', CG_DID]);

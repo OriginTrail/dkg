@@ -64,9 +64,11 @@ const UNSETTLED_REMOVAL_GRAPHS_MAX = 256;
  * name that is not a bare IRI (an adapter may store it under another name): the
  * list is not trusted while it is in flight, nor after it has changed something,
  * until a scan has run again. An opaque write whose outcome is unknown may still
- * commit later, into a graph no scan has seen, so after one the list is never
- * trusted again and a removal moves the revision unless its subject or predicate
- * proves it harmless.
+ * commit later, into a graph no scan has seen. If it named every graph it may
+ * change, those count as key graphs from then on, whatever they hold, and the next
+ * scan is trusted for all others. If it named none, or one that is not a bare IRI,
+ * the list is never trusted again and a removal moves the revision unless its
+ * subject or predicate proves it harmless.
  *
  * A removal that only the emptiness of its graph proves harmless stops being
  * harmless when that graph gains a key fact. While such a removal is in flight
@@ -202,10 +204,17 @@ export class RecipientKeyRouteFence {
         }
         if (opaque) {
           this.pendingEverything -= 1;
-          if (outcome === 'indeterminate') this.graphsUnknown = true;
+          if (outcome === 'indeterminate') this.expectLateCommit(mutation);
         }
       }
     };
+  }
+
+  /** An opaque write whose outcome is unknown may still add a key fact, to any graph it did not rule out. */
+  private expectLateCommit({ quads, removals, writtenGraphs = [] }: StoreMutation): void {
+    if (!quads && !removals && writtenGraphs.length > 0 && writtenGraphs.every(isBareIri)) {
+      for (const graph of writtenGraphs) this.learnKeyGraph(graph);
+    } else this.graphsUnknown = true;
   }
 
   /** Quads that were inserted, removed or replaced into a graph. */
