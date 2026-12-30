@@ -1090,6 +1090,7 @@ export class TripleStoreAsyncLiftPublisher
       execute: onBeforeBroadcast => this.publishExecutor!({
         walletId, publishOptions: { ...prepared.publishOptions, onBeforeBroadcast },
       }),
+      confirmation: result => result,
     });
     if (publishAttempt.kind === 'failed') {
       return await session.recordExecutionFailure(
@@ -1225,6 +1226,7 @@ export class TripleStoreAsyncLiftPublisher
         this.executorProofHints.delete(claimed.jobId);
         return { kind: 'published' as const, publishResult };
       },
+      confirmation: result => result.kind === 'published' ? result.publishResult : undefined,
     });
     if (executionAttempt.kind === 'ambiguousBroadcast') {
       // Keep the transaction-bearing job and wallet for chain recovery. The demand

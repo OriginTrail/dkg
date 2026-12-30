@@ -24,7 +24,8 @@
  * async-lift-store-rejection-recovery-2940; retry-lane controls in async-lift-store-rejection-retry-2940.
  * Shared fixtures: test/_helpers/store-rejection-2940.ts.
  */
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { Logger } from '@origintrail-official/dkg-core';
 import { StoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
 import type { ActiveLiftJobClaim } from '../src/index.js';
 import { executePublishWithWriteAhead } from '../src/async-lift-write-ahead.js';
@@ -511,6 +512,29 @@ describe('GH#2940 store-scheduler rejection vs transaction-submission timeout: c
   });
 
   describe('C. the execution outcome carries the caller proof', () => {
+    it('reports an omitted write-ahead without retrying or logging transaction details', async () => {
+      const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => { throw new Error('log unavailable'); });
+      const txHash = '0x1234';
+      const execute = (record: boolean, status: string, hash?: string) => executePublishWithWriteAhead({
+        execute: async before => {
+          if (record) await before({ txHash });
+          return { status, onChainResult: { txHash: hash } };
+        },
+        confirmation: result => result,
+        recordBeforeSend: async () => {},
+      });
+      try {
+        await execute(true, 'confirmed', txHash);
+        await execute(false, 'pending', txHash);
+        await execute(false, 'confirmed');
+        expect(warn).not.toHaveBeenCalled();
+        expect(await execute(false, 'confirmed', txHash)).toMatchObject({ kind: 'succeeded', value: { status: 'confirmed' } });
+        expect(warn).toHaveBeenCalledOnce();
+        expect(warn.mock.calls[0]![1]).toContain('onBeforeBroadcast');
+        expect(JSON.stringify(warn.mock.calls)).not.toContain(txHash);
+      } finally { warn.mockRestore(); }
+    });
+
     it.each(['not-reached', 'rolled-back-pre-send', 'recorded-durable'] as const)(
       'proves no dispatch only without a durable write-ahead (%s)', async stage => {
         const result = await executePublishWithWriteAhead({
