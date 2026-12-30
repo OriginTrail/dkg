@@ -25,23 +25,21 @@ type Asset = {
 };
 const ENTITY_PREDICATES = [DKG_ROOT_ENTITY_LEGACY, DKG_ENTITY];
 const entityValues = ENTITY_PREDICATES.map(predicate => `<${predicate}>`).join(' ');
-export type OldShareCheck = { kind: 'skip' } | { kind: 'verify' } | { kind: 'compare'; publishedGraphs: readonly string[] };
+const routeFacts = new Set(['marked', 'held', 'missing', 'detail']);
+// With DISTINCT, two different labels suffice to prove a conflict.
+const routeResultLimit = routeFacts.size + 2;
 type Status = 'present' | 'missing' | 'unknown';
-type Presence =
+export type Presence =
   | { status: 'unknown'; reason: string }
-  | { status: 'unmarked'; share: { kind: 'verify' } }
-  | { status: 'missing'; share: { kind: 'verify' } | { kind: 'skip' } }
-  | { status: 'present'; share: Extract<OldShareCheck, { kind: 'compare' }> | { kind: 'skip' } };
+  | { status: 'unmarked' }
+  | { status: 'missing' | 'present'; graphs: readonly string[]; namespaceEstablished: boolean };
 
-function published(status: 'present' | 'missing', graphs: readonly string[], allowShare: boolean): Presence {
-  if (!allowShare) return { status, share: { kind: 'skip' } };
-  return status === 'present'
-    ? { status, share: { kind: 'compare', publishedGraphs: graphs } }
-    : { status, share: { kind: 'verify' } };
+function published(status: 'present' | 'missing', graphs: readonly string[], namespaceEstablished: boolean): Presence {
+  return { status, graphs, namespaceEstablished };
 }
 
 type Route = {
-  status: 'marked'; data: string[]; meta: string[]; marker: string; namespaceGuard: string; allowShare: boolean;
+  status: 'marked'; data: string[]; meta: string[]; marker: string; namespaceGuard: string; namespaceEstablished: boolean;
 };
 
 function union(graphs: string[], pattern: string): string {
@@ -98,8 +96,6 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Route | Pr
   const meta = [contextGraphMetaUri(id), ...(onChain ? [contextGraphMetaUri(id, onChain)] : [])];
   const data = legacyPublishedGraphs(asset);
   const graphs = (iris: string[]) => iris.map(iri => `<${assertSafeIri(iri)}>`).join(' ');
-  // DISTINCT has four non-label outcomes and at most one valid label.
-  // Six rows therefore suffice to detect ambiguity, even for large assets.
   const payload = `VALUES ?d { ${graphs(data)} } GRAPH ?d { ${rootPayload} }`;
   const discovery = await store.query(`SELECT DISTINCT ?fact ?name WHERE {
     VALUES ?g { ${graphs(meta)} }
@@ -114,21 +110,23 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Route | Pr
           IF(EXISTS { ${payload} }, "held", "missing")) AS ?fact)
       }
     }
-  } LIMIT 6`, { source: 'agent.finalization.legacyRoute' });
+  } LIMIT ${routeResultLimit}`, { source: 'agent.finalization.legacyRoute' });
   if (discovery.type !== 'bindings') return { status: 'unknown', reason: 'unexpected marker result' };
   const facts = new Set<string>();
   const names = new Set<string>();
   for (const row of discovery.bindings) {
     const fact = stripLiteral(row.fact ?? '');
     if (fact === 'label' && row.name !== undefined) names.add(row.name);
-    else if (fact === 'marked' || fact === 'held' || fact === 'missing' || fact === 'detail') facts.add(fact);
+    else if (routeFacts.has(fact)) facts.add(fact);
     else return { status: 'unknown', reason: 'unrecognized presence result' };
   }
-  if (!facts.has('marked') && discovery.bindings.length < 6) return { status: 'unmarked', share: { kind: 'verify' } };
-  if (names.size > 1) return { status: 'unknown', reason: 'ambiguous legacy route' };
+  // A persistent label conflict will not be fixed by re-reading the
+  // same metadata. Ask for recovery without trusting either namespace.
+  if (names.size > 1) return published('missing', [], false);
+  if (!facts.has('marked')) return { status: 'unmarked' };
   const inferred = names.size ? stripLiteral([...names][0]!) : undefined;
   if (inferred !== undefined && !validateSubGraphName(inferred).valid) {
-    return { status: 'unknown', reason: 'invalid legacy namespace' };
+    return published('missing', [], false);
   }
   if (inferred === undefined && !facts.has('detail')) {
     return published(facts.has('held') && !facts.has('missing') ? 'present' : 'missing', data, true);
@@ -139,7 +137,7 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Route | Pr
     ? `FILTER NOT EXISTS { ${labels} }`
     : `FILTER EXISTS { ${labels} }
        FILTER NOT EXISTS { { ${labels} } FILTER(STR(?name) != ${sparqlString(inferred)}) }`;
-  return { status: 'marked', marker, meta, namespaceGuard, allowShare: hint !== undefined || inferred === undefined,
+  return { status: 'marked', marker, meta, namespaceGuard, namespaceEstablished: hint !== undefined || inferred === undefined,
     data: inferred === undefined ? data : legacyPublishedGraphs({ ...asset, subGraphName: inferred }) };
 }
 
@@ -181,7 +179,7 @@ export async function legacyPublishedPresence(store: TripleStore, asset: Asset):
   try {
     const route = await legacyRoute(store, asset);
     if (route.status !== 'marked') return route;
-    const { data, meta, allowShare } = route;
+    const { data, meta, namespaceEstablished } = route;
     const { ual } = asset;
     step = 'published subjects';
     const patterns = presencePatterns(route, ual);
@@ -205,7 +203,7 @@ export async function legacyPublishedPresence(store: TripleStore, asset: Asset):
     }
     const row = result.bindings[0];
     if (row.hasPrivate === undefined && row.shared === undefined) {
-      return published(row.complete === undefined ? 'missing' : 'present', data, allowShare);
+      return published(row.complete === undefined ? 'missing' : 'present', data, namespaceEstablished);
     }
     // Shared subjects and private commitments both require a complete
     // snapshot matching the asset's own anchor.
@@ -215,7 +213,7 @@ export async function legacyPublishedPresence(store: TripleStore, asset: Asset):
     const status = snapshot.kind === 'complete'
       ? verifyPrivateMembers(snapshot, row.hasPrivate !== undefined, asset.merkleRoot) : snapshot.kind;
     if (status === 'unknown') return { status, reason: 'inconclusive member snapshot or anchor' };
-    return published(status, data, allowShare);
+    return published(status, data, namespaceEstablished);
   } catch (error) {
     return { status: 'unknown', reason: `${step}: ${error instanceof Error ? error.message : String(error)}` };
   }

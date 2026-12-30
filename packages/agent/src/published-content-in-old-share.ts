@@ -11,7 +11,7 @@
  * many thousands and are never searched.
  */
 
-import { type OldShareCheck, legacyLayerGraphs, publishedContentFilter } from './legacy-published-presence.js';
+import { type Presence, legacyLayerGraphs, publishedContentFilter } from './legacy-published-presence.js';
 import {
   BoundedLruCache,
   MemoryLayer,
@@ -36,6 +36,16 @@ interface AssetInNamespace {
   readonly contextGraphId: string;
   readonly ual: string;
   readonly subGraphName?: string;
+}
+
+type OldShareCheck = { kind: 'skip' } | { kind: 'verify' } | { kind: 'compare'; publishedGraphs: readonly string[] };
+
+export function oldShareCheck(presence: Exclude<Presence, { status: 'unknown' }>): OldShareCheck {
+  if (presence.status === 'unmarked') return { kind: 'verify' };
+  if (!presence.namespaceEstablished) return { kind: 'skip' };
+  return presence.status === 'present'
+    ? { kind: 'compare', publishedGraphs: presence.graphs }
+    : { kind: 'verify' };
 }
 
 function shareGraphs(asset: AssetInNamespace): string[] {

@@ -25,15 +25,17 @@ describe('legacy published presence', () => {
 
   it('settles all direct public roots with just one read of marker, namespace and payload', async () => {
     const graph = contextGraphMetaUri(CG);
+    await store.insert(ROWS.map(row => ({ subject: UAL, predicate: DKG + 'entity', object: row.subject, graph })));
+    await insert(contextGraphDataUri(CG), ROWS);
+    await expectMissing(handler());
     await store.insert([
       { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph: contextGraphMetaUri(CG, ON_CHAIN_CG.toString()) },
-      ...ROWS.map(row => ({ subject: UAL, predicate: DKG + 'entity', object: row.subject, graph })),
     ]);
-    await insert(contextGraphDataUri(CG), ROWS);
     const query = vi.spyOn(store, 'query');
     await expect(classify(handler())).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
     expect(query.mock.calls.map(([, opts]) => opts?.source)
       .filter(source => source?.startsWith('agent.finalization.legacy'))).toEqual(['agent.finalization.legacyRoute']);
+    await expect(reconcile(handler())).resolves.toBe('already-confirmed');
   });
 
   it('requires a real statement on the direct UAL root, not just bookkeeping', async () => {
@@ -95,14 +97,18 @@ describe('legacy published presence', () => {
     await expectLegacyCopy(target);
   });
 
-  it('defers ambiguous legacy namespaces instead of accepting default data', async () => {
+  it.each([true, false])('requests recovery on every conflicting label pass (default payload=%s)', async hasPayload => {
     await listInOlderLayout();
-    await insert(contextGraphDataUri(CG), ROWS);
+    if (hasPayload) await insert(contextGraphDataUri(CG), ROWS);
     await store.insert([
       { subject: UAL, predicate: DKG + 'subGraphName', object: '"one"', graph: contextGraphMetaUri(CG) },
       { subject: UAL, predicate: DKG + 'subGraphName', object: '"two"', graph: contextGraphMetaUri(CG, ON_CHAIN_CG.toString()) },
     ]);
-    await expect(reconcile(handler())).resolves.toBe('unverified');
+    const target = handler();
+    const insertSpy = vi.spyOn(store, 'insert');
+    await expectMissing(target);
+    await expectMissing(target);
+    expect(insertSpy).not.toHaveBeenCalled();
   });
 
   it.each([true, false])('counts only token roots belonging to this UAL (own payload=%s)', async own => {

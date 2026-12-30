@@ -83,7 +83,7 @@ import {
   resolveLocallyConfirmedGraphScopedVm,
 } from './confirmed-graph-scoped-vm-resolver.js';
 import { legacyPublishedPresence } from './legacy-published-presence.js';
-import { createUnmatchedOldShares, findPublishedContentInOldShare, giveUpOldShare, hasGraphScopedMetadata } from './published-content-in-old-share.js';
+import { oldShareCheck, createUnmatchedOldShares, findPublishedContentInOldShare, giveUpOldShare, hasGraphScopedMetadata } from './published-content-in-old-share.js';
 import {
   exceedsExactGraphReadLimit,
   verifyExactGraphContent,
@@ -2503,7 +2503,7 @@ export class FinalizationHandler {
       return 'unverified';
     }
     const input = exact.input;
-    const share = await findPublishedContentInOldShare(this.store, this.chain, { ...input, share: presence.share }, this.unmatchedOldShares);
+    const share = await findPublishedContentInOldShare(this.store, this.chain, { ...input, share: oldShareCheck(presence) }, this.unmatchedOldShares);
     if (share.status === 'unknown') {
       this.log.info(ctx, `Chain-reconcile: old share of ${ual} not checked, next pass tries again: ${share.reason}`);
       return 'unverified';
@@ -2515,7 +2515,7 @@ export class FinalizationHandler {
     }
     if (presence.status === 'present') return 'already-confirmed';
     if (presence.status === 'missing') {
-      this.log.info(ctx, `Chain-reconcile: legacy ${ual} has a confirmed marker without published data; requesting recovery`);
+      this.log.info(ctx, `Chain-reconcile: legacy ${ual} lacks a verifiable published copy; requesting recovery`);
       return 'no-swm';
     }
     return exact.outcome;
