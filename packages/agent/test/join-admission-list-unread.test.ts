@@ -129,6 +129,24 @@ describe('a join request while the curator cannot read its member list', () => {
     expect(member.notices()).toBe(1);
   }, 30_000);
 
+  it('propagates invalid participant authority at live preflight without scheduling repair', async () => {
+    const { agent, requester } = await curator();
+    const member = await requester('invited', true);
+    const repair = vi.spyOn(agent, 'markRetryableContextGraphJoinAdmission');
+    const prepare = agent.prepareInviteAgentToContextGraph.bind(agent);
+    const reason = 'chain-participant-authority-invalid' as const;
+    const attempt = vi.spyOn(agent, 'prepareInviteAgentToContextGraph')
+      .mockImplementationOnce(async (...args) => {
+        vi.spyOn(agent, 'resolveRegisteredContextGraphAuthority').mockResolvedValueOnce({ ...UNREAD, reason });
+        return prepare(...args);
+      });
+    await expect(member.send()).resolves.toMatchObject({ ok: false, error: expect.stringContaining(reason) });
+    expect(attempt).toHaveBeenCalledOnce();
+    expect(repair).not.toHaveBeenCalled();
+    expect(await member.listed()).toBe(false);
+    expect(member.notices()).toBe(0);
+  }, 30_000);
+
   it('does not refuse a request that finds no room among the pending ones', async () => {
     const { agent, requester, chainFallsSilent } = await curator();
     const member = await requester('invited', true);
