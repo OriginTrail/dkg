@@ -4,7 +4,7 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
-## [10.2.9] - 2026-12-30
+## [10.2.9] - 2026-12-31
 
 Larger marketplace calls, fixes and improvements after 10.2.8. Nothing changes on
 chain, so a node on 10.2.8 is updated and restarted without further steps.
@@ -17,11 +17,30 @@ chain, so a node on 10.2.8 is updated and restarted without further steps.
   `GET /api/marketplace/v1/models` shows the largest body per model, and a call
   above it answers `413` `request_too_large` with that size. Both nodes need
   10.2.9. A large call sets aside much more of the budget until it is answered, and
-  one that fails after it was sent keeps that amount until the epoch ends: read
+  one that gets no answer keeps that amount until the epoch ends: read
   "Large calls" in `docs/use-dkg/marketplace-buying.md` first. (#4564)
+- The daemon logs one `sync_progress` line every five minutes while sync has
+  something to report: how many graphs still recover, what was stored and what
+  held it up. Two lines in a row usually show whether a node is catching up or
+  stuck. (#4463, #2063)
 
 ### Changed
 
+- Gnosis mainnet nodes use `mainnet-gnosis-marketplace` as their Marketplace
+  Context Graph, as Base mainnet nodes use `mainnet-base-marketplace`. A node
+  that turns the marketplace on needs no `contextGraphId` in its settings; a
+  node that names its own graph keeps it. (#4601)
+- When a marketplace seller refuses a call, or its model fails, your next call to
+  that seller takes over the amount set aside for it. Before, every refused call
+  kept its amount until the epoch ended.
+- A marketplace call with more tokens than the model takes answers `413`
+  `request_too_large` with the model's context length, so a client knows that it
+  has to shorten the conversation. Such calls don't count against the seller.
+  (#4564)
+- Large assets, of more than about 16,000 triples, are published, stored and
+  fetched in seconds on nodes with an Oxigraph server. (#4588)
+- A node answers within seconds for a context graph with many shares. Before, the
+  answer could take so long that the asking node gave up. (#4586)
 - Members of a private context graph receive many newly published assets sooner:
   after the first one, up to ten travel together, with far fewer requests to the
   owner's node.
@@ -63,6 +82,51 @@ chain, so a node on 10.2.8 is updated and restarted without further steps.
 - A node now receives another node's profile, assets and shared-memory metadata
   even while they are being written to, and a private share looks for every
   member's key at up to three Cores and says whose key is missing. (#4572)
+- A former owner who publishes the next version of an asset by name now gets
+  `403 KA_UPDATE_AUTHOR_NOT_OWNER`, and a queued publish ends at once instead of
+  being tried again. The guide says how the new owner updates the asset.
+- A node finds a peer again after the peer's address has changed: when every known
+  address fails, it asks the network once more for a current one. (#4594, #4514)
+- On a node with several wallets, a publish now goes out from another wallet when
+  the one that the node chose can't pay the gas. If none can, the answer lists the
+  wallets and the gas needed, and an unlisted marketplace offer says whether gas
+  or TRAC is missing. (#4584)
+- Shares with letters such as é or č, or with an emoji, now reach every member and
+  are recognised there, whichever store each node uses, and one share that a store
+  can't take no longer holds back the others. (#4585)
+- An asset with many values of one property arrives in one go: a page that ended
+  between two of them could leave rows out or send them twice, and the transfer
+  then started again. (#4587)
+- A sync of a whole context graph goes on after the last row it sent. With long
+  values, a row could be left out when the graph changed at the same moment.
+- A queued publish that couldn't note its transaction in time, because the node's
+  database was slow, is now tried again by the node itself. Nothing had been sent,
+  but the job used to wait for an operator. (#4583)
+- New content of an asset can be queued for publishing while its share is still
+  being sent to other nodes, and after a restart during that time. (#4353)
+- The publish queue finishes an interrupted publish without waiting for the
+  catalog to sign the same asset. (#4306)
+- Shares into a private context graph go on working after the node's database was
+  slow for a while. Before, one update that ran out of time could make the node
+  refuse or retry later shares and publishes until it was restarted. (#4306)
+- Shares go through sooner in a private context graph that several members share
+  into at the same time: a node applies the members' long asset lists one by one
+  now and leaves time for the waiting shares in between. An asset that a node has
+  missed and gets only through such a list can arrive up to a minute later.
+- A node that couldn't take a peer's shares because it was just applying the
+  graph's list asks again as soon as it is done, instead of minutes later.
+- A node with many private publications stays responsive while it works through
+  them: it reads their list in small steps, and other requests run in between.
+  (#4599)
+- On a node with Blazegraph, `dkg status` now also tells when the database still
+  answers a simple question but can't read a graph any more. (#4597)
+- When an asset is updated soon after its publish, a node now checks the first
+  publish until it is confirmed and is done with it. Before, it could go on asking
+  the chain about it every five seconds, about 2,000 requests an hour, also after
+  a restart. (#4600)
+- Published content stays in place while a chain endpoint is slow to answer: a node
+  takes it back only when the transaction is missing five times in a row. Looks
+  without an answer no longer count. (#4600)
 - A node that keeps publishing into a graph hands over all the assets that
   another node asks it for in one request. Before, any other write could end
   such a transfer after two or three assets, and the rest came with the next
