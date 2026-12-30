@@ -1,0 +1,2 @@
+const mid = (v) => [...v].sort((a, b) => a - b)[v.length >> 1];
+for (const route of ['one', 'two']) { const t = []; for (let i = 0; i < 160; i++) { const a = performance.now(); const r = await fetch(`http://127.0.0.1:39001/${route}`, { method: 'POST', body: '{"a":1}', headers: { 'content-type': 'application/json' } }); await r.text(); t.push(performance.now() - a); } console.log(`Node server, /${route}, fetch: middle ${mid(t).toFixed(2)} ms, over 30 ms ${t.filter((x) => x > 30).length} of 160`); }
