@@ -289,6 +289,29 @@ describe('a published asset held only as an old share', () => {
     await expect(store.countQuads(PUBLISHED)).resolves.toBe(ROWS.length);
   });
 
+  it('rechecks a marker crowded out by conflicting labels before trusting an old share', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const labels = Array.from({ length: 8 }, (_, i) => `"old-${i}"`);
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      ...labels.map(object => ({ subject: UAL, predicate: DKG + 'subGraphName', object, graph })),
+    ]);
+    const query = store.query.bind(store);
+    const read = vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+      if (options?.source === 'agent.finalization.legacyRoute') {
+        return { type: 'bindings', bindings: labels.map(name => ({ fact: '"label"', name })) };
+      }
+      return query(sparql, options);
+    });
+    const target = handler();
+    await expect(classify(target)).resolves.toEqual({ kind: 'none' });
+    await seedOldShare(ROWS, LOWER_CASE_SHARE);
+    await expect(reconcile(target)).resolves.toBe('no-swm');
+    expect(read.mock.calls.filter(([, opts]) => opts?.source === 'agent.finalization.legacyMarker')).toHaveLength(2);
+    expect(read.mock.calls.some(([, opts]) => opts?.source === 'agent.finalization.oldShare')).toBe(false);
+    await expect(store.countQuads(PUBLISHED)).resolves.toBe(0);
+  });
+
   it('never promotes either share on the strength of an inferred replica name', async () => {
     const name = 'requested';
     const replica = contextGraphSubGraphUri(CG, name);

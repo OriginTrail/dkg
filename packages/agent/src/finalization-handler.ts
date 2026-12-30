@@ -2503,9 +2503,9 @@ export class FinalizationHandler {
       return 'unverified';
     }
     const input = exact.input;
-    const share = presence.oldShare
-      ? await findPublishedContentInOldShare(this.store, this.chain, { ...input, ...presence.oldShare }, this.unmatchedOldShares)
-      : { status: 'none' as const };
+    const share = await findPublishedContentInOldShare(
+      this.store, this.chain, { ...input, oldShare: presence.oldShare }, this.unmatchedOldShares,
+    );
     if (share.status === 'unknown') {
       this.log.info(ctx, `Chain-reconcile: old share of ${ual} not checked, next pass tries again: ${share.reason}`);
       return 'unverified';

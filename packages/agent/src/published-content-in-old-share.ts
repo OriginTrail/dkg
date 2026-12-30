@@ -11,7 +11,7 @@
  * many thousands and are never searched.
  */
 
-import { legacyLayerGraphs, publishedContentFilter } from './legacy-published-presence.js';
+import { legacyLayerGraphs, publishedContentFilter, type OldSharePolicy } from './legacy-published-presence.js';
 import {
   BoundedLruCache,
   MemoryLayer,
@@ -110,12 +110,14 @@ async function compareOldShares(
   asset: AssetInNamespace & {
     readonly kaId: bigint;
     readonly merkleRoot: Uint8Array;
-    readonly publishedGraphs: readonly string[];
+    readonly oldShare: OldSharePolicy;
   },
   unmatched: UnmatchedOldShares,
 ): Promise<PublishedContentInOldShare> {
   if (typeof chain?.getMerkleLeafCount !== 'function' || typeof chain.getMerkleRootCount !== 'function') return { status: 'none' };
-  const lacking = asset.publishedGraphs
+  const { oldShare } = asset;
+  if (oldShare.mode === 'skip') return { status: 'none' };
+  const lacking = oldShare.mode === 'recover' ? '' : oldShare.publishedGraphs
     .map(graph => `FILTER NOT EXISTS { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } }`).join(' ');
   for (const graphUri of shareGraphs(asset)) {
     const held = await store.query(

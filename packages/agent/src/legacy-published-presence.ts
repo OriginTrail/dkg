@@ -32,14 +32,19 @@ const isRouteFact = (value: string): value is RouteFact => routeFacts.some(fact 
 // With DISTINCT, two different labels suffice to prove a conflict.
 const routeResultLimit = routeFacts.length + 2;
 type Status = 'present' | 'missing' | 'unknown';
+export type OldSharePolicy =
+  | { mode: 'skip' }
+  | { mode: 'recover' }
+  | { mode: 'compare'; publishedGraphs: readonly string[] };
 export type Presence =
   | { status: 'unknown'; reason: string }
-  | { status: 'unmarked' | 'present' | 'missing'; oldShare: { publishedGraphs: readonly string[] } | undefined };
+  | { status: 'unmarked' | 'present' | 'missing'; oldShare: OldSharePolicy };
 
 function published(status: 'present' | 'missing', graphs: readonly string[], namespaceEstablished: boolean): Presence {
   // An inferred namespace cannot identify the share to consume. A missing
   // copy may recover from every row of an explicitly identified share.
-  const oldShare = namespaceEstablished ? { publishedGraphs: status === 'present' ? graphs : [] } : undefined;
+  const oldShare: OldSharePolicy = !namespaceEstablished ? { mode: 'skip' }
+    : status === 'present' ? { mode: 'compare', publishedGraphs: graphs } : { mode: 'recover' };
   return { status, oldShare };
 }
 
@@ -95,6 +100,11 @@ function otherAsset(meta: string[], ual: string): string {
 const entity = `VALUES ?entityPredicate { ${entityValues} }`;
 const directLink = (ual: string, variable: '?root' | '?parent') => `${entity} <${ual}> ?entityPredicate ${variable}`;
 const rootPayload = `?root ?p ?o ${publishedContentFilter('?p')}`;
+// Keep the same public member and payload predicates across both query
+// plans. Discovery binds a graph variable, guarded reads retain replica IDs.
+function publicMember(ual: string, inData: (pattern: string) => string) {
+  return { link: directLink(ual, '?root'), payload: inData(rootPayload) };
+}
 const directCommitment = (ual: string) => `<${ual}> <${DKG}privateMerkleRoot> ?priv`;
 
 // Most older public assets link their subjects straight from the UAL.
@@ -107,7 +117,7 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Route | Pr
   const meta = [contextGraphMetaUri(id), ...(onChain ? [contextGraphMetaUri(id, onChain)] : [])];
   const data = legacyPublishedGraphs(asset);
   const graphs = (iris: string[]) => iris.map(iri => `<${assertSafeIri(iri)}>`).join(' ');
-  const payload = `VALUES ?d { ${graphs(data)} } GRAPH ?d { ${rootPayload} }`;
+  const { link, payload } = publicMember(ual, pattern => `VALUES ?d { ${graphs(data)} } GRAPH ?d { ${pattern} }`);
   const discovery = await store.query(`SELECT DISTINCT ?fact ?name WHERE {
     VALUES ?g { ${graphs(meta)} }
     GRAPH ?g {
@@ -116,7 +126,7 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Route | Pr
       UNION { ?token <${DKG}partOf> <${ual}> . BIND(${routeFact('detail')} AS ?fact) }
       UNION { ${directCommitment(ual)} . BIND(${routeFact('private')} AS ?fact) }
       UNION {
-        ${directLink(ual, '?root')} .
+        ${link} .
         BIND(IF(EXISTS { ${otherAsset(meta, ual)} }, ${routeFact('shared')},
           IF(EXISTS { ${payload} }, ${routeFact('held')}, ${routeFact('missing')})) AS ?fact)
       }
@@ -134,11 +144,11 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Route | Pr
   if (!facts.has('marked')) {
     // A full page of conflicting labels can hide the marker. Only this
     // exceptional case needs another read before permitting share recovery.
-    if (discovery.bindings.length < routeResultLimit) return { status: 'unmarked', oldShare: { publishedGraphs: [] } };
+    if (discovery.bindings.length < routeResultLimit) return { status: 'unmarked', oldShare: { mode: 'recover' } };
     const check = await store.query(`SELECT * WHERE { ${union(meta, `<${ual}> <${DKG}status> "confirmed"`)} } LIMIT 1`,
       { source: 'agent.finalization.legacyMarker' });
     if (check.type !== 'bindings') return { status: 'unknown', reason: 'unexpected marker check' };
-    if (!check.bindings.length) return { status: 'unmarked', oldShare: { publishedGraphs: [] } };
+    if (!check.bindings.length) return { status: 'unmarked', oldShare: { mode: 'recover' } };
   }
   // A persistent label conflict will not be fixed by re-reading the
   // same metadata. Ask for recovery without trusting either namespace.
@@ -166,8 +176,11 @@ function presencePatterns({ meta, data, marker, namespaceGuard }: Route, ual: st
   // Blazegraph expands property paths to UNION. Nesting that UNION in
   // another graph alternative can fail during planning. Bind the two
   // accepted predicates explicitly and keep the alternatives flat.
+  const replica = (pattern: string) => data.map(graph =>
+    `{ GRAPH <${assertSafeIri(graph)}> { ${pattern} } BIND(<${assertSafeIri(graph)}> AS ?copy) }`).join(' UNION ');
+  const { link, payload } = publicMember(ual, replica);
   const memberLinks = (variable: '?root' | '?parent') => [
-    union(meta, directLink(ual, variable)),
+    union(meta, variable === '?root' ? link : directLink(ual, variable)),
     union(meta, `${entity} ?token <${DKG}partOf> <${ual}> ; ?entityPredicate ${variable}`),
   ].join(' UNION ');
   const links = memberLinks('?root');
@@ -179,9 +192,6 @@ function presencePatterns({ meta, data, marker, namespaceGuard }: Route, ual: st
   // replacement the marker can survive deletion of the last entity link.
   // Retain replica identity for the private read. One complete copy can
   // verify even when the context graph holds unrelated rows on its subjects.
-  const replica = (pattern: string) => data.map(graph =>
-    `{ GRAPH <${assertSafeIri(graph)}> { ${pattern} } BIND(<${assertSafeIri(graph)}> AS ?copy) }`).join(' UNION ');
-  const payload = replica(rootPayload);
   // Resolve the marker, effective namespace, membership and all roots
   // in one snapshot. No row means the earlier routing evidence changed.
   // A bound marker alone means the copy needs recovery.
