@@ -1081,6 +1081,28 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
     }
   });
 
+  it('preserves a zero legacy deadline with independent collection concurrency and a fallback', async () => {
+    const boot = await bootProviderAgent({
+      storageAckHandlerDeadlineMs: 55_000, ackHandlerDeadlineMs: 0,
+      storageAckTiming: { maxConcurrentCollections: 3 },
+    });
+    agent = boot.agent;
+    expect(boot.internals.config.storageAckTiming).toEqual({
+      handlerDeadlineMs: 0, sendTimeoutMs: 20_000, maxConcurrentCollections: 3,
+    });
+  });
+
+  it('does not let the environment hide a conflict between explicit handler aliases', async () => {
+    vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '65000');
+    try {
+      await expect(DKGAgent.create({
+        name: 'ACKHandlerConflict', ackHandlerDeadlineMs: 65_000, storageAckTiming: { handlerDeadlineMs: 30_000 },
+      })).rejects.toThrow(/DKGAgentConfig\.storageAckTiming must not conflict/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('checks a legacy sender against the fallback deadline', async () => {
     await expect(bootProviderAgent({
       storageAckHandlerDeadlineMs: 55_000, ackSendTimeoutMs: 20_000,

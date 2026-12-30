@@ -1895,6 +1895,7 @@ export type ResolvedDKGAgentConfig =
     DKGAgentConfig,
     | 'DKG_Core_chain_cache' | 'coreChainCacheNetworks'
     | 'storageAckTiming'
+    | 'storageAckHandlerDeadlineMs'
     | 'ackHandlerDeadlineMs'
     | 'ackSendTimeoutMs'
     | 'syncReconcilerIntervalMs'

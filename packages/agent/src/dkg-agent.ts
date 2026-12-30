@@ -702,39 +702,31 @@ function throwStorageAckTimingConflict(): never {
 
 type StorageAckNormalizedDKGAgentConfig = Omit<
   DKGAgentConfig,
-  'storageAckTiming' | 'ackHandlerDeadlineMs' | 'ackSendTimeoutMs'
+  'storageAckTiming' | 'storageAckHandlerDeadlineMs' | 'ackHandlerDeadlineMs' | 'ackSendTimeoutMs'
 > & Pick<ResolvedDKGAgentConfig, 'storageAckTiming'>;
 
 function normalizeStorageAckConfig(config: DKGAgentConfig): StorageAckNormalizedDKGAgentConfig {
   const hasStorageAckTiming = config.storageAckTiming !== undefined && config.storageAckTiming !== null;
-  const hasLegacyTiming =
-    config.ackHandlerDeadlineMs !== undefined ||
-    config.ackSendTimeoutMs !== undefined;
-
-  const timing = resolveStorageAckTiming(
-    hasStorageAckTiming
-      ? config.storageAckTiming
-      : hasLegacyTiming
-        ? {
-            handlerDeadlineMs: config.ackHandlerDeadlineMs,
-            sendTimeoutMs: config.ackSendTimeoutMs,
-          }
-        : undefined,
-    'DKGAgentConfig.storageAckTiming', config.storageAckHandlerDeadlineMs,
-  );
-
   if (hasStorageAckTiming && config.ackHandlerDeadlineMs !== undefined) {
     assertLegacyStorageAckAlias(
       config.ackHandlerDeadlineMs,
       'DKGAgentConfig.ackHandlerDeadlineMs',
       { allowZero: true },
     );
-    // A runtime override may differ from two matching configured aliases.
-    const configured = config.storageAckTiming?.handlerDeadlineMs ?? config.storageAckHandlerDeadlineMs;
-    if (config.ackHandlerDeadlineMs !== (configured ?? timing.handlerDeadlineMs)) {
+    // Compare the two explicit settings before applying any environment
+    // override. A fallback is never an explicit alias.
+    const nested = config.storageAckTiming?.handlerDeadlineMs;
+    if (nested !== undefined && config.ackHandlerDeadlineMs !== nested) {
       throwStorageAckTimingConflict();
     }
   }
+
+  const timing = resolveStorageAckTiming(
+    hasStorageAckTiming ? config.storageAckTiming : { sendTimeoutMs: config.ackSendTimeoutMs },
+    'DKGAgentConfig.storageAckTiming',
+    config.ackHandlerDeadlineMs === undefined ? config.storageAckHandlerDeadlineMs : config.ackHandlerDeadlineMs,
+  );
+
   if (hasStorageAckTiming && config.ackSendTimeoutMs !== undefined) {
     assertLegacyStorageAckAlias(
       config.ackSendTimeoutMs,
