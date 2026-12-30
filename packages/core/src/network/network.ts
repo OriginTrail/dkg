@@ -79,6 +79,9 @@ export class DialHistory implements PeerDialHistory {
   }
 }
 
+/** The time one address gets when the caller names none. */
+export const DEFAULT_CANDIDATE_TIMEOUT_MS = 5_000;
+
 export interface PeerConnectOpts {
   /** One mutable context per logical connection. Forward it unchanged so
    * the transport can carry its own dial policy across a fresh lookup. */

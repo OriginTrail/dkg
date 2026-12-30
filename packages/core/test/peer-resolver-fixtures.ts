@@ -1,3 +1,5 @@
+import { LibP2PNetwork } from '../src/network/libp2p-network.js';
+import type { DKGNode } from '../src/node.js';
 import {
   type Network,
   type PeerConnectionNetwork,
@@ -69,4 +71,26 @@ export function makeAgentDir(
   fn?: (peerId: NodeIdentity) => Promise<Address | null>,
 ): AgentDirectoryLookup {
   return { findRelayForPeer: fn ?? (async () => null) };
+}
+
+type DialHost = {
+  getConnections: () => Array<{ remotePeer: { toString(): string } }>;
+  dial: (target: { toString(): string }, opts: { signal: AbortSignal }) => Promise<unknown>;
+};
+
+/** Exercise the real transport while controlling only its libp2p dial boundary. */
+export function installDialAdapter(
+  net: MockNetwork, host: DialHost,
+  { relays = [], recovery = false }: {
+    relays?: ReturnType<DKGNode['getConfiguredRelayTargets']>;
+    recovery?: boolean;
+  } = {},
+) {
+  const adapter = new LibP2PNetwork({
+    libp2p: { ...host, peerStore: { merge: async () => undefined } },
+    getConfiguredRelayTargets: () => relays,
+  } as unknown as DKGNode);
+  net.createDialHistory = adapter.createDialHistory.bind(adapter);
+  net.connectPeer = adapter.connectPeer.bind(adapter);
+  if (recovery) net.tryConnectRecoveryStage = adapter.tryConnectRecoveryStage.bind(adapter);
 }

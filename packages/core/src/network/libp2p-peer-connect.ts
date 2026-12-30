@@ -3,7 +3,7 @@ import type { PeerId } from '@libp2p/interface';
 import { multiaddr, type Component, type Multiaddr } from '@multiformats/multiaddr';
 import { isPublicLikeAddress, isUnspecifiedAddress } from './address-policy.js';
 import type { Address, NodeIdentity, PeerConnectOpts, PeerRecoveryStageOpts } from './network.js';
-import { DialHistory, PeerConnectionUnresolvedError } from './network.js';
+import { DEFAULT_CANDIDATE_TIMEOUT_MS, DialHistory, PeerConnectionUnresolvedError } from './network.js';
 import { canonicalPeerIdString, type CanonicalPeerId } from './peer-id.js';
 import type { ConfiguredRelayTarget } from './relay-target.js';
 import { startRequestAbortLifecycle } from '../request-abort-lifecycle.js';
@@ -38,7 +38,6 @@ export class Libp2pConnectCandidateParseError extends Error {
   }
 }
 
-const DEFAULT_CANDIDATE_TIMEOUT_MS = 5_000;
 const CONNECTION_OBSERVATION_INTERVAL_MS = 100;
 /**
  * Time for the walk through this node's own relays, in candidate timeouts.
