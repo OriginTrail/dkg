@@ -1509,6 +1509,7 @@ export class SharedMemoryHandler {
               kaUal: contentScope.ual,
               assertionVersion: contentScope.assertionVersion,
               shareOperationId,
+              authorSeal: sealedShare.authorSeal,
             }))
           : undefined;
         const metaGraph = this.graphManager.sharedMemoryMetaUri(contextGraphId, subGraphName);
