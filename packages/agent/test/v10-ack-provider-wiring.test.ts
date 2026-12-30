@@ -1105,6 +1105,22 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
     }
   });
 
+  it.each([undefined, { maxConcurrentCollections: 2 }])(
+    'validates the legacy deadline with timing %j even when the environment overrides it', async storageAckTiming => {
+      vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '65000');
+      try {
+        await expect(DKGAgent.create({
+          name: 'ACKInvalidLegacy', ackHandlerDeadlineMs: -1, storageAckTiming,
+        })).rejects.toThrow(/ackHandlerDeadlineMs must be a non-negative/);
+        const boot = await bootProviderAgent({ ackHandlerDeadlineMs: 0, storageAckTiming });
+        agent = boot.agent;
+        expect(boot.internals.config.storageAckTiming.handlerDeadlineMs).toBe(65_000);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
   it('does not let the environment hide a conflict between explicit handler aliases', async () => {
     vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '65000');
     try {

@@ -707,7 +707,7 @@ type StorageAckNormalizedDKGAgentConfig = Omit<
 
 function normalizeStorageAckConfig(config: DKGAgentConfig): StorageAckNormalizedDKGAgentConfig {
   const hasStorageAckTiming = config.storageAckTiming !== undefined && config.storageAckTiming !== null;
-  if (hasStorageAckTiming && config.ackHandlerDeadlineMs !== undefined) {
+  if (config.ackHandlerDeadlineMs !== undefined) {
     assertLegacyStorageAckAlias(
       config.ackHandlerDeadlineMs,
       'DKGAgentConfig.ackHandlerDeadlineMs',
