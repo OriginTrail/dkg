@@ -3,7 +3,7 @@ import type { ChainAdapter } from '@origintrail-official/dkg-chain';
 import { ethers } from 'ethers';
 import { equalBytes } from './finalization-recovery-comparison.js';
 import type { FinalizationRecoveryReplayInput } from './finalization-recovery.js';
-import type { FinalizationRecoveryEntry, FinalizationRecoveryStore } from './finalization-recovery-store.js';
+import type { FinalizationRecoveryAttemptPolicy, FinalizationRecoveryEntry, FinalizationRecoveryStore } from './finalization-recovery-store.js';
 
 /**
  * How a settled entry stands to the asset on chain: it is the version asked for,
@@ -47,4 +47,30 @@ export async function settledRetryIsStillDue(
     && current.generation === entry.generation
     && (current.publisherUpgradePending || current.nextAttemptAt !== undefined)
     && store.isAttemptDue(current);
+}
+
+const RETRY_BASE_MS = 1_000;
+const RETRY_MAX_MS = 60_000;
+
+/** How many looks in a row found no receipt; any other answer starts the count again. */
+export function settledReceiptMisses(entry: FinalizationRecoveryEntry): number {
+  return entry.failureSignature === 'settled-receipt-missing' ? entry.failureStreak : 0;
+}
+
+/**
+ * The next look at a settled entry, at growing pauses. A missing receipt is also
+ * counted, and that count alone decides whether the content is taken back. It
+ * never makes the pause longer than the attempts do, hence the unreachable threshold.
+ */
+export function settledAttemptPolicy(
+  entry: FinalizationRecoveryEntry,
+  receiptMissing: boolean,
+): FinalizationRecoveryAttemptPolicy {
+  const retryDelayMs = Math.min(RETRY_BASE_MS * (2 ** Math.min(entry.attemptCount, 16)), RETRY_MAX_MS);
+  return receiptMissing
+    ? {
+        mode: 'stable-failure', retryDelayMs, failureCode: 'settled-receipt-missing',
+        stableFailureThreshold: Number.MAX_SAFE_INTEGER, stableFailureRetryMs: 0, retryDeadlineAt: 0,
+      }
+    : { mode: 'ordinary', retryDelayMs };
 }

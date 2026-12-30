@@ -206,7 +206,8 @@ export type FinalizationRecoveryFailureCode =
   | 'background-no-match'
   | 'background-replay-failed'
   | 'settled-upgrade-deferred'
-  | 'settled-reorg-deferred';
+  | 'settled-reorg-deferred'
+  | 'settled-receipt-missing';
 
 /** Consecutive identical failures after which a failure counts as stable. */
 export const FINALIZATION_RECOVERY_STABLE_FAILURE_THRESHOLD = 3;

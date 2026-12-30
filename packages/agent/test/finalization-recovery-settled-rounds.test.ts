@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createGraphKnowledgeAssetScope, encodeFinalizationMessage, type FinalizationMessageMsg } from '@origintrail-official/dkg-core';
 import type { ChainAdapter } from '@origintrail-official/dkg-chain';
-import { StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
+import { ExactGraphReadError, StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
 import { FinalizationHandler } from '../src/finalization-handler.js';
 import type { FinalizationRecovery } from '../src/finalization-recovery.js';
 import { FINALIZATION_RECOVERY_WORKER_POLL_INTERVAL_MS } from '../src/finalization-recovery-worker.js';
@@ -137,6 +137,14 @@ describe('worker rounds over a settled finalization', () => {
     return looks;
   }
 
+  /** Goes on to the next look of the worker, which is at most a minute away. */
+  async function nextLook(): Promise<void> {
+    for (let round = 0; round < 13; round += 1) {
+      if ((await workerRounds(1)).length > 0) return;
+    }
+    throw new Error('the worker did not look at the entry any more');
+  }
+
   async function expectFinished(): Promise<void> {
     const finished = await entry();
     expect(finished).toMatchObject({ state: 'SETTLED', attemptCount: 0, publisherUpgradePending: false });
@@ -197,26 +205,83 @@ describe('worker rounds over a settled finalization', () => {
     await expectFinished();
   });
 
-  it('leaves content that is nowhere on this node to chain reconciliation', async () => {
+  /** An hour of looks at growing pauses, up to one a minute. */
+  function expectGrowingPauses(looks: number[]): void {
+    const pauses = looks.slice(1).map((at, index) => at - looks[index]);
+    expect(pauses).toEqual([...pauses].sort((left, right) => left - right));
+    expect(pauses.at(-1)).toBe(60_000);
+    expect(looks).toHaveLength(64);
+  }
+
+  it('keeps looking at growing pauses for content that is nowhere on this node', async () => {
     await settleThenMissReceipt();
     await fixture.store.dropGraph(vmGraph);
     await fixture.store.dropGraph(swmGraph);
 
-    expect(await workerRounds()).toHaveLength(1);
-    expect(requests.receipt).toBe(1);
-    await expectFinished();
-    // With this answer the reconciler keeps the asset open and asks other nodes for it.
-    await expect(reconcileGraphScoped(handler, message)).resolves.toBe('no-swm');
+    expectGrowingPauses(await workerRounds());
+
+    expect(await entry()).toMatchObject({ state: 'SETTLED', lastError: 'background replay found no canonical finalization match' });
   });
 
-  it('ends after one look when the graph store is too busy to compare the content', async () => {
+  it('puts the content back when the shared copy arrives later', async () => {
     await settleThenMissReceipt();
-    const query = vi.spyOn(fixture.store, 'query')
-      .mockRejectedValue(new StoreSchedulerBusyError('queue_full', 'background', 'query'));
+    const shared = await fixture.store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${swmGraph}> { ?s ?p ?o } }`);
+    if (shared.type !== 'quads') throw new Error('expected the shared rows');
+    await fixture.store.dropGraph(vmGraph);
+    await fixture.store.dropGraph(swmGraph);
+    await workerRounds(120);
+    expect(await fixture.store.countQuads(vmGraph)).toBe(0);
+
+    await fixture.store.insert(shared.quads.map((quad) => ({ ...quad, graph: swmGraph })));
 
     expect(await workerRounds()).toHaveLength(1);
+    expect(await fixture.store.countQuads(vmGraph)).toBe(2);
+    await expectFinished();
+  });
+
+  it.each([
+    ['too busy', new StoreSchedulerBusyError('queue_full', 'background', 'query')],
+    ['away', new Error('fetch failed')],
+  ])('puts missing content back after a look at which the graph store was %s', async (_case, error) => {
+    await settleThenMissReceipt();
+    await fixture.store.dropGraph(vmGraph);
+    const query = vi.spyOn(fixture.store, 'query').mockRejectedValue(error);
+    expect(await workerRounds(1)).toHaveLength(1);
     expect(query).toHaveBeenCalled();
-    expect(requests.receipt).toBe(1);
+    query.mockRestore();
+
+    expect(await workerRounds()).toHaveLength(1);
+    expect(await fixture.store.countQuads(vmGraph)).toBe(2);
+    await expectFinished();
+  });
+
+  it('keeps looking at growing pauses while the graph store is too busy', async () => {
+    await settleThenMissReceipt();
+    vi.spyOn(fixture.store, 'query')
+      .mockRejectedValue(new StoreSchedulerBusyError('queue_full', 'background', 'query'));
+
+    expectGrowingPauses(await workerRounds());
+  });
+
+  it('puts missing content back after a look at which the version could not be read', async () => {
+    await settleThenMissReceipt();
+    await fixture.store.dropGraph(vmGraph);
+    versions = undefined;
+    expect(await workerRounds(1)).toHaveLength(1);
+    versions = 1n;
+
+    expect(await workerRounds()).toHaveLength(1);
+    expect(await fixture.store.countQuads(vmGraph)).toBe(2);
+    await expectFinished();
+  });
+
+  it('ends after one look when the content is too large to compare', async () => {
+    await settleThenMissReceipt();
+    vi.spyOn(fixture.store, 'query').mockRejectedValue(new ExactGraphReadError({
+      kind: 'limit', code: 'QUAD_COUNT_LIMIT_EXCEEDED', graphIri: vmGraph, message: 'too many rows',
+    }));
+
+    expect(await workerRounds()).toHaveLength(1);
     await expectFinished();
   });
 
@@ -245,10 +310,9 @@ describe('worker rounds over a settled finalization', () => {
     await settleThenMissReceipt();
     versions = 2n;
     receipt = 'not-found';
-    let looks = 0;
-    while (looks < 3) looks += (await workerRounds(1)).length;
-    // One miss from the repeated message and three here: the fifth in a row would take the content back.
-    expect(await entry()).toMatchObject({ state: 'SETTLED', attemptCount: 4 });
+    for (let look = 0; look < 3; look += 1) await nextLook();
+    // One attempt from the repeated message and three here, of which three count as missing.
+    expect(await entry()).toMatchObject({ state: 'SETTLED', attemptCount: 4, failureStreak: 3 });
     receipt = 'confirmed';
 
     expect(await workerRounds()).toHaveLength(1);
@@ -260,7 +324,50 @@ describe('worker rounds over a settled finalization', () => {
     await settleThenMissReceipt();
     receipt = 'not-found';
 
-    expect(await workerRounds()).toHaveLength(4);
+    expect(await workerRounds()).toHaveLength(5);
+    expect(await entry()).toMatchObject({ state: 'REJECTED' });
+    expect(await fixture.store.countQuads(vmGraph)).toBe(0);
+  });
+
+  it('keeps the content after several looks without an answer and one that finds no receipt', async () => {
+    await settleThenMissReceipt();
+    receipt = 'pending';
+    for (let look = 0; look < 6; look += 1) await nextLook();
+    receipt = 'not-found';
+    await nextLook();
+    expect(await entry()).toMatchObject({ state: 'SETTLED' });
+    expect(await fixture.store.countQuads(vmGraph)).toBe(2);
+
+    receipt = 'confirmed';
+    expect(await workerRounds()).toHaveLength(1);
+    await expectFinished();
+  });
+
+  it('starts the count of missing receipts again at every other answer', async () => {
+    await settleThenMissReceipt();
+    for (let turn = 0; turn < 3; turn += 1) {
+      receipt = 'not-found';
+      for (let look = 0; look < 4; look += 1) await nextLook();
+      receipt = 'pending';
+      await nextLook();
+    }
+
+    expect(await entry()).toMatchObject({ state: 'SETTLED' });
+    expect(await fixture.store.countQuads(vmGraph)).toBe(2);
+  });
+
+  it('takes the content back at the next look when the graph store was busy at the fifth missing receipt', async () => {
+    await settleThenMissReceipt();
+    receipt = 'not-found';
+    for (let look = 0; look < 4; look += 1) await nextLook();
+    const query = vi.spyOn(fixture.store, 'query')
+      .mockRejectedValue(new StoreSchedulerBusyError('queue_full', 'background', 'query'));
+    await nextLook();
+    query.mockRestore();
+    expect(await entry()).toMatchObject({ state: 'SETTLED', lastError: 'settled canonical invalidation is deferred' });
+    expect(await fixture.store.countQuads(vmGraph)).toBe(2);
+
+    await nextLook();
     expect(await entry()).toMatchObject({ state: 'REJECTED' });
     expect(await fixture.store.countQuads(vmGraph)).toBe(0);
   });
@@ -301,6 +408,12 @@ describe('worker rounds over a settled finalization', () => {
       expect(looks.length).toBeLessThan(70);
       expect(looks.at(-1)! - looks.at(-2)!).toBe(60_000);
       expect(await entry()).toMatchObject({ state: 'SETTLED', publisherUpgradePending: true });
+
+      // However long it has waited, one missing receipt does not take the content back.
+      receipt = 'not-found';
+      await nextLook();
+      expect(await entry()).toMatchObject({ state: 'SETTLED', publisherUpgradePending: true });
+      expect(await fixture.store.countQuads(vmGraph)).toBe(2);
     },
   );
 
