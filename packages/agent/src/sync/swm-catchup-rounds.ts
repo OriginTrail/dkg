@@ -51,16 +51,13 @@ export class SwmCatchupRounds {
   get planeProvenByData(): boolean { return catchupPlaneProvenByData(this.completion); }
 
   fold(peerId: string, shared: SharedMemorySyncResult, options: SwmCatchupRoundOptions = {}): CatchupPlaneCompletionEvidence {
-    const { completed, evidence } = roundEvidence(shared, options);
-    // Keep the object identity used by the driver's diagnostic envelope.
-    Object.assign(this.diagnostics, mergeFleetSharedMemoryDiagnostics(this.diagnostics, shared));
+    const { completed, evidence } = updateProof(this.completion, this.diagnostics, shared, options);
     this.tracker.recordPeerRound(peerId, shared.swmCoverage, completed);
     if (completed) {
       this.cleanPeerIds.add(peerId);
       this.cleanDataSynced += shared.insertedDataTriples;
       if (sharedMemoryRoundFoundNothingMissing(shared)) this.cleanHeldAssets += shared.alreadyHeldAssets ?? 0;
     }
-    addCatchupPlaneEvidence(this.completion, evidence);
     return evidence;
   }
 
@@ -85,9 +82,7 @@ export class SwmCatchupRounds {
     let authorityCompleted = false;
     return {
       add({ shared, options = {} }: SwmCatchupRound): void {
-        const { completed, evidence } = roundEvidence(shared, options);
-        Object.assign(diagnostics, mergeFleetSharedMemoryDiagnostics(diagnostics, shared));
-        addCatchupPlaneEvidence(completion, evidence);
+        const { completed } = updateProof(completion, diagnostics, shared, options);
         if (options.fromAuthority && completed) authorityCompleted = true;
       },
       ready(authority?: { readonly answered: boolean }): boolean {
@@ -101,7 +96,10 @@ export class SwmCatchupRounds {
 }
 
 /** What one round adds to the plane's evidence, the same for `fold` and `provenWith`. */
-function roundEvidence(shared: SharedMemorySyncResult, options: SwmCatchupRoundOptions): {
+function updateProof(
+  completion: CatchupPlaneCompletionEvidence, diagnostics: SwmCatchupDiagnostics,
+  shared: SharedMemorySyncResult, options: SwmCatchupRoundOptions,
+): {
   completed: boolean;
   evidence: CatchupPlaneCompletionEvidence;
 } {
@@ -112,5 +110,8 @@ function roundEvidence(shared: SharedMemorySyncResult, options: SwmCatchupRoundO
     deliveredNoRows: options.deliveredNoRows,
   });
   if (options.selectedScopeProven) evidence.selectedScopeCompletePeers = 1;
+  // The driver's diagnostic envelope retains this object.
+  Object.assign(diagnostics, mergeFleetSharedMemoryDiagnostics(diagnostics, shared));
+  addCatchupPlaneEvidence(completion, evidence);
   return { completed, evidence };
 }

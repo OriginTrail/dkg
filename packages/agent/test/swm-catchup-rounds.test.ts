@@ -36,12 +36,14 @@ describe('whether more shared-memory rounds would prove a public graph', () => {
     const preview = rounds.preview();
     const before = structuredClone(rounds.completion);
     const finished: SwmCatchupRound[] = [];
-    for (const round of [emptyRound(), emptyRound(true), timedOutRound]) {
+    for (const round of [emptyRound(), emptyRound(true), emptyRound(), timedOutRound]) {
       finished.unshift(round);
       preview.add(round);
       const actual = folded([emptyRound(), ...finished]);
       expect(preview.ready()).toBe(catchupPlaneReady(actual.completion, actual.diagnostics, { isPrivate: false }));
-      expect(preview.ready({ answered: false })).toBe(rounds.provenWith(finished, { answered: false }));
+      expect(preview.ready({ answered: false })).toBe(catchupPlaneReady(actual.completion, {
+        ...actual.diagnostics, authorityUnanswered: !finished.some(r => r.options?.fromAuthority && r.options.completedWithoutFailure),
+      }, { isPrivate: false }));
       expect(rounds.completion).toEqual(before);
       expect(rounds.diagnostics.timedOutPhases).toBe(0);
     }
