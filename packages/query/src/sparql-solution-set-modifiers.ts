@@ -35,11 +35,13 @@ export function combinedSolutionScope(scope: PreparedSparqlQuery): PreparedSparq
   const { tokens } = prepared;
   const { modified, selects, outer } = scope.solutionPlan;
   if (!modified) return;
-  if (scope.operation !== 'SELECT') return scope;
   let rewritten = source;
   // Apply edits in reverse source order to preserve all token coordinates.
   for (const projection of [...selects].reverse()) {
-    if (projection.distinct || (projection !== outer && projection.sliceOffset === undefined)) continue;
+    // ASK and CONSTRUCT can also consume a sliced SELECT. Deduplicate
+    // its projected rows before slicing, independently of the outer form.
+    const outerSelect = scope.operation === 'SELECT' && projection === outer;
+    if (projection.distinct || (!outerSelect && projection.sliceOffset === undefined)) continue;
     const select = tokens[projection.index]!;
     const end = tokens[projection.start - 1]!.end;
     rewritten = rewritten.slice(0, select.end) + ' DISTINCT ' + rewritten.slice(end);

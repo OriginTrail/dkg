@@ -547,6 +547,16 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     await expect(rows(page)).rejects.toThrow(/volatile expression/);
   });
 
+  it('deduplicates a sliced SELECT inside CONSTRUCT before counting the page', async () => {
+    // e occurs in both layers. Its second copy must not displace f.
+    const built = await query(`CONSTRUCT { ?s <urn:result> ?s } WHERE {
+      { SELECT ?s WHERE {
+        ?s <${NAME}> ?name FILTER (?s IN (<urn:item:e>, <urn:item:f>))
+      } ORDER BY ?s LIMIT 2 }
+    }`);
+    expect(built.quads?.map(q => q.subject).sort()).toEqual(['urn:item:e', 'urn:item:f']);
+  });
+
   it('constructs only the requested page over the two layers', async () => {
     const built = await query(`CONSTRUCT { ?s <urn:result> ?name } WHERE { ?s <${NAME}> ?name }
       ORDER BY ?name LIMIT 2 OFFSET 1`);
