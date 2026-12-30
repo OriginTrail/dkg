@@ -472,6 +472,19 @@ describe('a registry above the fast cap without Multicall3', () => {
     expect(slotReads).toEqual([]);
   });
 
+  it('checks the canonical anchor before switching to slots after a depth refusal', async () => {
+    const { adapter, queryEventLogsPage, slotReads, setHeadHash } = longRegistry(100n, 2);
+    queryEventLogsPage.mockImplementationOnce(async () => {
+      setHeadHash(`0x${'44'.repeat(32)}`);
+      throw refused;
+    });
+    await expect(lookUp(adapter, [101n])).rejects.toMatchObject({
+      code: 'CONTEXT_GRAPH_NAME_HASH_OVERTAKEN',
+      message: expect.stringMatching(/canonical chain anchor changed during historical scan/i),
+    });
+    expect(slotReads).toEqual([]);
+  });
+
   it('rechecks the registry before switching to slots after a depth refusal', async () => {
     const { adapter, queryEventLogsPage, slotReads, register } = longRegistry(100n, 2);
     queryEventLogsPage.mockImplementationOnce(async () => {
