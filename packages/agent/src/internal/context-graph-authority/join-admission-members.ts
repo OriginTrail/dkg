@@ -4,7 +4,7 @@ import { ethers } from 'ethers';
 
 import { RETRYABLE_JOIN_ADMISSION_ERROR_NAME } from '../../context-graph-join-admission-key-read.js';
 import type { RegisteredContextGraphAuthority } from '../../registered-context-graph-authority.js';
-import { isRetryableContextGraphAuthorityUnavailableReason } from './context-graph-authority.js';
+import { isRetryableContextGraphAuthorityUnavailableReason, type ContextGraphAgentGateUnavailableReason } from './context-graph-authority.js';
 
 /** The member-list fields of the graph's own `_meta`. */
 interface OwnMemberListFacts {
@@ -37,7 +37,7 @@ export class JoinAdmissionMembersUnreadError extends Error {
 }
 
 export function throwIfJoinRosterUnread(
-  contextGraphId: string, reason: Parameters<typeof isRetryableContextGraphAuthorityUnavailableReason>[0],
+  contextGraphId: string, reason: ContextGraphAgentGateUnavailableReason,
 ): void {
   if (reason !== 'finalized-name-absence-unaccepted' && isRetryableContextGraphAuthorityUnavailableReason(reason)) {
     throw new JoinAdmissionMembersUnreadError(contextGraphId, reason);

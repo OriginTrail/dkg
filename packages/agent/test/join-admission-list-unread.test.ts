@@ -147,6 +147,21 @@ describe('a join request while the curator cannot read its member list', () => {
     }, 30_000,
   );
 
+  it('retains the retry marker if an already-member refresh fails after live preflight', async () => {
+    const { agent, requester } = await curator();
+    const member = await requester('invited', true);
+    const repair = vi.spyOn(agent, 'markRetryableContextGraphJoinAdmission');
+    const commit = vi.spyOn(agent, 'commitPreparedInviteAgentToContextGraph')
+      .mockRejectedValueOnce(new Error('member refresh write interrupted'));
+    await expect(member.send()).rejects.toMatchObject(UNANSWERED);
+    expect(commit).toHaveBeenCalledOnce();
+    expect(repair).toHaveBeenCalledWith(CONTEXT_GRAPH, expect.objectContaining({
+      agentAddress: member.wallet.address,
+    }), undefined);
+    await expect(member.send()).resolves.toMatchObject({ ok: true, alreadyMember: true });
+    expect(member.notices()).toBe(0);
+  }, 30_000);
+
   it('does not refuse a request that finds no room among the pending ones', async () => {
     const { agent, requester, chainFallsSilent } = await curator();
     const member = await requester('invited', true);
