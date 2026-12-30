@@ -18,7 +18,7 @@ interface SwmFanoutPeerEntry {
 
 export interface SwmDeliveryAttempt {
   stage: 'initial' | 'watchdog';
-  carriedByCatalog?: boolean;
+  carriedByCatalog: boolean;
 }
 
 export interface SwmFanoutPeerSelectorOptions {

@@ -173,9 +173,9 @@ describe('active SWM fanout peer selection', () => {
   it('reserves the negative TTL for queued watchdog attempts', () => {
     const selector = createSwmFanoutPeerSelector({ negativeTtlMs: 100 });
     const queued = { peerId: 'a', outcome: 'queued' as const };
-    selector.recordDelivery('cg', queued, { stage: 'initial' }, 0);
+    selector.recordDelivery('cg', queued, { stage: 'initial', carriedByCatalog: false }, 0);
     expect(selector.get('cg', 'a', 1)).toBeUndefined();
-    selector.recordDelivery('cg', queued, { stage: 'watchdog' }, 2);
+    selector.recordDelivery('cg', queued, { stage: 'watchdog', carriedByCatalog: false }, 2);
     expect(selector.get('cg', 'a', 3)).toBe('nonTerminal');
     expect(selector.get('cg', 'a', 102)).toBeUndefined();
   });
