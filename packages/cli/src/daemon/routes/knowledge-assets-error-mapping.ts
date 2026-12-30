@@ -187,8 +187,14 @@ export function respondAmbiguousAssertionAuthor(res: RequestContext["res"], e: a
  *    which the node cannot re-sign without that author's custodial key.
  *  - `ASYNC_PUBLISH_FOREIGN_AUTHOR` (GH#3294): the queued lane cannot take
  *    another node's KA; the synchronous `vm/publish` can.
+ *  - `KA_UPDATE_AUTHOR_NOT_OWNER`: the author no longer owns the asset on chain.
+ *    Refused before a transaction is sent, with the 403 of `/api/update`.
  */
 export function respondAuthorSelectionError(res: RequestContext["res"], e: any): boolean {
+  if (e?.code === 'KA_UPDATE_AUTHOR_NOT_OWNER') {
+    jsonResponse(res, 403, { code: e.code, error: e.message ?? String(e) });
+    return true;
+  }
   if (
     e?.code !== ASSERTION_AUTHOR_NOT_RESIDENT_CODE
     && e?.code !== PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE
