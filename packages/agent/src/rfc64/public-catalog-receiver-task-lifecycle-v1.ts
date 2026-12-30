@@ -267,7 +267,7 @@ export class Rfc64ReceiverTaskLifecycleV1<
   #isFollowUp(task: TTask): boolean {
     if (task.restOver === true || task.passedOver === true || !isCoalescibleAmbientHeadV1(task)) return false;
     const settled = this.#settledVersionByScopeKey.get(task.scopeKey);
-    return settled !== undefined && task.catalogVersion > settled;
+    return settled !== undefined && task.catalogVersion >= settled;
   }
 
   /** The rest of a graph (or of all of them) is over: every follow-up head queued now may run. */
