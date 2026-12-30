@@ -174,10 +174,20 @@ describe('readOwnerShareHeader', () => {
 
 describe('OwnerTieCheckBudget', () => {
   it('does not charge a rejected pending sender against the hosted sender reserve', () => {
-    const budget = new OwnerTieCheckBudget({ perMinute: 10, sendersMax: 10 }, () => NOW);
-    for (let i = 0; i < 9; i++) expect(budget.allow(`pending-${i}`, 'pending')).toBe(true);
+    let now = NOW;
+    const budget = new OwnerTieCheckBudget({ perMinute: 10, sendersMax: 10, perSender: 10 }, () => now);
+    expect(budget.allow('early', 'pending')).toBe(true);
+    now += 1_000;
+    for (let i = 0; i < 7; i++) expect(budget.allow(`pending-${i}`, 'pending')).toBe(true);
+    expect(budget.allow('pending-0', 'pending')).toBe(true);
+    // Eight senders, nine checks. Only the global pending limit can refuse this.
     expect(budget.allow('refused', 'pending')).toBe(false);
     expect(budget.allow('hosted')).toBe(true);
+    // Only the early sender expires with the global counter. The other eight
+    // leave two slots, unless the refused check allocated a sender.
+    now += 59_000;
+    expect(budget.allow('next-hosted')).toBe(true);
+    expect(budget.allow('last-hosted')).toBe(true);
     expect(budget.allow('another')).toBe(false);
   });
 

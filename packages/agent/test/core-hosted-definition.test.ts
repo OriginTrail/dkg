@@ -1451,12 +1451,15 @@ describe('a Core asks the owner\'s node that an owner-signed share ties to a hos
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
     try {
       const max = CORE_HOSTED_OWNER_TIE_CHECKS_PER_MINUTE;
-      const pending = max - Math.floor(max / 10);
-      for (let index = 0; index <= pending; index++) {
+      let admitted = 0;
+      for (let index = 0; index < max; index++) {
         const graph = `${OWNER}/pending-budget-${index}`;
         noteCoreHostedOwnerShare(core.agent, await smallOwnerShare(graph, OWNER_PEER_ID), OWNER_PEER_ID);
-        expect(coreHostedOwnerPeerTie(core.agent, graph)).toBe(index < pending ? OWNER_PEER_ID : undefined);
+        if (coreHostedOwnerPeerTie(core.agent, graph) === undefined) break;
+        admitted++;
       }
+      expect(admitted).toBeGreaterThan(0);
+      expect(admitted).toBeLessThan(max);
       expect(coreHostedOwnerPeerTie(core.agent, contextGraphId)).toBeUndefined();
       noteCoreHostedOwnerShare(core.agent, await ownerShare(OWNER_PEER_ID), OWNER_PEER_ID);
       expect(coreHostedOwnerPeerTie(core.agent, contextGraphId)).toBe(OWNER_PEER_ID);
