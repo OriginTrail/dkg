@@ -44,6 +44,11 @@ export async function withCatalogExchange<Value>(work: () => Value | Promise<Val
   });
 }
 
+/** Transfers that ask for themselves, each one, also when they are started inside of an exchange. */
+export function outsideCatalogExchange<Value>(work: () => Promise<Value>): Promise<Value> {
+  return exchanges.run({ active: false, answers: new WeakMap() }, work);
+}
+
 /** This node's agent that a recent answer of the chain in this exchange named, for the accepted state `held`. */
 export function ownMemberInExchange(held: object): EvmAddressV1 | undefined {
   const exchange = exchanges.getStore();

@@ -284,6 +284,11 @@ export class Rfc64ReceiverTaskLifecycleV1<
   }
 
   /** The task currently holding one scope's semantic writer lock, if any. */
+  /** Whether a head of the scope settled as applied here since the start. */
+  hasSettled(scopeKey: string): boolean {
+    return this.#settledVersionByScopeKey.has(scopeKey);
+  }
+
   activeForScope(scopeKey: string): TTask | undefined {
     return this.#activeByScopeKey.get(scopeKey);
   }
