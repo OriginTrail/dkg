@@ -411,6 +411,18 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     }`)).toEqual([{ s: `urn:item:${name}` }]);
   });
 
+  it('rejects two hidden sort keys on a volatile page but accepts one', async () => {
+    const first = (order: string) => rows(`SELECT ?s WHERE {
+      { SELECT DISTINCT ?s WHERE { ?s <${NAME}> ?name
+        VALUES (?s ?primary ?secondary) { (<urn:item:a> 1 10) (<urn:item:b> 2 5) }
+        FILTER(RAND() >= 0)
+      } ORDER BY ${order} LIMIT 1 }
+      ?s <${KIND}> ?kind
+    }`);
+    await expect(first('ASC(?primary) DESC(?secondary)')).rejects.toThrow(/unsupported compound hidden ordering/);
+    expect(await first('ASC(?primary)')).toEqual([{ s: 'urn:item:a' }]);
+  });
+
   it('orders groups by their first hidden sort value in both directions', async () => {
     const first = (direction: string) => rows(`SELECT ?s WHERE {
       { SELECT DISTINCT ?s WHERE { ?s <${NAME}> ?n
