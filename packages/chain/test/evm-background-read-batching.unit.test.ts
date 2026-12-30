@@ -90,7 +90,7 @@ interface Harness {
   /** The read options each bytecode check was issued with. */
   codeReadOpts: Array<ReadOpts | undefined>;
   /** Keep bytecode checks out until the returned function is called. */
-  holdCodeReads(nextOnly?: boolean): () => void;
+  holdCodeReads(scope?: 'next' | 'all'): () => void;
   setCode(code: string | Error): void;
   failAggregateWith(error: unknown | undefined): void;
   advance(ms: number): void;
@@ -152,8 +152,8 @@ function harness(initialCode: string | Error = MULTICALL3_RUNTIME_CODE): Harness
     aggregates,
     codeReads,
     codeReadOpts,
-    holdCodeReads: (nextOnly = false) => {
-      holdNextOnly = nextOnly;
+    holdCodeReads: (scope = 'all') => {
+      holdNextOnly = scope === 'next';
       let release!: () => void;
       codeReadsHeld = new Promise<void>((resolve) => { release = resolve; });
       return () => {
@@ -210,7 +210,7 @@ describe('the canonical Multicall3 bytecode check', () => {
 
   it('joins an outstanding background read while the foreground lane cools down', async () => {
     const h = harness(new Error('offline'));
-    const release = h.holdCodeReads(true);
+    const release = h.holdCodeReads('next');
     const check = () => background(() => h.batching.checkedMulticall3());
     const first = check();
     await turn();
@@ -236,6 +236,8 @@ describe('the canonical Multicall3 bytecode check', () => {
     const release = h.holdCodeReads();
     const check = () => background(() => h.batching.checkedMulticall3());
     expect(background(() => h.batching.knownMulticall3())).toBeUndefined();
+    await turn();
+    expect(h.codeReads).toEqual(['multicall3.getCode']);
     const first = Promise.all([check(), check()]);
     await turn();
     expect(h.codeReads).toHaveLength(1);
