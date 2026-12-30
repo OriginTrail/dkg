@@ -328,6 +328,25 @@ describe('read-graph checks under concurrent writes', () => {
     expect(rechecks).toBe(2);
   });
 
+  it.each(['registry', 'probe'])('skips a same-generation registry change during a full %s read', async point => {
+    const { fixture, layer, adapter, store, wholeVm, observer } = await fullFixture();
+    const { registries, mirror } = layer.runtime;
+    const row = mirror.get(wholeVm);
+    const replace = vi.fn(() => {
+      registries.leaveUnread(fixture.registry.contextGraphId);
+      registries.set(fixture.registry);
+    });
+    if (point === 'registry') {
+      adapter.beforeQuery = async () => { adapter.beforeQuery = undefined; replace(); };
+    } else {
+      observer.before(async event => { if (event.kind === 'probe' && !replace.mock.calls.length) replace(); });
+    }
+    expect((await checkReadGraph(store, wholeVm, 'full')).outcome).toBe('skipped');
+    expect(replace).toHaveBeenCalledOnce();
+    expect(mirror.get(wholeVm)).toEqual(row);
+    expect((await checkReadGraph(store, wholeVm, 'full')).outcome).toBe('consistent');
+  });
+
   it.each([false, true])('restarts at the listing after a write during a recheck (counting %s)', async (counting) => {
     const { fixture, layer, store, wholeVm, observer } = await fullFixture();
     let listings = 0, probes = 0;
