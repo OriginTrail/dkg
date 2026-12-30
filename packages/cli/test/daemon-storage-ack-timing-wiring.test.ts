@@ -531,6 +531,26 @@ describe('runDaemonInner StorageACK timing wiring', () => {
     });
   });
 
+  it('resolves the top-level handler deadline before creating the agent', async () => {
+    const arg = await captureCreateArg({ storageAckHandlerDeadlineMs: 55_000 });
+    expect(arg.storageAckTiming).toEqual({
+      handlerDeadlineMs: 55_000, sendTimeoutMs: 60_000, maxConcurrentCollections: 1,
+    });
+    expect(arg).not.toHaveProperty('storageAckHandlerDeadlineMs');
+  });
+
+  it('rejects an invalid handler fallback before chain-reset wipe or startup', async () => {
+    await expect(runDaemonInner(true, {
+      name: 'storage-ack-invalid-fallback-test',
+      networkConfig: 'mainnet-gnosis',
+      listenPort: 0,
+      nodeRole: 'core',
+      storageAckHandlerDeadlineMs: -1,
+    } as any, Date.now(), resolveShutdownPolicy(undefined))).rejects.toThrow(/handlerDeadlineMs/);
+    expect(mocks.chainResetWipe).not.toHaveBeenCalled();
+    expect(mocks.agentCreate).not.toHaveBeenCalled();
+  });
+
   it('validates malformed StorageACK timing before chain-reset wipe can run', async () => {
     await expect(runDaemonInner(true, {
       name: 'storage-ack-invalid-before-wipe-test',
