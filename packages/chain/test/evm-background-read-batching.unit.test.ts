@@ -204,6 +204,27 @@ describe('the canonical Multicall3 bytecode check', () => {
     expect(isCanonicalMulticall3Code(undefined)).toBe(false);
   });
 
+  it('joins the speculative bytecode read across callers and starts one new read at the retry boundary', async () => {
+    const h = harness(new Error('offline'));
+    const release = h.holdCodeReads();
+    const check = () => background(() => h.batching.checkedMulticall3());
+    expect(background(() => h.batching.knownMulticall3())).toBeUndefined();
+    const first = Promise.all([check(), check()]);
+    await turn();
+    expect(h.codeReads).toHaveLength(1);
+    release();
+    expect(await first).toEqual([undefined, undefined]);
+    h.setCode(MULTICALL3_RUNTIME_CODE);
+    h.advance(59_999);
+    expect(await check()).toBeUndefined();
+    expect(h.codeReads).toHaveLength(1);
+    h.advance(1);
+    const [one, two] = await Promise.all([check(), check()]);
+    expect(one).toBeDefined();
+    expect(two).toBe(one);
+    expect(h.codeReads).toHaveLength(2);
+  });
+
   it('sends reads directly until the check has passed, and checks once', async () => {
     const h = harness();
     const first = view(kas, 'kas.getLatestMerkleRoot', 'getLatestMerkleRoot', [1n]);

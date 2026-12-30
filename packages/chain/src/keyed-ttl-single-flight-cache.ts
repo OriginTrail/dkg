@@ -101,6 +101,12 @@ export class KeyedSingleFlight<K, I = K> {
 
   private globalEpoch = 0;
 
+  /** Check without allocating a flight or starting a loader. */
+  hasActive(key: K, inflightKey: I): boolean {
+    const current = this.inflightByKey.get(key)?.get(inflightKey);
+    return current !== undefined && this.owners.get(current)?.aborted !== true;
+  }
+
   async run<V>(
     key: K,
     inflightKey: I,
