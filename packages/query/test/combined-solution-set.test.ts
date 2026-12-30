@@ -275,7 +275,7 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
         } LIMIT 1 }
         ?s <${NAME}> ?name
       }`);
-      expect(result).toHaveLength(1);
+      expect(result).toEqual([{ s: 'urn:item:a' }]);
       const text = sent.mock.calls.find(([query]) => query.includes(KIND))![0];
       const expected = order ? /ORDER BY\s+\?kind\s+ASC\(\?s\)/gi : /ORDER BY\s+ASC\(\?s\)/gi;
       expect(text.match(expected)).toHaveLength(2);
@@ -394,6 +394,30 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
       expect(read.match(/\bRAND\s*\(/gi)).toHaveLength(1);
       expect(await rows(filtered.replace('>= 0', '< 0'))).toEqual([]);
     } finally { single.mockRestore(); }
+  });
+
+  it.each([['ASC', 'a'], ['DESC', 'b']])('sorts by a hidden key after one volatile filter (%s)', async (order, name) => {
+    expect(await rows(`SELECT ?s WHERE {
+      { SELECT ?s WHERE { ?s <${SIZE}> ?size FILTER(RAND() >= 0) } ORDER BY ${order}(?size) LIMIT 1 }
+      ?s <${NAME}> ?n
+    }`)).toEqual([{ s: `urn:item:${name}` }]);
+  });
+
+  it('preserves a generated ID for each distinct subject before paging', async () => {
+    expect(await rows(`SELECT ?kind ?id WHERE {
+      { SELECT DISTINCT ?kind (UUID() AS ?id) WHERE { ?s <${KIND}> ?kind FILTER(?kind = <urn:kind:x>) }
+        ORDER BY ?s OFFSET 1 LIMIT 1 }
+      <urn:item:b> <${NOTE}> ?note
+    }`)).toEqual([{ kind: 'urn:kind:x', id: expect.stringMatching(/^urn:uuid:/) }]);
+  });
+
+  it('preserves primary sort precedence over the replay tie-breaker', async () => {
+    expect(await rows(`SELECT ?s WHERE {
+      { SELECT ?s WHERE {
+        { SELECT ?s WHERE { ?s <${SIZE}> ?n } ORDER BY DESC(?n) LIMIT 1 }
+      } LIMIT 1 }
+      ?s <${NAME}> ?name
+    }`)).toEqual([{ s: 'urn:item:b' }]);
   });
 
   it('keeps only the graphs passing a volatile filter for a sibling join', async () => {

@@ -316,8 +316,7 @@ export function rewriteGraphSet(
       const graph = allocate('__dkgJoinGraph');
       strategies.unshift((input, graphs) => wrapWithProjectedGraphSubselect(
         input, graphs, () => {
-          const body = localSubqueryPattern(input, graph, allocate,
-            () => [...new Set(graphs)].map(uri => `<${assertSafeIri(uri)}>`).join(' '));
+          const body = localSubqueryPattern(input, graph, allocate, access);
           return body === undefined ? null : { pattern: access.candidate(groupGraphAlternatives(input, body), graph) };
         },
       ));
