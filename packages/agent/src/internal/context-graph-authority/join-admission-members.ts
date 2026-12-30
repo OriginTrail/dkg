@@ -3,7 +3,7 @@
 import { ethers } from 'ethers';
 
 import { RETRYABLE_JOIN_ADMISSION_ERROR_NAME } from '../../context-graph-join-admission-key-read.js';
-import type { RegisteredContextGraphAuthority } from '../../registered-context-graph-authority.js';
+import type { RegisteredContextGraphAuthority, RegisteredContextGraphAuthorityUnavailableReason } from '../../registered-context-graph-authority.js';
 import { isRetryableContextGraphAuthorityUnavailableReason } from './context-graph-authority.js';
 
 /** The member-list fields of the graph's own `_meta`. */
@@ -34,6 +34,10 @@ export class JoinAdmissionMembersUnreadError extends Error {
     super(`The member list of "${contextGraphId}" could not be read (${detail}). Try again in a moment.`);
     this.name = RETRYABLE_JOIN_ADMISSION_ERROR_NAME;
   }
+}
+
+export function isTemporaryJoinRosterFailure(reason: RegisteredContextGraphAuthorityUnavailableReason): boolean {
+  return reason !== 'finalized-name-absence-unaccepted' && isRetryableContextGraphAuthorityUnavailableReason(reason);
 }
 
 /** The allowed and participant agents of the graph's own `_meta`, revoked ones left out. */
@@ -78,8 +82,7 @@ export async function joinAdmissionActiveMembers(
   const registered = await agent.resolveSwmRegisteredAuthority(contextGraphId);
   if (registered.kind === 'private') return [...registered.participantAgents];
   if (registered.kind === 'unavailable') {
-    if (registered.reason === 'finalized-name-absence-unaccepted'
-      || !isRetryableContextGraphAuthorityUnavailableReason(registered.reason)) return null;
+    if (!isTemporaryJoinRosterFailure(registered.reason)) return null;
     throw new JoinAdmissionMembersUnreadError(contextGraphId, registered.reason);
   }
   const projection = agent.contextGraphMetaProjection;

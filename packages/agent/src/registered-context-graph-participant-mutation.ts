@@ -2,8 +2,15 @@
 
 import type { ChainAdapter, TxResult } from '@origintrail-official/dkg-chain';
 import { ethers } from 'ethers';
-import type { RegisteredContextGraphAuthority } from
+import type { RegisteredContextGraphAuthority, RegisteredContextGraphAuthorityUnavailableReason } from
   './registered-context-graph-authority.js';
+
+/** A failed live read, before any roster change was submitted. */
+export class ParticipantAuthorityUnavailableError extends Error {
+  constructor(contextGraphId: string, readonly reason: RegisteredContextGraphAuthorityUnavailableReason) {
+    super(`Registered context graph "${contextGraphId}" authority is unavailable (${reason})`);
+  }
+}
 
 export type RegisteredParticipantMutationOperation = 'add' | 'remove';
 
@@ -127,9 +134,7 @@ export async function prepareRegisteredParticipantMutation(
   } = input;
   const authority = await resolveAuthority();
   if (authority.kind === 'unavailable') {
-    throw new Error(
-      `Registered context graph "${contextGraphId}" authority is unavailable (${authority.reason})`,
-    );
+    throw new ParticipantAuthorityUnavailableError(contextGraphId, authority.reason);
   }
   if (authority.kind !== 'private') {
     return { kind: 'local-only', operation, contextGraphId, agentAddresses: [] };

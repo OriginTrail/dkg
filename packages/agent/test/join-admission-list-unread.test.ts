@@ -109,6 +109,24 @@ describe('a join request while the curator cannot read its member list', () => {
     }, 30_000,
   );
 
+  it('keeps an invited member pending when only the live preflight loses its chain read', async () => {
+    const { agent, requester } = await curator();
+    const member = await requester('invited', true);
+    const prepare = agent.prepareInviteAgentToContextGraph.bind(agent);
+    const attempt = vi.spyOn(agent, 'prepareInviteAgentToContextGraph')
+      .mockImplementationOnce(async (...args) => {
+        vi.spyOn(agent, 'resolveRegisteredContextGraphAuthority').mockResolvedValueOnce(UNREAD);
+        return prepare(...args);
+      });
+    await expect(member.send()).rejects.toMatchObject(UNANSWERED);
+    expect(attempt).toHaveBeenCalledOnce();
+    expect(await member.status()).toBe('pending');
+    expect(await member.listed()).toBe(true);
+    await expect(member.send()).resolves.toMatchObject({ ok: true, alreadyMember: true });
+    expect(await member.status()).toBe('approved');
+    expect(member.notices()).toBe(1);
+  }, 30_000);
+
   it('does not refuse a request that finds no room among the pending ones', async () => {
     const { agent, requester, chainFallsSilent } = await curator();
     const member = await requester('invited', true);

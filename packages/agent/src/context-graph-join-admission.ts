@@ -22,7 +22,8 @@ import type {
   ContextGraphJoinPolicyRecord,
   ContextGraphJoinPolicyStore,
 } from './dkg-agent-types.js';
-import { JoinAdmissionMembersUnreadError } from './internal/context-graph-authority/join-admission-members.js';
+import { ParticipantAuthorityUnavailableError } from './registered-context-graph-participant-mutation.js';
+import { isTemporaryJoinRosterFailure, JoinAdmissionMembersUnreadError } from './internal/context-graph-authority/join-admission-members.js';
 
 const OPEN_ENROLLMENT_REQUEST_MAX_AGE_MS = 10 * 60 * 1000;
 const OPEN_ENROLLMENT_NODE_APPROVALS_PER_HOUR = 100;
@@ -521,6 +522,13 @@ export class ContextGraphJoinAdmission {
         alreadyMember: true,
       };
     } catch (error) {
+      // The live preflight can lose chain access after the first roster
+      // read. Keep the same signed request pending, without recording a
+      // repair for a mutation that never started.
+      if (!refreshMutationStarted && error instanceof ParticipantAuthorityUnavailableError
+        && isTemporaryJoinRosterFailure(error.reason)) {
+        throw new JoinAdmissionMembersUnreadError(contextGraphId, error.reason);
+      }
       if (refreshMutationStarted) {
         this.host.markRetryableAdmission(contextGraphId, delegation, repairPolicyEpoch);
         throw retryableJoinAdmissionError(error);
