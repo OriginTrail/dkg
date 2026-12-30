@@ -24,6 +24,7 @@ import type {
 } from './network.js';
 import { Libp2pDialHistory, connectLibp2pPeer, tryConnectLibp2pRecoveryStage } from './libp2p-peer-connect.js';
 import type { DKGNode } from '../node.js';
+import { findFreshPeer } from './fresh-peer-lookup.js';
 import { storedAddress } from '../peer-address-renewal.js';
 
 const DEFAULT_DIAL_TIMEOUT_MS = 10_000;
@@ -160,6 +161,7 @@ export class LibP2PNetwork implements PeerConnectionNetwork {
     const pid = peerIdFromString(peerId);
     const timeoutMs = opts?.timeoutMs ?? DEFAULT_FIND_PEER_TIMEOUT_MS;
     const signal = opts?.signal ?? AbortSignal.timeout(timeoutMs);
+    if (opts?.useCache === false) return findFreshPeer(this.node.libp2p.services.dht, pid, signal);
     const info = await this.node.libp2p.peerRouting.findPeer(pid, { signal, useCache: opts?.useCache });
     return (info?.multiaddrs ?? []).map((m) => m.toString());
   }

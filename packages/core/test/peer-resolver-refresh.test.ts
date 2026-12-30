@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createLibp2p } from 'libp2p';
+import { peerDiscoverySymbol, type PeerDiscoveryProvider } from '@libp2p/interface';
+import { withDeferredCircuits } from '../src/network/fresh-peer-lookup.js';
 import { kadDHT } from '@libp2p/kad-dht';
 import { ping } from '@libp2p/ping';
 import { identify } from '@libp2p/identify';
@@ -63,38 +65,45 @@ describe('stale address recovery', () => {
     expect(dial.mock.calls.map(([, routes]) => routes)).toEqual([[old], [moved]]);
   });
 
-  it.each([true, false])('only commits a fresh circuit after reaching the target (success=%s)', async success => {
-    const { net, resolver } = fixture();
-    const circuit = RELAY_ADDR + '/p2p-circuit/p2p/' + peer;
-    net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [circuit] : [old];
-    const save = vi.spyOn(net, 'addKnownAddresses');
-    let reached = false;
-    const dialled = Promise.withResolvers<void>();
-    const merge = vi.fn(async () => { expect(reached).toBe(true); });
-    const adapter = new LibP2PNetwork({
-      libp2p: {
-        getConnections: () => reached ? [{ remotePeer: { toString: () => peer } }] : [],
-        dial: async (target: { toString(): string }) => {
-          if (target.toString() === RELAY_ADDR) return;
-          if (target.toString() !== circuit || !success) throw new Error('not reachable');
-          dialled.resolve();
-        },
-        peerStore: { merge },
-      },
-      getConfiguredRelayTargets: () => [],
-    } as unknown as DKGNode);
-    net.createDialHistory = adapter.createDialHistory.bind(adapter);
-    net.connectPeer = adapter.connectPeer.bind(adapter);
-    const result = resolver.connect(peer);
-    if (success) {
-      await dialled.promise;
-      await new Promise<void>(resolve => setImmediate(resolve));
-      expect(merge).not.toHaveBeenCalled();
-      reached = true;
-      await expect(result).resolves.toMatchObject({ status: 'connected' });
-    } else await expect(result).rejects.toThrow('not reachable');
-    expect(save.mock.calls.map(([, routes]) => routes)).toEqual([[old]]);
-    expect(merge).toHaveBeenCalledTimes(success ? 1 : 0);
+  it.each([true, false])('only commits a fresh Kademlia circuit after reaching the target (success=%s)', async success => {
+    const node = await createLibp2p({
+      start: false, services: { identify: identify(), ping: ping(), dht: withDeferredCircuits(kadDHT({ clientMode: true })) },
+    });
+    try {
+      const id = peerIdFromString(peer);
+      const circuit = RELAY_ADDR + '/p2p-circuit/p2p/' + peer;
+      await node.peerStore.merge(id, { multiaddrs: [multiaddr(old)] });
+      const hasCircuit = async () => (await node.peerStore.get(id)).addresses
+        .some(a => a.multiaddr.toString().includes('/p2p-circuit'));
+      const dht = node.services.dht;
+      const provider = vi.fn(async function* () {
+        const detail = { id, multiaddrs: [multiaddr(circuit)] };
+        // A real response emits discovery as well as yielding a query result.
+        (dht as unknown as PeerDiscoveryProvider)[peerDiscoverySymbol].dispatchEvent(new CustomEvent('peer', { detail }));
+        yield { name: 'FINAL_PEER', from: node.peerId, peer: detail };
+      });
+      (dht as unknown as { queryManager: { run: typeof provider } }).queryManager.run = provider;
+      let reached = false;
+      let beforeDial: boolean | undefined;
+      vi.spyOn(node, 'getConnections').mockImplementation(() => reached ? [{ remotePeer: id }] as never : []);
+      vi.spyOn(node, 'dial').mockImplementation(async target => {
+        if (target.toString() === RELAY_ADDR) return undefined as never;
+        if (target.toString() !== circuit) throw new Error('stale');
+        beforeDial = await hasCircuit();
+        if (!success) throw new Error('not reachable');
+        reached = true;
+        return undefined as never;
+      });
+      const network = new LibP2PNetwork({ libp2p: node, getConfiguredRelayTargets: () => [] } as unknown as DKGNode);
+      const resolver = new PeerResolver({ network, registry: new StubNetworkStateRegistry(), agentDirectory: makeAgentDir() });
+      if (success) await expect(resolver.connect(peer)).resolves.toMatchObject({ status: 'connected' });
+      else await expect(resolver.connect(peer)).rejects.toThrow('not reachable');
+      expect(beforeDial).toBe(false);
+      expect(await hasCircuit()).toBe(success);
+      expect(provider).toHaveBeenCalledOnce();
+    } finally {
+      await node.stop();
+    }
   });
 
   it('preserves fresh circuit order when a direct address cannot be stored', async () => {
