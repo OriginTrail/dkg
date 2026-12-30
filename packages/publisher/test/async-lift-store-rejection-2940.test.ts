@@ -28,7 +28,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Logger } from '@origintrail-official/dkg-core';
 import { StoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
 import type { ActiveLiftJobClaim } from '../src/index.js';
-import { executePublishWithWriteAhead } from '../src/async-lift-write-ahead.js';
+import { executePublishWithWriteAhead, warnIfUnrecorded } from '../src/async-lift-write-ahead.js';
 import { TX_HASH, confirmedPublishResult, createAsyncLift2270Harness, expectFailed, scheduledDelay } from './_helpers/async-lift-2270-harness.js';
 import { seedLegacyRawLiftTestJob } from './_helpers/legacy-raw-lift.js';
 import { KA_VM_VALIDATION, kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
@@ -512,26 +512,36 @@ describe('GH#2940 store-scheduler rejection vs transaction-submission timeout: c
   });
 
   describe('C. the execution outcome carries the caller proof', () => {
-    it('reports an omitted write-ahead without retrying or logging transaction details', async () => {
-      const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => { throw new Error('log unavailable'); });
-      const txHash = '0x1234';
-      const execute = (record: boolean, status: string, hash?: string) => executePublishWithWriteAhead({
-        execute: async before => {
-          if (record) await before({ txHash });
-          return { status, onChainResult: { txHash: hash } };
-        },
-        confirmation: result => result,
-        recordBeforeSend: async () => {},
+    it.each(['raw', 'asset'] as const)('finalizes the %s job once even if the missing-hook warning fails', async lane => {
+      const execute = vi.fn(async () => confirmedPublishResult());
+      const publisher = h.createPublisher({
+        ...RETRY_LANE,
+        ...(lane === 'raw' ? { publishExecutor: execute } : { knowledgeAssetVmPublishHandler: { execute } }),
+      });
+      await stage();
+      const jobId = lane === 'raw'
+        ? await seedLegacyRawLiftTestJob(h.store, rawLiftRequest(), { now: () => 1_000, idGenerator: () => 'raw-job-1' })
+        : await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
+      const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation((_ctx, message) => {
+        if (message.includes('onBeforeBroadcast')) throw new Error('log unavailable');
       });
       try {
-        await execute(true, 'confirmed', txHash);
-        await execute(false, 'pending', txHash);
-        await execute(false, 'confirmed');
+        expect(await publisher.processNext('wallet-1')).toMatchObject({ jobId, status: 'finalized' });
+        expect(await publisher.processNext('wallet-2')).toBeNull();
+        expect(execute).toHaveBeenCalledOnce();
+        const warnings = warn.mock.calls.filter(([, message]) => message.includes('onBeforeBroadcast'));
+        expect(warnings).toHaveLength(1);
+        expect(JSON.stringify(warnings)).not.toContain(confirmedPublishResult().onChainResult.txHash);
+      } finally { warn.mockRestore(); }
+    });
+
+    it('only warns on confirmed transactions with a hash and no durable record', () => {
+      const warn = vi.spyOn(Logger.prototype, 'warn');
+      try {
+        warnIfUnrecorded(true, confirmedPublishResult());
+        warnIfUnrecorded(false, { ...confirmedPublishResult(), status: 'pending' });
+        warnIfUnrecorded(false, { status: 'confirmed' });
         expect(warn).not.toHaveBeenCalled();
-        expect(await execute(false, 'confirmed', txHash)).toMatchObject({ kind: 'succeeded', value: { status: 'confirmed' } });
-        expect(warn).toHaveBeenCalledOnce();
-        expect(warn.mock.calls[0]![1]).toContain('onBeforeBroadcast');
-        expect(JSON.stringify(warn.mock.calls)).not.toContain(txHash);
       } finally { warn.mockRestore(); }
     });
 

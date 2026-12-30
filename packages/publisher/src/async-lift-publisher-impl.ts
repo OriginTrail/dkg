@@ -1,5 +1,5 @@
 import { receiptHandoff } from './receipt-handoff.js';
-import { executePublishWithWriteAhead, executeKnowledgeAssetVmPublishWithWriteAhead } from './async-lift-write-ahead.js';
+import { executePublishWithWriteAhead, executeKnowledgeAssetVmPublishWithWriteAhead, warnIfUnrecorded } from './async-lift-write-ahead.js';
 import { prepareLiftJobFailure, type LiftJobFailureDecision } from './lift-job-failure-decision.js';
 import { atLiftValidationStage } from './lift-validation-error.js';
 import { createAsyncLiftClaimControl } from './async-lift-claim-gate.js';
@@ -1090,7 +1090,6 @@ export class TripleStoreAsyncLiftPublisher
       execute: onBeforeBroadcast => this.publishExecutor!({
         walletId, publishOptions: { ...prepared.publishOptions, onBeforeBroadcast },
       }),
-      confirmation: result => result,
     });
     if (publishAttempt.kind === 'failed') {
       return await session.recordExecutionFailure(
@@ -1099,6 +1098,7 @@ export class TripleStoreAsyncLiftPublisher
         publishAttempt.evidence,
       );
     }
+    warnIfUnrecorded(publishAttempt.recordedDurable, publishAttempt.value);
     return await this.recordWorkerPublishResult(session, publishAttempt.value, { publicByteSize });
   }
 
@@ -1226,7 +1226,6 @@ export class TripleStoreAsyncLiftPublisher
         this.executorProofHints.delete(claimed.jobId);
         return { kind: 'published' as const, publishResult };
       },
-      confirmation: result => result.kind === 'published' ? result.publishResult : undefined,
     });
     if (executionAttempt.kind === 'ambiguousBroadcast') {
       // Keep the transaction-bearing job and wallet for chain recovery. The demand
@@ -1239,6 +1238,7 @@ export class TripleStoreAsyncLiftPublisher
     if (executionAttempt.value.kind === 'detached') {
       return executionAttempt.value.job;
     }
+    warnIfUnrecorded(executionAttempt.recordedDurable, executionAttempt.value.publishResult);
     if (this.detachReceiptReconciliation && this.chainProofResolver && handler.finalizeRecovered) {
       const held = await this.jobAwaitingLocalRepair(claimed.jobId, executionAttempt.value.publishResult);
       // As for an ambiguous broadcast, processNext() pokes recovery once it releases the job.

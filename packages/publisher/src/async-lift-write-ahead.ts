@@ -9,11 +9,10 @@ type Confirmation = { status: string; onChainResult?: { txHash?: string } };
 type BeforeBroadcast = (record: PreBroadcastRecord) => Promise<void>;
 interface WriteAheadExecution<T> {
   readonly recordBeforeSend: BeforeBroadcast;
-  readonly confirmation?: (value: NoInfer<T>) => Confirmation | undefined;
   readonly execute: (onBeforeBroadcast: BeforeBroadcast) => Promise<T>;
 }
 type PublishExecutionResult<T> =
-  | { readonly kind: 'succeeded'; readonly value: T }
+  | { readonly kind: 'succeeded'; readonly value: T; readonly recordedDurable: boolean }
   | { readonly kind: 'failed'; readonly error: unknown; readonly evidence: ExecutionFailureEvidence };
 
 /**
@@ -35,21 +34,21 @@ export async function executePublishWithWriteAhead<T>(input: WriteAheadExecution
     if (error instanceof StaleLiftJobClaimError) throw error;
     return { kind: 'failed', error, evidence: { neverDispatched: !recordedDurable } };
   }
-  // A confirmed execution must never be turned into a retry by a
-  // diagnostic, even when the observer or logger itself throws.
-  if (!recordedDurable && input.confirmation) {
-    try {
-      const result = input.confirmation(value);
-      if (result?.status === 'confirmed' && result.onChainResult?.txHash) {
-        log.warn(createOperationContext('publish'), 'Executor confirmed a transaction without a durable onBeforeBroadcast record');
-      }
-    } catch { /* observational only */ }
-  }
-  return { kind: 'succeeded', value };
+  return { kind: 'succeeded', value, recordedDurable };
+}
+
+/** A diagnostic must never turn a confirmed execution into a retry. */
+export function warnIfUnrecorded(recordedDurable: boolean, result: Confirmation): void {
+  if (recordedDurable) return;
+  try {
+    if (result.status === 'confirmed' && result.onChainResult?.txHash) {
+      log.warn(createOperationContext('publish'), 'Executor confirmed a transaction without a durable onBeforeBroadcast record');
+    }
+  } catch { /* observational only */ }
 }
 
 type KnowledgeAssetVmPublishExecutionResult<T> =
-  | { readonly kind: 'succeeded'; readonly value: T }
+  | { readonly kind: 'succeeded'; readonly value: T; readonly recordedDurable: boolean }
   | { readonly kind: 'ambiguousBroadcast' }
   | { readonly kind: 'terminalFailure'; readonly error: unknown; readonly evidence: ExecutionFailureEvidence };
 
