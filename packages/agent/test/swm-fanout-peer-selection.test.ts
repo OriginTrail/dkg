@@ -177,6 +177,9 @@ describe('active SWM fanout peer selection', () => {
       outcome: 'queued',
     }), { stage: 'watchdog', carriedByCatalog: false });
     expect(rearmWatchdog).toHaveBeenCalledWith('op');
+    expect(selector.select({
+      contextGraphId: 'cg', candidatePeers: ['peer-a'], carriedByCatalog: false, enumerationSource: 'topic-subscribers',
+    }).skippedRecentPeers).toEqual(['peer-a']);
   });
 
   it('reserves the negative TTL for queued watchdog attempts', () => {
@@ -230,7 +233,6 @@ function fakeTopUpAgent(input: {
   carriedByCatalog?: boolean;
   sendReliable: ReturnType<typeof vi.fn>;
   recordSwmFanoutPeerRecord?: ReturnType<typeof vi.fn>;
-  recordSwmFanoutPeerOutcome?: ReturnType<typeof vi.fn>;
   rearmWatchdog?: ReturnType<typeof vi.fn>;
 }) {
   return {
@@ -265,7 +267,11 @@ function fakeTopUpAgent(input: {
     selectSwmFanoutPeersForActiveShare: (selectionInput: SelectSwmFanoutPeersInput) => (
       input.selector.select({ ...selectionInput, now: input.now })
     ),
-    recordSwmFanoutPeerRecord: input.recordSwmFanoutPeerRecord ?? vi.fn(),
-    recordSwmFanoutPeerOutcome: input.recordSwmFanoutPeerOutcome ?? vi.fn(),
+    recordSwmFanoutPeerRecord: (...args: Parameters<typeof input.selector.recordDelivery>) => {
+      input.recordSwmFanoutPeerRecord?.(...args);
+      input.selector.recordDelivery(args[0], args[1], args[2], input.now);
+    },
+    recordSwmFanoutPeerOutcome: (graph: string, peer: string, outcome: Parameters<typeof input.selector.record>[2]) =>
+      input.selector.record(graph, peer, outcome, input.now),
   };
 }
