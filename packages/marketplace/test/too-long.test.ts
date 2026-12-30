@@ -17,6 +17,8 @@ describe('a backend\'s refusal of a call too long for its model', () => {
     ['the available context size', 400, said('the request exceeds the available context size, try increasing it', { code: 400 })],
     ['the available context size, counted', 400, said('request (9000 tokens) exceeds the available context size (8192 tokens), try increasing it')],
     ['the maximum number of tokens allowed', 400, said('The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).')],
+    ['an output limit too large for a grown conversation', 400,
+      said("'max_tokens' or 'max_completion_tokens' is too large: 1000. This model's maximum context length is 4096 tokens and your request has 4000 input tokens (1000 > 4096 - 4000).")],
     ['a bare text', 400, { error: 'Prompt is too long' }],
     ['status 413', 413, said('prompt is too long')],
     ['status 422', 422, said('prompt is too long')],
@@ -24,18 +26,33 @@ describe('a backend\'s refusal of a call too long for its model', () => {
     expect(refusedAsTooLong(status, body)).toBe(true);
   });
 
+  // These wordings and shapes are from memory, not from a recorded answer.
+  it.each<[string, number, unknown]>([
+    ['a message without an error', 400, { object: 'error', message: "This model's maximum context length is 4096 tokens. However, you requested 5000 tokens.", code: 400 }],
+    ['a list of one', 400, [said('The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).')]],
+    ['the context limit', 400, said('input length and `max_tokens` exceed context limit: 197202 + 21333 > 200000, decrease input length or `max_tokens` and try again')],
+    ['the maximum prompt length', 400, { code: 'invalid argument', error: "This model's maximum prompt length is 131072 but the request contains 537812 tokens." }],
+    ['input and output limit', 422, { error: 'Input validation error: `inputs` tokens + `max_new_tokens` must be <= 4096. Given: 4000 `inputs` tokens and 200 `max_new_tokens`' }],
+    ['the context length', 400, said('the input length exceeds the context length')],
+  ])('is known by wordings and shapes given from memory: %s', (_name, status, body) => {
+    expect(refusedAsTooLong(status, body)).toBe(true);
+  });
+
   it.each<[string, number, unknown]>([
     ['a wrong parameter', 400, said("Unsupported parameter: 'temperature' is not supported with this model.", { code: 'unsupported_parameter' })],
     ['an unknown model', 404, said('The model does not exist: maximum context length unknown', { code: 'model_not_found' })],
     ['too many output tokens', 400, said('max_tokens is too large: 200000. This model supports at most 16384 completion tokens, whereas you provided 200000.', { code: 'invalid_value' })],
-    ['too many output tokens for the context', 400,
-      said("'max_tokens' or 'max_completion_tokens' is too large: 5000. This model's maximum context length is 4096 tokens and your request has 20 input tokens (5000 > 4096 - 20).")],
     ['a body too large for a proxy', 413, null],
     ['a rate limit', 429, said('Request too large: prompt is too long', { code: 'context_length_exceeded' })],
     ['a failure', 500, said('maximum context length')],
     ['no words', 400, {}],
     ['no text', 400, said(7 as unknown as string, { code: 7 })],
-    ['a list', 400, []],
+    ['an empty list', 400, []],
+    ['a list of several', 400, [said('prompt is too long'), said('prompt is too long')]],
+    ['a list of nothing', 400, [null]],
+    ['a message about a field', 400, { object: 'error', message: "Invalid 'user': string too long. Expected a string with maximum length 64." }],
+    ['a limit on images', 400, said('the number of images must be <= 4')],
+    ['a wrong output limit', 400, said('`max_new_tokens` must be strictly positive')],
     ['no error', 400, { error: null }],
   ])('is not taken for one: %s', (_name, status, body) => {
     expect(refusedAsTooLong(status, body)).toBe(false);

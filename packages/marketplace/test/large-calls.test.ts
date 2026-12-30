@@ -472,7 +472,7 @@ describe('a large call that goes wrong after it was signed', () => {
     const { next } = backend;
     backend.next = async () => { throw new UpstreamError('too long', 400, true); };
     const refused = await call(chat('a question'));
-    expect(refused).toMatchObject({ status: 413, body: { error: { code: 'request_too_large', message: expect.stringContaining("than the model's maximum context length; send a shorter conversation") } } });
+    expect(refused).toMatchObject({ status: 413, body: { error: { code: 'request_too_large', message: expect.stringContaining("this model's maximum context length is exceeded; send a shorter conversation") } } });
     expect(refused.body).not.toHaveProperty('context_length');
     // As a seller before this one answers: the same code, without the field.
     backend.next = async () => { throw new UpstreamError('too long', 400); };

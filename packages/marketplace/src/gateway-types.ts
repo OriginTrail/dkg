@@ -87,7 +87,7 @@ export const tooLarge = (largest: LargeTerms | undefined): Refusal =>
  * its seller states it. The words are those that clients look for before they shorten a conversation.
  */
 export const tooManyTokens = (context: number | undefined): Refusal =>
-  fail(413, 'request_too_large', `the call has more tokens than ${context ? `the model takes: this model's maximum context length is ${context} tokens` : "the model's maximum context length"}; send a shorter conversation or a lower max_tokens`,
+  fail(413, 'request_too_large', `the call has more tokens than the model takes: this model's maximum context length is ${context ? `${context} tokens` : 'exceeded'}; send a shorter conversation or a lower max_tokens`,
     { ...(context ? { context_length: context } : {}), sellerCode: 'BadRequest', retry: false });
 /**
  * Whether a seller's refusal says that a call has more tokens than its model takes, and can be right: only a model has

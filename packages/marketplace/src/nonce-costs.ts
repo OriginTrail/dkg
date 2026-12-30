@@ -136,7 +136,8 @@ export function nonceToTake(calls: readonly HeldReceipt[], next: NextCall): Take
   for (const same of byNonce(own)) {
     const { most } = nonceCost(same);
     if ((taken && most <= taken.most) || !same.every(isRefused)) continue;
-    if (!same.every((r) => hashServiceRequest(next.domain, requestFromWire(r.request)) === r.callId)) continue;
+    // One call tells the domain of all: each after the first was signed under this nonce because this same check held.
+    if (hashServiceRequest(next.domain, requestFromWire(same[0]!.request)) !== same[0]!.callId) continue;
     taken = { nonce: BigInt(same[0]!.request.nonce), most, callIds: new Set(same.map((r) => r.callId)) };
   }
   return taken;

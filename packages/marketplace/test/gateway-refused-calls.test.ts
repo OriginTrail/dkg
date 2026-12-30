@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import {
-  MockChainAdapter, SERVICE_CLASS_INFERENCE, SERVICE_CLASS_QUERY, marketplaceChainOf, receiptItemOf, subscriptionIdOf,
+  MockChainAdapter, SERVICE_CLASS_INFERENCE, SERVICE_CLASS_QUERY, hashServiceRequest, marketplaceChainOf, receiptItemOf, subscriptionIdOf,
   type MarketplaceChainAdapter, type QueryInferenceReceipt,
 } from '@origintrail-official/dkg-chain';
 import {
@@ -479,6 +479,45 @@ describe('a refused call stays apart from', () => {
     expect((await call(20)).status).toBe(200);
     expect(nonces()).toEqual(['0', '1', '2', '2']);
     expect(held()).toBe(mostOf(500) + COST + mostOf(100));
+  });
+
+  it('the calls of another settlement, also when the first one comes back: every nonce has calls of one settlement alone', async () => {
+    await setUp();
+    const chainId = await mock.getEvmChainId();
+    const domains: Array<Awaited<ReturnType<typeof chain.getMarketplaceContracts>>['requestDomain']> = [];
+    for (const [round, id] of [chainId, chainId + 1n, chainId, chainId + 1n].entries()) {
+      vi.spyOn(mock, 'getEvmChainId').mockResolvedValue(id);
+      await seller.tick();
+      await signOffers();
+      if (round < 2) domains.push((await chain.getMarketplaceContracts()).requestDomain);
+      await refused(100 + round);
+      gateway = await gatewayOver();
+      await refused(200 + round);
+    }
+    expect(nonces()).toEqual(['0', '0', '1', '1', '0', '0', '1', '1']);
+    const settlements = new Map<string, Set<number>>();
+    for (const r of gateway.keys.ledger.callsOf(epoch)) {
+      const at = domains.findIndex((d) => hashServiceRequest(d, requestFromWire(r.request)) === r.callId);
+      settlements.set(r.request.nonce, (settlements.get(r.request.nonce) ?? new Set()).add(at));
+    }
+    expect([...settlements].map(([nonce, at]) => [nonce, ...at])).toEqual([['0', 0], ['1', 1]]);
+    expect(held()).toBe(mostOf(202) + mostOf(203));
+  });
+
+  it('nothing its nonce is read for more than once: one call of a nonce tells its settlement, however many it has', async () => {
+    await setUp();
+    await refused(100);
+    const [first] = gateway.keys.ledger.callsOf(epoch) as [OpenReceipt];
+    let hashed = 0;
+    const many = Array.from({ length: 2_000 }, (_, n) => ({
+      ...first, callId: n === 0 ? first.callId : `c${n}`,
+      // Only a request that is hashed is read for its expiry.
+      request: Object.defineProperty({ ...first.request }, 'expiry', { get: () => { hashed++; return first.request.expiry; }, enumerable: false }),
+    }));
+    const next = { ...first, serviceClass: SERVICE_CLASS_INFERENCE, domain: (await chain.getMarketplaceContracts()).requestDomain };
+    expect(nonceToTake(many, next)).toMatchObject({ nonce: 0n, most: mostOf(100) });
+    expect(hashed).toBeGreaterThan(0);
+    expect(hashed).toBeLessThan(5);
   });
 });
 
