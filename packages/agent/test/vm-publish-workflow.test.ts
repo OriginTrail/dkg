@@ -149,6 +149,8 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
     }));
     expect(f.owner).toHaveBeenCalledExactlyOnceWith(kaId);
     expect(f.submit).toHaveBeenCalledExactlyOnceWith(kaId, expect.objectContaining({ kaUal: ual }));
+    expect(f.resolveSigner).toHaveBeenCalledOnce();
+    expect(ethers.getAddress(f.resolveSigner.mock.calls[0]![0])).toBe(f.address);
     const { precomputedUpdateAttestation: attestation } = f.submit.mock.calls[0]![1];
     if (!attestation) throw new Error('missing submitted update attestation');
     expect(attestation.authorAddress).toBe(f.address);
