@@ -54,7 +54,11 @@ const newPace = () => new Rfc64CatalogApplyPaceV1({ now: () => Date.now() });
 /** A receiver whose reconciler holds the graph's lease for `fenceMs(head)`. */
 function pacedReceiver(options: {
   fenceMs?: number | ((version: number, author: string) => number);
+  /** From the start of a run until it asks for the lease. */
+  fetchMs?: number;
   fails?: (version: number) => boolean;
+  /** As on a node: a lease is granted when the one before it was released. */
+  oneLeaseAtATime?: boolean;
   /** Before the lease is asked for. */
   before?: (name: string) => void;
   receiver?: Rfc64PublicCatalogReceiverOptionsV1;
@@ -64,6 +68,16 @@ function pacedReceiver(options: {
   const appliedByScope = new Map<string, number>();
   /** `author@version` and the second at which its lease was asked for. */
   const runs: Array<readonly [string, number]> = [];
+  /** The same for the second at which the run began. */
+  const starts: Array<readonly [string, number]> = [];
+  let leasesBefore = Promise.resolve();
+  const nextLease = async () => {
+    const before = leasesBefore;
+    let release!: () => void;
+    leasesBefore = new Promise<void>((resolve) => { release = resolve; });
+    await before;
+    return { release };
+  };
   const nameOf = (h: Rfc64PublicCatalogHeadAnnouncementV1) => (
     h.authorAddress === ANA ? 'ana' : h.authorAddress === BEN ? 'ben' : `author${Number(h.authorAddress)}`);
   const receiver = new Rfc64PublicCatalogReceiverV1({
@@ -72,7 +86,9 @@ function pacedReceiver(options: {
     reconcileHead: async (_peerId, h) => {
       const version = Number(h.catalogVersion);
       options.before?.(`${nameOf(h)}@${version}`);
-      const lease = await pace.duringLease(h, async () => ({ release: () => undefined }));
+      starts.push([`${nameOf(h)}@${version}`, (Date.now() - startedAt) / 1_000]);
+      if (options.fetchMs !== undefined) await wait(options.fetchMs);
+      const lease = await pace.duringLease(h, options.oneLeaseAtATime === true ? nextLease : async () => ({ release: () => undefined }));
       runs.push([`${nameOf(h)}@${version}`, (Date.now() - startedAt) / 1_000]);
       try {
         const fence = options.fenceMs ?? 2_000;
@@ -85,7 +101,7 @@ function pacedReceiver(options: {
       }
     },
   }, { maxAttempts: 1, retryBackoffMs: 0, ...options.receiver, applyPace: pace });
-  return { receiver, pace, runs, appliedByScope };
+  return { receiver, pace, runs, starts, appliedByScope };
 }
 
 beforeEach(() => { vi.useFakeTimers(); });
@@ -152,16 +168,19 @@ describe('one graph rests between two lists: the receiver', () => {
     ]);
   });
 
-  it('ends every wait after 60 s when a graph has more authors than turns in that time', async () => {
-    const { receiver, runs } = pacedReceiver({ fenceMs: 1_000 });
+  it.each([
+    // Turns every 12 s, and all that still wait after 60 s: they get the four slots, and each slot that is free again.
+    ['60 s', 3_000, 100, [100, 112, 124, 136, 148, 160, 160, 160, 160, ...Array.from({ length: 11 }, (_, index) => 163 + 3 * index)]],
+    // Turns every 4 s, and after 20 s all the others.
+    ['20 s for lists that are quick to apply', 1_000, 60, [60, 64, 68, 72, 76, 80, 80, 80, 80, ...Array.from({ length: 11 }, (_, index) => 81 + index)]],
+  ])('ends every wait when a graph has more authors than turns in that time: after %s', async (_limit, fenceMs, from, expected) => {
+    const { receiver, starts } = pacedReceiver({ fenceMs, oneLeaseAtATime: true });
     for (let author = 101; author <= 120; author += 1) receiver.schedule(head(1, authorAt(author)), 'node');
-    await pass(5_000);
+    await pass(from * 1_000);
     for (let author = 101; author <= 120; author += 1) receiver.schedule(head(2, authorAt(author)), 'node');
-    await pass(65_000);
-    // Twelve turns from second 20 to 64. The others have waited since second 5 and get the four slots at second 65.
-    const turns = Array.from({ length: 12 }, (_, turn) => 20 + 4 * turn);
-    expect(runs.slice(20).map(([, at]) => Math.floor(at))).toEqual([...turns, 65, 65, 65, 65, 66, 66, 66, 66]);
-    expect(receiver.stats()).toMatchObject({ queued: 0, inFlight: 0, applied: 40, restsEnded: 20 });
+    await pass(150_000);
+    expect(starts.slice(20).map(([, at]) => Math.floor(at))).toEqual(expected);
+    expect(receiver.stats()).toMatchObject({ queued: 0, inFlight: 0, applied: 40 });
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -201,14 +220,14 @@ describe('one graph rests between two lists: the receiver', () => {
     await pass(1_000);
     const pulled = receiver.scheduleVerifiedCurrentHeadAndWait([{ announcement: head(3, ANA), remotePeerId: 'ana-node' }]);
     // First heads of other authors keep the fence up all the time.
-    for (let second = 4; second < 110; second += 2) {
-      receiver.schedule(head(1, authorAt(100 + second)), 'node');
-      if (second === 40) receiver.schedule(head(2, BEN), 'ben-node');
-      await pass(2_000);
+    for (let second = 4; second < 110; second += 2.5) {
+      receiver.schedule(head(1, authorAt(100 + 2 * second)), 'node');
+      if (second === 39) receiver.schedule(head(2, BEN), 'ben-node');
+      await pass(2_500);
     }
     await expect(pulled).resolves.toMatchObject({ outcome: 'applied' });
-    // Ana's head had waited since second 3; ben's has waited 60 s at second 100, not at second 63.
-    expect(runs.filter(([name]) => /^(ana|ben)@[23]$/u.test(name))).toEqual([['ana@3', 4], ['ben@2', 100]]);
+    // Ana's head had waited since second 3; ben's has waited 60 s at second 99, not at second 63.
+    expect(runs.filter(([name]) => /^(ana|ben)@[23]$/u.test(name))).toEqual([['ana@3', 4], ['ben@2', 99]]);
   });
 
   it.each([
@@ -312,22 +331,22 @@ describe('one graph rests between two lists: the receiver', () => {
   it('raises no rest for a sub-graph list, which raises no fence', async () => {
     const pace = newPace();
     const lease = { release: vi.fn() };
-    await expect(pace.duringLease({ contextGraphId: CG, subGraphName: 'part' }, async () => lease)).resolves.toBe(lease);
-    expect(pace.rests(CG)).toBe(false);
+    await expect(pace.duringLease({ contextGraphId: CG, subGraphName: 'part', authorAddress: ANA }, async () => lease)).resolves.toBe(lease);
+    expect(pace.rests(CG, ANA)).toBe(false);
   });
 
   it('rests as well after a lease that was not granted', async () => {
     const pace = newPace();
-    const refused = pace.duringLease({ contextGraphId: CG, subGraphName: null }, async () => {
+    const refused = pace.duringLease({ contextGraphId: CG, subGraphName: null, authorAddress: ANA }, async () => {
       await wait(1_000);
       throw new Error('not acquired in time');
     });
     const outcome = expect(refused).rejects.toThrow('not acquired in time');
     await pass(1_000);
     await outcome;
-    expect(pace.rests(CG)).toBe(true);
+    expect(pace.rests(CG, ANA)).toBe(true);
     await pass(3_000);
-    expect(pace.rests(CG)).toBe(false);
+    expect(pace.rests(CG, ANA)).toBe(false);
   });
 
   it('leaves no timer behind when the graph is left, and starts anew when it is joined again', async () => {
@@ -356,14 +375,14 @@ describe('one graph rests between two lists: the receiver', () => {
     await pass(6_000);
     expect(runs.at(-1)).toEqual(['ana@2', 8]);
     receiver.cancelContextGraph(CG);
-    expect(pace.rests(CG)).toBe(false);
+    expect(pace.rests(CG, ANA)).toBe(false);
     // What is left of the old run, and its lease, count no more.
     receiver.schedule(head(3, BEN), 'ben-node');
     await pass(1_500);
     receiver.schedule(head(4, BEN), 'ben-node');
     await pass(30_000);
     expect(runs.slice(3)).toEqual([['ben@3', 9], ['ben@4', 17]]);
-    expect(pace.rests(CG)).toBe(false);
+    expect(pace.rests(CG, ANA)).toBe(false);
     expect(receiver.stats()).toMatchObject({ queued: 0, inFlight: 0 });
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -391,6 +410,248 @@ describe('one graph rests between two lists: the receiver', () => {
     await pass(0);
     expect(runs).toEqual([['ana@1', 0], ['ana@6', 3]]);
     expect(receiver.stats().droppedQueueFull).toBe(0);
+  });
+});
+
+describe('lists of one graph that are quick to apply run side by side', () => {
+  const authors = (count: number) => Array.from({ length: count }, (_, index) => authorAt(index + 1));
+  const announce = (receiver: Rfc64PublicCatalogReceiverV1, version: number, of: readonly string[]) => {
+    for (const author of of) receiver.schedule(head(version, author), 'node');
+  };
+  /** Fences that follow each other without a pause: [first second, last second]. */
+  const fences = (runs: ReadonlyArray<readonly [string, number]>, seconds: (name: string) => number) => {
+    const spans: Array<[number, number]> = [];
+    for (const [name, at] of runs) {
+      const last = spans.at(-1);
+      const end = Math.round((at + seconds(name)) * 10) / 10;
+      if (last !== undefined && at <= last[1]) last[1] = Math.max(last[1], end);
+      else spans.push([at, end]);
+    }
+    return spans;
+  };
+
+  it('fetches four at a time where each takes 0.3 s', async () => {
+    const { receiver, starts } = pacedReceiver({ fetchMs: 3_000, fenceMs: 300, oneLeaseAtATime: true });
+    announce(receiver, 1, authors(10));
+    await pass(30_000);
+    announce(receiver, 2, authors(10));
+    await pass(30_000);
+    // Four fences of 0.3 s, then a rest of 3.6 s.
+    expect(starts.slice(10).map(([, at]) => at)).toEqual([30, 30, 30, 30, 37.8, 37.8, 37.8, 37.8, 45.6, 45.6]);
+  });
+
+  it.each([[600, 3], [900, 2], [1_000, 1]])('lets lists of %i ms run together as long as they stay below 2 s: %i', async (fenceMs, together) => {
+    const { receiver, starts } = pacedReceiver({ fetchMs: 3_000, fenceMs, oneLeaseAtATime: true });
+    announce(receiver, 1, authors(4));
+    await pass(30_000);
+    announce(receiver, 2, authors(4));
+    await pass(0);
+    expect(starts.slice(4)).toHaveLength(together);
+  });
+
+  it('gives every slow list a turn of its own, also with quick ones before and after it', async () => {
+    const slow = [ANA, BEN];
+    const seconds = (name: string) => (/^(ana|ben)@/u.test(name) ? 5 : 0.3);
+    const { receiver, runs } = pacedReceiver({
+      fetchMs: 3_000, fenceMs: (_version, author) => (slow.includes(author) ? 5_000 : 300), oneLeaseAtATime: true,
+    });
+    announce(receiver, 1, [...slow, ...authors(6)]);
+    await pass(60_000);
+    const first = runs.length;
+    for (let round = 2; round <= 5; round += 1) {
+      announce(receiver, round, [...authors(3), ANA, ...authors(6).slice(3), BEN]);
+      await pass(60_000);
+    }
+    await pass(60_000);
+    const spans = fences(runs.slice(first), seconds);
+    // The two slow lists of a round never share a fence, and none has quick ones beside it.
+    expect(spans.filter(([from, to]) => to - from > 2)).toHaveLength(8);
+    expect(Math.max(...spans.map(([from, to]) => to - from))).toBeCloseTo(5);
+    expect(receiver.stats()).toMatchObject({ queued: 0, inFlight: 0 });
+  });
+
+  it('lets no quick list overtake a slow one that has waited longer', async () => {
+    const { receiver, starts } = pacedReceiver({
+      fetchMs: 3_000, fenceMs: (_version, author) => (author === ANA ? 5_000 : 300), oneLeaseAtATime: true,
+    });
+    announce(receiver, 1, [ANA, ...authors(4)]);
+    await pass(40_000);
+    announce(receiver, 2, authors(2));
+    await pass(1_000);
+    announce(receiver, 2, [ANA]);
+    // Quick lists keep coming.
+    for (let version = 3; version <= 30; version += 1) {
+      announce(receiver, version, authors(4));
+      await pass(1_000);
+    }
+    const slowAt = starts.find(([name]) => name === 'ana@2')![1];
+    expect(slowAt).toBeLessThan(47);
+    expect(starts.filter(([name, at]) => name !== 'ana@2' && at > 41 && at < slowAt)).toEqual([]);
+  });
+
+  it('learns from one round that a node turned slow, and from the next one that it is quick again', async () => {
+    let fenceMs = 300;
+    const { receiver, starts } = pacedReceiver({ fetchMs: 3_000, fenceMs: () => fenceMs, oneLeaseAtATime: true });
+    const startedAtOnce = async (version: number) => {
+      const before = starts.length;
+      announce(receiver, version, authors(8));
+      await pass(0);
+      const count = starts.length - before;
+      await pass(300_000);
+      return count;
+    };
+    expect(await startedAtOnce(1)).toBe(4);
+    fenceMs = 5_000;
+    // The first four were expected to be quick. After them each one runs alone, although its author's last list was quick.
+    expect(await startedAtOnce(2)).toBe(4);
+    expect(new Set(starts.slice(8).map(([, at]) => at)).size).toBe(5);
+    fenceMs = 300;
+    expect(await startedAtOnce(3)).toBe(1);
+    expect(await startedAtOnce(4)).toBe(4);
+  });
+
+  it('keeps the fence down most of the time while quick lists come all the time', async () => {
+    const { receiver, runs } = pacedReceiver({ fetchMs: 200, fenceMs: 300, oneLeaseAtATime: true });
+    announce(receiver, 1, authors(10));
+    await pass(20_000);
+    const first = runs.length;
+    const from = 20;
+    for (let step = 0; step < 100; step += 1) {
+      announce(receiver, 2 + Math.floor(step / 10), [authors(10)[step % 10]!]);
+      announce(receiver, 102 + Math.floor(step / 10), [authors(10)[(step + 5) % 10]!]);
+      await pass(1_000);
+    }
+    const spans = fences(runs.slice(first), () => 0.3).filter(([at]) => at < from + 100);
+    const up = spans.reduce((sum, [start, end]) => sum + end - start, 0);
+    expect(up / 100).toBeLessThan(0.3);
+    expect(Math.max(...spans.map(([start, end]) => end - start))).toBeLessThan(2);
+  });
+
+  it('runs a list alone while nothing is known of its author and its graph', async () => {
+    // As after a restart: the lists were there already, so none has had a lease.
+    const { receiver, starts, appliedByScope } = pacedReceiver({ fetchMs: 3_000, fenceMs: 300, oneLeaseAtATime: true });
+    for (const author of authors(6)) appliedByScope.set(`${CG}|${author}`, 1);
+    announce(receiver, 1, authors(6));
+    await pass(1_000);
+    expect(receiver.stats()).toMatchObject({ applied: 0, dedupedAlreadyApplied: 6 });
+    announce(receiver, 2, authors(6));
+    await pass(30_000);
+    // The first one says what a list of this graph takes. That goes for the authors nothing is known of, too.
+    expect(starts.map(([, at]) => at)).toEqual([1, 5.2, 5.2, 5.2, 5.2, 13]);
+  });
+
+  it('gives back what a run without a lease was expected to take, and starts the next one', async () => {
+    const { receiver, starts, runs } = pacedReceiver({
+      fetchMs: 3_000,
+      fenceMs: 5_000,
+      oneLeaseAtATime: true,
+      before: (name) => { if (name === 'ana@2') throw new Error('the peer is gone'); },
+    });
+    announce(receiver, 1, [ANA, BEN]);
+    await pass(60_000);
+    announce(receiver, 2, [ANA, BEN]);
+    await pass(0);
+    expect(starts.at(-1)).toEqual(['ben@2', 60]);
+    await pass(20_000);
+    expect(runs.slice(2)).toEqual([['ben@2', 63]]);
+    expect(receiver.stats()).toMatchObject({ queued: 0, inFlight: 0 });
+  });
+
+  it('lets no head wait for one whose author is running', async () => {
+    const { receiver, starts } = pacedReceiver({
+      fetchMs: 3_000, fenceMs: (_version, author) => (author === ANA ? 5_000 : 300), oneLeaseAtATime: true,
+    });
+    announce(receiver, 1, [ANA, ...authors(3)]);
+    await pass(60_000);
+    announce(receiver, 2, authors(1));
+    await pass(1_000);
+    // Ana's list doesn't fit beside the one that runs. Then somebody asks for her next one, which takes no turn.
+    announce(receiver, 2, [ANA]);
+    void receiver.scheduleVerifiedCurrentHeadAndWait([{ announcement: head(3, ANA), remotePeerId: 'node' }]);
+    announce(receiver, 2, [authorAt(2)]);
+    await pass(0);
+    expect(starts.slice(4)).toEqual([['author1@2', 60], ['ana@3', 61], ['author2@2', 61]]);
+    await pass(60_000);
+    expect(receiver.stats()).toMatchObject({ queued: 0, inFlight: 0 });
+  });
+
+  it('goes by the last list that was applied, not by one that failed quickly', async () => {
+    const { receiver, starts } = pacedReceiver({
+      fetchMs: 3_000, fenceMs: (version) => (version === 2 ? 100 : 5_000), fails: (version) => version === 2, oneLeaseAtATime: true,
+    });
+    announce(receiver, 1, [ANA, BEN]);
+    await pass(60_000);
+    announce(receiver, 2, [ANA, BEN]);
+    await pass(60_000);
+    announce(receiver, 3, [ANA, BEN]);
+    await pass(0);
+    expect(starts.slice(4)).toEqual([['ana@3', 120]]);
+  });
+
+  const listOf = (pace: Rfc64CatalogApplyPaceV1) => async (author: string, ms: number) => {
+    const dropped = pace.fenceRaised(CG, author);
+    await pass(ms);
+    dropped();
+    pace.listSettled(CG, author, true);
+    await pass(3 * ms);
+  };
+
+  it('wakes a head that does not fit when a run ends or its own limit is over, not for a rest that is over', async () => {
+    const pace = newPace();
+    const woken: number[] = [];
+    const startedAt = Date.now();
+    pace.onRestOver(() => { woken.push((Date.now() - startedAt) / 1_000); });
+    await listOf(pace)(ANA, 5_000);
+    const ended = pace.takeTurn(CG, ANA);
+    expect(pace.rests(CG, BEN)).toBe(true);
+    pace.hold(CG, BEN, Date.now());
+    await pass(30_000);
+    expect(woken).toEqual([]);
+    ended();
+    await pass(0);
+    expect(woken).toEqual([50]);
+
+    pace.takeTurn(CG, ANA);
+    pace.hold(CG, BEN, Date.now());
+    await pass(200_000);
+    expect(woken).toEqual([50, 110]);
+  });
+
+  it('counts neither the wait for leases of other graphs nor a lease that was not granted', async () => {
+    const pace = newPace();
+    await listOf(pace)(ANA, 300);
+    await listOf(pace)(BEN, 300);
+    const other = pace.fenceRaised(OTHER_CG, ANA);
+    const waiting = pace.fenceRaised(CG, ANA);
+    await pass(20_000);
+    other();
+    await pass(300);
+    waiting();
+    pace.listSettled(CG, ANA, true);
+    const refused = pace.fenceRaised(CG, BEN);
+    await pass(20_000);
+    refused(false);
+    pace.listSettled(CG, BEN, true);
+    await pass(60_000);
+    pace.takeTurn(CG, ANA);
+    expect(pace.rests(CG, BEN)).toBe(false);
+  });
+
+  it('forgets what it knows of a graph that is left, and of the authors beyond the last 1024', async () => {
+    const pace = newPace();
+    const restsBeside = (author: string) => {
+      const ended = pace.takeTurn(CG, author);
+      try { return pace.rests(CG, authorAt(9_999)); } finally { ended(); }
+    };
+    await listOf(pace)(ANA, 5_000);
+    for (let author = 101; author <= 1_123; author += 1) await listOf(pace)(authorAt(author), 10);
+    expect(restsBeside(authorAt(101))).toBe(false);
+    expect(restsBeside(ANA)).toBe(true);
+    await listOf(pace)(authorAt(1_124), 10);
+    expect(restsBeside(ANA)).toBe(false);
+    pace.forget(CG);
+    // Nothing is known of the graph: the first list runs alone.
+    expect(restsBeside(authorAt(101))).toBe(true);
   });
 });
 
@@ -484,7 +745,7 @@ describe('one graph rests between two lists: the pull of announced heads', () =>
         if (h.catalogVersion !== '1') {
           return new Promise((_resolve, reject) => { signal.addEventListener('abort', () => reject(signal.reason)); });
         }
-        const dropped = pace.fenceRaised(CG);
+        const dropped = pace.fenceRaised(CG, ANA);
         await wait(1_000);
         dropped();
         applied += 1;
@@ -513,7 +774,7 @@ describe('one graph rests between two lists: the pull of announced heads', () =>
     await pass(8_000);
     expect(appliedByScope.get(`${CG}|${ANA}`)).toBe(1);
     // Nothing of Ana's waits in the receiver any more: only a pull brings the head again.
-    expect(pace.rests(CG)).toBe(true);
+    expect(pace.rests(CG, ANA)).toBe(true);
     expect(receiver.holdsBackgroundPull(head(2))).toBe(false);
     await receiver.close();
   });
@@ -549,7 +810,7 @@ describe('one graph rests between two lists: the pull of announced heads', () =>
       receiver.schedule(head(99 + second, BEN), 'ben-node');
     }
     expect(runs.filter(([name]) => name.startsWith('ana'))).toEqual([['ana@1', 0], ['ana@2', 8]]);
-    expect(pace.rests(CG)).toBe(true);
+    expect(pace.rests(CG, ANA)).toBe(true);
 
     failing.clear();
     const pulled = runPass();
@@ -567,7 +828,7 @@ describe('one graph rests between two lists: the pull of announced heads', () =>
     const receiver = new Rfc64PublicCatalogReceiverV1({
       isHeadSatisfied: async () => false,
       reconcileHead: async () => {
-        const dropped = pace.fenceRaised(CG);
+        const dropped = pace.fenceRaised(CG, ANA);
         await wait(1_000);
         dropped();
         return 'applied';

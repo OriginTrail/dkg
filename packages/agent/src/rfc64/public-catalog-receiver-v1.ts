@@ -508,7 +508,7 @@ export class Rfc64PublicCatalogReceiverV1 {
 
   /** Whether a background pull of this scope's current head has to wait for its graph's rest. */
   holdsBackgroundPull(scope: Parameters<typeof rfc64ReceiverCatalogScopeKeyV1>[0]): boolean {
-    return this.#tasks.holdsBackgroundPull(rfc64ReceiverCatalogScopeKeyV1(scope), scope.contextGraphId);
+    return this.#tasks.holdsBackgroundPull(rfc64ReceiverCatalogScopeKeyV1(scope));
   }
 
   /** Atomically retain all discovered providers before the first fetch starts. */
@@ -688,6 +688,7 @@ export class Rfc64PublicCatalogReceiverV1 {
       key,
       scopeKey: rfc64ReceiverCatalogScopeKeyV1(first.announcement),
       contextGraphId: first.announcement.contextGraphId,
+      authorAddress: first.announcement.authorAddress,
       catalogVersion: parseCatalogVersionV1(first.announcement.catalogVersion),
       schedulingPolicy: rfc64ReceiverSchedulingPolicyV1(schedulingClass),
       cancellation: new AbortController(),

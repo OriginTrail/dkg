@@ -384,14 +384,14 @@ export class Rfc64AnnouncedCurrentHeadLaneV1 {
 
   /**
    * Somebody waits for this graph, or for all: the pulls requested so far are taken, also when their graph
-   * begins to rest before the next pass. Returns whether one is held now.
+   * begins to rest before the next pass. Returns whether one is held now, or was held and not taken since.
    */
   endHolds(contextGraphId?: string): boolean {
     let ended = false;
     for (const target of this.#targets.values()) {
       if (contextGraphId !== undefined && target.scope.contextGraphId !== contextGraphId) continue;
       if (!target.pullRequested) continue;
-      ended ||= this.#holds(target);
+      ended ||= target.heldBack === true || this.#holds(target);
       target.holdOver = true;
     }
     return ended;

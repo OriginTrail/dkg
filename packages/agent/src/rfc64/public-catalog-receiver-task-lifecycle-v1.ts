@@ -63,6 +63,7 @@ export interface Rfc64ReceiverLifecycleTaskV1 {
   readonly key: string;
   readonly scopeKey: string;
   readonly contextGraphId: string;
+  readonly authorAddress: string;
   readonly catalogVersion: bigint;
   readonly schedulingPolicy: Rfc64ReceiverSchedulingPolicyV1;
   readonly cancellation: AbortController;
@@ -250,11 +251,11 @@ export class Rfc64ReceiverTaskLifecycleV1<
       if (this.#activeByScopeKey.has(task.scopeKey)) return false;
       if (!this.#rests(task)) return true;
       task.heldAt ??= this.pace!.now();
-      this.pace!.hold(task.contextGraphId, task.heldAt);
+      this.pace!.hold(task.contextGraphId, task.authorAddress, task.heldAt);
       return false;
     });
     if (index < 0) return undefined;
-    // Its graph doesn't rest, so the turn goes to whichever of its follow-up heads has waited longest.
+    // It may run, so the turn goes to whichever of its follow-up heads has waited longest.
     const first = this.#queue[index]!;
     const next = this.#isFollowUp(first) ? this.#longestHeld(first.contextGraphId) ?? first : first;
     const [task] = this.#queue.splice(this.#newestAmbientHeadOfScopeAt(this.#queue.indexOf(next)), 1);
@@ -269,7 +270,15 @@ export class Rfc64ReceiverTaskLifecycleV1<
    * never rest, and neither does a head that a newer one was tried in place of.
    */
   #rests(task: TTask): boolean {
-    return this.#isFollowUp(task) && this.pace?.rests(task.contextGraphId) === true;
+    return this.#isFollowUp(task) && this.#hasNoTurnFor(task);
+  }
+
+  /** Nobody overtakes the head that has waited longest: while that one has no turn, quick lists of others would prolong its wait. */
+  #hasNoTurnFor({ contextGraphId, authorAddress }: TTask): boolean {
+    if (this.pace === undefined) return false;
+    if (this.pace.rests(contextGraphId, authorAddress)) return true;
+    const longest = this.#longestHeld(contextGraphId);
+    return longest !== undefined && this.pace.rests(contextGraphId, longest.authorAddress);
   }
 
   #isFollowUp(task: TTask): boolean {
@@ -283,26 +292,28 @@ export class Rfc64ReceiverTaskLifecycleV1<
 
   /**
    * The rest of a graph is over, and the queue gives the turn to the follow-up
-   * head that has waited longest. Or that head has waited too long, and it may
-   * run although the graph rests. When neither is so, the head that the
-   * wake-up was for is gone, and nobody runs. Returns whether one may run.
+   * head that has waited longest. Or one has waited too long, and it may run
+   * although the graph rests. When neither is so, the head that the wake-up
+   * was for is gone, and nobody runs. Returns whether one may run.
    */
   nextTurn(contextGraphId: string): boolean {
     const next = this.#longestHeld(contextGraphId);
     if (next === undefined) return false;
     if (!this.#rests(next)) return true;
-    if (this.pace?.waitedTooLong(next.heldAt!) !== true) return false;
-    this.#endRestOf(next);
+    const overdue = this.#longestHeld(contextGraphId, (task) => (
+      this.pace?.waitedTooLong(contextGraphId, task.authorAddress, task.heldAt!) === true));
+    if (overdue === undefined) return false;
+    this.#endRestOf(overdue);
     return true;
   }
 
   /** Not the first one queued: a head behind a running one of its author waits only from the end of that run on. */
-  #longestHeld(contextGraphId: string): TTask | undefined {
+  #longestHeld(contextGraphId: string, among: (task: TTask) => boolean = () => true): TTask | undefined {
     let longest: TTask | undefined;
     for (const task of this.#queue) {
       if (task.contextGraphId !== contextGraphId || task.heldAt === undefined || !this.#isFollowUp(task)
         || this.#activeByScopeKey.has(task.scopeKey)) continue;
-      if (longest === undefined || task.heldAt < longest.heldAt!) longest = task;
+      if ((longest === undefined || task.heldAt < longest.heldAt!) && among(task)) longest = task;
     }
     return longest;
   }
@@ -344,14 +355,13 @@ export class Rfc64ReceiverTaskLifecycleV1<
    * pull brings it again, and with other busy authors the graph rests nearly
    * all the time.
    */
-  holdsBackgroundPull(scopeKey: string, contextGraphId: string): boolean {
+  holdsBackgroundPull(scopeKey: string): boolean {
     const pace = this.pace;
     const settled = this.#settledVersionByScopeKey.get(scopeKey);
     if (pace === undefined || settled === undefined) return false;
-    const graphRests = pace.rests(contextGraphId);
     for (const task of this.#pendingByKey.values()) {
       if (task.scopeKey !== scopeKey || task.catalogVersion < settled || !isCoalescibleAmbientHeadV1(task)) continue;
-      if (task.restedAt === undefined ? graphRests && task.restOver !== true
+      if (task.restedAt === undefined ? task.restOver !== true && this.#hasNoTurnFor(task)
         : pace.now() - task.restedAt < pace.maxRestMs) return true;
     }
     return false;
@@ -365,7 +375,7 @@ export class Rfc64ReceiverTaskLifecycleV1<
       return index;
     }
     // A head at or below the durable one only settles; it brings no resting head forward.
-    if (first.catalogVersion <= durable && this.pace?.rests(first.contextGraphId) === true) return index;
+    if (first.catalogVersion <= durable && this.#hasNoTurnFor(first)) return index;
     // The delivered heads of the scope, up to its first caller-awaited head.
     const heads: TTask[] = [first];
     for (let candidate = index + 1; candidate < this.#queue.length; candidate += 1) {
@@ -393,7 +403,7 @@ export class Rfc64ReceiverTaskLifecycleV1<
   }
 
   begin(task: TTask): void {
-    if (this.#isNewerThanSettled(task)) task.endTurn = this.pace?.takeTurn(task.contextGraphId);
+    if (this.#isNewerThanSettled(task)) task.endTurn = this.pace?.takeTurn(task.contextGraphId, task.authorAddress);
     this.#active.add(task);
     this.#activeByScopeKey.set(task.scopeKey, task);
     task.running = true;
@@ -513,6 +523,7 @@ export class Rfc64ReceiverTaskLifecycleV1<
     if (result.outcome === 'applied' || result.outcome === 'already-applied') {
       this.#recordSettledHead(task);
     }
+    this.pace?.listSettled(task.contextGraphId, task.authorAddress, result.outcome === 'applied');
     const queueIndex = this.#queue.indexOf(task);
     if (queueIndex >= 0) this.#queue.splice(queueIndex, 1);
     this.removeDeferred(task);
