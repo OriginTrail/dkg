@@ -588,17 +588,15 @@ describe('graphs deferred for an overtaken pass, in the scheduling runtime', () 
     };
     useFakeClock();
     try {
-      const attempts = 1 + WINDOW_MS / RETRY_MS;
-      for (let i = 0; i < attempts; i++) {
-        count.mockRejectedValueOnce(new RpcRequestGovernorQueueFullError(256));
-      }
+      count.mockRejectedValueOnce(new RpcRequestGovernorQueueFullError(256))
+        .mockRejectedValueOnce(new RpcRequestGovernorQueueFullError(256));
       runtime.triggerLive(localCgId);
       await runtime.waitForIdle();
-      for (let i = 1; i < attempts; i++) {
-        await vi.advanceTimersByTimeAsync(RETRY_MS);
-        await runtime.waitForIdle();
-      }
-      expect(count).toHaveBeenCalledTimes(attempts);
+      expect(count).toHaveBeenCalledOnce();
+      vi.setSystemTime(Date.now() + WINDOW_MS);
+      await vi.advanceTimersByTimeAsync(RETRY_MS);
+      await runtime.waitForIdle();
+      expect(count).toHaveBeenCalledTimes(2);
       const beforeExhausted = count.mock.calls.length;
       expect(await overtake()).toBeInstanceOf(VmReconcileQueueClosedError);
       await vi.advanceTimersByTimeAsync(RETRY_MS * 2);
