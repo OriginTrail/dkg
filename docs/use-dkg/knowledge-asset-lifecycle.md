@@ -174,9 +174,11 @@ The field is absent when the node has no reason to report. Do not edit or clear 
 
 A share that has expired does not lock the name of its asset. When the node has removed the share because its time limit was up, the next create, write, import or discard of the name frees it, and so does `wm/pull-from` with `"layer": "vm"` if the asset has a published version: the name can be used for a new draft, or goes back to that version. The expired share is then given up for good. Its private content can't be shared again, and the author's node deletes it when the next draft is finalized. Any other `wm/pull-from` changes nothing: it answers `409 PULL_FROM_EMPTY_SOURCE`, because the shared content is gone. For an asset with private content only, it answers `409 KA_PROMOTE_RECOVERY_REQUIRED`, because sharing the asset again gives that content back. The refusal stays when anything of the share is left, or when a share job or a publish job of the asset is unfinished, which includes a publish job that waits for its next attempt.
 
-Before the first publish, a new draft under a freed name is version 1 again. A member that still holds the expired share refuses the new one when it arrives, and takes it over with a later sync. A sync from such a member does not bring the expired share back: of two shares with the same version number, a node keeps the later one.
+Before the first publish, a new draft under a freed name is version 1 again. A member that still holds the expired share replaces it with the new one. A sync from such a member does not bring the expired share back: of two shares with the same version number, a node keeps the later one.
 
 When the same agent runs on two nodes, each node keeps the record it made first of an asset. It does not learn from a sync that the asset was shared again on the other node. It does learn that the version it shared was published, on the other node or by a curator, once it holds that published version.
+
+If you share the same version from both nodes, the later share replaces the earlier one on every node. Publish it from the node that shared last. The other node then holds that share too, but it did not make it, so it can't change or publish it: it answers `409 KA_PROMOTE_RECOVERY_REQUIRED` when you try to edit the asset. Once the version is published and has reached that node, create the asset again there under its name. Your next share from that node is then the next version.
 
 ## Command Reference
 

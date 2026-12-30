@@ -20,6 +20,8 @@ export const kav10Address = `0x${'11'.repeat(20)}`;
 export const txHash = `0x${'ab'.repeat(32)}`;
 export const replacedBy = `0x${'ef'.repeat(32)}`;
 export const MINUTE = 60_000;
+/** A wait in a test: with a store on a server, each step before it takes longer. */
+export const WAIT_MS = 10_000;
 export const RECORDS = 'urn:dkg:local:unconfirmed-publishes';
 
 /** The chain's answer about the publish transaction is set by each test. */

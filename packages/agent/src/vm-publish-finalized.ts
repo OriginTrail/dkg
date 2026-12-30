@@ -55,7 +55,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       ...this.confirmedPublishHost(), publisher: this.publisher, chain: this.chain, ownAuthors: () => this.ownAuthors(),
       isPublishOpen: (kaUal, whenRunning, chainSays) => isPublishOpen(this, kaUal, whenRunning, chainSays),
       leaveToPublish: runsUnder => leaveToOwnPublish(this, runsUnder, asset), signal,
-    }, asset).then(() => true, (error: unknown) => {
+    }, asset).catch((error: unknown) => {
       if (!signal.aborted) this.warnNotRecorded(asset.name, error);
       return false;
     });
@@ -85,7 +85,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
   /**
    * Record the version of an own asset that is confirmed in this node's store, if there is one, for a caller that needs
    * the result: it does not queue behind what the syncs bring. Asks the chain until the node stops. Never throws.
-   * Returns `false` when something failed or was stopped, so that it is worth another try.
+   * Returns `false` when something failed or was stopped, or is left to a publish that runs, so that it is worth another try.
    */
   async recordVersionConfirmed(this: DKGAgent, version: ConfirmedVersionRef): Promise<boolean> {
     const { signal } = this.workLifetime;

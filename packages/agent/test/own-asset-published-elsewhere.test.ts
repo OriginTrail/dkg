@@ -793,6 +793,19 @@ describe('an own asset that another node publishes', () => {
     expect(node.warnings).toEqual([]);
   });
 
+  it.each(running)('tells whoever waits for the result that it is not done only while a version is left to %s of this node that runs', async (_kind, run) => {
+    const { node, first } = await shared();
+    const isDone = () => node.agent.recordVersionConfirmed({ contextGraphId: CG, ual: first.kaUal });
+    await run(node, first, async () => {
+      expect(await isDone(), 'no version is confirmed here').toBe(true);
+      await node.look(first);
+      expect(await isDone(), 'it is left to the publish').toBe(false);
+    });
+    await node.agent.workLifetime.drain();
+    expect(await node.history()).toMatchObject({ state: 'published' });
+    await run(node, first, async () => { expect(await isDone(), 'it is recorded').toBe(true); });
+  });
+
   it('is recorded only after the last of two publishes of this node that run together', async () => {
     const { node, first } = await shared();
     const before = await node.record();
@@ -1300,21 +1313,32 @@ describe('an own asset that another node publishes', () => {
 
   it('is recorded as well when a sync brings the published version', async () => {
     const { node, first } = await shared();
+    const sharedCopy = () => node.content(node.graphOf(first, MemoryLayer.SharedWorkingMemory));
+    expect(await sharedCopy()).toEqual(['"first"']);
+    const clear = node.publisher.clearPublishedKnowledgeAssetSwm.bind(node.publisher);
+    const cleared = vi.spyOn(node.publisher, 'clearPublishedKnowledgeAssetSwm').mockImplementation(async (...args) => {
+      await new Promise(resolve => setTimeout(resolve, 20));
+      return clear(...args);
+    });
     const steps: string[] = [];
     node.agent.retireLegacySwmAfterVerifiedVmTwin = async () => {
       await new Promise(resolve => setTimeout(resolve, 20));
-      steps.push('the shared copy is cleared away');
+      steps.push('what else belongs to the shared copy is cleared away');
     };
     const announce = node.agent.onVersionConfirmed.bind(node.agent);
+    const whenLookedAt: Promise<string[]>[] = [];
     vi.spyOn(node.agent, 'onVersionConfirmed').mockImplementation((version: Parameters<typeof announce>[0]) => {
       steps.push('looked at');
+      whenLookedAt.push(sharedCopy());
       announce(version);
     });
 
     await node.syncNew(first, 'first');
 
-    expect(steps).toEqual(['the shared copy is cleared away', 'looked at']);
-    expect(await node.content(node.graphOf(first, MemoryLayer.SharedWorkingMemory))).toEqual([]);
+    expect(cleared).toHaveBeenCalledOnce();
+    expect(steps).toEqual(['what else belongs to the shared copy is cleared away', 'looked at']);
+    expect(await Promise.all(whenLookedAt)).toEqual([[]]);
+    expect(await sharedCopy()).toEqual([]);
     expect(node.warnings).toEqual([]);
     expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: root(first) });
   });

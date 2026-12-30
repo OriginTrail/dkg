@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { describe, expect, it, vi } from 'vitest';
+import { ConfirmedCatalogObligationErrorV1 } from '../src/confirmed-catalog-obligation-error.js';
 import { askAndNote, dropNotes, noteMined, noteState, watchOpen, type ConfirmedOnlyError, type ReleasedState, type Settlement } from '../src/internal/settled-publish-look.js';
 import { keepTransaction, openKeyOf, readRecords, type UnconfirmedPublish } from '../src/late-publish-store.js';
 
@@ -53,11 +54,15 @@ describe('two questions about a transaction at the same time', () => {
     const runtime = { released: new Map<string, ReleasedState>(), storeIsEmpty: false };
     /** A question whose answers come when the test says so. */
     const question = (about = record) => {
-      const waiting: { resolve: (answer: Settlement) => void; reject: (error: Error) => void }[] = [];
-      const ask = vi.fn(() => new Promise<Settlement>((resolve, reject) => { waiting.push({ resolve, reject }); }));
+      const waiting: { resolve: (answer: Settlement) => void; reject: (error: Error) => void; onMined: () => void }[] = [];
+      const ask = vi.fn((onMined: () => void) => new Promise<Settlement>((resolve, reject) => { waiting.push({ resolve, reject, onMined }); }));
       const result = askAndNote(store, runtime, about, ask);
       result.catch(() => {}); // Each test looks at it itself.
-      return { ask, result, answer: (answer: Settlement) => waiting.at(-1)!.resolve(answer), fail: (error: Error) => waiting.at(-1)!.reject(error) };
+      const fail = (error: Error, isMined = false) => {
+        if (isMined) waiting.at(-1)!.onMined();
+        waiting.at(-1)!.reject(error);
+      };
+      return { ask, result, answer: (answer: Settlement) => waiting.at(-1)!.resolve(answer), fail };
     };
     return { store, runtime, question };
   }
@@ -82,6 +87,43 @@ describe('two questions about a transaction at the same time', () => {
     expect(await older.result).toEqual({ answer: again, state });
     expect(runtime.released.get(key)).toBe(state);
     expect(older.ask).toHaveBeenCalledTimes(2);
+    await store.close();
+  });
+
+  const noAnswer = new Error('the chain is not reachable');
+  const catalog = new ConfirmedCatalogObligationErrorV1({} as never, undefined, new Error('catalog is busy'));
+  it.each<[before: ReleasedState | undefined, isMined: boolean, Error, now: ReleasedState | undefined, isKept: boolean]>([
+    ['forgettable', true, noAnswer, undefined, true], ['forgettable', true, catalog, undefined, true],
+    ['retry', true, noAnswer, undefined, false], [undefined, true, noAnswer, undefined, false],
+    // It is still replaced, unless the asset has just been recorded with it.
+    ['replaced', true, noAnswer, 'replaced', false], ['replaced', true, catalog, undefined, true],
+    ['forgettable', false, noAnswer, 'forgettable', false], ['retry', false, noAnswer, 'retry', false],
+  ])('one that was %s, and is mined by now (%s), when that question then fails (%s), is %s, and kept anew: %s', async (before, isMined, error, now, isKept) => {
+    const { store, runtime, question } = setUp();
+    if (before) runtime.released.set(key, before);
+    const [older, failed] = [question(), question()];
+    failed.fail(error, isMined);
+    await expect(failed.result).rejects.toBe(error);
+    expect(runtime.released.get(key)).toBe(now);
+    expect(await readRecords(store)).toEqual(isKept ? [record] : []);
+    // An older "gone" counts only when nobody has found the transaction mined.
+    older.answer(gone);
+    if (isMined && now === undefined) {
+      await vi.waitFor(() => expect(older.ask).toHaveBeenCalledTimes(2));
+      older.answer(confirmed);
+      expect(await older.result).toEqual({ answer: confirmed, state: undefined });
+    } else expect(await older.result).toEqual({ answer: gone, state: 'forgettable' });
+    await store.close();
+  });
+
+  it('says why a question has failed, and keeps the mined transaction, also when the store fails', async () => {
+    const { store, runtime, question } = setUp();
+    runtime.released.set(key, 'forgettable');
+    vi.spyOn(store, 'insert').mockRejectedValueOnce(new Error('the disk is full'));
+    const failed = question();
+    failed.fail(catalog, true);
+    await expect(failed.result).rejects.toBe(catalog);
+    expect(await readRecords(store)).toEqual([record]);
     await store.close();
   });
 
@@ -128,17 +170,61 @@ describe('two questions about a transaction at the same time', () => {
     await store.close();
   });
 
+  it('asks again when one that has been pending for long comes after another one has found it confirmed', async () => {
+    const { store, runtime, question } = setUp();
+    const [older, newer] = [question(), question()];
+    newer.answer(confirmed);
+    await newer.result;
+    older.answer(pending);
+    await vi.waitFor(() => expect(older.ask).toHaveBeenCalledTimes(2));
+    expect(runtime.released.size).toBe(0);
+    older.answer(confirmed);
+    expect(await older.result).toEqual({ answer: confirmed, state: undefined });
+    await store.close();
+  });
+
   it('notes an open one also after "gone", and stores it anew', async () => {
-    const { store, question } = setUp();
+    const { store, runtime, question } = setUp();
     const [oldest, older, newer] = [question(), question(), question()];
     newer.answer(gone);
     await newer.result;
-    for (const late of [older, oldest]) {
-      late.answer(pending);
-      expect(await late.result).toEqual({ answer: pending, state: 'retry' });
-      expect(late.ask).toHaveBeenCalledOnce();
-    }
+    older.answer(pending);
+    expect(await older.result).toEqual({ answer: pending, state: 'retry' });
+    // One that keeps new content waiting counts at once, whoever has found it open since.
+    const awaited: Settlement = { state: 'pending', retryAtMs: Infinity };
+    oldest.answer(awaited);
+    expect(await oldest.result).toEqual({ answer: awaited, state: undefined });
+    for (const { ask } of [oldest, older]) expect(ask).toHaveBeenCalledOnce();
+    expect(runtime.released.size).toBe(0);
     expect(await readRecords(store)).toEqual([record]);
+    await store.close();
+  });
+
+  it('takes one that is mined and then fails at once, whoever has found it open since, and counts it as open', async () => {
+    const { store, runtime, question } = setUp();
+    const [older, newer, last] = [question(), question(), question()];
+    newer.answer(gone);
+    await newer.result;
+    question(record).answer(confirmed);
+    await vi.waitFor(() => expect(runtime.released.size).toBe(0));
+    last.fail(noAnswer, true);
+    await expect(last.result).rejects.toBe(noAnswer);
+    expect(last.ask).toHaveBeenCalledOnce();
+    expect(runtime.released.size).toBe(0);
+    older.answer(gone);
+    await vi.waitFor(() => expect(older.ask).toHaveBeenCalledTimes(2));
+    older.answer(confirmed);
+    await older.result;
+    expect(await readRecords(store)).toEqual([record]);
+    await store.close();
+  });
+
+  it('ends for all that ask at the same time while the chain only says that it has been pending for long', async () => {
+    const { store, runtime } = setUp();
+    const asks = [1, 2, 3, 4].map(() => vi.fn(async () => { await new Promise((resolve) => { setImmediate(resolve); }); return pending; }));
+    const results = await Promise.all(asks.map((ask) => askAndNote(store, runtime, record, ask)));
+    expect(results.map(({ state }) => state)).toEqual(['retry', 'retry', 'retry', 'retry']);
+    for (const [index, ask] of asks.entries()) expect(ask.mock.calls.length).toBeLessThanOrEqual(index + 1);
     await store.close();
   });
 });
