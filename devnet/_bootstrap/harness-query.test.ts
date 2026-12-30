@@ -302,12 +302,12 @@ class CannedProvider extends GasMarginProvider {
 }
 
 describe('GasMarginProvider', () => {
-  it('gives the transaction of a connected wallet a fifth more gas than the estimate', async () => {
+  it('gives the transaction of a connected wallet half as much gas again as the estimate', async () => {
     const provider = new CannedProvider('http://127.0.0.1:1', { chainId: 31337, name: 'localhost' }, { staticNetwork: true });
     try {
       const wallet = Wallet.createRandom().connect(provider);
       const populated = await wallet.populateTransaction({ to: wallet.address, type: 0 });
-      expect(populated.gasLimit).toBe(500_003n + 100_000n);
+      expect(populated.gasLimit).toBe(500_003n + 250_001n);
     } finally {
       provider.destroy();
     }
