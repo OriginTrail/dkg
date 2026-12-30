@@ -452,52 +452,96 @@ describe('RecipientKeyRouteFence (GH#3067)', () => {
       const removals = [['the graph', { graph: DATA_GRAPH }], ['the rows of its agent', { graph: DATA_GRAPH, subject: AGENT }]] as const;
       const roster = [AGENT.slice('did:dkg:agent:'.length)];
       /** Each scan answers what the store holds when it is asked; `null` lets it fail. */
-      async function fenceWith(timedOut: boolean) {
+      async function fenceOverScans() {
         const state: { graphs: string[] | null } = { graphs: [PROFILE_GRAPH] };
         const fence = new RecipientKeyRouteFence({ query: async () => {
           if (!state.graphs) throw new Error('busy');
           return { type: 'bindings' as const, bindings: state.graphs.map((g) => ({ g })) };
         } } as unknown as TripleStore);
-        if (timedOut) fence.begin({ everything: true, writtenGraphs: ['urn:dkg:ledger'] })('indeterminate');
         await fence.ensureReady();
         return { fence, state };
       }
       const current = (fence: RecipientKeyRouteFence, revision: number) => [[], roster].map((agents) => fence.isCurrentFor(revision, agents));
+      const addsTheKey = { everything: true, writtenGraphs: [DATA_GRAPH] };
+      const OTHER = 'urn:dkg:ledger';
 
-      describe.each([false, true])('(an update timed out before: %s)', (timedOut) => {
-        it.each(removals)('refuses who read the key when the removal of %s began before the list was trusted', async (_name, removal) => {
-          const { fence, state } = await fenceWith(timedOut);
-          fence.begin({ everything: true, writtenGraphs: [DATA_GRAPH] })('changed');
+      const timeouts = ['never', 'before', 'between', 'after'].flatMap((when) => (when === 'never' ? [[when, [OTHER]]] : [[when, [OTHER]], [when, undefined]]) as [string, string[] | undefined][]);
+      describe.each(timeouts)('(another update times out: %s, its graphs: %s)', (when, writtenGraphs) => {
+        const timesOut = async (fence: RecipientKeyRouteFence, now: string) => {
+          if (now === when) fence.begin({ everything: true, writtenGraphs })('indeterminate');
+        };
+        const listIsTrusted = when !== 'after' && (when === 'never' || writtenGraphs !== undefined);
+
+        it.each(removals)('refuses who read the key when the removal of %s began before a scan', async (_name, removal) => {
+          const { fence, state } = await fenceOverScans();
+          await timesOut(fence, 'before');
+          await fence.ensureReady();
+          fence.begin(addsTheKey)('changed');
           state.graphs = null;
           await fence.ensureReady();
           const read = fence.revision;
           const settle = fence.begin({ removals: [removal] });
+          await timesOut(fence, 'between');
           state.graphs = [PROFILE_GRAPH];
           await fence.ensureReady();
           expect(current(fence, read), 'in flight').toEqual([false, false]);
-          expect(moved(fence, settle)).toBe(true);
+          const afterTheScan = fence.revision;
+          await timesOut(fence, 'after');
+          settle();
           expect(current(fence, read), 'settled').toEqual([false, false]);
-          expect(current(fence, fence.revision), 'whoever reads now').toEqual([true, true]);
+          expect(current(fence, afterTheScan), 'whoever read after the scan').toEqual([listIsTrusted, listIsTrusted]);
         });
 
         it.each(removals)('refuses who read the key when an update added it while the removal of %s was in flight', async (_name, removal) => {
-          const { fence, state } = await fenceWith(timedOut);
+          const { fence, state } = await fenceOverScans();
+          await timesOut(fence, 'before');
+          await fence.ensureReady();
           const settle = fence.begin({ removals: [removal] });
-          fence.begin({ everything: true, writtenGraphs: [DATA_GRAPH] })('changed');
+          fence.begin(addsTheKey)('changed');
           state.graphs = null;
           await fence.ensureReady();
           const read = fence.revision;
+          await timesOut(fence, 'between');
           state.graphs = [PROFILE_GRAPH];
           await fence.ensureReady();
           expect(current(fence, read), 'in flight').toEqual([false, false]);
-          expect(current(fence, fence.revision), 'whoever reads after the scan').toEqual([true, true]);
+          const afterTheScan = fence.revision;
+          await timesOut(fence, 'after');
           settle();
           expect(current(fence, read), 'settled').toEqual([false, false]);
+          expect(current(fence, afterTheScan), 'whoever read after the scan').toEqual([listIsTrusted, listIsTrusted]);
         });
       });
 
+      it('keeps what was read beside a steady flow of updates that end well and removals that overlap them', async () => {
+        const { fence } = await fenceOverScans();
+        let settle = () => {};
+        for (let round = 0; round < 5; round += 1) {
+          fence.begin({ everything: true, writtenGraphs: [OTHER] })('changed');
+          const settleNext = fence.begin({ removals: [{ graph: `${DATA_GRAPH}/${round}` }] });
+          await fence.ensureReady();
+          const read = fence.revision;
+          settle();
+          settleNext();
+          settle = fence.begin({ removals: [{ graph: `${DATA_GRAPH}/${round}/next` }] });
+          expect(current(fence, read), `round ${round}`).toEqual([true, true]);
+        }
+      });
+
+      it('counts a removal whose graph the scan finds to hold a key', async () => {
+        const { fence, state } = await fenceOverScans();
+        fence.begin(addsTheKey)('changed');
+        const settle = fence.begin({ removals: [{ graph: DATA_GRAPH }] });
+        state.graphs = [PROFILE_GRAPH, DATA_GRAPH];
+        await fence.ensureReady();
+        const read = fence.revision;
+        expect(current(fence, read)).toEqual([false, false]);
+        settle();
+        expect(current(fence, read)).toEqual([false, false]);
+      });
+
       it('keeps what was read when the update beside it named other graphs', async () => {
-        const { fence } = await fenceWith(false);
+        const { fence } = await fenceOverScans();
         const settle = fence.begin({ removals: [{ graph: DATA_GRAPH }] });
         fence.begin({ everything: true, writtenGraphs: ['urn:dkg:ledger'] })('changed');
         const read = fence.revision;
@@ -507,7 +551,7 @@ describe('RecipientKeyRouteFence (GH#3067)', () => {
       });
 
       it('moves once for a write that names a key and removes such a graph', async () => {
-        const { fence, state } = await fenceWith(false);
+        const { fence, state } = await fenceOverScans();
         fence.noteUnscopedWrite();
         state.graphs = null;
         const before = fence.revision;

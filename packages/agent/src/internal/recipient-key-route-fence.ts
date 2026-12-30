@@ -50,7 +50,7 @@ interface GraphBoundRemoval {
   readonly graphs: readonly string[];
   /** Set once one of the graphs gains a key or route fact: the write then counts as a pending key write. */
   counted: boolean;
-  /** Set while an opaque write may have added such a fact that no scan has looked for since. */
+  /** Set while one of the graphs may hold such a fact that no scan has looked for yet. */
   doubted: boolean;
 }
 
@@ -77,13 +77,15 @@ const UNSETTLED_REMOVAL_GRAPHS_MAX = 256;
  * the list is never trusted again and a removal moves the revision unless its
  * subject or predicate proves it harmless.
  *
- * Each write is judged when it begins and moves the revision once, when it settles:
- * a scan that ran meanwhile can have read a graph after the write had emptied it.
+ * A write is judged when it begins and moves the revision once, when it settles.
  * A removal that only the emptiness of its graph proves harmless stops being
  * harmless when that graph gains a key fact. While such a removal is in flight
- * it then counts as a pending key write. So it does while the list is untrusted; if
- * an opaque write may have added a key fact there meanwhile, a scan that makes the
- * list trusted again moves the revision for what was read before it. After one whose outcome is unknown,
+ * it then counts as a pending key write. So it does while the list is untrusted: a
+ * removal that begins before a scan that is still to come, or beside an opaque write
+ * that may add a key fact to its graph, is in doubt until the list is trusted again.
+ * That scan can have read the graph after the removal had emptied it, so it moves the
+ * revision for what was read before it; the removal itself then moves it only if its
+ * graph holds a key fact, or if the list is untrusted again when it settles. After one whose outcome is unknown,
  * a key fact that lands in its graph can vanish unannounced, so nothing is
  * memoized from then on.
  */
@@ -135,7 +137,7 @@ export class RecipientKeyRouteFence {
   }
 
   /** Undefined proves harmless; null is a global dependency; a set names affected agents. */
-  private scope(mutation: StoreMutation, anyGraphHoldsKeys = false): RecipientKeyRouteScope | undefined {
+  private scope(mutation: StoreMutation, anyGraphHoldsKeys = false, scanToCome = false): RecipientKeyRouteScope | undefined {
     if (mutation.everything) return null;
     const agents = new Set<string>();
     const add = (subject: string | undefined): boolean => {
@@ -151,7 +153,7 @@ export class RecipientKeyRouteFence {
       if (!add(quad.subject)) return null;
     }
     for (const removal of mutation.removals ?? []) {
-      if (anyGraphHoldsKeys ? cannotRemoveKeyRouteFact(removal) : !this.removalMayChange(removal)) continue;
+      if (anyGraphHoldsKeys ? cannotRemoveKeyRouteFact(removal) : !this.removalMayChange(removal, scanToCome)) continue;
       if (!isBareIri(removal.graph)) return null;
       if (!add(removal.subject)) return null;
     }
@@ -178,12 +180,14 @@ export class RecipientKeyRouteFence {
       || mutation.quads?.some((quad) => !isBareIri(quad.predicate)) === true
       || mutation.removals?.some(({ graph }) => !isBareIri(graph)) === true;
     let opaque = unscoped;
-    const scope = unscoped ? null : this.scope(mutation);
+    // While a scan is still to come, a removal from a graph not known to hold keys is in doubt until that scan.
+    const scanToCome = !this.trusted && !this.graphsUnknown;
+    const scope = unscoped ? null : this.scope(mutation, false, scanToCome);
     const relevant = scope !== undefined;
     const settleScope = scope !== undefined ? this.changes.begin(scope) : undefined;
     // A mixed mutation can name one agent's key and remove a currently empty
     // graph. The removal can acquire another agent's dependency while pending.
-    const graphBound = this.watchGraphBoundRemovals(mutation.removals);
+    const graphBound = this.watchGraphBoundRemovals(mutation.removals, scanToCome);
     for (const quad of mutation.quads ?? []) {
       if (!isKeyRouteFact(quad)) continue;
       if (isBareIri(quad.graph)) this.learnKeyGraph(quad.graph);
@@ -209,7 +213,7 @@ export class RecipientKeyRouteFence {
       } finally {
         settleScope?.();
         if (graphBound) this.graphBoundRemovals.delete(graphBound);
-        if (relevant || graphBound?.counted) {
+        if (relevant || graphBound?.counted || graphBound?.doubted) {
           if (outcome === 'indeterminate') this.recipientWritesUnknown = true;
         } else if (graphBound && outcome === 'indeterminate') {
           this.rememberUnsettledRemoval(graphBound.graphs);
@@ -268,10 +272,10 @@ export class RecipientKeyRouteFence {
   }
 
   /** A removal whose scope is known, in whole or in part. */
-  private removalMayChange(removal: StoreRemoval): boolean {
+  private removalMayChange(removal: StoreRemoval, scanToCome = false): boolean {
     if (cannotRemoveKeyRouteFact(removal)) return false;
     const { graph } = removal;
-    if (isBareIri(graph) && this.trusted && !this.keyGraphs.has(graph)) return false;
+    if (isBareIri(graph) && (this.trusted || scanToCome) && !this.keyGraphs.has(graph)) return false;
     return true;
   }
 
@@ -292,13 +296,13 @@ export class RecipientKeyRouteFence {
    * Removals that neither subject nor predicate proves harmless are harmless only while their graphs
    * hold no key fact, so they are watched until the write settles.
    */
-  private watchGraphBoundRemovals(removals: readonly StoreRemoval[] | undefined): GraphBoundRemoval | undefined {
+  private watchGraphBoundRemovals(removals: readonly StoreRemoval[] | undefined, scanToCome: boolean): GraphBoundRemoval | undefined {
     const graphs = (removals ?? [])
-      .filter((removal) => !cannotRemoveKeyRouteFact(removal) && !this.removalMayChange(removal))
+      .filter((removal) => !cannotRemoveKeyRouteFact(removal) && !this.removalMayChange(removal, scanToCome))
       .map(({ graph }) => graph)
       .filter(isBareIri);
     if (graphs.length === 0) return undefined;
-    const watched: GraphBoundRemoval = { graphs, counted: false, doubted: false };
+    const watched: GraphBoundRemoval = { graphs, counted: false, doubted: scanToCome };
     this.graphBoundRemovals.add(watched);
     return watched;
   }

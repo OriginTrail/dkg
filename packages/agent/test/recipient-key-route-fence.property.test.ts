@@ -193,6 +193,9 @@ describe('recipient key/route fence is sound over random wrapper operations (GH#
       named('deleteByPattern', G, (s) => s.deleteByPattern({ graph: G, subject: AGENT })),
       named('insert', G, (s) => s.insert([keyFact(G)])),
       named('update', G, (s) => s.update!(`INSERT DATA { GRAPH <${G}> { <${AGENT}> <${DKG_ONTOLOGY.DKG_PEER_ID}> "v" } }`, { writtenGraphs: [G] })),
+      // Writes that hold no key: the list is untrusted after them, or for good when one that names no graph is lost.
+      named('update elsewhere', undefined, (s) => s.update!('INSERT DATA { GRAPH <urn:dkg:ledger> { <urn:x:s> <urn:x:p> "v" } }', { writtenGraphs: ['urn:dkg:ledger'] })),
+      named('update of unnamed graphs', undefined, (s) => s.update!('INSERT DATA { GRAPH <urn:dkg:ledger> { <urn:x:s> <urn:x:p> "v" } }')),
     );
     // Each write comes up three times: it begins, takes effect, settles. `lost`: its answer never comes.
     const plan = fc.array(fc.record({ run: write, lost: fc.boolean() }), { minLength: 1, maxLength: 3 }).chain((writes) => {
