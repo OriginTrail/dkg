@@ -196,6 +196,28 @@ describe('legacy published presence', () => {
     }
   });
 
+  it.each(['nested', 'detached', 'long'])('can still verify a %s legacy descendant', async layout => {
+    const graph = contextGraphMetaUri(CG);
+    const root = ROWS[0]!.subject;
+    const prefix = root + '/.well-known/genid/';
+    const linked = prefix + (layout === 'long' ? 'x'.repeat(16_385) : 'a');
+    const rows = [
+      { ...ROWS[0]!, object: layout === 'detached' ? '"value"' : linked },
+      { ...ROWS[0]!, subject: linked, object: prefix + 'b' },
+      ...(layout === 'nested' ? [{ ...ROWS[0]!, subject: prefix + 'b' }] : []),
+    ];
+    const secret = new Uint8Array(32).fill(23);
+    chain.root = computeFlatKCRootV10(rows, [secret]);
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'rootEntity', object: root, graph },
+      { subject: UAL, predicate: DKG + 'privateMerkleRoot', object: `"${ethers.hexlify(secret)}"`, graph },
+      { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(chain.root)}"`, graph },
+    ]);
+    await insert(contextGraphDataUri(CG), rows);
+    await expectLegacyCopy(handler());
+  });
+
   it('retains a full page of public data beside private metadata and detects a lost row', async () => {
     const graph = contextGraphMetaUri(CG);
     const privateRoot = new Uint8Array(32).fill(29);
@@ -340,7 +362,7 @@ describe('legacy published presence', () => {
     expect(bytes).toEqual(Array(6).fill(EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES));
   }, 60_000);
 
-  it('defers conflicting local anchors to the supplied chain root', async () => {
+  it.each(['conflicting', 'malformed'])('defers %s local anchors to the supplied chain root', async kind => {
     const graph = contextGraphMetaUri(CG);
     const privateRoot = new Uint8Array(32).fill(31);
     chain.root = computeFlatKCRootV10([], [privateRoot]);
@@ -349,7 +371,7 @@ describe('legacy published presence', () => {
       { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
       { subject: UAL, predicate: DKG + 'rootEntity', object: ROWS[0]!.subject, graph },
       { subject: UAL, predicate: DKG + 'privateMerkleRoot', object: `"${ethers.hexlify(privateRoot)}"`, graph },
-      { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(other)}"`, graph },
+      { subject: UAL, predicate: DKG + 'merkleRoot', object: kind === 'malformed' ? '"bad"' : `"${ethers.hexlify(other)}"`, graph },
       { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(chain.root)}"`,
         graph: contextGraphMetaUri(CG, ON_CHAIN_CG.toString()) },
     ]);

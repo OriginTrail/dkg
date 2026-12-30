@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
-  assertSafeIri, DKG_ENTITY, DKG_ROOT_ENTITY_LEGACY, contextGraphDataUri, contextGraphMetaUri, contextGraphSubGraphUri,
+  assertSafeIri, isSafeIri, DKG_ENTITY, DKG_ROOT_ENTITY_LEGACY, contextGraphDataUri, contextGraphMetaUri, contextGraphSubGraphUri,
   sparqlString, validateSubGraphName, MemoryLayer, contextGraphLayerUriCandidates, createGraphKnowledgeAssetScope,
   LEGACY_TRUST_LEVEL_PREDICATE, TRUST_LEVEL_PREDICATE, WORKSPACE_OWNER_PREDICATE,
 } from '@origintrail-official/dkg-core';
@@ -102,6 +102,7 @@ function otherAsset(meta: string[], ual: string): string {
 
 const entity = `VALUES ?entityPredicate { ${entityValues} }`;
 const directLink = (ual: string, variable: '?root' | '?parent') => `${entity} <${ual}> ?entityPredicate ${variable}`;
+const graphs = (iris: string[]) => iris.map(iri => `<${assertSafeIri(iri)}>`).join(' ');
 const rootPayload = `?root ?p ?o ${publishedContentFilter('?p')}`;
 const directCommitment = (ual: string) => `<${ual}> <${DKG}privateMerkleRoot> ?hash`;
 
@@ -114,7 +115,6 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Discovery>
   const ual = assertSafeIri(asset.ual);
   const meta = [contextGraphMetaUri(id), ...(onChain ? [contextGraphMetaUri(id, onChain)] : [])];
   const publishedGraphs = legacyPublishedGraphs(asset);
-  const graphs = (iris: string[]) => iris.map(iri => `<${assertSafeIri(iri)}>`).join(' ');
   const payload = `VALUES ?d { ${graphs(publishedGraphs.data)} } GRAPH ?d { ${rootPayload} }`;
   const discovery = await store.query(`SELECT DISTINCT ?fact ?name WHERE {
     {
@@ -189,9 +189,7 @@ export async function legacyPublishedPresence(store: TripleStore, asset: Asset):
     if (decision.status === 'unknown') return decision;
     if (decision.status !== 'check-members') return published(decision.status, replicas, namespaceEstablished);
     step = 'member snapshot';
-    const snapshot = await reader.readSnapshot(decision.requirement);
-    const status = snapshot.kind === 'complete'
-      ? verifyPrivateMembers(snapshot, decision.requirement, asset.merkleRoot) : snapshot.kind;
+    const status = await verifyMemberSnapshot(reader, decision.requirement, asset.merkleRoot);
     if (status === 'unknown') return { status, reason: 'inconclusive member snapshot or anchor' };
     return published(status, replicas, namespaceEstablished);
   } catch (error) {
@@ -203,11 +201,41 @@ type PrivateSnapshot = {
   kind: 'complete';
   tokenLayout: boolean;
   members: Set<string>; paired: Set<string>;
-  privateRoots: Set<string>; anchors: Set<string>; neighbors: Set<string>; quads: Quad[];
+  privateRoots: Set<string>; anchors: Set<string>; invalidAnchor: boolean; neighbors: Set<string>; quads: Quad[];
 };
 type SnapshotResult = PrivateSnapshot | { kind: 'unknown' | 'missing' };
 
 type PublicEvidence = Members | { status: 'present' | 'missing' } | { status: 'unknown'; reason: string };
+
+const MAX_CHILD_HINT_BYTES = 16_384;
+
+// A root-only match already proves the requested payload. Only pay for
+// descendants on a mismatch. Hints never supply evidence: every retry
+// re-reads the marker, namespace, links, payload and anchors together.
+async function verifyMemberSnapshot(
+  reader: ReturnType<typeof memberReader>, requirement: MemberCheck, expected?: Uint8Array,
+): Promise<Status> {
+  const verify = (snapshot: SnapshotResult) => snapshot.kind === 'complete'
+    ? verifyPrivateMembers(snapshot, requirement, expected) : snapshot.kind;
+  const direct = await reader.readSnapshot(requirement, 'roots');
+  const status = verify(direct);
+  if (status !== 'missing' || direct.kind !== 'complete' || !direct.quads.length) return status;
+  const children = new Set<string>();
+  let bytes = 0;
+  for (const { subject, object } of direct.quads) {
+    if (!object.startsWith(subject + '/.well-known/genid/') || !isSafeIri(object) || children.has(object)) continue;
+    children.add(object);
+    bytes += Buffer.byteLength(object) + 3;
+    if (bytes > MAX_CHILD_HINT_BYTES) break;
+  }
+  if (children.size && bytes <= MAX_CHILD_HINT_BYTES) {
+    const linked = await reader.readSnapshot(requirement, children);
+    const linkedStatus = verify(linked);
+    if (linkedStatus !== 'missing' || linked.kind !== 'complete') return linkedStatus;
+  }
+  // Older layouts can include disconnected or deeper skolem subjects.
+  return verify(await reader.readSnapshot(requirement, 'descendants'));
+}
 
 function memberReader(store: TripleStore, { meta, data, marker, namespaceGuard }: Route, ual: string) {
   // Both the collapsed UAL and the token + partOf layout are in use.
@@ -269,14 +297,18 @@ function memberReader(store: TripleStore, { meta, data, marker, namespaceGuard }
     return requirement ? { status: 'check-members', requirement } : { status: row.complete === undefined ? 'missing' : 'present' };
   }
 
-  async function readSnapshot(requirement: MemberCheck): Promise<SnapshotResult> {
+  async function readSnapshot(requirement: MemberCheck, scope: 'roots' | 'descendants' | Set<string>): Promise<SnapshotResult> {
     const anchor = union(meta, `<${ual}> <${DKG}merkleRoot> ?hash`);
     // The publisher includes skolemized blank nodes in a root's public
     // statements. Select descendants by a full boundary, and project the
     // actual subject once even when metadata or replicas are duplicated.
-    const children = replica(`?root ?p ?o
-      ${publishedContentFilter('?p')}
-      FILTER(CONTAINS(STR(?root), "/.well-known/genid/"))`);
+    const children = scope === 'roots' ? '' : `UNION {
+      ${scope === 'descendants' ? '' : `VALUES ?root { ${graphs([...scope])} }`}
+      { ${scope === 'descendants' ? replica(`${rootPayload} FILTER(CONTAINS(STR(?root), "/.well-known/genid/"))`) : payload} }
+      { ${memberLinks('?parent')} }
+      FILTER(STRSTARTS(STR(?root), CONCAT(STR(?parent), "/.well-known/genid/")))
+      BIND("child" AS ?kind)
+    }`;
     // Older collections collapsed all commitments onto the UAL. Detect
     // token metadata independently so that losing a token's commitment
     // cannot silently switch the collection to the collapsed policy.
@@ -285,12 +317,7 @@ function memberReader(store: TripleStore, { meta, data, marker, namespaceGuard }
       FILTER EXISTS { ${marker} }
       ${namespaceGuard}
       { { ${links} } OPTIONAL { ${payload} } BIND("member" AS ?kind) }
-      UNION {
-        { ${children} }
-        { ${memberLinks('?parent')} }
-        FILTER(STRSTARTS(STR(?root), CONCAT(STR(?parent), "/.well-known/genid/")))
-        BIND("child" AS ?kind)
-      }
+      ${children}
       UNION { { ${commitments} } BIND("commitment" AS ?kind) }
       UNION { { ${anchor} } BIND("anchor" AS ?kind) }
       ${requirement === 'shared' ? `UNION {
@@ -330,13 +357,18 @@ type SnapshotRow =
   | { kind: 'orphan' | 'token' }
   | { kind: 'member'; root: string; quad?: Quad }
   | { kind: 'child'; quad: Quad }
-  | { kind: 'commitment' | 'anchor' | 'neighbor'; hash: string; paired?: string };
+  | { kind: 'commitment'; hash?: string; paired?: string }
+  | { kind: 'anchor'; hash?: string }
+  | { kind: 'neighbor'; hash?: string };
 
 function snapshotRow(raw: Record<string, string>): SnapshotRow | undefined {
   const kind = stripLiteral(raw.kind ?? '');
   if (kind === 'orphan' || kind === 'token') return { kind };
   if (kind === 'anchor' || kind === 'neighbor' || kind === 'commitment') {
-    return raw.hash ? { kind, hash: stripLiteral(raw.hash), paired: raw.paired } : undefined;
+    if (!raw.hash) return;
+    const hex = stripLiteral(raw.hash).replace(/^0x/i, '').toLowerCase();
+    const hash = /^[a-f0-9]{64}$/.test(hex) ? '0x' + hex : undefined;
+    return kind === 'commitment' ? { kind, hash, paired: raw.paired } : { kind, hash };
   }
   if (!raw.root || (kind !== 'member' && kind !== 'child')) return;
   if (kind === 'member' && raw.p === undefined && raw.o === undefined && raw.copy === undefined) {
@@ -352,43 +384,44 @@ function decodePrivateSnapshot(rows: readonly Record<string, string>[]): Snapsho
   const members = new Set<string>(), paired = new Set<string>();
   const privateRoots = new Set<string>(), anchors = new Set<string>(), neighbors = new Set<string>();
   const quads: Quad[] = [];
-  let tokenLayout = false;
+  let tokenLayout = false, invalidAnchor = false;
   let bytes = 0;
   for (const raw of rows) {
     for (const term of Object.values(raw)) bytes += Buffer.byteLength(term);
     if (bytes > EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES) return { kind: 'missing' };
     const row = snapshotRow(raw);
     if (!row) return { kind: 'unknown' };
-    const { kind } = row;
-    if (kind === 'orphan') return { kind: 'missing' };
-    if (kind === 'token') {
-      tokenLayout = true;
-    } else if (kind === 'member' || kind === 'child') {
-      if (kind === 'member') members.add(row.root);
-      if (row.quad) quads.push(row.quad);
-    } else if (kind === 'commitment' || kind === 'anchor' || kind === 'neighbor') {
-      const hex = row.hash.replace(/^0x/i, '').toLowerCase();
-      if (!/^[a-f0-9]{64}$/.test(hex)) {
-        if (kind === 'commitment') return { kind: 'missing' };
-        // Invalid local anchors must not mask a supplied chain root.
-        if (kind === 'anchor') anchors.add('invalid');
-        continue;
-      }
-      if (kind === 'commitment') {
-        privateRoots.add('0x' + hex);
+    switch (row.kind) {
+      case 'orphan': return { kind: 'missing' };
+      case 'token': tokenLayout = true; break;
+      case 'member':
+        members.add(row.root);
+        if (row.quad) quads.push(row.quad);
+        break;
+      case 'child': quads.push(row.quad); break;
+      case 'commitment':
+        if (!row.hash) return { kind: 'missing' };
+        privateRoots.add(row.hash);
         if (row.paired) paired.add(row.paired);
-      } else if (kind === 'anchor') anchors.add('0x' + hex);
-      else neighbors.add('0x' + hex);
-    } else return { kind: 'unknown' };
+        break;
+      case 'anchor':
+        if (row.hash) anchors.add(row.hash);
+        else invalidAnchor = true;
+        break;
+      case 'neighbor':
+        if (row.hash) neighbors.add(row.hash);
+        break;
+    }
   }
-  return { kind: 'complete', tokenLayout, members, paired, privateRoots, anchors, neighbors, quads };
+  return { kind: 'complete', tokenLayout, invalidAnchor, members, paired, privateRoots, anchors, neighbors, quads };
 }
 
 function verifyPrivateMembers(snapshot: PrivateSnapshot, requirement: MemberCheck, expected?: Uint8Array): Status {
   const { tokenLayout, members, paired, privateRoots, anchors } = snapshot;
   if (!members.size || (requirement === 'private' && !privateRoots.size)) return 'missing';
+  if (!expected && snapshot.invalidAnchor) return 'unknown';
   if (!expected && !privateRoots.size && !anchors.size) return 'missing';
-  if (!expected && (anchors.size !== 1 || anchors.has('invalid'))) return 'unknown';
+  if (!expected && anchors.size !== 1) return 'unknown';
   // Local classification has only the recorded anchor. Reconciliation
   // supplies the actual chain root and cannot settle on an older version.
   const wanted = expected ? ethers.hexlify(expected) : [...anchors][0];

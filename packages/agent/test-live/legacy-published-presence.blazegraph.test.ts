@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from 'node:crypto';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { contextGraphDataUri, contextGraphMetaUri } from '@origintrail-official/dkg-core';
 import { generateKCMetadata, computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
 import {
@@ -38,7 +38,17 @@ it('reads both published and private members in one native Blazegraph snapshot',
       expect(anchors.length).toBeGreaterThan(0);
       const duplicate = metadata.find(row => row.predicate === 'http://dkg.io/ontology/partOf')!;
       await store.insert([{ ...duplicate, graph: contextGraphMetaUri(contextGraphId, '42') }]);
+      await store.insert(Array.from({ length: 1_024 }, (_, i) => ({
+        ...child, subject: `urn:unrelated:${i}/.well-known/genid/0`,
+      })));
+      const linked = vi.spyOn(store, 'query');
       expect((await legacyPublishedPresence(store, local)).status).toBe('present');
+      const memberReads = linked.mock.calls.filter(([, opts]) => opts?.source === 'agent.finalization.legacyPrivateMembers');
+      expect(memberReads).toHaveLength(2);
+      expect(memberReads[0]![0]).not.toContain('BIND("child" AS ?kind)');
+      expect(memberReads[1]![0]).toContain(`VALUES ?root { <${child.subject}> }`);
+      expect(memberReads.some(([text]) => text.includes('CONTAINS(STR(?root)'))).toBe(false);
+      linked.mockRestore();
       await store.delete(anchors);
       expect((await legacyPublishedPresence(store, local)).status).toBe('unknown');
       expect((await legacyPublishedPresence(store, asset)).status).toBe('present');
@@ -91,7 +101,11 @@ it('reads both published and private members in one native Blazegraph snapshot',
       expect((await legacyPublishedPresence(store, direct)).status).toBe('present');
 
       // The token layout uses the guarded public snapshot for the same decision.
-      await store.delete([directLink(first.subject)]);
+      await store.delete([
+        directLink(first.subject), third,
+        { ...directLink(first.subject), subject: neighbor + '/1', graph: contextGraphMetaUri(contextGraphId, '42') },
+      ]);
+      const reads = vi.spyOn(store, 'query');
       const token = direct.ual + '/1';
       await store.insert([
         { ...directLink(first.subject), subject: token },
@@ -100,6 +114,10 @@ it('reads both published and private members in one native Blazegraph snapshot',
       expect((await legacyPublishedPresence(store, direct)).status).toBe('present');
       await store.delete([first]);
       expect((await legacyPublishedPresence(store, direct)).status).toBe('missing');
+      expect(reads.mock.calls.map(([, opts]) => opts?.source)).toEqual([
+        'agent.finalization.legacyRoute', 'agent.finalization.legacyPresence',
+        'agent.finalization.legacyRoute', 'agent.finalization.legacyPresence',
+      ]);
     } finally {
       await store.close();
     }
