@@ -631,10 +631,22 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
           : CATCHUP_MAX_CONCURRENT_PEER_SYNCS,
       )
       : [walkPeers.length];
+    const waveProof = () => {
+      const proof = sharedRounds.preview();
+      return {
+        completed: (round: PeerRound) => {
+          const shared = sharedMemoryRound(round);
+          if (shared) proof.add(shared);
+        },
+        settlement: (queued: boolean) => !queued && proof.ready(
+          prepared.authoritativePeerId !== undefined || authoritativeSharedMemoryPeerIds.size > 0
+            ? { answered: authorityAnswered.sharedMemory } : undefined,
+        ),
+      };
+    };
     for (const peers of catchupWalkWaves(slots, walkPeers, waveSizes, pass.mode, peer => canStopEarly && isPlaneAuthority(peer))) {
       // Pass 1 and the retry settle once the graph is proven and the peers still
       // answering have delivered no row; a continuation pass only fetches more.
-      const proof = sharedRounds.preview();
       const { rounds } = await runWaveSettlingOnProof({
         peers, firstSlot,
         deadline: pass.mode === 'continuation' ? { end: pass.deadlineMs, now: catchupPassNowMs } : undefined,
@@ -644,19 +656,7 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
           graceMs: stragglerGraceMs,
           // Whatever pass 1 proved, the retry is bounded: it stands aside once
           // its request has gone a grace unanswered.
-          completed: (round) => {
-            if (pass.mode === 'retry') return;
-            const shared = sharedMemoryRound(round);
-            if (shared) proof.add(shared);
-          },
-          settlement: (queued) => {
-            if (pass.mode === 'retry') return true;
-            if (queued) return false;
-            return proof.ready(
-              prepared.authoritativePeerId !== undefined || authoritativeSharedMemoryPeerIds.size > 0
-                ? { answered: authorityAnswered.sharedMemory } : undefined,
-            );
-          },
+          ...(pass.mode === 'retry' ? { settlement: () => true } : waveProof()),
           quiet: (peerIds) => invoke<string[]>(
             'sharedMemoryPeersQuiet', request.contextGraphId, peerIds, jobStartedAtMs, stragglerGraceMs,
           ),
