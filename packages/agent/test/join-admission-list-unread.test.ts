@@ -79,6 +79,7 @@ describe('a join request while the curator cannot read its member list', () => {
           .some(({ agentAddress }) => agentAddress.toLowerCase() === wallet.address.toLowerCase()),
         notices: () => notices.filter((address) => address.toLowerCase() === wallet.address.toLowerCase()).length,
         wallet,
+        repair: () => agent.getRetryableContextGraphJoinAdmission(graph, delegation),
       };
     };
     /** From here on the chain does not say who the members are; the result ends that. */
@@ -155,11 +156,26 @@ describe('a join request while the curator cannot read its member list', () => {
       .mockRejectedValueOnce(new Error('member refresh write interrupted'));
     await expect(member.send()).rejects.toMatchObject(UNANSWERED);
     expect(commit).toHaveBeenCalledOnce();
+    expect(member.repair()).toEqual({ policyEpoch: undefined });
     expect(repair).toHaveBeenCalledWith(CONTEXT_GRAPH, expect.objectContaining({
       agentAddress: member.wallet.address,
     }), undefined);
     await expect(member.send()).resolves.toMatchObject({ ok: true, alreadyMember: true });
+    expect(member.repair()).toBeNull();
     expect(member.notices()).toBe(0);
+  }, 30_000);
+
+  it('leaves a local member pending when only the live preflight times out', async () => {
+    const { agent, requester, failNextPreflight } = await curator();
+    const local = await requester('local-invited', true, { carrier: agent.peerId });
+    const attempt = failNextPreflight(UNREAD.reason);
+    await expect(local.sendLocally()).resolves.toEqual({
+      status: 'pending', autoApproved: false, reason: 'member-list-unread',
+    });
+    expect(attempt).toHaveBeenCalledOnce();
+    expect(await local.listed()).toBe(true);
+    expect(local.repair()).toBeNull();
+    expect(local.notices()).toBe(1);
   }, 30_000);
 
   it('does not refuse a request that finds no room among the pending ones', async () => {
