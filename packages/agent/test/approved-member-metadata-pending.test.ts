@@ -7,6 +7,9 @@ import {
   contextGraphDataGraphUri,
   contextGraphMetaGraphUri,
 } from '@origintrail-official/dkg-core';
+import { runCuratorMetaRefreshFromPeer } from '../src/curator-meta-refresh.js';
+import * as connection from '../src/curator-peer-connection.js';
+import * as metaFetch from '../src/sync/requester/fresh-meta-fetch.js';
 import { agentFromPrivateKey, DKGAgent } from '../src/index.js';
 import {
   answerJoinFromHeldApproval,
@@ -447,6 +450,36 @@ describe('a join approval whose member list is pending (#3421)', () => {
   });
 
   describe('a watched snapshot fetch', () => {
+    it('keeps the approval and resumes recovery if the curator stops before the member tail', async () => {
+      const { member, address, acceptance, recover } = await approvedMember();
+      const self = vi.spyOn(member, 'peerId', 'get').mockReturnValue('12D3KooWPendingApprovalMember');
+      const connected = vi.spyOn(connection, 'ensureCuratorConnected').mockReturnValue(true);
+      const quads = snapshot('public', [CURATOR_AGENT]);
+      // Identical rows would end this approval in a complete snapshot.
+      expect(curatorSnapshotOmitsApprovedMember(CONTEXT_GRAPH, quads, acceptance)).toBe(true);
+      const fetch = vi.spyOn(metaFetch, 'fetchFreshContextGraphMeta').mockResolvedValue({
+        quads, completed: false, nextOffset: quads.length, bytesReceived: 320,
+        checkpointKey: 'interrupted-members', resumedFromOffset: 0,
+      });
+      try {
+        await expect(runCuratorMetaRefreshFromPeer(member, CONTEXT_GRAPH, CURATOR_PEER, {
+          trustedCuratorPeerId: CURATOR_PEER, approvedMember: acceptance, force: true,
+        })).resolves.toBe(false);
+        expect(fetch).toHaveBeenCalledOnce();
+        expect(internalsOf(member).localApprovedAgentByCG.get(CONTEXT_GRAPH)).toBe(address);
+        await expect(member.readRequesterJoinRequestState(CONTEXT_GRAPH, address)).resolves.toMatchObject({
+          status: 'approved', requestGeneration: generation('1'),
+        });
+        await expect(answerJoinFromHeldApproval(member, CONTEXT_GRAPH, address, CURATOR_PEER))
+          .resolves.toMatchObject({ alreadyMember: true, approvedMetadataPending: true });
+        expect(recover).toHaveBeenCalledWith(CONTEXT_GRAPH, CURATOR_PEER, undefined);
+      } finally {
+        fetch.mockRestore();
+        connected.mockRestore();
+        self.mockRestore();
+      }
+    });
+
     it('ends the approval a snapshot that leaves the member out answers', async () => {
       const { member, address, acceptance } = await approvedMember();
       const invalidate = vi.spyOn(member as unknown as { invalidateListContextGraphsCache(): void }, 'invalidateListContextGraphsCache');
