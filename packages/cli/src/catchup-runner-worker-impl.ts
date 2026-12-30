@@ -649,7 +649,7 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
             const shared = sharedMemoryRound(round);
             if (shared) proof.add(shared);
           },
-          settlement: (_finished, queued) => {
+          settlement: (queued) => {
             if (pass.mode === 'retry') return true;
             if (queued) return false;
             return proof.ready(

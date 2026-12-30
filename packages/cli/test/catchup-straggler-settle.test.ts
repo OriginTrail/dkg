@@ -44,6 +44,7 @@ describe('the straggler grace setting', () => {
 function controlledWave(peers: string[], overrides: Partial<EarlySettlement<string>>
   & Partial<Pick<SettleOnProofWave<string>, 'slots' | 'run'>> & { waitForAll?: boolean } = {}) {
   const { slots, run, waitForAll, ...policy } = overrides;
+  const completed: string[] = [];
   const pending = new Map<string, { resolve: (round: string) => void; reject: (error: unknown) => void }>();
   const started: string[] = [];
   const left: string[][] = [];
@@ -56,7 +57,8 @@ function controlledWave(peers: string[], overrides: Partial<EarlySettlement<stri
       pending.set(peerId, { resolve, reject });
     })),
     policy: waitForAll ? undefined : {
-      settlement: (finished, queued) => !queued && finished.length >= 2,
+      completed: round => { completed.push(round); },
+      settlement: queued => !queued && completed.length >= 2,
       quiet: async (peerIds) => [...peerIds],
       mayLeave: () => true,
       leave: (peerIds) => { left.push([...peerIds]); },
@@ -68,6 +70,7 @@ function controlledWave(peers: string[], overrides: Partial<EarlySettlement<stri
   settled.then(() => { outcome = 'settled'; }, () => { outcome = 'failed'; });
   return {
     settled,
+    completed,
     started,
     left,
     outcome: () => outcome,
@@ -137,6 +140,17 @@ describe('a wave that settles on proof', () => {
     expect(run.mock.calls).toEqual(expired ? [] : [['a']]);
     expect(summary.continuationPasses).toBe(expired ? 0 : 1);
     expect(slots.available).toBe(2);
+  });
+
+  it('observes each owned completion once in finish order and ignores a detached answer', async () => {
+    const wave = controlledWave(['a', 'b', 'c']);
+    await wave.finish('b');
+    await wave.finish('a');
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await wave.settled).toEqual({ rounds: ['round-a', 'round-b'], leftRunning: ['c'] });
+    expect(wave.completed).toEqual(['round-b', 'round-a']);
+    await wave.finish('c');
+    expect(wave.completed).toEqual(['round-b', 'round-a']);
   });
 
   it('returns detached capacity without polling the settled membership', async () => {
@@ -231,7 +245,7 @@ describe('a wave that settles on proof', () => {
     let reply!: (ids: string[]) => void;
     const checked: string[][] = [];
     const wave = controlledWave(['a', 'b'], {
-      slots, settlement: (_, queued) => mode === 'retry' || !queued,
+      slots, settlement: queued => mode === 'retry' || !queued,
       quiet: async ids => {
         checked.push([...ids]);
         if (checked.length === 1) return new Promise<string[]>(resolve => { reply = resolve; });
@@ -401,7 +415,7 @@ describe('a wave that settles on proof', () => {
   });
 
   it('does not start the grace before every peer of the wave was asked', async () => {
-    const wave = controlledWave(['a', 'b'], { slots: new CatchupSlots(1), settlement: (_, queued) => !queued });
+    const wave = controlledWave(['a', 'b'], { slots: new CatchupSlots(1), settlement: queued => !queued });
 
     await vi.advanceTimersByTimeAsync(5_000);
     expect(wave.started).toEqual(['a']);
