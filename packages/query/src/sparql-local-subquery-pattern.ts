@@ -19,7 +19,7 @@ type SelectPlan = { kind: 'literal'; source: string } | {
 } & (
   | { kind: 'direct' }
   | { kind: 'once'; once: SourceSpan; names: string[]; trailing: string; sort: OriginSort }
-  | { kind: 'page'; names: string[]; matchEnd: number; order?: { at: number; text: string }; trailing: string; deferred?: DeferredProjection; hidden: string[] }
+  | { kind: 'page'; names: string[]; matchEnd: number; order?: { at: number; text: string }; trailing: string; deferred?: DeferredProjection }
 );
 
 type Copy = 'original' | 'match';
@@ -28,13 +28,14 @@ interface DeferredProjection {
   variable: string;
   expression: string;
   omit: SourceSpan[];
+  hidden: string[];
 }
 
 /** A generated output used only for display belongs to the winning row.
  * Keep it in place if it can change a filter, join, sort or nested pattern. */
 function deferredOutput(scope: PreparedSparqlQuery, select: ResolvedSelect, call: number): DeferredProjection | undefined {
   const { where, entry, outputs } = select;
-  if (!where || outputs.length < 2) return;
+  if (!where || !outputs.length) return;
   const { tokens } = scope.prepared;
   const open = call - 1;
   const assignment = readSparqlAssignment(scope, open);
@@ -52,7 +53,10 @@ function deferredOutput(scope: PreparedSparqlQuery, select: ResolvedSelect, call
     if (!bind || i >= where.openingTokenIndex || scope.structure.parentheses.depthBefore[i] !== scope.structure.parentheses.depthBefore[entry.index]) return;
     omit.unshift({ start: token.start, end: token.end });
   }
-  return { variable: variable.source, expression: scope.source.slice(tokens[open]!.start, tokens[close]!.end), omit };
+  const visible = new Set(outputs.map(output => output.logicalName));
+  const hidden = resolveSelectProjection(scope, { ...entry, wildcard: true }).outputs
+    .filter(output => !visible.has(output.logicalName)).map(output => output.source);
+  return { hidden, variable: variable.source, expression: scope.source.slice(tokens[open]!.start, tokens[close]!.end), omit };
 }
 
 function replayProjection(scope: PreparedSparqlQuery, select: ResolvedSelect) {
@@ -66,12 +70,12 @@ function replayProjection(scope: PreparedSparqlQuery, select: ResolvedSelect) {
     if (t.kind === 'word' && ['RAND', 'UUID', 'STRUUID', 'BNODE'].includes(t.upper)
       && scope.structure.parentheses.matchingTokenIndexes[i + 1]! > i) calls.push(i);
   }
-  const deferred = entry.sliced && calls.length === 1 ? deferredOutput(scope, select, calls[0]!) : undefined;
+  const deferred = calls.length === 1 ? deferredOutput(scope, select, calls[0]!) : undefined;
   const names = outputs.map(output => output.source).filter(name => name !== deferred?.variable);
   // Never evaluate a volatile expression twice.
   // ORDER BY runs only in the winner. Anything volatile in the body
   // must be evaluated once, never included in a graph-keyed DISTINCT.
-  const once = entry.sliced && calls.length > 0 && !deferred;
+  const once = calls.length > 0 && !deferred;
   if (once && (!where || !names.length || select.children.length ||
       calls.some(call => call < where.openingTokenIndex))) {
     throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
@@ -79,10 +83,7 @@ function replayProjection(scope: PreparedSparqlQuery, select: ResolvedSelect) {
   if (once) return { kind: 'once' as const, names };
   // A generated ID distinguishes solutions even when their displayed
   // columns agree. Keep the original solution key inside the page.
-  const visible = new Set(outputs.map(output => output.logicalName));
-  const hidden = deferred ? resolveSelectProjection(scope, { ...entry, wildcard: true }).outputs
-    .filter(output => !visible.has(output.logicalName)).map(output => output.source) : [];
-  return { kind: 'page' as const, names: names.concat(hidden), hidden, deferred };
+  return { kind: 'page' as const, names: names.concat(deferred?.hidden ?? []), deferred };
 }
 
 /** When the parent is replayed its child pages are evaluated again.
@@ -167,14 +168,14 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     const { index, end, start, wildcard: star, values } = entry;
     const from = tokens[index]!.start, to = tokens[end]!.start;
     if (!where) return { kind: 'literal', source: source.slice(from, to) };
-    const route = replayProjection(scope, select);
-    const { names } = route;
     const first = tokens[start]!;
     const base = {
-      head: source.slice(from, first.start), projection: star ? names.join(' ') + ' ' : '',
+      head: source.slice(from, first.start), projection: star ? select.outputs.map(output => output.source).join(' ') + ' ' : '',
       rest: star ? first.end : first.start, to, children: select.children.map(child => planOperand(child, replayed || entry.sliced)),
     };
     if (!entry.sliced) return { ...base, kind: 'direct' };
+    const route = replayProjection(scope, select);
+    const { names } = route;
     const trailing = values === undefined ? '' : source.slice(tokens[values]!.start, to);
     if (route.kind === 'once') return { ...base, ...route, trailing,
       sort: originSort(scope, select, to - trailing.length, allocate),
@@ -250,7 +251,8 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
         FILTER(CONTAINS(CONCAT(" ", ${origins}, " "), CONCAT(" ", STR(${graph}), " ")))
       } }`;
     }
-    const { deferred, matchEnd, hidden } = plan;
+    const { deferred, matchEnd } = plan;
+    const hidden = deferred?.hidden ?? [];
     const key = hidden.join(' ') + (hidden.length ? ' ' : '');
     const body = plan.order
       ? render(rest, plan.order.at, children, copy, deferred) + plan.order.text
@@ -264,8 +266,9 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
       // Page a constant before restoring *all* qualifying graph IDs for
       // sibling joins. The constant is private to this subquery.
       const sentinel = allocate('__dkgUnit');
-      const matches = render(rest, matchEnd, children, 'match');
-      return `{ ${head}(1 AS ${sentinel}) ${body} } { ${head}${graph} ${matches} ${trailing} }`;
+      const matches = render(rest, matchEnd, children, 'match', deferred);
+      const unit = `{ ${head}(1 AS ${sentinel}) ${body} } { ${head}${graph} ${matches} ${trailing} }`;
+      return deferred ? `SELECT ${graph} ${deferred.expression} WHERE { ${unit} }` : unit;
     }
     const flags = names.map(name => `(BOUND(${name}) AS ${allocate('__dkgBound')})`).join(' ');
     const outputs = names.join(' ');
@@ -275,9 +278,9 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
       { ${head}${graph} ${key}${projection}${matches} ${trailing} }
     }`;
     const joined = `{ ${winner} } { ${replayText} }`;
-    if (!hidden.length) return joined;
+    if (!deferred || !hidden.length) return joined;
     const projected = names.filter(name => !hidden.includes(name)).join(' ');
-    return `SELECT ${graph} ${projected} ${deferred!.variable} WHERE { ${joined} }`;
+    return `SELECT ${graph} ${projected} ${deferred.variable} WHERE { ${joined} }`;
   }
   return render(openEnd, close, top.map(entry => planOperand(resolveSelectProjection(scope, entry))), 'original');
 }

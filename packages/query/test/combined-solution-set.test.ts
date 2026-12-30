@@ -403,6 +403,28 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     }`)).toEqual([{ s: `urn:item:${name}` }]);
   });
 
+  it('orders groups by their first hidden sort value in both directions', async () => {
+    const first = (direction: string) => rows(`SELECT ?s WHERE {
+      { SELECT DISTINCT ?s WHERE { ?s <${NAME}> ?n
+        VALUES (?s ?key) { (<urn:item:a> 1) (<urn:item:a> 10) (<urn:item:b> 5) }
+        FILTER(RAND() >= 0)
+      } ORDER BY ${direction}(?key) LIMIT 1 }
+      ?s <${KIND}> ?kind
+    }`);
+    expect(await first('ASC')).toEqual([{ s: 'urn:item:a' }]);
+    expect(await first('DESC')).toEqual([{ s: 'urn:item:a' }]);
+  });
+
+  it('keeps a generated ID as the only output on a page with a sibling', async () => {
+    const text = `SELECT ?id WHERE {
+      { SELECT (UUID() AS ?id) WHERE { ?s <${NAME}> ?name } ORDER BY ?s OFFSET 1 LIMIT 1 }
+      <urn:item:b> <${NOTE}> ?note
+    }`;
+    expect(await rows(text)).toEqual([{ id: expect.stringMatching(/^urn:uuid:/) }]);
+    expect(await rows(text.replace('OFFSET 1', 'OFFSET 0'))).toEqual([]);
+    await expect(rows(text.replace('UUID()', 'STR(UUID())'))).rejects.toThrow(/volatile expression/);
+  });
+
   it('preserves a generated ID for each distinct subject before paging', async () => {
     expect(await rows(`SELECT ?kind ?id WHERE {
       { SELECT DISTINCT ?kind (UUID() AS ?id) WHERE { ?s <${KIND}> ?kind FILTER(?kind = <urn:kind:x>) }
