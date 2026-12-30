@@ -101,10 +101,14 @@ export class KeyedSingleFlight<K, I = K> {
 
   private globalEpoch = 0;
 
-  /** Check without allocating a flight or starting a loader. */
-  hasActive(key: K, inflightKey: I): boolean {
+  private active(key: K, inflightKey: I): Promise<unknown> | undefined {
     const current = this.inflightByKey.get(key)?.get(inflightKey);
-    return current !== undefined && this.owners.get(current)?.aborted !== true;
+    return current && this.owners.get(current)?.aborted !== true ? current : undefined;
+  }
+
+  /** Wait for an existing request without allocating a flight or starting a loader. */
+  join(key: K, inflightKey: I): Promise<void> | undefined {
+    return this.active(key, inflightKey)?.then(() => undefined);
   }
 
   async run<V>(
@@ -115,8 +119,8 @@ export class KeyedSingleFlight<K, I = K> {
     owner?: AbortSignal,
   ): Promise<V> {
     const keys = this.inflightKeysFor(key);
-    const existing = keys.get(inflightKey) as Promise<V> | undefined;
-    if (existing && this.owners.get(existing)?.aborted !== true) return existing;
+    const existing = this.active(key, inflightKey) as Promise<V> | undefined;
+    if (existing) return existing;
 
     const epoch = this.epoch(key);
     let lookup: Promise<V> | undefined;

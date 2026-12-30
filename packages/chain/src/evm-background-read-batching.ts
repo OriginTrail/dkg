@@ -391,7 +391,7 @@ export class BackgroundContractReadBatching {
    * lane may have entered cooldown while this one still has a request out. */
   #startMulticall3Check(lane: ReadLane): Promise<void> | undefined {
     const checks = this.#multicall3Checks;
-    if (this.#now() < this.#checkNotBefore && !checks.hasActive(lane, lane)) return undefined;
+    if (this.#now() < this.#checkNotBefore) return checks.join(lane, lane);
     return checks.run(lane, lane, () => this.#checkMulticall3(lane));
   }
 
