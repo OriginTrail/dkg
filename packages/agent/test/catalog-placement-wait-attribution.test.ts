@@ -147,8 +147,8 @@ describe('catalog placement wait attribution', () => {
     expect(placementLines()).toEqual([
       `rfc64_catalog_placement_wait ual=${seal.kaUal} version=1 lane=finalized-private source=job-announce `
       + 'observerCall=1 outcome=completed totalMs=0 requestMs=0 queueMs=0 attemptMs=0 coverageMs=0 '
-      + 'assetMs=0 stateMs=0 successorMs=0 casMs=0 announceMs=0 otherMs=0 peers=0 failedPeers=0 '
-      + 'deniedPeers=0 covered=false cooldownSkips=0',
+      + 'assetMs=0 stateMs=0 successorMs=0 casMs=0 otherMs=0 '
+      + 'covered=false cooldownSkips=0',
     ]);
 
     // The next change of the same catalog scope is placed while the first head is still being sent.
@@ -181,8 +181,6 @@ describe('catalog placement wait attribution', () => {
       covered: 'true',
       totalMs: '1500',
       coverageMs: '1500',
-      announceMs: '0',
-      peers: '0',
       source: 'job-announce',
     });
 
@@ -291,8 +289,8 @@ describe('catalog placement wait attribution', () => {
     expect(placementLines()).toEqual([
       `rfc64_catalog_placement_wait ual=${seal.kaUal} version=1 lane=finalized-private source=job-queued `
       + 'observerCall=1 outcome=completed totalMs=30000 requestMs=0 queueMs=30000 attemptMs=0 coverageMs=0 '
-      + 'assetMs=0 stateMs=0 successorMs=0 casMs=0 announceMs=0 otherMs=0 peers=0 failedPeers=0 '
-      + 'deniedPeers=0 covered=false cooldownSkips=0',
+      + 'assetMs=0 stateMs=0 successorMs=0 casMs=0 otherMs=0 '
+      + 'covered=false cooldownSkips=0',
     ]);
     // A waiter wake armed by the first pass may re-list the queue after it drained, so the final
     // depth is whichever pass ran last; the waiters are gone and nothing is owed either way.
