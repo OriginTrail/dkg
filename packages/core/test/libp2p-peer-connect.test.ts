@@ -680,7 +680,7 @@ describe('connectLibp2pPeer', () => {
     const relay = CONFIGURED_RELAYS[0]!;
     expect(dialContext.canRefresh(circuitThrough(relay))).toBe(true);
     await expect(connectLibp2pPeer(host, TARGET, ['/ip4/192.168.1.20/tcp/9091'], {
-      dialContext, phase: 'refresh', fallback: 'none', configuredRelayTargets: [relay],
+      dialContext, phase: 'refresh', configuredRelayTargets: [relay],
     })).rejects.toMatchObject({ code: 'PEER_CONNECTION_UNRESOLVED' });
     expect(host.dial).not.toHaveBeenCalled();
   });

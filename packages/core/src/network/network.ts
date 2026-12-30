@@ -87,7 +87,7 @@ export type PeerConnectOpts = (
   | { phase?: 'initial'; dialContext?: PeerDialHistory }
   | { phase: 'refresh'; dialContext: PeerDialHistory }
 ) & {
-  /** Select permitted transport fallbacks independently of history filtering. */
+  /** Initial walk only. A refresh never adds configured relays or a peer-ID fallback. */
   fallback?: 'none' | 'relays' | 'all';
   /** One caller-owned deadline shared by resolution and every dial attempt. */
   signal?: AbortSignal;

@@ -260,11 +260,17 @@ describe('stale address recovery', () => {
       expect(calls).toEqual([old, peer, ...routes.slice(0, count + 1)]);
     });
 
-    it('uses a new target-bound LAN route without a second identity attempt', async () => {
-      const lan = `/ip4/192.168.0.42/tcp/9090/p2p/${peer}`;
+    it.each(['127.0.0.1', '192.168.0.42'])('keeps private %s out of ordinary dials even with a target suffix', async address => {
+      const lan = `/ip4/${address}/tcp/9090/p2p/${peer}`;
       const { resolver, calls } = silentRoutes([lan], [lan]);
-      expect(await ended(() => resolver.connect(peer))).toMatchObject({ value: { status: 'connected' } });
-      expect(calls).toEqual([old, peer, lan]);
+      expect(await ended(() => resolver.connect(peer))).toMatchObject({ error: refused });
+      expect(calls).toEqual([old, peer]);
+    });
+
+    it('caps a single fresh route at the normal candidate timeout', async () => {
+      const { resolver, calls } = silentRoutes([moved]);
+      expect(await ended(() => resolver.connect(peer))).toEqual({ error: expect.objectContaining({ name: 'TimeoutError' }), ms: 5_000 });
+      expect(calls).toEqual([old, peer, moved]);
     });
 
     it('does not charge filtered private listeners against a reachable public route', async () => {
