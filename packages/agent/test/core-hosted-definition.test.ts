@@ -1460,6 +1460,11 @@ describe('a Core asks the owner\'s node that an owner-signed share ties to a hos
       }
       expect(admitted).toBeGreaterThan(0);
       expect(admitted).toBeLessThan(max);
+      for (let i = 0; i < 3; i++) {
+        const graph = `${OWNER}/after-budget-${i}`;
+        noteCoreHostedOwnerShare(core.agent, await smallOwnerShare(graph, OWNER_PEER_ID), OWNER_PEER_ID);
+        expect(coreHostedOwnerPeerTie(core.agent, graph)).toBeUndefined();
+      }
       expect(coreHostedOwnerPeerTie(core.agent, contextGraphId)).toBeUndefined();
       noteCoreHostedOwnerShare(core.agent, await ownerShare(OWNER_PEER_ID), OWNER_PEER_ID);
       expect(coreHostedOwnerPeerTie(core.agent, contextGraphId)).toBe(OWNER_PEER_ID);
