@@ -86,12 +86,6 @@ export interface Question {
   want: (tasks: readonly Task[]) => Row[];
   /** The order of the rows is part of the answer. */
   ordered?: boolean;
-  /**
-   * Over published and shared data together, a node applies ORDER BY, LIMIT and
-   * OFFSET to each part, the published rows first, unless the question counts
-   * or groups (QueryOptions.includeSharedMemory). To be changed here with #4471.
-   */
-  eachPart?: boolean;
 }
 
 const XSD = 'http://www.w3.org/2001/XMLSchema#';
@@ -181,7 +175,6 @@ export const QUESTIONS: readonly Question[] = [
     sparql: `SELECT ?s ?n WHERE { ?s ${SIZE} ?n } ORDER BY DESC(?n) LIMIT 2`,
     want: (tasks) => bySize(tasks).reverse().slice(0, 2).map(sizeRow),
     ordered: true,
-    eachPart: true,
   },
   {
     name: 'ORDER BY with LIMIT and OFFSET',
@@ -189,7 +182,6 @@ export const QUESTIONS: readonly Question[] = [
     sparql: `SELECT ?s ?n WHERE { ?s ${SIZE} ?n } ORDER BY ?n LIMIT 1 OFFSET 1`,
     want: (tasks) => bySize(tasks).slice(1, 2).map(sizeRow),
     ordered: true,
-    eachPart: true,
   },
 ];
 
@@ -212,9 +204,7 @@ export const ROUTES: readonly Route[] = [
 
 /** The right rows of a question on a route, when the graph holds these tasks. */
 export function rightRows(question: Question, route: Route, held: { published: readonly Task[]; shared: readonly Task[] }): Row[] {
-  return question.eachPart
-    ? route.parts.flatMap((part) => question.want(held[part]))
-    : question.want(route.parts.flatMap((part) => held[part]));
+  return question.want(route.parts.flatMap((part) => held[part]));
 }
 
 /** What is wrong with these rows, or null when they are the right ones. */
