@@ -12,6 +12,7 @@ import type { SwmHostCatchupOptions, SwmHostCatchupResult, SwmHostCatchupEntryRe
  */
 
 import type { KnowledgeAssetUpdateIdentity } from '@origintrail-official/dkg-chain';
+import { unaskedOrdinals } from './internal/vm-recovery-asked-peers.js';
 import { orderVmRecoveryCandidates } from './vm-recovery-candidate-order.js';
 import { connectedPeerIds } from './vm-recovery-missing-assets.js';
 import { VmRecoveryMemberBatch } from './vm-recovery-member-batch.js';
@@ -6902,9 +6903,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         + `curator ${curatorRosterOverflow ? 'roster is too large to check in full' : 'could not be resolved'} (assets=${pause.assets} peers=${pause.peers} rounds=${pause.rounds} `
         + `retryInMs=${pause.retryInMs} retryAt=${new Date(Date.now() + pause.retryInMs).toISOString()})`);
     }
-    const eligibleOrdinals = new Set(eligible.map(({ target }) => target.ordinal));
-    const unattemptedContinuationOrdinal = currentTargets.find((target) =>
-      eligibleOrdinals.has(target.ordinal) && !attemptedOrdinals.has(target.ordinal))?.ordinal;
+    const unasked = unaskedOrdinals(currentTargets, eligible, attemptedOrdinals);
     const hasPeerLeftToAsk = ({ target }: (typeof eligible)[number]): boolean => {
       const outcome = outcomes.get(target.ordinal);
       const record = this.vmReconcileRotationPolicy.current(target);
@@ -6922,7 +6921,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           && outcome.recovery !== undefined
           && this.vmReconcileRecoveryTargetMatches(target, outcome.recovery);
     };
-    const continuationOrdinal = curatorRetryOrdinal ?? unattemptedContinuationOrdinal;
+    const continuationOrdinal = curatorRetryOrdinal ?? unasked.next;
     // The chain moved on during the fetch, and nobody was asked for its newer version yet.
     const newerVersionToAsk = new Set(eligible.filter(({ target }) => {
       const outcome = outcomes.get(target.ordinal);
@@ -6948,7 +6947,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       return {
         outcomes,
         attemptedOrdinals: [...attemptedOrdinals],
-        continuationOrdinal: unattemptedContinuationOrdinal,
+        continuationOrdinal: unasked.any,
         hasImmediateRecoveryWork: false,
         cooldownOnly: false,
         localAdmissionDeferred: true,

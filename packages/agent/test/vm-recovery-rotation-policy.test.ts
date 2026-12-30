@@ -137,7 +137,7 @@ describe('VM recovery rotation policy', () => {
     });
   });
 
-  it('clears the complete proof cycle across capped-roster replacement and rejoin', async () => {
+  it('keeps the other peers asked but no proof across capped-roster replacement and rejoin', async () => {
     const clock = { now: 100 };
     const policy = fixture(clock);
     const target = vmRecoveryTarget('rotation-replacement', 0, '81');
@@ -162,28 +162,29 @@ describe('VM recovery rotation policy', () => {
     ).record;
     expect(replaced).toBe(initial);
     expect(replaced).toMatchObject({ phase: 'collecting', failures: 1, nextRetryAt: 0 });
-    expect([...replaced.attemptedPeerIds]).toEqual([]);
+    expect([...replaced.attemptedPeerIds]).toEqual([peerA, peerC]);
     expect([...replaced.cleanAbsentPeerIds]).toEqual([]);
-    expect(policy.uncreditedOrder(replaced))
-      .toEqual([peerA, peerC, peerD]);
+    expect(policy.uncreditedOrder(replaced)).toEqual([peerD]);
     policy.settle(
-      target, peerA, 'clean-absent', [peerA, peerC, peerD], replaced,
+      target, peerD, 'clean-absent', [peerA, peerC, peerD], replaced,
     );
-    expect([...replaced.cleanAbsentPeerIds]).toEqual([peerA]);
+    // The answers of peers from two rosters are no proof that nobody has it.
+    expect(replaced).toMatchObject({ phase: 'backoff', backoffKind: 'incomplete-cycle' });
+    expect([...replaced.cleanAbsentPeerIds]).toEqual([peerD]);
 
     clock.now += 1;
     const rejoined = policy.prepare(
       target, [peerA, peerB, peerC],
     ).record;
     expect(rejoined).toBe(initial);
-    expect(rejoined).toMatchObject({ phase: 'collecting', failures: 1, nextRetryAt: 0 });
-    expect([...rejoined.attemptedPeerIds]).toEqual([]);
+    expect(rejoined).toMatchObject({ phase: 'collecting', nextRetryAt: 0 });
+    expect([...rejoined.attemptedPeerIds]).toEqual([peerA, peerC]);
     expect([...rejoined.cleanAbsentPeerIds]).toEqual([]);
-    expect(policy.uncreditedOrder(rejoined))
-      .toEqual([peerA, peerB, peerC]);
+    // The one that is back may be the only holder: it is asked at once.
+    expect(policy.uncreditedOrder(rejoined)).toEqual([peerB]);
   });
 
-  it('clears partial and active-backoff evidence on roster shrink', async () => {
+  it('never completes a proof by roster shrink, and lets a running pause go on', async () => {
     const clock = { now: 100 };
     const policy = fixture(clock);
     const peerA = '12D3KooWRotationShrinkA';
@@ -203,7 +204,7 @@ describe('VM recovery rotation policy', () => {
     );
     expect(shrunkPartial.suppressed).toBe(false);
     expect(shrunkPartial.record).toMatchObject({ phase: 'collecting', failures: 0 });
-    expect([...shrunkPartial.record.attemptedPeerIds]).toEqual([]);
+    expect([...shrunkPartial.record.attemptedPeerIds]).toEqual([peerA]);
     expect([...shrunkPartial.record.cleanAbsentPeerIds]).toEqual([]);
     // A response captured against the old roster is inert after shrink.
     policy.settle(
@@ -224,10 +225,34 @@ describe('VM recovery rotation policy', () => {
     const shrunkBackoff = policy.prepare(
       backoffTarget, [peerA],
     );
-    expect(shrunkBackoff.suppressed).toBe(false);
-    expect(shrunkBackoff.record).toMatchObject({ phase: 'collecting', failures: 1 });
-    expect([...shrunkBackoff.record.attemptedPeerIds]).toEqual([]);
+    expect(shrunkBackoff.suppressed).toBe(true);
+    expect(shrunkBackoff.record).toMatchObject({ phase: 'backoff', failures: 1 });
     expect([...shrunkBackoff.record.cleanAbsentPeerIds]).toEqual([]);
+    // It ends when a peer joins, and at its time in any case. Then all of them are asked.
+    expect(policy.prepare(backoffTarget, [peerA, peerB])).toMatchObject({ suppressed: false, record: { phase: 'collecting' } });
+    expect(policy.uncreditedOrder(backoff)).toEqual([peerB]);
+    policy.settle(backoffTarget, peerB, 'clean-absent', [peerA, peerB], backoff);
+    expect(policy.prepare(backoffTarget, [peerA]).suppressed).toBe(true);
+    clock.now = backoff.nextRetryAt;
+    expect(policy.prepare(backoffTarget, [peerA]).suppressed).toBe(false);
+    expect(policy.uncreditedOrder(backoff)).toEqual([peerA]);
+  });
+
+  it('asks all the other peers for a new asset again when one leaves', () => {
+    const clock = { now: 100 };
+    const policy = fixture(clock);
+    const target = vmRecoveryTarget('rotation-new-asset', 0, '89');
+    policy.newAssets.noteEvent(target.kaId);
+    const record = policy.prepare(target, ['peer-a', 'peer-b', 'peer-c']).record!;
+    policy.settle(target, 'peer-a', 'clean-absent', ['peer-a', 'peer-b', 'peer-c'], record);
+    policy.prepare(target, ['peer-a', 'peer-b']);
+    expect(policy.uncreditedOrder(record)).toEqual(['peer-a', 'peer-b']);
+    // Ten minutes after the event it is like any other.
+    clock.now += 600_000;
+    const later = policy.prepare(target, ['peer-a', 'peer-b']).record ?? policy.prepare(target, ['peer-a', 'peer-b']).record!;
+    policy.settle(target, 'peer-a', 'clean-absent', ['peer-a', 'peer-b'], later);
+    policy.prepare(target, ['peer-a']);
+    expect([...later.attemptedPeerIds]).toEqual(['peer-a']);
   });
 
   it('does not let an unconfirmed curator roster suppress the next discovery attempt', async () => {
@@ -415,14 +440,19 @@ describe('VM recovery rotation while the curator roster is unconfirmed', () => {
     for (const [index, at] of joined.entries()) expect(at - alone[index]!).toBeLessThanOrEqual(index * 5_000);
   });
 
-  it('does not lengthen the pause when peers that leave cut it short', () => {
-    const clock = { now: 0 };
-    const policy = fixture(clock);
-    const run = peersOf(policy, clock, vmRecoveryTarget('leavers', 0), 'clean-absent');
-    run.runUntil(5 * MINUTE, (at) => ['a', 'b', 'c', 'd', 'e'].slice(0, Math.max(1, 5 - Math.floor(at / 10_000))));
-    const first = run.asked.filter(({ peer }) => peer === 'a').map(({ at }) => at);
-    const afterTheLast = first.filter((at) => at >= 40_000);
-    expect(afterTheLast[1]! - afterTheLast[0]!).toBeLessThanOrEqual(73_000);
+  it('neither lengthens nor cuts short the pauses when peers leave', () => {
+    const timesOfFirst = (leavers: number) => {
+      const clock = { now: 0 };
+      const run = peersOf(fixture(clock), clock, vmRecoveryTarget('leavers', 0), 'clean-absent');
+      run.runUntil(30 * MINUTE, (at) => ['a', 'b', 'c', 'd', 'e'].slice(0, 5 - Math.min(leavers, Math.floor(at / 10_000))));
+      return run.asked.filter(({ peer }) => peer === 'a').map(({ at }) => at);
+    };
+    const stay = timesOfFirst(0);
+    const leave = timesOfFirst(4);
+    expect(stay[1]).toBeLessThanOrEqual(78_000);
+    expect(leave).toHaveLength(stay.length);
+    // A pause begins when the last peer of the round was asked, and later rounds have only one.
+    for (const [index, at] of leave.entries()) expect(Math.abs(at - stay[index]!)).toBeLessThanOrEqual(index * 5_000);
   });
 
   it.each([[5, 'incomplete'], [5, 'clean-absent'], [15, 'incomplete'], [15, 'clean-absent']] as const)(

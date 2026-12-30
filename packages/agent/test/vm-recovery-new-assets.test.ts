@@ -359,6 +359,15 @@ describe('a new asset', () => {
     expect(net.arrivedAt.size).toBe(others.length);
   });
 
+  it('is asked for from the first peers again at once when one leaves in the middle of a round', async () => {
+    const peers = [CURATOR, ...Array.from({ length: 11 }, (_, index) => `12D3KooWPeer${index + 10}`)];
+    const net = await graph([{ confirmedAt: 10 * SECOND, heldAt: (peerId) => (peerId === CURATOR ? 12 * SECOND : NEVER) }],
+      { peers, answerMs: SECOND, connectedAt: (at, peerId) => peerId !== peers.at(-1) || at < 13 * SECOND });
+    await net.runUntil(MINUTE);
+    // The round over all twelve would take until 22 s, and the pause after it ten seconds more.
+    expect(net.arrivedAt.get(0)).toBeLessThanOrEqual(16 * SECOND);
+  });
+
   it('is asked for within seconds after the first peer connects', async () => {
     const net = await graph([{ confirmedAt: 10 * SECOND, heldAt: 0 }], { connectedAt: (at) => at >= 17 * SECOND });
     await net.runUntil(MINUTE);

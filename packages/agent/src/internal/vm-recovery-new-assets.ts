@@ -100,8 +100,11 @@ export class VmRecoveryNewAssets {
   noteMissing({ localCgId, onChainCgId, ordinal, kaId }: MissingAsset): boolean {
     const asset = { localCgId, onChainCgId, ordinal, kaId };
     rememberBounded(this.missing, keyOf(asset), asset, this.options.maxEntries);
-    return this.newSince(kaId) !== undefined;
+    return this.isNew(kaId);
   }
+
+  /** The chain's events reported the asset, or this version of it, not long ago. */
+  isNew(kaId: string): boolean { return this.newSince(kaId) !== undefined; }
 
   /** The asset is new, and nobody asks for it before its next round. */
   waits(asset: MissingAt): boolean {

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { rememberBounded } from './bounded-map.js';
 import { VmRecoveryOneByOne } from './vm-recovery-member-batch.js';
 import type { OrdinalRecoveryTarget } from './chain-reconciler.js';
+import { forgetDepartedPeers } from './internal/vm-recovery-asked-peers.js';
 import { VmRecoveryNewAssets } from './internal/vm-recovery-new-assets.js';
 import { VmRecoveryPeerAgents } from './internal/vm-recovery-peer-agents.js';
 import { VmRecoveryMissingAssets } from './vm-recovery-missing-assets.js';
@@ -514,20 +515,19 @@ export class VmRecoveryRotationPolicy {
       record.curatorRosterConfirmed = curatorRosterConfirmed;
       const removedPeer = [...previousCandidatePeerIds]
         .some((peerId) => !nextCandidatePeerIds.has(peerId));
-      if (removedPeer) {
-        // A proof roster is a set, not an accumulation of surviving credits.
-        // Any removal/replacement invalidates the whole cycle so shrink can
-        // never manufacture exhaustion or preserve an active suppression.
+      const joinedPeer = candidatePeerIds.some((peerId) => !previousCandidatePeerIds.has(peerId));
+      if (removedPeer) forgetDepartedPeers(record, nextCandidatePeerIds);
+      if (removedPeer && this.newAssets.isNew(target.kaId)) {
+        // The others may have a new asset by now, so all of them are asked again.
         record.phase = 'collecting';
         record.backoffKind = undefined;
         record.nextRetryAt = 0;
         record.attemptedPeerIds.clear();
-        record.cleanAbsentPeerIds.clear();
         record.lastAttemptedPeerId = undefined;
         record.collectionDeadlineAt = now
           + this.options.maxBackoffMs;
-      } else if (!rosterProofUpgraded) {
-        // Pure growth preserves valid credits for retained identities, but the
+      } else if (joinedPeer && !rosterProofUpgraded) {
+        // Growth preserves valid credits for retained identities, but the
         // newly observed peer is uncredited and immediately breaks backoff.
         // Do not let a publication-window incomplete response compound into
         // multi-minute suppression merely because startup discovers the same

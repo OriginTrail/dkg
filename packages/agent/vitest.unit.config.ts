@@ -651,6 +651,7 @@ export default defineConfig({
       "test/exact-chain-reconcile-namespace.test.ts",
       "test/vm-recovery-missing-assets.test.ts",
       "test/vm-recovery-new-assets.test.ts",
+      "test/vm-recovery-asked-peers.test.ts",
       "test/vm-reconcile-new-asset-passes.test.ts",
       "test/vm-recovery-missing-asset-answer.test.ts",
       "test/confirmed-vm-settlement-writers.test.ts",
