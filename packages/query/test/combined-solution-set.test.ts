@@ -127,6 +127,8 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await names(`${ordered} LIMIT 2 OFFSET 1`)).toEqual(['b', 'c']);
     expect(await names(`${ordered} OFFSET 4`)).toEqual(['e', 'f']);
     expect(await rows(`SELECT ?s ?name WHERE { ?s <${NAME}> ?name } LIMIT 5`, { contextGraphId: BUSY })).toHaveLength(5);
+    expect(await rows(`SELECT ?s ?name WHERE { { SELECT ?s ?name WHERE { ?s <${NAME}> ?name } LIMIT 5 } }`,
+      { contextGraphId: BUSY })).toHaveLength(5);
     expect(await rows(`SELECT ?s ?name WHERE { ?s <${NAME}> ?name } LIMIT 5`,
       { contextGraphId: BUSY, graphSuffix: '_shared_memory', includeSharedMemory: false }))
       .toEqual([{ s: 'urn:busy:shared', name: 'shared' }]);
@@ -142,6 +144,15 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
       expect((await rows(ordered, scope)).map(row => row.name)).toEqual(unique);
       expect(await rows(`${ordered} LIMIT 1 OFFSET 1`, scope)).toEqual([{ name: 'shared' }]);
     }
+  });
+
+  it('pages a fixed pattern once, then restores both graphs for a sibling join', async () => {
+    const fixed = (slice: string) => names(`SELECT ?name WHERE {
+      { SELECT * WHERE { <urn:item:e> <${NAME}> "e" } ${slice} }
+      ?s <${NAME}> ?name
+    } ORDER BY ?name`);
+    expect(await fixed('OFFSET 1')).toEqual([]);
+    expect(await fixed('LIMIT 1')).toEqual(['c', 'e', 'f']);
   });
 
   it('deduplicates inside the nested page before an overlap can displace the next subject', async () => {

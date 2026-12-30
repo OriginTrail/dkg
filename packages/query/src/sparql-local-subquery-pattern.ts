@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import { hasAggregation } from './sparql-solution-set-modifiers.js';
 import { createBlankNodeRenamer, type VariableAllocator } from './sparql-rewrite-names.js';
-import { MAX_CALLER_GRAPH_BRANCHES } from './sparql-caller-graph-read.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
 import { isSparqlKeyword, readSparqlAssignment, solutionProjectionPlan, resolveSelectProjection, type SolutionSelect, type ResolvedSelect, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
+
+// One budget for the entire expansion, including copies inside replays.
+const MAX_SUBQUERY_BRANCHES = 128;
 
 interface SourceSpan { start: number; end: number }
 interface Operand extends SourceSpan {
@@ -112,13 +114,13 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
       head: source.slice(from, first.start), projection: star ? names.join(' ') + ' ' : '',
       rest: star ? first.end : first.start, to, children: select.children.map(planOperand),
     };
-    if (!entry.sliced || !names.length) return { ...base, kind: 'direct' };
+    if (!entry.sliced) return { ...base, kind: 'direct' };
     return { ...base, kind: 'page', names, deferred, matchEnd: tokens[where.closingTokenIndex]!.end,
       trailing: values === undefined ? '' : source.slice(tokens[values]!.start, to) };
   }
 
   const replaySource = createBlankNodeRenamer(scope);
-  let remaining = MAX_CALLER_GRAPH_BRANCHES;
+  let remaining = MAX_SUBQUERY_BRANCHES;
   function reserve(count: number, kind: string) {
     remaining -= count;
     if (remaining < 0) throw new ScopedQueryViolationError(`nested ${kind} exceed the graph rewrite branch limit`);
@@ -168,6 +170,14 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     // The distinct page owns its slice. Restore the graph of each selected
     // binding by matching the same terms AND the same boundness. Otherwise
     // an unbound winner would also match a losing bound row.
+    if (!names.length) {
+      // A fixed pattern projects one empty mapping across all layers.
+      // Page a constant before restoring *all* qualifying graph IDs for
+      // sibling joins. The constant is private to this subquery.
+      const sentinel = allocate('__dkgUnit');
+      const matches = render(rest, matchEnd, children, 'match');
+      return `{ ${head}(1 AS ${sentinel}) ${body} } { ${head}${graph} ${matches} ${trailing} }`;
+    }
     const flags = names.map(name => `(BOUND(${name}) AS ${allocate('__dkgBound')})`).join(' ');
     const outputs = names.join(' ');
     const winner = `SELECT ${outputs} ${deferred?.expression ?? ''} ${flags} WHERE { { ${head}${projection}${body} } }`;
