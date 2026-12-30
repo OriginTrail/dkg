@@ -14,11 +14,11 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import {
-  MockChainAdapter, SERVICE_CLASS_INFERENCE, SERVICE_CLASS_QUERY, marketplaceChainOf, receiptItemOf, subscriptionIdOf,
+  MockChainAdapter, SERVICE_CLASS_INFERENCE, SERVICE_CLASS_QUERY, hashServiceRequest, marketplaceChainOf, receiptItemOf, subscriptionIdOf,
   type MarketplaceChainAdapter, type QueryInferenceReceipt,
 } from '@origintrail-official/dkg-chain';
 import {
-  AccessKeys, BUYER_LEDGER_FILE, Buyer, BuyerStore, Gateway, Router, SERVE_ERRORS, Seller, UpstreamError,
+  AccessKeys, BUYER_LEDGER_FILE, Buyer, BuyerStore, Gateway, MAX_UNSETTLED_PER_SELLER, Router, SERVE_ERRORS, Seller, UpstreamError,
   decodeMessage, encodeMessage, requestFromWire, serviceIdOf, signServiceOffer,
   type AccessKey, type CallView, type Completion, type GatewayAnswer, type GatewayDeps, type OpenReceipt, type ServeErrorCode, type ServeResponse, type ServiceOffer,
   type ServiceRequestWire,
@@ -393,6 +393,37 @@ describe('a nonce ends', () => {
   });
 });
 
+describe('calls too long for their model', () => {
+  it('never shut their seller out, however many and through a restart, hold one amount, and leave the count of the others', async () => {
+    await setUp();
+    const tooLong = async () => {
+      backend.next = async () => { throw new UpstreamError('too long', 400, true); };
+      expect(await call(500)).toMatchObject({ status: 413, body: { error: { code: 'request_too_large' }, sellerCode: 'BadRequest' } });
+      backend.next = served;
+    };
+    for (let i = 0; i < MAX_UNSETTLED_PER_SELLER - 1; i++) await tooLong();
+    // Its other refusals count, between them and after them.
+    await refused(100);
+    gateway = await gatewayOver();
+    for (let i = 0; i < MAX_UNSETTLED_PER_SELLER; i++) await tooLong();
+    gateway = await gatewayOver();
+    expect([held(), reserved()]).toEqual([mostOf(500), mostOf(500)]);
+    const problems = (await gateway.activity()).calls.map((c) => [c.outcome, c.problem]);
+    expect(problems.filter(([, p]) => p === 'TooLong')).toHaveLength(2 * MAX_UNSETTLED_PER_SELLER - 1);
+    expect(problems.every(([outcome]) => outcome === 'seller_refused')).toBe(true);
+    // A shorter call is served under the same nonce, and frees it all once it landed.
+    expect((await call(20)).status).toBe(200);
+    expect([...new Set(nonces())]).toEqual(['0']);
+    await land();
+    expect([held(), reserved(), await spentOf()]).toEqual([0n, 0n, COST]);
+    // One refusal of another kind so far: at the eighth the seller is out, also on a node that restarted.
+    for (let i = 1; i < MAX_UNSETTLED_PER_SELLER; i++) await refused(100);
+    expect(codeOf(await call(20))).toBe('no_seller');
+    gateway = await gatewayOver();
+    expect(codeOf(await call(20))).toBe('no_seller');
+  });
+});
+
 describe('a refused call stays apart from', () => {
   it('the calls of another key', async () => {
     await setUp();
@@ -448,6 +479,45 @@ describe('a refused call stays apart from', () => {
     expect((await call(20)).status).toBe(200);
     expect(nonces()).toEqual(['0', '1', '2', '2']);
     expect(held()).toBe(mostOf(500) + COST + mostOf(100));
+  });
+
+  it('the calls of another settlement, also when the first one comes back: every nonce has calls of one settlement alone', async () => {
+    await setUp();
+    const chainId = await mock.getEvmChainId();
+    const domains: Array<Awaited<ReturnType<typeof chain.getMarketplaceContracts>>['requestDomain']> = [];
+    for (const [round, id] of [chainId, chainId + 1n, chainId, chainId + 1n].entries()) {
+      vi.spyOn(mock, 'getEvmChainId').mockResolvedValue(id);
+      await seller.tick();
+      await signOffers();
+      if (round < 2) domains.push((await chain.getMarketplaceContracts()).requestDomain);
+      await refused(100 + round);
+      gateway = await gatewayOver();
+      await refused(200 + round);
+    }
+    expect(nonces()).toEqual(['0', '0', '1', '1', '0', '0', '1', '1']);
+    const settlements = new Map<string, Set<number>>();
+    for (const r of gateway.keys.ledger.callsOf(epoch)) {
+      const at = domains.findIndex((d) => hashServiceRequest(d, requestFromWire(r.request)) === r.callId);
+      settlements.set(r.request.nonce, (settlements.get(r.request.nonce) ?? new Set()).add(at));
+    }
+    expect([...settlements].map(([nonce, at]) => [nonce, ...at])).toEqual([['0', 0], ['1', 1]]);
+    expect(held()).toBe(mostOf(202) + mostOf(203));
+  });
+
+  it('nothing its nonce is read for more than once: one call of a nonce tells its settlement, however many it has', async () => {
+    await setUp();
+    await refused(100);
+    const [first] = gateway.keys.ledger.callsOf(epoch) as [OpenReceipt];
+    let hashed = 0;
+    const many = Array.from({ length: 2_000 }, (_, n) => ({
+      ...first, callId: n === 0 ? first.callId : `c${n}`,
+      // Only a request that is hashed is read for its expiry.
+      request: Object.defineProperty({ ...first.request }, 'expiry', { get: () => { hashed++; return first.request.expiry; }, enumerable: false }),
+    }));
+    const next = { ...first, serviceClass: SERVICE_CLASS_INFERENCE, domain: (await chain.getMarketplaceContracts()).requestDomain };
+    expect(nonceToTake(many, next)).toMatchObject({ nonce: 0n, most: mostOf(100) });
+    expect(hashed).toBeGreaterThan(0);
+    expect(hashed).toBeLessThan(5);
   });
 });
 

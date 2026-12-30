@@ -12,6 +12,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AccessKeys, BUYER_LEDGER_FILE, BuyerLedger, Journal, type HeldReceipt, type KeptReceipt, type OpenReceipt, type KeyRecord } from '../src/index.js';
+import { CallBook, budgetOf } from '../src/gateway-book.js';
+import { nonceCost } from '../src/nonce-costs.js';
 
 const FIXTURE = join(__dirname, 'fixtures', 'legacy-buyer-journals');
 const SUB = (n: number) => `0x${n.toString(16).padStart(64, '0')}`;
@@ -379,6 +381,53 @@ describe('a call whose cost is not known', () => {
     expect([ledger.reservedOf(KEY.keyId), ledger.reservedOf('dkgmk_none')]).toEqual([0n, 0n]);
     ledger.landed(kept);
     expect(ledger.reservedOf(KEY.keyId)).toBe(0n);
+  });
+});
+
+describe('many refused calls under one nonce', () => {
+  /** The `n`th call on nonce 0, at most `most`. */
+  const under = (n: number, most: number, value?: bigint) => {
+    const r = value === undefined ? callOf(1, SUB(1), 0) : keptOf(1, SUB(1), 0, value);
+    return { ...r, callId: SUB(1_000 + n), request: { ...r.request, maxValueWei: String(most) } } as HeldReceipt;
+  };
+
+  it('are not read again with each: what a start reads grows with them, not with their square', () => {
+    const book = new CallBook();
+    let reads = 0;
+    const calls = Array.from({ length: 2_000 }, (_, n) => {
+      const r = under(n, 100);
+      return { ...r, request: Object.defineProperty({ ...r.request }, 'maxValueWei', { get: () => { reads++; return '100'; } }) } as HeldReceipt;
+    });
+    for (const r of calls) book.record(r);
+    expect(book.heldValue(budgetOf(calls[0]!))).toBe(100n);
+    for (const r of calls) book.landed(r);
+    for (const r of calls) book.release(r);
+    expect([book.heldValue(budgetOf(calls[0]!)), book.unlandedOf(1)]).toEqual([0n, []]);
+    expect(reads).toBeLessThan(10 * calls.length);
+  });
+
+  it('count as if all were read each time, whatever comes in whichever order', () => {
+    const steps: HeldReceipt[][] = [
+      [under(1, 50), under(2, 80), under(3, 80), under(4, 20)],
+      // The same call again, as what came back takes the place of its first record.
+      [under(1, 50), under(1, 50), under(2, 90), under(2, 90), under(3, 10), under(3, 10, 7n)],
+      // Served, with the largest cap: its receipt counts, and the largest of the others.
+      [under(1, 50), under(2, 90), under(2, 90, 7n), under(3, 60), under(3, 60)],
+      [under(1, 50, 5n), under(2, 40), under(3, 70)],
+    ];
+    for (const rows of steps) {
+      const book = new CallBook();
+      const kept = new Map<string, HeldReceipt>();
+      let key = 0n;
+      for (const r of rows) {
+        key += book.record(r);
+        kept.set(r.callId, r);
+        const cost = nonceCost([...kept.values()]);
+        expect(book.budgetExposure(budgetOf(r))).toEqual({ held: cost.most, reserved: cost.most - (cost.charged ?? 0n) });
+        expect(key).toBe(cost.most - (cost.charged ?? 0n));
+        expect(book.keyHeldBefore(2)).toEqual(key > 0n ? [cost.call] : []);
+      }
+    }
   });
 });
 

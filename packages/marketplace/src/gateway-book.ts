@@ -16,15 +16,16 @@
  *   - Its key reserves the same, less what a served call was charged, until
  *     the gateway knows whether it landed. The book never touches a key: what
  *     changes a reservation returns by how much, and the ledger settles it.
- *   - It counts the calls each seller refused or never answered in an epoch.
+ *   - It counts the calls each seller refused or never answered in an epoch,
+ *     but for those too long for their model.
  */
-import { costOf, isKept, nonceCost, nonceOf } from './nonce-costs.js';
+import { TOO_LONG, costOf, exposureOf, isKept, nonceCost, nonceOf, type NonceCost } from './nonce-costs.js';
 import type { ReceiptWire, ServiceRequestWire } from './wire.js';
 
 /**
  * A call the buyer keeps, from before it is sent: `held`, its receipt checked, until it lands; `refused`, its
  * receipt failing the check `problem` names; or `open`, with no receipt, as its seller refused it (`problem` is the
- * seller's code), never answered (`unanswered`), or the node stopped while it waited (`sent`).
+ * seller's code, or `TOO_LONG`), never answered (`unanswered`), or the node stopped while it waited (`sent`).
  */
 export interface HeldReceipt {
   /** Digest at acceptance, absent on receipts recorded before domain rotation support. */
@@ -73,9 +74,14 @@ const EMPTY_EXPOSURE: BudgetExposure = Object.freeze({ held: 0n, reserved: 0n })
 /** The key of a call's budget: its subscription id and index. */
 export const budgetOf = (r: HeldReceipt): string => `${r.subscriptionId}:${r.budgetIndex}`;
 
-/** A nonce the gateway sent calls under: its calls, whether the chain showed it used, and whether its key still reserves for it. */
+/**
+ * A nonce the gateway sent calls under: its calls, what they may cost together, whether the chain showed it used, and
+ * whether its key still reserves for it. Thousands of refused calls may share one, so the cost is kept, not read from
+ * all of them again with each.
+ */
 interface Nonce {
   readonly calls: Map<string, HeldReceipt>;
+  cost: NonceCost | undefined;
   landed: boolean;
   holdsKey: boolean;
 }
@@ -87,8 +93,8 @@ interface NonceCounts extends BudgetExposure {
 }
 
 function countsOf(n: Nonce): NonceCounts {
-  if (n.calls.size === 0) return { held: 0n, reserved: 0n, landed: 0n, key: 0n };
-  const cost = nonceCost([...n.calls.values()]);
+  const { cost } = n;
+  if (!cost) return { held: 0n, reserved: 0n, landed: 0n, key: 0n };
   const charged = cost.charged ?? 0n;
   return {
     held: n.landed ? 0n : cost.most,
@@ -96,6 +102,13 @@ function countsOf(n: Nonce): NonceCounts {
     landed: n.landed ? charged : 0n,
     key: n.holdsKey ? costOf(cost, n.landed) - charged : 0n,
   };
+}
+
+/** What a nonce's calls may cost together now that `r` is among them: a `first` record only adds to what they did. */
+function costWith(n: Nonce, r: HeldReceipt, first: boolean): NonceCost {
+  if (!n.cost || !first || isKept(r)) return nonceCost([...n.calls.values()]);
+  const most = exposureOf(r);
+  return most > n.cost.most ? { ...n.cost, most, call: n.cost.charged === undefined ? r : n.cost.call } : n.cost;
 }
 
 export class CallBook {
@@ -140,7 +153,7 @@ export class CallBook {
 
   /** The nonces of epochs before `epoch` a key still reserves for, each by the call it counts as. */
   keyHeldBefore(epoch: number): HeldReceipt[] {
-    return [...this.keyHolds].map((n) => nonceCost([...n.calls.values()]).call).filter((r) => r.epoch < epoch);
+    return [...this.keyHolds].flatMap((n) => n.cost?.call ?? []).filter((r) => r.epoch < epoch);
   }
 
   /** What the key `keyId` still reserves for the nonces of epochs before `epoch`. */
@@ -161,10 +174,6 @@ export class CallBook {
     const { held, reserved } = this.budgetExposure(budget);
     this.held.set(budget, { held: held - before.held + after.held, reserved: reserved - before.reserved + after.reserved });
     this.landedValues.set(budget, this.landedValue(budget) - before.landed + after.landed);
-    for (const r of n.calls.values()) {
-      if (n.landed) this.unlanded.delete(r.callId);
-      else this.unlanded.set(r.callId, r);
-    }
     if (after.key > 0n) this.keyHolds.add(n);
     else this.keyHolds.delete(n);
     return after.key - before.key;
@@ -187,10 +196,12 @@ export class CallBook {
     const first = !calls.has(r.callId);
     calls.set(r.callId, r);
     const known = this.nonces.get(nonceOf(r));
-    const n: Nonce = known ?? { calls: new Map(), landed: false, holdsKey: false };
+    const n: Nonce = known ?? { calls: new Map(), cost: undefined, landed: false, holdsKey: false };
     if (!known) this.nonces.set(nonceOf(r), n);
+    if (!n.landed) this.unlanded.set(r.callId, r);
     return this.change(n, budgetOf(r), () => {
       n.calls.set(r.callId, r);
+      n.cost = costWith(n, r, first);
       if (first) n.holdsKey = true;
     });
   }
@@ -202,7 +213,9 @@ export class CallBook {
    */
   landed(r: HeldReceipt): [keyId: string, change: bigint] {
     const kept = this.kept(r);
-    return kept ? [kept.call.keyId, this.change(kept.nonce, budgetOf(kept.call), () => { kept.nonce.landed = true; })] : [r.keyId, 0n];
+    if (!kept || kept.nonce.landed) return [r.keyId, 0n];
+    for (const callId of kept.nonce.calls.keys()) this.unlanded.delete(callId);
+    return [kept.call.keyId, this.change(kept.nonce, budgetOf(kept.call), () => { kept.nonce.landed = true; })];
   }
 
   /** What a call's nonce still reserves of its key's budget, let go: whose reservation changes, and by how much, as `landed`. */
@@ -211,10 +224,10 @@ export class CallBook {
     return kept ? [kept.call.keyId, this.change(kept.nonce, budgetOf(kept.call), () => { kept.nonce.holdsKey = false; })] : [r.keyId, 0n];
   }
 
-  /** One more call its seller refused or never answered in its epoch: how many so far. */
+  /** One more call its seller refused or never answered in its epoch, unless it was too long for its model: how many so far. */
   unsettledBy(r: HeldReceipt): number {
     const key = `${r.epoch}:${r.seller}`;
-    const count = (this.unsettled.get(key) ?? 0) + 1;
+    const count = (this.unsettled.get(key) ?? 0) + (r.problem === TOO_LONG ? 0 : 1);
     this.unsettled.set(key, count);
     return count;
   }
@@ -225,7 +238,7 @@ export class CallBook {
       this.unlanded.delete(r.callId);
       const n = this.nonces.get(nonceOf(r));
       if (!n) continue;
-      this.change(n, budgetOf(r), () => n.calls.clear());
+      this.change(n, budgetOf(r), () => { n.cost = undefined; });
       this.nonces.delete(nonceOf(r));
     }
     this.byEpoch.delete(epoch);

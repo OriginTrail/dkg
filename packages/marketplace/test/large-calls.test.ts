@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter, marketplaceChainOf, subscriptionIdOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import {
-  AccessKeys, BUYER_LEDGER_FILE, Buyer, BuyerStore, Gateway, LARGE_CALLS, LargeRoom, PEER_LIMITS, Router, STRANGER_BYTES, Seller, UpstreamError,
+  AccessKeys, BUYER_LEDGER_FILE, Buyer, BuyerStore, Gateway, LARGE_CALLS, LargeRoom, MAX_UNSETTLED_PER_SELLER, PEER_LIMITS, Router, STRANGER_BYTES, Seller, UpstreamError,
   decodeMessage, encodeMessage, largeTermsOf, serviceIdOf, signServiceOffer,
   type AccessKey, type Completion, type CompletionCall, type GatewayAnswer, type GatewayDeps, type LargeAsk, type QuoteResponse, type ServeResponse,
   type ServiceOffer,
@@ -431,6 +431,54 @@ describe('a large call that goes wrong after it was signed', () => {
     expect(held()).toBe(2n * large);
     expect([...new Set(sent.map((s) => s.request.nonce))]).toEqual(['0', '1']);
     expect(sent.at(-1)!.request.nonce).toBe('1');
+  });
+
+  it('is answered 413 when it has more tokens than its model takes, in both protocols, and the next call takes its place', async () => {
+    await setUp();
+    const { next } = backend;
+    const id = subscriptionIdOf(NODE.address, (await chain.getEpochTimes()).epoch);
+    const refuseNext = () => { backend.next = async () => { backend.next = next; throw new UpstreamError('too long', 400, true); }; };
+    const tooLong = {
+      error: { code: 'request_too_large', type: 'marketplace',
+        message: `the call has more tokens than the model takes: this model's maximum context length is ${CONTEXT} tokens; send a shorter conversation or a lower max_tokens` },
+      context_length: CONTEXT, sellerCode: 'BadRequest', retry: false,
+    };
+    // Text for more tokens than the context, a token a byte: the second fits `serve`.
+    for (const content of [textOf(900_000), textOf(300_000)]) {
+      refuseNext();
+      expect(await call(chat(content))).toMatchObject({ kind: 'refusal', status: 413, body: tooLong });
+    }
+    expect(sent.map((s) => s.kind)).toEqual(['serve-large', 'serve']);
+    // Shorter, it is served under the same nonce, and nothing more is held.
+    const held = gateway.heldValue(id, 0);
+    expect((await call(chat('a shorter question'))).status).toBe(200);
+    expect(sent.map((s) => s.request.nonce)).toEqual(['0', '0', '0']);
+    expect(gateway.heldValue(id, 0)).toBe(held);
+    expect((await gateway.activity()).calls.flatMap((c) => c.problem ?? [])).toEqual(['TooLong', 'TooLong']);
+  });
+
+  it('is not taken for too long when it can only fit the context its seller states, and counts against that seller', async () => {
+    await setUp();
+    backend.next = async () => { throw new UpstreamError('too long', 400, true); };
+    for (let i = 0; i < MAX_UNSETTLED_PER_SELLER; i++) {
+      expect(await call(chat('a question'))).toMatchObject({ status: 502, body: { error: { code: 'seller_refused' }, sellerCode: 'BadRequest' } });
+    }
+    expect((await gateway.activity()).calls.every((c) => c.problem === 'BadRequest')).toBe(true);
+    expect(await call(chat('a question'))).toMatchObject({ status: 503, body: { error: { code: 'no_seller' } } });
+  });
+
+  it('is answered 413 without a context its seller does not state, and stays 502 for a seller that does not say why', async () => {
+    await setUp({ contextTokens: undefined });
+    const { next } = backend;
+    backend.next = async () => { throw new UpstreamError('too long', 400, true); };
+    const refused = await call(chat('a question'));
+    expect(refused).toMatchObject({ status: 413, body: { error: { code: 'request_too_large', message: expect.stringContaining("this model's maximum context length is exceeded; send a shorter conversation") } } });
+    expect(refused.body).not.toHaveProperty('context_length');
+    // As a seller before this one answers: the same code, without the field.
+    backend.next = async () => { throw new UpstreamError('too long', 400); };
+    expect(await call(chat('a question'))).toMatchObject({ status: 502, body: { error: { code: 'seller_refused' }, sellerCode: 'BadRequest', retry: false } });
+    backend.next = next;
+    expect((await call(chat('a question'))).status).toBe(200);
   });
 
   it('that finds only the mark of an answer sent before asks for the stored one', async () => {
