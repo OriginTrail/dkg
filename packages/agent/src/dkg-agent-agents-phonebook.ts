@@ -82,6 +82,17 @@ async function pullPrivateGraphFrom(agent: DKGAgent, peerIds: readonly string[],
   return complete;
 }
 
+function ownerPeerEligibility(
+  agent: DKGAgent, wallet: string, need: AgentsPhonebookWalletNeed | undefined,
+  peers: Pick<GraphOwnerRoutePorts, 'isConnected' | 'failedRecently'>,
+) {
+  const usedUp = (id: string) => need === 'owner' && listedOwnerPeersOf(agent).wasAskedInVain(wallet.toLowerCase(), id);
+  return {
+    live: (id: string) => !usedUp(id) && peers.isConnected(id),
+    eligible: (id: string) => id !== agent.peerId && !usedUp(id) && (peers.isConnected(id) || !peers.failedRecently(id)),
+  };
+}
+
 export class AgentsPhonebookMethods extends DKGAgentBase {
   /**
    * Whether this node may fetch the `agents` phonebook on demand right now:
@@ -217,9 +228,7 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
       signal?.throwIfAborted();
       if (local()) return [];
       const peerIds = found.filter(peerId => peerId !== this.peerId);
-      if (pass === 1 || peerIds.some(peerId =>
-        !(need === 'owner' && listedOwnerPeersOf(this).wasAskedInVain(ownerOf(contextGraphId), peerId))
-        && (peers.isConnected(peerId) || !peers.failedRecently(peerId)))) return peerIds;
+      if (pass === 1 || peerIds.some(ownerPeerEligibility(this, wallet, need, peers).eligible)) return peerIds;
       await this.ensureAgentsInOnDemandPhonebook([wallet], signal, need);
     }
     return [];
@@ -446,15 +455,9 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
       },
       whileFetching: (findsOwner, fetch) => listedOwnerPeersOf(this).whileFetching(() => this.discovery.findAgents(), findsOwner, fetch),
       phonebookHasWallet: async (wallet, signal, need) => {
-        const ports = this.graphOwnerRoutePortsV1();
-        const isUsedUp = (peerId: string) => need === 'owner' && listedOwnerPeersOf(this).wasAskedInVain(wallet.toLowerCase(), peerId);
-        const route = {
-          isConnected: (peerId: string) => !isUsedUp(peerId) && ports.isConnected(peerId),
-          failedRecently: (peerId: string) => isUsedUp(peerId) || ports.failedRecently(peerId),
-        };
-        const peerIds = await this.discovery.findCurrentAgentPeerIds(wallet, { limit: AGENT_CURRENT_PEERS_LIMIT, signal, isLive: route.isConnected });
-        // This node's own entry is no peer: another node of one of its wallets may still be unknown.
-        return peerIds.some((peerId) => peerId !== this.peerId && (route.isConnected(peerId) || !route.failedRecently(peerId)));
+        const { live, eligible } = ownerPeerEligibility(this, wallet, need, this.graphOwnerRoutePortsV1());
+        const peerIds = await this.discovery.findCurrentAgentPeerIds(wallet, { limit: AGENT_CURRENT_PEERS_LIMIT, signal, isLive: live });
+        return peerIds.some(eligible);
       },
       listedPeers: (wallet, signal) => listedNodesOfWallet(this, wallet, signal),
       // The same resolution a private share runs: a verified, unrevoked key.

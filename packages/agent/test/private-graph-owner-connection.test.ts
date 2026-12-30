@@ -17,7 +17,7 @@ import { curatorPeerCandidates } from '../src/curator-peer-candidates.js';
 import { ListedMemberJoinMethods } from '../src/dkg-agent-listed-member-join.js';
 import { DKGAgent } from '../src/index.js';
 import { signedPeerWalletsOf } from '../src/private-graph-member-proof.js';
-import { ListedOwnerPeers } from '../src/private-graph-owner-peer.js';
+import { ListedOwnerPeers, listedOwnerPeersOf, ownerOf } from '../src/private-graph-owner-peer.js';
 import { buildAgentProfile } from '../src/profile.js';
 import { AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS } from '../src/sync/on-demand-agents-phonebook.js';
 import { emptyDetailedSync } from './_helpers/sync-on-connect-test-fixture.js';
@@ -194,6 +194,20 @@ describe('connecting to the owner of a private graph', () => {
     expect(await internals.lookUpGraphOwnerPeers(GRAPH, peers)).toEqual([]);
     expect(current).toHaveBeenCalledOnce();
     expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it.each(['owner', 'peer'] as const)('checks a connected peer previously asked in vain for a %s lookup', async need => {
+    const { agent, internals } = await createMember();
+    const wallet = ownerOf(GRAPH);
+    listedOwnerPeersOf(agent).askedInVain(wallet, OWNER_PEER);
+    const peers = { isConnected: () => true, failedRecently: () => false };
+    vi.spyOn(internals, 'graphOwnerRoutePortsV1').mockReturnValue(peers);
+    vi.spyOn(internals.discovery, 'findCurrentAgentPeerIds').mockResolvedValue([OWNER_PEER, MEMBER_PEER]);
+    const refresh = vi.spyOn(internals, 'ensureAgentsInOnDemandPhonebook').mockResolvedValue(undefined);
+    expect(await internals.lookUpGraphOwnerPeers(GRAPH, peers, undefined, need)).toEqual([OWNER_PEER]);
+    expect(refresh).toHaveBeenCalledTimes(need === 'owner' ? 1 : 0);
+    const phonebook = internals.createOnDemandAgentsPhonebookDeps();
+    expect(await phonebook.phonebookHasWallet(wallet, undefined, need)).toBe(need === 'peer');
   });
 
   it('does one current lookup per pass, including after a phonebook refresh', async () => {
