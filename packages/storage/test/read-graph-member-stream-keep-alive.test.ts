@@ -246,9 +246,8 @@ describe('read-graph member stream keep-alive', () => {
       store, options: {}, readGraph, fence: { state: 'building', generation: 1 }, budget: 6, send, trace: new ReadGraphBuildTrace(),
     };
     const copy = new MemberStreamCopy(context, graph, streaming);
-    const rows = indices;
     expect(await copy.advance()).toBe(false);
-    expect(sent).toEqual([rows(0, 6)]);
+    expect(sent).toEqual([indices(0, 6)]);
     // While the copy waits for its next hold, the keep-alive reads on, and the read breaks off.
     await waits(2);
     expect(reads[0]!.seen).toMatchObject({ rows: breakAt, ended: true });
@@ -263,8 +262,8 @@ describe('read-graph member stream keep-alive', () => {
     expect(end).toBe(true);
     expect(reads).toHaveLength(2);
     expect(reads[1]!.seen).toMatchObject({ rows: 20, ended: true });
-    expect(sent).toEqual([rows(0, 6), rows(6, 12), rows(12, 18), rows(18, 20)]);
-    expect([...held].sort((a, b) => a - b)).toEqual(rows(0, 20));
+    expect(sent).toEqual([indices(0, 6), indices(6, 12), indices(12, 18), indices(18, 20)]);
+    expect([...held].sort((a, b) => a - b)).toEqual(indices(0, 20));
     expect(vi.getTimerCount()).toBe(0);
   });
 
