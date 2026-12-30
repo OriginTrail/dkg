@@ -153,6 +153,24 @@ describe('connecting to the owner of a private graph', () => {
     expect(await h.plan(CORE_PEER)).toEqual([]);
   });
 
+  it('honours cancellation during discovery and before a local owner lookup', async () => {
+    const { internals } = await createMember();
+    const controller = new AbortController();
+    const failure = new Error('owner lookup cancelled');
+    const current = vi.spyOn(internals.discovery, 'findCurrentAgentPeerIds').mockImplementationOnce(async () => {
+      controller.abort(failure);
+      return [];
+    });
+    const refresh = vi.spyOn(internals, 'ensureAgentsInOnDemandPhonebook').mockResolvedValue(undefined);
+    const peers = { isConnected: () => false, failedRecently: () => true };
+    const lookup = () => internals.lookUpGraphOwnerPeers(GRAPH, peers, controller.signal);
+    await expect(lookup()).rejects.toBe(failure);
+    internals.localAgents.set(OWNER_WALLET.address, { agentAddress: OWNER_WALLET.address });
+    await expect(lookup()).rejects.toBe(failure);
+    expect(current).toHaveBeenCalledOnce();
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
   it('does one current lookup per pass, including after a phonebook refresh', async () => {
     const { internals } = await createMember();
     const legacy = vi.spyOn(internals, 'resolveCuratorPeerIdsForCg');

@@ -205,11 +205,10 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
   ): Promise<readonly string[]> {
     const ownerDid = deriveCuratorDidFromCgId(contextGraphId);
     const wallet = ownerDid === null ? undefined : ownerDid.slice(AGENT_DID_PREFIX.length);
+    const local = () => wallet !== undefined && ownsWallet(this.localAgents.keys(), wallet);
     const lookUp = async () => {
       signal?.throwIfAborted();
-      if (wallet !== undefined && ownsWallet(this.localAgents.keys(), wallet)) {
-        return { fromPhonebook: false, peerIds: [] };
-      }
+      if (local()) return [];
       // Structural graph IDs already identify their owner. Do not page
       // the roster only to discard it before asking for current peers.
       const peerIds = wallet === undefined
@@ -218,14 +217,14 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
             limit: AGENT_CURRENT_PEERS_LIMIT, signal, isLive: peers.isConnected,
           });
       signal?.throwIfAborted();
-      return { fromPhonebook: wallet !== undefined, peerIds: peerIds.filter(peerId => peerId !== this.peerId) };
+      return local() ? [] : peerIds.filter(peerId => peerId !== this.peerId);
     };
-    const owner = await lookUp();
-    const noneLeft = owner.peerIds.every((peerId) => (need === 'owner' && listedOwnerPeersOf(this).wasAskedInVain(ownerOf(contextGraphId), peerId))
+    const peerIds = await lookUp();
+    const noneLeft = peerIds.every((peerId) => (need === 'owner' && listedOwnerPeersOf(this).wasAskedInVain(ownerOf(contextGraphId), peerId))
       || (!peers.isConnected(peerId) && peers.failedRecently(peerId)));
-    if (wallet === undefined || !owner.fromPhonebook || !noneLeft) return owner.peerIds;
+    if (wallet === undefined || local() || !noneLeft) return peerIds;
     await this.ensureAgentsInOnDemandPhonebook([wallet], signal, need);
-    return (await lookUp()).peerIds;
+    return lookUp();
   }
 
   /** The memory of graph owners' peers, the same one shares use. */
