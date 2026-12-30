@@ -1422,7 +1422,9 @@ async function runDaemonInnerWithStartupOwnership(
     log(`[dkg-build-info] WARNING: failed to emit startup telemetry: ${String(err)}`);
   }
 
-  const storageAckTiming = resolveStorageAckTiming(config.storageAck, 'storageAck', config.storageAckHandlerDeadlineMs);
+  const storageAckTiming = resolveStorageAckTiming(
+    config.storageAck, 'storageAck', config.storageAckHandlerDeadlineMs, process.env.DKG_STORAGE_ACK_HANDLER_DEADLINE_MS,
+  );
   // GH#2270 — fail the boot here, at the same boundary as StorageACK timing, on
   // a bad publisher retry knob — but ONLY when the publisher will actually run:
   // with `publisher.enabled` false no retry scheduler is constructed, and a

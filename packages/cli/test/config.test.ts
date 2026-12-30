@@ -351,14 +351,16 @@ describe('sharedHomeInitGate (dkg init shared ~/.dkg opt-in — issue #960 round
 
 describe('resolveStorageAckTiming', () => {
   it('validates the sender against the environment before accepting a fallback', () => {
-    vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '65000');
-    try {
-      expect(() => resolveStorageAckTiming({ sendTimeoutMs: 20_000 }, 'storageAck', 0)).toThrow(/sendTimeoutMs/);
-      vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '-1');
-      expect(() => resolveStorageAckTiming()).toThrow(/DKG_STORAGE_ACK_HANDLER_DEADLINE_MS/);
-    } finally {
-      vi.unstubAllEnvs();
-    }
+    expect(() => resolveStorageAckTiming({ sendTimeoutMs: 20_000 }, 'storageAck', 0, '65000')).toThrow(/sendTimeoutMs/);
+    expect(() => resolveStorageAckTiming(undefined, 'storageAck', 0, '-1')).toThrow(/DKG_STORAGE_ACK_HANDLER_DEADLINE_MS/);
+  });
+
+  it('rejects a timer overflow including the derived safety margin', () => {
+    const max = 2_147_483_647;
+    expect(() => resolveStorageAckTiming(undefined, 'storageAck', 0, String(max + 1))).toThrow(/handlerDeadlineMs/);
+    expect(() => resolveStorageAckTiming(undefined, 'storageAck', max - 4999)).toThrow(/sendTimeoutMs/);
+    expect(() => resolveStorageAckTiming({ sendTimeoutMs: max + 1, handlerDeadlineMs: 0 })).toThrow(/sendTimeoutMs/);
+    expect(resolveStorageAckTiming(undefined, 'storageAck', max - 5000).sendTimeoutMs).toBe(max);
   });
 
   it('returns the stock 15s handler deadline and 20s send timeout when unset', () => {

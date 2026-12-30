@@ -38,10 +38,16 @@ function requireNonNegativeSafeIntegerMs(value: unknown, label: string): number 
   return value as number;
 }
 
+// The daemon passes its normalized object straight to the agent. Recheck
+// the limits there, but never reapply a later environment to that object.
+const resolved = new WeakSet<StorageAckTimingInput>();
+const MAX_TIMER_MS = 2_147_483_647;
+
 export function resolveStorageAckTiming(
   storageAck?: StorageAckTimingInput | null,
   label = 'storageAck',
   fallbackHandlerDeadlineMs?: number,
+  environmentDeadline?: string,
 ): StorageAckTiming {
   if (storageAck != null && (typeof storageAck !== 'object' || Array.isArray(storageAck))) {
     throw new Error(
@@ -51,7 +57,7 @@ export function resolveStorageAckTiming(
   }
   // Normalize the handler before deriving or validating the sender budget.
   // In particular, an explicit zero disables the deadline.
-  const raw = typeof process === 'undefined' ? undefined : process.env.DKG_STORAGE_ACK_HANDLER_DEADLINE_MS?.trim();
+  const raw = storageAck && resolved.has(storageAck) ? undefined : environmentDeadline?.trim();
   const handlerOverride = raw ? requireNonNegativeSafeIntegerMs(
     Number(raw), 'DKG_STORAGE_ACK_HANDLER_DEADLINE_MS',
   ) : requireNonNegativeSafeIntegerMs(
@@ -71,6 +77,8 @@ export function resolveStorageAckTiming(
     STORAGE_ACK_SEND_TIMEOUT_DEFAULT_MS,
     handlerDeadlineMs + STORAGE_ACK_TIMING_SAFETY_MARGIN_MS,
   );
+  if (handlerDeadlineMs > MAX_TIMER_MS) throw new Error(`${label}.handlerDeadlineMs exceeds the timer limit of ${MAX_TIMER_MS}ms`);
+  if (sendTimeoutMs > MAX_TIMER_MS) throw new Error(`${label}.sendTimeoutMs exceeds the timer limit of ${MAX_TIMER_MS}ms`);
   if (
     handlerDeadlineMs > 0 &&
     sendTimeoutMs - handlerDeadlineMs < STORAGE_ACK_TIMING_SAFETY_MARGIN_MS
@@ -81,5 +89,7 @@ export function resolveStorageAckTiming(
       `(got handlerDeadlineMs=${handlerDeadlineMs}, sendTimeoutMs=${sendTimeoutMs})`,
     );
   }
-  return { handlerDeadlineMs, sendTimeoutMs, maxConcurrentCollections };
+  const timing = { handlerDeadlineMs, sendTimeoutMs, maxConcurrentCollections };
+  resolved.add(timing);
+  return timing;
 }

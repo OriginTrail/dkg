@@ -64,6 +64,7 @@ import type {
 } from '@origintrail-official/dkg-publisher';
 import {
   computeFlatKCRootV10,
+  resolveStorageAckTiming,
   skolemizeKnowledgeAssetParts,
 } from '@origintrail-official/dkg-publisher';
 import { DKGAgent } from '../src/index.js';
@@ -1090,6 +1091,18 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
     expect(boot.internals.config.storageAckTiming).toEqual({
       handlerDeadlineMs: 0, sendTimeoutMs: 20_000, maxConcurrentCollections: 3,
     });
+  });
+
+  it('retains a resolved daemon deadline even if the environment changes before creation', async () => {
+    const timing = resolveStorageAckTiming(undefined, 'storageAck', 55_000, '0');
+    vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '65000');
+    try {
+      const boot = await bootProviderAgent({ storageAckTiming: timing });
+      agent = boot.agent;
+      expect(boot.internals.config.storageAckTiming).toEqual(timing);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('does not let the environment hide a conflict between explicit handler aliases', async () => {

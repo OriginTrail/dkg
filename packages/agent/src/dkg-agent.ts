@@ -725,6 +725,7 @@ function normalizeStorageAckConfig(config: DKGAgentConfig): StorageAckNormalized
     hasStorageAckTiming ? config.storageAckTiming : { sendTimeoutMs: config.ackSendTimeoutMs },
     'DKGAgentConfig.storageAckTiming',
     config.ackHandlerDeadlineMs === undefined ? config.storageAckHandlerDeadlineMs : config.ackHandlerDeadlineMs,
+    process.env.DKG_STORAGE_ACK_HANDLER_DEADLINE_MS,
   );
 
   if (hasStorageAckTiming && config.ackSendTimeoutMs !== undefined) {
