@@ -4,6 +4,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Changed
+
+- Gnosis mainnet nodes use `mainnet-gnosis-marketplace` as their Marketplace
+  Context Graph, as Base mainnet nodes use `mainnet-base-marketplace`. A node
+  that turns the marketplace on needs no `contextGraphId` in its settings; a
+  node that names its own graph keeps it.
+
 ## [10.2.8] - 2026-12-30
 
 Fixes and improvements after 10.2.7. Nothing changes on chain, so a node

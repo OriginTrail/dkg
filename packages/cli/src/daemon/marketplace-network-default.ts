@@ -3,10 +3,10 @@
 /**
  * The network's Marketplace Context Graph (OT-RFC-27). A network config
  * (`network/<name>.json`) may name the graph that its nodes' marketplace uses,
- * as `marketplace.contextGraphId`: testnet and Base mainnet name one; the other
- * mainnets name none yet. It is the default for a node whose own `marketplace`
- * block sets no `contextGraphId`. A node that sets one keeps it, an empty one
- * included, which leaves the node without a graph.
+ * as `marketplace.contextGraphId`: testnet, Base mainnet and Gnosis mainnet name
+ * one; NeuroWeb mainnet names none yet. It is the default for a node whose own
+ * `marketplace` block sets no `contextGraphId`. A node that sets one keeps it,
+ * an empty one included, which leaves the node without a graph.
  */
 
 /** The graph `network` names for the marketplace, or `undefined` when it names none. */

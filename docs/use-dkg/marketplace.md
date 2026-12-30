@@ -27,7 +27,7 @@ It also answers while buying and selling are off.
 | `chain` | The network. Check that it is the one you mean: on mainnet, purchases cost real TRAC. |
 | `buying`, `selling` | What runs now. Both are `false` until you turn them on. |
 | `role` | `edge` or `core`. Only a Core Node can sell. |
-| `graph` | The Marketplace Context Graph, and whether it admits your node. `admitted: false` can also mean that the check took too long, so ask again. On Gnosis, `graph` is `null` until you set `marketplace.contextGraphId`. |
+| `graph` | The Marketplace Context Graph, and whether it admits your node. `admitted: false` can also mean that the check took too long, so ask again. On Gnosis, 10.2.8 and earlier show `graph` as `null` until you set `marketplace.contextGraphId` to `mainnet-gnosis-marketplace`. |
 | `restartNeeded`, `pendingSettings` | Shown when saved settings wait for a restart. |
 
 If the answer is `MarketplaceOff`, the node has no chain connection, or its network has no Marketplace contracts. Turning on buying doesn't change that.

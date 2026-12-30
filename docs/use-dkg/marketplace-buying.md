@@ -20,7 +20,7 @@ The marketplace is off by default. A node opts in with `marketplace.enabled: tru
 | --- | --- | --- |
 | Base Sepolia (testnet) | Deployed, since 10.1.0 | `testnet-marketplace` |
 | Base (mainnet) | Deployed | `mainnet-base-marketplace`, since 10.2.2 |
-| Gnosis (mainnet) | Deployed | None: set `marketplace.contextGraphId` yourself |
+| Gnosis (mainnet) | Deployed | `mainnet-gnosis-marketplace`, in releases after 10.2.8. On 10.2.8 and earlier, set `marketplace.contextGraphId` to it yourself |
 
 Contracts being deployed doesn't mean that a seller is offering the service you want. Check the current offers on the node UI's Marketplace pages before you save a plan.
 
