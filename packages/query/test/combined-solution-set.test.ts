@@ -266,6 +266,17 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await rows(text.replace('OFFSET 1', 'OFFSET 0'))).toEqual([]);
   });
 
+  it.each(['', 'ORDER BY ?kind'])('keeps a replayed child winner stable through a tied page (%s)', async order => {
+    const result = await rows(`SELECT ?s WHERE {
+      { SELECT ?s WHERE {
+        { SELECT ?s WHERE { ?s <${KIND}> ?kind FILTER(?kind = <urn:kind:x>) } ${order} LIMIT 1 }
+      } LIMIT 1 }
+      ?s <${NAME}> ?name
+    }`);
+    expect(result).toHaveLength(1);
+    expect(['urn:item:a', 'urn:item:b', 'urn:item:e']).toContain(result[0]?.s);
+  });
+
   it('does not restore a child result excluded before the parent offset', async () => {
     const nested = (slice: string) => rows(`SELECT ?s WHERE {
       { SELECT ?s WHERE { { SELECT ?s WHERE { ?s <${NAME}> ?n } ORDER BY ?s ${slice} } }

@@ -1,5 +1,5 @@
 import { readBindAssignment, readFilterExpressionEnd } from './sparql-expression-readers.js';
-import { readSolutionModifiers, type SparqlSolutionModifiers, type SolutionSelect } from './sparql-solution-modifiers.js';
+import { readSolutionAnalysis, type SparqlSolutionModifiers, type SolutionSelect } from './sparql-solution-modifiers.js';
 import {
   isSparqlKeyword,
   isSparqlWordPayload,
@@ -57,6 +57,7 @@ export interface PreparedSparqlQuery {
   readonly prefixes: ReadonlyMap<string, string>;
   readonly hasDatasetClause: boolean;
   readonly hasServiceClause: boolean;
+  readonly solutionPlan: ReturnType<typeof readSolutionAnalysis>['solutionPlan'];
   readonly solutionModifiers: SparqlSolutionModifiers;
   readonly hasGraphClause: boolean;
   readonly graphTargets: readonly SparqlGraphTarget[];
@@ -303,7 +304,7 @@ export function prepareSparqlQuery(prepared: ValidPreparedSparql): PreparedSparq
     prefixes,
     hasDatasetClause,
     hasServiceClause,
-    solutionModifiers: readSolutionModifiers(prepared, structure),
+    ...readSolutionAnalysis(prepared, structure, where),
     hasGraphClause: graphTargets.length > 0,
     graphTargets,
     graphVariables,

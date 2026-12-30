@@ -25,12 +25,16 @@ export interface SolutionSelect {
   readonly wildcard: boolean;
   readonly children: SolutionSelect[];
   sliced: boolean;
+  sliceOffset?: number;
+  ordered?: boolean;
   values?: number;
 }
 
 /** One lexical pass assigns each modifier to its own SELECT. Token
  * coordinates stay in the original source, including for nested pages. */
-export function solutionProjectionPlan({ prepared, structure, where }: PreparedSparqlQuery) {
+export function readSolutionAnalysis(prepared: ValidPreparedSparql, structure: SparqlStructure, where: PreparedSparqlQuery['where']) {
+  let hasLimit = false, hasOffset = false, hasOrderBy = false;
+  let insertionOffset = prepared.source.length;
   const roots: SolutionSelect[] = [];
   const selects: SolutionSelect[] = [];
   const parents: SolutionSelect[] = [];
@@ -54,32 +58,36 @@ export function solutionProjectionPlan({ prepared, structure, where }: PreparedS
     const owner = parents.at(-1);
     const ownClause = owner && structure.braces.depthBefore[owner.index] === depth;
     if (ownClause && isSparqlKeyword(prepared.tokens, index, 'VALUES')) owner.values = index;
+    if (depth === 0 && isSparqlKeyword(prepared.tokens, index, 'VALUES')) {
+      insertionOffset = Math.min(insertionOffset, token.start);
+    }
     const modifier = solutionModifierAt(prepared, index);
     if (!modifier) continue;
+    if (depth === 0) {
+      if (modifier === 'LIMIT') hasLimit = true;
+      if (modifier === 'OFFSET') hasOffset = true;
+      if (modifier === 'ORDER BY') hasOrderBy = true;
+    }
     modified = true;
-    if (ownClause && modifier !== 'ORDER BY') owner.sliced = true;
+    if (ownClause) {
+      if (modifier === 'ORDER BY') owner.ordered = true;
+      else {
+        owner.sliced = true;
+        owner.sliceOffset ??= token.start;
+      }
+    }
   }
   const outer = roots.find(entry => entry.index === prepared.prologue.endTokenIndex);
   const nested = where ? (outer?.children ?? roots).filter(child =>
     child.index > where.openingTokenIndex && child.end <= where.closingTokenIndex) : [];
-  return { modified, roots, selects, outer, nested };
+  return {
+    solutionPlan: { modified, roots, selects, outer, nested },
+    solutionModifiers: { hasLimit, hasOffset, hasOrderBy, insertionOffset },
+  };
 }
 
-/** Syntax facts only; request ceilings and complete/page policy belong to callers. */
-export function readSolutionModifiers(prepared: ValidPreparedSparql, structure: SparqlStructure): SparqlSolutionModifiers {
-  let hasLimit = false, hasOffset = false, hasOrderBy = false;
-  let insertionOffset = prepared.source.length;
-  for (const [index, token] of prepared.tokens.entries()) {
-    if (structure.braces.depthBefore[index] !== 0) continue;
-    if (token.kind === 'word' && token.upper === 'VALUES' && !isSparqlWordPayload(prepared.tokens, index)) {
-      insertionOffset = Math.min(insertionOffset, token.start);
-    }
-    const modifier = solutionModifierAt(prepared, index);
-    if (modifier === 'LIMIT') hasLimit = true;
-    if (modifier === 'OFFSET') hasOffset = true;
-    if (modifier === 'ORDER BY') hasOrderBy = true;
-  }
-  return { hasLimit, hasOffset, hasOrderBy, insertionOffset };
+export function solutionProjectionPlan(scope: PreparedSparqlQuery) {
+  return scope.solutionPlan;
 }
 
 /** Add only outer SELECT modifiers, leaving nested queries and raw source intact. */

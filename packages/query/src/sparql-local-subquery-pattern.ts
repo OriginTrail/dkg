@@ -17,7 +17,7 @@ type SelectPlan = { kind: 'literal'; source: string } | {
   head: string; projection: string; rest: number; to: number; children: Operand[];
 } & (
   | { kind: 'direct' }
-  | { kind: 'page'; names: string[]; matchEnd: number; trailing: string; deferred?: DeferredProjection }
+  | { kind: 'page'; names: string[]; matchEnd: number; order?: { at: number; text: string }; trailing: string; deferred?: DeferredProjection }
 );
 
 type Copy = 'original' | 'match';
@@ -53,6 +53,36 @@ function deferredOutput(scope: PreparedSparqlQuery, select: ResolvedSelect, call
   return { variable: variable.source, expression: scope.source.slice(tokens[open]!.start, tokens[close]!.end), omit };
 }
 
+function replayProjection(scope: PreparedSparqlQuery, select: ResolvedSelect) {
+  const { entry, where, outputs } = select;
+  const { tokens } = scope.prepared;
+  // Scan the full body including descendant ORDER BY clauses. Only
+  // this SELECT's own ordering is omitted when the body is replayed.
+  const calls: number[] = [];
+  for (let i = entry.start; i < (where?.closingTokenIndex ?? entry.end); i++) {
+    const t = tokens[i]!;
+    if (t.kind === 'word' && ['RAND', 'UUID', 'STRUUID', 'BNODE'].includes(t.upper)
+      && scope.structure.parentheses.matchingTokenIndexes[i + 1]! > i) calls.push(i);
+  }
+  const deferred = entry.sliced && calls.length === 1 ? deferredOutput(scope, select, calls[0]!) : undefined;
+  const names = outputs.map(output => output.source).filter(name => name !== deferred?.variable);
+  // Never evaluate a volatile expression twice.
+  // ORDER BY runs only in the winner. Anything volatile in the body
+  // must be evaluated once, never included in a graph-keyed DISTINCT.
+  if (entry.sliced && calls.length && !deferred) {
+    throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
+  }
+  return { names, deferred };
+}
+
+/** When the parent is replayed its child pages are evaluated again.
+ * Keep the caller's ordering first, then break ties on the projected terms,
+ * independently of scan order and the hidden source graph. */
+function replayOrder(entry: SolutionSelect, names: string[]): string {
+  const keys = names.map(name => `ASC(${name}) ASC(STR(${name})) ASC(LANG(${name})) ASC(STR(DATATYPE(${name})))`);
+  return ` ${entry.ordered ? '' : 'ORDER BY '}${keys.join(' ')} `;
+}
+
 /** Keep the active graph in sibling joins, hidden from the final projection. */
 export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, allocate: VariableAllocator): string | undefined {
   if (!scope.where || hasAggregation(scope)) return;
@@ -75,7 +105,7 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     if (span.open === openingTokenIndex && span.close === closingTokenIndex) return;
   }
 
-  function planOperand(select: ResolvedSelect): Operand {
+  function planOperand(select: ResolvedSelect, replayed = false): Operand {
     const { entry, outputs } = select;
     const { open, close } = operand(entry);
     if (isSparqlKeyword(tokens, open - 1, 'MINUS')) {
@@ -83,39 +113,26 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
       // never remove a solution, so there is no right side to render.
       const minus = outputs.map(output => output.source);
       return { start: tokens[open - 1]!.start, end: tokens[close]!.end,
-        minus, plan: minus.length ? planSelect(select) : { kind: 'literal', source: '' } };
+        minus, plan: minus.length ? planSelect(select, replayed) : { kind: 'literal', source: '' } };
     }
-    return { start: tokens[entry.index]!.start, end: tokens[entry.end]!.start, plan: planSelect(select) };
+    return { start: tokens[entry.index]!.start, end: tokens[entry.end]!.start, plan: planSelect(select, replayed) };
   }
 
-  function planSelect(select: ResolvedSelect): SelectPlan {
-    const { entry, outputs, where } = select;
+  function planSelect(select: ResolvedSelect, replayed: boolean): SelectPlan {
+    const { entry, where } = select;
     const { index, end, start, wildcard: star, values } = entry;
     const from = tokens[index]!.start, to = tokens[end]!.start;
     if (!where) return { kind: 'literal', source: source.slice(from, to) };
-    // Scan the full body including descendant ORDER BY clauses. Only
-    // this SELECT's own ordering is omitted when the body is replayed.
-    const calls: number[] = [];
-    for (let i = entry.start; i < (where?.closingTokenIndex ?? entry.end); i++) {
-      const t = tokens[i]!;
-      if (t.kind === 'word' && ['RAND', 'UUID', 'STRUUID', 'BNODE'].includes(t.upper)
-        && scope.structure.parentheses.matchingTokenIndexes[i + 1]! > i) calls.push(i);
-    }
-    const deferred = entry.sliced && calls.length === 1 ? deferredOutput(scope, select, calls[0]!) : undefined;
-    const names = outputs.map(output => output.source).filter(name => name !== deferred?.variable);
-    // Never evaluate a volatile expression twice.
-    // ORDER BY runs only in the winner. Anything volatile in the body
-    // must be evaluated once, never included in a graph-keyed DISTINCT.
-    if (entry.sliced && calls.length && !deferred) {
-      throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
-    }
+    const { names, deferred } = replayProjection(scope, select);
     const first = tokens[start]!;
     const base = {
       head: source.slice(from, first.start), projection: star ? names.join(' ') + ' ' : '',
-      rest: star ? first.end : first.start, to, children: select.children.map(planOperand),
+      rest: star ? first.end : first.start, to, children: select.children.map(child => planOperand(child, replayed || entry.sliced)),
     };
     if (!entry.sliced) return { ...base, kind: 'direct' };
     return { ...base, kind: 'page', names, deferred, matchEnd: tokens[where.closingTokenIndex]!.end,
+      order: replayed && names.length && entry.sliceOffset !== undefined
+        ? { at: entry.sliceOffset, text: replayOrder(entry, names) } : undefined,
       trailing: values === undefined ? '' : source.slice(tokens[values]!.start, to) };
   }
 
@@ -166,7 +183,10 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     }
     reserve(1, 'solution pages');
     const { names, deferred, matchEnd, trailing } = plan;
-    const body = render(rest, to, children, copy, deferred);
+    const body = plan.order
+      ? render(rest, plan.order.at, children, copy, deferred) + plan.order.text
+        + render(plan.order.at, to, [], copy)
+      : render(rest, to, children, copy, deferred);
     // The distinct page owns its slice. Restore the graph of each selected
     // binding by matching the same terms AND the same boundness. Otherwise
     // an unbound winner would also match a losing bound row.
