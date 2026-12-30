@@ -1300,7 +1300,11 @@ export class EVMChainAdapterBase {
     this.chainEventLogBindingSource = config.chainEventLogBindingSource;
     this.rpcUrls = resolveRpcUrls(config.rpcUrl, config.rpcUrls);
     this.receiptTimeoutMs = resolveReceiptTimeoutMs(config.receiptTimeoutMs);
+    // The node and the async queue may construct separate adapters and
+    // use different endpoints for the same EVM account.
+    const chainId = config.chainId ?? 'evm:31337';
     this.signerTxSerializer = new SignerTxSerializer({
+      chainScope: configuredStaticChainId({ chainId })?.toString() ?? chainId,
       observeAfterMs: TX_SERIALIZER_OBSERVE_AFTER_MS,
       observeIntervalMs: TX_SERIALIZER_OBSERVE_INTERVAL_MS,
       stallAfterMs: resolveTxSerializerStallAfterMs(this.receiptTimeoutMs),
@@ -1549,7 +1553,7 @@ export class EVMChainAdapterBase {
       throw new Error(`Invalid tokenAddress: ${config.tokenAddress}`);
     }
     this.tokenAddress = config.tokenAddress ? ethers.getAddress(config.tokenAddress) : undefined;
-    this.chainId = config.chainId ?? 'evm:31337';
+    this.chainId = chainId;
     this.feeFloor = chainFeeFloor(numericChainIdOf(this.chainId));
     this.buyerGrantScan = createBuyerGrantScan(this.chainId, config.buyerGrantsFile);
     this.contextGraphRegistryScanCursor = new ContextGraphRegistryScanCursor({

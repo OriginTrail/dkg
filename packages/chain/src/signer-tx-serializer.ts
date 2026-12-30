@@ -25,6 +25,8 @@ export interface SignerTxSerializerOptions {
   observeIntervalMs: number;
   /** No-progress duration after which the canonical lane state becomes stalled. */
   stallAfterMs: number;
+  /** EVM adapters sharing a chain and wallet must also share its pending nonce. */
+  chainScope?: string;
   now?: () => number;
   onObserve?: (observation: SignerTxSerializerObservation) => void;
 }
@@ -47,6 +49,10 @@ interface Lane {
   repeatTimer?: ReturnType<typeof setInterval>;
 }
 
+// Only active writes keep entries. No adapter, signer or chain is retained
+// after its last queued call releases the lane.
+const activeEvmLanes = new Map<string, Lane>();
+
 /**
  * Transaction-specific, monitored FIFO serializer.
  *
@@ -57,13 +63,20 @@ interface Lane {
  * later after their predecessor eventually settles.
  */
 export class SignerTxSerializer {
-  private readonly lanes = new Map<string, Lane>();
+  private readonly lanes: Map<string, Lane>;
+  private readonly prefix: string;
   private readonly now: () => number;
   private readonly onObserve: (observation: SignerTxSerializerObservation) => void;
 
   constructor(private readonly options: SignerTxSerializerOptions) {
+    this.lanes = options.chainScope === undefined ? new Map() : activeEvmLanes;
+    this.prefix = options.chainScope === undefined ? '' : JSON.stringify(options.chainScope) + ':';
     this.now = options.now ?? Date.now;
     this.onObserve = options.onObserve ?? defaultObserve;
+  }
+
+  private laneKey(key: string): string {
+    return this.prefix ? this.prefix + key.toLowerCase() : key;
   }
 
   /**
@@ -71,10 +84,11 @@ export class SignerTxSerializer {
    * production diagnostic identifies the operation holding or waiting.
    */
   run<T>(key: string, fn: (markProgress: () => void) => Promise<T>, label: string): Promise<T> {
-    let lane = this.lanes.get(key);
+    const id = this.laneKey(key);
+    let lane = this.lanes.get(id);
     if (!lane) {
       lane = { tail: Promise.resolve(), depth: 0, waiters: new Set() };
-      this.lanes.set(key, lane);
+      this.lanes.set(id, lane);
     }
     const currentLane = lane;
     currentLane.depth += 1;
@@ -112,10 +126,10 @@ export class SignerTxSerializer {
       if (
         currentLane.tail === tail
         && currentLane.depth === 0
-        && this.lanes.get(key) === currentLane
+        && this.lanes.get(id) === currentLane
       ) {
         this.clearObserver(currentLane);
-        this.lanes.delete(key);
+        this.lanes.delete(id);
       }
     });
     return result;
@@ -123,21 +137,24 @@ export class SignerTxSerializer {
 
   /** True while `key` has an in-flight or queued transaction. */
   isActive(key: string): boolean {
-    return this.lanes.has(key);
+    return this.lanes.has(this.laneKey(key));
   }
 
   get activeKeyCount(): number {
-    return this.lanes.size;
+    if (!this.prefix) return this.lanes.size;
+    let count = 0;
+    for (const id of this.lanes.keys()) if (id.startsWith(this.prefix)) count++;
+    return count;
   }
 
   /** Queued + running transactions on `key`. */
   depth(key: string): number {
-    return this.lanes.get(key)?.depth ?? 0;
+    return this.lanes.get(this.laneKey(key))?.depth ?? 0;
   }
 
   /** Canonical health classification consumed by both logs and wallet choice. */
   state(key: string): SignerTxLaneState {
-    return classifyLaneState(this.lanes.get(key), this.now(), this.options.stallAfterMs);
+    return classifyLaneState(this.lanes.get(this.laneKey(key)), this.now(), this.options.stallAfterMs);
   }
 
   private ensureObserver(key: string, lane: Lane): void {
