@@ -2503,13 +2503,9 @@ export class FinalizationHandler {
       return 'unverified';
     }
     const input = exact.input;
-    // An inferred namespace establishes local presence but cannot identify
-    // a share to consume. A missing copy may use all rows from a known share.
-    const share = presence.status !== 'unmarked' && !presence.namespaceEstablished
-      ? { status: 'none' as const }
-      : await findPublishedContentInOldShare(this.store, this.chain, {
-          ...input, publishedGraphs: presence.status === 'present' ? presence.graphs : [],
-        }, this.unmatchedOldShares);
+    const share = presence.oldShare
+      ? await findPublishedContentInOldShare(this.store, this.chain, { ...input, ...presence.oldShare }, this.unmatchedOldShares)
+      : { status: 'none' as const };
     if (share.status === 'unknown') {
       this.log.info(ctx, `Chain-reconcile: old share of ${ual} not checked, next pass tries again: ${share.reason}`);
       return 'unverified';

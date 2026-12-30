@@ -25,20 +25,22 @@ type Asset = {
 };
 const ENTITY_PREDICATES = [DKG_ROOT_ENTITY_LEGACY, DKG_ENTITY];
 const entityValues = ENTITY_PREDICATES.map(predicate => `<${predicate}>`).join(' ');
-const routeFacts = new Set(['marked', 'held', 'missing', 'detail', 'private', 'shared']);
+const routeFacts = ['marked', 'held', 'missing', 'detail', 'private', 'shared'] as const;
+type RouteFact = typeof routeFacts[number];
+const routeFact = (fact: RouteFact) => `"${fact}"`;
+const isRouteFact = (value: string): value is RouteFact => routeFacts.some(fact => fact === value);
 // With DISTINCT, two different labels suffice to prove a conflict.
-const routeResultLimit = routeFacts.size + 2;
+const routeResultLimit = routeFacts.length + 2;
 type Status = 'present' | 'missing' | 'unknown';
 export type Presence =
   | { status: 'unknown'; reason: string }
-  | { status: 'unmarked' }
-  | { status: 'missing'; namespaceEstablished: boolean }
-  | { status: 'present'; namespaceEstablished: false }
-  | { status: 'present'; namespaceEstablished: true; graphs: readonly string[] };
+  | { status: 'unmarked' | 'present' | 'missing'; oldShare: { publishedGraphs: readonly string[] } | undefined };
 
 function published(status: 'present' | 'missing', graphs: readonly string[], namespaceEstablished: boolean): Presence {
-  if (status === 'missing') return { status, namespaceEstablished };
-  return namespaceEstablished ? { status, namespaceEstablished, graphs } : { status, namespaceEstablished };
+  // An inferred namespace cannot identify the share to consume. A missing
+  // copy may recover from every row of an explicitly identified share.
+  const oldShare = namespaceEstablished ? { publishedGraphs: status === 'present' ? graphs : [] } : undefined;
+  return { status, oldShare };
 }
 
 type MemberCheck = 'private' | 'shared';
@@ -109,34 +111,34 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Route | Pr
   const discovery = await store.query(`SELECT DISTINCT ?fact ?name WHERE {
     VALUES ?g { ${graphs(meta)} }
     GRAPH ?g {
-      { <${ual}> <${DKG}status> "confirmed" . BIND("marked" AS ?fact) }
+      { <${ual}> <${DKG}status> "confirmed" . BIND(${routeFact('marked')} AS ?fact) }
       ${hint === undefined ? `UNION { <${ual}> <${DKG}subGraphName> ?name . BIND("label" AS ?fact) }` : ''}
-      UNION { ?token <${DKG}partOf> <${ual}> . BIND("detail" AS ?fact) }
-      UNION { ${directCommitment(ual)} . BIND("private" AS ?fact) }
+      UNION { ?token <${DKG}partOf> <${ual}> . BIND(${routeFact('detail')} AS ?fact) }
+      UNION { ${directCommitment(ual)} . BIND(${routeFact('private')} AS ?fact) }
       UNION {
         ${directLink(ual, '?root')} .
-        BIND(IF(EXISTS { ${otherAsset(meta, ual)} }, "shared",
-          IF(EXISTS { ${payload} }, "held", "missing")) AS ?fact)
+        BIND(IF(EXISTS { ${otherAsset(meta, ual)} }, ${routeFact('shared')},
+          IF(EXISTS { ${payload} }, ${routeFact('held')}, ${routeFact('missing')})) AS ?fact)
       }
     }
   } LIMIT ${routeResultLimit}`, { source: 'agent.finalization.legacyRoute' });
   if (discovery.type !== 'bindings') return { status: 'unknown', reason: 'unexpected marker result' };
-  const facts = new Set<string>();
+  const facts = new Set<RouteFact>();
   const names = new Set<string>();
   for (const row of discovery.bindings) {
     const fact = stripLiteral(row.fact ?? '');
     if (fact === 'label' && row.name !== undefined) names.add(row.name);
-    else if (routeFacts.has(fact)) facts.add(fact);
+    else if (isRouteFact(fact)) facts.add(fact);
     else return { status: 'unknown', reason: 'unrecognized presence result' };
   }
   if (!facts.has('marked')) {
     // A full page of conflicting labels can hide the marker. Only this
     // exceptional case needs another read before permitting share recovery.
-    if (discovery.bindings.length < routeResultLimit) return { status: 'unmarked' };
+    if (discovery.bindings.length < routeResultLimit) return { status: 'unmarked', oldShare: { publishedGraphs: [] } };
     const check = await store.query(`SELECT * WHERE { ${union(meta, `<${ual}> <${DKG}status> "confirmed"`)} } LIMIT 1`,
       { source: 'agent.finalization.legacyMarker' });
     if (check.type !== 'bindings') return { status: 'unknown', reason: 'unexpected marker check' };
-    if (!check.bindings.length) return { status: 'unmarked' };
+    if (!check.bindings.length) return { status: 'unmarked', oldShare: { publishedGraphs: [] } };
   }
   // A persistent label conflict will not be fixed by re-reading the
   // same metadata. Ask for recovery without trusting either namespace.
