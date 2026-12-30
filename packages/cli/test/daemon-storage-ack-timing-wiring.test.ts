@@ -256,8 +256,7 @@ describe('runDaemonInner StorageACK timing wiring', () => {
   it('passes resolved default StorageACK timing into DKGAgent.create when config is unset', async () => {
     const createArg = await captureCreateArg();
 
-    expect(createArg.storageAckTiming).toEqual({
-      source: 'resolved',
+    expect(createArg.storageAckTiming).toMatchObject({
       handlerDeadlineMs: 15_000,
       sendTimeoutMs: 20_000,
       maxConcurrentCollections: 1,
@@ -514,8 +513,7 @@ describe('runDaemonInner StorageACK timing wiring', () => {
       storageAck: { handlerDeadlineMs: 55_000, sendTimeoutMs: 60_000 },
     });
 
-    expect(createArg.storageAckTiming).toEqual({
-      source: 'resolved',
+    expect(createArg.storageAckTiming).toMatchObject({
       handlerDeadlineMs: 55_000,
       sendTimeoutMs: 60_000,
       maxConcurrentCollections: 1,
@@ -527,18 +525,27 @@ describe('runDaemonInner StorageACK timing wiring', () => {
       storageAck: { handlerDeadlineMs: 0, sendTimeoutMs: 20_000 },
     });
 
-    expect(createArg.storageAckTiming).toEqual({
-      source: 'resolved',
+    expect(createArg.storageAckTiming).toMatchObject({
       handlerDeadlineMs: 0,
       sendTimeoutMs: 20_000,
       maxConcurrentCollections: 1,
     });
   });
 
+  it('applies the environment even if persisted timing claims to be resolved', async () => {
+    vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '0');
+    try {
+      const persisted = { source: 'resolved', handlerDeadlineMs: 55_000, sendTimeoutMs: 60_000, maxConcurrentCollections: 1 };
+      const arg = await captureCreateArg({ storageAck: persisted });
+      expect(arg.storageAckTiming).toMatchObject({ handlerDeadlineMs: 0, sendTimeoutMs: 60_000 });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('resolves the top-level handler deadline before creating the agent', async () => {
     const arg = await captureCreateArg({ storageAckHandlerDeadlineMs: 55_000 });
-    expect(arg.storageAckTiming).toEqual({
-      source: 'resolved',
+    expect(arg.storageAckTiming).toMatchObject({
       handlerDeadlineMs: 55_000, sendTimeoutMs: 60_000, maxConcurrentCollections: 1,
     });
     expect(arg).not.toHaveProperty('storageAckHandlerDeadlineMs');
@@ -550,9 +557,9 @@ describe('runDaemonInner StorageACK timing wiring', () => {
       const arg = await captureCreateArg({
         storageAckHandlerDeadlineMs: 55_000, storageAck: { handlerDeadlineMs: 30_000 },
       });
-      expect(arg.storageAckTiming).toMatchObject({ handlerDeadlineMs, sendTimeoutMs, source: 'resolved' });
+      expect(arg.storageAckTiming).toMatchObject({ handlerDeadlineMs, sendTimeoutMs });
       expect(resolveStorageAckTiming({ ...arg.storageAckTiming }, 'storageAck', undefined, '65000'))
-        .toEqual({ handlerDeadlineMs, sendTimeoutMs, maxConcurrentCollections: 1 });
+        .toMatchObject({ handlerDeadlineMs, sendTimeoutMs, maxConcurrentCollections: 1 });
     } finally {
       vi.unstubAllEnvs();
     }

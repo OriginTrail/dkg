@@ -1037,7 +1037,7 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
     });
     agent = boot.agent;
 
-    expect(boot.internals.config.storageAckTiming).toEqual({
+    expect(boot.internals.config.storageAckTiming).toMatchObject({
       handlerDeadlineMs: 55_000,
       sendTimeoutMs: 60_000,
       maxConcurrentCollections: 1,
@@ -1088,7 +1088,7 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
       storageAckTiming: { maxConcurrentCollections: 3 },
     });
     agent = boot.agent;
-    expect(boot.internals.config.storageAckTiming).toEqual({
+    expect(boot.internals.config.storageAckTiming).toMatchObject({
       handlerDeadlineMs: 0, sendTimeoutMs: 20_000, maxConcurrentCollections: 3,
     });
   });
@@ -1097,7 +1097,7 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
     const timing = resolveStorageAckTiming(undefined, 'storageAck', 55_000, '0');
     vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '65000');
     try {
-      const boot = await bootProviderAgent({ storageAckTiming: { ...timing, source: 'resolved' } });
+      const boot = await bootProviderAgent({ storageAckTiming: timing });
       agent = boot.agent;
       expect(boot.internals.config.storageAckTiming).toEqual(timing);
     } finally {
@@ -1138,7 +1138,7 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
     const publishDeps = capturedAckCollectorDeps[0] as ACKCollectorDepsCapture;
     await expect(publishDeps.sendP2P!('peer-a', '/dkg/test/storage-ack', payload)).resolves.toEqual(response);
 
-    expect(internals.config.storageAckTiming).toEqual({
+    expect(internals.config.storageAckTiming).toMatchObject({
       handlerDeadlineMs: 0,
       sendTimeoutMs: 20_000,
       maxConcurrentCollections: 1,

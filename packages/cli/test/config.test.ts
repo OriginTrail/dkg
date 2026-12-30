@@ -350,6 +350,15 @@ describe('sharedHomeInitGate (dkg init shared ~/.dkg opt-in — issue #960 round
 });
 
 describe('resolveStorageAckTiming', () => {
+  it.each(['handlerDeadlineMs', 'sendTimeoutMs', 'maxConcurrentCollections'] as const)(
+    'rejects an incomplete resolved handoff missing %s before applying the environment', (field) => {
+      const timing = { ...resolveStorageAckTiming() };
+      Reflect.deleteProperty(timing, field);
+      expect(() => resolveStorageAckTiming(timing, 'storageAck', undefined, '0'))
+        .toThrow(/requires all resolved timing values/);
+    },
+  );
+
   it('validates the sender against the environment before accepting a fallback', () => {
     expect(() => resolveStorageAckTiming({ sendTimeoutMs: 20_000 }, 'storageAck', 0, '65000')).toThrow(/sendTimeoutMs/);
     expect(() => resolveStorageAckTiming(undefined, 'storageAck', 0, '-1')).toThrow(/DKG_STORAGE_ACK_HANDLER_DEADLINE_MS/);
@@ -364,7 +373,7 @@ describe('resolveStorageAckTiming', () => {
   });
 
   it('returns the stock 15s handler deadline and 20s send timeout when unset', () => {
-    expect(resolveStorageAckTiming()).toEqual({
+    expect(resolveStorageAckTiming()).toMatchObject({
       handlerDeadlineMs: 15_000,
       sendTimeoutMs: 20_000,
       maxConcurrentCollections: 1,
@@ -372,7 +381,7 @@ describe('resolveStorageAckTiming', () => {
   });
 
   it('validates the top-level fallback with the configured sender and concurrency', () => {
-    expect(resolveStorageAckTiming({ maxConcurrentCollections: 3 }, 'storageAck', 55_000)).toEqual({
+    expect(resolveStorageAckTiming({ maxConcurrentCollections: 3 }, 'storageAck', 55_000)).toMatchObject({
       handlerDeadlineMs: 55_000, sendTimeoutMs: 60_000, maxConcurrentCollections: 3,
     });
     expect(() => resolveStorageAckTiming({ sendTimeoutMs: 20_000 }, 'storageAck', 55_000)).toThrow(/sendTimeoutMs/);
@@ -381,7 +390,7 @@ describe('resolveStorageAckTiming', () => {
   });
 
   it('normalizes a raised handler-only deadline by preserving the 5s send margin', () => {
-    expect(resolveStorageAckTiming({ handlerDeadlineMs: 55_000 })).toEqual({
+    expect(resolveStorageAckTiming({ handlerDeadlineMs: 55_000 })).toMatchObject({
       handlerDeadlineMs: 55_000,
       sendTimeoutMs: 60_000,
       maxConcurrentCollections: 1,
@@ -389,12 +398,12 @@ describe('resolveStorageAckTiming', () => {
   });
 
   it('allows handlerDeadlineMs: 0 to disable the handler deadline', () => {
-    expect(resolveStorageAckTiming({ handlerDeadlineMs: 0 })).toEqual({
+    expect(resolveStorageAckTiming({ handlerDeadlineMs: 0 })).toMatchObject({
       handlerDeadlineMs: 0,
       sendTimeoutMs: 20_000,
       maxConcurrentCollections: 1,
     });
-    expect(resolveStorageAckTiming({ handlerDeadlineMs: 0, sendTimeoutMs: 10_000 })).toEqual({
+    expect(resolveStorageAckTiming({ handlerDeadlineMs: 0, sendTimeoutMs: 10_000 })).toMatchObject({
       handlerDeadlineMs: 0,
       sendTimeoutMs: 10_000,
       maxConcurrentCollections: 1,

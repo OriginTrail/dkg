@@ -4,7 +4,12 @@ import {
   DEFAULT_ACK_HANDLER_DEADLINE_MS,
 } from './storage-ack-handler.js';
 
+// Object spread keeps this marker across daemon startup. JSON configuration
+// cannot supply it, so persisted input always goes through environment resolution.
+const resolvedTiming = Symbol('resolvedStorageAckTiming');
+
 export interface StorageAckTiming {
+  readonly [resolvedTiming]?: true;
   handlerDeadlineMs: number;
   sendTimeoutMs: number;
   /** Maximum ACK collection rounds that this publisher may run at once. */
@@ -41,7 +46,7 @@ function requireNonNegativeSafeIntegerMs(value: unknown, label: string): number 
 const MAX_TIMER_MS = 2_147_483_647;
 
 export function resolveStorageAckTiming(
-  storageAck?: StorageAckTimingInput | (StorageAckTiming & { source: 'resolved' }) | null,
+  storageAck?: StorageAckTimingInput | StorageAckTiming | null,
   label = 'storageAck',
   fallbackHandlerDeadlineMs?: number,
   environmentDeadline?: string,
@@ -54,7 +59,7 @@ export function resolveStorageAckTiming(
   }
   // Normalize the handler before deriving or validating the sender budget.
   // In particular, an explicit zero disables the deadline.
-  const resolved = storageAck && 'source' in storageAck && storageAck.source === 'resolved';
+  const resolved = storageAck && resolvedTiming in storageAck && storageAck[resolvedTiming] === true;
   if (resolved && (storageAck.handlerDeadlineMs === undefined || storageAck.sendTimeoutMs === undefined ||
       storageAck.maxConcurrentCollections === undefined)) {
     throw new Error(`${label} requires all resolved timing values`);
@@ -91,5 +96,5 @@ export function resolveStorageAckTiming(
       `(got handlerDeadlineMs=${handlerDeadlineMs}, sendTimeoutMs=${sendTimeoutMs})`,
     );
   }
-  return { handlerDeadlineMs, sendTimeoutMs, maxConcurrentCollections };
+  return { [resolvedTiming]: true, handlerDeadlineMs, sendTimeoutMs, maxConcurrentCollections };
 }
