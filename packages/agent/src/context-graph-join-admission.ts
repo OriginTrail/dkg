@@ -470,15 +470,23 @@ export class ContextGraphJoinAdmission {
     // refresh a cold agent's independently wallet-attested key bundle only
     // after the signed carrier and monotonic delegation checks succeed.
     await this.host.cacheVerifiedEncryptionKeys(delegation, carrierPeerId);
-    let refreshMutationStarted = false;
+    let prepared: PreparedContextGraphAgentInviteMutation;
     try {
-      const prepared = await this.host.prepareMemberRefresh({
+      prepared = await this.host.prepareMemberRefresh({
         admissionLockToken,
         contextGraphId,
         delegation,
         ownerAgentAddress: ownerAgentAddress ?? undefined,
       });
-      refreshMutationStarted = true;
+    } catch (error) {
+      // The preflight has not mutated membership. Keep the signed request
+      // pending without scheduling a repair when the live roster is unavailable.
+      if (error instanceof ParticipantAuthorityUnavailableError && isTemporaryJoinRosterFailure(error.reason)) {
+        throw new JoinAdmissionMembersUnreadError(contextGraphId, error.reason);
+      }
+      throw error;
+    }
+    try {
       await this.host.commitPreparedMemberRefresh({
         admissionLockToken,
         contextGraphId,
@@ -522,18 +530,8 @@ export class ContextGraphJoinAdmission {
         alreadyMember: true,
       };
     } catch (error) {
-      // The live preflight can lose chain access after the first roster
-      // read. Keep the same signed request pending, without recording a
-      // repair for a mutation that never started.
-      if (!refreshMutationStarted && error instanceof ParticipantAuthorityUnavailableError
-        && isTemporaryJoinRosterFailure(error.reason)) {
-        throw new JoinAdmissionMembersUnreadError(contextGraphId, error.reason);
-      }
-      if (refreshMutationStarted) {
-        this.host.markRetryableAdmission(contextGraphId, delegation, repairPolicyEpoch);
-        throw retryableJoinAdmissionError(error);
-      }
-      throw error;
+      this.host.markRetryableAdmission(contextGraphId, delegation, repairPolicyEpoch);
+      throw retryableJoinAdmissionError(error);
     }
   }
 

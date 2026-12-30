@@ -112,6 +112,7 @@ describe('a join request while the curator cannot read its member list', () => {
   it('keeps an invited member pending when only the live preflight loses its chain read', async () => {
     const { agent, requester } = await curator();
     const member = await requester('invited', true);
+    const repair = vi.spyOn(agent, 'markRetryableContextGraphJoinAdmission');
     const prepare = agent.prepareInviteAgentToContextGraph.bind(agent);
     const attempt = vi.spyOn(agent, 'prepareInviteAgentToContextGraph')
       .mockImplementationOnce(async (...args) => {
@@ -120,6 +121,7 @@ describe('a join request while the curator cannot read its member list', () => {
       });
     await expect(member.send()).rejects.toMatchObject(UNANSWERED);
     expect(attempt).toHaveBeenCalledOnce();
+    expect(repair).not.toHaveBeenCalled();
     expect(await member.status()).toBe('pending');
     expect(await member.listed()).toBe(true);
     await expect(member.send()).resolves.toMatchObject({ ok: true, alreadyMember: true });
