@@ -151,7 +151,7 @@ import {
   type AnnouncedHeadFailureV1,
 } from './announced-current-head-retry-v1.js';
 import { CoalescingRecurringTask } from '../coalescing-recurring-task.js';
-import { withCatalogExchange } from '../internal/catalog-exchange.js';
+import { outsideCatalogExchange, withCatalogExchange } from '../internal/catalog-exchange.js';
 import { everyWithConcurrency, mapWithConcurrency } from '../map-with-concurrency.js';
 
 export {
@@ -1504,7 +1504,8 @@ export class Rfc64PublicCatalogServiceV1 {
   ): void {
     const supervisor = this.#announcedCurrentHeadSupervisor;
     if (supervisor === undefined || supervisor.closed || this.#closed) return;
-    if (this.#announcedCurrentHeadLane.request(announcement, remotePeerId)) supervisor.request();
+    const later = this.#receiver.hasSettledListOf(announcement);
+    if (this.#announcedCurrentHeadLane.request(announcement, remotePeerId, later)) supervisor.request();
   }
 
   /**
@@ -1522,15 +1523,19 @@ export class Rfc64PublicCatalogServiceV1 {
       progress: id => this.#notifyAnnouncedCurrentHeadProgress(id),
       failure: (target, abandoned, error) => this.#observeAccelerationFailure(target, abandoned, error),
       pull: async target => {
-        const { scope, remotePeerIds } = target;
+        const { scope, remotePeerIds, later } = target;
         if (signal.aborted || remotePeerIds.size === 0) return;
         let error: unknown = null;
         try {
-          await this.synchronizeCurrentCatalogHeadFromProviders({
+          // As in the receiver, the first list of an author is pulled in one go. For a later one each
+          // step asks who the members are, which leaves the graph's shares time between two lists.
+          // A hint that arrives during an exchange starts the pass within it, so step out.
+          const pulling = later ? outsideCatalogExchange : withCatalogExchange;
+          await pulling(() => this.#synchronizeCurrentCatalogHeadFromProviders({
             remotePeerIds: [...remotePeerIds],
             scope,
             signal,
-          });
+          }));
         } catch (cause) {
           // Best-effort acceleration: the ambient task remains authoritative
           // recovery work, but the failure must neither vanish nor loop.

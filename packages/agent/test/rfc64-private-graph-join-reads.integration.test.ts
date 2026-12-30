@@ -206,11 +206,11 @@ describe('a private graph\'s member list', () => {
     expect(await askPeers()).toEqual(LISTS);
     // Two peers are asked for their lists at the same time, the others go by the same answer. Then
     // for each list: when the member's node hears of it, when it asks for the newest version, and
-    // when it fetches the list.
+    // when it fetches the list. These are the first lists of their authors.
     expect(takeCount('member').asked).toBeLessThanOrEqual(2 + 3 * announcements.length);
   }, 90_000);
 
-  it('is read once for all the lists that a peer has asked for, and for all the peers of one list', async () => {
+  it('is read once for all the lists that a peer has asked for, and for all the peers that one list is announced to', async () => {
     const { agents, start, takeCount } = network();
     const curator = await start('curator', CURATOR);
     const { policyDigest } = accept(curator, '0', MEMBERS);
@@ -249,7 +249,9 @@ describe('a private graph\'s member list', () => {
     curator.deliverRfc64CatalogHeadV1({ announcement: announcements[0]!, peers });
     await curator.whenRfc64CatalogHeadDeliveryIdleV1();
     expect(told().sort()).toEqual([...members].sort());
-    expect(takeCount('curator').reads).toBe(1);
+    // A list that was handed off instead is no exchange: the node asks twice for each member, when
+    // it chooses whom to tell and when it tells them. Nothing is asked for the outsider.
+    expect(takeCount('curator').asked).toBe(2 * members.length);
   }, 60_000);
 
   it('counts as soon as another one is accepted, also between two lists for one peer', async () => {

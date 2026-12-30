@@ -154,6 +154,8 @@ interface AnnouncedHeadPullV1 {
   readonly scope: Readonly<Rfc64PublicCatalogCurrentHeadScopeV1>;
   readonly announcement: Rfc64PublicCatalogHeadAnnouncementV1;
   readonly remotePeerIds: ReadonlySet<string>;
+  /** Another list of the author was applied here before this one was announced. */
+  readonly later: boolean;
 }
 
 export interface AnnouncedHeadFailureV1 extends AnnouncedHeadPullV1 {
@@ -161,8 +163,8 @@ export interface AnnouncedHeadFailureV1 extends AnnouncedHeadPullV1 {
 }
 
 // Snapshot membership too. A callback must never gain access to the lane's Set.
-function pullView({ scope, announcement, remotePeerIds }: AnnouncedCurrentHeadTargetV1): AnnouncedHeadPullV1 {
-  return { scope, announcement, remotePeerIds: new Set(remotePeerIds) };
+function pullView({ scope, announcement, remotePeerIds, later }: AnnouncedCurrentHeadTargetV1): AnnouncedHeadPullV1 {
+  return { scope, announcement, remotePeerIds: new Set(remotePeerIds), later };
 }
 
 function failureView(target: AnnouncedCurrentHeadTargetV1): AnnouncedHeadFailureV1 {
@@ -175,6 +177,8 @@ interface AnnouncedCurrentHeadTargetV1 {
   readonly remotePeerIds: Set<string>;
   /** Highest policy-admitted announcement for the scope; drives the applied check. */
   announcement: Rfc64PublicCatalogHeadAnnouncementV1;
+  /** As the hint for `announcement` found it: by the time of the pull, its own fetch may have applied it. */
+  later: boolean;
   /** Completed acceleration passes that left `announcement` unapplied. */
   attempts: number;
   /** When a retained target is due for its re-pull; 0 for one never pulled. */
@@ -221,6 +225,7 @@ export function retainAnnouncedCurrentHeadTargetV1(
     }
     if (order < 0) {
       current.announcement = target.announcement;
+      current.later = target.later;
       current.attempts = target.attempts;
     } else if (order === 0) {
       current.attempts = Math.max(current.attempts, target.attempts);
@@ -322,7 +327,7 @@ export class Rfc64AnnouncedCurrentHeadLaneV1 {
     this.#targets.delete(key);
     return true;
   }
-  request(announcement: Rfc64PublicCatalogHeadAnnouncementV1, remotePeerId: string): boolean {
+  request(announcement: Rfc64PublicCatalogHeadAnnouncementV1, remotePeerId: string, later = false): boolean {
     const key = announcedCurrentHeadScopeKeyV1(announcement);
     let target = this.#targets.get(key);
     let fresh = target === undefined;
@@ -331,10 +336,10 @@ export class Rfc64AnnouncedCurrentHeadLaneV1 {
       target = { scope: Object.freeze({ networkId: announcement.networkId,
         contextGraphId: announcement.contextGraphId, subGraphName: announcement.subGraphName,
         authorAddress: announcement.authorAddress, catalogEra: announcement.catalogEra }),
-        remotePeerIds: new Set(), announcement, attempts: 0, retryAt: 0, pullRequested: true };
+        remotePeerIds: new Set(), announcement, later, attempts: 0, retryAt: 0, pullRequested: true };
       this.#targets.set(key, target);
     } else if (compareCatalogVersionsV1(announcement.catalogVersion, target.announcement.catalogVersion) > 0) {
-      target.announcement = announcement; target.attempts = 0; fresh = true;
+      target.announcement = announcement; target.later = later; target.attempts = 0; fresh = true;
     }
     if (target.remotePeerIds.size < this.options.maxProviders && !target.remotePeerIds.has(remotePeerId)) {
       target.remotePeerIds.add(remotePeerId); fresh = true;

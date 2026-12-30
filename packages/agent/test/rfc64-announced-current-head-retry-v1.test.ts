@@ -45,6 +45,7 @@ function retainedTarget(
     },
     remotePeerIds: new Set(['peer-a']),
     announcement,
+    later: false,
     attempts: 1,
     retryAt: 0,
     pullRequested,
@@ -165,11 +166,11 @@ describe('RFC-64 announced-head target retention', () => {
     fresh.remotePeerIds.clear();
     fresh.remotePeerIds.add('peer-b');
     const targets = new Map([['scope', fresh]]);
-    const pulled = { ...retainedTarget(headAt('4')), attempts: 2, retryAt: 9_000 };
+    const pulled = { ...retainedTarget(headAt('4')), later: true, attempts: 2, retryAt: 9_000 };
 
     expect(retainAnnouncedCurrentHeadTargetV1(targets, 'scope', pulled, limits, () => {})).toBe(true);
     // The hint brought another provider, so it still asks for a pull now.
-    expect(fresh).toMatchObject({ announcement: headAt('4'), attempts: 2, pullRequested: true, retryAt: 0 });
+    expect(fresh).toMatchObject({ announcement: headAt('4'), later: true, attempts: 2, pullRequested: true, retryAt: 0 });
     expect([...fresh.remotePeerIds]).toEqual(['peer-b', 'peer-a']);
   });
 
@@ -208,6 +209,32 @@ describe('RFC-64 announced-head target retention', () => {
       targets, 'another', { ...retainedTarget(headAt('1')), attempts: 1 }, limits, (victim) => evicted.push(victim),
     )).toBe(false);
     expect(evicted).toEqual([old]);
+  });
+});
+
+describe('RFC-64 announced-head pull of a first and of a later list', () => {
+  it('goes by what the list\'s first hint found, also when the pull has to wait', async () => {
+    const lane = new Rfc64AnnouncedCurrentHeadLaneV1({ intervalMs: 1_000, maxScopes: 3, maxProviders: 2, maxAttempts: 3 });
+    const pulls: [string, boolean][] = [];
+    const pass = () => lane.runPass({
+      concurrency: 1,
+      progress: () => {},
+      failure: () => {},
+      pull: async ({ announcement, later }) => { pulls.push([announcement.catalogVersion, later]); },
+    });
+
+    lane.request(headAt('1'), 'peer-a', false);
+    // The list's own fetch has applied it meanwhile. It is still the author's first one.
+    lane.request(headAt('1'), 'peer-b', true);
+    await pass();
+    lane.request(headAt('2'), 'peer-a', true);
+    await pass();
+    // A newer list takes the place of a waiting one.
+    lane.request(headAt('3'), 'peer-a', false);
+    lane.request(headAt('4'), 'peer-a', true);
+    await pass();
+
+    expect(pulls).toEqual([['1', false], ['2', true], ['4', true]]);
   });
 });
 
