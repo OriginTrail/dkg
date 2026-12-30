@@ -82,7 +82,7 @@ import  {
   type ReadOpts,
   type ReceiptLookupOptions,
 } from './rpc-failover-client.js';
-import { UnminedSpends, type ContractWriteOptions, type ContractWriteSender } from './unmined-spends.js';
+import type { ContractWriteOptions, ContractWriteSender } from './unmined-spends.js';
 import { markTransactionNotSubmitted } from './transaction-submission.js';
 import {
   RpcUsageTracker,
@@ -673,7 +673,7 @@ export class EVMChainAdapterBase {
   protected get sentNonces() { return this.signerWrites.current.sent; }
 
   /** Protected: a graph registration checks it, too (evm-adapter-context-graph.ts). */
-  protected readonly unminedSpends = new UnminedSpends();
+  protected get unminedSpends() { return this.signerWrites.current.spends; }
 
   /**
    * Lowercased addresses of operational wallets CONFIRMED registered on-chain

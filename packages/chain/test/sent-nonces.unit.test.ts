@@ -5,7 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SignerWriteRegistry } from '../src/signer-write-state.js';
-import { NONCE_WAIT_MS } from '../src/sent-nonces.js';
+import { NONCE_WAIT_MS, SentNonces } from '../src/sent-nonces.js';
 import { TRANSACTION_LOOKUP_REPEAT_MS } from '../src/transaction-lookup.js';
 import { fakeClock, settled, simulatedWalletChain as setup, type SimulatedEndpoint } from './helpers/simulated-wallet-chain.js';
 
@@ -30,6 +30,43 @@ describe('a write after a transaction of this node', () => {
     expect((await settled(other.write())).error).toBeUndefined();
     expect(first.sent()).toEqual(['12 other']);
     expect(other.sent()).toEqual(['12 other']);
+  });
+
+  it('uses a single preparation floor and registration history across address casing', async () => {
+    const sent = new SentNonces();
+    sent.accepted('0xAb', 12);
+    expect(await sent.prepare('0xaB', 'publish', async wait => !!wait)).toBe(true);
+    sent.acceptedRegistration('0xaB', 13, '0x01');
+    expect(sent.usedByAnother('0xAb', 13, '0x01')).toBe(false);
+    expect(sent.usedByAnother('0xAb', 13, '0x02')).toBe(true);
+    expect(sent.usedByAnother('0xaB', 12, '0x01')).toBe(true);
+  });
+
+  it('does not spend the stale allowance the first adapter already consumed', async () => {
+    const signerWrites = new SignerWriteRegistry();
+    const node = setup({ signerWrites });
+    const queue = setup({ signerWrites, ledger: node.chain });
+    expect((await settled(node.publish())).error).toBeUndefined();
+    catchesUpAfter(queue.endpoints[0], 2_000);
+    expect((await settled(queue.publish())).error).toBeUndefined();
+    expect(queue.sent()).toEqual(['12 approve', '13 publish', '14 approve', '15 publish']);
+    expect(queue.reverted()).toBe(0);
+  });
+
+  it('accounts for an unmined spend from another adapter until a later receipt settles it', async () => {
+    const signerWrites = new SignerWriteRegistry();
+    const node = setup({ signerWrites });
+    const queue = setup({ signerWrites, ledger: node.chain });
+    expect((await settled(node.publish())).error).toBeUndefined();
+    node.leaveAllowance();
+    node.chain.blockMs = 30_000;
+    expect((await settled(node.publish())).error).toMatchObject({ code: 'RPC_TIMEOUT' });
+    node.chain.blockMs = 0;
+    expect((await settled(queue.publish())).error).toBeUndefined();
+    queue.leaveAllowance();
+    expect((await settled(node.publish())).error).toBeUndefined();
+    expect(node.sent()).toEqual(['12 approve', '13 publish', '14 publish', '15 approve', '16 publish', '17 publish']);
+    expect(node.reverted()).toBe(0);
   });
 
   it('waits across adapters after the queue drains and the second endpoint is still behind', async () => {

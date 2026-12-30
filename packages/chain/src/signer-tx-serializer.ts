@@ -34,7 +34,13 @@ interface Waiter {
   queuedAt: number;
 }
 
-export class SignerTxLanes extends Map<string, Lane> {}
+export class SignerTxLanes {
+  readonly #lanes = new Map<string, Lane>();
+
+  create(options: SignerTxSerializerOptions): SignerTxSerializer {
+    return new SignerTxSerializer(options, this.#lanes);
+  }
+}
 
 interface Lane {
   observer?: SignerTxSerializer;
@@ -63,7 +69,7 @@ export class SignerTxSerializer {
   private readonly now: () => number;
   private readonly onObserve: (observation: SignerTxSerializerObservation) => void;
 
-  constructor(private readonly options: SignerTxSerializerOptions, private readonly lanes = new SignerTxLanes()) {
+  constructor(private readonly options: SignerTxSerializerOptions, private readonly lanes = new Map<string, Lane>()) {
     this.now = options.now ?? Date.now;
     this.onObserve = options.onObserve ?? defaultObserve;
   }

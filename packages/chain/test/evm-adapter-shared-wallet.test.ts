@@ -3,7 +3,7 @@ import { ethers } from 'ethers';
 import { describe, expect, it, vi } from 'vitest';
 import { SignerWriteRegistry } from '../src/signer-write-state.js';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
-import { SignerTxLanes, SignerTxSerializer } from '../src/signer-tx-serializer.js';
+import { SignerTxLanes } from '../src/signer-tx-serializer.js';
 import { HARDHAT_KEYS, makeAdapterConfig, startHardhatNode } from './hardhat-harness.js';
 
 class TestAdapter extends EVMChainAdapter {
@@ -23,9 +23,9 @@ class TestAdapter extends EVMChainAdapter {
 
 describe('separate adapters writing from the same account', () => {
   it('shares a FIFO only within one chain and account, including failures', async () => {
-    const lanes = (pool: SignerTxLanes) => new SignerTxSerializer({
+    const lanes = (pool: SignerTxLanes) => pool.create({
       observeAfterMs: 60_000, observeIntervalMs: 60_000, stallAfterMs: 60_000,
-    }, pool);
+    });
     const shared = new SignerTxLanes();
     const first = lanes(shared), second = lanes(shared), other = lanes(new SignerTxLanes());
     const release = Promise.withResolvers<void>();
@@ -57,8 +57,8 @@ describe('separate adapters writing from the same account', () => {
     const pool = new SignerTxLanes();
     const observe = vi.fn(), next = vi.fn();
     const options = { observeAfterMs: 20, observeIntervalMs: 10, stallAfterMs: 50, onObserve: observe };
-    const first = new SignerTxSerializer(options, pool);
-    const second = new SignerTxSerializer({ ...options, stallAfterMs: 25, onObserve: next }, pool);
+    const first = pool.create(options);
+    const second = pool.create({ ...options, stallAfterMs: 25, onObserve: next });
     const gate = Promise.withResolvers<void>(), end = Promise.withResolvers<void>();
     const a = first.run('0xab', () => gate.promise, 'A');
     const b = second.run('0xab', () => end.promise, 'B');

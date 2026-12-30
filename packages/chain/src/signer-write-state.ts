@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-import { SignerTxLanes, SignerTxSerializer, type SignerTxSerializerOptions } from './signer-tx-serializer.js';
+import { UnminedSpends } from './unmined-spends.js';
+import { SignerTxLanes, type SignerTxSerializer, type SignerTxSerializerOptions } from './signer-tx-serializer.js';
 import { SentNonces } from './sent-nonces.js';
 
 export class SignerWriteState {
   readonly lanes = new SignerTxLanes();
   readonly sent = new SentNonces();
+  readonly spends = new UnminedSpends();
 }
 
 /** Bind once per node runtime. Never share across independent nodes or forks. */
@@ -22,7 +24,7 @@ export class SignerWriteRegistry {
  * happens once on first use and may be retried after an RPC failure. */
 export class SignerWriteBinding {
   private pending?: Promise<void>;
-  private bound: { serializer: SignerTxSerializer; sent: SentNonces };
+  private bound?: { serializer: SignerTxSerializer; sent: SentNonces; spends: UnminedSpends };
   private discover?: () => Promise<bigint>;
 
   constructor(
@@ -31,15 +33,19 @@ export class SignerWriteBinding {
     network: bigint | undefined,
     discover: () => Promise<bigint>,
   ) {
-    this.bound = this.bind(network === undefined ? undefined : registry?.forChain(network));
-    if (registry && network === undefined) this.discover = discover;
+    if (!registry) this.bound = this.bind(new SignerWriteState());
+    else if (network !== undefined) this.bound = this.bind(registry.forChain(network));
+    else this.discover = discover;
   }
 
-  get current() { return this.bound; }
-  get dynamic() { return this.discover !== undefined; }
+  get current() {
+    if (!this.bound) throw new Error('Signer network has not been resolved');
+    return this.bound;
+  }
+  get dynamic() { return !this.bound; }
 
-  private bind(state?: SignerWriteState) {
-    return { serializer: new SignerTxSerializer(this.options, state?.lanes), sent: state?.sent ?? new SentNonces() };
+  private bind(state: SignerWriteState) {
+    return { serializer: state.lanes.create(this.options), sent: state.sent, spends: state.spends };
   }
 
   async ensureBound(): Promise<void> {
