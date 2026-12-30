@@ -153,6 +153,27 @@ describe('connecting to the owner of a private graph', () => {
     expect(await h.plan(CORE_PEER)).toEqual([]);
   });
 
+  it('does one current lookup per pass, including after a phonebook refresh', async () => {
+    const { internals } = await createMember();
+    const legacy = vi.spyOn(internals, 'resolveCuratorPeerIdsForCg');
+    const current = vi.spyOn(internals.discovery, 'findCurrentAgentPeerIds')
+      .mockResolvedValueOnce([]).mockResolvedValueOnce([OWNER_PEER, MEMBER_PEER, CORE_PEER]);
+    const refresh = vi.spyOn(internals, 'ensureAgentsInOnDemandPhonebook').mockResolvedValue(undefined);
+    const peers = { isConnected: () => true, failedRecently: () => false };
+    expect(await internals.lookUpGraphOwnerPeers(GRAPH, peers)).toEqual([OWNER_PEER, CORE_PEER]);
+    expect(legacy).not.toHaveBeenCalled();
+    expect(current).toHaveBeenCalledTimes(2);
+    expect(refresh).toHaveBeenCalledOnce();
+    internals.localAgents.set(OWNER_WALLET.address, { agentAddress: OWNER_WALLET.address });
+    expect(await internals.lookUpGraphOwnerPeers(GRAPH, peers)).toEqual([]);
+    expect(current).toHaveBeenCalledTimes(2);
+    expect(legacy).not.toHaveBeenCalled();
+    legacy.mockResolvedValue({ peerIds: [MEMBER_PEER, OWNER_PEER], curatorIsLocal: false, legacyTripleResolved: true });
+    expect(await internals.lookUpGraphOwnerPeers('legacy', peers)).toEqual([OWNER_PEER]);
+    expect(legacy).toHaveBeenCalledOnce();
+    expect(current).toHaveBeenCalledTimes(2);
+  });
+
   it('does not hold up a background pass, and the next one pulls from the owner', async () => {
     let answer!: () => void;
     const h = await createMember({ beforeAnswer: new Promise<void>((resolve) => { answer = resolve; }) });

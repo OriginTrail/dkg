@@ -47,6 +47,12 @@ import type { PeerSyncSession } from './sync/peer-sync-session.js';
 const PEER_PROFILE_PULL_TIMEOUT_MS = 60_000;
 /** Peers of a wallet one lookup returns; the route tries them a few at a time. */
 const AGENT_CURRENT_PEERS_LIMIT = 64;
+
+function ownsWallet(local: Iterable<string>, wallet: string): boolean {
+  const key = wallet.toLowerCase();
+  for (const address of local) if (address.toLowerCase() === key) return true;
+  return false;
+}
 /** Time limit for the search for a private graph's owner and the connection to it, a phonebook fetch included. */
 const PRIVATE_GRAPH_OWNER_TIMEOUT_MS = 60_000;
 /** What came of the search for a private graph's owner. */
@@ -200,12 +206,19 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
     const ownerDid = deriveCuratorDidFromCgId(contextGraphId);
     const wallet = ownerDid === null ? undefined : ownerDid.slice(AGENT_DID_PREFIX.length);
     const lookUp = async () => {
-      const resolution = await this.resolveCuratorPeerIdsForCg(contextGraphId, { maxPeerIds: 16, signal });
-      const fromPhonebook = wallet !== undefined && !resolution.curatorIsLocal;
-      const peerIds = fromPhonebook
-        ? await this.discovery.findCurrentAgentPeerIds(wallet, { limit: AGENT_CURRENT_PEERS_LIMIT, signal, isLive: peers.isConnected })
-        : resolution.peerIds;
-      return { fromPhonebook, peerIds: peerIds.filter((peerId) => peerId !== this.peerId) };
+      signal?.throwIfAborted();
+      if (wallet !== undefined && ownsWallet(this.localAgents.keys(), wallet)) {
+        return { fromPhonebook: false, peerIds: [] };
+      }
+      // Structural graph IDs already identify their owner. Do not page
+      // the roster only to discard it before asking for current peers.
+      const peerIds = wallet === undefined
+        ? (await this.resolveCuratorPeerIdsForCg(contextGraphId, { maxPeerIds: 16, signal })).peerIds
+        : await this.discovery.findCurrentAgentPeerIds(wallet, {
+            limit: AGENT_CURRENT_PEERS_LIMIT, signal, isLive: peers.isConnected,
+          });
+      signal?.throwIfAborted();
+      return { fromPhonebook: wallet !== undefined, peerIds: peerIds.filter(peerId => peerId !== this.peerId) };
     };
     const owner = await lookUp();
     const noneLeft = owner.peerIds.every((peerId) => (need === 'owner' && listedOwnerPeersOf(this).wasAskedInVain(ownerOf(contextGraphId), peerId))
@@ -428,11 +441,7 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
         const curatorDid = deriveCuratorDidFromCgId(contextGraphId);
         if (curatorDid === null) return null;
         const wallet = curatorDid.slice(AGENT_DID_PREFIX.length);
-        const walletKey = wallet.toLowerCase();
-        for (const address of this.localAgents.keys()) {
-          if (address.toLowerCase() === walletKey) return null;
-        }
-        return wallet;
+        return ownsWallet(this.localAgents.keys(), wallet) ? null : wallet;
       },
       isActiveSubscription: (contextGraphId) => {
         const subscription = this.subscribedContextGraphs.get(contextGraphId);
