@@ -14,6 +14,7 @@ function task(contextGraphId: string, key: string): Rfc64ReceiverLifecycleTaskV1
     key,
     scopeKey: `${contextGraphId}|scope`,
     contextGraphId,
+    authorAddress: `0x${'11'.repeat(20)}`,
     catalogVersion: 1n,
     schedulingPolicy: rfc64ReceiverSchedulingPolicyV1('ambient'),
     cancellation: new AbortController(),
