@@ -36,8 +36,12 @@ export class JoinAdmissionMembersUnreadError extends Error {
   }
 }
 
-export function isTemporaryJoinRosterFailure(reason: Parameters<typeof isRetryableContextGraphAuthorityUnavailableReason>[0]): boolean {
-  return reason !== 'finalized-name-absence-unaccepted' && isRetryableContextGraphAuthorityUnavailableReason(reason);
+export function throwIfJoinRosterUnread(
+  contextGraphId: string, reason: Parameters<typeof isRetryableContextGraphAuthorityUnavailableReason>[0],
+): void {
+  if (reason !== 'finalized-name-absence-unaccepted' && isRetryableContextGraphAuthorityUnavailableReason(reason)) {
+    throw new JoinAdmissionMembersUnreadError(contextGraphId, reason);
+  }
 }
 
 /** The allowed and participant agents of the graph's own `_meta`, revoked ones left out. */
@@ -82,8 +86,8 @@ export async function joinAdmissionActiveMembers(
   const registered = await agent.resolveSwmRegisteredAuthority(contextGraphId);
   if (registered.kind === 'private') return [...registered.participantAgents];
   if (registered.kind === 'unavailable') {
-    if (!isTemporaryJoinRosterFailure(registered.reason)) return null;
-    throw new JoinAdmissionMembersUnreadError(contextGraphId, registered.reason);
+    throwIfJoinRosterUnread(contextGraphId, registered.reason);
+    return null;
   }
   const projection = agent.contextGraphMetaProjection;
   const revision = projection.readContextGraphAuthorityFactsRevision(contextGraphId);
