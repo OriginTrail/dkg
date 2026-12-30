@@ -11,12 +11,20 @@
 //      version, and also what the former owner shares afterwards while the
 //      member is off: that comes with the former owner's catalog, in which the
 //      asset they gave away can't be renewed any more.
-//   3. An update signed by the owner takes the version number of a share that
+//   3. The same by the asset's name, with vm/publish and with the queue. The
+//      former owner shares a next version and is refused, and that share
+//      doesn't keep the new owner from publishing: once as a second agent on
+//      the node where the asset was made, and once on a node of their own that
+//      only got it from the network. Nodes with either store then answer with
+//      the new version, and only with that.
+//   4. A node that never followed the graph refuses the new owner's update with
+//      a code of its own, and takes it once it follows the graph.
+//   5. An update signed by the owner takes the version number of a share that
 //      waits under the asset's name. The name can then be used for the next
 //      version, and that one reaches a third node.
-//   4. With a treasury and a fee of 5% set, a publish that a wallet pays itself
+//   6. With a treasury and a fee of 5% set, a publish that a wallet pays itself
 //      sends exactly that share of its cost to the treasury.
-//   5. A publish by a wallet of a conviction account costs that account the
+//   7. A publish by a wallet of a conviction account costs that account the
 //      price less its discount, and the wallet nothing.
 //
 // Publishing goes through an Edge none of whose wallets belongs to a conviction
@@ -36,6 +44,8 @@ import { bare, checkRun, devnetFromEnv, everyStep, REPO_ROOT, until } from './li
 
 const { ethers } = createRequire(join(REPO_ROOT, 'packages/evm-module/package.json'))('ethers');
 const GRAPH = 'devnet-test', EDGES = [5, 6], THIRD_NODE = 3, FEE_BPS = 500n;
+// Node 1 runs Oxigraph, node 3 Blazegraph wherever Docker answers.
+const EITHER_STORE = [1, THIRD_NODE];
 const ASSET_WAIT = Number(process.env.ASSET_WAIT_SEC || 180);
 const rpcUrl = `http://127.0.0.1:${process.env.HARDHAT_PORT || 8545}`;
 // The first account of every Hardhat chain; the devnet deploys its contracts with it.
@@ -193,6 +203,133 @@ async function privateGraph(curator, member) {
   });
 }
 
+const says = answer => `HTTP ${answer.status} ${answer.text.slice(0, 300)}`;
+
+/** A publish by name through the queue: how its job ended, once the node doesn't go on with it by itself. */
+async function queuedPublish(node, { name, contextGraphId }) {
+  const queued = await devnet.settled(node, 'POST', `/api/knowledge-assets/${name}/vm/publish-async`, { contextGraphId });
+  if (queued.status !== 202) return { confirmed: false, code: queued.json?.code, why: says(queued) };
+  const { job } = await until(async () => {
+    const { json, status } = await devnet.api(node, 'GET', `/api/publisher/job?id=${encodeURIComponent(queued.json.jobId)}`);
+    const goesOn = ['backoff', 'recovery', 'pending_chain_proof'].includes(json?.retryState?.waitingReason);
+    return { ok: json?.job?.status === 'finalized' || (json?.job?.status === 'failed' && !goesOn), job: json?.job,
+      why: `HTTP ${status}, job ${json?.job?.status}, ${json?.job?.retries?.retryCount} retries, ${json?.job?.failure?.message}` };
+  }, 240);
+  return { confirmed: job.status === 'finalized', code: job.failure?.code, why: `job ${job.status}: ${job.failure?.code} ${job.failure?.message}`.slice(0, 400) };
+}
+async function directPublish(node, { name, contextGraphId }) {
+  const answer = await devnet.settled(node, 'POST', `/api/knowledge-assets/${name}/vm/publish`, { contextGraphId });
+  return { confirmed: answer.status === 200 && answer.json?.status === 'confirmed', status: answer.status, code: answer.json?.code, why: says(answer) };
+}
+const WAYS = { 'vm/publish': directPublish, 'the queue': queuedPublish };
+
+/** Opens the published asset under its name, replaces its content, and seals and shares it, as this author when one is named. */
+async function shareNext(node, { name, subject, contextGraphId }, value, author) {
+  const steps = [
+    ['wm/pull-from', { layer: 'vm', onConflict: 'replace' }],
+    ['wm/discard', {}],
+    ['wm/write', { quads: content(subject, value) }],
+    ['wm/finalize', author ? { authorAgentAddress: author } : {}],
+    ['swm/share', {}],
+  ];
+  for (const [verb, body] of steps) {
+    const answer = await devnet.settled(node, 'POST', `/api/knowledge-assets/${name}/${verb}`, { contextGraphId, ...body });
+    if (answer.status !== 200) throw new Error(`${verb} on node ${node}: ${says(answer)}`);
+  }
+}
+
+/** Both named routes after a transfer: the former owner first, then the new one. */
+async function namedRoutes(payer, other) {
+  const agent = await devnet.ask(payer, 'POST', '/api/agent/register', { name: `new-owner-${stamp}` });
+  const owners = [
+    { where: 'as a second agent on the node of the former one', node: payer, address: agent.agentAddress, author: agent.agentAddress },
+    { where: 'on a node of their own', node: other, address: walletsOf(other)[0].address },
+  ];
+  for (const [way, send] of Object.entries(WAYS)) {
+    for (const { where, node, address, author } of owners) {
+      const asset = await publish(payer, `named-${way === 'the queue' ? 'queued' : 'direct'}-${node}`);
+      await Promise.all([node, ...EITHER_STORE].map(each => holds(each, asset, 'first')));
+      await transfer(asset, await ownerOf(asset.kaId), { address });
+      const root = await assetsOnChain.getLatestMerkleRoot(asset.kaId);
+      let refusal;
+      await check(`${way}: the former owner is refused, and the chain keeps its content`, async () => {
+        await shareNext(payer, asset, 'by the former owner');
+        refusal = await send(payer, asset);
+        const { confirmed, code, why } = refusal;
+        if (confirmed || await assetsOnChain.getLatestMerkleRoot(asset.kaId) !== root) throw new Error(`the former owner published: ${why}`);
+        if (!/is not the current owner/.test(why)) throw new Error(`refused for another reason: ${why}`);
+        return code ?? 'without a code';
+      });
+      await check(`${way}: the refusal has the code KA_UPDATE_AUTHOR_NOT_OWNER, not that of a fault in the node`, () => {
+        const { status, why } = refusal ?? { why: 'nothing was refused' };
+        if (!why.includes('KA_UPDATE_AUTHOR_NOT_OWNER') || status >= 500) throw new Error(why);
+      });
+      await check(`${way}: the new owner publishes the next version by name, ${where}, and nodes with either store answer with it`, async () => {
+        await shareNext(node, asset, 'by the new owner', author);
+        const { confirmed, why } = await send(node, asset);
+        if (!confirmed) throw new Error(why);
+        if (!same(await assetsOnChain.getLatestMerkleRootAuthor(asset.kaId), address)) throw new Error('the chain names another author');
+        await Promise.all([payer, other, ...EITHER_STORE].map(each => holds(each, asset, 'by the new owner')));
+      });
+    }
+  }
+}
+
+/** The former owner's refused share still waits under the asset's name when the new owner's update goes to the same node. */
+async function besideFormerOwnersShare(payer, other) {
+  const asset = await publish(payer, 'left-share'), next = walletsOf(other)[0];
+  await Promise.all(EITHER_STORE.map(node => holds(node, asset, 'first')));
+  await transfer(asset, await ownerOf(asset.kaId), next);
+  await check('a share and a refused publish of the former owner do not keep the new owner from updating on the same node', async () => {
+    await shareNext(payer, asset, 'by the former owner');
+    const refused = await directPublish(payer, asset);
+    if (refused.confirmed) throw new Error(`the former owner published: ${refused.why}`);
+    await updateAsOwner(payer, asset, next);
+    await Promise.all([payer, other, ...EITHER_STORE].map(node => holds(node, asset, 'second')));
+  });
+  await check('the former owner can publish no version after that either', async () => {
+    const root = await assetsOnChain.getLatestMerkleRoot(asset.kaId);
+    let why = 'the draft could not be shared';
+    try {
+      await shareNext(payer, asset, 'by the former owner again');
+      const { confirmed, why: answer } = await directPublish(payer, asset);
+      if (confirmed) throw new Error(`published: ${answer}`);
+      why = answer;
+    } catch (error) {
+      if (error.message.startsWith('published')) throw error;
+      why = error.message;
+    }
+    if (await assetsOnChain.getLatestMerkleRoot(asset.kaId) !== root) throw new Error('the chain has other content');
+    await Promise.all([payer, other, ...EITHER_STORE].map(node => holds(node, asset, 'second')));
+    return why.slice(0, 120);
+  });
+}
+
+/** The new owner's node never followed the graph, so it has no last confirmed version to update. */
+async function nodeWithoutTheAsset(payer, other) {
+  const { agentAddress } = await devnet.ask(payer, 'GET', '/api/agent/identity');
+  const id = `${agentAddress}/ownership-unknown-${stamp}`, next = walletsOf(other)[0];
+  await devnet.ask(payer, 'POST', '/api/context-graph/create', { id, name: `ownership unknown ${stamp}`, accessPolicy: 0, publishPolicy: 1, register: true });
+  const asset = await publish(payer, 'unknown', id);
+  await transfer(asset, await ownerOf(asset.kaId), next);
+  await check('a node without the asset refuses the update of its new owner, and says that the version is missing there', async () => {
+    const root = await assetsOnChain.getLatestMerkleRoot(asset.kaId);
+    const answer = await update(other, asset, 'second', next.privateKey);
+    if (await assetsOnChain.getLatestMerkleRoot(asset.kaId) !== root) throw new Error('the chain has new content all the same');
+    if (answer.status !== 422 || answer.json?.code !== 'ROOTLESS_KA_NOT_MATERIALIZED') throw new Error(says(answer));
+  });
+  await check('once that node follows the graph and has the asset, it takes the same update', async () => {
+    await devnet.connect(other, payer);
+    await until(async () => {
+      const answer = await devnet.api(other, 'POST', '/api/context-graph/subscribe', { contextGraphId: id, includeSharedMemory: true });
+      return { ok: answer.status === 200, why: says(answer) };
+    }, 120, 5000);
+    await holds(other, asset, 'first');
+    await updateAsOwner(other, asset, next);
+    await holds(payer, asset, 'second');
+  });
+}
+
 /** The update goes to the API with the asset's number, while a share of the next version waits under the asset's name. */
 async function updateBesideShare(node) {
   const asset = await publish(node, 'named'), { name, subject, contextGraphId } = asset;
@@ -297,6 +434,12 @@ if (payer !== undefined) {
   await check('the part ran to its end', () => ownership(payer, other));
   console.log('=== A new owner in a private graph ===');
   await check('the part ran to its end', () => privateGraph(payer, other));
+  console.log('=== A new owner publishes by name ===');
+  await check('the part ran to its end', () => namedRoutes(payer, other));
+  console.log('=== A share the former owner left ===');
+  await check('the part ran to its end', () => besideFormerOwnersShare(payer, other));
+  console.log('=== A new owner whose node has no copy ===');
+  await check('the part ran to its end', () => nodeWithoutTheAsset(payer, other));
   console.log('=== An update beside a share ===');
   await check('the part ran to its end', () => updateBesideShare(payer));
   console.log('=== The fee of the treasury ===');
