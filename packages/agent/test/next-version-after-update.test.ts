@@ -59,6 +59,8 @@ describe('the next version of an asset right after an update', () => {
       nodeRole: 'core', nodeIdentityId: 17n, signerWallet: ethers.Wallet.createRandom(), chainId: 31337n,
       contextGraphSharedMemoryUri: (id: string) => `did:dkg:context-graph:${id}/_shared_memory`,
       kav10Address: '0x000000000000000000000000000000000000c10a', isCgCurated: async () => false,
+      // As on a node: signing a version and clearing the copy of the one before wait for each other.
+      workspaceWriteLocks: core.writeLocks,
       ensureVmPromotion: (request) => core.ensureStorageAckVmPromotion(request),
       onPriorVersionAwaitingPromotion: (request) => core.promoteStorageAckPriorVersion(request),
       readKnowledgeAssetRootCount: (asset, signal) => core.readStorageAckKnowledgeAssetRootCount(asset, signal),
@@ -194,7 +196,7 @@ describe('the next version of an asset right after an update', () => {
     await vi.waitFor(async () => expect(await isSigned(2)).toBe(true), 3_000);
     // At most four for one peer. The others were left out, and nothing of them stays.
     expect(fetches).toHaveBeenCalledTimes(4);
-    expect([core.storageAckPriorVersionFetches.size, core.storageAckPriorVersionFlights.size, core.storageAckPriorVersionQueue.size]).toEqual([4, 0, 0]);
+    await vi.waitFor(() => expect([core.storageAckPriorVersionFetches.size, core.storageAckPriorVersionFlights.size, core.storageAckPriorVersionQueue.size]).toEqual([4, 0, 0]), 3_000);
     // None begins once the core stops.
     core.coreHostRecordingsClosed = true;
     core.startStorageAckPriorVersionFetch('asset', {}, publisherPeer);
