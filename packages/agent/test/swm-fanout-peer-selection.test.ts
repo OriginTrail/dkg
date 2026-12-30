@@ -80,6 +80,16 @@ describe('active SWM fanout peer selection', () => {
     expect(selector.select({ ...base, now: 101, carriedByCatalog: true }).selectedPeers).toEqual(['a']);
   });
 
+  it('keeps the original catalog deadline across a successful subgraph delivery', () => {
+    const selector = createSwmFanoutPeerSelector({ negativeTtlMs: 100 });
+    const base = { contextGraphId: 'cg', candidatePeers: ['a'], enumerationSource: 'topic-subscribers' as const };
+    selector.recordDelivery('cg', { peerId: 'a', outcome: 'rejected' }, { stage: 'initial', carriedByCatalog: true }, 1);
+    selector.recordDelivery('cg', { peerId: 'a', outcome: 'delivered' }, { stage: 'initial', carriedByCatalog: false }, 75);
+    expect(selector.select({ ...base, now: 100 }).knownGoodPeers).toEqual(['a']);
+    expect(selector.select({ ...base, now: 100, carriedByCatalog: true }).selectedPeers).toEqual([]);
+    expect(selector.select({ ...base, now: 101, carriedByCatalog: true }).selectedPeers).toEqual(['a']);
+  });
+
   it('retries a skipped public peer after the negative TTL expires', () => {
     const selector = createSwmFanoutPeerSelector();
     selector.record('cg', 'peer-a', 'failed', 100);
