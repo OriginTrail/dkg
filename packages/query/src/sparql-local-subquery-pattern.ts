@@ -3,7 +3,7 @@ import type { GraphAccess } from './sparql-graph-access.js';
 import { hasAggregation } from './sparql-solution-set-modifiers.js';
 import { createBlankNodeRenamer, type VariableAllocator } from './sparql-rewrite-names.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
-import { isSparqlKeyword, readSparqlAssignment, resolveSelectProjection, type SolutionSelect, type ResolvedSelect, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
+import { isSparqlKeyword, readSparqlAssignment, resolveSelectProjection, selectBodyVariables, type SolutionSelect, type ResolvedSelect, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
 
 // One budget for the entire expansion, including copies inside replays.
 const MAX_SUBQUERY_BRANCHES = 128;
@@ -64,7 +64,7 @@ function deferredOutput(scope: PreparedSparqlQuery, select: ResolvedSelect, call
     omit.unshift({ start: token.start, end: token.end });
   }
   const visible = new Set(outputs.map(output => output.logicalName));
-  const hidden = resolveSelectProjection(scope, { ...entry, wildcard: true }).outputs
+  const hidden = selectBodyVariables(scope, select)
     .filter(output => !visible.has(output.logicalName)).map(output => output.source);
   return { hidden, variable: variable.source, expression: scope.source.slice(tokens[open]!.start, tokens[close]!.end), omit };
 }

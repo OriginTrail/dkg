@@ -304,6 +304,14 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await rows(single.replace('$s', String.raw`?\u0073`))).toEqual([{ s: 'urn:item:a' }]);
   });
 
+  it.each([['ASC', 'a'], ['DESC', 'b']])('sorts a computed projection by a hidden input (%s)', async (order, name) => {
+    const text = `SELECT ?key WHERE {
+      { SELECT (STR(?s) AS ?key) WHERE { ?s <${SIZE}> ?size } ORDER BY ${order}(?size) LIMIT 1 }
+      { SELECT ?key WHERE { ?t <${NAME}> ?n BIND(STR(?t) AS ?key) } }
+    }`;
+    expect(await rows(text)).toEqual([{ key: `urn:item:${name}` }]);
+  });
+
   it('slices computed aliases before restoring their matching graphs', async () => {
     const text = `SELECT ?key WHERE {
       { SELECT (STR(?s) AS ?key) WHERE { ?s <${NAME}> ?n } ORDER BY ?s LIMIT 1 OFFSET 5 }
