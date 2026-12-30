@@ -484,14 +484,19 @@ describe('a registry above the fast cap without Multicall3', () => {
   });
 
   it('discards a partial page when the next page refuses history and reads all slots', async () => {
-    const { adapter, queryEventLogsPage, slotReads } = longRegistry(100n, 3);
+    const { adapter, queryEventLogsPage, slotReads, parseLog } = longRegistry(100n, 3);
+    // The partial scan binds graph 1 to an obsolete name, absent from all current slots.
+    parseLog.mockReturnValueOnce({
+      name: 'ContextGraphCreated', args: { contextGraphId: 1n, nameHash: name(101n) },
+    });
     const readPage = queryEventLogsPage.getMockImplementation()!;
     queryEventLogsPage.mockImplementationOnce(async (...args: unknown[]) => ({
-      ...await readPage(...args), logs: unnamedCreations(1n, []),
+      ...await readPage(...args), logs: [{ topics: [], data: '1' }],
     })).mockRejectedValueOnce(refused);
     await expect(lookUp(adapter, [1n, 100n, 101n])).resolves.toEqual(
       new Map([[name(1n), 1n], [name(100n), 100n], [name(101n), null]]),
     );
+    expect(parseLog).toHaveBeenCalledOnce();
     expect(queryEventLogsPage).toHaveBeenCalledTimes(2);
     expect(new Set(slotReads).size).toBe(100);
   });
