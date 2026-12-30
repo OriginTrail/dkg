@@ -131,11 +131,11 @@ describe('dispatchSerializedV10Write — per-wallet nonce serialization (#953)',
     try {
       const a = new EVMChainAdapter(minimalConfig());
       const signer = new ethers.Wallet(DEPLOYER_PK);
-      vi.spyOn(a as any, 'signerTxSerializer', 'get').mockReturnValue(new SignerTxSerializer({
+      (a as any).signerWrites.bound.serializer = new SignerTxSerializer({
         observeAfterMs: 1_000,
         observeIntervalMs: 1_000,
         stallAfterMs: 2_000,
-      }));
+      });
       (a as any).broadcastSignedTransactionWithRetries = recorder(async () => undefined);
       (a as any).waitForReceiptWithFailover = recorder(
         async (txHash: string) => fakeReceipt(txHash),
@@ -301,7 +301,7 @@ describe('dispatchSerializedV10Write — per-wallet nonce serialization (#953)',
         }),
       },
     };
-    const serializer = (a as any).signerTxSerializer;
+    const serializer = (a as any).signerWrites.bound.serializer;
     const origRun = serializer.run.bind(serializer);
     const runSpy = recorder((...args: unknown[]) => origRun(...args));
     serializer.run = runSpy;
@@ -655,7 +655,7 @@ describe('rebroadcastReceiptBatch — in the lane of the wallet that signed the 
   /** Hold a wallet's lane, as a write that has read its nonce and not yet sent does. */
   function holdLane(a: EVMChainAdapter, pk: string) {
     const release = deferred();
-    const held = (a as any).signerTxSerializer.run(new ethers.Wallet(pk).address, () => release.promise, 'test hold');
+    const held = (a as any).signerWrites.bound.serializer.run(new ethers.Wallet(pk).address, () => release.promise, 'test hold');
     return { release: () => release.resolve(), held };
   }
 

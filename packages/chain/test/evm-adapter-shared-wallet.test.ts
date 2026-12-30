@@ -16,6 +16,9 @@ class TestAdapter extends EVMChainAdapter {
       kind: 'native+trac', nativeFloorWei: 1n, tracFloorWei: 1n, requiredTracWei: 1n, pca: { kind: 'none' },
     }), { preferIdle: true });
   }
+  depth(wallet: ethers.Wallet) {
+    return this.signerWrites.withState(({ serializer }) => serializer.depth(wallet.address));
+  }
   run(wallet: ethers.Wallet, work: () => Promise<void>) {
     return this.withSerializedSignerWrite(wallet, work, 'test operation');
   }
@@ -206,6 +209,7 @@ describe('separate adapters writing from the same account', () => {
     const second = same.run(wallet, entered);
     try {
       await other.run(wallet, async () => {});
+      await vi.waitFor(async () => expect(await fixed.depth(wallet)).toBe(2));
       expect(entered).not.toHaveBeenCalled();
     } finally {
       gate.resolve();

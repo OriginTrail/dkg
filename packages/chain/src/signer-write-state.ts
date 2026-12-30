@@ -20,47 +20,40 @@ export class SignerWriteRegistry {
   }
 }
 
+export interface BoundSignerWrites {
+  serializer: SignerTxSerializer;
+  sent: SentNonces;
+  spends: UnminedSpends;
+}
+
 /** Bind nonce evidence and queue ownership together. Network discovery
  * happens once on first use and may be retried after an RPC failure. */
 export class SignerWriteBinding {
-  private pending?: Promise<void>;
-  private bound?: { serializer: SignerTxSerializer; sent: SentNonces; spends: UnminedSpends };
-  private discover?: () => Promise<bigint>;
+  private pending?: Promise<BoundSignerWrites>;
+  private bound?: BoundSignerWrites;
 
   constructor(
     private readonly options: SignerTxSerializerOptions,
     private readonly registry: SignerWriteRegistry | undefined,
     network: bigint | undefined,
-    discover: () => Promise<bigint>,
+    private readonly discover: () => Promise<bigint>,
   ) {
     if (!registry) this.bound = this.bind(new SignerWriteState());
     else if (network !== undefined) this.bound = this.bind(registry.forChain(network));
-    else this.discover = discover;
   }
 
-  get current() {
-    if (!this.bound) throw new Error('Signer network has not been resolved');
-    return this.bound;
-  }
-
-  async resolvedSpends(): Promise<UnminedSpends> {
-    const binding = this.ensureBound();
-    if (binding) await binding;
-    return this.current.spends;
+  /** Invoke immediately when bound so a known-chain write enqueues synchronously. */
+  async withState<T>(use: (state: BoundSignerWrites) => T | Promise<T>): Promise<T> {
+    if (this.bound) return use(this.bound);
+    const registry = this.registry!;
+    this.pending ??= this.discover().then(id => {
+      this.bound = this.bind(registry.forChain(id));
+      return this.bound;
+    }).finally(() => { this.pending = undefined; });
+    return use(await this.pending);
   }
 
   private bind(state: SignerWriteState) {
     return { serializer: state.lanes.create(this.options), sent: state.sent, spends: state.spends };
-  }
-
-  /** No await point on an already-bound lane: callers enqueue synchronously. */
-  ensureBound(): Promise<void> | undefined {
-    if (!this.discover || !this.registry) return;
-    const registry = this.registry;
-    this.pending ??= this.discover().then(id => {
-      this.bound = this.bind(registry.forChain(id));
-      this.discover = undefined;
-    }).finally(() => { this.pending = undefined; });
-    return this.pending;
   }
 }

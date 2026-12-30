@@ -245,7 +245,7 @@ describe('a registration that is sent again', () => {
     const { again, adapter, kept, keep, sent, state, chain } = await lost();
     const first = kept.at(-1)!;
     // The allowance is enough for both, so the second one needs no approval, which would take the nonce.
-    vi.spyOn(adapter.unminedSpends, 'total').mockReturnValue(0n);
+    vi.spyOn(adapter.signerWrites.bound.spends, 'total').mockReturnValue(0n);
     state.swallow = true;
     await settled(adapter.createOnChainContextGraph({ ...GRAPH, nameHash: OTHER_HASH, beforeBroadcast: keep }));
     state.swallow = false;
@@ -265,7 +265,7 @@ describe('a registration that is sent again', () => {
     expect(endpoint!.asked.sends).toBe(sends);
 
     // After a restart the node knows nothing of the nonce, and here it can't read the transaction either.
-    adapter.sentNonces.uses.clear();
+    adapter.signerWrites.bound.sent.uses.clear();
     const { signedTx, ...record } = kept.at(-1)!;
     const other = ethers.Transaction.from(signedTx);
     Object.assign(other, { data: '0x12345678', signature: null });
@@ -324,7 +324,7 @@ describe('a registration that is sent again', () => {
     expect((await settled(write())).error).toBeUndefined();
     expect(sent()).toEqual(['12 approve', '13 createContextGraph', '14 other', '15 other']);
 
-    adapter.sentNonces.acceptedRegistration(adapter.signer.address, 13, '0x');
+    adapter.signerWrites.bound.sent.acceptedRegistration(adapter.signer.address, 13, '0x');
     expect((await settled(write())).error).toBeUndefined();
     expect(sent().at(-1)).toBe('16 other');
   });
@@ -334,7 +334,7 @@ describe('a registration that is sent again', () => {
     // The approval is gone, too, and the node was started again since.
     Object.assign(chain.states.at(-1)!, { next: 12 });
     chain.sent.length = 0;
-    Object.defineProperty(adapter, 'sentNonces', { value: new SentNonces() });
+    adapter.signerWrites.bound.sent = new SentNonces();
     const provider = adapter.providers[0];
     const { broadcastTransaction } = provider;
     const queued: number[] = [];
