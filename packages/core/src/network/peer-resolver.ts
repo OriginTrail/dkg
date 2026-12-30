@@ -572,7 +572,13 @@ export class PeerResolver {
       try {
         return await resolveWithinAbort(async step => {
           const routes = await find(peerId, { signal: step, timeoutMs, useCache: false });
-          return this.primeRoutes(peerId, history.fresh(routes ?? []), 'fresh DHT', step);
+          const fresh = history.fresh(routes ?? []);
+          // A circuit is only a hint until the transport sees the target.
+          // Never poison the peer store with a failed relay reservation.
+          const direct = fresh.filter(route => !route.includes('/p2p-circuit'));
+          if (!direct.length) return fresh;
+          const saved = new Set(await this.primeRoutes(peerId, direct, 'fresh DHT', step));
+          return fresh.filter(route => route.includes('/p2p-circuit') || saved.has(route));
         }, lookup.signal) ?? [];
       } finally {
         lookup.release();
@@ -581,6 +587,41 @@ export class PeerResolver {
       this.logger.debug?.(`Fresh peer lookup for ${peerId} failed: ${errMsg(error)}`);
       return [];
     }
+  }
+
+  private async refreshConnection(
+    peerId: NodeIdentity,
+    opts: ConnectOpts,
+    options: DialOptions,
+    dial: (routes: Address[], policy: DialOptions) => Promise<PeerConnectionOutcome>,
+    error: unknown,
+  ): Promise<PeerConnectionOutcome | undefined> {
+    const { signal } = options;
+    const fresh = await this.freshRoutes(peerId, options.dialContext, opts, signal);
+    signal?.throwIfAborted();
+    if (fresh.length) {
+      const attempt = startRequestAbortLifecycle(MAX_REFRESH_DIAL_MS, [signal]);
+      const deadline = attempt.signal;
+      try {
+        const result = await resolveWithinAbort(() => dial(fresh, {
+          ...options, phase: 'refresh', fallback: 'none', signal: deadline,
+        }), deadline);
+        if (!result) throw deadline.reason;
+        return result;
+      } catch (retry) {
+        // Our own limit is not the caller's: say why the peer could not be reached.
+        if (attempt.deadline.aborted && !signal?.aborted) {
+          throw error instanceof PeerConnectionUnresolvedError
+            ? new Error(`None of the addresses found for ${peerId} answered in time`, { cause: retry }) : error;
+        }
+        // Filtered or already-tried routes do not replace the original
+        // transport error, including an honest empty-resolution outcome.
+        if (signal?.aborted || !(retry instanceof PeerConnectionUnresolvedError)) throw retry;
+      } finally {
+        attempt.release();
+      }
+    }
+    return undefined;
   }
 
   /** Shared resolution, transport call, and unresolved-error mapping. */
@@ -600,44 +641,17 @@ export class PeerResolver {
         ? policy : { ...policy, skipIdentityFallback: true });
       return { status: 'connected', resolvedAddresses: routes };
     };
-    const refreshAfterFailure = async (error: unknown): Promise<PeerConnectionOutcome> => {
-      const { dialContext } = options;
-      // Transports can also report implicit attempts (configured relays).
-      for (const address of addresses) dialContext.excludeFromRefresh(address);
-      const fresh = await this.freshRoutes(peerId, dialContext, opts, signal);
-      signal?.throwIfAborted();
-      if (fresh.length) {
-        const attempt = startRequestAbortLifecycle(MAX_REFRESH_DIAL_MS, [signal]);
-        const deadline = attempt.signal;
-        try {
-          const result = await resolveWithinAbort(() => dial(fresh, {
-            ...options, phase: 'refresh', fallback: 'none', signal: deadline,
-          }), deadline);
-          if (!result) throw deadline.reason;
-          return result;
-        } catch (retry) {
-          // Our own limit is not the caller's: say why the peer could not be reached.
-          if (attempt.deadline.aborted && !signal?.aborted) {
-            throw error instanceof PeerConnectionUnresolvedError
-              ? new Error(`None of the addresses found for ${peerId} answered in time`, { cause: retry }) : error;
-          }
-          // Filtered or already-tried routes do not replace the original
-          // transport error, including an honest empty-resolution outcome.
-          if (signal?.aborted || !(retry instanceof PeerConnectionUnresolvedError)) throw retry;
-        } finally {
-          attempt.release();
-        }
-      }
-      if (addresses.length === 0 && error instanceof PeerConnectionUnresolvedError) {
-        return { status: 'unresolved', resolvedAddresses: [] };
-      }
-      throw error;
-    };
     try {
       return await dial(addresses, options);
     } catch (error) {
       if (signal?.aborted) throw error;
-      return refreshAfterFailure(error);
+      for (const address of addresses) options.dialContext.excludeFromRefresh(address);
+      const refreshed = await this.refreshConnection(peerId, opts, options, dial, error);
+      if (refreshed) return refreshed;
+      if (!addresses.length && error instanceof PeerConnectionUnresolvedError) {
+        return { status: 'unresolved', resolvedAddresses: [] };
+      }
+      throw error;
     }
   }
 }

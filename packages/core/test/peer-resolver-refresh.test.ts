@@ -63,6 +63,34 @@ describe('stale address recovery', () => {
     expect(dial.mock.calls.map(([, routes]) => routes)).toEqual([[old], [moved]]);
   });
 
+  it.each([true, false])('only commits a fresh circuit after reaching the target (success=%s)', async success => {
+    const { net, resolver } = fixture();
+    const circuit = RELAY_ADDR + '/p2p-circuit/p2p/' + peer;
+    net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [circuit] : [old];
+    const save = vi.spyOn(net, 'addKnownAddresses');
+    let reached = false;
+    const merge = vi.fn(async () => { expect(reached).toBe(true); });
+    const adapter = new LibP2PNetwork({
+      libp2p: {
+        getConnections: () => reached ? [{ remotePeer: { toString: () => peer } }] : [],
+        dial: async (target: { toString(): string }) => {
+          if (target.toString() === RELAY_ADDR) return;
+          if (target.toString() !== circuit || !success) throw new Error('not reachable');
+          reached = true;
+        },
+        peerStore: { merge },
+      },
+      getConfiguredRelayTargets: () => [],
+    } as unknown as DKGNode);
+    net.createDialHistory = adapter.createDialHistory.bind(adapter);
+    net.connectPeer = adapter.connectPeer.bind(adapter);
+    const result = resolver.connect(peer);
+    if (success) await expect(result).resolves.toMatchObject({ status: 'connected' });
+    else await expect(result).rejects.toThrow('not reachable');
+    expect(save.mock.calls.map(([, routes]) => routes)).toEqual([[old]]);
+    expect(merge).toHaveBeenCalledTimes(success ? 1 : 0);
+  });
+
   it('retries a complete circuit after an unusable targetless circuit', async () => {
     const { net, resolver } = fixture();
     const partial = RELAY_ADDR + '/p2p-circuit';
