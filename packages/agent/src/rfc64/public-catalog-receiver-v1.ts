@@ -443,7 +443,7 @@ export class Rfc64PublicCatalogReceiverV1 {
     );
     this.#applyPace?.onRestOver((contextGraphId) => {
       this.#restsEnded += 1;
-      this.#tasks.endRest(contextGraphId);
+      this.#tasks.nextTurn(contextGraphId);
       this.#pump();
     });
     this.#maxConcurrent = rfc64ReceiverPositiveIntV1(

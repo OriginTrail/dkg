@@ -75,6 +75,10 @@ export interface Rfc64ReceiverLifecycleTaskV1 {
   restOver?: boolean;
   /** When its turn came: the rest it waited for ended, or it ran without one. On the clock of the pace. */
   restedAt?: number;
+  /** Since when it has been held back, on the same clock. */
+  heldAt?: number;
+  /** While it runs as a follow-up head: ends its turn. */
+  endTurn?: () => void;
   /** Who delivered the head, by provider context key; a task without any never coalesces. */
   readonly providers?: ReadonlyMap<string, unknown>;
 }
@@ -245,7 +249,8 @@ export class Rfc64ReceiverTaskLifecycleV1<
     const index = this.#queue.findIndex((task) => {
       if (this.#activeByScopeKey.has(task.scopeKey)) return false;
       if (!this.#rests(task)) return true;
-      this.pace?.hold(task.contextGraphId);
+      task.heldAt ??= this.pace!.now();
+      this.pace!.hold(task.contextGraphId, task.heldAt);
       return false;
     });
     if (index < 0) return undefined;
@@ -265,19 +270,28 @@ export class Rfc64ReceiverTaskLifecycleV1<
   }
 
   #isFollowUp(task: TTask): boolean {
-    if (task.restOver === true || task.passedOver === true || !isCoalescibleAmbientHeadV1(task)) return false;
-    const settled = this.#settledVersionByScopeKey.get(task.scopeKey);
-    return settled !== undefined && task.catalogVersion > settled;
+    return task.restOver !== true && task.passedOver !== true && this.#isNewerThanSettled(task);
   }
 
-  /** The rest of a graph (or of all of them) is over: every follow-up head queued now may run. */
-  endRest(contextGraphId?: string): void {
-    for (const task of this.#queue) {
-      if (contextGraphId !== undefined && task.contextGraphId !== contextGraphId) continue;
-      if (!this.#isFollowUp(task)) continue;
-      task.restOver = true;
-      task.restedAt = this.pace?.now();
-    }
+  #isNewerThanSettled(task: TTask): boolean {
+    const settled = this.#settledVersionByScopeKey.get(task.scopeKey);
+    return settled !== undefined && task.catalogVersion > settled && isCoalescibleAmbientHeadV1(task);
+  }
+
+  /** The rest of a graph is over: the follow-up head that has waited longest may run, and the others wait for their turn. */
+  nextTurn(contextGraphId: string): void {
+    const next = this.#queue.find((task) => task.contextGraphId === contextGraphId && this.#isFollowUp(task));
+    if (next !== undefined) this.#endRestOf(next);
+  }
+
+  /** Every follow-up head queued now may run, in all graphs. */
+  endRest(): void {
+    for (const task of this.#queue) if (this.#isFollowUp(task)) this.#endRestOf(task);
+  }
+
+  #endRestOf(task: TTask): void {
+    task.restOver = true;
+    task.restedAt = this.pace?.now();
   }
 
   /**
@@ -356,6 +370,7 @@ export class Rfc64ReceiverTaskLifecycleV1<
   }
 
   begin(task: TTask): void {
+    if (this.#isNewerThanSettled(task)) task.endTurn = this.pace?.takeTurn(task.contextGraphId);
     this.#active.add(task);
     this.#activeByScopeKey.set(task.scopeKey, task);
     task.running = true;
@@ -364,6 +379,8 @@ export class Rfc64ReceiverTaskLifecycleV1<
   }
 
   finishRunning(task: TTask): void {
+    task.endTurn?.();
+    task.endTurn = undefined;
     task.running = false;
     this.#active.delete(task);
     if (this.#activeByScopeKey.get(task.scopeKey) === task) {
