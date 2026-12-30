@@ -31,7 +31,7 @@ export interface SwmFanoutPeerSelectorOptions {
 export interface SelectSwmFanoutPeersInput {
   contextGraphId: string;
   candidatePeers: readonly string[];
-  carriedByCatalog?: boolean;
+  carriedByCatalog: boolean;
   enumerationSource: CGMemberEnumeration['source'];
   now?: number;
   unknownProbeLimit?: number;

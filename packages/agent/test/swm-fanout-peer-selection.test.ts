@@ -14,6 +14,7 @@ describe('active SWM fanout peer selection', () => {
 
     const result = selector.select({
       contextGraphId: 'cg',
+      carriedByCatalog: false,
       candidatePeers: ['peer-a', 'peer-b', 'peer-c', 'peer-d'],
       enumerationSource: 'topic-subscribers',
       now: 101,
@@ -32,6 +33,7 @@ describe('active SWM fanout peer selection', () => {
 
     const result = selector.select({
       contextGraphId: 'cg',
+      carriedByCatalog: false,
       candidatePeers: ['peer-non-terminal', 'peer-failed', 'peer-unsupported', 'peer-unknown'],
       enumerationSource: 'topic-subscribers',
       now: 101,
@@ -47,6 +49,7 @@ describe('active SWM fanout peer selection', () => {
 
     const result = selector.select({
       contextGraphId: 'cg',
+      carriedByCatalog: false,
       candidatePeers: ['peer-a'],
       enumerationSource: 'topic-subscribers',
       now: 101,
@@ -68,7 +71,7 @@ describe('active SWM fanout peer selection', () => {
 
   it('expires the catalog-only refusal without forgetting a healthy subgraph route', () => {
     const selector = createSwmFanoutPeerSelector({ negativeTtlMs: 100 });
-    const base = { contextGraphId: 'cg', candidatePeers: ['a'], enumerationSource: 'topic-subscribers' as const };
+    const base = { carriedByCatalog: false, contextGraphId: 'cg', candidatePeers: ['a'], enumerationSource: 'topic-subscribers' as const };
     selector.record('cg', 'a', 'good', 0);
     selector.recordDelivery('cg', { peerId: 'a', outcome: 'rejected' }, { stage: 'initial', carriedByCatalog: true }, 1);
     expect(selector.select({ ...base, now: 99 }).knownGoodPeers).toEqual(['a']);
@@ -82,6 +85,7 @@ describe('active SWM fanout peer selection', () => {
 
     expect(selector.select({
       contextGraphId: 'cg',
+      carriedByCatalog: false,
       candidatePeers: ['peer-a'],
       enumerationSource: 'topic-subscribers',
       now: 101,
@@ -89,6 +93,7 @@ describe('active SWM fanout peer selection', () => {
 
     expect(selector.select({
       contextGraphId: 'cg',
+      carriedByCatalog: false,
       candidatePeers: ['peer-a'],
       enumerationSource: 'topic-subscribers',
       now: 100 + SWM_FANOUT_PEER_NEGATIVE_TTL_MS + 1,
@@ -101,6 +106,7 @@ describe('active SWM fanout peer selection', () => {
 
     expect(selector.select({
       contextGraphId: 'cg-b',
+      carriedByCatalog: false,
       candidatePeers: ['peer-a'],
       enumerationSource: 'topic-subscribers',
       now: 101,
@@ -108,6 +114,7 @@ describe('active SWM fanout peer selection', () => {
 
     expect(selector.select({
       contextGraphId: 'cg-a',
+      carriedByCatalog: false,
       candidatePeers: ['peer-b'],
       enumerationSource: 'topic-subscribers',
       now: 101,
@@ -120,6 +127,7 @@ describe('active SWM fanout peer selection', () => {
 
     const result = selector.select({
       contextGraphId: 'curated-cg',
+      carriedByCatalog: false,
       candidatePeers: ['offline-allowlist-peer', 'online-allowlist-peer'],
       enumerationSource: 'allowlist',
       now: 101,
