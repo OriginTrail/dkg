@@ -462,7 +462,12 @@ describe('legacy published presence', () => {
       { subject, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(subject === UAL ? chain.root : neighborRoot)}"`, graph },
     ]));
     await insert(data, [x, y, ...neighbor]);
-    await store.delete([{ ...y, graph: data }]);
+    // Neither two-statement publication is attributable from the mixed graph alone.
+    await expectMissing(handler());
+    const replica = contextGraphDataUri(CG, ON_CHAIN_CG.toString());
+    await insert(replica, [x, y]);
+    await expectLegacyCopy(handler());
+    await store.delete([{ ...y, graph: data }, { ...y, graph: replica }]);
     await expectMissing(handler());
   });
 

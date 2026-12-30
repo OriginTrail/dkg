@@ -363,7 +363,7 @@ function decodePrivateSnapshot(rows: readonly Record<string, string>[]): Snapsho
 }
 
 function verifyPrivateMembers(snapshot: PrivateSnapshot, requirement: MemberCheck, expected?: Uint8Array): Status {
-  const { tokenLayout, members, paired, privateRoots, anchors, neighbors, quads } = snapshot;
+  const { tokenLayout, members, paired, privateRoots, anchors } = snapshot;
   if (!members.size || (requirement === 'private' && !privateRoots.size)) return 'missing';
   if (!expected && !privateRoots.size && !anchors.size) return 'missing';
   if (!expected && (anchors.size !== 1 || anchors.has('invalid'))) return 'unknown';
@@ -372,14 +372,23 @@ function verifyPrivateMembers(snapshot: PrivateSnapshot, requirement: MemberChec
   const wanted = expected ? ethers.hexlify(expected) : [...anchors][0];
   if (!wanted) return 'unknown';
   const commitments = [...privateRoots].map(root => ethers.getBytes(root));
-  const verifies = (rows: Quad[]) => {
-    // Membership must hold in this candidate itself, independently of
-    // what a different replica might say about the same subject.
+  for (const { rows, root } of replicaCandidates(snapshot)) {
     const held = new Set(rows.map(row => row.subject));
     const absent = [...members].filter(subject => !held.has(subject));
-    if (tokenLayout || paired.size ? absent.some(subject => !paired.has(subject)) : absent.length > privateRoots.size) return false;
-    return ethers.hexlify(computeFlatKCRootV10(rows, commitments)) === wanted;
-  };
+    if (tokenLayout || paired.size ? absent.some(subject => !paired.has(subject)) : absent.length > privateRoots.size) continue;
+    if ((root ?? ethers.hexlify(computeFlatKCRootV10(rows, commitments))) === wanted) return 'present';
+  }
+  // The snapshot is complete. Unattributed overlap must reach verified
+  // recovery instead of retrying the same local read indefinitely.
+  return 'missing';
+}
+
+const MAX_NEIGHBOR_EXCLUSIONS = 4;
+
+/** Candidate rows only. Membership and root checks are identical for every copy. */
+function* replicaCandidates({ quads, privateRoots, members, neighbors }: PrivateSnapshot):
+  Generator<{ rows: Quad[]; root?: string }> {
+  if (privateRoots.size) yield { rows: [] };
   const copies = new Map<string, Quad[]>();
   const combined = new Map<string, Quad>();
   for (const quad of quads) {
@@ -388,35 +397,31 @@ function verifyPrivateMembers(snapshot: PrivateSnapshot, requirement: MemberChec
     copies.set(quad.graph, group);
     combined.set(JSON.stringify([quad.subject, quad.predicate, quad.object]), quad);
   }
-  // A private-only collection can be fully accounted for by its
-  // commitments. Rows from another publication must not displace it.
-  if (commitments.length && verifies([])) return 'present';
-  if (copies.size > 1 && [...copies.values()].some(verifies)) return 'present';
+  if (copies.size > 1) {
+    for (const rows of copies.values()) yield { rows };
+  }
   // Older replicas may each hold just part of the collection.
-  if (verifies([...combined.values()])) return 'present';
+  if (combined.size) yield { rows: [...combined.values()] };
   // In a shared replica, independently anchored single-statement publications
   // can be separated in a linear pass. Never search arbitrary row subsets or
   // accept the remainder without checking the requested publication's root.
-  if (!commitments.length && combined.size > 1) {
+  if (!privateRoots.size && combined.size > 1 && (neighbors.size || members.size === 1)) {
     const remaining: Quad[] = [], shared: Quad[] = [];
     for (const quad of combined.values()) {
       const owner = ethers.hexlify(computeFlatKCRootV10([quad], []));
-      if (members.size === 1 && members.has(quad.subject) && owner === wanted) return 'present';
+      if (members.size === 1) yield { rows: [quad], root: owner };
       if (neighbors.has(owner)) shared.push(quad);
       else remaining.push(quad);
     }
-    if (shared.length && verifies(remaining)) return 'present';
+    if (shared.length) yield { rows: remaining };
     // A statement can be owned by both assets. For a small number of
     // independently identified neighbors, exclude one neighbor at a time,
     // keeping any other shared statements. Cap extra full-copy checks.
-    if (shared.length > 1 && shared.length <= 4) {
+    if (shared.length > 1 && shared.length <= MAX_NEIGHBOR_EXCLUSIONS) {
       const all = [...combined.values()];
       for (const neighbor of shared) {
-        if (verifies(all.filter(row => row !== neighbor))) return 'present';
+        yield { rows: all.filter(row => row !== neighbor) };
       }
     }
-    // This snapshot is complete. If provenance is still ambiguous, try
-    // verified recovery instead of retrying the same read indefinitely.
   }
-  return 'missing';
 }
