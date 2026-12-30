@@ -14,6 +14,7 @@ const ONLY_SHARED = `${ID}-only-shared`;
 const EVEN = `${ID}-even`;
 const HIDDEN = `${ID}-hidden`;
 const BUSY = `${ID}-busy`;
+const PAGE_VALUES = `${ID}-page-values`;
 const PROJECTED = `${ID}-projected`;
 const uri = (id: string) => `did:dkg:context-graph:${id}`;
 const VM = `${uri(ID)}/_verifiable_memory/a/1`;
@@ -28,6 +29,11 @@ const item = (name: string, kind: string, graph: string) => [
 ];
 
 const data: Quad[] = [
+  // An unrestricted LIMIT 1 would choose urn:a before the shared candidate.
+  quad('urn:a', VIA, '"published"', uri(PAGE_VALUES)),
+  quad('urn:both', VIA, '"published"', uri(PAGE_VALUES)),
+  quad('urn:both', VIA, '"shared"', `${uri(PAGE_VALUES)}/_shared_memory/a/1`),
+  quad('urn:both', NOTE, '"sibling"', `${uri(PAGE_VALUES)}/_shared_memory/a/1`),
   // Published: a, c, e. Shared: b, d, f, and e once more. Sorted, the two parts alternate.
   ...item('a', 'x', uri(ID)), ...item('c', 'y', VM), ...item('e', 'x', VM),
   ...item('b', 'x', `${SWM}/2`), ...item('d', 'y', `${SWM}/2`), ...item('f', 'z', `${SWM}/3`), ...item('e', 'x', `${SWM}/3`),
@@ -364,14 +370,18 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await rows(text.replace('"published"', '"shared"'), scope)).toEqual([{ s: 'urn:both' }]);
   });
 
-  it('retains trailing VALUES when matching the graph of a winning page', async () => {
+  it('applies trailing VALUES to the winner and to its matching graph', async () => {
     const text = `SELECT ?s WHERE {
-      { SELECT ?s WHERE { ?s <${VIA}> ?v } ORDER BY ?s LIMIT 1 VALUES ?v { "published" } }
+      { SELECT ?s WHERE { ?s <${VIA}> ?v } ORDER BY ?s LIMIT 1 VALUES ?v { "shared" } }
       { SELECT ?s WHERE { ?s <${NOTE}> ?b } }
     } ORDER BY ?s`;
-    const scope = { contextGraphId: PROJECTED };
-    expect(await rows(text, scope)).toEqual([]);
-    expect(await rows(text.replace('"published"', '"shared"'), scope)).toEqual([{ s: 'urn:both' }]);
+    const scope = { contextGraphId: PAGE_VALUES };
+    expect(await rows(text, scope)).toEqual([{ s: 'urn:both' }]);
+    expect(await rows(text.replace('VALUES ?v { "shared" }', ''), scope)).toEqual([]);
+    // Force urn:both to win on the published side. Replaying both graphs
+    // would incorrectly let the shared sibling through.
+    const published = text.replace('"shared"', '"published"').replace('BY ?s LIMIT', 'BY DESC(?s) LIMIT');
+    expect(await rows(published, scope)).toEqual([]);
   });
 
   it('projects variables introduced only in trailing VALUES through a sliced wildcard join', async () => {
