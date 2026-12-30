@@ -1,3 +1,4 @@
+import { EvmLogRangeUnavailableError } from '../src/evm-log-range.js';
 import { ethers } from 'ethers';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -388,6 +389,36 @@ describe('a registry above the fast cap without Multicall3', () => {
       mine: () => { atAnchor = latestId; },
     };
   }
+
+  const refused = new Error('no configured RPC could serve the log range', {
+    cause: new EvmLogRangeUnavailableError('historical logs unavailable', { kind: 'depth' }),
+  });
+
+  it('uses current slots if the shorter log scan runs out of history', async () => {
+    const { adapter, queryEventLogsPage, slotReads } = longRegistry(100n, 2);
+    queryEventLogsPage.mockRejectedValueOnce(refused);
+    await expect(lookUp(adapter, [100n, 101n])).resolves.toEqual(new Map([[name(100n), 100n], [name(101n), null]]));
+    expect(new Set(slotReads).size).toBe(100);
+    expect(queryEventLogsPage).toHaveBeenCalledOnce();
+  });
+
+  it('does not convert a background scan to foreground-sized work', async () => {
+    const { adapter, queryEventLogsPage, slotReads } = longRegistry(100n, 2);
+    queryEventLogsPage.mockRejectedValueOnce(refused);
+    await expect(withRpcRequestContext({ requestClass: 'background' }, () => lookUp(adapter, [100n]))).rejects.toBe(refused);
+    expect(slotReads).toEqual([]);
+  });
+
+  it('does not fall back on invalid data or after cancellation', async () => {
+    const { adapter, queryEventLogsPage, slotReads } = longRegistry(100n, 2);
+    const invalid = new Error('invalid ContextGraphCreated log');
+    queryEventLogsPage.mockRejectedValueOnce(invalid);
+    await expect(lookUp(adapter, [100n])).rejects.toBe(invalid);
+    const controller = new AbortController();
+    queryEventLogsPage.mockImplementationOnce(async () => { controller.abort(); throw refused; });
+    await expect(lookUp(adapter, [100n], controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(slotReads).toEqual([]);
+  });
 
   it('reads the names one by one where that takes fewer requests than the log pages', async () => {
     const { adapter, queryEventLogsPage, slotReads, register, mine } = longRegistry(100n, 101);
