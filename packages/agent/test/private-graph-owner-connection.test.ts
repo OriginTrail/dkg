@@ -169,6 +169,17 @@ describe('connecting to the owner of a private graph', () => {
     internals.localAgents.set(OWNER_WALLET.address, { agentAddress: OWNER_WALLET.address });
     await expect(lookup()).rejects.toBe(failure);
     expect(current).toHaveBeenCalledOnce();
+
+    internals.localAgents.delete(OWNER_WALLET.address);
+    const next = new AbortController();
+    current.mockImplementationOnce(async () => {
+      next.abort(failure);
+      return [OWNER_PEER];
+    });
+    await expect(internals.lookUpGraphOwnerPeers(GRAPH, {
+      isConnected: () => true, failedRecently: () => false,
+    }, next.signal)).rejects.toBe(failure);
+    expect(current).toHaveBeenCalledTimes(2);
     expect(refresh).not.toHaveBeenCalled();
   });
 

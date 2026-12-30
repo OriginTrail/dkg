@@ -208,23 +208,23 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
     }
     const wallet = ownerDid.slice(AGENT_DID_PREFIX.length);
     const local = () => localAgentKeyOf(this.localAgents, wallet) !== undefined;
-    const lookup = async (refreshed: boolean): Promise<readonly string[]> => {
+    const lookup = async () => {
       signal?.throwIfAborted();
       if (local()) return [];
       const found = await this.discovery.findCurrentAgentPeerIds(wallet, {
         limit: AGENT_CURRENT_PEERS_LIMIT, signal, isLive: peers.isConnected,
       });
       signal?.throwIfAborted();
-      if (local()) return [];
-      const peerIds = found.filter(peerId => peerId !== this.peerId);
-      if (refreshed) return peerIds;
-      const noneLeft = peerIds.every(peerId => (need === 'owner' && listedOwnerPeersOf(this).wasAskedInVain(ownerOf(contextGraphId), peerId))
-        || (!peers.isConnected(peerId) && peers.failedRecently(peerId)));
-      if (!noneLeft) return peerIds;
-      await this.ensureAgentsInOnDemandPhonebook([wallet], signal, need);
-      return lookup(true);
+      return local() ? [] : found.filter(peerId => peerId !== this.peerId);
     };
-    return lookup(false);
+    const peerIds = await lookup();
+    signal?.throwIfAborted();
+    if (local()) return [];
+    const noneLeft = peerIds.every(peerId => (need === 'owner' && listedOwnerPeersOf(this).wasAskedInVain(ownerOf(contextGraphId), peerId))
+      || (!peers.isConnected(peerId) && peers.failedRecently(peerId)));
+    if (!noneLeft) return peerIds;
+    await this.ensureAgentsInOnDemandPhonebook([wallet], signal, need);
+    return lookup();
   }
 
   /** The memory of graph owners' peers, the same one shares use. */
