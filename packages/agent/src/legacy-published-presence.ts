@@ -32,10 +32,13 @@ type Status = 'present' | 'missing' | 'unknown';
 export type Presence =
   | { status: 'unknown'; reason: string }
   | { status: 'unmarked' }
-  | { status: 'missing' | 'present'; graphs: readonly string[]; namespaceEstablished: boolean };
+  | { status: 'missing'; namespaceEstablished: boolean }
+  | { status: 'present'; namespaceEstablished: false }
+  | { status: 'present'; namespaceEstablished: true; graphs: readonly string[] };
 
 function published(status: 'present' | 'missing', graphs: readonly string[], namespaceEstablished: boolean): Presence {
-  return { status, graphs, namespaceEstablished };
+  if (status === 'missing') return { status, namespaceEstablished };
+  return namespaceEstablished ? { status, namespaceEstablished, graphs } : { status, namespaceEstablished };
 }
 
 type Route = {
@@ -120,10 +123,18 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Route | Pr
     else if (routeFacts.has(fact)) facts.add(fact);
     else return { status: 'unknown', reason: 'unrecognized presence result' };
   }
+  if (!facts.has('marked')) {
+    // A full page of conflicting labels can hide the marker. Only this
+    // exceptional case needs another read before permitting share recovery.
+    if (discovery.bindings.length < routeResultLimit) return { status: 'unmarked' };
+    const check = await store.query(`SELECT * WHERE { ${union(meta, `<${ual}> <${DKG}status> "confirmed"`)} } LIMIT 1`,
+      { source: 'agent.finalization.legacyMarker' });
+    if (check.type !== 'bindings') return { status: 'unknown', reason: 'unexpected marker check' };
+    if (!check.bindings.length) return { status: 'unmarked' };
+  }
   // A persistent label conflict will not be fixed by re-reading the
   // same metadata. Ask for recovery without trusting either namespace.
   if (names.size > 1) return published('missing', [], false);
-  if (!facts.has('marked')) return { status: 'unmarked' };
   const inferred = names.size ? stripLiteral([...names][0]!) : undefined;
   if (inferred !== undefined && !validateSubGraphName(inferred).valid) {
     return published('missing', [], false);
@@ -169,7 +180,7 @@ function presencePatterns({ meta, data, marker, namespaceGuard }: Route, ual: st
     union(meta, directCommitment(ual)),
     union(meta, `${entity} ?member <${DKG}partOf> <${ual}> ; <${DKG}privateMerkleRoot> ?priv ; ?entityPredicate ?paired`),
   ].join(' UNION ');
-  return { ual, marker, namespaceGuard, links, payload, replica, memberLinks, commitments, orphaned };
+  return { meta, ual, marker, namespaceGuard, links, payload, replica, memberLinks, commitments, orphaned };
 }
 
 /** A marker alone cannot settle an older asset. Check all linked subjects
@@ -208,7 +219,7 @@ export async function legacyPublishedPresence(store: TripleStore, asset: Asset):
     // Shared subjects and private commitments both require a complete
     // snapshot matching the asset's own anchor.
     step = 'member snapshot';
-    const snapshot = await readPrivateSnapshot(store, route, patterns);
+    const snapshot = await readPrivateSnapshot(store, patterns);
     step = 'member verification';
     const status = snapshot.kind === 'complete'
       ? verifyPrivateMembers(snapshot, row.hasPrivate !== undefined, asset.merkleRoot) : snapshot.kind;
@@ -228,8 +239,8 @@ type PrivateSnapshot = {
 type SnapshotResult = PrivateSnapshot | { kind: 'unknown' | 'missing' };
 
 async function readPrivateSnapshot(
-  store: TripleStore, { meta }: Route,
-  { ual, marker, namespaceGuard, links, payload, replica, memberLinks, commitments, orphaned }: ReturnType<typeof presencePatterns>,
+  store: TripleStore,
+  { meta, ual, marker, namespaceGuard, links, payload, replica, memberLinks, commitments, orphaned }: ReturnType<typeof presencePatterns>,
 ): Promise<SnapshotResult> {
   const anchor = union(meta, `<${ual}> <${DKG}merkleRoot> ?stored`);
   // The publisher includes skolemized blank nodes in a root's public

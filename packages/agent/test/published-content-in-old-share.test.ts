@@ -280,13 +280,22 @@ describe('a published asset held only as an old share', () => {
     await expect(reconcile(target)).resolves.toBe('already-confirmed');
   });
 
+  it.each([2, 8])('recovers from a verified old share despite %i stale labels without a marker', async count => {
+    await seedOldShare(ROWS, LOWER_CASE_SHARE);
+    await store.insert(Array.from({ length: count }, (_, i) => ({
+      subject: UAL, predicate: DKG + 'subGraphName', object: `"old-${i}"`, graph: contextGraphMetaUri(CG),
+    })));
+    await expect(reconcile(handler())).resolves.toBe('promoted');
+    await expect(store.countQuads(PUBLISHED)).resolves.toBe(ROWS.length);
+  });
+
   it('never promotes either share on the strength of an inferred replica name', async () => {
     const name = 'requested';
     const replica = contextGraphSubGraphUri(CG, name);
     const namedVm = contextGraphLayerUri(CG, MemoryLayer.VerifiableMemory, AUTHOR, NUMBER, name);
     await listInOlderLayout();
     await store.insert([{ subject: UAL, predicate: DKG + 'subGraphName', object: '"requested"', graph: contextGraphMetaUri(CG) }]);
-    await insert(replica, ROWS);
+    await insert(replica, [EXTRA, ...ROWS.slice(1)]);
     await seedOldShare(ROWS, LOWER_CASE_SHARE);
     await seedOldShare(ROWS, contextGraphLayerUri(CG, MemoryLayer.SharedWorkingMemory, AUTHOR, NUMBER, name));
     const leafCount = vi.spyOn(chain, 'leafCount');
