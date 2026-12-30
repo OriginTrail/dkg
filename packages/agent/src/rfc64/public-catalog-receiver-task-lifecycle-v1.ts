@@ -6,6 +6,7 @@ import type {
 import type { Rfc64PublicCatalogHeadAnnouncementV1 } from
   './public-catalog-transport-v1.js';
 import { RFC64_CATALOG_HEAD_LINEAGE_WINDOW_V1 } from './catalog-head-lineage-v1.js';
+import type { Rfc64CatalogApplyPaceV1 } from '../internal/catalog-apply-pace.js';
 
 /** How many heads a jump may leave out after the durable head of its scope. */
 const RFC64_RECEIVER_MAX_HEAD_JUMP_V1 = BigInt(RFC64_CATALOG_HEAD_LINEAGE_WINDOW_V1);
@@ -70,6 +71,10 @@ export interface Rfc64ReceiverLifecycleTaskV1 {
   settled?: boolean;
   /** A newer head of its scope ran in its place once; it now runs in queue order. */
   passedOver?: boolean;
+  /** It ran, rested, or somebody waits for it: it no longer waits for its graph's rest. */
+  restOver?: boolean;
+  /** When the rest it waited for ended, on the clock of the pace. */
+  restedAt?: number;
   /** Who delivered the head, by provider context key; a task without any never coalesces. */
   readonly providers?: ReadonlyMap<string, unknown>;
 }
@@ -98,12 +103,16 @@ export class Rfc64ReceiverTaskLifecycleV1<
    * the durable head is at least that one.
    */
   readonly #settledVersionByScopeKey = new Map<string, bigint>();
+  /** The graph of each of those scopes. */
+  readonly #graphOfSettledScopeKey = new Map<string, string>();
 
   constructor(
     private readonly onSettled: (
       task: TTask,
       result: Rfc64PublicCatalogReceiverCompletionV1,
     ) => void,
+    /** Without one, no head ever rests. */
+    private readonly pace?: Rfc64CatalogApplyPaceV1,
   ) {}
 
   get queuedCount(): number {
@@ -122,8 +131,10 @@ export class Rfc64ReceiverTaskLifecycleV1<
     return this.#pendingByKey.size;
   }
 
+  /** A resting head doesn't count, see {@link endRestsForWaiter}. */
   get isIdle(): boolean {
-    return this.#queue.length === 0 && this.#deferred.size === 0 && this.#active.size === 0;
+    return this.#deferred.size === 0 && this.#active.size === 0
+      && this.#queue.every((task) => this.#rests(task));
   }
 
   /**
@@ -139,11 +150,12 @@ export class Rfc64ReceiverTaskLifecycleV1<
    * exact id their tasks were filed under.
    *
    * Deferred tasks count as busy, matching `isIdle`: a task waiting on its
-   * retry timer is work this context graph has not finished.
+   * retry timer is work this context graph has not finished. Resting heads
+   * don't, see {@link endRestsForWaiter}.
    */
   isIdleForContextGraph(contextGraphId: string): boolean {
     for (const task of this.#queue) {
-      if (task.contextGraphId === contextGraphId) return false;
+      if (task.contextGraphId === contextGraphId && !this.#rests(task)) return false;
     }
     for (const task of this.#deferred) {
       if (task.contextGraphId === contextGraphId) return false;
@@ -230,10 +242,77 @@ export class Rfc64ReceiverTaskLifecycleV1<
    *   lock already made every head of a scope wait for each one before it.
    */
   takeNextRunnable(): TTask | undefined {
-    const index = this.#queue.findIndex((task) => !this.#activeByScopeKey.has(task.scopeKey));
+    const index = this.#queue.findIndex((task) => {
+      if (this.#activeByScopeKey.has(task.scopeKey)) return false;
+      if (!this.#rests(task)) return true;
+      this.pace?.hold(task.contextGraphId);
+      return false;
+    });
     if (index < 0) return undefined;
     const [task] = this.#queue.splice(this.#newestAmbientHeadOfScopeAt(index), 1);
     return task;
+  }
+
+  /**
+   * Whether a queued head waits for the rest of its graph (see
+   * `internal/catalog-apply-pace.ts`). Only a FOLLOW-UP does: a delivered
+   * hint newer than a head of its scope that settled in this process. The
+   * first head of a scope, a head a caller awaits, and a verified current head
+   * never rest, and neither does a head that a newer one was tried in place of.
+   */
+  #rests(task: TTask): boolean {
+    return this.#isFollowUp(task) && this.pace?.rests(task.contextGraphId) === true;
+  }
+
+  #isFollowUp(task: TTask): boolean {
+    if (task.restOver === true || task.passedOver === true || !isCoalescibleAmbientHeadV1(task)) return false;
+    const settled = this.#settledVersionByScopeKey.get(task.scopeKey);
+    return settled !== undefined && task.catalogVersion > settled;
+  }
+
+  /** The rest of a graph (or of all of them) is over: every follow-up head queued now may run. */
+  endRest(contextGraphId?: string): void {
+    for (const task of this.#queue) {
+      if (contextGraphId !== undefined && task.contextGraphId !== contextGraphId) continue;
+      if (!this.#isFollowUp(task)) continue;
+      task.restOver = true;
+      task.restedAt = this.pace?.now();
+    }
+  }
+
+  /**
+   * Somebody waits for this graph, or for every graph, to become idle: the
+   * heads accepted so far run without a rest. A head that comes later and
+   * rests is not what they wait for, so it doesn't count as busy. Otherwise a
+   * graph with steady shares would hardly ever read idle. Returns how many
+   * resting heads this let through.
+   */
+  endRestsForWaiter(contextGraphId?: string): number {
+    let ended = 0;
+    if (this.pace === undefined) return ended;
+    for (const task of this.#pendingByKey.values()) {
+      if (contextGraphId !== undefined && task.contextGraphId !== contextGraphId) continue;
+      if (this.#rests(task)) ended += 1;
+      task.restOver = true;
+    }
+    return ended;
+  }
+
+  /**
+   * Whether a background pull of this scope's current head has to wait: the
+   * scope settled a head here and its graph rests, or the head that rested has
+   * its turn now. The pull would apply the same list beside the rest. A head
+   * that rested and still isn't applied after `maxRestMs` holds up no pull.
+   */
+  holdsBackgroundPull(scopeKey: string, contextGraphId: string): boolean {
+    const pace = this.pace;
+    if (pace === undefined || !this.#settledVersionByScopeKey.has(scopeKey)) return false;
+    if (pace.rests(contextGraphId)) return true;
+    for (const task of this.#pendingByKey.values()) {
+      if (task.scopeKey === scopeKey && task.restedAt !== undefined
+        && pace.now() - task.restedAt < pace.maxRestMs) return true;
+    }
+    return false;
   }
 
   /** The queue index of the task to run in place of the one at `index`. */
@@ -243,6 +322,8 @@ export class Rfc64ReceiverTaskLifecycleV1<
     if (!isCoalescibleAmbientHeadV1(first) || first.passedOver === true || durable === undefined) {
       return index;
     }
+    // A head at or below the durable one only settles; it brings no resting head forward.
+    if (first.catalogVersion <= durable && this.pace?.rests(first.contextGraphId) === true) return index;
     // The delivered heads of the scope, up to its first caller-awaited head.
     const heads: TTask[] = [first];
     for (let candidate = index + 1; candidate < this.#queue.length; candidate += 1) {
@@ -273,6 +354,7 @@ export class Rfc64ReceiverTaskLifecycleV1<
     this.#active.add(task);
     this.#activeByScopeKey.set(task.scopeKey, task);
     task.running = true;
+    task.restOver = true;
   }
 
   finishRunning(task: TTask): void {
@@ -294,6 +376,10 @@ export class Rfc64ReceiverTaskLifecycleV1<
     completion: (task: TTask) => Rfc64PublicCatalogReceiverCompletionV1,
     notify: (waiter: () => void) => void,
   ): void {
+    // A graph that is left and joined again starts with first heads.
+    for (const [scopeKey, graph] of this.#graphOfSettledScopeKey) {
+      if (graph === contextGraphId) this.#forgetSettledScope(scopeKey);
+    }
     const tasks = new Set(
       [...this.#pendingByKey.values()].filter(
         (task) => task.contextGraphId === contextGraphId,
@@ -389,12 +475,18 @@ export class Rfc64ReceiverTaskLifecycleV1<
   #recordSettledHead(task: TTask): void {
     const settled = this.#settledVersionByScopeKey.get(task.scopeKey);
     if (settled !== undefined && settled >= task.catalogVersion) return;
-    this.#settledVersionByScopeKey.delete(task.scopeKey);
+    this.#forgetSettledScope(task.scopeKey);
     if (this.#settledVersionByScopeKey.size >= RFC64_RECEIVER_MAX_SETTLED_SCOPES_V1) {
       const oldest = this.#settledVersionByScopeKey.keys().next().value;
-      if (oldest !== undefined) this.#settledVersionByScopeKey.delete(oldest);
+      if (oldest !== undefined) this.#forgetSettledScope(oldest);
     }
     this.#settledVersionByScopeKey.set(task.scopeKey, task.catalogVersion);
+    this.#graphOfSettledScopeKey.set(task.scopeKey, task.contextGraphId);
+  }
+
+  #forgetSettledScope(scopeKey: string): void {
+    this.#settledVersionByScopeKey.delete(scopeKey);
+    this.#graphOfSettledScopeKey.delete(scopeKey);
   }
 }
 
