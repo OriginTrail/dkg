@@ -16,15 +16,16 @@
  *   - Its key reserves the same, less what a served call was charged, until
  *     the gateway knows whether it landed. The book never touches a key: what
  *     changes a reservation returns by how much, and the ledger settles it.
- *   - It counts the calls each seller refused or never answered in an epoch.
+ *   - It counts the calls each seller refused or never answered in an epoch,
+ *     but for those too long for their model.
  */
-import { costOf, isKept, nonceCost, nonceOf } from './nonce-costs.js';
+import { TOO_LONG, costOf, isKept, nonceCost, nonceOf } from './nonce-costs.js';
 import type { ReceiptWire, ServiceRequestWire } from './wire.js';
 
 /**
  * A call the buyer keeps, from before it is sent: `held`, its receipt checked, until it lands; `refused`, its
  * receipt failing the check `problem` names; or `open`, with no receipt, as its seller refused it (`problem` is the
- * seller's code), never answered (`unanswered`), or the node stopped while it waited (`sent`).
+ * seller's code, or `TOO_LONG`), never answered (`unanswered`), or the node stopped while it waited (`sent`).
  */
 export interface HeldReceipt {
   /** Digest at acceptance, absent on receipts recorded before domain rotation support. */
@@ -211,10 +212,10 @@ export class CallBook {
     return kept ? [kept.call.keyId, this.change(kept.nonce, budgetOf(kept.call), () => { kept.nonce.holdsKey = false; })] : [r.keyId, 0n];
   }
 
-  /** One more call its seller refused or never answered in its epoch: how many so far. */
+  /** One more call its seller refused or never answered in its epoch, unless it was too long for its model: how many so far. */
   unsettledBy(r: HeldReceipt): number {
     const key = `${r.epoch}:${r.seller}`;
-    const count = (this.unsettled.get(key) ?? 0) + 1;
+    const count = (this.unsettled.get(key) ?? 0) + (r.problem === TOO_LONG ? 0 : 1);
     this.unsettled.set(key, count);
     return count;
   }

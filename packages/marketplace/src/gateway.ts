@@ -61,8 +61,8 @@
  * when the key is charged that value if the request landed. Calls under one
  * nonce count at the most value of them all, once, and at the receipt of the
  * one that was served once the chain shows the nonce used. A seller that
- * refuses or leaves unanswered `MAX_UNSETTLED_PER_SELLER` calls in an epoch is
- * out of routing for the rest of it, so its calls hold no more. The activity
+ * refuses or leaves unanswered `MAX_UNSETTLED_PER_SELLER` calls in an epoch,
+ * but for those too long for its model, is out of routing for the rest of it. The activity
  * lists these calls too, at their most value, with why.
  *
  * Its job, every tick: the calls whose nonces the chain shows used have
@@ -98,7 +98,7 @@ import { serviceIdOf } from './offers.js';
 import { chatShape, type GatewayChatAnswer } from './gateway-chat.js';
 import { SellerTurns, askForPlace, largeSizeAt, noRoute, sellerTurn, sendLargeCall, serveMessage } from './gateway-large.js';
 import {
-  epochEnding, fail, gone, tooLarge, tooManyTokens,
+  epochEnding, fail, gone, isTooLong, tooLarge, tooManyTokens,
   type CallOptions, type CallShape, type GatewayAnswer, type GatewayCaller, type PaidAnswer, type PreparedCall,
   type ServedForCaller, type ShapedResponse,
 } from './gateway-types.js';
@@ -107,7 +107,7 @@ export { unitsBound, type GatewayChatAnswer } from './gateway-chat.js';
 export type {
   CallOptions, CallShape, GatewayAnswer, GatewayCaller, PaidAnswer, PreparedCall, ServedForCaller, ShapedResponse,
 } from './gateway-types.js';
-import { addedBy, byNonce, isKept, nonceCost, nonceToTake, usedOf } from './nonce-costs.js';
+import { TOO_LONG, addedBy, byNonce, isKept, nonceCost, nonceToTake, usedOf } from './nonce-costs.js';
 import { reconcileSubscription, type ReconciledRow } from './reconcile.js';
 import { CALL_RETRY_MS, type Route, type Router } from './router.js';
 import { receiptSignerOf, DEFAULT_STOP_SERVING_SECONDS } from './seller.js';
@@ -194,7 +194,7 @@ export interface CallView {
   state: 'held' | 'landed' | 'missed' | 'refused';
   outcome: CallOutcome;
   /**
-   * Set on a call with no receipt the node relies on: its seller's refusal code, `unanswered`, `sent` (the node
+   * Set on a call with no receipt the node relies on: its seller's refusal code, `TooLong`, `unanswered`, `sent` (the node
    * stopped while it waited), or the check its receipt failed. Its `units` and `value` are then the most its request
    * allows, which its nonce holds until it lands or its epoch ends (nonce-costs.ts).
    */
@@ -655,8 +655,9 @@ export class Gateway {
       // A call service's refusal to retry leaves its seller out for a short while; a model's, for ten minutes.
       else if (answer.code !== 'EpochEnding' && c.shape.needs.call) router.unreachable(route.seller, CALL_RETRY_MS);
       else if (answer.code !== 'EpochEnding') router.unreachable(route.seller);
-      await this.keepUnsettled({ ...kept, problem: answer.code });
-      if (answer.tooLong && !c.shape.needs.call) return tooManyTokens(route.large?.contextTokens);
+      const tooLong = isTooLong(answer, c.shape, route.large);
+      await this.keepUnsettled({ ...kept, problem: tooLong ? TOO_LONG : answer.code });
+      if (tooLong) return tooManyTokens(route.large?.contextTokens);
       return fail(502, 'seller_refused', `the seller refused the call: ${answer.code}`, { sellerCode: answer.code, retry: answer.retry });
     }
     const checked = await this.checkReceipt(domain, request, kept.callId, c.budgetIndex, answer, c.shape);

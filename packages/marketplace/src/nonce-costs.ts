@@ -87,6 +87,12 @@ export async function usedOf(chain: Pick<MarketplaceChainAdapter, 'nonceWord'>, 
 }
 
 /**
+ * The buyer's own word, as a kept call's `problem`, for a `BadRequest` that says the call has more tokens than its
+ * model takes: the caller's to answer, so it does not count towards shutting its seller out, also once read back.
+ */
+export const TOO_LONG = 'TooLong';
+
+/**
  * The refusals that say a model's call was not served, and is not being served. A seller (seller.ts) gives them only
  * once the call has its subscription's turn and no stored answer, or to a message it would refuse each time. Every
  * other one ends the nonce, a code added later too: a call sent again, as when its line broke, is checked anew before
@@ -97,7 +103,7 @@ export async function usedOf(chain: Pick<MarketplaceChainAdapter, 'nonceWord'>, 
  * the backend takes none, and the running one is sent again just then. The next call is then refused as `NonceUsed`:
  * one call fails, the largest cap stays held as ever, and the seller is paid for the call it served.
  */
-const SURELY_NOT_SERVED: ReadonlySet<string> = new Set<ServeErrorCode>(['BadRequest', 'UpstreamError', 'UnitsTooFew', 'BudgetExhausted']);
+const SURELY_NOT_SERVED: ReadonlySet<string> = new Set<ServeErrorCode | typeof TOO_LONG>(['BadRequest', TOO_LONG, 'UpstreamError', 'UnitsTooFew', 'BudgetExhausted']);
 
 const isRefused = (r: HeldReceipt): boolean => r.state === 'open' && SURELY_NOT_SERVED.has(r.problem ?? '');
 

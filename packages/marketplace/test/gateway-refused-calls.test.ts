@@ -18,7 +18,7 @@ import {
   type MarketplaceChainAdapter, type QueryInferenceReceipt,
 } from '@origintrail-official/dkg-chain';
 import {
-  AccessKeys, BUYER_LEDGER_FILE, Buyer, BuyerStore, Gateway, Router, SERVE_ERRORS, Seller, UpstreamError,
+  AccessKeys, BUYER_LEDGER_FILE, Buyer, BuyerStore, Gateway, MAX_UNSETTLED_PER_SELLER, Router, SERVE_ERRORS, Seller, UpstreamError,
   decodeMessage, encodeMessage, requestFromWire, serviceIdOf, signServiceOffer,
   type AccessKey, type CallView, type Completion, type GatewayAnswer, type GatewayDeps, type OpenReceipt, type ServeErrorCode, type ServeResponse, type ServiceOffer,
   type ServiceRequestWire,
@@ -390,6 +390,37 @@ describe('a nonce ends', () => {
     expect((await call(20)).status).toBe(200);
     expect(nonces()).toEqual(['0', taken ? '0' : '1']);
     expect(held()).toBe(taken ? mostOf(100) : mostOf(100) + COST);
+  });
+});
+
+describe('calls too long for their model', () => {
+  it('never shut their seller out, however many and through a restart, hold one amount, and leave the count of the others', async () => {
+    await setUp();
+    const tooLong = async () => {
+      backend.next = async () => { throw new UpstreamError('too long', 400, true); };
+      expect(await call(500)).toMatchObject({ status: 413, body: { error: { code: 'request_too_large' }, sellerCode: 'BadRequest' } });
+      backend.next = served;
+    };
+    for (let i = 0; i < MAX_UNSETTLED_PER_SELLER - 1; i++) await tooLong();
+    // Its other refusals count, between them and after them.
+    await refused(100);
+    gateway = await gatewayOver();
+    for (let i = 0; i < MAX_UNSETTLED_PER_SELLER; i++) await tooLong();
+    gateway = await gatewayOver();
+    expect([held(), reserved()]).toEqual([mostOf(500), mostOf(500)]);
+    const problems = (await gateway.activity()).calls.map((c) => [c.outcome, c.problem]);
+    expect(problems.filter(([, p]) => p === 'TooLong')).toHaveLength(2 * MAX_UNSETTLED_PER_SELLER - 1);
+    expect(problems.every(([outcome]) => outcome === 'seller_refused')).toBe(true);
+    // A shorter call is served under the same nonce, and frees it all once it landed.
+    expect((await call(20)).status).toBe(200);
+    expect([...new Set(nonces())]).toEqual(['0']);
+    await land();
+    expect([held(), reserved(), await spentOf()]).toEqual([0n, 0n, COST]);
+    // One refusal of another kind so far: at the eighth the seller is out, also on a node that restarted.
+    for (let i = 1; i < MAX_UNSETTLED_PER_SELLER; i++) await refused(100);
+    expect(codeOf(await call(20))).toBe('no_seller');
+    gateway = await gatewayOver();
+    expect(codeOf(await call(20))).toBe('no_seller');
   });
 });
 

@@ -89,5 +89,12 @@ export const tooLarge = (largest: LargeTerms | undefined): Refusal =>
 export const tooManyTokens = (context: number | undefined): Refusal =>
   fail(413, 'request_too_large', `the call has more tokens than ${context ? `the model takes: this model's maximum context length is ${context} tokens` : "the model's maximum context length"}; send a shorter conversation or a lower max_tokens`,
     { ...(context ? { context_length: context } : {}), sellerCode: 'BadRequest', retry: false });
+/**
+ * Whether a seller's refusal says that a call has more tokens than its model takes, and can be right: only a model has
+ * a context, and no call has more tokens than the units its request pays for. A seller whose stated context holds
+ * those is not taken at its word, and the refusal counts against it as any other.
+ */
+export const isTooLong = (refused: ServeRefusal, shape: CallShape, stated: LargeTerms | undefined): boolean =>
+  refused.tooLong === true && !shape.needs.call && !(stated && shape.maxUnits <= BigInt(stated.contextTokens));
 /** What a node without room for one more large call answers, before anything is signed. */
 export const largeBusy = (message: string): Refusal => fail(503, 'large_calls_busy', message, {}, { 'Retry-After': '15' });

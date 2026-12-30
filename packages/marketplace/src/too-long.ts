@@ -16,6 +16,7 @@ const WORDINGS: readonly RegExp[] = [
   /\bmaximum context length\b/i,
   /\bprompt is too long\b/i,
   /\bexceeds? the available context size\b/i,
+  /\binput token count\b[^.]{0,40}\bexceeds the maximum number of tokens allowed\b/i,
 ];
 
 /** The output limit alone is too large, which some backends explain with the model's context: no shorter conversation helps. */

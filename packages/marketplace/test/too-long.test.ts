@@ -16,6 +16,7 @@ describe('a backend\'s refusal of a call too long for its model', () => {
     ['a prompt that is too long', 400, said('prompt is too long: 208310 tokens > 200000 maximum')],
     ['the available context size', 400, said('the request exceeds the available context size, try increasing it', { code: 400 })],
     ['the available context size, counted', 400, said('request (9000 tokens) exceeds the available context size (8192 tokens), try increasing it')],
+    ['the maximum number of tokens allowed', 400, said('The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).')],
     ['a bare text', 400, { error: 'Prompt is too long' }],
     ['status 413', 413, said('prompt is too long')],
     ['status 422', 422, said('prompt is too long')],
