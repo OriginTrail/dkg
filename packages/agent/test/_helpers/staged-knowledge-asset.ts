@@ -6,9 +6,9 @@ import {
 import {
   storeKnowledgeAssetOperationPublicQuads,
   storeKnowledgeAssetWorkspaceHead,
-  type KnowledgeAssetVmPublishRequest,
 } from '@origintrail-official/dkg-publisher';
-import { GraphManager, OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
+import { GraphManager, type TripleStore } from '@origintrail-official/dkg-storage';
+import type { GraphScopedKnowledgeAssetVmPublishRequest } from '../../src/internal/knowledge-asset-vm-publish-request.js';
 import { ethers } from 'ethers';
 
 export type StagedKnowledgeAssetScope = ReturnType<typeof createGraphKnowledgeAssetScope>;
@@ -91,30 +91,13 @@ export async function stageKnowledgeAssetInSharedMemory(input: {
 
 /** Stage the share that a queued publish was made from: the queue starts no job without it. */
 export async function stageShareOfQueuedPublish(
-  store: TripleStore, request: KnowledgeAssetVmPublishRequest, triples: readonly StagedKnowledgeAssetTriple[],
+  store: TripleStore, request: GraphScopedKnowledgeAssetVmPublishRequest, triples: readonly StagedKnowledgeAssetTriple[],
 ): Promise<void> {
   const { contextGraphId, kaUal, assertionVersion, shareOperationId, subGraphName, privateMerkleRoot, privateTripleCount } = request;
   await stageKnowledgeAssetInSharedMemory({
-    store, contextGraphId, scope: createGraphKnowledgeAssetScope(kaUal!, assertionVersion!), triples, shareOperationId, subGraphName,
+    store, contextGraphId, scope: createGraphKnowledgeAssetScope(kaUal, assertionVersion), triples, shareOperationId, subGraphName,
     ...(privateMerkleRoot ? { privateMerkleRoot: ethers.getBytes(privateMerkleRoot), privateTripleCount } : {}),
   });
-}
-
-/** The same for a host whose store only answers with fixed rows: it finds that share, and answers everything else as before. */
-export function answerWithShareOfQueuedPublish(
-  host: { store: Pick<TripleStore, 'query'> }, request: KnowledgeAssetVmPublishRequest, triples: readonly StagedKnowledgeAssetTriple[],
-): void {
-  const answer = host.store.query;
-  host.store.query = async (text, options) => {
-    if (options?.source !== 'publisher.workspaceHead.acquire') return answer(text, options);
-    const store = new OxigraphStore();
-    try {
-      await stageShareOfQueuedPublish(store, request, triples);
-      return await store.query(text, options);
-    } finally {
-      await store.close();
-    }
-  };
 }
 
 /** Whether a graph holds exactly this triple. */

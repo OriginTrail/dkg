@@ -19,7 +19,8 @@ import type { AssertionFinalizeResult } from '../src/assertion-finalize-types.js
 import { confirmedPublicationCatalogConfigV1 } from './support/confirmed-publication-harness.js';
 import { createPromotionAgentForTest } from './_helpers/promotion-agent.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
-import { answerWithShareOfQueuedPublish, stageShareOfQueuedPublish } from './_helpers/staged-knowledge-asset.js';
+import type { GraphScopedKnowledgeAssetVmPublishRequest } from '../src/internal/knowledge-asset-vm-publish-request.js';
+import { stageShareOfQueuedPublish } from './_helpers/staged-knowledge-asset.js';
 
 const author = `0x${'11'.repeat(20)}`;
 const kaId = (BigInt(author) << 96n) | 7n;
@@ -67,7 +68,7 @@ function createPublishHost(store: OxigraphStore, address: string, overrides: Hos
   }, PublishMethods.prototype) as unknown as DKGAgent;
 }
 
-const queued: KnowledgeAssetVmPublishRequest = {
+const queued: GraphScopedKnowledgeAssetVmPublishRequest = {
   contextGraphId, name, agentAddress: author, shareOperationId: 'share', roots: [],
   contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION, kaUal: ual, assertionVersion: '2',
   publicTripleCount: 1, privateTripleCount: 0, vmCurrentAssertion: prior,
@@ -179,7 +180,7 @@ function withPrivatePayload() {
   const combined = computeFlatKCRootV10(quads, [privateRoot]);
   const hex = ethers.hexlify(combined) as `0x${string}`;
   const sealed = { ...sealInput, merkleRoot: combined, privateMerkleRoot: privateRoot, privateTripleCount: 1 };
-  const request: KnowledgeAssetVmPublishRequest = {
+  const request: GraphScopedKnowledgeAssetVmPublishRequest = {
     ...queued, sealMerkleRoot: hex, seal: { ...queued.seal, merkleRoot: hex },
     privateTripleCount: 1, privateMerkleRoot: ethers.hexlify(privateRoot) as `0x${string}`,
   };
@@ -211,7 +212,7 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
     // just before the publisher would submit the verified version.
     const accepted = new Error('authorized before broadcast');
     const submit = vi.fn<DKGPublisher['updateKnowledgeAssetFromStagedSharedWorkingMemoryV1']>().mockRejectedValue(accepted);
-    const stage = vi.fn(async () => ({
+    const stage = vi.fn<DKGPublisher['stageKnowledgeAssetSharedWorkingMemoryV1']>(async () => ({
       contextGraphId, shareOperationId: 'share', kaUal: ual, assertionVersion: '2',
       swmGraph: 'urn:swm', tripleCount: quads.length, publicQuadsDigest: 'test-digest',
     }));
@@ -278,6 +279,11 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
     const f = await transfer();
     await expect(f.publish()).rejects.toBe(f.accepted);
     expect(f.load).toHaveBeenCalledTimes(mode === 'direct' ? 1 : 0);
+    expect(f.stage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      contextGraphId, kaUal: ual, assertionVersion: '2', agentAddress: author,
+      privateMerkleRoot: f.sealed.privateMerkleRoot, privateTripleCount: 1,
+      ...(mode === 'queued' ? { shareOperationId: queued.shareOperationId, reuseExistingOperation: true } : {}),
+    }));
     expect(f.owner).toHaveBeenCalledExactlyOnceWith(kaId);
     expect(f.submit).toHaveBeenCalledExactlyOnceWith(kaId, expect.objectContaining({ kaUal: ual }));
     const { precomputedUpdateAttestation: attestation } = f.submit.mock.calls[0]![1];
@@ -631,8 +637,10 @@ describe('the way on from a seal for another chain or deployment', () => {
 
 describe('queued publication rejects stale work before transaction execution', () => {
   function host(history: unknown, shared = true): DKGAgent {
+    const store = new OxigraphStore();
+    onTestFinished(() => store.close());
     return Object.setPrototypeOf({ config: confirmedPublicationCatalogConfigV1(false), chain: {}, writeLocks: new Map(),
-      store: { query: async () => ({ type: 'bindings', bindings: [] }) },
+      store,
       assertion: { history: vi.fn(async () => history) },
       publisher: { hasSwmShareComplete: vi.fn(async () => shared), publish: vi.fn() },
     }, PublishMethods.prototype) as DKGAgent;
@@ -660,7 +668,7 @@ describe('queued publication rejects stale work before transaction execution', (
     { request: { ...queued, publicTripleCount: 2 }, content: quads, reason: 'triple-count mismatch' },
   ])('refuses malformed queued execution: $reason', async ({ request, content, reason }) => {
     const agent = host({});
-    answerWithShareOfQueuedPublish(agent, queued, quads);
+    await stageShareOfQueuedPublish(agent.store, queued, quads);
     await expect(QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(agent,
       request as KnowledgeAssetVmPublishRequest, { contextGraphId, quads: content } as PublishOptions))
       .rejects.toThrow(reason);
