@@ -76,6 +76,9 @@ chain, so a node on 10.2.8 is updated and restarted without further steps.
 - Each node now applies its own time limit for shared memory also to shares that
   reached it only through their author's signed list, counted from their arrival,
   and later lists do not bring them back. (#4504)
+- A node reports a context graph as complete as soon as it has everything on its
+  authors' signed lists, also when a share arrives after the list that brought it.
+  (#3128)
 
 ### Fixed
 
