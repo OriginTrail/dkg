@@ -38,32 +38,37 @@ interface Finds {
   readonly lastOpen: Map<string, object>;
   /** The questions of {@link askAndNote} that are not answered yet, and whether the chain is known to have that transaction. */
   readonly asked: Set<{ readonly key: string; isMined: boolean }>;
-  /** How often any transaction was found open or mined. */
-  count: number;
+  /** By asset: how often one of its transactions was found open or mined. Stays until the next start, for whoever still watches. */
+  readonly ofAsset: Map<string, number>;
 }
 const findsByRuntime = new WeakMap<Runtime, Finds>();
 function findsOf(runtime: Runtime): Finds {
-  const finds = findsByRuntime.get(runtime) ?? { lastOpen: new Map(), asked: new Set(), count: 0 };
+  const finds = findsByRuntime.get(runtime) ?? { lastOpen: new Map(), asked: new Set(), ofAsset: new Map() };
   findsByRuntime.set(runtime, finds);
   return finds;
 }
+
+const countFind = ({ ofAsset }: Finds, { request: { kaUal } }: UnconfirmedPublish): void => { ofAsset.set(kaUal, (ofAsset.get(kaUal) ?? 0) + 1); };
 
 /** The chain has the transaction, or a node still waits to mine it. */
 function markOpen(runtime: Runtime, record: UnconfirmedPublish): void {
   const finds = findsOf(runtime);
   finds.lastOpen.set(openKeyOf(record), {});
-  finds.count += 1;
+  countFind(finds, record);
 }
 
 /** Whether the chain has the transaction and someone is at work to record what it published. They note what comes of it. */
 export const isBeingRecorded = (runtime: Runtime, record: UnconfirmedPublish): boolean => (
   [...findsOf(runtime).asked].some(({ key, isMined }) => isMined && key === openKeyOf(record)));
 
-/** For whoever reads more after a look: the result says whether nobody has found any transaction open or mined since, also one that is no longer kept. */
-export function watchAll(runtime: Runtime): () => boolean {
-  const finds = findsOf(runtime);
-  const before = finds.count;
-  return () => finds.count === before;
+/**
+ * For whoever reads more after a look: the result says whether nobody has found a transaction of the asset open or mined
+ * since, also one that is no longer kept. Those of other assets don't count: a busy node finds them all the time.
+ */
+export function watchAsset(runtime: Runtime, kaUal: string): () => boolean {
+  const { ofAsset } = findsOf(runtime);
+  const before = ofAsset.get(kaUal);
+  return () => ofAsset.get(kaUal) === before;
 }
 
 /**
@@ -127,7 +132,7 @@ export async function askAndNote(
     const question = { key: openKeyOf(record), isMined: false };
     finds.asked.add(question);
     try {
-      const answer = await ask(() => { question.isMined = true; finds.count += 1; }).catch(async (error: unknown) => {
+      const answer = await ask(() => { question.isMined = true; countFind(finds, record); }).catch(async (error: unknown) => {
         // One that a newer version has replaced stays so, unless the asset has just been recorded with it.
         const isReplaced = runtime.released.get(question.key) === 'replaced' && !(error instanceof ConfirmedCatalogObligationErrorV1);
         if (question.isMined && !isReplaced) {

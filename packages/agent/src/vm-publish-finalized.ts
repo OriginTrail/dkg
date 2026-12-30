@@ -54,7 +54,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     return recordPublishElsewhere({
       ...this.confirmedPublishHost(), publisher: this.publisher, chain: this.chain, ownAuthors: () => this.ownAuthors(),
       isPublishOpen: (kaUal, whenRunning, chainSays) => isPublishOpen(this, kaUal, whenRunning, chainSays),
-      watchTransactions: () => watchTransactions(this),
+      watchTransactions: kaUal => watchTransactions(this, kaUal),
       leaveToPublish: runsUnder => leaveToOwnPublish(this, runsUnder, asset), signal,
     }, asset).catch((error: unknown) => {
       if (!signal.aborted) this.warnNotRecorded(asset.name, error);

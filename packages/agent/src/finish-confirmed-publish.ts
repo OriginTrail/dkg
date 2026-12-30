@@ -33,8 +33,8 @@ interface ElsewhereHost extends PublishHost {
   readonly publisher: object; readonly chain: Pick<ChainAdapter, 'readKnowledgeAssetVersionSnapshot'>;
   leaveToPublish(runsUnder: string): void; ownAuthors(): Iterable<string | undefined>;
   isPublishOpen(kaUal: string, whenRunning: () => void, chainSays: ChainSays): Promise<boolean>;
-  /** The result says whether nobody has found a transaction of this node open or mined since. */
-  watchTransactions(): () => boolean;
+  /** The result says whether nobody has found a transaction of this node for the asset open or mined since. */
+  watchTransactions(kaUal: string): () => boolean;
   /** Ends a question to the chain, because the node stops. The asset stays as it is then. */
   readonly signal: AbortSignal;
 }
@@ -132,7 +132,7 @@ async function recordConfirmed(host: ElsewhereHost, asset: NamedAsset, chainSays
   const isMined: ChainSays = async (txHash, ask) => await isCurrent() && await ofVersion(txHash, ask);
   let isLeft = false;
   const whenRunning = () => { host.leaveToPublish(version.publishedUal); isLeft = true; };
-  const noneFoundSince = host.watchTransactions();
+  const noneFoundSince = host.watchTransactions(version.publishedUal);
   if (await host.isPublishOpen(version.publishedUal, whenRunning, isMined)) return !isLeft || action === 'none';
   if (action === 'none' || await isClaimedTwice(host.store, asset.contextGraphId, record.reservedUal!, host.ownAuthors)) return true;
   if (!await isCurrent()) return true;

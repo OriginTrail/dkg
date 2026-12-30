@@ -362,6 +362,27 @@ describe('a version that another node publishes while this node waits for its ow
       expect(await records()).toEqual([]);
     });
 
+    it('is recorded with one look while the node finds transactions of other assets open all the time', async () => {
+      const { sealed, ...node } = await letGo('no node knows it');
+      const [own] = await readRecords(store, sealed.kaUal);
+      const kaUal = sealed.kaUal.replace(/\d+$/, '999');
+      await keepTransaction(store, { txHash: replacedBy, signedAtMs: Date.now(), request: { ...own!.request, kaUal } });
+      chain.answers.set(replacedBy, { status: 'pending-mempool' });
+      const query = store.query.bind(store);
+      let looks = 0;
+      const queries = vi.spyOn(store, 'query').mockImplementation(async (text, options) => {
+        const rows = await query(text, options);
+        if (options?.source === 'agent.finishConfirmedPublish.sharedCopy' && ++looks < 5) {
+          await expect(settleBeforeReplacing(node.agent, kaUal)).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: replacedBy });
+        }
+        return rows;
+      });
+      await reconcile(node, sealed);
+      queries.mockRestore();
+      expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: ethers.hexlify(sealed.merkleRoot).slice(2) });
+      expect(looks).toBe(1);
+    });
+
     it('is not recorded by a sync that the chain tells of no transaction while the timer has found it mined and goes on with it', async () => {
       const { sealed, confirmed, ...node } = await letGo('no node knows it');
       chain.answers.set(txHash, confirmed);

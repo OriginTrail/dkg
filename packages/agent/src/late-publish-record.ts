@@ -43,7 +43,7 @@ import type { ChainSays } from './finish-confirmed-publish.js';
 import { assertPrivatePartIsHere, isPrivatePartHere } from './internal/private-part-of-record.js';
 import { succeedsWithin } from './internal/succeeds-within.js';
 import { lookBesideOtherWork } from './internal/published-elsewhere-queue.js';
-import { askAndNote, dropNotes, isAsked, isBeingRecorded, isOver, noteMined, recordElsewhereThenForget, watchAll, watchOpen, whileAsked, type ConfirmedOnlyError, type ReleasedState, type Settlement } from './internal/settled-publish-look.js';
+import { askAndNote, dropNotes, isAsked, isBeingRecorded, isOver, noteMined, recordElsewhereThenForget, watchAsset, watchOpen, whileAsked, type ConfirmedOnlyError, type ReleasedState, type Settlement } from './internal/settled-publish-look.js';
 import { RunningPublishes } from './running-publishes.js';
 
 export { bareRoot, type UnconfirmedPublish };
@@ -213,7 +213,7 @@ export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning:
 }
 
 /** {@link isPublishOpen} waits for the store: whoever acts on "none is open" watches from before it, and looks again if one was found. */
-export const watchTransactions = (agent: DKGAgent): (() => boolean) => watchAll(runtimeOf(agent));
+export const watchTransactions = (agent: DKGAgent, kaUal: string): (() => boolean) => watchAsset(runtimeOf(agent), kaUal);
 
 async function isOneOpen(agent: DKGAgent, sent: readonly UnconfirmedPublish[], chainSays: ChainSays): Promise<boolean> {
   const { released } = runtimeOf(agent);

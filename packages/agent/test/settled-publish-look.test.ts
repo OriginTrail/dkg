@@ -2,7 +2,7 @@
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { describe, expect, it, vi } from 'vitest';
 import { ConfirmedCatalogObligationErrorV1 } from '../src/confirmed-catalog-obligation-error.js';
-import { askAndNote, dropNotes, isBeingRecorded, noteMined, noteState, watchAll, watchOpen, type ConfirmedOnlyError, type ReleasedState, type Settlement } from '../src/internal/settled-publish-look.js';
+import { askAndNote, dropNotes, isBeingRecorded, noteMined, noteState, watchAsset, watchOpen, type ConfirmedOnlyError, type ReleasedState, type Settlement } from '../src/internal/settled-publish-look.js';
 import { keepTransaction, openKeyOf, readRecords, type UnconfirmedPublish } from '../src/late-publish-store.js';
 
 const record = { txHash: '0xaa', signedAtMs: 1, request: { kaUal: 'did:dkg:mock:31337/0x1111111111111111111111111111111111111111/1', name: 'asset' } } as UnconfirmedPublish;
@@ -74,7 +74,7 @@ describe('two questions about a transaction at the same time', () => {
     const { store, runtime, question } = setUp();
     const [first, second] = [question(), question()];
     const isRecorded = () => [record, other].map((one) => isBeingRecorded(runtime, one));
-    const stillCounts = watchAll(runtime);
+    const stillCounts = watchAsset(runtime, record.request.kaUal);
     expect([isRecorded(), stillCounts()]).toEqual([[false, false], true]);
     first.mined();
     expect([isRecorded(), stillCounts()]).toEqual([[true, false], false]);
@@ -90,19 +90,28 @@ describe('two questions about a transaction at the same time', () => {
     await store.close();
   });
 
-  it('whoever watches all transactions hears of each one that is found open, and of none that is gone', async () => {
+  it('whoever watches an asset hears of each of its transactions that is found open, of none that is gone, and of none of another asset', async () => {
     const { store, runtime, question } = setUp();
     const answers: [Settlement, boolean][] = [[gone, true], [pending, false], [confirmed, false]];
     for (const [answer, stillCounts] of answers) {
-      const watched = watchAll(runtime);
+      const watched = watchAsset(runtime, record.request.kaUal);
       const asked = question(other);
       asked.answer(answer);
       await asked.result;
       expect(watched()).toBe(stillCounts);
     }
-    const watched = watchAll(runtime);
+    const watched = watchAsset(runtime, record.request.kaUal);
+    const [otherAsset, neverFound] = ['2', '3'].map((number) => ({ ...record, txHash: `0x${number}`, request: { ...record.request, kaUal: record.request.kaUal.replace(/1$/, number) } }));
+    const watchedOther = watchAsset(runtime, otherAsset!.request.kaUal);
+    const watchedNeverFound = watchAsset(runtime, neverFound!.request.kaUal);
+    await noteMined(store, runtime, otherAsset!);
+    const asked = question(otherAsset!);
+    asked.mined();
+    expect([watched(), watchedOther(), watchedNeverFound()]).toEqual([true, false, true]);
+    asked.answer(gone);
+    await asked.result;
     await noteMined(store, runtime, record);
-    expect(watched()).toBe(false);
+    expect([watched(), watchedNeverFound()]).toEqual([false, true]);
     await store.close();
   });
 
