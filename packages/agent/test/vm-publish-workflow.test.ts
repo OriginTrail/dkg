@@ -315,7 +315,11 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
       r: ethers.hexlify(attestation.signature.r), yParityAndS: ethers.hexlify(attestation.signature.vs),
     }))).toBe(f.address);
     // Queued retries reuse the durable shared operation without rewriting it.
-    expect(f.privateWrite).toHaveBeenCalledTimes(mode === 'direct' ? 1 : 0);
+    if (mode === 'direct') {
+      expect(f.privateWrite).toHaveBeenCalledExactlyOnceWith(
+        contextGraphId, createGraphKnowledgeAssetScope(ual, '2'), f.secret, undefined,
+      );
+    } else expect(f.privateWrite).not.toHaveBeenCalled();
     expect(await f.read()).toEqual(f.secret);
   });
 
@@ -341,6 +345,17 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
     expect(f.owner).not.toHaveBeenCalled();
     expect(f.stage).not.toHaveBeenCalled();
     expect(f.privateWrite).not.toHaveBeenCalled();
+    expect(f.submit).not.toHaveBeenCalled();
+    expect(await f.read()).toEqual(f.secret);
+  });
+
+  it('defers a missing ownership answer before either publication route can write', async () => {
+    const f = await transfer();
+    f.owner.mockRejectedValueOnce(new Error('owner not available'));
+    await expect(f.publish()).rejects.toThrow('owner not available');
+    expect(f.owner).toHaveBeenCalledExactlyOnceWith(kaId);
+    expect(f.privateWrite).not.toHaveBeenCalled();
+    expect(f.stage).not.toHaveBeenCalled();
     expect(f.submit).not.toHaveBeenCalled();
     expect(await f.read()).toEqual(f.secret);
   });
