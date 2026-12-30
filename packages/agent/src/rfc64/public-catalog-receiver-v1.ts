@@ -489,6 +489,11 @@ export class Rfc64PublicCatalogReceiverV1 {
       && this.#tasks.pending(rfc64ReceiverHeadKeyV1(announcement)) === undefined;
   }
 
+  /** Whether a list of this author and era was applied here since the start: the next one is a later one. */
+  hasSettledListOf(scope: Parameters<typeof rfc64ReceiverCatalogScopeKeyV1>[0]): boolean {
+    return this.#tasks.hasSettled(rfc64ReceiverCatalogScopeKeyV1(scope));
+  }
+
   /** Atomically retain all discovered providers before the first fetch starts. */
   scheduleMany(
     inputs: readonly Readonly<{

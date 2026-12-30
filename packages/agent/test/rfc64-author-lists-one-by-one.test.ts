@@ -158,13 +158,13 @@ describe('sending a list to the members of its graph', () => {
 describe('asking a peer for the current list of an author', () => {
   const STEPS = ['which list is the current one', 'that list'];
 
-  /** A node whose peer names a list as the current one and then doesn't have it any more. */
+  /** A node that applies version 1. Its peer names a list as the current one and then doesn't have it any more. */
   function puller() {
     const { asked, before } = memberQuestions();
     const steps: string[] = [];
     const handlers = new Map<string, (data: Uint8Array, peer: { toString(): string }) => Promise<Uint8Array>>();
     let current: Rfc64PublicCatalogHeadAnnouncementV1;
-    const onAccelerationFailed = vi.fn();
+    const applied = new Set<string>();
     const service = new Rfc64PublicCatalogServiceV1({
       router: {
         register: (protocol: string, handler: never) => { handlers.set(protocol, handler); },
@@ -186,11 +186,17 @@ describe('asking a peer for the current list of an author', () => {
       native: {
         readCatalogObjectByDigest: async () => null,
         readKaBundleByDigest: async () => null,
-        createReconciler: () => ({ isHeadSatisfied: async () => false, reconcileHead: async () => 'not-found' }),
+        createReconciler: () => ({
+          isHeadSatisfied: async ({ catalogVersion }) => applied.has(catalogVersion),
+          reconcileHead: async (_peerId, { catalogVersion }) => {
+            if (catalogVersion !== '1') return 'not-found';
+            applied.add(catalogVersion);
+            return 'applied';
+          },
+        }),
       },
       currentHeadDiscovery: { readCurrentAppliedCatalogHeadDigest: async () => null },
       announcedCurrentHeadRetry: { intervalMs: 60_000, maxAttempts: 2 },
-      onAccelerationFailed,
       receiver: { retryBackoffMs: 0 },
     });
     onTestFinished(() => service.close());
@@ -203,11 +209,16 @@ describe('asking a peer for the current list of an author', () => {
     return {
       asked,
       steps,
-      /** The peer announces the list, and the node's own pull for it runs to its end. */
-      announced: async () => {
+      /** The peer announces the author's next list. Resolves with what the node's own pull for it did. */
+      announced: async (version: number) => {
+        current = { ...list(ANNA, version), policyDigest };
+        steps.length = 0;
+        asked.length = 0;
         const announce = handlers.get(RFC64_PUBLIC_CATALOG_HEAD_ANNOUNCEMENT_PROTOCOL_V1)!;
         await announce(encodeRfc64PublicCatalogHeadAnnouncementV1(current), { toString: () => 'peer' });
-        await vi.waitFor(() => { expect(onAccelerationFailed).toHaveBeenCalledTimes(1); }, { interval: 5 });
+        await vi.waitFor(() => { expect(steps).toHaveLength(STEPS.length); }, { interval: 5 });
+        await service.whenReceiverIdle();
+        return { steps: [...steps], asked: [...asked] };
       },
       catchUp: () => service.synchronizeCurrentCatalogHeadFromProviders({
         remotePeerIds: ['peer'],
@@ -216,22 +227,16 @@ describe('asking a peer for the current list of an author', () => {
     };
   }
 
-  it('asks at each step when the list was announced', async () => {
-    const { asked, steps, announced } = puller();
+  it.each([
+    ['', (work: () => Promise<void>) => work()],
+    [', also when the announcements arrive during an exchange', (work: () => Promise<void>) => withCatalogExchange(work)],
+  ])('asks once for the first list that is announced and at each step for a later one%s', async (_when, within) => {
+    const { announced } = puller();
 
-    await announced();
-
-    expect(steps).toEqual(STEPS);
-    expect(asked).toEqual(STEPS);
-  });
-
-  it('does so, too, when the announcement arrives during an exchange', async () => {
-    const { asked, steps, announced } = puller();
-
-    await withCatalogExchange(announced);
-
-    expect(steps).toEqual(STEPS);
-    expect(asked).toEqual(STEPS);
+    await within(async () => {
+      expect(await announced(1)).toEqual({ steps: STEPS, asked: STEPS.slice(0, 1) });
+      expect(await announced(2)).toEqual({ steps: STEPS, asked: STEPS });
+    });
   });
 
   it('asks once when the node catches up', async () => {

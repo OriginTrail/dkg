@@ -169,7 +169,7 @@ async function storeLists(curator: DKGAgent): Promise<Rfc64PublicCatalogHeadAnno
 }
 
 describe('a private graph\'s member list', () => {
-  it('is asked for a few times per list while a node joins, whatever the number of peers and pieces', async () => {
+  it('is read once per exchange while a node joins, whatever the number of peers and pieces', async () => {
     const { chain, start, takeCount } = network();
     const curator = await start('curator', CURATOR);
     const member = await start('member', MEMBER);
@@ -205,9 +205,9 @@ describe('a private graph\'s member list', () => {
     vi.spyOn(performance, 'now').mockReturnValue(performance.now());
     expect(await askPeers()).toEqual(LISTS);
     // Two peers are asked for their lists at the same time, the others go by the same answer. Then
-    // five times for each list: when the member's node hears of it, before and after it asks for the
-    // newest version, when it gets that version's head, and when it fetches the list.
-    expect(takeCount('member').asked).toBeLessThanOrEqual(2 + 5 * announcements.length);
+    // for each list: when the member's node hears of it, when it asks for the newest version, and
+    // when it fetches the list. These are the first lists of their authors.
+    expect(takeCount('member').asked).toBeLessThanOrEqual(2 + 3 * announcements.length);
   }, 90_000);
 
   it('is read once for all the lists that a peer has asked for, and for all the peers that one list is announced to', async () => {
