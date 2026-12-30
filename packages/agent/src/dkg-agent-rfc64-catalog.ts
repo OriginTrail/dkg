@@ -5094,8 +5094,8 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           openPublishes,
           verifyIssuerSignature: clients.verifyIssuerSignature,
           beforeAppliedHeadCommit,
-          acquireLegacySwmBoundaryLease: (scope, request) =>
-            acquireRfc64LegacySwmBoundaryReceiverLeaseV1(this, scope, request),
+          acquireLegacySwmBoundaryLease: (scope, request) => clients.duringReceiverLease(scope, () =>
+            acquireRfc64LegacySwmBoundaryReceiverLeaseV1(this, scope, request)),
           transportTimeoutMs: clients.transportTimeoutMs,
         });
         readNativeResourceStats = () => nativeReceiver.resourceStats();

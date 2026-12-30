@@ -1376,6 +1376,7 @@ describe('RFC-64 public catalog service v1 lifecycle ownership', () => {
       'resolveTrustedCatalogScope',
       'verifyIssuerSignature',
       'transportTimeoutMs',
+      'duringReceiverLease',
     ]);
     expect(clients!.transportTimeoutMs).toBe(4_321);
     expect(Object.keys(clients!.headTransport)).toEqual(['fetchCatalogHead']);
