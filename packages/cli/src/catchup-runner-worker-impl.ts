@@ -634,6 +634,8 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
     for (const peers of catchupWalkWaves(slots, walkPeers, waveSizes, pass.mode, peer => canStopEarly && isPlaneAuthority(peer))) {
       // Pass 1 and the retry settle once the graph is proven and the peers still
       // answering have delivered no row; a continuation pass only fetches more.
+      const proof = sharedRounds.preview();
+      const seen = new Set<PeerRound>();
       const { rounds } = await runWaveSettlingOnProof({
         peers, firstSlot,
         deadline: pass.mode === 'continuation' ? { end: pass.deadlineMs, now: catchupPassNowMs } : undefined,
@@ -645,8 +647,16 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
           // its request has gone a grace unanswered.
           settlement: (finished, queued) => {
             if (pass.mode === 'retry') return true;
-            return !queued && sharedRounds.provenWith(
-              finished.flatMap((round) => sharedMemoryRound(round) ?? []),
+            if (queued) return false;
+            // The finished array is in walk order, not completion order.
+            // A late peer can appear at the front, so a length cursor loses it.
+            for (const round of finished) {
+              if (seen.has(round)) continue;
+              seen.add(round);
+              const shared = sharedMemoryRound(round);
+              if (shared) proof.add(shared);
+            }
+            return proof.ready(
               prepared.authoritativePeerId !== undefined || authoritativeSharedMemoryPeerIds.size > 0
                 ? { answered: authorityAnswered.sharedMemory } : undefined,
             );

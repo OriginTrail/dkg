@@ -31,6 +31,23 @@ function folded(rounds: readonly SwmCatchupRound[]): SwmCatchupRounds {
 }
 
 describe('whether more shared-memory rounds would prove a public graph', () => {
+  it('checks each new completion against committed rounds without mutating them', () => {
+    const rounds = folded([emptyRound()]);
+    const preview = rounds.preview();
+    const before = structuredClone(rounds.completion);
+    const finished: SwmCatchupRound[] = [];
+    for (const round of [emptyRound(), emptyRound(true), timedOutRound]) {
+      finished.unshift(round);
+      preview.add(round);
+      const actual = folded([emptyRound(), ...finished]);
+      expect(preview.ready()).toBe(catchupPlaneReady(actual.completion, actual.diagnostics, { isPrivate: false }));
+      expect(preview.ready({ answered: false })).toBe(rounds.provenWith(finished, { answered: false }));
+      expect(rounds.completion).toEqual(before);
+      expect(rounds.diagnostics.timedOutPhases).toBe(0);
+    }
+    expect(preview.ready()).toBe(false);
+  });
+
   it('proves it once the peers answered clean and empty', () => {
     expect(new SwmCatchupRounds().provenWith([emptyRound(), emptyRound()])).toBe(true);
   });

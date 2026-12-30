@@ -72,19 +72,31 @@ export class SwmCatchupRounds {
    * round of its own among these answers for it.
    */
   provenWith(rounds: readonly SwmCatchupRound[], authority?: { readonly answered: boolean }): boolean {
+    const proof = this.preview();
+    for (const round of rounds) proof.add(round);
+    return proof.ready(authority);
+  }
+
+  /** One wave's provisional proof. Only the final walk-order fold commits
+   * diagnostics, per-peer coverage and progress to the tracker. */
+  preview() {
     const completion = { ...this.completion };
-    let diagnostics: SwmCatchupDiagnostics = { ...this.diagnostics };
-    let authorityAnswered = authority?.answered ?? false;
-    for (const { shared, options = {} } of rounds) {
-      const { completed, evidence } = roundEvidence(shared, options);
-      diagnostics = { ...diagnostics, ...mergeFleetSharedMemoryDiagnostics(diagnostics, shared) };
-      addCatchupPlaneEvidence(completion, evidence);
-      if (options.fromAuthority && completed) authorityAnswered = true;
-    }
-    return catchupPlaneReady(completion, {
-      ...diagnostics,
-      ...(authority ? { authorityUnanswered: !authorityAnswered } : {}),
-    }, { isPrivate: false });
+    const diagnostics: SwmCatchupDiagnostics = { ...this.diagnostics };
+    let authorityCompleted = false;
+    return {
+      add({ shared, options = {} }: SwmCatchupRound): void {
+        const { completed, evidence } = roundEvidence(shared, options);
+        Object.assign(diagnostics, mergeFleetSharedMemoryDiagnostics(diagnostics, shared));
+        addCatchupPlaneEvidence(completion, evidence);
+        if (options.fromAuthority && completed) authorityCompleted = true;
+      },
+      ready(authority?: { readonly answered: boolean }): boolean {
+        return catchupPlaneReady(completion, {
+          ...diagnostics,
+          ...(authority ? { authorityUnanswered: !authority.answered && !authorityCompleted } : {}),
+        }, { isPrivate: false });
+      },
+    };
   }
 }
 
