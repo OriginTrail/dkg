@@ -423,6 +423,16 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await first('DESC')).toEqual([{ s: 'urn:item:a' }]);
   });
 
+  it.each(['STR(?v)', 'DESC(STR(?v))', 'ASC(STR(?v))'])('computes hidden %s before grouping a volatile page', async order => {
+    expect(await rows(`SELECT ?s WHERE {
+      { SELECT DISTINCT ?s WHERE { ?s <${NAME}> ?name
+        VALUES (?s ?v) { (<urn:item:a> "z") (<urn:item:b> "b") (<urn:item:a> "a") }
+        FILTER(RAND() >= 0)
+      } ORDER BY ${order} LIMIT 1 }
+      ?s <${KIND}> ?kind
+    }`)).toEqual([{ s: 'urn:item:a' }]);
+  });
+
   it('assigns a generated ID once when the only page key is the unit', async () => {
     const text = `SELECT ?id WHERE {
       { SELECT (UUID() AS ?id) WHERE { <urn:item:b> <${NAME}> "b" } LIMIT 1 }

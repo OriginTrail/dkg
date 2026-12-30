@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { expressionCall } from './sparql-filter-purity.js';
 import type { GraphAccess } from './sparql-graph-access.js';
 import { hasAggregation } from './sparql-solution-set-modifiers.js';
 import { createBlankNodeRenamer, type VariableAllocator } from './sparql-rewrite-names.js';
@@ -71,14 +72,11 @@ function deferredOutput(scope: PreparedSparqlQuery, select: ResolvedSelect, call
 
 function replayProjection(scope: PreparedSparqlQuery, select: ResolvedSelect) {
   const { entry, where, outputs } = select;
-  const { tokens } = scope.prepared;
   // Scan the full body including descendant ORDER BY clauses. Only
   // this SELECT's own ordering is omitted when the body is replayed.
   const calls: number[] = [];
   for (let i = entry.start; i < (where?.closingTokenIndex ?? entry.end); i++) {
-    const t = tokens[i]!;
-    if (t.kind === 'word' && ['RAND', 'UUID', 'STRUUID', 'BNODE'].includes(t.upper)
-      && scope.structure.parentheses.matchingTokenIndexes[i + 1]! > i) calls.push(i);
+    if (expressionCall(scope, i) === 'volatile') calls.push(i);
   }
   const deferred = calls.length === 1 ? deferredOutput(scope, select, calls[0]!) : undefined;
   const names = outputs.map(output => output.source).filter(name => name !== deferred?.variable);
@@ -116,25 +114,39 @@ function originSort(scope: PreparedSparqlQuery, select: ResolvedSelect, end: num
   if (!select.entry.ordered) return plain;
   const visible = new Set(select.outputs.map(output => output.logicalName));
   const stop = select.entry.sliceOffset ?? end;
-  const keys = [];
+  const { depthBefore, matchingTokenIndexes } = scope.structure.parentheses;
+  const depth = depthBefore[select.entry.index];
+  let hidden: { from: number; to: number; descending: boolean } | undefined;
   for (let i = where.closingTokenIndex + 1; i < select.entry.end && tokens[i]!.start < stop; i++) {
     const token = tokens[i]!;
     if (token.kind !== 'variable' || visible.has(token.logicalValue.slice(1))) continue;
-    const wrapped = isSparqlKeyword(tokens, i - 2, 'ASC') || isSparqlKeyword(tokens, i - 2, 'DESC');
-    const descending = wrapped && isSparqlKeyword(tokens, i - 2, 'DESC');
-    if (keys.length || (wrapped ? scope.structure.parentheses.matchingTokenIndexes[i - 1] !== i + 1
-        : scope.structure.parentheses.depthBefore[i] !== scope.structure.parentheses.depthBefore[select.entry.index])) {
+    // Find the outer sort expression, keeping ASC/DESC around its replacement.
+    let first = i;
+    while (first > where.closingTokenIndex && depthBefore[first] !== depth) first--;
+    let last = i;
+    let descending = false;
+    if (first < i) {
+      last = matchingTokenIndexes[first]!;
+      descending = isSparqlKeyword(tokens, first - 1, 'DESC');
+      if (descending || isSparqlKeyword(tokens, first - 1, 'ASC')) {
+        first++;
+        last--;
+      } else if (expressionCall(scope, first - 1)) first--;
+    }
+    if (hidden || last < i || tokens[last]!.end > stop) {
       throw new ScopedQueryViolationError('unsupported compound hidden ordering on a volatile nested page');
     }
-    keys.push({ token, descending });
+    hidden = { from: tokens[first]!.start, to: tokens[last]!.end, descending };
+    i = last;
   }
-  if (!keys.length) return plain;
-  const { token, descending } = keys[0]!;
+  if (!hidden) return plain;
+  const { from, to, descending } = hidden;
+  const value = allocate('__dkgSortValue');
   const key = allocate('__dkgOrder');
   return {
-    bindings: token.raw,
-    aggregates: `(${descending ? 'MAX' : 'MIN'}(${token.raw}) AS ${key})`,
-    modifiers: source.slice(start, token.start) + key + source.slice(token.end, end),
+    bindings: `(${source.slice(from, to)} AS ${value})`,
+    aggregates: `(${descending ? 'MAX' : 'MIN'}(${value}) AS ${key})`,
+    modifiers: source.slice(start, from) + key + source.slice(to, end),
   };
 }
 
