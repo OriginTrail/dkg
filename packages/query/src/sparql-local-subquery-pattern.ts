@@ -17,14 +17,22 @@ interface Operand extends SourceSpan {
 }
 interface ScopePlan extends SourceSpan { children: Operand[] }
 type SelectPlan = { kind: 'literal'; source: string } | {
-  head: SourceSpan; projection: string;
+  head: SourceSpan;
 } & (
-  | { kind: 'direct'; match: ScopePlan }
-  | { kind: 'once'; prefix: SourceSpan; body: SourceSpan; closing: SourceSpan;
+  | { kind: 'direct'; projection: string; match: ScopePlan }
+  | { kind: 'once'; projection: string; prefix: SourceSpan; body: SourceSpan; closing: SourceSpan;
       names: string[]; trailing: SourceSpan; sort: OriginSort }
-  | { kind: 'page'; names: string[]; match: ScopePlan & { deferred?: DeferredProjection };
+  | { kind: 'page'; page: PageProjection; match: ScopePlan;
       modifiers: { before: SourceSpan; order: string; after: SourceSpan }; trailing: SourceSpan }
 );
+
+interface PageProjection {
+  /** Prefix to the original projection span, including any expansion of *. */
+  matchProjection: string;
+  keys: string[];
+  visible: string[];
+  deferred?: DeferredProjection;
+}
 
 type Copy = 'original' | 'match';
 
@@ -66,27 +74,43 @@ function deferredOutput(scope: PreparedSparqlQuery, select: ResolvedSelect, call
   return { hidden, variable: variable.source, expression: scope.source.slice(tokens[open]!.start, tokens[close]!.end), omit };
 }
 
-function replayProjection(scope: PreparedSparqlQuery, select: ResolvedSelect) {
-  const { entry, where, outputs } = select;
-  // Scan the full body including descendant ORDER BY clauses. Only
-  // this SELECT's own ordering is omitted when the body is replayed.
-  const calls: number[] = [];
+// Scan the outermost replay once. A volatile call anywhere in a child
+// (including its ORDER BY) precludes replay of this parent altogether.
+// Consequently descendants of a successful replay need no further scan.
+function replayCall(scope: PreparedSparqlQuery, select: ResolvedSelect): number | 'unsafe' | undefined {
+  const { entry, where, children } = select;
+  let call: number | undefined;
   for (let i = entry.start; i < (where?.closingTokenIndex ?? entry.end); i++) {
-    if (expressionCall(scope, i) === 'volatile') calls.push(i);
+    if (expressionCall(scope, i) !== 'volatile') continue;
+    if (call !== undefined || children.some(child => child.entry.index <= i && i < child.entry.end)) return 'unsafe';
+    call = i;
   }
-  const deferred = calls.length === 1 ? deferredOutput(scope, select, calls[0]!) : undefined;
-  const names = outputs.map(output => output.source).filter(name => name !== deferred?.variable);
+  return call;
+}
+
+function replayProjection(scope: PreparedSparqlQuery, select: ResolvedSelect, replayed: boolean) {
+  const { entry, where, outputs } = select;
+  const call = replayed ? undefined : replayCall(scope, select);
+  const deferred = typeof call === 'number' ? deferredOutput(scope, select, call) : undefined;
+  const visible = outputs.map(output => output.source);
+  const names = visible.filter(name => name !== deferred?.variable);
+  const projection = entry.wildcard ? names.join(' ') + ' ' : '';
   // Never evaluate a volatile expression twice.
   // ORDER BY runs only in the winner. Anything volatile in the body
   // must be evaluated once, never included in a graph-keyed DISTINCT.
-  const once = calls.length > 0 && !deferred;
+  const once = call !== undefined && !deferred;
   if (once && (!where || !names.length || select.children.length)) {
     throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
   }
-  if (once) return { kind: 'once' as const, names };
+  if (once) return { kind: 'once' as const, names, projection };
   // A generated ID distinguishes solutions even when their displayed
   // columns agree. Keep the original solution key inside the page.
-  return { kind: 'page' as const, names: names.concat(deferred?.hidden ?? []), deferred };
+  const hidden = deferred?.hidden ?? [];
+  const page: PageProjection = {
+    visible, keys: names.concat(hidden), deferred,
+    matchProjection: (hidden.length ? hidden.join(' ') + ' ' : '') + projection,
+  };
+  return { kind: 'page' as const, page };
 }
 
 /** When the parent is replayed its child pages are evaluated again.
@@ -182,30 +206,25 @@ function planLocalSubqueries(scope: PreparedSparqlQuery, allocate: VariableAlloc
     const first = tokens[start]!;
     const head = { start: from, end: first.start };
     const rest = star ? first.end : first.start;
-    const expanded = star ? select.outputs.map(output => output.source).join(' ') + ' ' : '';
     const planChildren = () => select.children.map(child => planOperand(child, replayed || entry.sliceOffset !== undefined));
-    if (entry.sliceOffset === undefined) return { head, projection: expanded, kind: 'direct',
+    if (entry.sliceOffset === undefined) return { head, kind: 'direct',
+      projection: star ? select.outputs.map(output => output.source).join(' ') + ' ' : '',
       match: { start: rest, end: to, children: planChildren() } };
-    const route = replayProjection(scope, select);
-    const { names } = route;
+    const route = replayProjection(scope, select, replayed);
     const trailing = { start: values === undefined ? to : tokens[values]!.start, end: to };
     const opening = tokens[where.openingTokenIndex]!, closing = tokens[where.closingTokenIndex]!;
-    if (route.kind === 'once') return { head, projection: expanded, ...route, trailing,
+    if (route.kind === 'once') return { head, ...route, trailing,
       sort: originSort(scope, select, trailing.start, allocate),
       prefix: { start: rest, end: opening.end },
       body: { start: opening.end, end: closing.start },
       closing: { start: closing.start, end: closing.end },
     };
-    // Expansion of * has no source token for a deferred BIND target to
-    // omit. Only the winning projection may introduce that variable.
-    const projection = star && route.deferred
-      ? select.outputs.filter(output => output.source !== route.deferred?.variable).map(output => output.source).join(' ') + ' '
-      : expanded;
+    const { keys: names } = route.page;
     const matchEnd = closing.end;
     const order = replayed && names.length ? replayOrder(entry, names) : '';
     const insert = order ? entry.sliceOffset : to;
-    return { head, projection, kind: 'page', names, trailing,
-      match: { start: rest, end: matchEnd, children: planChildren(), deferred: route.deferred },
+    return { head, ...route, trailing,
+      match: { start: rest, end: matchEnd, children: planChildren() },
       modifiers: { before: { start: matchEnd, end: insert }, order, after: { start: insert, end: to } },
     };
   }
@@ -260,14 +279,13 @@ function renderLocalSubqueries(
     if (plan.kind === 'literal') return plan.source;
     const part = ({ start, end }: SourceSpan) => render(start, end, [], copy);
     const head = part(plan.head);
-    const { projection } = plan;
     if (plan.kind === 'direct') {
-      return `${head}${graph} ${projection}${render(plan.match.start, plan.match.end, plan.match.children, copy)}`;
+      return `${head}${graph} ${plan.projection}${render(plan.match.start, plan.match.end, plan.match.children, copy)}`;
     }
     reserve(1, 'solution pages');
-    const { names } = plan;
     const trailing = part(plan.trailing);
     if (plan.kind === 'once') {
+      const { projection, names } = plan;
       // Evaluate volatile filters once. Page the projected bindings with
       // their contributing graph IRIs and expand only the winning groups.
       // SPARQL IRIs cannot contain literal spaces.
@@ -285,9 +303,7 @@ function renderLocalSubqueries(
       } }`;
     }
     const { match, modifiers } = plan;
-    const { deferred } = match;
-    const hidden = deferred?.hidden ?? [];
-    const key = hidden.join(' ') + (hidden.length ? ' ' : '');
+    const { keys: names, visible, matchProjection, deferred } = plan.page;
     const matchBody = (mode: Copy) => render(match.start, match.end, match.children, mode, deferred);
     const body = matchBody(copy) + part(modifiers.before) + modifiers.order + part(modifiers.after);
     // The distinct page owns its slice. Restore the graph of each selected
@@ -298,16 +314,15 @@ function renderLocalSubqueries(
     const unit = names.length ? '' : `(1 AS ${allocate('__dkgUnit')}) `;
     const flags = names.map(name => `(BOUND(${name}) AS ${allocate('__dkgBound')})`).join(' ');
     const outputs = names.join(' ');
-    const page = `${head}${unit}${key}${projection}${body}`;
+    const page = `${head}${unit}${matchProjection}${body}`;
     const winner = names.length ? `SELECT ${outputs} ${deferred?.expression ?? ''} ${flags} WHERE { { ${page} } }` : page;
     const matches = matchBody('match');
-    const replay = `${head}${graph} ${key}${projection}${matches} ${trailing}`;
+    const replay = `${head}${graph} ${matchProjection}${matches} ${trailing}`;
     const replayText = names.length ? `SELECT ${graph} ${outputs} ${flags} WHERE { { ${replay} } }` : replay;
     const joined = `{ ${winner} } { ${replayText} }`;
     if (!names.length) return `SELECT ${graph} ${deferred?.expression ?? ''} WHERE { ${joined} }`;
-    if (!deferred || !hidden.length) return joined;
-    const projected = names.filter(name => !hidden.includes(name)).join(' ');
-    return `SELECT ${graph} ${projected} ${deferred.variable} WHERE { ${joined} }`;
+    if (!deferred?.hidden.length) return joined;
+    return `SELECT ${graph} ${visible.join(' ')} WHERE { ${joined} }`;
   }
   return render(root.start, root.end, root.children, 'original');
 }

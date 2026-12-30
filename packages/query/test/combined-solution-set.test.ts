@@ -195,6 +195,14 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await minus('?s', NEXT)).toEqual([{ s: 'urn:item:a' }]);
   });
 
+  it('excludes only the global winner of a sliced right-hand MINUS', async () => {
+    const text = `SELECT ?s WHERE {
+      ?s <${NAME}> ?name
+      MINUS { SELECT ?s WHERE { ?s <${KIND}> ?kind } ORDER BY ?s LIMIT 1 }
+    } ORDER BY ?s`;
+    expect(await rows(text)).toEqual(['b', 'c', 'd', 'e', 'f'].map(id => ({ s: `urn:item:${id}` })));
+  });
+
   it('requires a shared bound name on each side of a nested MINUS', async () => {
     const page = `SELECT ?s WHERE {
       { SELECT ?s ?absent WHERE { ?s <${NAME}> ?name } ORDER BY ?s LIMIT 1 }
