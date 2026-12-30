@@ -1015,6 +1015,22 @@ describe('Context Graph authority index over the one log', () => {
       expect(calls.getLogs).toBe(0);
     });
 
+    it('only peeks bounded absence from a provider scan inside its tick, with no RPC', async () => {
+      const clock = { nowMs: NOW_MS };
+      const { reader, calls } = makeReader({ now: () => clock.nowMs });
+      const peek = reader.peekFinalizedContextGraphAuthoritySnapshotsByNameHashes!.bind(reader);
+      await expect(reader.resolveFinalizedContextGraphIdByNameHash(ABSENT_NAME_HASH, bounded)).resolves.toBeNull();
+      const afterScan = { ...calls };
+      expect(afterScan.getLogs).toBe(1);
+      clock.nowMs += TICK_MS - 1;
+      await expect(peek([ABSENT_NAME_HASH], bounded)).resolves.toEqual(new Map());
+      await expect(peek([ABSENT_NAME_HASH], { freshness: 'live' })).resolves.toBeUndefined();
+      await expect(peek([ABSENT_NAME_HASH])).resolves.toBeUndefined();
+      clock.nowMs++;
+      await expect(peek([ABSENT_NAME_HASH], bounded)).resolves.toBeUndefined();
+      expect(calls).toEqual(afterScan);
+    });
+
     it('is answered by one provider scan a tick on a node whose log cannot answer', async () => {
       // No chain index at all: the fold is not there to take the read. The
       // scan a bounded read buys then answers the bounded reads of its tick.
