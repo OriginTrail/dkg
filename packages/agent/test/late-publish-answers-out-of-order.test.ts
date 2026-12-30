@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { dropNotes, watchOpen } from '../src/internal/settled-publish-look.js';
 import { hasOpenPublish, settleBeforeReplacing, settleUnconfirmedPublishes } from '../src/late-publish-record.js';
 import { readAllRecords } from '../src/late-publish-store.js';
-import { MINUTE, contextGraphId, latePublishFixture, replacedBy, txHash } from './_helpers/late-publish.js';
+import { MINUTE, WAIT_MS, contextGraphId, latePublishFixture, replacedBy, txHash } from './_helpers/late-publish.js';
 import { timerTurn } from './_helpers/timer-turn.js';
 
 vi.mock('../src/internal/settled-publish-look.js', async (importOriginal) => {
@@ -24,7 +24,7 @@ describe('an answer of the chain that comes after a newer one', () => {
     let answer!: (resolution: PublishTransactionResolution) => void;
     const asked = vi.spyOn(chain, 'resolvePublishTransaction')
       .mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
-    return { asked, isWaiting: () => vi.waitFor(() => expect(asked).toHaveBeenCalledOnce()), answer: (resolution: PublishTransactionResolution) => answer(resolution) };
+    return { asked, isWaiting: () => vi.waitFor(() => expect(asked).toHaveBeenCalledOnce(), WAIT_MS), answer: (resolution: PublishTransactionResolution) => answer(resolution) };
   }
   const setPrivatePart = (value: string) => store.update!(
     `DELETE { GRAPH ?g { ?s <urn:secret> ?o } } INSERT { GRAPH ?g { ?s <urn:secret> "${value}" } } WHERE { GRAPH ?g { ?s <urn:secret> ?o } }`);
@@ -158,7 +158,7 @@ describe('an answer of the chain that comes after a newer one', () => {
     const asked = vi.spyOn(chain, 'resolvePublishTransaction')
       .mockResolvedValueOnce({ status: 'not-found' }).mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
     const sync = reconcile(node, sealed);
-    await vi.waitFor(() => expect(asked).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(asked).toHaveBeenCalledTimes(2), WAIT_MS);
     expect(asked.mock.calls.map(([hash]) => hash)).toEqual([replacedBy, txHash]);
     if (foundOpen) {
       chain.answers.set(foundOpen, { status: 'pending-mempool' });

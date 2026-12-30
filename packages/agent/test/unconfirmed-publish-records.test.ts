@@ -60,7 +60,7 @@ it('keeps one that is not over after all, as it turns out while the store is rea
   const store = new OxigraphStore();
   const record = sent('0xaa', 1);
   await keepTransaction(store, record);
-  const remove = vi.spyOn(store, 'deleteByPattern');
+  const remove = vi.spyOn(store, 'deleteByPatternWithoutCount');
   let isOver = true;
   const query = store.query.bind(store);
   vi.spyOn(store, 'query').mockImplementationOnce(async (...args) => {
@@ -79,12 +79,11 @@ it('keeps one that is signed again under the same hash just when the earlier one
   const [failed, again] = [sent('0xaa', 1), sent('0xaa', 2)];
   await keepTransaction(store, failed);
   const steps: string[] = [];
-  const [query, insert, remove] = [store.query.bind(store), store.insert.bind(store), store.deleteByPattern.bind(store)];
+  const [query, insert, remove] = [store.query.bind(store), store.insert.bind(store), store.deleteByPatternWithoutCount.bind(store)];
   vi.spyOn(store, 'insert').mockImplementation(async (...args) => { steps.push('it begins to be stored'); return insert(...args); });
-  vi.spyOn(store, 'deleteByPattern').mockImplementation(async (...args) => {
-    const count = await remove(...args);
+  vi.spyOn(store, 'deleteByPatternWithoutCount').mockImplementation(async (...args) => {
+    await remove(...args);
     steps.push('the earlier one is gone');
-    return count;
   });
   let signing!: Promise<void>;
   vi.spyOn(store, 'query').mockImplementationOnce(async (...args) => {

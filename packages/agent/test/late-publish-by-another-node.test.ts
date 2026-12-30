@@ -20,7 +20,7 @@ import { keepTransaction, readRecords } from '../src/late-publish-store.js';
 import { hasOpenPublish, isPublishOpen, settleBeforeReplacing, settleUnconfirmedPublishes } from '../src/late-publish-record.js';
 import { storeKnowledgeAssetThroughSync } from './_helpers/synced-knowledge-asset.js';
 import { timerTurn } from './_helpers/timer-turn.js';
-import { MINUTE, RECORDS, contextGraphId, latePublishFixture, name, replacedBy, txHash, wallet } from './_helpers/late-publish.js';
+import { MINUTE, RECORDS, WAIT_MS, contextGraphId, latePublishFixture, name, replacedBy, txHash, wallet } from './_helpers/late-publish.js';
 
 describe('a version that another node publishes while this node waits for its own transaction', () => {
   const late = latePublishFixture();
@@ -343,7 +343,7 @@ describe('a version that another node publishes while this node waits for its ow
         /** It asks about old ones only every tenth time. */
         const tenTurns = async () => { for (let turn = 0; turn < 10; turn++) await settleUnconfirmedPublishes(node.agent); };
         await tenTurns();
-        await vi.waitFor(() => expect(look).toHaveBeenCalledOnce());
+        await vi.waitFor(() => expect(look).toHaveBeenCalledOnce(), WAIT_MS);
         chain.answers.set(txHash, status === 'confirmed' ? confirmed : { status });
         await tenTurns();
         goOn(true);
@@ -368,10 +368,10 @@ describe('a version that another node publishes while this node waits for its ow
       vi.spyOn(node.agent, 'recordVersionConfirmed').mockResolvedValueOnce(true);
       const { promise: isThere, resolve: arrives } = Promise.withResolvers<void>();
       const { promise: mayGoOn, resolve: goOn } = Promise.withResolvers<void>();
-      const [query, remove] = [store.query.bind(store), store.deleteByPattern.bind(store)];
+      const [query, remove] = [store.query.bind(store), store.deleteByPatternWithoutCount.bind(store)];
       const held = async () => { arrives(); await mayGoOn; };
       if (step === 'deletes it') {
-        vi.spyOn(store, 'deleteByPattern').mockImplementationOnce(async (pattern) => {
+        vi.spyOn(store, 'deleteByPatternWithoutCount').mockImplementationOnce(async (pattern) => {
           expect(pattern).toMatchObject({ graph: RECORDS });
           await held();
           return remove(pattern);
@@ -395,7 +395,7 @@ describe('a version that another node publishes while this node waits for its ow
       // The last question before that is known. For a confirmed one the timer asks whether a newer version is why it can't be recorded.
       const last = who === 'the timer' && status === 'confirmed' ? vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot') : vi.spyOn(chain, 'resolvePublishTransaction');
       const found = who === 'the timer' ? tenTurns() : reconcile(node, sealed);
-      await vi.waitFor(() => expect(last).toHaveBeenCalled());
+      await vi.waitFor(() => expect(last).toHaveBeenCalled(), WAIT_MS);
       await new Promise((resolve) => { setImmediate(resolve); });
       goOn();
       await found;
@@ -429,9 +429,9 @@ describe('a version that another node publishes while this node waits for its ow
           return resolve(...args);
         });
         const found = who === 'a sync' ? reconcile(node, sealed) : settleBeforeReplacing(node.agent, sealed.kaUal).catch(() => undefined);
-        await vi.waitFor(() => expect(asked).toHaveBeenCalled());
+        await vi.waitFor(() => expect(asked).toHaveBeenCalled(), WAIT_MS);
         cleanUp(true);
-        await vi.waitFor(async () => expect(await records()).toEqual([]));
+        await vi.waitFor(async () => expect(await records()).toEqual([]), WAIT_MS);
         await tenTurns();
         chain.answers.set(txHash, status === 'confirmed' ? confirmed : { status });
         const insert = store.insert.bind(store);
@@ -582,7 +582,7 @@ describe('a version that another node publishes while this node waits for its ow
       const held = locks.get(key);
       expect(held, 'the lock of the asset').toBeDefined();
       const sealing = seal(node);
-      await vi.waitFor(() => expect(locks.get(key), 'the finalize is in the queue').not.toBe(held));
+      await vi.waitFor(() => expect(locks.get(key), 'the finalize is in the queue').not.toBe(held), WAIT_MS);
       expect(await secretsOf(1)).toEqual(['"hidden"']);
       expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
 
@@ -682,7 +682,7 @@ describe('a version that another node publishes while this node waits for its ow
       }
 
       const settled = settling();
-      await vi.waitFor(() => expect(asked).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(asked).toHaveBeenCalledOnce(), WAIT_MS);
       if (who === 'a turn of the timer') await settled; // It doesn't wait for this in the first place.
       lifetime.close(new Error('the node stops'));
       expect(await settled).toBe(who === 'a turn of the timer' ? undefined : false);
@@ -712,10 +712,10 @@ describe('a version that another node publishes while this node waits for its ow
     let hasEnded = false;
     const turn = settleUnconfirmedPublishes(node.agent, lifetime.signal).then(() => { hasEnded = true; });
     try {
-      await vi.waitFor(() => expect(asked).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(asked).toHaveBeenCalledOnce(), WAIT_MS);
       expect(hasEnded).toBe(false);
       lifetime.close(new Error('the node stops'));
-      await vi.waitFor(() => expect(hasEnded).toBe(true));
+      await vi.waitFor(() => expect(hasEnded).toBe(true), WAIT_MS);
     } finally {
       end(new Error('the test is over'));
       await turn;
@@ -735,9 +735,9 @@ describe('a version that another node publishes while this node waits for its ow
     await reconcile(node, sealed);
     chain.answers.set(txHash, { status: 'reverted' });
     const written = vi.spyOn(node.agent as unknown as { publishedNamedKaVmLifecycleWriter(input: unknown): Promise<unknown> }, 'publishedNamedKaVmLifecycleWriter');
-    const remove = store.deleteByPattern.bind(store);
+    const remove = store.deleteByPatternWithoutCount.bind(store);
     let failures = 1;
-    vi.spyOn(store, 'deleteByPattern').mockImplementation(async (pattern) => {
+    vi.spyOn(store, 'deleteByPatternWithoutCount').mockImplementation(async (pattern) => {
       if (pattern.graph === RECORDS && failures-- > 0) throw new Error('store is busy');
       return remove(pattern);
     });
@@ -814,7 +814,7 @@ describe('a version that another node publishes while this node waits for its ow
       options!.signal!.addEventListener('abort', () => reject(options!.signal!.reason));
     }));
     await settleUnconfirmedPublishes(node.agent);
-    await vi.waitFor(() => expect(asked).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(asked).toHaveBeenCalledOnce(), WAIT_MS);
     node.agent['workLifetime'].close();
     await node.agent['workLifetime'].drain();
     expect(await node.history()).toMatchObject({ state: 'promoted' });
@@ -853,7 +853,7 @@ describe('a version that another node publishes while this node waits for its ow
     const { ...node } = await timedOutPublish();
     chain.answers.set(txHash, { status: 'reverted' });
     const debug = vi.spyOn(node.agent['log'], 'debug');
-    const remove = vi.spyOn(store, 'deleteByPattern').mockRejectedValueOnce(new Error('the store is busy'));
+    const remove = vi.spyOn(store, 'deleteByPatternWithoutCount').mockRejectedValueOnce(new Error('the store is busy'));
     await timerTurn(node.agent);
     remove.mockRestore();
     expect(debug.mock.calls.map(([, message]) => message)).toContainEqual(expect.stringMatching(new RegExp(`${txHash} is asked about again: the store is busy`)));
@@ -894,9 +894,9 @@ describe('a version that another node publishes while this node waits for its ow
     let turns = 0;
     const turn = settleUnconfirmedPublishes(node.agent).then(() => { turns++; });
     try {
-      await vi.waitFor(() => expect(turns).toBe(1), { timeout: 10_000 });
+      await vi.waitFor(() => expect(turns).toBe(1), WAIT_MS);
       expect(await node.history('other')).toMatchObject({ state: 'published', vmCurrentAssertion: ethers.hexlify(other.merkleRoot).slice(2) });
-      await vi.waitFor(() => expect(asked).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(asked).toHaveBeenCalledOnce(), WAIT_MS);
       expect(await node.history()).toMatchObject({ state: 'promoted' });
     } finally {
       answer();
@@ -995,7 +995,7 @@ describe('a version that another node publishes while this node waits for its ow
     const { promise: looked, resolve: goOn } = Promise.withResolvers<boolean>();
     const look = vi.spyOn(node.agent, 'recordVersionConfirmed').mockImplementationOnce(() => looked);
     await settleUnconfirmedPublishes(node.agent);
-    await vi.waitFor(() => expect(look).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(look).toHaveBeenCalledOnce(), WAIT_MS);
 
     later(MINUTE);
     await expect(node.publish()).rejects.toMatchObject({ txHash });
@@ -1023,7 +1023,7 @@ describe('a version that another node publishes while this node waits for its ow
     const { promise: looked, resolve: goOn } = Promise.withResolvers<boolean>();
     const look = vi.spyOn(node.agent, 'recordVersionConfirmed').mockImplementationOnce(() => looked);
     await settleUnconfirmedPublishes(node.agent);
-    await vi.waitFor(() => expect(look).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(look).toHaveBeenCalledOnce(), WAIT_MS);
 
     later(MINUTE);
     const again = { ...failed!, signedAtMs: Date.now() };
