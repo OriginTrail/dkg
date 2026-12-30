@@ -507,6 +507,39 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
   });
 });
 
+it('lets the store stop at the last row of an unordered page, and removes equal rows once', async () => {
+  const sent = vi.spyOn(store, 'query');
+  const ask = async (kind: string, sparql: string, contextGraphId = ID) => {
+    sent.mockClear();
+    const { bindings } = await new DKGQueryEngine(kind === 'Oxigraph' ? store : asBlazegraph(store)).query(sparql, { contextGraphId, includeSharedMemory: true });
+    const text = sent.mock.calls.map(([query]) => query).filter(query => query.includes(NAME)).join(' ').replace(/\s+/g, ' ');
+    return { rows: bindings.map(row => Object.values(row).map(value).sort().join(' ')), limits: text.match(/LIMIT \d+/g) ?? [], distincts: text.match(/DISTINCT/g) ?? [] };
+  };
+  try {
+    for (const kind of endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph']) {
+      for (const [pattern, all] of [
+        [`?s <${NAME}> ?name`, 6],
+        [`?s <${NAME}> ?name OPTIONAL { ?s <${SIZE}> ?size }`, 6],
+        [`{ ?s <${NAME}> ?name } UNION { ?s <${KIND}> ?name }`, 9],
+      ] as const) {
+        for (const projection of ['?name', 'DISTINCT ?name']) for (const limit of [all - 1, all, 50]) {
+          const page = await ask(kind, `SELECT ${projection} WHERE { ${pattern} } LIMIT ${limit}`);
+          expect(new Set(page.rows).size, `${kind}: ${pattern} LIMIT ${limit}`).toBe(Math.min(limit, all));
+          expect(page.rows).toHaveLength(Math.min(limit, all));
+          expect(page.limits, `${kind}: ${pattern}`).toEqual([`LIMIT ${limit}`, `LIMIT ${limit}`]);
+        }
+      }
+      // Equal names of different subjects may not use up the inner page.
+      expect((await ask(kind, `SELECT ?name WHERE { ?s <${NAME}> ?name } LIMIT 2`, PROJECTED)).rows.sort()).toEqual(['published', 'shared']);
+      expect((await ask(kind, `SELECT * WHERE { ?s <${NAME}> ?name } LIMIT 2`, PROJECTED)).rows).toHaveLength(2);
+      const sorted = await ask(kind, `SELECT ?name WHERE { ?s <${NAME}> ?name } ORDER BY DESC(?name) LIMIT 3`);
+      expect(sorted).toEqual({ rows: ['f', 'e', 'd'], limits: ['LIMIT 3'], distincts: ['DISTINCT'] });
+      // The graphs are read once per match where the query computes a value of its own.
+      expect((await ask(kind, `SELECT (UUID() AS ?id) WHERE { ?s <${NAME}> ?name } LIMIT 50`)).rows).toHaveLength(6);
+    }
+  } finally { sent.mockRestore(); }
+}, 60_000);
+
 it('lists the graphs of both parts once in a table for Blazegraph, not in a branch for each', async () => {
   const query = (sparql: string) => new DKGQueryEngine(asBlazegraph(store)).query(sparql, { contextGraphId: ID, includeSharedMemory: true });
   const sent = vi.spyOn(store, 'query');

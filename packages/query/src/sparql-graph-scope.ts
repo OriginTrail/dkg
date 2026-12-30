@@ -16,7 +16,7 @@ import { ScopedQueryViolationError } from './scoped-query-error.js';
 import { applyGraphDataset, applyEmptyGraphDataset, hasAlternatives, hasNestedSelect, hasRepeatedCompoundPath, hasRepeatedPathStep, hasUnion, withDatasetClauses, graphDatasetRewriteReady, type GraphDatasetRewriteResult } from './sparql-graph-dataset.js';
 import { MAX_CALLER_GRAPH_BRANCHES } from './sparql-caller-graph-read.js';
 import { localSubqueryPattern } from './sparql-local-subquery-pattern.js';
-import { graphSubselectLimit } from './sparql-subselect-limit.js';
+import { answersDistinctRows, distinctSubselectPage, graphSubselectLimit } from './sparql-subselect-limit.js';
 import { equalRowsAreOneMatch, numberUnionBranches } from './sparql-dedup-pattern.js';
 import { buildDeduplicatedGraphPattern, projectsEveryVariable } from './sparql-dedup-graph-pattern.js';
 import { hasTopLevelDefaultGraphPattern } from './sparql-default-graph-pattern.js';
@@ -208,6 +208,8 @@ function wrapWithProjectedGraphSubselect(
   scope: PreparedGraphScope,
   graphUris: readonly string[],
   buildPattern: (inner: string, graphs: readonly string[]) => ProjectedGraphPattern | null,
+  /** The query answers DISTINCT rows of plain variables: the subselect may leave that to it, and answer its LIMIT. */
+  distinctRows = false,
 ): GraphScopeRewriteResult {
   if (scope.hasGraphClause) return ready(transitionGraphScope(scope, scope.source));
   if (graphUris.length === 0) return ready(transitionGraphScope(scope, scope.source));
@@ -230,7 +232,15 @@ function wrapWithProjectedGraphSubselect(
   const variables = innerVariables.length ? innerVariables.map(variable => variable.source).join(' ') : emptyProjection;
   if (!variables) return unsupported('no-projected-variables');
   const select = (projection: string, body: string) => `SELECT ${projection} WHERE { ${body} }`;
-  const selected = select([distinct ? 'DISTINCT' : '', variables, ...hidden].join(' ').trim(), pattern);
+  const page = distinctRows ? distinctSubselectPage(scope) : undefined;
+  if (page) {
+    const projection = page.projection === '*' ? variables : page.projection;
+    return ready(transitionGraphScope(
+      scope,
+      `${scope.source.slice(0, openEnd)} { ${select(`DISTINCT ${projection}`, pattern)} LIMIT ${page.limit} } ${scope.source.slice(close)}`,
+    ));
+  }
+  const selected = select([distinct && !distinctRows ? 'DISTINCT' : '', variables, ...hidden].join(' ').trim(), pattern);
   const replacement = `{ ${hidden.length ? select(variables, `{ ${selected} }`) : selected}${graphSubselectLimit(scope)} }`;
   return ready(transitionGraphScope(
     scope,
@@ -248,11 +258,11 @@ export function wrapWithDeduplicatedGraphValues(
 }
 
 function wrapWithDeduplicatedGraphSelection(
-  input: PreparedGraphScope, graphUris: readonly string[], access: GraphAccess, allocate: VariableAllocator,
+  input: PreparedGraphScope, graphUris: readonly string[], access: GraphAccess, allocate: VariableAllocator, distinctRows = false,
 ): GraphScopeRewriteResult {
   return wrapWithProjectedGraphSubselect(
     input, graphUris,
-    () => buildDeduplicatedGraphPattern(input, access, allocate),
+    () => buildDeduplicatedGraphPattern(input, access, allocate), distinctRows,
   );
 }
 
@@ -283,6 +293,7 @@ export function rewriteGraphSet(
   return applyGraphDataset(scope, graphUris, engine, (graphAccess) => {
     const allocate = createVariableAllocator(scope);
     const access = createGraphAccess(graphAccess, [...new Set(graphUris)], allocate, engine);
+    const distinctRows = policy === 'distinct-values-union' && answersDistinctRows(scope);
     const strategies: ((input: PreparedGraphScope, graphs: readonly string[]) => GraphScopeRewriteResult)[] = [
       (input, graphs) => wrapWithGraphUnion(input, graphs),
     ];
@@ -300,7 +311,7 @@ export function rewriteGraphSet(
       strategies.unshift((input, graphs) => wrapWithProjectedGraphSubselect(input, graphs, inner => ({
         pattern: `${access.fallback(numbered ? `{ ${numbered.pattern} }` : inner)}${empty?.bind ?? ''}`,
         distinct, hidden: numbered?.variables, emptyProjection: empty?.variable,
-      })));
+      }), distinctRows));
     }
     // A repeated path in parentheses keeps its graph for certain only with a constant graph. It gets a branch per graph,
     // up to a limit that keeps the query short: above it, the table. So does a query with a nested SELECT, whose count,
@@ -310,14 +321,14 @@ export function rewriteGraphSet(
       strategies.unshift((input, graphs) => wrapWithGraphUnion(input, [...new Set(graphs)], alternatives ? { empty } : undefined));
     }
     if (policy === 'deduplicated-values-union' || policy === 'distinct-values-union') {
-      strategies.unshift((input, graphs) => wrapWithDeduplicatedGraphSelection(input, graphs, access, allocate));
+      strategies.unshift((input, graphs) => wrapWithDeduplicatedGraphSelection(input, graphs, access, allocate, distinctRows));
     }
     if (policy === 'distinct-values-union' && hasNestedSelect(scope)) {
       const graph = allocate('__dkgJoinGraph');
       strategies.unshift((input, graphs) => wrapWithProjectedGraphSubselect(input, graphs, () => {
         const inner = localSubqueryPattern(input, graph, allocate);
         return inner === undefined ? null : { pattern: access.candidate(groupGraphAlternatives(input, inner), graph) };
-      }));
+      }, distinctRows));
     }
     let last = unsupported('strategy-rejected');
     for (const strategy of strategies) {
