@@ -123,6 +123,16 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
   const transfer = (inputs?: TransferInputs) => createTransferredAsset(mode, inputs);
 
   if (mode === 'queued') {
+    it('checks the lifecycle number when the queue did not capture a number', async () => {
+      const f = await transfer({ kaNumber: '8', omitQueuedNumber: true });
+      await expect(f.publish()).rejects.toThrow(/kaId number 8 does not match (graph-scoped )?UAL number 7/);
+      expect(f.owner).not.toHaveBeenCalled();
+      expect(f.stage).not.toHaveBeenCalled();
+      expect(f.submit).not.toHaveBeenCalled();
+      expect(f.privateWrite).not.toHaveBeenCalled();
+      expect(await f.read()).toEqual(f.secret);
+    });
+
     it('rejects a staged share from a different publisher before submitting', async () => {
       const f = await transfer({ stagedPeer: 'another-peer' });
       await expect(f.publish()).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });

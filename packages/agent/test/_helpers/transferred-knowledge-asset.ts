@@ -1,7 +1,6 @@
 import { FinalizedVmPublishMethods } from '../../src/vm-publish-finalized.js';
 import { QueuedVmPublishMethods } from '../../src/vm-publish-queued.js';
 import { expect, onTestFinished, vi } from 'vitest';
-import { assertionSealFromQueuedKnowledgeAssetVmPublishRequest } from '../../src/internal/knowledge-asset-vm-publish-request.js';
 import { ethers } from 'ethers';
 import { TypedEventBus, generateEd25519Keypair, GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, assertionLifecycleUri, buildAssertionSealQuads, createGraphKnowledgeAssetScope, contextGraphAssertionUri, contextGraphMetaUri, knowledgeAssetLayerGraphUri, type AssertionSeal } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
@@ -73,14 +72,15 @@ export const queued: GraphScopedKnowledgeAssetVmPublishRequest = {
   sealMerkleRoot: ethers.hexlify(root) as `0x${string}`, intentKey: `sha256:${'ab'.repeat(32)}`,
 };
 
-export function withPrivatePayload() {
+export function withPrivatePayload(authorAddress = author, reservedKaId = kaId) {
   const secret = [{ ...quads[0]!, predicate: 'urn:secret', object: '"private"' }];
   const privateRoot = computePrivateRootV10(secret)!;
   const combined = computeFlatKCRootV10(quads, [privateRoot]);
   const hex = ethers.hexlify(combined) as `0x${string}`;
-  const sealed = { ...sealInput, merkleRoot: combined, privateMerkleRoot: privateRoot, privateTripleCount: 1 };
+  const sealed = { ...sealInput, authorAddress, reservedKaId, merkleRoot: combined, privateMerkleRoot: privateRoot, privateTripleCount: 1 };
   const request: GraphScopedKnowledgeAssetVmPublishRequest = {
-    ...queued, sealMerkleRoot: hex, seal: { ...queued.seal, merkleRoot: hex },
+    ...queued, sealMerkleRoot: hex, seal: { ...queued.seal, merkleRoot: hex,
+      reservedKaId: `${sealed.reservedKaId}`, authorAddress: sealed.authorAddress as `0x${string}` },
     privateTripleCount: 1, privateMerkleRoot: ethers.hexlify(privateRoot) as `0x${string}`,
   };
   return { secret, privateRoot, sealed, request };
@@ -103,6 +103,7 @@ export type TransferInputs = {
   current?: string | null;
   chainOwner?: string;
   kaNumber?: string;
+  omitQueuedNumber?: boolean;
   reservedKaId?: bigint;
   hasLocalCopy?: boolean;
   stagedPeer?: string;
@@ -123,9 +124,8 @@ async function materializePrevious(store: OxigraphStore, chainId: string) {
 }
 
 export async function createTransferredAsset(mode: 'queued' | 'direct', {
-  current: previous = prior, chainOwner, kaNumber = '7', reservedKaId = kaId, hasLocalCopy = true, stagedPeer = 'peer',
+  current: previous = prior, chainOwner, kaNumber = '7', omitQueuedNumber = false, reservedKaId = kaId, hasLocalCopy = true, stagedPeer = 'peer',
 }: TransferInputs = {}) {
-  const { secret, request } = withPrivatePayload();
   const store = new OxigraphStore();
   onTestFinished(() => store.close());
   const signer = ethers.Wallet.createRandom();
@@ -135,12 +135,11 @@ export async function createTransferredAsset(mode: 'queued' | 'direct', {
   vi.spyOn(chain, 'getKnowledgeAssetsLifecycleAddress').mockResolvedValue(author);
   const owner = vi.spyOn(chain, 'getKnowledgeAssetOwner').mockResolvedValue(chainOwner ?? address);
   const current = previous ?? undefined;
+  const { secret, sealed, request } = withPrivatePayload(address, reservedKaId);
   const transferred: GraphScopedKnowledgeAssetVmPublishRequest = {
-    ...request, accessPolicy: 'public', agentAddress: address, kaNumber, vmCurrentAssertion: current,
-    seal: { ...request.seal, reservedKaId: `${reservedKaId}`, authorAddress: address as `0x${string}` },
+    ...request, accessPolicy: 'public', agentAddress: address, vmCurrentAssertion: current,
+    ...(omitQueuedNumber ? {} : { kaNumber }),
   };
-  const sealed = assertionSealFromQueuedKnowledgeAssetVmPublishRequest(transferred);
-  if (sealed.reservedKaId === undefined) throw new Error('Missing reserved asset ID');
   const resolveSigner = vi.fn<PublishMethods['_resolveUpdateAttestationSigner']>(async requested => {
     if (ethers.getAddress(requested) !== address) throw new Error('No signing key for the requested author');
     return { kind: 'author', signer };
@@ -182,23 +181,22 @@ export async function createTransferredAsset(mode: 'queued' | 'direct', {
   const metaGraph = contextGraphMetaUri(contextGraphId);
   const materialize = () => materializePrevious(store, chain.chainId);
   if (current && hasLocalCopy) await materialize();
-  const { rootEntities: _legacyRoots, ...payload } = sealed;
   await store.insert([
-    ...buildAssertionSealQuads({ ...payload, reservedKaId: sealed.reservedKaId,
-      contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION, kaUal: transferred.kaUal, assertionVersion: transferred.assertionVersion,
-      publicTripleCount: transferred.publicTripleCount, privateTripleCount: transferred.privateTripleCount,
+    ...buildAssertionSealQuads({ ...sealed,
       assertionUri: contextGraphAssertionUri(contextGraphId, address, name), metaGraph }),
     { subject: assertionLifecycleUri(contextGraphId, address, name),
       predicate: KA_ID_PRED, object: `"${kaNumber}"`, graph: metaGraph },
     ...(current ? [{ subject: assertionLifecycleUri(contextGraphId, address, name),
       predicate: VM_CURRENT_ASSERTION_PRED, object: `"${current}"`, graph: metaGraph }] : []),
   ]);
-  if (mode === 'queued') {
+  const prepareQueued = async () => {
     await stageShareOfQueuedPublish(store, transferred, quads, { publisherPeerId: stagedPeer, accessPolicy: 'public' });
-  }
+    return () => publishUpdate('queued', host, transferred, quads, secret);
+  };
+  const publish = mode === 'queued' ? await prepareQueued()
+    : () => FinalizedVmPublishMethods.prototype.publishFromFinalizedAssertion.call(host, contextGraphId, name);
   await privateStore.replaceKnowledgeAssetPrivateTriples(contextGraphId, scope, secret);
   privateWrite.mockClear();
-  const publish = () => publishUpdate(mode, host, transferred, quads, secret);
   return { publish, materialize, resolveSigner, address, sealed, load, store, marker, submit, stage, privateWrite, owner,
     read: () => privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope), secret };
 }
