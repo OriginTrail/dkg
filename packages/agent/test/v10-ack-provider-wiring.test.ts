@@ -1067,8 +1067,28 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
     expect(boot.internals.config).not.toHaveProperty('storageAckHandlerDeadlineMs');
   });
 
+  it.each([[0, 20_000], [65_000, 70_000]])('honors the handler environment override of %i ms', async (handlerDeadlineMs, sendTimeoutMs) => {
+    vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', String(handlerDeadlineMs));
+    try {
+      const boot = await bootProviderAgent({
+        storageAckHandlerDeadlineMs: 55_000, storageAckTiming: { handlerDeadlineMs: 30_000 },
+        ackHandlerDeadlineMs: 30_000,
+      });
+      agent = boot.agent;
+      expect(boot.internals.config.storageAckTiming).toMatchObject({ handlerDeadlineMs, sendTimeoutMs });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('checks a legacy sender against the fallback deadline', async () => {
+    await expect(bootProviderAgent({
+      storageAckHandlerDeadlineMs: 55_000, ackSendTimeoutMs: 20_000,
+    })).rejects.toThrow(/sendTimeoutMs/);
+  });
+
   it('preserves legacy ackHandlerDeadlineMs: 0 as a disabled handler deadline', async () => {
-    const boot = await bootProviderAgent({ ackHandlerDeadlineMs: 0 });
+    const boot = await bootProviderAgent({ ackHandlerDeadlineMs: 0, storageAckHandlerDeadlineMs: 55_000 });
     agent = boot.agent;
     const internals = boot.internals;
     const response = new Uint8Array([9]);

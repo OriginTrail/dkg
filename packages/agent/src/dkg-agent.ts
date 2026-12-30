@@ -729,7 +729,9 @@ function normalizeStorageAckConfig(config: DKGAgentConfig): StorageAckNormalized
       'DKGAgentConfig.ackHandlerDeadlineMs',
       { allowZero: true },
     );
-    if (config.ackHandlerDeadlineMs !== timing.handlerDeadlineMs) {
+    // A runtime override may differ from two matching configured aliases.
+    const configured = config.storageAckTiming?.handlerDeadlineMs ?? config.storageAckHandlerDeadlineMs;
+    if (config.ackHandlerDeadlineMs !== (configured ?? timing.handlerDeadlineMs)) {
       throwStorageAckTimingConflict();
     }
   }

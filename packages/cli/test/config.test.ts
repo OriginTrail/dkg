@@ -350,6 +350,17 @@ describe('sharedHomeInitGate (dkg init shared ~/.dkg opt-in — issue #960 round
 });
 
 describe('resolveStorageAckTiming', () => {
+  it('validates the sender against the environment before accepting a fallback', () => {
+    vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '65000');
+    try {
+      expect(() => resolveStorageAckTiming({ sendTimeoutMs: 20_000 }, 'storageAck', 0)).toThrow(/sendTimeoutMs/);
+      vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '-1');
+      expect(() => resolveStorageAckTiming()).toThrow(/DKG_STORAGE_ACK_HANDLER_DEADLINE_MS/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('returns the stock 15s handler deadline and 20s send timeout when unset', () => {
     expect(resolveStorageAckTiming()).toEqual({
       handlerDeadlineMs: 15_000,

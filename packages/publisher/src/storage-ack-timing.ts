@@ -49,7 +49,12 @@ export function resolveStorageAckTiming(
       'maxConcurrentCollections fields',
     );
   }
-  const handlerOverride = requireNonNegativeSafeIntegerMs(
+  // Normalize the handler before deriving or validating the sender budget.
+  // In particular, an explicit zero disables the deadline.
+  const raw = typeof process === 'undefined' ? undefined : process.env.DKG_STORAGE_ACK_HANDLER_DEADLINE_MS?.trim();
+  const handlerOverride = raw ? requireNonNegativeSafeIntegerMs(
+    Number(raw), 'DKG_STORAGE_ACK_HANDLER_DEADLINE_MS',
+  ) : requireNonNegativeSafeIntegerMs(
     storageAck?.handlerDeadlineMs === undefined ? fallbackHandlerDeadlineMs : storageAck.handlerDeadlineMs,
     `${label}.handlerDeadlineMs`,
   );

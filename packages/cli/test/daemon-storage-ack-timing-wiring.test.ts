@@ -539,6 +539,18 @@ describe('runDaemonInner StorageACK timing wiring', () => {
     expect(arg).not.toHaveProperty('storageAckHandlerDeadlineMs');
   });
 
+  it.each([[0, 20_000], [65_000, 70_000]])('honors the handler environment override of %i ms', async (handlerDeadlineMs, sendTimeoutMs) => {
+    vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', String(handlerDeadlineMs));
+    try {
+      const arg = await captureCreateArg({
+        storageAckHandlerDeadlineMs: 55_000, storageAck: { handlerDeadlineMs: 30_000 },
+      });
+      expect(arg.storageAckTiming).toMatchObject({ handlerDeadlineMs, sendTimeoutMs });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('rejects an invalid handler fallback before chain-reset wipe or startup', async () => {
     await expect(runDaemonInner(true, {
       name: 'storage-ack-invalid-fallback-test',
