@@ -409,6 +409,26 @@ describe('a registry above the fast cap without Multicall3', () => {
     expect(slotReads).toEqual([]);
   });
 
+  it('does not switch to slots for a wrapped log page span refusal', async () => {
+    const { adapter, queryEventLogsPage, slotReads } = longRegistry(100n, 2);
+    const span = new Error('log page too wide', {
+      cause: new EvmLogRangeUnavailableError('reduce page size', { kind: 'span', maxBlocks: 1 }),
+    });
+    queryEventLogsPage.mockRejectedValueOnce(span);
+    await expect(lookUp(adapter, [100n])).rejects.toBe(span);
+    expect(slotReads).toEqual([]);
+  });
+
+  it('rechecks the registry before switching to slots after a depth refusal', async () => {
+    const { adapter, queryEventLogsPage, slotReads, register } = longRegistry(100n, 2);
+    queryEventLogsPage.mockImplementationOnce(async () => {
+      register();
+      throw refused;
+    });
+    await expect(lookUp(adapter, [101n])).rejects.toThrow('registry advanced from 100 to 101');
+    expect(slotReads).toEqual([]);
+  });
+
   it('does not fall back on invalid data or after cancellation', async () => {
     const { adapter, queryEventLogsPage, slotReads } = longRegistry(100n, 2);
     const invalid = new Error('invalid ContextGraphCreated log');

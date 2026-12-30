@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-import { EvmLogRangeUnavailableError } from './evm-log-range.js';
 
 /**
  * Current Context Graph names, many ids per request.
@@ -404,14 +403,4 @@ function decodeView<T>(
 /** The zero word means the graph was created without a name commitment. */
 export function normalizeContextGraphNameHash(raw: string): string | null {
   return !raw || /^0x0{64}$/.test(raw) ? null : raw.toLowerCase();
-}
-
-/** queryEventLogsPage wraps the last endpoint's failure after failover.
- * Only a history refusal justifies switching to the bounded live registry.
- * An invalid answer, lost quorum or locally throttled read still fails.
- */
-export function historyUnavailable(error: unknown): boolean {
-  const failure = error instanceof EvmLogRangeUnavailableError ? error
-    : error instanceof Error ? error.cause : undefined;
-  return failure instanceof EvmLogRangeUnavailableError && failure.limit.kind === 'depth';
 }

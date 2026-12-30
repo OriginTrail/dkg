@@ -397,3 +397,13 @@ export async function readAdaptiveEvmLogRange<T>(
   }
   return rows;
 }
+
+/** queryEventLogsPage wraps the last endpoint's failure after failover.
+ * Only a history refusal justifies switching to the bounded live registry.
+ * An invalid answer, lost quorum or locally throttled read still fails.
+ */
+export function historyUnavailable(error: unknown): boolean {
+  const failure = error instanceof EvmLogRangeUnavailableError ? error
+    : error instanceof Error ? error.cause : undefined;
+  return failure instanceof EvmLogRangeUnavailableError && failure.limit.kind === 'depth';
+}

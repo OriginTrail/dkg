@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { historyUnavailable } from './evm-log-range.js';
 import type { RpcEndpoint } from './validated-rpc-endpoint.js';
 
 /**
@@ -20,7 +21,7 @@ import {
   answeredSoon,
   ContextGraphNameHashQuorumError,
   contextGraphRegistryAdvancedError,
-  gaveNoAnswer, historyUnavailable,
+  gaveNoAnswer,
   logTooFewAnswers,
   normalizeContextGraphNameHash,
   readContextGraphNameHashesTogether,
