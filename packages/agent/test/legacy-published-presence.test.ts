@@ -4,9 +4,10 @@ import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
 import { EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES, EXACT_GRAPH_EXPORT_MAX_ROWS, StoreResponseTooLargeError, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { TRUST_LEVEL_PREDICATE, LEGACY_TRUST_LEVEL_PREDICATE, WORKSPACE_OWNER_PREDICATE } from '@origintrail-official/dkg-core';
+import { legacyPublishedPresence } from '../src/legacy-published-presence.js';
 import { FinalizationHandler } from '../src/finalization-handler.js';
 import {
-  useLegacyAsset, CG, ON_CHAIN_CG, AUTHOR, NUMBER, UAL, DKG, PUBLISHED, ROWS, EXTRA, store, chain, handler, insert, listInOlderLayout, classify, reconcile,
+  useLegacyAsset, asset, CG, ON_CHAIN_CG, AUTHOR, NUMBER, UAL, DKG, PUBLISHED, ROWS, EXTRA, store, chain, handler, insert, listInOlderLayout, classify, reconcile,
 } from './_helpers/legacy-asset.js';
 
 useLegacyAsset();
@@ -254,7 +255,7 @@ describe('legacy published presence', () => {
     const root = ROWS[0]!;
     const width = EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES + extra
       - Buffer.byteLength(root.subject + root.predicate + priv + priv + '""');
-    const object = `"${'x'.repeat(width)}"`;
+    const object = `"é${'x'.repeat(width - Buffer.byteLength('é'))}"`;
     chain.root = computeFlatKCRootV10([{ ...root, object }], [secret]);
     const stored = `"${ethers.hexlify(chain.root)}"`;
     await store.insert([
@@ -349,6 +350,47 @@ describe('legacy published presence', () => {
     await expect(reconcile(target)).resolves.toBe('no-swm');
     await store.delete([commitment(previous)]);
     await store.insert([commitment(chain.root)]);
+    await expectMissing(target);
+  });
+
+  it.each(['direct', 'token'])('checks the anchor when public subjects overlap (%s)', async layout => {
+    const graph = contextGraphMetaUri(CG);
+    const other = UAL + '0';
+    const root = ROWS[0]!;
+    chain.root = computeFlatKCRootV10([root], []);
+    const intact = computeFlatKCRootV10([EXTRA], []);
+    await store.insert([
+      ...[UAL, other].map(subject => ({ subject, predicate: DKG + 'status', object: '"confirmed"', graph })),
+      { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(chain.root)}"`, graph },
+      { subject: other, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(intact)}"`, graph },
+      { subject: other, predicate: DKG + 'entity', object: root.subject, graph },
+      { subject: layout === 'token' ? UAL + '/1' : UAL, predicate: DKG + 'rootEntity', object: root.subject, graph },
+      ...(layout === 'token' ? [{ subject: UAL + '/1', predicate: DKG + 'partOf', object: UAL, graph }] : []),
+    ]);
+    const data = contextGraphDataUri(CG);
+    await insert(data, [root, EXTRA]);
+    await store.delete([{ ...root, graph: data }]);
+    await expectMissing(handler());
+    expect(await legacyPublishedPresence(store, { ...asset, ual: other, merkleRoot: intact })).toMatchObject({ status: 'present' });
+  });
+
+  it('verifies a private-only token even when another asset uses its subject', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const secret = new Uint8Array(32).fill(27);
+    chain.root = computeFlatKCRootV10([], [secret]);
+    const link = { subject: UAL + '/1', predicate: DKG + 'entity', object: EXTRA.subject, graph };
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(chain.root)}"`, graph },
+      { ...link, predicate: DKG + 'partOf', object: UAL }, link,
+      { ...link, predicate: DKG + 'privateMerkleRoot', object: `"${ethers.hexlify(secret)}"` },
+    ]);
+    await insert(contextGraphDataUri(CG), [EXTRA]);
+    const target = handler();
+    await expectLegacyCopy(target);
+    chain.root = computeFlatKCRootV10([ROWS[2]!], [secret]);
+    await expect(reconcile(target)).resolves.toBe('no-swm');
+    await store.delete([link]);
     await expectMissing(target);
   });
 

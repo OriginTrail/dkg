@@ -71,6 +71,18 @@ function legacyPublishedGraphs({ contextGraphId: id, onChainCgId, subGraphName, 
   return [...replicas, ...legacyLayerGraphs({ contextGraphId: id, ual, subGraphName }, MemoryLayer.VerifiableMemory)];
 }
 
+// A copy in a context-wide graph can belong to another asset naming
+// the same subject. A per-token link of our own is not a collision.
+function otherAsset(meta: string[], ual: string): string {
+  const graphs = meta.map(graph => `<${assertSafeIri(graph)}>`).join(' ');
+  return `VALUES ?ownerGraph { ${graphs} } GRAPH ?ownerGraph {
+    VALUES ?otherPredicate { ${entityValues} }
+    ?other ?otherPredicate ?root .
+    FILTER(?other != <${ual}>)
+    FILTER NOT EXISTS { ?other <${DKG}partOf> <${ual}> }
+  }`;
+}
+
 // Most older public assets link their subjects straight from the UAL.
 // Discover the marker, namespace and completeness in a single snapshot.
 // One missing subject wins over any number of intact subjects. Named
@@ -94,7 +106,8 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Route | Pr
       UNION {
         VALUES ?entity { ${entityValues} }
         <${ual}> ?entity ?root .
-        BIND(IF(EXISTS { ${payload} }, "held", "missing") AS ?fact)
+        BIND(IF(EXISTS { ${otherAsset(meta, ual)} }, "detail",
+          IF(EXISTS { ${payload} }, "held", "missing")) AS ?fact)
       }
     }
   } LIMIT 6`, { source: 'agent.finalization.legacyRoute' });
@@ -165,17 +178,19 @@ export async function legacyPublishedPresence(store: TripleStore, asset: Asset):
   try {
     const route = await legacyRoute(store, asset);
     if (route.status !== 'marked') return route;
-    const { data, allowShare } = route;
+    const { data, meta, allowShare } = route;
     const { ual } = asset;
     step = 'published subjects';
     const patterns = presencePatterns(route, ual);
     const { marker, namespaceGuard, links, payload, commitments, orphaned } = patterns;
-    const result = await store.query(`SELECT ?marked ?complete ?hasPrivate WHERE {
+    const result = await store.query(`SELECT ?marked ?complete ?hasPrivate ?shared WHERE {
       { ${marker} }
       ${namespaceGuard}
       BIND(1 AS ?marked)
       OPTIONAL { FILTER EXISTS { ${commitments} } BIND(1 AS ?hasPrivate) }
+      OPTIONAL { FILTER EXISTS { { ${links} } ${otherAsset(meta, ual)} } BIND(1 AS ?shared) }
       OPTIONAL {
+        FILTER NOT EXISTS { ${commitments} }
         FILTER EXISTS { ${links} }
         FILTER NOT EXISTS { ${orphaned} }
         FILTER NOT EXISTS { { ${links} } FILTER NOT EXISTS { ${payload} } }
@@ -185,16 +200,18 @@ export async function legacyPublishedPresence(store: TripleStore, asset: Asset):
     if (result.type !== 'bindings' || !result.bindings[0]?.marked) {
       return { status: 'unknown', reason: 'marker or namespace changed' };
     }
-    let status: Status = result.bindings[0].complete !== undefined ? 'present' : 'missing';
-    // Shared graphs may hold unrelated rows about every subject. When
-    // commitments exist, presence alone never proves this collection.
-    if (result.bindings[0].hasPrivate !== undefined) {
-      step = 'private member snapshot';
-      const snapshot = await readPrivateSnapshot(store, route, patterns);
-      step = 'private member verification';
-      status = snapshot.kind === 'complete' ? verifyPrivateMembers(snapshot, asset.merkleRoot) : snapshot.kind;
-      if (status === 'unknown') return { status, reason: 'inconclusive private member snapshot or anchor' };
+    const row = result.bindings[0];
+    if (row.hasPrivate === undefined && row.shared === undefined) {
+      return published(row.complete === undefined ? 'missing' : 'present', data, allowShare);
     }
+    // Shared subjects and private commitments both require a complete
+    // snapshot matching the asset's own anchor.
+    step = 'member snapshot';
+    const snapshot = await readPrivateSnapshot(store, route, patterns);
+    step = 'member verification';
+    const status = snapshot.kind === 'complete'
+      ? verifyPrivateMembers(snapshot, row.hasPrivate !== undefined, asset.merkleRoot) : snapshot.kind;
+    if (status === 'unknown') return { status, reason: 'inconclusive member snapshot or anchor' };
     return published(status, data, allowShare);
   } catch (error) {
     return { status: 'unknown', reason: `${step}: ${error instanceof Error ? error.message : String(error)}` };
@@ -260,6 +277,12 @@ function decodePrivateSnapshot(rows: readonly Record<string, string>[]): Snapsho
   for (const row of rows) {
     for (const term of Object.values(row)) bytes += Buffer.byteLength(term);
     if (bytes > EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES) return { kind: 'missing' };
+    // Each UNION arm has one discriminator. Reject overlapping or
+    // incomplete rows before they can contribute positive evidence.
+    const variants = [row.orphan, row.tokenLayout, row.root, row.child, row.priv, row.stored];
+    if (variants.filter(value => value !== undefined).length !== 1
+      || (row.p === undefined) !== (row.o === undefined)
+      || (row.paired !== undefined && row.priv === undefined)) return { kind: 'unknown' };
     if (row.orphan) return { kind: 'missing' };
     if (row.tokenLayout) {
       tokenLayout = true;
@@ -285,9 +308,10 @@ function decodePrivateSnapshot(rows: readonly Record<string, string>[]): Snapsho
   return { kind: 'complete', tokenLayout, members, paired, privateRoots, anchors, quads };
 }
 
-function verifyPrivateMembers(snapshot: PrivateSnapshot, expected?: Uint8Array): Status {
+function verifyPrivateMembers(snapshot: PrivateSnapshot, requirePrivate: boolean, expected?: Uint8Array): Status {
   const { tokenLayout, members, paired, privateRoots, anchors, quads } = snapshot;
-  if (!members.size || !privateRoots.size) return 'missing';
+  if (!members.size || (requirePrivate && !privateRoots.size)) return 'missing';
+  if (!expected && !privateRoots.size && !anchors.size) return 'missing';
   if (!expected && (anchors.size !== 1 || anchors.has('invalid'))) return 'unknown';
   // Local classification has only the recorded anchor. Reconciliation
   // supplies the actual chain root and cannot settle on an older version.
@@ -310,6 +334,9 @@ function verifyPrivateMembers(snapshot: PrivateSnapshot, expected?: Uint8Array):
     copies.set(quad.graph, group);
     combined.set(JSON.stringify([quad.subject, quad.predicate, quad.object]), quad);
   }
+  // A private-only collection can be fully accounted for by its
+  // commitments. Rows from another publication must not displace it.
+  if (commitments.length && verifies([])) return 'present';
   if (copies.size > 1 && [...copies.values()].some(verifies)) return 'present';
   // Older replicas may each hold just part of the collection.
   return verifies([...combined.values()]) ? 'present' : 'missing';

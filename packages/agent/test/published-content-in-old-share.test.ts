@@ -191,6 +191,9 @@ describe('a published asset held only as an old share', () => {
       { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
       ...rows.map(row => ({ subject: UAL, predicate: DKG + 'rootEntity', object: row.subject, graph })),
     ]);
+    // The only bound is on distinct outcomes after testing membership,
+    // never on which subjects the store happens to return first.
+    const read = vi.spyOn(store, 'query');
     await insert(contextGraphDataUri(CG), complete ? rows : rows.slice(0, -1));
     const target = handler();
     if (complete) {
@@ -204,6 +207,9 @@ describe('a published asset held only as an old share', () => {
       await seedOldShare(rows);
       await expect(reconcile(target)).resolves.toBe('promoted');
     }
+    const probe = read.mock.calls.find(([, options]) => options?.source === 'agent.finalization.legacyRoute')![0];
+    expect(probe).toMatch(/SELECT DISTINCT \?fact \?name WHERE/i);
+    expect(probe.match(/\bLIMIT\s+\d+/gi)).toEqual(['LIMIT 6']);
   });
 
   it('retries a private snapshot without a local anchor and settles only against the chain', async () => {
