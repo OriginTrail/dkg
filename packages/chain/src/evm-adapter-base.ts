@@ -2323,9 +2323,8 @@ export class EVMChainAdapterBase {
     // What this wallet's own unmined transactions will take of it is spent (unmined-spends.ts).
     // An explicit extension wallet bypasses candidate selection and can
     // reach its allowance check before the adapter's first serialized send.
-    const binding = this.signerWrites.ensureBound();
-    if (binding) await binding;
-    const unmined = this.unminedSpends.total(signer.address, kav10Address);
+    const spends = await this.signerWrites.resolvedSpends();
+    const unmined = spends.total(signer.address, kav10Address);
     const actionFor = (allowance: bigint) => computeApprovalAction(this.approvalPolicy, tokenAmount, allowance);
     const { needsApprove: tooLittle, targetAllowance } = actionFor(currentAllowance - unmined);
     // If only they make it too little, it is still enough when a Conviction Account pays for all of them.
@@ -2650,6 +2649,10 @@ export class EVMChainAdapterBase {
     forceRefresh = false,
     strictPcaRead = false,
   ): Promise<PublisherCandidateFundingAssessment<T>[]> {
+    // Both ordinary and publisher selection rank funded candidates by lane
+    // health. Resolve the network once before either reads the shared state.
+    const binding = candidates.length && this.signerWrites.ensureBound();
+    if (binding) await binding;
     const fundingModes = candidates.map(fundingFor);
     const fundings = await Promise.all(
       candidates.map((candidate, index) => {
@@ -2692,8 +2695,6 @@ export class EVMChainAdapterBase {
   ): Promise<EvmSigner> {
     // Mode-aware read: native-only selections (RS) touch only the native slot
     // so their high-frequency probes can't poison the cached TRAC balance.
-    const binding = candidates.length && this.signerWrites.ensureBound();
-    if (binding) await binding;
     const assessments = await this._scanCandidateFunding(candidates, () => funding);
     // Idle preference is a SOFT, fail-open bias: among funded candidates,
     // prefer one whose per-wallet send lock is currently free so a
@@ -2730,8 +2731,6 @@ export class EVMChainAdapterBase {
         ...policy, idleAwareSelectionDisabled: this.idleAwareSelectionDisabled,
         laneState: (address) => this.signerTxSerializer.state(address),
       });
-    const binding = candidates.length && this.signerWrites.ensureBound();
-    if (binding) await binding;
     const initial = await this._scanCandidateFunding(candidates, fundingFor);
     const selected = choose(initial);
     if (selected !== undefined) return { kind: 'funded', candidate: selected };

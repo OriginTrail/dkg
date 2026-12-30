@@ -43,6 +43,12 @@ export class SignerWriteBinding {
     return this.bound;
   }
 
+  async resolvedSpends(): Promise<UnminedSpends> {
+    const binding = this.ensureBound();
+    if (binding) await binding;
+    return this.current.spends;
+  }
+
   private bind(state: SignerWriteState) {
     return { serializer: state.lanes.create(this.options), sent: state.sent, spends: state.spends };
   }

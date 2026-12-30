@@ -11,6 +11,11 @@ class TestAdapter extends EVMChainAdapter {
   select(candidates: ethers.Wallet[]) {
     return this.selectFundedSigner(candidates, { kind: 'native-only', nativeFloorWei: 1n }, { preferIdle: true });
   }
+  assess(candidates: ethers.Wallet[]) {
+    return this._assessFundedCandidates(candidates, () => ({
+      kind: 'native+trac', nativeFloorWei: 1n, tracFloorWei: 1n, requiredTracWei: 1n, pca: { kind: 'none' },
+    }), { preferIdle: true });
+  }
   run(wallet: ethers.Wallet, work: () => Promise<void>) {
     return this.withSerializedSignerWrite(wallet, work, 'test operation');
   }
@@ -109,7 +114,7 @@ describe('separate adapters writing from the same account', () => {
     }
   });
 
-  it('sees a busy wallet on the first selection even with a different admission wrapper', async () => {
+  it.each(['ordinary', 'publisher'])('sees a busy wallet on first %s selection with a different admission wrapper', async mode => {
     const a = new ethers.Wallet(HARDHAT_KEYS.DEPLOYER);
     const b = new ethers.Wallet(ethers.Wallet.createRandom().privateKey);
     const config = makeAdapterConfig('http://127.0.0.1:59998', a.address, a.privateKey);
@@ -125,7 +130,12 @@ describe('separate adapters writing from the same account', () => {
     const holding = node.run(a, () => { entered.resolve(); return gate.promise; });
     try {
       await entered.promise;
-      expect(await queue.select([a, b])).toBe(b);
+      if (mode === 'ordinary') expect(await queue.select([a, b])).toBe(b);
+      else {
+        const result = await queue.assess([a, b]);
+        expect(result.kind).toBe('funded');
+        if (result.kind === 'funded') expect(result.candidate).toBe(b);
+      }
       await independent.run(a, async () => {});
     } finally {
       gate.resolve();
