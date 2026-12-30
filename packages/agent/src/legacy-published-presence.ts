@@ -41,8 +41,13 @@ function published(status: 'present' | 'missing', graphs: readonly string[], nam
   return namespaceEstablished ? { status, namespaceEstablished, graphs } : { status, namespaceEstablished };
 }
 
+type MemberCheck = 'private' | 'shared';
+function memberCheck(hasPrivate: boolean, shared: boolean): MemberCheck | undefined {
+  return hasPrivate ? 'private' : shared ? 'shared' : undefined;
+}
+
 type Route = {
-  snapshot: 'private' | 'shared' | undefined;
+  snapshot: MemberCheck | undefined;
   status: 'marked'; data: string[]; meta: string[]; marker: string; namespaceGuard: string; namespaceEstablished: boolean;
 };
 
@@ -140,7 +145,7 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Route | Pr
   if (inferred !== undefined && !validateSubGraphName(inferred).valid) {
     return published('missing', [], false);
   }
-  const snapshot = facts.has('private') ? 'private' : facts.has('shared') ? 'shared' : undefined;
+  const snapshot = memberCheck(facts.has('private'), facts.has('shared'));
   if (!snapshot && inferred === undefined && !facts.has('detail')) {
     return published(facts.has('held') && !facts.has('missing') ? 'present' : 'missing', data, true);
   }
@@ -198,7 +203,7 @@ export async function legacyPublishedPresence(store: TripleStore, asset: Asset):
     const patterns = presencePatterns(route, ual);
     if (route.snapshot) {
       step = 'member snapshot';
-      return await checkMembers(store, patterns, route, route.snapshot === 'private', asset.merkleRoot);
+      return await checkMembers(store, patterns, route, route.snapshot, asset.merkleRoot);
     }
     const { marker, namespaceGuard, links, payload, commitments, orphaned } = patterns;
     const result = await store.query(`SELECT ?marked ?complete ?hasPrivate ?shared WHERE {
@@ -219,13 +224,14 @@ export async function legacyPublishedPresence(store: TripleStore, asset: Asset):
       return { status: 'unknown', reason: 'marker or namespace changed' };
     }
     const row = result.bindings[0];
-    if (row.hasPrivate === undefined && row.shared === undefined) {
+    const requirement = memberCheck(row.hasPrivate !== undefined, row.shared !== undefined);
+    if (!requirement) {
       return published(row.complete === undefined ? 'missing' : 'present', data, namespaceEstablished);
     }
     // Shared subjects and private commitments both require a complete
     // snapshot matching the asset's own anchor.
     step = 'member snapshot';
-    return await checkMembers(store, patterns, route, row.hasPrivate !== undefined, asset.merkleRoot);
+    return await checkMembers(store, patterns, route, requirement, asset.merkleRoot);
   } catch (error) {
     return { status: 'unknown', reason: `${step}: ${error instanceof Error ? error.message : String(error)}` };
   }
@@ -233,10 +239,10 @@ export async function legacyPublishedPresence(store: TripleStore, asset: Asset):
 
 async function checkMembers(
   store: TripleStore, patterns: ReturnType<typeof presencePatterns>, route: Route,
-  requirePrivate: boolean, expected?: Uint8Array,
+  requirement: MemberCheck, expected?: Uint8Array,
 ): Promise<Presence> {
   const snapshot = await readPrivateSnapshot(store, patterns);
-  const status = snapshot.kind === 'complete' ? verifyPrivateMembers(snapshot, requirePrivate, expected) : snapshot.kind;
+  const status = snapshot.kind === 'complete' ? verifyPrivateMembers(snapshot, requirement, expected) : snapshot.kind;
   if (status === 'unknown') return { status, reason: 'inconclusive member snapshot or anchor' };
   return published(status, route.data, route.namespaceEstablished);
 }
@@ -327,9 +333,9 @@ function decodePrivateSnapshot(rows: readonly Record<string, string>[]): Snapsho
   return { kind: 'complete', tokenLayout, members, paired, privateRoots, anchors, quads };
 }
 
-function verifyPrivateMembers(snapshot: PrivateSnapshot, requirePrivate: boolean, expected?: Uint8Array): Status {
+function verifyPrivateMembers(snapshot: PrivateSnapshot, requirement: MemberCheck, expected?: Uint8Array): Status {
   const { tokenLayout, members, paired, privateRoots, anchors, quads } = snapshot;
-  if (!members.size || (requirePrivate && !privateRoots.size)) return 'missing';
+  if (!members.size || (requirement === 'private' && !privateRoots.size)) return 'missing';
   if (!expected && !privateRoots.size && !anchors.size) return 'missing';
   if (!expected && (anchors.size !== 1 || anchors.has('invalid'))) return 'unknown';
   // Local classification has only the recorded anchor. Reconciliation

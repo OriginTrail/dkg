@@ -11,7 +11,7 @@
  * many thousands and are never searched.
  */
 
-import { type Presence, legacyLayerGraphs, publishedContentFilter } from './legacy-published-presence.js';
+import { legacyLayerGraphs, publishedContentFilter } from './legacy-published-presence.js';
 import {
   BoundedLruCache,
   MemoryLayer,
@@ -108,17 +108,14 @@ async function compareOldShares(
   store: TripleStore,
   chain: ChainAdapter | undefined,
   asset: AssetInNamespace & {
-    readonly onChainCgId: string;
     readonly kaId: bigint;
     readonly merkleRoot: Uint8Array;
-    readonly presence: Exclude<Presence, { status: 'unknown' }>;
+    readonly publishedGraphs: readonly string[];
   },
   unmatched: UnmatchedOldShares,
 ): Promise<PublishedContentInOldShare> {
-  const { presence } = asset;
-  if (presence.status !== 'unmarked' && !presence.namespaceEstablished) return { status: 'none' };
   if (typeof chain?.getMerkleLeafCount !== 'function' || typeof chain.getMerkleRootCount !== 'function') return { status: 'none' };
-  const lacking = presence.status !== 'present' ? '' : presence.graphs
+  const lacking = asset.publishedGraphs
     .map(graph => `FILTER NOT EXISTS { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } }`).join(' ');
   for (const graphUri of shareGraphs(asset)) {
     const held = await store.query(
