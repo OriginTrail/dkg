@@ -22,8 +22,7 @@ import type {
   ContextGraphJoinPolicyRecord,
   ContextGraphJoinPolicyStore,
 } from './dkg-agent-types.js';
-import { ParticipantAuthorityUnavailableError } from './registered-context-graph-participant-mutation.js';
-import { isTemporaryJoinRosterFailure, JoinAdmissionMembersUnreadError } from './internal/context-graph-authority/join-admission-members.js';
+import { JoinAdmissionMembersUnreadError } from './internal/context-graph-authority/join-admission-members.js';
 
 const OPEN_ENROLLMENT_REQUEST_MAX_AGE_MS = 10 * 60 * 1000;
 const OPEN_ENROLLMENT_NODE_APPROVALS_PER_HOUR = 100;
@@ -470,22 +469,12 @@ export class ContextGraphJoinAdmission {
     // refresh a cold agent's independently wallet-attested key bundle only
     // after the signed carrier and monotonic delegation checks succeed.
     await this.host.cacheVerifiedEncryptionKeys(delegation, carrierPeerId);
-    let prepared: PreparedContextGraphAgentInviteMutation;
-    try {
-      prepared = await this.host.prepareMemberRefresh({
-        admissionLockToken,
-        contextGraphId,
-        delegation,
-        ownerAgentAddress: ownerAgentAddress ?? undefined,
-      });
-    } catch (error) {
-      // The preflight has not mutated membership. Keep the signed request
-      // pending without scheduling a repair when the live roster is unavailable.
-      if (error instanceof ParticipantAuthorityUnavailableError && isTemporaryJoinRosterFailure(error.reason)) {
-        throw new JoinAdmissionMembersUnreadError(contextGraphId, error.reason);
-      }
-      throw error;
-    }
+    const prepared = await this.host.prepareMemberRefresh({
+      admissionLockToken,
+      contextGraphId,
+      delegation,
+      ownerAgentAddress: ownerAgentAddress ?? undefined,
+    });
     try {
       await this.host.commitPreparedMemberRefresh({
         admissionLockToken,

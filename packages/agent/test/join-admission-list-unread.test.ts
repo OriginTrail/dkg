@@ -86,7 +86,15 @@ describe('a join request while the curator cannot read its member list', () => {
       const silent = vi.spyOn(agent as any, 'resolveSwmRegisteredAuthority').mockResolvedValue(UNREAD);
       return () => silent.mockRestore();
     };
-    return { agent, owner, requester, createGraph, chainFallsSilent };
+    const failNextPreflight = (reason: typeof UNREAD.reason | 'chain-participant-authority-invalid') => {
+      const prepare = agent.prepareInviteAgentToContextGraph.bind(agent);
+      return vi.spyOn(agent, 'prepareInviteAgentToContextGraph')
+        .mockImplementationOnce(async (...args) => {
+          vi.spyOn(agent, 'resolveRegisteredContextGraphAuthority').mockResolvedValueOnce({ ...UNREAD, reason });
+          return prepare(...args);
+        });
+    };
+    return { agent, owner, requester, createGraph, chainFallsSilent, failNextPreflight };
   }
 
   it.each([['an invited agent', true], ['a stranger', false]] as const)(
@@ -110,36 +118,27 @@ describe('a join request while the curator cannot read its member list', () => {
   );
 
   it('keeps an invited member pending when only the live preflight loses its chain read', async () => {
-    const { agent, requester } = await curator();
+    const { agent, requester, failNextPreflight } = await curator();
     const member = await requester('invited', true);
     const repair = vi.spyOn(agent, 'markRetryableContextGraphJoinAdmission');
-    const prepare = agent.prepareInviteAgentToContextGraph.bind(agent);
-    const attempt = vi.spyOn(agent, 'prepareInviteAgentToContextGraph')
-      .mockImplementationOnce(async (...args) => {
-        vi.spyOn(agent, 'resolveRegisteredContextGraphAuthority').mockResolvedValueOnce(UNREAD);
-        return prepare(...args);
-      });
+    const attempt = failNextPreflight(UNREAD.reason);
     await expect(member.send()).rejects.toMatchObject(UNANSWERED);
     expect(attempt).toHaveBeenCalledOnce();
     expect(repair).not.toHaveBeenCalled();
     expect(await member.status()).toBe('pending');
     expect(await member.listed()).toBe(true);
+    expect(member.notices()).toBe(1);
     await expect(member.send()).resolves.toMatchObject({ ok: true, alreadyMember: true });
     expect(await member.status()).toBe('approved');
     expect(member.notices()).toBe(1);
   }, 30_000);
 
   it('propagates invalid participant authority at live preflight without scheduling repair', async () => {
-    const { agent, requester } = await curator();
+    const { agent, requester, failNextPreflight } = await curator();
     const member = await requester('invited', true);
     const repair = vi.spyOn(agent, 'markRetryableContextGraphJoinAdmission');
-    const prepare = agent.prepareInviteAgentToContextGraph.bind(agent);
-    const reason = 'chain-participant-authority-invalid' as const;
-    const attempt = vi.spyOn(agent, 'prepareInviteAgentToContextGraph')
-      .mockImplementationOnce(async (...args) => {
-        vi.spyOn(agent, 'resolveRegisteredContextGraphAuthority').mockResolvedValueOnce({ ...UNREAD, reason });
-        return prepare(...args);
-      });
+    const reason = 'chain-participant-authority-invalid';
+    const attempt = failNextPreflight(reason);
     await expect(member.send()).resolves.toMatchObject({ ok: false, error: expect.stringContaining(reason) });
     expect(attempt).toHaveBeenCalledOnce();
     expect(repair).not.toHaveBeenCalled();
