@@ -226,10 +226,11 @@ describe('read-graph member stream keep-alive', () => {
     }
   });
 
+  const indices = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => from + i);
   it.each([
-    { batch: 5, breakAt: 15, reopenAtSecond: false },
-    { batch: 4, breakAt: 12, reopenAtSecond: true },
-  ])('reopens a read broken at $breakAt after copying a six-row window', async ({ batch, breakAt, reopenAtSecond }) => {
+    { batch: 5, breakAt: 15, opened: 1, windows: [indices(0, 6), indices(6, 12)] },
+    { batch: 4, breakAt: 12, opened: 2, windows: [indices(0, 6)] },
+  ])('reopens a read broken at $breakAt after copying a six-row window', async ({ batch, breakAt, opened, windows }) => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const graph = 'urn:graph:big';
     const readGraph = readGraphIri({ scope: readScope('keepalive'), layer: MemoryLayer.VerifiableMemory });
@@ -245,7 +246,7 @@ describe('read-graph member stream keep-alive', () => {
       store, options: {}, readGraph, fence: { state: 'building', generation: 1 }, budget: 6, send, trace: new ReadGraphBuildTrace(),
     };
     const copy = new MemberStreamCopy(context, graph, streaming);
-    const rows = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => from + i);
+    const rows = indices;
     expect(await copy.advance()).toBe(false);
     expect(sent).toEqual([rows(0, 6)]);
     // While the copy waits for its next hold, the keep-alive reads on, and the read breaks off.
@@ -254,8 +255,8 @@ describe('read-graph member stream keep-alive', () => {
     // Six waiting rows alone cannot prove EOF. A successor row lets
     // us commit the window, otherwise the copy has to reopen first.
     expect(await copy.advance()).toBe(false);
-    expect(reads).toHaveLength(reopenAtSecond ? 2 : 1);
-    expect(sent).toEqual(reopenAtSecond ? [rows(0, 6)] : [rows(0, 6), rows(6, 12)]);
+    expect(reads).toHaveLength(opened);
+    expect(sent).toEqual(windows);
     // Reopening skips the rows the read graph already holds.
     let end = false;
     for (let hold = 0; hold < 6 && !end; hold += 1) end = await copy.advance();
