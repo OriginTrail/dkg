@@ -230,7 +230,6 @@ describe('separate adapters writing from the same account', () => {
     const discover = vi.spyOn(queue, 'getEvmChainId').mockResolvedValue(31337n);
     const lifecycle = ethers.getAddress('0x00000000000000000000000000000000000000a1');
     const gate = Promise.withResolvers<void>();
-    const requested = Promise.withResolvers<void>();
     const events: string[] = [];
     const token = { connect: () => token, allowance: async () => 10n };
     Object.assign(queue, {
@@ -241,9 +240,10 @@ describe('separate adapters writing from the same account', () => {
       readContractWith: async (_token: unknown, _label: string, read: (contract: typeof token) => unknown) => read(token),
       resolveContract: async () => ({ getAddress: async () => lifecycle }),
       epochPaidIn: async () => 2,
-      sendContractTransaction: async (_contract: unknown, method: string) => {
-        requested.resolve();
-        await queue.run(wallet, async () => { events.push(method); });
+      // Stub only the network work below the real signer serializer.
+      sendContractTransactionUnlocked: async (_contract: unknown, method: string) => {
+        events.push(method);
+        return { hash: ethers.ZeroHash, blockNumber: 6, index: 0, status: 1 };
       },
       marketplaceSend: async () => {
         events.push('extend');
@@ -256,9 +256,8 @@ describe('separate adapters writing from the same account', () => {
     });
     const extension = queue.extendKnowledgeAssetLifetime(42n, 1, { from: wallet.address });
     try {
-      // Ten units would suffice without the pending spend. An early
-      // completion or rejection must fail this test instead of hanging it.
-      await Promise.race([requested.promise, extension]);
+      // The node owns the first slot. The approval must wait behind it.
+      await vi.waitFor(async () => expect(await node.depth(wallet)).toBe(2));
       expect(discover).toHaveBeenCalledOnce();
       expect(events).toEqual([]);
       gate.resolve();
