@@ -82,10 +82,6 @@ export const DHT_WALK_TIMEOUT_MS = 10_000;
  */
 export const DHT_WALK_RATE_LIMIT_MS = 5 * 60 * 1000;
 
-export function shouldTriggerDhtWalk(errMsg: string): boolean {
-  return isAddressResolutionFailure(errMsg);
-}
-
 class MessengerResponseRejectedError extends Error {
   constructor(protocolId: string, reason: string) {
     super(`[Messenger] invalid response on ${protocolId}: ${reason}`);
@@ -96,7 +92,7 @@ class MessengerResponseRejectedError extends Error {
 function isRecoverableMessengerSendError(err: unknown, errMsg: string): boolean {
   return err instanceof MessengerResponseRejectedError ||
     isRecoverableSendError(err) ||
-    shouldTriggerDhtWalk(errMsg);
+    isAddressResolutionFailure(errMsg);
 }
 
 export interface MessengerDeps {
@@ -1039,7 +1035,7 @@ export class Messenger {
     sloK: string, signal?: AbortSignal,
   ): Promise<void> {
     this.firstAttemptAt.delete(sloK);
-    if (!shouldTriggerDhtWalk(errMsg)) return;
+    if (!isAddressResolutionFailure(errMsg)) return;
     await resolveWithinAbort(() => this.resolvePeerOnce(peerId, 'after a request-owned address failure'), signal);
     signal?.throwIfAborted();
   }
@@ -1078,7 +1074,7 @@ export class Messenger {
     attempts: number,
     errMsg: string,
   ): void {
-    if (attempts < OUTBOX_STALL_THRESHOLD || !shouldTriggerDhtWalk(errMsg)) return;
+    if (attempts < OUTBOX_STALL_THRESHOLD || !isAddressResolutionFailure(errMsg)) return;
     void this.resolvePeerOnce(peerId, `after ${attempts} stalled outbox attempts`);
   }
 
