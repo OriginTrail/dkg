@@ -635,7 +635,6 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
       // Pass 1 and the retry settle once the graph is proven and the peers still
       // answering have delivered no row; a continuation pass only fetches more.
       const proof = sharedRounds.preview();
-      const seen = new Set<PeerRound>();
       const { rounds } = await runWaveSettlingOnProof({
         peers, firstSlot,
         deadline: pass.mode === 'continuation' ? { end: pass.deadlineMs, now: catchupPassNowMs } : undefined,
@@ -645,17 +644,14 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
           graceMs: stragglerGraceMs,
           // Whatever pass 1 proved, the retry is bounded: it stands aside once
           // its request has gone a grace unanswered.
-          settlement: (finished, queued) => {
+          completed: (round) => {
+            if (pass.mode === 'retry') return;
+            const shared = sharedMemoryRound(round);
+            if (shared) proof.add(shared);
+          },
+          settlement: (_finished, queued) => {
             if (pass.mode === 'retry') return true;
             if (queued) return false;
-            // The finished array is in walk order, not completion order.
-            // A late peer can appear at the front, so a length cursor loses it.
-            for (const round of finished) {
-              if (seen.has(round)) continue;
-              seen.add(round);
-              const shared = sharedMemoryRound(round);
-              if (shared) proof.add(shared);
-            }
             return proof.ready(
               prepared.authoritativePeerId !== undefined || authoritativeSharedMemoryPeerIds.size > 0
                 ? { answered: authorityAnswered.sharedMemory } : undefined,

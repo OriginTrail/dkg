@@ -53,6 +53,8 @@ export interface SettleOnProofWave<Round> {
 }
 
 export interface EarlySettlement<Round> {
+  /** Called once per completed round while this wave still owns it. */
+  readonly completed?: (round: Round) => void;
   /**
    * Whether the graph is proven by everything the walk holds from before this
    * wave together with these finished rounds of it.
@@ -214,6 +216,10 @@ export function runWaveSettlingOnProof<Round>(
         const complete = (round: Round) => {
           active.delete(index);
           results[index] = round;
+          if (!settled) {
+            try { policy?.completed?.(round); }
+            catch (error) { fail(error); return; }
+          }
           changedMembership();
         };
         void permit.run(launch, complete, fail);

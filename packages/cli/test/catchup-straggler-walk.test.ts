@@ -313,6 +313,22 @@ describe('a catch-up walk past a straggler, on a public graph that holds nothing
     else process.env.DKG_CATCHUP_STRAGGLER_GRACE_MS = previousGrace;
   });
 
+  it('counts a late first peer even when later peers completed before it', async () => {
+    const node = walkNode(async () => {
+      await sleep(ROUND_BOUND_MS);
+      return timedOutAfterPage();
+    }, { other: { peer: WALK[0]!, round: async () => {
+      await sleep(ANSWER_MS * 3 + 500);
+      sharedMemoryPeerDeliveriesFor(node.agent).record(WALK[0]!, CG, PAGE_ROWS);
+      return timedOutAfterPage();
+    } } });
+
+    const { result, endedAtMs } = await runJob(node);
+    expect(node.stragglerEndedAtMs).toHaveLength(1);
+    expect(endedAtMs).toBeGreaterThanOrEqual(node.stragglerEndedAtMs[0]!);
+    expect(classify(result)).toMatchObject(UNSYNCED);
+  });
+
   it('settles synced a grace after the others proved the graph, past a peer that delivered a page and hung', async () => {
     const node = walkNode(async () => {
       await sleep(ROUND_BOUND_MS);
