@@ -196,6 +196,20 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
     hasLocalCopy?: boolean;
   };
 
+  async function materializePrevious(store: OxigraphStore, chainId: string) {
+    const graph = knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, 1));
+    const old = { ...quads[0]!, object: '"old"', graph };
+    const rows = generateGraphKnowledgeAssetMetadata({
+      ual, contextGraphId, merkleRoot: computeFlatKCRootV10([old], []), publisherPeerId: 'peer',
+      accessPolicy: 'public', timestamp: new Date(0), assertionVersion: '1', publicTripleCount: 1,
+      privateTripleCount: 0, assertionGraph: graph,
+    }, { status: 'confirmed', confirmation: { kind: 'transaction', provenance: {
+      publisherAddress: author, chainId, batchId: kaId,
+      txHash: '0x' + '12'.repeat(32), blockNumber: 1, blockTimestamp: 0,
+    } } });
+    await store.insert([...rows, old]);
+  }
+
   async function transfer({
     current: previous = prior, chainOwner, kaNumber = '7', reservedKaId = kaId, hasLocalCopy = true,
   }: TransferInputs = {}) {
@@ -204,14 +218,21 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
     onTestFinished(() => store.close());
     const signer = ethers.Wallet.createRandom();
     const address = signer.address;
-    const chain = {
-      chainId: 'evm:31337', getEvmChainId: async () => 31337n, getKnowledgeAssetsLifecycleAddress: async () => author,
-      getKnowledgeAssetOwner: vi.fn(async () => chainOwner ?? address),
-    } as unknown as DKGAgent['chain'];
-    // Both routes enter PublishMethods.update. Observe staging and stop
-    // just before the publisher would submit the verified version.
-    const accepted = new Error('authorized before broadcast');
-    const submit = vi.fn<DKGPublisher['updateKnowledgeAssetFromStagedSharedWorkingMemoryV1']>().mockRejectedValue(accepted);
+    const chain = new MockChainAdapter('evm:31337');
+    vi.spyOn(chain, 'getEvmChainId').mockResolvedValue(31337n);
+    vi.spyOn(chain, 'getKnowledgeAssetsLifecycleAddress').mockResolvedValue(author);
+    const owner = vi.spyOn(chain, 'getKnowledgeAssetOwner').mockResolvedValue(chainOwner ?? address);
+    const current = previous ?? undefined;
+    const transferred: GraphScopedKnowledgeAssetVmPublishRequest = {
+      ...request, agentAddress: address, kaNumber, vmCurrentAssertion: current,
+      seal: { ...request.seal, reservedKaId: `${reservedKaId}`, authorAddress: address as `0x${string}` },
+    };
+    const marker = vi.fn(async () => {});
+    const submit = vi.fn<DKGPublisher['updateKnowledgeAssetFromStagedSharedWorkingMemoryV1']>().mockResolvedValue({
+      kaId, ual, merkleRoot: sealed.merkleRoot, kaManifest: [], status: 'confirmed',
+      onChainResult: { txHash: '0x' + 'ab'.repeat(32), blockNumber: 10, blockTimestamp: 0, batchId: kaId,
+        startKAId: kaId, endKAId: kaId, publisherAddress: address },
+    });
     const stage = vi.fn<DKGPublisher['stageKnowledgeAssetSharedWorkingMemoryV1']>(async () => ({
       contextGraphId, shareOperationId: 'share', kaUal: ual, assertionVersion: '2',
       swmGraph: 'urn:swm', tripleCount: quads.length, publicQuadsDigest: 'test-digest',
@@ -231,25 +252,16 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
       getContextGraphOnChainId: async () => null, createV10UpdateACKProvider: () => undefined,
       _resolveInlineEncryption: async () => ({ encryptInlinePayload: undefined, encryptInlineChunked: undefined }),
       log: { warn: vi.fn(), info: vi.fn(), debug: vi.fn(), error: vi.fn() },
-      publisher: { stageKnowledgeAssetSharedWorkingMemoryV1: stage,
+      retireLegacySwmAfterVerifiedVmTwin: async () => {},
+      observeRfc64ConfirmedVmV1: async () => {},
+      publishedNamedKaVmLifecycleWriter: input => applyPublishedNamedKaVmLifecycle(store, input),
+      publisher: { clearPublishedKnowledgeAssetSwm: async () => true, clearSwmShareComplete: marker,
+        stageKnowledgeAssetSharedWorkingMemoryV1: stage,
         updateKnowledgeAssetFromStagedSharedWorkingMemoryV1: submit },
       _resolveUpdateAttestationSigner: async () => ({ kind: 'author', signer }),
     });
     const metaGraph = contextGraphMetaUri(contextGraphId);
-    const current = previous ?? undefined;
-    const materialize = async () => {
-      const graph = knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, 1));
-      const old = { ...quads[0]!, object: '"old"', graph };
-      const rows = generateGraphKnowledgeAssetMetadata({
-        ual, contextGraphId, merkleRoot: computeFlatKCRootV10([old], []), publisherPeerId: 'peer',
-        accessPolicy: 'public', timestamp: new Date(0), assertionVersion: '1', publicTripleCount: 1,
-        privateTripleCount: 0, assertionGraph: graph,
-      }, { status: 'confirmed', confirmation: { kind: 'transaction', provenance: {
-        publisherAddress: author, chainId: chain.chainId, batchId: kaId,
-        txHash: '0x' + '12'.repeat(32), blockNumber: 1, blockTimestamp: 0,
-      } } });
-      await store.insert([...rows, old]);
-    };
+    const materialize = () => materializePrevious(store, chain.chainId);
     if (current && hasLocalCopy) await materialize();
     await store.insert([
       ...buildAssertionSealQuads({ ...sealed, authorAddress: address, reservedKaId,
@@ -259,25 +271,29 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
       ...(current ? [{ subject: assertionLifecycleUri(contextGraphId, address, name),
         predicate: VM_CURRENT_ASSERTION_PRED, object: `"${current}"`, graph: metaGraph }] : []),
     ]);
-    if (mode === 'queued') await stageShareOfQueuedPublish(store, request, quads);
+    if (mode === 'queued') await stageShareOfQueuedPublish(store, transferred, quads);
     await privateStore.replaceKnowledgeAssetPrivateTriples(contextGraphId, scope, secret);
     privateWrite.mockClear();
     const publish = () => mode === 'direct'
       ? FinalizedVmPublishMethods.prototype.publishFromFinalizedAssertion.call(host, contextGraphId, name)
-      : QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, {
-        ...request, agentAddress: address, kaNumber, vmCurrentAssertion: current,
-        seal: { ...request.seal, reservedKaId: `${reservedKaId}`, authorAddress: address as `0x${string}` },
-      }, {
+      : QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, transferred, {
         contextGraphId, quads: quads.map(q => ({ ...q, graph: 'urn:swm' })),
         privateQuads: secret.map(q => ({ ...q, graph: 'urn:private' })),
       } as PublishOptions);
-    return { publish, materialize, address, sealed, load, accepted, submit, stage, privateWrite, owner: chain.getKnowledgeAssetOwner,
+    return { publish, materialize, address, sealed, load, store, marker, submit, stage, privateWrite, owner,
       read: () => privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope), secret };
   }
 
   it('publishes with the new owner and preserves the sealed private part', async () => {
     const f = await transfer();
-    await expect(f.publish()).rejects.toBe(f.accepted);
+    await expect(f.publish()).resolves.toMatchObject({ status: 'confirmed' });
+    const lifecycle = assertionLifecycleUri(contextGraphId, f.address, name);
+    const expectedVm = contextGraphLayerUri(contextGraphId, MemoryLayer.VerifiableMemory, author, 7n);
+    expect(await f.store.query(`ASK { GRAPH <${contextGraphMetaUri(contextGraphId)}> {
+      <${lifecycle}> <${VM_CURRENT_ASSERTION_PRED}> "${ethers.hexlify(f.sealed.merkleRoot).slice(2)}" ;
+        <http://dkg.io/ontology/assertionGraph> <${expectedVm}> .
+    } }`)).toMatchObject({ type: 'boolean', value: true });
+    expect(f.marker).toHaveBeenCalledExactlyOnceWith(contextGraphId, name, f.address, undefined);
     expect(f.load).toHaveBeenCalledTimes(mode === 'direct' ? 1 : 0);
     expect(f.stage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       contextGraphId, kaUal: ual, assertionVersion: '2', agentAddress: author,
@@ -310,7 +326,7 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
     expect(f.privateWrite).not.toHaveBeenCalled();
     expect(await f.read()).toEqual(f.secret);
     await f.materialize();
-    await expect(f.publish()).rejects.toBe(f.accepted);
+    await expect(f.publish()).resolves.toMatchObject({ status: 'confirmed' });
     expect(f.submit).toHaveBeenCalledExactlyOnceWith(kaId, expect.objectContaining({ kaUal: ual }));
   });
 
