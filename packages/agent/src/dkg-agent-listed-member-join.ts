@@ -6,6 +6,7 @@
  * private graphs this node subscribed to while the chain lists its agents.
  */
 
+import { localAgentKeyOf } from './dkg-agent-helpers.js';
 import {
   deriveCuratorDidFromCgId, AGENT_DID_PREFIX, createOperationContext, type Logger, type ProtocolRouter,
 } from '@origintrail-official/dkg-core';
@@ -67,16 +68,6 @@ function stateOf(agent: object): ListedMemberJoinState {
 /** The lower-cased wallet a `<wallet>/<name>` id names, else undefined. */
 function walletOfContextGraphId(contextGraphId: string): string | undefined {
   return deriveCuratorDidFromCgId(contextGraphId)?.slice(AGENT_DID_PREFIX.length).toLowerCase();
-}
-
-/** The key `localAgents` holds this wallet under, or undefined when it is not a local agent. */
-function localAgentKeyOf(localAgents: ReadonlyMap<string, unknown>, wallet: string): string | undefined {
-  const wanted = wallet.toLowerCase();
-  if (localAgents.has(wanted)) return wanted;
-  for (const address of localAgents.keys()) {
-    if (address.toLowerCase() === wanted) return address;
-  }
-  return undefined;
 }
 
 /** What this node asks a proof question with. */

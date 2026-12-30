@@ -165,6 +165,7 @@ describe('connecting to the owner of a private graph', () => {
     const peers = { isConnected: () => false, failedRecently: () => true };
     const lookup = () => internals.lookUpGraphOwnerPeers(GRAPH, peers, controller.signal);
     await expect(lookup()).rejects.toBe(failure);
+    expect(current).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ signal: controller.signal }));
     internals.localAgents.set(OWNER_WALLET.address, { agentAddress: OWNER_WALLET.address });
     await expect(lookup()).rejects.toBe(failure);
     expect(current).toHaveBeenCalledOnce();
