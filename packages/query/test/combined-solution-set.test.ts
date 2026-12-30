@@ -495,6 +495,18 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await page(1)).toEqual([]);
   });
 
+  it.each([
+    `<urn:item:b> <${NAME}> "b" VALUES ?x { 1 1 }`,
+    `{ <urn:item:b> <${NAME}> "b" } UNION { <urn:item:b> <${NAME}> "b" }`,
+  ])('keeps identical occurrences distinct when each generates a fresh UUID (%s)', async pattern => {
+    const page = (offset: number) => rows(`SELECT ?id WHERE {
+      { SELECT DISTINCT (UUID() AS ?id) WHERE { ${pattern} } OFFSET ${offset} LIMIT 1 }
+      <urn:item:b> <${NOTE}> ?note
+    }`);
+    expect(await page(1)).toEqual([{ id: expect.stringMatching(/^urn:uuid:/) }]);
+    expect(await page(2)).toEqual([]);
+  });
+
   it('assigns a generated ID once when the only page key is the unit', async () => {
     const text = `SELECT ?id WHERE {
       { SELECT (UUID() AS ?id) WHERE { <urn:item:b> <${NAME}> "b" } LIMIT 1 }

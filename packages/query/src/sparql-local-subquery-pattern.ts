@@ -49,6 +49,11 @@ function deferredOutput(scope: PreparedSparqlQuery, select: ResolvedSelect, call
   const { where, entry, outputs } = select;
   if (!where || !outputs.length) return;
   const { tokens } = scope.prepared;
+  // VALUES and UNION can repeat an identical binding in a single graph.
+  // Generate its ID per occurrence, before DISTINCT and the page boundary.
+  for (let i = where.openingTokenIndex + 1; i < entry.end; i++) {
+    if (isSparqlKeyword(tokens, i, 'VALUES') || isSparqlKeyword(tokens, i, 'UNION')) return;
+  }
   // Only a standalone fresh identifier preserves the solution key.
   // Evaluate wrappers and conditionals before grouping by their result.
   const open = call - 1;
