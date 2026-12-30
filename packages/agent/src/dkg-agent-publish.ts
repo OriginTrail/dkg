@@ -1171,11 +1171,9 @@ export class PublishMethods extends DKGAgentBase {
               },
             },
           });
-          const source = directFollowers.length && !holderCores.size && !substrateMembers.length
-            ? 'followers' : plan.enumerationSource;
           this.log.info(
             ctx,
-            `SWM substrate fan-out cgId=${contextGraphId} source=${source} `
+            `SWM substrate fan-out cgId=${contextGraphId} source=${plan.enumerationSource} substrate=${substrateMembers.length} `
             + `enumerated=${plan.enumeratedCount} `
             + `selected=${sendMembers.length} `
             + `attempted=${substrateResult.attempted} `

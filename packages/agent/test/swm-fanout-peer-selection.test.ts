@@ -56,6 +56,16 @@ describe('active SWM fanout peer selection', () => {
     expect(result.skippedRecentPeers).toEqual(['peer-a']);
   });
 
+  it('applies a catalog transport failure to every route until the negative TTL expires', () => {
+    for (const carriedByCatalog of [true, false]) {
+      const selector = createSwmFanoutPeerSelector({ negativeTtlMs: 100 });
+      selector.recordDelivery('cg', { peerId: 'a', outcome: 'failed' }, { stage: 'initial', carriedByCatalog: true }, 0);
+      const input = { contextGraphId: 'cg', candidatePeers: ['a'], enumerationSource: 'topic-subscribers' as const, carriedByCatalog };
+      expect(selector.select({ ...input, now: 99 }).skippedRecentPeers).toEqual(['a']);
+      expect(selector.select({ ...input, now: 100 }).selectedPeers).toEqual(['a']);
+    }
+  });
+
   it('expires the catalog-only refusal without forgetting a healthy subgraph route', () => {
     const selector = createSwmFanoutPeerSelector({ negativeTtlMs: 100 });
     const base = { contextGraphId: 'cg', candidatePeers: ['a'], enumerationSource: 'topic-subscribers' as const };
@@ -156,7 +166,7 @@ describe('active SWM fanout peer selection', () => {
     expect(recordSwmFanoutPeerRecord).toHaveBeenCalledWith('cg', expect.objectContaining({
       peerId: 'peer-a',
       outcome: 'queued',
-    }), { stage: 'watchdog', carriedByCatalog: undefined });
+    }), { stage: 'watchdog', carriedByCatalog: false });
     expect(rearmWatchdog).toHaveBeenCalledWith('op');
   });
 
@@ -236,7 +246,7 @@ function fakeTopUpAgent(input: {
         watchdogMs: 30_000,
         deadlineHardMs: 300_000,
         enumerationSource: 'topic-subscribers',
-        carriedByCatalog: input.carriedByCatalog,
+        carriedByCatalog: input.carriedByCatalog === true,
       })),
       onAck: vi.fn(),
       dropPeer: vi.fn(),
