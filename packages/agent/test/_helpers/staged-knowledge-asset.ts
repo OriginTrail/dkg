@@ -55,12 +55,11 @@ export async function stageKnowledgeAssetInSharedMemory(input: {
   triples: readonly StagedKnowledgeAssetTriple[];
   shareOperationId: string;
   publisherPeerId?: string;
-  accessPolicy?: 'public' | 'ownerOnly' | 'allowList';
   subGraphName?: string;
 } & StagedKnowledgeAssetSeal): Promise<void> {
   const {
     store, contextGraphId, scope, triples, shareOperationId,
-    publisherPeerId = '12D3KooWStagedPublisher', accessPolicy, subGraphName, ...seal
+    publisherPeerId = '12D3KooWStagedPublisher', subGraphName, ...seal
   } = input;
   const graph = knowledgeAssetSharedMemoryGraph(contextGraphId, scope, subGraphName);
   const quads = triples.map((triple) => ({ ...triple, graph }));
@@ -77,7 +76,6 @@ export async function stageKnowledgeAssetInSharedMemory(input: {
     privateTripleCount: 0,
     ...seal,
     publisherPeerId,
-    ...(accessPolicy ? { accessPolicy } : {}),
     subGraphName,
   });
   await storeKnowledgeAssetWorkspaceHead({
@@ -94,7 +92,7 @@ export async function stageKnowledgeAssetInSharedMemory(input: {
 /** Stage the share that a queued publish was made from: the queue starts no job without it. */
 export async function stageShareOfQueuedPublish(
   store: TripleStore, request: GraphScopedKnowledgeAssetVmPublishRequest, triples: readonly StagedKnowledgeAssetTriple[],
-  evidence?: { publisherPeerId: string; accessPolicy: 'public' | 'ownerOnly' },
+  evidence?: { publisherPeerId: string; accessPolicy: NonNullable<StagedKnowledgeAssetSeal['accessPolicy']> },
 ): Promise<void> {
   const { contextGraphId, kaUal, assertionVersion, shareOperationId, subGraphName, privateMerkleRoot, privateTripleCount } = request;
   await stageKnowledgeAssetInSharedMemory({

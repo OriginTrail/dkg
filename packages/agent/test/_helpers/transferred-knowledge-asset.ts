@@ -1,7 +1,6 @@
 import { FinalizedVmPublishMethods } from '../../src/vm-publish-finalized.js';
 import { QueuedVmPublishMethods } from '../../src/vm-publish-queued.js';
 import { expect, onTestFinished, vi } from 'vitest';
-import { assertionSealFromQueuedKnowledgeAssetVmPublishRequest } from '../../src/internal/knowledge-asset-vm-publish-request.js';
 import { ethers } from 'ethers';
 import { TypedEventBus, generateEd25519Keypair, GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, assertionLifecycleUri, buildAssertionSealQuads, createGraphKnowledgeAssetScope, contextGraphAssertionUri, contextGraphMetaUri, knowledgeAssetLayerGraphUri, type AssertionSeal } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
@@ -125,7 +124,7 @@ async function materializePrevious(store: OxigraphStore, chainId: string) {
 export async function createTransferredAsset(mode: 'queued' | 'direct', {
   current: previous = prior, chainOwner, kaNumber = '7', reservedKaId = kaId, hasLocalCopy = true, stagedPeer = 'peer',
 }: TransferInputs = {}) {
-  const { secret, request } = withPrivatePayload();
+  const { secret, request, sealed: privateSeal } = withPrivatePayload();
   const store = new OxigraphStore();
   onTestFinished(() => store.close());
   const signer = ethers.Wallet.createRandom();
@@ -139,12 +138,7 @@ export async function createTransferredAsset(mode: 'queued' | 'direct', {
     ...request, accessPolicy: 'public', agentAddress: address, kaNumber, vmCurrentAssertion: current,
     seal: { ...request.seal, reservedKaId: `${reservedKaId}`, authorAddress: address as `0x${string}` },
   };
-  const parsed = assertionSealFromQueuedKnowledgeAssetVmPublishRequest(transferred);
-  if (parsed.reservedKaId === undefined) throw new Error('Transfer requires a reserved KA id');
-  const { rootEntities: _legacyRoots, ...payload } = parsed;
-  const sealed = { ...payload, reservedKaId: parsed.reservedKaId, contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
-    kaUal: transferred.kaUal, assertionVersion: transferred.assertionVersion,
-    publicTripleCount: transferred.publicTripleCount, privateTripleCount: transferred.privateTripleCount };
+  const sealed = { ...privateSeal, reservedKaId, authorAddress: address };
   const marker = vi.fn(async () => {});
   const submit = vi.fn<DKGPublisher['updateKnowledgeAssetFromStagedSharedWorkingMemoryV1']>().mockResolvedValue({
     kaId, ual, merkleRoot: sealed.merkleRoot, kaManifest: [], status: 'confirmed',
