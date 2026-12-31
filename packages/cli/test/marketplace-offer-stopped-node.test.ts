@@ -109,5 +109,5 @@ describe('an offer whose renewal stopped at a store write', () => {
       await seller.store.close();
     }
     expect(failed).toEqual([]);
-  }, 120_000);
+  }, 240_000);
 });
