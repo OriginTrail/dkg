@@ -78,7 +78,8 @@ export function createReceiptHintHarness() {
             txHash: KA_VM_EXECUTOR_TX_HASH,
             operationKind: options.operationKind ?? 'create',
           });
-          input.publishOptions.onBroadcastAccepted?.({
+          // The chain adapter waits for this one, too.
+          await input.publishOptions.onBroadcastAccepted?.({
             txHash: KA_VM_EXECUTOR_TX_HASH,
             operationKind: options.operationKind ?? 'create',
           });
@@ -138,7 +139,7 @@ export function createReceiptHintHarness() {
             txHash: KA_VM_EXECUTOR_TX_HASH,
             operationKind: 'create',
           });
-          input.publishOptions.onBroadcastAccepted?.({
+          await input.publishOptions.onBroadcastAccepted?.({
             txHash: KA_VM_EXECUTOR_TX_HASH,
             operationKind: 'create',
           });
