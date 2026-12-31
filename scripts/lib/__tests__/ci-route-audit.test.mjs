@@ -58,8 +58,13 @@ function plannerFixture(routes) {
     export const CI_LANES = ${JSON.stringify(laneNames)};
     export const EVM_SCOPES = ${JSON.stringify(scopes)};
     const plans = ${JSON.stringify(plans)};
-    export function planCi({ changeEntries }) {
-      return plans[changeEntries[0].paths[0]];
+    export function planCi({ eventName, changeEntries }) {
+      const [change] = changeEntries;
+      if (eventName !== 'pull_request' || changeEntries.length !== 1 || change.status !== 'M'
+        || !Array.isArray(change.paths) || change.paths.length !== 1) {
+        throw new Error('Expected a pull request modifying exactly one path');
+      }
+      return plans[change.paths[0]];
     }
     export function needsSharedBuild(plan) {
       return plan.buildChecks === true || Object.values(plan.lanes).some(Boolean);
