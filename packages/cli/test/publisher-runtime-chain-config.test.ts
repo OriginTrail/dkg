@@ -91,7 +91,7 @@ describe('publisher runtime chain config projection', () => {
     expect(governor.snapshot().backgroundMaxRequestsPerSecond).toBeCloseTo(2.8);
   });
 
-  it('binds both wallet adapters to one registry within each runtime', () => {
+  it('serializes daemon wallet writes across adapters only within one runtime', async () => {
     const chain = { rpcUrl: 'http://127.0.0.1:8545', hubAddress: '0x1111111111111111111111111111111111111111',
       chainId: 'evm:31337' };
     const config = createDaemonRpcRuntime(chain)!.chainConfig!;
@@ -112,6 +112,30 @@ describe('publisher runtime chain config projection', () => {
       expect(separate).toHaveBeenCalledExactlyOnceWith(31337n);
       expect(shared.mock.results[0]!.value).toBe(shared.mock.results[1]!.value);
       expect(shared.mock.results[0]!.value).not.toBe(separate.mock.results[0]!.value);
+
+      // Hold the actual agent lane without sending a transaction. A second
+      // runtime is independent even with the same network and private key.
+      const write = (adapter: unknown, label: string, wait?: Promise<void>) => {
+        const writer = adapter as {
+          withSerializedSignerWrite(signer: { address: string }, task: () => Promise<void>, name: string): Promise<void>;
+        };
+        return writer.withSerializedSignerWrite(wallet, async () => {
+          entered.push(label);
+          await wait;
+        }, label);
+      };
+      const entered: string[] = [];
+      const gate = Promise.withResolvers<void>();
+      const holding = write(agent, 'agent', gate.promise);
+      const queued = write(publisher, 'publisher');
+      try {
+        await write(peer, 'independent');
+        expect(entered).toEqual(['agent', 'independent']);
+      } finally {
+        gate.resolve();
+        await Promise.all([holding, queued]);
+      }
+      expect(entered).toEqual(['agent', 'independent', 'publisher']);
     } finally {
       shared.mockRestore();
       separate.mockRestore();
