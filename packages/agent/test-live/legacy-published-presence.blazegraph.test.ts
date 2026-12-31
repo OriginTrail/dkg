@@ -109,6 +109,8 @@ it('reads both published and private members in one native Blazegraph snapshot',
       const token = direct.ual + '/1';
       await store.insert([
         { ...directLink(first.subject), subject: token },
+        // An entity-only duplicate across partitions is still this token.
+        { ...directLink(first.subject), subject: token, graph: contextGraphMetaUri(contextGraphId, '42') },
         { subject: token, predicate: 'http://dkg.io/ontology/partOf', object: direct.ual, graph: meta },
       ]);
       expect((await legacyPublishedPresence(store, direct)).status).toBe('present');

@@ -91,6 +91,39 @@ describe('legacy published presence', () => {
     await expectMissing(handler(), 'one');
   });
 
+  it('ignores an entity-only duplicate of a complete token in the other metadata graph', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const token = UAL + '/1';
+    const row = ROWS[0]!;
+    const link = { subject: token, predicate: DKG + 'entity', object: row.subject, graph };
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: token, predicate: DKG + 'partOf', object: UAL, graph },
+      link,
+      { ...link, graph: contextGraphMetaUri(CG, ON_CHAIN_CG.toString()) },
+    ]);
+    await insert(contextGraphDataUri(CG), [row]);
+    await expectLegacyCopy(handler());
+  });
+
+  it.each([64, 65])('requires root verification when the ownership read fills (%i owners)', async count => {
+    const graph = contextGraphMetaUri(CG);
+    const links = (subject: string, name: string) => [
+      { subject, predicate: DKG + 'entity', object: EXTRA.subject, graph },
+      { subject, predicate: DKG + 'subGraphName', object: `"${name}"`, graph },
+    ];
+    chain.root = computeFlatKCRootV10([ROWS[0]!], []);
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(chain.root)}"`, graph },
+      ...links(UAL, 'one'),
+      ...Array.from({ length: count }, (_, i) => links(`urn:other:${i}`, 'two')).flat(),
+    ]);
+    await insert(contextGraphSubGraphUri(CG, 'one'), [EXTRA]);
+    if (count === 64) await expectLegacyCopy(handler(), 'one');
+    else await expectMissing(handler(), 'one');
+  });
+
   it('rechecks the chain root when only a token carries the private commitment', async () => {
     const graph = contextGraphMetaUri(CG);
     const subject = UAL + '/1';

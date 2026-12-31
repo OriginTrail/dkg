@@ -22,21 +22,6 @@ const routeFact = (fact: RouteFact) => `"${fact}"`;
 const isRouteFact = (value: string): value is RouteFact => routeFacts.some(fact => fact === value);
 export type Status = 'present' | 'missing' | 'unknown';
 export type MemberCheck = { hasPrivate: boolean; shared: boolean };
-type Ownership = 'disjoint' | 'shared' | 'unresolved';
-
-// A private commitment always needs an anchored member check. A named
-// public collision needs owner labels before it can be classified.
-type PublicDecision = Members | { status: 'present' | 'missing' };
-function nextStep(hasPrivate: boolean, ownership: 'shared' | 'disjoint', complete: boolean): PublicDecision;
-function nextStep(hasPrivate: boolean, ownership: Ownership, complete?: boolean): PublicDecision | { status: 'check-public' };
-function nextStep(hasPrivate: boolean, ownership: Ownership, complete?: boolean) {
-  if (hasPrivate || ownership === 'shared') {
-    return { status: 'check-members' as const, requirement: { hasPrivate, shared: ownership !== 'disjoint' } };
-  }
-  if (ownership === 'unresolved' || complete === undefined) return { status: 'check-public' as const };
-  return { status: complete ? 'present' as const : 'missing' as const };
-}
-
 type Route = {
   data: string[]; replicas: string[]; meta: string[]; subGraphName?: string; marker: string; namespaceGuard: string; namespaceEstablished: boolean;
 };
@@ -63,23 +48,28 @@ function legacyPublishedGraphs({ contextGraphId: id, onChainCgId, subGraphName, 
 
 // A copy in a context-wide graph can belong to another asset naming
 // the same subject. A per-token link of our own is not a collision.
-function otherAsset(meta: string[], ual: string, inspectNamespace = false): string {
-  const graphs = meta.map(graph => `<${assertSafeIri(graph)}>`).join(' ');
-  return `VALUES ?ownerGraph { ${graphs} } GRAPH ?ownerGraph {
+function otherAsset(meta: string[], ual: string): string {
+  const metadata = graphs(meta);
+  return `VALUES ?ownerGraph { ${metadata} } GRAPH ?ownerGraph {
     VALUES ?otherPredicate { ${entityValues} }
     ?other ?otherPredicate ?root .
     FILTER(?other != <${ual}>)
-    FILTER NOT EXISTS { ?other <${DKG}partOf> <${ual}> }
-  } ${inspectNamespace ? `
+  }
+  FILTER NOT EXISTS {
+    VALUES ?ownGraph { ${metadata} }
+    GRAPH ?ownGraph { ?other <${DKG}partOf> <${ual}> }
+  }`;
+}
+
+// A link may identify a UAL directly or a token whose parent is in
+// either metadata graph. Both namespace and anchor reads need the UAL.
+function ownerOfOtherAsset(meta: string[], ual: string): string {
+  return `${otherAsset(meta, ual)}
     OPTIONAL {
-      VALUES ?parentGraph { ${graphs} }
+      VALUES ?parentGraph { ${graphs(meta)} }
       GRAPH ?parentGraph { ?other <${DKG}partOf> ?parentUal }
     }
-    BIND(COALESCE(?parentUal, ?other) AS ?owner)
-    OPTIONAL {
-      VALUES ?labelGraph { ${graphs} }
-      GRAPH ?labelGraph { ?owner <${DKG}subGraphName> ?ownerName }
-    }` : ''}`;
+    BIND(COALESCE(?parentUal, ?other) AS ?owner)`;
 }
 
 const entity = `VALUES ?entityPredicate { ${entityValues} }`;
@@ -145,11 +135,11 @@ export async function legacyRoute(store: TripleStore, asset: Asset): Promise<Dis
   // For a named payload, a competing link must be checked against
   // its own namespace before it can force an anchor read.
   const subGraphName = hint ?? inferred;
-  const ownership = !facts.has('shared') ? 'disjoint' : subGraphName ? 'unresolved' : 'shared';
-  const complete = inferred !== undefined || facts.has('detail') ? undefined : facts.has('held') && !facts.has('missing');
-  const decision = nextStep(facts.has('private'), ownership, complete);
-  if (decision.status !== 'check-members' && decision.status !== 'check-public') {
-    return { status: decision.status, replicas: publishedGraphs.replicas, namespaceEstablished: true };
+  const hasPrivate = facts.has('private');
+  const shared = facts.has('shared');
+  if (!hasPrivate && !shared && !facts.has('detail') && inferred === undefined) {
+    const complete = facts.has('held') && !facts.has('missing');
+    return { status: complete ? 'present' : 'missing', replicas: publishedGraphs.replicas, namespaceEstablished: true };
   }
   const marker = union(meta, `<${ual}> <${DKG}status> "confirmed"`);
   const labels = union(meta, `<${ual}> <${DKG}subGraphName> ?name`);
@@ -159,7 +149,10 @@ export async function legacyRoute(store: TripleStore, asset: Asset): Promise<Dis
        FILTER NOT EXISTS { { ${labels} } FILTER(STR(?name) != ${sparqlString(inferred)}) }`;
   const route = { marker, meta, namespaceGuard, subGraphName, namespaceEstablished: hint !== undefined || inferred === undefined,
     ...(inferred === undefined ? publishedGraphs : legacyPublishedGraphs({ ...asset, subGraphName: inferred })) };
-  return { ...decision, route };
+  if (hasPrivate || (shared && !subGraphName)) {
+    return { status: 'check-members', requirement: { hasPrivate, shared }, route };
+  }
+  return { status: 'check-public', route };
 }
 
 export type PrivateSnapshot = {
@@ -190,7 +183,7 @@ export function memberReader(store: TripleStore, { meta, data, marker, namespace
   const links = memberLinks('?root');
   // Each token needs a complete pair in one accepted graph. A partial
   // duplicate elsewhere does not invalidate that pair.
-  const metadata = meta.map(graph => `<${assertSafeIri(graph)}>`).join(' ');
+  const metadata = graphs(meta);
   const orphaned = `VALUES ?entryGraph { ${metadata} }
     GRAPH ?entryGraph { ?entry <${DKG}partOf> <${ual}> }
     FILTER NOT EXISTS {
@@ -217,7 +210,15 @@ export function memberReader(store: TripleStore, { meta, data, marker, namespace
     // Missing, conflicting and excessive metadata keep the guarded path.
     const limit = 65;
     const ownership = subGraphName
-      ? `OPTIONAL { { ${links} } ${otherAsset(meta, ual, true)} BIND(1 AS ?shared) }`
+      ? `OPTIONAL {
+          { ${links} }
+          ${ownerOfOtherAsset(meta, ual)}
+          OPTIONAL {
+            VALUES ?labelGraph { ${metadata} }
+            GRAPH ?labelGraph { ?owner <${DKG}subGraphName> ?ownerName }
+          }
+          BIND(1 AS ?shared)
+        }`
       : `OPTIONAL { FILTER EXISTS { { ${links} } ${otherAsset(meta, ual)} } BIND(1 AS ?shared) }`;
     const result = await store.query(`SELECT DISTINCT ?marked ?complete ?hasPrivate ?shared ?other ?owner ?ownerName WHERE {
       { ${marker} }
@@ -248,7 +249,9 @@ export function memberReader(store: TripleStore, { meta, data, marker, namespace
       names.set(binding.other, label);
       return previous !== undefined && previous !== label;
     });
-    return nextStep(row.hasPrivate !== undefined, shared ? 'shared' : 'disjoint', row.complete !== undefined);
+    const hasPrivate = row.hasPrivate !== undefined;
+    if (hasPrivate || shared) return { status: 'check-members', requirement: { hasPrivate, shared } };
+    return { status: row.complete !== undefined ? 'present' : 'missing' };
   }
 
   function childPattern(scope: ChildScope): string {
@@ -279,17 +282,11 @@ export function memberReader(store: TripleStore, { meta, data, marker, namespace
       UNION { { ${anchor} } BIND("anchor" AS ?kind) }
       ${requirement.shared ? `UNION {
         { ${links} }
-        ${otherAsset(meta, ual)}
-        OPTIONAL {
-          VALUES ?parentGraph { ${metadata} }
-          GRAPH ?parentGraph { ?other <${DKG}partOf> ?otherUal }
-        }
-        BIND(COALESCE(?otherUal, ?other) AS ?publisher)
-        FILTER(?publisher != <${ual}>)
+        ${ownerOfOtherAsset(meta, ual)}
         VALUES ?statusGraph { ${metadata} }
-        GRAPH ?statusGraph { ?publisher <${DKG}status> "confirmed" }
+        GRAPH ?statusGraph { ?owner <${DKG}status> "confirmed" }
         VALUES ?anchorGraph { ${metadata} }
-        GRAPH ?anchorGraph { ?publisher <${DKG}merkleRoot> ?hash }
+        GRAPH ?anchorGraph { ?owner <${DKG}merkleRoot> ?hash }
         BIND("neighbor" AS ?kind)
       }` : ''}
       UNION { { ${tokens} } BIND("token" AS ?kind) }
