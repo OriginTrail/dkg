@@ -11,9 +11,14 @@ const DEFAULT_MAX_ENTRIES = 4096;
 const KEY_SEPARATOR = '\0';
 
 interface SwmFanoutPeerEntry {
-  outcome: SwmFanoutPeerOutcome;
+  outcome: SwmFanoutPeerOutcome | 'catalogRefusal';
   expiresAt: number;
   updatedAt: number;
+}
+
+export interface SwmDeliveryAttempt {
+  stage: 'initial' | 'watchdog';
+  carriedByCatalog: boolean;
 }
 
 export interface SwmFanoutPeerSelectorOptions {
@@ -26,6 +31,8 @@ export interface SwmFanoutPeerSelectorOptions {
 export interface SelectSwmFanoutPeersInput {
   contextGraphId: string;
   candidatePeers: readonly string[];
+  /** Omitted by pre-catalog callers, which always use the ordinary route. */
+  carriedByCatalog?: boolean;
   enumerationSource: CGMemberEnumeration['source'];
   now?: number;
   unknownProbeLimit?: number;
@@ -54,8 +61,25 @@ export class SwmFanoutPeerSelector {
   }
 
   record(contextGraphId: string, peerId: string, outcome: SwmFanoutPeerOutcome, now = Date.now()): void {
+    this.remember(cacheKey(contextGraphId, peerId), outcome, now);
+  }
+
+  // A catalog receiver refuses direct root delivery by design. Cool down
+  // that lane without sidelining the subscriber for other subgraphs.
+  recordDelivery(contextGraphId: string, record: Pick<FanOutPeerRecord, 'outcome' | 'peerId' | 'error'>, attempt: SwmDeliveryAttempt, now = Date.now()): void {
+    if (attempt.carriedByCatalog && record.outcome === 'rejected') {
+      this.remember(catalogKey(contextGraphId, record.peerId), 'catalogRefusal', now);
+      return;
+    }
+    const outcome = classifySwmFanoutPeerOutcome(record);
+    // #1227 A queued initial delivery must remain eligible for the first
+    // watchdog retry. Only subsequent attempts incur the negative TTL.
+    if (attempt.stage === 'initial' && outcome === 'nonTerminal') return;
+    this.record(contextGraphId, record.peerId, outcome, now);
+  }
+
+  private remember(key: string, outcome: SwmFanoutPeerEntry['outcome'], now: number): void {
     const ttl = outcome === 'good' ? this.goodTtlMs : this.negativeTtlMs;
-    const key = cacheKey(contextGraphId, peerId);
     if (ttl <= 0) {
       this.entries.delete(key);
       return;
@@ -73,7 +97,11 @@ export class SwmFanoutPeerSelector {
   }
 
   get(contextGraphId: string, peerId: string, now = Date.now()): SwmFanoutPeerOutcome | undefined {
-    const key = cacheKey(contextGraphId, peerId);
+    const outcome = this.read(cacheKey(contextGraphId, peerId), now);
+    return outcome === 'catalogRefusal' ? undefined : outcome;
+  }
+
+  private read(key: string, now: number): SwmFanoutPeerEntry['outcome'] | undefined {
     const entry = this.entries.get(key);
     if (!entry) return undefined;
     if (entry.expiresAt <= now) {
@@ -102,6 +130,11 @@ export class SwmFanoutPeerSelector {
     const skippedRecentPeers: string[] = [];
 
     for (const peerId of candidatePeers) {
+      const refusal = input.carriedByCatalog ? this.read(catalogKey(input.contextGraphId, peerId), now) : undefined;
+      if (refusal === 'catalogRefusal') {
+        skippedRecentPeers.push(peerId);
+        continue;
+      }
       const outcome = this.get(input.contextGraphId, peerId, now);
       if (outcome === 'good') {
         knownGoodPeers.push(peerId);
@@ -149,6 +182,10 @@ export function classifySwmFanoutPeerOutcome(record: Pick<FanOutPeerRecord, 'out
     case 'failed':
       return isUnsupportedMessage(record.error) ? 'unsupported' : 'failed';
   }
+}
+
+function catalogKey(contextGraphId: string, peerId: string): string {
+  return cacheKey(contextGraphId, peerId) + KEY_SEPARATOR + 'catalog';
 }
 
 function cacheKey(contextGraphId: string, peerId: string): string {
