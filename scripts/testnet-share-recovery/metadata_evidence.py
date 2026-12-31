@@ -12,13 +12,20 @@ def index_authoritative_metadata(rows, metadata_graph):
     return index
 
 
+OPERATION_KEYS = frozenset('http://dkg.io/ontology/' + key
+                           for key in ('shareOperationId', 'promoteOperationIntent'))
+
+
+def operation_rows(rows):
+    return [row for row in rows if row['p']['value'] in OPERATION_KEYS]
+
+
 def operation_pair(rows):
     """Return the two literal values only when both properties occur exactly once."""
     from collections import Counter
     prefix = 'http://dkg.io/ontology/'
-    predicates = {prefix + 'shareOperationId', prefix + 'promoteOperationIntent'}
-    original = [row for row in rows if row['p']['value'] in predicates]
-    if Counter(row['p']['value'] for row in original) != Counter({p: 1 for p in predicates}):
+    original = operation_rows(rows)
+    if Counter(row['p']['value'] for row in original) != Counter(OPERATION_KEYS):
         return None
     values = {}
     for row in original:
@@ -35,8 +42,6 @@ def operation_pair(rows):
 
 def preserves_original_operation(before, after, valid_pairs):
     """Preservation is distinct from validity of a newly created final record."""
-    predicates = {'http://dkg.io/ontology/' + p for p in ('shareOperationId', 'promoteOperationIntent')}
-    original = [row for row in before if row['p']['value'] in predicates]
-    current = [row for row in after if row['p']['value'] in predicates]
+    original, current = operation_rows(before), operation_rows(after)
     return not original or (operation_pair(original) in valid_pairs
                             and quad_multiset(original) == quad_multiset(current))

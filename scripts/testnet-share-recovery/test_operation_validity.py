@@ -31,6 +31,13 @@ class OperationEvidence(unittest.TestCase):
         self.assertFalse(preserves_original_operation(old, new, valid))
         self.assertFalse(preserves_original_operation(malformed, malformed, valid))
 
+    def test_matching_but_malformed_ids_do_not_prove_recovery(self):
+        for operation in ('/invalid', 'bad id', '', 'x' * 257):
+            rows = record(operation)
+            valid = valid_operation_pairs({'a': rows})
+            self.assertFalse(valid)
+            self.assertFalse(preserves_original_operation(rows, rows, valid))
+
     @patch('verify.subprocess.run')
     def test_partial_or_untyped_verdicts_are_not_accepted(self, run):
         for response in ('[]', '[1]', '[true,false]'):
