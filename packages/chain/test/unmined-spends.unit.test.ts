@@ -12,6 +12,19 @@ import { COST, fakeClock, settled, simulatedWalletChain as setup } from './helpe
 
 const BLOCK_MS = 5_000;
 
+it('isolates pending nonces and spends across networks in one signer registry', async () => {
+  const registry = new SignerWriteRegistry();
+  const wallet = '0xAB', to = '0xCD';
+  registry.forChain(100n).sent.accepted(wallet, 7);
+  registry.forChain(100n).spends.record(wallet, { nonce: 7, to }, 12n);
+  const needsNonceCheck = (chain: bigint) =>
+    registry.forChain(chain).sent.prepare(wallet, 'next', async wait => wait !== undefined);
+  expect(await needsNonceCheck(31337n)).toBe(false);
+  expect(registry.forChain(31337n).spends.total(wallet, to)).toBe(0n);
+  expect(await needsNonceCheck(100n)).toBe(true);
+  expect(registry.forChain(100n).spends.total(wallet, to)).toBe(12n);
+});
+
 it('uses the same wallet across preparation, unsent cleanup and settlement', async () => {
   const spends = new UnminedSpends();
   const tx = { nonce: 7, to: '0xcd' };
