@@ -95,6 +95,7 @@ class OvertakenListingStore extends SentWritesStore {
     await this.beforeListing();
     if (this.failListing) throw new Error(NO_LISTING);
     const graphs = await super.listGraphs(options);
+    await new Promise((resolve) => setTimeout(resolve, 40));
     await this.afterListing();
     return graphs;
   }
