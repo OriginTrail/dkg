@@ -56,6 +56,14 @@ function earliestUsableTime(times: Iterable<string | undefined>, nowMs: number):
   return earliest;
 }
 
+export function earliestRegistrationQuad(
+  subject: string, values: Iterable<string | undefined>, nowMs: number,
+): Quad | undefined {
+  const earliest = earliestUsableTime(values, nowMs);
+  if (earliest === undefined) return undefined;
+  return { subject, predicate: AT_TIME, object: `"${earliest}"`, graph: AGENT_REGISTRY_GRAPH };
+}
+
 const timeOf = (quad: Quad): string | undefined => rdfLiteralBody(quad.object, { plainQuoted: true });
 
 async function readHeldTimes(store: TripleStore, registrations: readonly string[], options: QueryOptions): Promise<Map<string, Quad[]>> {
@@ -106,9 +114,8 @@ export function planRegistrationWrites(
   for (const subject of (updates ?? heldTimes).keys()) {
     const update = updates?.get(subject) ?? [];
     const held = heldTimes.get(subject) ?? [];
-    const earliest = earliestUsableTime([...held, ...update].map(timeOf), nowMs);
-    if (earliest === undefined) continue;
-    const kept: Quad = { subject, predicate: AT_TIME, object: `"${earliest}"`, graph: AGENT_REGISTRY_GRAPH };
+    const kept = earliestRegistrationQuad(subject, [...held, ...update].map(timeOf), nowMs);
+    if (!kept) continue;
     if (!held.some((quad) => quad.object === kept.object)) insert.push(kept);
     for (const quad of held) {
       // A SPARQL endpoint deletes a blank node as a pattern, which would take the kept time with it.

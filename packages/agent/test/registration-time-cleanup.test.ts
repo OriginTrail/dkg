@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, expect, it, vi } from 'vitest';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { MockChainAdapter } from '@origintrail-official/dkg-chain';
+import { DKGAgent } from '../src/index.js';
+import { storeAgentProfileQuads } from '../src/agent-profile-updates.js';
 import { RegistrationTimeCleanup } from '../src/registration-time-cleanup.js';
 import { AGENT_REGISTRY_GRAPH } from '../src/profile.js';
 
@@ -70,4 +73,73 @@ it('seeks past complete subjects without skipping the split one', async () => {
   expect(await cleanup.step(store, now)).toBe(1023);
   expect(await cleanup.step(store, now)).toBe(1);
   expect(await store.countQuads()).toBe(2);
+});
+
+it('holds incoming profile reads until cleanup finishes writing the stored time', async () => {
+  await store.insert([time(1), time(2)]);
+  const query = vi.spyOn(store, 'query');
+  const remove = store.delete.bind(store);
+  let release!: () => void;
+  const paused = new Promise<void>(resolve => { release = resolve; });
+  const write = vi.spyOn(store, 'delete').mockImplementationOnce(async (...args) => {
+    await paused;
+    return remove(...args);
+  });
+  const cleanup = new RegistrationTimeCleanup().step(store, now);
+  await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
+  const update = storeAgentProfileQuads(store, [time(0)], async rows => {
+    await store.insert(rows);
+    return rows;
+  }, { nowMs: now });
+  try {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(query).toHaveBeenCalledTimes(1);
+  } finally {
+    release();
+    await Promise.all([cleanup, update]);
+  }
+  expect(query.mock.calls.some(([, options]) => options?.source === 'agent.agentProfile.readRegistrationTimes')).toBe(true);
+  await store.delete([time(0)]);
+  expect(await store.countQuads()).toBe(0);
+});
+
+it('retries a failed offline registration cleanup on the next profile heartbeat', async () => {
+  const db = new OxigraphStore();
+  const period = 239_913;
+  const agent = await DKGAgent.create({
+    name: 'registration-retry', listenPort: 0, listenHost: '127.0.0.1', bootstrapPeers: [],
+    store: db, chainAdapter: new MockChainAdapter(), agentProfileHeartbeatMs: period,
+    syncOnConnectEnabled: false, durableSyncEnabled: false, vmReconcilerEnabled: false,
+  });
+  const intervals = vi.spyOn(globalThis, 'setInterval');
+  try {
+    await agent.start();
+    const tick = intervals.mock.calls.find(([, ms]) => ms === period)?.[0];
+    if (typeof tick !== 'function') throw new Error('No profile heartbeat scheduled');
+    intervals.mockRestore();
+    const rows = [time(0, 'offline'), time(1, 'offline')];
+    await db.insert(rows);
+    const read = db.query.bind(db);
+    let attempts = 0;
+    vi.spyOn(db, 'query').mockImplementation(async (query, options) => {
+      if (options?.source === 'agent.agentProfile.cleanupRegistrationTimes' && ++attempts === 1) {
+        throw new Error('busy');
+      }
+      return read(query, options);
+    });
+    const times = async () => {
+      const result = await read(`SELECT ?o WHERE { GRAPH <${rows[0]!.graph}> {
+        <${rows[0]!.subject}> <${rows[0]!.predicate}> ?o } }`);
+      return result.type === 'bindings' ? result.bindings.map(row => row.o).sort() : [];
+    };
+    tick();
+    await vi.waitFor(() => expect(attempts).toBe(1));
+    expect(await times()).toEqual(rows.map(row => row.object));
+    tick();
+    await vi.waitFor(async () => expect(await times()).toEqual([rows[0]!.object]));
+    expect(attempts).toBe(2);
+  } finally {
+    intervals.mockRestore();
+    await agent.stop();
+  }
 });
