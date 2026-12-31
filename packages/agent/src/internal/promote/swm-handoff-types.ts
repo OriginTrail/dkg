@@ -17,10 +17,11 @@ export type AfterDurableSwmPromotionParamsV1 = BoundDurableSwmPromotionParamsV1
   | (Omit<ObserveRfc64DurableSwmPromotionParamsV1, 'shareOperationId'> & {
     readonly recoveryBinding?: undefined;
     readonly shareOperationId: string | null;
+    readonly swmObservationOwner?: 'durable';
   });
 
 export type ConfirmedInventoryRemovalOutcomeV1 =
-  | Readonly<{ status: 'applied' | 'absent'; attempts: number; headObjectDigest: string | null }>
+  | Readonly<{ status: 'applied' | 'absent'; attempts: number; headObjectDigest: string | null; removedRows?: number }>
   | Readonly<{ status: 'inactive' }>;
 
 /** Promotion transfer retains the original workspace policy admission fence. */

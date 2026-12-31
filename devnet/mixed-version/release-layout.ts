@@ -5,6 +5,20 @@ export interface ReleaseLayoutNode {
   readonly commit: string | null;
 }
 
+/** The commit that a build names; one from a checkout with changes ends in `-dirty`. Anything else tells nothing. */
+const commitOf = ({ commit }: { readonly commit: string | null }): string | undefined =>
+  /^([0-9a-f]{40})(?:-dirty)?$/i.exec(commit ?? '')?.[1]?.toLowerCase();
+
+/** Whether two nodes certainly run different builds: by their versions, or by the commits that both name. */
+export function differentBuilds(
+  a: Readonly<{ version: string; commit: string | null }>,
+  b: Readonly<{ version: string; commit: string | null }>,
+): boolean {
+  if (a.version !== b.version) return true;
+  const [one, other] = [commitOf(a), commitOf(b)];
+  return one !== undefined && other !== undefined && one !== other;
+}
+
 export function releaseLayoutFailures(
   nodes: readonly ReleaseLayoutNode[],
   expected: Readonly<{ coreCommit: string; edgeCommit: string }>,

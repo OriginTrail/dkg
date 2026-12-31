@@ -56,7 +56,7 @@ export const AgentProfileView: React.FC<AgentProfileViewProps> = ({
   const agent: AgentSummary | null = agents?.get(agentUri) ?? null;
 
   // Entities authored by this agent, grouped by primary rdf:type so we
-  // can render "Decisions (9) · Tasks (16)" counts + filter buttons.
+  // can render "Decisions (9), Tasks (16)" counts + filter buttons.
   const authoredByType = useMemo(() => {
     const out = new Map<string, MemoryEntity[]>();
     for (const e of entityList) {
@@ -184,7 +184,7 @@ export const AgentProfileView: React.FC<AgentProfileViewProps> = ({
         title={
           <>
             {partial ? 'Loaded activity' : 'All activity'}
-            {agent && <span className="v10-agent-profile-feed-sub"> · authored by {agent.name}</span>}
+            {agent && <span className="v10-agent-profile-feed-sub">, authored by {agent.name}</span>}
           </>
         }
         emptyHint={

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { settlementsFor } from './context-graph-settlement-coordinator.js';
+
 import {
   isRegisteredPrivateEmptyVmReadinessCandidateV1,
   type ContextGraphReadAuthorityDecision,
@@ -10,7 +12,7 @@ import { DKGEvent, resolveWithinAbort, startRequestAbortLifecycle } from '@origi
 import type { DashboardDB } from '@origintrail-official/dkg-node-ui';
 import { readContextGraphReadiness, type ContextGraphReadinessStore } from './context-graph-readiness.js';
 import { classifyEmptyPrivateVmReadiness, withProvenEmptyPrivateVmReadiness } from './context-graph-empty-vm-readiness-owner.js';
-import { armPrivateEmptyVmRepeat, expeditePrivateEmptyVmRepeat } from './context-graph-empty-vm-repeat.js';
+import { armPrivateEmptyVmRepeat, expeditePrivateEmptyVmRepeat, type PrivateEmptyVmRepeatOutcome } from './context-graph-empty-vm-repeat.js';
 import { commitContextGraphReadinessPatches } from './context-graph-readiness-commit.js';
 
 /** What asked for the proof: it labels the settlement's log line. */
@@ -25,11 +27,7 @@ const SUBSCRIBE_SETTLEMENT_TIMEOUT_MS = 8_000;
 /** No request waits on a join's metadata or a repeat, so slow chain reads get more room. */
 const BACKGROUND_SETTLEMENT_TIMEOUT_MS = 30_000;
 
-interface PrivateEmptyVmSettlement {
-  readonly proven: boolean;
-  /** Nothing a later attempt can see changes this answer. */
-  readonly final?: boolean;
-}
+type PrivateEmptyVmSettlement = PrivateEmptyVmRepeatOutcome;
 
 /** One log line for each settlement that ran, whatever its end: `stage` is where. */
 function logSettlementEnd(origin: SettlementOrigin, contextGraphId: string, stage: string): void {
@@ -48,7 +46,7 @@ function repeatUnlessSettled(
   contextGraphId: string,
   callerAgentAddress: string,
 ): void {
-  if (settlement.proven || settlement.final === true) return;
+  if (settlement.proven || settlement.retry === 'never') return;
   const subscription = agent.getSubscribedContextGraphs().get(contextGraphId);
   if (subscription?.subscribed !== true || subscription.synced === true) return;
   armPrivateEmptyVmRepeat({
@@ -110,23 +108,17 @@ export async function runPrivateEmptyVmAttemptAtCatchup<T>(input: {
   attempt: () => Promise<{ readonly value: T; readonly completion: InspectedPrivateEmptyVmReadinessV1 }>;
 }): Promise<T> {
   const { agent, store, contextGraphId, callerAgentAddress } = input;
-  const running = settlementsRunning(agent);
-  for (let inFlight = running.get(contextGraphId); inFlight !== undefined; inFlight = running.get(contextGraphId)) {
-    await inFlight.settlement.catch(() => undefined);
-  }
-  const attempt = input.attempt();
-  const settlement = attempt.then(({ completion }): PrivateEmptyVmSettlement => {
-    logSettlementEnd('catchup', contextGraphId, completion.proven ? 'vm-ready' : completion.stage ?? 'proof-false');
-    return { proven: completion.proven, ...(!completion.proven && completion.final === true ? { final: true } : {}) };
-  }, (): PrivateEmptyVmSettlement => ({ proven: false }));
-  running.set(contextGraphId, { callerAgentAddress, settlement });
-  try {
-    const { value } = await attempt;
-    repeatUnlessSettled(await settlement, agent, store, contextGraphId, callerAgentAddress);
-    return value;
-  } finally {
-    running.delete(contextGraphId);
-  }
+  const result = await settlementsFor(agent).run({
+    contextGraphId, callerAgentAddress, attempt: input.attempt,
+    join: async ({ settlement }) => { await settlement.catch(() => undefined); return { joined: false }; },
+    project: ({ completion }): PrivateEmptyVmSettlement => {
+      logSettlementEnd('catchup', contextGraphId, completion.proven ? 'vm-ready' : completion.stage ?? 'proof-false');
+      return completion.proven ? { proven: true } : { proven: false, retry: completion.retry };
+    },
+    failed: () => ({ proven: false, retry: 'later' }),
+  });
+  repeatUnlessSettled(result.completion, agent, store, contextGraphId, callerAgentAddress);
+  return result.value;
 }
 
 /**
@@ -187,23 +179,6 @@ export async function settlePrivateEmptyVmAfterJoinMetadata(
   return true;
 }
 
-interface RunningSettlement {
-  readonly callerAgentAddress: string;
-  readonly settlement: Promise<PrivateEmptyVmSettlement>;
-}
-
-/** The settlement running for each graph of an agent. */
-const settlementsInFlight = new WeakMap<DKGAgent, Map<string, RunningSettlement>>();
-
-function settlementsRunning(agent: DKGAgent): Map<string, RunningSettlement> {
-  let running = settlementsInFlight.get(agent);
-  if (running === undefined) {
-    running = new Map();
-    settlementsInFlight.set(agent, running);
-  }
-  return running;
-}
-
 /**
  * One attempt runs per graph. A caller that finds one running waits for it,
  * within its own deadline. It takes the result of its own caller's attempt, and of
@@ -220,29 +195,21 @@ async function settlePrivateEmptyVm(
   timeoutMs: number,
   stopSignal?: AbortSignal,
 ): Promise<PrivateEmptyVmSettlement> {
-  const running = settlementsRunning(agent);
   const { signal, release } = startRequestAbortLifecycle(timeoutMs, [stopSignal]);
   try {
-    for (let inFlight = running.get(contextGraphId); inFlight !== undefined; inFlight = running.get(contextGraphId)) {
-      const { settlement } = inFlight;
-      const sameCaller = inFlight.callerAgentAddress.toLowerCase() === callerAgentAddress.toLowerCase();
-      const settled = await resolveWithinAbort(
-        () => (sameCaller ? settlement : settlement.catch((): PrivateEmptyVmSettlement => ({ proven: false }))),
-        signal,
-      );
-      if (settled === null) return { proven: false };
-      if (sameCaller || settled.proven) return settled;
-    }
-    const settlement = runSettlement(origin, agent, store, contextGraphId, callerAgentAddress, timeoutMs, signal, stopSignal);
-    running.set(contextGraphId, { callerAgentAddress, settlement });
-    try {
-      return await settlement;
-    } finally {
-      running.delete(contextGraphId);
-    }
-  } finally {
-    release();
-  }
+    return await settlementsFor(agent).run({
+      contextGraphId, callerAgentAddress,
+      attempt: () => runSettlement(origin, agent, store, contextGraphId, callerAgentAddress, timeoutMs, signal, stopSignal),
+      project: outcome => outcome,
+      join: async (inFlight) => {
+        const sameCaller = inFlight.callerAgentAddress.toLowerCase() === callerAgentAddress.toLowerCase();
+        const settled = await resolveWithinAbort(() => sameCaller ? inFlight.settlement
+          : inFlight.settlement.catch((): PrivateEmptyVmSettlement => ({ proven: false, retry: 'later' })), signal);
+        if (settled === null) return { joined: true, value: { proven: false, retry: 'later' } };
+        return sameCaller || settled.proven ? { joined: true, value: settled } : { joined: false };
+      },
+    });
+  } finally { release(); }
 }
 
 async function runSettlement(
@@ -275,8 +242,8 @@ async function runSettlement(
       if (proof.proven) return { proven: true, stage: 'vm-ready' };
       if (proof.stage !== undefined) lastProof.stage = proof.stage;
       // A repeat is one pass: its schedule is the retry.
-      if (!proof.retryable || origin === 'repeat' || signal.aborted) {
-        return { proven: false, stage: proof.stage ?? 'proof-false', ...(proof.final === true ? { final: true } : {}) };
+      if (proof.retry !== 'soon' || origin === 'repeat' || signal.aborted) {
+        return { proven: false, retry: proof.retry, stage: proof.stage ?? 'proof-false' };
       }
       // A curator metadata refresh or temporary authority outage can
       // invalidate an otherwise valid proof while a fresh join settles.
@@ -285,12 +252,12 @@ async function runSettlement(
       await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
       retryDelayMs = Math.min(retryDelayMs * 2, maxRetryDelayMs);
     }
-    return { proven: false, stage: 'meta-timeout' };
+    return { proven: false, retry: 'later', stage: 'meta-timeout' };
   };
   // The agent also sees the same signal and rejects a late proof before its
   // synchronous commit. Bound the wait if a backend ignores cancellation.
   const ended = await resolveWithinAbort(() => settle(), signal)
-    ?? { proven: false, stage: stopSignal?.aborted ? 'node-stopping' : 'meta-timeout' };
+    ?? { proven: false as const, retry: 'later' as const, stage: stopSignal?.aborted ? 'node-stopping' : 'meta-timeout' };
   logSettlementEnd(
     origin, contextGraphId,
     ended.stage === 'meta-timeout' && lastProof.stage !== undefined ? `meta-timeout after=${lastProof.stage}` : ended.stage,

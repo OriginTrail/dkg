@@ -191,7 +191,7 @@ describe('subscription bootstrap finalized-generation refresh', () => {
       const { agent, reconcile, registeredAuthority } = createBootstrapAgent({
         refresh: async () => new Map(),
       });
-      // Signing a join request records the intent for public and private graphs alike.
+      // Sending a join request records the intent for public and private graphs alike.
       Reflect.set(agent, 'localApprovedAgentByCG', new Map([[CG_ID, `0x${'ab'.repeat(20)}`]]));
       const getOwnCgMetaFacts = vi.fn(ownMetaFacts);
       Reflect.set(agent, 'getOwnCgMetaFacts', getOwnCgMetaFacts);

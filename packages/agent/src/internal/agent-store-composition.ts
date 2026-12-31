@@ -2,6 +2,7 @@
 import { asStoreRecoveryGenerationReader, type TripleStore } from '@origintrail-official/dkg-storage';
 import { createStorageAckCopyCleanupWriter } from './storage-ack-copy-cleanup-writer.js';
 import { createPublishedNamedKaVmLifecycleWriter } from '../named-ka-vm-lifecycle.js';
+import { registerSwmOperationMetadataUpdates } from '../sync/swm-operation-published-at.js';
 import { createMutationObservedStore } from './context-graph-cache-invalidating-store.js';
 import { createObservedStoreMutation } from './observed-store-mutation.js';
 import { createStorageAckLedgerTimestampWriter } from './storage-ack-ledger-timestamp-writer.js';
@@ -23,6 +24,7 @@ export function createAgentStoreComposition(
     },
   });
   const store = createMutationObservedStore(raw, executeMutation);
+  registerSwmOperationMetadataUpdates(store, raw, executeMutation);
   const storageAckCopyCleanupWriter = createStorageAckCopyCleanupWriter(raw, executeMutation);
 
   return {

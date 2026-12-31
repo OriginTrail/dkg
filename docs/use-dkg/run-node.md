@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Start, stop and check a DKG node, choose between the Edge and Core roles, and register a Core Node profile with the stake that it needs."
 ---
 
 # Daemon Lifecycle
@@ -332,9 +333,21 @@ applies, when:
   flight); or
 - the chain has moved past its version (a later version landed), so it can no
   longer be promoted as-is; or
-- it is older than 90 days (`DKG_STORAGE_ACK_RETENTION_MAX_MS`) and the audit
-  never saw it registered on chain. A copy seen registered is kept until it is
-  promoted or superseded.
+- it is older than 90 days (`DKG_STORAGE_ACK_RETENTION_MAX_MS`), its record
+  does not name the Context Graph on chain (a copy stored before the ledger),
+  and it was never seen registered on chain. Any other copy is kept, whatever
+  its age, until one of the points above holds. On a node that runs no audit (an
+  Edge that was a Core before, or a Core with `vmReconcilerEnabled` off), the 90
+  days hold for a copy with a named Context Graph as well.
+
+The audit asks the chain about at most 32 copies every 15 minutes, about 3,000 a
+day, and needs two looks at a copy that never landed. A Core with a long backlog
+of such copies releases them over several days.
+
+An expired share, signed for or not, also stays while this node publishes the
+asset, while a queued publish of the share is unfinished, and while a
+transaction of the asset is not settled. Until the ledger is ready after a
+start, every copy with the `storage-ack-` prefix stays.
 
 An ACK signature carries no on-chain deadline and does not name the Knowledge
 Asset id, so the absence check is conservative evidence rather than proof; the

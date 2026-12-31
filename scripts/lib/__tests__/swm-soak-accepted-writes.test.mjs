@@ -347,6 +347,21 @@ test('the soak waits for exactly the tombstones the tally would report as missin
   }
 });
 
+test('a node that refuses more than a tenth of its own writes fails, although every accepted one arrived', async (t) => {
+  const logDir = tempDir(t, 'swm-soak-logs-');
+  const tally = async (accepted) => {
+    const bindings = Array.from({ length: accepted }, (_, index) => ({ s: `urn:swm-soak:SELF:${index + 1}` }));
+    writeFileSync(path.join(logDir, 'swm-inbox.jsonl'), `${JSON.stringify({ label: 'final', cgId: 'cg-a', data: { result: { bindings } } })}\n`);
+    writeFileSync(path.join(logDir, 'writes.jsonl'), '');
+    writeFileSync(path.join(logDir, 'accepted-counts.json'), JSON.stringify({ 'cg-a': accepted }));
+    return collect(spawn('python3', [TALLY, 'report', logDir, 'SELF', '', 'cg-a', '10']));
+  };
+  assert.equal((await tally(9)).status, 0);
+  const refused = await tally(8);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stdout, /self \(SELF\): 8\/8 = 100\.00%[^\n]*\n {4}self \(SELF\): only 8 of 10 writes were accepted/);
+});
+
 // A daemon for the soak script. It shares each write at once, except the seqs
 // in `partials`, which it accepts as retryable partials whose share job walks
 // through `jobStates` (one state per status request) and shares the write

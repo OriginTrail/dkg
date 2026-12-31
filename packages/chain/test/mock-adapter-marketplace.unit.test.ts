@@ -48,6 +48,13 @@ beforeEach(() => {
   chain.setMockACKSigner(SIGNER);
 });
 
+it('returns the mock profile name for a seller and an empty name for identity zero', async () => {
+  expect(await chain.getNodeName(0n)).toBe('');
+  expect(await chain.getNodeName(42n)).toBe('Node 42');
+  const largest = (1n << 72n) - 1n;
+  expect(await chain.getNodeName(largest)).toBe(`Node ${largest}`);
+});
+
 describe('mock marketplace: wallet subscriptions', () => {
   it('funds the current epoch under the allowance, once per buyer and epoch, and tops up', async () => {
     const { epoch, startsAt, endsAt } = await chain.getEpochTimes();

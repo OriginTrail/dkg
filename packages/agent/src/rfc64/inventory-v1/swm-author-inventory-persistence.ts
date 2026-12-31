@@ -367,15 +367,14 @@ export class SwmAuthorInventoryPersistenceV1 {
       }
     } else {
       const remove = this.host.prepare(INVENTORY_V1_STATEMENT_SQL.deleteSwmAuthorRow);
-      const result = this.host.statement(() => remove.run({
-        ...swmAuthorKeyParametersV1(next),
-        kaUal: mutation.kaUal,
-      }));
-      if (Number(result.changes) !== 1) {
-        throw this.host.error(
-          'swm-inventory-input',
-          'SWM author inventory removal target is absent',
-        );
+      for (const kaUal of [mutation.kaUal, ...(mutation.moreKaUals ?? [])]) {
+        const result = this.host.statement(() => remove.run({ ...swmAuthorKeyParametersV1(next), kaUal }));
+        if (Number(result.changes) !== 1) {
+          throw this.host.error(
+            'swm-inventory-input',
+            'SWM author inventory removal target is absent',
+          );
+        }
       }
     }
 

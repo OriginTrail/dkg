@@ -447,6 +447,27 @@ describe('AsyncLiftRunner', () => {
     expect(sleepCalls).toContainEqual([25]);
   });
 
+  it('probes after recovery and never treats a failed probe as absence', async () => {
+    const order: string[] = [];
+    const list = vi.fn(async () => []);
+    const publisher = createPublisher({
+      recover: async () => { order.push('recover'); return 0; },
+      list,
+      hasIncludedJobs: async () => { order.push('probe'); throw new Error('store offline'); },
+    });
+    const runner = new AsyncLiftRunner({ publisher, walletIds: ['wallet-1'] });
+    await expect(runner.start()).rejects.toThrow('store offline');
+    expect(order).toEqual(['recover', 'probe']);
+    expect(list).not.toHaveBeenCalled();
+    publisher.hasIncludedJobs = async () => true;
+    await expect(runner.start()).rejects.toThrow('included-job recovery support');
+    expect(list).not.toHaveBeenCalled();
+    publisher.hasIncludedJobs = async () => false;
+    await runner.start();
+    await runner.stop();
+    expect(list).not.toHaveBeenCalled();
+  });
+
   it('fails startup when included jobs remain without recovery resolver support', async () => {
     const publisher = createPublisher({
       list: async (filter?: { status?: string }) =>

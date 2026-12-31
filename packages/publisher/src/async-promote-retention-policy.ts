@@ -81,19 +81,20 @@ export const PROMOTE_RETENTION_JOB_CLASSES: readonly PromoteRetentionJobClass[] 
 
 export type PromoteRetentionDecision =
   | { readonly delete: true; readonly jobClass: PromoteRetentionJobClass }
-  | { readonly delete: false; readonly reason: PromoteRetentionKeepReason };
+  | KeptPromoteRetentionDecision;
 
-/**
- * Reasons that cannot change by themselves: the scan cursor simply moves past such a row and does not come back to it before the next safety rescan.
- * `vanished` is a scanned subject that has index triples but no payload: either a concurrent clear removed it between scan and verify (then it is gone
- * from the index too) or it is an orphan index row, which is not a job this module may judge, so it is never deleted and never allowed to occupy a batch
- * again. The other reasons (`pending_admission`: an in-process flight settles within seconds; `too_recent`: the payload is younger than its index triple
- * and ages into eligibility; `future_dated`: the clock catches up) are TRANSIENT: the oldest such row marks where the cursor is rewound to once the earliest
- * moment it can change has passed.
- */
-export const PERMANENT_KEEP_REASONS: ReadonlySet<PromoteRetentionKeepReason> = new Set<PromoteRetentionKeepReason>([
-  'unreadable', 'index_mismatch', 'unknown_state', 'newer_format', 'unfinished_bound_obligation', 'failed_retained', 'post_commit_recoverable', 'vanished',
-]);
+export type PromoteRetentionRetry = { readonly kind: 'next-pass' } | { readonly kind: 'at'; readonly time: number };
+export interface KeptPromoteRetentionDecision {
+  readonly delete: false;
+  readonly reason: PromoteRetentionKeepReason;
+  readonly retry: PromoteRetentionRetry;
+}
+
+export function keepPromoteRetention(reason: PromoteRetentionKeepReason, retry: PromoteRetentionRetry = { kind: 'next-pass' }): KeptPromoteRetentionDecision {
+  return { delete: false, reason, retry };
+}
+
+const PENDING_RETRY_MS = 5_000;
 
 export function emptyKeptCounts(): Record<PromoteRetentionKeepReason, number> {
   return Object.fromEntries(PROMOTE_RETENTION_KEEP_REASONS.map(reason => [reason, 0])) as Record<PromoteRetentionKeepReason, number>;
@@ -159,13 +160,13 @@ export function decidePromoteRetention(
   policy: PromoteRetentionPolicy,
   hasPendingAdmission: (jobId: string) => boolean,
 ): PromoteRetentionDecision {
-  if (!(PROMOTE_JOB_STATES as readonly string[]).includes(job.state)) return { delete: false, reason: 'unknown_state' };
+  if (!(PROMOTE_JOB_STATES as readonly string[]).includes(job.state)) return keepPromoteRetention('unknown_state');
   // A PRESENT `formatVersion` must be an integer from 0 up to this build's; no coercion. `(formatVersion ?? 0) > 4` read the string "5" as newer, but took "4", "legacy" and null
   // (and -1, 1.5, -0, 1e-300) for a legacy number. Above this build's it is a newer queue's row; anything else is no format a writer produced.
   const format = promoteFormatReadDisposition(job.formatVersion);
-  if (format !== 'supported') return { delete: false, reason: format };
-  if (job.state !== 'succeeded' && job.state !== 'failed') return { delete: false, reason: 'not_terminal' };
-  if (hasUnfinishedBoundObligation(job)) return { delete: false, reason: 'unfinished_bound_obligation' };
+  if (format !== 'supported') return keepPromoteRetention(format);
+  if (job.state !== 'succeeded' && job.state !== 'failed') return keepPromoteRetention('not_terminal', { kind: 'at', time: now + PENDING_RETRY_MS });
+  if (hasUnfinishedBoundObligation(job)) return keepPromoteRetention('unfinished_bound_obligation');
   let jobClass: PromoteRetentionJobClass;
   let maxAgeMs: number;
   if (job.state === 'succeeded') {
@@ -173,25 +174,25 @@ export function decidePromoteRetention(
     maxAgeMs = policy.succeededMaxAgeMs;
   } else {
     const benign = policy.benignFailedMaxAgeMs === undefined ? undefined : benignFailedClass(job);
-    if (benign === undefined) return { delete: false, reason: 'failed_retained' };
-    if (!hasReadableCommitMarker(job)) return { delete: false, reason: 'unreadable' };      // the class rests on the marker: `!== true` reads "true" or null as "never started"
+    if (benign === undefined) return keepPromoteRetention('failed_retained');
+    if (!hasReadableCommitMarker(job)) return keepPromoteRetention('unreadable');      // the class rests on the marker: `!== true` reads "true" or null as "never started"
     // The classes above are an allow-list; these two are independent reasons to keep that hold if either predicate ever drifts. A payload
     // whose free-text fields have an unexpected type makes the predicates throw: that row is kept as unreadable, never a stuck batch.
     try {
       const failed = { ...job, state: 'failed' } as PromoteJob;
       if (isPromotePostCommitAttemptError(job.attempt.lastError) || isAutomaticallyRecoverablePostCommitFailure(failed)) {
-        return { delete: false, reason: 'post_commit_recoverable' };
+        return keepPromoteRetention('post_commit_recoverable');
       }
-      if (requiresManualInspection(failed)) return { delete: false, reason: 'failed_retained' };
+      if (requiresManualInspection(failed)) return keepPromoteRetention('failed_retained');
     } catch {
-      return { delete: false, reason: 'unreadable' };
+      return keepPromoteRetention('unreadable');
     }
     jobClass = benign;
     maxAgeMs = policy.benignFailedMaxAgeMs!;
   }
-  if (!Number.isFinite(job.updatedAt)) return { delete: false, reason: 'too_recent' };
-  if (job.updatedAt > now) return { delete: false, reason: 'future_dated' };
-  if (!(now - job.updatedAt >= maxAgeMs)) return { delete: false, reason: 'too_recent' };
-  if (hasPendingAdmission(job.jobId)) return { delete: false, reason: 'pending_admission' };
+  if (!Number.isFinite(job.updatedAt)) return keepPromoteRetention('too_recent', { kind: 'at', time: now + PENDING_RETRY_MS });
+  if (job.updatedAt > now) return keepPromoteRetention('future_dated', { kind: 'at', time: job.updatedAt + maxAgeMs });
+  if (!(now - job.updatedAt >= maxAgeMs)) return keepPromoteRetention('too_recent', { kind: 'at', time: job.updatedAt + maxAgeMs });
+  if (hasPendingAdmission(job.jobId)) return keepPromoteRetention('pending_admission', { kind: 'at', time: now + PENDING_RETRY_MS });
   return { delete: true, jobClass };
 }

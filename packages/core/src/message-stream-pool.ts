@@ -269,6 +269,7 @@ interface PendingRequest {
   signal?: AbortSignal;
   enqueuedAt: number;
   abortListener?: () => void;
+  onSubmitted?: () => void;
   /**
    * Per-call response timeout in ms, or `undefined` to use the
    * pool-wide default. Threaded from `send()`'s `opts.timeoutMs` so
@@ -393,13 +394,15 @@ export class MessageStreamPool {
    *
    * Serialised per peer — multiple concurrent calls for the same
    * peer are dispatched in arrival order, one in-flight at a time.
+   * `onSubmitted` is told once the request's frame is written to the
+   * stream, past the dial and that queue; its errors are ignored.
    * Throws {@link PooledStreamResetError} when stream teardown
    * affected this request (recoverable; substrate outbox will retry).
    */
   send(
     peerIdStr: string,
     payload: Uint8Array,
-    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+    opts: { signal?: AbortSignal; timeoutMs?: number; onSubmitted?: () => void } = {},
   ): Promise<Uint8Array> {
     if (this.closed) {
       return Promise.reject(new PooledStreamResetError('pool closed'));
@@ -413,11 +416,9 @@ export class MessageStreamPool {
         reject,
         signal: opts.signal,
         enqueuedAt: this.clock(),
-        // If the caller supplied a per-call timeout, honor it
-        // regardless of the pool-wide default. Otherwise fall back
-        // to the pool's `requestTimeoutMs` at schedule time. Codex
-        // PR #560 round-2 caught: previously `router.send(...,
-        // { timeoutMs: 60_000 })` was silently capped at 20s.
+        onSubmitted: opts.onSubmitted,
+        // A per-call timeout wins over the pool-wide default, which applies
+        // at schedule time; it was once capped at 20 s (#560).
         perRequestTimeoutMs:
           typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0
             ? opts.timeoutMs
@@ -965,9 +966,9 @@ export class MessageStreamPool {
       state.lastActivityAt = this.clock();
       this.armIdleTimer(state);
       this.scheduleRequestTimeout(state, next);
+      try { next.onSubmitted?.(); } catch { /* a caller's hook never fails the write */ }
     } catch (err) {
-      // Failed to write — tear down stream, reject this request +
-      // every queued one.
+      // Failed to write — tear down stream, reject this request + every queued one.
       state.inFlight = null;
       next.reject(this.toResetError(err, 'write failed'));
       await this.handleReaderEnd(state, this.toResetError(err, 'write failed'));
@@ -975,10 +976,8 @@ export class MessageStreamPool {
   }
 
   private scheduleRequestTimeout(state: PerPeerState, req: PendingRequest): void {
-    // Per-call timeout takes precedence over the pool-wide default;
-    // both 0 and negative disable the timer. Codex PR #560 round-2:
-    // previously the per-call value was silently capped at the
-    // pool's `requestTimeoutMs` (default 20s).
+    // Per-call timeout takes precedence over the pool-wide default (#560);
+    // both 0 and negative disable the timer.
     const effective = req.perRequestTimeoutMs ?? this.requestTimeoutMs;
     if (effective <= 0) return;
     const t = setTimeout(() => {

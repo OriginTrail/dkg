@@ -1,3 +1,5 @@
+import { Rfc64CatalogRuntimeV1 } from '../src/rfc64/catalog-runtime-v1.js';
+import { backlogV1, parkedBacklogNodeV1 } from './support/parked-private-backlog-fixture.js';
 import { Rfc64CatalogAutoPublishMethods } from '../src/dkg-agent-rfc64-catalog-auto-publish.js';
 import { throwInventoryRecoveryFailure } from '../src/internal/promote/inventory-recovery-failure.js';
 import { requireInventoryRemovalLane, SwmCatalogAuthorityNotReady } from '../src/internal/swm-inventory-write.js';
@@ -91,6 +93,45 @@ describe('confirmed VM catalog completion certificate', () => {
     expect(failure).toBeInstanceOf(SwmInventoryWriteFailure);
     expect(failure).toMatchObject({ phase: 'inventory-maintenance', cause: disk });
     expect(deps.requestPlacement).not.toHaveBeenCalled();
+  });
+
+  it('lets a queued public confirmation hand off projection during the observer drain', async () => {
+    const { deps, params } = await fixture();
+    const inventory = rfc64SwmInventoryShadowRuntimeV1(deps.owner);
+    const { owner, calls } = parkedBacklogNodeV1([]);
+    const noop = async () => {};
+    const runtime = new Rfc64CatalogRuntimeV1({
+      workloads: [owner],
+      inventoryObservers: { open: () => inventory.reopen(), close: () => inventory.closeAndDrain() },
+      mutationPersistence: { open() {}, close: noop },
+      publicCatalog: { start() {}, close: noop, whenIdle: noop, closeReceiverAdmission: noop },
+    });
+    let entered!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    deps.removeInventory = async () => {
+      entered(); await gate;
+      return { status: 'applied', attempts: 1, headObjectDigest: null };
+    };
+    const request = vi.spyOn(owner, 'request');
+    deps.requestProjection = input => owner.request({ ...input, ctx: params.ctx });
+    runtime.start(params.ctx);
+    const confirmation = transferConfirmedVmCatalogV1(deps, params);
+    await started;
+    const closing = runtime.close();
+    try {
+      expect(owner.requestFinalizedPrivate({ ctx: params.ctx, repair: backlogV1(1)[0]! }).accepted).toBe(false);
+      expect(request).not.toHaveBeenCalled();
+      release();
+      await expect(confirmation).resolves.toBe('owned');
+      expect(request).toHaveReturnedWith(true);
+    } finally {
+      release(); await closing;
+    }
+    expect(calls.reconcile).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      contextGraphId: params.contextGraphId, authorAddress: AUTHOR,
+    }));
   });
 
   it.each(['applied', 'throws'] as const)('fences author retirement behind queued public confirmation (%s)', async (outcome) => {

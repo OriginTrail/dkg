@@ -18,8 +18,8 @@
  * section subjects. Promote's WM-cleanup deletes those blank-node-bearing
  * triples; on the rc.15 fresh-install default backend (oxigraph-server, which
  * devnet nodes 1-2 now run) a `DELETE DATA` with blank nodes is rejected, so a
- * pre-fix promote left WM populated and surfaced the "No triples were promoted"
- * no-op in the UI. The blank-node-safe adapter `delete()` is what makes this
+ * pre-fix promote left WM populated and surfaced a "nothing was shared" no-op
+ * in the UI. The blank-node-safe adapter `delete()` is what makes this
  * spec go green.
  *
  * Run: `pnpm test:e2e` — the Playwright webServer boots (or reuses) the devnet.
@@ -34,6 +34,7 @@ import {
   requireDevnetNode,
   devnetApiFetch,
 } from '../../helpers/devnet.js';
+import { createVisibleDevnetContextGraph } from '../../helpers/devnet-context-graph.js';
 import { listContextGraphs } from '../../helpers/devnet-publish.js';
 import {
   findWmAssertion,
@@ -51,6 +52,8 @@ const FIXTURE = join(__dir, '..', '..', 'fixtures', 'single-entity-fixture.md');
 // (`[^a-zA-Z0-9._-]` → `_`), so the dot in `.md` is preserved and the WM
 // assertion graph URI contains this substring.
 const FIXTURE_NAME_PART = 'single-entity-fixture';
+/** The title the extractor takes from the fixture; the entity's card shows it. */
+const FIXTURE_TITLE = 'Migrate To NPM';
 
 test.describe.configure({ mode: 'serial' });
 
@@ -85,9 +88,8 @@ test.beforeAll(async () => {
   // partitioned mesh / dropped CG — keep failing loudly (CI) / skipping (local).
   // `/api/status` answering does NOT prove the seed finished, so on a cold boot
   // `listContextGraphs()` can briefly return []; poll a bounded window before
-  // deciding. NOTE: this spec no longer promotes on the shared seeded CG
-  // (`cgs[0]`); it provisions its OWN dedicated CG below (#1464). The gate stays
-  // purely as a "the devnet booted correctly" health check.
+  // deciding. This spec works in its OWN dedicated CG, provisioned below (#1464);
+  // the gate is purely a "the devnet booted correctly" health check.
   let cgs = await listContextGraphs(1);
   if (cgs.length === 0) {
     const deadline = Date.now() + 30_000;
@@ -98,65 +100,11 @@ test.beforeAll(async () => {
   }
   requireDevnetPrecondition(test, cgs.length === 0, 'No context graphs on devnet');
 
-  // #1464 — provision a DEDICATED, unique-per-run context graph so the UI's
-  // promote-all (`widget-promote-all-btn`) sees ONLY this spec's own clean,
-  // default-graph assertion. On the SHARED seeded CG the bulk promote iterates
-  // EVERY WM assertion in the CG and aborts the whole batch if any one throws
-  // (layer-widgets.tsx); sibling specs leave foreign `_named_graph` WM
-  // assertions there, which the promote guard KA_NAMED_GRAPH_SHARE_UNSUPPORTED
-  // (dkg-publisher.ts) correctly rejects → the fixture's own root failed to
-  // migrate INTERMITTENTLY (depends on test ordering). A private, single-
-  // assertion CG removes that cross-test coupling entirely.
-  //
-  // LOCAL create only (no `register`): WM import + WM→SWM promote are local
-  // operations that need no on-chain registration (only the deferred VM-publish
-  // `fixme` below would). The CG is curated by THIS node's agent — the same
-  // identity that curates the seeded CGs (both go through the shared devnet auth
-  // token) — so it renders under the browser's "My Context Graphs" (curator
-  // match / `callerInvolved`), exactly like `devnet-test`. A plain-slug id
-  // (matching the seeded `devnet-test` shape) keeps the
-  // `did:dkg:context-graph:<id>/...` graph URIs the layer-count helpers build
-  // well-formed.
-  //
-  // `accessPolicy: 0` (OPEN) matches the seeded devnet CGs on purpose: the
-  // daemon's context-graph listing DROPS private/unknown-privacy rows when the
-  // caller has no resolvable wallet (dkg-agent-cg-resolve.ts) — only `public`
-  // rows survive that branch. Creating open makes this CG a faithful clone of
-  // `devnet-test`, so it can't be silently filtered out of either the list the
-  // poll below reads or the one the browser reads, regardless of how the devnet
-  // auth token resolves. (Open vs curated has no effect on the local WM→SWM
-  // promote this spec exercises.)
+  // A dedicated CG keeps other specs' WM assertions out of promote-all (#1464).
   const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const dedicatedCgId = `wm-swm-ui-cycle-1464-${stamp}`;
   const dedicatedCgName = `WM-SWM UI Cycle 1464 ${stamp}`;
-  const createRes = await devnetApiFetch('/api/context-graph/create', {
-    method: 'POST',
-    nodeNum: 1,
-    body: JSON.stringify({ id: dedicatedCgId, name: dedicatedCgName, accessPolicy: 0 }),
-  });
-  if (!createRes.ok) {
-    const body = await createRes.text().catch(() => '');
-    throw new Error(`dedicated CG create failed: ${createRes.status} ${body}`);
-  }
-
-  // The daemon lists a CG only once it is persisted AND passes the caller-scoped
-  // visibility filter (curator === this node's agent ⇒ `callerInvolved`). Poll
-  // the SAME listing the browser reads so the first `shell.goto()` can't race
-  // the create; if it never lists, fail HERE with a clear message instead of
-  // surfacing later as a confusing `openProjectTab` timeout.
-  //
-  // CLEANUP: intentionally none. There is no CG-definition delete/drop route
-  // (only `/api/context-graph/subscriptions` DELETE tears down subscriptions),
-  // so an afterAll would have nothing to call. It's safe to leave the CG: it's
-  // unique per run so it can't contaminate the shared seeded CG, and CI tears
-  // the whole devnet down after the run.
-  await expect(async () => {
-    const list = await listContextGraphs(1);
-    expect(
-      list.some((c) => c.id === dedicatedCgId),
-      `dedicated CG ${dedicatedCgId} not yet visible in the node's context-graph list`,
-    ).toBe(true);
-  }).toPass({ timeout: 30_000, intervals: [500, 1000, 2000] });
+  await createVisibleDevnetContextGraph(dedicatedCgId, dedicatedCgName);
 
   run.cgId = dedicatedCgId;
   run.cgName = dedicatedCgName;
@@ -249,7 +197,7 @@ test.describe('WM → SWM → VM via the UI', () => {
   });
 
   test('promotes WM → SWM via the UI and the triples actually migrate', async ({ shell, page }) => {
-    test.skip(!run.dataGraph || !run.rootUri, 'Import step did not produce an assertion');
+    expect(run.dataGraph && run.rootUri, 'the import step has to set the assertion and its root entity').toBeTruthy();
     await shell.goto();
     await openProjectTab(page, run.cgName!);
 
@@ -260,19 +208,16 @@ test.describe('WM → SWM → VM via the UI', () => {
     await expect(promote).toBeVisible({ timeout: 15_000 });
     await promote.click();
 
-    // #1464 — POSITIVE success contract. The old guard only rejected the literal
-    // "No triples were promoted" no-op, which an "✕ Promote failed…" error banner PASSED —
-    // so a THROWN promote read as success and the redness surfaced later as a bare count-0,
-    // misdiagnosed as a silent migration gap. Now: wait for a terminal outcome, assert NO error
-    // banner is present (surfacing its now-server-tagged text so the throwing step is NAMED in CI),
-    // then assert the success banner rendered and isn't the no-op.
+    // #1464 — POSITIVE success contract: wait for an outcome, assert NO error banner is present
+    // (surfacing its server-tagged text so the throwing step is NAMED in CI), then assert that
+    // the banner says one asset was shared. The "nothing was newly shared" no-op is a success
+    // banner too, so the count in the sentence is what tells the two apart.
     await expect(async () => {
       const err = await errorText(page);
       expect(err, `promote FAILED — error banner: "${err}"`).toBe('');
       const ok = await successText(page);
-      expect(ok.length, 'a promote success banner must render').toBeGreaterThan(0);
-      expect(ok, 'promote must not report the no-op (the bug symptom)').not.toMatch(
-        /No triples were promoted/i,
+      expect(ok, 'the promote must report that it shared the one asset').toMatch(
+        /Shared 1 complete Knowledge Asset to Shared Memory/,
       );
     }).toPass({ timeout: 20_000, intervals: [500, 1000, 2000] });
 
@@ -301,39 +246,47 @@ test.describe('WM → SWM → VM via the UI', () => {
     expect(await readMemoryLayerMarker(run.cgId!, run.markerUri!)).toBe('SWM');
   });
 
-  // DEFERRED (OriginTrail/dkg#966): the SWM → VM publish step is a browser-
-  // coverage gap, NOT the promote bug this spec proves. The project-view bulk
-  // "Publish to Verifiable Memory" control (`widget-publish-vm-btn`) publishes
-  // every selected SWM assertion as its own on-chain Knowledge Asset via the
-  // canonical per-KA /vm/publish. Now that this spec runs on its OWN dedicated,
-  // single-assertion CG (see beforeAll), that bulk publish WOULD map 1:1 to our
-  // one root — but the dedicated CG is created LOCAL-ONLY (unregistered), and a
-  // VM publish requires the CG to be registered on-chain AND ACK quorum from
-  // connected core peers. Registering + funding + a real mint from the browser
-  // is a heavier, slower flow than this promote-focused spec should own, and its
-  // end-to-end on-chain mint is already verified by the API-driven sibling spec
-  // (`wm-swm-vm-lifecycle.devnet.spec`). Kept as `fixme`: un-deferring it means
-  // registering this CG on-chain (e.g. create with `register: true` + a
-  // `waitForConnectedPeers` gate) first. The import → promote steps above are
-  // the asserting cycle for the blank-node fix.
-  test.fixme('publishes SWM → VM via the UI and the entity lands in Verifiable Memory', async ({ shell, page }) => {
-    test.skip(!run.rootUri, 'Promote step did not run');
+  // The graph was created locally and is not on chain yet: the daemon registers it as part of
+  // the first publish, so this is also the path a user takes with a brand-new graph.
+  test('publishes SWM → VM via the UI and the entity lands in Verifiable Memory', async ({ shell, page }) => {
+    // One registration and one publish on the chain, each waiting for its confirmations.
+    test.setTimeout(240_000);
+    expect(run.rootUri, 'the import step has to set the root entity').toBeTruthy();
+    expect(
+      await countRootInVmScope(run.cgId!, run.rootUri!),
+      'the entity must not be in Verifiable Memory before the publish',
+    ).toBe(0);
     await shell.goto();
     await openProjectTab(page, run.cgName!);
 
     // Switch to the Shared Working Memory layer where Publish lives.
     await page.locator('button.v10-layer-switch-btn[data-layer="swm"]').first().click();
+    const card = page.locator('.v10-entity-card').filter({ hasText: FIXTURE_TITLE }).first();
+    await expect(card, 'the shared entity is listed before the publish').toBeVisible({ timeout: 15_000 });
 
     const publish = publishControl(page);
     await expect(publish).toBeVisible({ timeout: 15_000 });
     await publish.click();
 
-    // Outcome contract: the published entity becomes visible in the VM scope
-    // (context-graph root graphs, excluding assertion/_shared_memory/meta).
-    // This is the authoritative "did it publish" assertion; on-chain mint is
-    // verified by the API-driven sibling spec.
-    await expect(async () => {
-      expect(await countRootInVmScope(run.cgId!, run.rootUri!)).toBeGreaterThan(0);
-    }).toPass({ timeout: 60_000, intervals: [1000, 2000, 5000] });
+    // The outcome line only appears once the daemon has answered. An error uses a testid of its
+    // own; a partial publish or an unknown on-chain outcome is a warning, not a success.
+    const outcome = page.locator('[data-testid="layer-action-result"], [data-testid="layer-action-error"]').first();
+    await expect(outcome, 'the publish must report an outcome').toBeVisible({ timeout: 120_000 });
+    expect(await errorText(page), 'the publish must not end in the error line').toBe('');
+    await expect(outcome).toHaveAttribute('data-tone', 'success');
+    await expect(outcome).toContainText(/Published 1 knowledge asset to Verifiable Memory/);
+
+    // The node holds the entity in Verifiable Memory …
+    await expect.poll(() => countRootInVmScope(run.cgId!, run.rootUri!), {
+      message: 'triples of the published entity in Verifiable Memory',
+      timeout: 30_000,
+      intervals: [1000, 2000, 5000],
+    }).toBeGreaterThan(0);
+
+    // … and the page shows it there.
+    await page.locator('button.v10-layer-switch-btn[data-layer="vm"]').first().click();
+    await expect(page.locator('button.v10-layer-switch-btn[data-layer="vm"].active').first()).toBeVisible();
+    await expect(page.locator('.v10-vm-hero').first()).toBeVisible({ timeout: 30_000 });
+    await expect(card, 'the published entity is listed in Verifiable Memory').toBeVisible({ timeout: 30_000 });
   });
 });

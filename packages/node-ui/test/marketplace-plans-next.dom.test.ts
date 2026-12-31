@@ -4,7 +4,7 @@
 // when chosen, saved from a named epoch on and never with PUT /plan; where the
 // plan is paid from; the access this node gives and asked for; an account a
 // browser wallet adds it to; and a statement per epoch.
-import React from 'react';
+import React, { act } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PlansView } from '../src/ui/marketplace/views/PlansView.js';
 import { useSubpages } from '../src/ui/marketplace/subpages.js';
@@ -40,10 +40,29 @@ describe('marketplace Plans › This epoch', () => {
     expect(rows.map(([state]) => state)).toEqual(['paid', 'scheduled', 'none']);
     expect(rows[0]![1]).toContain('Epoch 665 starts, already funded');
     expect(rows[1]![1]).toContain('epochs 666–670');
-    expect(rows[1]![1]).toContain('5 TRAC each, 25 TRAC in all, from the buyer wallet, which holds 42.5 TRAC');
+    expect(rows[1]![1]).toContain('5 TRAC each, 25 TRAC in all, plus up to 25 TRAC in top-ups, from the buyer wallet, which holds 42.5 TRAC');
     expect(rows[2]![1]).toContain('after 670');
     expect(text(c, 'mkt-subscription')).toContain('paid into the network\'s pool from the buyer wallet. Unused value is not refunded');
     expect(c.textContent).not.toContain(MISSING_COPY);
+  });
+
+  it('lists two refused payments of one epoch, each in a row of its own', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      editedNode('active', (method, url, body) => {
+        if (method !== 'GET' || url !== '/api/marketplace/plan/schedule') return;
+        const step = { fromEpoch: 665, toEpoch: 665, at: 0, state: 'refused' };
+        body.steps = [{ ...step, refusal: 'TopUpOutcomeUnknown' }, { ...step, refusal: 'InsufficientAllowance' }];
+      });
+      const c = await render(plans());
+      await waitForText(c, 'What this node will pay next');
+      await waitUntil(() => byTestId(c, 'mkt-pay-steps') !== null, 'the schedule');
+      const rows = [...byTestId(c, 'mkt-pay-steps')!.querySelectorAll('.mkt-payrow')].map((r) => r.getAttribute('data-state'));
+      expect(rows).toEqual(['refused', 'refused']);
+      expect(errors.mock.calls.filter((call) => /same key/.test(String(call[0])))).toEqual([]);
+    } finally {
+      errors.mockRestore();
+    }
   });
 
   it('says why the next renewal would be refused in the words of its reason, and by its code from a node that sends no arguments', async () => {
@@ -102,7 +121,40 @@ describe('marketplace Plans › This epoch', () => {
     expect(node.writes[0]!.body).toMatchObject({
       fromEpoch: 665,
       addNow: { epoch: 664, services: [{ serviceId: FIXTURE_IDS.mistral24b, serviceClass: 'inference', value: '1000000000000000000' }] },
+      // The key the node sends the addition at most once for.
+      idempotencyKey: expect.stringMatching(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/),
     });
+  });
+
+  it('names the source that funded the running epoch for what is added to it now, not the plan\'s', async () => {
+    const node = useNode('active');
+    const c = await render(plans());
+    await waitForText(c, 'Not on your plan yet');
+    await click(byTestId(c, `mkt-addplan-${FIXTURE_IDS.mistral24b}`));
+    // Later epochs from account 7; epoch 664 was funded from the buyer wallet, which pays a top-up of it.
+    await click(byTestId(c, 'mkt-source-7'));
+    await click(byTestId(c, 'mkt-compose-continue'));
+    expect(text(c, 'mkt-gate-start-now')).toContain('Pays 1 TRAC from the buyer wallet for the 15 h left.');
+    await click(byTestId(c, 'mkt-gate-start-now')!.querySelector('input'));
+    await click(byTestId(c, 'mkt-gate-confirm'));
+    await waitUntil(() => node.writes.length === 1, 'the plan to be saved');
+    expect(node.writes[0]!.body).toMatchObject({ plan: { source: { kind: 'account', accountId: '7' } }, addNow: { epoch: 664 } });
+  });
+
+  it('costs what is added now at the discount of the account that funded the running epoch', async () => {
+    editedNode('active', (method, _url, body) => {
+      if (method !== 'GET' || !Array.isArray(body.subscriptions)) return;
+      for (const s of body.subscriptions as Json[]) if (s.epoch === 664) s.source = { kind: 'account', accountId: '7', discountBps: 1_000 };
+    });
+    const c = await render(plans());
+    await waitForText(c, 'Not on your plan yet');
+    await click(byTestId(c, `mkt-addplan-${FIXTURE_IDS.mistral24b}`));
+    await click(byTestId(c, 'mkt-source-wallet'));
+    await click(byTestId(c, 'mkt-compose-continue'));
+    // 1 TRAC less account 7's 10%, though the plan pays its later epochs from the buyer wallet.
+    expect(text(c, 'mkt-gate-start-now')).toContain('Pays 0.9 TRAC from account 7 for the 15 h left.');
+    await click(byTestId(c, 'mkt-gate-start-now')!.querySelector('input'));
+    expect(text(c, 'mkt-gate-confirm')).toBe('Save the plan and pay 0.9 TRAC now');
   });
 
   it('adds to the running epoch once when a save whose answer was lost is confirmed again', async () => {
@@ -217,6 +269,23 @@ describe('marketplace Plans › This epoch', () => {
     expect(node.writes[1]!.body).toMatchObject({ fromEpoch: 665, plan: { renew: false } });
     await waitUntil(() => !(byTestId(c, 'mkt-pay-steps')?.textContent ?? '').includes('The node funds each epoch when it starts'), 'the schedule to stop renewing');
   });
+
+  it('keeps the plan\'s limit on automatic top-ups when it extends the plan or stops renewing', async () => {
+    // Top-ups turned off: a save that dropped the limit would turn them back on at the node's default.
+    const writes = editedNode('active', (method, url, body) => { if (method === 'GET' && url === '/api/marketplace/plan') body.topUpLimit = 0; });
+    const c = await render(plans());
+    await waitForText(c, 'What this node will pay next');
+    await type(byTestId(c, 'mkt-extend-until'), '672');
+    await click(byTestId(c, 'mkt-extend'));
+    await waitForText(c, 'Saved: the plan renews until epoch 672, from epoch 665.');
+    await click(byTestId(c, 'mkt-stop-renewing'));
+    await click(byTestId(c, 'mkt-stop-renewing-yes'));
+    await waitForText(c, 'Saved: the plan does not renew after epoch 665.');
+    expect(writes.map((w) => (w.body as { plan: { renew: boolean; topUpLimit?: number } }).plan)).toEqual([
+      expect.objectContaining({ renew: true, renewUntilEpoch: 672, topUpLimit: 0 }),
+      expect.objectContaining({ renew: false, topUpLimit: 0 }),
+    ]);
+  });
 });
 
 describe('marketplace Plans › Funding', () => {
@@ -235,6 +304,17 @@ describe('marketplace Plans › Funding', () => {
     await click(byTestId(c, 'mkt-source-apply'));
     await waitForText(c, 'Saved: the plan is paid from the source picked from epoch 665.');
     expect(node.writes).toEqual([{ method: 'POST', path: '/api/marketplace/plan/changes', body: expect.objectContaining({ fromEpoch: 665, plan: expect.objectContaining({ source: { kind: 'account', accountId: '7' } }) }) }]);
+  });
+
+  it('keeps the plan\'s limit on automatic top-ups when it changes where the plan is paid from', async () => {
+    const writes = editedNode('active', (method, url, body) => { if (method === 'GET' && url === '/api/marketplace/plan') body.topUpLimit = 0; });
+    useSubpages.setState({ plans: 'funding' });
+    const c = await render(plans());
+    await waitForText(c, 'Where the plan is paid from');
+    await click(byTestId(c, 'mkt-pick-account-7'));
+    await click(byTestId(c, 'mkt-source-apply'));
+    await waitForText(c, 'Saved: the plan is paid from the source picked from epoch 665.');
+    expect(writes.map((w) => w.body)).toEqual([expect.objectContaining({ plan: expect.objectContaining({ source: { kind: 'account', accountId: '7' }, topUpLimit: 0 }) })]);
   });
 
   it('lists the access this node gives, removes a buyer after saying what that stops, and adds one', async () => {
@@ -264,6 +344,75 @@ describe('marketplace Plans › Funding', () => {
       method: 'POST', path: '/api/marketplace/accounts/7/buyers',
       body: { buyer: NEW_BUYER, maxCostPerEpoch: '3000000000000000000', expiresAt: signed.terms.expiresAt, buyerSignature: signed.buyerSignature },
     });
+  });
+
+  it('never says that no other node may pay before the node has read its accounts, and reads them again', async () => {
+    // The first read failed, so its answer lists no account.
+    let reads = 0;
+    editedNode('active', (method, url, body) => {
+      if (method !== 'GET' || url !== '/api/marketplace/accounts') return;
+      reads += 1;
+      if (reads === 1) Object.assign(body, { accounts: [], accountsPending: true, accountsError: 'upstream timeout' });
+    });
+    useSubpages.setState({ plans: 'funding' });
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      const c = await render(plans());
+      const given = () => byTestId(c, 'mkt-grants-given')!;
+      await waitUntil(() => !!given()?.querySelector('[data-copy="treasury.accounts.failed"]'), 'the failed look-up');
+      expect(given().textContent).toContain('upstream timeout');
+      expect(given().querySelector('[data-copy="grants.given.none"]')).toBeNull();
+
+      await act(async () => { vi.advanceTimersByTime(10_000); });
+      await waitUntil(() => byTestId(c, `mkt-grant-${EDGE_LAB}`) !== null, 'the access this node gives');
+      expect(given().querySelector('[data-copy="treasury.accounts.failed"]')).toBeNull();
+
+      // With the list in, the panel stops reading on its own.
+      await act(async () => { vi.advanceTimersByTime(60_000); });
+      await flush();
+      expect(reads).toBe(2);
+      expect(c.textContent).not.toContain(MISSING_COPY);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the access this node gives, and the way to remove it, while a later read of the list fails', async () => {
+    editedNode('active', (method, url, body) => {
+      if (method === 'GET' && url === '/api/marketplace/accounts') Object.assign(body, { accountsPending: true, accountsError: 'upstream timeout' });
+    });
+    useSubpages.setState({ plans: 'funding' });
+    const c = await render(plans());
+    await waitUntil(() => byTestId(c, `mkt-grant-${EDGE_LAB}`) !== null, 'the access this node gives');
+    expect(byTestId(c, `mkt-grant-remove-${EDGE_LAB}`)).not.toBeNull();
+    expect(byTestId(c, 'mkt-grants-given')!.querySelector('[data-copy="treasury.accounts.failed"]')?.textContent).toContain('upstream timeout');
+  });
+
+  it('says that no other node may pay once the node has read an empty list, not while it still reads', async () => {
+    let reads = 0;
+    editedNode('active', (method, url, body) => {
+      if (method !== 'GET' || url !== '/api/marketplace/accounts') return;
+      reads += 1;
+      Object.assign(body, { accounts: [], accountsPending: reads === 1 });
+    });
+    useSubpages.setState({ plans: 'funding' });
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      const c = await render(plans());
+      const shows = (key: string) => !!byTestId(c, 'mkt-grants-given')?.querySelector(`[data-copy="${key}"]`);
+      await waitUntil(() => shows('treasury.accounts.pending'), 'the look-up that still runs');
+      expect(shows('grants.given.none')).toBe(false);
+
+      await act(async () => { vi.advanceTimersByTime(10_000); });
+      await waitUntil(() => shows('grants.given.none'), 'the empty list');
+      expect(shows('treasury.accounts.pending')).toBe(false);
+
+      await act(async () => { vi.advanceTimersByTime(60_000); });
+      await flush();
+      expect(reads).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('adds no buyer from a request that is not a signed one, is for an account this node does not own, or has expired', async () => {
@@ -425,15 +574,15 @@ describe('marketplace Plans › History', () => {
     expect(byTestId(c, 'mkt-history')?.querySelector('[data-testid="mkt-error-card"]')).toBeNull();
   });
 
-  it('gives a statement per epoch: paid, landed and counted, unused, by service, with an export', async () => {
+  it('gives a statement per epoch: paid, used, unused, by service, with an export', async () => {
     useNode('active');
     useSubpages.setState({ plans: 'history' });
     const c = await render(plans());
     await waitForText(c, 'Statements');
     await waitForText(c, 'Epoch 663');
     expect(byTestId(c, 'mkt-statement-664')?.getAttribute('data-final')).toBe('false');
-    expect(text(c, 'mkt-statement-664')).toContain('1.37 TRAC landed and counted so far · 0.155 TRAC held · 8 calls');
-    expect(text(c, 'mkt-statement-663')).toContain('4.62 TRAC landed and counted · 0.38 TRAC stayed in the pool unused · 214 calls');
+    expect(text(c, 'mkt-statement-664')).toContain('8 calls so far: 1.37 TRAC used, 0.155 TRAC held');
+    expect(text(c, 'mkt-statement-663')).toContain('214 calls: 4.62 TRAC used, 0.38 TRAC unused');
     expect(text(c, 'mkt-statement-662')).toContain('Paid 4.5 TRAC from account 7 for 5 TRAC of service');
     await click(byTestId(c, 'mkt-statement-open-663'));
     expect(byTestId(c, 'mkt-statement-lines-663')?.querySelectorAll('tbody tr')).toHaveLength(3);

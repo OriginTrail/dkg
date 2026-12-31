@@ -36,13 +36,16 @@ export class SubGraphBarPage {
     return out;
   }
 
-  async getChipCounts(): Promise<number[]> {
-    const counts = this.bar.locator(sel.subgraph.chipCount);
-    const n = await counts.count();
-    const out: number[] = [];
-    for (let i = 0; i < n; i++) {
-      const t = await counts.nth(i).textContent();
-      out.push(parseInt(t?.trim() ?? '0', 10) || 0);
+  /**
+   * The count each chip shows, as the text on the page and by the chip's label. Not parsed: a
+   * chip that shows no number has to be visible to the caller, not read as 0.
+   */
+  async getChipCounts(): Promise<Record<string, string>> {
+    const chips = await this.chips.all();
+    const out: Record<string, string> = {};
+    for (const chip of chips) {
+      const label = (await chip.locator(sel.subgraph.chipLabel).textContent())?.trim() ?? '';
+      out[label] = (await chip.locator(sel.subgraph.chipCount).textContent())?.trim() ?? '';
     }
     return out;
   }

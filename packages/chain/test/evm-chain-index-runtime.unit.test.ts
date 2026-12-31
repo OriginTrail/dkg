@@ -190,16 +190,18 @@ function harness(options?: {
   };
   const client = options?.failoverClient === true
     ? new RpcFailoverClient(
-      () => [{ provider: provider as never, rpcUrl: 'https://rpc-0.example' }],
+      () => [{ providerForRequest: async () => provider as never, rpcUrl: 'https://rpc-0.example' }],
       () => 'evm:31337',
     )
     : undefined;
+  const observedHeads: number[] = [];
   const runtime = createEvmChainIndexRuntime({
     scope: RUNTIME_SCOPE,
     store,
     intervalMs: options?.intervalMs ?? 6_000,
     reorgHoldbackBlocks: options?.reorgHoldbackBlocks ?? 5,
-    backfillPageBlocks: 100,
+    // The span-cap tests need a regular page that is wider than the cap.
+    backfillPageBlocks: options?.maxLogRangeBlocks === undefined ? 100 : 10_000,
     maxCatchUpBlocks: 10_000,
     ...(options?.resumeFromBlockNumber === undefined
       ? {}
@@ -239,6 +241,7 @@ function harness(options?: {
         ? read(provider as never)
         : client.read(label, read, readOptions);
     },
+    onHead: (blockNumber) => { observedHeads.push(blockNumber); },
     now: () => nowMs,
     runnerHooks: {
       now: () => nowMs,
@@ -258,6 +261,7 @@ function harness(options?: {
     blocks,
     labels,
     usageConsumers,
+    observedHeads,
     runtime,
     runnerDelays,
     fireRunner: async () => {
@@ -305,6 +309,21 @@ describe('createEvmChainIndexRuntime', () => {
       (entry) => entry.family === 'context-graph-authority',
     );
     expect(authority?.coveredFromBlock).toBe(4_001);
+  });
+
+  it('reads a node that was off up to the head without waiting for the period', async () => {
+    // 45,000 blocks behind: two pages of 100 first, then 10,000 per pass.
+    const h = harness({ headNumber: 50_000, resumeFromBlockNumber: 5_000 });
+    const lease = () => h.runtime.binding.readEventScanLease!(CONTEXT_GRAPH_KA_SCAN_IDENTITY);
+    h.runtime.start();
+
+    await h.fireRunner();
+    expect(await lease()).toMatchObject({ throughBlockNumber: 5_100, blocksBehindHead: 44_900 });
+    for (let pass = 0; pass < 7; pass += 1) await h.fireRunner();
+
+    expect(await lease()).toMatchObject({ throughBlockNumber: 50_000, blocksBehindHead: 0 });
+    expect(h.runnerDelays).toEqual([0, 6_000, 0, 0, 0, 0, 0, 6_000, 6_000]);
+    await h.runtime.stop();
   });
 
   it('fits a catch-up range wider than the provider\'s eth_getLogs span cap', async () => {
@@ -401,6 +420,7 @@ describe('createEvmChainIndexRuntime', () => {
     // The budget check: one head plus one settled-boundary hash, never a
     // per-contract probe.
     expect(h.heads).toHaveBeenCalledTimes(1);
+    expect(h.observedHeads).toEqual([(await h.heads.mock.results[0]!.value)!.number]);
     expect(h.labels.filter((label) => label === 'chainIndex tick getLogs')).toHaveLength(1);
     expect(h.usageConsumers).toContain('chainIndex.head');
     expect(h.usageConsumers).toContain('chainIndex.lineage');
@@ -678,6 +698,65 @@ describe('createEvmChainIndexRuntime', () => {
     });
     await expect(h.runtime.binding.readEventScanLease!(CONTEXT_GRAPH_CREATED_SCAN_IDENTITY))
       .resolves.toBeUndefined();
+  });
+
+  it('lends a lane that asks for a recent log only the horizon of a recent head', async () => {
+    const h = harness();
+    await h.runtime.tick.runOnce(new AbortController().signal);
+    const lend = (freshness?: { maxHeadAgeMs: number }) => (
+      h.runtime.binding.readEventScanLease!(CONTEXT_GRAPH_CREATED_SCAN_IDENTITY, freshness)
+    );
+
+    h.advanceMs(15_000);
+    const lease = await lend({ maxHeadAgeMs: 15_000 });
+    expect(lease).toMatchObject({ throughBlockNumber: 1_000 });
+
+    h.advanceMs(1);
+    await expect(lend({ maxHeadAgeMs: 15_000 })).resolves.toBeUndefined();
+    // Only the grant asks: a scan under way finishes under the lease it has,
+    // and a lane that did not ask keeps the bound it always had.
+    await expect(lease!.holds()).resolves.toBe(true);
+    await expect(lend()).resolves.toMatchObject({ throughBlockNumber: 1_000 });
+
+    // It can narrow that bound, never widen it.
+    h.advanceMs(3_000);
+    await expect(lend({ maxHeadAgeMs: 60_000 })).resolves.toBeUndefined();
+  });
+
+  it('refuses a lane that asks for a recent log while coverage climbs to the head', async () => {
+    const h = harness();
+    await h.runtime.tick.runOnce(new AbortController().signal);
+    const state = (await h.store.load(RUNTIME_SCOPE))!;
+    h.store.seed(RUNTIME_SCOPE, {
+      ...state,
+      coverage: state.coverage.map((entry) => ({ ...entry, coveredThroughBlock: 999 })),
+    });
+
+    await expect(h.runtime.binding.readEventScanLease!(
+      CONTEXT_GRAPH_CREATED_SCAN_IDENTITY,
+      { maxHeadAgeMs: 15_000 },
+    )).resolves.toBeUndefined();
+    await expect(h.runtime.binding.readEventScanLease!(CONTEXT_GRAPH_CREATED_SCAN_IDENTITY))
+      .resolves.toMatchObject({ throughBlockNumber: 999, blocksBehindHead: 1 });
+  });
+
+  it('lends a range with the first block it holds, and takes it back when that block moves up', async () => {
+    const h = harness();
+    await h.runtime.tick.runOnce(new AbortController().signal);
+    const state = (await h.store.load(RUNTIME_SCOPE))!;
+    const startCoverageAt = (coveredFromBlock: number) => h.store.seed(RUNTIME_SCOPE, {
+      ...state,
+      coverage: state.coverage.map((entry) => ({ ...entry, coveredFromBlock })),
+    });
+
+    startCoverageAt(900);
+    const lease = await h.runtime.binding.readEventScanLease!(CONTEXT_GRAPH_KA_SCAN_IDENTITY);
+    expect(lease).toMatchObject({ coveredFromBlock: 900, throughBlockNumber: 1_000 });
+    await expect(lease!.holds()).resolves.toBe(true);
+    startCoverageAt(899);
+    await expect(lease!.holds()).resolves.toBe(true);
+    startCoverageAt(901);
+    await expect(lease!.holds()).resolves.toBe(false);
   });
 
   it('refuses a Hub window before the first pass has committed anything', async () => {

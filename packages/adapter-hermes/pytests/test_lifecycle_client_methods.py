@@ -237,6 +237,23 @@ def test_publish_outlasting_read_timeout_is_not_reported_as_failed(client_module
     assert daemon.timeouts == [(1, 10)]
 
 
+def test_subscribe_outlasting_read_timeout_is_not_reported_as_failed(client_module):
+    # The daemon may have to find and connect to the graph owner's node first.
+    daemon = _SlowDaemon(latency=5)
+    client = _client_with(client_module, daemon)
+    assert not client_module._client_result_failed(client.subscribe("cg1"))
+    assert daemon.timeouts == [(1, 10)]
+    assert client_module.DKGClient()._timeout_for(True) == (30, 240)
+
+
+def test_subscribe_past_its_deadline_says_to_subscribe_again(client_module):
+    client = _client_with(client_module, _SlowDaemon(latency=60))
+    result = client.subscribe("cg1")
+    assert result["outcomeUnknown"] is True
+    assert result["warning"].endswith("You can subscribe again.")
+    assert "dkg_knowledge_asset_history" not in result["warning"]
+
+
 def test_quick_post_still_fails_at_read_timeout(client_module):
     # Negative control: the same latency on a quick mutation is a real timeout.
     daemon = _SlowDaemon(latency=5)
@@ -265,6 +282,24 @@ def test_create_without_share_stays_in_read_class(client_module):
     client = _client_with(client_module, daemon)
     client.create_assertion("cg1", "my-ka", quads=[{"subject": "urn:s", "predicate": "urn:p", "object": "urn:o"}])
     assert daemon.timeouts == [1]
+
+
+def test_adding_a_participant_outlasts_the_read_timeout(client_module):
+    # The node can look the agent's profile up first and waits for a transaction.
+    client = _client_with(client_module, _SlowDaemon(latency=5))
+    assert client.add_participant("cg1", "0xabc")["status"] == "confirmed"
+    late = _client_with(client_module, _SlowDaemon(latency=60)).add_participant("cg1", "0xabc")
+    assert late["outcomeUnknown"] is True
+    assert "dkg_participant_list" in late["warning"]
+
+
+def test_approving_a_join_request_outlasts_the_read_timeout(client_module):
+    # The same look-up and transaction as for adding a participant.
+    client = _client_with(client_module, _SlowDaemon(latency=5))
+    assert client.approve_join_request("cg1", "0xabc")["status"] == "confirmed"
+    late = _client_with(client_module, _SlowDaemon(latency=60)).approve_join_request("cg1", "0xabc")
+    assert late["outcomeUnknown"] is True
+    assert "dkg_participant_list" in late["warning"]
 
 
 def test_long_mutation_that_never_connected_is_a_failure(client_module):

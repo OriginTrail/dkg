@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import zlib from 'node:zlib';
 import { BrotliResponseRefusedError, isBrotliRefusing, refuseBrotliResponses } from '@origintrail-official/dkg-http-utils';
-import { Agent, fetch as undiciFetch, type Dispatcher } from 'undici';
+import { Agent, fetch as undiciFetch } from 'undici';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { localAgentChannelFetchInit } from '../src/daemon/local-agent-channel-fetch.js';
 import { refuseBrotliOnDaemonFetch } from '../src/daemon/outbound-brotli-refusal.js';
@@ -116,7 +116,7 @@ describe("undici's own fetch", () => {
   it('decodes a Brotli answer through a plain Agent, and refuses it through one composed with refuseBrotliResponses', async () => {
     const decoders = vi.spyOn(zlib, 'createBrotliDecompress');
     const plainAgent = new Agent();
-    const refusingAgent = new Agent().compose(refuseBrotliResponses as unknown as Dispatcher.DispatcherComposeInterceptor);
+    const refusingAgent = new Agent().compose(refuseBrotliResponses);
 
     try {
       const decoded = await undiciFetch(`${baseUrl}/br`, { dispatcher: plainAgent });

@@ -112,12 +112,12 @@ describe('registered private empty-VM subscribe settlement', () => {
       if (phase === 'early') opts.onEarlyProofAttempt?.();
       if (!joinMetadataLanded) {
         proofAttempts.push({ phase, proven: false });
-        return { proven: false as const, retryable: true };
+        return { proven: false as const, retry: 'soon' };
       }
       if (opts.retryableProofOnce && !retryableProofReturned) {
         retryableProofReturned = true;
         proofAttempts.push({ phase, proven: false });
-        return { proven: false as const, retryable: true };
+        return { proven: false as const, retry: 'soon' };
       }
       if (opts.invalidateMetaDuringProof && !metadataInvalidated) {
         metadataInvalidated = true;
@@ -133,7 +133,7 @@ describe('registered private empty-VM subscribe settlement', () => {
       proofAttempts.push({ phase, proven });
       return proven
         ? { proven: true as const, metadataRevision: String(metadataRevision), onChainId: 7n }
-        : { proven: false as const };
+        : { proven: false as const, retry: 'later' as const };
     });
 
     daemonState.catchupRunner = {

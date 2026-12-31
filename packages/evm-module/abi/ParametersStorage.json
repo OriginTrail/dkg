@@ -16,6 +16,17 @@
     "type": "constructor"
   },
   {
+    "inputs": [
+      {
+        "internalType": "string",
+        "name": "name",
+        "type": "string"
+      }
+    ],
+    "name": "InvalidParameter",
+    "type": "error"
+  },
+  {
     "inputs": [],
     "name": "ZeroAddressHub",
     "type": "error"
@@ -56,6 +67,45 @@
     ],
     "name": "ProtocolTreasurySet",
     "type": "event"
+  },
+  {
+    "inputs": [],
+    "name": "MAX_BUDGETS_PER_SUBSCRIPTION",
+    "outputs": [
+      {
+        "internalType": "uint8",
+        "name": "",
+        "type": "uint8"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "MAX_ITEMS_PER_BATCH",
+    "outputs": [
+      {
+        "internalType": "uint16",
+        "name": "",
+        "type": "uint16"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "MAX_LAMBDA_BPS",
+    "outputs": [
+      {
+        "internalType": "uint16",
+        "name": "",
+        "type": "uint16"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
   },
   {
     "inputs": [],
@@ -111,6 +161,19 @@
   },
   {
     "inputs": [],
+    "name": "baseServiceCapPerWindow",
+    "outputs": [
+      {
+        "internalType": "uint96",
+        "name": "",
+        "type": "uint96"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
     "name": "contextGraphRegistrationDeposit",
     "outputs": [
       {
@@ -130,6 +193,58 @@
         "internalType": "contract Hub",
         "name": "",
         "type": "address"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "lambdaBps",
+    "outputs": [
+      {
+        "internalType": "uint16",
+        "name": "",
+        "type": "uint16"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "maxBudgetsPerSubscription",
+    "outputs": [
+      {
+        "internalType": "uint8",
+        "name": "",
+        "type": "uint8"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "maxGroupsPerBatch",
+    "outputs": [
+      {
+        "internalType": "uint8",
+        "name": "",
+        "type": "uint8"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "maxItemsPerBatch",
+    "outputs": [
+      {
+        "internalType": "uint16",
+        "name": "",
+        "type": "uint16"
       }
     ],
     "stateMutability": "view",
@@ -321,11 +436,76 @@
     "inputs": [
       {
         "internalType": "uint96",
+        "name": "baseServiceCapPerWindow_",
+        "type": "uint96"
+      }
+    ],
+    "name": "setBaseServiceCapPerWindow",
+    "outputs": [],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint96",
         "name": "amount",
         "type": "uint96"
       }
     ],
     "name": "setContextGraphRegistrationDeposit",
+    "outputs": [],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint16",
+        "name": "lambdaBps_",
+        "type": "uint16"
+      }
+    ],
+    "name": "setLambdaBps",
+    "outputs": [],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint8",
+        "name": "maxBudgetsPerSubscription_",
+        "type": "uint8"
+      }
+    ],
+    "name": "setMaxBudgetsPerSubscription",
+    "outputs": [],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint8",
+        "name": "maxGroupsPerBatch_",
+        "type": "uint8"
+      }
+    ],
+    "name": "setMaxGroupsPerBatch",
+    "outputs": [],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint16",
+        "name": "maxItemsPerBatch_",
+        "type": "uint16"
+      }
+    ],
+    "name": "setMaxItemsPerBatch",
     "outputs": [],
     "stateMutability": "nonpayable",
     "type": "function"
@@ -502,6 +682,19 @@
   {
     "inputs": [
       {
+        "internalType": "uint8",
+        "name": "subscriptionLeadEpochs_",
+        "type": "uint8"
+      }
+    ],
+    "name": "setSubscriptionLeadEpochs",
+    "outputs": [],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
         "internalType": "uint256",
         "name": "_v81ReleaseEpoch",
         "type": "uint256"
@@ -533,6 +726,19 @@
         "internalType": "uint256",
         "name": "",
         "type": "uint256"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "subscriptionLeadEpochs",
+    "outputs": [
+      {
+        "internalType": "uint8",
+        "name": "",
+        "type": "uint8"
       }
     ],
     "stateMutability": "view",

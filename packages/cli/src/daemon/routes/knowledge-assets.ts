@@ -1,7 +1,10 @@
+import { CG_NOT_REGISTERED_CODE, PUBLISH_NOT_FULL_SHARE_CODE } from '@origintrail-official/dkg-core';
+import { admitKnowledgeAssetVmPublish, type KnowledgeAssetVmAdmissionOptions } from '../../knowledge-asset-vm-admission.js';
 import { admitShareWhileConnected } from '../share-admission-lifetime.js';
 import { handleKnowledgeAssetPullFrom } from './knowledge-asset-pull-from.js';
 import { handleShareJobCollection } from './share-job-collection.js';
 import { handlePublishedDescriptorRepair } from './published-descriptor-repair.js';
+import { awaitOpenPublishOf, historyForWrite } from '../history-for-write.js';
 import { promoteConflictResponse } from './promote-admission-response.js';
 import { partialDurableShareFailure, classifySynchronousShareFailure, synchronousShareFailureDecision } from './durable-share-response.js';
 import { durableSynchronousShare, shareOperationFields, synchronousShareSuccessBody } from './durable-synchronous-share.js';
@@ -59,7 +62,7 @@ import {
 } from "../http-utils.js";
 import { validateWritableQuads } from "../knowledge-asset-quad-validation.js";
 import { validatePreSignedAuthorAttestation } from "./memory.js";
-import { recordActivityAndNotify, recordPcaDiscount } from "./knowledge-asset-notifications.js";
+import { readPublishAttribution, recordActivityAndNotify, recordPcaDiscount } from "./knowledge-asset-notifications.js";
 import {
   handleKaImportArtifactResolve,
   handleKaImportArtifactRead,
@@ -81,6 +84,7 @@ import {
 import { deriveStatus } from "@origintrail-official/dkg-publisher";
 import { validateAssertionName, contextGraphAssertionUri } from "@origintrail-official/dkg-core";
 import { admissionStep } from "../async-admission-trace.js";
+import { KNOWLEDGE_ASSETS_PREFIX, parseKnowledgeAssetPath } from "../knowledge-asset-path.js";
 import {
   formatFinalizedPublishOptionError,
   parseHttpFinalizedPublishOptions,
@@ -98,12 +102,14 @@ import {
   respondAmbiguousAssertionAuthor,
   respondAuthorSelectionError,
   respondPublicationPricingPolicyError,
-  respondRetryablePublishAuthorityError,
+  respondRetryablePublishAuthorityError, respondSubGraphRefusal, respondNodeListIncomplete,
+  classifyPublishStagingFence,
+  respondPublishStagingFence,
 } from './knowledge-assets-error-mapping.js';
 
 import { confirmedCatalogObligationResponse, handleConfirmedCatalogObligationRecovery } from './confirmed-catalog-obligation.js';
 
-const PREFIX = "/api/knowledge-assets";
+const PREFIX = KNOWLEDGE_ASSETS_PREFIX;
 
 type FinalizedPublishResult = Awaited<
   ReturnType<RequestContext["agent"]["publishFromFinalizedAssertion"]>
@@ -473,10 +479,11 @@ function resolveInlineVmPublishOptions(
   return resolveFinalizedPublishOptions(ctx, source);
 }
 
-function resolveStandaloneVmPublishOptions(
+function resolveStandaloneVmPublishRequest(
   ctx: RequestContext,
   source: Record<string, unknown>,
-): NormalizedFinalizedPublishOptions | null {
+  callerAgentAddress?: string,
+): { options: NormalizedFinalizedPublishOptions; author: { callerAgentAddress?: string; selectedAuthorAgentAddress?: string } } | null {
   if (!validateFinalizedAssertionPublishShape(source, ctx.res)) return null;
   const raw = source.options;
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
@@ -493,7 +500,12 @@ function resolveStandaloneVmPublishOptions(
       return null;
     }
   }
-  return resolveFinalizedPublishOptions(ctx, raw);
+  const options = resolveFinalizedPublishOptions(ctx, raw);
+  if (options === null) return null;
+  const selected = resolveSelectedAuthorAgentAddress(ctx, source);
+  if (!selected.ok) return null;
+  return { options, author: { ...publishCallerHintLane(callerAgentAddress),
+    ...(selected.value === undefined ? {} : { selectedAuthorAgentAddress: selected.value }) } };
 }
 
 const SELECTED_AUTHOR_FIELD = "selectedAuthorAgentAddress";
@@ -584,7 +596,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
   // ── Collection-level import-artifact + semantic-enrichment routes ──
   // Keyed by `assertionUri` in the body (no `:name` segment). Ported from
   // the legacy `/api/assertion/*` routes. Matched here, BEFORE the generic
-  // `segs` parsing below, so `import-artifact/resolve` isn't mis-split into
+  // path parsing below, so `import-artifact/resolve` isn't mis-split into
   // name="import-artifact". The exact-match `POST /api/knowledge-assets`
   // create handler (`path === PREFIX`) is unaffected — these paths all carry
   // a trailing segment.
@@ -811,16 +823,16 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
       let alreadyExists = false;
       let prior: Awaited<ReturnType<typeof agent.assertion.history>> | null = null;
       try {
-        prior = await agent.assertion.history(resolvedContextGraphId, name, { subGraphName, ...atomicAuthorLane });
+        prior = await historyForWrite(agent, resolvedContextGraphId, name, { subGraphName, ...atomicAuthorLane });
         alreadyExists = prior != null;
       } catch {
         /* treat a failed lookup as "does not exist yet" */
       }
-      // OT-RFC-43 §F2 — the kaId is stamped (in the author's namespace) at
-      // create. It MUST match the author the seal is later finalized under, or
-      // finalize throws KaIdNamespaceMismatch. So stamp under the same resolved
-      // author the finalize uses: the body author, else the token's agent (else
-      // undefined → the daemon's default agent for node/admin tokens).
+      // Before anything is written: the same request can then be sent again.
+      if (shouldFinalize && prior) await awaitOpenPublishOf(agent, resolvedContextGraphId, name, prior, { subGraphName, ...atomicAuthorLane });
+      // OT-RFC-43 §F2 — the kaId is stamped (in the author's namespace) at create. It MUST match the author the
+      // seal is later finalized under, or finalize throws KaIdNamespaceMismatch: the body author, else the token's
+      // agent (else undefined → the daemon's default agent for node/admin tokens).
       let createDisposition: 'created' | 'sealed-noop' | undefined;
       const assertionUri = await agent.assertion.create(resolvedContextGraphId, name, {
         subGraphName,
@@ -830,12 +842,12 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
           : { reservedKaId: atomicCreateAuthor.reservedKaId }),
         onDisposition: (disposition) => { createDisposition = disposition; },
       });
-      // The engine reports whether create opened a draft or observed an active
-      // seal while it still holds the lifecycle lock. That closes the race
-      // between the pre-read and create without adding an unconditional second
-      // store read: a successful create must remain successful when an optional
-      // store tail is unavailable after the mutation.
-      let sealedStatus = typeof prior?.status === 'string' && prior.status !== 'draft-open'
+      // The engine reports under the lifecycle lock whether create opened a draft
+      // or observed an active seal, so an opened draft answers `draft-open` whatever
+      // was read before. No unconditional second store read: a successful create
+      // must remain successful when an optional store tail is unavailable after
+      // the mutation.
+      let sealedStatus = createDisposition !== 'created' && typeof prior?.status === 'string' && prior.status !== 'draft-open'
         ? prior.status
         : undefined;
       const sealedCreateNoop = createDisposition === 'sealed-noop'
@@ -886,11 +898,11 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         result.authorAddress = seal.authorAddress;
         if (seal.assertionVersion !== undefined) result.assertionVersion = seal.assertionVersion;
         if (seal.kaUal !== undefined) result.kaUal = seal.kaUal;
-        result.status = "wm-sealed";
+        Object.assign(result, { status: "wm-sealed", sealed: true, publishReady: false });
         emitMemoryGraphChanged?.({ contextGraphId: resolvedContextGraphId, layers: ["wm"], subGraphName, operation: "assertion_finalized", source: "api" });
       }
 
-      const errors: Array<{ phase: string; error: string }> = [];
+      const errors: Array<{ phase: string; error: string; code?: string; retryable?: boolean }> = [];
       const respondWithPartialStoreFailure = (
         error: unknown,
         phase: 'swm-share' | 'vm-publish',
@@ -944,7 +956,9 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
             return jsonResponse(res, failure.status, partialDurableShareFailure(result, failure.body, name), undefined, failure.headers);
           }
           Object.assign(result, decision.recovery);
-          errors.push({ phase: "swm-share", error: decision.message });
+          const { code, retryable } = decision.response.body;
+          errors.push({ phase: "swm-share", error: decision.message,
+            ...(typeof code === 'string' ? { code } : {}), ...(typeof retryable === 'boolean' ? { retryable } : {}) });
         }
       }
       if (alsoPublishVm === true || (typeof alsoPublishVm === "object" && alsoPublishVm !== null)) {
@@ -963,7 +977,10 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
           }
           if (pub?.onChainResult?.convictionCostCovered) {
             result.convictionCostCovered = pub.onChainResult.convictionCostCovered;
+            const publishAttribution = await readPublishAttribution(ctx, pub.onChainResult);
+            if (publishAttribution) result.publishAttribution = publishAttribution;
           }
+          if (typeof pub?.sharedMemoryClearError === "string") result.sharedMemoryClearError = sanitizeRpcMessage(pub.sharedMemoryClearError);
           // PR #972: only a fully-confirmed publish is "vm-confirmed"; a partial
           // (207) or non-confirmed (502) outcome is flagged as a tail error so
           // the atomic response is a 207 rather than a misleading success.
@@ -980,7 +997,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
           if (obligation !== null) return jsonResponse(res, 207, { created: true, ...result,
             ...obligation, errors: [...errors, { phase: 'vm-publish', code: obligation.code, error: obligation.error }] });
           if (respondWithPartialStoreFailure(e, 'vm-publish')) return;
-          errors.push({ phase: "vm-publish", error: sanitizeRpcMessage(e?.message ?? String(e)) });
+          errors.push({ phase: "vm-publish", ...(classifyPublishStagingFence(e) ?? { error: sanitizeRpcMessage(e?.message ?? String(e)), ...(['CONTEXT_GRAPH_NODE_LIST_INCOMPLETE', 'KA_UPDATE_AUTHOR_NOT_OWNER'].includes(e?.code) ? { code: e.code } : {}) }) });
         }
       }
 
@@ -1012,11 +1029,9 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
   }
 
   // ── /api/knowledge-assets/:name[/{wm,swm,vm}[/verb]] ──
-  const segs = path.slice(`${PREFIX}/`.length).split("/").filter(Boolean).map(decodeURIComponent);
-  if (segs.length === 0) return;
-  const name = segs[0];
-  const layer = segs[1]; // wm | swm | vm | undefined
-  const verb = segs[2];
+  const parsedPath = parseKnowledgeAssetPath(path);
+  if (parsedPath === null) return;
+  const { name, layer, verb, segmentCount } = parsedPath;
 
   if (method === 'POST' && layer === 'vm' && verb === 'repair-descriptor') return handlePublishedDescriptorRepair(ctx, name, writePreflightContextGraphOpts);
   // Shared GET preflight: decode/validate the :identifier, require + normalize
@@ -1045,7 +1060,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
 
   // GET /api/knowledge-assets/:identifier — KA metadata / lifecycle state.
   // `:identifier` is a plain name OR a B3 kaId (did:dkg UAL / `0x<addr>:<n>`).
-  if (method === "GET" && segs.length === 1) {
+  if (method === "GET" && segmentCount === 1) {
     const p = await readGetParams();
     if (!p) return;
     const hist = p.descriptor;
@@ -1170,7 +1185,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         const writeAuthorLane = writePreflightCallerAgentAddress
           ? { agentAddress: writePreflightCallerAgentAddress }
           : {};
-        const existing = await agent.assertion.history(contextGraphId, name, { subGraphName, ...writeAuthorLane });
+        const existing = await historyForWrite(agent, contextGraphId, name, { subGraphName, ...writeAuthorLane });
         if (!existing || existing.state === "discarded") {
           // Stamp the kaId under the request token's agent (OT-RFC-43 §F2) so a
           // later finalize as that agent doesn't hit KaIdNamespaceMismatch.
@@ -1186,7 +1201,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
       if (verb === "finalize" || verb === "finalize-guarded") {
         let guard: FinalizeGuard | undefined;
         if (verb === "finalize-guarded") {
-          if (segs.length !== 3) return jsonResponse(res, 404, { error: 'Unknown knowledge asset operation' });
+          if (segmentCount !== 3) return jsonResponse(res, 404, { error: 'Unknown knowledge asset operation' });
           try { guard = parseFinalizeGuard(parsed); }
           catch { return jsonResponse(res, 400, { error: 'Invalid finalize preconditions' }); }
           if (!authorizeAgentScopedAuthorClaim(res, writePreflightCallerAgentAddress, guard.expectedAuthorAddress, "expectedAuthorAddress")) return;
@@ -1359,7 +1374,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
     // failures can carry "Invalid"/"Unsafe" text and must NOT be down-classified
     // to 400 (parity with the legacy publish path).
     if (layer === "vm" && verb === "publish-async") {
-      let intent: Awaited<ReturnType<RequestContext['agent']['resolveFinalizedAssertionVmPublishIntent']>>;
+      let admissionOptions: KnowledgeAssetVmAdmissionOptions;
       try {
         const publisherAvailability = ctx.publisherState.availability;
         if (!publisherAvailability.available) {
@@ -1371,41 +1386,28 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
             operatorActionRequired: publisherAvailability.operatorActionRequired,
           });
         }
-        const opts = resolveStandaloneVmPublishOptions(ctx, parsed);
-        if (opts === null) return;
-        const asyncSelectedAuthor = resolveSelectedAuthorAgentAddress(ctx, parsed);
-        if (!asyncSelectedAuthor.ok) return;
-        const publishOptions = opts;
-        intent = await admissionStep(res, 'intent_resolution', () => agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name, {
+        const request = resolveStandaloneVmPublishRequest(ctx, parsed, writePreflightCallerAgentAddress);
+        if (request === null) return;
+        admissionOptions = {
+          ...request.options,
           ...(subGraphName ? { subGraphName } : {}),
-          ...publishCallerHintLane(writePreflightCallerAgentAddress),
-          ...(asyncSelectedAuthor.value !== undefined
-            ? { selectedAuthorAgentAddress: asyncSelectedAuthor.value }
-            : {}),
-          ...(publishOptions.publishEpochs !== undefined ? { publishEpochs: publishOptions.publishEpochs } : {}),
-          ...(publishOptions.pricingPolicy !== undefined ? { pricingPolicy: publishOptions.pricingPolicy } : {}),
-          ...(publishOptions.clearSharedMemoryAfter !== undefined
-            ? { clearSharedMemoryAfter: publishOptions.clearSharedMemoryAfter }
-            : {}),
-          ...(publishOptions.publisherNodeIdentityIdOverride !== undefined
-            ? { publisherNodeIdentityIdOverride: publishOptions.publisherNodeIdentityIdOverride }
-            : {}),
-        }));
-        await admissionStep(res, 'snapshot_preflight', () => agent.preflightKnowledgeAssetVmPublishSnapshot(intent));
+          ...request.author,
+        };
       } catch (err) {
         return respondAsyncVmPublishError(res, err, 'pre-enqueue');
       }
       try {
-        // 🔴 3824484639 — record WHO admitted this job, for authorization only. `requestAgentAddress`
-        // is always resolvable (a node-level token maps to the default owner agent), unlike the
-        // author-resolution hint, which is deliberately absent for node tokens — authorizing on
-        // that left every node-token job unable to use the force-clear the daemon advertises to it.
-        // Kept separate from `callerAgentAddress` so author selection is untouched.
-        // Admission travels BESIDE the request (🟡 3824743779), never inside it: the operation
-        // payload that execution and recovery act on carries no authorization principal.
-        const jobId = await admissionStep(res, 'enqueue', () => publisherControl.enqueueKnowledgeAssetVmPublish(intent, {
+        const admission = await admitKnowledgeAssetVmPublish(agent, publisherControl, {
+          contextGraphId, name, options: admissionOptions,
+          checkUpdateAuthor: async author => {
+            await ctx.publisherState.runtime?.checkVmUpdateAuthor(async publisher => {
+              await agent._resolveUpdateAttestationSigner(author, publisher);
+            });
+          },
           admittedByAgentAddress: requestAgentAddress,
-        }));
+        }, (phase, run) => admissionStep(res, phase, run));
+        if (admission.kind === 'failed') return respondAsyncVmPublishError(res, admission.error, admission.phase);
+        const { intent, jobId } = admission;
         return jsonResponse(res, 202, {
           jobId,
           status: "accepted",
@@ -1438,8 +1440,9 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
       try {
         // Validate the request shape + normalize options BEFORE the publish (PR
         // #971): this is a standalone request, so a 400 here mutates nothing.
-        const opts = resolveStandaloneVmPublishOptions(ctx, parsed);
-        if (opts === null) return;
+        const request = resolveStandaloneVmPublishRequest(ctx, parsed, writePreflightCallerAgentAddress);
+        if (request === null) return;
+        const opts = request.options;
         // #1116: registration moved from seal-time to publish-time, but it must
         // run AFTER the local preconditions, not before — otherwise a doomed
         // publish (not finalized / nothing in SWM) would burn registration gas
@@ -1451,27 +1454,16 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         // transparently register and retry (idempotent). All other errors
         // propagate to the precondition/500 mapping below unchanged.
         let pub: FinalizedPublishResult;
-        const selectedAuthor = resolveSelectedAuthorAgentAddress(ctx, parsed);
-        if (!selectedAuthor.ok) return;
-        // GH#1786 — the selector MUST live in this shared lane object, not at a call
-        // site: it is spread into BOTH the first publish and the CG-registration
-        // retry below, and the retry re-runs author resolution from scratch. A
-        // per-call-site key would be dropped on the retry and publish the wrong
-        // author with HTTP 200 and real spend (the unregistered-CG first publish is
-        // exactly the curator's first publish of a member KA).
-        const publishStorageLane = {
-          ...publishCallerHintLane(writePreflightCallerAgentAddress),
-          ...(selectedAuthor.value !== undefined ? { selectedAuthorAgentAddress: selectedAuthor.value } : {}),
-        };
+        const publishStorageLane = request.author;
         try {
           pub = await agent.publishFromFinalizedAssertion(contextGraphId, name, { subGraphName, ...opts, ...publishStorageLane });
         } catch (firstErr: any) {
           if (respondRetryablePublishAuthorityError(res, firstErr, { contextGraphId, name, subGraphName })) return;
           // #1116 (review B): code-first, message fallback. The publisher now
-          // stamps `code: 'CG_NOT_REGISTERED'` on this throw; match on it and
+          // stamps `code: CG_NOT_REGISTERED_CODE` on this throw; match on it and
           // keep the message regex for back-compat (older publisher builds /
           // re-wrapped errors that lost the code).
-          if (firstErr?.code !== "CG_NOT_REGISTERED" && !/not registered on-chain/i.test(firstErr?.message ?? String(firstErr))) throw firstErr;
+          if (firstErr?.code !== CG_NOT_REGISTERED_CODE && !/not registered on-chain/i.test(firstErr?.message ?? String(firstErr))) throw firstErr;
           try {
             await agent.ensureRegisteredForPublish(contextGraphId, { callerAgentAddress: requestAgentAddress });
           } catch (regErr: any) {
@@ -1479,6 +1471,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
             // is retryable (503/504), NOT a permanent client error (400) — a
             // 400 would tell retry-aware clients to give up on a flaky RPC.
             if (respondIfChainRpcTransportError(res, regErr)) return;
+            if (respondRetryablePublishAuthorityError(res, regErr, { contextGraphId, name, subGraphName })) return;
             return jsonResponse(res, 400, buildAutoRegisterFailureBody(contextGraphId, regErr));
           }
           pub = await agent.publishFromFinalizedAssertion(contextGraphId, name, { subGraphName, ...opts, ...publishStorageLane });
@@ -1490,6 +1483,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         }
         recordPcaDiscount(ctx, contextGraphId, pub?.onChainResult);
         const storageAckPeerIds = storageAckPeerIdsFromPublishResult(pub);
+        const publishAttribution = await readPublishAttribution(ctx, pub?.onChainResult);
         // Full publish payload (PR #971) so clients can reconcile sealed↔minted.
         return jsonResponse(res, httpStatus, {
           kaId: pub?.kaId,
@@ -1503,8 +1497,10 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
             : {}),
           ...(Array.isArray(pub?.kas) ? { kas: pub.kas } : {}),
           ...(pub?.onChainResult?.blockNumber !== undefined ? { blockNumber: pub.onChainResult.blockNumber } : {}),
+          ...(publishAttribution ? { publishAttribution } : {}),
           ...(pub?.onChainResult?.convictionCostCovered ? { convictionCostCovered: pub.onChainResult.convictionCostCovered } : {}),
           ...(typeof pub?.contextGraphError === "string" ? { contextGraphError: pub.contextGraphError } : {}),
+          ...(typeof pub?.sharedMemoryClearError === "string" ? { sharedMemoryClearError: sanitizeRpcMessage(pub.sharedMemoryClearError) } : {}),
           ...(storageAckPeerIds.length > 0 ? { storageAckPeerIds } : {}),
           ...(reason ? { error: reason } : {}),
         });
@@ -1513,6 +1509,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         if (obligation !== null) return jsonResponse(res, 207, obligation);
         // Classify the serialized authority marker before reading optional error text.
         if (respondRetryablePublishAuthorityError(res, e, { contextGraphId, name, subGraphName })) return;
+        if (respondPublishStagingFence(res, e, { contextGraphId, name, subGraphName })) return;
         const msg = e?.message ?? String(e);
         // A vm/publish on a KA that hasn't been finalized, or hasn't been
         // shared to SWM, is a caller precondition error (4xx), not a
@@ -1532,7 +1529,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         // relabel an author-selection failure whose message happens to contain
         // "is not finalized" as a generic VM_PUBLISH_PRECONDITION.
         if (respondCatalogPublicationAdmissionError(res, e)) return;
-        if (respondPublicationPricingPolicyError(res, e)) return;
+        if (respondPublicationPricingPolicyError(res, e) || respondSubGraphRefusal(res, e) || respondNodeListIncomplete(res, e)) return;
         if (respondAuthorSelectionError(res, e)) return;
         if (respondIfStoreUnavailable(res, e)) return;
         // GH#2958 — the finalized version is not the next publishable one (the async lane maps
@@ -1541,8 +1538,8 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         if (e?.code === "PUBLISH_INTENT_STALE") {
           return jsonResponse(res, 409, { code: "PUBLISH_INTENT_STALE", error: msg });
         }
-        if (e?.code === "PUBLISH_NOT_FULL_SHARE" || /is not finalized/.test(msg) || /No quads in shared memory/.test(msg) || /has no private payload/.test(msg)) {
-          return jsonResponse(res, 409, { code: e?.code === "PUBLISH_NOT_FULL_SHARE" ? "PUBLISH_NOT_FULL_SHARE" : "VM_PUBLISH_PRECONDITION", error: msg });
+        if (e?.code === PUBLISH_NOT_FULL_SHARE_CODE || /is not finalized/.test(msg) || /No quads in shared memory/.test(msg) || /has no private payload/.test(msg)) {
+          return jsonResponse(res, 409, { code: e?.code === PUBLISH_NOT_FULL_SHARE_CODE ? PUBLISH_NOT_FULL_SHARE_CODE : "VM_PUBLISH_PRECONDITION", error: msg });
         }
         // GH#1778 — several authors share this KA name; the caller must
         // disambiguate. Surface the candidate authors so the UI/CLI can pick.

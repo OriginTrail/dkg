@@ -689,17 +689,14 @@ describe('Working Memory Assertion Lifecycle', () => {
     // descriptor + provenance rows straight into the mutable WM assertion
     // graph. Rootless finalization filters them before sealing and relocates
     // only the exact user RDF set into the canonical UAL-derived WM graph.
-    await store.insert([{
-      subject: 'urn:dkg:file:report-descriptor',
-      predicate: 'http://schema.org/name',
-      object: '"report.pdf"',
-      graph: sourceWmGraph,
-    }]);
+    await store.insert(['urn:dkg:file:report-descriptor', 'urn:dkg:extraction:report-run'].map((subject) => ({
+      subject, predicate: 'http://schema.org/name', object: '"report.pdf"', graph: sourceWmGraph,
+    })));
+    expect(await store.countQuads(sourceWmGraph)).toBe(3);
 
     const finalized = await finalizeAssertion(name);
     const wmGraph = finalized.graphUri;
-    expect(finalized.publicQuads.map((quad) => quad.subject))
-      .not.toContain('urn:dkg:file:report-descriptor');
+    expect(finalized.publicQuads.map((quad) => quad.subject)).toEqual(['urn:test:root']);
     expect(await store.hasGraph(sourceWmGraph)).toBe(false);
 
     const dropped: string[] = [];
@@ -1807,6 +1804,61 @@ describe('Working Memory Assertion Lifecycle', () => {
     expect(await readShareOperationId()).toBeTruthy();
   });
 
+  it.each([
+    ['missing',   'match',     'inconclusive'],
+    ['unbound',   'match',     'inconclusive'],
+    ['different', 'match',     'conflicting'],
+    ['multiple',  'match',     'conflicting'],
+    ['malformed', 'match',     'corrupt'],
+    ['match',     'missing',   'inconclusive'],
+    ['match',     'different', 'conflicting'],
+    ['match',     'malformed', 'corrupt'],
+    ['different', 'malformed', 'corrupt'],
+  ] as const)('reports claim id=%s and intent=%s before any external effect', async (id, intent, outcome) => {
+    await publisher.assertionCreate(CG_ID, ASSERTION_NAME, AGENT);
+    await publisher.assertionWrite(CG_ID, ASSERTION_NAME, AGENT, TRIPLES);
+    const finalized = await finalizeAssertion();
+    const query = store.query.bind(store);
+    const confirm = vi.fn(async () => ({ applied: true }));
+    const reads: string[] = [];
+    store.query = async (sparql, options) => {
+      const column = sparql.includes('SELECT ?id WHERE') && sparql.includes(`<${SHARE_OPERATION_ID_PREDICATE}>`) ? 'id'
+        : sparql.includes('SELECT ?intent WHERE') && sparql.includes(`<${PROMOTE_OPERATION_INTENT_PREDICATE}>`) ? 'intent'
+        : undefined;
+      if (!column) return query(sparql, options);
+      reads.push(column);
+      const state = column === 'id' ? id : intent;
+      if (state === 'match') return query(sparql, options);
+      const other = { [column]: '"private-other-value"' };
+      const bindings = state === 'missing' ? [] : state === 'unbound' ? [{}]
+        : state === 'multiple' ? [other, { [column]: '"second"' }]
+        : state === 'malformed' ? [{ [column]: 'private-bad-literal' }] : [other];
+      return { type: 'bindings', bindings };
+    };
+    try {
+      const error = await publisher.assertionPromote(CG_ID, ASSERTION_NAME, AGENT, {
+        publisherPeerId: PEER, confirmBeforeCommit: confirm,
+      }).then(() => undefined, cause => cause);
+      expect(error).toMatchObject({
+        code: id === 'malformed' ? 'KA_SHARE_OPERATION_ID_CORRUPT'
+          : intent === 'malformed' ? 'KA_PROMOTE_OPERATION_INTENT_CORRUPT' : 'KA_SHARE_OPERATION_ID_CONFLICT',
+        readback: { outcome, id, intent },
+      });
+      expect(error.message).not.toContain('private-');
+      expect(error.message).not.toContain(ASSERTION_NAME);
+    } finally {
+      store.query = query;
+    }
+    // Nothing speaks for another writer when a value is only missing, so both are read again, three times at most.
+    const looks = outcome === 'inconclusive' ? 4 : 1;
+    expect(reads.sort()).toEqual([...Array(looks).fill('id'), ...Array(looks).fill('intent')]);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(Boolean(await readShareOperationId())).toBe(outcome === 'corrupt');
+    expect(await hasPromoteOperationIntent()).toBe(outcome === 'corrupt');
+    expect(await store.query(`ASK { GRAPH <${finalized.sharedGraphUri}> { ?s ?p ?o } }`))
+      .toEqual({ type: 'boolean', value: false });
+  });
+
   it('allows at most one cross-instance promote claim to reach confirmation', async () => {
     await publisher.assertionCreate(CG_ID, ASSERTION_NAME, AGENT);
     await publisher.assertionWrite(CG_ID, ASSERTION_NAME, AGENT, TRIPLES);
@@ -2789,6 +2841,7 @@ describe('Working Memory Assertion Lifecycle', () => {
       { subject: `did:dkg:context-graph:${CG_ID}`, predicate: RDF_TYPE, object: `${DKG}ContextGraph`, graph: CG_META },
     ]);
 
+    // A profile proves nothing about a share, so each agent is kept as a claim.
     // First pass: rewrite resolvable rows (OP_KNOWN + SNAPSHOT_LEGACY = 2),
     // leave the unresolved one, drop a marker.
     const r1 = await publisher.migrateSwmAttributionToAgentDid();
@@ -2796,7 +2849,7 @@ describe('Working Memory Assertion Lifecycle', () => {
     expect(r1.skipped).toBe(1);
 
     const rowsAfter = await store.query(
-      `SELECT ?s ?o WHERE { GRAPH <${SWM_META}> { ?s <${PROV}wasAttributedTo> ?o } }`,
+      `SELECT ?s ?o WHERE { GRAPH <${SWM_META}> { { ?s <${DKG}claimedAuthor> ?o } UNION { ?s <${PROV}wasAttributedTo> ?o . FILTER(isLiteral(?o)) } } }`,
     );
     expect(rowsAfter.type).toBe('bindings');
     if (rowsAfter.type === 'bindings') {
@@ -2907,9 +2960,9 @@ describe('Working Memory Assertion Lifecycle', () => {
     const r = await publisher.migrateSwmAttributionToAgentDid();
     expect(r.rewritten).toBeGreaterThanOrEqual(1);
 
-    // After cleanup, exactly ONE wasAttributedTo (the URI form) remains.
+    // After cleanup, exactly ONE name (the URI form, as a claim) remains.
     const after = await store.query(
-      `SELECT ?o WHERE { GRAPH <${SWM_META_LOCAL}> { <${OP}> <${PROV}wasAttributedTo> ?o } }`,
+      `SELECT ?o WHERE { GRAPH <${SWM_META_LOCAL}> { <${OP}> <${PROV}wasAttributedTo>|<${DKG}claimedAuthor> ?o } }`,
     );
     if (after.type === 'bindings') {
       expect(after.bindings.length).toBe(1);
@@ -2964,7 +3017,7 @@ describe('Working Memory Assertion Lifecycle', () => {
 
     // Curated CG's SWM-meta row was rewritten to URI form.
     const after = await store.query(
-      `SELECT ?o WHERE { GRAPH <${CURATED_SWM_META}> { <${OP}> <${PROV}wasAttributedTo> ?o } }`,
+      `SELECT ?o WHERE { GRAPH <${CURATED_SWM_META}> { <${OP}> <${DKG}claimedAuthor> ?o } }`,
     );
     if (after.type === 'bindings') {
       expect(after.bindings.length).toBe(1);
@@ -3065,12 +3118,11 @@ describe('Working Memory Assertion Lifecycle', () => {
     expect(r.skipped).toBe(0);
 
     const after = await store.query(
-      `SELECT ?o WHERE { GRAPH <${SWM_META}> { <${OP}> <${PROV}wasAttributedTo> ?o } }`,
+      `SELECT ?p ?o WHERE { GRAPH <${SWM_META}> { <${OP}> ?p ?o . FILTER(?p IN (<${PROV}wasAttributedTo>, <${DKG}claimedAuthor>)) } }`,
     );
-    if (after.type === 'bindings') {
-      expect(after.bindings.length).toBe(1);
-      expect(after.bindings[0]['o']).toBe(`did:dkg:agent:${ADDR}`);
-    }
+    // One agent, kept as a claim: a profile proves nothing about a share.
+    expect(after.type === 'bindings' ? after.bindings.map((row) => [row['p'], row['o']]) : after.type)
+      .toEqual([[`${DKG}claimedAuthor`, `did:dkg:agent:${ADDR}`]]);
   });
 
   it('GH #748 Codex round 2: ambiguous peer→agent mapping (multi-agent-per-node) leaves literal in place', async () => {

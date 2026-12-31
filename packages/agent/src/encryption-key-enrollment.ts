@@ -1,6 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { readFile } from 'node:fs/promises';
 import { ethers } from 'ethers';
 import {
   WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519,
@@ -8,6 +7,7 @@ import {
   workspaceAgentEncryptionKeyId,
 } from '@origintrail-official/dkg-core';
 import { verifyWorkspaceEncryptionKeyBinding, type WorkspaceEncryptionKeyEntry } from './agent-keystore.js';
+import { writePrivateJson } from './private-json-file.js';
 
 export interface EncryptionKeyEnrollment {
   version: 1;
@@ -49,19 +49,6 @@ export function hasVerifiedEncryptionCustody(
           entry.publicEncryptionKey, entry.encryptionKeyProof);
     } catch { return false; }
   });
-}
-
-export async function writePrivateJson(path: string, value: unknown): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
-  const temporary = `${path}.${randomBytes(12).toString('hex')}.tmp`;
-  try {
-    const file = await open(temporary, 'wx', 0o600);
-    try {
-      await file.writeFile(JSON.stringify(value, null, 2));
-      await file.sync();
-    } finally { await file.close(); }
-    await rename(temporary, path);
-  } finally { await rm(temporary, { force: true }); }
 }
 
 const writes = new Map<string, Promise<unknown>>();

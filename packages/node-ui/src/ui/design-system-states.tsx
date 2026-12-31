@@ -37,7 +37,7 @@ const WITH_LOADING: readonly State[] = [...CONTROL, 'Loading'];
 const FIELD: readonly State[] = ['Default', 'Focus', 'Disabled', 'Error'];
 
 const buttonRow = (variant: ButtonVariant): MatrixRow => ({
-  name: `Button · ${variant}`,
+  name: `Button: ${variant}`,
   states: WITH_LOADING,
   render: ({ className, disabled, loading }) => (
     <Button variant={variant} className={className} disabled={disabled || loading}>{loading ? 'Saving…' : 'Save'}</Button>
@@ -59,9 +59,9 @@ const filter = ({ className, disabled }: Cell, selected: boolean) => (
 );
 
 const ROWS: MatrixRow[] = [
-  ...(['primary', 'secondary', 'ghost', 'danger', 'swm', 'vm'] as const).map(buttonRow),
+  ...(['primary', 'secondary', 'ghost', 'link', 'danger', 'swm', 'vm'] as const).map(buttonRow),
   {
-    name: 'Button · icon',
+    name: 'Button: icon',
     states: WITH_LOADING,
     render: ({ className, disabled, loading, label }) => (
       <Button icon className={className} disabled={disabled || loading} aria-label={label}>
@@ -84,18 +84,18 @@ const ROWS: MatrixRow[] = [
     ),
   },
   ...[false, true].map((checked): MatrixRow => ({
-    name: `Toggle · ${checked ? 'on' : 'off'}`,
+    name: `Toggle: ${checked ? 'on' : 'off'}`,
     states: ['Default', 'Focus', 'Disabled', 'Loading'],
     render: ({ className, disabled, loading, label }) => (
       <Toggle checked={checked} busy={loading} disabled={disabled} className={className} aria-label={label} />
     ),
   })),
   pickRow('Tab', false, tab),
-  pickRow('Tab · selected', true, tab),
+  pickRow('Tab: selected', true, tab),
   pickRow('Segment', false, segment),
-  pickRow('Segment · selected', true, segment),
+  pickRow('Segment: selected', true, segment),
   pickRow('Filter chip', false, filter),
-  pickRow('Filter chip · on', true, filter),
+  pickRow('Filter chip: on', true, filter),
   {
     name: 'Context graph chip',
     note: 'Not a form control: it has no disabled look',

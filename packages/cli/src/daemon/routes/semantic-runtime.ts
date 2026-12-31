@@ -26,7 +26,9 @@ export async function handleSemanticRuntimeRoutes(ctx: RequestContext): Promise<
       // Apply the same session boundary as agent discovery. This describes
       // capabilities only: discovery never creates a binding or grants access.
       availableProgramAgents(ctx);
-      const enabled = ctx.config.semanticRuntime !== undefined && ctx.config.semanticRuntime.enabled !== false;
+      // Every daemon has a semanticRuntime section. Only `true` means on: the operator set it, or
+      // startup did because this node already stored Program configuration.
+      const enabled = ctx.config.semanticRuntime?.enabled === true;
       return jsonResponse(ctx.res, 200, { enabled,
         tools: enabled ? PROGRAM_TOOL_CATALOG : [] });
     }

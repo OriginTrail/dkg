@@ -14,7 +14,8 @@
  *   when the admission would take its slice then (for a slot that other sync
  *   work held, or another slot that frees) and no turn is being handed over.
  *   A back-off that ends while the slot is still taken counts as one more
- *   refusal, without a round.
+ *   refusal, without a round. One that ends during a handover starts again at
+ *   the same length. Both put the graph off again.
  * So graphs take turns slice by slice, where before the first owner kept the
  * slot until its graph was complete, and a refused graph neither asks again at
  * once nor waits for a trigger once the slot is free. Slots are not all alike
@@ -25,7 +26,8 @@
  * A waiting owner holds no admission. It stops waiting, and its round ends
  * deferred, when no graph-owned slice has run in a slot for
  * {@link DURABLE_RECOVERY_PARKED_IDLE_MS} and none holds a turn: other work
- * holds the slot, and the owner's callers are not kept waiting for it.
+ * holds the slot, and the owner's callers are not kept waiting for it. That
+ * puts its graph off again too.
  */
 
 /** First retry delay of a graph whose recovery found no free sync slot. */
@@ -112,7 +114,16 @@ export class DurableRecoveryTurns {
   /** When a graph-owned slice last ran in a slot. */
   private lastRanAt: number;
 
-  constructor(clock: Partial<DurableRecoveryTurnsClock> = {}) {
+  /**
+   * `onPutOffAgain` hears each time that a graph which already waits, or gave its slot away, is put
+   * off again: another trigger finds it waiting, its back-off ends without a turn, or it stops
+   * waiting for its next turn. It does not hear of a slice that the admission refuses: the
+   * admission's own report (`reportDurableDeferral`) has counted that one before {@link refused} runs.
+   */
+  constructor(
+    clock: Partial<DurableRecoveryTurnsClock> = {},
+    private readonly onPutOffAgain: (contextGraphId: string) => void = () => {},
+  ) {
     this.clock = { ...systemClock, ...clock };
     this.lastRanAt = this.clock.now();
   }
@@ -122,10 +133,12 @@ export class DurableRecoveryTurns {
     return this.line.get(contextGraphId)?.state === 'deferred';
   }
 
-  /** A later caller's inputs for the retry of a deferred graph. */
-  setRetry(contextGraphId: string, retry: DurableRecoveryRetry): void {
+  /** Another trigger found the graph deferred: it keeps its place and its back-off. `retry`, if given, has the inputs for its next round. */
+  askedAgain(contextGraphId: string, retry?: DurableRecoveryRetry): void {
     const waiter = this.line.get(contextGraphId);
-    if (waiter?.state === 'deferred') waiter.retry = retry;
+    if (waiter?.state !== 'deferred') return;
+    if (retry) waiter.retry = retry;
+    this.onPutOffAgain(contextGraphId);
   }
 
   /** A slice of the graph starts: the graph holds a turn. */
@@ -212,10 +225,15 @@ export class DurableRecoveryTurns {
     return this.clock.setTimeout(() => {
       const waiter = this.line.get(contextGraphId);
       if (waiter?.state !== 'deferred') return;
+      const handingOver = this.handingOver.size > 0;
+      if (!handingOver && waiter.retry.admissible()) {
+        this.wake(contextGraphId, waiter, { retried: true });
+        return;
+      }
+      this.onPutOffAgain(contextGraphId);
       // A turn handed over is not raced for: ask again after the same delay.
-      if (this.handingOver.size > 0) waiter.timer = this.retryTimer(contextGraphId, refusals);
-      else if (!waiter.retry.admissible()) this.defer(contextGraphId, refusals + 1, waiter.retry);
-      else this.wake(contextGraphId, waiter, { retried: true });
+      if (handingOver) waiter.timer = this.retryTimer(contextGraphId, refusals);
+      else this.defer(contextGraphId, refusals + 1, waiter.retry);
     }, durableRecoveryRetryDelayMs(refusals, this.clock.random));
   }
 
@@ -231,6 +249,7 @@ export class DurableRecoveryTurns {
         );
         return;
       }
+      this.onPutOffAgain(contextGraphId);
       this.defer(contextGraphId, waiter.refusals + 1, waiter.retry);
       waiter.resume(false);
     }, ms);

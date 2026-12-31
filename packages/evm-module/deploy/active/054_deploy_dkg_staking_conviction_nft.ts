@@ -23,6 +23,9 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
 export default func;
 func.tags = ['DKGStakingConvictionNFT', 'v10'];
 func.dependencies = [
+  // 000 first: this step reaches 055 (StakingV10), whose builds 000 checks
+  // before anything deploys.
+  'ServiceSpendingBuilds',
   'Hub',
   'Token',
   'Staking',

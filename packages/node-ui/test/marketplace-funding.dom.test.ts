@@ -231,7 +231,8 @@ describe('marketplace funding whose answer is lost or comes late', () => {
       await waitForText(c, 'Epoch 664 is funded with 1 TRAC');
       expect(byTestId(c, 'mkt-key-step')).toBeTruthy();
       expect(fundings(node.writes).map((w) => w.body)).toEqual([CONFIRMED]);
-      expect(planSaves(node.writes).map((w) => w.body)).toEqual([{ plan: { services: CONFIRMED.services, source: { kind: 'wallet' }, renew: true, renewUntilEpoch: 670 }, fromEpoch: 665 }]);
+      // A first plan carries the node's default limit on automatic top-ups.
+      expect(planSaves(node.writes).map((w) => w.body)).toEqual([{ plan: { services: CONFIRMED.services, source: { kind: 'wallet' }, renew: true, renewUntilEpoch: 670, topUpLimit: 1 }, fromEpoch: 665 }]);
       // The transaction is not shown: the answer that named it was lost.
       expect(byTestId(c, 'mkt-funded')?.querySelector('[data-copy="flow.tx"]')).toBeNull();
     });
@@ -251,7 +252,7 @@ describe('marketplace funding whose answer is lost or comes late', () => {
     const node = fundingNode();
     node.landings.push('drop');
     const c = await composeAndConfirm();
-    await waitForText(c, 'No subscription funds epoch 664 yet');
+    await waitForText(c, 'no payment for epoch 664 yet');
     expect(byTestId(c, 'mkt-fund-flow')?.getAttribute('data-phase')).toBe('unknown');
     expect(byTestId(c, 'mkt-funding-unknown')?.getAttribute('data-state')).toBe('absent');
     expect(byTestId(c, 'mkt-error-card')?.getAttribute('data-code')).toBe('Offline');
@@ -267,7 +268,7 @@ describe('marketplace funding whose answer is lost or comes late', () => {
     const node = fundingNode();
     node.landings.push('later');
     const c = await composeAndConfirm();
-    await waitForText(c, 'No subscription funds epoch 664 yet');
+    await waitForText(c, 'no payment for epoch 664 yet');
     node.land();
     await click(byTestId(c, 'mkt-funding-retry'));
     await waitForText(c, 'Epoch 664 is funded with 1 TRAC');
@@ -287,7 +288,7 @@ describe('marketplace funding whose answer is lost or comes late', () => {
     expect(fundings(node.writes)).toHaveLength(1);
     // Done closes the flow; the page reads the node again and shows the subscription there is.
     await click(byTestId(c, 'mkt-funding-done'));
-    await waitForText(c, 'Epoch 664: 0% of its value landed');
+    await waitForText(c, 'Epoch 664: 0% of its value used');
     expect(byTestId(c, 'mkt-plans')?.getAttribute('data-state')).toBe('active');
   });
 

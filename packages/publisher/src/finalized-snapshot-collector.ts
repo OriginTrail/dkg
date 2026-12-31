@@ -1,13 +1,13 @@
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
-import { snapshotHash, withClientDeadline, type DirectorySnapshotLifecycleGate } from './workspace-snapshot-lifecycle.js';
+import type { SnapshotReserveRound } from './workspace-snapshot-gc-config.js';
+import { snapshotHash, checkSnapshotReferenceWithDeadline, type DirectorySnapshotLifecycleGate } from './workspace-snapshot-lifecycle.js';
 
 export const SNAPSHOT_RETIREMENT_PATTERN = /^([a-f0-9]{64})\.retired$/i;
 /** Candidates a pass examines at least; a pass keeps going past this only while candidates keep clearing. */
 const FINALIZED_COLLECTION_BATCH = 32;
 const COLLECTION_TIME_BUDGET_MS = 5_000;
-const REFERENCE_CHECK_TIMEOUT_MS = 2_000;
 /** Resume position, kept beside the shard directories (which are the only entries the scan enters). */
 const RESUME_KEY_FILE = 'finalized-collection-cursor.json';
 const RESUME_KEY_PATTERN = /^[a-f0-9]{64}$/;
@@ -26,7 +26,11 @@ export interface FinalizedCollectionOptions {
    * Hard capacity pressure: retirement candidates become eligible before their grace period
    * ends, until this many bytes are reclaimed. The reference check still applies unchanged.
    */
-  readonly pressure?: { readonly bytesNeeded: number };
+  readonly pressure?: {
+    readonly bytesNeeded: number;
+    /** Without it the collection ends at the limit of a pass. */
+    readonly round?: SnapshotReserveRound;
+  };
 }
 
 /** Digests are lower-case hex: order and resume by code unit, never by locale collation. */
@@ -44,7 +48,7 @@ type CandidateOutcome = CandidateEffects & (
   /** Skipped: a reader or writer holds the digest right now. */
   | { readonly kind: 'busy' }
   /** Left in place for a later pass; effects of any partial removal are kept. */
-  | { readonly kind: 'failed'; readonly error: unknown }
+  | { readonly kind: 'failed'; readonly error: unknown; /** The reference check gave no answer. */ readonly unanswered: boolean }
 );
 
 /**
@@ -69,6 +73,8 @@ export class FinalizedSnapshotCollector {
   private retirementCursor = '';
   private persistedCursor = '';
   private cursorLoad?: Promise<void>;
+  /** The last pass got to every record. Outside a round, also: it could decide about each. */
+  lookedAtAll = true;
   constructor(
     private readonly directory: string,
     private readonly lifecycleGate: DirectorySnapshotLifecycleGate,
@@ -115,6 +121,7 @@ export class FinalizedSnapshotCollector {
     deleted: number; bytes: number; referenced: number; failed: number;
   }> {
     const result = { deleted: 0, bytes: 0, referenced: 0, failed: 0 };
+    this.lookedAtAll = true;
     if (!this.options.enabled || !this.options.isSnapshotReferenced) return result;
     const candidates = files.filter(file => SNAPSHOT_RETIREMENT_PATTERN.test(file.name))
       .sort((a, b) => compareHashes(a.hash, b.hash));
@@ -122,16 +129,25 @@ export class FinalizedSnapshotCollector {
     // Rotate past retained/error candidates so one busy hash cannot starve the queue.
     const ordered = [...candidates.filter(f => compareHashes(f.hash, this.retirementCursor) > 0),
       ...candidates.filter(f => compareHashes(f.hash, this.retirementCursor) <= 0)];
-    const deadline = Date.now() + COLLECTION_TIME_BUDGET_MS;
+    const { bytesNeeded = 0, round } = options.pressure ?? {};
+    let deadline = Date.now() + COLLECTION_TIME_BUDGET_MS;
     let examined = 0;
     let previous: CandidateOutcome | undefined;
     for (const candidate of ordered) {
+      if (round?.visited.has(candidate.path)) continue;
       if (!mayExamineNext({
-        examined, previous, timeLeft: Date.now() < deadline, bytesReclaimed: result.bytes, pressure: options.pressure,
-      })) break;
+        examined, previous, timeLeft: Date.now() < deadline && !round?.isTimeUp(), bytesReclaimed: result.bytes, pressure: options.pressure,
+      })) {
+        const unanswered = previous?.kind === 'failed' && previous.unanswered;
+        if (result.bytes >= bytesNeeded || unanswered || !await round?.goOn()) { this.lookedAtAll = false; break; }
+        examined = 0;
+        deadline = Date.now() + COLLECTION_TIME_BUDGET_MS;
+      }
       examined += 1;
+      round?.visited.add(candidate.path);
       this.retirementCursor = candidate.hash;
       previous = await this.collectCandidate(candidate, options);
+      if (!round && (previous.kind === 'busy' || (previous.kind === 'failed' && previous.unanswered))) this.lookedAtAll = false;
       result.deleted += previous.deleted;
       result.bytes += previous.bytes;
       if (previous.kind === 'retained' && previous.referenced) result.referenced += 1;
@@ -148,6 +164,7 @@ export class FinalizedSnapshotCollector {
   private async collectCandidate(candidate: RetirementCandidate, options: FinalizedCollectionOptions): Promise<CandidateOutcome> {
     let deleted = 0;
     let bytes = 0;
+    let unanswered = false;
     try {
       const outcome = await this.lifecycleGate.tryCollect(candidate.hash, async () => {
         let record: { version?: unknown; retiredAt?: unknown };
@@ -158,7 +175,10 @@ export class FinalizedSnapshotCollector {
           throw new Error('Invalid snapshot retirement record');
         }
         if (!options.pressure && this.now() - record.retiredAt < this.options.retentionMs) return 'waiting' as const;
-        if (await this.checkSnapshotReferenceWithDeadline(`sha256:${candidate.hash}`)) return 'referenced' as const;
+        unanswered = true;
+        const referenced = await checkSnapshotReferenceWithDeadline(this.options.isSnapshotReferenced!, `sha256:${candidate.hash}`);
+        unanswered = false;
+        if (referenced) return 'referenced' as const;
         await this.options.removePayloads(candidate.hash, removed => {
           deleted += 1;
           bytes += removed;
@@ -173,7 +193,7 @@ export class FinalizedSnapshotCollector {
       return { kind: 'retained', referenced: outcome === 'referenced', deleted, bytes };
     } catch (error) {
       // Bytes already removed before the failure still count toward the pass.
-      return { kind: 'failed', error, deleted, bytes };
+      return { kind: 'failed', error, unanswered, deleted, bytes };
     }
   }
 
@@ -203,9 +223,5 @@ export class FinalizedSnapshotCollector {
     }
   }
 
-  private checkSnapshotReferenceWithDeadline(ref: string): Promise<boolean> {
-    return withClientDeadline(this.options.isSnapshotReferenced!(ref), REFERENCE_CHECK_TIMEOUT_MS,
-      'Snapshot reference check timed out');
-  }
 
 }

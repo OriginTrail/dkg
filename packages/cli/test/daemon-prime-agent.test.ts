@@ -22,6 +22,7 @@ import {
   connectLocalAgentIntegrationFromUi,
   refreshLocalAgentIntegrationFromUi,
 } from '../src/daemon/local-agents.js';
+import { requestAuthentication } from './_helpers/request-authentication.js';
 
 // The setup entry pulls in the adapter's runtime; the daemon only ever calls it
 // on disconnect, and none of these tests exercise that path.
@@ -312,6 +313,7 @@ describe('/api/prime-agent-channel/send', () => {
       config: makeConfig(),
       bridgeAuthToken: 'bridge-token',
       path: '/api/prime-agent-channel/send',
+      authentication: requestAuthentication({ kind: 'nodeOperator' }),
     } as any);
 
     expect(res.statusCode).toBe(409);
@@ -326,6 +328,7 @@ describe('/api/prime-agent-channel/send', () => {
       config: enabledConfig(),
       bridgeAuthToken: 'bridge-token',
       path: '/api/prime-agent-channel/send',
+      authentication: requestAuthentication({ kind: 'nodeOperator' }),
     } as any);
 
     expect(res.statusCode).toBe(409);
@@ -344,6 +347,7 @@ describe('/api/prime-agent-channel/send', () => {
       config: enabledConfig(),
       bridgeAuthToken: 'bridge-token',
       path: '/api/prime-agent-channel/send',
+      authentication: requestAuthentication({ kind: 'nodeOperator' }),
       requestAgentAddress: '0x0000000000000000000000000000000000000001',
       memoryManager,
     } as any);
@@ -383,6 +387,7 @@ describe('/api/prime-agent-channel/send', () => {
       config: enabledConfig(),
       bridgeAuthToken: 'bridge-token',
       path: '/api/prime-agent-channel/send',
+      authentication: requestAuthentication({ kind: 'nodeOperator' }),
     } as any);
 
     expect(res.statusCode).toBe(409);
@@ -403,6 +408,7 @@ describe('/api/prime-agent-channel/send', () => {
       config: enabledConfig(),
       bridgeAuthToken: 'bridge-token',
       path: '/api/prime-agent-channel/send',
+      authentication: requestAuthentication({ kind: 'nodeOperator' }),
     } as any);
 
     expect(res.statusCode).toBe(503);
@@ -425,6 +431,7 @@ describe('/api/prime-agent-channel/send', () => {
       config: enabledConfig(),
       bridgeAuthToken: 'bridge-token',
       path: '/api/prime-agent-channel/send',
+      authentication: requestAuthentication({ kind: 'nodeOperator' }),
     } as any);
 
     expect(res.statusCode).toBe(429);
@@ -450,6 +457,7 @@ describe('/api/prime-agent-channel/send', () => {
       config: enabledConfig(),
       bridgeAuthToken: 'bridge-token',
       path: '/api/prime-agent-channel/send',
+      authentication: requestAuthentication({ kind: 'nodeOperator' }),
     } as any);
 
     expect(res.statusCode).toBe(502);
@@ -485,6 +493,7 @@ describe('/api/prime-agent-channel/send', () => {
       config: enabledConfig(),
       bridgeAuthToken: 'bridge-token',
       path: '/api/prime-agent-channel/send',
+      authentication: requestAuthentication({ kind: 'nodeOperator' }),
     } as any);
 
     expect(res.statusCode).toBe(502);
@@ -519,6 +528,7 @@ describe('/api/prime-agent-channel/send', () => {
       config: enabledConfig(),
       bridgeAuthToken: 'bridge-token',
       path: '/api/prime-agent-channel/send',
+      authentication: requestAuthentication({ kind: 'nodeOperator' }),
     } as any);
 
     expect(res.statusCode).toBe(502);
@@ -540,6 +550,7 @@ describe('/api/prime-agent-channel/send', () => {
       config: enabledConfig(),
       bridgeAuthToken: 'bridge-token',
       path: '/api/prime-agent-channel/send',
+      authentication: requestAuthentication({ kind: 'nodeOperator' }),
     } as any);
 
     expect(res.statusCode).toBe(504);
@@ -568,6 +579,7 @@ describe('/api/prime-agent-channel/send', () => {
         config: enabledConfig(),
         bridgeAuthToken: 'bridge-token',
         path: '/api/prime-agent-channel/send',
+        authentication: requestAuthentication({ kind: 'nodeOperator' }),
       } as any);
 
       expect(res.statusCode).toBe(504);

@@ -181,6 +181,7 @@ describe('LocalContextGraphProvenance durable restoration', () => {
       },
       localContextGraphProvenance: provenance,
       log: { warn: vi.fn() },
+      withholdOpenPrivateRegistrations: vi.fn(async () => undefined),
       rehydrateContextGraphSubscriptions: rehydrateSubscriptions,
     };
 
@@ -232,6 +233,7 @@ describe('LocalContextGraphProvenance durable restoration', () => {
       },
       localContextGraphProvenance: provenance,
       log: { warn: vi.fn() },
+      withholdOpenPrivateRegistrations: vi.fn(async () => undefined),
       rehydrateContextGraphSubscriptions: vi.fn(async () => undefined),
     };
 
@@ -268,6 +270,7 @@ describe('LocalContextGraphProvenance durable restoration', () => {
       config: { contextGraphMembershipStore: store },
       localContextGraphProvenance: provenance,
       log: { warn },
+      withholdOpenPrivateRegistrations: vi.fn(async () => undefined),
       rehydrateContextGraphSubscriptions: rehydrateSubscriptions,
     };
 

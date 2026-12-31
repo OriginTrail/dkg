@@ -214,9 +214,8 @@ export function captureLogger(): CapturedLog {
  * interval too long to interfere with a test that moves the clock, and a silent logger. `over` replaces any of it.
  */
 export function newRetention(store: TripleStore, over: Partial<ShareRetentionConfig> = {}): ShareRetention {
-  if (over.admissions === undefined) standInForTheQueue(store, over.graphUri);
   return createShareRetention({
-    store, mode: 'delete', intervalMs: 365 * 24 * 3_600_000, succeededMaxAgeMs: W, benignFailedMaxAgeMs: WF,
+    store, admissions: over.admissions ?? standInForTheQueue(store, over.graphUri), mode: 'delete', intervalMs: 365 * 24 * 3_600_000, succeededMaxAgeMs: W, benignFailedMaxAgeMs: WF,
     now: () => NOW, monotonicNow: () => 0, logger: captureLogger(), ...over,
   });
 }

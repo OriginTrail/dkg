@@ -35,6 +35,7 @@ import {
   type NetworkIdV1,
 } from '@origintrail-official/dkg-core';
 
+import { noteOwnMemberInExchange, ownMemberInExchange } from '../internal/catalog-exchange.js';
 import { classifyRfc64PolicyCellV1 } from './policy-cell-v1.js';
 
 export type Rfc64CatalogAccessOperationV1 =
@@ -56,26 +57,30 @@ export type Rfc64CatalogAuthorityOperationV1 =
 
 export type Rfc64CatalogAuthorityDirectionV1 = 'serving' | 'receiving';
 
+/** Which side of every RFC-64 transport operation this node is on, and whether a peer started it. */
+const OPERATIONS: Readonly<Record<Rfc64CatalogAuthorityOperationV1, {
+  readonly direction: Rfc64CatalogAuthorityDirectionV1;
+  readonly startedBy: 'this-node' | 'peer';
+}>> = {
+  'announce-outbound': { direction: 'serving', startedBy: 'this-node' },
+  'announce-inbound': { direction: 'receiving', startedBy: 'peer' },
+  'head-replay-outbound': { direction: 'receiving', startedBy: 'this-node' },
+  'head-replay-inbound': { direction: 'serving', startedBy: 'peer' },
+  'fetch-outbound': { direction: 'receiving', startedBy: 'this-node' },
+  'fetch-inbound': { direction: 'serving', startedBy: 'peer' },
+  'catalog-object-fetch-outbound': { direction: 'receiving', startedBy: 'this-node' },
+  'catalog-object-fetch-inbound': { direction: 'serving', startedBy: 'peer' },
+  'ka-bundle-fetch-outbound': { direction: 'receiving', startedBy: 'this-node' },
+  'ka-bundle-fetch-inbound': { direction: 'serving', startedBy: 'peer' },
+  'current-head-discovery-outbound': { direction: 'receiving', startedBy: 'this-node' },
+  'current-head-discovery-inbound': { direction: 'serving', startedBy: 'peer' },
+};
+
 /** One exhaustive authority direction for every RFC-64 transport operation. */
 export function rfc64CatalogAuthorityDirectionV1(
   operation: Rfc64CatalogAuthorityOperationV1,
 ): Rfc64CatalogAuthorityDirectionV1 {
-  switch (operation) {
-    case 'announce-outbound':
-    case 'head-replay-inbound':
-    case 'fetch-inbound':
-    case 'catalog-object-fetch-inbound':
-    case 'ka-bundle-fetch-inbound':
-    case 'current-head-discovery-inbound':
-      return 'serving';
-    case 'announce-inbound':
-    case 'head-replay-outbound':
-    case 'fetch-outbound':
-    case 'catalog-object-fetch-outbound':
-    case 'ka-bundle-fetch-outbound':
-    case 'current-head-discovery-outbound':
-      return 'receiving';
-  }
+  return OPERATIONS[operation].direction;
 }
 
 export interface Rfc64CatalogAccessAuthorizationInputV1 {
@@ -105,7 +110,8 @@ export interface AcceptedRfc64CatalogAccessSnapshotV1 {
 
 /**
  * Process-local, accepted-current roster capability handed only to the local
- * principal resolver for one authorization attempt.
+ * principal resolver for one authorization attempt, once the chain has named
+ * this node's member for the same generation in this transfer or exchange.
  *
  * This is not a cache. The registry constructs it from the exact frozen
  * policy/roster generation it is authorizing, then generation-fences the
@@ -211,12 +217,12 @@ interface HeldCatalogAccessSnapshotV1 extends AcceptedRfc64CatalogAccessSnapshot
   readonly members: ReadonlyMap<EvmAddressV1, Readonly<MemberRosterEntryV1>> | null;
 }
 
+/** What the first check of a transfer went by: the accepted state, and this node's agent that is a member. */
+type ScopedAuthorizationV1 = Readonly<{ held: HeldCatalogAccessSnapshotV1; member: EvmAddressV1 }>;
+
 interface Rfc64CatalogAuthorizationScopeStoreV1 {
   active: boolean;
-  readonly generations: WeakMap<
-    Rfc64CatalogAccessPolicyRegistryV1,
-    Map<string, HeldCatalogAccessSnapshotV1>
-  >;
+  readonly generations: WeakMap<Rfc64CatalogAccessPolicyRegistryV1, Map<string, ScopedAuthorizationV1>>;
 }
 
 const rfc64CatalogAuthorizationScopeV1 =
@@ -249,7 +255,6 @@ export function withRfc64CatalogAccessAuthorizationScopeV1<Value>(
 
 const EVM_ADDRESS = /^0x[0-9a-f]{40}$/u;
 const ZERO_ADDRESS = `0x${'0'.repeat(40)}`;
-const ZERO_DIGEST = `0x${'0'.repeat(64)}` as Digest32V1;
 const MAX_PEER_ID_BYTES = 256;
 const UTF8 = new TextEncoder();
 
@@ -433,33 +438,41 @@ export class Rfc64CatalogAccessPolicyRegistryV1 {
 
     const scopedGenerations = scopedAuthorizationGenerations(this);
     const scopeKey = authorizationScopeKey(boundary);
-    const scopedGeneration = scopedGenerations?.get(scopeKey);
-    if (scopedGeneration !== undefined && scopedGeneration !== held) return null;
+    const scoped = scopedGenerations?.get(scopeKey);
+    if (scoped !== undefined && scoped.held !== held) return null;
 
-    const [localAgentAddress, remoteAgentAddress] = await Promise.all([
-      this.#resolveLocalMemberAddress(
-        boundary.contextGraphId,
-        scopedGeneration === held ? localAuthorizationScope(held) : undefined,
-      ),
-      this.#resolveRemoteMemberAddress(
-        boundary.remotePeerId,
-        boundary.contextGraphId,
-      ),
-    ]);
-    if (localAgentAddress === null || remoteAgentAddress === null) return null;
+    // The peer first: for one that is no member, the chain isn't asked which
+    // of this node's own agents is one. For the others it is asked for every
+    // operation that a peer starts, and once per exchange for this node's own.
+    const remoteAgentAddress = await this.#resolveRemoteMemberAddress(
+      boundary.remotePeerId,
+      boundary.contextGraphId,
+    );
+    const remoteMember = remoteAgentAddress === null
+      ? undefined
+      : held.members.get(remoteAgentAddress);
+    if (remoteMember === undefined) return null;
+    const known = scoped?.member
+      ?? (OPERATIONS[boundary.operation].startedBy === 'this-node' ? ownMemberInExchange(held) : undefined);
+    let localAgentAddress = known === undefined ? null
+      : await this.#resolveLocalMemberAddress(boundary.contextGraphId, localAuthorizationScope(held, [known]));
+    if (localAgentAddress === null && scoped === undefined) {
+      const askedAt = performance.now();
+      localAgentAddress = await this.#resolveLocalMemberAddress(boundary.contextGraphId);
+      noteOwnMemberInExchange(held, askedAt, localAgentAddress !== null && held.members.has(localAgentAddress) ? localAgentAddress : undefined);
+    }
+    const localMember = localAgentAddress === null ? undefined : held.members.get(localAgentAddress);
+    if (localAgentAddress === null || localMember === undefined) return null;
     // A future verified transition path may replace the held snapshot while
     // either authenticated identity binding is being resolved. Never authorize
     // against a snapshot that stopped being current during those awaits.
     if (this.#byKey.get(key) !== held) return null;
-    const localMember = held.members.get(localAgentAddress);
-    const remoteMember = held.members.get(remoteAgentAddress);
-    if (localMember === undefined || remoteMember === undefined) return null;
 
-    const servingMember = servingSide(boundary.operation) === 'local'
+    const servingMember = rfc64CatalogAuthorityDirectionV1(boundary.operation) === 'serving'
       ? localMember
       : remoteMember;
     if (!servingMember.roles.includes('provider')) return null;
-    scopedGenerations?.set(scopeKey, held);
+    scopedGenerations?.set(scopeKey, { held, member: localAgentAddress });
     return authorization(held);
   };
 
@@ -541,8 +554,8 @@ function assertAuthoritativeMonotonicPolicyTransition(
     // event-derived era/version. The exact event block remains provenance in
     // the policy object (and therefore changes policyDigest), but a periodic
     // authoritative refresh must be able to replace the orphaned coordinates.
-    // Only provenance may differ: policy semantics and the roster generation
-    // must remain byte-identical after their digest backlink is neutralized.
+    // Only provenance may differ: policy semantics must remain byte-identical,
+    // and the roster may not go back to an older version.
     return;
   }
   const currentEra = BigInt(current.policy.era);
@@ -554,15 +567,15 @@ function assertAuthoritativeMonotonicPolicyTransition(
       successorEra > currentEra
       || (successorEra === currentEra && successorVersion > currentVersion)
     );
-  const rosterAdvanced = successor.policyDigest === current.policyDigest
+  // A removal, or this node's own agent, can reach a node before the curator's next
+  // version does: the list may change at the version held, but never go back to an older one.
+  const rosterCurrent = successor.policyDigest === current.policyDigest
     && current.roster !== null
     && successor.roster !== null
     && successorEra === currentEra
-    && BigInt(successor.roster.version) > BigInt(current.roster.version);
-  if (!policyAdvanced && !rosterAdvanced) {
-    throw new Error(
-      'RFC-64 authoritative policy/roster transition does not advance its high-water',
-    );
+    && BigInt(successor.roster.version) >= BigInt(current.roster.version);
+  if (!policyAdvanced && !rosterCurrent) {
+    throw new Error('RFC-64 authoritative policy/roster transition does not advance its high-water');
   }
 }
 
@@ -594,25 +607,15 @@ function isFinalizedChainReorgReplacement(
     // roster appearing or disappearing is a generation change, not a re-mine.
     return current.roster === null && successor.roster === null;
   }
-  if (
-    canonicalizeMemberRosterPayloadV1({
-      ...current.roster,
-      policyDigest: ZERO_DIGEST,
-    }) === canonicalizeMemberRosterPayloadV1({
-      ...successor.roster,
-      policyDigest: ZERO_DIGEST,
-    })
-  ) return true;
   // The event block can be re-mined in the same refresh window in which the
-  // roster legitimately advances. That combination reaches none of the three
-  // acceptance paths otherwise: the byte-identical roster check above rejects
-  // it, `policyAdvanced` needs an era/version bump the re-mine does not
-  // produce, and `rosterAdvanced` requires an unchanged policyDigest that the
-  // new block coordinates have already changed. The node would stay wedged on
-  // the orphaned digest until restart — the exact failure this gate exists to
-  // recover from. Only a strict advance within the same era is admitted, so a
-  // roster rollback still fails closed.
-  return BigInt(successor.roster.version) > BigInt(current.roster.version);
+  // roster legitimately changes. That combination reaches none of the other
+  // acceptance paths: `policyAdvanced` needs an era/version bump the re-mine
+  // does not produce, and `rosterCurrent` requires an unchanged policyDigest
+  // that the new block coordinates have already changed. The node would stay
+  // wedged on the orphaned digest until restart — the exact failure this gate
+  // exists to recover from. As there, the list may change at the version held
+  // within the same era, but a roster rollback still fails closed.
+  return BigInt(successor.roster.version) >= BigInt(current.roster.version);
 }
 
 /**
@@ -648,6 +651,7 @@ function authorization(
 
 function localAuthorizationScope(
   held: HeldCatalogAccessSnapshotV1,
+  memberAddresses: readonly EvmAddressV1[],
 ): Readonly<Rfc64CatalogLocalAuthorizationScopeV1> {
   const roster = held.roster;
   if (roster === null || held.members === null) {
@@ -662,13 +666,13 @@ function localAuthorizationScope(
     policyVersion: held.policy.version,
     administrativeDelegationDigest: held.policy.administrativeDelegationDigest,
     rosterVersion: roster.version,
-    memberAddresses: Object.freeze([...held.members.keys()]),
+    memberAddresses: Object.freeze(memberAddresses),
   });
 }
 
 function scopedAuthorizationGenerations(
   registry: Rfc64CatalogAccessPolicyRegistryV1,
-): Map<string, HeldCatalogAccessSnapshotV1> | null {
+): Map<string, ScopedAuthorizationV1> | null {
   const store = rfc64CatalogAuthorizationScopeV1.getStore();
   if (store?.active !== true) return null;
   let generations = store.generations.get(registry);
@@ -689,10 +693,6 @@ function authorizationScopeKey(
     input.contextGraphId,
     input.policyDigest,
   ].join('\n');
-}
-
-function servingSide(operation: Rfc64CatalogAccessOperationV1): 'local' | 'remote' {
-  return rfc64CatalogAuthorityDirectionV1(operation) === 'serving' ? 'local' : 'remote';
 }
 
 function snapshotAuthorizationInput(

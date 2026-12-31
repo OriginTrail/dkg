@@ -2,9 +2,17 @@
 
 A TypeScript client for browsers and Node.js, for uploading S-expression and TypeScript Programs, explicitly approving their effects, and invoking them locally or through another DKG node. Configure an agent signer once. The SDK handles RDF encoding, source hashing, request signatures, forwarding authorization, invocation IDs and response decoding.
 
-The client needs a modern browser on a secure origin (HTTPS or localhost), or Node.js 22.13 or newer. The **executor** still needs the Graph Computer's own runtime prerequisites, including its supported Node/WASM runtime; installing this SDK does not install a node. The SDK depends on `ethers`, not the DKG daemon, SQLite or WASM packages.
+The client needs a modern browser on a secure origin (HTTPS or localhost), or Node.js 22.13 or newer. To execute Programs, you also need a DKG node with a supported Node.js and WebAssembly runtime. Install the node separately. The SDK depends on `ethers` and `@origintrail-official/dkg-core`.
 
-This package is added to the workspace and is not yet published to npm. Build it from this checkout:
+## Install
+
+For an application, install the [published SDK](https://www.npmjs.com/package/@origintrail-official/dkg-graph-computer). The signer example below also imports `ethers` directly.
+
+```sh
+npm install @origintrail-official/dkg-graph-computer ethers
+```
+
+To work on the SDK itself, run these commands in the DKG repository.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -12,7 +20,7 @@ pnpm --filter @origintrail-official/dkg-graph-computer build
 pnpm --filter @origintrail-official/dkg-graph-computer test
 ```
 
-Workspace consumers can use `"@origintrail-official/dkg-graph-computer": "workspace:*"`. For an external application, pack the package and install that tarball; no daemon checkout is required at runtime.
+Workspace consumers can use `"@origintrail-official/dkg-graph-computer": "workspace:*"`. The runnable examples live in the repository.
 
 ## Connect with an agent signer
 
@@ -44,20 +52,9 @@ Use the receiving node's physical peer ID from trusted configuration. `nodeUrl` 
 
 ## Edit TypeScript Programs in the node UI
 
-Open a Context Graph and select **Program** in its action bar. To edit an existing TypeScript Program, open its Knowledge Asset and select **Edit TypeScript Program**. The source loads automatically.
+Follow the [Graph Computer walkthrough](https://github.com/OriginTrail/dkg/blob/main/docs/build/graph-computer.md) for the first run in the dashboard. To reopen an existing Program, open its Knowledge Asset and select **Edit TypeScript Program**.
 
-1. Select an existing **Agent** on the node. The editor defaults to the current agent and uses the existing authenticated node session. The key stays on the node; no browser-wallet connection is needed. A node operator may select any local custodial agent; an agent-scoped session may select only its own identity. Source reads and execution still enforce that agent’s graph access and operation grants.
-2. Write an exported `run(...args)` function in the Monaco editor. It provides TypeScript diagnostics and completion for `pipe`, `map`, `reduce` and `invoke_program`. The executor remains authoritative about which code it can compile.
-3. If the Program calls other Programs, use **Add child Program** to select their approved operations. These must be existing approved operations on this node. Approval pins their binding digests.
-4. Select **Save new version**. This creates a new sealed source asset in private Working Memory. Editing an existing Program records `prov:wasDerivedFrom`; it leaves the previous source intact. Saving does not approve or share a Program.
-5. Select the operation graph, allowed caller addresses and execution limits. The operation IRI is generated automatically and the current approval is checked. Review the permission summary and changes, then select **Approve Program** or **Replace approval**. Use **Check approval** to refresh the review. Approval requires the graph owner or node operator; the executor must hold the selected execution identity. An update uses the reviewed revision and reports conflicts without silently overwriting them. Approval compiles the source and displays compilation errors.
-6. Enter positional arguments as a JSON array and select **Run Program**. For the initial example, `[[1, 2, 3]]` returns `12`. The panel displays the decoded result and execution reference.
-
-After an uncertain response, **Retry same invocation** keeps the same ID and inputs. The node signs any forwarded invocation with the selected agent key. The recovery handle is retained in this browser tab's session storage, including the submitted arguments. **New execution** deliberately allocates another ID. Changing the approval or inputs requires a new execution.
-
-The editor assigns an operation IRI automatically for a new approval. Review the readable permission summary and the changes from the current revision, then explicitly approve. Graph and operation identifiers and the exact permission diff remain available under **Advanced**. Existing approvals are checked on the node; a draft never restores authority.
-
-Edits autosave in this browser, separately for each node origin, selected agent, source graph and Program. Reopen the same editor to recover source, tool requests, execution settings and arguments. **Discard draft** removes the browser copy without deleting saved versions. Storage failures are shown and unsaved changes retain a close warning. Browser drafts are local, not encrypted, and are not shared with other devices.
+## Execution traces and source access
 
 New TypeScript executions include a durable call trace with tool/child call order, durations, bounded result previews and failures. The editor displays it alongside the final output, including failures returned by `GraphComputerError.trace`. A child call links to its own execution. These are host call locations, not source-mapped TypeScript line numbers. Traces are retained in the executor's runtime journal and returned again on a retry of the same invocation; retrying a failed TypeScript execution does not repeat effects.
 
@@ -517,3 +514,28 @@ See [the runnable local example](../../examples/n8n-capability/README.md) for re
 n8n execution, a real DKG node with a mock local chain boundary, readback checks
 and the companion nOS canvas. This optional tool currently supports bound
 TypeScript Programs only.
+
+### Paged approval discovery
+
+For large catalogs use `programs.listApprovalsPage({ graphId, limit?, cursor?, search?, excludeProgramPrefixes? })`.
+The result is `{ items: Approval[], nextCursor: string | null }`. The default page has at most 50 entries;
+`limit` accepts 1 through 256. Pass `nextCursor` with the same graph, caller, search and prefix exclusions
+for the next page. Stop when it is `null`, including when a consumer filters out all visible entries on a page.
+`search` is a case-insensitive substring of the operation IRI or Program IRI. Prefix exclusions match the Program IRI.
+Only enabled approvals are offered. Exact `getApproval` and the legacy `listApprovals` retain their existing behavior,
+including inspection of revoked approvals.
+
+The HTTP equivalent is `GET /api/programs/bindings?contextGraphId=...&page=true&limit=50` with optional
+`cursor`, `search`, and repeated `excludeProgramPrefix` parameters. Pages require the same graph-management
+authority as exact inspection. Cursors scope traversal; they do not confer permission.
+
+Ordering is ascending operation IRI with live keyset semantics, not a snapshot: insertions before a cursor
+appear on a fresh traversal, and revoked approvals disappear. Recheck the exact approval before execution.
+Durable API approvals have no count quota. This does not change trusted-file binding limits, route limits,
+source/transport bounds, or the limits and authority of an individual execution.
+
+The CLI capacity regression seeds 131,072 approvals into real SQLite, reopens the store, traverses all pages
+without duplicates, verifies graph isolation, and persists a 131,073rd approval. This proves durable storage,
+restart and catalog traversal at that size. It does not measure 131,072 source uploads or sequential HTTP
+approvals, concurrent writers, or network throughput. Writes still validate the full effective configuration;
+large-catalog write latency and startup memory should be measured for the deployment workload.

@@ -115,6 +115,7 @@ async function stateOf() {
     keys: list,
     reserved: Object.fromEntries(list.map((k) => [k.keyId, keys.reservedOf(k.keyId)])),
     held: gateway.heldValue(subscriptionIdOf(NODE.address, epoch), 0),
+    exposure: gateway.budgetExposure(subscriptionIdOf(NODE.address, epoch), 0),
     calls: (await gateway.activity()).calls,
   };
 }
@@ -163,15 +164,17 @@ describe('a restarted node', () => {
     await keys.revoke(other.keyId, 8);
     const before = await stateOf();
     expect(before.keys.find((k) => k.keyId === caller.key.keyId)).toMatchObject({ spent: String(2n * COST) });
-    expect(before.reserved[caller.key.keyId]).toBe(3n * MOST);
-    expect(before.held).toBe(2n * COST + 3n * MOST);
-    expect(nonces).toEqual(['0', '1', '2', '3', '4']);
+    // The unanswered call was sent under the refused one's nonce: the two hold the most one of them could cost.
+    expect(before.reserved[caller.key.keyId]).toBe(2n * MOST);
+    expect(before.held).toBe(2n * COST + 2n * MOST);
+    expect(before.exposure.reserved).toBe(2n * MOST);
+    expect(nonces).toEqual(['0', '1', '2', '2', '3']);
 
     await restart();
     expect(await stateOf()).toEqual(before);
     // The next request takes the next nonce.
     expect((await call()).status).toBe(200);
-    expect(nonces.at(-1)).toBe('5');
+    expect(nonces.at(-1)).toBe('4');
   });
 
   it('keeps the key totals and the reconciliation of an epoch made final', async () => {
@@ -245,10 +248,10 @@ describe('a write that fails mid-call', () => {
     // On disk the call is the record written before it was sent, and so it is in memory: at its most value, its key's reservation held.
     for (const restarted of [false, true]) {
       if (restarted) await restart();
-      expect(gateway.heldValue(subscriptionId, 0)).toBe(MOST);
+      expect(gateway.budgetExposure(subscriptionId, 0)).toEqual({ held: MOST, reserved: MOST });
       expect((await keys.list())[0]).toMatchObject({ spent: '0' });
       expect(keys.reservedOf(caller.key.keyId)).toBe(MOST);
-      expect((await gateway.activity()).calls).toMatchObject([{ problem: 'sent', value: String(MOST) }]);
+      expect((await gateway.activity()).calls).toMatchObject([{ problem: 'sent', outcome: 'sent', value: String(MOST) }]);
     }
   });
 });

@@ -14,7 +14,7 @@ Examples: `routes/epcis.ts`, `routes/status.ts`.
 
 **Route plugin**:
 A fork-supplied npm package (or absolute-path module) that exports a
-`RoutePlugin` object — `{ name, handle(ctx) }`. The loader accepts the
+`RoutePlugin` object — `{ name, routes, handle(ctx) }`. The loader accepts the
 shape as the module's default export, a named `plugin` export, or
 `module.exports` (CJS). Loaded at daemon startup and dispatched as the
 last step in the route group chain. Lets forks add HTTP endpoints without

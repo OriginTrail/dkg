@@ -17,7 +17,7 @@ import {
   type WorkspaceOperationAccessEnvelope,
 } from '@origintrail-official/dkg-publisher';
 import type { Quad } from '@origintrail-official/dkg-storage';
-import { normalizeIdentityObject } from './graph-scoped-swm-operation-identity.js';
+import { normalizeIdentityObject, shareAuthorNames } from './graph-scoped-swm-operation-identity.js';
 const DKG = 'http://dkg.io/ontology/';
 const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
 const WORKSPACE_OPERATION = `${DKG}WorkspaceOperation`;
@@ -123,7 +123,6 @@ export interface GraphScopedSwmRecoveryDescriptor {
   readonly metadataQuads: readonly Quad[];
 }
 
-const PROV_WAS_ATTRIBUTED_TO = 'http://www.w3.org/ns/prov#wasAttributedTo';
 export const SWM_HEAD_SUFFIX = '#dkg-swm-head';
 export const SWM_SHARE_OPERATION_ID = 'http://dkg.io/ontology/shareOperationId';
 export interface HeadOperationReference {
@@ -593,8 +592,7 @@ function validateOperationRows(params: {
       kaUal: params.kaUal,
       assertionVersion: params.assertionVersion,
       ...(operationSubGraph === undefined ? {} : { subGraphName: operationSubGraph }),
-      authorIdentities: distinctObjects(rows, PROV_WAS_ATTRIBUTED_TO)
-        .map(normalizeIdentityObject),
+      authorIdentities: shareAuthorNames(rows).map(normalizeIdentityObject),
     },
   };
 }

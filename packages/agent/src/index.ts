@@ -476,7 +476,7 @@ export {
   type PendingSenderKeyEntry,
   type AssertionArtifactKind,
   type ImportedArtifactByteStore,
-  type DurableSyncDiagnostics,
+  type DurableSyncDiagnostics, type DurableSyncCounters,
   type DurableSyncResult,
   type FinalizationRecoveryStoreFactory,
   type SharedMemorySyncDiagnostics,
@@ -644,8 +644,8 @@ export {
   type SyncPeerResolution,
 } from './dkg-agent-cg-resolve.js';
 export {
-  classifyDurableProgress,
-  createFailedPeerDurableSyncResult,
+  classifyDurableProgress, catchupPhaseResponded, deferredDurableProgress,
+  createFailedPeerDurableSyncResult, skippedDurableSync,
   isDurableSyncComplete,
   normalizeDurableSyncResult,
   type DurableProgressClassification,
@@ -674,6 +674,12 @@ export {
   selectSwmSnapshotCoverage,
   sharedMemoryRoundFoundNothingMissing,
 } from './sync/shared-memory-diagnostics.js';
+// When each peer last delivered a graph's shared-memory rows: the CLI catch-up
+// walk tells a silent straggler from one that may hold data this node lacks.
+export {
+  SHARED_MEMORY_DELIVERY_LOOKBACK_MS, SharedMemoryRequestScope,
+  sharedMemoryPeerDeliveriesFor,
+} from './sync/shared-memory-peer-deliveries.js';
 // 2026-07-08 sync-storm mitigation (#1233) — resolve the opt-in `agents/_meta`
 // fetch flag. Exported on the public surface so the CLI daemon lifecycle resolves
 // it identically to the in-agent lifecycle, without deep-importing `dist/`.
@@ -689,6 +695,7 @@ export { preparePublicSnapshotCheckpoint } from './public-snapshot-checkpoint.js
 export { buildNativeSnapshotCheckpoint } from './snapshot-native-build.js';
 
 export { resumePublicCheckpointEdge, openResumablePublicCheckpointEdge } from './snapshot-resume-edge.js';
+export { ContextGraphNodeListIncompleteError, CONTEXT_GRAPH_NODE_LIST_INCOMPLETE_CODE } from './context-graph-node-list.js';
 export { CatalogPublicationAdmissionError, CATALOG_PUBLICATION_ADMISSION_CODE } from './catalog-publication-admission-error.js';
 export type { SwmHostCatchupOptions, SwmHostCatchupResult, SwmHostCatchupEntryReport, SwmConnectedHostCatchupOptions, SwmConnectedHostCatchupResult } from './swm/host-catchup-types.js';
 
@@ -697,3 +704,26 @@ export type { PreparedSnapshotCheckpoint, SnapshotCheckpointManifest, VerifiedNa
 export { ListContextGraphsBudgetExceeded, isListContextGraphsBudgetExceeded, type ListContextGraphsBudgetExceededLike } from './context-graph-list-budget-error.js';
 
 export { readableViewSemanticsDeltaReport } from './view-semantics-delta-report.js';
+
+export type { PublishAuthorSelection } from './internal/knowledge-asset-vm-publish-request.js';
+
+export {
+  SwmCatchupRounds, type SwmCatchupDiagnostics, type SwmCatchupRound, type SwmCatchupRoundOptions,
+} from './sync/swm-catchup-rounds.js';
+export {
+  addCatchupPlaneEvidence,
+  catchupPeerPlaneEvidence,
+  catchupPlaneCompletedWithoutFailure,
+  catchupPlaneProvenByAuthorityHostedEmpty,
+  catchupPlaneProvenByData,
+  catchupPlaneProvenByHeldContent,
+  catchupPlaneProvenBySelectedScope,
+  catchupPlaneProvenByUnanimousEmpty,
+  catchupPlaneReady,
+  catchupRoundBrokeOffAnswer,
+  catchupUnanimousEmptyPersistable,
+  attemptedCatchupPlane, catchupPeerVerdict, classifyCatchupPlane, type CatchupPeerPlane,
+  type CatchupPhaseProgress,
+  type CatchupPlaneCompletionEvidence,
+  type CatchupPlaneRoundDiagnostics,
+} from './sync/catchup-proof.js';

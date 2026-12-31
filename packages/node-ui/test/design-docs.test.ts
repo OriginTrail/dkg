@@ -1,5 +1,5 @@
 /**
- * DESIGN.md stays in step with the code (DESIGN.md · Other tokens): every token
+ * DESIGN.md stays in step with the code (DESIGN.md, Other tokens): every token
  * and ds component is described, and every token it names still exists.
  */
 import { describe, expect, it } from 'vitest';
@@ -23,7 +23,7 @@ describe('DESIGN.md', () => {
     expect(components.filter((name) => !design.includes(name))).toEqual([]);
   });
 
-  // DESIGN.md · Adding to the system, step 3: a component nobody can see on the
+  // DESIGN.md, Adding to the system, step 3: a component nobody can see on the
   // reference page doesn't get reused, so the next screen builds its own.
   it('shows every ds component on the reference page', () => {
     const page = readFileSync(resolve(root, 'src/ui/design-system.tsx'), 'utf8');

@@ -1,14 +1,14 @@
 {
   "name": "@origintrail-official/dkg-mcp",
-  "version": "10.1.4",
+  "version": "10.2.8",
   "description": "MCP server for the OriginTrail DKG: shared, verifiable memory for AI agents. Gives Claude Code, Cursor, Codex and other MCP clients tools to write, share, search, query and publish knowledge in a local DKG node.",
   "mcpName": "io.github.OriginTrail/dkg",
   "type": "module",
-  "main": "dist/index.js",
+  "main": "dist/main.js",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "types": "./dist/main.d.ts",
+      "import": "./dist/main.js"
     },
     "./package.json": "./package.json",
     "./client": {
@@ -47,7 +47,7 @@
     "@origintrail-official/dkg-core": "workspace:*",
     "@origintrail-official/dkg-rdf-utils": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.32.1",
-    "zod": "^3.25",
+    "zod": "^4.6.6",
     "yaml": "^2.6.0"
   },
   "devDependencies": {

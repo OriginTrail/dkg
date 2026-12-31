@@ -2,7 +2,8 @@
 // throws → 500 PluginError before response start, else destroy the socket so a truncated body isn't seen as 200.
 
 import { jsonResponse } from '../http-utils.js';
-import type { RequestContext as PluginRequestContext } from '../plugin-api.js';
+import { toPluginRequestContext } from '../plugin-api.js';
+import { pluginAnswers } from '../route-access.js';
 import type { RequestContext } from './context.js';
 
 function responseStarted(res: RequestContext['res']): boolean {
@@ -10,14 +11,11 @@ function responseStarted(res: RequestContext['res']): boolean {
 }
 
 export async function handlePluginRoutes(ctx: RequestContext): Promise<void> {
-  const pluginContext: PluginRequestContext = {
-    ...ctx,
-    requestToken: ctx.actor.authentication.acceptedToken,
-    publisherRuntime: ctx.publisherState.runtime,
-    publisherAvailability: ctx.publisherState.availability,
-  };
+  const pluginContext = toPluginRequestContext(ctx);
   for (const plugin of ctx.routePlugins) {
     if (responseStarted(ctx.res)) return;
+    // A route the plugin does not declare is for the node operator; for others it is not there.
+    if (!pluginAnswers(plugin, ctx.actor.authentication, ctx.req.method, ctx.path)) continue;
     try {
       await plugin.handle(pluginContext);
     } catch (err) {

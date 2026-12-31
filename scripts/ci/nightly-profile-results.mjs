@@ -5,6 +5,8 @@ import { playwrightExecutions } from '../lib/playwright-executions.mjs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+// The dashboard specs that only the nightly runs: PW_DEVNET_LOCAL=1 adds the folder to the seven shards.
+export const LOCAL_SPECS = 'packages/node-ui/e2e/specs/devnet-local';
 export const LIFECYCLE_FILE = 'devnet-local/wm-swm-vm-lifecycle.devnet.spec.ts';
 export const LIFECYCLE_TESTS = [
   'creates WM assertion on devnet CG',
@@ -19,7 +21,7 @@ export const LIFT_TEST = 'generated claim, validate, finalize and restart sequen
 export const browserExecutions = report => [...playwrightExecutions(report)];
 
 /** Collect every error: missing UI evidence must not hide a publisher failure. */
-export function summarizeNightlyProfile({ profile, needs, browsers = [], campaigns = [], now = new Date().toISOString() }) {
+export function summarizeNightlyProfile({ profile, needs, browsers = [], campaigns = [], localSpecs = [], now = new Date().toISOString() }) {
   const errors = [];
   const summary = { schemaVersion: 1, ...profile, recordedAt: now, status: 'failed', errors,
     jobs: Object.fromEntries(Object.entries(needs).map(([key, value]) => [key, value.result])),
@@ -57,6 +59,14 @@ export function summarizeNightlyProfile({ profile, needs, browsers = [], campaig
         errors.push(`Required lifecycle scenario did not pass exactly once: ${title}`);
       }
     }
+    // A spec of the folder that no shard ran, or a test in it that was skipped, would otherwise go unnoticed.
+    for (const spec of localSpecs) {
+      const tests = browsers.flatMap(row => row.tests).filter(test => test.file?.endsWith(`devnet-local/${spec}`));
+      if (!tests.length) errors.push(`No shard ran devnet-local/${spec}`);
+      for (const test of tests) {
+        if (test.attempts.at(-1)?.status === 'skipped') errors.push(`Skipped in devnet-local/${spec}: ${test.title}`);
+      }
+    }
     if (campaigns.length !== 1) errors.push('Missing/duplicate lift lifecycle campaign');
     for (const campaign of campaigns) {
       if (!validated || campaign.schemaVersion !== 1 || campaign.identity !== LIFT_TEST || campaign.status !== 'passed'
@@ -80,7 +90,7 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
     catch (error) { readErrors.push(`${file}: ${error.code ?? error.name}`); return null; }
   }
   const profile = JSON.parse(process.env.PROFILE_JSON || 'null');
-  const browsers = [], campaigns = [];
+  const browsers = [], campaigns = [], localSpecs = [];
   if (profile?.profile === 'nightly-equivalent') {
     for (let shard = 1; shard <= 7; shard++) {
       const artifact = `node-ui-playwright-report-${shard}-of-7`;
@@ -89,6 +99,8 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
         durationMs: report.stats?.duration, runtime: report.config?.metadata,
         errors: (report.errors ?? []).map(error => error.message), tests: browserExecutions(report) });
     }
+    try { localSpecs.push(...fs.readdirSync(LOCAL_SPECS).filter(file => file.endsWith('.spec.ts'))); }
+    catch (error) { readErrors.push(`${LOCAL_SPECS}: ${error.code ?? error.name}`); }
     for (const entry of fs.readdirSync(root, { recursive: true })) {
       if (String(entry).endsWith('lift-lifecycle-campaign.json')) {
         const campaign = read(path.join(root, String(entry)));
@@ -96,7 +108,7 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
       }
     }
   }
-  const summary = summarizeNightlyProfile({ profile, needs: JSON.parse(process.env.NEEDS_JSON || '{}'), browsers, campaigns });
+  const summary = summarizeNightlyProfile({ profile, needs: JSON.parse(process.env.NEEDS_JSON || '{}'), browsers, campaigns, localSpecs });
   summary.errors.push(...readErrors);
   if (summary.errors.length) summary.status = 'failed';
   fs.writeFileSync('nightly-profile-summary.json', JSON.stringify(summary, null, 2) + '\n');

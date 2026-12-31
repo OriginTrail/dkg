@@ -317,6 +317,16 @@ describe('collectStateSummary (§4.7.0)', () => {
     expect(fromJson.daemon.nodeRole).toBe('edge');
     expect(fromJson.autoUpdate.source).toBeNull();
   });
+
+  it('reads "autoUpdate": false as disabled, like { "enabled": false }', async () => {
+    const summaryFor = (autoUpdate: unknown) => collectStateSummary(makeDeps({
+      fs: { '/test/.dkg/config.json': JSON.stringify({ nodeRole: 'edge', autoUpdate }) },
+    }));
+    expect((await summaryFor(false)).autoUpdate.enabled).toBe(false);
+    expect((await summaryFor({ enabled: false })).autoUpdate.enabled).toBe(false);
+    expect((await summaryFor(true)).autoUpdate.enabled).toBe(true);
+    expect((await summaryFor(undefined)).autoUpdate.enabled).toBe(true);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1274,7 +1284,7 @@ describe('runDoctor orchestrator', () => {
   describe('node-security dispatch', () => {
     const sqlite = () => ({ DatabaseSync: class {} });
     const unpatched = { version: 'v22.20.0', getBuiltinModule: sqlite };
-    const patched = { version: 'v22.23.5', getBuiltinModule: sqlite };
+    const patched = { version: 'v22.24.0', getBuiltinModule: sqlite };
     // Skip everything else so the exit code reflects node-security alone.
     const otherChecks = ALL_CHECK_IDS.filter((id) => id !== 'node-security');
 

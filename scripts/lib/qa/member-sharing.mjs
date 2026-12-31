@@ -61,15 +61,16 @@ export function inScope(graphCell, scope) {
  * What the connections of one node to one peer say about the topology.
  * `link` is { readable, total, relayed } (from /api/connections); `expect` is
  * 'relayed' (at least one connection, every one through a relay) or 'none'.
- * Returns the problem as a sentence, or null. An unreadable list is a
- * problem: it says nothing about the link.
+ * Returns { verdict, problem }: 'ok' and null, or what is wrong and the
+ * sentence for it. An unreadable list is a problem: it says nothing about the
+ * link.
  */
-export function linkProblem(link, expect, from, to) {
-  if (!link?.readable) return `the connections of ${from} could not be read`;
-  if (expect === 'none') return link.total > 0 ? `${from} holds ${link.total} connection(s) to ${to}` : null;
-  if (link.total === 0) return `${from} holds no connection to ${to}`;
-  if (link.relayed !== link.total) return `${from} holds ${link.total - link.relayed} direct connection(s) to ${to}`;
-  return null;
+export function judgeLink(link, expect, from, to) {
+  if (!link?.readable) return { verdict: 'unreadable', problem: `the connections of ${from} could not be read` };
+  if (expect === 'none' && link.total > 0) return { verdict: 'forbidden', problem: `${from} holds ${link.total} connection(s) to ${to}` };
+  if (expect !== 'none' && link.total === 0) return { verdict: 'missing', problem: `${from} holds no connection to ${to}` };
+  if (expect !== 'none' && link.relayed !== link.total) return { verdict: 'direct', problem: `${from} holds ${link.total - link.relayed} direct connection(s) to ${to}` };
+  return { verdict: 'ok', problem: null };
 }
 
 /**
@@ -193,28 +194,39 @@ export function connectionsObservation(httpStatus, json) {
 /**
  * The topology every conclusion rests on, judged from one observation of each
  * node's connections (`observations`: node number -> connectionsObservation).
- * `links` are [from, to, 'relayed' | 'none'] between node records ({ number,
- * label, peerId }); `members` must hold no connection to a peer outside the
- * devnet (`known`: its peer ids), which could carry the graph. Returns the
- * problems as sentences, those of the links first, or none. A node whose
- * connections could not be read fails every link from it.
+ * `links` are [one, other, 'relayed' | 'none'] between node records ({ number,
+ * label, peerId }), each judged from both ends; `members` must hold no
+ * connection to a peer outside the devnet (`known`: its peer ids), which could
+ * carry the graph. A node whose connections could not be read fails every link
+ * it is an end of. Returns { problems, settling }: the problems as sentences,
+ * those of the links first, or none; and whether another reading may settle
+ * them, because each is a relayed link that one end lacks and the other lists
+ * as it should be. Each end enters a new connection by itself, 20 ms apart on
+ * a node that had just restarted.
  */
-export function topologyProblems({ observations, links, members, known }) {
-  const problems = [];
-  for (const [from, to, expect] of links) {
+export function judgeTopology({ observations, links, members, known }) {
+  const between = (from, to) => {
     const seen = observations.get(from.number);
-    const mine = seen?.readable ? seen.connections.filter(c => c.peerId === to.peerId) : null;
-    const link = mine ? { readable: true, total: mine.length, relayed: mine.filter(c => c.transport === 'relayed').length } : { readable: false };
-    const problem = linkProblem(link, expect, from.label, to.label);
-    if (problem) problems.push(problem);
-  }
-  for (const member of members) {
+    if (!seen?.readable) return { readable: false };
+    const mine = seen.connections.filter(c => c.peerId === to.peerId);
+    return { readable: true, total: mine.length, relayed: mine.filter(c => c.transport === 'relayed').length };
+  };
+  const faultyLinks = links
+    .map(([one, other, expect]) => [[one, other], [other, one]].map(([from, to]) => judgeLink(between(from, to), expect, from.label, to.label)))
+    .filter(ends => ends.some(({ verdict }) => verdict !== 'ok'));
+  const strangers = members.flatMap(member => {
     const seen = observations.get(member.number);
-    if (!seen?.readable) continue; // reported by the link checks
-    const strangers = [...new Set(seen.connections.map(c => c.peerId).filter(id => typeof id === 'string' && !known.has(id)))];
-    if (strangers.length) problems.push(`${member.label} is connected to ${strangers.length} peer(s) that are no node of this devnet (${strangers.map(id => id.slice(-8)).join(', ')}): they could carry the graph`);
-  }
-  return problems;
+    if (!seen?.readable) return []; // reported by the link checks
+    const ids = [...new Set(seen.connections.map(c => c.peerId).filter(id => typeof id === 'string' && !known.has(id)))];
+    if (ids.length === 0) return [];
+    return [`${member.label} is connected to ${ids.length} peer(s) that are no node of this devnet (${ids.map(id => id.slice(-8)).join(', ')}): they could carry the graph`];
+  });
+  // One end lacks the link, and the other lists it as it should be.
+  const settles = ([there, back]) => (there.verdict === 'missing' && back.verdict === 'ok') || (there.verdict === 'ok' && back.verdict === 'missing');
+  return {
+    problems: [...faultyLinks.flat().map(({ problem }) => problem).filter(Boolean), ...strangers],
+    settling: faultyLinks.length > 0 && faultyLinks.every(settles) && strangers.length === 0,
+  };
 }
 
 /** Where a write went, and the write as the report names it. */
@@ -225,13 +237,9 @@ export const describe = record => `"${record.value}" by ${record.author.label} i
  * One pair's result (a write, and a node that must hold it), as an ordinary
  * check with its evidence: held when both reads found the write within the
  * bound; missing otherwise, with what each read last saw; or refused, with
- * whether its author is a member, the refusal's structured code, whether the
- * author held the graph's definition right after it, and `definitionSeen`:
- * whether anything ever showed the author holding it, a snapshot of its
- * history taken when the write is judged (observation.mjs keeps it), so that
- * a definition obtained and lost after the subscription counts.
+ * whether its author is a member and the refusal's structured code.
  */
-export function pairResult(pair, { boundMs, definitionSeen }) {
+export function pairResult(pair, { boundMs }) {
   const secs = ms => Math.round(ms / 1000);
   const what = `${describe(pair.record)} at ${pair.node.label}`;
   const { record } = pair;
@@ -240,7 +248,7 @@ export function pairResult(pair, { boundMs, definitionSeen }) {
       check: 'write-refused', outcome: 'fail', text: `${what}: not written, ${record.error}`,
       evidence: {
         registered: record.graph.registered, private: record.graph.private, member: record.author.member === true,
-        definitionHeld: record.definitionHeld, definitionSeen, errorCode: record.errorCode,
+        errorCode: record.errorCode,
       },
     };
   }
@@ -260,4 +268,41 @@ function readDetail(read) {
   if (read.different) return ` (holds another value: ${read.different})`;
   if (read.error) return ` (${read.error})`;
   return '';
+}
+
+// A worker logs the first when it starts, and the second the moment it is asked to stop.
+const WORKER_START = /^\[([^\]]+)\] Starting DKG \S+ node "/;
+const WORKER_STOP = /^\[[^\]]+\] Shutting down\.\.\.$/;
+
+/**
+ * The workers that left without stopping, from a daemon's log, read once the
+ * node is stopped. A start with no `Shutting down...` since the start before it
+ * follows a worker that left some other way, and only its supervisor can have
+ * started the next: { restartedAt }. A last start with no such line after it is
+ * a worker that left and was not started again: { restartedAt: null }.
+ */
+export function workersThatLeft(log) {
+  const left = [];
+  let running = false;
+  for (const line of log.split('\n')) {
+    const started = WORKER_START.exec(line);
+    if (started) {
+      if (running) left.push({ restartedAt: started[1] });
+      running = true;
+    } else if (WORKER_STOP.test(line)) running = false;
+  }
+  if (running) left.push({ restartedAt: null });
+  return left;
+}
+
+/** Each worker that ended other than cleanly as its supervisor saw it, from worker-exits.jsonl (worker-exit-trace.cjs). */
+export function workerEnds(trace) {
+  const ends = [];
+  for (const line of trace.split('\n')) {
+    let entry = null;
+    try { entry = JSON.parse(line); } catch { /* not a whole line: a process died writing it */ }
+    if (entry?.event !== 'worker-exit' || entry.code === 0) continue;
+    ends.push(`worker ${entry.worker} end at ${entry.at} with ${entry.signal ? `signal ${entry.signal}` : `exit code ${entry.code}`}`);
+  }
+  return ends;
 }

@@ -177,7 +177,8 @@ export interface DKGNodeConfig {
   /**
    * libp2p peerStore: max age in ms before a stored multiaddr is
    * considered expired and must be re-fetched via peer routing. Forwarded
-   * as `peerStore.maxAddressAge` into `createLibp2p`.
+   * as `peerStore.maxAddressAge` into `createLibp2p`. A Core renews what
+   * its directly connected peers announced before it gets that old.
    *
    * Default: undefined → libp2p default (3_600_000 = 1h). On small
    * networks where DHT lookups are flaky, operators may want to bump

@@ -107,6 +107,11 @@ export class StyleEngine {
     this._config = { ...this._config, nodeColors: { ...this._config.nodeColors, ...colors } };
   }
 
+  /** Replace all per-node color overrides: a node left out loses its override. */
+  replaceNodeColors(colors: Record<string, string>): void {
+    this._config = { ...this._config, nodeColors: { ...colors } };
+  }
+
   /** Get the fill color for a node */
   getNodeColor(node: GraphNode): string {
     // 0. Per-node color override (highest priority — used for trust-level coloring)

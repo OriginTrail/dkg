@@ -42,6 +42,15 @@ export function contextGraphDormancyAfterAuthority(
   return authority.reason === 'chain-access-policy-unknown' ? 'deactivated' : 'authorityUnavailable';
 }
 
+/**
+ * Whether a saved graph that the start has not picked up yet counts as loading:
+ * it waits behind the activation limit or for its access to be read, and the
+ * node goes on trying.
+ */
+export function isSavedContextGraphStillLoading(reason: ContextGraphDormancyReason | undefined): boolean {
+  return reason === 'activationCap' || reason === 'authorityUnavailable';
+}
+
 export function projectContextGraphDormancy(
   dormancyById: ReadonlyMap<string, ContextGraphDormancyReason>,
 ): ContextGraphDormancyProjection {

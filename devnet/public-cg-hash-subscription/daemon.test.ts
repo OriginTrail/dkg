@@ -749,6 +749,30 @@ describe('expectLatestJobNamed', () => {
     });
   });
 
+  describe('a job the daemon repeated on its own', () => {
+    const at = (queuedAt: number, finishedAt?: number) => ({ queuedAt, ...(finishedAt === undefined ? {} : { finishedAt }) });
+    const first = jobReply('j1', graph.id, 'done', at(100, 200));
+    const script = (asked: HttpReply, named: HttpReply) => scriptedIo({
+      [byJobId('j1')]: [asked],
+      [byJobId('j2')]: [named],
+      [byName(graph.id)]: [named],
+      [byName(graph.onChainId)]: [named],
+    }).io;
+
+    it('passes when both ids name a job queued after the asked one had settled', async () => {
+      await expect(expectNamed(script(first, jobReply('j2', graph.id, 'running', at(200))))).resolves.toMatchObject({ kind: 'continued', jobId: 'j1' });
+    });
+
+    it.each([
+      ['queued before the asked job had settled', first, jobReply('j2', graph.id, 'done', at(199, 250))],
+      ['keyed by the name hash', first, jobReply('j2', graph.nameHash, 'done', at(300, 400))],
+      ['following a job that continued under the cleartext id', jobReply('j1', graph.nameHash, 'done', { ...at(100, 200), resolvedContextGraphId: graph.id }), jobReply('j2', graph.id, 'done', at(300, 400))],
+      ['following a denied job', jobReply('j1', graph.id, 'denied', at(100, 200)), jobReply('j2', graph.id, 'done', at(300, 400))],
+    ])('fails when the job both ids name is %s', async (_what, asked, named) => {
+      await expect(expectNamed(script(asked, named))).rejects.toThrow(/names job j1 by devnet-hash-sub-daemon-test and 41 \(last lookups: /);
+    });
+  });
+
   // Each case below breaks one lookup of one branch and names the lookup the failure must
   // be about: which job was being waited for, and by which ids. A branch that stopped
   // asserting one of its lookups would pass the case instead, so it would fail here.

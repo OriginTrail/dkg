@@ -15,7 +15,16 @@
 // ConvictionWithdrawalStorage (054b) are new; PublishingConviction moves to
 // 10.2.0, StakingV10 to 10.1.0 (055) and StakingKPI to 10.1.0 (024); 998
 // registers and initializes everything in one Hub transaction, and 998b
-// leaves the activation epoch to the Hub owner, after it.
+// leaves the activation epoch to the Hub owner, after it. Service spending
+// then moves PublishingConviction to 10.4.0, ServiceSubscriptions to 1.4.0
+// and StakingV10 and StakingKPI to 10.2.0, and adds
+// ServiceSpendingStorage (052g): a run from this checkout redeploys
+// the four and deploys it. The hub phase still rehearses the stack's first
+// registration: it stops when the Hub transaction registers no
+// QueryInferenceStorage, QueryInferenceSettlement or
+// ServiceSubscriptionsStorage, as on a fork of today's testnet, whose
+// deployments file records all three. Rehearsing the service-spending upgrade
+// there needs that phase changed first.
 //
 // Why an external anvil fork: Hardhat's in-process fork has no Base hardfork
 // history (see scripts/fork-rehearsal.ts). The deploy pipeline runs through
@@ -40,12 +49,12 @@
 //   PHASE=pre $RUN
 //
 //   # 2. the real deploy pipeline. REDEPLOY lists the entries the scratch copy
-//   #    marks not deployed, which is how the three upgrades are redeployed, as
+//   #    marks not deployed, which is how the four upgrades are redeployed, as
 //   #    the deploy's first step, 000, asks.
 //   #    2a. the guard: with StakingV10 left deployed, 000 refuses the run, before it deploys anything
-//   REDEPLOY=PublishingConviction,StakingKPI npx hardhat deploy --network base_sepolia_v10 --config $CFG  # fails
+//   REDEPLOY=PublishingConviction,ServiceSubscriptions,StakingKPI npx hardhat deploy --network base_sepolia_v10 --config $CFG  # fails
 //   #    2b. the real run
-//   REDEPLOY=PublishingConviction,StakingV10,StakingKPI npx hardhat deploy --network base_sepolia_v10 \
+//   REDEPLOY=PublishingConviction,ServiceSubscriptions,StakingV10,StakingKPI npx hardhat deploy --network base_sepolia_v10 \
 //     --config $CFG | tee cache/rfc27-fork/deploy.log
 //
 //   # 3. optional: the Hub owner's two transactions sent with cast as the

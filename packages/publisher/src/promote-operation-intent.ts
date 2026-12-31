@@ -34,17 +34,25 @@ export function parsePromoteOperationIntent(
   return validatePromoteOperationIntent(parsed, expectedOperationId);
 }
 
+/** The policy and the peers that a caller names, checked against each other. */
+export function normalizeNamedAccess(
+  { accessPolicy, allowedPeers: peers }: Pick<CreatePromoteOperationIntentInput, 'accessPolicy' | 'allowedPeers'>,
+): Pick<PromoteOperationIntent, 'accessPolicy' | 'allowedPeers'> {
+  const allowedPeers = canonicalizeAllowedPeers(peers ?? []);
+  if (accessPolicy === 'allowList' && allowedPeers.length === 0) {
+    throw new Error('Graph-scoped assertion allowList policy requires allowedPeers');
+  }
+  if (accessPolicy !== 'allowList' && allowedPeers.length > 0) {
+    throw new Error('Graph-scoped assertion allowedPeers requires allowList policy');
+  }
+  return Object.freeze({ accessPolicy, allowedPeers: Object.freeze(allowedPeers) });
+}
+
 /** Normalize fresh caller input; replay always uses the previously parsed envelope. */
 export function createPromoteOperationIntent(
   input: CreatePromoteOperationIntentInput,
 ): PromoteOperationIntent {
-  const allowedPeers = canonicalizeAllowedPeers(input.allowedPeers ?? []);
-  if (input.accessPolicy === 'allowList' && allowedPeers.length === 0) {
-    throw new Error('Graph-scoped assertion allowList policy requires allowedPeers');
-  }
-  if (input.accessPolicy !== 'allowList' && allowedPeers.length > 0) {
-    throw new Error('Graph-scoped assertion allowedPeers requires allowList policy');
-  }
+  const { accessPolicy, allowedPeers } = normalizeNamedAccess(input);
   const publisherPeerId = input.publisherPeerId?.trim();
   return validatePromoteOperationIntent({
     version: 1,
@@ -52,7 +60,7 @@ export function createPromoteOperationIntent(
     timestampMs: input.timestampMs,
     ...(publisherPeerId ? { publisherPeerId } : {}),
     confirmationRequired: input.confirmationRequired,
-    accessPolicy: input.accessPolicy,
+    accessPolicy,
     allowedPeers,
   }, input.operationId);
 }

@@ -252,6 +252,20 @@ describe('EVMChainAdapter.readContextGraphStorageRange in a background pass', ()
     ]);
   });
 
+  it.each([
+    ['one graph somebody waits for', 'foreground', 1, 'pointRead'],
+    ['one graph in a background pass', 'background', 1, 'wideLogScan'],
+    ['several graphs', 'foreground', 2, 'wideLogScan'],
+  ] as const)('gives an endpoint that never answers the time for %s', async (_what, requestClass, maxIds, policy) => {
+    const { adapter, requests } = makeBackgroundAdapter({ graphs: graphsUpTo(3), latestId: 3 });
+
+    await withRpcRequestContext({ requestClass }, () => adapter.readContextGraphStorageRange({ fromId: 1n, maxIds }));
+
+    const caps = requests.filter(({ consumer }) => consumer === 'listContextGraphsFromChain').map((request) => request.policy);
+    expect(caps.length).toBeGreaterThan(2);
+    expect(new Set(caps)).toEqual(new Set([policy]));
+  });
+
   it('returns the range a foreground read gives, which still reads id by id', async () => {
     const graphs = graphsUpTo(5);
     graphs.set(2, { ...graphs.get(2), active: false, publishPolicy: 0, publishAuthority: AUTHORITY });

@@ -490,6 +490,44 @@ describe('ProtocolRouter', () => {
       }
     });
 
+    it('asks for each stream what it may send, ends it when told, and gives the grant back once its handler is done', async () => {
+      const fixture = makeInboundFixture();
+      const released: string[] = [];
+      let handled = 0;
+      let allowed = 2;
+      let end: ((reason: Error) => void) | undefined;
+      fixture.router.register(PROTOCOL, async (data) => {
+        handled++;
+        expect(released).toHaveLength(handled - 1);
+        return data;
+      }, {
+        maxReadBytes: (remotePeer, abort) => {
+          end = abort;
+          return { maxBytes: allowed, release: () => { released.push(remotePeer); } };
+        },
+      });
+      const served = new FakeInboundStream([new Uint8Array([1, 2])]);
+      await fixture.invoke(served);
+      expect(served.sent).toEqual(new Uint8Array([1, 2]));
+      expect(released).toHaveLength(1);
+
+      const over = new FakeInboundStream([new Uint8Array([1, 2, 3])]);
+      await fixture.invoke(over);
+      expect(over.sent).toBeNull();
+      expect(handled).toBe(1);
+      expect(released).toHaveLength(2);
+
+      // The same bytes under a larger grant, but the stream is ended while it is read.
+      allowed = 3;
+      const cut = new FakeInboundStream([new Uint8Array([1, 2, 3])]);
+      const invoked = fixture.invoke(cut);
+      end!(new Error('ended'));
+      await invoked;
+      expect(handled).toBe(1);
+      expect(cut.sent).toBeNull();
+      expect(released).toHaveLength(3);
+    });
+
     it('passes a live AbortSignal to raw handlers and preserves it through close', async () => {
       let seenSignal: AbortSignal | undefined;
       const fixture = makeInboundFixture();

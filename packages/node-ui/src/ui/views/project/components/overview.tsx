@@ -5,7 +5,7 @@ import { useProjectProfile } from '../../../hooks/useProjectProfile.js';
 import { canonicalAgentDid, normalizeAccessPolicy } from '../../../lib/contextGraphSidebar.js';
 import { layerNoun, useCanonicalTriples, type LayerView } from '../helpers.js';
 import { StatStrip } from '../../../components/ContextGraphPrimitives.js';
-import { useNodeEvents } from '../../../hooks/useNodeEvents.js';
+import { announceJoinDecision, useNodeEvents } from '../../../hooks/useNodeEvents.js';
 import { AgentDot } from '../../../components/AgentDot.js';
 import { overviewRoleState, type OverviewAgentIdentity, type OverviewAgentStatus, type OverviewParticipantsStatus } from './overview-role.js';
 import { useContextGraphColor, ContextGraphMark } from '../../../context-graph-colors.js';
@@ -13,6 +13,8 @@ import { Count } from '../../../components/ds/Badge.js';
 import { Check, Diamond, X } from 'lucide-react';
 import { RANK_ICON } from './rank-icon.js';
 import { Loading } from '../../../components/ds/Loading.js';
+import { Note } from '../../../components/ds/Note.js';
+import { joinRequestFailure, type JoinRequestFailure } from '../../../hooks/useNotificationsFeed.js';
 import { formatNumber, truncateAddress } from '../../../lib/format.js';
 
 // ─── Project Header Strip ────────────────────────────────────
@@ -226,9 +228,12 @@ export function ProjectOverviewCard({
   currentAgentStatus = 'ok',
   onSwitchLayer,
   onOpenPrimer,
+  noProfile = false,
 }: {
   cg: any;
   memory: ReturnType<typeof useMemoryEntities>;
+  /** The graph has data, and the node answered that it has no project profile. */
+  noProfile?: boolean;
   /** Count of user-facing sub-graphs (excludes the reserved `meta`
    *  slug). `null` while loading or on fetch error. */
   subGraphCount?: number | null;
@@ -377,6 +382,11 @@ export function ProjectOverviewCard({
           </button>
         )}
       </div>
+      {noProfile && (
+        <p className="v10-project-note" role="status">
+          No project profile found. Select a memory layer below to explore this context graph.
+        </p>
+      )}
       {/* §4.2.1 Delta 2 (locked) — M6 layer-availability status copy
           renders as a `title` tooltip on the Entities cell, not as
           an inline `hint:`, to keep the 4-card grid clean. */}
@@ -437,8 +447,8 @@ export function ProjectOverviewCard({
       </div>
       {/* Participant agents (§4.2.1) — uniform "Participant agents"
           heading regardless of access policy. The current user's
-          row carries the `· you` suffix; the curator (whether the
-          current user or someone else) gets `· curator`. Glyphs are
+          row carries the `(you)` suffix; the curator (whether the
+          current user or someone else) gets `(curator)`. Glyphs are
           applied in CSS via `.is-self` / `.is-curator` — never in the
           data string. */}
       <div className="v10-po-people" data-section="participants">
@@ -447,7 +457,7 @@ export function ProjectOverviewCard({
           // Codex review bug A — `/participants` returns `allowedAgents`
           // and does NOT include the curator on a private CG. Render
           // the de-duplicated UNION so the curator's own row is always
-          // present (and so the ` · curator` / ` · you · curator`
+          // present (and so the `(curator)` / `(you) (curator)`
           // markers actually have a row to attach to). On a public CG
           // where the curator may already be in `allowedAgents`, the
           // dedup makes this a no-op.
@@ -512,8 +522,8 @@ export function ProjectOverviewCard({
                 const isSelf = selfIds.has(canonical);
                 const isCurator = !!curatorCanonical && canonical === curatorCanonical;
                 // ui-lead item 2 — suffixes render as separate
-                // `.v10-po-participant-tag` spans so the spacing
-                // (the `·` separator) lives in CSS `::before`
+                // `.v10-po-participant-tag` spans so the
+                // brackets live in CSS `::before` and `::after`
                 // pseudo-content instead of the data string.
                 // `aria-label` preserves a screen-reader-friendly
                 // form, since the visible separators aren't in the
@@ -565,6 +575,7 @@ export function PendingJoinRequestsSection({
   const [requests, setRequests] = useState<PendingJoinRequest[]>([]);
   const [processing, setProcessing] = useState<string | null>(null);
   const [status, setStatus] = useState<'idle' | 'loading' | 'error'>('loading');
+  const [actionError, setActionError] = useState<JoinRequestFailure | null>(null);
   // Mirror `cancelled` across the effect via a ref so the
   // event-driven refetch path can share it with the mount-effect
   // path without re-creating the closure on every render.
@@ -623,6 +634,8 @@ export function PendingJoinRequestsSection({
       && event.type !== 'join_rejected'
     ) return;
     if (event.data?.contextGraphId !== contextGraphId) return;
+    // Its own answer has already taken the row off the list.
+    if (event.from === 'overview') return;
     refresh();
   }, [contextGraphId, refresh]));
 
@@ -644,22 +657,37 @@ export function PendingJoinRequestsSection({
     );
   }
 
+  const showFailure = (failure: JoinRequestFailure) => {
+    setActionError(failure);
+    if (!failure.handled) return;
+    refresh();
+    onParticipantsChanged?.();
+  };
+
   const handleApprove = async (addr: string) => {
     setProcessing(addr);
+    setActionError(null);
     try {
       await approveJoinRequest(contextGraphId, addr);
+      announceJoinDecision('join_approved', contextGraphId, 'overview');
       setRequests(prev => prev.filter(r => r.agentAddress !== addr));
       onParticipantsChanged?.();
-    } catch { /* noop */ } finally { setProcessing(null); }
+    } catch (err) {
+      showFailure(joinRequestFailure('approve', addr, err));
+    } finally { setProcessing(null); }
   };
 
   const handleReject = async (addr: string) => {
     setProcessing(addr);
+    setActionError(null);
     try {
       await rejectJoinRequest(contextGraphId, addr);
+      announceJoinDecision('join_rejected', contextGraphId, 'overview');
       setRequests(prev => prev.filter(r => r.agentAddress !== addr));
       onParticipantsChanged?.();
-    } catch { /* noop */ } finally { setProcessing(null); }
+    } catch (err) {
+      showFailure(joinRequestFailure('reject', addr, err));
+    } finally { setProcessing(null); }
   };
 
   return (
@@ -701,6 +729,11 @@ export function PendingJoinRequestsSection({
                   </div>
                 ))}
               </div>}
+      {actionError && (
+        <Note tone={actionError.handled ? 'success' : 'danger'} stack role={actionError.handled ? 'status' : 'alert'} className="v10-inset-note">
+          {actionError.text}
+        </Note>
+      )}
     </section>
   );
 }

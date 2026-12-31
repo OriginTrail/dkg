@@ -49,6 +49,8 @@ export interface ReadAttempt<T extends StickyEndpoint> {
   recordSuccess(): void;
   /** This endpoint failed the read with `error`, and the pass moves on. */
   recordFailure(error: unknown): void;
+  /** The pass moves on, but this endpoint had no fair chance to answer: nothing was learned about it. */
+  recordInconclusive(): void;
 }
 
 export interface EndpointReadRefusalsConfig {

@@ -30,6 +30,10 @@ const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
  * anvil account or impersonated.
  */
 export async function measureTx(ctx: Ctx, from: string, to: string, data: string, hi = 30_000_000n): Promise<GasMeasure> {
+  // No transaction may ask for more gas than a block holds: 30M on Base, 17M
+  // on Gnosis. Start the search at the lower of the two.
+  const blockGasLimit = (await ctx.hre.ethers.provider.getBlock('latest'))?.gasLimit;
+  if (blockGasLimit !== undefined && blockGasLimit < hi) hi = blockGasLimit;
   // A cold fork fetches every slot a large claim reads from the upstream
   // endpoint, which can fail transiently (an HTTP 502 or 429): one call first,
   // retried, fills anvil's cache, which the snapshots below keep.

@@ -36,7 +36,7 @@
  * true post-jitter ceiling. Growth and attempts are cadence-independent.
  */
 
-import type { AsyncLiftChainCheckOutcome, AsyncLiftLastChainCheck } from './async-lift-publisher-types.js';
+import type { AsyncLiftLastChainCheck } from './async-lift-publisher-types.js';
 
 const CHAIN_PROOF_BACKOFF_BASE_MS = 30_000;
 const CHAIN_PROOF_BACKOFF_MAX_MS = 10 * 60_000;
@@ -45,6 +45,8 @@ const CHAIN_PROOF_AWAITING_CONFIRMATIONS_BACKOFF_MAX_MS = 2 * 60_000;
 const CHAIN_PROOF_AWAITING_CONFIRMATIONS_BASE_CAP_MS = Math.floor(
   CHAIN_PROOF_AWAITING_CONFIRMATIONS_BACKOFF_MAX_MS / (1 + CHAIN_PROOF_BACKOFF_JITTER),
 );
+
+type Observation = Omit<AsyncLiftLastChainCheck, 'at'>;
 
 export type ChainProofRetryCadence = 'awaiting-confirmations' | 'default';
 
@@ -55,7 +57,7 @@ export interface ChainProofScheduleTurn {
    * as observability only — it never influences the cadence, the attempt count or ownership. It is
    * REQUIRED, so a call site cannot forget it and silently erase the observation.
    */
-  defer(cadence: ChainProofRetryCadence, outcome: AsyncLiftChainCheckOutcome): void;
+  defer(cadence: ChainProofRetryCadence, observation: Observation): void;
   settled(): void;
 }
 
@@ -124,8 +126,8 @@ export class ChainProofRetrySchedule {
         for (const { jobId, identity } of candidates) {
           if (!this.admitObservation(jobId, identity, atMs, token)) continue;
           turns.set(jobId, {
-            defer: (cadence: ChainProofRetryCadence, outcome: AsyncLiftChainCheckOutcome) =>
-              this.deferTurn(jobId, identity, cadence, token, outcome),
+            defer: (cadence: ChainProofRetryCadence, observation: Observation) =>
+              this.deferTurn(jobId, identity, cadence, token, observation),
             settled: () => this.settleTurn(jobId, identity),
           });
         }
@@ -175,7 +177,7 @@ export class ChainProofRetrySchedule {
     identity: string,
     cadence: ChainProofRetryCadence,
     token: number,
-    outcome: AsyncLiftChainCheckOutcome,
+    observation: Observation,
   ): void {
     const entry = this.entries.get(jobId);
     // A missing entry here means the slot was SETTLED after this turn was admitted (admission
@@ -195,7 +197,7 @@ export class ChainProofRetrySchedule {
       observedToken: Math.max(token, entry.observedToken),
       dueAt: nowMs + backoffMs + Math.floor(this.deps.rand() * backoffMs * CHAIN_PROOF_BACKOFF_JITTER),
       attempts,
-      lastCheck: { outcome, at: nowMs },
+      lastCheck: { ...observation, at: nowMs },
     });
   }
 

@@ -2,9 +2,11 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useLayoutStore, maxBottomHeight } from '../../stores/layout.js';
 import { api } from '../../api-wrapper.js';
 import { formatTime, formatDuration, shortId } from '../../hooks.js';
+import { isForbidden, OPERATOR_ONLY_MESSAGE } from '../../http.js';
 import { opTone } from '../../op-type-colors.js';
 import { pressable } from '../../lib/pressable.js';
 import { OperationStatusBadge } from '../OperationStatusBadge.js';
+import { ErrorNote } from '../ds/ErrorNote.js';
 
 const BOTTOM_TABS = ['Node log', 'Transactions'] as const;
 type BottomTab = typeof BOTTOM_TABS[number];
@@ -76,17 +78,33 @@ function useAutoScroll(dep: unknown) {
   return scrollRef;
 }
 
+// A request that failed says so, rather than passing for "nothing there". Rows
+// already on screen stay until a later refresh succeeds.
+function LoadError({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <div className="v10-bottom-error">
+      <ErrorNote onRetry={onRetry}>{message}</ErrorNote>
+    </div>
+  );
+}
+
+function OperatorOnly() {
+  return <div className="v10-bottom-empty">{OPERATOR_ONLY_MESSAGE}</div>;
+}
+
 // ── Node log ─────────────────────────────────────────────────────────────────
 
 function NodeLogContent() {
   const [lines, setLines] = useState<string[]>([]);
   const [filter, setFilter] = useState('');
   const [level, setLevel] = useState<'all' | 'error' | 'warn' | 'info' | 'debug'>('all');
+  const [failed, setFailed] = useState(false);
+  const [forbidden, setForbidden] = useState(false);
 
   const load = useCallback(() => {
     api.fetchNodeLog({ lines: 300, q: filter || undefined })
-      .then(({ lines: l }: any) => setLines((l ?? []).map(stripAnsi)))
-      .catch(() => {});
+      .then(({ lines: l }: any) => { setLines((l ?? []).map(stripAnsi)); setFailed(false); setForbidden(false); })
+      .catch((error) => { setFailed(true); setForbidden(isForbidden(error)); });
   }, [filter]);
 
   useEffect(() => { load(); const iv = setInterval(load, 3_000); return () => clearInterval(iv); }, [load]);
@@ -94,6 +112,8 @@ function NodeLogContent() {
   const visible = lines.filter(l => level === 'all' || classifyLine(l) === level);
   const lastLine = visible.length > 0 ? visible[visible.length - 1] : '';
   const scrollRef = useAutoScroll(lastLine);
+
+  if (forbidden) return <OperatorOnly />;
 
   return (
     <div className="v10-log-container">
@@ -123,11 +143,17 @@ function NodeLogContent() {
           <option value="debug">Debug</option>
         </select>
       </div>
+      {failed && (
+        <LoadError
+          message={lines.length > 0 ? 'Couldn’t refresh the node log. Showing what was last loaded.' : 'Couldn’t load the node log.'}
+          onRetry={load}
+        />
+      )}
       <div className="v10-log-output" ref={scrollRef}>
         {visible.map((line, i) => (
           <div key={i} className={LEVEL_CLASS[classifyLine(line)]}>{line}</div>
         ))}
-        {visible.length === 0 && (
+        {visible.length === 0 && !(failed && lines.length === 0) && (
           <div className="v10-log-line v10-log-line-muted">No log output</div>
         )}
       </div>
@@ -149,6 +175,8 @@ const TX_OP_TYPES = new Set(['publish', 'publishFromSWM', 'update', 'ka-update',
 function TransactionsContent() {
   const [ops, setOps] = useState<any[]>([]);
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [forbidden, setForbidden] = useState(false);
 
   const load = useCallback(() => {
     const from = String(Date.now() - 6 * 60 * 60_000);
@@ -159,8 +187,10 @@ function TransactionsContent() {
         // Don't drop the ones that never reached the `chain` phase — those are
         // local-first publishes/updates the operator still wants to see. (F2)
         setOps(data?.operations ?? []);
+        setFailed(false);
+        setForbidden(false);
       })
-      .catch(() => {});
+      .catch((error) => { setFailed(true); setForbidden(isForbidden(error)); });
   }, []);
 
   useEffect(() => {
@@ -169,8 +199,17 @@ function TransactionsContent() {
     return () => clearInterval(iv);
   }, [load]);
 
+  if (forbidden) return <OperatorOnly />;
+
+  const loadError = failed && (
+    <LoadError
+      message={ops.length > 0 ? 'Couldn’t refresh activity. Showing what was last loaded.' : 'Couldn’t load activity.'}
+      onRetry={load}
+    />
+  );
+
   if (ops.length === 0) {
-    return (
+    return loadError || (
       <div className="v10-bottom-empty">
         No publish, update, or verify activity in the last 6 hours.
       </div>
@@ -179,6 +218,7 @@ function TransactionsContent() {
 
   return (
     <div className="v10-log-output v10-log-output-scroll">
+      {loadError}
       <div className="ds-table-scroll"><table className="v10-bottom-table">
         <thead>
           <tr className="v10-bottom-head-row">

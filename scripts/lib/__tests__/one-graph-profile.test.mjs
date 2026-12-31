@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -130,4 +130,46 @@ test('a run reclaims only nodes of its own suite whose run has ended; a running 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+
+test('failure cleanup preserves a late Edge log before cancelling and removing its pending start', { timeout: 5_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'one-graph-pending-start-'));
+  const nodeDir = node => join(dir, `node${typeof node === 'object' ? node.number : node}`);
+  const calls = [];
+  let claimed;
+  const claimWritten = new Promise(resolve => { claimed = resolve; });
+  const devnet = {
+    dir, nodeDir, logFile: node => join(nodeDir(node), 'daemon.log'),
+    nodePorts: () => [], listening: () => false,
+    devnetSh(args, env, _timeout, { signal }) {
+      assert.deepEqual(args, ['addnode', '10', 'edge']);
+      mkdirSync(nodeDir(10));
+      writeFileSync(join(nodeDir(10), env.DEVNET_ADDNODE_MARK_NAME), `${env.DEVNET_ADDNODE_MARK_TEXT}\n`);
+      writeFileSync(join(nodeDir(10), 'daemon.log'), 'late Edge failed during startup\n');
+      claimed();
+      return new Promise(resolve => signal.addEventListener('abort', () => {
+        calls.push('cancelled');
+        resolve({ status: null, output: 'interrupted' });
+      }, { once: true }));
+    },
+    devnetShSync(args) { calls.push(args.join(' ')); return { status: 0, output: '' }; },
+  };
+  const edges = new OneGraphEdges(devnet, { stamp: 'pending-run', log: { say() {}, note() {} } });
+  t.after(() => { edges.cleanup({ keep: false, failed: false }); rmSync(dir, { recursive: true, force: true }); });
+  edges.allocate({ relays: [RELAY1, RELAY2] });
+  const startFailed = assert.rejects(edges.start(edges.late), /temporary node 10 could not be added/);
+  await claimWritten;
+  assert.equal(edges.pending.size, 1);
+  assert.equal(readFileSync(edges.ownMark(10), 'utf8'), 'pending-run late starting\n');
+
+  edges.cleanup({ keep: false, failed: true });
+  await startFailed;
+
+  assert.equal(readFileSync(join(dir, 'one-graph-promotion', 'pending-run', 'node10-late.daemon.log'), 'utf8'),
+    'late Edge failed during startup\n');
+  assert.equal(existsSync(nodeDir(10)), false);
+  assert.ok(calls.includes('cancelled'));
+  assert.ok(calls.includes('stop-node 10'));
+  assert.equal(edges.pending.size, 0);
 });

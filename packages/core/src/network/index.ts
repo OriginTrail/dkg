@@ -1,6 +1,7 @@
 export type {
   Network,
   PeerConnectionNetwork,
+  FindPeerOptions,
   NodeIdentity,
   Address,
   DialOpts,
@@ -8,7 +9,7 @@ export type {
   PeerRecoveryStageOpts,
   ProtocolHandler,
 } from './network.js';
-export { PeerConnectionUnresolvedError } from './network.js';
+export { PeerConnectionUnresolvedError, type PeerDialHistory } from './network.js';
 
 export { LibP2PNetwork } from './libp2p-network.js';
 export {

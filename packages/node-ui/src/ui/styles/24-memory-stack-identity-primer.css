@@ -98,13 +98,13 @@
   color: var(--cell-color, var(--text-primary));
   line-height: 1;
 }
-.v10-memstack-cell-n-lbl {
+/* The part is the label and the comma after it. */
+.v10-memstack-cell-n-part, .v10-memstack-cell-n-lbl {
   font-size: var(--fs-micro);
   color: var(--text-tertiary);
   text-transform: uppercase;
   letter-spacing: var(--ls-caps);
 }
-.v10-memstack-cell-sep { color: var(--text-ghost); margin: 0 var(--space-2); }
 .v10-memstack-cell-t {
   font-family: var(--font-mono);
   font-size: var(--fs-control);

@@ -26,8 +26,8 @@ import { hasNodeOperatorReadAccess, requireContextGraphReadAuthority } from './c
 // error mapping, and response shapes are identical to the legacy handlers.
 // Shared logic lives in `./shared-assertion-helpers.js`.
 
-import { type RequestContext } from "./context.js";
-import { authenticatedAgentAddress } from '../../auth.js';
+import { actorFromRequestContext, type RequestContext } from "./context.js";
+import { authenticatedAgentAddress, canAdministerNode } from '../../auth.js';
 import { respondTerminalClearOutcome } from "./terminal-clear-response.js";
 import { parseListPaging } from "./list-paging-query.js";
 import { respondShareJobPage } from "./share-job-page.js";
@@ -43,6 +43,7 @@ import {
 import {
   PROMOTE_JOB_STATES,
   PromoteJobConflictError,
+  type PromoteJobCaller,
   type PromoteJobState,
 } from "@origintrail-official/dkg-publisher";
 import { validateAssertionName } from "@origintrail-official/dkg-core";
@@ -211,6 +212,18 @@ export async function handleKaShareJobStatus(ctx: RequestContext, jobId: string)
   return jsonResponse(res, 200, promoteJobToView(job));
 }
 
+/**
+ * Who acts on a share job: the node operator on every job (no caller), an agent on the jobs of its
+ * own lane. The queue decides on the job it reads, and answers for another agent's job as for one
+ * it doesn't know.
+ */
+function shareJobCaller(ctx: RequestContext): PromoteJobCaller | undefined {
+  const { authentication } = actorFromRequestContext(ctx);
+  return canAdministerNode(authentication)
+    ? undefined
+    : { agentAddress: authenticatedAgentAddress(authentication) ?? '' };
+}
+
 // ── DELETE /api/knowledge-assets/swm/share-jobs/:jobId ────────────────────────
 //
 // Faithful port of DELETE /api/assertion/promote-async/:jobId — cancel a
@@ -220,7 +233,7 @@ export async function handleKaShareJobStatus(ctx: RequestContext, jobId: string)
 export async function handleKaShareJobCancel(ctx: RequestContext, jobId: string): Promise<void> {
   const { res, agent } = ctx;
   try {
-    await agent.assertion.cancelPromoteAsync(jobId);
+    await agent.assertion.cancelPromoteAsync(jobId, shareJobCaller(ctx));
     const job = await agent.assertion.getPromoteAsyncStatus(jobId);
     return jsonResponse(res, 200, { jobId, state: job?.state ?? "failed" });
   } catch (err: any) {
@@ -243,7 +256,7 @@ export async function handleKaShareJobCancel(ctx: RequestContext, jobId: string)
 export async function handleKaShareJobRecover(ctx: RequestContext, jobId: string): Promise<void> {
   const { res, agent } = ctx;
   try {
-    await agent.assertion.recoverPromoteAsync(jobId);
+    await agent.assertion.recoverPromoteAsync(jobId, shareJobCaller(ctx));
     const job = await agent.assertion.getPromoteAsyncStatus(jobId);
     return jsonResponse(res, 200, { jobId, state: job?.state ?? "queued" });
   } catch (err: any) {
@@ -265,5 +278,5 @@ export async function handleKaShareJobRecover(ctx: RequestContext, jobId: string
 // (already_absent = 200, not 404). The caller passes the already url-decoded jobId.
 export async function handleKaShareJobClear(ctx: RequestContext, jobId: string): Promise<void> {
   const { res, agent } = ctx;
-  return respondTerminalClearOutcome(res, await agent.assertion.clearPromoteAsync(jobId), jobId);
+  return respondTerminalClearOutcome(res, await agent.assertion.clearPromoteAsync(jobId, shareJobCaller(ctx)), jobId);
 }

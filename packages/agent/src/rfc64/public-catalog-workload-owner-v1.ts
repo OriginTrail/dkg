@@ -54,9 +54,12 @@ implements Rfc64PublicCatalogRuntimeOwnerV1 {
     return this.#authorityReads;
   }
 
-  /** Coalesce lifecycle nudges into the authority owner's next explicit pass. */
-  requestAuthorityRefresh(): void {
-    this.#options.authorityRefresh.trigger();
+  /**
+   * Coalesce lifecycle nudges into the authority owner's next explicit pass.
+   * With a graph: refresh that one, because this node's facts about it changed.
+   */
+  requestAuthorityRefresh(changedContextGraphId?: string): void {
+    this.#options.authorityRefresh.trigger(changedContextGraphId);
   }
 
   start(ctx: OperationContext): void {

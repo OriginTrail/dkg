@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
-import { ethers } from 'ethers';
-import { describe, expect, it, vi } from 'vitest';
+import { Contract, ethers } from 'ethers';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ContextGraphLiveAuthorityUnsupportedError } from '../src/chain-adapter.js';
 import { CONTEXT_GRAPH_AUTHORITY_FUNNEL_RPC_CONSUMER } from
   '../src/context-graph-authority-rpc-sites.js';
-import { fixture } from './context-graph-name-hash-reverse-resolution.fixtures.js';
+import { EVMChainAdapter } from '../src/evm-adapter.js';
+import { loadAbi } from '../src/evm-adapter-abi.js';
+import { fixture, minimalConfig } from './context-graph-name-hash-reverse-resolution.fixtures.js';
+import { OWNER, STORAGE, nameHashFor, tuple } from './context-graph-storage-enumeration-fixture.js';
+import { CHAIN_ID_HEX, createLoopbackJsonRpcTestHarness, sendJsonRpcResult } from './loopback-rpc-harness.js';
 
 const MEMBER = '0x00000000000000000000000000000000000000a1';
 const OTHER = '0x00000000000000000000000000000000000000b2';
+const PUBLISH_AUTHORITY = '0x00000000000000000000000000000000000000c3';
 const NONEXISTENT = new ethers.Interface(['error ERC721NonexistentToken(uint256 tokenId)']);
 const AUTHORITY = { active: true, accessPolicy: 1, participantAgents: [MEMBER] };
 const TUPLE = { active: true, accessPolicy: 1n, participantAgents: [MEMBER] };
@@ -33,10 +38,11 @@ describe('EVM adapter: one-read live context graph authority', () => {
     const { adapter, readContractWithOptions } = fixture();
     readContractWithOptions.mockImplementation(async (_c: unknown, _l: string, method: string) => {
       if (method !== 'getContextGraph') throw new Error(`unexpected ${method}`);
-      return { active: true, accessPolicy: 1n, participantAgents: [MEMBER] };
+      return { owner_: ethers.getAddress(OTHER), active: true, accessPolicy: 1n, participantAgents: [MEMBER] };
     });
 
     await expect(adapter.getContextGraphLiveAuthority(7n)).resolves.toEqual({
+      owner: OTHER,
       active: true,
       accessPolicy: 1,
       participantAgents: [MEMBER],
@@ -232,9 +238,10 @@ describe('EVM adapter: one-read live context graph authority', () => {
     // (owner, participantAgents, metadataBatchId, active, createdAt, accessPolicy, publishPolicy, ...)
     // Every slot holds a DIFFERENT value, so reading a neighbouring index
     // cannot produce the right answer by coincidence.
-    readContractWithOptions.mockResolvedValue([OTHER, [MEMBER, OTHER], 9n, true, 1234n, 1n, 0n, OTHER, 77n]);
+    readContractWithOptions.mockResolvedValue([OTHER, [MEMBER, OTHER], 9n, true, 1234n, 1n, 0n, PUBLISH_AUTHORITY, 77n]);
 
     await expect(adapter.getContextGraphLiveAuthority(7n)).resolves.toEqual({
+      owner: OTHER,
       active: true,
       accessPolicy: 1,
       participantAgents: [MEMBER, OTHER],
@@ -536,4 +543,51 @@ describe('EVM adapter: bounded-freshness live authority', () => {
       .resolves.toEqual(AUTHORITY);
     expect(readContractWithOptions).toHaveBeenCalledTimes(1);
   });
+});
+
+/** A registration that was found is read at the settled block, then live. Both reads have to fit slow endpoints. */
+describe('EVM adapter: the reads of one registration through slow, healthy endpoints', () => {
+  const harness = createLoopbackJsonRpcTestHarness();
+  let adapter: any;
+  afterEach(async () => {
+    adapter?.destroy();
+    await harness.stopAll();
+    vi.restoreAllMocks();
+  });
+
+  it('answers a caller that can wait, and keeps the one second of a security gate', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const storage = new ethers.Interface(loadAbi('ContextGraphStorage'));
+    const urls = await Promise.all([0, 1].map(async () => (await harness.start(async (call, response) => {
+      const [first] = call.params as [any];
+      await new Promise((resolve) => { setTimeout(resolve, 1_200); });
+      if (call.method === 'eth_chainId') return sendJsonRpcResult(response, call, CHAIN_ID_HEX);
+      if (call.method === 'eth_blockNumber') return sendJsonRpcResult(response, call, '0x64');
+      if (call.method === 'eth_getBlockByNumber') {
+        return sendJsonRpcResult(response, call, {
+          number: '0x64', hash: ethers.toBeHex(101, 32), parentHash: ethers.toBeHex(100, 32), timestamp: '0x1',
+          nonce: '0x0000000000000000', difficulty: '0x0', gasLimit: '0x1', gasUsed: '0x0',
+          miner: ethers.ZeroAddress, extraData: '0x', transactions: [],
+        });
+      }
+      const { name } = storage.parseTransaction({ data: first.data })!;
+      const values = name === 'getLatestContextGraphId' ? [7n] : name === 'getNameHash' ? [nameHashFor(7)] : tuple({});
+      return sendJsonRpcResult(response, call, storage.encodeFunctionResult(name, values));
+    })).url));
+    adapter = new EVMChainAdapter({ ...minimalConfig(), staticNetwork: undefined, rpcUrl: urls[0], rpcUrls: urls } as never);
+    adapter.initialized = true;
+    adapter.init = async () => {};
+    adapter.contracts = { contextGraphStorage: new Contract(STORAGE.toLowerCase(), storage, adapter.providers[0]) };
+
+    const started = Date.now();
+    const range = await adapter.readContextGraphStorageRange({ fromId: 7n, maxIds: 1 });
+    expect(range.entries).toHaveLength(1);
+    await expect(adapter.getContextGraphLiveAuthority(7n, { policy: 'pointRead' }))
+      .resolves.toMatchObject({ owner: OWNER.toLowerCase(), active: true });
+    // An agent gives both reads together 20 seconds.
+    expect(Date.now() - started).toBeLessThan(15_000);
+
+    await expect(adapter.getContextGraphLiveAuthority(7n)).rejects.toThrow();
+  }, 30_000);
 });

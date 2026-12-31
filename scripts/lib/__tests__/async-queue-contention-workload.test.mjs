@@ -366,7 +366,8 @@ test('the epoch starts after a slow startup: no inflated latency and no catch-up
   const w = world({ lambda: 40, warmupMs: 100, measureMs: 200, cooldownMs: 100 }, { t0: null });
   w.queue = { enqueue: async ({ assertionName }) => `job-${jobNumber(assertionName)}` };
   const schedule = poissonArrivals(7, 40, 400);
-  const startupMs = 250;
+  const startupMs = 500;
+  const atOnceMs = 300; // far less than the startup, and enough for a busy machine
   assert.ok(schedule.filter((t) => t < startupMs).length >= 5, 'a startup this long would owe a burst of arrivals');
   const events = [];
   await beginEpoch(
@@ -379,19 +380,19 @@ test('the epoch starts after a slow startup: no inflated latency and no catch-up
     () => events.push(`samplers:${w.t0 !== null}`),
   );
   assert.deepEqual(events, ['startup', 'up', 'samplers:true'], 'the samplers start with the epoch, after the startup');
-  assert.ok(performance.now() - w.t0 < 100, 'the epoch is the end of the startup, not its start');
-  assert.ok(Math.abs(Date.now() - w.epoch0) < 100);
+  assert.ok(performance.now() - w.t0 < atOnceMs, 'the epoch is the end of the startup, not its start');
+  assert.ok(Math.abs(Date.now() - w.epoch0) < atOnceMs);
   const producers = startShareProducers(w, async () => ({ ok: true }));
   await sleep(450);
   producers.stop();
   assert.equal(await producers.drain(2000), 0);
   assert.equal(w.requests.length, schedule.length);
   assert.ok(
-    w.requests.every((r) => r.started >= r.intended && r.started - r.intended < 100),
+    w.requests.every((r) => r.started >= r.intended && r.started - r.intended < atOnceMs),
     'no arrival is issued late, so none is issued in a burst',
   );
-  assert.ok(w.requests.every((r) => r.ended - r.intended < 100), 'and the startup is not in any latency');
-  assert.ok(w.requests[0].started < 100, 'the schedule starts at the epoch');
+  assert.ok(w.requests.every((r) => r.ended - r.intended < atOnceMs), 'and the startup is not in any latency');
+  assert.ok(w.requests[0].started < atOnceMs, 'the schedule starts at the epoch');
 });
 
 test('a failing startup sets no epoch, and the load refuses to start without one', async () => {

@@ -2,12 +2,12 @@
 //
 // The seller's reads (OT-RFC-27), under /api/marketplace: what selling needs
 // (GET /seller/readiness), the services the node sells (GET /seller/offerings),
-// landing (GET /seller/landing), and every wallet of the node with its roles
+// landing (GET /seller/landing), seller activity (GET /seller/activity), and wallets
 // (GET /wallets). `handleMarketplaceRoutes` asks this module before its on/off
 // check, so each read checks what it needs itself: what selling needs, the
 // services and the wallets answer while buying and selling are off, from the
 // node's chain, with no services while selling is off; landing needs selling
-// on. Landing and the wallets show the
+// on. Activity, landing and the wallets show the
 // node's money, so they take the node-admin token, as the access keys and
 // their calls do; the others take any valid token, though a model backend's
 // words of its last failure, which may quote what a buyer's call carried, go to
@@ -22,9 +22,11 @@ import {
   DEFAULT_STOP_SERVING_SECONDS,
   PlanError,
   landingPageView,
+  parseEpoch,
   readinessView,
   refusalOf,
   sellerServicesView,
+  sellerActivityView,
   waitingServicesOf,
   walletsView,
   type LandingPageInput,
@@ -39,6 +41,7 @@ import { deriveBlockExplorerUrl, jsonResponse, respondIfChainRpcTransportError, 
 import { withNetworkMarketplaceContextGraph } from '../marketplace-network-default.js';
 import { runningMarketplaceBlock, withPendingLanding, withPendingService } from '../marketplace-saved-config.js';
 import type { RequestContext } from './context.js';
+import { marketplaceWalletView } from './marketplace-addresses-view.js';
 
 const PREFIX = '/api/marketplace';
 
@@ -153,7 +156,7 @@ async function publisherAddresses(): Promise<string[]> {
   }
 }
 
-const readiness: SellerRead = async (ctx) => readinessView({
+const readiness: SellerRead = async (ctx) => marketplaceWalletView(ctx.actor.authentication, await readinessView({
   chain: chainOf(ctx),
   role: ctx.config.nodeRole === 'core' ? 'core' : 'edge',
   wallets: ctx.opWallets.wallets.map((w) => w.address),
@@ -162,7 +165,7 @@ const readiness: SellerRead = async (ctx) => readinessView({
   calls: ctx.marketplaceSeller ? 0 : configuredCalls(ctx),
   graph: await graphOf(ctx),
   peerId: ctx.agent.peerId,
-});
+}));
 
 /** The chain's explorer, for a batch's transaction: the node config's, or the one its chain id has; `null` for none. */
 export function explorerOf(ctx: RequestContext): string | null {
@@ -207,10 +210,19 @@ const wallets: SellerRead = async (ctx) => {
   });
 };
 
+const activity: SellerRead = async (ctx) => {
+  adminOnly(ctx, 'read seller activity');
+  const seller = sellerOf(ctx);
+  const { epoch } = await seller.chain.getEpochTimes();
+  const asked = ctx.url.searchParams.get('epoch');
+  return sellerActivityView(seller.ledger, asked === null ? epoch : parseEpoch(asked, epoch));
+};
+
 const SELLER_READS: Readonly<Record<string, SellerRead>> = {
   '/seller/readiness': readiness,
   '/seller/offerings': offerings,
   '/seller/landing': landing,
+  '/seller/activity': activity,
   '/wallets': wallets,
 };
 

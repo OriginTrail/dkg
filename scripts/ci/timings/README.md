@@ -8,7 +8,9 @@ overhead, and expected JUnit filenames for both the planner and refresher.
 successful main run identified in its `source` field. These timings include
 per-file hooks; the planner adds 1.1 seconds per file for collection/import
 overhead observed in that run. Global Hardhat setup is shared only by the five
-integration shards. Six shards use the existing hermetic unit configuration.
+integration shards. Seven shards use the existing hermetic unit configuration:
+with six, each was planned at 14 minutes and slower hosted runners reached the
+20-minute job limit on test runs that had passed.
 Shard 11 reserves 160 seconds for the RFC-64 evidence and process-death sidecar
 steps (`matrix.sidecars`): 40 seconds for the existing evidence steps and 120
 seconds for the three-boundary catalog durability campaign. The latter runs six
@@ -62,9 +64,9 @@ whose subprocess suites vary by up to two times between runners: the
 knowledge-asset smoke suite took 103 to 200 seconds in the November 2026 source
 runs.
 
-Unlike the agent baseline, skipped-only files are recorded at 0 ms. CI always
-skips them (`blazegraph-integration` and `publisher-findings.local` in the CLI),
-and the 60-second fallback would put two minutes of phantom load on CLI shards.
+Unlike the agent baseline, files whose tests CI always skips are recorded at
+0 ms: the 60-second fallback would put a minute of phantom load per file on the
+shards.
 New files still get the 60-second fallback until a refresh measures them.
 `estimatedBodyWeightsMs` holds reviewed weights for files that no source run has
 measured yet, passed as `--estimate test/NAME.test.ts=MS`. The planner treats

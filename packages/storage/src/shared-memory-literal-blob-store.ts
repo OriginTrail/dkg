@@ -1,3 +1,4 @@
+import { dispatchSubjectProjection, type PreparedSubjectProjection } from './subject-projection.js';
 import { readGraphInventory, readGraphInventoryByPrefix, type MeasuredGraphInventory } from './graph-inventory-materialization.js';
 import type { AtomicAssetReplacement } from './atomic-asset-group.js';
 import { createHash } from 'node:crypto';
@@ -223,6 +224,10 @@ export class SharedMemoryLiteralBlobStore implements TripleStoreDecorator {
       sourceFromNormalizedRfc64AuthorCommitCasV1(mappedInput),
       options,
     );
+  }
+
+  async replaceSubjectProjection(projection: PreparedSubjectProjection, options?: QueryOptions): Promise<void> {
+    return dispatchSubjectProjection(this.inner, projection, options);
   }
 
   async update(sparql: string, options?: UpdateOptions): Promise<void> {

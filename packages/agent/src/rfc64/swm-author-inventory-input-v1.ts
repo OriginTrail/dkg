@@ -68,16 +68,32 @@ export interface RemoveRfc64SwmAuthorInventoryInputV1 {
   readonly scope: SwmAuthorInventoryScopeV1;
   /** Exact SWM row identity that reached VM; a newer row for the UAL is preserved. */
   readonly expectedRow: Readonly<Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1>;
+  /** Flat inventories only: further rows, each of another asset, that go in the same signed successor. */
+  readonly moreRows?: readonly Readonly<Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1>[];
   readonly issuedAt: TimestampMsV1;
   readonly signer: Rfc64ControlEnvelopeEip191SignerV1;
   readonly maxCasAttempts?: number;
 }
 
-/** Canonical identity required to remove exactly one confirmed SWM row. */
+/**
+ * Canonical identity required to remove exactly one confirmed SWM row. The same content shared again
+ * has the same version and seal; with `shareOperationId` only the row of that one share goes.
+ */
 export type Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1 = Pick<
   SwmAuthorInventoryRowV1,
   'kaUal' | 'assertionVersion' | 'sealDigest'
->;
+> & Partial<Pick<SwmAuthorInventoryRowV1, 'shareOperationId'>>;
+
+/** Whether the inventory's current row is the one that `expected` names. */
+export function isExpectedSwmInventoryRowV1(
+  row: Readonly<SwmAuthorInventoryRowV1> | null | undefined,
+  expected: Readonly<Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1>,
+): row is Readonly<SwmAuthorInventoryRowV1> {
+  return !!row
+    && row.assertionVersion === expected.assertionVersion
+    && row.sealDigest === expected.sealDigest
+    && (expected.shareOperationId === undefined || row.shareOperationId === expected.shareOperationId);
+}
 
 /** Validate and freeze one upsert; the flat and paged writers share these checks. */
 export function prepareSwmInventoryUpsertInputV1(input: MaintainRfc64SwmAuthorInventoryInputV1): Readonly<{
@@ -123,10 +139,33 @@ export function prepareSwmInventoryUpsertInputV1(input: MaintainRfc64SwmAuthorIn
   }
 }
 
+function snapshotRemovalRowV1(
+  scope: Readonly<SwmAuthorInventoryScopeV1>,
+  row: Readonly<Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1>,
+): Readonly<Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1> {
+  const canonicalUal = assertCanonicalDeterministicUalV1(row.kaUal);
+  if (
+    canonicalUal.agentAddress !== scope.authorAddress
+    || parseDeterministicKnowledgeAssetUal(canonicalUal.ual).chainId !== scope.networkId
+  ) throw new Error('removal UAL does not belong to the scoped network and author');
+  parseCanonicalDecimalU64(row.assertionVersion, 'expectedRow.assertionVersion');
+  if (BigInt(row.assertionVersion) < 1n) {
+    throw new Error('removal assertion version must be positive');
+  }
+  assertCanonicalDigest(row.sealDigest, 'expectedRow.sealDigest');
+  return Object.freeze({
+    kaUal: canonicalUal.ual,
+    assertionVersion: row.assertionVersion,
+    sealDigest: row.sealDigest,
+    ...(row.shareOperationId === undefined ? {} : { shareOperationId: row.shareOperationId }),
+  });
+}
+
 /** Validate and freeze one exact removal; the flat and paged writers share these checks. */
 export function prepareSwmInventoryRemovalInputV1(input: RemoveRfc64SwmAuthorInventoryInputV1): Readonly<{
   scope: Readonly<SwmAuthorInventoryScopeV1>;
   expectedRow: Readonly<Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1>;
+  moreRows: readonly Readonly<Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1>[];
   issuedAt: TimestampMsV1;
   signer: Rfc64ControlEnvelopeEip191SignerV1;
   maxCasAttempts: number;
@@ -141,16 +180,8 @@ export function prepareSwmInventoryRemovalInputV1(input: RemoveRfc64SwmAuthorInv
     if (typeof signer.signDigest !== 'function' || signer.issuer !== scope.authorAddress) {
       throw new Error('inventory signer must be the scoped author');
     }
-    const canonicalUal = assertCanonicalDeterministicUalV1(input.expectedRow.kaUal);
-    if (
-      canonicalUal.agentAddress !== scope.authorAddress
-      || parseDeterministicKnowledgeAssetUal(canonicalUal.ual).chainId !== scope.networkId
-    ) throw new Error('removal UAL does not belong to the scoped network and author');
-    parseCanonicalDecimalU64(input.expectedRow.assertionVersion, 'expectedRow.assertionVersion');
-    if (BigInt(input.expectedRow.assertionVersion) < 1n) {
-      throw new Error('removal assertion version must be positive');
-    }
-    assertCanonicalDigest(input.expectedRow.sealDigest, 'expectedRow.sealDigest');
+    const expectedRow = snapshotRemovalRowV1(scope, input.expectedRow);
+    const moreRows = Object.freeze((input.moreRows ?? []).map((row) => snapshotRemovalRowV1(scope, row)));
     parseCanonicalDecimalU64(input.issuedAt, 'issuedAt');
     const maxCasAttempts = input.maxCasAttempts
       ?? RFC64_SWM_AUTHOR_INVENTORY_PRODUCER_MAX_CAS_ATTEMPTS_V1;
@@ -159,11 +190,8 @@ export function prepareSwmInventoryRemovalInputV1(input: RemoveRfc64SwmAuthorInv
     }
     return Object.freeze({
       scope,
-      expectedRow: Object.freeze({
-        kaUal: canonicalUal.ual,
-        assertionVersion: input.expectedRow.assertionVersion,
-        sealDigest: input.expectedRow.sealDigest,
-      }),
+      expectedRow,
+      moreRows,
       issuedAt: input.issuedAt,
       signer,
       maxCasAttempts,

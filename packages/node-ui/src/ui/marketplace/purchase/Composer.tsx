@@ -1,10 +1,12 @@
 // The plan composer: the services, each with a budget in TRAC (and about how
 // many tokens it buys at the best price under its cap), the cap, and an
 // optional pinned seller; the epoch (this one, from now to its end, or the
-// next); the source, the buyer wallet or an account, with its discount; and
-// renewal. The node's dry run says what it would cost and what it would
-// refuse. Nothing here is sent to a seller.
+// next); the source, the buyer wallet or an account, with its discount;
+// renewal; and, with renewal, the limit on automatic top-ups. The node's dry
+// run says what it would cost and what it would refuse. Nothing here is sent
+// to a seller.
 import React from 'react';
+import { Card } from '../../components/ds/Card.js';
 import { copy } from '../copy.generated.js';
 import { needsNodeAdmin } from '../api/client.js';
 import type { CatalogAnswer, Funding, FundingRequest, Fx, Offer, Preview, Service, ServiceRequest, SourceRequest } from '../api/types.js';
@@ -12,6 +14,7 @@ import { editOfPrice, fmtCount, fmtHex, fmtTrac, unitsOf, usdOf, weiOfPrice, wei
 import { priceText, priceUnitText } from '../parts/price.js';
 import { ErrorCard, refusalCopy, refusalKey, relAt, sellerName } from '../shared.js';
 import { serviceName } from '../parts/names.js';
+import { MAX_TOP_UP_LIMIT } from './model.js';
 
 /**
  * One service of the plan. Its class goes with it, so a service the catalog lacks this epoch is saved back as it was.
@@ -29,6 +32,8 @@ export interface Draft {
   lines: Line[];
   renew: boolean;
   renewUntil: string;
+  /** The plan's limit on automatic top-ups, as typed: a multiple of each budget's amount, 0 for none. */
+  topUpLimit: string;
 }
 
 /** The prices that hold in the epoch being funded: the next one's where a seller has set it. */
@@ -52,6 +57,17 @@ export function servicesOf(draft: Draft): ServiceRequest[] | null {
     out.push({ serviceId: l.serviceId, serviceClass: l.serviceClass, value: value.toString(), maxPricePerUnit: cap.toString(), ...(l.pinned !== null ? { pinnedSeller: l.pinned } : {}) });
   }
   return out.length ? out : null;
+}
+
+/**
+ * The limit on automatic top-ups a draft asks for, or null while it is not a number from 0 to the most the node takes,
+ * with at most four decimals, as the node takes it.
+ */
+export function topUpLimitOf(draft: Pick<Draft, 'topUpLimit'>): number | null {
+  const text = draft.topUpLimit.trim();
+  if (!/^\d+(\.\d{1,4})?$/.test(text)) return null;
+  const limit = Number(text);
+  return limit <= MAX_TOP_UP_LIMIT ? limit : null;
 }
 
 /** The funding a draft asks for, once its epoch is chosen. */
@@ -93,7 +109,7 @@ function Amounts({ line, fx, onChange }: { line: Line; fx: Fx; onChange: (l: Lin
         {' '}<span data-copy="composer.budget.trac">{copy('composer.budget.trac')}</span>
       </label>
       <span className="mkt-muted mkt-xs" data-copy="catalog.fx.reference.short">
-        {value ? `${usdOf(value, fx.tracUsd) ?? ''}${fx.tracUsd != null ? ` · ${copy('catalog.fx.reference.short')}` : ''}` : copy('composer.budget.zero')}
+        {value ? `${usdOf(value, fx.tracUsd) ?? ''}${fx.tracUsd != null ? ` at the ${copy('catalog.fx.reference.short')}` : ''}` : copy('composer.budget.zero')}
       </span>
       <label className="mkt-xs">
         <span data-copy="composer.cap">{copy('composer.cap')}</span>{' '}
@@ -105,7 +121,7 @@ function Amounts({ line, fx, onChange }: { line: Line; fx: Fx; onChange: (l: Lin
   );
 }
 
-export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt }: {
+export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt, topUpReasonId }: {
   catalog: CatalogAnswer;
   funding: Funding | null;
   draft: Draft;
@@ -113,6 +129,8 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
   /** False when the composer only saves the plan for its renewals. */
   fundsEpoch: boolean;
   endsAt: number | null;
+  /** The id of the reason Continue shows, while that reason is the top-up limit's. */
+  topUpReasonId?: string;
 }): React.ReactElement {
   const fx = catalog.fx;
   const set = (patch: Partial<Draft>) => onChange({ ...draft, ...patch });
@@ -122,7 +140,7 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
   const sourceKey = draft.source.kind === 'wallet' ? 'wallet' : draft.source.accountId;
 
   return (
-    <div className="ds-card mkt-card" data-testid="mkt-composer">
+    <Card data-testid="mkt-composer">
       <h2 data-copy="composer.title">{copy('composer.title')}</h2>
 
       {fundsEpoch && (
@@ -167,7 +185,7 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
               <span data-copy="_data"><strong title={s.label}>{serviceName(s)}</strong></span>
               <span className="mkt-muted mkt-xs" data-copy="_data">
                 {s.priceMin === s.priceMax ? priceText(s.priceMin, lineUnit(s)) : `${priceText(s.priceMin, lineUnit(s))}–${priceText(s.priceMax, lineUnit(s))}`}
-                {' · '}{copy('catalog.via', { sellers: [...new Set(s.offers.map((o) => o.seller))].map(sellerName).join(' · ') })}
+                {', '}{copy('catalog.via', { sellers: [...new Set(s.offers.map((o) => o.seller))].map(sellerName).join(', ') })}
               </span>
             </label>
             {line && (
@@ -209,11 +227,29 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
         <input type="checkbox" checked={draft.renew} onChange={(e) => set({ renew: e.target.checked })} />{' '}
         <span data-copy="composer.renew">{copy('composer.renew')}</span>{' '}
         {draft.renew && (
-          <input className="ds-input ds-sm mkt-input mkt-input--short mkt-mono" inputMode="numeric" value={draft.renewUntil} aria-label={copy('composer.renew.until')} data-testid="mkt-renew-until"
+          <input className="ds-input ds-sm mkt-input mkt-input--short" inputMode="numeric" value={draft.renewUntil} aria-label={copy('composer.renew.until')} data-testid="mkt-renew-until"
             onChange={(e) => set({ renewUntil: e.target.value })} />
         )}
       </label>
-      <p className="mkt-muted mkt-xs" data-copy={fundsEpoch ? 'composer.note' : 'composer.note.plan'}>{copy(fundsEpoch ? 'composer.note' : 'composer.note.plan')}</p>
-    </div>
+      {/* Automatic top-ups come with a plan that renews: their limit is shown, and saved, with the renewal. */}
+      {draft.renew && (
+        <>
+          <label className="mkt-fork mkt-xs" data-testid="mkt-topup-limit-row">
+            <span data-copy="composer.topup">{copy('composer.topup')}</span>{' '}
+            {/* Named by its label's own sentence; while it holds no limit the node takes, it says so, and points to the reason. */}
+            <input className="ds-input ds-sm mkt-input mkt-input--short" inputMode="decimal" value={draft.topUpLimit} data-testid="mkt-topup-limit"
+              aria-invalid={topUpLimitOf(draft) === null || undefined} aria-describedby={topUpReasonId} onChange={(e) => set({ topUpLimit: e.target.value })} />{' '}
+            <span data-copy="composer.topup.times">{copy('composer.topup.times')}</span>
+          </label>
+          <p className="mkt-muted mkt-xs" data-copy="composer.topup.note">{copy('composer.topup.note')}</p>
+        </>
+      )}
+      {!fundsEpoch && <p className="mkt-muted mkt-xs" data-testid="mkt-cap-note" data-copy="composer.cap.note">{copy('composer.cap.note')}</p>}
+      {/* A saved plan waits for its next renewal, but its top-up limit, shown only while it renews, applies at once (see ConfirmGate). */}
+      {(() => {
+        const note = fundsEpoch ? 'composer.note' : draft.renew ? 'composer.note.plan.topups' : 'composer.note.plan';
+        return <p className="mkt-muted mkt-xs" data-copy={note}>{copy(note)}</p>;
+      })()}
+    </Card>
   );
 }

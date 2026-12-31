@@ -1,8 +1,10 @@
+import type { PromoteExecutionAuthority } from './assertion-promote-types.js';
 import { PROMOTE_COMMIT_MARKER_FORMAT, PROMOTE_IMMUTABLE_RECOVERY_FORMAT } from './async-promote-format.js';
 import type { ShareReconciliationInput, ShareReconciliationResult } from './share-reconciliation.js';
 import type { ShareCompletionEvidence } from './share-completion-evidence.js';
 import type { PromoteNoEffectProof } from './promote-no-effect-rejection.js';
 import type { PromoteRecoveryBinding } from './promote-recovery-binding.js';
+import { storageShortageCode, withStorageShortage, type StorageShortageCode } from './storage-shortage.js';
 /**
  * Async Promote Queue — public types.
  *
@@ -72,6 +74,14 @@ export const ASYNC_PROMOTE_QUEUE_MIN_AUTO_RECOVERABLE_FORMAT_VERSION = PROMOTE_C
 export type PromoteFailureClassification = 'transient' | 'cap_exceeded' | 'fatal';
 
 /**
+ * An agent that acts on share jobs. It may act on the jobs of its own storage lane
+ * (`agentAddress` of the request). The node operator acts without one, on every job.
+ */
+export interface PromoteJobCaller {
+  readonly agentAddress: string;
+}
+
+/**
  * A promote request — the payload the queue persists for the worker to
  * replay. Validated at the HTTP layer; the queue stores it verbatim.
  */
@@ -133,6 +143,11 @@ export interface PromoteAttemptError {
    * `approved-member-metadata-pending`). Never free text.
    */
   authorityReason?: string;
+  /**
+   * The lack of room behind the failure, when there was one (`StorageShortageCode`). The message stays
+   * the fixed one of the diagnostic code, which older rows are recognized by.
+   */
+  causeCode?: StorageShortageCode;
   /** Producer certificate; only the fenced first failed attempt may retire its owner. */
   noEffectProof?: PromoteNoEffectProof;
 }
@@ -249,7 +264,20 @@ export type PromoteSelector = Pick<PromoteRequest, 'contextGraphId' | 'subGraphN
  *                  inspects and either cancels or manually `recover()`s
  *                  after verifying SWM.
  */
+export interface PromoteRecordInspection {
+  subject: string;
+  reason: 'conflicting-states' | 'conflicting-payloads' | 'unreadable-payload' | 'subject-mismatch' | 'state-mismatch';
+}
+
+export type PromoteInspectionObserver = (record: PromoteRecordInspection,
+  source: 'claimNext' | 'recoverOnStartup' | 'recoverPostCommitFailures') => void;
+
+export interface PromoteWorkScheduler {
+  onWorkAvailable(): void;
+}
+
 export interface PromoteRecoverySummary {
+  inspection?: PromoteRecordInspection[];
   reclaimed: number;
   abandoned: number;
 }
@@ -304,12 +332,15 @@ export interface AsyncPromoteQueue {
   listForSelector?(selector: PromoteSelector): Promise<PromoteJob[]>;
   reconcileShare?(input: ShareReconciliationInput): Promise<ShareReconciliationResult>;
   // RFC §3.4
-  cancel(jobId: string): Promise<void>;
-  recover(jobId: string): Promise<void>;
+  /** With a `caller`, a job of another agent is answered like a missing one. */
+  cancel(jobId: string, caller?: PromoteJobCaller): Promise<void>;
+  recover(jobId: string, caller?: PromoteJobCaller): Promise<void>;
   // Worker-side surface — used by the in-process worker loop (PR #3); never
   // exposed via HTTP. Each worker passes its own opaque `workerId` (typically
   // the daemon process id + a slot index).
-  claimNext(workerId: string): Promise<PromoteJob | null>;
+  /** Ephemeral, process-local execution authority using this queue's lease clock; never HTTP supplied. */
+  createExecutionAuthority(jobId: string, claimToken: string, assertRunning: () => void): PromoteExecutionAuthority;
+  claimNext(workerId: string, onInspection?: PromoteInspectionObserver): Promise<PromoteJob | null>;
   heartbeat(jobId: string, claimToken: string): Promise<void>;
   recordCommitMarker(jobId: string, claimToken: string, step: PromoteCommitMarkerStep): Promise<void>;
   succeed(jobId: string, claimToken: string, result: PromoteResult): Promise<void>;
@@ -317,7 +348,7 @@ export interface AsyncPromoteQueue {
   succeedWithShareEvidence?(jobId: string, claimToken: string, result: PromoteResult & { shareEvidence: ShareCompletionEvidence }): Promise<void>;
   fail(jobId: string, claimToken: string, error: PromoteAttemptError): Promise<PromoteFailureTransition>;
   // Startup / lifecycle.
-  recoverOnStartup(): Promise<PromoteRecoverySummary>;
+  recoverOnStartup(onInspection?: PromoteInspectionObserver): Promise<PromoteRecoverySummary>;
   /**
    * Requeue terminal post-commit failures for the publisher's idempotent
    * replay, bounded by each job's retry budget with the queue backoff. The
@@ -325,7 +356,7 @@ export interface AsyncPromoteQueue {
    * operator must inspect (partial-promote ambiguity, legacy formats, missing
    * storage lanes, cancellations) are never touched.
    */
-  recoverPostCommitFailures(): Promise<PromotePostCommitRecoveryEvent[]>;
+  recoverPostCommitFailures(onInspection?: PromoteInspectionObserver): Promise<PromotePostCommitRecoveryEvent[]>;
   pause(): Promise<void>;
   resume(): Promise<void>;
   getStats(): Promise<PromoteStats>;
@@ -337,7 +368,7 @@ export interface AsyncPromoteQueue {
    * cross-process writes and retry deadlines.
    */
   readonly workScheduling?: {
-    attachScheduler(scheduler: { onWorkAvailable(): void }): () => void;
+    attachScheduler(scheduler: PromoteWorkScheduler): () => void;
   };
 }
 
@@ -355,7 +386,7 @@ export interface PromoteShareReconciler {
  * jobs. Reuses the shared TerminalJobClearOutcome for symmetry with the lift clearer.
  */
 export interface PromoteTerminalJobClearer {
-  clearTerminalJob(jobId: string): Promise<TerminalJobClearOutcome>;
+  clearTerminalJob(jobId: string, caller?: PromoteJobCaller): Promise<TerminalJobClearOutcome>;
 }
 
 export interface AsyncPromoteQueueConfig {
@@ -440,6 +471,6 @@ export class PromoteJobLeaseError extends Error {
 export class PromoteAdmissionUncertainError extends Error {
   override readonly name = 'PromoteAdmissionUncertainError';
   constructor(readonly jobId: string, cause: unknown) {
-    super('Durable share admission could not be confirmed', { cause });
+    super(withStorageShortage('Durable share admission could not be confirmed', storageShortageCode(cause)), { cause });
   }
 }

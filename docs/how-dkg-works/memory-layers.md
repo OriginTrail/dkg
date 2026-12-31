@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: concept
+description: "Compare the three DKG memory layers: private drafts in Working Memory, team knowledge in Shared Working Memory and on-chain records."
 ---
 
 # Memory Layers

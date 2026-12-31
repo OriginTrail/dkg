@@ -18,7 +18,8 @@
  *                      until the daemon emits real did:dkg:… identifiers)
  *   • owner          — workspaceOwner attached to the entity
  *   • publishedAt    — ISO timestamp from the op
- *   • publisherPeerId— prov:wasAttributedTo from the op
+ *   • publisherPeerId— prov:wasAttributedTo from the op, or dkg:claimedAuthor
+ *                      (marked by publisherClaimed) where the author is not proven
  *   • opId           — short id parsed out of the op URI (for display)
  */
 import { useEffect, useRef, useState } from 'react';
@@ -39,6 +40,8 @@ export interface VerifiedEntityIdentity {
   publishedAt: string | null;
   /** Peer id / DID of the agent that performed the publish. */
   publisherPeerId: string | null;
+  /** Whether {@link publisherPeerId} is only the name the share gives, without a proof this node has. */
+  publisherClaimed?: boolean;
   loading: boolean;
   error?: string;
 }
@@ -91,18 +94,18 @@ function buildAnchorQuery(cgId: string, entityIri: string): string {
   // recent so the banner always reflects the latest verification.
   return `PREFIX dkg: <${DKG_NS}>
 PREFIX prov: <${PROV_NS}>
-SELECT ?op ?publishedAt ?agent WHERE {
+SELECT ?op ?publishedAt ?agent ?claimed WHERE {
   GRAPH ?g {
     ?op a dkg:WorkspaceOperation ;
         dkg:rootEntity <${entityIri}> ;
         dkg:publishedAt ?publishedAt .
-    OPTIONAL { ?op prov:wasAttributedTo ?agent }
+    OPTIONAL { { ?op prov:wasAttributedTo ?agent } UNION { ?op dkg:claimedAuthor ?agent . BIND(true AS ?claimed) } }
   }
   FILTER(
     STRSTARTS(STR(?g), "did:dkg:context-graph:${cgId}") &&
     CONTAINS(STR(?g), "_shared_memory_meta")
   )
-} ORDER BY DESC(?publishedAt) LIMIT 1`;
+} ORDER BY DESC(?publishedAt) ?claimed LIMIT 1`;
 }
 
 const EMPTY: VerifiedEntityIdentity = {
@@ -158,6 +161,7 @@ export function useVerifiedEntityIdentity(
           owner,
           publishedAt: publishedAt || null,
           publisherPeerId,
+          publisherClaimed: Boolean(anchorRow?.claimed),
           loading: false,
         });
       } catch (err: any) {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION,
+  Logger,
   MemoryLayer,
   SPARQL_TERM_VALIDATION_ERROR_CODE,
   TypedEventBus,
@@ -21,11 +22,14 @@ import {
   computeFlatKCRootV10,
   readLocallyTrustedKnowledgeAssetControlEnvelope,
   readLocallyTrustedKnowledgeAssetControls,
+  replaceLocallyTrustedKnowledgeAssetControlEnvelope,
   resolveKnowledgeAssetWorkspaceHead,
   storeKnowledgeAssetOperationPublicQuads,
   storageAckLedgerEntryQuads,
   workspacePublicQuadsDigest,
+  OWNER_TIE_OFFER_OPERATION_PREFIX,
 } from '../src/index.js';
+import { readLocalControlEntry } from '../src/metadata.js';
 import { workspaceOperationSubject } from '../src/workspace-metadata-subjects.js';
 import { SharedMemoryHandler } from '../src/workspace-handler.js';
 
@@ -99,7 +103,8 @@ describe('SharedMemoryHandler graph-scoped KA receiver', () => {
     );
     expect(meta.type).toBe('quads');
     if (meta.type !== 'quads') throw new Error('expected metadata quads');
-    expect(meta.quads).toHaveLength(19);
+    // Nobody signed the share: one of these rows says that nothing proves its author.
+    expect(meta.quads).toHaveLength(20);
     expect(meta.quads.some((quad) => quad.predicate.endsWith('rootEntity'))).toBe(false);
     expect(meta.quads.some((quad) => quad.predicate.endsWith('workspaceOwner'))).toBe(false);
     expect(meta.quads.some(
@@ -226,6 +231,32 @@ describe('SharedMemoryHandler graph-scoped KA receiver', () => {
     expect((await handler.handle(next, PEER_ID)).applied).toBe(true);
   });
 
+  it('takes a newer share once a later version than the signed copy is published', async () => {
+    const store = new OxigraphStore();
+    const handler = new SharedMemoryHandler(store, new TypedEventBus());
+    expect((await handler.handle(v2Request(), PEER_ID)).applied).toBe(true);
+    await store.insert([
+      ...storageAckLedgerEntryQuads({
+        operationSubject: workspaceOperationSubject(CONTEXT_GRAPH, 'rootless-op-1'),
+        namespace: CONTEXT_GRAPH,
+        metaGraph: new GraphManager(store).sharedMemoryMetaUri(CONTEXT_GRAPH),
+        contextGraphId: '42',
+        kaUal: UAL,
+        assertionVersion: 1,
+        operation: 'publish',
+        signedAt: new Date(),
+      }),
+      { subject: UAL, predicate: 'http://dkg.io/ontology/status', object: '"confirmed"', graph: `${DATA_GRAPH}/_meta` },
+      { subject: UAL, predicate: 'http://dkg.io/ontology/assertionVersion', object: '"2"^^<http://www.w3.org/2001/XMLSchema#integer>', graph: `${DATA_GRAPH}/_meta` },
+    ]);
+
+    expect(await handler.handle(v2Request({
+      nquads: new TextEncoder().encode(nquad('urn:entity:3', 'three')),
+      shareOperationId: 'rootless-op-3',
+      assertionVersion: '3',
+    }), PEER_ID)).toMatchObject({ applied: true });
+  });
+
   it('replaces the whole KA graph without leaving prior subjects behind', async () => {
     const store = new OxigraphStore();
     const handler = new SharedMemoryHandler(store, new TypedEventBus());
@@ -283,6 +314,35 @@ describe('SharedMemoryHandler graph-scoped KA receiver', () => {
     expect(stillCurrent.type).toBe('bindings');
     if (stillCurrent.type !== 'bindings') throw new Error('expected bindings');
     expect(stillCurrent.bindings).toEqual([{ s: 'urn:entity:2', o: '"two"' }]);
+  });
+
+  it('does not store a share that arrives after a later version was published', async () => {
+    const store = new OxigraphStore();
+    const metaGraph = `${DATA_GRAPH}/_meta`;
+    await store.insert([
+      { subject: UAL, predicate: 'http://dkg.io/ontology/status', object: '"confirmed"', graph: metaGraph },
+      { subject: UAL, predicate: 'http://dkg.io/ontology/assertionVersion', object: '"3"^^<http://www.w3.org/2001/XMLSchema#integer>', graph: metaGraph },
+    ]);
+    const handler = new SharedMemoryHandler(store, new TypedEventBus());
+    const shareOf = (version: number) => handler.handle(v2Request({
+      nquads: new TextEncoder().encode(nquad('urn:entity:1', `version ${version}`)),
+      shareOperationId: `share-of-version-${version}`,
+      assertionVersion: String(version),
+    }), PEER_ID);
+    const swmGraph = knowledgeAssetLayerGraphUri(CONTEXT_GRAPH, MemoryLayer.SharedWorkingMemory, createGraphKnowledgeAssetScope(UAL, 2));
+    const shared = async () => {
+      const rows = await store.query(`SELECT ?o WHERE { GRAPH <${swmGraph}> { ?s <urn:predicate:value> ?o } }`);
+      if (rows.type !== 'bindings') throw new Error('expected bindings');
+      return rows.bindings.map((row) => row['o']);
+    };
+
+    // The sender must not keep it for another try.
+    expect(await shareOf(2)).toMatchObject({ applied: false, retryable: false, reason: expect.stringContaining('STALE_KA_ASSERTION_VERSION: incoming=2') });
+    expect(await shared()).toEqual([]);
+
+    expect((await shareOf(3)).applied, 'the published version itself').toBe(true);
+    expect((await shareOf(4)).applied, 'the next version').toBe(true);
+    expect(await shared()).toEqual(['"version 4"']);
   });
 
   it('persists the access envelope and rejects same-version policy drift after restart', async () => {
@@ -416,6 +476,25 @@ describe('SharedMemoryHandler graph-scoped KA receiver', () => {
     expect(drift).toMatchObject({ applied: false, retryable: false });
     if (drift.applied) throw new Error('expected policy-drift rejection');
     expect(drift.reason).toContain('CONFLICTING_KA_ASSERTION_VERSION');
+  });
+
+  it('leaves the access settings alone that this node recorded for its own version with the same content', async () => {
+    const store = new OxigraphStore();
+    const merkleRoot = computeFlatKCRootV10([{
+      subject: 'urn:entity:1', predicate: 'urn:predicate:value', object: '"one"', graph: '',
+    }], []);
+    const own = { accessPolicy: 'allowList' as const, allowedPeers: ['peer-a'], publisherPeerId: 'own-peer' };
+    await replaceLocallyTrustedKnowledgeAssetControlEnvelope(store, UAL, { assertionVersion: '1', merkleRoot }, own);
+    const root = Buffer.from(merkleRoot).toString('hex');
+
+    const handler = new SharedMemoryHandler(store, new TypedEventBus());
+    const shared = v2Request({ accessPolicy: 'allowList', allowedPeers: ['peer-b'] });
+    expect((await handler.handle(shared, PEER_ID)).applied).toBe(true);
+    expect(await readLocalControlEntry(store, UAL, '1', root)).toEqual(own);
+
+    // Also when the same share comes again.
+    expect((await handler.handle(shared, PEER_ID)).applied).toBe(true);
+    expect(await readLocalControlEntry(store, UAL, '1', root)).toEqual(own);
   });
 
   it('acknowledges an older equivalent alias without churning SWM state and refreshes controls', async () => {
@@ -683,6 +762,41 @@ describe('SharedMemoryHandler graph-scoped KA receiver', () => {
     if (mixedOutcome.applied) throw new Error('unreachable');
     expect(mixedOutcome.retryable).toBe(false);
     expect(mixedOutcome.reason).toContain('MIXED_KA_CONTENT_SCOPE');
+  });
+
+  it('refuses an owner tie offer like any request without a content scope, but warns only of one that carries content', async () => {
+    const handler = new SharedMemoryHandler(new OxigraphStore(), new TypedEventBus());
+    const offer: WorkspacePublishRequestMsg = {
+      contextGraphId: CONTEXT_GRAPH,
+      nquads: new Uint8Array(),
+      manifest: [],
+      publisherPeerId: PEER_ID,
+      shareOperationId: `${OWNER_TIE_OFFER_OPERATION_PREFIX}1`,
+      timestampMs: 1,
+    };
+    const refused = async (fields: Partial<WorkspacePublishRequestMsg>) => {
+      const levels: string[] = [];
+      Logger.setSink((entry) => { if (entry.message.startsWith('SWM write ') && entry.level !== 'info') levels.push(entry.level); });
+      try {
+        const outcome = await handler.handle(encodeWorkspacePublishRequest({ ...offer, ...fields }), PEER_ID);
+        expect(outcome).toMatchObject({ applied: false, retryable: false, reason: expect.stringContaining('LEGACY_KA_READ_ONLY') });
+        return levels;
+      } finally {
+        Logger.setSink(null);
+      }
+    };
+    await expect(refused({})).resolves.toEqual(['debug']);
+    for (const fields of [
+      { shareOperationId: 'op-1' },
+      { nquads: new TextEncoder().encode(nquad('urn:legacy:1', 'legacy')) },
+      { manifest: [{ rootEntity: 'urn:legacy:1', privateTripleCount: 0 }] },
+      { contentScopeVersion: 1 },
+      { kaUal: 'did:dkg:evm:31337/0x0000000000000000000000000000000000000001/7' },
+      { privateTripleCount: 1 },
+      { subGraphName: 'reports' },
+    ] satisfies Partial<WorkspacePublishRequestMsg>[]) {
+      await expect(refused(fields), Object.keys(fields)[0]).resolves.toEqual(['warn']);
+    }
   });
 
   it('permanently rejects identity, count, blank-node, and private-commitment mismatches', async () => {

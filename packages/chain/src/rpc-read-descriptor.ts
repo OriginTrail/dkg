@@ -48,6 +48,7 @@ export type RpcReadDescriptorInput = string | RpcReadDescriptor;
  *  New code should put the consumer owner beside the human label in a
  *  descriptor. `null` deliberately suppresses raw-read attribution. */
 export interface ReadOpts {
+  snapshotIdentity?: import('./validated-rpc-endpoint.js').SnapshotIdentity;
   policy?: ReadPolicy;
   isRetryable?: (err: unknown) => boolean;
   /** @deprecated Use `RpcReadDescriptor.consumer`; retained for compatibility. */

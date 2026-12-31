@@ -28,7 +28,9 @@ import {
   isProtocolUnsupportedError,
 } from '@origintrail-official/dkg-core';
 
+import { checkResolvedName, isNameCheckDue, refusesResolvedName } from './context-graph-auto-follow.js';
 import { rememberBounded } from './bounded-map.js';
+import { connectedPeersCoresFirst } from './connected-peers.js';
 import { conflictsWithOwnedContextGraphBinding } from './context-graph-chain-discovery-binding.js';
 import { runBoundedOperation } from './bounded-operation.js';
 import { chainAuthorityReadBudgetsOf } from './chain-authority-read-budgets.js';
@@ -36,7 +38,7 @@ import { isUnrecordedNameHashRow } from './context-graph-claim-proof.js';
 import {
   captureInactiveContextGraphNamePredecessor,
   retireCommittedContextGraphNamePredecessors,
-  persistedContextGraphIdAliases,
+  persistedContextGraphIdAliases, type PersistedNameBinding,
 } from './context-graph-persisted-name-aliases.js';
 export { partitionSupersededContextGraphNamePlaceholders } from './context-graph-persisted-name-aliases.js';
 import {
@@ -67,7 +69,7 @@ import {
   type ContextGraphSubscriptionPersistenceProjection,
 } from './context-graph-subscription-policy.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
-import type { ContextGraphSub, ContextGraphSubscriptionRecord } from './dkg-agent-types.js';
+import type { ContextGraphSub } from './dkg-agent-types.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { stripLiteral } from './dkg-agent-utils.js';
 import { MemorySyncCheckpointStore } from './sync/checkpoint/state.js';
@@ -280,8 +282,9 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
     contextGraphId: string,
   ): 'binding-conflict' | null {
     // Two different on-chain slots share this name commitment. Merging them
-    // would splice two graphs together.
+    // would splice two graphs together. Nor may a name become one that belongs to a graph kept here.
     return isBoundElsewhere(this.subscribedContextGraphs.get(contextGraphId), target.onChainId)
+      || refusesResolvedName(this, contextGraphId)
       ? 'binding-conflict'
       : null;
   }
@@ -289,7 +292,8 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
   /** Would adoption still refuse this id for this row (same placeholder, same refusal)? */
   isContextGraphNameRefusalCurrent(this: DKGAgent, target: ContextGraphNameTarget, contextGraphId: string): boolean {
     return this.isContextGraphNameTargetCurrent(target)
-      && this.contextGraphNameAdoptionRefusal(target, contextGraphId) !== null;
+      && this.contextGraphNameAdoptionRefusal(target, contextGraphId) !== null
+      && !isNameCheckDue(this, contextGraphId);
   }
 
   /**
@@ -467,7 +471,7 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
   /** Replace snapshot-owned aliases from the complete durable row snapshot. */
   recordPersistedContextGraphIdAliases(
     this: DKGAgent,
-    rows: readonly Pick<ContextGraphSubscriptionRecord, 'id' | 'onChainHash' | 'onChainId'>[],
+    rows: readonly PersistedNameBinding[],
   ): void {
     const aliases = stateOf(this).persistedAliases;
     aliases.clear();
@@ -497,7 +501,7 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
       );
       return alias;
     });
-    if (changed) this.config.syncContextGraphs = [...new Set(rewritten)];
+    if (changed) this.configOwner.replaceSyncContextGraphs(rewritten);
   }
 
   /** Diagnostics for status surfaces. */
@@ -603,6 +607,7 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
   ): Promise<boolean> {
     const ctx = createOperationContext('system');
     if (verifyContextGraphNameCandidate(contextGraphId, target.nameHash) !== contextGraphId) return false;
+    if (refusesResolvedName(this, contextGraphId)) await checkResolvedName(this, contextGraphId, target.onChainId);
     const placeholder = this.contextGraphNamePlaceholder(target.nameHash);
     if (placeholder === null) {
       // Already promoted by an earlier answer or an explicit subscribe.
@@ -615,8 +620,8 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
       // Leave both rows alone (see contextGraphNameAdoptionRefusal).
       this.log.warn(
         ctx,
-        `Not adopting "${contextGraphId}" for ${target.nameHash.slice(0, 18)}…: the cleartext row is bound to `
-        + `on-chain ${cleartextRow?.onChainId}, the name-hash row to ${target.onChainId}`,
+        `Not adopting "${contextGraphId}" for ${target.nameHash.slice(0, 18)}…: ${isBoundElsewhere(cleartextRow, target.onChainId)
+          ? `the cleartext row is bound to on-chain ${cleartextRow?.onChainId}` : 'its names belong to a context graph kept here'}, the name-hash row is bound to ${target.onChainId}`,
       );
       return false;
     }
@@ -691,7 +696,7 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
     input: Parameters<typeof projectContextGraphSubscriptionPersistence>[0],
     persistence: ContextGraphSubscriptionPersistenceProjection,
     destinationCurrent: () => boolean,
-    retired?: Pick<ContextGraphSubscriptionRecord, 'id' | 'onChainId' | 'onChainHash' | 'coreHosted'>,
+    retired?: PersistedNameBinding,
   ): Promise<void> {
     try {
       const store = this.config.contextGraphSubscriptionStore;
@@ -797,15 +802,9 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
     return [];
   }
 
-  /** Connected peers not known to be rejected; cores first (they sync the ontology). */
+  /** Connected peers to ask for a name; cores first, because they sync the ontology. */
   contextGraphNameResolutionPeers(this: DKGAgent): readonly string[] {
-    const libp2p = this.node.libp2p;
-    const connected = new Set(libp2p.getPeers().map((peer) => peer.toString()));
-    connected.delete(libp2p.peerId.toString());
-    const coordinator = this.networkAdmissionCoordinator;
-    const peers = [...connected].filter((peerId) => coordinator === undefined || !coordinator.isRejectedPeer(peerId));
-    const isCore = (peerId: string) => this.peerCapabilityRegistry?.supportsCore(peerId) === true;
-    return peers.sort((a, b) => (Number(isCore(b)) - Number(isCore(a))) || (a < b ? -1 : a > b ? 1 : 0));
+    return connectedPeersCoresFirst(this.node.libp2p, this.networkAdmissionCoordinator, this.peerCapabilityRegistry);
   }
 
   /** From the identify record: true/false (any id of a list), or undefined while identify is pending. */

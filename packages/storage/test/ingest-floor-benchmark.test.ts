@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, writeFile, mkdir, rm } from 'node:fs/promises';
@@ -80,7 +80,7 @@ async function run(mode: string, populated: 'named' | 'default' | false,
   let output = '';
   try {
     const code = await new Promise<number | null>(resolve => {
-      const child = spawn(process.execPath, args, { timeout: 10000 });
+      const child = spawn(process.execPath, args, { timeout: 30_000 });
       child.stdout.on('data', d => { output += d; }); child.stderr.on('data', d => { output += d; });
       child.on('close', resolve);
     });
@@ -92,6 +92,9 @@ async function run(mode: string, populated: 'named' | 'default' | false,
     await endpoint.close(); await rm(home, { recursive: true, force: true });
   }
 }
+
+// Each run may take 30 seconds, and a test starts up to two.
+vi.setConfig({ testTimeout: 120_000 });
 
 describe('storage benchmark safety and RDF boundaries', () => {
   it.each(['atomic', 'rdf'])('refuses populated namespaces before %s writes', async mode => {

@@ -4,6 +4,7 @@
 import './on-fixture-node.js';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { MemoryRouter } from 'react-router-dom';
 import { vi } from 'vitest';
 import { type FixtureScenario } from '../../src/ui/marketplace/api/fixtures.js';
 import { createFixtureNode, fixtureFetch, fixtureNodeFetch, type FixtureNode } from '../../src/ui/marketplace/api/fixture-node.js';
@@ -37,7 +38,8 @@ export async function flush(ms = 0): Promise<void> {
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
 }
 
-export async function render(node: React.ReactElement): Promise<HTMLElement> {
+/** Mount a tree as it is. A test that brings its own router (the shell's) mounts with this. */
+export async function mount(node: React.ReactElement): Promise<HTMLElement> {
   (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   const container = document.createElement('div');
   document.body.appendChild(container);
@@ -47,6 +49,11 @@ export async function render(node: React.ReactElement): Promise<HTMLElement> {
   await flush();
   await flush();
   return container;
+}
+
+/** Render a marketplace view inside a router, as the app mounts every view (links between pages go to an address). */
+export async function render(node: React.ReactElement): Promise<HTMLElement> {
+  return mount(React.createElement(MemoryRouter, null, node));
 }
 
 export async function unmountAll(): Promise<void> {

@@ -1,24 +1,22 @@
 /**
- * Memory integration round-trip — issue #199 Phase 1 + Phase 2.
+ * Memory round trip: what the write tool stores, the recall finds.
  *
- * Phase 1: simulate a canonical memory write. Verify that when the
- * agent writes a `schema:description` literal to `memory` assertion
- * in a context graph, the write flows through to the daemon with
- * the expected shape.
- *
- * Phase 2: simulate slot-backed recall. Verify that
- * `DkgMemorySearchManager.search` issues the expected 6-layer
- * fan-out with correct view + contextGraphId + assertionName
- * parameters that WOULD match what Phase 1 wrote.
- *
- * Phase 3 (live daemon) is a manual validation step post-merge,
- * per plan §5.2 — covered by the live-test checklist in the PR
- * description.
+ * The daemon is replaced by a store of its own behind the real query engine, so
+ * the search text, the views and the graphs are those of a node. A write puts its
+ * quads where a node keeps the drafts of the plugin's agent. The routes between
+ * the plugin and a node are not part of this test.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { contextGraphDataUri, contextGraphLayerUri, contextGraphSharedMemoryUri, MemoryLayer } from '@origintrail-official/dkg-core';
+import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { DKGQueryEngine } from '../../query/src/index.js';
 import { DkgMemorySearchManager } from '../src/DkgMemoryPlugin';
 import { DkgNodePlugin } from '../src/DkgNodePlugin';
 import type { OpenClawPluginApi, OpenClawTool } from '../src/types';
+
+const AGENT = '0xabcabcabcabcabcabcabcabcabcabcabcabcabcd';
+const OTHER_AGENT = '0x2222222222222222222222222222222222222222';
+const DESCRIPTION = 'http://schema.org/description';
 
 function mkApi(tools: OpenClawTool[] = []): OpenClawPluginApi {
   return {
@@ -31,7 +29,8 @@ function mkApi(tools: OpenClawTool[] = []): OpenClawPluginApi {
   } as unknown as OpenClawPluginApi;
 }
 
-describe('Memory integration round-trip (issue #199 Phase 1 + Phase 2)', () => {
+describe('Memory round trip', () => {
+  let store: OxigraphStore;
   let mockQuery: ReturnType<typeof vi.fn>;
   let plugin: DkgNodePlugin;
   let tools: OpenClawTool[];
@@ -46,29 +45,25 @@ describe('Memory integration round-trip (issue #199 Phase 1 + Phase 2)', () => {
     plugin.register(mkApi(tools));
 
     const client = (plugin as any).client;
-    // Simulate a daemon that returns a Tatooine memory for any query
-    // that mentions "tatooine". Tracks the last query for assertions.
-    mockQuery = vi.fn().mockImplementation(async (_sparql: string, opts: any) => {
-      const isTatooineQuery = /tatooine|sun/i.test(String(_sparql));
-      if (!isTatooineQuery) return { results: { bindings: [] } };
-      if (opts.view !== 'working-memory') return { results: { bindings: [] } };
-      return {
-        results: {
-          bindings: [
-            {
-              uri: { type: 'uri', value: 'urn:memory:tatooine-fact' },
-              pred: { type: 'uri', value: 'http://schema.org/description' },
-              text: { type: 'literal', value: 'The sky on Tatooine has two suns.' },
-            },
-          ],
-        },
-      };
-    });
+    store = new OxigraphStore();
+    const engine = new DKGQueryEngine(store);
+    mockQuery = vi.fn(async (sparql: string, opts: any) => ({ result: await engine.query(sparql, opts) }));
     client.query = mockQuery;
     // Give the manager a peer ID so B28 preflight doesn't early-return.
     // T31 — Resolver returns `nodeAgentAddress` (eth) for WM scoping.
-    (plugin as any).nodeAgentAddress = '0xabcabcabcabcabcabcabcabcabcabcabcabcabcd';
+    (plugin as any).nodeAgentAddress = AGENT;
   });
+
+  afterEach(async () => {
+    await store.close();
+  });
+
+  const draftGraph = (agent: string, number: bigint) => contextGraphLayerUri('agent-context', MemoryLayer.WorkingMemory, agent, number);
+  const remember = (graph: string, ...facts: string[]) => store.insert(facts.map((fact) => ({
+    subject: `urn:memory:${fact}`, predicate: DESCRIPTION, object: JSON.stringify(`The sky on Tatooine has two suns: ${fact}.`), graph,
+  })));
+  const search = async (query: string) =>
+    JSON.parse((await tools.find((t) => t.name === 'memory_search')!.execute('t1', { query })).content![0].text as string);
 
   describe('Phase 1 — canonical write contract', () => {
     it('dkg_knowledge_asset_write tool is registered with the expected shape', () => {
@@ -127,42 +122,54 @@ describe('Memory integration round-trip (issue #199 Phase 1 + Phase 2)', () => {
       expect(agentContextViews).toContain('verifiable-memory');
     });
 
-    it('memory_search finds the tatooine memory that Phase 1 wrote (round-trip alignment)', async () => {
-      const tool = tools.find((t) => t.name === 'memory_search')!;
-      const result = await tool.execute('t1', { query: 'tatooine' });
-      const text = result.content?.[0]?.text ?? '';
-      const payload = JSON.parse(text);
-      expect(payload.count).toBeGreaterThanOrEqual(1);
-      const snippet = payload.hits[0].snippet as string;
-      expect(snippet.toLowerCase()).toContain('tatooine');
+    it('memory_search finds what dkg_knowledge_asset_write stored, and only that', async () => {
+      (plugin as any).client.knowledgeAssetWrite = vi.fn(async (contextGraphId: string, _name: string, quads: any[]) => {
+        await store.insert(quads.map((quad) => ({ ...quad, graph: contextGraphLayerUri(contextGraphId, MemoryLayer.WorkingMemory, AGENT, 1n) })));
+        return { written: quads.length };
+      });
+      const written = 'The sky on Tatooine has two suns.';
+      await tools.find((t) => t.name === 'dkg_knowledge_asset_write')!.execute('t1', {
+        context_graph_id: 'agent-context', name: 'memory',
+        quads: [
+          { subject: 'urn:memory:tatooine-fact', predicate: DESCRIPTION, object: written },
+          { subject: 'urn:memory:hoth-fact', predicate: DESCRIPTION, object: 'Hoth is a planet of ice and snow.' },
+        ],
+      });
+      await remember(draftGraph(OTHER_AGENT, 1n), 'elsewhere');
+
+      const payload = await search('tatooine');
+      expect(payload.count).toBe(1);
+      expect(payload.hits[0]).toMatchObject({ snippet: written, layer: 'agent-context-wm' });
+      expect((await search('dagobah')).count).toBe(0);
     });
 
-    it('searchNarrow (W3 auto-recall) fans out across all layers and caps at maxResults', async () => {
-      // searchNarrow shares the full 6-layer fan-out with `memory_search`
-      // and only differs in the result cap. Pinning to WM-only here
-      // would push a regression back to the old narrow behavior once
-      // SWM/VM happen to contain matching data — the design choice
-      // is "small auto-snapshot of all tiers" for W3 vs "large agent-
-      // driven recall of all tiers" for W2.
+    it('returns a memory once, from the layer with the most trust', async () => {
+      await remember(draftGraph(AGENT, 1n), 'published', 'draft');
+      await remember(contextGraphSharedMemoryUri('agent-context'), 'published', 'shared');
+      await remember(contextGraphDataUri('agent-context'), 'published');
+
+      const hits = (await search('tatooine')).hits.map((hit: any) => [hit.snippet.match(/: (\w+)\.$/)[1], hit.layer]);
+      expect(hits).toEqual([['published', 'agent-context-vm'], ['shared', 'agent-context-swm'], ['draft', 'agent-context-wm']]);
+    });
+
+    it('searchNarrow (auto-recall) reads all layers and stops at maxResults', async () => {
       const manager = new DkgMemorySearchManager({
         client: (plugin as any).client,
         resolver: (plugin as any).memorySessionResolver,
       });
-      const hits = await manager.searchNarrow('tatooine', { maxResults: 5 });
-      // Cap respected — never more than the requested maxResults.
-      expect(hits.length).toBeLessThanOrEqual(5);
-      // Layers must all be valid memory layers from the 6-layer fan-out.
-      const validLayers = new Set([
-        'agent-context-wm', 'agent-context-swm', 'agent-context-vm',
-        'project-wm', 'project-swm', 'project-vm',
-      ]);
-      for (const h of hits) {
-        expect(validLayers.has(h.layer ?? '')).toBe(true);
-      }
+      // Seven matches, and no layer has more than the cap of its own.
+      await remember(draftGraph(AGENT, 1n), 'one', 'two', 'three', 'four');
+      await remember(contextGraphSharedMemoryUri('agent-context'), 'five', 'six', 'seven');
+
+      const layers = (hits: Array<{ layer?: string }>) => hits.map((hit) => hit.layer);
+      const [swm, wm] = ['agent-context-swm', 'agent-context-wm'];
+      expect(layers(await manager.searchNarrow('tatooine', { maxResults: 5 }))).toEqual([swm, swm, swm, wm, wm]);
+      expect(layers(await manager.searchNarrow('tatooine'))).toEqual([swm, swm, swm, wm, wm]);
+      expect(await manager.searchNarrow('tatooine', { maxResults: 100 })).toHaveLength(7);
     });
   });
 
-  describe('Contract alignment (the 2026-04-15 regression guard)', () => {
+  describe('Queries of the recall', () => {
     it('memory_search agent-context query issues WM + SWM + VM views (unscoped across assertions)', async () => {
       const tool = tools.find((t) => t.name === 'memory_search')!;
       await tool.execute('t1', { query: 'anything at all' });

@@ -1,3 +1,7 @@
+---
+description: "Historical DKG V9 setup guides, specifications and plans, kept for reference only. Use the current V10 docs to install or run a node."
+---
+
 # V9 Archive
 
 These pages are historical V9 material. They are preserved for audit, migration, and design archaeology only.

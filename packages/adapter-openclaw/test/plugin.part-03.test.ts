@@ -117,6 +117,14 @@ describe("DkgNodePlugin", () => {
     });
 
 
+    it('dkg_query shows the reason the daemon gives for an unscoped query it did not run', async () => {
+      const denied = { code: 'UNSCOPED_QUERY_DENIED', message: 'Name one context graph to query it.' };
+      const { byName } = setupPluginWithFetch({ result: { type: 'bindings', bindings: [] }, denied });
+      const result = await byName.get('dkg_query')!.execute('tc', { sparql: 'SELECT * WHERE { ?s ?p ?o } LIMIT 1' });
+      expect(JSON.parse(result.content[0].text)).toMatchObject({ denied });
+    });
+
+
     it('dkg_query rejects a whitespace-only agent_address (same silent-namespace-swap risk as non-string)', async () => {
       // An explicitly-supplied whitespace string is still "caller meant
       // something here" — treating `"   "` as "missing" and defaulting

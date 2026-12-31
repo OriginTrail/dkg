@@ -4,6 +4,7 @@ import {
   assertCanonicalDecimalU64,
   assertContextGraphIdV1,
   assertSwmAuthorInventoryShareOperationIdV1,
+  compareInOneLanguage,
   type CanonicalDeterministicUalV1,
   type ContextGraphIdV1,
   type PositiveDecimalU64V1,
@@ -91,11 +92,10 @@ export function parseRfc64LegacySwmBoundaryCaptureV1(
       kaUal: assertCanonicalDeterministicUalV1(entry.kaUal).ual,
     });
   });
-  const sorted = [...entries].sort(compareEntries);
-  if (
-    sorted.some((entry, index) => compareEntries(entry, entries[index]!) !== 0)
-    || sorted.some((entry, index) => index > 0 && compareEntries(entry, sorted[index - 1]!) === 0)
-  ) {
+  const isSortedBy = (compare: typeof compareEntries): boolean =>
+    entries.every((entry, index) => index === 0 || compare(entries[index - 1]!, entry) < 0);
+  // Up to 10.2.8 a node wrote its file in the order of its system language.
+  if (!isSortedBy(compareEntries) && !isSortedBy(compareEntriesInSystemLanguage)) {
     throw new Error('RFC-64 legacy SWM boundary entries are duplicate or non-canonical');
   }
   return Object.freeze({ version: 1, entries: Object.freeze(entries) });
@@ -170,16 +170,20 @@ export function compareEntries(
   left: Readonly<Rfc64LegacySwmBoundaryEntryV1>,
   right: Readonly<Rfc64LegacySwmBoundaryEntryV1>,
 ): number {
-  return left.contextGraphId.localeCompare(right.contextGraphId)
-    || left.kaUal.localeCompare(right.kaUal);
+  return compareInOneLanguage(left.contextGraphId, right.contextGraphId)
+    || compareInOneLanguage(left.kaUal, right.kaUal);
 }
+
+const compareEntriesInSystemLanguage: typeof compareEntries = (left, right) => (
+  left.contextGraphId.localeCompare(right.contextGraphId) || left.kaUal.localeCompare(right.kaUal)
+);
 
 export function compareLateEntries(
   left: Readonly<Rfc64LateLegacySwmBoundaryEntryV1>,
   right: Readonly<Rfc64LateLegacySwmBoundaryEntryV1>,
 ): number {
   return compareEntries(left, right)
-    || left.shareOperationId.localeCompare(right.shareOperationId);
+    || compareInOneLanguage(left.shareOperationId, right.shareOperationId);
 }
 
 export function assertPositiveDecimalU64V1(input: string): PositiveDecimalU64V1 {

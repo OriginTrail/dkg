@@ -81,7 +81,7 @@ describe('subscriptions and dry runs', () => {
       budgetIndex: 0, serviceId: A, serviceClass: 'inference',
       value: String(100n * TRAC), valueTrac: '100.0',
       maxPricePerUnit: String(10n ** 9n), maxPricePerUnitTrac: '0.000000001',
-      used: '0', usedTrac: '0.0', held: '0', heldTrac: '0.0',
+      used: '0', usedTrac: '0.0', held: '0', heldTrac: '0.0', heldReserved: '0', heldReservedTrac: '0.0',
       left: String(100n * TRAC), leftTrac: '100.0',
       softCeiling: String(95n * TRAC), softCeilingTrac: '95.0',
     }]);
@@ -331,15 +331,80 @@ describe('accounts and funding', () => {
     expect(third.accounts.map((a) => a.accountId)).toEqual([String(owned.accountId)]);
   });
 
-  it('fails a view whose account list fails before the wait is over, and reads again for the next view', async () => {
+  it('answers with the list read last and the reason when the list fails before the wait is over, and reads again for the next view', async () => {
+    const owned = await mock.createPublishingConvictionAccount(120_000n * TRAC);
     const listBuyerAccounts = chain.listBuyerAccounts.bind(chain);
-    chain.listBuyerAccounts = () => Promise.reject(new Error('no backend'));
+    const failing = async () => {
+      chain.listBuyerAccounts = () => Promise.reject(new Error('no backend'));
+      try {
+        return await fundingView(buyer, 1_000);
+      } finally {
+        chain.listBuyerAccounts = listBuyerAccounts;
+      }
+    };
+
+    // No list read yet: the balances are there, and nothing says that the node has no account.
+    const first = await failing();
+    expect(first).toMatchObject({ accounts: [], accountsPending: true, accountsError: 'no backend' });
+    expect(first.buyerWallet.tracTrac).toBe('1000000.0');
+
+    const second = await fundingView(buyer);
+    expect(second.accountsPending).toBe(false);
+    expect(second).not.toHaveProperty('accountsError');
+
+    // The list read last stays.
+    const third = await failing();
+    expect(third).toMatchObject({ accountsPending: true, accountsError: 'no backend' });
+    expect(third.accounts.map((a) => a.accountId)).toEqual([String(owned.accountId)]);
+  });
+
+  it.each(['the grants', 'the owned accounts'])('starts no new list read when reading %s failed and the other half still runs', async (failed) => {
+    const owned = await mock.createPublishingConvictionAccount(120_000n * TRAC);
+    const listBuyerAccounts = chain.listBuyerAccounts.bind(chain);
+    const listNodeAccounts = chain.listPublishingConvictionAccountsForWallets.bind(chain);
+    const reads = { failed: 0, running: 0 };
+    let finish = () => {};
+    const fail = () => { reads.failed += 1; return Promise.reject(new Error('no backend')); };
+    const hold = <T>(read: () => Promise<T>) => {
+      reads.running += 1;
+      return new Promise<T>((resolve) => { finish = () => resolve(read()); });
+    };
+    chain.listBuyerAccounts = failed === 'the grants' ? fail : (wallet) => hold(() => listBuyerAccounts(wallet));
+    chain.listPublishingConvictionAccountsForWallets = failed === 'the grants' ? (wallets) => hold(() => listNodeAccounts(wallets)) : fail;
     try {
-      await expect(fundingView(buyer, 1_000)).rejects.toThrow('no backend');
+      // The failure shows at once, and asking again meanwhile adds no read.
+      for (let view = 0; view < 3; view += 1) {
+        expect(await accountsView(buyer, 1_000)).toEqual({ accounts: [], accountsPending: true, accountsError: 'no backend' });
+      }
+      expect(reads).toEqual({ failed: 1, running: 1 });
     } finally {
       chain.listBuyerAccounts = listBuyerAccounts;
+      chain.listPublishingConvictionAccountsForWallets = listNodeAccounts;
     }
-    expect((await fundingView(buyer)).accountsPending).toBe(false);
+    finish();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const next = await accountsView(buyer);
+    expect(next.accountsPending).toBe(false);
+    expect(next.accounts.map((a) => a.accountId)).toEqual([String(owned.accountId)]);
+  });
+
+  it('leaves out an account that is gone while it answers with the list read last', async () => {
+    const [gone, kept] = [await mock.createPublishingConvictionAccount(120_000n * TRAC), await mock.createPublishingConvictionAccount(120_000n * TRAC)];
+    expect((await accountsView(buyer)).accounts).toHaveLength(2);
+    const [listBuyerAccounts, accountInfo] = [chain.listBuyerAccounts.bind(chain), chain.getPublishingConvictionAccountInfo.bind(chain)];
+    chain.getPublishingConvictionAccountInfo = async (id) => (id === gone.accountId ? null : accountInfo(id));
+    try {
+      chain.listBuyerAccounts = () => Promise.reject(new Error('no backend'));
+      const stale = await accountsView(buyer);
+      expect(stale).toMatchObject({ accountsPending: true, accountsError: 'no backend' });
+      expect(stale.accounts.map((a) => a.accountId)).toEqual([String(kept.accountId)]);
+      // On a list just read, a missing account is an error as before.
+      chain.listBuyerAccounts = listBuyerAccounts;
+      await expect(accountsView(buyer)).rejects.toMatchObject({ code: 'ERC721NonexistentToken' });
+    } finally {
+      chain.listBuyerAccounts = listBuyerAccounts;
+      chain.getPublishingConvictionAccountInfo = accountInfo;
+    }
   });
 
   it('tells the next view that a list read failed after the views stopped waiting, until a read succeeds', async () => {

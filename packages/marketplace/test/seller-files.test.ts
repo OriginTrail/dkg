@@ -28,6 +28,7 @@ import {
   Journal,
   Seller,
   SellerLedger,
+  sellerActivityView,
   requestToWire,
   serviceIdOf,
   type Connector,
@@ -53,16 +54,16 @@ const pricesFile = () => join(dir, 'seller-prices.json');
 const journalFile = () => join(dir, 'seller-ledger.jsonl');
 const asideOf = async (name: string) => (await readdir(dir)).filter((f) => f.startsWith(`${name}.bad-`)).map((f) => join(dir, f));
 
-function sellerWith(): Seller {
+function sellerWith(pricePerUnit = PRICE, ids = [{ model: MODEL, serviceId: A }]): Seller {
   return new Seller({
     chain, dir, signer: SELLER.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300,
-    services: [{ model: MODEL, serviceId: A, pricePerUnit: PRICE, capacity: null, provenance: 'upstream-claimed', connector: backend }],
+    services: ids.map(service => ({ ...service, pricePerUnit, capacity: null, provenance: 'upstream-claimed', connector: backend })),
     log: (m) => logs.push(m),
   });
 }
 
-async function started(): Promise<Seller> {
-  const seller = sellerWith();
+async function started(configuredPrice = PRICE): Promise<Seller> {
+  const seller = sellerWith(configuredPrice);
   await seller.load();
   await seller.tick();
   return seller;
@@ -125,6 +126,69 @@ describe('a prices file', () => {
   });
 });
 
+describe('seller activity replay', () => {
+  it('retains only the newest 200 calls in the requested epoch, including after replay', async () => {
+    const seller = await started();
+    const subscription = await fund();
+    const sample = await serveOne(seller, subscription);
+    const call = seller.ledger.served(sample)!;
+    const { epoch } = await chain.getEpochTimes();
+    const times = [
+      ...Array.from({ length: 100 }, (_, i) => 2 * i + 2),
+      ...Array.from({ length: 100 }, (_, i) => 2 * i + 1),
+    ];
+    for (const time of times) {
+      const requestDigest = ethers.id(`call-${time}`);
+      await seller.ledger.recordServed({
+        ...call,
+        requestDigest,
+        request: { ...call.request, nonce: String(time) },
+        receipt: { ...call.receipt, requestDigest, completedAt: call.receipt.completedAt + time },
+      });
+    }
+    const other = ethers.id('other epoch');
+    await seller.ledger.recordServed({
+      ...call,
+      epoch: epoch + 1,
+      requestDigest: other,
+      request: { ...call.request, nonce: '201' },
+      receipt: { ...call.receipt, requestDigest: other, completedAt: call.receipt.completedAt + 500 },
+    });
+
+    const newest = Array.from({ length: 200 }, (_, i) => ethers.id(`call-${200 - i}`));
+    expect(sellerActivityView(seller.ledger, epoch).calls.map(row => row.callId)).toEqual(newest);
+    const restarted = new SellerLedger(dir);
+    await restarted.load();
+    expect(sellerActivityView(restarted, epoch).calls.map(row => row.callId)).toEqual(newest);
+    expect(sellerActivityView(restarted, epoch + 1).calls.map(row => row.callId)).toEqual([other]);
+  });
+
+  it('keeps legacy receipts without a buyer and ignores malformed buyer metadata', async () => {
+    const seller = await started();
+    const subscription = await fund();
+    const refused = await serveOne(seller, subscription);
+    const landed = await serveOne(seller, subscription, 1n);
+    const { epoch } = await chain.getEpochTimes();
+    await seller.ledger.recordRefused(refused, 'BadSignature');
+    await seller.ledger.recordLanded(null, null, [landed], { [landed]: '200' });
+    const entries = (await readFile(journalFile(), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    for (const entry of entries) {
+      if (entry.requestDigest === refused) delete entry.buyer;
+      if (entry.requestDigest === landed) entry.buyer = { untrusted: 'ignored' };
+    }
+    await writeFile(journalFile(), entries.map(entry => JSON.stringify(entry)).join('\n')+'\n');
+
+    const ledger = new SellerLedger(dir);
+    await ledger.load();
+    expect(sellerActivityView(ledger, epoch).calls).toMatchObject([
+      { callId: landed, buyer: null, state: 'landed', tx: null, counted: '200' },
+      { callId: refused, buyer: null, state: 'refused', fault: 'BadSignature', tx: null, counted: null },
+    ]);
+    await ledger.prune(epoch + 1);
+    expect(sellerActivityView(ledger, epoch)).toEqual({ epoch, pruned: true, calls: [] });
+  });
+});
+
 describe("the ledger's journal", () => {
   it('that it may not read stays where it is and fails the load, so selling stays off until it reads', async () => {
     const seller = await started();
@@ -181,7 +245,143 @@ describe("the ledger's journal", () => {
 });
 
 describe('the prices file', () => {
+  it('returns frozen quotes and price pairs while another service updates its schedule', async () => {
+    const otherModel = 'urn:test:model:other';
+    const otherId = serviceIdOf(otherModel);
+    const seller = sellerWith(PRICE, [{ model: MODEL, serviceId: A }, { model: otherModel, serviceId: otherId }]);
+    await seller.load();
+    await seller.tick();
+    await seller.pricesOf(A);
+    const times = await chain.getEpochTimes();
+    const entered = Promise.withResolvers<void>();
+    const unpause = Promise.withResolvers<void>();
+    vi.mocked(chain.getEpochTimes).mockResolvedValueOnce(times).mockImplementationOnce(async () => {
+      entered.resolve();
+      await unpause.promise;
+      return times;
+    });
+    const update = seller.setNextPrice(otherId, 21n);
+    await entered.promise;
+    try {
+      const reads = Promise.all([seller.quote({ services: [A] }), seller.pricesOf(A)]);
+      const nextTurn = new Promise(resolve => setImmediate(() => resolve('queued behind the update')));
+      expect(await Promise.race([reads, nextTurn])).toMatchObject([
+        { offers: [{ serviceId: A, pricePerUnit: String(PRICE) }] },
+        { price: PRICE, nextPrice: PRICE },
+      ]);
+    } finally {
+      unpause.resolve();
+      await update;
+    }
+  });
+
+  it('waits for a schedule write that can supersede a legacy quote in the requested epoch', async () => {
+    const times = await chain.getEpochTimes();
+    await writeFile(pricesFile(), JSON.stringify({ [A]: { [times.epoch + 1]: '33' } }));
+    const seller = await started();
+    await seller.pricesOf(A);
+    const probe = await open(join(dir, 'probe'), 'w');
+    const proto = Object.getPrototypeOf(probe) as { sync(): Promise<void> };
+    const originalSync = proto.sync;
+    await probe.close();
+    const entered = Promise.withResolvers<void>();
+    const unpause = Promise.withResolvers<void>();
+    vi.spyOn(proto, 'sync').mockImplementationOnce(async function (this: unknown) {
+      entered.resolve();
+      await unpause.promise;
+      return originalSync.call(this);
+    });
+    const update = seller.setNextPrice(A, 21n);
+    await entered.promise;
+    vi.mocked(chain.getEpochTimes).mockResolvedValue({ ...times, epoch: times.epoch + 1 });
+    const read = seller.pricesOf(A);
+    try {
+      const nextTurn = new Promise(resolve => setImmediate(() => resolve('waiting for the update')));
+      expect(await Promise.race([read, nextTurn])).toBe('waiting for the update');
+    } finally {
+      unpause.resolve();
+      await update;
+      await read;
+    }
+    expect(await read).toMatchObject({ price: 21n, nextPrice: 21n, nextPriceSource: 'set' });
+  });
+
+  it.each([
+    ['empty', ''],
+    ['not JSON', '{"0xab'],
+    ['not a price schedule', JSON.stringify({ [A]: { configured: '10', change: { fromEpoch: -1, price: '21', standing: true } } })],
+  ])('quarantines a standing price file that is %s and keeps frozen quotes', async (_kind, contents) => {
+    const times = await chain.getEpochTimes();
+    const name = 'seller-standing-prices.json';
+    await writeFile(pricesFile(), JSON.stringify({ [A]: { [times.epoch]: '25' } }));
+    await writeFile(join(dir, name), contents);
+    const seller = await started();
+    const [aside] = await asideOf(name);
+    expect(await readFile(aside!, 'utf8')).toBe(contents);
+    expect(logs).toContainEqual(expect.stringMatching(/prices .*seller-standing-prices\.json.*could not be read/));
+    expect(await seller.pricesOf(A)).toMatchObject({ price: 25n, nextPrice: PRICE, nextPriceSource: 'config' });
+    vi.mocked(chain.getEpochTimes).mockResolvedValue({ ...times, epoch: times.epoch + 1 });
+    expect(await seller.pricesOf(A)).toMatchObject({ price: PRICE, nextPrice: PRICE, nextPriceSource: 'config' });
+  });
+
+  it('keeps mixed-case service prices and legacy frozen quotes across restart', async () => {
+    const { epoch } = await chain.getEpochTimes();
+    const mixed = `0x${A.slice(2).toUpperCase()}`;
+    const other = { model: 'urn:test:model:other', serviceId: serviceIdOf('urn:test:model:other') };
+    const ids = [{ model: MODEL, serviceId: mixed }, other];
+    await writeFile(pricesFile(), JSON.stringify({ [mixed]: { [epoch]: '12' } }));
+    const seller = sellerWith(PRICE, ids);
+    await seller.load();
+    await seller.setNextPrice(mixed, 21n);
+    await seller.setNextPrice(other.serviceId, 31n);
+    const restarted = sellerWith(PRICE, ids);
+    await restarted.load();
+    expect(await restarted.pricesOf(A)).toMatchObject({ price: 12n, nextPrice: 21n, nextPriceSource: 'set' });
+    expect(await restarted.pricesOf(other.serviceId)).toMatchObject({ price: PRICE, nextPrice: 31n, nextPriceSource: 'set' });
+    expect(await asideOf('seller-standing-prices.json')).toEqual([]);
+  });
+
+  it('keeps an older scheduled price until a new PUT supersedes it', async () => {
+    const { epoch } = await chain.getEpochTimes();
+    await writeFile(pricesFile(), JSON.stringify({ [A]: { [epoch + 1]: '33' } }));
+    const seller = await started();
+    expect(await seller.pricesOf(A)).toEqual({ price: PRICE, nextPrice: 33n, nextPriceSource: 'set', standing: false });
+    await seller.setNextPrice(A, 21n);
+    const restarted = await started();
+    expect(await restarted.pricesOf(A)).toEqual({ price: PRICE, nextPrice: 21n, nextPriceSource: 'set', standing: true });
+  });
+
+  it.each([false, true])('does not restore a superseded legacy quote after a config edit (interrupted write: %s)', async (interrupt) => {
+    const { epoch } = await chain.getEpochTimes();
+    await writeFile(pricesFile(), JSON.stringify({ [A]: { [epoch + 1]: '33' } }));
+    const seller = await started();
+    await seller.setNextPrice(A, 21n);
+    if (interrupt) {
+      const probe = await open(join(dir, 'probe'), 'w');
+      const proto = Object.getPrototypeOf(probe) as { sync(): Promise<void> };
+      const originalSync = proto.sync;
+      await probe.close();
+      const sync = vi.spyOn(proto, 'sync').mockImplementation(async function (this: unknown) {
+        const files = await readdir(dir);
+        if (files.some(file => file.startsWith('seller-standing-prices.json.') && file.endsWith('.tmp'))) {
+          throw new Error('schedule write interrupted');
+        }
+        return originalSync.call(this);
+      });
+      await expect(started(18n)).rejects.toThrow('schedule write interrupted');
+      sync.mockRestore();
+      expect(JSON.parse(await readFile(pricesFile(), 'utf8'))[A]).toEqual({ [epoch]: '10' });
+    }
+    const edited = await started(18n);
+    expect(await edited.pricesOf(A)).toMatchObject({ price: PRICE, nextPrice: 18n, nextPriceSource: 'config' });
+    const prices = JSON.parse(await readFile(pricesFile(), 'utf8'));
+    expect(prices[A]).toEqual({ [epoch]: '10' });
+    vi.mocked(chain.getEpochTimes).mockResolvedValue({ ...(await chain.getEpochTimes()), epoch: epoch + 1 });
+    expect(await edited.pricesOf(A)).toMatchObject({ price: 18n, nextPrice: 18n, nextPriceSource: 'config' });
+  });
+
   it('is on disk before it is renamed over the old one', async () => {
+    const standingFile = join(dir, 'seller-standing-prices.json');
     const probe = await open(join(dir, 'probe'), 'w');
     const proto = Object.getPrototypeOf(probe) as { sync(): Promise<void> };
     await probe.close();
@@ -189,17 +389,20 @@ describe('the prices file', () => {
     // What the prices file holds when each file is synced: the old prices, until the rename.
     const seen: string[] = [];
     vi.spyOn(proto, 'sync').mockImplementation(async function (this: unknown) {
-      seen.push(await readFile(pricesFile(), 'utf8').catch(() => 'none'));
+      seen.push(await readFile(standingFile, 'utf8').catch(() => 'none'));
       return original.call(this);
     });
     const seller = await started();
     await seller.quote({ services: [A] });
     const frozen = await readFile(pricesFile(), 'utf8');
+    await seller.setNextPrice(A, 15n);
+    const previous = await readFile(standingFile, 'utf8');
     seen.length = 0;
     await seller.setNextPrice(A, 20n);
     expect(seen.length).toBeGreaterThan(0);
-    expect(seen[0]).toBe(frozen);
-    expect(await readFile(pricesFile(), 'utf8')).toMatch(/"20"/);
+    expect(seen[0]).toBe(previous);
+    expect(await readFile(pricesFile(), 'utf8')).toBe(frozen);
+    expect(await readFile(standingFile, 'utf8')).toMatch(/"20"/);
     expect((await readdir(dir)).filter((f) => f.endsWith('.tmp'))).toEqual([]);
   });
 });

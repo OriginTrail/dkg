@@ -71,7 +71,7 @@ vi.mock('../../src/publisher-runner.js', async importOriginal => {
   };
 });
 
-export const { runDaemonInner } = await import('../../src/daemon/lifecycle.js');
+export const { runDaemon, runDaemonInner } = await import('../../src/daemon/lifecycle.js');
 
 function createFakeServer() {
   const server = {

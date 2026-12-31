@@ -33,6 +33,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { Wallet, Contract, ethers } from 'ethers';
 import { EVMChainAdapter, type EVMAdapterConfig } from '../src/evm-adapter.js';
+import { ScopedAuthorityIndexStore } from './helpers/context-graph-authority-index.js';
 import {
   spawnHardhatEnv,
   killHardhat,
@@ -60,13 +61,14 @@ const HUB_ABI = [
 
 let ctx: HardhatContext;
 
-function makeAdapter(rpcUrl: string, hubAddress: string, refreshMs: number): EVMChainAdapter {
+function makeAdapter(rpcUrl: string, hubAddress: string, refreshMs: number, extra: Partial<EVMAdapterConfig> = {}): EVMChainAdapter {
   const config: EVMAdapterConfig = {
     rpcUrl,
     privateKey: HARDHAT_KEYS.DEPLOYER,
     hubAddress,
     chainId: 'evm:31337',
     randomSamplingHubRefreshMs: refreshMs,
+    ...extra,
   };
   return new EVMChainAdapter(config);
 }
@@ -723,4 +725,42 @@ describe('EVMChainAdapter — Hub rotation self-refresh (E2E)', () => {
     },
     30_000,
   );
+  it('keeps registered authority through Hub rotation after a long individually mined range', async () => {
+    const indexStore = new ScopedAuthorityIndexStore();
+    const adapter = makeAdapter(ctx.rpcUrl, ctx.hubAddress, 600_000, {
+      localContextGraphAuthorityIndexStore: indexStore, indexTickMs: 1,
+    });
+    const raw = adapter as any;
+    const created = await adapter.createOnChainContextGraph({ accessPolicy: 0, publishPolicy: 1,
+      nameHash: ethers.keccak256(ethers.toUtf8Bytes('hub-rotation-history-3078')) });
+    const before = await adapter.getContextGraphAuthoritySnapshot(created.contextGraphId);
+    expect(before).toMatchObject({ active: true, contextGraphId: created.contextGraphId.toString() });
+    expect(indexStore.compareAndSwap).toHaveBeenCalled();
+    await drainHistoricalRotationEvents(adapter);
+    const deployer = new Wallet(HARDHAT_KEYS.DEPLOYER, ctx.provider);
+    const storage = await readHubAssetStorageAddress(ctx.hubAddress, deployer, 'ContextGraphStorage');
+    const deployment = await raw.resolveContractDeployBlockNumber(storage, 'rotation-history', 'ContextGraphStorage');
+    // Exercise the supported devnet mining mode on a real chain, not a mocked RPC request.
+    const response = await fetch(ctx.rpcUrl, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(Array.from({ length: 4_500 }, (_, index) => ({
+        jsonrpc: '2.0', id: index + 1, method: 'evm_mine', params: [],
+      }))), signal: AbortSignal.timeout(30_000) });
+    expect(response.ok).toBe(true);
+    const mined = await response.json() as Array<{ error?: unknown }>;
+    expect(mined).toHaveLength(4_500);
+    expect(mined.every(result => result.error === undefined)).toBe(true);
+    expect(await ctx.provider.getCode(storage, created.blockNumber + 2_000)).not.toBe('0x');
+    // An uncached search over this long range must still find the actual deployment.
+    raw.cachedContractDeployBlocks.delete(storage.toLowerCase());
+    expect(await raw.resolveContractDeployBlockNumber(storage, 'rotation-history', 'ContextGraphStorage')).toBe(deployment);
+    const token = await readHubAddress(ctx.hubAddress, deployer, 'Token');
+    await rotateHubContract(ctx.hubAddress, deployer, 'Token', token);
+    await pollHubRotations(adapter);
+    expect(raw.cachedContractDeployBlocks.get(storage.toLowerCase())).toBe(deployment);
+    const after = await adapter.getContextGraphAuthoritySnapshot(created.contextGraphId);
+    expect(after).toMatchObject({ active: true, contextGraphId: before!.contextGraphId,
+      owner: before!.owner, nameHash: before!.nameHash, accessPolicy: before!.accessPolicy });
+    expect(indexStore.records.size).toBeGreaterThan(0);
+  }, 120_000);
+
 });

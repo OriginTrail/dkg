@@ -34,8 +34,8 @@ function recorder<A extends unknown[], R>(impl: (...args: A) => R) {
   return Object.assign(fn, { calls });
 }
 
-function deniedError(): Error & { syncDenied: boolean } {
-  const err = new Error('access denied') as Error & { syncDenied: boolean };
+function deniedError(contextGraphId: string): Error & { syncDenied: boolean } {
+  const err = new Error(`Sync denied by peer-a for "${contextGraphId}" (meta)`) as Error & { syncDenied: boolean };
   err.syncDenied = true;
   return err;
 }
@@ -99,19 +99,21 @@ describe('sync requester bailout', () => {
     ]);
   });
 
-  it('continues durable fanout after an ordinary sync denial', async () => {
+  // The refusal's message names the graph; the second name contains a word that
+  // a broken connection's message has too.
+  it.each(['denied-cg', 'closed-beta'])('continues durable fanout after a sync denial of %s', async (deniedGraph) => {
     const fetchSyncPages = recorder(async ({
       contextGraphId,
       phase,
     }: DurableSyncFetchRequest) => {
-      if (contextGraphId === 'denied-cg') throw deniedError();
+      if (contextGraphId === deniedGraph) throw deniedError(contextGraphId);
       return pageResult(contextGraphId, phase);
     });
 
     const summary = await runDurableSync({
       ctx,
       remotePeerId: 'peer-a',
-      contextGraphIds: ['denied-cg', 'next-cg'],
+      contextGraphIds: [deniedGraph, 'next-cg'],
       stopOnBackoffWorthyFailure: true,
       durableSyncBudget: uniformDurableSyncBudget(() => Date.now() + 60_000),
       fetchSyncPages,

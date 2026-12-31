@@ -9,7 +9,7 @@ import {
   isContextGraphSubscriptionPersistenceTargetCurrent,
   projectContextGraphSubscriptionPersistence,
   projectContextGraphSubscriptionPersistenceWithSavedHosting,
-  projectContextGraphJoinSubscriptionRecord,
+  projectJoinApprovalSubscriptionRecord,
   readPreservedContextGraphCoreHosting,
 } from './context-graph-subscription-policy.js';
 
@@ -135,13 +135,13 @@ export class ContextGraphPersistenceCoordinator {
 
   async persistJoinApproval(input: Omit<Parameters<typeof persistJoinApprovalTransaction>[0], 'subscriptionRecord'> & {
     contextGraphId: string;
-    subscription: Parameters<typeof projectContextGraphJoinSubscriptionRecord>[1];
+    subscription: Parameters<typeof projectJoinApprovalSubscriptionRecord>[1];
   }): Promise<void> {
     const { contextGraphId, subscription, membership, ...transaction } = input;
     const key = `${contextGraphId}\0${membership.principalType}\0${membership.principalId}`;
     await this.enqueueMembership(key, () => this.enqueueSubscription(contextGraphId, () =>
       persistJoinApprovalTransaction({ ...transaction, membership,
-        subscriptionRecord: projectContextGraphJoinSubscriptionRecord(contextGraphId, subscription) }),
+        subscriptionRecord: projectJoinApprovalSubscriptionRecord(contextGraphId, subscription) }),
     ), { strict: true });
   }
 

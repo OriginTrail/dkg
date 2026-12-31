@@ -16,8 +16,6 @@ import {
   type AuthorCatalogScopeV1,
   ZERO_DIGEST32_V1,
   assertAuthorCatalogHeadScopeBindingV1,
-  calculateOpaqueKaBundleByteLengthV1,
-  canonicalizeCanonicalGraphScopedAuthorSealBytesV1,
   verifyAuthorCatalogDirectoryPathV1,
   type AssertionCoordinateV1,
   type AuthorCatalogRowV1,
@@ -66,6 +64,7 @@ import {
   addRfc64PublicCatalogExactSetBundleBytesV1,
 } from './public-catalog-native-transport-v1.js';
 import {
+  rfc64SuccessorAssetBundleByteLengthV1,
   snapshotAndSortRfc64PublicCatalogSuccessorAssetsV1,
   type Rfc64PublicCatalogSuccessorAssetInputV1,
 } from './public-catalog-successor-asset-v1.js';
@@ -577,11 +576,7 @@ function snapshotExactSet(input: Pick<ProduceAndStagePublicOpenExactSetSuccessor
       ) {
         throw new RangeError('projection exceeds the Gate-1 complete-bundle ceiling');
       }
-      const sealBytes = canonicalizeCanonicalGraphScopedAuthorSealBytesV1(asset.seal);
-      const bundleByteLength = calculateOpaqueKaBundleByteLengthV1(
-        BigInt(asset.projectionBytes.byteLength),
-        BigInt(sealBytes.byteLength),
-      );
+      const bundleByteLength = rfc64SuccessorAssetBundleByteLengthV1(asset);
       if (bundleByteLength > BigInt(RFC64_PUBLIC_CATALOG_BUNDLE_FETCH_RESPONSE_MAX_BYTES_V1)) {
         throw new RangeError('bundle exceeds the Gate-1 complete-bundle ceiling');
       }

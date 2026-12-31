@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: agent+human
 doc_type: playbook
+description: "Steps for an AI agent to import a source into a DKG Knowledge Asset, check the extracted facts and keep the evidence behind each one."
 ---
 
 # Ingest knowledge
