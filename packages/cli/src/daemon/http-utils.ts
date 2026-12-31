@@ -47,7 +47,7 @@ import {
 import { enforceSignedRequestPostBody } from '../auth.js';
 import { knownNotWritableAnswer, resolveAwaitingWriteReadiness, type ContextGraphSubscriptionReader, type KnownNotWritable } from './context-graph-write-readiness.js';
 import type { CorsAllowlist } from './state.js';
-import { admissionStep, noteAdmissionResponse } from './async-admission-trace.js';
+import { noteAdmissionResponse } from './async-admission-trace.js';
 import { isStoreInternalLimit, storeInternalLimitResponseBody } from './store-internal-limit.js';
 
 export function isPayloadTooLargeError(err: unknown): err is PayloadTooLargeError {
@@ -863,9 +863,9 @@ function rejectUnknownContextGraph(
  */
 export function resolveRequiredWriteContextGraphId(...args: Parameters<typeof resolveWriteContextGraphIdOnce>): Promise<string | null> {
   const [agent, contextGraphId, res, opts] = args;
-  return admissionStep(res, 'write_preflight', () => resolveAwaitingWriteReadiness(agent,
+  return resolveAwaitingWriteReadiness(agent,
     (afterWait) => resolveWriteContextGraphIdOnce(agent, contextGraphId, res, afterWait ? { ...opts, freshProbe: true } : opts),
-    (raw, outcome, undescribed) => rejectKnownNonWritableContextGraph(res, raw, outcome, undescribed), res));
+    (raw, outcome, undescribed) => rejectKnownNonWritableContextGraph(res, raw, outcome, undescribed), res);
 }
 
 /** One pass of {@link resolveRequiredWriteContextGraphId}: a known graph that is not writable here is returned, not answered. */
