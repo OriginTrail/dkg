@@ -16,6 +16,7 @@ export default defineConfig({
       'test/storage-ack-copy-cleanup-writer.test.ts',
       'test/swm-expiry-in-use.test.ts',
       'test/listed-copy-content-is-back.test.ts',
+      'test/discovery-peer-pagination.test.ts',
       'test/rfc64-listed-copy-registration.test.ts',
       'test/storage-ack-retention-target.test.ts',
       'test/share-beside-open-publish.test.ts',
