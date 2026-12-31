@@ -13,9 +13,21 @@ export function nodeStores(devnetDir) {
     .map(([name]) => [name, readJson(join(devnetDir, name, 'config.json'))?.store?.backend ?? 'unknown']));
 }
 
+const expectedStores = {
+  node1: 'oxigraph-server', node2: 'oxigraph-server', node3: 'blazegraph',
+  node4: 'blazegraph', node5: 'sparql-http', node6: 'sparql-http',
+};
+
+/** A full campaign needs all six expected stores, even when a job allows a fallback. */
+export function fullStoreLayout(stores) {
+  // Stress suites can also create temporary nodes (for example node7 on Dec 30).
+  return Object.entries(expectedStores).every(([node, backend]) => stores?.[node] === backend);
+}
+
 /** What is wrong with the stores of a six-node network, or null. Nodes 3 and 4 fall back to Oxigraph when Docker is late. */
 export function storeProblem(stores) {
-  const wrong = ['node3', 'node4'].filter((node) => stores[node] !== 'blazegraph');
+  const wrong = Object.keys(expectedStores).filter(node =>
+    expectedStores[node] === 'blazegraph' && stores[node] !== expectedStores[node]);
   return wrong.length ? `no Blazegraph on ${wrong.map((node) => `${node} (${stores[node] ?? 'no such node'})`).join(' and ')}` : null;
 }
 

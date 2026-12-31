@@ -86,3 +86,15 @@ export function createGraphs(devnet, { stamp, say }) {
 
   return { createGraph, subscribe, fillLargeGraph };
 }
+
+/** Case 6 cannot exercise a busy transfer without a fully populated graph. */
+export async function prepareLargeGraph({ graphs, io, curator, report }, size) {
+  try {
+    const graph = await graphs.createGraph(curator, 'large', { publishPolicy: 0 });
+    const took = await graphs.fillLargeGraph(io, curator, graph, size);
+    return { graph, took };
+  } catch (error) {
+    report.fail(6, `the large graph could not be set up: ${error?.message ?? error}; case 6 did not run`, { notRun: true });
+    return null;
+  }
+}

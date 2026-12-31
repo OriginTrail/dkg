@@ -10,7 +10,8 @@ import {
 } from '../qa/one-graph-promotion.mjs';
 import { classify } from '../qa/known-gaps.mjs';
 import { createReport } from '../member-sharing/report.mjs';
-import { createReports } from '../one-graph/reports.mjs';
+import { prepareLargeGraph } from '../one-graph/graphs.mjs';
+import { createReports, recordMemberPublish } from '../one-graph/reports.mjs';
 import { pollUntil } from '../one-graph/poll.mjs';
 import { author, CG, LABEL, node } from './one-graph-fixtures.mjs';
 
@@ -48,6 +49,41 @@ test('a member\'s own publish passes the policy check only when the chain\'s pub
   // A confirmed publish is the member's, whatever its HTTP status (and whatever it says).
   assert.equal(memberPublishOutcome({ status: 207, json: { status: 'confirmed', ual: 'u' } }).verdict, 'published');
   assert.equal(memberPublishOutcome({ status: 200, json: { status: 'confirmed', ual: 'u', error: denial } }).verdict, 'published');
+});
+
+test('only an inconclusive member publish emits NOT RUN, a confirmed violation stays a measured failure', () => {
+  const record = { author, value: 'example', graph: { key: 'main' } };
+  for (const [answer, verdict] of [
+    [{ status: 503, json: { error: 'RPC down' } }, 'unexercised'],
+    [{ status: 200, json: { status: 'confirmed', ual: 'u' } }, 'published'],
+  ]) {
+    const lines = [];
+    const report = createReport({ 3: 'publish policy' }, { print: line => lines.push(line) });
+    assert.equal(recordMemberPublish(report, record, answer), verdict);
+    assert.match(lines[0], /\[FAIL\] case 3:/);
+    assert.equal(lines[0].includes('NOT RUN'), verdict === 'unexercised');
+    assert.deepEqual(report.summary('results'), ['3']);
+  }
+});
+
+test('a graph creation or fill failure marks case 6 NOT RUN and never returns a partial graph', async () => {
+  const size = { assets: 2, triples: 5 };
+  const graph = { id: CG };
+  for (const failure of ['createGraph', 'fillLargeGraph', null]) {
+    const lines = [];
+    const report = createReport({ 6: 'large transfer' }, { print: line => lines.push(line) });
+    const graphs = { createGraph: async () => graph, fillLargeGraph: async () => 13 };
+    if (failure) graphs[failure] = async () => { throw new Error('unavailable'); };
+    const result = await prepareLargeGraph({ graphs, report, curator: author, io: {} }, size);
+    if (!failure) {
+      assert.deepEqual(result, { graph, took: 13 });
+      assert.deepEqual(lines, []);
+      continue;
+    }
+    assert.equal(result, null);
+    assert.match(lines[0], /\[FAIL\] case 6: NOT RUN .*unavailable/);
+    assert.deepEqual(report.summary('results'), ['6']);
+  }
 });
 
 const curatorNode = { label: 'node7 (curator)', agentAddress: '0x00000000000000000000000000000000000000cc' };

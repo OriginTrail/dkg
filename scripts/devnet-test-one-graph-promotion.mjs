@@ -191,7 +191,7 @@ import { brief, openDevnet, waitFor } from './lib/member-sharing/devnet.mjs';
 import { createReport } from './lib/member-sharing/report.mjs';
 import { describe, subscriptionResults } from './lib/qa/member-sharing.mjs';
 import {
-  admissionPolicyProblem, catchupDataTriples, definitionInTime, heldAtSubscribe, memberPublishOutcome, pairOutcome, parseAdmissions,
+  admissionPolicyProblem, catchupDataTriples, definitionInTime, heldAtSubscribe, pairOutcome, parseAdmissions,
   postPromotionCheck, profileStatusProblems, promotionOutcome, promotionResult, subGraphListing, subGraphWriteResult, syncedAfterRemedyResult,
   syncedAtEndResult,
 } from './lib/qa/one-graph-promotion.mjs';
@@ -199,9 +199,9 @@ import { busyEdge } from './lib/one-graph/busy-transfer.mjs';
 import { OneGraphEdges } from './lib/one-graph/edges.mjs';
 import { promotionRound } from './lib/one-graph/promotion-round.mjs';
 import { pollUntil } from './lib/one-graph/poll.mjs';
-import { createGraphs } from './lib/one-graph/graphs.mjs';
+import { createGraphs, prepareLargeGraph } from './lib/one-graph/graphs.mjs';
 import { inheritedDkgEnv, PROFILE_CONFIG, PROFILE_ENV, PROFILE_NAMES } from './lib/one-graph/profile.mjs';
-import { createReports, settled } from './lib/one-graph/reports.mjs';
+import { createReports, recordMemberPublish, settled } from './lib/one-graph/reports.mjs';
 
 const SUITE_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const REPO_ROOT = process.env.DEVNET_REPO_ROOT || SUITE_ROOT;
@@ -605,21 +605,16 @@ async function run() {
   const [b1] = byAuthor.get(edgeB);
   const [c1, c2] = byAuthor.get(curator);
   const promoted = new Set();
-  if (a2.error) fail(3, `${describe(a2)} was not written, so its publish was not tried`);
+  if (a2.error) fail(3, `${describe(a2)} was not written, so its publish was not tried`, { notRun: true });
   else {
     // Watched from before the publish is sent: a report that must not reach Verified
     // Memory fails at any reading that finds it there, even one before the answer.
     const fromWhat = `${edgeA.role}'s own publish`;
     const unpublished = io.watch(io.pairs(3, a2, edges.running, 'unpublished', { pending: true, fromWhat }));
     const { answer, at } = await io.ownPublish(edgeA, a2);
-    const own = memberPublishOutcome(answer);
-    if (own.verdict === 'refused') pass(3, `${edgeA.label}'s own publish of ${describe(a2)} was refused by the publish policy: ${own.why}`);
-    else if (own.verdict === 'published') {
-      fail(3, `${edgeA.label}, not the curator, published ${describe(a2)} to Verified Memory: ${own.why}`);
+    if (recordMemberPublish(report, a2, answer) === 'published') {
       // It is in Verified Memory now: the later cases expect it there and out of shared memory.
       promoted.add(a2);
-    } else fail(3, `not exercised: ${edgeA.label}'s own publish of ${describe(a2)} failed for another reason than the publish policy: ${own.why}`, { notRun: true });
-    if (own.verdict === 'published') {
       unpublished.cancel();
       await settle([io.watch(io.pairs(3, a2, edges.running, 'vm', { from: at, fromWhat }))]);
     } else {
@@ -676,15 +671,9 @@ async function run() {
     moreWatches.push(io.watch(io.pairs(6, record, others(curator), 'swm')));
   }
   await settle(moreWatches);
-  let large = null;
-  try {
-    large = await graphs.createGraph(curator, 'large', { publishPolicy: 0 });
-    const took = await graphs.fillLargeGraph(io, curator, large, { assets: LARGE_ASSETS, triples: LARGE_TRIPLES });
-    say(`large graph published: ${LARGE_ASSETS} assets of ${LARGE_TRIPLES} triples in ${took} s (${elapsed()})`);
-  } catch (error) {
-    fail(6, `the large graph could not be set up: ${error?.message ?? error}; case 6 did not run`, { notRun: true });
-    large = null;
-  }
+  const prepared = await prepareLargeGraph({ graphs, io, curator, report }, { assets: LARGE_ASSETS, triples: LARGE_TRIPLES });
+  const large = prepared?.graph;
+  if (large) say(`large graph published: ${LARGE_ASSETS} assets of ${LARGE_TRIPLES} triples in ${prepared.took} s (${elapsed()})`);
   if (large && await precondition(6, 'before the large transfer')) {
     const busy = await busyEdge({ devnet, edges, graphs, io, report, caseId: 6, boundMs: BOUND_MS, stamp: STAMP, ensureDefinition, promote: promoteChecked }, main, { ...large, assets: LARGE_ASSETS },
       [a2, c2, ...more].filter(record => !record.error && !promoted.has(record)));

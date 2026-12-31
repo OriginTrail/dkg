@@ -9,8 +9,8 @@
 
 import { brief, sleep } from '../member-sharing/devnet.mjs';
 import { createObservation } from '../member-sharing/observation.mjs';
-import { inScope, pairHeld, sharedMemoryScope } from '../qa/member-sharing.mjs';
-import { inVerifiedScope, judgeGone, judgeReport, PAIR_KINDS, readOutcome, verifiedScope, writeRetryable } from '../qa/one-graph-promotion.mjs';
+import { describe, inScope, pairHeld, sharedMemoryScope } from '../qa/member-sharing.mjs';
+import { inVerifiedScope, judgeGone, judgeReport, memberPublishOutcome, PAIR_KINDS, readOutcome, verifiedScope, writeRetryable } from '../qa/one-graph-promotion.mjs';
 import { parseObservation } from '../qa/query-observation.mjs';
 
 const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
@@ -324,4 +324,15 @@ export function createReports(devnet, config) {
 export async function settled(handles) {
   await Promise.all(handles.map(handle => handle.done));
   return handles.flatMap(handle => handle.pairs);
+}
+
+/** Case 3 needs a policy decision. An unrelated RPC failure cannot prove refusal. */
+export function recordMemberPublish(report, record, answer) {
+  const { verdict, why } = memberPublishOutcome(answer);
+  const actor = record.author.label;
+  const what = describe(record);
+  if (verdict === 'refused') report.pass(3, `${actor}'s own publish of ${what} was refused by the publish policy: ${why}`);
+  else if (verdict === 'published') report.fail(3, `${actor}, not the curator, published ${what} to Verified Memory: ${why}`);
+  else report.fail(3, `not exercised: ${actor}'s own publish of ${what} failed for another reason than the publish policy: ${why}`, { notRun: true });
+  return verdict;
 }

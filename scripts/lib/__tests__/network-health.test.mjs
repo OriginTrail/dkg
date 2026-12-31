@@ -66,11 +66,13 @@ function fixtures(days = 7) {
 test('Dec 30–31 replay includes all three advisory failures, known issues, overlap uncertainty and the tested commit', () => {
   // Use the old 98-entry inventory. #4622 added two more and dropped the two known-fault notes.
   const historical = structuredClone(manifest);
-  for (let n = 0; n < 92; n++) historical.networkExtras.push({ id: 'other-' + n, minutes: 1 });
+  historical.networkExtras.push({ id: 'v10-stress', minutes: 1 });
+  for (let n = 0; n < 91; n++) historical.networkExtras.push({ id: 'other-' + n, minutes: 1 });
   for (const [i, id] of FIXES.entries()) historical.networkExtras.find(s => s.id === id).known = { what: 'fault', issue: i ? null : 4504 };
   const nights = [52886449805, 52663033520].map((id, i) => {
     const table = full(historical);
     delete table.tracksPromotionOverlap;
+    row(table, 'v10-stress').stores = { ...stores, node7: 'unknown' };
     for (const suite of FIXES) fail(row(table, suite));
     if (i === 1) fail(row(table, 'one-graph-promotion'));
     return observation({ run: { ...runAt(i, false), id, conclusion: i ? 'success' : 'failure' }, manifest: historical, scripts, table });
@@ -165,6 +167,22 @@ test('a partial or retried night separates two genuine changes in outcome', () =
   }
 });
 
+test('a gap resets the change count without hiding a real flip and return', () => {
+  for (const interrupt of [
+    f => { f.parents.splice(2, 1); },
+    f => { f.tables[2].rows = [row(f.tables[2])]; },
+    f => { f.children[2].run_attempt = 2; f.tables[2].rows.forEach(r => { r.attempt = 2; }); },
+  ]) {
+    const f = fixtures();
+    for (const i of [1, 4, 5, 6]) fail(row(f.tables[i]));
+    assert.equal(row(f.report().current).unstable, true);
+    interrupt(f);
+    assert.equal(row(f.report().current).unstable, false);
+    Object.assign(row(f.tables[5]), { passed: true, result: 'PASS' });
+    assert.equal(row(f.report().current).unstable, true);
+  }
+});
+
 test('health distinguishes numeric failures and node exits from absent or unknown results', () => {
   const f = fixtures(1);
   const entry = fail(row(f.tables[0]));
@@ -186,6 +204,7 @@ test('incomplete, stale, contradictory and duplicate rows never pass or advance 
     ['invalid', r => { r.commit = 'c'.repeat(40); }],
     ['invalid', r => { r.attempt = 2; }],
     ['invalid', r => { r.stores = { ...stores, node4: 'oxigraph-server' }; }],
+    ['invalid', r => { r.stores = { ...stores, node6: 'blazegraph' }; }],
     ['invalid', r => { r.job = 'other'; }],
     ['invalid', r => { r.advisory = false; }],
     ['invalid', r => { r.problem = 'setup failed'; }],

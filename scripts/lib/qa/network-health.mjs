@@ -1,7 +1,7 @@
 // Read network-tests.json as observations, including the advisory rows that GitHub allows to fail.
 // The manifest is the one at the tested commit. Never infer completeness from a green workflow.
 import { planJobs, rootScript, suitesFromManifest } from './devnet-suites.mjs';
-import { decodeResult } from './network-report.mjs';
+import { decodeResult, fullStoreLayout } from './network-report.mjs';
 
 export const REPOSITORY = 'OriginTrail/dkg';
 // A test with the right name but a different command cannot demonstrate a repair.
@@ -15,7 +15,6 @@ const repairs = new Map([
 ]);
 export const FIXES = [...repairs.keys()];
 export const DAYS = 7;
-const stores = ['oxigraph-server', 'oxigraph-server', 'blazegraph', 'blazegraph', 'sparql-http', 'sparql-http'];
 export const isSHA = sha => typeof sha === 'string' && /^[0-9a-f]{40}$/.test(sha);
 export const positive = n => Number.isSafeInteger(n) && n > 0;
 const executed = state => state === 'pass' || state === 'fail';
@@ -27,14 +26,13 @@ function coversFix(suite, scripts) {
   return check(suite, scripts);
 }
 
-function status(row, job, commit, attempt) {
+function status(row, job, commit, attempt, kind) {
   if (!row) return 'missing';
-  const { kind } = decodeResult(row.result);
   if (kind === 'missing' || kind === 'invalid') return kind;
   if (row.commit !== commit || row.job !== job.name || row.advisory !== job.advisory || row.attempt !== attempt
     || row.problem !== null || !Number.isSafeInteger(row.notRun) || row.notRun < 0
     || row.passed !== (kind === 'pass') || typeof row.note !== 'string') return 'invalid';
-  if (job.network === 'none' ? row.stores !== 'no devnet' : !stores.every((s, i) => row.stores?.[`node${i + 1}`] === s)) return 'invalid';
+  if (job.network === 'none' ? row.stores !== 'no devnet' : !fullStoreLayout(row.stores)) return 'invalid';
   if (kind === 'skipped') return kind;
   if (row.notRun > 0) return 'unexercised';
   return kind;
@@ -57,10 +55,11 @@ export function observation({ run, manifest, scripts, table, link }) {
   const rows = jobs.flatMap(job => job.suites.map(id => {
     const [row, duplicate] = byId.get(id) ?? [];
     const suite = suites.find(s => s.id === id);
-    const state = duplicate ? 'unstable' : coversFix(suite, scripts) ? status(row, job, commit, attempt) : 'invalid';
+    const { kind, exit } = decodeResult(row?.result);
+    const state = duplicate ? 'unstable' : coversFix(suite, scripts) ? status(row, job, commit, attempt, kind) : 'invalid';
     // A legacy exit is still red. Only this suite's pass/fail comparison is inconclusive.
     const overlapUnknown = id === 'one-graph-promotion' && table.tracksPromotionOverlap !== true
-      && state === 'fail' && Boolean(decodeResult(row.result).exit);
+      && state === 'fail' && Boolean(exit);
     return { id, job: job.name, advisory: job.advisory, state, overlapUnknown, known: Boolean(suite.known || row?.known) };
   }));
   const complete = byId.size === ids.length && table.rows.length === ids.length && rows.every(row => executed(row.state));
@@ -82,6 +81,18 @@ function consecutive(nights) {
     seen.add(night.id);
   }
   return nights.length;
+}
+
+// A gap starts a new sequence. One change on each side is not a flip and a return.
+function unstableHistory(states) {
+  let changes = 0;
+  let previous;
+  for (const state of states) {
+    if (!executed(state)) changes = 0;
+    else if (executed(previous) && state !== previous && ++changes === 2) return true;
+    previous = state;
+  }
+  return false;
 }
 
 function trend(states) {
@@ -116,13 +127,12 @@ export function review(observations) {
   const rows = current.rows.map(row => {
     const prior = nights.map(n => n.rows.find(other => row.id === other.id));
     const states = prior.map((r, i) => nights[i].comparable && !nights[i].error && !r?.overlapUnknown ? r?.state : undefined);
-    const changes = states.filter((state, i) => executed(state) && executed(states[i + 1]) && state !== states[i + 1]);
     let streak = 0;
     for (const item of prior.slice(0, count)) {
       if (item?.state !== 'pass' || item.known || !item.advisory || item.job !== row.job) break;
       streak++;
     }
-    const unstable = changes.length >= 2 || row.state === 'unstable';
+    const unstable = unstableHistory(states) || row.state === 'unstable';
     let label = states[0] ? trend(states) : row.state;
     if (row.overlapUnknown) label = 'failure (overlap unknown)';
     else if (states[0] && prior[1]?.overlapUnknown) label += ' (previous overlap unknown)';

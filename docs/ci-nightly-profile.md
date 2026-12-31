@@ -49,7 +49,7 @@ PRs, protected pushes, merge groups and standard dispatches skip the suites.
 Open the scheduled dispatcher's **Network results and seven-night history** summary.
 It shows changes from the previous UTC date, including advisory failures on a green
 build, and links to the exact child commit and run attempt. Two changes in pass/fail
-outcome between adjacent dates in the last seven UTC dates flag a suite as unstable.
+outcome in one uninterrupted stretch of the last seven UTC dates flag a suite as unstable.
 Missing dates, retries and partial runs interrupt comparisons. This is a signal to investigate, not a
 diagnosis. A skipped suite, missing result, unexercised case, unexpected store, wrong
 commit or incomplete attempt cannot count as a clean pass. For one-graph promotion a
