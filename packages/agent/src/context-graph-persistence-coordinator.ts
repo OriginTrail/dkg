@@ -36,6 +36,10 @@ export class ContextGraphPersistenceCoordinator {
     return [...new Set([...this.revisions.keys(), ...this.appliedRevisions.keys(),
       ...this.canceledRevisions.keys(), ...this.pendingRevisions.keys()])];
   }
+  pendingSubscriptionRevisions(id: string): readonly number[] {
+    return [...(this.pendingRevisions.get(id) ?? [])];
+  }
+
   hasSubscriptionLane(id: string): boolean { return this.subscription.hasLane(id); }
   subscriptionStatus() { return this.subscription.status(); }
   membershipStatus() { return this.membership.status(); }

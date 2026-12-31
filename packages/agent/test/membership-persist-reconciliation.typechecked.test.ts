@@ -19,12 +19,12 @@ describe('the stored copy of a subscription', () => {
     { stored, subscribed, reason, decisions, looks },
   ) => {
     const store = stored ? { upsert: vi.fn(async () => undefined), delete: vi.fn(async () => undefined) } : undefined;
-    const scheduler = new ContextGraphMembershipPersistScheduler();
+    const scheduler = new ContextGraphPersistenceCoordinator(() => false);
     const reconcile = vi.fn();
     const requestAuthorityRefresh = vi.fn();
     const agent = Object.assign(Object.create(DKGAgent.prototype) as DKGAgent, {
       config: { contextGraphMembershipStore: store },
-      contextGraphMembershipPersistence: scheduler,
+      contextGraphPersistence: scheduler,
       subscribedContextGraphs: new Map([['cg', { subscribed, synced: false }]]),
       readRfc64CatalogResponsibilityV1: () => ({ responsible: reason !== null, responsibilityReason: reason }),
       scheduleRfc64CatalogResponsibilityReconciliationV1: reconcile,
@@ -33,7 +33,7 @@ describe('the stored copy of a subscription', () => {
     });
     Object.defineProperty(agent, 'peerId', { value: 'peer' });
     agent.persistLocalNodeMembership('cg');
-    await scheduler.closeAndDrain();
+    await scheduler.closeMembershipAndDrain();
     if (store) expect(store.upsert).toHaveBeenCalledTimes(1);
     expect(reconcile).toHaveBeenCalledTimes(decisions);
     expect(requestAuthorityRefresh).toHaveBeenCalledTimes(looks);

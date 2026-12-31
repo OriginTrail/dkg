@@ -91,7 +91,7 @@ function revisionStateIds(agent: any): string[] {
   return [...agent.contextGraphPersistence.revisionIds()];
 }
 
-describe('enqueueContextGraphSubscriptionPersistWrite', () => {
+describe('contextGraphPersistence.enqueueSubscription', () => {
   it('serializes writes to one context graph in order and overlaps different ones', async () => {
     const agent = persistenceAgent();
     const held = gate();

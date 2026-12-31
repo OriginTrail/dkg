@@ -461,7 +461,7 @@ describe('duplicate Context Graph name hash observations', () => {
     vi.spyOn(f.chain, 'isContextGraphActiveOnChain').mockImplementation(async id => id !== BigInt(OWNED_ID));
     vi.spyOn(f.chain, 'getContextGraphAccessPolicy').mockResolvedValue(0);
     const result = await f.internals.recordCoreHostedPublicCg(FOREIGN_ID, local, { nudge: false });
-    await f.internals.enqueueContextGraphSubscriptionPersistWrite(local, async () => undefined);
+    await f.internals.contextGraphPersistence.enqueueSubscription(local, async () => undefined);
     expect(result).toBe(numeric ? 'recorded' : 'binding-pending');
     if (numeric) {
       expect(f.internals.subscribedContextGraphs.get(local)?.onChainHash).toBeUndefined();

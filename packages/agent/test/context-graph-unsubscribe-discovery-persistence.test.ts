@@ -107,10 +107,12 @@ describe('passive discovery while explicit unsubscribe is queued', () => {
       const pointer = f.state.subscribedContextGraphs.get(LOCAL)!;
       const revision = f.state.contextGraphPersistence.revision(LOCAL);
       expect(f.state.contextGraphPersistence.hasSubscriptionLane(LOCAL)).toBe(true);
+      expect(f.state.contextGraphPersistence.pendingSubscriptionRevisions(LOCAL)).toEqual([revision]);
       f.discover();
       expect(f.state.subscribedContextGraphs.get(LOCAL)).not.toBe(pointer);
       expect(f.state.subscribedContextGraphs.get(LOCAL)).toMatchObject({ onChainId: ID, onChainHash: HASH, subscribed: false });
       expect(f.state.contextGraphPersistence.revision(LOCAL)).toBe(revision);
+      expect(f.state.contextGraphPersistence.pendingSubscriptionRevisions(LOCAL)).toEqual([revision]);
     } finally { gate.release.resolve(); }
     await f.drain();
     if (hosted) {
@@ -184,10 +186,12 @@ describe('passive discovery while explicit unsubscribe is queued', () => {
       expect(pointer).toEqual(captured);
       const revision = f.state.contextGraphPersistence.revision(LOCAL);
       expect(f.state.contextGraphPersistence.hasSubscriptionLane(LOCAL)).toBe(true);
+      expect(f.state.contextGraphPersistence.pendingSubscriptionRevisions(LOCAL)).toEqual([revision]);
       f.agent.markContextGraphSubscriptionState(LOCAL, patch);
       expect(f.state.subscribedContextGraphs.get(LOCAL)).not.toBe(pointer);
       expect(f.state.subscribedContextGraphs.get(LOCAL)).toMatchObject(patch);
       expect(f.state.contextGraphPersistence.revision(LOCAL)).toBe(revision);
+      expect(f.state.contextGraphPersistence.pendingSubscriptionRevisions(LOCAL)).toEqual([revision]);
     } finally { gate.release.resolve(); }
     await f.drain();
     if (hosted) {
