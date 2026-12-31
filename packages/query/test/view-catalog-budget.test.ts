@@ -41,7 +41,8 @@ it('keeps fresh view authority outside the caller result byte budget', async () 
     expect(calls[0]!.bytes).toBeLessThan(1024);
     expect(calls[0]!.sparql).not.toContain('?assertionGraph');
     expect(calls[0]!.sparql).not.toContain('GRAPH ?graph');
-    expect(calls[0]!.options).toMatchObject({ signal: controller.signal, priority: 'background', source: options.source });
+    expect(calls[0]!.options).toMatchObject({ priority: 'background', source: options.source });
+    expect(calls[0]!.options?.signal).toBe(controller.signal);
     expect(calls[0]!.options?.maxResponseBytes).toBe(QUERY_CATALOG_MAX_RESPONSE_BYTES);
     expect(calls[1]!.options?.maxResponseBytes).toBe(1024);
     calls.length = 0;

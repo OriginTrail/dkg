@@ -17,6 +17,7 @@ import { StoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
 import { PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE, formatPublishAuthorNotCustodialMessage } from '@origintrail-official/dkg-core';
 import {
   RpcPreconditionError,
+  StaleLiftJobClaimError,
   SubGraphLookupUnavailableError,
   getLiftJobFailurePolicy,
   type ActiveLiftJobClaim,
@@ -26,7 +27,6 @@ import {
   type TripleStoreAsyncLiftPublisher,
 } from '../src/index.js';
 import { isKnowledgeAssetPublishPreconditionFailure, mapExecutionFailure } from '../src/async-lift-execution-failure.js';
-import { CONTROL_STATUS } from '../src/async-lift-control-plane.js';
 import { isHeldForChainProof } from '../src/async-lift-retry-disposition.js';
 import {
   TX_HASH,
@@ -36,6 +36,7 @@ import {
   expectFailed,
 } from './_helpers/async-lift-2270-harness.js';
 import { KA_VM_VALIDATION, kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
+import { interceptJobWrites } from './_helpers/lift-job-writes.js';
 import { RETRY_LANE, adapterRewrap, createStoreRejectionFixtures, legacyAdapterRewrap, schedulerBusy } from './_helpers/store-rejection-2940.js';
 import {
   KEYED_RPC_URL,
@@ -102,6 +103,12 @@ const txHashBearingKeywordless = () => new RpcEndpointsExhaustedError(
   { rpcUrls: [], txHash: TX_HASH },
 );
 const nullPrototypeThrow = () => Object.create(null);
+const notCurrentOwner = () => withCode('precomputedUpdateAttestation author 0xaa is not the current owner 0xbb of Knowledge Asset 7.', {
+  code: 'KA_UPDATE_AUTHOR_NOT_OWNER',
+});
+const ownerNotRead = () => new RpcEndpointsExhaustedError(
+  'DKGKnowledgeAssets.ownerOf failed on all configured RPC endpoints: 429 Too Many Requests', { rpcUrls: [] },
+);
 
 const to = (origin: LiftJobState, code: LiftJobFailureCode, extra: { timeout?: true; message?: string } = {}) =>
   ({ origin, code, ...extra, ...(code === 'validation_unknown' ? { message: 'Publication validation failed for an unknown reason' } : {}) }) as const;
@@ -201,8 +208,15 @@ const MAPPING_ROWS: readonly MappingRow[] = [
     () => withCode('ambiguous name', { code: 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS' }), to('validated', 'authority_forbidden', {
       message: 'ambiguous name This job has ended. When the reason is gone, queue the publish again.',
     })),
+  row('structured: members of the context graph have no node on its list', 'validated', 'validated',
+    () => withCode('members without a listed node.', { code: 'CONTEXT_GRAPH_NODE_LIST_INCOMPLETE' }), to('validated', 'authority_forbidden', {
+      message: 'This job has ended. When the reason is gone, queue the publish again. members without a listed node.',
+    })),
   row('structured: author is not custodial', 'validated', 'validated',
     () => withCode('no custodial key', { code: PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE }), to('validated', 'authority_forbidden')),
+  row('structured: author is no longer the owner', 'validated', 'validated', notCurrentOwner, to('validated', 'authority_forbidden')),
+  row('structured: author is no longer the owner, reported from broadcast', 'validated', 'broadcast',
+    notCurrentOwner, to('broadcast', 'authority_forbidden'), PROVEN),
   row('structured: authority gate, transient reason', 'validated', 'validated',
     () => authorityUnavailable('authority-circuit-open'), to('validated', 'authority_unavailable')),
   row('structured: authority gate, terminal reason', 'validated', 'validated',
@@ -222,6 +236,7 @@ const MAPPING_ROWS: readonly MappingRow[] = [
     ["the adapter's write-ahead wrapper around a typed rejection", () => adapterRewrap(schedulerBusy())],
     ['a typed transient preparation exhaustion', preparationExhausted],
     ['a typed transient exhaustion with no keyword', keyedExhaustedWithoutKeywords],
+    ['an owner of the asset that no endpoint named', ownerNotRead],
     ['a full governor queue', governorQueueFull],
     ['a name lookup without a majority', nameLookupWithoutMajority],
     ['a bounded request timeout', boundedRequestTimeout],
@@ -249,8 +264,23 @@ const MAPPING_ROWS: readonly MappingRow[] = [
     () => receiptWaitTimeout(TX_HASH), to('broadcast', 'tx_submit_timeout', { timeout: true }), PROVEN),
   row('proof + a receipt lookup failure -> legacy catch-all', 'validated', 'broadcast',
     receiptLookupFailed, to('broadcast', 'rpc_unavailable'), PROVEN),
-  row('an untyped write-ahead failure is not a store rejection, even with the proof', 'validated', 'broadcast',
-    () => adapterRewrap(new Error('ENOSPC: no space left on device')), to('broadcast', 'rpc_unavailable'), PROVEN),
+  // The adapter awaits the write-ahead hook before the send, so the hook's failure is pre-send whatever its cause.
+  row('a failed write-ahead with an untyped cause is pre-send with the proof', 'validated', 'broadcast',
+    () => adapterRewrap(new Error('ENOSPC: no space left on device')), preSend, PROVEN),
+  row('a failed write-ahead with an unknown store outcome is pre-send with the proof', 'validated', 'broadcast',
+    () => adapterRewrap(indeterminateStoreTimeout()), preSend, PROVEN),
+  row('a failed write-ahead without the proof -> legacy', 'validated', 'broadcast',
+    () => adapterRewrap(indeterminateStoreTimeout()), to('broadcast', 'rpc_unavailable')),
+  row('a failed write-ahead that may have been sent -> legacy', 'validated', 'broadcast',
+    () => adapterRewrap(indeterminateStoreTimeout()), to('broadcast', 'rpc_unavailable'), MAYBE_SENT),
+  row('a failed write-ahead whose record is still at broadcast -> legacy (the rollback failed)', 'broadcast', 'broadcast',
+    () => adapterRewrap(indeterminateStoreTimeout()), to('broadcast', 'rpc_unavailable'), PROVEN),
+  row('a failed write-ahead with a write that may still land -> legacy, although it reads validated', 'validated', 'broadcast',
+    () => adapterRewrap(indeterminateStoreTimeout()), to('broadcast', 'rpc_unavailable'), { neverDispatched: true, mayStillLand: true }),
+  row('a write that may still land counts, whatever the reported error says', 'validated', 'broadcast',
+    () => adapterRewrap(schedulerBusy()), to('broadcast', 'tx_submit_timeout', { timeout: true }), { neverDispatched: true, mayStillLand: true }),
+  row('a write-ahead that failed because the claim was lost -> legacy, never scheduled again', 'validated', 'broadcast',
+    () => adapterRewrap(new StaleLiftJobClaimError('job-1', 'claim token was superseded')), to('broadcast', 'rpc_unavailable'), PROVEN),
   row('a wrapper that dropped its cause does not qualify', 'validated', 'broadcast',
     () => legacyAdapterRewrap(schedulerBusy()), to('broadcast', 'tx_submit_timeout', { timeout: true }), PROVEN),
   row('a typed cause on an arbitrary error is not unwrapped', 'validated', 'broadcast',
@@ -289,12 +319,12 @@ const MAPPING_ROWS: readonly MappingRow[] = [
   row('a null throw', 'claimed', 'claimed', () => null, to('claimed', 'validation_unknown', { message: 'null' })),
   row('a null-prototype throw rejects on the legacy path, nothing recorded', 'claimed', 'claimed',
     nullPrototypeThrow, to('claimed', 'validation_unknown')),
-  row('a hostile cause accessor does not escape the typed check', 'validated', 'broadcast',
+  row('a hostile cause accessor does not escape the typed check: the wrapper alone decides', 'validated', 'broadcast',
     () => Object.defineProperty(
       Object.assign(new Error('hostile wrapper'), { code: 'CHAIN_WRITE_AHEAD_HOOK_FAILED' }),
       'cause',
       { get() { throw new Error('getter exploded'); } },
-    ), to('broadcast', 'rpc_unavailable'), PROVEN),
+    ), preSend, PROVEN),
   // The two branches read a non-Error throw differently: the legacy claimed/validated path reads
   // `String(error)`, the publish mapper prefers a string `.message`. Pinned, not endorsed.
   row('a non-Error throw with a .message: the publish mapper classifies on .message and persists it', 'broadcast', 'broadcast',
@@ -494,19 +524,18 @@ describe('catalog proof availability at the real queued execution boundary', () 
   it('does not let a typed unavailable proof bypass a failed write-ahead rollback', async () => {
     const h = createAsyncLift2270Harness();
     const { stage } = createStoreRejectionFixtures(h);
-    const write = h.store.replaceSubjectAndInsert.bind(h.store);
     let armed = false;
     let rejectedRollback = false;
     let attempts = 0;
     h.store.flush = async () => { armed = true; throw schedulerBusy(); };
-    h.store.replaceSubjectAndInsert = async (...args) => {
+    interceptJobWrites(h.store, async (status, write) => {
       if (armed && !rejectedRollback) {
-        expect(args[2].find((quad) => quad.predicate === CONTROL_STATUS)?.object).toBe('"validated"');
+        expect(status).toBe('validated');
         rejectedRollback = true;
         throw schedulerBusy();
       }
-      return await write(...args);
-    };
+      await write();
+    });
     const publisher = h.createPublisher({
       ...RETRY_LANE,
       knowledgeAssetVmPublishHandler: {
@@ -557,6 +586,11 @@ describe('GH#2945 isKnowledgeAssetPublishPreconditionFailure: the pre-send routi
     expect(isKnowledgeAssetPublishPreconditionFailure(
       withCode('x', { code: 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS' }),
     )).toBe(true);
+  });
+
+  it('routes the refusal of a former owner, and not an owner that could not be read', () => {
+    expect(isKnowledgeAssetPublishPreconditionFailure(notCurrentOwner())).toBe(true);
+    expect(isKnowledgeAssetPublishPreconditionFailure(ownerNotRead())).toBe(false);
   });
 
   it('does not route a similar-looking code or the same words without the code', () => {

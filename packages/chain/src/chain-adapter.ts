@@ -2,6 +2,8 @@ import type { AttributionInput, PublishAttribution } from './publish-attribution
 export type { AttributionInput, PublishAttribution };
 import type { PublisherPublishPlan } from './publisher-plan.js';
 export type { PublisherPublishPlan } from './publisher-plan.js';
+import type { PublisherPublishPlanRequest } from './publisher-plan-request.js';
+export { publisherPublishPlanByteSize, type PublisherPublishPlanRequest } from './publisher-plan-request.js';
 import type { EventScanHorizonLease } from './event-scan-capabilities.js';
 export type { EventScanHorizonLease } from './event-scan-capabilities.js';
 import type { CanonicalFinalizationReceiptReadOptions } from './canonical-finalization-receipt-options.js';
@@ -44,43 +46,6 @@ export interface ConvictionReader {
   /** @deprecated Use requestBrowserWalletRpc for new browser-read features. */
   requestPublishingConvictionRpc?(method: PcaRpcMethod, params?: unknown[]): Promise<unknown>;
 }
-/** Inputs for one adapter-owned, cost-aware publisher planning decision. */
-export interface PublisherPublishPlanRequest {
-  contextGraphId: bigint;
-  /**
-   * @deprecated Prefer billableByteSize in new code. Kept required so callers
-   * and adapters compiled against the previous planning shape remain valid.
-   */
-  effectiveByteSize: bigint;
-  /**
-   * Exact byte quantity used for token quoting and fundability checks.
-   * Publisher calls supply both names while the deprecated alias is supported.
-   */
-  billableByteSize?: bigint;
-  /** Caller override. When omitted, a covering PCA may select its own lock. */
-  explicitPublishEpochs?: number;
-  /** Direct-spend lifetime used when no covering PCA-specific plan applies. */
-  defaultPublishEpochs: number;
-  /** Exact signer pin for an explicit publisher address/private key. */
-  publisherAddress?: string;
-}
-/** Normalize the current and deprecated planning names to one exact quantity. */
-export function publisherPublishPlanByteSize(
-  request: PublisherPublishPlanRequest,
-): bigint {
-  if (
-    request.billableByteSize !== undefined &&
-    request.billableByteSize !== request.effectiveByteSize
-  ) {
-    throw new Error(
-      'Publisher publish plan byte-size aliases must carry the same value: ' +
-      `billableByteSize=${request.billableByteSize.toString()}, ` +
-      `effectiveByteSize=${request.effectiveByteSize.toString()}`,
-    );
-  }
-  return request.billableByteSize ?? request.effectiveByteSize;
-}
-
 /** A PCA the node relates to (GAP-1): `owned` (a node wallet holds the NFT),
  *  `agent` (a node op wallet is its registered publishing agent), or `both`. */
 export type PcaRelation = 'owned' | 'agent' | 'both';
@@ -996,6 +961,12 @@ export interface V10PublishParams {
    * to the same key.
    */
   publisherAddress?: string;
+  /**
+   * The node chose `publisherAddress` itself, nobody configured it. An adapter with several wallets
+   * may then send this publish from another one, as long as nothing was signed: when that wallet
+   * can't pay the gas. The result names the wallet that paid. Absent, the address is binding.
+   */
+  publisherAddressIsSuggestion?: boolean;
   merkleRoot: Uint8Array;
   knowledgeAssetsAmount: number;
   byteSize: bigint;

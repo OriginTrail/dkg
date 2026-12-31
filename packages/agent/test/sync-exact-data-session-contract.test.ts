@@ -11,6 +11,7 @@ import {
   type ExactDataSession,
   type ExactDataSessionMemo,
 } from '../src/sync/responder/exact-data-session.js';
+import { cursorAt } from '../src/sync/responder/exact-graph-cursor-filter.js';
 import { exactGraphPlanScalarBytes } from '../src/sync/responder/exact-graph-reader.js';
 import { createGraphMembershipSnapshot } from '../src/sync/graph-membership-snapshot.js';
 import { createSyncResponderSnapshotBudget } from '../src/sync/responder/snapshot-budget.js';
@@ -69,7 +70,7 @@ describe('typed exact DATA session memo contract', () => {
     expect(await memo.get('request-scope', async () => value)).toBe(value);
     expect(budget.stats().bytesEstimate).toBe(exactGraphPlanScalarBytes(value.graphPlan) + 256 * 1024);
     const cursors = value.graphPlan.cursors;
-    cursors.set(1, { graph: row.g, graphOffset: 1, s: row.s, p: row.p, o: row.o });
+    cursors.set(1, cursorAt(row, 1, 1));
     const retained = await memo.get('request-scope', async () => { throw new Error('must retain'); }, { requireExisting: true });
     expect(retained!.graphPlan).toBe(value.graphPlan);
     expect(retained!.graphPlan.cursors).toBe(cursors);

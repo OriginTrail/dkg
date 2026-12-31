@@ -30,6 +30,7 @@ import {
 import type { ContextGraphMetaRecord } from '../src/internal/context-graph-meta-record.js';
 import { RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from '../src/private-roster-version.js';
 import { Rfc64CatalogAccessPolicyRegistryV1 } from '../src/rfc64/catalog-access-policy-v1.js';
+import { withRfc64CatalogPolicyProbeV1 } from '../src/rfc64/catalog-policy-decision-probe-v1.js';
 import { encodeChangelogResponse } from '../src/sync/changelog/wire.js';
 import { signedDelegationQuads } from './_helpers/signed-delegation.js';
 
@@ -190,6 +191,30 @@ describe('the wallet of a catalog peer', () => {
 
     expect(await node.resolveRfc64CatalogRemoteAgentAddressV1(REMOTE_PEER, id)).toBeNull();
     expect(await privateReadsAllowed(node, id, member.address)).toEqual([false, false, false]);
+  }, 60_000);
+
+  it('is not known yet, rather than taken for no member, while the graph\'s metadata is not confirmed', async () => {
+    const id = 'catalog-peer-unconfirmed';
+    const member = ethers.Wallet.createRandom();
+    const { agent, node } = await privateGraph(id, true, [member.address]);
+    const confirmed = vi.spyOn(agent, 'hasConfirmedMetaState');
+    const lookUp = async () => {
+      const probe = { undecided: false };
+      const wallet = await withRfc64CatalogPolicyProbeV1(probe, () =>
+        node.resolveRfc64CatalogRemoteAgentAddressV1(REMOTE_PEER, id));
+      return { wallet, ...probe };
+    };
+
+    // An announcement then reports the peer as not checked, and asks about it once more.
+    confirmed.mockResolvedValue(false);
+    expect(await lookUp()).toEqual({ wallet: null, undecided: true });
+    confirmed.mockResolvedValue(true);
+    expect(await lookUp()).toEqual({ wallet: null, undecided: false });
+
+    // The member's own signature is enough, whether the metadata is confirmed or not.
+    expect(await authorized(node, member, id)).toBe(true);
+    confirmed.mockResolvedValue(false);
+    expect(await lookUp()).toEqual({ wallet: member.address.toLowerCase(), undecided: false });
   }, 60_000);
 });
 

@@ -4,20 +4,20 @@ import { SwmCatchupRounds } from './sync/swm-catchup-rounds.js';
 import { runSyncSendAttempt } from './sync/send-attempt.js';
 import { backgroundWorkRetirementOf } from './background-work-retirement.js';
 import { persistJoinApprovalTransaction } from './join-approval-persistence.js';
-import { exactRecoveryActionOutcome } from './sync/durable-recovery-action.js';
-import { runGraphOwnedDurableRecovery, type AgentGraphOwnedRecoveryRequest } from './durable-recovery-owned-round.js';
+import { createGraphOwnedRecoveryRequests } from './durable-recovery-owner-requests.js';
+import { runGraphOwnedDurableRecovery, type AgentGraphOwnedRecoveryRequest, type GraphOwnedRoundRequest } from './durable-recovery-owned-round.js';
+import type { DurableRecoveryRoundOutcome, DurableRecoverySlice } from './sync/durable-recovery-round.js';
 import { installReadGraphWorkingMemoryIdentity } from './read-graph-view-source.js';
 // SPDX-License-Identifier: Apache-2.0
 import type { ContextGraphDormancyReason } from './context-graph-subscription-dormancy.js';
 import { isCommittedSubscription, waitForSubscriptionActivation, type OwnedSubscriptionActivation } from './context-graph-subscription-activation-state.js';
-import type { DurableRecoverySlice } from './sync/durable-recovery-round.js';
 import { normalizeExactAssetFetchPolicy } from './sync/requester/durable-sync-compat.js';
 import { exactAssetFetchSessionPolicy, requireUalOnlyExactAssetSelection } from './sync/requester/exact-durable-fetch.js';
 import { runDurableRecovery } from './durable-recovery-execution.js';
 import { runExactRecovery } from './exact-recovery-execution.js';
+import { callerAdmissionBoundary, DurableSyncAdmissionBoundary } from './sync/requester/admission-boundary.js';
 import { runAdmittedDurableGraph } from './durable-recovery-graph.js';
 import { runSyncSingleFlight, syncSingleFlightKey } from './sync-single-flight.js';
-import { DURABLE_RECOVERY_HARD_TIMEOUT_MS } from './durable-recovery-scheduling.js';
 import type { PersistedNameBinding } from './context-graph-persisted-name-aliases.js';
 import type { ExactKnowledgeAssetSyncOptions, ExactKnowledgeAssetRefreshSyncOptions, DurableSyncOptions, ExactKnowledgeAssetSyncResult, PhysicalDurableSyncResult, AdmittedDurableSyncResult, LegacyDurableContextGraphOptions } from './durable-recovery-types.js';
 export type { DurableSyncOptions, ExactKnowledgeAssetSyncResult } from './durable-recovery-types.js';
@@ -71,18 +71,17 @@ import { ProtocolRouter, GossipSubManager, DKGEvent,
   PROTOCOL_ACCESS, PROTOCOL_SYNC, PROTOCOL_SYNC_POOLED, PROTOCOL_SYNC_CHANGELOG, PROTOCOL_QUERY_REMOTE, PROTOCOL_GET_CIPHERTEXT_CHUNK, PROTOCOL_VERIFY_PROPOSAL, PROTOCOL_JOIN_REQUEST,
   PROTOCOL_NETWORK_IDENTITY, advertisesSyncProtocol,
   PROTOCOL_SWM_SENDER_KEY, PROTOCOL_SWM_UPDATE, PROTOCOL_SWM_SHARE_ACK, PROTOCOL_SWM_HOST_CATCHUP, PROTOCOL_MESSAGE,
-  contextGraphDataGraphUri, contextGraphMetaGraphUri, contextGraphWorkspaceMetaGraphUri,
-  contextGraphMetaUri,
+  contextGraphDataGraphUri, contextGraphMetaGraphUri,
   deriveCuratorDidFromCgId, SYSTEM_CONTEXT_GRAPHS, DKG_ONTOLOGY,
-  validateSubGraphName, createOperationContext, sparqlIri,
+  createOperationContext, sparqlIri,
   QuietRetryableHandlerError, type OperationContext,
   InMemoryMessageIdempotencyStore,
   InMemoryProtocolOutboxStore,
   assertBoundedProtocolOutboxStore,
-  tripleContentV10,
+  tripleContentV10, syncProgressUsage,
 } from '@origintrail-official/dkg-core';
 import type { RandomSamplingRepairOperation } from '@origintrail-official/dkg-random-sampling';
-import { GraphManager, asChangelogReader, type ChangelogReader, type TripleStore, type Quad } from '@origintrail-official/dkg-storage';
+import { asChangelogReader, type ChangelogReader, type Quad } from '@origintrail-official/dkg-storage';
 import { readChangelogDeltaPage } from './sync/responder/graph-plan.js';
 import { decodeChangelogRequest, encodeChangelogResponse } from './sync/changelog/wire.js';
 import { runChangelogSync, planPageApply } from './sync/requester/changelog-sync.js';
@@ -92,10 +91,7 @@ import {
 import {
   type FinalizedSwmTwinRetirement,
 } from './sync/requester/finalized-swm-twin-reconciliation.js';
-import {
-  storageAckNotRetainedFilters,
-} from './storage-ack-retention.js';
-import { SWM_CLEANUP_RUN_LIMIT, removeExpiredSwmOperations, type SwmExpiryScope } from './swm-expiry.js';
+import { runSwmCleanupRound } from './swm-cleanup-round.js';
 import {
   withOwnedRpcRequestContext,
 } from '@origintrail-official/dkg-chain';
@@ -201,10 +197,7 @@ import {
   type SelectedSwmMetaRetentionScope,
   type SyncCheckpointScope,
 } from './sync/checkpoint/state.js';
-import {
-  DurableRecoveryRunner,
-  type DurableRecoveryExecution,
-} from './sync/durable-recovery-runner.js';
+import type { DurableRecoveryExecution } from './sync/durable-recovery-runner.js';
 export type {
   DurableRecoveryExecution,
   DurableRecoveryPeerExecution,
@@ -266,6 +259,7 @@ import type {
   SelectedSharedMemoryRequestedScope,
   SelectedSharedMemorySyncResult,
 } from './sync/shared-memory-freshness.js';
+import { namedOwnerPeer } from './private-graph-owner-peer.js';
 import {
   formatPrivateRecoverySkip,
   privateRecoveryNotAsked,
@@ -419,8 +413,6 @@ function startRehydrationAuthorityBudget(budgetMs: number): RehydrationAuthority
 // scan and then waiting for an unrelated periodic reconciler. The cap is a
 // hard safety bound; the no-progress guard below is the normal termination.
 const MAX_POST_APPROVAL_CURATOR_SYNC_ROUNDS = 64;
-/** A recovery owner stops starting new assets after this scheduling quantum. */
-const DURABLE_RECOVERY_SETTLEMENT_SLICE_TIMEOUT_MS = 120_000;
 
 // pending-join-approvals.ts reads the approvals that still wait in the
 // substrate outbox, for listPendingJoinApprovalRetries(), and exports the
@@ -751,15 +743,6 @@ const defaultPageFetchSharingIdentity = createSyncFetchSharingIdentity();
 const inFlightSyncPageFetchesByAgent = new WeakMap<DKGAgent, InFlightSyncPageFetches>();
 const syncPageSizeProfilesByAgent = new WeakMap<DKGAgent, SyncPageSizeProfileCache>();
 const alreadyMemberDelegationRefreshChains = new WeakMap<DKGAgent, Map<string, Promise<void>>>();
-const durableRecoveryRunnersByAgent = new WeakMap<DKGAgent, DurableRecoveryRunner>();
-function durableRecoveryRunnerFor(agent: DKGAgent): DurableRecoveryRunner {
-  let runner = durableRecoveryRunnersByAgent.get(agent);
-  if (!runner) {
-    runner = new DurableRecoveryRunner();
-    durableRecoveryRunnersByAgent.set(agent, runner);
-  }
-  return runner;
-}
 
 async function runAlreadyMemberDelegationRefresh<T>(
   agent: DKGAgent,
@@ -2189,6 +2172,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           initialIdentityId: onChainIdentityId,
           transientIdentityUnresolved: bootChainIdentityUnresolvedTransient,
           pendingAckTxWindowMs: DKGAgentBase.STORAGE_ACK_PENDING_TX_WINDOW_MS,
+          isPublishOpen: (contextGraphId, kaUal) => this.isAnyPublishOpen(contextGraphId, kaUal),
           isRegistered: () => this.storageAckHandlerRegistered,
           isStarted: () => this.started,
           ensureWalletsRegistered: ensureACKCandidateWalletsRegistered,
@@ -4384,6 +4368,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             }
             return curatorPeers;
           },
+          namedOwnerPeer: () => namedOwnerPeer(this, contextGraphId),
           isLeftOut: () => this.leavesOutListedOwnerPeer(contextGraphId, remotePeerId),
           resolveLegacyCuratorPeer: async () => {
             let curatorPeerId = await this.resolveCuratorPeerId(contextGraphId);
@@ -4474,7 +4459,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       // A skip inside a failed probe's backoff ran no probe: the peer is not
       // admitted yet. The coordinator logged the failed probe itself, once,
       // with that backoff, so this caller's label goes to debug (GH#3579).
-      if (err instanceof NetworkAdmissionProbeBackoffError) return false;
+      if (err instanceof NetworkAdmissionProbeBackoffError) { this.durableRecoveryProgress.peerSkipped(peerId); return false; }
       const message = err instanceof Error ? err.message : String(err);
       if (err instanceof NetworkAdmissionProbeError) {
         this.log.debug(ctx, `${label} peer ${peerId.slice(-8)} not admitted: ${message}`);
@@ -5072,10 +5057,22 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     )).result;
   }
 
+  /** One round of a graph's durable recovery with a peer, for callers of the agent. */
   async runGraphOwnedDurableRecoveryRound(this: DKGAgent, request: AgentGraphOwnedRecoveryRequest): Promise<DurableRecoverySlice> {
+    const { onWorkStarted, ...options } = request.options ?? {};
+    const admission = new DurableSyncAdmissionBoundary(onWorkStarted);
+    const outcome = await this.runGraphOwnedRound({ ...request, admission, options });
+    return { ...outcome, admission: admission.snapshot() };
+  }
+
+  /**
+   * @internal Every graph-owned round of this agent: those of its own recovery (`createGraphOwnedRecoveryRequests`) and
+   * those of its callers. Each reads the capabilities and the ordinary authority anew, and reports to the
+   * boundary that the request brings.
+   */
+  async runGraphOwnedRound(this: DKGAgent, request: GraphOwnedRoundRequest): Promise<DurableRecoveryRoundOutcome> {
     const host = DKGAgentBase.createDurableRecoveryCapabilities(this);
-    return runGraphOwnedDurableRecovery({ ...request, host,
-      authority: host.resolveOrdinaryAuthority(request.ctx, {}) });
+    return runGraphOwnedDurableRecovery({ ...request, host, authority: host.resolveOrdinaryAuthority(request.ctx, {}) });
   }
 
   async runLegacyDurableSyncDetailed(this: DKGAgent,
@@ -5087,14 +5084,14 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     sinceBatchIdFor?: (contextGraphId: string) => string | undefined,
     options?: DurableSyncOptions,
   ): Promise<AdmittedDurableSyncResult> {
-    const { registeredPublicEvidence, exactAssetFetchPolicy, exactAssetSelection, forceFreshExactSession, ...rest } = options ?? {};
+    const { registeredPublicEvidence, exactAssetFetchPolicy, exactAssetSelection, forceFreshExactSession, onWorkStarted, ...rest } = options ?? {};
     const executionOptions = { ...rest, exactAssetFetchPolicy: normalizeExactAssetFetchPolicy(
       exactAssetFetchPolicy, () => exactAssetSelection, forceFreshExactSession,
     ) };
     const host = DKGAgentBase.createDurableRecoveryCapabilities(this);
     const authority = host.resolveOrdinaryAuthority(ctx, { registeredPublicEvidence });
     return runDurableRecovery({ host, authority, ctx, remotePeerId, contextGraphIds,
-      onPhase, onAccessDenied, sinceBatchIdFor, options: executionOptions });
+      onPhase, onAccessDenied, sinceBatchIdFor, admission: callerAdmissionBoundary(onWorkStarted), options: executionOptions });
   }
 
   /**
@@ -5168,7 +5165,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     options: ExactKnowledgeAssetRefreshSyncOptions = {},
   ): Promise<ExactKnowledgeAssetSyncResult> {
     const ctx = createOperationContext('sync');
-    const { registeredPublicEvidence, exactFetchPurpose, forceFreshExactSession, ...executionOptions } = options;
+    const { registeredPublicEvidence, exactFetchPurpose, forceFreshExactSession, onWorkStarted, ...executionOptions } = options;
     const selection = Array.isArray(selectionInput)
       ? createUalOnlyExactAssetSelection(selectionInput) : requireExactAssetSelection(selectionInput);
     const policy = exactFetchPurpose === 'vm-update-refresh'
@@ -5176,7 +5173,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       : normalizeExactAssetFetchPolicy(undefined, () => selection, forceFreshExactSession)!;
     const host = DKGAgentBase.createDurableRecoveryCapabilities(this);
     const authority = host.resolveOrdinaryAuthority(ctx, { registeredPublicEvidence });
-    return runExactRecovery({ host, authority, ctx, remotePeerId, contextGraphId, policy, options: executionOptions });
+    return runExactRecovery({ host, authority, ctx, remotePeerId, contextGraphId, policy,
+      admission: callerAdmissionBoundary(onWorkStarted), options: executionOptions });
   }
 
   /** Execute one legacy durable Context Graph after its caller owns admission. */
@@ -5285,10 +5283,13 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         recordDurableSyncDiagnostics(summary, { deferredBackpressure: 1 });
         return markDurableTerminalBoundary(summary, false);
       },
-      onDeferred: (item, error) => this.log.info(
-        ctx,
-        `Deferring changelog sync at CG ${item.contextGraphId} due to local backpressure: ${error.message}`,
-      ),
+      onDeferred: (item, error) => {
+        syncProgressUsage.recordDurableDeferral(item.contextGraphId);
+        this.log.info(
+          ctx,
+          `Deferring changelog sync at CG ${item.contextGraphId} due to local backpressure: ${error.message}`,
+        );
+      },
     });
     const result = durableSyncAccumulatorHasTerminalBoundary(accumulator)
       ? finalizeDurableSyncCompletion(accumulator)
@@ -6261,6 +6262,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
               result.insertedTriples = recovered.insertedDataQuads + recovered.insertedMetaQuads;
               result.droppedDataTriples = recovered.droppedDataTriples;
               result.alreadyHeldAssets = recovered.alreadyHeldGraphs ?? 0;
+              result.supersededUnprovenAssets = recovered.leftForPublish ?? 0;
               // An incomplete recovery can retain whole verified KAs, but must
               // remain retryable. A local admission yield is not a peer failure.
               if (recovered.completed) {
@@ -6573,7 +6575,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       };
     }
     const ctx = createOperationContext('sync');
-    return durableRecoveryRunnerFor(this).run({
+    const stopSignal = () => this.node.stopSignal ?? undefined;
+    return this.durableRecovery.run({
       contextGraphId,
       options,
       dependencies: {
@@ -6604,32 +6607,29 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           toString: () => peerId,
         }),
         graphRoundRefusal: () => LifecycleSyncMethods.prototype.durableSyncRefusalV1.call(this, contextGraphId),
-        executeSlice: async (peerId, recovery) => {
-          return this.runGraphOwnedDurableRecoveryRound({ ctx, remotePeerId: peerId, contextGraphId,
-            recovery,
-            options: { stopOnBackoffWorthyFailure: true, totalTimeoutMs: DURABLE_RECOVERY_HARD_TIMEOUT_MS,
-              settlementSliceTimeoutMs: DURABLE_RECOVERY_SETTLEMENT_SLICE_TIMEOUT_MS,
-              signal: this.node.stopSignal ?? undefined, priority: FOREGROUND_CATCHUP_SYNC_PRIORITY, source: 'vm-recovery' },
-          });
-        },
-        executeExactSlice: async (peerId, assetUals) => {
-          const exact = await this.syncExactKnowledgeAssetsFromPeerDetailed(peerId, contextGraphId, assetUals, {
-            signal: this.node.stopSignal, totalTimeoutMs: DURABLE_RECOVERY_HARD_TIMEOUT_MS,
-          });
-          return exactRecoveryActionOutcome(exact.result, exact.disposition === 'found', exact.admission);
-        },
+        ...createGraphOwnedRecoveryRequests({ ctx, contextGraphId, stopSignal,
+          runRound: (request) => this.runGraphOwnedRound(request),
+          capabilities: () => DKGAgentBase.createDurableRecoveryCapabilities(this) }),
         logDebug: (message) => this.log.debug(ctx, message),
         logInfo: (message) => this.log.info(ctx, message),
         logWarn: (message) => this.log.warn(ctx, message),
-        stopSignal: () => this.node.stopSignal ?? undefined,
-        inRecoveryScope: () => (this.config.syncContextGraphs ?? []).includes(contextGraphId),
-        // The terms of the round's own admission (`executeSlice` above).
+        stopSignal,
+        inRecoveryScope: () => this.configOwner.syncScope.has(contextGraphId),
+        // The terms of the round's own admission, see `createGraphOwnedRecoveryRequests`.
         admissionAvailable: () => !syncAdmissionWouldBeRefused(resolveAgentSyncGlobalBackpressure(this.config), {
           contextGraphId, lane: 'durable', priority: FOREGROUND_CATCHUP_SYNC_PRIORITY,
           priorityClass: syncPriorityClass(FOREGROUND_CATCHUP_SYNC_PRIORITY), source: 'vm-recovery',
         }),
       },
     });
+  }
+
+  /**
+   * How many graphs of this node's sync scope durable recovery could not confirm as complete, for
+   * the daemon's `sync_progress` line.
+   */
+  countRecoveringContextGraphs(this: DKGAgent): number {
+    return this.durableRecoveryProgress.recoveringGraphs();
   }
 
   /**
@@ -7543,7 +7543,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // Deliberately NOT routed through the sibling method: each of these is one
     // resolution on its own, and going through `this` would make them
     // unusable against the hand-built receivers several suites call them on.
-    return (await resolveCuratorSyncPeer(this, this.preferredSyncPeers, contextGraphId)).peerId;
+    const { peerId } = await resolveCuratorSyncPeer(this, this.preferredSyncPeers, contextGraphId);
+    // The curator's own node has no peer to prefer: it can't ask itself.
+    return peerId === this.peerId ? undefined : peerId;
   }
 
   /**
@@ -8336,7 +8338,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
 
   upsertContextGraphMember(this: DKGAgent,
     record: ContextGraphMembershipRecord,
-    options?: { strict?: boolean },
+    options?: { strict?: boolean; reconcile?: false },
   ): Promise<void> {
     const store = this.config.contextGraphMembershipStore;
     if (!store) {
@@ -8345,9 +8347,11 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           record.contextGraphId,
         ).then(() => undefined);
       }
-      this.scheduleRfc64CatalogResponsibilityReconciliationV1(
-        record.contextGraphId,
-      );
+      if (options?.reconcile !== false) {
+        this.scheduleRfc64CatalogResponsibilityReconciliationV1(
+          record.contextGraphId,
+        );
+      }
       return Promise.resolve();
     }
     const normalizedRecord = {
@@ -8368,7 +8372,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // opt into the strict path above and receive the original rejection.
     return write.then((outcome) => {
       // The replacing write owns reconciliation when this update is superseded.
-      if (outcome === 'superseded') return;
+      if (outcome === 'superseded' || options?.reconcile === false) return;
       this.scheduleRfc64CatalogResponsibilityReconciliationV1(
         normalizedRecord.contextGraphId,
       );
@@ -8463,6 +8467,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     source: ContextGraphMembershipSource = 'subscription',
   ): void {
     const sub = this.subscribedContextGraphs.get(contextGraphId);
+    // The record repeats the subscription, whose own change asks whether to follow the graph.
+    // While this node follows it as a member, storing the copy is no reason to read the members again.
+    const followed = (sub?.subscribed === true || sub?.coreHosted === true)
+      && this.readRfc64CatalogResponsibilityV1(contextGraphId).responsibilityReason === 'private-membership';
     this.upsertContextGraphMember({
       contextGraphId,
       principalType: 'node',
@@ -8478,7 +8486,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         metaSynced: sub?.metaSynced ?? false,
         ...(sub?.onChainId ? { onChainId: sub.onChainId } : {}),
       },
-    });
+    }, followed ? { reconcile: false } : {});
+    // It still is a moment to look which graphs changed on chain, as before.
+    if (followed) this.rfc64PublicCatalogOwnerV1.requestAuthorityRefresh();
   }
 
   getContextGraphSubscriptionRehydrationStatus(this: DKGAgent): ContextGraphSubscriptionRehydrationStatus | null {
@@ -9490,7 +9500,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
    * Remove expired shared memory operations and their data.
    * Queries SWM meta for operations with publishedAt older than the TTL,
    * deletes the corresponding triples from shared memory and SWM meta,
-   * and removes the root entities from workspaceOwnedEntities (swm-expiry.ts).
+   * and removes the root entities from workspaceOwnedEntities (swm-cleanup-round.ts).
    * Returns the number of operations removed; one run removes at most
    * `SWM_CLEANUP_RUN_LIMIT` and leaves the rest to the next.
    */
@@ -9501,132 +9511,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       const ttl = this.config.sharedMemoryTtlMs ?? DEFAULT_SWM_TTL_MS;
       if (ttl <= 0) return 0;
 
-      const ctx = createOperationContext('share');
-      const now = Date.now();
-      const cutoff = new Date(now - ttl).toISOString();
-      // StorageACK copies this core signed and still owes to VM outlive the
-      // TTL (see storage-ack-retention.ts).
-      const storageAckRetentionCutoff = new Date(
-        now - Math.max(ttl, DKGAgentBase.STORAGE_ACK_RETENTION_MAX_MS),
-      ).toISOString();
-      let totalRemoved = 0;
-      // A node with a long backlog works it off over several runs.
-      let runBudget = SWM_CLEANUP_RUN_LIMIT;
-      let moreWaiting = false;
-
-      try {
-        // A core grandfathers its pre-ledger ACK copies before anything can
-        // expire; until that succeeds every young `storage-ack-` copy is kept.
-        const ledgerReady = (this.config.nodeRole ?? 'edge') !== 'core'
-          || await this.ensureStorageAckLedgerReady();
-        const graphManager = new GraphManager(this.store);
-        // ACK copies can sit in namespaces with no local Context Graph
-        // declaration (a remap-flow `swmGraphId`); the ledger names them.
-        const contextGraphs = [...new Set([
-          ...await graphManager.listContextGraphs(),
-          ...await this.listStorageAckLedgerNamespaces(),
-        ])];
-
-        graphs: for (const pid of contextGraphs) {
-          let graphRemoved = 0;
-
-          // Graph-scoped V2 operations and heads for sub-graph shares live in
-          // per-subgraph `…/{subGraph}/_shared_memory_meta` graphs (see
-          // GraphManager.sharedMemoryMetaUri), not only in the root
-          // `…/_shared_memory_meta` bucket — expire every meta graph.
-          const wsMetaGraphs = await listSharedMemoryMetaGraphs(this.store, pid);
-
-          // Graph-scoped KAs are confirmed in the root `_meta`, sub-graphs included.
-          const rootMetaGraph = contextGraphMetaUri(pid);
-          for (const wsMetaGraph of wsMetaGraphs) {
-            // The per-KA write lock the StorageACK handler and gossip apply
-            // take is keyed by namespace, sub-graph and UAL.
-            const namespacePrefix = `did:dkg:context-graph:${pid}/`;
-            const metaRest = wsMetaGraph.startsWith(namespacePrefix)
-              ? wsMetaGraph.slice(namespacePrefix.length)
-              : '_shared_memory_meta';
-            const wsSubGraphName = metaRest === '_shared_memory_meta'
-              ? undefined
-              : metaRest.slice(0, -'/_shared_memory_meta'.length);
-            const storageAckNotRetained = (
-              binding: string,
-              opVar: string,
-              tsVar: string,
-              suffix: string,
-            ): string => storageAckNotRetainedFilters({
-              rootMetaGraph,
-              metaGraph: wsMetaGraph,
-              binding,
-              opVar,
-              tsVar,
-              retentionCutoffIso: storageAckRetentionCutoff,
-              suffix,
-              ledgerReady,
-            });
-
-            const scope: SwmExpiryScope = {
-              store: this.store, writeLocks: this.writeLocks, ownedEntities: this.workspaceOwnedEntities,
-              contextGraphId: pid, subGraphName: wsSubGraphName, metaGraph: wsMetaGraph, cutoff, storageAckNotRetained,
-            };
-            // Operations this run has tried to remove here, and those the store listed again.
-            const tried = new Set<string>();
-            const stuck = new Set<string>();
-            for (;;) {
-              // Retained StorageACK copies are excluded inside the query, not
-              // skipped in the loop: skipped rows would come back in every
-              // batch and stall the no-progress guard below.
-              const expiredOps = await this.store.query(
-                `SELECT DISTINCT ?op WHERE {
-                GRAPH <${wsMetaGraph}> {
-                  ?op <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://dkg.io/ontology/WorkspaceOperation> .
-                  ?op <http://dkg.io/ontology/publishedAt> ?ts .
-                  FILTER(?ts < "${cutoff}"^^<http://www.w3.org/2001/XMLSchema#dateTime>)
-                }
-                ${storageAckNotRetained('', '?op', '?ts', 'Expired')}
-              } LIMIT ${DKGAgentBase.SWM_CLEANUP_BATCH_SIZE}`,
-                { source: 'agent.swmCleanup.expiredOperations' },
-              );
-
-              if (expiredOps.type !== 'bindings' || expiredOps.bindings.length === 0) break;
-              const listed = expiredOps.bindings.flatMap((row) => (row['op'] ? [row['op']] : []));
-              const again = listed.filter((op) => tried.has(op) && !stuck.has(op));
-              for (const op of again) stuck.add(op);
-              graphRemoved -= again.length;
-              totalRemoved -= again.length;
-              const untried = listed.filter((op) => !tried.has(op));
-              if (untried.length === 0) {
-                this.log.warn(
-                  ctx,
-                  `SWM cleanup for "${wsMetaGraph}" made no metadata-deletion progress; stopping this batch loop`,
-                );
-                break;
-              }
-              if (runBudget <= 0) {
-                moreWaiting = true;
-                break graphs;
-              }
-              const batch = untried.slice(0, runBudget);
-              runBudget -= batch.length;
-              for (const op of batch) tried.add(op);
-              await removeExpiredSwmOperations(scope, batch, (removed) => {
-                graphRemoved += removed;
-                totalRemoved += removed;
-              });
-            }
-          }
-
-          if (graphRemoved > 0) {
-            this.log.info(ctx, `SWM cleanup for "${pid}": evicted ${graphRemoved} expired operation(s)`);
-          }
-        }
-        if (moreWaiting) {
-          this.log.info(ctx, `SWM cleanup removed ${totalRemoved} expired operation(s) in this run; more are waiting and the next run goes on`);
-        }
-      } catch (err) {
-        this.log.warn(ctx, `SWM cleanup failed after removing ${totalRemoved} expired operation(s): ${err instanceof Error ? err.message : String(err)}`);
-      }
-
-      return totalRemoved;
+      return runSwmCleanupRound({
+        agent: this, log: this.log, isCore: this.config.nodeRole === 'core', vmReconcilerEnabled: this.config.vmReconcilerEnabled, writeLocks: this.writeLocks, ownedEntities: this.workspaceOwnedEntities,
+        ttlMs: ttl, ackRetentionMs: DKGAgentBase.STORAGE_ACK_RETENTION_MAX_MS, batchSize: DKGAgentBase.SWM_CLEANUP_BATCH_SIZE,
+      });
     })();
     this.swmCleanupInFlight = run;
     try {
@@ -9636,33 +9524,4 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     }
   }
 
-}
-
-async function listGraphsByPrefix(store: TripleStore, prefix: string): Promise<string[]> {
-  return store.listGraphsByPrefix
-    ? store.listGraphsByPrefix(prefix)
-    : (await store.listGraphs()).filter((graph) => graph.startsWith(prefix));
-}
-
-/**
- * Enumerate every SWM meta graph of one context graph: the root
- * `…/_shared_memory_meta` bucket plus one `…/{subGraph}/_shared_memory_meta`
- * per sub-graph (graph-scoped V2 sub-graph shares store their operations and
- * heads there — see GraphManager.sharedMemoryMetaUri). Sub-graph names can
- * never start with `_` or contain `/` (validateSubGraphName), so protocol
- * families such as `…/_verifiable_memory/…` or `…/_shared_memory_snapshots/…`
- * can never be misread as a sub-graph meta graph.
- */
-async function listSharedMemoryMetaGraphs(store: TripleStore, contextGraphId: string): Promise<string[]> {
-  const rootMetaGraph = contextGraphWorkspaceMetaGraphUri(contextGraphId);
-  const cgPrefix = `did:dkg:context-graph:${contextGraphId}/`;
-  const metaSuffix = '/_shared_memory_meta';
-  const metaGraphs = [rootMetaGraph];
-  for (const graph of await listGraphsByPrefix(store, cgPrefix)) {
-    if (graph === rootMetaGraph || !graph.endsWith(metaSuffix)) continue;
-    const subGraphName = graph.slice(cgPrefix.length, graph.length - metaSuffix.length);
-    if (!validateSubGraphName(subGraphName).valid) continue;
-    metaGraphs.push(graph);
-  }
-  return metaGraphs;
 }

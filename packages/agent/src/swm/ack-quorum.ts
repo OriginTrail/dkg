@@ -77,6 +77,7 @@
  */
 
 import type { CGMemberEnumeration } from './enumerate-cg-members.js';
+import { DeclinedShareTriesV1, shareTryMessageIdV1 } from '../internal/declined-share-tries.js';
 import { SWM_FANOUT_PEER_NEGATIVE_TTL_MS } from './swm-fanout-peer-selection.js';
 
 /**
@@ -96,6 +97,8 @@ export type SubstrateTopUp = (input: {
   cgId: string;
   payload: Uint8Array;
   missingPeers: readonly string[];
+  /** Only the peers that declined the share for now and are due. The watchdog keeps its own time: don't re-arm it. */
+  sooner?: true;
 }) => void | Promise<void>;
 
 /** Optional observability hooks. All callbacks are best-effort and must not throw. */
@@ -304,6 +307,8 @@ export interface SwmAckQuorum {
    * one of its expected members is not noted. Undefined if the record is unknown.
    */
   declinedForNowNoter(shareOperationId: string): ((peerId: string) => void) | undefined;
+  /** The message id of the next top-up of this member: a new one after each answer "retryable" ({@link shareTryMessageIdV1}). */
+  topUpMessageId(shareOperationId: string, peerId: string): string;
 }
 
 /** Read-only snapshot returned by {@link SwmAckQuorum.inspect}. */
@@ -355,6 +360,7 @@ interface TrackedRecord {
   carriedByCatalog: boolean;
   /** Members that answered the share "retryable"; see {@link SwmAckQuorum.declinedForNowNoter}. */
   declinedForNow: Set<string>;
+  tries: DeclinedShareTriesV1;
   onAcked?: (peerId: string) => void;
   onEnded?: (missingPeers: readonly string[], declinedForNow: readonly string[]) => void;
 }
@@ -423,7 +429,9 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
 
   /** A member's answer "retryable": kept for the end report, or, once the record ended, reported on its own, once. */
   function noteDeclinedForNow(record: TrackedRecord, peerId: string): void {
-    if (!record.expectedMembers.has(peerId) || record.acked.has(peerId) || record.declinedForNow.has(peerId)) return;
+    if (!record.expectedMembers.has(peerId) || record.acked.has(peerId)) return;
+    record.tries.declined(peerId, now());
+    if (record.declinedForNow.has(peerId)) return;
     record.declinedForNow.add(peerId);
     if (records.get(record.shareOperationId) !== record) safeInvoke(() => record.onEnded?.([peerId], [peerId]));
   }
@@ -444,14 +452,20 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
     reportEnded(record, missingPeers);
   }
 
+  /**
+   * Once the quorum is reached only the pending direct members are sent to
+   * again: the other members a quorum leaves out are left to gossip, as before.
+   */
+  function peersToSendAgain(record: TrackedRecord): string[] {
+    return ackPctOf(record) >= record.quorumThreshold
+      ? pendingDirectMembers(record)
+      : [...record.expectedMembers].filter((peer) => !record.acked.has(peer));
+  }
+
   function fireWatchdog(record: TrackedRecord): void {
     record.watchdogFired = true;
     watchdogFiredCount += 1;
-    // Once the quorum is reached only the pending direct members are sent to
-    // again: the other members a quorum leaves out are left to gossip, as before.
-    const missingPeers: string[] = ackPctOf(record) >= record.quorumThreshold
-      ? pendingDirectMembers(record)
-      : [...record.expectedMembers].filter((peer) => !record.acked.has(peer));
+    const missingPeers = peersToSendAgain(record);
     safeInvoke(() => observers.onWatchdogFired?.({
       shareOperationId: record.shareOperationId,
       cgId: record.cgId,
@@ -460,12 +474,16 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
       missingPeers,
       enumerationSource: record.enumerationSource,
     }));
+    topUp(record, { missingPeers });
+  }
+
+  function topUp(record: TrackedRecord, to: { missingPeers: readonly string[]; sooner?: true }): void {
     safeInvoke(() => {
       const r = deps.substrateTopUp({
         shareOperationId: record.shareOperationId,
         cgId: record.cgId,
         payload: record.payload,
-        missingPeers,
+        ...to,
       });
       if (r && typeof (r as Promise<void>).catch === 'function') {
         (r as Promise<void>).catch(() => { /* swallowed; caller logs */ });
@@ -505,6 +523,7 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
         directMembers: (input.directMembers ?? []).filter((peerId) => expectedMembers.has(peerId)),
         carriedByCatalog: input.carriedByCatalog === true,
         declinedForNow: new Set<string>(),
+        tries: new DeclinedShareTriesV1(startedAtMs),
         ...(input.onAcked === undefined ? {} : { onAcked: input.onAcked }),
         ...(input.onEnded === undefined ? {} : { onEnded: input.onEnded }),
       };
@@ -545,10 +564,13 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
         // deadline above still uses `startedAtMs` so re-arming
         // does not extend total lifetime.
         const watchdogAge = t - record.watchdogArmedAtMs;
+        const due = record.tries.takeDue(peersToSendAgain(record), t);
         if (!record.watchdogFired && watchdogAge >= record.watchdogMs) {
           if (!isSettled(record)) {
             fireWatchdog(record);
           }
+        } else if (due.length > 0) {
+          topUp(record, { missingPeers: due, sooner: true });
         }
       }
     },
@@ -636,6 +658,10 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
     declinedForNowNoter(shareOperationId: string): ((peerId: string) => void) | undefined {
       const record = records.get(shareOperationId);
       return record === undefined ? undefined : (peerId) => noteDeclinedForNow(record, peerId);
+    },
+
+    topUpMessageId(shareOperationId: string, peerId: string): string {
+      return shareTryMessageIdV1(shareOperationId, peerId, records.get(shareOperationId)?.tries);
     },
   };
 }

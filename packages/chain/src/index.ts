@@ -391,6 +391,7 @@ export {
   hostOnlyRpcText,
   shortRpcText,
 } from './rpc-failover-log.js';
+export { sanitizeRpcMessage } from './web-addresses-in-text.js';
 export {
   // Why a KA version snapshot could not be established: which endpoint gave no view (host
   // only) and a closed class. The agent names it; `/api/status` reads the process-wide record.

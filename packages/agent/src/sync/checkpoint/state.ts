@@ -29,7 +29,8 @@ export {
 export type SyncCheckpointScope =
   | `selected-swm-meta:${string}`
   | `durable-recovery-meta:${string}`
-  | `challenge-exact:${string}`;
+  | `challenge-exact:${string}`
+  | 'member-shares';
 
 /** Runtime-distinct namespace owned only by retained selected-SWM metadata. */
 export type SelectedSwmMetaRetentionScope = `selected-swm-meta:retained:${string}`;

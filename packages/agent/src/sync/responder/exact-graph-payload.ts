@@ -3,6 +3,7 @@ import { StoreResponseTooLargeError, type TripleStore } from '@origintrail-offic
 import { estimateStringRowHeapBytes } from '../memory-telemetry.js';
 import type { ExactGraphPagePlan } from './exact-graph-reader.js';
 import { raceAgainstAbort } from './responder-row-page.js';
+import { SyncPlanChangedError } from './changed-plan.js';
 import { compareRows } from './row-serialization.js';
 import { snapshotResponseByteLimit } from './snapshot-build-limits.js';
 import type { SyncRow } from './snapshot-cache.js';
@@ -13,21 +14,19 @@ export type ExactGraphPayload =
   | { kind: 'loaded'; rows: readonly SyncRow[] }
   | { kind: 'overflow'; limit: number };
 
-/** Callers admit the planned row count first. A refusal describes only the
- * supplied byte bound, never whether the session should switch to paging. */
-async function readPayload(
-  store: TripleStore, entry: GraphEntry, limit: number,
+/** At most `maxRows` rows and one more, which tells the caller that there are others. */
+async function readGraphRows(
+  store: TripleStore, graph: string, maxRows: number, limit: number, signal?: AbortSignal,
 ): Promise<ExactGraphPayload> {
-  const { graph, rowCount } = entry;
   let result;
   try {
     result = await store.query(`
       SELECT ?s ?p ?o WHERE {
         GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o }
       }
-      LIMIT ${rowCount + 1}
+      LIMIT ${maxRows + 1}
     `, {
-      priority: 'background', source: 'sync.responder.readExactGraphSnapshot',
+      signal, priority: 'background', source: 'sync.responder.readExactGraphSnapshot',
       maxResponseBytes: snapshotResponseByteLimit(limit),
     });
   } catch (error) {
@@ -44,10 +43,30 @@ async function readPayload(
       rows.push({ s, p, o, g: graph });
     }
   }
-  if (rows.length !== rowCount) {
-    throw new Error(`Sync exact-graph plan changed while reading ${graph}: expected ${rowCount} rows, found ${rows.length}`);
-  }
   return { kind: 'loaded', rows: rows.sort(compareRows) };
+}
+
+/** Callers admit the planned row count first. A refusal describes only the
+ * supplied byte bound, never whether the session should switch to paging. */
+async function readPayload(
+  store: TripleStore, entry: GraphEntry, limit: number,
+): Promise<ExactGraphPayload> {
+  const { graph, rowCount } = entry;
+  const payload = await readGraphRows(store, graph, rowCount, limit);
+  if (payload.kind === 'loaded' && payload.rows.length !== rowCount) {
+    const found = payload.rows.length;
+    throw new SyncPlanChangedError(`Sync exact-graph plan changed while reading ${graph}: expected ${rowCount} rows, found ${found}`,
+      { graph, expected: rowCount, found });
+  }
+  return payload;
+}
+
+/** All rows of a graph from one read, so that their number fits them; undefined beyond the bounds. */
+export async function readCountedGraphRows(
+  store: TripleStore, graph: string, limits: { maxRows: number; maxBytesEstimate: number }, signal?: AbortSignal,
+): Promise<readonly SyncRow[] | undefined> {
+  const payload = await readGraphRows(store, graph, limits.maxRows, limits.maxBytesEstimate, signal);
+  return payload.kind === 'loaded' && payload.rows.length <= limits.maxRows ? payload.rows : undefined;
 }
 
 /** Coalesce reads without letting one caller's tighter byte cap force a

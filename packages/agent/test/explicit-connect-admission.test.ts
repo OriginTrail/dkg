@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { peerIdFromString } from '@libp2p/peer-id';
+import { PeerResolver, StubNetworkStateRegistry, type Network } from '@origintrail-official/dkg-core';
 
 const peerConnectMocks = vi.hoisted(() => ({
   connectToMultiaddr: vi.fn(async () => undefined),
@@ -238,6 +239,39 @@ describe('explicit connect network admission', () => {
       code: 'DIAL_FAILED',
       message: expect.stringContaining('libp2p is not started'),
     });
+  });
+
+  it('says soon that the dial failed when no node can be asked for a newer address', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+      const limit = new AbortController();
+      setTimeout(() => limit.abort(new DOMException('timed out', 'TimeoutError')), ms);
+      return limit.signal;
+    });
+    try {
+      const network: Partial<Network> & { connectPeer(): Promise<void> } = {
+        getConnections: () => [],
+        addKnownAddresses: async () => undefined,
+        // With an empty routing table a look-up waits for a first node until its time is over.
+        findPeer: (_peerId, opts) => opts?.useCache === false ? new Promise(() => undefined) : Promise.resolve([DIRECT_MULTIADDR]),
+        connectPeer: async () => { throw new Error('connection refused'); },
+      };
+      const agent = makeAgent({
+        peerResolver: new PeerResolver({
+          network: network as Network, registry: new StubNetworkStateRegistry(), agentDirectory: { findRelayForPeer: async () => null },
+        }),
+      });
+      const startedAt = Date.now();
+      const failure = AgentRegistryMethods.prototype.connectToPeerId.call(agent, PEER_ID, { timeoutMs: 15_000 })
+        .then(() => undefined, (error: { code?: string; message: string }) => ({ code: error.code, message: error.message, ms: Date.now() - startedAt }));
+      await vi.advanceTimersByTimeAsync(15_000);
+      const answer = await failure;
+      expect(answer).toMatchObject({ code: 'DIAL_FAILED', message: expect.stringContaining('connection refused') });
+      expect(answer!.ms).toBeLessThanOrEqual(2_000);
+    } finally {
+      timeout.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it('preserves PEER_NOT_FOUND when resolution and peer-store fallback both miss', async () => {

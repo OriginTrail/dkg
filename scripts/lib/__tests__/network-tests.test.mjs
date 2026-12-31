@@ -126,8 +126,8 @@ test('one suite, one suite several times, and all in a row', () => {
   const once = planJobs(suites, { inARow: true }).length;
   assert.ok(once <= MAX_JOBS - 5, `${once} networks leave no room below the limit of ${MAX_JOBS}: raise it`);
   assert.equal(planJobs(suites, { selection: 'comprehensive', times: '3', inARow: true }).length, 3 * planJobs(suites, { selection: 'comprehensive' }).length + 1);
-  assert.throws(() => planJobs(suites, { times: '2' }), /would start \d+ networks, at most 90/);
-  assert.throws(() => planJobs(suites, { selection: suites.map(({ id }) => id).join(' '), times: '10' }), /at most 90/, 'naming them all is no way around it');
+  assert.throws(() => planJobs(suites, { times: '2' }), /would start \d+ networks, at most 100/);
+  assert.throws(() => planJobs(suites, { selection: suites.map(({ id }) => id).join(' '), times: '10' }), /at most 100/, 'naming them all is no way around it');
   for (const times of ['0', '11', '1.5', 'x']) assert.throws(() => planJobs(suites, { times }), /whole number from 1 to 10/, times);
 });
 
@@ -548,12 +548,20 @@ test('the workflow starts by hand or in the nightly, reads only, needs no secret
     assert.equal(job.permissions, undefined, name);
     // Every job takes the branch or tag that the run was started on: the same commit for all, and no other code fills its caches.
     const checkouts = job.steps.filter(({ uses }) => uses?.startsWith('actions/checkout@'));
-    assert.deepEqual(checkouts.map((step) => step.with), [{ 'persist-credentials': false }], name);
+    assert.ok(checkouts.length > 0, name);
+    for (const step of checkouts) assert.deepEqual(step.with, { 'persist-credentials': false }, name);
     for (const step of job.steps) {
       if (step.uses && !step.uses.startsWith('./')) assert.match(step.uses, /@[0-9a-f]{40}$/);
       // Inputs reach a script through its environment only.
       assert.doesNotMatch(step.run ?? '', /\$\{\{/, step.name);
     }
+  }
+  // Fetching the code can hang. The first try ends after its limit without ending the job, and a second one follows.
+  for (const name of ['build', 'network']) {
+    const [first, second, ...more] = workflow.jobs[name].steps.filter(({ uses }) => uses?.startsWith('actions/checkout@'));
+    assert.equal(more.length, 0, name);
+    assert.deepEqual([first.id, first['continue-on-error'], first['timeout-minutes']], ['code', true, 5], name);
+    assert.deepEqual(second, { uses: first.uses, if: "steps.code.outcome != 'success'", 'timeout-minutes': 5, with: first.with }, name);
   }
   assert.ok(workflow.on.workflow_dispatch.inputs.times.description.includes(`at most ${MAX_JOBS} networks`));
   // Every step has a limit, and the job's own is longer than all of them: a job that GitHub cancels turns the run red

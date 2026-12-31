@@ -11,6 +11,7 @@ import { join, resolve } from 'node:path';
 import { ethers, Wallet } from 'ethers';
 import { buildUpdateSeal } from '../../packages/publisher/test/_helpers/seal.js';
 import { devnetRpc } from '../_bootstrap/devnet-rpc.js';
+import { devnetProvider } from '../_bootstrap/gas-margin-provider.js';
 
 const REPO_ROOT = resolve(__dirname, '../..');
 const RPC = devnetRpc();
@@ -485,10 +486,7 @@ async function detectDevnet(): Promise<DevnetState | null> {
     contractsJson.contracts?.Hub?.evmAddress ?? contractsJson.Hub;
   if (!hubAddress) return null;
 
-  const provider = new ethers.JsonRpcProvider(RPC, {
-    chainId: 31337,
-    name: 'localhost',
-  });
+  const provider = devnetProvider(RPC);
   const hub = new ethers.Contract(
     hubAddress,
     [
