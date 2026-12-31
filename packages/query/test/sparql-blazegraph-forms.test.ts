@@ -87,7 +87,7 @@ describe('readEmptyGraphBlocks', () => {
       'SELECT ?__dkgHeldSubject WHERE { FILTER EXISTS { GRAPH ?__dkgHeldSubject { ?__dkgHeldSubject0 ?__dkgHeldPredicate ?__dkgHeldObject } } }');
   });
 
-  it.each(['SELECT * WHERE { GRAPH ?g { ?s ?p ?o } }', 'ASK { GRAPH <urn:g> {} }', 'SELECT * WHERE { GRAPH ?g { {} } }', 'SELECT * WHERE { ?s ?p ?o }',
+  it.each(['SELECT * WHERE { GRAPH ?g { ?s ?p ?o } }', 'SELECT * WHERE { GRAPH ?g {} BIND(?g AS ?copy) VALUES ?g { <urn:a> <urn:\\u0062> } }', 'ASK { GRAPH <urn:g> {} }', 'SELECT * WHERE { GRAPH ?g { {} } }', 'SELECT * WHERE { ?s ?p ?o }',
     'SELECT * WHERE { ?s ?p ?o FILTER(1 = 2 || EXISTS { GRAPH <urn:g> {} }) }'])('keeps %s', (source) => {
     expect(read(source)).toBe(source);
   });

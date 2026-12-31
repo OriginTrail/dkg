@@ -313,9 +313,9 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       const dataScope = await resolve(route.data);
       const sharedScope = await resolve(route.sharedMemory);
       const dataResult = await this.execCallerQuery(dataScope, reads);
-      if (sharedScope.source === dataScope.source) return mergeSharedMemoryAndDataResults(dataResult, dataResult);
+      if (sharedScope.source === dataScope.source) return mergePartAnswers([dataResult]);
       const smResult = await this.execCallerQuery(sharedScope, reads);
-      return mergeSharedMemoryAndDataResults(dataResult, this.sparqlEngine === 'blazegraph' ? renameMadeBlankNodes(smResult) : smResult);
+      return mergePartAnswers([dataResult, this.sparqlEngine === 'blazegraph' ? renameMadeBlankNodes(smResult) : smResult]);
     }
     return this.execWithExclusions(await resolve(route.target), reads, plan.excludedGraphPrefixes);
   }
@@ -1081,29 +1081,15 @@ function parseCanonicalIntegerBinding(value: string | undefined): bigint | undef
   }
 }
 
-function mergeSharedMemoryAndDataResults(
-  dataResult: StoreQueryResult,
-  smResult: StoreQueryResult,
-): QueryResult {
-  if (dataResult.type === 'quads' || smResult.type === 'quads') {
-    const mergedQuads = dedupeQuads([
-      ...(dataResult.type === 'quads' ? dataResult.quads : []),
-      ...(smResult.type === 'quads' ? smResult.quads : []),
-    ]);
-    return { bindings: [], quads: mergedQuads };
+/** Puts the answers for the published and the shared part together, each row and each statement once. */
+function mergePartAnswers(answers: readonly StoreQueryResult[]): QueryResult {
+  if (answers.some(({ type }) => type === 'quads')) {
+    return { bindings: [], quads: dedupeQuads(answers.flatMap(answer => (answer.type === 'quads' ? answer.quads : []))) };
   }
-
-  if (dataResult.type === 'boolean' || smResult.type === 'boolean') {
-    const value = (dataResult.type === 'boolean' ? dataResult.value : false)
-      || (smResult.type === 'boolean' ? smResult.value : false);
-    return { bindings: [{ result: String(value) }] };
+  if (answers.some(({ type }) => type === 'boolean')) {
+    return { bindings: [{ result: String(answers.some(answer => answer.type === 'boolean' && answer.value)) }] };
   }
-
-  const mergedBindings = dedupeBindings([
-    ...(dataResult.type === 'bindings' ? dataResult.bindings : []),
-    ...(smResult.type === 'bindings' ? smResult.bindings : []),
-  ]);
-  return { bindings: mergedBindings };
+  return { bindings: dedupeBindings(answers.flatMap(answer => (answer.type === 'bindings' ? answer.bindings : []))) };
 }
 
 function dedupeBindings(
