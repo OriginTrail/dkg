@@ -95,7 +95,7 @@ import { budgetOf, callOutcome, SOFT_CEILING_PERCENT, type HeldReceipt, type Ope
 import { CallerGone, Turns, TurnsFull, type TurnLimits } from './gateway-turns.js';
 import type { AccessKeys } from './keys.js';
 import { serviceIdOf } from './offers.js';
-import { chatShape, type GatewayChatAnswer } from './gateway-chat.js';
+import { chatShape, hasUnsupportedMedia, type GatewayChatAnswer } from './gateway-chat.js';
 import { SellerTurns, askForPlace, largeSizeAt, noRoute, sellerTurn, sendLargeCall, serveMessage } from './gateway-large.js';
 import {
   epochEnding, fail, gone, isTooLong, tooLarge, tooManyTokens,
@@ -431,6 +431,9 @@ export class Gateway {
     const invalid = (message: string) => fail(400, 'bad_request', message);
     if (typeof call?.model !== 'string' || call.model === '') return invalid('model is required');
     if (call.stream != null && typeof call.stream !== 'boolean') return invalid('stream must be a boolean');
+    if (hasUnsupportedMedia(call)) {
+      return invalid('This chat endpoint accepts text and tool calls only. Remove media inputs and output options.');
+    }
     let body: InferenceBody;
     try {
       body = inferenceBodyFromWire({

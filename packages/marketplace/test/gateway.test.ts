@@ -65,6 +65,10 @@ let gateway: Gateway;
 let gatewayDeps: GatewayDeps;
 let keys: AccessKeys;
 let offers: ServiceOffer[];
+function assertModelResponse(answer: Awaited<ReturnType<Seller['serve']>>): asserts answer is ServeResponse {
+  if (answer.ok && 'kind' in answer.result) throw new Error('Expected a model response in the chat fixture');
+}
+
 let tamper: ((answer: ServeResponse) => ServeResponse) | undefined;
 let reachable: boolean;
 let DOMAIN: MarketplaceDomain | undefined;
@@ -107,7 +111,8 @@ async function setUp(value = 10n ** 6n, models: string[] = [MODEL]): Promise<voi
     chain, buyerWallet: NODE.address, store: buyer.store, router, keys,
     send: async (_peer, payload) => {
       if (!reachable) throw new Error('unreachable');
-      const answer = await seller.serve(decodeMessage(payload));
+      const answer = await seller.serve(decodeMessage(payload), 'buyer-peer');
+      assertModelResponse(answer);
       return encodeMessage(tamper ? tamper(answer) : answer);
     },
     modelOf: async (serviceId) => offers.find((o) => o.serviceId === serviceId)?.model,
@@ -284,6 +289,29 @@ describe('a call through the gateway', () => {
     await setUp();
     tamper = () => ({ ok: false, code: 'UpstreamError', retry: true });
     expect(body(await call())).toMatchObject({ error: { code: 'seller_refused' }, sellerCode: 'UpstreamError', retry: true });
+  });
+
+  it('refuses media fields before paying for only the text part of a request', async () => {
+    await setUp();
+    const dispatch = vi.spyOn(gateway, 'paidCall');
+    try {
+      for (const extra of [
+        { modalities: ['audio'] }, { modalities: ['text', 'image'] }, { modalities: 'video' },
+        { audio: { format: 'wav' } }, { images: ['image'] }, { video_url: 'video' },
+        { messages: [{ ...CHAT.messages[0], attachments: [{ id: 'item' }] }] },
+        { messages: [{ ...CHAT.messages[0], audio: { id: 'item' } }] },
+        { messages: [{ ...CHAT.messages[0], image_url: 'image' }] },
+      ]) {
+        expect(await call({ ...CHAT, ...extra })).toMatchObject({
+          status: 400, body: { error: { code: 'bad_request' } },
+        });
+      }
+      expect(dispatch).not.toHaveBeenCalled();
+      expect((await call({ ...CHAT, modalities: ['text'], audio: null, attachments: [] })).status).toBe(200);
+      expect(dispatch).toHaveBeenCalledTimes(1);
+    } finally {
+      dispatch.mockRestore();
+    }
   });
 
   it('refuses a bad body, and a call larger than a seller takes without blaming the seller', async () => {

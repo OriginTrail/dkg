@@ -24,6 +24,15 @@ The marketplace is off by default. A node opts in with `marketplace.enabled: tru
 
 Contracts being deployed doesn't mean that a seller is offering the service you want. Check the current offers on the node UI's Marketplace pages before you save a plan.
 
+## Chat input and output
+
+Use text messages and supported function calls with the chat endpoint. A
+larger context allows longer text. It does not enable image, video or audio
+processing. The gateway rejects explicit media output modalities and common
+media attachment fields with HTTP 400 before submitting a paid call. Plain
+text containing a link is still text. Do not send private file links or
+encoded media in a prompt.
+
 ## Streaming chat clients
 
 Clients can set `"stream": true` on `POST /api/marketplace/v1/chat/completions`.
