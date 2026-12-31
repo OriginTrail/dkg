@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { prepareCiRoutes, routeReport } from './inspect-ci-routes.mjs';
 import {
   CONTROLLER_POLICY_FILES,
   isProtectedHistoryComparison,
@@ -151,8 +152,22 @@ export async function inspectCiPolicyProtections({
   return snapshot;
 }
 
+// One reader per inspection. Cache the raw promise, including rejected reads:
+// freshness records missing files as drift while replay requires valid bytes.
+export function controllerFileReader(get) {
+  const reads = new Map();
+  const request = async (file, ref) => get(`contents/${file}?ref=${encodeURIComponent(ref)}`);
+  return (file, ref) => {
+    const key = `${file}\0${ref}`;
+    if (!reads.has(key)) reads.set(key, request(file, ref));
+    return reads.get(key);
+  };
+}
+
 export async function inspectCiPolicyFreshness({
   inspection,
+  revision,
+  readControllerFile,
   token,
   requestJson = githubRequest,
 }) {
@@ -169,14 +184,14 @@ export async function inspectCiPolicyFreshness({
   }
 
   try {
+    const read = readControllerFile ?? controllerFileReader((endpoint) => requestJson(`repos/${repository}/${endpoint}`, token));
     const controllerFiles = await Promise.all(CONTROLLER_POLICY_FILES.map(async (filePath) => {
-      const endpoint = `repos/${repository}/contents/${filePath}`;
       // A file missing at one ref (a controller file added after the pin) is
       // drift to report, not an inspection error.
       const blobSha = async (ref) => {
         let contents;
         try {
-          contents = await requestJson(`${endpoint}?ref=${encodeURIComponent(ref)}`, token);
+          contents = await read(filePath, ref);
         } catch (error) {
           if (error instanceof GitHubApiError && error.status === 404) return null;
           throw error;
@@ -186,7 +201,7 @@ export async function inspectCiPolicyFreshness({
         }
         return contents.sha;
       };
-      const [pinnedSha, currentSha] = await Promise.all([blobSha(pin), blobSha(freshnessBranch)]);
+      const [pinnedSha, currentSha] = await Promise.all([blobSha(pin), blobSha(revision ?? freshnessBranch)]);
       return {
         path: filePath,
         pinnedSha,
@@ -199,7 +214,7 @@ export async function inspectCiPolicyFreshness({
       .map((file) => file.path);
     snapshot.checks.freshness = checkResult(
       driftedFiles.length === 0 ? 'pass' : 'fail',
-      { branch: freshnessBranch, driftedFiles, files: controllerFiles },
+      { branch: freshnessBranch, revision, driftedFiles, files: controllerFiles },
     );
   } catch (error) {
     snapshot.checks.freshness = checkResult('error', null, error.message);
@@ -214,6 +229,7 @@ export function parseCiPolicyArguments(argv) {
       workflow: { type: 'string', multiple: true, default: [] },
       output: { type: 'string' },
       summary: { type: 'string' },
+      routes: { type: 'boolean' },
     },
     strict: true,
     allowPositionals: false,
@@ -276,6 +292,8 @@ export function renderCiPolicyReport(snapshot) {
     warnings.push(`${policy.label} inspection did not run`);
   }
 
+  const routes = snapshot.checks?.routes && routeReport(snapshot.checks.routes, pinned);
+  if (routes?.warning) warnings.push(routes.warning);
   const markdown = [
     '## Protected CI policy',
     '',
@@ -284,16 +302,19 @@ export function renderCiPolicyReport(snapshot) {
     `| trusted CI controller | \`${pinned}\` | \`${controllerExpected}\` | ${controllerStatus} |`,
     `| ${policy.label} | \`${safeguardsPinned}\` | \`${policy.expected}\` | ${safeguardsStatus} |`,
     '',
+    ...(routes ? [...routes.lines, ''] : []),
   ].join('\n');
   return { markdown, warnings };
 }
 
 function writePolicySummary(filePath, snapshot) {
-  if (!filePath) return;
+  if (!filePath && !snapshot.checks.routes) return;
   const report = renderCiPolicyReport(snapshot);
-  fs.appendFileSync(filePath, report.markdown);
+  if (filePath) fs.appendFileSync(filePath, report.markdown);
+  else console.log(report.markdown);
   for (const warning of report.warnings) {
-    console.log(`::warning title=CI policy inspection::${warning}`);
+    const message = warning.replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A');
+    console.log(`::warning title=CI policy inspection::${message}`);
   }
 }
 
@@ -326,9 +347,37 @@ export async function runCiPolicyInspector(argv, { token = process.env.GH_TOKEN,
     } else {
       snapshot = await inspectCiPolicyProtections({ workflows, token, requestJson });
     }
-    snapshot = await inspectCiPolicyFreshness({ inspection: snapshot, token, requestJson });
+    if (!options.routes) {
+      snapshot = await inspectCiPolicyFreshness({ inspection: snapshot, token, requestJson });
+    } else {
+      try {
+        const get = (endpoint) => (requestJson ?? githubRequest)(`repos/${snapshot.policy.repository}/${endpoint}`, token);
+        const readControllerFile = controllerFileReader(get);
+        const replay = await prepareCiRoutes(snapshot, get, readControllerFile);
+        snapshot = await inspectCiPolicyFreshness({ inspection: snapshot, revision: replay.revision, readControllerFile });
+        if (snapshot.checks.freshness.status === 'error') {
+          throw new Error(`incomplete controller evidence: ${snapshot.checks.freshness.error}`);
+        }
+        // Content drift can be replayed. A missing entry point or gate leaves
+        // the controller incomplete, even if both planner modules exist.
+        for (const { path, pinnedSha, currentSha } of snapshot.checks.freshness.details.files) {
+          if (pinnedSha === null || currentSha === null) {
+            throw new Error(`incomplete controller evidence: ${path} missing (404) at ${pinnedSha === null ? snapshot.controller.pin : replay.revision}`);
+          }
+          if (![pinnedSha, currentSha].every(value => /^[0-9a-f]{40}$/.test(value))) {
+            throw new Error(`incomplete controller evidence: invalid blob SHA for ${path}`);
+          }
+        }
+        const details = await replay.inspect();
+        snapshot.checks.routes = checkResult(details.omissions.length ? 'fail' : 'pass', details);
+      } catch (error) {
+        snapshot.checks.routes = checkResult('error', null, error.message);
+        if (snapshot.checks.freshness.status === 'not-run') snapshot.checks.freshness = checkResult('error', null, error.message);
+      }
+    }
     writeSnapshot(options.output, snapshot);
     writePolicySummary(options.summary, snapshot);
+    if (snapshot.checks.routes?.status === 'error') return 1;
     if (!policyChecksPass(snapshot)) {
       console.error(`ci-policy-inspection: report detected issues: ${policyFailureSummary(snapshot)}`);
     } else {
@@ -337,7 +386,7 @@ export async function runCiPolicyInspector(argv, { token = process.env.GH_TOKEN,
     return 0;
   } catch (error) {
     console.error(`ci-policy-inspection: ${error.message}`);
-    return 0;
+    return options.routes ? 1 : 0;
   }
 }
 
