@@ -296,7 +296,12 @@ const good = [{ machine: 1, control: true, files: { [A]: { first: tried(), names
 test('a night without anything new passes', () => {
   const { text, problems } = page(good, list({}, { 'packages/storage/test/oxigraph-*.test.ts': '' }));
   assert.deepEqual(problems, []);
-  assert.match(text, /Commit abc, server:1\. 2 files with 11 cases ran, 1 of them opened a store\. The list says which files are left out, and why\./);
+  assert.match(text, /Commit abc, server:1\. 11 cases ran in 2 files, 1 of which opened a store\. 0 cases were skipped\. The list says which files are left out, and why\./);
+  assert.doesNotMatch(text, /Every case skipped/);
+  // A file in which nothing runs any more is no problem, but it is on the page.
+  const idle = page([good[0], { machine: 2, control: true, files: { [B]: { first: { ...tried({}, [], ['a', 'b']), cases: 0 } } } }]);
+  assert.deepEqual(idle.problems, []);
+  assert.match(idle.text, /2 cases were skipped\.[^]*## Every case skipped: 1\n[^#]*- `packages\/storage\/test\/b\.test\.ts`\n/);
   assert.match(text, /✅ No new case failed\./);
   assert.doesNotMatch(text, /outside of the cases/);
   const late = { [A]: { first: { ...tried(), strays: ['Error: late'] } } };

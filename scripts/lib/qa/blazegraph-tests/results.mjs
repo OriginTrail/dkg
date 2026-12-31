@@ -132,7 +132,9 @@ export function nightPage({ commit, image, plan, machines, known, gone = [], all
   const judged = new Map();
   const problems = [];
   const missing = [];
+  const idle = [];
   let cases = 0;
+  let skipped = 0;
   let withStore = 0;
   for (const { machine, files } of plan) {
     const own = machines.find((one) => one.machine === machine);
@@ -145,6 +147,8 @@ export function nightPage({ commit, image, plan, machines, known, gone = [], all
       if (result.missing) { missing.push(file); continue; }
       judged.set(file, result);
       cases += record.first.cases;
+      skipped += record.first.skipped.length;
+      if (!record.first.cases && !Object.keys(record.first.red).length) idle.push({ file });
       if (record.namespaces) withStore += 1;
     }
   }
@@ -157,7 +161,7 @@ export function nightPage({ commit, image, plan, machines, known, gone = [], all
   if (complete && withStore < known.withStore * 0.9) problems.push(`Only ${withStore} files opened a store, and it was ${known.withStore} when the list was made.`);
 
   const lines = ['# All test files on Blazegraph', '',
-    `Commit ${commit}, ${image.split('@')[0]}. ${judged.size} files with ${cases} cases ran, ${withStore} of them opened a store. `
+    `Commit ${commit}, ${image.split('@')[0]}. ${plural(cases, 'case')} ran in ${plural(judged.size, 'file')}, ${withStore} of which opened a store. ${plural(skipped, 'case')} were skipped. `
       + 'The list says which files are left out, and why.', '',
     ...(problems.length ? problems.map((one) => `- ❌ ${one}`) : ['✅ No new case failed.']),
     ...(all('strays').length ? ['', `⚠️ ${plural(all('strays').length, 'error')} outside of the cases, see below.`] : [])];
@@ -177,6 +181,7 @@ export function nightPage({ commit, image, plan, machines, known, gone = [], all
   };
   section('New', 'Red twice on Blazegraph, not red for that reason on Oxigraph, and not on the list of known cases with it.', fresh);
   section('Did not finish', 'Their time was over, or their test process ended without a result.', missing.map((file) => ({ file })));
+  section('Every case skipped', 'These files ran nothing.', idle);
   section('On the list, but not red', 'Green, renamed or gone. Take them off the list when that lasts for a few nights.', [...all('green'), ...gone.map((file) => ({ file, name: 'This file is gone.' }))]);
   section('Red once', 'Green in the other try, or red there as the list says. They do not count.', all('once'));
   section('Red with either store', 'Not about Blazegraph: these cases fail on these machines anyway.', all('everywhere'));
