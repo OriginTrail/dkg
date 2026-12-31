@@ -317,13 +317,11 @@ describe('RFC-64 rollout authority integration', () => {
       maxQueueSize: 8,
       startupJitterMs: 0,
     });
-    let observedSignal: AbortSignal | undefined;
     let observedProjectionEvidence = false;
     const readRevisions = vi.fn(async (
       _contextGraphIds: readonly string[],
       options: ContextGraphAuthorityReadOptions = {},
     ) => {
-      observedSignal = options.signal;
       await governor.acquireActiveRequest();
       options.onContextGraphAuthorityProjectionServed?.({
         source: 'scan',
@@ -343,11 +341,13 @@ describe('RFC-64 rollout authority integration', () => {
       // owner's initial revision read. Beside a store that answers over HTTP it can be one more.
       const reads = readRevisions.mock.calls.length;
       expect(sparqlEngineOf(edge.store) === 'blazegraph' ? [1, 2] : [1]).toContain(reads);
-      expect(readRevisions).toHaveBeenCalledWith(['9'], {
-        onContextGraphAuthorityProjectionServed: expect.any(Function),
-        signal: expect.any(AbortSignal),
-      });
-      expect(observedSignal?.aborted).toBe(false);
+      for (const call of readRevisions.mock.calls) {
+        expect(call).toEqual([['9'], {
+          onContextGraphAuthorityProjectionServed: expect.any(Function),
+          signal: expect.any(AbortSignal),
+        }]);
+        expect(call[1]?.signal?.aborted).toBe(false);
+      }
       expect(observedProjectionEvidence).toBe(true);
       expect(governor.snapshot()).toMatchObject({
         backgroundAdmitted: reads,
