@@ -2477,13 +2477,17 @@ describe('listContextGraphs merge', () => {
 
       await agent.listContextGraphs({ callerAgentAddress: owner });
       const firstListGraphsCalls = listGraphsSpy.calls.length;
-      const firstPrefixCalls = readGraphInventorySpy.calls.length;
+      const prefixCalls = () => readGraphInventorySpy.calls.filter(([prefix]) => prefix === 'did:dkg:context-graph:').length;
+      const fullCalls = () => readGraphInventorySpy.calls.filter(([prefix]) => !prefix).length;
+      const firstPrefixCalls = prefixCalls();
+      const firstFullCalls = fullCalls();
       const firstProjectionRecordQueries = projectionRecordQueries();
 
       await agent.listContextGraphs({ callerAgentAddress: owner });
 
       expect(firstPrefixCalls).toBeGreaterThan(0);
-      expect(readGraphInventorySpy.calls.length).toBeGreaterThan(firstPrefixCalls);
+      expect(prefixCalls()).toBeGreaterThan(firstPrefixCalls);
+      expect(fullCalls()).toBe(firstFullCalls);
       expect(listGraphsSpy.calls.length).toBe(firstListGraphsCalls);
       expect(projectionRecordQueries()).toBe(firstProjectionRecordQueries);
       expect(unboundMetaDiscoveryScans()).toBe(0);
