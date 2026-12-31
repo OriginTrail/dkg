@@ -618,10 +618,8 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
       && openingAuthorityCount < CATCHUP_MAX_CONCURRENT_PEER_SYNCS
       && isPlaneAuthority(walkPeers[openingAuthorityCount]!)
     ) openingAuthorityCount += 1;
-    const canStopEarly = CATCHUP_STOP_ON_PROOF && (
-      prepared.authoritativePeerId !== undefined
-      || authoritativeSharedMemoryPeerIds.size > 0
-    );
+    const hasPlaneAuthority = prepared.authoritativePeerId !== undefined || authoritativeSharedMemoryPeerIds.size > 0;
+    const canStopEarly = CATCHUP_STOP_ON_PROOF && hasPlaneAuthority;
     const waveSizes = canStopEarly
       ? catchupWaveSizes(
         walkPeers.length,
@@ -639,8 +637,7 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
           if (shared) proof.add(shared);
         },
         settlement: (queued: boolean) => !queued && proof.ready(
-          prepared.authoritativePeerId !== undefined || authoritativeSharedMemoryPeerIds.size > 0
-            ? { answered: authorityAnswered.sharedMemory } : undefined,
+          hasPlaneAuthority ? { answered: authorityAnswered.sharedMemory } : undefined,
         ),
       };
     };
