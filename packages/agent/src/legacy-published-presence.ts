@@ -57,7 +57,11 @@ async function verifyMemberSnapshot(
     if (snapshot.kind !== 'complete') return snapshot.kind;
     const status = verifyPrivateMembers(snapshot, hasPrivate, expected);
     if (status !== 'mismatch') return status;
-    if (scope === 'descendants' || (scope === 'roots' && !snapshot.quads.length)) return 'missing';
+    // A stale local anchor cannot rule out an intact newer version. Let
+    // the ordinal walker check viable candidates against the actual root.
+    if (scope === 'descendants' || (scope === 'roots' && !snapshot.quads.length)) {
+      return expected ? 'missing' : 'unknown';
+    }
     // Disconnected or deeper skolem subjects require one final broad read.
     scope = pass < MAX_LINKED_READS && extendHints(snapshot, hints) ? hints.children : 'descendants';
   }
@@ -94,13 +98,15 @@ function verifyPrivateMembers(snapshot: PrivateSnapshot, hasPrivate: boolean, ex
   const wanted = expected ? ethers.hexlify(expected) : [...anchors][0];
   if (!wanted) return 'unknown';
   const commitments = [...privateRoots].map(root => ethers.getBytes(root));
+  let viable = false;
   for (const { rows, root } of replicaCandidates(snapshot)) {
     const held = new Set(rows.map(row => row.subject));
     const absent = [...members].filter(subject => !held.has(subject));
     if (tokenLayout || paired.size ? absent.some(subject => !paired.has(subject)) : absent.length > privateRoots.size) continue;
+    viable = true;
     if ((root ?? ethers.hexlify(computeFlatKCRootV10(rows, commitments))) === wanted) return 'present';
   }
-  return 'mismatch';
+  return viable ? 'mismatch' : 'missing';
 }
 
 // Keep the original four checks for large snapshots. For small copies,

@@ -1161,19 +1161,27 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
     const row = { subject: 'urn:asset:shared', predicate: 'urn:value', object: '"original"', graph: contextGraphDataUri(id) };
     const root = ethers.hexlify(computeFlatKCRootV10([row], []));
     registerUnmatchedKC(chain, kaId, registered, root);
+    const roots = recorder(chain.getLatestMerkleRoot.bind(chain));
+    chain.getLatestMerkleRoot = roots;
     const visit = () => host.reconcileChainOrdinal(id, registered, 0, 100);
     await store.insert([{ subject: ual, predicate: 'http://dkg.io/ontology/status', object: '"confirmed"', graph }]);
     // There is nothing to verify yet. Recovery reads the root lazily.
     await expect(visit()).resolves.toMatchObject({ status: 'pending',
       recovery: { ordinal: 0, ual, kaId: kaId.toString(), merkleRoot: '', reason: 'no-swm' } });
+    expect(roots.calls).toHaveLength(0);
     await store.insert([ual, ual + '0'].map(subject => ({
       subject, predicate: 'http://dkg.io/ontology/entity', object: row.subject, graph,
     })));
     await store.insert([{ ...row, object: '"neighbor"' }]);
     await expect(visit()).resolves.toMatchObject({ status: 'pending',
       recovery: { ual, merkleRoot: root.slice(2), reason: 'no-swm' } });
-    await store.insert([row]);
+    expect(roots.calls).toEqual([[kaId]]);
+    // The local metadata has a stale root, but the restored row matches the chain.
+    await store.insert([row, {
+      subject: ual, predicate: 'http://dkg.io/ontology/merkleRoot', object: `"0x${'44'.repeat(32)}"`, graph,
+    }]);
     await expect(visit()).resolves.toMatchObject({ status: 'already', kaId });
+    expect(roots.calls).toEqual([[kaId], [kaId]]);
   });
 
   it('reconciles packed rootless ids through their canonical author/number UAL', async () => {

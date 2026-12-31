@@ -18,6 +18,13 @@ describe('legacy published presence', () => {
     await expect(reconcile(target, name)).resolves.toBe('no-swm');
   }
 
+  // A viable payload with only a local mismatch needs the chain read.
+  // The chain-backed decision must still request recovery, never settle.
+  async function expectChainMismatch(target: FinalizationHandler, name?: string) {
+    await expect(classify(target, name)).resolves.toEqual({ kind: 'present' });
+    await expect(reconcile(target, name)).resolves.toBe('no-swm');
+  }
+
   async function expectLegacyCopy(target: FinalizationHandler, name?: string) {
     await expect(classify(target, name)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
     await expect(reconcile(target, name)).resolves.toBe('already-confirmed');
@@ -129,7 +136,7 @@ describe('legacy published presence', () => {
     ]);
     await insert(contextGraphSubGraphUri(CG, 'one'), [EXTRA]);
     if (count === 64) await expectLegacyCopy(handler(), 'one');
-    else await expectMissing(handler(), 'one');
+    else await expectChainMismatch(handler(), 'one');
   });
 
   it('rechecks the chain root when only a token carries the private commitment', async () => {
@@ -258,12 +265,12 @@ describe('legacy published presence', () => {
     // Every member now has some statement, but this asset lost a row.
     const unrelated = { ...ROWS[1]!, graph: contextGraphDataUri(CG) };
     await store.insert([unrelated]);
-    await expectMissing(target);
+    await expectChainMismatch(target);
     await store.delete([unrelated]);
-    await expectMissing(target);
+    await expectChainMismatch(target);
     const stale = { ...child, object: '"stale"' };
     await store.insert([stale]);
-    await expectMissing(target);
+    await expectChainMismatch(target);
     await store.delete([stale]);
     await store.insert([child]);
     await expectLegacyCopy(target);
@@ -375,7 +382,7 @@ describe('legacy published presence', () => {
     const target = handler();
     await expectLegacyCopy(target);
     await insert(contextGraphDataUri(CG), [EXTRA]);
-    await expectMissing(target);
+    await expectChainMismatch(target);
     await insert(PUBLISHED, [more]);
     await expectLegacyCopy(target);
   });
@@ -516,7 +523,7 @@ describe('legacy published presence', () => {
     await expect(reconcile(target)).resolves.toBe('no-swm');
     await store.delete([commitment(previous)]);
     await store.insert([commitment(chain.root)]);
-    await expectMissing(target);
+    await expectChainMismatch(target);
   });
 
   it.each(['direct', 'token'])('checks the anchor when public subjects overlap (%s)', async layout => {
@@ -540,7 +547,7 @@ describe('legacy published presence', () => {
     await expectLegacyCopy(handler());
     expect(await legacyPublishedPresence(store, { ...asset, ual: other, merkleRoot: intact })).toMatchObject({ status: 'present' });
     await store.delete([{ ...root, graph: data }]);
-    await expectMissing(handler());
+    await expectChainMismatch(handler());
     expect(await legacyPublishedPresence(store, { ...asset, ual: other, merkleRoot: intact })).toMatchObject({ status: 'present' });
   });
 
@@ -559,7 +566,7 @@ describe('legacy published presence', () => {
     await insert(data, [...rows, EXTRA]);
     await expectLegacyCopy(handler());
     await store.delete([{ ...rows[index]!, graph: data }]);
-    await expectMissing(handler());
+    await expectChainMismatch(handler());
   });
 
   it('isolates a public neighbor while retaining the target private commitment', async () => {
@@ -578,10 +585,10 @@ describe('legacy published presence', () => {
     await insert(data, [row, EXTRA]);
     await expectLegacyCopy(handler());
     await store.delete([{ ...row, graph: data }]);
-    await expectMissing(handler());
+    await expectChainMismatch(handler());
     await insert(data, [row]);
     await store.delete([commitment]);
-    await expectMissing(handler());
+    await expectChainMismatch(handler());
   });
 
   it('retains a statement used by both the target and a neighboring publication', async () => {
@@ -601,7 +608,7 @@ describe('legacy published presence', () => {
     await insert(data, [x, y, EXTRA]);
     await expectLegacyCopy(handler());
     await store.delete([{ ...y, graph: data }]);
-    await expectMissing(handler());
+    await expectChainMismatch(handler());
   });
 
   it('retains four of five independently anchored statements when only one is extraneous', async () => {
@@ -622,7 +629,7 @@ describe('legacy published presence', () => {
     await insert(data, all);
     await expectLegacyCopy(handler());
     await store.delete([{ ...target[1]!, graph: data }]);
-    await expectMissing(handler());
+    await expectChainMismatch(handler());
   });
 
   it('requests recovery when a missing row is masked by a multi-statement neighbor', async () => {
@@ -640,12 +647,12 @@ describe('legacy published presence', () => {
     ]));
     await insert(data, [x, y, ...neighbor]);
     // Neither two-statement publication is attributable from the mixed graph alone.
-    await expectMissing(handler());
+    await expectChainMismatch(handler());
     const replica = contextGraphDataUri(CG, ON_CHAIN_CG.toString());
     await insert(replica, [x, y]);
     await expectLegacyCopy(handler());
     await store.delete([{ ...y, graph: data }, { ...y, graph: replica }]);
-    await expectMissing(handler());
+    await expectChainMismatch(handler());
   });
 
   it.each(['ual', 'token', 'split'])('requires the last private commitment if a positive count survives (%s)', async layout => {
