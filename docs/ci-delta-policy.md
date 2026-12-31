@@ -191,11 +191,8 @@ on planted workflows, runs and install hooks, sharing `load-closure.mjs`),
 - The routing tests use the pnpm catalog to check direct workspaces under
   `packages/` and `examples/` that have a `test` script. The supporting job
   runs both the EPCIS and Kafka demo suites.
-- The local planner classifies a change to `examples/README.md` alone as
-  documentation. The currently pinned controller runs full CI for that path.
-  After this change merges, rotate the trusted controller in both workflows
-  and verify that the new pin selects `docs-only` for the index and
-  `kosava_supporting` for demo scripts.
+- A change to `examples/README.md` alone selects `docs-only`. Demo scripts
+  under `examples/demo/` select `kosava_supporting`.
 
 Test-result snapshots are useful for checking that the routing plan stays
 stable, but they cannot establish that a skipped test would have passed. That
