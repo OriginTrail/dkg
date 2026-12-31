@@ -94,6 +94,9 @@ chain, so a node on 10.2.8 is updated and restarted without further steps.
   being tried again. The guide says how the new owner updates the asset.
 - A node finds a peer again after the peer's address has changed: when every known
   address fails, it asks the network once more for a current one. (#4594, #4514)
+- A newly published asset whose share a node already holds is fetched from another
+  node at once when the chain can't confirm it in that moment. Before, the asset
+  waited for the next pass, up to a minute.
 - On a node with several wallets, a publish now goes out from another wallet when
   the one that the node chose can't pay the gas. If none can, the answer lists the
   wallets and the gas needed, and an unlisted marketplace offer says whether gas
