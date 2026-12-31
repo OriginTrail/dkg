@@ -145,6 +145,12 @@ describe('the member list before a share', () => {
     expect(persisted.allowedPeers).toContain(FIRST_PEER);
   });
 
+  it('keeps the curator when a private graph without wallet members gets its first peer', async () => {
+    await afterPeerInvitations(ownerRows([]), FIRST_PEER);
+    const persisted = await new ContextGraphMetaProjection(stores.at(-1)!).get(GRAPH);
+    expect([...persisted.allowedPeers].sort()).toEqual([OWNER_PEER, FIRST_PEER].sort());
+  });
+
   /** The owner's rows after the owner invited these peers, one after the other, the way its node writes them. */
   async function afterPeerInvitations(rows: readonly Quad[], ...peers: readonly string[]): Promise<Quad[]> {
     const store = new OxigraphStore();
