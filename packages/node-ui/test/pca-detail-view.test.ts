@@ -50,7 +50,7 @@ const { useAgentsStore } = await import('../src/ui/stores/agents.js');
 const { usePcaStore } = await import('../src/ui/stores/pca.js');
 const { useWalletStore } = await import('../src/ui/stores/wallet.js');
 const { HttpError } = await import('../src/ui/api.js');
-const { WalletTxStepError } = await import('../src/ui/web3/walletTxError.js');
+const { WalletTxStepError, WalletReceiptWaitError } = await import('../src/ui/web3/walletTxError.js');
 
 const W0 = '0x9A3f000000000000000000000000000000000E41D';
 const CONNECTED_OWNER = '0x' + 'd'.repeat(40);
@@ -399,7 +399,10 @@ describe('ConvictionDetailView §8A owner-gating', () => {
     await unmount();
   });
 
-  it('resolves the wallet owner again and never falls back to the daemon on a refused primary change', async () => {
+  it.each([
+    ['refused', new WalletTxStepError('action', Object.assign(new Error('user rejected'), { code: 4001 })), 'You rejected the primary node change'],
+    ['unconfirmed', new WalletReceiptWaitError('0xpendingprimary', new Error('timeout'), 'action'), '0xpendingprimary'],
+  ] as const)('resolves the wallet owner again without falling back to the daemon on a %s primary change', async (_, error, feedback) => {
     useWalletStore.setState({
       provider: { request: vi.fn() } as any,
       providerInfo: null,
@@ -410,9 +413,7 @@ describe('ConvictionDetailView §8A owner-gating', () => {
     });
     mocks.fetchWalletsBalances.mockResolvedValue(OWNER_WB);
     mocks.fetchPca.mockResolvedValue(snap({ owner: CONNECTED_OWNER, primaryNode: '1' }));
-    mocks.walletPrimary.mockRejectedValue(new HttpError(409, 'PrimaryNodeChangeRateLimited', {
-      error: 'PrimaryNodeChangeRateLimited',
-    }));
+    mocks.walletPrimary.mockRejectedValue(error);
     const { container, unmount } = await render(React.createElement(ConvictionDetailView, { accountId: '7' }));
     try {
       await waitForText(container, 'It signs top-ups, wallet approvals');
@@ -423,7 +424,7 @@ describe('ConvictionDetailView §8A owner-gating', () => {
       expect(mocks.fetchPca).toHaveBeenCalled();
       expect(mocks.walletPrimary).toHaveBeenCalledExactlyOnceWith('7', '42');
       expect(mocks.pcaSetPrimaryNode).not.toHaveBeenCalled();
-      await waitForText(container, 'primary node was changed too recently');
+      await waitForText(container, feedback);
       expect(container.textContent).not.toContain('Primary node changed to');
     } finally {
       await unmount();

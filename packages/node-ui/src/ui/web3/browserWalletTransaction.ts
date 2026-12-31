@@ -164,14 +164,31 @@ export async function submitBrowserWalletTransaction<
   progress.submitted(hash);
   try {
     let receipt: TransactionReceipt;
+    let confirmedHash = hash;
+    let cancelled = false;
     try {
-      receipt = await ctx.publicClient.waitForTransactionReceipt({ hash });
+      receipt = await ctx.publicClient.waitForTransactionReceipt({
+        hash,
+        onReplaced: ({ reason, transaction, replacedTransaction }) => {
+          // A successful receipt for a cancellation or a different call at
+          // the same nonce says nothing about the requested owner action.
+          if (reason === 'repriced' && transaction.to?.toLowerCase() === replacedTransaction.to?.toLowerCase()
+            && transaction.input === replacedTransaction.input && transaction.value === replacedTransaction.value) {
+            confirmedHash = transaction.hash;
+          } else {
+            cancelled = true;
+          }
+        },
+      });
     } catch (cause) {
       throw new WalletReceiptWaitError(hash, cause, step);
     }
-    if (receipt.status !== 'success') throw new WalletReceiptRevertedError(hash);
-    progress.confirmed(hash);
-    return { hash, receipt };
+    if (cancelled || (receipt.transactionHash && receipt.transactionHash.toLowerCase() !== confirmedHash.toLowerCase())) {
+      throw new WalletTxStepError(step, new Error('Wallet transaction cancelled or replaced by another action'));
+    }
+    if (receipt.status !== 'success') throw new WalletReceiptRevertedError(confirmedHash);
+    progress.confirmed(confirmedHash);
+    return { hash: confirmedHash, receipt };
   } catch (cause) {
     progress.failed(cause, hash);
     throw cause;

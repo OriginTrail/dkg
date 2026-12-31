@@ -1,4 +1,6 @@
 import React, { useState } from 'react';
+import { WalletReceiptWaitError, WalletTxStepError } from '../../web3/walletTxError.js';
+import { describeDetailWalletError } from '../../pca/detailWalletTx.js';
 import { describePcaError } from '../../api.js';
 import { Button } from '../../components/ds/Button.js';
 import { usePcaAction } from '../../pca/pcaAction.js';
@@ -35,7 +37,15 @@ export function PrimaryNodeSection({ accountId, current, owner, access, ownerTit
       } });
       refresh();
     } catch (err) {
-      setState({ busy: false, result: null, error: describePcaError(err, { accountId })?.message
+      if (err instanceof WalletReceiptWaitError && err.txHash) {
+        setState({ busy: false, result: null, error: null, warning: {
+          txHash: err.txHash,
+          message: 'The primary node change was submitted and may still confirm. Check the account before submitting another change.',
+        } });
+        return;
+      }
+      setState({ busy: false, result: null, error: err instanceof WalletTxStepError
+        ? describeDetailWalletError(err, 'primary') : describePcaError(err, { accountId })?.message
         ?? 'Couldn’t confirm the change. Check the current node before trying again.' });
     }
   };

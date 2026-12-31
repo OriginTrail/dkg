@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { pad, parseEther, type Address, type Hex, type TransactionReceipt } from 'viem';
+import { readFileSync } from 'node:fs';
+import { encodeFunctionData, pad, parseEther, type Address, type Hex, type TransactionReceipt } from 'viem';
 
 import type { PcaContracts } from '../src/ui/api.js';
 import { useWalletStore } from '../src/ui/stores/wallet.js';
@@ -343,10 +344,31 @@ describe('walletOwnerActionSubmitter action shapes', () => {
     expect(h.writeContract).not.toHaveBeenCalled();
   });
 
+  it.each(['cancelled', 'replaced', 'repriced'] as const)('checks the primary node receipt when %s', async reason => {
+    const h = makeHarness();
+    h.waitForTransactionReceipt.mockImplementationOnce(async request => {
+      const original = { to: NFT, input: '0xab', value: 0n, hash: ACTION_HASH };
+      const replacement = { ...original, hash: SECOND_ACTION_HASH, input: reason === 'repriced' ? '0xab' : '0xcd' };
+      const params = request as { onReplaced?: (details: unknown) => void };
+      params.onReplaced?.({ reason, transaction: replacement, replacedTransaction: original });
+      return receipt(SECOND_ACTION_HASH);
+    });
+    const change = h.submitter.setPrimaryNode('7', '42');
+    if (reason === 'repriced') {
+      await expect(change).resolves.toMatchObject({ txHash: SECOND_ACTION_HASH });
+    } else {
+      await expect(change).rejects.toBeInstanceOf(WalletTxStepError);
+      expect(h.progress.some(event => event.state === 'confirmed')).toBe(false);
+    }
+  });
+
   it('changes the primary node with one wallet signature and no allowance request', async () => {
     const h = makeHarness();
     const node = (1n << 72n) - 1n;
     const result = await h.submitter.setPrimaryNode('7', node.toString());
+    const abi = JSON.parse(readFileSync(new URL('../../chain/abi/DKGPublishingConvictionNFT.json', import.meta.url), 'utf8'));
+    const call = h.writeContract.mock.calls[0]![0];
+    expect(encodeFunctionData(call)).toBe(encodeFunctionData({ abi, functionName: 'setPrimaryNode', args: [7n, node] }));
     expect(h.readContract).not.toHaveBeenCalled();
     expect(h.writeContract).toHaveBeenCalledTimes(1);
     expect(h.writeContract.mock.calls[0]![0]).toMatchObject({

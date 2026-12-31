@@ -110,6 +110,31 @@ export function ConvictionDetailView({ accountId }: { accountId: string }) {
   );
 }
 
+function useDetailSigner(access: PcaOwnerAccess) {
+  const deviceProgress = useWalletTxProgress<DetailDeviceAction>({
+    labels: {
+      idle: 'Confirm on your device',
+      approveActive: 'Confirm on your device (1 of 2): approve TRAC',
+      approveReady: 'Allowance ready — continue to the owner action',
+      actionActive: (v) =>
+        v === 'primary' ? 'Confirm the primary node change on your device' : v === 'remove' ? 'Confirm on your device: remove wallet' : 'Confirm on your device (2 of 2): top up',
+      submitted: 'Waiting for on-chain confirmation',
+      confirmed: 'Transaction confirmed on-chain',
+      failed: 'Wallet transaction failed',
+    },
+    flow: (v) => detailDeviceFlow(v ?? 'topup'),
+    describeActionError: (err, v) => describeDetailWalletError(err, v ?? 'topup'),
+  });
+  const owner = usePinnedOwnerActionSubmitter({
+    // Item 3 (#1375) — resolve the owner submitter ONCE from `access` for THIS account. daemon
+    // pins (server-side); a wallet-owned account re-verifies ownership per write (T1). Wallet
+    // device progress flows through onWalletProgress; the submitter liveness stays per-prompt.
+    access,
+    onWalletProgress: access.mode === 'wallet' ? deviceProgress.onProgress : undefined,
+  });
+  return { owner, deviceProgress };
+}
+
 function DetailBody({
   accountId,
   snapshot,
@@ -133,27 +158,9 @@ function DetailBody({
   onRetryWallets: () => void;
   refresh: () => void;
 }) {
-  const deviceProgress = useWalletTxProgress<DetailDeviceAction>({
-    labels: {
-      idle: 'Confirm on your device',
-      approveActive: 'Confirm on your device (1 of 2): approve TRAC',
-      approveReady: 'Allowance ready — continue to the owner action',
-      actionActive: (v) =>
-        v === 'primary' ? 'Confirm the primary node change on your device' : v === 'remove' ? 'Confirm on your device: remove wallet' : 'Confirm on your device (2 of 2): top up',
-      submitted: 'Waiting for on-chain confirmation',
-      confirmed: 'Transaction confirmed on-chain',
-      failed: 'Wallet transaction failed',
-    },
-    flow: (v) => detailDeviceFlow(v ?? 'topup'),
-    describeActionError: (err, v) => describeDetailWalletError(err, v ?? 'topup'),
-  });
-  const owner = usePinnedOwnerActionSubmitter({
-    // Item 3 (#1375) — resolve the owner submitter ONCE from `access` for THIS account. daemon
-    // pins (server-side); a wallet-owned account re-verifies ownership per write (T1). Wallet
-    // device progress flows through onWalletProgress; the submitter liveness stays per-prompt.
-    access,
-    onWalletProgress: access.mode === 'wallet' ? deviceProgress.onProgress : undefined,
-  });
+  const primary = useDetailSigner(access);
+  const funding = useDetailSigner(access);
+  const removal = useDetailSigner(access);
   const health = healthForSnapshot(snapshot);
   const ownerTitle = guidance.disabledReason;
 
@@ -181,13 +188,14 @@ function DetailBody({
         {connectedWallet ? <WalletPill /> : <WalletConnectControl testId="pca-wallet-connect" />}
       </div>
 
-      {deviceProgress.steps.length > 0 && (
+      {[primary, funding, removal].map(({ deviceProgress }, index) => deviceProgress.steps.length > 0 && (
         <DeviceConfirmProgress
+          key={index}
           steps={deviceProgress.steps}
           currentLabel={deviceProgress.currentLabel}
           blockExplorerUrl={explorer}
         />
-      )}
+      ))}
 
       {/* Loading: a neutral tip, no Retry (the balances are auto-fetching). Otherwise a
           warning, with Retry when the wallets couldn't be read. */}
@@ -243,7 +251,7 @@ function DetailBody({
       </div>
 
       <PrimaryNodeSection key={accountId} accountId={accountId} current={snapshot.primaryNode} access={access}
-        owner={owner} deviceProgress={deviceProgress} refresh={refresh} explorer={explorer} ownerTitle={ownerTitle} />
+        owner={primary.owner} deviceProgress={primary.deviceProgress} refresh={refresh} explorer={explorer} ownerTitle={ownerTitle} />
       <FundingSection
         accountId={accountId}
         snapshot={snapshot}
@@ -251,8 +259,8 @@ function DetailBody({
         explorer={explorer}
         access={access}
         ownerTitle={ownerTitle}
-        owner={owner}
-        deviceProgress={deviceProgress}
+        owner={funding.owner}
+        deviceProgress={funding.deviceProgress}
         refresh={refresh}
       />
       <PublishingWalletsSection
@@ -262,8 +270,8 @@ function DetailBody({
         explorer={explorer}
         access={access}
         ownerTitle={ownerTitle}
-        owner={owner}
-        deviceProgress={deviceProgress}
+        owner={removal.owner}
+        deviceProgress={removal.deviceProgress}
         refresh={refresh}
       />
       <LifecycleSection

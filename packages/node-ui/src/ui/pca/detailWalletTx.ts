@@ -21,6 +21,9 @@ export function detailDeviceFlow(action: DetailDeviceAction): WalletTxFlow {
 /** Action-step failure copy; a rejected remove gets a "no wallet was removed" message. */
 export function describeDetailWalletError(err: unknown, action: DetailDeviceAction): string {
   const info = describeWalletTxError(err, 'action');
+  if (action === 'primary' && info.kind === 'rejected') {
+    return 'You rejected the primary node change in your wallet.';
+  }
   if (action === 'remove' && info.kind === 'rejected') {
     return 'You rejected the remove-wallet transaction. No wallet was removed.';
   }
