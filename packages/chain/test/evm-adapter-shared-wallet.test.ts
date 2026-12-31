@@ -271,6 +271,33 @@ describe('separate adapters writing from the same account', () => {
     }
   });
 
+  it('discovers the real RPC chain before joining an occupied lane', async () => {
+    const { owner, rpcUrl } = await startHardhatNode();
+    const wallet = new ethers.Wallet(HARDHAT_KEYS.DEPLOYER);
+    const config = { ...makeAdapterConfig(rpcUrl, wallet.address, wallet.privateKey),
+      signerWrites: new SignerWriteRegistry(), rpcRequestAdmission: { acquireActiveRequest: async () => {} } };
+    const fixed = new TestAdapter(config);
+    const dynamic = new TestAdapter({ ...config, staticNetwork: false, chainId: undefined });
+    const gate = Promise.withResolvers<void>();
+    const first = fixed.run(wallet, () => gate.promise);
+    const entered = vi.fn(async () => {});
+    const second = dynamic.run(wallet, entered);
+    try {
+      await vi.waitFor(async () => expect(await fixed.depth(wallet)).toBe(2), { timeout: 5_000 });
+      expect(entered).not.toHaveBeenCalled();
+    } finally {
+      gate.resolve();
+      try {
+        await Promise.all([first, second]);
+      } finally {
+        fixed.destroy();
+        dynamic.destroy();
+        await owner.stop();
+      }
+    }
+    expect(entered).toHaveBeenCalledOnce();
+  }, 120_000);
+
   it('mines both sends when the queue and node start together', async () => {
     const { owner, rpcUrl } = await startHardhatNode();
     const provider = new ethers.JsonRpcProvider(rpcUrl, undefined, { cacheTimeout: -1 });
