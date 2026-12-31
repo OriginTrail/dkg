@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -94,17 +95,19 @@ function commandBuildInfo(args) {
   console.log(`Wrote ${path.relative(ROOT_DIR, outputPath)} for ${payload.commitShort} (${payload.distTag}).`);
 }
 
-async function packageContext(args, certificate = true) {
-  const { expectedPolicy, requireCleanSource } = await import('./lib/package-certification/source.mjs');
+async function packageContext(args, certificate = true, packageSetDigest = undefined) {
+  const { expectedPolicy, pinnedPolicy, requireCleanSource } = await import('./lib/package-certification/source.mjs');
   const commit = requireArg(args, 'commit');
   if (requireCleanSource(ROOT_DIR) !== commit) {
     throw new Error('Use the intended candidate checkout to supply the independent package policy');
   }
+  const bundle = path.resolve(requireArg(args, 'bundle'));
+  const candidate = { commit, version: requireArg(args, 'version'), profile: requireArg(args, 'profile') };
   return {
     rootDir: ROOT_DIR,
-    bundle: path.resolve(requireArg(args, 'bundle')),
+    bundle,
     ...(certificate ? { receiptFile: path.resolve(requireArg(args, 'certificate')) } : {}),
-    expected: await expectedPolicy(ROOT_DIR, { commit, version: requireArg(args, 'version'), profile: requireArg(args, 'profile') }),
+    expected: packageSetDigest === undefined ? await expectedPolicy(ROOT_DIR, candidate) : pinnedPolicy(bundle, { ...candidate, packageSetDigest }),
   };
 }
 
@@ -125,6 +128,43 @@ async function commandPreparedRelease(args, mode) {
   console.log(JSON.stringify(progress, null, 2));
 }
 
+async function commandFetchCertified(args) {
+  const { fetchCertifiedPackages } = await import('./lib/package-certification/certified-run.mjs');
+  const { url, bundle, receiptFile, packageSetDigest } = fetchCertifiedPackages({
+    commit: requireArg(args, 'commit'),
+    // The workflow passes its optional input as it is, so an empty one names no run.
+    runId: args.run === '' ? undefined : args.run,
+    output: path.resolve(requireArg(args, 'out')),
+  });
+  console.log(`Package set ${packageSetDigest}, certified by ${url}:\n--bundle ${bundle} --certificate ${receiptFile}`);
+}
+
+// Runs in .github/workflows/stage-npm-packages.yml. It can only stage, and only
+// with the canary tag. With --package-set it takes the package policy from the
+// set with that digest, which a run without it has checked against the source.
+async function commandStageCertified(args) {
+  const { preparedRelease } = await import('./lib/package-certification/publish.mjs');
+  const { TRUSTED_CHANNEL } = await import('./lib/package-certification/stage-trusted.mjs');
+  const context = await packageContext(args, true, 'package-set' in args ? requireArg(args, 'package-set') : undefined);
+  const dryRun = Boolean(args['dry-run']), summary = process.env.GITHUB_STEP_SUMMARY;
+  // What a run staged also goes on its summary page, indented as preformatted text.
+  const log = (line) => {
+    console.log(line);
+    if (summary && !dryRun) fs.appendFileSync(summary, `    ${line}\n`);
+  };
+  await preparedRelease({ ...context, mode: 'publish', staged: true, trusted: true, tags: [TRUSTED_CHANNEL], tag: requireArg(args, 'tag'), dryRun, log });
+}
+
+// Reads only: a staged dry run that also fails when a package is missing.
+async function commandVerifyStaged(args) {
+  const { preparedRelease } = await import('./lib/package-certification/publish.mjs');
+  const { TRUSTED_CHANNEL } = await import('./lib/package-certification/stage-trusted.mjs');
+  await preparedRelease({
+    ...await packageContext(args), mode: 'publish', staged: true, complete: true, dryRun: true, tags: [TRUSTED_CHANNEL], tag: requireArg(args, 'tag'),
+    registry: typeof args.registry === 'string' ? args.registry : undefined,
+  });
+}
+
 async function commandVerifyPublished(args) {
   const { verifyBundle } = await import('./lib/package-certification/bundle.mjs');
   const { registryDist, checkRegistrySet } = await import('./lib/package-certification/publish.mjs');
@@ -142,19 +182,23 @@ async function commandVerifyPublished(args) {
   console.log(`Published integrity verification passed for ${manifest.packageSetDigest}.`);
 }
 
-function commandVerifyTag(args) {
+async function commandVerifyTag(args) {
   const tag = requireArg(args, 'tag');
   const version = typeof args.version === 'string' ? args.version : undefined;
   const parsedBases = parseTags(typeof args.base === 'string' ? args.base : undefined);
   const bases = parsedBases.length > 0 ? parsedBases : ['origin/main'];
   const problems = verifyReleaseTag({ tag, version, bases });
+  if (args['github-signature'] && problems.length === 0) {
+    const { githubTagProblems } = await import('./lib/package-certification/certified-run.mjs');
+    problems.push(...githubTagProblems(tag, run('git', ['rev-parse', '--verify', `refs/tags/${tag}`], { cwd: ROOT_DIR })));
+  }
   if (problems.length > 0) {
     console.error(`Release tag verification failed for ${tag}:`);
     for (const problem of problems) console.error(`- ${problem}`);
     process.exitCode = 1;
     return;
   }
-  console.log(`Release tag verification passed: ${tag} is annotated, signature-bearing, on origin unmoved, and reachable from ${bases.join(', ')}.`);
+  console.log(`Release tag verification passed: ${tag} is annotated, ${args['github-signature'] ? 'signed with a signature GitHub verifies' : 'signature-bearing'}, on origin unmoved, and reachable from ${bases.join(', ')}.`);
 }
 
 /**
@@ -245,12 +289,15 @@ function usage() {
   console.log(`Usage:
   node scripts/release-packages.mjs list [--json]
   node scripts/release-packages.mjs verify-versions --version X.Y.Z
-  node scripts/release-packages.mjs verify-tag --tag vX.Y.Z [--version X.Y.Z] [--base origin/main]
+  node scripts/release-packages.mjs verify-tag --tag vX.Y.Z [--version X.Y.Z] [--base origin/main] [--github-signature]
   node scripts/release-packages.mjs verify-pack
   node scripts/release-packages.mjs build-info --dist-tag latest|rc|beta|alpha [--commit SHA] [--ci-run ID]
   node scripts/release-packages.mjs prepare-packages --version X.Y.Z --out NEW_DIRECTORY
   node scripts/release-packages.mjs certify-install --bundle DIR --commit SHA --version X.Y.Z --profile installed-local-rdf-v1 --out NEW_ATTEMPT [--image IMAGE] [--negative-control missing-ui]
   node scripts/release-packages.mjs verify-package-certificate --bundle DIR --certificate RECEIPT --commit SHA --version X.Y.Z --profile installed-local-rdf-v1
+  node scripts/release-packages.mjs fetch-certified --commit SHA --out NEW_DIRECTORY [--run CERTIFICATION_RUN_ID]
+  node scripts/release-packages.mjs stage-certified --bundle DIR --certificate RECEIPT --commit SHA --version X.Y.Z --profile installed-local-rdf-v1 --tag vX.Y.Z [--package-set DIGEST] [--dry-run]
+  node scripts/release-packages.mjs verify-staged --bundle DIR --certificate RECEIPT --commit SHA --version X.Y.Z --profile installed-local-rdf-v1 --tag vX.Y.Z
   node scripts/release-packages.mjs publish-prepared --bundle DIR --certificate RECEIPT --commit SHA --version X.Y.Z --profile installed-local-rdf-v1 --tag vX.Y.Z --dist-tag canary [--staged] [--dry-run]
   node scripts/release-packages.mjs promote --bundle DIR --certificate RECEIPT --commit SHA --version X.Y.Z --profile installed-local-rdf-v1 --tag vX.Y.Z --tags testnet --evidence DECISION.json [--dry-run]
   node scripts/release-packages.mjs verify-evidence --bundle DIR --certificate RECEIPT --commit SHA --version X.Y.Z --profile installed-local-rdf-v1 --evidence DECISION.json
@@ -268,7 +315,7 @@ async function main() {
       commandVerifyVersions(args);
       break;
     case 'verify-tag':
-      commandVerifyTag(args);
+      await commandVerifyTag(args);
       break;
     case 'verify-pack':
       commandVerifyPack();
@@ -303,6 +350,15 @@ async function main() {
       console.log('Package certificate consistency verification PASS');
       break;
     }
+    case 'fetch-certified':
+      await commandFetchCertified(args);
+      break;
+    case 'stage-certified':
+      await commandStageCertified(args);
+      break;
+    case 'verify-staged':
+      await commandVerifyStaged(args);
+      break;
     case 'publish-prepared':
       await commandPreparedRelease(args, 'publish');
       break;

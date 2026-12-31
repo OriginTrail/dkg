@@ -101,6 +101,7 @@ export function validateManifest(manifest, expected) {
   assert.equal(manifest.source.repository, 'https://github.com/OriginTrail/dkg');
   const { packageSetDigest, ...contents } = manifest;
   assert.equal(packageSetDigest, digest(contents), 'wrong package-set digest');
+  if (expected.packageSetDigest !== undefined) assert.equal(packageSetDigest, expected.packageSetDigest, 'not the package set that was checked');
   assert.deepEqual(manifest.expectedPackages, expected.packages, 'missing/duplicate/unexpected package or dependency');
   assert.deepEqual(manifest.familyPolicy, expected.familyPolicy, 'family policy differs from intended source');
   assert.deepEqual(manifest.requiredAssets, expected.requiredAssets, 'asset contract differs from intended source');
