@@ -54,10 +54,13 @@ const SECOND = createGraphKnowledgeAssetScope(UAL, '2');
 
 const fact = (subject: string, object: string): Quad => ({ subject, predicate: 'urn:predicate:value', object, graph: '' });
 const PRIVATE_PART = { privateMerkleRoot: computePrivateRootV10([fact('urn:event:secret', '"hidden"')]), privateTripleCount: 1 };
-/** This store drops the zeros after the seconds, another one adds them. */
+/** Every store drops the zero at the end. */
+const PRICE = fact('urn:event:price', `"1.10"^^<${XSD}decimal>`);
+/** One store drops the zeros after the seconds, another one adds them. */
 const DATED = [
   fact('urn:event:one', `"2026-07-20T16:18:24.000Z"^^<${XSD}dateTime>`),
   fact('urn:event:two', '"plain"'),
+  PRICE,
 ];
 
 describe('public content with the root of the chain, under a head with another fingerprint', () => {
@@ -108,7 +111,7 @@ describe('public content with the root of the chain, under a head with another f
     const vmGraph = knowledgeAssetVerifiedMemoryGraph(CG, SCOPE);
     const metadata = generateGraphKnowledgeAssetMetadata({
       ual: UAL, contextGraphId: CG, merkleRoot, assertionGraph: vmGraph, assertionVersion: '1',
-      publicTripleCount: DATED.length, privateTripleCount: 0, accessPolicy: 'public', publisherPeerId: '12D3KooWPublisher', timestamp: new Date(0),
+      publicTripleCount: content.length, privateTripleCount: 0, accessPolicy: 'public', publisherPeerId: '12D3KooWPublisher', timestamp: new Date(0),
     }, { status: 'confirmed', confirmation: { kind: 'transaction', provenance: {
       txHash: TX_HASH, blockNumber: 1, blockTimestamp: 1, publisherAddress: PUBLISHER, batchId: PACKED_KA_ID, chainId: 'legacy:1',
     } } } as Parameters<typeof generateGraphKnowledgeAssetMetadata>[1]);
@@ -136,7 +139,7 @@ describe('public content with the root of the chain, under a head with another f
   describe('becomes the confirmed copy', () => {
     it.each<[string, Quad[]]>([
       ['a date with zeros after the seconds', DATED],
-      ['a date with a zero at the end of its milliseconds', [fact('urn:event:one', `"2026-07-20T16:18:24.120Z"^^<${XSD}dateTime>`)]],
+      ['a date with a zero at the end of its milliseconds', [fact('urn:event:one', `"2026-07-20T16:18:24.120Z"^^<${XSD}dateTime>`), PRICE]],
       ['a decimal with a zero at the end', [fact('urn:item:one', `"1.10"^^<${XSD}decimal>`)]],
       ['a number with a zero in front', [fact('urn:item:one', `"01"^^<${XSD}integer>`)]],
       ['a yes or no written as a digit', [fact('urn:item:one', `"1"^^<${XSD}boolean>`)]],

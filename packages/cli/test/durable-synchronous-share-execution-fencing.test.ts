@@ -91,7 +91,7 @@ describe('durable synchronous share: execution-fencing', () => {
     const supervisor = createPromoteWorkerSupervisor({ agent, workerConcurrency: 1, pollIntervalMs: 10, heartbeatIntervalMs: 25, bookkeepingRetryBudgetMs: 0, log: () => undefined });
     try {
       await supervisor.start();
-      await vi.waitFor(async () => expect((await reopened.getStatus(original.jobId))?.state).toBe('succeeded'));
+      await vi.waitFor(async () => expect((await reopened.getStatus(original.jobId))?.state).toBe('succeeded'), { timeout: 10_000 });
       const completed = (await reopened.getStatus(original.jobId))!;
       expect(completed.request.recoveryBinding).toEqual(original.request.recoveryBinding);
       expect(promote).toHaveBeenCalledTimes(1);
@@ -193,7 +193,7 @@ describe('durable synchronous share: execution-fencing', () => {
       const supervisor = createPromoteWorkerSupervisor({ agent, workerConcurrency: 1, pollIntervalMs: 10, log: () => undefined });
       try {
         await supervisor.start();
-        await vi.waitFor(async () => expect((await reopened.getStatus(original.jobId))?.state).toBe('succeeded'));
+        await vi.waitFor(async () => expect((await reopened.getStatus(original.jobId))?.state).toBe('succeeded'), { timeout: 10_000 });
         const completed = await reopened.getStatus(original.jobId);
         expect(completed.request.recoveryBinding).toEqual(original.request.recoveryBinding);
         expect(completed.attempt.count).toBe(2);

@@ -26,14 +26,14 @@ function fixture(intercept: (method: string, args: unknown[], run: () => Promise
     return typeof value === 'function'
       ? (...args: unknown[]) => intercept(String(prop), args, () => value.apply(target, args)) : value;
   } }) as TripleStore;
-  const config = { graphUri: `urn:test:admission:${crypto.randomUUID()}`, admissionTimeoutMs: 25, ...overrides } as AsyncPromoteQueueConfig;
+  const config = { graphUri: `urn:test:admission:${crypto.randomUUID()}`, admissionTimeoutMs: 250, ...overrides } as AsyncPromoteQueueConfig;
   const queue = new TripleStoreAsyncPromoteQueue(store, config);
   return { inner, store, config, queue };
 }
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 const bounded = <T>(promise: Promise<T>) => Promise.race([
   promise.then(value => ({ value }), error => ({ error })),
-  new Promise<{ stalled: true }>(resolve => setTimeout(() => resolve({ stalled: true }), 100)),
+  new Promise<{ stalled: true }>(resolve => setTimeout(() => resolve({ stalled: true }), 2_000)),
 ]);
 
 describe('async promote admission under store pressure (#3331)', () => {

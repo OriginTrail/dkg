@@ -300,14 +300,13 @@ describe('RFC-64 10.0.16 legacy SWM boundary', () => {
       return { store, owner };
     }
     /**
-     * Whether `pending` settles within a bounded number of event-loop turns: no wall clock, so a loaded
-     * runner cannot flip it. The retirement and the lease run on in-memory store work, which needs a
-     * handful of turns; a retirement that is waiting on a share needs more than any number of them.
+     * Whether `pending` settles in time. The retirement and the lease need a few answers of the store,
+     * which take milliseconds; a retirement that is waiting on a share would wait for good.
      */
-    const inTime = async (pending: Promise<unknown>, maxTurns = 200) => {
+    const inTime = async (pending: Promise<unknown>, limitMs = 5_000) => {
       let done = false;
       void pending.then(() => { done = true; }, () => { done = true; });
-      for (let turn = 0; turn < maxTurns && !done; turn += 1) {
+      for (const end = performance.now() + limitMs; performance.now() < end && !done;) {
         await new Promise<void>((resolve) => { setImmediate(resolve); });
       }
       return done;

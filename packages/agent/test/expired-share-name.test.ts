@@ -776,6 +776,8 @@ describe('the name of an expired share', () => {
   });
 
   it('comes back with its events when a page ends between them and the record', async () => {
+    // They all have the same time here, so a store may give them in any order.
+    const eventsOf = async (node: Node) => [...(await node.history()).events].sort((a, b) => a.type.localeCompare(b.type));
     const before = await open();
     await before.create();
     await before.share('first');
@@ -789,7 +791,7 @@ describe('the name of an expired share', () => {
       await node.agent.insertSyncedQuadsAndInvalidateListCache(page!.filter(quad => first.has(quad.subject)));
       // Every sync cuts its pages in the same place, so the rest never comes together with the record.
       await node.agent.insertSyncedQuadsAndInvalidateListCache(page!.filter(quad => !first.has(quad.subject)));
-      expect((await node.history()).events, `cut after ${cut} subjects`).toEqual((await before.history()).events);
+      expect(await eventsOf(node), `cut after ${cut} subjects`).toEqual(await eventsOf(before));
     }
   });
 

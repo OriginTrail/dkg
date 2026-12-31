@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import React, { act } from 'react';
+import React, { act as reactAct } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OxigraphStore } from '../../storage/dist/index.js';
@@ -17,6 +17,14 @@ let holdRefresh: boolean; let resolveRefresh: (() => void) | undefined;
 let failShared: boolean;
 let failWorkingBudget: boolean;
 let requests: Array<{ contextGraphId: string; sparql: string }>;
+let reading = 0; // questions that the store is answering
+/** React's act, which also waits until the store has answered every question and the view has taken the answers. */
+async function act(run: () => unknown): Promise<void> {
+  await reactAct(async () => { await run(); });
+  for (let round = 0; round < 3; round += 1) await reactAct(async () => {
+    do await new Promise(resolve => setTimeout(resolve, 0)); while (reading > 0);
+  });
+}
 function Probe({ id = cg, catalog = false }: { id?: string; catalog?: boolean }) {
   memory = useMemoryEntities(id, { includeQueryCatalog: catalog });
   return React.createElement('div', null, memory.entityList.length, React.createElement(MemoryReadStatus, { memory }));
@@ -54,11 +62,14 @@ beforeEach(() => {
     if (holdOldPage && request.contextGraphId === cg && request.sparql.includes(`> "did:dkg:context-graph:${cg}/_working_memory/`)) {
       await new Promise<void>(resolve => { resolveOldPage = resolve; });
     }
-    const result = await engine.query(request.sparql, { ...request, agentAddress: owner });
-    return new Response(JSON.stringify({ result: { type: 'bindings', bindings: result.bindings } }));
+    reading += 1;
+    try {
+      const result = await engine.query(request.sparql, { ...request, agentAddress: owner });
+      return new Response(JSON.stringify({ result: { type: 'bindings', bindings: result.bindings } }));
+    } finally { reading -= 1; }
   }));
 });
-afterEach(async () => { act(() => root.unmount()); container.remove(); vi.unstubAllGlobals(); invalidateQueryCache(); await store.close(); });
+afterEach(async () => { reactAct(() => root.unmount()); container.remove(); vi.unstubAllGlobals(); invalidateQueryCache(); await store.close(); });
 describe('memory continuation and refresh with the scoped native store', () => {
   it('starts other memory sources while the first source is still pending and commits together', async () => {
     await seed(cg, 1); holdRefresh = true;
@@ -154,7 +165,7 @@ describe('memory continuation and refresh with the scoped native store', () => {
     if (action === 'switch') {
       const next = `${owner}/replacement`; await seed(next, 1);
       await act(async () => root.render(React.createElement(Probe, { id: next })));
-    } else act(() => root.unmount());
+    } else reactAct(() => root.unmount());
     await act(async () => resolveRefresh!());
     expect(requests.filter(request => request.contextGraphId === cg)).toHaveLength(started);
   });

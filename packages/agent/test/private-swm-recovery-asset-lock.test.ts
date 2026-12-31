@@ -33,9 +33,9 @@ describe.each([['the root graph', undefined], ['a sub-graph', 'reports']])('the 
       await remove({ graph: share.metaGraph, subject: headOf(share) });
       await insert(share.stored);
     });
-    vi.spyOn(store, 'deleteByPattern').mockImplementation(async (pattern, ...rest) => {
+    vi.spyOn(store, 'deleteByPatternWithoutCount').mockImplementation(async (pattern, ...rest) => {
       if (pattern.subject === headOf(share)) landing ??= land();
-      return remove(pattern, ...rest);
+      await remove(pattern, ...rest);
     });
     vi.spyOn(store, 'insert').mockImplementation(async (quads: Quad[], ...rest) => {
       await new Promise(resolve => { setImmediate(resolve); });
@@ -67,7 +67,7 @@ describe.each([['the root graph', undefined], ['a sub-graph', 'reports']])('the 
     const own = (await shareOf(1, 'theirs', sub, '2026-12-20T00:00:00Z')).stored.map(row => ({ ...row, subject: ownId(row.subject), object: ownId(row.object) }));
     await store.insert(own);
     for (let round = 0; round < 2; round += 1) {
-      const writes = [vi.spyOn(store, 'insert'), vi.spyOn(store, 'deleteByPattern')];
+      const writes = [vi.spyOn(store, 'insert'), vi.spyOn(store, 'deleteByPattern'), vi.spyOn(store, 'deleteByPatternWithoutCount')];
       expect(await recover(store, theirs)).toMatchObject({ completed: true, alreadyHeldGraphs: 1 });
       if (round === 1) for (const write of writes) expect(write).not.toHaveBeenCalled();
       vi.restoreAllMocks();
@@ -133,7 +133,7 @@ describe.each([['the root graph', undefined], ['a sub-graph', 'reports']])('the 
     await recover(store, theirs);
     const held = await rowsOf(store, theirs);
     expect(held).toHaveLength(theirs.meta.length);
-    const writes = (['insert', 'deleteByPattern', 'replaceGraph', 'update'] as const).map(name => vi.spyOn(store, name));
+    const writes = (['insert', 'deleteByPattern', 'deleteByPatternWithoutCount', 'replaceGraph', 'update'] as const).map(name => vi.spyOn(store, name));
     expect(await recover(store, theirs)).toMatchObject({ completed: true, alreadyHeldGraphs: 1 });
     for (const write of writes) expect(write).not.toHaveBeenCalled();
     expect(await rowsOf(store, theirs)).toEqual(held);
