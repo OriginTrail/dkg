@@ -248,8 +248,13 @@ export function applyGraphDataset<Reason extends string>(
   return graphDatasetRewriteReady(transitionGraphScope(rewritten, source), graphs);
 }
 
-/** Isolate caller assignments without adding a triple requirement to GRAPH blocks. On Blazegraph, an empty block needs one. */
-export function prepareCallerGraphAssignments(engine: SparqlEngineFamily | null, scope: PreparedSparqlQuery): PreparedSparqlQuery {
+/**
+ * Writes the caller's GRAPH blocks so that this engine reads them as SPARQL does. It takes a scope that went through
+ * `constrainGraphVariablesToAllowedSet`, where every GRAPH variable has its list of names. On Oxigraph it isolates the
+ * caller's assignments, without asking a block for a triple. On Blazegraph an empty block needs one, also under a
+ * fixed name.
+ */
+export function prepareConstrainedGraphBlocks(engine: SparqlEngineFamily | null, scope: PreparedSparqlQuery): PreparedSparqlQuery {
   if (engine === 'oxigraph') return isolateCallerGraphAssignments(scope);
   return engine === 'blazegraph' ? readEmptyGraphBlocks(scope) : scope;
 }
