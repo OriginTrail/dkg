@@ -36,9 +36,9 @@
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7",
-    "@types/node": "^22",
-    "@vitest/coverage-v8": "^4.0.18",
-    "vitest": "^4.0.18"
+    "@types/node": "^26",
+    "@vitest/coverage-v8": "^5.1.2",
+    "vitest": "^5.1.2"
   },
   "files": [
     "dist",
