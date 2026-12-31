@@ -377,6 +377,7 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
       const counted = (n: number) => `EXISTS { { SELECT (COUNT(*) AS ?n) WHERE { ${first} {} } } FILTER(?n = ${n}) }`;
       expect(await select(`ASK { FILTER ${counted(1)} }`, options)).toEqual([{ result: 'true' }]);
       expect(await select(`ASK { FILTER(1 = 2 || ${counted(1)}) FILTER(!${counted(2)}) }`, options)).toEqual([{ result: 'true' }]);
+      expect(await select(`SELECT ?s WHERE { ${first} { ?s <${KIND}> ?o } FILTER ${counted(1)} }`, options)).toHaveLength(1);
     });
 
     it('names the graphs for what stands before the list that a query brings itself', async () => {
@@ -433,6 +434,9 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     const asked = new DKGQueryEngine(kind === 'Blazegraph query text' ? asBlazegraph(store) : store);
     for (const sparql of [`SELECT (COUNT(*) AS ?n) WHERE { { ?s <${SIZE}> ?o } }`, `SELECT (COUNT(*) AS ?n) WHERE { <urn:count:1> <${SIZE}> "1" }`]) {
       expect(await textsSent(() => asked.query(sparql))).toEqual([sparql]);
+      // In a context graph the same count is written in another way for Blazegraph.
+      const scoped = await textsSent(() => asked.query(sparql, { contextGraphId: ID }));
+      expect(scoped.some(text => text.includes('COUNT(1)'))).toBe(kind.startsWith('Blazegraph'));
     }
   });
 });
