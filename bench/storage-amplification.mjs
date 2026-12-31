@@ -2,6 +2,7 @@ import { mkdtemp, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { OxigraphStore } from '../packages/storage/dist/adapters/oxigraph.js';
+import { LogicalTotals } from './storage-amplification-totals.mjs';
 
 const DEFAULT_SIZES = [100, 1_000, 5_000];
 const MAX_SIZE = 100_000;
@@ -34,10 +35,6 @@ function uri(value) {
   return `urn:dkg:storage-amplification:${value}`;
 }
 
-function quadText({ subject, predicate, object, graph }) {
-  return `<${subject}> <${predicate}> ${object} <${graph}> .\n`;
-}
-
 function makeStageQuads(stage, cardinality, retainedAssets) {
   const graph = uri(`graph/${stage.name}`);
   const quads = [];
@@ -56,72 +53,42 @@ function makeStageQuads(stage, cardinality, retainedAssets) {
   return quads;
 }
 
-async function fileBytes(path) {
-  try {
-    return (await stat(path)).size;
-  } catch (error) {
-    if (error?.code === 'ENOENT') return 0;
-    throw error;
-  }
-}
-
-async function directoryBytes(path) {
-  let total = 0;
-  for (const entry of await readdir(path, { withFileTypes: true })) {
-    const entryPath = join(path, entry.name);
-    if (entry.isDirectory()) total += await directoryBytes(entryPath);
-    else total += await fileBytes(entryPath);
-  }
-  return total;
-}
-
 async function assertSettledDirectory(path, persistPath) {
   const entries = await readdir(path);
   const unexpected = entries.filter((entry) => entry !== 'store.nq');
   if (unexpected.length > 0 || !entries.includes('store.nq')) {
     throw new Error(`reconciliation or temporary files remained after flush: ${entries.join(', ')}`);
   }
-  const bytes = await fileBytes(persistPath);
+  const bytes = (await stat(persistPath)).size;
   if (bytes === 0) throw new Error('persisted store is empty after a non-empty benchmark stage');
+  return bytes;
 }
 
 async function runScenario(size, cardinality) {
   const workDir = await mkdtemp(join(tmpdir(), 'dkg-storage-amplification-'));
   const persistPath = join(workDir, 'store.nq');
   const store = new OxigraphStore(persistPath);
-  const allQuads = [];
+  const totals = new LogicalTotals();
   const measurements = [];
-  let previousDirectoryBytes = await directoryBytes(workDir);
+  let previousDirectoryBytes = 0;
   let cumulativeFlushBytes = 0;
   let peakDirectoryBytes = previousDirectoryBytes;
 
   try {
     for (const stage of STAGES) {
       const quads = makeStageQuads(stage, cardinality, size);
-      allQuads.push(...quads);
+      totals.add(quads);
+      const { logicalBytes, logicalTriples, terms } = totals;
       await store.insert(quads);
       await store.flush();
-      await assertSettledDirectory(workDir, persistPath);
-
-      const currentFileBytes = await fileBytes(persistPath);
-      const currentDirectoryBytes = await directoryBytes(workDir);
+      const currentFileBytes = await assertSettledDirectory(workDir, persistPath);
       // OxigraphStore writes a complete sibling snapshot before its atomic
       // rename. During that overlap the old and new snapshots coexist.
       const transientPeakBytes = previousDirectoryBytes + currentFileBytes;
-      peakDirectoryBytes = Math.max(peakDirectoryBytes, transientPeakBytes, currentDirectoryBytes);
-      previousDirectoryBytes = currentDirectoryBytes;
+      peakDirectoryBytes = Math.max(peakDirectoryBytes, transientPeakBytes);
+      previousDirectoryBytes = currentFileBytes;
       cumulativeFlushBytes += currentFileBytes;
 
-      const terms = new Set();
-      let logicalBytes = 0;
-      for (const quad of allQuads) {
-        terms.add(quad.subject);
-        terms.add(quad.predicate);
-        terms.add(quad.object);
-        terms.add(quad.graph);
-        logicalBytes += Buffer.byteLength(quadText(quad));
-      }
-      const logicalTriples = allQuads.length;
       if (await store.countQuads() !== logicalTriples) {
         throw new Error(`${cardinality}/${size}/${stage.name}: logical triple count drifted`);
       }
@@ -142,15 +109,27 @@ async function runScenario(size, cardinality) {
     await store.close();
     await assertSettledDirectory(workDir, persistPath);
     const reopened = new OxigraphStore(persistPath);
+    const { logicalTriples } = totals;
     const reopenedTripleCount = await reopened.countQuads();
-    if (reopenedTripleCount !== allQuads.length) {
-      throw new Error(`${cardinality}/${size}: restart lost triples (${reopenedTripleCount}/${allQuads.length})`);
+    if (reopenedTripleCount !== logicalTriples) {
+      throw new Error(`${cardinality}/${size}: restart lost triples (${reopenedTripleCount}/${logicalTriples})`);
     }
+    // A clean flush is a no-op. Dirty the store without changing the final dataset.
+    const marker = makeStageQuads({ name: 'rewrite', triplesPerAsset: 1 }, cardinality, 1);
+    const original = await stat(persistPath, { bigint: true });
+    await reopened.insert(marker);
+    await reopened.delete(marker);
     await reopened.flush();
+    const rewritten = await stat(persistPath, { bigint: true });
+    if (original.ino === rewritten.ino) throw new Error('reopened snapshot was not replaced');
     await new Promise((resolve) => setTimeout(resolve, SETTLE_MS));
-    const steadyStateBytes = await fileBytes(persistPath);
     await reopened.close();
-    await assertSettledDirectory(workDir, persistPath);
+    const steadyStateBytes = await assertSettledDirectory(workDir, persistPath);
+    const recovered = new OxigraphStore(persistPath);
+    const recoveredTripleCount = await recovered.countQuads();
+    await recovered.close();
+    if (recoveredTripleCount !== logicalTriples) throw new Error('rewritten snapshot triple count drifted');
+    peakDirectoryBytes = Math.max(peakDirectoryBytes, previousDirectoryBytes + steadyStateBytes);
 
     return {
       size,
@@ -159,6 +138,8 @@ async function runScenario(size, cardinality) {
       peakDirectoryBytes,
       compactionRecovery: {
         verified: true,
+        snapshotReplaced: original.ino !== rewritten.ino,
+        recoveredTripleCount,
         mode: 'close-reopen-canonical-snapshot',
         steadyStateBytes,
         reopenedTripleCount,

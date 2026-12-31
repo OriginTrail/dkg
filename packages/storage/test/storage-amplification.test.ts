@@ -17,6 +17,8 @@ it('sizes the complete retained workload after reopening the built adapter', () 
     const terminal = result.measurements.at(-1);
     expect(terminal.stage).toBe('lifecycle');
     expect(result.compactionRecovery.reopenedTripleCount).toBe(25 * 9);
+    expect(result.compactionRecovery.snapshotReplaced).toBe(true);
+    expect(result.compactionRecovery.recoveredTripleCount).toBe(25 * 9);
     expect(result.compactionRecovery.steadyStateBytes).toBeGreaterThan(0);
     expect(result.peakDirectoryBytes).toBeGreaterThan(terminal.physicalBytes);
     sizes.push(Number((terminal.physicalBytes / 25).toFixed(2)));
@@ -25,3 +27,16 @@ it('sizes the complete retained workload after reopening the built adapter', () 
     minimumObserved: Math.min(...sizes), maximumObserved: Math.max(...sizes), scenarios: 2,
   });
 });
+
+it('accounts for the maximum VM stage without a variadic call', () => {
+  const totals = new URL('../../../bench/storage-amplification-totals.mjs', import.meta.url);
+  const output = execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import { LogicalTotals } from ${JSON.stringify(totals.href)};
+    const totals = new LogicalTotals();
+    const row = { subject: 'urn:s', predicate: 'urn:p', object: '"value"', graph: 'urn:g' };
+    totals.add([row]);
+    totals.add(Array(300_000).fill(row));
+    console.log(JSON.stringify([totals.logicalTriples, totals.terms.size, totals.logicalBytes]));
+  `], { encoding: 'utf8' });
+  expect(JSON.parse(output)).toEqual([300_001, 4, 300_001 * Buffer.byteLength('<urn:s> <urn:p> "value" <urn:g> .\n')]);
+}, 30_000);

@@ -32,8 +32,12 @@ reconciliation workers, or a network peer. It asserts that the only file left
 after each flush is the persisted `store.nq`, so reconciliation cannot
 contaminate the measurements. The scenario-level `steadyStateBytes` is the
 post-close, reopen, flush, and settle snapshot after every lifecycle stage.
-This close/reopen flush is the adapter's canonical
-snapshot rewrite; the embedded adapter has no separate storage-engine compactor.
+A clean flush skips writing. After reopening, the benchmark inserts and
+removes a temporary marker, flushes, checks that the snapshot file identity
+changed and reopens the replacement to verify its triple count. The embedded
+adapter has no separate storage-engine compactor. Stage write totals exclude
+this additional recovery check. The workload uses only short untyped strings.
+Use representative samples to size storage for long or typed values.
 `transientPeakBytes` accounts for the old and new snapshots coexisting during
 the adapter's atomic replacement; directory metadata is not included.
 
