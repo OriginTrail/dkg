@@ -18,6 +18,7 @@ function gate() {
 }
 const stores: OxigraphStore[] = [];
 afterEach(async () => { vi.restoreAllMocks(); for (const store of stores.splice(0)) await store.close(); });
+const ADMISSION_MS = 250;
 function fixture(intercept: (method: string, args: unknown[], run: () => Promise<unknown>) => Promise<unknown>,
   overrides: Partial<AsyncPromoteQueueConfig> = {}) {
   const inner = new OxigraphStore(); stores.push(inner);
@@ -26,14 +27,14 @@ function fixture(intercept: (method: string, args: unknown[], run: () => Promise
     return typeof value === 'function'
       ? (...args: unknown[]) => intercept(String(prop), args, () => value.apply(target, args)) : value;
   } }) as TripleStore;
-  const config = { graphUri: `urn:test:admission:${crypto.randomUUID()}`, admissionTimeoutMs: 25, ...overrides } as AsyncPromoteQueueConfig;
+  const config = { graphUri: `urn:test:admission:${crypto.randomUUID()}`, admissionTimeoutMs: ADMISSION_MS, ...overrides } as AsyncPromoteQueueConfig;
   const queue = new TripleStoreAsyncPromoteQueue(store, config);
   return { inner, store, config, queue };
 }
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 const bounded = <T>(promise: Promise<T>) => Promise.race([
   promise.then(value => ({ value }), error => ({ error })),
-  new Promise<{ stalled: true }>(resolve => setTimeout(() => resolve({ stalled: true }), 100)),
+  new Promise<{ stalled: true }>(resolve => setTimeout(() => resolve({ stalled: true }), 2_000)),
 ]);
 
 describe('async promote admission under store pressure (#3331)', () => {
@@ -292,7 +293,7 @@ it('checks the monotonic deadline before writing even if the event loop delayed 
   let now = performance.now(); vi.spyOn(performance, 'now').mockImplementation(() => now);
   const { queue } = fixture(async (method, args, run) => {
     const result = await run();
-    if (method === 'query' && (args[1] as { source?: string })?.source === 'publisher.asyncPromote.findActiveConflict') now += 26;
+    if (method === 'query' && (args[1] as { source?: string })?.source === 'publisher.asyncPromote.findActiveConflict') now += ADMISSION_MS + 1;
     return result;
   });
   await expect(queue.enqueue(request)).rejects.toMatchObject({ admissionOutcome: 'not_admitted', phase: 'conflict' });

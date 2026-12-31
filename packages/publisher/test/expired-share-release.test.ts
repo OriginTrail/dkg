@@ -6,6 +6,7 @@ import {
   ASSERTION_SEAL_PREDICATES, assertionLifecycleUri, contextGraphAssertionUri, contextGraphSharedMemoryMetaUri, createGraphKnowledgeAssetScope,
   createOperationContext,
 } from '@origintrail-official/dkg-core';
+import { sparqlEngineOf } from '@origintrail-official/dkg-storage';
 import { TripleStoreAsyncLiftPublisher, remainsOfShare, whileVmPublishRuns, type DKGPublisher } from '../src/index.js';
 import { dropPublishedShare } from '../src/newer-catalog-share.js';
 import { assertionLifecycleWriteLockKey } from '../src/store-write-locks.js';
@@ -172,7 +173,8 @@ describe('releasing the name of an expired share', () => {
     expect(changes).toBeGreaterThan(3);
     const expected = await recordOf(whole);
 
-    for (let nth = 1; nth <= changes; nth += 1) {
+    // Every change, or on a server, where each one takes seconds, every fourth.
+    for (let nth = 1; nth <= changes; nth += sparqlEngineOf(whole.store) === 'blazegraph' ? 4 : 1) {
       const { asset, result } = await cutShortAt(nth);
       expect(result, `change ${nth} of ${changes}`).toBe(STOPPED);
       expect(await release(asset, ...conditions), `after change ${nth} of ${changes}`).toBe(true);

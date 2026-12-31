@@ -879,9 +879,10 @@ export async function drivePublicationsV1(input: {
   })();
   try {
     while (!(await finalized())) {
-      // Nothing moves any more: a pass is stuck behind a placement, or passes settle nothing.
+      // Nothing moves any more: a pass is stuck behind a placement, or passes settle nothing. A pass over
+      // several jobs takes a second or two when the store is a server.
       await untilV1(
-        () => idlePasses >= 3 || (passStartedAt !== undefined && performance.now() - passStartedAt > 250),
+        () => idlePasses >= 3 || (passStartedAt !== undefined && performance.now() - passStartedAt > 5_000),
         'the reconciliation loop stalls or idles',
       );
       if (await finalized()) break;

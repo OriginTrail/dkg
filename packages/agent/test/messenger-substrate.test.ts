@@ -250,8 +250,9 @@ describe('Messenger.sendRequestOwned', () => {
     });
     controller.abort(new Error('caller ended'));
     await expect(sent).rejects.toThrow('caller ended');
-    expect(router.send.calls[0][3].signal).toBe(controller.signal);
-    expect(router.send.calls[0][3]).toMatchObject({ timeoutMs: 500, maxReadBytes: 1024 });
+    const options = router.send.calls[0][3] as { signal?: AbortSignal };
+    expect(options.signal).toBe(controller.signal);
+    expect(options).toMatchObject({ timeoutMs: 500, maxReadBytes: 1024 });
     expect(outboxStore.size()).toBe(0);
   });
 

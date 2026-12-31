@@ -302,12 +302,14 @@ describe('a confirmed publication and its catalog placement', () => {
     const parked = fixture.holdPlacements();
     const jobIds: string[] = [];
     try {
+      // All six are prepared first: each of them waits until no placement runs.
+      const assets = [];
+      for (let index = 0; index < 6; index += 1) assets.push(await seedPlacementAssetV1(agent, `burst-${index}`, BigInt(100 + index)));
+      const seeded = fixture.counts();
       for (let index = 0; index < 6; index += 1) {
-        const asset = await seedPlacementAssetV1(agent, `burst-${index}`, BigInt(100 + index));
-        jobIds.push(await path.enqueue(asset));
+        jobIds.push(await path.enqueue(assets[index]!));
         await path.broadcast(`wallet-${index}`);
       }
-      const seeded = fixture.counts();
       // The supervisor runs one placement at a time: the first is parked, five are queued behind it.
       await parked.entered();
       clock.now = 1_000;
@@ -724,9 +726,10 @@ describe('the wait after finality, as the fixture measures it', () => {
     const parked = fixture.holdPlacements();
     const jobIds: string[] = [];
     try {
+      const assets = [];
+      for (let index = 0; index < 6; index += 1) assets.push(await seedPlacementAssetV1(agent, `measured-${index}`, BigInt(110 + index)));
       for (let index = 0; index < 6; index += 1) {
-        const asset = await seedPlacementAssetV1(agent, `measured-${index}`, BigInt(110 + index));
-        jobIds.push(await path.enqueue(asset));
+        jobIds.push(await path.enqueue(assets[index]!));
         await path.broadcast(`wallet-${index}`);
       }
       await parked.entered();

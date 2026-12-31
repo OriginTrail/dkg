@@ -88,7 +88,7 @@ const ROW_B = Object.freeze({
 
 function signedHead(
   rows: readonly SwmAuthorInventoryRowV1[],
-  overrides: Partial<SwmAuthorInventoryHeadV1> = {},
+  overrides: { readonly [Field in keyof SwmAuthorInventoryHeadV1]?: unknown } = {},
   issuer = AUTHOR,
 ): SignedSwmAuthorInventoryHeadEnvelopeV1 {
   const payload = Object.freeze({
@@ -183,7 +183,7 @@ describe('SWM author inventory v1', () => {
     const unsigned = {
       issuer: AUTHOR, objectType: commitment.objectType,
       signatureSuite: predecessor.signatureSuite, signatureEvidence: predecessor.signatureEvidence,
-      payload: { ...predecessor.payload, version: '1', previousHeadDigest: predecessor.objectDigest,
+      payload: { ...(predecessor.payload as SwmAuthorInventoryHeadV1), version: '1', previousHeadDigest: predecessor.objectDigest,
         totalRows: String(rows.length), rowsDigest: commitment.digest },
     } as Parameters<typeof computeLocalSwmInventoryHeadDigest>[0];
     const head = { ...unsigned, objectDigest: computeLocalSwmInventoryHeadDigest(unsigned), signature: SIGNATURE };
@@ -289,7 +289,7 @@ describe('SWM author inventory v1', () => {
       payload: head.payload,
       signatureEvidence: head.signatureEvidence,
       signatureSuite: head.signatureSuite,
-    })).toBeInstanceOf(Uint8Array);
+    } as UnsignedSwmAuthorInventoryHeadEnvelopeV1)).toBeInstanceOf(Uint8Array);
   });
 
   it('keeps immutable row-set bytes and digests independent of returned buffers', () => {

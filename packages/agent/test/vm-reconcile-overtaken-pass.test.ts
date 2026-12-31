@@ -120,9 +120,9 @@ async function subscribedHost() {
       held = undefined;
       waiting?.answer();
     },
-    /** Wait, in real event-loop turns, until a pass has issued its `reads`-th count read. */
+    /** Wait, in real time, until a pass has issued its `reads`-th count read. */
     async passIsRunning(reads: number): Promise<void> {
-      for (let turn = 0; turn < 500 && count.mock.calls.length < reads; turn++) {
+      for (const end = performance.now() + 5_000; performance.now() < end && count.mock.calls.length < reads;) {
         await new Promise<void>((resolve) => { setImmediate(resolve); });
       }
       expect(count).toHaveBeenCalledTimes(reads);

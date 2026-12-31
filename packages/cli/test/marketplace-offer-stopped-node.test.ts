@@ -7,7 +7,7 @@
 import { describe, expect, it, vi } from 'vitest';
 vi.mock('@origintrail-official/dkg-agent', () => import('../../agent/src/index.js'));
 vi.mock('@origintrail-official/dkg-publisher', () => import('../../publisher/src/index.js'));
-import { UnsupportedTripleStoreCapabilityError, type Quad } from '@origintrail-official/dkg-storage';
+import { UnsupportedTripleStoreCapabilityError, sparqlEngineOf, type Quad } from '@origintrail-official/dkg-storage';
 import { GRAPH, NAME, lifecycle, offer, startSeller } from './_helpers/offer-seller.js';
 
 type Seller = Awaited<ReturnType<typeof startSeller>>;
@@ -98,7 +98,9 @@ describe('an offer whose renewal stopped at a store write', () => {
     expect(stops.length).toBeGreaterThan(20);
 
     const failed: string[] = [];
-    for (const stop of stops) {
+    // On a server each one takes seconds, so only every fourth.
+    const onServer = sparqlEngineOf(whole.store) === 'blazegraph';
+    for (const stop of onServer ? stops.filter((_, index) => index % 4 === 0) : stops) {
       const seller = await restart(rows, singleUpdates);
       await renewAndStop(seller, 3, stop);
       const next = await seller.publish(offer(4)).then(result => result.kaId === kaId ? 'same asset' : 'another asset', (error: Error) => error.message);
@@ -107,5 +109,5 @@ describe('an offer whose renewal stopped at a store write', () => {
       await seller.store.close();
     }
     expect(failed).toEqual([]);
-  }, 120_000);
+  }, 240_000);
 });

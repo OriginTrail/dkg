@@ -232,7 +232,7 @@ describe('async-lift wallet release channel', () => {
       knowledgeAssetVmPublishHandler: {
         execute: async (input) => {
           await input.publishOptions.onBeforeBroadcast?.({ txHash: KA_VM_EXECUTOR_TX_HASH });
-          input.publishOptions.onBroadcastAccepted?.({ txHash: KA_VM_EXECUTOR_TX_HASH });
+          await input.publishOptions.onBroadcastAccepted?.({ txHash: KA_VM_EXECUTOR_TX_HASH });
           await new Promise((resolve) => setTimeout(resolve, 20));
           throw new Error('detached executor result must not be needed for finalization');
         },
@@ -301,7 +301,7 @@ describe('async-lift wallet release channel', () => {
               txHash: KA_VM_EXECUTOR_TX_HASH,
               operationKind: 'create',
             });
-            input.publishOptions.onBroadcastAccepted?.({ txHash: KA_VM_EXECUTOR_TX_HASH });
+            await input.publishOptions.onBroadcastAccepted?.({ txHash: KA_VM_EXECUTOR_TX_HASH });
             await new Promise((resolve) => setTimeout(resolve, 20));
             throw new Error('detached send fails after broadcast: proof must decide');
           }

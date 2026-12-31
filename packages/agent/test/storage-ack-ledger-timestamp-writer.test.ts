@@ -28,8 +28,11 @@ async function stack() {
     writer: createStorageAckLedgerTimestampWriter(raw, execute) };
 }
 
+/** What the ledger holds. A store may write a time with its milliseconds or without them. */
 async function rows(store: TripleStore) {
-  return store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${GRAPH}> { ?s ?p ?o } } ORDER BY ?s ?p ?o`);
+  const result = await store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${GRAPH}> { ?s ?p ?o } } ORDER BY ?s ?p ?o`);
+  if (result.type !== 'bindings') throw new Error('expected rows');
+  return result.bindings.map(row => ({ ...row, o: row.o!.replace(':00.000Z"', ':00Z"') }));
 }
 
 describe('closed StorageACK ledger timestamp writer', () => {
@@ -49,10 +52,10 @@ describe('closed StorageACK ledger timestamp writer', () => {
     });
     expect(await writer(SUBJECT, predicate, WHEN, options)).toBe(true);
     expect(update).toHaveBeenCalledOnce(); expect(update.mock.calls[0]![1]).toEqual({ ...options, writtenGraphs: [GRAPH] });
-    expect(await rows(raw)).toEqual({ type: 'bindings', bindings: [
+    expect(await rows(raw)).toEqual([
       { s: SUBJECT, p: predicate, o: '"2026-01-01T00:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime>' },
       { s: SUBJECT, p: 'urn:test:keep', o: '"keep"' },
-    ] });
+    ]);
     expect(projection.recipientKeyRouteFence.revision).toBe(revision);
     expect(projection.peerGateRevision.read('urn:test:cg')).toBe(peer);
     expect(invalidate).toHaveBeenCalledOnce();
@@ -80,8 +83,7 @@ describe('closed StorageACK ledger timestamp writer', () => {
     } finally { release(); }
     expect(await operation).toBe(failure); expect(insert).not.toHaveBeenCalled();
     expect(projection.recipientKeyRouteFence.revision).toBe(revision);
-    const result = await rows(raw);
-    expect(result.type === 'bindings' && result.bindings.length).toBe(mode === 'postcommit' ? 1 : 0);
+    expect(await rows(raw)).toHaveLength(mode === 'postcommit' ? 1 : 0);
   });
 
   it('retains insert-only mark fallback with no update capability', async () => {
@@ -149,8 +151,7 @@ describe('closed StorageACK ledger timestamp writer', () => {
       await agent.markStorageAckLedger(SUBJECT, LEDGER.registeredAt, WHEN.getTime());
       expect(update).toHaveBeenCalledOnce(); expect(update.mock.calls[0]![1]).toEqual({ ...options, writtenGraphs: [GRAPH] });
       expect(projection.recipientKeyRouteFence.revision).toBe(revision);
-      const result = await rows(raw);
-      expect(result.type === 'bindings' && result.bindings.length).toBe(1);
+      expect(await rows(raw)).toHaveLength(1);
     } finally { await agent.stop(); }
   });
 });

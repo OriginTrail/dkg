@@ -6,7 +6,8 @@ import { DKGAgent } from '../src/dkg-agent.js';
 import { ConfirmedCatalogObligationErrorV1 } from '../src/confirmed-catalog-obligation-error.js';
 import { openPublishWait } from '../src/internal/open-publish-wait.js';
 import { keepTransaction, readRecords } from '../src/late-publish-store.js';
-import { MINUTE, RECORDS, contextGraphId, kav10Address, latePublishFixture, name, replacedBy, txHash, wallet } from './_helpers/late-publish.js';
+import { MINUTE, RECORDS, WAIT_MS, contextGraphId, kav10Address, latePublishFixture, name, replacedBy, txHash, wallet } from './_helpers/late-publish.js';
+import { openStoreCalls, storeIsQuiet } from './_helpers/open-store-calls.js';
 import { timerTurn } from './_helpers/timer-turn.js';
 
 describe('a first publish whose transaction is mined after the wait for it ended', () => {
@@ -346,7 +347,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
     expect(performance.now() - started).toBeGreaterThan(4_900);
     expect(recordsAtSend).toEqual([0]);
     release();
-    await vi.waitFor(async () => expect(await records()).toHaveLength(1));
+    await vi.waitFor(async () => expect(await records()).toHaveLength(1), { timeout: WAIT_MS });
   }, 15_000);
 
   it('leaves no record of the transactions it replaced', async () => {
@@ -383,7 +384,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
     const open = new Promise<void>(resolve => { end = resolve; });
     node.send.mockImplementationOnce(async () => { await open; throw new Error('ended'); });
     const publish = node.publish().catch((error: Error) => error.message);
-    await vi.waitFor(() => expect(node.send).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(node.send).toHaveBeenCalledTimes(2), { timeout: WAIT_MS });
     const ask = vi.spyOn(chain, 'resolvePublishTransaction');
     await timerTurn(node.agent);
     expect(ask).not.toHaveBeenCalled();
@@ -394,8 +395,9 @@ describe('a first publish whose transaction is mined after the wait for it ended
   });
 
   describe('when a second request for the asset arrives while the first one still publishes', () => {
-    /** The first request has begun to send; `end` lets it go on with `outcome`. */
+    /** The first request has begun to send. `end` lets it go on with `outcome`, once the second one has come to it. */
     async function publishing(outcome: () => Promise<never>) {
+      const unanswered = openStoreCalls(store);
       const node = await startNode();
       await node.agent.assertion.create(contextGraphId, name);
       await writeFirst(node, false);
@@ -404,8 +406,8 @@ describe('a first publish whose transaction is mined after the wait for it ended
       const open = new Promise<void>(resolve => { end = resolve; });
       node.send.mockImplementation(async () => { await open; return outcome(); });
       const first = node.publish();
-      await vi.waitFor(() => expect(node.send).toHaveBeenCalledOnce());
-      return { ...node, sealed, first, end };
+      await vi.waitFor(() => expect(node.send).toHaveBeenCalledOnce(), { timeout: WAIT_MS });
+      return { ...node, sealed, first, end: async () => { await storeIsQuiet(unanswered); end(); } };
     }
 
     it('gives the second one the result of the first, and sends one transaction', async () => {
@@ -413,7 +415,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
       const node = await publishing(async () => ({ status: 'confirmed', kaId: 1n, ual: 'did:dkg:x', kaManifest: [], onChainResult }) as never);
       const clear = vi.spyOn(node.publisher, 'clearRemainingSharedMemory').mockResolvedValue(undefined as never);
       const second = node.agent.publishFromFinalizedAssertion(contextGraphId, name, { clearSharedMemoryAfter: true });
-      node.end();
+      await node.end();
       const results = await Promise.all([node.first, second]);
       for (const result of results) expect(result).toMatchObject({ status: 'confirmed', onChainResult: { txHash } });
       expect(node.send).toHaveBeenCalledOnce();
@@ -424,7 +426,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
     it('gives the second one the error of the first, after which a new request sends again', async () => {
       const node = await publishing(async () => { throw new Error('refused'); });
       const second = node.publish();
-      node.end();
+      await node.end();
       await expect(node.first).rejects.toThrow('refused');
       await expect(second).rejects.toThrow('refused');
       expect(node.send).toHaveBeenCalledOnce();
@@ -442,7 +444,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
       await expect(node.agent.publishFromFinalizedAssertion(contextGraphId, name, options(node)))
         .rejects.toMatchObject({ code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS' });
       const same = node.agent.publishFromFinalizedAssertion(contextGraphId, name);
-      node.end();
+      await node.end();
       for (const request of [node.first, same]) await expect(request).rejects.toThrow('refused');
       expect(node.send).toHaveBeenCalledOnce();
     });
@@ -457,7 +459,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
         message: expect.stringContaining('Nothing was changed') });
       openPublishWait.timeoutMs = timeoutMs;
       expect(node.send).toHaveBeenCalledOnce();
-      node.end();
+      await node.end();
       await expect(node.first).rejects.toThrow('refused');
     });
   });
@@ -552,7 +554,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
       const open = new Promise<void>(resolve => { end = resolve; });
       node.send.mockImplementationOnce(async () => { await open; throw new Error('ended'); });
       const direct = node.publish().catch((error: Error) => error.message);
-      await vi.waitFor(() => expect(node.send).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect(node.send).toHaveBeenCalledTimes(2), { timeout: WAIT_MS });
       await expect(preflight(node, request)).rejects.toMatchObject(waits);
       await expect(node.agent.publishQueuedKnowledgeAssetVmPublish(request, {} as never)).rejects.toMatchObject(waits);
       end();

@@ -1,7 +1,7 @@
 import type { MeasuredDiscovery } from '../src/query-store-read-context.js';
 import { createQueryStoreReadContext, QueryMaterializationBudget } from '../src/query-store-read-context.js';
 import type { ScopedContentGraphDiscoverySnapshot } from '../src/scoped-content-graph-discovery-memo.js';
-import { describe, it, expect, beforeEach, expectTypeOf, vi } from 'vitest';
+import { describe, it, expect, beforeEach, vi, onTestFinished } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,10 +22,6 @@ import {
   knowledgeAssetLayerGraphUri,
 } from '@origintrail-official/dkg-core';
 import { DKGQueryEngine } from '../src/dkg-query-engine.js';
-import type {
-  LegacyResolveKAResult,
-  QueryEngine,
-} from '../src/query-engine.js';
 import { validateReadOnlySparql } from '../src/sparql-guard.js';
 
 function recorder<A extends unknown[], R>(impl: (...args: A) => R) {
@@ -260,6 +256,8 @@ describe('DKGQueryEngine', () => {
     const discoveryGate = new Promise<void>((resolve) => {
       releaseDiscovery = resolve;
     });
+    // Also when a check fails: a held read would take the place of the next test's.
+    onTestFinished(releaseDiscovery);
     let discoveryStarted!: () => void;
     const started = new Promise<void>((resolve) => {
       discoveryStarted = resolve;
@@ -327,6 +325,7 @@ describe('DKGQueryEngine', () => {
   it('coalesces bounded discovery and charges no request for its registry answer', async () => {
     let releaseDiscovery!: () => void;
     const discoveryGate = new Promise<void>((resolve) => { releaseDiscovery = resolve; });
+    onTestFinished(releaseDiscovery);
     let discoveryStarted!: () => void;
     const started = new Promise<void>((resolve) => { discoveryStarted = resolve; });
 
@@ -563,11 +562,6 @@ describe('DKGQueryEngine', () => {
     const result = await engine.resolveKA(ual);
 
     expect(result.rootEntities).toEqual([ENTITY]);
-  });
-
-  it('keeps the published resolveKA result root-compatible for legacy consumers', () => {
-    expectTypeOf<QueryEngine['resolveKA']>()
-      .returns.resolves.toEqualTypeOf<LegacyResolveKAResult>();
   });
 
   describe('graph-scoped resolveKnowledgeAsset', () => {

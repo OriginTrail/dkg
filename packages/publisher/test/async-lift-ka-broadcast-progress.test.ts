@@ -89,7 +89,7 @@ describe('KA async VM publish broadcast progress', () => {
       knowledgeAssetVmPublishHandler: {
         execute: async (input) => {
           await input.publishOptions.onBeforeBroadcast?.({ txHash, nonce: 17 });
-          input.publishOptions.onBroadcastAccepted?.({ txHash, nonce: 17 });
+          await input.publishOptions.onBroadcastAccepted?.({ txHash, nonce: 17 });
           await receiptWait;
           throw new Error('receipt polling timed out after accepted broadcast');
         },
