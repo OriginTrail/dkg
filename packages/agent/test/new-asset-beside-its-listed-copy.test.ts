@@ -124,7 +124,7 @@ describe('a newly published asset whose listed copy still lies in shared memory'
     });
   }
 
-  it('comes from a peer in the same pass when the chain gives no answer about the copy', async () => {
+  it.each([1, 2, 3, 4, 5, 6, 7, 8])('comes from a peer in the same pass when the chain gives no answer about the copy %i', async () => {
     const looks = chainGivesNoAnswerAboutTheCopy();
 
     const pass = await reader.agent.runVmReconcileForCg(graph);
@@ -135,9 +135,12 @@ describe('a newly published asset whose listed copy still lies in shared memory'
     });
   }, 60_000);
 
-  it('is stored from the copy, without a peer, when the chain confirms it', async () => {
+  it.each([1, 2, 3, 4, 5, 6, 7, 8])('is stored from the copy, without a peer, when the chain confirms it %i', async (round) => {
+    console.log(`TRACE round ${round} begins`);
     const pass = await reader.agent.runVmReconcileForCg(graph);
 
+    const lists = vi.mocked(Rfc64PublicCatalogNativeReceiverV1.prototype.synchronizeBoundedPublicRootCatalog).mock.calls.length;
+    console.log(`TRACE round ${round}: asked a peer ${fetched.length} times, further lists held back ${lists}`);
     expect({ fetched, open: pass.unresolvedOrdinals, layers: await layers() }).toEqual({ fetched: [], open: 0, layers: [MemoryLayer.VerifiableMemory] });
   }, 60_000);
 });
