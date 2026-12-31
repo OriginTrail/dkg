@@ -16,7 +16,7 @@
  * second names a transaction some EARLIER attempt sent, which is why a `reverted` verdict releases
  * them differently.
  */
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   AsyncKnowledgeAssetVmPublishRecoveryEvidence,
   AsyncLiftChainProofLookup,
@@ -1569,7 +1569,7 @@ describe('GH#2270 proof-first chain dispatcher', () => {
       // result of a mutation it allowed to finish.
       let entered = 0;
       const publisher = createPublisher({
-        chainProofDispatchTimeBudgetMs: 20,
+        chainProofDispatchTimeBudgetMs: 500,
         chainProofResolver: async () => ({ status: 'recovered', recovery: { txHash: TX_HASH } } as never),
         knowledgeAssetVmPublishRecoveryResolver: async () => ({
           inclusion: { blockNumber: 1, txHash: TX_HASH },
@@ -1579,9 +1579,9 @@ describe('GH#2270 proof-first chain dispatcher', () => {
           preflight: async () => ({ ok: true } as never),
           execute: async () => ({ } as never),
           // Starts inside the budget, finishes outside it — the case the bug discarded.
-          finalizeRecovered: async () => {
+          finalizeRecovered: async ({ signal }: { signal?: AbortSignal }) => {
             entered += 1;
-            await new Promise((resolve) => { setTimeout(resolve, 60); });
+            await vi.waitFor(() => expect(signal?.aborted).toBe(true), { timeout: 5_000 });
           },
         } as never,
       });
@@ -1643,9 +1643,10 @@ describe('GH#2270 proof-first chain dispatcher', () => {
       let recoverReturned = false;
       let entered = 0;
       let releaseHandler: (() => void) | undefined;
+      let deadline: AbortSignal | undefined;
 
       const publisher = createPublisher({
-        chainProofDispatchTimeBudgetMs: 20,
+        chainProofDispatchTimeBudgetMs: 500,
         chainProofResolver: async () => ({ status: 'recovered', recovery: { txHash: TX_HASH } } as never),
         knowledgeAssetVmPublishRecoveryResolver: async () => ({
           inclusion: { blockNumber: 1, txHash: TX_HASH },
@@ -1654,8 +1655,9 @@ describe('GH#2270 proof-first chain dispatcher', () => {
         knowledgeAssetVmPublishHandler: {
           preflight: async () => ({ ok: true } as never),
           execute: async () => ({ } as never),
-          finalizeRecovered: async () => {
+          finalizeRecovered: async ({ signal }: { signal?: AbortSignal }) => {
             entered += 1;
+            deadline = signal;
             await new Promise<void>((resolve) => { releaseHandler = resolve; });
             // The mutation the finalizer would perform, attempted AFTER the deadline passed.
             if (recoverReturned) mutationsAfterReturn.push('lifecycle-write');
@@ -1666,7 +1668,7 @@ describe('GH#2270 proof-first chain dispatcher', () => {
 
       const recovering = publisher.recover();
       // Let the pass reach the handler and the deadline elapse while it is inside.
-      await new Promise((resolve) => { setTimeout(resolve, 60); });
+      await vi.waitFor(() => expect(deadline?.aborted).toBe(true), { timeout: 5_000 });
       expect(entered).toBe(1);
 
       // The pass must NOT have returned while the mutator is still running.
@@ -1700,13 +1702,17 @@ describe('GH#2270 proof-first chain dispatcher', () => {
       // blocks on the lock and never reaches the guard at all. The live lane finalizes OUTSIDE
       // that lock, which is exactly where two concurrent `recover()` calls can collide.
       let entered = 0;
+      let proofs = 0;
       let releaseFirst: (() => void) | undefined;
       const publisher = createPublisher({
         chainProofResolver: async () => ({ status: 'recovered', recovery: { txHash: TX_HASH } } as never),
-        knowledgeAssetVmPublishRecoveryResolver: async () => ({
-          inclusion: { blockNumber: 1, txHash: TX_HASH },
-          finalization: { merkleRoot: `0x${'12'.repeat(32)}` },
-        } as never),
+        knowledgeAssetVmPublishRecoveryResolver: async () => {
+          proofs += 1;
+          return {
+            inclusion: { blockNumber: 1, txHash: TX_HASH },
+            finalization: { merkleRoot: `0x${'12'.repeat(32)}` },
+          } as never;
+        },
         knowledgeAssetVmPublishHandler: {
           preflight: async () => ({ ok: true } as never),
           execute: async () => ({ } as never),
@@ -1729,11 +1735,13 @@ describe('GH#2270 proof-first chain dispatcher', () => {
       await h.store.insert(serializeJob(live, DEFAULT_CONTROL_GRAPH_URI));
 
       const first = publisher.recover();
-      await new Promise((resolve) => { setTimeout(resolve, 40); });
-      expect(entered).toBe(1);
+      await vi.waitFor(() => expect(entered).toBe(1), { timeout: 5_000 });
+      const proofsOfFirst = proofs;
 
       // Concurrent second pass, while the first is still inside the repair.
       const second = publisher.recover();
+      // It has the proof, too, and is about to repair.
+      await vi.waitFor(() => expect(proofs).toBeGreaterThan(proofsOfFirst), { timeout: 5_000 });
       await new Promise((resolve) => { setTimeout(resolve, 40); });
       // The load-bearing assertion: the guard's TRUE branch kept it out.
       expect(entered).toBe(1);

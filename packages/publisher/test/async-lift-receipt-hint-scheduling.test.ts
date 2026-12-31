@@ -80,9 +80,9 @@ describe('receipt-hint lane: scheduling and fairness', () => {
     const { publisher, jobA, jobB, releaseTails } = await h.parkedTwoWalletScenario({
       config: { chainProofDispatchTimeBudgetMs: 150 },
     });
-    const originalDelete = h.store.deleteByPattern.bind(h.store);
+    const originalDelete = h.store.deleteByPatternWithoutCount.bind(h.store);
     let slowNextLockDelete = true;
-    (h.store as unknown as { deleteByPattern: typeof originalDelete }).deleteByPattern =
+    (h.store as unknown as { deleteByPatternWithoutCount: typeof originalDelete }).deleteByPatternWithoutCount =
       async (pattern: { subject?: string; graph?: string }) => {
         if (slowNextLockDelete && pattern?.subject === walletLockSubject('wallet-1')) {
           slowNextLockDelete = false;
@@ -159,9 +159,9 @@ describe('receipt-hint lane: scheduling and fairness', () => {
         },
       },
     });
-    const originalDelete = h.store.deleteByPattern.bind(h.store);
+    const originalDelete = h.store.deleteByPatternWithoutCount.bind(h.store);
     let slowNextLockDelete = true;
-    (h.store as unknown as { deleteByPattern: typeof originalDelete }).deleteByPattern =
+    (h.store as unknown as { deleteByPatternWithoutCount: typeof originalDelete }).deleteByPatternWithoutCount =
       async (pattern: { subject?: string; graph?: string }) => {
         if (slowNextLockDelete && pattern?.subject === walletLockSubject('wallet-1')) {
           slowNextLockDelete = false;
@@ -201,9 +201,9 @@ describe('receipt-hint lane: scheduling and fairness', () => {
     });
     (publisher as unknown as { hintLaneLeads: boolean }).hintLaneLeads = false;
     // Ordinary job B's release (wallet-2) overruns the whole pass budget.
-    const originalDelete = h.store.deleteByPattern.bind(h.store);
+    const originalDelete = h.store.deleteByPatternWithoutCount.bind(h.store);
     let slowNextLockDelete = true;
-    (h.store as unknown as { deleteByPattern: typeof originalDelete }).deleteByPattern =
+    (h.store as unknown as { deleteByPatternWithoutCount: typeof originalDelete }).deleteByPatternWithoutCount =
       async (pattern: { subject?: string; graph?: string }) => {
         if (slowNextLockDelete && pattern?.subject === walletLockSubject('wallet-2')) {
           slowNextLockDelete = false;

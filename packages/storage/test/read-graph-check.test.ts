@@ -69,6 +69,7 @@ function observeFullCheck(
   if (!key) throw new Error('Expected a read graph');
   const membership = readGraphMembership(key, fixture.registry, layer.runtime.workingMemoryIdentity);
   const target = { readGraph, membership };
+  const { engine } = readGraphCheckCounting(adapter, { counting: true })!;
   const events = new Map<string, CheckEvent>();
   events.set(readGraphSizeQuery(readGraph), { kind: 'size' });
   events.set(memberGraphListingQuery(adapter, fixture.root), { kind: 'listing' });
@@ -76,7 +77,7 @@ function observeFullCheck(
     events.set(readGraphMissingTripleAsk(readGraph, graph), { kind: 'probe', graph, counting: false });
     events.set(readGraphHeldTripleCount(readGraph, graph), { kind: 'probe', graph, counting: true });
     events.set(readGraphFirstHolderCountQuery(target, graph), { kind: 'count', graph, counting: false });
-    events.set(readGraphEarlierHeldCount(target, graph), { kind: 'count', graph, counting: true });
+    events.set(readGraphEarlierHeldCount(target, graph, engine), { kind: 'count', graph, counting: true });
   }
   return {
     before(handle: (event: CheckEvent) => Promise<void>) {

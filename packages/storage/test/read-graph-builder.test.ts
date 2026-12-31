@@ -427,9 +427,9 @@ describe('building a read graph', () => {
     adapter.onInsert = undefined;
     let finished = false;
     const job = buildReadGraph(context, vm).then((result) => { finished = true; return result; });
+    await vi.waitFor(() => expect(layer.runtime.mirror.get(fixture.readGraphs.wholeVm)?.state).toBe('building'), { timeout: 10_000 });
     for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve));
     expect(finished).toBe(false);
-    expect(layer.runtime.mirror.get(fixture.readGraphs.wholeVm)?.state).toBe('building');
     release();
     await write;
     expect(await job).toMatchObject({ outcome: 'done' });

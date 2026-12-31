@@ -6,7 +6,7 @@
  * writer getting in between a judgement and a delete (it cannot: it queues behind the transaction), and the sweep itself stopping half way (it can: every state it can
  * stop in keeps the key's newest record and its binding decision).
  */
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { TripleStoreAsyncLiftPublisher } from '../src/index.js';
 import { DEFAULT_CONTROL_GRAPH_URI, jobSubject } from '../src/async-lift-control-plane.js';
@@ -353,12 +353,12 @@ describe('batches never overlap', () => {
     const first = newRetention(t.publisher);
     const second = newRetention(t.publisher);
     const running = first.runBatch();
-    await tick(); await tick();
-    expect(reached).toBe(true);
-    const overlapped = await second.runBatch();
-    expect(overlapped).toMatchObject({ skipped: 'overlap', hasMore: true, scanned: 0 });
-    expect(second.counters().skipped.overlap).toBe(1);
-    release();
+    try {
+      await vi.waitFor(() => expect(reached).toBe(true), { timeout: 5_000 });
+      const overlapped = await second.runBatch();
+      expect(overlapped).toMatchObject({ skipped: 'overlap', hasMore: true, scanned: 0 });
+      expect(second.counters().skipped.overlap).toBe(1);
+    } finally { release(); }
     expect((await running).deleted).toBe(1);
     expect((await second.runBatch()).skipped).toBeUndefined();                        // the slot is free again
   });
