@@ -419,8 +419,8 @@ describe('the name of an expired share', () => {
       expect(released).toBe(true);
       expect(writes).toBeGreaterThan(3);
       for (let cut = 1; cut <= writes; cut++) {
-        // On a server each place takes seconds, so only every fourth and the first one with both states.
-        if (!onServer || cut % 4 === 1 || cut === between[0]) expect((await cutAt(cut)).released, `write ${cut}, one step: ${oneStep}`).toBe(false);
+        // On a server each place takes seconds, so only every fourth, the last one and the first one with both states.
+        if (!onServer || cut % 4 === 1 || cut === writes || cut === between[0]) expect((await cutAt(cut)).released, `write ${cut}, one step: ${oneStep}`).toBe(false);
       }
     }
     expect(twoStates).toBeGreaterThan(0);

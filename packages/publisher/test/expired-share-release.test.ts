@@ -173,8 +173,10 @@ describe('releasing the name of an expired share', () => {
     expect(changes).toBeGreaterThan(3);
     const expected = await recordOf(whole);
 
-    // Every change, or on a server, where each one takes seconds, every fourth.
-    for (let nth = 1; nth <= changes; nth += sparqlEngineOf(whole.store) === 'blazegraph' ? 4 : 1) {
+    const onServer = sparqlEngineOf(whole.store) === 'blazegraph';
+    for (let nth = 1; nth <= changes; nth += 1) {
+      // On a server each change takes seconds, so only every fourth and the last one.
+      if (onServer && nth % 4 !== 1 && nth !== changes) continue;
       const { asset, result } = await cutShortAt(nth);
       expect(result, `change ${nth} of ${changes}`).toBe(STOPPED);
       expect(await release(asset, ...conditions), `after change ${nth} of ${changes}`).toBe(true);
