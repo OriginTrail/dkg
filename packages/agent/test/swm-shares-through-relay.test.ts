@@ -626,6 +626,10 @@ describe('a share into a public graph that has followers', () => {
       graph?: string;
     } = {}) {
       const target = await agentWith({ subscribers: [PEER_A], followers: [], graph: options.graph });
+      // Wallet-prefixed graph IDs resolve locally before roster discovery.
+      if (options.own) Object.assign(target.host, {
+        localAgents: new Map([[OWNER_WALLET, { agentAddress: OWNER_WALLET }]]),
+      });
       const connected = options.connected ?? [];
       const connects: string[] = [];
       const owners = options.owners ?? [OWNER];

@@ -356,3 +356,13 @@ export function readNonNegativeIntegerEnv(name: string, fallback: number): numbe
   if (!Number.isFinite(n) || n < 0) return fallback;
   return n;
 }
+
+/** The key `localAgents` holds this wallet under, or undefined when it is not a local agent. */
+export function localAgentKeyOf(localAgents: ReadonlyMap<string, unknown>, wallet: string): string | undefined {
+  const wanted = wallet.toLowerCase();
+  if (localAgents.has(wanted)) return wanted;
+  for (const address of localAgents.keys()) {
+    if (address.toLowerCase() === wanted) return address;
+  }
+  return undefined;
+}
