@@ -485,11 +485,23 @@ function* sparqlJson(rows: number): Generator<string> {
   yield `${part} ]\n  }\n}\n`;
 }
 
+// The stand-in server and the client share an event loop. Count delivered
+// timer turns, not wall time when CI suspends both of them. No catch-up ticks.
+const STEP_MS = 50;
+function afterIntervals(steps: number, done: () => void) {
+  const timer = setInterval(() => {
+    if (--steps > 0) return;
+    clearInterval(timer);
+    done();
+  }, STEP_MS);
+  return () => clearInterval(timer);
+}
+
 /**
  * A store that answers a SELECT with `rows` rows, written only as fast as the connection takes them, and closes the
- * connection once a write has waited `idleMs`, as Jetty's idle timeout does in a stock Blazegraph.
+ * connection once a write has waited `idleSteps` turns, as Jetty's idle timeout does in a stock Blazegraph.
  */
-async function idleClosingStore(rows: number, idleMs: number) {
+async function idleClosingStore(rows: number, idleSteps: number) {
   const answer = { completed: false, closedIdle: false };
   const server: Server = createServer((request, response) => {
     request.resume();
@@ -502,12 +514,12 @@ async function idleClosingStore(rows: number, idleMs: number) {
     void (async () => {
       for (const part of sparqlJson(rows)) {
         const written = new Promise<void>((resolve) => response.write(part, () => resolve()));
-        const idle = setTimeout(() => {
+        const cancelIdle = afterIntervals(idleSteps, () => {
           answer.closedIdle = true;
           response.socket?.destroy();
-        }, idleMs);
+        });
         await Promise.race([written, closed]);
-        clearTimeout(idle);
+        cancelIdle();
         if (response.destroyed) return;
       }
       response.end(() => { answer.completed = true; });
@@ -527,18 +539,18 @@ async function idleClosingStore(rows: number, idleMs: number) {
 
 describe('read-graph member stream keep-alive over HTTP', () => {
   const ROWS = 60_000;
-  const IDLE_MS = 2_000; // on a busy machine the copy can stand still for a second
-  /** The copy waits this long after its first window, as for a slow store and the lock: over twice the idle limit. */
-  const WAIT_MS = 5_000;
+  const IDLE_STEPS = 40;
+  // Over twice as many opportunities for a keep-alive as an idle write gets.
+  const WAIT_STEPS = 100;
   const admit = <T>(send: (admitted: AbortSignal) => Promise<T>) => send(new AbortController().signal);
 
   /** Take the first window, wait, then take the rest: the windows taken, and the failure that ended them, if one did. */
   async function copyWith(keepAlive: StreamKeepAlive) {
-    const store = await idleClosingStore(ROWS, IDLE_MS);
+    const store = await idleClosingStore(ROWS, IDLE_STEPS);
     try {
       const windows = new StreamWindows(await openBlazegraphSelectStream({ url: store.url, sparql: 'SELECT ?s ?p ?o WHERE { ?s ?p ?o }', admit }), 2_000, keepAlive);
       const taken = [await windows.take()];
-      await new Promise((resolve) => setTimeout(resolve, WAIT_MS));
+      await new Promise<void>(resolve => afterIntervals(WAIT_STEPS, resolve));
       let failure: unknown;
       try {
         while (taken.at(-1)!.next !== undefined) taken.push(await windows.take());
@@ -554,7 +566,7 @@ describe('read-graph member stream keep-alive over HTTP', () => {
 
   it('keeps a read through a wait longer than the store lets a connection idle, which loses it without the keep-alive', async (ctx) => {
     // Without the keep-alive first: the store must close the read on this host, or the run with it would prove nothing.
-    const without = await copyWith({ intervalMs: 50, rows: 0 });
+    const without = await copyWith({ intervalMs: STEP_MS, rows: 0 });
     if (without.answer.completed && !without.answer.closedIdle && without.failure === undefined) {
       ctx.skip('the socket buffers on this host held the whole answer, so the store never waited and the idle close cannot be shown here');
     }
@@ -563,7 +575,7 @@ describe('read-graph member stream keep-alive over HTTP', () => {
     expect(without.taken.reduce((rows, window) => rows + window.triples.length, 0)).toBeLessThan(ROWS);
 
     // The same answer and the same wait with the keep-alive: the read reaches the answer's end.
-    const { taken, failure, answer } = await copyWith({ intervalMs: 50, rows: 100_000 });
+    const { taken, failure, answer } = await copyWith({ intervalMs: STEP_MS, rows: 100_000 });
     expect(failure).toBeUndefined();
     expect(answer).toEqual({ completed: true, closedIdle: false });
     expect(taken.map(({ from }) => from)).toEqual(Array.from({ length: ROWS / 2_000 }, (_, i) => i * 2_000));
