@@ -183,22 +183,16 @@ RUN_GRAPHS=""    # "<author>|<context graph id>" per line, for the log checks
 # "<node> <key>" per line: the first asset of the current battery a node missed.
 MISSED_FIRST=""
 
-# share_and_expect <label> <author> <context graph> <sub-graph or ""> <key> <receivers...>
-share_and_expect() {
-  local label="$1" author="$2" cg="$3" sub="$4" key="$5"; shift 5
-  local receivers="$*" where="root" name subject body answer code job state job_view started shared_at
-  [ -z "$sub" ] || where="sub-graph"
-  name="i3198-${STAMP}-${label}-${where}-${key}"
-  name="$(printf '%s' "$name" | tr 'A-Z' 'a-z')"
-  subject="urn:issue3198:${STAMP}:${label}:${where}:${key}"
-  local what="$label author $(store_label "$author"), $where, $key ($(shapes describe "$key"))"
-
-  body="$(shapes body "$key" "$cg" "$name" "$subject" "$sub")"
+# Print the acceptance time after a successful share, or a failure description.
+share_shape() {
+  local author="$1" cg="$2" sub="$3" key="$4" name="$5" subject="$6"
+  local body answer code job state job_view started shared_at
+  body="$(shapes body "$key" "$cg" "$name" "$subject" "$sub")" || { printf '%s' 'could not build the request'; return 1; }
   answer="$(api "$author" POST /api/knowledge-assets "$body")"; code="$(code_of "$answer")"
   if [ "$code" != "200" ] && [ "$code" != "201" ]; then
-    bad "$what: the author refused the asset: HTTP $code $(body_of "$answer" | head -c 300)"; return 0
+    printf '%s' "the author refused the asset: HTTP $code $(body_of "$answer" | head -c 300)"; return 1
   fi
-  body="$(json '{ contextGraphId: a[0], entities: "all", ...(a[1] ? { subGraphName: a[1] } : {}) }' "$cg" "$sub")"
+  body="$(json '{ contextGraphId: a[0], entities: "all", ...(a[1] ? { subGraphName: a[1] } : {}) }' "$cg" "$sub")" || { printf '%s' 'could not build the request'; return 1; }
   # A node whose store is busy answers 503 before it knows (docs/build/async-jobs.md):
   # with a job id the job may run, so it is followed and the share is not sent
   # again; "not_admitted" says that there is no job, so the share is sent again.
@@ -213,7 +207,7 @@ share_and_expect() {
     esac
   done
   if [ -z "$job" ]; then
-    bad "$what: the share was not accepted: HTTP $code $(body_of "$answer" | head -c 300)"; return 0
+    printf '%s' "the share was not accepted: HTTP $code $(body_of "$answer" | head -c 300)"; return 1
   fi
   shared_at="$(date +%s)"; state="queued"; job_view=""
   while [ $(( $(date +%s) - shared_at )) -lt "$JOB_SECS" ]; do
@@ -223,12 +217,37 @@ share_and_expect() {
     sleep 1
   done
   if [ "$state" != "succeeded" ]; then
-    bad "$what: the share job ended '$state' after $(( $(date +%s) - shared_at ))s: $(field "$job_view" lastError | head -c 300)"
+    printf '%s' "the share job ended '$state' after $(( $(date +%s) - shared_at ))s: $(field "$job_view" lastError | head -c 300)"
+    return 1
+  fi
+
+  printf '%s' "$shared_at"
+}
+
+# One read. Preserve the checker's distinct "different value" exit status.
+observe_shape() {
+  local n="$1" sparql="$2" scope="$3" key="$4" prefix="$5" rows
+  rows="$(devnet_query_api_settling "http://127.0.0.1:$(node_port "$n")" "$AUTH" "$sparql" o bindings "$scope" 2>/dev/null)" || return 1
+  printf '%s' "$rows" | shapes check "$key" "$prefix"
+}
+
+# share_and_expect <label> <author> <context graph> <sub-graph or ""> <key> <receivers...>
+share_and_expect() {
+  local label="$1" author="$2" cg="$3" sub="$4" key="$5"; shift 5
+  local receivers="$*" where="root" name subject started shared_at
+  [ -z "$sub" ] || where="sub-graph"
+  name="i3198-${STAMP}-${label}-${where}-${key}"
+  name="$(printf '%s' "$name" | tr 'A-Z' 'a-z')"
+  subject="urn:issue3198:${STAMP}:${label}:${where}:${key}"
+  local what="$label author $(store_label "$author"), $where, $key ($(shapes describe "$key"))"
+
+  if ! shared_at="$(share_shape "$author" "$cg" "$sub" "$key" "$name" "$subject")"; then
+    bad "$what: $shared_at"
     return 0
   fi
 
   # The author itself, then every receiver, until all hold it or the time is up.
-  local sparql scope prefix pending still n rows status verdict arrived="" missing="" different=""
+  local sparql scope prefix pending still n status verdict arrived="" missing="" different=""
   sparql="SELECT ?g ?p ?o WHERE { GRAPH ?g { <$subject> ?p ?o } }"
   scope="$(json '{ contextGraphId: a[0], includeContextGraphPartitions: true }' "$cg")"
   prefix="did:dkg:context-graph:$cg/${sub:+$sub/}_shared_memory"
@@ -237,12 +256,7 @@ share_and_expect() {
     still=""
     for n in $pending; do
       status=0
-      rows="$(devnet_query_api_settling "http://127.0.0.1:$(node_port "$n")" "$AUTH" "$sparql" o bindings "$scope" 2>/dev/null)" || status=$?
-      if [ "$status" -eq 0 ]; then
-        status=0; verdict="$(printf '%s' "$rows" | shapes check "$key" "$prefix")" || status=$?
-      else
-        verdict="no valid read"; status=1
-      fi
+      verdict="$(observe_shape "$n" "$sparql" "$scope" "$key" "$prefix")" || status=$?
       case "$status" in
         0) arrived="$arrived node$n:$(( $(date +%s) - shared_at ))s" ;;
         4) different="$different $(store_label "$n"): ${verdict#different }." ;;

@@ -165,3 +165,14 @@ test('the command line answers with the exit codes the shell script reads', () =
   assert.equal(run(['check', 'no-such-shape', ROOT], '[]').status, 2);
   assert.equal(run(['body', 'plain']).status, 2);
 });
+
+test('store cells keep raw controls, surrogate pairs, and text datatype semantics', () => {
+  for (const value of [SOH, TAB, TAB + SOH, 'Ž']) {
+    assert.deepEqual(literalOf(`"${value}"`), { value, datatype: null });
+  }
+  assert.deepEqual(literalOf(`"${BS}uD83D${BS}uDE00"`), { value: String.fromCodePoint(0x1f600), datatype: null });
+  assert.equal(literalOf(`"${BS}U00110000"`), null);
+  for (const cell of [{ datatype: XSD + 'string' }, { 'xml:lang': 'en' }]) {
+    assert.deepEqual(literalOf({ type: 'literal', value: 'x', ...cell }), { value: 'x', datatype: null });
+  }
+});
