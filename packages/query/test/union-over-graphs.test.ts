@@ -386,6 +386,9 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
       expect(await asked('BIND(?g AS ?more)')).toEqual(rows(graphs[0]!, graphs[1]!));
       expect(await asked(`OPTIONAL { VALUES (?g ?more) { (${two} <urn:more>) } }`)).toEqual(rows('-', 'urn:more'));
       expect(await asked(`MINUS { VALUES ?g { ${one} } }`)).toEqual([`${graphs[1]} -`]);
+      // A list in the SELECT line is another one.
+      const listed = await select(`SELECT ?g (EXISTS { VALUES ?g { ${one} } } AS ?listed) WHERE { GRAPH ?g {} MINUS { VALUES ?g { ${one} } } VALUES ?g { ${one} ${two} } }`, options);
+      expect(listed.map(row => row.g)).toEqual([graphs[1]]);
       // A list that also names a graph of another context graph.
       expect(await asked('BIND(?g AS ?more)', `<${OUTSIDE[0]}> ${two}`)).toEqual([`${graphs[1]} ${graphs[1]}`]);
     });

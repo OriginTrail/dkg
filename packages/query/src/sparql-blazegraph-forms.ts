@@ -112,17 +112,17 @@ function addressOf(name: SparqlLexicalToken, prefixes: ReadonlyMap<string, strin
 }
 
 /**
- * A list with the graphs, each once, that the caller's own list gives this variable further on. The two are in one
- * group: a scoped read refuses a GRAPH variable anywhere but in the query's own group. Null when one of the names isn't
- * written plainly.
+ * A list with the graphs, each once, that the caller's own list gives this variable further on. The two are in the
+ * query's own group: a scoped read refuses a GRAPH variable anywhere else, and a list in the SELECT line or in ORDER BY
+ * is not the query's. Null when one of the names isn't written plainly.
  */
-function laterList({ prepared: { tokens }, structure: { braces }, prefixes }: PreparedSparqlQuery, variable: number, depth: number): string | null {
+function laterList({ prepared: { tokens }, structure: { braces }, prefixes, where }: PreparedSparqlQuery, variable: number, depth: number): string | null {
   const nameAt = (index: number) => {
     const token = tokens[index];
     return token?.kind === 'variable' ? token.logicalValue.slice(1) : null;
   };
-  const list = tokens.findIndex((_token, index) => isSparqlKeyword(tokens, index, 'VALUES')
-    && braces.depthBefore[index] === depth && nameAt(index + 1) === nameAt(variable));
+  const list = tokens.findIndex((_token, index) => where !== null && index > where.openingTokenIndex && index < where.closingTokenIndex
+    && isSparqlKeyword(tokens, index, 'VALUES') && braces.depthBefore[index] === depth && nameAt(index + 1) === nameAt(variable));
   if (list < variable) return '';
   const graphs = new Set<string>();
   for (const name of tokens.slice(list + 3, braces.matchingTokenIndexes[list + 2])) {
