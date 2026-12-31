@@ -42,7 +42,7 @@ describe('DiscoveryClient curator peer pagination', () => {
 
     const [sparql, options] = query.mock.calls[0]!;
     expect(sparql).toContain('SELECT DISTINCT ?peerId');
-    expect(sparql).toContain('FILTER(STR(?storedPeerId) > "peer-010")');
+    expect(sparql).toContain('FILTER(?peerId > "peer-010")');
     expect(sparql).toContain('ORDER BY ?peerId');
     expect(sparql).toContain('LIMIT 3');
     expect(options).toMatchObject({ contextGraphId: 'agents' });
