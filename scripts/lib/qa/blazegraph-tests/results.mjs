@@ -11,8 +11,9 @@ export function reasonOf(message) {
   return line.replace(/(\bfailed \(\d{3}\)).*/, '$1').trim().slice(0, 240);
 }
 
-/** What stays the same of a reason from night to night: its beginning, with a # for every number. */
-export const kindOf = (reason) => reason.replace(/\b0x[0-9a-f]+\b|\b[0-9a-f]{8,}\b|\d+(?:\.\d+)?/gi, '#').slice(0, 60).trim();
+/** What stays the same of a reason from night to night: the beginning of its text, with a # for every number but a server's status. */
+export const kindOf = (reason) => reason.replace(/^(?:(?:Assertion)?Error: )+/, '')
+  .replace(/\b0x[0-9a-f]+\b|\b[0-9a-f]{8,}\b|(?<!failed \(\d*)\d+(?:\.\d+)?/gi, '#').slice(0, 60).trim() || 'no text';
 
 /**
  * One try of one file, from what `report.mjs` wrote: how many cases ran, and what is red with its reason. Nothing when the
@@ -38,7 +39,7 @@ export function listed(known, file) {
     Object.entries(cases).map(([name, kinds]) => [name, { why, kinds: [kinds].flat() }])));
 }
 
-const asListed = (entry, reason) => reason !== undefined && Boolean(entry?.kinds.includes(kindOf(reason)));
+const asListed = (entry, reason) => reason !== undefined && Boolean(entry?.kinds.some((kind) => kindOf(reason).startsWith(kind)));
 
 /** Whether a file needs its second try: something red isn't on the list, or not for that reason. */
 export function needsAnotherTry(first, known, file) {
@@ -48,23 +49,25 @@ export function needsAnotherTry(first, known, file) {
 
 /** Whether a case is red in this try, or did not get to run because its file or group failed before it. */
 const isRed = ({ red }, name) => name in red || WHOLE_FILE in red
-  || Object.keys(red).some((one) => one.endsWith(GROUP) && name.startsWith(one.slice(0, -GROUP.length)));
+  || Object.keys(red).some((one) => one.endsWith(GROUP) && name.startsWith(`${one.slice(0, -GROUP.length)} > `));
 
 /**
  * Judges one file. A red case counts as new when it isn't on the list with that reason, is red in the second try as well,
- * which runs alone, and is green on Oxigraph on the same machine. A try that left no result excuses nothing. A file that
- * opened no store says nothing about Blazegraph.
+ * which runs alone, and is green on Oxigraph on the same machine. A try that left no result excuses nothing.
  */
-export function judge(file, { first, second, oxigraph, namespaces }, known) {
+export function judge(file, { first, second, oxigraph }, known) {
   const names = listed(known, file);
   const found = { fresh: [], known: [], green: [], once: [], everywhere: [], strays: [] };
   if (!first) return { ...found, missing: true };
   for (const [name, reason] of Object.entries(first.red)) {
     const entry = names.get(name);
     const again = second?.red[name];
-    if (asListed(entry, reason) || asListed(entry, again)) found.known.push({ name, why: entry.why, reason: asListed(entry, reason) ? reason : again });
-    else if (second && !isRed(second, name)) found.once.push({ name, reason });
-    else if (namespaces === 0 || (oxigraph && isRed(oxigraph, name))) found.everywhere.push({ name, reason });
+    if (asListed(entry, reason)) found.known.push({ name, why: entry.why, reason });
+    else if (asListed(entry, again)) {
+      found.known.push({ name, why: entry.why, reason: again });
+      found.once.push({ name, reason, listed: entry.kinds[0] });
+    } else if (second && !isRed(second, name)) found.once.push({ name, reason });
+    else if (oxigraph && isRed(oxigraph, name)) found.everywhere.push({ name, reason });
     else found.fresh.push({ name, reason: again ?? reason, ...(entry ? { listed: entry.kinds[0] } : {}) });
   }
   for (const [name, { why }] of names) if (!isRed(first, name)) found.green.push({ name, why });
@@ -72,13 +75,14 @@ export function judge(file, { first, second, oxigraph, namespaces }, known) {
   return found;
 }
 
-/** The list as it would be after this night: new cases under `open`, without those that passed. */
+/** The list as it would be after this night: new cases under `open`, also with their earlier reasons, and without those that passed. */
 export function nextList(known, judged) {
   const red = structuredClone(known.red);
   for (const [file, { fresh, green }] of judged) {
     const own = red[file] ?? {};
+    const before = listed(known, file);
     for (const cases of Object.values(own)) for (const { name } of [...green, ...fresh]) delete cases[name];
-    for (const { name, reason } of fresh) (own.open ??= {})[name] = kindOf(reason);
+    for (const { name, reason } of fresh) (own.open ??= {})[name] = before.has(name) ? [...before.get(name).kinds, kindOf(reason)] : kindOf(reason);
     const left = Object.entries(own).filter(([, cases]) => Object.keys(cases).length);
     if (left.length) red[file] = Object.fromEntries(left); else delete red[file];
   }
@@ -124,7 +128,8 @@ export function nightPage({ commit, image, plan, machines, known, gone = [], all
   const lines = ['# All test files on Blazegraph', '',
     `Commit ${commit}, ${image.split('@')[0]}. ${judged.size} files with ${cases} cases ran, ${withStore} of them opened a store. `
       + 'The list says which files are left out, and why.', '',
-    ...(problems.length ? problems.map((one) => `- ❌ ${one}`) : ['✅ Nothing new failed.'])];
+    ...(problems.length ? problems.map((one) => `- ❌ ${one}`) : ['✅ No new case failed.']),
+    ...(all('strays').length ? ['', `⚠️ ${plural(all('strays').length, 'error')} outside of the cases, see below.`] : [])];
   const section = (title, text, ones) => {
     if (!ones.length) return;
     lines.push('', `## ${title}: ${ones.length}`, '', text, '');
@@ -141,7 +146,7 @@ export function nightPage({ commit, image, plan, machines, known, gone = [], all
   section('New', 'Red twice on Blazegraph, green on Oxigraph, and not on the list of known cases with that reason.', fresh);
   section('Did not finish', 'Their time was over, or their test process ended without a result.', missing.map((file) => ({ file })));
   section('On the list, but not red', 'Green, renamed or gone. Take them off the list when that lasts for a few nights.', [...all('green'), ...gone.map((file) => ({ file, name: 'This file is gone.' }))]);
-  section('Red once', 'Green in the second try, so they do not count.', all('once'));
+  section('Red once', 'Green in the second try, or red as the list says then. They do not count.', all('once'));
   section('Red with either store', 'Not about Blazegraph: these cases fail on these machines anyway.', all('everywhere'));
   section('Errors outside of the cases', 'Nobody waited for what failed here, so no case is red. In CI such an error ends the run as failed.', all('strays'));
   lines.push('', `${plural(all('known').length, 'case')} on the list failed as expected.`);

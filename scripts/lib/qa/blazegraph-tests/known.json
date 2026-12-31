@@ -10,7 +10,7 @@
   "built-in": "Uses a part that only the built-in store has: its file, its worker, its write counter, its class or its names for blank nodes.",
   "open": "Nobody has looked at it yet."
  },
- "withStore": 1239,
+ "withStore": 138,
  "skip": {
   "packages/storage/test/oxigraph-*.test.ts": "Tests of the built-in store itself.",
   "packages/storage/test/graph-write-gen.test.ts": "Tests the built-in store's write counter.",
@@ -23,70 +23,71 @@
   "packages/agent/test/share-access-settings.test.ts": "Goes through 16 combinations in most of its 83 cases. Over HTTP that takes more than an hour, and a case more than its two minutes."
  },
  "red": {
+  "packages/agent/test/agent.part-15.test.ts": {
+   "open": {
+    "DKGAgent config — syncContextGraphs and queryAccess warning > disables the rehydration activation cap when configured with zero": "expected [ …(#) ] to have a length of # but got #"
+   }
+  },
   "packages/agent/test/bulk-graph-boundaries.test.ts": {
    "race": {
-    "100 MB encoded envelope and bounded credits > with the real copies and a write after each part, ends an asset while the graph is public: true (prepares ahead: true)": "Error: Blazegraph query failed (#)"
+    "100 MB encoded envelope and bounded credits > with the real copies and a write after each part, ends an asset while the graph is public: false (prepares ahead: true)": "expected Error: Blazegraph query failed (500)",
+    "100 MB encoded envelope and bounded credits > with the real copies and a write after each part, ends an asset while the graph is public: true (prepares ahead: true)": "Blazegraph query failed (500)"
    }
   },
   "packages/agent/test/catalog-asset-vm-boundary.test.ts": {
    "requests": {
-    "catalog VM content boundary > bounds independent reads by the undefined store lane (8)": "AssertionError: expected # to be # // Object.is equality"
+    "catalog VM content boundary > bounds independent reads by the undefined store lane (8)": "expected # to be # // Object.is equality"
    }
   },
   "packages/agent/test/context-graph-authority-retry.test.ts": {
    "race": {
-    "Context Graph subscription rehydration startup authority budget (#2815) > finishes starting at the budget and activates the unresolved rows from background recovery": "AssertionError: expected { rehydrationEnabled: true, …(#) }"
+    "Context Graph subscription rehydration startup authority budget (#2815) > finishes starting at the budget and activates the unresolved rows from background recovery": "expected { rehydrationEnabled: true, …(#) } to match object"
+   },
+   "open": {
+    "Context Graph subscription authority retry > retries a transient startup policy failure with inactive legacy rows=true": "expected { rehydrationEnabled: true, …(#) } to match object"
    }
   },
   "packages/agent/test/context-graph-discovery.test.ts": {
    "built-in": {
     "listContextGraphs merge > does not downgrade synchronous pre-dispatch store reads": "ListContextGraphsBudgetExceeded: storage context graph scan"
-   },
-   "open": {
-    "listContextGraphs merge > does not cache wallet-scoped visibility when membership comes from live chain identity state": "AssertionError: expected undefined to be defined",
-    "listContextGraphs merge > rejects when the budgeted storage graph scan times out": [
-     "AssertionError: expected false to be true // Object.is equal",
-     "Error: expected [Function] to throw error including 'storage"
-    ],
-    "listContextGraphs merge > uses a catalog scan budget that is independent from the per-row enrichment budget": "AssertionError: expected undefined to be defined"
    }
   },
   "packages/agent/test/context-graph-meta-projection.test.ts": {
    "values": {
-    "ContextGraphMetaProjection > projects sub-graph registrations from the context graph meta graph": "AssertionError: expected [ { …(#) } ] to deeply equal [ { …("
+    "ContextGraphMetaProjection > projects sub-graph registrations from the context graph meta graph": "expected [ { …(#) } ] to deeply equal [ { …(#) } ]"
    }
   },
   "packages/agent/test/context-graph-metadata-placement.test.ts": {
    "built-in": {
-    "bounded and interrupted relocation passes > lets a timeout signal fire while it works through the synchronous embedded store": "AssertionError: expected # to be greater than #"
+    "bounded and interrupted relocation passes > lets a timeout signal fire while it works through the synchronous embedded store": "expected # to be greater than #"
    }
   },
   "packages/agent/test/core-hosted-definition.test.ts": {
    "clock": {
-    "a Core asks the owner's node that an owner-signed share ties to a hosted graph > keeps the retries on the owner's node through alternating StorageACKs of slow untied peers and of a slow tied node": "AssertionError: expected [ …(#) ] to have a length of # but"
+    "a Core asks the owner's node that an owner-signed share ties to a hosted graph > keeps the retries on the owner's node through alternating StorageACKs of slow untied peers and of a slow tied node": "expected [ …(#) ] to have a length of # but got #"
    }
   },
   "packages/agent/test/durable-large-prefix-production.test.ts": {
    "requests": {
-    "resumes a stored 100,001-row asset above the default read byte limit and settles only its suffix": "AssertionError: expected # to be greater than #"
+    "resumes a stored 100,001-row asset above the default read byte limit and settles only its suffix": "expected # to be greater than #"
    }
   },
   "packages/agent/test/durable-recovery-held-copy.test.ts": {
    "values": {
-    "counting an unchanged recovery write > counts an asset once when recovery reads it again and the store writes one of its values differently": "Error: expected 'unchanged' to be 'applied' // Object.is equ",
-    "recovering a graph-scoped copy this node already holds > keeps the first receive time when only this replay was received later": "AssertionError: expected [ …(#) ] to include 'http://dkg.io/",
-    "recovering a graph-scoped copy this node already holds > repairs a held copy that 'has a time without its zone'": "Error: expected { outcome: 'applied', …(#) } to deeply equal",
-    "recovering a graph-scoped copy this node already holds > repairs a held copy that 'has another form of one value in plac…'": "AssertionError: expected [ …(#) ] to have a length of # but",
-    "recovering a graph-scoped copy this node already holds > repairs a held copy that 'has the second form of the wrong value'": "AssertionError: expected [ …(#) ] to have a length of # but",
-    "recovering a graph-scoped copy this node already holds > repairs a held copy that 'lacks one of two rows that are one va…'": "AssertionError: expected 'count-mismatch' to be 'verified' /",
-    "recovering a graph-scoped copy this node already holds > replaces a held copy that also holds 'a second form of a value', which repairs content: false": "AssertionError: expected [ …(#) ] to have a length of # but",
-    "recovering a graph-scoped copy this node already holds > replaces a held copy that also holds 'a second form of a value, and another…', which repairs content: true": "AssertionError: expected [ …(#) ] to have a length of # but",
-    "recovering a graph-scoped copy this node already holds > replaces a held copy that also holds 'another value', which repairs content: true": "Error: expected { outcome: 'applied', …(#) } to deeply equal",
-    "recovering a graph-scoped copy this node already holds > replaces a held copy that also holds 'both forms of a value it should not h…', which repairs content: true": "AssertionError: expected [ …(#) ] to have a length of # but",
-    "recovering a graph-scoped copy this node already holds > replaces a held copy that also holds 'second forms of two values', which repairs content: false": "AssertionError: expected [ …(#) ] to have a length of # but",
-    "recovering a graph-scoped copy this node already holds > replaces a held copy that also holds 'second forms of two values, and anoth…', which repairs content: true": "AssertionError: expected [ …(#) ] to have a length of # but",
-    "recovering a graph-scoped copy this node already holds > replaces a held copy whose metadata 'has its receive time in two forms'": "AssertionError: expected [ …(#) ] to have a length of # but",
-    "recovering a graph-scoped copy this node already holds > writes a copy again whose value this store writes differently, and adds no content: \"2026-11-19T08:00:00.000Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>": "AssertionError: expected [ …(#) ] to not include 'http://exa"
+    "counting an unchanged recovery write > counts an asset once when recovery reads it again and the store writes one of its values differently": "expected 'unchanged' to be 'applied' // Object.is equality",
+    "recovering a graph-scoped copy this node already holds > keeps the first receive time when only this replay was received later": "expected [ …(#) ] to include 'http://dkg.io/ontology/publish",
+    "recovering a graph-scoped copy this node already holds > repairs a held copy that 'has a time without its zone'": "expected { outcome: 'applied', …(#) } to deeply equal { outc",
+    "recovering a graph-scoped copy this node already holds > repairs a held copy that 'has another form of one value in plac…'": "expected [ …(#) ] to have a length of # but got #",
+    "recovering a graph-scoped copy this node already holds > repairs a held copy that 'has the second form of the wrong value'": "expected [ …(#) ] to have a length of # but got #",
+    "recovering a graph-scoped copy this node already holds > repairs a held copy that 'lacks one of two rows that are one va…'": "expected 'count-mismatch' to be 'verified' // Object.is equa",
+    "recovering a graph-scoped copy this node already holds > replaces a held copy that also holds 'a second form of a value', which repairs content: false": "expected [ …(#) ] to have a length of # but got #",
+    "recovering a graph-scoped copy this node already holds > replaces a held copy that also holds 'a second form of a value, and another…', which repairs content: true": "expected [ …(#) ] to have a length of # but got #",
+    "recovering a graph-scoped copy this node already holds > replaces a held copy that also holds 'another value', which repairs content: true": "expected { outcome: 'applied', …(#) } to deeply equal { outc",
+    "recovering a graph-scoped copy this node already holds > replaces a held copy that also holds 'both forms of a value it should not h…', which repairs content: true": "expected [ …(#) ] to have a length of # but got #",
+    "recovering a graph-scoped copy this node already holds > replaces a held copy that also holds 'second forms of two values', which repairs content: false": "expected [ …(#) ] to have a length of # but got #",
+    "recovering a graph-scoped copy this node already holds > replaces a held copy that also holds 'second forms of two values, and anoth…', which repairs content: true": "expected [ …(#) ] to have a length of # but got #",
+    "recovering a graph-scoped copy this node already holds > replaces a held copy whose metadata 'has its receive time in two forms'": "expected [ …(#) ] to have a length of # but got #",
+    "recovering a graph-scoped copy this node already holds > writes a copy again whose value this store writes differently, and adds no content: \"2026-11-19T08:00:00.000Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>": "expected [ …(#) ] to not include 'http://example.com/entity/"
    }
   },
   "packages/agent/test/durable-recovery-slow-store.test.ts": {
@@ -97,93 +98,98 @@
   },
   "packages/agent/test/exact-batch-stream-binding.test.ts": {
    "race": {
-    "exact batch normal verifier/materializer binding > keeps concurrent authorized selections and operation contexts isolated in one binding": "Error: Blazegraph query failed (#)"
+    "exact batch normal verifier/materializer binding > keeps concurrent authorized selections and operation contexts isolated in one binding": "Blazegraph query failed (500)"
    },
    "built-in": {
-    "exact batch normal verifier/materializer binding > keeps embedded-store ordinary exact paging available without advertising the export-only stream": "AssertionError: expected \"vi.fn()\" to not be called at all,"
+    "exact batch normal verifier/materializer binding > keeps embedded-store ordinary exact paging available without advertising the export-only stream": "expected \"vi.fn()\" to not be called at all, but actually bee"
    }
   },
   "packages/agent/test/exact-graph-content-export.test.ts": {
    "built-in": {
-    "bounded exact graph export > asks an embedded store for the size first: a graph that fits comes in one answer, any other in small pages": "AssertionError: expected 'SELECT ?s ?p ?o WHERE { GRAPH <did"
+    "bounded exact graph export > asks an embedded store for the size first: a graph that fits comes in one answer, any other in small pages": "expected 'SELECT ?s ?p ?o WHERE { GRAPH <did:dk…' to match /"
    }
   },
   "packages/agent/test/exact-graph-snapshot-batch.test.ts": {
    "requests": {
-    "bounded exact graph snapshot batches > keeps complete sorted snapshots under pressure undefined": "AssertionError: expected \"counted\" to be called # times, but"
+    "bounded exact graph snapshot batches > keeps complete sorted snapshots under pressure undefined": "expected \"counted\" to be called # times, but got # times"
    }
   },
   "packages/agent/test/expired-share-name.test.ts": {
    "clock": {
-    "the name of an expired share > is usable wherever its release was cut short: 'a newer version than the published one'": "Error: Test timed out in #ms.",
-    "the name of an expired share > is usable wherever its release was cut short: 'a version whose number an update has …'": "Error: Test timed out in #ms.",
-    "the name of an expired share > is usable wherever its release was cut short: 'the first version'": "Error: Test timed out in #ms."
+    "the name of an expired share > is usable wherever its release was cut short: 'a newer version than the published one'": "STACK_TRACE_ERROR",
+    "the name of an expired share > is usable wherever its release was cut short: 'a version whose number an update has …'": "STACK_TRACE_ERROR",
+    "the name of an expired share > is usable wherever its release was cut short: 'the first version'": "STACK_TRACE_ERROR"
    }
   },
   "packages/agent/test/finalization-look-again.test.ts": {
    "clock": {
-    "FinalizationHandler and a chain endpoint that is behind > bounds the looks for many made-up transactions and still takes the real one meanwhile": "AssertionError: expected [ #, #, #, #, #, #, …(#) ] to have"
+    "FinalizationHandler and a chain endpoint that is behind > bounds the looks for many made-up transactions and still takes the real one meanwhile": "expected [ #, #, #, #, #, #, …(#) ] to have a length of # bu"
    }
   },
   "packages/agent/test/finalized-authority-host-share-paths.test.ts": {
    "race": {
-    "the mutable publish policy bit from the finalized authority index > dates a consumed finalized publish bit by its observation, so the local cache cannot extend its age": "AssertionError: expected \"vi.fn()\" to be called # times, but",
-    "the mutable publish policy bit from the finalized authority index > does not admit on the host-mode gate from a publish bit the reader could not serve fresh": "AssertionError: expected \"vi.fn()\" to be called # times, but",
-    "the mutable publish policy bit from the finalized authority index > takes only the publish bit of a projection older than the caller accepts from the current-state read": "AssertionError: expected \"vi.fn()\" to be called # times, but"
+    "the mutable publish policy bit from the finalized authority index > dates a consumed finalized publish bit by its observation, so the local cache cannot extend its age": "expected \"vi.fn()\" to be called # times, but got # times",
+    "the mutable publish policy bit from the finalized authority index > does not admit on the host-mode gate from a publish bit the reader could not serve fresh": "expected \"vi.fn()\" to be called # times, but got # times",
+    "the mutable publish policy bit from the finalized authority index > takes only the publish bit of a projection older than the caller accepts from the current-state read": "expected \"vi.fn()\" to be called # times, but got # times"
    }
   },
   "packages/agent/test/large-literal-storage.test.ts": {
    "built-in": {
-    "DKGAgent large literal storage defaults > externalizes large SWM literals for the default persistent dataDir store": "Error: ENOENT: no such file or directory, open '/tmp/dkg-age"
+    "DKGAgent large literal storage defaults > externalizes large SWM literals for the default persistent dataDir store": "ENOENT: no such file or directory, open '/tmp/dkg-agent-larg"
    }
   },
   "packages/agent/test/late-publish-record.test.ts": {
    "race": {
-    "a first publish whose transaction is mined after the wait for it ended > when a second request for the asset arrives while the first one still publishes > asks the second one to try again when it names another epochs": "AssertionError: expected \"vi.fn()\" to be called once, but go",
-    "a first publish whose transaction is mined after the wait for it ended > when a second request for the asset arrives while the first one still publishes > asks the second one to try again when it names another pricing": "AssertionError: expected \"vi.fn()\" to be called once, but go",
-    "a first publish whose transaction is mined after the wait for it ended > when a second request for the asset arrives while the first one still publishes > asks the second one to try again when it names another publisher identity": "AssertionError: expected \"vi.fn()\" to be called once, but go",
-    "a first publish whose transaction is mined after the wait for it ended > when a second request for the asset arrives while the first one still publishes > asks the second one to try again when it names another wallet": "AssertionError: expected \"vi.fn()\" to be called once, but go",
-    "a first publish whose transaction is mined after the wait for it ended > when a second request for the asset arrives while the first one still publishes > gives the second one the error of the first, after which a new request sends again": "AssertionError: expected \"vi.fn()\" to be called once, but go"
-   }
-  },
-  "packages/agent/test/local-storage-ack-cancellation.test.ts": {
-   "clock": {
-    "local StorageACK cancellation through the registered real handler > aborts publish store work and prevents late signing when the local send times out": "AssertionError: expected [] to have a length of # but got +#",
-    "local StorageACK cancellation through the registered real handler > aborts update store work and prevents late signing when the local send times out": "AssertionError: expected [] to have a length of # but got +#"
+    "a first publish whose transaction is mined after the wait for it ended > when a second request for the asset arrives while the first one still publishes > asks the second one to try again when it names another epochs": "expected \"vi.fn()\" to be called once, but got # times",
+    "a first publish whose transaction is mined after the wait for it ended > when a second request for the asset arrives while the first one still publishes > asks the second one to try again when it names another pricing": "expected \"vi.fn()\" to be called once, but got # times",
+    "a first publish whose transaction is mined after the wait for it ended > when a second request for the asset arrives while the first one still publishes > asks the second one to try again when it names another publisher identity": "expected \"vi.fn()\" to be called once, but got # times",
+    "a first publish whose transaction is mined after the wait for it ended > when a second request for the asset arrives while the first one still publishes > asks the second one to try again when it names another wallet": "expected \"vi.fn()\" to be called once, but got # times",
+    "a first publish whose transaction is mined after the wait for it ended > when a second request for the asset arrives while the first one still publishes > gives the second one the error of the first, after which a new request sends again": "expected \"vi.fn()\" to be called once, but got # times"
    }
   },
   "packages/agent/test/member-list-takes-effect.test.ts": {
    "clock": {
-    "a changed member list of a private graph that is not registered > asks a member that still refuses once at once, and starts no new schedule": "AssertionError: expected false to be true // Object.is equal"
+    "a changed member list of a private graph that is not registered > asks a member that still refuses once at once, and starts no new schedule": "expected false to be true // Object.is equality"
+   }
+  },
+  "packages/agent/test/member-readmission.integration.test.ts": {
+   "open": {
+    "a member who is removed from a private graph and invited again > counts again on every node of an unregistered graph, where one hears of the invitation only with a refresh": "expected { listed: true, served: false, …(#) } to deeply equ"
    }
   },
   "packages/agent/test/prepare-unscoped-context-graph-read-checks.test.ts": {
    "requests": {
-    "prepared unscoped Context Graph read checks > cancels four active metadata batches and never starts queued batches after registration failure": "Error: Test timed out in #ms."
+    "prepared unscoped Context Graph read checks > cancels four active metadata batches and never starts queued batches after registration failure": [
+     "Test timed out in #ms.",
+     "STACK_TRACE_ERROR"
+    ]
    }
   },
   "packages/agent/test/private-graph-owner-connection.test.ts": {
    "race": {
-    "connecting to the owner of a private graph > reads the phonebook once for a share route and a search together": "AssertionError: expected [ Array(#) ] to deeply equal []"
+    "connecting to the owner of a private graph > reads the phonebook once for a share route and a search together": "expected [ Array(#) ] to deeply equal []"
    }
   },
   "packages/agent/test/private-graph-pass-ends.test.ts": {
    "clock": {
-    "a pass over private graphs that are not registered > ends by itself also when a node takes longer for its answers than the asking one waits": "Error: Test timed out in #ms."
+    "a pass over private graphs that are not registered > ends by itself also when a node takes longer for its answers than the asking one waits": [
+     "Test timed out in #ms.",
+     "STACK_TRACE_ERROR"
+    ]
    }
   },
   "packages/agent/test/private-read-chain-authority.test.ts": {
    "scope": {
-    "private read authorization uses the on-chain participant roster > authorizes unscoped candidates from the finalized index without live policy or roster reads": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "private read authorization uses the on-chain participant roster > binds a wire-id-keyed placeholder row to its finalized snapshot instead of re-hashing the wire id": "Error: promise rejected \"Error: Unscoped query requires a st"
+    "private read authorization uses the on-chain participant roster > authorizes unscoped candidates from the finalized index without live policy or roster reads": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "private read authorization uses the on-chain participant roster > binds a wire-id-keyed placeholder row to its finalized snapshot instead of re-hashing the wire id": "promise rejected \"Error: Unscoped query requires a store wi…"
    }
   },
   "packages/agent/test/public-snapshot-busy-slot.test.ts": {
    "race": {
-    "public snapshot job under real node admission with no queue > skips the half an interrupted job already stored when it is started again": "AssertionError: expected [ Set{ …(#) } ] to deeply equal [ S"
+    "public snapshot job under real node admission with no queue > skips the half an interrupted job already stored when it is started again": "expected [ Set{ …(#) } ] to deeply equal [ Set{ …(#) } ]"
    },
    "clock": {
-    "public snapshot job under real node admission with no queue > keeps four suppliers within two real admission slots and retries every deferred batch": "AssertionError: expected \"runExactRecovery\" to be called # t"
+    "public snapshot job under real node admission with no queue > keeps four suppliers within two real admission slots and retries every deferred batch": "expected \"runExactRecovery\" to be called # times, but got #"
    }
   },
   "packages/agent/test/public-snapshot-evidence.test.ts": {
@@ -193,687 +199,813 @@
   },
   "packages/agent/test/public-snapshot-partial-persistence.test.ts": {
    "scope": {
-    "partial public snapshot durable trust > marks before commits and retains query refusal across failure, reopen and RPC replay": "Error: promise rejected \"QueryDatasetUnrestrictedError: Blaz"
+    "partial public snapshot durable trust > marks before commits and retains query refusal across failure, reopen and RPC replay": "promise rejected \"QueryDatasetUnrestrictedError: Blazegraph…"
    }
   },
   "packages/agent/test/public-snapshot-unscoped-query.test.ts": {
    "scope": {
-    "agent.query after a core-cache snapshot job marked a graph > answers unscoped queries over every other graph and keeps reads of the marked graph guarded": "Error: Unscoped query requires a store with all-writer consi",
-    "answers an admission inventory read over its node limit with STORE_INTERNAL_LIMIT": "Error: expected Error: Unscoped query requires a store wi… {",
-    "answers an admission policy read over its node limit with STORE_INTERNAL_LIMIT": "Error: expected Error: Unscoped query requires a store wi… {",
-    "charges an unscoped query for its result only, through real agent composition (cold catalog)": "Error: expected Error: Unscoped query requires a store wi… {",
-    "charges an unscoped query for its result only, through real agent composition (warm catalog)": "Error: Unscoped query requires a store with all-writer consi"
+    "agent.query after a core-cache snapshot job marked a graph > answers unscoped queries over every other graph and keeps reads of the marked graph guarded": "Unscoped query requires a store with all-writer consistency",
+    "answers an admission inventory read over its node limit with STORE_INTERNAL_LIMIT": "expected Error: Unscoped query requires a store wi… { code:",
+    "answers an admission policy read over its node limit with STORE_INTERNAL_LIMIT": "expected Error: Unscoped query requires a store wi… { code:",
+    "charges an unscoped query for its result only, through real agent composition (cold catalog)": "expected Error: Unscoped query requires a store wi… { code:",
+    "charges an unscoped query for its result only, through real agent composition (warm catalog)": "Unscoped query requires a store with all-writer consistency"
+   }
+  },
+  "packages/agent/test/publication-terminal-before-catalog-placement.test.ts": {
+   "open": {
+    "a confirmed publication and its catalog placement > finalizes a burst in one reconciliation pass while every placement is still owed": "expected { repairs: #, coverageChecks: #, …(#) } to deeply e",
+    "the wait after finality, as the fixture measures it > is zero for each of six publications at once, at 20 s per placement": "expected [ #, #, #, #, +#, +# ] to deeply equal [ +#, +#, +#"
    }
   },
   "packages/agent/test/publish-jsonld.test.ts": {
    "values": {
-    "publishJsonLd > preserves typed literals in quad objects": "AssertionError: expected '\"#-#-#T#:#:#Z\"^^<http://w…' to con"
+    "publishJsonLd > preserves typed literals in quad objects": "expected '\"#-#-#T#:#:#Z\"^^<http://w…' to contain '#-#-#T#:#:"
    }
   },
   "packages/agent/test/publish-protocol-registration.test.ts": {
    "fault": {
-    "the legacy publish protocol > expires an interrupted recovery hold when restarted with blockchain disabled": "Error: expected { type: 'boolean', value: true } to match ob"
+    "the legacy publish protocol > expires an interrupted recovery hold when restarted with blockchain disabled": "expected { type: 'boolean', value: true } to match object {"
    }
   },
   "packages/agent/test/query-private-authority-pending.test.ts": {
    "scope": {
-    "unscoped queries while RFC-64 private authority is pending (#2564) > allows an unscoped public query for API-created v1/root with a legal reports%FF subgraph": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > allows unscoped public-only reads without an accepted RFC-64 snapshot": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > applies public and private authority to a valid RFC64 'complete-KA' snapshot owner": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > applies public and private authority to a valid RFC64 'entity' snapshot owner": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > asks even the owner to retry when registered policy authority is unavailable": "Error: expected Error: Unscoped query requires a store wi… {",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > asks even the owner to retry when registered roster authority is unavailable": "Error: expected Error: Unscoped query requires a store wi… {",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > asks to retry unscoped reads when another possible metadata owner is unavailable but preserves scoped public reads": "AssertionError: expected Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > asks to retry while the authenticated metadata of a runtime graph is pending, as a scoped query does": "Error: expected Error: Unscoped query requires a store wi… {",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > checks a private graph after the first 128 stored graphs": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > checks a private legacy owner hidden among more than 512 public KA partitions": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > checks chain-private runtime candidates even when local metadata contains no policy": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a freshly registered outsider in all three row-32 probes": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a registered private graph persisted only as /_shared_memory/0x0000000000000000000000000000000000000001/3384 data": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a registered private graph persisted only as /_verifiable_memory/0x0000000000000000000000000000000000000001/3384 data": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a registered private graph persisted only as /assertion/0x0000000000000000000000000000000000000001/draft/_named_graph/dXJuOmV4YW1wbGU6bmFtZWQ data": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a registered private graph persisted only as /assertion/0x0000000000000000000000000000000000000001/legacy-working-memory data": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a registered private graph persisted only as /assertion/12D3KooWLegacyPeer/draft data": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a registered private graph persisted only as /assertion/12D3KooWLegacyPeer/draft/_named_graph/urn%3Aexample%3Anamed data": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a registered private graph persisted only as /context/7 data": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a registered private graph persisted only as /tasks/_meta data": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > denies an outsider for good although other owners cannot be checked (strict: false)": "Error: expected Error: Unscoped query requires a store wi… {",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > denies an outsider for good although other owners cannot be checked (strict: true)": "Error: expected Error: Unscoped query requires a store wi… {",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > denies private 'legacy _catalog root data' even with a known public ancestor": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > denies private 'legacy _meta root data' even with a known public ancestor": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > denies private 'legacy reserved-segment root data' even with a known public ancestor": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > denies private 'root metadata without a self-declarat…' even with a known public ancestor": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > denies probe row 11 ('unfiltered graph-variable SELECT') before executing SPARQL": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > denies probe row 13 ('CONSTRUCT') before executing SPARQL": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > denies probe row 5 ('explicit private GRAPH') before executing SPARQL": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > denies probe row 6 ('graph variable with STRSTARTS') before executing SPARQL": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > denies probe row 7 ('ASK') before executing SPARQL": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > denies probe row 8 ('COUNT') before executing SPARQL": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > denies probe row 9 ('projection without the graph variable') before executing SPARQL": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > discovers a namespaced private graph known only by its own catalog declaration": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > discovers a persisted namespaced legacy agent gate without an explicit accessPolicy": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > discovers namespaced private _meta after subscription state is lost": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > does not execute SPARQL if graph inventory discovery fails": "Error: expected [Function] to throw error including 'discove",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > does not execute SPARQL if metadata discovery fails": "Error: expected [Function] to throw error including 'discove",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > keeps owner/private and outsider/public positive controls, and scoped outsider denial": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > keeps private discovery closed with the legacy listGraphs inventory fallback": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > keeps unscoped public reads available after 600 ordinary KA partitions": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > names the way out each time while it knows a graph that somebody else created and never registered": "AssertionError: expected Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > names the way out each time while it knows a graph that was deactivated on chain": "AssertionError: expected Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves registered-public authority over stale local private metadata": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves stable public/default dataset semantics for ASK { ?s ?p ?o }": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves stable public/default dataset semantics for CONSTRUCT { ?s ?p ?o } WHERE { GRAPH ?g { ?s ?p ?o } }": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves stable public/default dataset semantics for DESCRIBE <urn:nos:r3:default>": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves stable public/default dataset semantics for SELECT (COUNT(*) AS ?count) WHERE { { SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } } } }": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves stable public/default dataset semantics for SELECT ?g ?s WHERE { GRAPH ?g { ?s ?p ?o } }": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves stable public/default dataset semantics for SELECT ?s FROM <did:dkg:context-graph:authority-pending-public> WHERE { ?s ?p ?o }": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves stable public/default dataset semantics for SELECT ?s FROM NAMED <did:dkg:context-graph:authority-pending-public> WHERE { GRAPH ?g { ?s ?p ?o } }": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves stable public/default dataset semantics for SELECT ?s WHERE { ?s ?p ?o }": "Error: promise rejected \"Error: Unscoped query requires a st",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > reads a graph that its own metadata calls private under that policy beside a public registration of another wallet": "Error: expected Error: Unscoped query requires a store wi… {",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > reads a graph that its own metadata calls private under that policy beside a public registration whose owner cannot be read": "Error: expected Error: Unscoped query requires a store wi… {",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > rejects a private graph created during authority instead of releasing a stale result": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > rejects a private graph created during execution instead of releasing a stale result": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > rejects a private graph created during materialization instead of releasing a stale result": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > rejects a stale scalar miss after a fresh bulk binding with policy 0": "Error: expected Error: Unscoped query requires a store wi… {",
-    "unscoped queries while RFC-64 private authority is pending (#2564) > rejects a stale scalar miss after a fresh bulk binding with policy 1": "Error: expected Error: Unscoped query requires a store wi… {"
+    "unscoped queries while RFC-64 private authority is pending (#2564) > allows an unscoped public query for API-created v1/root with a legal reports%FF subgraph": "Unscoped query requires a store with all-writer consistency",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > allows unscoped public-only reads without an accepted RFC-64 snapshot": "Unscoped query requires a store with all-writer consistency",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > applies public and private authority to a valid RFC64 'complete-KA' snapshot owner": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > applies public and private authority to a valid RFC64 'entity' snapshot owner": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > asks even the owner to retry when registered policy authority is unavailable": "expected Error: Unscoped query requires a store wi… { code:",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > asks even the owner to retry when registered roster authority is unavailable": "expected Error: Unscoped query requires a store wi… { code:",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > asks to retry unscoped reads when another possible metadata owner is unavailable but preserves scoped public reads": "expected Error: Unscoped query requires a store wi… { code:",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > asks to retry while the authenticated metadata of a runtime graph is pending, as a scoped query does": "expected Error: Unscoped query requires a store wi… { code:",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > checks a private graph after the first 128 stored graphs": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > checks a private legacy owner hidden among more than 512 public KA partitions": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > checks chain-private runtime candidates even when local metadata contains no policy": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a freshly registered outsider in all three row-32 probes": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a registered private graph persisted only as /_shared_memory/0x0000000000000000000000000000000000000001/3384 data": "Unscoped query requires a store with all-writer consistency",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a registered private graph persisted only as /_verifiable_memory/0x0000000000000000000000000000000000000001/3384 data": "Unscoped query requires a store with all-writer consistency",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a registered private graph persisted only as /assertion/0x0000000000000000000000000000000000000001/draft/_named_graph/dXJuOmV4YW1wbGU6bmFtZWQ data": "Unscoped query requires a store with all-writer consistency",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a registered private graph persisted only as /assertion/0x0000000000000000000000000000000000000001/legacy-working-memory data": "Unscoped query requires a store with all-writer consistency",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a registered private graph persisted only as /assertion/12D3KooWLegacyPeer/draft data": "Unscoped query requires a store with all-writer consistency",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a registered private graph persisted only as /assertion/12D3KooWLegacyPeer/draft/_named_graph/urn%3Aexample%3Anamed data": "Unscoped query requires a store with all-writer consistency",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a registered private graph persisted only as /context/7 data": "Unscoped query requires a store with all-writer consistency",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a registered private graph persisted only as /tasks/_meta data": "Unscoped query requires a store with all-writer consistency",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies an outsider for good although other owners cannot be checked (strict: false)": "expected Error: Unscoped query requires a store wi… { code:",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies an outsider for good although other owners cannot be checked (strict: true)": "expected Error: Unscoped query requires a store wi… { code:",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies private 'legacy _catalog root data' even with a known public ancestor": "Unscoped query requires a store with all-writer consistency",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies private 'legacy _meta root data' even with a known public ancestor": "Unscoped query requires a store with all-writer consistency",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies private 'legacy reserved-segment root data' even with a known public ancestor": "Unscoped query requires a store with all-writer consistency",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies private 'root metadata without a self-declarat…' even with a known public ancestor": "Unscoped query requires a store with all-writer consistency",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies probe row 11 ('unfiltered graph-variable SELECT') before executing SPARQL": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies probe row 13 ('CONSTRUCT') before executing SPARQL": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies probe row 5 ('explicit private GRAPH') before executing SPARQL": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies probe row 6 ('graph variable with STRSTARTS') before executing SPARQL": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies probe row 7 ('ASK') before executing SPARQL": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies probe row 8 ('COUNT') before executing SPARQL": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies probe row 9 ('projection without the graph variable') before executing SPARQL": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > discovers a namespaced private graph known only by its own catalog declaration": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > discovers a persisted namespaced legacy agent gate without an explicit accessPolicy": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > discovers namespaced private _meta after subscription state is lost": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > does not execute SPARQL if graph inventory discovery fails": "expected [Function] to throw error including 'discovery unav",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > does not execute SPARQL if metadata discovery fails": "expected [Function] to throw error including 'discovery unav",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > keeps owner/private and outsider/public positive controls, and scoped outsider denial": "Unscoped query requires a store with all-writer consistency",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > keeps private discovery closed with the legacy listGraphs inventory fallback": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > keeps unscoped public reads available after 600 ordinary KA partitions": "Unscoped query requires a store with all-writer consistency",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > names the way out each time while it knows a graph that somebody else created and never registered": "expected Error: Unscoped query requires a store wi… { code:",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > names the way out each time while it knows a graph that was deactivated on chain": "expected Error: Unscoped query requires a store wi… { code:",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves registered-public authority over stale local private metadata": "Unscoped query requires a store with all-writer consistency",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves stable public/default dataset semantics for ASK { ?s ?p ?o }": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves stable public/default dataset semantics for CONSTRUCT { ?s ?p ?o } WHERE { GRAPH ?g { ?s ?p ?o } }": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves stable public/default dataset semantics for DESCRIBE <urn:nos:r3:default>": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves stable public/default dataset semantics for SELECT (COUNT(*) AS ?count) WHERE { { SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } } } }": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves stable public/default dataset semantics for SELECT ?g ?s WHERE { GRAPH ?g { ?s ?p ?o } }": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves stable public/default dataset semantics for SELECT ?s FROM <did:dkg:context-graph:authority-pending-public> WHERE { ?s ?p ?o }": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves stable public/default dataset semantics for SELECT ?s FROM NAMED <did:dkg:context-graph:authority-pending-public> WHERE { GRAPH ?g { ?s ?p ?o } }": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves stable public/default dataset semantics for SELECT ?s WHERE { ?s ?p ?o }": "promise rejected \"Error: Unscoped query requires a store wi…",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > reads a graph that its own metadata calls private under that policy beside a public registration of another wallet": "expected Error: Unscoped query requires a store wi… { code:",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > reads a graph that its own metadata calls private under that policy beside a public registration whose owner cannot be read": "expected Error: Unscoped query requires a store wi… { code:",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > rejects a private graph created during authority instead of releasing a stale result": "Unscoped query requires a store with all-writer consistency",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > rejects a private graph created during execution instead of releasing a stale result": "Unscoped query requires a store with all-writer consistency",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > rejects a private graph created during materialization instead of releasing a stale result": "Unscoped query requires a store with all-writer consistency",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > rejects a stale scalar miss after a fresh bulk binding with policy 0": "expected Error: Unscoped query requires a store wi… { code:",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > rejects a stale scalar miss after a fresh bulk binding with policy 1": "expected Error: Unscoped query requires a store wi… { code:"
    }
   },
   "packages/agent/test/read-graph-partition-comparison.test.ts": {
    "built-in": {
-    "an agent opened on a store that holds read graphs > marks them dirty and leaves them out of unscoped queries, whoever opens it": "Error: This test reads a file of the built-in store"
+    "an agent opened on a store that holds read graphs > marks them dirty and leaves them out of unscoped queries, whoever opens it": "This test reads a file of the built-in store"
    }
   },
   "packages/agent/test/recipient-key-route-fence.property.test.ts": {
    "clock": {
-    "peer gate revision is sound over random wrapper operations (GH#3067) > moves whenever an operation changes the allowlist the projection builds": "Error: Test timed out in #ms.",
-    "recipient key/route fence is sound over random wrapper operations (GH#3067) > leaves no check current whose key was removed since, however writes, scans and other checks overlap": "Error: Test timed out in #ms.",
-    "recipient key/route fence is sound over random wrapper operations (GH#3067) > moves whenever an operation changes a key or route fact, also beside updates that time out and commit later": "Error: Test timed out in #ms."
+    "peer gate revision is sound over random wrapper operations (GH#3067) > moves whenever an operation changes the allowlist the projection builds": [
+     "Test timed out in #ms.",
+     "STACK_TRACE_ERROR"
+    ],
+    "recipient key/route fence is sound over random wrapper operations (GH#3067) > leaves no check current whose key was removed since, however writes, scans and other checks overlap": [
+     "Test timed out in #ms.",
+     "STACK_TRACE_ERROR"
+    ],
+    "recipient key/route fence is sound over random wrapper operations (GH#3067) > moves whenever an operation changes a key or route fact, also beside updates that time out and commit later": [
+     "Test timed out in #ms.",
+     "STACK_TRACE_ERROR"
+    ]
+   }
+  },
+  "packages/agent/test/rfc64-agent-inventory-lifecycle.test.ts": {
+   "open": {
+    "DKGAgent RFC-64 inventory lifecycle > while the store is slow > goes on to the network once the store answers": "expected Error: The node can't start: the store (b… to match"
    }
   },
   "packages/agent/test/rfc64-catalog-applied-head-coordinator-v1.test.ts": {
    "answers": {
-    "RFC-64 catalog applied-head coordinator > rolls back every malformed finalized VM receipt set before commit or retirement": "Error: wrong kind: expected { type: 'bindings', …(#) } to de"
+    "RFC-64 catalog applied-head coordinator > rolls back every malformed finalized VM receipt set before commit or retirement": "wrong kind: expected { type: 'bindings', …(#) } to deeply eq"
    }
   },
   "packages/agent/test/rfc64-catalog-repair-cancellation.integration.test.ts": {
    "requests": {
-    "catalog repair production cancellation handoff > cancels sibling exact VM reads and physically drains them before settling": "AssertionError: expected [ Array(#) ] to have a length of #"
+    "catalog repair production cancellation handoff > cancels sibling exact VM reads and physically drains them before settling": "expected [ Array(#) ] to have a length of # but got #"
    }
   },
   "packages/agent/test/rfc64-dkg-agent-native-wiring.integration.test.ts": {
    "scope": {
-    "RFC-64 DKGAgent production native catalog wiring > awaits production private retirement and reports a real finalized missing-placement path": "Error: Unscoped query requires a store with all-writer consi"
+    "RFC-64 DKGAgent production native catalog wiring > awaits production private retirement and reports a real finalized missing-placement path": "Unscoped query requires a store with all-writer consistency"
    }
   },
   "packages/agent/test/rfc64-finalized-row-heal.test.ts": {
    "requests": {
-    "the sweep of rows of finalized assets (GH#3134) > bounds concurrent eligibility reads and serializes exact removals in snapshot order": "Error: expected # to be # // Object.is equality",
-    "the sweep of rows of finalized assets (GH#3134) > drains a cancelled eligibility batch without starting more reads or deleting any row": "Error: Test timed out in #ms."
+    "the sweep of rows of finalized assets (GH#3134) > bounds concurrent eligibility reads and serializes exact removals in snapshot order": "expected # to be # // Object.is equality",
+    "the sweep of rows of finalized assets (GH#3134) > drains a cancelled eligibility batch without starting more reads or deleting any row": [
+     "Test timed out in #ms.",
+     "STACK_TRACE_ERROR"
+    ]
    }
   },
   "packages/agent/test/rfc64-finalized-vm-agent-precommit-v1.test.ts": {
    "answers": {
-    "RFC-64 finalized VM agent precommit > rejects a roster change after private VM materialization and before head commit": "Error: expected { type: 'bindings', …(#) } to deeply equal {"
+    "RFC-64 finalized VM agent precommit > rejects a roster change after private VM materialization and before head commit": "expected { type: 'bindings', …(#) } to deeply equal { type:"
    }
   },
   "packages/agent/test/rfc64-keep-signed-copy.test.ts": {
    "values": {
-    "telling a signed copy from another one > still owes such a copy of an asset with a private part after a look at the chain": "Error: expected 'promoted' to be 'no-swm' // Object.is equal",
-    "telling a signed copy from another one > takes a public asset over from a kept copy that the store spells in another way, and then lets the copy expire": "AssertionError: expected 'sha#:#…' not to be 'sha#:#…' // Ob"
+    "telling a signed copy from another one > still owes such a copy of an asset with a private part after a look at the chain": "expected 'promoted' to be 'no-swm' // Object.is equality",
+    "telling a signed copy from another one > takes a public asset over from a kept copy that the store spells in another way, and then lets the copy expire": "expected 'sha#:#…' not to be 'sha#:#…' // Object.is equality"
+   }
+  },
+  "packages/agent/test/rfc64-legacy-swm-boundary-v1.test.ts": {
+   "open": {
+    "RFC-64 10.0.16 legacy SWM boundary > when the store is slow at start > asks again when the node's own store queue refuses the read, and gives up on that too": "expected 'Node start: the store (sparql-http) w…' to contain",
+    "RFC-64 10.0.16 legacy SWM boundary > when the store is slow at start > asks for the heads and the markers again, and keeps one capture": "expected Error: The node can't start: the store (b… to be un",
+    "RFC-64 10.0.16 legacy SWM boundary > when the store is slow at start > fails at once on any other error of agent.rfc64.legacySwmBoundary.readLate": "expected # to be +# // Object.is equality"
    }
   },
   "packages/agent/test/rfc64-listed-copy-orders.test.ts": {
    "built-in": {
-    "a round over the copies of one list > gives timers and requests a turn between two removals": "AssertionError: expected [ Array(#) ] to have a length of #"
+    "a round over the copies of one list > gives timers and requests a turn between two removals": "expected [ Array(#) ] to have a length of # but got #"
    }
   },
   "packages/agent/test/rfc64-public-catalog-durability.integration.test.ts": {
    "built-in": {
-    "native catalog applied-head durability > persists exact SWM and VM before applied-head CAS through a store decorator": "Error: The property \"scheduleFlush\" is not defined on the ob",
-    "native catalog applied-head durability > waits out an older in-flight snapshot and durably captures the activated generation": "Error: The property \"scheduleFlush\" is not defined on the ob"
+    "native catalog applied-head durability > persists exact SWM and VM before applied-head CAS through a store decorator": "The property \"scheduleFlush\" is not defined on the object.",
+    "native catalog applied-head durability > waits out an older in-flight snapshot and durably captures the activated generation": "The property \"scheduleFlush\" is not defined on the object."
    }
   },
   "packages/agent/test/rfc64-public-catalog-native-gate1.integration.test.ts": {
    "answers": {
-    "RFC-64 Gate 1 native successor to public SWM > converges a valid two-to-one successor by removing the omitted SWM projection and seal before CAS": "AssertionError: expected { Object (type, bindings, ...) } to"
+    "RFC-64 Gate 1 native successor to public SWM > converges a valid two-to-one successor by removing the omitted SWM projection and seal before CAS": "expected { Object (type, bindings, ...) } to deeply equal {"
    }
   },
   "packages/agent/test/rfc64-returned-expired-share.test.ts": {
    "values": {
-    "what a list has left of an expired share > goes whatever the store makes of the time in the seal (.000Z comes back as Z)": "AssertionError: expected [ '#-#-#T#:#:#Z' ] to deeply equal",
-    "what a list has left of an expired share > goes whatever the store makes of the time in the seal (.100Z comes back as .1Z)": "AssertionError: expected [ '#-#-#T#:#:#Z' ] to deeply equal",
-    "what a list has left of an expired share > goes whatever the store makes of the time in the seal (.120Z comes back as .12Z)": "AssertionError: expected [ '#-#-#T#:#:#Z' ] to deeply equal"
+    "what a list has left of an expired share > goes whatever the store makes of the time in the seal (.000Z comes back as Z)": "expected [ '#-#-#T#:#:#Z' ] to deeply equal [ '#-#-#T#:#:#Z'",
+    "what a list has left of an expired share > goes whatever the store makes of the time in the seal (.100Z comes back as .1Z)": "expected [ '#-#-#T#:#:#Z' ] to deeply equal [ '#-#-#T#:#:#Z'",
+    "what a list has left of an expired share > goes whatever the store makes of the time in the seal (.120Z comes back as .12Z)": "expected [ '#-#-#T#:#:#Z' ] to deeply equal [ '#-#-#T#:#:#Z'"
    }
   },
   "packages/agent/test/share-during-publish.test.ts": {
    "clock": {
-    "content that is shared while a publish of the same asset is open > is told to try again when the result takes too long, keeps its draft, and is shared later by the same call": "Error: expected Error: This node is publishing an earlier… {"
+    "content that is shared while a publish of the same asset is open > is told to try again when the result takes too long, keeps its draft, and is shared later by the same call": "expected Error: This node is publishing an earlier… { …(#) }"
    }
   },
   "packages/agent/test/share-the-store-refuses.test.ts": {
    "values": {
-    "an entity share of the older kind, catch-up of shared memory > with half an escape pair takes the place of the held copy, or leaves it here, as the trial write says": "AssertionError: expected { taken: true, …(#) } to deeply equ",
-    "an entity share of the older kind, recovery of a private graph > with half an escape pair takes the place of the held copy, or leaves it here, as the trial write says": "AssertionError: expected { taken: true, texts: [ '\"party ?\"'"
+    "an entity share of the older kind, catch-up of shared memory > with half an escape pair takes the place of the held copy, or leaves it here, as the trial write says": "expected { taken: true, …(#) } to deeply equal { taken: true",
+    "an entity share of the older kind, recovery of a private graph > with half an escape pair takes the place of the held copy, or leaves it here, as the trial write says": "expected { taken: true, texts: [ '\"party ?\"' ] } to deeply e"
    }
   },
   "packages/agent/test/swm-expiry.test.ts": {
    "clock": {
-    "shared-memory expiry > removes shares without going through the metadata of all others for each of them": "AssertionError: expected # to be less than #"
+    "shared-memory expiry > removes shares without going through the metadata of all others for each of them": "expected # to be less than #"
    }
   },
   "packages/agent/test/swm-materialization-witness.test.ts": {
    "built-in": {
-    "#2079 isGraphAssetMaterialized fast path > skips the CONSTRUCT on a warm second check, and still says materialized": "AssertionError: expected # to be # // Object.is equality"
+    "#2079 isGraphAssetMaterialized fast path > skips the CONSTRUCT on a warm second check, and still says materialized": "expected # to be # // Object.is equality"
    }
   },
   "packages/agent/test/swm-operation-published-at.test.ts": {
    "values": {
-    "timestamp replacement keeps stored evidence through failed writes > reinserts the stored winner atomically with metadata after concurrent deletion (filtered incoming: false)": "AssertionError: expected [ { …(#) }, { …(#) } ] to deep equa",
-    "timestamp replacement keeps stored evidence through failed writes > reinserts the stored winner atomically with metadata after concurrent deletion (filtered incoming: true)": "AssertionError: expected [ { …(#) }, { …(#) } ] to deep equa"
+    "timestamp replacement keeps stored evidence through failed writes > reinserts the stored winner atomically with metadata after concurrent deletion (filtered incoming: false)": "expected [ { …(#) }, { …(#) } ] to deep equally contain { …(",
+    "timestamp replacement keeps stored evidence through failed writes > reinserts the stored winner atomically with metadata after concurrent deletion (filtered incoming: true)": "expected [ { …(#) }, { …(#) } ] to deep equally contain { …("
    }
   },
   "packages/agent/test/swm-sender-key-pending-by-agent.test.ts": {
    "built-in": {
-    "createAndDistributeSwmSenderKeyEpoch: missing-peerId soft success > drains every unstarted fixture store before cleanup, including an older restart boot": "Error: Test timed out in #ms."
+    "createAndDistributeSwmSenderKeyEpoch: missing-peerId soft success > drains every unstarted fixture store before cleanup, including an older restart boot": [
+     "Test timed out in #ms.",
+     "STACK_TRACE_ERROR"
+    ]
    }
   },
   "packages/agent/test/swm-snapshot-materializer.test.ts": {
    "built-in": {
-    "createSharedMemorySnapshotMaterializer against a real OxigraphStore > isGraphAssetMaterialized > evicts the oldest entries when the bounded memo reaches its limit": "AssertionError: expected # to be # // Object.is equality",
-    "createSharedMemorySnapshotMaterializer against a real OxigraphStore > isGraphAssetMaterialized > fails open when the write-revision capability throws": "Error: The property \"getWriteRevision\" is not defined on the"
+    "createSharedMemorySnapshotMaterializer against a real OxigraphStore > isGraphAssetMaterialized > evicts the oldest entries when the bounded memo reaches its limit": "expected # to be # // Object.is equality",
+    "createSharedMemorySnapshotMaterializer against a real OxigraphStore > isGraphAssetMaterialized > fails open when the write-revision capability throws": "The property \"getWriteRevision\" is not defined on the object"
    }
   },
   "packages/agent/test/sync-exact-data-session.test.ts": {
    "requests": {
-    "exact DATA session owner boundaries > asks for the size of an asset again when the question has failed": "Error: promise resolved \"{ rows: [ { …(#) }, { …(#) }, …(#)",
-    "exact DATA session owner boundaries > keeps one retained manifest and bounded cursor reader after intrinsic snapshot fallback": "AssertionError: expected false to be true // Object.is equal",
-    "exact DATA session owner boundaries > reads the assets of a page one after the other, and none beyond the one that fills it, from a store that is asked for the size": "AssertionError: expected [ '#: #', '#: #', '#: #', …(#) ] to",
-    "exact DATA session owner boundaries > reads the assets of a page one after the other, and none beyond the one that fills it, from a store that limits its answers": "AssertionError: expected [ '#: #', '#: #', '#: #', …(#) ] to"
+    "exact DATA session owner boundaries > asks for the size of an asset again when the question has failed": "promise resolved \"{ rows: [ { …(#) }, { …(#) }, …(#) ] }\" in",
+    "exact DATA session owner boundaries > keeps one retained manifest and bounded cursor reader after intrinsic snapshot fallback": "expected false to be true // Object.is equality",
+    "exact DATA session owner boundaries > reads the assets of a page one after the other, and none beyond the one that fills it, from a store that is asked for the size": "expected [ '#: #', '#: #', '#: #', …(#) ] to deeply equal [",
+    "exact DATA session owner boundaries > reads the assets of a page one after the other, and none beyond the one that fills it, from a store that limits its answers": "expected [ '#: #', '#: #', '#: #', …(#) ] to deeply equal ["
    },
    "built-in": {
-    "exact DATA session owner boundaries > releases an unadopted response lease when the source changes during its read": "Error: promise resolved \"{ rows: [ { …(#) }, { …(#) } ], …(#"
+    "exact DATA session owner boundaries > releases an unadopted response lease when the source changes during its read": "promise resolved \"{ rows: [ { …(#) }, { …(#) } ], …(#) }\" in"
    }
   },
   "packages/agent/test/sync-exact-restart-after-write.test.ts": {
    "built-in": {
-    "a node that publishes while it serves one asset > serves the first page again under the same session after refusing a later one": "Error: promise resolved \"[ …(#) ]\" instead of rejecting"
+    "a node that publishes while it serves one asset > serves the first page again under the same session after refusing a later one": "promise resolved \"[ …(#) ]\" instead of rejecting"
    }
   },
   "packages/agent/test/sync-exact-serving-recovery.test.ts": {
    "requests": {
-    "adaptive exact DATA wire continuations > keeps one plan and one row order across learned 64 to 512 pages for JSON requests": "AssertionError: expected # to be +# // Object.is equality",
-    "adaptive exact DATA wire continuations > keeps one plan and one row order across learned 64 to 512 pages for pipe requests": "AssertionError: expected # to be +# // Object.is equality",
-    "bounded exact DATA serving recovery > byte-fits large UTF-8 literals and seeks from the actual emitted prefix until empty EOF": "AssertionError: expected 'SELECT ?s ?p ?o WHERE { GRAPH <did",
-    "bounded exact DATA serving recovery > continues the retained exact plan after an unrelated payload write in the same Context Graph": "AssertionError: expected 'SELECT ?s ?p ?o WHERE { GRAPH <did",
-    "bounded exact DATA serving recovery > halves a rejected bounded store read without restarting the plan or skipping rows": "AssertionError: expected 'SELECT ?s ?p ?o WHERE { GRAPH <did",
-    "bounded exact DATA serving recovery > reads few rows at a time from an embedded store when the asset is too large for one answer": "AssertionError: expected # to be # // Object.is equality",
-    "bounded exact DATA serving recovery > serves 1,200 rows in three 512-row windows and an explicit EOF using one retained plan": "AssertionError: expected 'SELECT ?s ?p ?o WHERE { GRAPH <did"
+    "adaptive exact DATA wire continuations > keeps one plan and one row order across learned 64 to 512 pages for JSON requests": "expected # to be +# // Object.is equality",
+    "adaptive exact DATA wire continuations > keeps one plan and one row order across learned 64 to 512 pages for pipe requests": "expected # to be +# // Object.is equality",
+    "bounded exact DATA serving recovery > byte-fits large UTF-8 literals and seeks from the actual emitted prefix until empty EOF": "expected 'SELECT ?s ?p ?o WHERE { GRAPH <did:dk…' to contain",
+    "bounded exact DATA serving recovery > continues the retained exact plan after an unrelated payload write in the same Context Graph": "expected 'SELECT ?s ?p ?o WHERE { GRAPH <did:dk…' to contain",
+    "bounded exact DATA serving recovery > halves a rejected bounded store read without restarting the plan or skipping rows": "expected 'SELECT ?s ?p ?o WHERE { GRAPH <did:dk…' to contain",
+    "bounded exact DATA serving recovery > reads few rows at a time from an embedded store when the asset is too large for one answer": "expected # to be # // Object.is equality",
+    "bounded exact DATA serving recovery > serves 1,200 rows in three 512-row windows and an explicit EOF using one retained plan": "expected 'SELECT ?s ?p ?o WHERE { GRAPH <did:dk…' to contain"
    },
    "built-in": {
-    "bounded exact DATA serving recovery > fences a same-token continuation after a local write and lets a fresh token rebuild": "Error: promise resolved \"'<urn:exact-serving:#:#> <urn:exa…'"
+    "bounded exact DATA serving recovery > fences a same-token continuation after a local write and lets a fresh token rebuild": "promise resolved \"'<urn:exact-serving:#:#> <urn:exa…'\" inste"
    }
   },
   "packages/agent/test/sync-responder-admission-parity.test.ts": {
    "fault": {
-    "sync responder graph admission planner > uses top-level durable meta for sinceBatchId filtering without emitting it as data": "AssertionError: expected '<urn:delta:top-meta-root> <http://"
+    "sync responder graph admission planner > uses top-level durable meta for sinceBatchId filtering without emitting it as data": "expected '<urn:delta:top-meta-root> <http://sch…' not to con"
    }
   },
   "packages/agent/test/sync-responder-concurrent-interleaving.test.ts": {
    "fault": {
-    "sync responder pagination interleaving > falls back to store-bounded delta paging for an oversized sinceBatchId snapshot": "AssertionError: expected '<urn:delta-root:#> <http://dkg.io/"
+    "sync responder pagination interleaving > falls back to store-bounded delta paging for an oversized sinceBatchId snapshot": "expected '<urn:delta-root:#> <http://dkg.io/ont…' not to con"
    }
   },
   "packages/agent/test/sync-responder-cursor.test.ts": {
    "fault": {
-    "sync responder — Phase C sinceBatchId delta filter > does not let another CG reusing the same rootEntity IRI leak into the delta": "AssertionError: expected '<urn:root:#> <http://dkg.io/ontolo",
-    "sync responder — Phase C sinceBatchId delta filter > drops skolemized subjects of excluded KAs (root 8 child dropped when since=8)": "AssertionError: expected '<urn:root:#> <http://dkg.io/ontolo",
-    "sync responder — Phase C sinceBatchId delta filter > filters rootless graph-scoped KAs by assertion graph batchId": "AssertionError: expected '<urn:rootless:old> <http://dkg.io/",
-    "sync responder — Phase C sinceBatchId delta filter > honors a legacy batchId placed directly on the KA (not the KC)": "AssertionError: expected '<urn:root:#> <http://dkg.io/ontolo",
-    "sync responder — Phase C sinceBatchId delta filter > honors an UNTYPED batchId literal (legacy shape) in the delta comparison": "AssertionError: expected '<urn:root:#> <http://dkg.io/ontolo",
-    "sync responder — Phase C sinceBatchId delta filter > honors collapsed single-root KA metadata without dkg:partOf": "AssertionError: expected '<urn:root:#> <http://dkg.io/ontolo",
-    "sync responder — Phase C sinceBatchId delta filter > uses bounded store queries for caught-up delta pages": "AssertionError: expected '<urn:extra:#> <http://dkg.io/ontol",
-    "sync responder — Phase C sinceBatchId delta filter > with sinceBatchId at/over head returns no data triples (caught up)": "AssertionError: expected '<urn:root:#> <http://dkg.io/ontolo",
-    "sync responder — Phase C sinceBatchId delta filter > with sinceBatchId=5, returns only data for KCs with batchId > 5": "AssertionError: expected '<urn:root:#> <http://dkg.io/ontolo"
+    "sync responder — Phase C sinceBatchId delta filter > does not let another CG reusing the same rootEntity IRI leak into the delta": "expected '<urn:root:#> <http://dkg.io/ontology/…' not to con",
+    "sync responder — Phase C sinceBatchId delta filter > drops skolemized subjects of excluded KAs (root 8 child dropped when since=8)": "expected '<urn:root:#> <http://dkg.io/ontology/…' not to con",
+    "sync responder — Phase C sinceBatchId delta filter > filters rootless graph-scoped KAs by assertion graph batchId": "expected '<urn:rootless:old> <http://dkg.io/ont…' not to con",
+    "sync responder — Phase C sinceBatchId delta filter > honors a legacy batchId placed directly on the KA (not the KC)": "expected '<urn:root:#> <http://dkg.io/ontology/…' not to con",
+    "sync responder — Phase C sinceBatchId delta filter > honors an UNTYPED batchId literal (legacy shape) in the delta comparison": "expected '<urn:root:#> <http://dkg.io/ontology/…' not to con",
+    "sync responder — Phase C sinceBatchId delta filter > honors collapsed single-root KA metadata without dkg:partOf": "expected '<urn:root:#> <http://dkg.io/ontology/…' not to con",
+    "sync responder — Phase C sinceBatchId delta filter > uses bounded store queries for caught-up delta pages": "expected '<urn:extra:#> <http://dkg.io/ontology…' not to con",
+    "sync responder — Phase C sinceBatchId delta filter > with sinceBatchId at/over head returns no data triples (caught up)": "expected '<urn:root:#> <http://dkg.io/ontology/…' not to con",
+    "sync responder — Phase C sinceBatchId delta filter > with sinceBatchId=5, returns only data for KCs with batchId > 5": "expected '<urn:root:#> <http://dkg.io/ontology/…' not to con"
    }
   },
   "packages/agent/test/sync-responder-oversized-fallback.test.ts": {
    "values": {
-    "oversized responder fallback is store-bounded and set-equivalent > gets every xsd:dateTime once when each page ends between two of them": "AssertionError: expected [] to have a length of # but got +#",
-    "oversized responder fallback is store-bounded and set-equivalent > gets every xsd:double once when each page ends between two of them": "AssertionError: expected [ …(#) ] to deeply equal [ …(#) ]",
-    "oversized responder fallback is store-bounded and set-equivalent > gets every xsd:float once when each page ends between two of them": "AssertionError: expected [ …(#) ] to deeply equal [ …(#) ]",
-    "oversized responder fallback is store-bounded and set-equivalent > gets every xsd:time once when each page ends between two of them": "AssertionError: expected [] to have a length of # but got +#"
+    "oversized responder fallback is store-bounded and set-equivalent > gets every xsd:dateTime once when each page ends between two of them": "expected [] to have a length of # but got +#",
+    "oversized responder fallback is store-bounded and set-equivalent > gets every xsd:double once when each page ends between two of them": "expected [ …(#) ] to deeply equal [ …(#) ]",
+    "oversized responder fallback is store-bounded and set-equivalent > gets every xsd:float once when each page ends between two of them": "expected [ …(#) ] to deeply equal [ …(#) ]",
+    "oversized responder fallback is store-bounded and set-equivalent > gets every xsd:time once when each page ends between two of them": "expected [] to have a length of # but got +#"
    },
    "requests": {
-    "oversized responder fallback is store-bounded and set-equivalent > fails closed on cursor boundaries and preserves graph transitions": "Error: promise resolved \"[ { s: 'urn:a:#', …(#) } ]\" instead",
-    "oversized responder fallback is store-bounded and set-equivalent > uses a session cursor after the first oversized exact-graph page": "AssertionError: expected [ +#, #, #, #, #, #, …(#) ] to deep"
+    "oversized responder fallback is store-bounded and set-equivalent > fails closed on cursor boundaries and preserves graph transitions": "promise resolved \"[ { s: 'urn:a:#', …(#) } ]\" instead of rej",
+    "oversized responder fallback is store-bounded and set-equivalent > uses a session cursor after the first oversized exact-graph page": "expected [ +#, #, #, #, #, #, …(#) ] to deeply equal [ +#, +"
    }
   },
   "packages/agent/test/unscoped-query-consistency.test.ts": {
    "scope": {
-    "unscoped query execution consistency > detects create/read/delete ABA even when the final graph inventory is identical": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped query execution consistency > marks a withheld result as retryable, and a store that can never serve the query as not": "AssertionError: expected Error: Unscoped query requires a st",
-    "unscoped query execution consistency > owns admission and releases the original result only after execution is checked": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped query execution consistency > preserves the original admission failure": "Error: expected Error: Unscoped query requires a store wi… {",
-    "unscoped query execution consistency > preserves the original execution failure": "Error: expected Error: Unscoped query requires a store wi… {",
-    "unscoped query execution consistency > rejects a same-URI replacement while an asynchronous read is materializing": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped query execution consistency > rejects any graph write within the captured interval: ": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped query execution consistency > rejects any graph write within the captured interval: did:dkg:context-graph:private": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped query execution consistency > rejects any graph write within the captured interval: urn:public": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped query execution consistency > rejects metadata authority invalidation even without a store-generation change": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped query execution consistency > returns the denial shape without executing user SPARQL": "Error: Unscoped query requires a store with all-writer consi",
-    "unscoped query execution consistency > withholds data changed during admission": "Error: expected [Function] to throw error matching /changed/",
-    "unscoped query execution consistency > withholds data changed during execution": "Error: expected [Function] to throw error matching /changed/"
+    "unscoped query execution consistency > detects create/read/delete ABA even when the final graph inventory is identical": "Unscoped query requires a store with all-writer consistency",
+    "unscoped query execution consistency > marks a withheld result as retryable, and a store that can never serve the query as not": "expected Error: Unscoped query requires a store wi… { code:",
+    "unscoped query execution consistency > owns admission and releases the original result only after execution is checked": "Unscoped query requires a store with all-writer consistency",
+    "unscoped query execution consistency > preserves the original admission failure": "expected Error: Unscoped query requires a store wi… { code:",
+    "unscoped query execution consistency > preserves the original execution failure": "expected Error: Unscoped query requires a store wi… { code:",
+    "unscoped query execution consistency > rejects a same-URI replacement while an asynchronous read is materializing": "Unscoped query requires a store with all-writer consistency",
+    "unscoped query execution consistency > rejects any graph write within the captured interval: ": "Unscoped query requires a store with all-writer consistency",
+    "unscoped query execution consistency > rejects any graph write within the captured interval: did:dkg:context-graph:private": "Unscoped query requires a store with all-writer consistency",
+    "unscoped query execution consistency > rejects any graph write within the captured interval: urn:public": "Unscoped query requires a store with all-writer consistency",
+    "unscoped query execution consistency > rejects metadata authority invalidation even without a store-generation change": "Unscoped query requires a store with all-writer consistency",
+    "unscoped query execution consistency > returns the denial shape without executing user SPARQL": "Unscoped query requires a store with all-writer consistency",
+    "unscoped query execution consistency > withholds data changed during admission": "expected [Function] to throw error matching /changed/ but go",
+    "unscoped query execution consistency > withholds data changed during execution": "expected [Function] to throw error matching /changed/ but go"
    },
    "built-in": {
-    "unscoped query execution consistency > accepts an unchanged actual store through a decorator and keeps physical default-graph reads": "Error: The property \"getWriteRevision\" is not defined on the"
+    "unscoped query execution consistency > accepts an unchanged actual store through a decorator and keeps physical default-graph reads": "The property \"getWriteRevision\" is not defined on the object"
    }
   },
   "packages/agent/test/vm-promotion-gate.test.ts": {
    "clock": {
-    "core VM-promotion guarantees > durable update path > signs for the sub-graph of a registered graph when an id of that name is only announced, with the outer one first": "AssertionError: expected false to be true // Object.is equal"
+    "core VM-promotion guarantees > durable update path > signs for the sub-graph of a registered graph when an id of that name is only announced, with the outer one first": "expected false to be true // Object.is equality"
    }
   },
   "packages/agent/test/vm-recovery-new-assets.test.ts": {
    "clock": {
-    "a new asset > is asked for at once when the chain reports another version, also after a pass that found many others missing": "AssertionError: expected [ [ +#, # ] ] to deeply equal [ [ +",
-    "a new asset > that nobody had for long is asked for at once when the chain reports another version of it": "AssertionError: expected [ [ #, # ] ] to deeply equal [ [ #,"
+    "a new asset > is asked for at once when the chain reports another version, also after a pass that found many others missing": "expected [ [ +#, # ] ] to deeply equal [ [ +#, # ] ]",
+    "a new asset > that nobody had for long is asked for at once when the chain reports another version of it": "expected [ [ #, # ] ] to deeply equal [ [ #, # ] ]"
    }
   },
   "packages/agent/test/vm-recovery-stream-evidence-retry-host.test.ts": {
    "clock": {
-    "registered-public observation gating the stream wire > never reads it more often than the spacing allows": "AssertionError: expected \"resolveRegisteredContextGraphAutho",
-    "registered-public observation gating the stream wire > restores the stream wire for the later providers when the observation recovers during the pass": "AssertionError: expected '#D#KooWZZStreamCore' to be '#D#Koo"
+    "registered-public observation gating the stream wire > never reads it more often than the spacing allows": "expected \"resolveRegisteredContextGraphAuthority\" to be call",
+    "registered-public observation gating the stream wire > restores the stream wire for the later providers when the observation recovers during the pass": "expected '#D#KooWZZStreamCore' to be '#D#KooWAAStreamOlder'"
    }
   },
   "packages/agent/test/vm-refresh-after-update.test.ts": {
    "clock": {
-    "VM refresh worker (#2858) > retries an attempt that outlives its deadline instead of dropping it": "AssertionError: expected # to be +# // Object.is equality"
+    "VM refresh worker (#2858) > retries an attempt that outlives its deadline instead of dropping it": "expected # to be +# // Object.is equality"
    }
   },
   "packages/cli/test/approved-member-empty-graph-first-write.test.ts": {
    "race": {
-    "first write of an approved member into an empty registered private graph > when the metadata comes after every one-shot attempt > is synced by the repeat, without a second subscribe, and can then write": "AssertionError: expected [ #, # ] to deeply equal [ # ]"
+    "first write of an approved member into an empty registered private graph > when the metadata comes after every one-shot attempt > is synced by the repeat, without a second subscribe, and can then write": "expected [ #, # ] to deeply equal [ # ]"
    }
   },
   "packages/cli/test/async-promote-worker-diagnostics.test.ts": {
    "clock": {
-    "runPromoteJob diagnostics > does not wait for an unresolved logger before queue.fail reaches terminal state": "AssertionError: expected false to be true // Object.is equal"
+    "runPromoteJob diagnostics > does not wait for an unresolved logger before queue.fail reaches terminal state": "expected false to be true // Object.is equality"
    }
   },
   "packages/cli/test/async-promote-worker.test.ts": {
    "clock": {
-    "runPromoteJob > async admission usage figures > measures each lease renewal, and shows one still waiting as pending": "AssertionError: expected # to be +# // Object.is equality"
+    "runPromoteJob > async admission usage figures > measures each lease renewal, and shows one still waiting as pending": "expected # to be +# // Object.is equality"
    }
   },
   "packages/cli/test/async-vm-publish-registration-funds.test.ts": {
    "clock": {
-    "a queued publish whose graph cannot be registered for lack of funds > gives jobs that need the same registration at the same moment one attempt and one next try, and all go through after a top-up": "AssertionError: expected # to be # // Object.is equality"
+    "a queued publish whose graph cannot be registered for lack of funds > gives jobs that need the same registration at the same moment one attempt and one next try, and all go through after a top-up": "expected # to be # // Object.is equality"
    }
   },
   "packages/cli/test/durable-share-snapshot-writes.test.ts": {
    "built-in": {
-    "durable share on a persisted embedded store > finishes the share exactly once from what a crash after any of its store writes leaves on disk": "Error: promise rejected \"Error: ENOENT: no such file or dire",
-    "durable share on a persisted embedded store > still waits for disk on every commit marker of an unbound job": "AssertionError: expected { outcome: 'failed_terminal', …(#)"
+    "durable share on a persisted embedded store > finishes the share exactly once from what a crash after any of its store writes leaves on disk": "promise rejected \"Error: ENOENT: no such file or directory,…",
+    "durable share on a persisted embedded store > still waits for disk on every commit marker of an unbound job": "expected { outcome: 'failed_terminal', …(#) } to match objec"
+   }
+  },
+  "packages/cli/test/durable-synchronous-share-bookkeeping.test.ts": {
+   "open": {
+    "durable synchronous share: bookkeeping > reclaims a completed bound share after a failed atomic success write": "expected 'running' to be 'succeeded' // Object.is equality",
+    "durable synchronous share: bookkeeping > reclaims a completed bound share after a failed legacy success write": "expected 'running' to be 'succeeded' // Object.is equality"
+   }
+  },
+  "packages/cli/test/entity-search.test.ts": {
+   "open": {
+    "keeps the document hydration bound out of subgraph metadata during index": "TimeoutError: The operation was aborted due to timeout",
+    "keeps the document hydration bound out of subgraph metadata during search": "TimeoutError: The operation was aborted due to timeout"
    }
   },
   "packages/cli/test/marketplace-offer-stopped-node.test.ts": {
    "clock": {
-    "an offer whose renewal stopped at a store write > is renewed on the same asset, on a store with single updates": "Error: Test timed out in #ms.",
-    "an offer whose renewal stopped at a store write > is renewed on the same asset, on a store without single updates": "Error: Test timed out in #ms."
+    "an offer whose renewal stopped at a store write > is renewed on the same asset, on a store with single updates": [
+     "Test timed out in #ms.",
+     "STACK_TRACE_ERROR"
+    ],
+    "an offer whose renewal stopped at a store write > is renewed on the same asset, on a store without single updates": [
+     "Test timed out in #ms.",
+     "STACK_TRACE_ERROR"
+    ]
    }
   },
   "packages/cli/test/marketplace-serving.evm.test.ts": {
    "race": {
-    "serving between two nodes on Hardhat > withdraws a service its settings no longer name, by an update of its asset, and the buyer drops it": "AssertionError: expected { listed: true, …(#) } to match obj"
+    "serving between two nodes on Hardhat > withdraws a service its settings no longer name, by an update of its asset, and the buyer drops it": "expected { listed: true, …(#) } to match object { Object (li"
    }
   },
   "packages/cli/test/metrics-queries.test.ts": {
    "answers": {
-    "createStoreCountMetrics > keeps counting after a core-cache job, leaving the marked graph out as unscoped reads do": "AssertionError: expected { triples: #, kcs: #, kas: #, …(#)"
+    "createStoreCountMetrics > keeps counting after a core-cache job, leaving the marked graph out as unscoped reads do": "expected { triples: #, kcs: #, kas: #, …(#) } to deeply equa"
    }
   },
   "packages/cli/test/query-internal-limit-route.test.ts": {
    "scope": {
-    "classifies a real oversized catalog stream through unscoped agent admission and /api/query": "AssertionError: expected # to be # // Object.is equality",
-    "classifies a real oversized result stream through unscoped agent admission and /api/query": "AssertionError: expected # to be # // Object.is equality"
+    "classifies a real oversized catalog stream through unscoped agent admission and /api/query": "expected # to be # // Object.is equality",
+    "classifies a real oversized result stream through unscoped agent admission and /api/query": "expected # to be # // Object.is equality"
    }
   },
   "packages/cli/test/query-route-lifecycle.test.ts": {
    "scope": {
-    "/api/query request lifecycle > answers an unscoped query that lost its consistency check with a retryable 503": "Error: Unscoped query requires a store with all-writer consi"
+    "/api/query request lifecycle > answers an unscoped query that lost its consistency check with a retryable 503": "Unscoped query requires a store with all-writer consistency"
    }
   },
   "packages/cli/test/query-route-unheld-context-graph.test.ts": {
    "scope": {
-    "answers an unscoped query with a 503 that names the way out while a graph cannot be checked, unless another one refuses the caller": "AssertionError: {\"error\":\"Unscoped query requires a store wi",
-    "keeps the routes answering a caller who may read the context graph": "AssertionError: {\"error\":\"Unscoped query requires a store wi",
-    "says why an unscoped ASK was not run, and never on a query that names a graph": "AssertionError: {\"error\":\"Unscoped query requires a store wi",
-    "says why an unscoped CONSTRUCT was not run, and never on a query that names a graph": "AssertionError: {\"error\":\"Unscoped query requires a store wi",
-    "says why an unscoped SELECT was not run, and never on a query that names a graph": "AssertionError: {\"error\":\"Unscoped query requires a store wi"
+    "answers an unscoped query with a 503 that names the way out while a graph cannot be checked, unless another one refuses the caller": "{\"error\":\"Unscoped query requires a store with all-writer co",
+    "keeps the routes answering a caller who may read the context graph": "{\"error\":\"Unscoped query requires a store with all-writer co",
+    "says why an unscoped ASK was not run, and never on a query that names a graph": "{\"error\":\"Unscoped query requires a store with all-writer co",
+    "says why an unscoped CONSTRUCT was not run, and never on a query that names a graph": "{\"error\":\"Unscoped query requires a store with all-writer co",
+    "says why an unscoped SELECT was not run, and never on a query that names a graph": "{\"error\":\"Unscoped query requires a store with all-writer co"
+   }
+  },
+  "packages/cli/test/retention-share-sweep.test.ts": {
+   "open": {
+    "the share sweep over the production wiring > when the queue and agent expose different wrappers over the same data > the starter owns one timer and drains it at shutdown": "expected # to be +# // Object.is equality"
    }
   },
   "packages/cli/test/rollback-read-graphs.test.ts": {
    "built-in": {
-    "opening a stopped node store for the rollback > opens the default embedded store in the data directory when none is configured": "AssertionError: expected false to be true // Object.is equal",
-    "opening a stopped node store for the rollback > opens the default embedded store, with its settings, for a store section that holds only settings": "AssertionError: expected false to be true // Object.is equal"
+    "opening a stopped node store for the rollback > opens the default embedded store in the data directory when none is configured": "expected false to be true // Object.is equality",
+    "opening a stopped node store for the rollback > opens the default embedded store, with its settings, for a store section that holds only settings": "expected false to be true // Object.is equality"
    }
   },
   "packages/cli/test/rollback-stores.test.ts": {
    "built-in": {
-    "dkg rollback drops read-graph partitions > drops them after the inventory is held when the data directory notes them": "AssertionError: expected # to be undefined",
-    "dkg rollback drops read-graph partitions > drops them when there is no inventory to hold": "AssertionError: expected # to be undefined"
+    "dkg rollback drops read-graph partitions > drops them after the inventory is held when the data directory notes them": "expected # to be undefined",
+    "dkg rollback drops read-graph partitions > drops them when there is no inventory to hold": "expected # to be undefined"
    }
   },
   "packages/cli/test/sealed-create-retry-route.test.ts": {
    "built-in": {
-    "(the file itself)": ""
+    "(the file itself)": "no text",
+    "durable interrupted sharing recovery over real HTTP > (the group itself)": "This test reads a file of the built-in store"
    }
   },
   "packages/cli/test/semantic-runtime-asset-program.test.ts": {
    "fault": {
-    "tenant-approved asset creation through real Wasm > recovers lost committed-write against native DKG create/history/query/finalize and SQLite reopen": "Error: promise rejected \"Error: Execution Knowledge Asset ha",
-    "tenant-approved asset creation through real Wasm > recovers lost finalize against native DKG create/history/query/finalize and SQLite reopen": "Error: expected [Function] to throw error including 'lost na",
-    "tenant-approved asset creation through real Wasm > recovers lost write against native DKG create/history/query/finalize and SQLite reopen": "Error: promise rejected \"Error: Execution Knowledge Asset wr"
+    "tenant-approved asset creation through real Wasm > recovers lost committed-write against native DKG create/history/query/finalize and SQLite reopen": "promise rejected \"Error: Execution Knowledge Asset has diff…",
+    "tenant-approved asset creation through real Wasm > recovers lost finalize against native DKG create/history/query/finalize and SQLite reopen": "expected [Function] to throw error including 'lost native re",
+    "tenant-approved asset creation through real Wasm > recovers lost write against native DKG create/history/query/finalize and SQLite reopen": "promise rejected \"Error: Execution Knowledge Asset write is…"
    }
   },
   "packages/cli/test/semantic-runtime-native-assets.test.ts": {
    "fault": {
-    "seals typed-date .3001 with non-default executor and recovers a committed write across reopen": "Error: ASSET_CONTENT_CONFLICT"
+    "seals typed-date .3001 with non-default executor and recovers a committed write across reopen": "ASSET_CONTENT_CONFLICT"
    },
    "values": {
-    "compares owned partial writes by exact typed value: \"2026-11-03T10:40:28.300Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>, stored \"2026-11-03T10:40:28.3001Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>": "Error: promise resolved \"{ status: 'succeeded', …(#) }\" inst"
+    "compares owned partial writes by exact typed value: \"2026-11-03T10:40:28.300Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>, stored \"2026-11-03T10:40:28.3001Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>": "promise resolved \"{ status: 'succeeded', …(#) }\" instead of"
+   },
+   "open": {
+    "compares owned partial writes by exact typed value: \"2026-11-03T10:40:28.3001Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>": "promise resolved \"{ status: 'succeeded', …(#) }\" instead of"
    }
   },
   "packages/cli/test/semantic-runtime-receipt-lifecycle.test.ts": {
    "values": {
-    "exact receipt timestamp readback through Oxigraph > refuses changed or inexact content: \"2026-11-03T10:40:28.300\"^^<http://www.w3.org/2001/XMLSchema#dateTime>": "Error: promise resolved \"{ layer: 'wm' }\" instead of rejecti",
-    "exact receipt timestamp readback through Oxigraph > refuses changed or inexact content: \"2026-11-03T10:40:28.3001Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>": "Error: promise resolved \"{ layer: 'wm' }\" instead of rejecti"
+    "exact receipt timestamp readback through Oxigraph > refuses changed or inexact content: \"2026-11-03T10:40:28.300\"^^<http://www.w3.org/2001/XMLSchema#dateTime>": "promise resolved \"{ layer: 'wm' }\" instead of rejecting",
+    "exact receipt timestamp readback through Oxigraph > refuses changed or inexact content: \"2026-11-03T10:40:28.3001Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>": "promise resolved \"{ layer: 'wm' }\" instead of rejecting"
    }
   },
   "packages/cli/test/write-preflight-coalescing-seam.test.ts": {
    "race": {
-    "concurrent write preflights with the real probe > completes a fresh admission for a synced graph while an ordinary probe for the same caller is queued": "Error: still waiting on the probe that was held",
-    "concurrent write preflights with the real probe > still runs the content read of a graph that is not synced on the shared scheduler": "AssertionError: expected null to be '#…' // Object.is equali"
+    "concurrent write preflights with the real probe > completes a fresh admission for a synced graph while an ordinary probe for the same caller is queued": "still waiting on the probe that was held",
+    "concurrent write preflights with the real probe > still runs the content read of a graph that is not synced on the shared scheduler": "expected null to be '#…' // Object.is equality"
    }
   },
   "packages/node-ui/test/chat-history-readers.real-store.differential.test.ts": {
    "answers": {
-    "chat-history readers against the frozen pre-refactor readers, over a real store > getRecentChats and getSession return the same messages and ask the same queries, for every subject layout": "Error: seed #, getRecentChats(#): expected [ { session: 's-#"
+    "chat-history readers against the frozen pre-refactor readers, over a real store > getRecentChats and getSession return the same messages and ask the same queries, for every subject layout": [
+     "seed #, getSession(s-#, {}): expected { session: 's-#', mess",
+     "seed #, getRecentChats(#): expected [ { session: 's-#', …(#)"
+    ]
    }
   },
   "packages/node-ui/test/chat-memory-subject-ownership.test.ts": {
    "answers": {
-    "chat turn subject ownership and precedence > explicitly prefers a scoped subject for transitions, history, and graph delta": "AssertionError: expected 'stored' to be 'failed' // Object.i",
-    "chat turn subject ownership and precedence > never projects an unattributable shared legacy completion into either session": "AssertionError: expected [ 'A completed', 'A completed' ] to"
+    "chat turn subject ownership and precedence > explicitly prefers a scoped subject for transitions, history, and graph delta": "expected 'stored' to be 'failed' // Object.is equality",
+    "chat turn subject ownership and precedence > never projects an unattributable shared legacy completion into either session": "expected [ 'A completed', 'A completed' ] to deeply equal Ar"
    }
   },
   "packages/publisher/test/async-lift-chain-proof-cadence.test.ts": {
    "clock": {
-    "GH#2270 chain-proof cadence > pass ordering and residue through the real reconciliation path (r6) > a HUNG inventory read cannot block later passes — released at EXACTLY the configured cap": "Error: Test timed out in #ms.",
-    "GH#2270 chain-proof cadence > pass ordering and residue through the real reconciliation path (r6) > a held job cleared while its verdict is in flight releases its schedule slot": "Error: Test timed out in #ms."
+    "GH#2270 chain-proof cadence > pass ordering and residue through the real reconciliation path (r6) > a HUNG inventory read cannot block later passes — released at EXACTLY the configured cap": "STACK_TRACE_ERROR",
+    "GH#2270 chain-proof cadence > pass ordering and residue through the real reconciliation path (r6) > a held job cleared while its verdict is in flight releases its schedule slot": "STACK_TRACE_ERROR"
+   }
+  },
+  "packages/publisher/test/async-lift-chain-proof-dispatch-2270.test.ts": {
+   "open": {
+    "GH#2270 proof-first chain dispatcher > the sweep is bounded — a held population cannot monopolize startup [r18] > a deferred job becomes due again once its backoff has ELAPSED": "STACK_TRACE_ERROR",
+    "GH#2270 proof-first chain dispatcher > the sweep is bounded — a held population cannot monopolize startup [r18] > a resolver that NEVER settles cannot keep recover() pending past the budget": "STACK_TRACE_ERROR",
+    "GH#2270 proof-first chain dispatcher > the sweep is bounded — a held population cannot monopolize startup [r18] > an UNFORMABLE held job costs no batch slot, so it cannot starve the jobs behind it": "STACK_TRACE_ERROR",
+    "GH#2270 proof-first chain dispatcher > the sweep is bounded — a held population cannot monopolize startup [r18] > two OVERLAPPING passes cannot enter the same repair [r27]": "expected # to be greater than #"
    }
   },
   "packages/publisher/test/async-lift-journal-completion-ownership.test.ts": {
    "clock": {
-    "journal completion retains operation ownership > observes terminal primary and wallet release before the held journal, then full settlement afterward": "AssertionError: expected false to be true // Object.is equal"
+    "journal completion retains operation ownership > observes terminal primary and wallet release before the held journal, then full settlement afterward": "expected false to be true // Object.is equality"
    }
   },
   "packages/publisher/test/async-lift-journal-context.test.ts": {
    "built-in": {
-    "keeps async-context resources bounded across completed publisher lifetimes": "AssertionError: expected # to be less than or equal to #"
+    "keeps async-context resources bounded across completed publisher lifetimes": "expected # to be less than or equal to #"
    }
   },
   "packages/publisher/test/async-lift-receipt-hint-core.test.ts": {
    "clock": {
-    "receipt-hint lane: core and evidence > shows a receipt to another publisher instance over the same store before it is persisted": "AssertionError: expected { acceptedAt: #, …(#) } to not have"
+    "receipt-hint lane: core and evidence > shows a receipt to another publisher instance over the same store before it is persisted": "expected { acceptedAt: #, …(#) } to not have property \"recei"
+   }
+  },
+  "packages/publisher/test/async-lift-receipt-hint-scheduling.test.ts": {
+   "open": {
+    "receipt-hint lane: scheduling and fairness > a lone walk lane gets the full pass budget, not the competing-lanes split": "expected # to be greater than or equal to #"
    }
   },
   "packages/publisher/test/async-lift-reconcile-demand.test.ts": {
    "clock": {
-    "async-lift reconciliation demand channel > rotates the live reconcile walk so a budget-truncated pass cannot starve the tail": "AssertionError: expected +# to be # // Object.is equality"
+    "async-lift reconciliation demand channel > rotates the live reconcile walk so a budget-truncated pass cannot starve the tail": "expected +# to be # // Object.is equality"
    }
   },
   "packages/publisher/test/async-lift-retention-holds.test.ts": {
    "clock": {
-    "an admission, a claim or a clear that meets a sweep (AC7: the concurrent-admission test) > does not delete the record a bulk clear keeps for the same reason: both apply the sibling rule, whichever gets there first": "Error: Test timed out in #ms.",
-    "an admission, a claim or a clear that meets a sweep (AC7: the concurrent-admission test) > finds a job a concurrent bulk clear removed between two slices gone, counts it as vanished, and carries on without an error": "Error: Test timed out in #ms.",
-    "an admission, a claim or a clear that meets a sweep (AC7: the concurrent-admission test) > keeps the binding of a key when an admission between two slices reaccepts the failed job that binds it": "Error: Test timed out in #ms.",
-    "an admission, a claim or a clear that meets a sweep (AC7: the concurrent-admission test) > never deletes a job a new admission has just made non-terminal, or the finalized record that one needs: an admission between two slices is seen by the second": "Error: Test timed out in #ms.",
-    "an admission, a claim or a clear that meets a sweep (AC7: the concurrent-admission test) > queues a claim behind the hold, and the job it claims is untouched": "Error: Test timed out in #ms.",
-    "an admission, a claim or a clear that meets a sweep (AC7: the concurrent-admission test) > queues an admission behind the hold that has already read its key, and then admits it against the key as the sweep left it": "AssertionError: expected undefined to be defined",
-    "an admission, a claim or a clear that meets a sweep (AC7: the concurrent-admission test) > waits for an admission that is in flight, which holds the claim lock: the sweep reads nothing until it has finished": "AssertionError: expected false to be true // Object.is equal",
-    "what a sweep does not do to the claim machinery > runs on a paused publisher without resuming it, and leaves the wallet-lock graph alone": "Error: Test timed out in #ms."
+    "an admission, a claim or a clear that meets a sweep (AC7: the concurrent-admission test) > does not delete the record a bulk clear keeps for the same reason: both apply the sibling rule, whichever gets there first": "Test timed out in #ms.",
+    "an admission, a claim or a clear that meets a sweep (AC7: the concurrent-admission test) > finds a job a concurrent bulk clear removed between two slices gone, counts it as vanished, and carries on without an error": "Test timed out in #ms.",
+    "an admission, a claim or a clear that meets a sweep (AC7: the concurrent-admission test) > keeps the binding of a key when an admission between two slices reaccepts the failed job that binds it": "Test timed out in #ms.",
+    "an admission, a claim or a clear that meets a sweep (AC7: the concurrent-admission test) > never deletes a job a new admission has just made non-terminal, or the finalized record that one needs: an admission between two slices is seen by the second": "Test timed out in #ms.",
+    "an admission, a claim or a clear that meets a sweep (AC7: the concurrent-admission test) > queues a claim behind the hold, and the job it claims is untouched": "Test timed out in #ms.",
+    "an admission, a claim or a clear that meets a sweep (AC7: the concurrent-admission test) > queues an admission behind the hold that has already read its key, and then admits it against the key as the sweep left it": "expected undefined to be defined",
+    "an admission, a claim or a clear that meets a sweep (AC7: the concurrent-admission test) > waits for an admission that is in flight, which holds the claim lock: the sweep reads nothing until it has finished": "expected false to be true // Object.is equality",
+    "what a sweep does not do to the claim machinery > runs on a paused publisher without resuming it, and leaves the wallet-lock graph alone": "Test timed out in #ms."
    }
   },
   "packages/publisher/test/async-lift-retention-scan-records.test.ts": {
    "answers": {
-    "subjects that are not publisher jobs cannot stall a pass (verification of online review round 1: the share scan's subject filter, P10a cdfd3448a) > in-prefix IRI subjects with astral and high BMP characters (needs a foreign writer) fail closed: anomalies, no pass completes, nothing foreign is touched": "AssertionError: expected false to be true // Object.is equal"
+    "subjects that are not publisher jobs cannot stall a pass (verification of online review round 1: the share scan's subject filter, P10a cdfd3448a) > in-prefix IRI subjects with astral and high BMP characters (needs a foreign writer) fail closed: anomalies, no pass completes, nothing foreign is touched": "expected false to be true // Object.is equality"
+   }
+  },
+  "packages/publisher/test/async-lift-work-available.test.ts": {
+   "open": {
+    "runner accepted-work wake > wakes all idle wallets without waiting for the 12-second poll": "expected # to be +# // Object.is equality"
    }
   },
   "packages/publisher/test/async-promote-bounded-lookup.property.test.ts": {
    "values": {
-    "the bounded lookup decides exactly as the previous one, candidate id MULTISETS included, on randomised stores (exact engine)": "AssertionError: expected # to be +# // Object.is equality"
+    "the bounded lookup decides exactly as the previous one, candidate id MULTISETS included, on randomised stores (exact engine)": "expected # to be +# // Object.is equality"
    }
   },
   "packages/publisher/test/async-promote-bounded-lookup.test.ts": {
    "values": {
-    "bounded promote conflict lookup > U+001F positive control (the legacy key and the default-lane key as ONE stored term) > a direct probe sees the pair match ONE stored term on the collapsing engine and two terms on the exact engine": "AssertionError: expected { legacyMatches: #, …(#) } to deepl",
-    "bounded promote conflict lookup > U+001F positive control (the legacy key and the default-lane key as ONE stored term) > repeat count > 0: the unchanged query text returns A, B and D (stored under a spelling two branches reach) twice, and the product still returns every job ONCE": "AssertionError: expected [ 'A', 'A', 'B', 'B', 'C', 'D', 'D'"
+    "bounded promote conflict lookup > U+001F positive control (the legacy key and the default-lane key as ONE stored term) > a direct probe sees the pair match ONE stored term on the collapsing engine and two terms on the exact engine": "expected { legacyMatches: #, …(#) } to deeply equal { legacy",
+    "bounded promote conflict lookup > U+001F positive control (the legacy key and the default-lane key as ONE stored term) > repeat count > 0: the unchanged query text returns A, B and D (stored under a spelling two branches reach) twice, and the product still returns every job ONCE": "expected [ 'A', 'A', 'B', 'B', 'C', 'D', 'D' ] to deeply equ"
    }
   },
   "packages/publisher/test/async-promote-claim-order.test.ts": {
    "built-in": {
     "claimNext store sequence > does not let a second store replace the first store’s idle lease deadline at the same revision": "TypeError: early.inner.getWriteRevision is not a function",
-    "claimNext store sequence > invalidates idle coverage if a lease is written after SELECT captured the active rows": "AssertionError: expected undefined to be 'late' // Object.is",
-    "claimNext store sequence > keeps independent stores warm for the same control graph": "AssertionError: expected [ …(#) ] to deeply equal [ Array(#)",
-    "claimNext store sequence > keeps queued dispute history when an intervening pass checks only running leases": "AssertionError: expected [] to deeply equal [ Array(#) ]",
-    "claimNext store sequence > notices a shortened lease written through a different wrapper without a claim scan": "AssertionError: expected undefined to be 'live' // Object.is",
-    "claimNext store sequence > recovers a late-visible lease while an all-writers generation stays unstable": "AssertionError: expected undefined to be 'all-writers' // Ob",
+    "claimNext store sequence > invalidates idle coverage if a lease is written after SELECT captured the active rows": "expected undefined to be 'late' // Object.is equality",
+    "claimNext store sequence > keeps independent stores warm for the same control graph": "expected [ …(#) ] to deeply equal [ Array(#) ]",
+    "claimNext store sequence > keeps queued dispute history when an intervening pass checks only running leases": "expected [] to deeply equal [ Array(#) ]",
+    "claimNext store sequence > notices a shortened lease written through a different wrapper without a claim scan": "expected undefined to be 'live' // Object.is equality",
+    "claimNext store sequence > recovers a late-visible lease while an all-writers generation stays unstable": "expected undefined to be 'all-writers' // Object.is equality",
     "claimNext store sequence > recovers an earlier lease before a timed-out broad read on another control graph revision": "TypeError: inner.getWriteRevision is not a function",
-    "claimNext store sequence > recovers before a timed-out broad scan can occupy the FIFO worker (warm=true)": "Error: promise resolved \"null\" instead of rejecting",
-    "claimNext store sequence > recovers before a warm read (different wrapper=false, timeout=false)": "AssertionError: expected null to match object { jobId: 'shor",
-    "claimNext store sequence > recovers before a warm read (different wrapper=false, timeout=true)": "Error: promise resolved \"null\" instead of rejecting",
-    "claimNext store sequence > recovers before a warm read (different wrapper=true, timeout=true)": "Error: promise resolved \"null\" instead of rejecting",
-    "claimNext store sequence > uses one active query on a warm poll with no lease due": "AssertionError: expected [ …(#) ] to deeply equal [ Array(#)"
+    "claimNext store sequence > recovers before a timed-out broad scan can occupy the FIFO worker (warm=true)": "promise resolved \"null\" instead of rejecting",
+    "claimNext store sequence > recovers before a warm read (different wrapper=false, timeout=false)": "expected null to match object { jobId: 'short', lease: { …(#",
+    "claimNext store sequence > recovers before a warm read (different wrapper=false, timeout=true)": "promise resolved \"null\" instead of rejecting",
+    "claimNext store sequence > recovers before a warm read (different wrapper=true, timeout=true)": "promise resolved \"null\" instead of rejecting",
+    "claimNext store sequence > uses one active query on a warm poll with no lease due": "expected [ …(#) ] to deeply equal [ Array(#) ]"
    }
   },
   "packages/publisher/test/async-promote-retention.test.ts": {
    "answers": {
-    "subjects that are not share jobs cannot stall a pass (third review of P10a: blank nodes carrying the queue's state and updatedAt triples) > in-prefix IRI subjects with astral and high BMP characters (needs a foreign writer) fail closed: anomalies, no pass completes, nothing foreign is touched": "AssertionError: expected false to be true // Object.is equal"
+    "subjects that are not share jobs cannot stall a pass (third review of P10a: blank nodes carrying the queue's state and updatedAt triples) > in-prefix IRI subjects with astral and high BMP characters (needs a foreign writer) fail closed: anomalies, no pass completes, nothing foreign is touched": "expected false to be true // Object.is equality"
    },
    "clock": {
-    "retention scan progress (keyset cursor): rows that cannot be deleted never starve the ones that can > 5000 old undeletable rows (fatal / bound failed, newer format, corrupt, orphan index rows, index lying about the state), 2 000 of them OLDER than every deletable row and the rest interleaved with 600 deletable ones: every deletable row is gone after ceil(M / batch) calls, each row is judged exactly once, and a parked sweep does no more work": "Error: Test timed out in #ms."
+    "retention scan progress (keyset cursor): rows that cannot be deleted never starve the ones that can > 5000 old undeletable rows (fatal / bound failed, newer format, corrupt, orphan index rows, index lying about the state), 2 000 of them OLDER than every deletable row and the rest interleaved with 600 deletable ones: every deletable row is gone after ceil(M / batch) calls, each row is judged exactly once, and a parked sweep does no more work": [
+     "Test timed out in #ms.",
+     "STACK_TRACE_ERROR"
+    ]
    }
   },
   "packages/publisher/test/catalog-persistence-deadline.test.ts": {
    "answers": {
-    "catalog persistence deadline boundary > finishes insert and flush after a non-cooperative targeted delete commits past abort": "AssertionError: expected { type: 'bindings', …(#) } to deepl"
+    "catalog persistence deadline boundary > finishes insert and flush after a non-cooperative targeted delete commits past abort": "expected { type: 'bindings', …(#) } to deeply equal { type:"
+   }
+  },
+  "packages/publisher/test/chain-event-lane-catch-up.test.ts": {
+   "open": {
+    "ChainEventPoller of a node that was off > goes by the speed of the local log when it reads from there": "expected # to be # // Object.is equality",
+    "ChainEventPoller of a node that was off > lets a lane with a failed page wait out its backoff while the other lane reads on": "expected [ { …(#) }, { …(#) }, { …(#) }, …(#) ] to have a le",
+    "ChainEventPoller of a node that was off > stays at the boundary of a scan lease and asks again at its own cadence": "expected # to be # // Object.is equality"
    }
   },
   "packages/publisher/test/expired-share-release.test.ts": {
    "clock": {
-    "releasing the name of an expired share > starts again after it was cut short at any change of the store (a first share, published without the name; record replaced in one step: false)": "Error: Test timed out in #ms.",
-    "releasing the name of an expired share > starts again after it was cut short at any change of the store (a first share, published without the name; record replaced in one step: true)": "Error: Test timed out in #ms.",
-    "releasing the name of an expired share > starts again after it was cut short at any change of the store (published by another node, with the head left; record replaced in one step: false)": "Error: Test timed out in #ms.",
-    "releasing the name of an expired share > starts again after it was cut short at any change of the store (published by another node, with the head left; record replaced in one step: true)": "Error: Test timed out in #ms.",
-    "releasing the name of an expired share > starts again after it was cut short at any change of the store (published under its name before; record replaced in one step: false)": "Error: Test timed out in #ms.",
-    "releasing the name of an expired share > starts again after it was cut short at any change of the store (published under its name before; record replaced in one step: true)": "Error: Test timed out in #ms.",
-    "releasing the name of an expired share > starts again after it was cut short at any change of the store (published without the name since; record replaced in one step: false)": "Error: Test timed out in #ms.",
-    "releasing the name of an expired share > starts again after it was cut short at any change of the store (published without the name since; record replaced in one step: true)": "Error: Test timed out in #ms."
+    "releasing the name of an expired share > starts again after it was cut short at any change of the store (a first share, published without the name; record replaced in one step: false)": [
+     "Test timed out in #ms.",
+     "STACK_TRACE_ERROR"
+    ],
+    "releasing the name of an expired share > starts again after it was cut short at any change of the store (a first share, published without the name; record replaced in one step: true)": [
+     "Test timed out in #ms.",
+     "STACK_TRACE_ERROR"
+    ],
+    "releasing the name of an expired share > starts again after it was cut short at any change of the store (published by another node, with the head left; record replaced in one step: false)": [
+     "Test timed out in #ms.",
+     "STACK_TRACE_ERROR"
+    ],
+    "releasing the name of an expired share > starts again after it was cut short at any change of the store (published by another node, with the head left; record replaced in one step: true)": [
+     "Test timed out in #ms.",
+     "STACK_TRACE_ERROR"
+    ],
+    "releasing the name of an expired share > starts again after it was cut short at any change of the store (published under its name before; record replaced in one step: false)": [
+     "Test timed out in #ms.",
+     "STACK_TRACE_ERROR"
+    ],
+    "releasing the name of an expired share > starts again after it was cut short at any change of the store (published under its name before; record replaced in one step: true)": [
+     "Test timed out in #ms.",
+     "STACK_TRACE_ERROR"
+    ],
+    "releasing the name of an expired share > starts again after it was cut short at any change of the store (published without the name since; record replaced in one step: false)": [
+     "Test timed out in #ms.",
+     "STACK_TRACE_ERROR"
+    ],
+    "releasing the name of an expired share > starts again after it was cut short at any change of the store (published without the name since; record replaced in one step: true)": [
+     "Test timed out in #ms.",
+     "STACK_TRACE_ERROR"
+    ]
    }
   },
   "packages/publisher/test/lift-lifecycle.property.test.ts": {
    "clock": {
-    "generated claim, validate, finalize and restart sequences preserve durable lifecycle state": "Error: Property interrupted after # tests"
+    "generated claim, validate, finalize and restart sequences preserve durable lifecycle state": "Property interrupted after # tests"
    }
   },
   "packages/publisher/test/local-repair-pause.test.ts": {
    "clock": {
-    "many jobs whose repairs each use up a whole pass > all get their turn, one after the other": "AssertionError: expected # to be less than or equal to #"
+    "many jobs whose repairs each use up a whole pass > all get their turn, one after the other": "expected # to be less than or equal to #"
+   }
+  },
+  "packages/publisher/test/pending-publish-expiry.test.ts": {
+   "open": {
+    "default pending publish recovery and expiry > preserves cancellation while confirmation is still promoting data": "expected # to be +# // Object.is equality",
+    "default pending publish recovery and expiry > retains overdue graph cleanup across disabled-recovery shutdown and restart": "expected # to be +# // Object.is equality",
+    "default pending publish recovery and expiry > retains overdue legacy cleanup across disabled-recovery shutdown and restart": "expected # to be +# // Object.is equality",
+    "default pending publish recovery and expiry > stop drains both active cleanup and journal writes when cleanup releases first": "expected # to be +# // Object.is equality",
+    "default pending publish recovery and expiry > stop drains both active cleanup and journal writes when journal releases first": "expected # to be +# // Object.is equality"
    }
   },
   "packages/publisher/test/promote-job-retirement.test.ts": {
    "built-in": {
-    "retiring one failed bound recovery owner > blocks an active or indeterminate local write outside the queue control graph": "Error: The property \"getWriteRevision\" is not defined on the",
-    "retiring one failed bound recovery owner > confirms an observed move only after a successful flush; a new store loads the same receipt": "AssertionError: expected null to deeply equal { jobId: 'targ"
+    "retiring one failed bound recovery owner > blocks an active or indeterminate local write outside the queue control graph": "The property \"getWriteRevision\" is not defined on the object",
+    "retiring one failed bound recovery owner > confirms an observed move only after a successful flush; a new store loads the same receipt": "expected null to deeply equal { jobId: 'target', …(#) }"
+   }
+  },
+  "packages/publisher/test/publish-confirmation-bound.test.ts": {
+   "open": {
+    "publish confirmation range and journal > suspends protected expiry and arms it on recovery after restarting the same handler": "expected # to be # // Object.is equality"
    }
   },
   "packages/publisher/test/rootless-access.test.ts": {
    "requests": {
-    "rootless graph-scoped private access > reads a large exact private graph in bounded ordered pages": "AssertionError: expected [ Array(#) ] to have a length of #"
+    "rootless graph-scoped private access > reads a large exact private graph in bounded ordered pages": "expected [ Array(#) ] to have a length of # but got #"
    }
   },
   "packages/publisher/test/storage-ack-vm-promotion-gate.test.ts": {
    "clock": {
-    "StorageACK VM-promotion finality gate > held copies the core no longer owes > releases an overwritten obligation after a non-cooperative replacement misses its deadline": "AssertionError: expected true to be false // Object.is equal"
+    "StorageACK VM-promotion finality gate > held copies the core no longer owes > releases an overwritten obligation after a non-cooperative replacement misses its deadline": "expected true to be false // Object.is equality"
    }
   },
   "packages/publisher/test/term-canon-exhaustive.test.ts": {
    "fault": {
-    "term-canon EXHAUSTIVE > gMonthDay / gDay / gMonth validity grids": "Error: gMonthDay/gDay/gMonth: # mismatch(es):",
-    "term-canon EXHAUSTIVE > month x day validity grid (leap + non-leap + century), dateTime & date": "Error: month/day grid: # mismatch(es):",
-    "term-canon EXHAUSTIVE > timezone offset grid (dateTime): Z and ±HH:MM": "Error: tz grid: # mismatch(es):"
+    "term-canon EXHAUSTIVE > gMonthDay / gDay / gMonth validity grids": "gMonthDay/gDay/gMonth: # mismatch(es):",
+    "term-canon EXHAUSTIVE > month x day validity grid (leap + non-leap + century), dateTime & date": "month/day grid: # mismatch(es):",
+    "term-canon EXHAUSTIVE > timezone offset grid (dateTime): Z and ±HH:MM": "tz grid: # mismatch(es):"
    }
   },
   "packages/publisher/test/term-canon-oracle.test.ts": {
    "fault": {
-    "term-canon oracle: fuzz-hardened edge classes (#1386) > decimals canonicalize ONLY within the i128/1e18 Decimal range; beyond → verbatim": "Error: canon(input) != canon(oxigraph-readback) — publisher/",
-    "term-canon oracle: fuzz-hardened edge classes (#1386) > gMonthDay --02-29 is rejected by oxigraph (no leap-year context) → verbatim": "Error: canon(input) != canon(oxigraph-readback) — publisher/",
-    "term-canon oracle: fuzz-hardened edge classes (#1386) > integers canonicalize ONLY within i64; beyond it (or malformed) stay verbatim": "Error: canon(input) != canon(oxigraph-readback) — publisher/",
-    "term-canon oracle: fuzz-hardened edge classes (#1386) > years whose seconds-since-epoch overflow oxigraph i128/1e18 Decimal → verbatim": "Error: canon(input) != canon(oxigraph-readback) — publisher/",
-    "term-canon oracle: fuzz-hardened edge classes (#1386) > years: 4-digit or 5+-no-leading-zero canonicalize; leading-zero 5+ → verbatim; -0000 → 0000": "Error: canon(input) != canon(oxigraph-readback) — publisher/"
+    "term-canon oracle: fuzz-hardened edge classes (#1386) > decimals canonicalize ONLY within the i128/1e18 Decimal range; beyond → verbatim": "canon(input) != canon(oxigraph-readback) — publisher/prover",
+    "term-canon oracle: fuzz-hardened edge classes (#1386) > gMonthDay --02-29 is rejected by oxigraph (no leap-year context) → verbatim": "canon(input) != canon(oxigraph-readback) — publisher/prover",
+    "term-canon oracle: fuzz-hardened edge classes (#1386) > integers canonicalize ONLY within i64; beyond it (or malformed) stay verbatim": "canon(input) != canon(oxigraph-readback) — publisher/prover",
+    "term-canon oracle: fuzz-hardened edge classes (#1386) > years whose seconds-since-epoch overflow oxigraph i128/1e18 Decimal → verbatim": "canon(input) != canon(oxigraph-readback) — publisher/prover",
+    "term-canon oracle: fuzz-hardened edge classes (#1386) > years: 4-digit or 5+-no-leading-zero canonicalize; leading-zero 5+ → verbatim; -0000 → 0000": "canon(input) != canon(oxigraph-readback) — publisher/prover"
    }
   },
   "packages/query/test/dynamic-scoped-query.test.ts": {
    "built-in": {
-    "fresh dynamic scoped query admission > shares a context inventory across sibling scopes without sharing their authorization": "AssertionError: expected \"counted\" to be called # times, but"
+    "fresh dynamic scoped query admission > shares a context inventory across sibling scopes without sharing their authorization": "expected \"counted\" to be called # times, but got # times"
    }
   },
   "packages/query/test/empty-merged-graph.test.ts": {
    "fault": {
-    "preserves empty GRAPH failure and outer rows in a merged Oxigraph view": "AssertionError: expected [ Array(#) ] to deeply equal []"
+    "preserves empty GRAPH failure and outer rows in a merged Oxigraph view": "expected [ Array(#) ] to deeply equal []"
    }
   },
   "packages/query/test/exact-context-graph-partitions.test.ts": {
    "built-in": {
-    "typed named-graph statistics > withholds a materialized result when candidate admission metadata changes during the store read": "Error: promise resolved \"[ { …(#) } ]\" instead of rejecting"
+    "typed named-graph statistics > withholds a materialized result when candidate admission metadata changes during the store read": "promise resolved \"[ { …(#) } ]\" instead of rejecting"
    }
   },
   "packages/query/test/graph-set-dedup-routes.test.ts": {
    "answers": {
-    "graph-set deduplication routes > answers nothing when no selected graph matches a pattern without keys: SELECT (COUNT(*) AS ?n) WHERE { <urn:forbidden> <urn:p:value>? \"hidden\" }": "AssertionError: expected [ Array(#) ] to deeply equal [ Arra",
-    "graph-set deduplication routes > answers nothing when no selected graph matches a pattern without keys: SELECT * WHERE { <urn:forbidden> <urn:p:value>? \"hidden\" }": "AssertionError: expected [ {} ] to deeply equal []",
-    "graph-set deduplication routes > takes the DISTINCT route when a graph matches a mapping once: <urn:s:1> <urn:p:value> ?value": "AssertionError: expected [ '{\"value\":\"urn:graph:one\"}', …(#)",
-    "graph-set deduplication routes > takes the DISTINCT route when a graph matches a mapping once: ?s <urn:p:value> ?o FILTER(NOW() = NOW())": "AssertionError: expected [] to deeply equal [ …(#) ]",
-    "graph-set deduplication routes > tests each row of a volatile FILTER on the DISTINCT route": "AssertionError: expected # to be greater than #",
-    "graph-set deduplication routes > tests each row of a volatile FILTER on the aggregate route": "AssertionError: expected # to be less than #",
-    "graph-set deduplication routes > tests each row of a volatile FILTER on the aggregate with repeated mappings route": "AssertionError: expected # to be less than #"
+    "graph-set deduplication routes > answers nothing when no selected graph matches a pattern without keys: SELECT (COUNT(*) AS ?n) WHERE { <urn:forbidden> <urn:p:value>? \"hidden\" }": "expected [ Array(#) ] to deeply equal [ Array(#) ]",
+    "graph-set deduplication routes > answers nothing when no selected graph matches a pattern without keys: SELECT * WHERE { <urn:forbidden> <urn:p:value>? \"hidden\" }": "expected [ {} ] to deeply equal []",
+    "graph-set deduplication routes > takes the DISTINCT route when a graph matches a mapping once: <urn:s:1> <urn:p:value> ?value": "expected [ '{\"value\":\"urn:graph:one\"}', …(#) ] to deeply equ",
+    "graph-set deduplication routes > takes the DISTINCT route when a graph matches a mapping once: ?s <urn:p:value> ?o FILTER(NOW() = NOW())": "expected [] to deeply equal [ …(#) ]",
+    "graph-set deduplication routes > tests each row of a volatile FILTER on the DISTINCT route": "expected # to be greater than #",
+    "graph-set deduplication routes > tests each row of a volatile FILTER on the aggregate route": "expected # to be less than #",
+    "graph-set deduplication routes > tests each row of a volatile FILTER on the aggregate with repeated mappings route": "expected # to be less than #"
    }
   },
   "packages/query/test/private-graph-presence.test.ts": {
    "fault": {
-    "requires private data presence despite confirmed metadata through bare": "AssertionError: expected [ { result: 'true' } ] to deeply eq",
-    "requires private data presence despite confirmed metadata through changelog": "AssertionError: expected [ { result: 'true' } ] to deeply eq",
-    "requires private data presence despite confirmed metadata through index-inside": "AssertionError: expected [ { result: 'true' } ] to deeply eq",
-    "requires private data presence despite confirmed metadata through index-outside": "AssertionError: expected [ { result: 'true' } ] to deeply eq"
+    "requires private data presence despite confirmed metadata through bare": "expected [ { result: 'true' } ] to deeply equal [ { result:",
+    "requires private data presence despite confirmed metadata through changelog": "expected [ { result: 'true' } ] to deeply equal [ { result:",
+    "requires private data presence despite confirmed metadata through index-inside": "expected [ { result: 'true' } ] to deeply equal [ { result:",
+    "requires private data presence despite confirmed metadata through index-outside": "expected [ { result: 'true' } ] to deeply equal [ { result:"
    }
   },
   "packages/query/test/query-engine.test.ts": {
    "requests": {
-    "DKGQueryEngine > #1596 multi-graph SWM view uses one graph-variable read, not per-graph UNION > collapses N SWM graphs into one VALUES/GRAPH query and reads every triple": "AssertionError: expected 'SELECT ?s ?p ?o FROM <did:dkg:cont",
-    "DKGQueryEngine > does not re-inject the full graph allow-list when top-level VALUES already narrows GRAPH ?g": "AssertionError: expected 'SELECT ?sourceGraph ?name FROM <di",
-    "DKGQueryEngine > graph-scoped resolveKnowledgeAsset > pages exact-graph reads before materializing the resolved payload": "AssertionError: expected [ Array(#) ] to have a length of #",
-    "DKGQueryEngine > retains the allow-list intersection when caller VALUES contains an out-of-scope graph": "AssertionError: expected [ 'VALUES ?sourceGraph', …(#) ] to"
+    "DKGQueryEngine > #1596 multi-graph SWM view uses one graph-variable read, not per-graph UNION > collapses N SWM graphs into one VALUES/GRAPH query and reads every triple": "expected 'SELECT ?s ?p ?o FROM <did:dkg:context…' not to con",
+    "DKGQueryEngine > does not re-inject the full graph allow-list when top-level VALUES already narrows GRAPH ?g": "expected 'SELECT ?sourceGraph ?name FROM <did:d…' to be 'SEL",
+    "DKGQueryEngine > graph-scoped resolveKnowledgeAsset > pages exact-graph reads before materializing the resolved payload": "expected [ Array(#) ] to have a length of # but got #",
+    "DKGQueryEngine > retains the allow-list intersection when caller VALUES contains an out-of-scope graph": "expected [ 'VALUES ?sourceGraph', …(#) ] to have a length of"
    },
    "built-in": {
-    "DKGQueryEngine > coalesces bounded discovery and charges no request for its registry answer": [
-     "AssertionError: expected [ …(#) ] to have a length of # but",
-     "Error: Test timed out in #ms."
-    ],
-    "DKGQueryEngine > does not retain a discovery crossed by a local generation change": "Error: expected { …(#) } to deeply equal { …(#) }",
-    "DKGQueryEngine > keeps caller cancellation out of shared graph-discovery flights": "Error: Test timed out in #ms.",
-    "DKGQueryEngine > memoizes same-CG partition discovery across concurrent count scans": "AssertionError: expected [ Array(#) ] to have a length of #",
-    "DKGQueryEngine > reuses completed partition discovery until the context-graph write generation changes": "AssertionError: expected [ Array(#) ] to have a length of #",
-    "DKGQueryEngine > shares context discovery while keeping sub-graph authorization isolated": "AssertionError: expected [ Array(#) ] to have a length of #"
+    "DKGQueryEngine > coalesces bounded discovery and charges no request for its registry answer": "expected [ …(#) ] to have a length of # but got #",
+    "DKGQueryEngine > does not retain a discovery crossed by a local generation change": "expected { …(#) } to deeply equal { …(#) }",
+    "DKGQueryEngine > keeps caller cancellation out of shared graph-discovery flights": "Test timed out in #ms.",
+    "DKGQueryEngine > memoizes same-CG partition discovery across concurrent count scans": "expected [ Array(#) ] to have a length of # but got #",
+    "DKGQueryEngine > reuses completed partition discovery until the context-graph write generation changes": "expected [ Array(#) ] to have a length of # but got #",
+    "DKGQueryEngine > shares context discovery while keeping sub-graph authorization isolated": "expected [ Array(#) ] to have a length of # but got #"
    }
   },
   "packages/query/test/query-extra.test.ts": {
    "answers": {
-    "[Q-1] findWhereBraceStart distinguishes IRI from comparison operator > honors minTrust on a SHORTHAND SELECT with COMPACT `?n<10&&?m>5` comparison (no whitespace)": "Error: Blazegraph query failed (#)"
+    "[Q-1] findWhereBraceStart distinguishes IRI from comparison operator > honors minTrust on a SHORTHAND SELECT with COMPACT `?n<10&&?m>5` comparison (no whitespace)": "Blazegraph query failed (400)"
    }
   },
   "packages/query/test/query-scope-meters.test.ts": {
    "requests": {
-    "the query engine > counts only held dataset graphs after presence filtering (content=false)": "AssertionError: expected [ { …(#) } ] to deeply equal [ { …(",
-    "the query engine > counts only held dataset graphs after presence filtering (content=true)": "AssertionError: expected [ { …(#) } ] to deeply equal [ { …(",
-    "the query engine > meters the physical merged dataset (named graphs=true)": "AssertionError: expected [ { …(#) } ] to deeply equal [ { …("
+    "the query engine > counts only held dataset graphs after presence filtering (content=false)": "expected [ { …(#) } ] to deeply equal [ { …(#) } ]",
+    "the query engine > counts only held dataset graphs after presence filtering (content=true)": "expected [ { …(#) } ] to deeply equal [ { …(#) } ]",
+    "the query engine > meters the physical merged dataset (named graphs=true)": "expected [ { …(#) } ] to deeply equal [ { …(#) } ]"
    }
   },
   "packages/query/test/read-both-dedup.test.ts": {
    "answers": {
-    "CONSTRUCT and DESCRIBE answer with every statement once > keeps blank nodes apart that the store tells apart": "AssertionError: expected [ { subject: '_:b#', …(#) } ] to ha"
+    "CONSTRUCT and DESCRIBE answer with every statement once > keeps blank nodes apart that the store tells apart": "expected [ { subject: '_:b#', …(#) } ] to have a length of #"
    }
   },
   "packages/query/test/read-graph-partition-queries.test.ts": {
    "answers": {
-    "queries and read-graph partitions > compares only shapes whose answer changes once the read graphs are visible": "Error: Blazegraph construct failed (#)"
+    "queries and read-graph partitions > compares only shapes whose answer changes once the read graphs are visible": "Blazegraph construct failed (500)"
    },
    "scope": {
     "queries and read-graph partitions > answers each unscoped shape as on a store without read graphs": "UnscopedReadGraphQueryError: Scoped query violation: A GRAPH"
    },
    "built-in": {
-    "queries and read-graph partitions > answers no unscoped query on a store that cannot leave read graphs out": "Error: promise resolved \"{ bindings: [ { o: '\"code\"' }, …(#)"
+    "queries and read-graph partitions > answers no unscoped query on a store that cannot leave read graphs out": "promise resolved \"{ bindings: [ { o: '\"code\"' }, …(#) ] }\" i"
    }
   },
   "packages/query/test/sparql-empty-aggregate.test.ts": {
    "answers": {
-    "the empty answer of a SELECT that only aggregates > answers the row when the WHERE group needs stored data, whatever stands beside its triple pattern": "AssertionError: SELECT (COUNT(*) AS ?n) WHERE { VALUES (?a ?",
-    "the empty answer of a SELECT that only aggregates > makes up no count for a WHERE group that has solutions over no data": "Error: Blazegraph query failed (#)"
+    "the empty answer of a SELECT that only aggregates > answers the row when the WHERE group needs stored data, whatever stands beside its triple pattern": "SELECT (COUNT(*) AS ?n) WHERE { VALUES (?a ?b) { (<urn:p> #)",
+    "the empty answer of a SELECT that only aggregates > makes up no count for a WHERE group that has solutions over no data": "Blazegraph query failed (500)"
    }
   },
   "packages/query/test/sparql-exists-bindings.test.ts": {
    "answers": {
-    "correlated EXISTS binding declarations > keeps GRAPH-group answers unchanged on the reference engine": "AssertionError: GRAPH ?g { ?x <urn:val> ?v } FILTER EXISTS {",
-    "correlated EXISTS binding declarations > keeps solution bags, unbound variables and nested scope unchanged on the reference engine": "AssertionError: VALUES ?x { # } FILTER EXISTS { { BIND(# AS",
-    "correlated EXISTS binding declarations > keeps the answers of nested EXISTS unchanged on the reference engine": "AssertionError: ?task <urn:in> ?section FILTER EXISTS { ?tas"
+    "correlated EXISTS binding declarations > keeps GRAPH-group answers unchanged on the reference engine": "GRAPH ?g { ?x <urn:val> ?v } FILTER EXISTS { GRAPH ?h { <urn",
+    "correlated EXISTS binding declarations > keeps solution bags, unbound variables and nested scope unchanged on the reference engine": "VALUES ?x { # } FILTER EXISTS { { BIND(# AS ?v) FILTER(?v =",
+    "correlated EXISTS binding declarations > keeps the answers of nested EXISTS unchanged on the reference engine": "?task <urn:in> ?section FILTER EXISTS { ?task <urn:uses> ?x"
    },
    "built-in": {
-    "the stores whose queries get the declarations > a store that says it is Oxigraph gets the query as it is": "AssertionError: expected { …(#) } to deeply equal { …(#) }"
+    "the stores whose queries get the declarations > a store that says it is Oxigraph gets the query as it is": "expected { …(#) } to deeply equal { …(#) }"
    }
   },
   "packages/query/test/sparql-graph-dataset.test.ts": {
    "fault": {
-    "scoped reads on an Oxigraph store (embedded) > leaves graphs the store does not hold out of patterns that need no triple": "AssertionError: expected [ { result: 'true' } ] to deeply eq",
-    "scoped reads on an Oxigraph store (embedded) > preserves native graph bindings for subqueries and caller assignments": "AssertionError: expected [ { …(#) }, { …(#) }, { …(#) }, …(#",
-    "scoped reads on an Oxigraph store (embedded) > preserves native unbound graph variables around subqueries and VALUES": "AssertionError: expected [ …(#) ] to deeply equal [ 'undefin"
+    "scoped reads on an Oxigraph store (embedded) > leaves graphs the store does not hold out of patterns that need no triple": "expected [ { result: 'true' } ] to deeply equal [ { result:",
+    "scoped reads on an Oxigraph store (embedded) > preserves native graph bindings for subqueries and caller assignments": "expected [ { …(#) }, { …(#) }, { …(#) }, …(#) ] to deeply eq",
+    "scoped reads on an Oxigraph store (embedded) > preserves native unbound graph variables around subqueries and VALUES": "expected [ …(#) ] to deeply equal [ 'undefined urn:s:#', …(#"
    },
    "answers": {
-    "outer default-graph expressions (null) > keeps authorized projection, HAVING and ORDER BY matches and excludes unlisted flags": "AssertionError: the given combination of arguments (undefine",
-    "outer default-graph expressions (oxigraph) > keeps authorized projection, HAVING and ORDER BY matches and excludes unlisted flags": "AssertionError: the given combination of arguments (undefine",
-    "scoped reads on an Oxigraph store (embedded) > answers a constant graph assignment on a view with more graphs than the branches allow": "AssertionError: expected [ …(#) ] to deeply equal [ …(#) ]",
-    "scoped reads on an Oxigraph store (embedded) > answers as a store that holds only the view's graphs: an assignment beside a nested GRAPH, a volatile OPTIONAL binding": "AssertionError: SELECT ?g ?x WHERE { GRAPH ?g { VALUES ?x {",
-    "scoped reads on an Oxigraph store (embedded) > binds the graph only by the assignments that reach its block, and keeps the graph binding for other reads": "AssertionError: expected [] to deeply equal [ Array(#) ]",
-    "scoped reads on an Oxigraph store (embedded) > preserves direct subquery syntax on confirmed-empty views and legacy routes": "AssertionError: expected [ { s: 'urn:must-not-materialize' }",
-    "scoped reads on an Oxigraph store (embedded) > preserves solutions outside missing GRAPH operands in an empty dataset": "AssertionError: expected [ …(#) ] to have a length of # but",
-    "scoped reads on an Oxigraph store (managed server) > answers as a store that holds only the view's graphs: an assignment beside a nested GRAPH, a volatile OPTIONAL binding": "AssertionError: SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { GR",
-    "scoped reads on an Oxigraph store (worker) > answers as a store that holds only the view's graphs: an assignment beside a nested GRAPH, a volatile OPTIONAL binding": "AssertionError: SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { GR"
+    "outer default-graph expressions (null) > keeps authorized projection, HAVING and ORDER BY matches and excludes unlisted flags": "the given combination of arguments (undefined and string) is",
+    "outer default-graph expressions (oxigraph) > keeps authorized projection, HAVING and ORDER BY matches and excludes unlisted flags": "the given combination of arguments (undefined and string) is",
+    "scoped reads on an Oxigraph store (embedded) > answers a constant graph assignment on a view with more graphs than the branches allow": "expected [ …(#) ] to deeply equal [ …(#) ]",
+    "scoped reads on an Oxigraph store (embedded) > answers as a store that holds only the view's graphs: an assignment beside a nested GRAPH, a volatile OPTIONAL binding": "SELECT ?g ?x WHERE { GRAPH ?g { VALUES ?x { # # } OPTIONAL {",
+    "scoped reads on an Oxigraph store (embedded) > binds the graph only by the assignments that reach its block, and keeps the graph binding for other reads": "expected [] to deeply equal [ Array(#) ]",
+    "scoped reads on an Oxigraph store (embedded) > preserves direct subquery syntax on confirmed-empty views and legacy routes": "expected [ { s: 'urn:must-not-materialize' } ] to deeply equ",
+    "scoped reads on an Oxigraph store (embedded) > preserves solutions outside missing GRAPH operands in an empty dataset": "expected [ …(#) ] to have a length of # but got #",
+    "scoped reads on an Oxigraph store (managed server) > answers as a store that holds only the view's graphs: an assignment beside a nested GRAPH, a volatile OPTIONAL binding": "SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { GRAPH ?g { ?s ?p ?",
+    "scoped reads on an Oxigraph store (worker) > answers as a store that holds only the view's graphs: an assignment beside a nested GRAPH, a volatile OPTIONAL binding": "SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { GRAPH ?g { ?s ?p ?"
    },
    "requests": {
-    "scoped reads on an Oxigraph store (embedded) > checks fixed graph presence once per read and sees a newly written root on the next read": "AssertionError: expected [] to have a length of # but got +#",
-    "what reaches an Oxigraph store through the engine > sends a flat read and a path read with their dataset and no graph list": "AssertionError: expected 'SELECT ?s FROM <did:dkg:context-gr"
+    "scoped reads on an Oxigraph store (embedded) > checks fixed graph presence once per read and sees a newly written root on the next read": "expected [] to have a length of # but got +#",
+    "what reaches an Oxigraph store through the engine > sends a flat read and a path read with their dataset and no graph list": "expected 'SELECT ?s FROM <did:dkg:context-graph…' not to con"
    },
    "built-in": {
-    "scoped reads on an Oxigraph store (embedded) > is a store the query engine reads as Oxigraph": "AssertionError: expected 'blazegraph' to be 'oxigraph' // Ob"
+    "scoped reads on an Oxigraph store (embedded) > is a store the query engine reads as Oxigraph": "expected 'blazegraph' to be 'oxigraph' // Object.is equality"
    }
   },
   "packages/query/test/sparql-graph-scope.test.ts": {
    "answers": {
-    "graph-scope engine integration > does not alias a compact-comparison caller variable to the dedup helper": "Error: Blazegraph query failed (#)"
+    "graph-scope engine integration > does not alias a compact-comparison caller variable to the dedup helper": "Blazegraph query failed (400)"
    }
   },
   "packages/query/test/unscoped-read-graph-scope.test.ts": {
    "requests": {
-    "DKGQueryEngine on a store that restricts its dataset > keeps leaving read graphs out by dataset, for every unscoped query": "AssertionError: expected undefined to deeply equal []"
+    "DKGQueryEngine on a store that restricts its dataset > keeps leaving read graphs out by dataset, for every unscoped query": "expected undefined to deeply equal []"
    }
   },
   "packages/query/test/withheld-graph-scope.test.ts": {
@@ -883,50 +1015,50 @@
   },
   "packages/storage/test/adapter-parity.test.ts": {
    "built-in": {
-    "'blazegraph-http' refuses a malformed graph IRI and a line-break subject prefix, and counts them": "AssertionError: expected [] to deeply equal [ StringContaini",
-    "'embedded' refuses a malformed graph IRI and a line-break subject prefix, and counts them": "AssertionError: expected [ { value: #, …(#) } ] to deeply eq"
+    "'blazegraph-http' refuses a malformed graph IRI and a line-break subject prefix, and counts them": "expected [] to deeply equal [ StringContaining{…} ]",
+    "'embedded' refuses a malformed graph IRI and a line-break subject prefix, and counts them": "expected [ { value: #, …(#) } ] to deeply equal [ { value: #"
    }
   },
   "packages/storage/test/atomic-subject-insert.test.ts": {
    "built-in": {
-    "atomic subject replacement with additive companions > replaces only the job and reasserts missing request rows without deleting extra rows": "Error: The vi.spyOn() function could not find an object to s"
+    "atomic subject replacement with additive companions > replaces only the job and reasserts missing request rows without deleting extra rows": "The vi.spyOn() function could not find an object to spy upon"
    }
   },
   "packages/storage/test/atomic-subject-replace.test.ts": {
    "built-in": {
-    "buildAtomicSubjectReplaceUpdate > OxigraphStore.replaceSubject applies the mutation as ONE transactional embedded update (not delete-then-insert)": "Error: The vi.spyOn() function could not find an object to s"
+    "buildAtomicSubjectReplaceUpdate > OxigraphStore.replaceSubject applies the mutation as ONE transactional embedded update (not delete-then-insert)": "The vi.spyOn() function could not find an object to spy upon"
    }
   },
   "packages/storage/test/bounded-query-response-capability.test.ts": {
    "built-in": {
-    "bounded query response capability discovery > refuses embedded materialization and leaves exact reads on their bounded paged fallback": "AssertionError: expected OxigraphStore{ …(#) } to be null"
+    "bounded query response capability discovery > refuses embedded materialization and leaves exact reads on their bounded paged fallback": "expected OxigraphStore{ …(#) } to be null"
    }
   },
   "packages/storage/test/exact-graph-single-read.test.ts": {
    "requests": {
-    "a store that cannot limit its answers, asked for the size first > asks for half as many rows when the letters take more bytes than there are characters": "AssertionError: expected [ 'whole', 'count', 'page', …(#) ]",
+    "a store that cannot limit its answers, asked for the size first > asks for half as many rows when the letters take more bytes than there are characters": "expected [ 'whole', 'count', 'page', …(#) ] to deeply equal",
     "a store that cannot limit its answers, asked for the size first > counts every part of a triple": "TypeError: Cannot read properties of undefined (reading 'bin",
-    "a store that cannot limit its answers, asked for the size first > does not ask for a caller that has not asked for it": "AssertionError: expected [ 'count', 'whole', 'count', …(#) ]",
-    "a store that cannot limit its answers, asked for the size first > reads 0 rows in one answer": "AssertionError: expected [ 'whole', 'count', 'count', …(#) ]",
-    "a store that cannot limit its answers, asked for the size first > reads 1 rows in one answer": "AssertionError: expected [ 'whole', 'count', 'count', …(#) ]",
-    "a store that cannot limit its answers, asked for the size first > reads 300 rows in one answer": "AssertionError: expected [ 'whole', 'count', 'count', …(#) ]",
-    "a store that cannot limit its answers, asked for the size first > reads a graph at the limits in the right way": "AssertionError: expected [ 'count', 'whole', 'count' ] to de",
-    "a store that cannot limit its answers, asked for the size first > reads a graph beyond one answer in pages as large as one answer, when it is small enough": "AssertionError: expected [ 'count', 'page', 'page', …(#) ] t",
-    "a store that cannot limit its answers, asked for the size first > reads a graph with an answer that is no number in the right way": "AssertionError: expected [ 'count', 'whole', 'count' ] to de",
-    "a store that cannot limit its answers, asked for the size first > reads a graph with an answer that is no table in the right way": "AssertionError: expected [ 'count', 'whole', 'count' ] to de",
-    "a store that cannot limit its answers, asked for the size first > reads a graph with too many characters in the right way": "AssertionError: expected [ 'count', 'whole', 'count' ] to de",
-    "a store that cannot limit its answers, asked for the size first > reads a graph with too many rows in the right way": "AssertionError: expected [ 'count', 'whole', 'count' ] to de",
-    "a store that cannot limit its answers, asked for the size first > reads a graph without a sum in the right way": "AssertionError: expected [ 'count', 'whole', 'count' ] to de",
-    "a store that cannot limit its answers, asked for the size first > reads blank nodes in one document": "AssertionError: expected [ 'count', 'whole', 'count', …(#) ]",
-    "a store that cannot limit its answers, asked for the size first > reads pages when the answer is larger than its limit after all": "AssertionError: expected [ 'count', 'whole', 'count', …(#) ]",
-    "a store that cannot limit its answers, asked for the size first > refuses a graph that grows between the question and the answer": "Error: promise resolved \"[ { subject: 'urn:s:#', …(#) }, …(#",
-    "a store that cannot limit its answers, asked for the size first > tells a caller that has its own pages whether they may be large": "Error: promise resolved \"true\" instead of rejecting",
-    "an exact graph whose count the caller does not know > reads pages from a store that cannot limit its answers, without another count": "AssertionError: expected [ 'count', 'whole', 'count' ] to de"
+    "a store that cannot limit its answers, asked for the size first > does not ask for a caller that has not asked for it": "expected [ 'count', 'whole', 'count', …(#) ] to deeply equal",
+    "a store that cannot limit its answers, asked for the size first > reads 0 rows in one answer": "expected [ 'whole', 'count', 'count', …(#) ] to deeply equal",
+    "a store that cannot limit its answers, asked for the size first > reads 1 rows in one answer": "expected [ 'whole', 'count', 'count', …(#) ] to deeply equal",
+    "a store that cannot limit its answers, asked for the size first > reads 300 rows in one answer": "expected [ 'whole', 'count', 'count', …(#) ] to deeply equal",
+    "a store that cannot limit its answers, asked for the size first > reads a graph at the limits in the right way": "expected [ 'count', 'whole', 'count' ] to deeply equal [ 'si",
+    "a store that cannot limit its answers, asked for the size first > reads a graph beyond one answer in pages as large as one answer, when it is small enough": "expected [ 'count', 'page', 'page', …(#) ] to deeply equal [",
+    "a store that cannot limit its answers, asked for the size first > reads a graph with an answer that is no number in the right way": "expected [ 'count', 'whole', 'count' ] to deeply equal [ 'si",
+    "a store that cannot limit its answers, asked for the size first > reads a graph with an answer that is no table in the right way": "expected [ 'count', 'whole', 'count' ] to deeply equal [ 'si",
+    "a store that cannot limit its answers, asked for the size first > reads a graph with too many characters in the right way": "expected [ 'count', 'whole', 'count' ] to deeply equal [ 'si",
+    "a store that cannot limit its answers, asked for the size first > reads a graph with too many rows in the right way": "expected [ 'count', 'whole', 'count' ] to deeply equal [ 'si",
+    "a store that cannot limit its answers, asked for the size first > reads a graph without a sum in the right way": "expected [ 'count', 'whole', 'count' ] to deeply equal [ 'si",
+    "a store that cannot limit its answers, asked for the size first > reads blank nodes in one document": "expected [ 'count', 'whole', 'count', …(#) ] to deeply equal",
+    "a store that cannot limit its answers, asked for the size first > reads pages when the answer is larger than its limit after all": "expected [ 'count', 'whole', 'count', …(#) ] to deeply equal",
+    "a store that cannot limit its answers, asked for the size first > refuses a graph that grows between the question and the answer": "promise resolved \"[ { subject: 'urn:s:#', …(#) }, …(#) ]\" in",
+    "a store that cannot limit its answers, asked for the size first > tells a caller that has its own pages whether they may be large": "promise resolved \"true\" instead of rejecting",
+    "an exact graph whose count the caller does not know > reads pages from a store that cannot limit its answers, without another count": "expected [ 'count', 'whole', 'count' ] to deeply equal [ 'co"
    }
   },
   "packages/storage/test/external-literal-store.test.ts": {
    "built-in": {
-    "SharedMemoryLiteralBlobStore > reopens persisted placeholders from disk and hydrates from existing blobs": "Error: ENOENT: no such file or directory, open '/tmp/dkg-sto"
+    "SharedMemoryLiteralBlobStore > reopens persisted placeholders from disk and hydrates from existing blobs": "ENOENT: no such file or directory, open '/tmp/dkg-storage-li"
    }
   },
   "packages/storage/test/graph-catalog-limit-config.test.ts": {
@@ -936,55 +1068,53 @@
   },
   "packages/storage/test/graph-set-index-concurrent-writes.test.ts": {
    "fault": {
-    "generated concurrent writes > leave the index equal to the store's own listing, with quick presence reads": [
-     "AssertionError: expected 'Bulk group publication receipt mis",
-     "AssertionError: seed #: urn:generated:# listed though empty:",
-     "Error: Test timed out in #ms."
-    ],
-    "generated concurrent writes > leave the index equal to the store's own listing, with slow presence reads that often fail": [
-     "Error: Test timed out in #ms.",
-     "AssertionError: expected 'Bulk group publication receipt mis"
-    ],
-    "generated concurrent writes > leave the index wrong only while neither reads nor listings answer, when every write loses its answer": "Error: Test timed out in #ms."
+    "generated concurrent writes > leave the index equal to the store's own listing, with quick presence reads": "Test timed out in #ms.",
+    "generated concurrent writes > leave the index equal to the store's own listing, with slow presence reads that often fail": "Test timed out in #ms.",
+    "generated concurrent writes > leave the index wrong only while neither reads nor listings answer, when every write loses its answer": "Test timed out in #ms."
    }
   },
   "packages/storage/test/private-store-extra.test.ts": {
    "built-in": {
-    "PrivateContentStore — plaintext private RDF terms [ST-2] > on-disk N-Quads dump contains the plaintext literal, not a local encryption envelope": "Error: ENOENT: no such file or directory, open '/tmp/dkg-pri"
+    "PrivateContentStore — plaintext private RDF terms [ST-2] > on-disk N-Quads dump contains the plaintext literal, not a local encryption envelope": "ENOENT: no such file or directory, open '/tmp/dkg-private-st"
    }
   },
   "packages/storage/test/read-graph-build-failure.test.ts": {
    "race": {
-    "a read-graph build whose request expires in the store queue > publishes its row after the change, and then the read that confirms it, expired, and lets a write go between two tries": "AssertionError: expected [ 'change', 'change', …(#) ] to dee",
-    "a read-graph build whose request expires in the store queue > starts a rebuild from its record in one change, after each request of the start expired in turn, and lets a write go between two tries": "AssertionError: expected [ 'row', 'row', 'write', …(#) ] to"
+    "a read-graph build whose request expires in the store queue > publishes its row after the change, and then the read that confirms it, expired, and lets a write go between two tries": "expected [ 'change', 'change', …(#) ] to deeply equal [ 'cha",
+    "a read-graph build whose request expires in the store queue > starts a rebuild from its record in one change, after each request of the start expired in turn, and lets a write go between two tries": "expected [ 'row', 'row', 'write', …(#) ] to deeply equal [ '"
    }
   },
   "packages/storage/test/read-graph-build-progress.test.ts": {
    "built-in": {
-    "a start-up after a build an earlier process left > starts the build over at a second start, when the first stopped before the store wrote to disk the marks its journal named": "Error: ENOENT: no such file or directory, lstat '/tmp/read-g"
+    "a start-up after a build an earlier process left > starts the build over at a second start, when the first stopped before the store wrote to disk the marks its journal named": "ENOENT: no such file or directory, lstat '/tmp/read-graph-pr"
+   }
+  },
+  "packages/storage/test/read-graph-builder.test.ts": {
+   "open": {
+    "the read-graph builder > runs build jobs one at a time per backend, whoever starts them": "expected false to be true // Object.is equality"
    }
   },
   "packages/storage/test/read-graph-check.test.ts": {
    "requests": {
-    "read-graph checks by counting > runs no anti-join over a member graph when counting, only over the head of a sampled subject": "AssertionError: expected 'SELECT ?size (COUNT(?p) AS ?n) WHE",
-    "read-graph checks under concurrent writes > holds the lock of the read graph for a sampled check, so a write waits for it": "AssertionError: expected [] to deeply equal [ false, false ]",
-    "read-graph checks under concurrent writes > skips a store without the read-graph layer and a read graph that is not ready, and counts a failed check": "AssertionError: expected { …(#) } to match object { message:",
-    "the read-graph check schedule > samples a few ready read graphs in turn, and goes on past a check that fails": "AssertionError: expected [] to have a length of # but got +#"
+    "read-graph checks by counting > runs no anti-join over a member graph when counting, only over the head of a sampled subject": "expected 'SELECT ?size (COUNT(?p) AS ?n) WHERE …' to match /",
+    "read-graph checks under concurrent writes > holds the lock of the read graph for a sampled check, so a write waits for it": "expected [] to deeply equal [ false, false ]",
+    "read-graph checks under concurrent writes > skips a store without the read-graph layer and a read graph that is not ready, and counts a failed check": "expected { …(#) } to match object { message: 'store went awa",
+    "the read-graph check schedule > samples a few ready read graphs in turn, and goes on past a check that fails": "expected [] to have a length of # but got +#"
    },
    "built-in": {
-    "read-graph checks by counting > counts on Blazegraph unless told otherwise, and elsewhere only when told to": "AssertionError: expected { subjectHead: #, …(#) } to be unde",
-    "read-graph checks under concurrent writes > lists member graphs in the form the adapter lists its graphs with, so the store narrows the list": "AssertionError: expected 'SELECT ?g WITH { SELECT DISTINCT ?"
+    "read-graph checks by counting > counts on Blazegraph unless told otherwise, and elsewhere only when told to": "expected { subjectHead: #, …(#) } to be undefined",
+    "read-graph checks under concurrent writes > lists member graphs in the form the adapter lists its graphs with, so the store narrows the list": "expected 'SELECT ?g WITH { SELECT DISTINCT ?g W…' to be 'SEL"
    }
   },
   "packages/storage/test/read-graph-layer-maintenance.test.ts": {
    "built-in": {
-    "read-graph layer on embedded Oxigraph > deletes a blank node by its identity on such an adapter, leaving a twin with the same predicate and object": "AssertionError: expected [] to deeply equal [ '_:t#' ]",
+    "read-graph layer on embedded Oxigraph > deletes a blank node by its identity on such an adapter, leaving a twin with the same predicate and object": "expected [] to deeply equal [ '_:t#' ]",
     "read-graph layer on embedded Oxigraph > sends a pattern delete naming a blank node to such an adapter, which deletes what the engine alone would": "SparqlTermValidationError: blazegraph.deleteByPattern: inval"
    }
   },
   "packages/storage/test/read-graph-partition.test.ts": {
    "answers": {
-    "dropping read-graph partitions > drops a read graph emptied by DELETE, which the store keeps registered": "AssertionError: expected [ …(#) ] to include 'did:dkg:contex"
+    "dropping read-graph partitions > drops a read graph emptied by DELETE, which the store keeps registered": "expected [ …(#) ] to include 'did:dkg:context-graph:partitio"
    },
    "scope": {
     "unscoped reads on embedded Oxigraph > leaves hidden graphs out of the dataset when asked with an empty withheld list": "QueryDatasetUnrestrictedError: BlazegraphStore cannot withho"
@@ -997,12 +1127,12 @@
   },
   "packages/storage/test/read-graph-statements.test.ts": {
    "built-in": {
-    "read-graph statements (oxigraph) > copies a member graph in windows of its reads, by keys, blank nodes included, and counts what the read graph holds of it": "AssertionError: expected true to be false // Object.is equal"
+    "read-graph statements (oxigraph) > copies a member graph in windows of its reads, by keys, blank nodes included, and counts what the read graph holds of it": "expected true to be false // Object.is equality"
    }
   },
   "packages/storage/test/replace-subject-and-insert-capability.test.ts": {
    "built-in": {
-    "replaceSubjectAndInsert capability and decorators > uses the complete factory stack, externalizes both groups and preserves graph/changelog membership": "AssertionError: expected [ 'ChangelogStore', …(#) ] to deepl"
+    "replaceSubjectAndInsert capability and decorators > uses the complete factory stack, externalizes both groups and preserves graph/changelog membership": "expected [ 'ChangelogStore', …(#) ] to deeply equal [ 'Chang"
    }
   },
   "packages/storage/test/rfc64-author-commit-cas.test.ts": {
@@ -1012,38 +1142,38 @@
   },
   "packages/storage/test/sparql-engine-capability.test.ts": {
    "built-in": {
-    "sparqlEngineOf > finds the engine through decorators": "AssertionError: expected 'blazegraph' to be 'oxigraph' // Ob",
-    "sparqlEngineOf > names Oxigraph for the embedded and worker stores": "AssertionError: expected 'blazegraph' to be 'oxigraph' // Ob",
-    "storeDefaultGraphIsGraphUnion > is false for Oxigraph, every SPARQL HTTP store, and anything that does not say": "AssertionError: expected true to be false // Object.is equal",
-    "storeRestrictsQueryDataset > is true for the embedded and worker Oxigraph stores, also through decorators": "AssertionError: expected false to be true // Object.is equal",
-    "unscopedDatasetPolicy > changes the visible dataset when a decorated store first holds partitions": "AssertionError: expected { kind: 'rewrite', …(#) } to deeply"
+    "sparqlEngineOf > finds the engine through decorators": "expected 'blazegraph' to be 'oxigraph' // Object.is equality",
+    "sparqlEngineOf > names Oxigraph for the embedded and worker stores": "expected 'blazegraph' to be 'oxigraph' // Object.is equality",
+    "storeDefaultGraphIsGraphUnion > is false for Oxigraph, every SPARQL HTTP store, and anything that does not say": "expected true to be false // Object.is equality",
+    "storeRestrictsQueryDataset > is true for the embedded and worker Oxigraph stores, also through decorators": "expected false to be true // Object.is equality",
+    "unscopedDatasetPolicy > changes the visible dataset when a decorated store first holds partitions": "expected { kind: 'rewrite', …(#) } to deeply equal { kind: '"
    }
   },
   "packages/storage/test/sparql-invalid-terms-metric.test.ts": {
    "built-in": {
-    "dkg.store.sparql_invalid_terms_total > labels every embedded Oxigraph call site": "AssertionError: expected [ { value: #, …(#) }, …(#) ] to dee",
-    "dkg.store.sparql_invalid_terms_total > publishes a relative datatype under kind relative-iri and position datatype": "AssertionError: expected [ { …(#) } ] to deeply equal [ { …(",
-    "dkg.store.sparql_invalid_terms_total > publishes an invalid term under the documented name and labels": "AssertionError: expected [ { …(#) } ] to deeply equal [ { …("
+    "dkg.store.sparql_invalid_terms_total > labels every embedded Oxigraph call site": "expected [ { value: #, …(#) }, …(#) ] to deeply equal [ { va",
+    "dkg.store.sparql_invalid_terms_total > publishes a relative datatype under kind relative-iri and position datatype": "expected [ { …(#) } ] to deeply equal [ { …(#) } ]",
+    "dkg.store.sparql_invalid_terms_total > publishes an invalid term under the documented name and labels": "expected [ { …(#) } ] to deeply equal [ { …(#) } ]"
    }
   },
   "packages/storage/test/sparql-relative-iris.test.ts": {
    "built-in": {
-    "each adapter write counts the terms it names outside its quads > oxigraph: a relative guard value of an RFC-64 author commit": "AssertionError: expected [ { value: #, …(#) } ] to deeply eq",
-    "each adapter write counts the terms it names outside its quads > oxigraph: an empty replaceGraph of a relative graph": "AssertionError: expected [ { value: #, …(#) } ] to deeply eq",
-    "each adapter write refuses a relative datatype, counted once under its own operation > embedded oxigraph insert": "AssertionError: expected [ { value: #, …(#) } ] to deeply eq",
-    "each adapter write refuses a relative datatype, counted once under its own operation > embedded oxigraph replaceGraph": "AssertionError: expected [ { value: #, …(#) } ] to deeply eq",
-    "each adapter write refuses a relative datatype, counted once under its own operation > embedded oxigraph replaceGraphAndSubject": "AssertionError: expected [ { value: #, …(#) } ] to deeply eq",
-    "each adapter write refuses a relative datatype, counted once under its own operation > embedded oxigraph replaceSubject": "AssertionError: expected [ { value: #, …(#) } ] to deeply eq",
-    "each adapter write refuses a relative datatype, counted once under its own operation > embedded oxigraph rfc64AuthorCommitCasV1": "AssertionError: expected [ { value: #, …(#) } ] to deeply eq"
+    "each adapter write counts the terms it names outside its quads > oxigraph: a relative guard value of an RFC-64 author commit": "expected [ { value: #, …(#) } ] to deeply equal [ { value: #",
+    "each adapter write counts the terms it names outside its quads > oxigraph: an empty replaceGraph of a relative graph": "expected [ { value: #, …(#) } ] to deeply equal [ { value: #",
+    "each adapter write refuses a relative datatype, counted once under its own operation > embedded oxigraph insert": "expected [ { value: #, …(#) } ] to deeply equal [ { value: #",
+    "each adapter write refuses a relative datatype, counted once under its own operation > embedded oxigraph replaceGraph": "expected [ { value: #, …(#) } ] to deeply equal [ { value: #",
+    "each adapter write refuses a relative datatype, counted once under its own operation > embedded oxigraph replaceGraphAndSubject": "expected [ { value: #, …(#) } ] to deeply equal [ { value: #",
+    "each adapter write refuses a relative datatype, counted once under its own operation > embedded oxigraph replaceSubject": "expected [ { value: #, …(#) } ] to deeply equal [ { value: #",
+    "each adapter write refuses a relative datatype, counted once under its own operation > embedded oxigraph rfc64AuthorCommitCasV1": "expected [ { value: #, …(#) } ] to deeply equal [ { value: #"
    }
   },
   "packages/storage/test/withheld-graph-dataset.test.ts": {
    "answers": {
-    "embedded Oxigraph query with withheld graphs > keeps a readable named graph that a delete emptied": "AssertionError: expected false to be true // Object.is equal",
-    "embedded Oxigraph query with withheld graphs > runs over the default graph and the named graphs outside the withheld roots": "AssertionError: expected [ '\"default\"', '\"meta\"', …(#) ] to"
+    "embedded Oxigraph query with withheld graphs > keeps a readable named graph that a delete emptied": "expected false to be true // Object.is equality",
+    "embedded Oxigraph query with withheld graphs > runs over the default graph and the named graphs outside the withheld roots": "expected [ '\"default\"', '\"meta\"', …(#) ] to deeply equal [ '"
    },
    "scope": {
-    "embedded Oxigraph query with withheld graphs > refuses an empty root": "Error: expected [Function] to throw error including 'non-emp"
+    "embedded Oxigraph query with withheld graphs > refuses an empty root": "expected [Function] to throw error including 'non-empty' but"
    }
   }
  }

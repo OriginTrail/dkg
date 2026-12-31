@@ -29,8 +29,9 @@ export const minutesFor = (files) => Math.min(45, Math.max(10, Math.ceil(files.r
 /**
  * `files`: this machine's part of the plan. `known`: the list. `server`: Blazegraph's address with its path. `minutes`:
  * after that nothing new starts. `root` has to be installed and built. Vitest's own output goes to files in `work`.
+ * `keep` gets the results after every try, so that a machine that is stopped loses only the last one.
  */
-export async function runFiles({ files, known, server, root, work, minutes, log = console.log }) {
+export async function runFiles({ files, known, server, root, work, minutes, keep, log = console.log }) {
   mkdirSync(work, { recursive: true });
   const began = Date.now();
   const end = began + minutes * 60_000;
@@ -79,9 +80,17 @@ export async function runFiles({ files, known, server, root, work, minutes, log 
   const behaved = cases.length === 4 && cases.every(({ name, state, message }) => (name.startsWith('HAS TO FAIL')
     ? state === 'failed' && /expected \[\] to deeply equal/.test(message) : state === 'passed'));
   note(behaved ? 'The control test behaves as it should.' : `The control test does not: ${cases.map(({ name, state }) => `${name}: ${state}`).join('; ') || 'no result'}`);
-  if (!behaved) return { control: false, files: {} };
+  if (!behaved) return keep({ control: false, files: {} });
 
   const records = Object.fromEntries(files.map(({ file }) => [file, {}]));
+  const keepAll = () => {
+    for (const line of existsSync(use) ? readFileSync(use, 'utf8').split('\n').filter(Boolean) : []) {
+      const { file, namespaces, makeMs } = JSON.parse(line);
+      const record = records[file.replace(`${root}/`, '')];
+      if (record) Object.assign(record, { namespaces: Math.max(record.namespaces ?? 0, namespaces), makeMs });
+    }
+    keep({ control: true, minutes: Math.round((Date.now() - began) / 6_000) / 10, files: records });
+  };
   const enough = () => Date.now() < end;
   for (const batch of turnsOf(files)) {
     if (!enough()) break;
@@ -89,17 +98,14 @@ export async function runFiles({ files, known, server, root, work, minutes, log 
     // One file that takes its test process down leaves the whole batch without a report.
     if (batch.length > 1) for (const one of batch) if (!found.has(one.file) && enough()) for (const [file, own] of await tryFiles([one])) found.set(file, own);
     for (const [file, first] of found) records[file].first = first;
+    keepAll();
   }
   for (const one of files) {
     const record = records[one.file];
     if (!record.first || !needsAnotherTry(record.first, known, one.file) || !enough()) continue;
     record.second = (await tryFiles([one])).get(one.file);
-    if (!record.second || needsAnotherTry(record.second, known, one.file)) record.oxigraph = (await tryFiles([one], { store: 'oxigraph' })).get(one.file);
+    const settled = record.second && !needsAnotherTry(record.second, known, one.file);
+    if (!settled && enough()) record.oxigraph = (await tryFiles([one], { store: 'oxigraph' })).get(one.file);
+    keepAll();
   }
-  for (const line of existsSync(use) ? readFileSync(use, 'utf8').split('\n').filter(Boolean) : []) {
-    const { file, namespaces, makeMs } = JSON.parse(line);
-    const record = records[file.replace(`${root}/`, '')];
-    if (record) Object.assign(record, { namespaces: Math.max(record.namespaces ?? 0, namespaces), makeMs });
-  }
-  return { control: true, minutes: Math.round((Date.now() - began) / 6_000) / 10, files: records };
 }

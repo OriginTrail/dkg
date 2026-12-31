@@ -38,10 +38,12 @@ function plan([file]) {
 
 async function run([file, number, out]) {
   const { machine, files } = json(file).find((one) => one.machine === Number(number));
-  const result = await runFiles({ files, known: known(), server: process.env.BLAZEGRAPH_TESTS_SERVER, root, work: join(out, 'work'),
-    minutes: Number(process.env.MINUTES || 100) });
-  save(join(out, 'result', `machine-${machine}.json`), { machine, ...result });
-  if (!result.control) process.exitCode = 1;
+  const keep = (result) => {
+    save(join(out, 'result', `machine-${machine}.json`), { machine, ...result });
+    if (!result.control) process.exitCode = 1;
+  };
+  await runFiles({ files, known: known(), server: process.env.BLAZEGRAPH_TESTS_SERVER, root, work: join(out, 'work'),
+    minutes: Number(process.env.MINUTES || 100), keep });
 }
 
 function summary([file, results, out]) {
