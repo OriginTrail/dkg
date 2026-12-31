@@ -746,6 +746,7 @@ async function loadSharedMemoryQuadsPaged(
   };
 
   for (let offset = 0; ; offset += pageRows) {
+    // sparql-scan-allow: R3 -- Only selected roots in the admitted graph set. The row and byte budgets below stop the loop, and each request is capped at pageRows.
     const result = await store.query(`SELECT DISTINCT ?s ?p ?o WHERE {
       VALUES ?g { ${graphValues} }
       GRAPH ?g { ${innerGraphPattern} }
