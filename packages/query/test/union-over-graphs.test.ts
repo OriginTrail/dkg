@@ -329,10 +329,18 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
       expect(inAnyOrder([...built.values()])).toEqual(inAnyOrder(items.map(row => [`${NAME} ${row.name}`, `${NEXT} ${row.next}`])));
     });
 
+    it('makes a node of its own for each match when the query names its graphs itself', async () => {
+      const match = `?s <${NAME}> ?name ; <${NEXT}> ?next`;
+      for (const own of [`GRAPH <${graphs[0]}> { ${match} }`, `GRAPH ?g { ${match} } FILTER(?g = <${graphs[0]}>)`]) {
+        expect(await triples(`CONSTRUCT ${UNNAMED} WHERE { ${own} }`, options), own).toHaveLength(2);
+      }
+    });
+
     it('counts a match that binds no variable', async () => {
       const count = async (pattern: string, counted = 'COUNT(*)') => (await select(`SELECT (${counted} AS ?n) WHERE { ${pattern} }`, options)).map(row => value(row.n));
       expect(await count(statement)).toEqual(['1']);
       expect(await count(`${statement} OPTIONAL { ?x <${SECRET}> ?y }`)).toEqual(['1']);
+      expect(await count(`SELECT ?y WHERE { ${statement} OPTIONAL { ?x <${SECRET}> ?y } }`)).toEqual(['1']);
       expect(await count(`${statement} FILTER(1 = 1)`, 'COUNT(*) + 1')).toEqual(['2']);
       expect(await count(elsewhere)).toEqual(['0']);
       expect(await count(`${statement} FILTER(1 = 2)`)).toEqual(['0']);
@@ -352,6 +360,9 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
       expect(await select(`SELECT * WHERE { ${first} {} }`, options)).toEqual([{}]);
       expect(await select(`SELECT ?s WHERE { ${first} {} ${first} { ?s <${KIND}> ?o } }`, options)).toHaveLength(1);
       expect(await select(`ASK { ${first} {} }`, options)).toEqual([{ result: 'true' }]);
+      const either = `${first} { ?s <${KIND}> ?o } FILTER(?s = <urn:nothing> || EXISTS { ${first} {} })`;
+      expect(await select(`SELECT ?s WHERE { ${either} }`, options)).toHaveLength(1);
+      expect(await select(`ASK { ${either} }`, options)).toEqual([{ result: 'true' }]);
     });
 
     it('names the graphs for what stands before the list that a query brings itself', async () => {
@@ -383,6 +394,13 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await select(`SELECT ?s WHERE { GRAPH <${nothing}> {} ${row} }`, options)).toEqual([]);
     // To Oxigraph, a graph that the query's own dataset lists is there.
     if (kind !== 'Blazegraph query text') expect(await select(`ASK { GRAPH <${nothing}> {} }`, options)).toEqual([{ result: 'false' }]);
+  });
+
+  it('sends a count without a context graph as it stands', async () => {
+    const asked = new DKGQueryEngine(kind === 'Blazegraph query text' ? asBlazegraph(store) : store);
+    for (const sparql of [`SELECT (COUNT(*) AS ?n) WHERE { { ?s <${SIZE}> ?o } }`, `SELECT (COUNT(*) AS ?n) WHERE { <urn:count:1> <${SIZE}> "1" }`]) {
+      expect(await textsSent(() => asked.query(sparql))).toEqual([sparql]);
+    }
   });
 });
 
