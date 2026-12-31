@@ -470,9 +470,18 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
     // A sample whose read graph changes while it runs is dropped, not planned again.
     const changingSampler = new ViewSemanticsDeltaSampler({ sampleRate: 1 });
     const changing = new DKGQueryEngine(store, { readGraphs, viewSemanticsDelta: changingSampler });
+    const query = store.query.bind(store);
+    let mergedReads = 0;
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+      if (options?.source === VIEW_SEMANTICS_DELTA_SOURCE && sparql.includes(`<${READ}>`)) {
+        mergedReads++;
+        if (mergedReads === 1) await readGraphs.set(READ, 'ready', 8);
+      }
+      return query(sparql, options);
+    });
     await changing.query(JOIN, VM);
-    await readGraphs.set(READ, 'ready', 8);
     await changingSampler.idle();
+    expect(mergedReads).toBe(1);
     expect(changing.viewSemanticsDeltaReport([id])).toMatchObject([{ samples: 0, skipped: 1 }]);
   });
 
