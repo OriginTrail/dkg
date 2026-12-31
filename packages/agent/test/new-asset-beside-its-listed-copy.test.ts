@@ -17,10 +17,10 @@ import { ethers } from 'ethers';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { FinalizationHandler } from '../src/finalization-handler.js';
-import { Rfc64PublicCatalogNativeReceiverV1 } from '../src/rfc64/public-catalog-native-receiver-v1.js';
 import { graphsHolding, publicGraph, shareText, startFollowing, type RuleNode } from './_helpers/graph-rule-nodes.js';
 import { connect, eventually, sharedChain, startNode, stopNodesAfterEach } from './_helpers/listed-member-nodes.js';
 import { persistenceOf, receiveList } from './support/listed-copy-nodes.js';
+import { Rfc64PublicCatalogNativeReceiverV1 } from '../src/rfc64/public-catalog-native-receiver-v1.js';
 
 const TEXT = 'the news';
 
