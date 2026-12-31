@@ -62,13 +62,18 @@ export function judge(file, { first, second, oxigraph }, known) {
   for (const [name, reason] of Object.entries(first.red)) {
     const entry = names.get(name);
     const again = second?.red[name];
-    if (asListed(entry, reason)) found.known.push({ name, why: entry.why, reason });
-    else if (asListed(entry, again)) {
+    if (asListed(entry, reason)) {
+      found.known.push({ name, why: entry.why, reason });
+      if (again !== undefined && !asListed(entry, again)) found.once.push({ name, reason: again, listed: entry.kinds[0] });
+    } else if (asListed(entry, again)) {
       found.known.push({ name, why: entry.why, reason: again });
       found.once.push({ name, reason, listed: entry.kinds[0] });
     } else if (second && !isRed(second, name)) found.once.push({ name, reason });
     else if (oxigraph && isRed(oxigraph, name)) found.everywhere.push({ name, reason });
-    else found.fresh.push({ name, reason: again ?? reason, ...(entry ? { listed: entry.kinds[0] } : {}) });
+    else {
+      const without = [...(second ? [] : ['a second try']), ...(oxigraph ? [] : ['a try on Oxigraph'])].join(' and ');
+      found.fresh.push({ name, reason: again ?? reason, ...(entry ? { listed: entry.kinds[0] } : {}), ...(without ? { without } : {}) });
+    }
   }
   for (const [name, { why }] of names) if (!isRed(first, name)) found.green.push({ name, why });
   for (const reason of first.strays ?? []) found.strays.push({ name: 'outside of its cases', reason });
@@ -136,8 +141,8 @@ export function nightPage({ commit, image, plan, machines, known, gone = [], all
     const files = Map.groupBy(ones, ({ file }) => file);
     for (const [file, own] of [...files].slice(0, 100)) {
       lines.push(`- \`${file}\``);
-      for (const { name, reason, listed: before } of own.slice(0, 20)) {
-        if (name) lines.push(`  - ${plain(name)}${reason ? `: ${plain(reason)}` : ''}${before ? ` (on the list for another reason: ${plain(before)})` : ''}`);
+      for (const { name, reason, listed: before, without } of own.slice(0, 20)) {
+        if (name) lines.push(`  - ${plain(name)}${reason ? `: ${plain(reason)}` : ''}${before ? ` (on the list for another reason: ${plain(before)})` : ''}${without ? ` (no result from ${without})` : ''}`);
       }
       if (own.length > 20) lines.push(`  - and ${own.length - 20} more`);
     }
@@ -146,7 +151,7 @@ export function nightPage({ commit, image, plan, machines, known, gone = [], all
   section('New', 'Red twice on Blazegraph, green on Oxigraph, and not on the list of known cases with that reason.', fresh);
   section('Did not finish', 'Their time was over, or their test process ended without a result.', missing.map((file) => ({ file })));
   section('On the list, but not red', 'Green, renamed or gone. Take them off the list when that lasts for a few nights.', [...all('green'), ...gone.map((file) => ({ file, name: 'This file is gone.' }))]);
-  section('Red once', 'Green in the second try, or red as the list says then. They do not count.', all('once'));
+  section('Red once', 'Green in the other try, or red there as the list says. They do not count.', all('once'));
   section('Red with either store', 'Not about Blazegraph: these cases fail on these machines anyway.', all('everywhere'));
   section('Errors outside of the cases', 'Nobody waited for what failed here, so no case is red. In CI such an error ends the run as failed.', all('strays'));
   lines.push('', `${plural(all('known').length, 'case')} on the list failed as expected.`);

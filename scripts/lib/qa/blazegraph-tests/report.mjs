@@ -10,7 +10,7 @@ const said = ({ name, message }) => `${name || 'Error'}: ${message}`;
 export default class Report {
   onTestRunEnd(modules, unhandled) {
     const ofNobody = unhandled.filter(({ VITEST_TEST_PATH: file }) => !modules.some(({ moduleId }) => moduleId === file))
-      .map((error) => `${said(error)}${modules.length > 1 ? ' (here or in a file that ran beside this one)' : ''}`);
+      .map((error) => `${modules.length > 1 ? 'Here or in a file that ran beside this one: ' : ''}${said(error)}`);
     writeFileSync(process.env.BLAZEGRAPH_TESTS_REPORT, JSON.stringify(Object.fromEntries(modules.map((module, index) => [module.moduleId, {
       state: module.state(),
       seconds: Math.round(module.diagnostic().duration / 100) / 10,

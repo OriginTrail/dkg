@@ -26,7 +26,11 @@ test('every entry of the list has a group that there is, and the beginning of it
   for (const file of files) {
     const cases = Object.entries(known.red[file]).flatMap(([why, own]) => { assert.ok(known.why[why], `${file}: ${why}`); assert.ok(Object.keys(own).length, file); return Object.entries(own); });
     assert.equal(new Set(cases.map(([name]) => name)).size, cases.length, `${file} has a case twice`);
-    for (const [name, kinds] of cases) for (const kind of [kinds].flat()) assert.equal(kind, kindOf(kind), `${file}: ${name}`);
+    for (const [name, kinds] of cases) for (const kind of [kinds].flat()) {
+      assert.equal(kind, kindOf(kind), `${file}: ${name}`);
+      // A shorter beginning, such as `expected`, would also cover what fails for another reason.
+      assert.ok(kind === 'no text' || kind.length >= 15, `${file}: ${name}: ${kind}`);
+    }
   }
   assert.deepEqual(files, [...files].sort());
   assert.ok(Number.isInteger(known.withStore));
@@ -175,7 +179,7 @@ test('the reporter notes every case with what it says, and what failed outside o
   const quiet = (moduleId) => ({ moduleId, state: () => 'passed', diagnostic: () => ({ duration: 0 }), errors: () => [], children: { allTests: () => [], allSuites: () => [] } });
   new Report().onTestRunEnd([quiet('/x/a'), quiet('/x/b')], [{ message: 'lost' }]);
   const { '/x/a': one, '/x/b': other } = JSON.parse(fs.readFileSync(process.env.BLAZEGRAPH_TESTS_REPORT, 'utf8'));
-  assert.deepEqual([one.strays, other.strays], [['Error: lost (here or in a file that ran beside this one)'], []]);
+  assert.deepEqual([one.strays, other.strays], [['Here or in a file that ran beside this one: Error: lost'], []]);
 });
 
 test('one try is read from what the reporter noted', () => {
@@ -199,6 +203,9 @@ test('a red case is new when it is not on the list for that reason, stays red, a
     once: [{ name: 'd', reason: 'four' }], everywhere: [{ name: 'c', reason: 'three' }],
   });
   const names = (record) => judge(A, record, list()).fresh.map(({ name }) => name);
+  // The time can be over before every try was made. The page says so.
+  const without = (record) => judge(A, record, list()).fresh.map((one) => one.without);
+  assert.deepEqual([without({ first: tried({ a: 'one' }) }), without({ first: tried({ a: 'one' }), second: tried({ a: 'one' }) })], [['a second try and a try on Oxigraph'], ['a try on Oxigraph']]);
   // A try without a result excuses nothing, and neither does one in which the file did not even load.
   assert.deepEqual(names({ first }), ['a', 'b', 'c', 'd']);
   assert.deepEqual(names({ first, second: tried({ [WHOLE_FILE]: 'no' }) }), ['a', 'b', 'c', 'd']);
@@ -219,6 +226,8 @@ test('a case on the list that is red for another reason is new again', () => {
   assert.deepEqual(judge(A, { first: other, second: other, oxigraph: tried() }, names).fresh, [{ name: 'a', reason: 'an error', listed: 'one #' }]);
   const { known: usual, once } = judge(A, { first: other, second: tried({ a: 'one 3' }) }, names);
   assert.deepEqual([usual, once], [[{ name: 'a', why: 'clock', reason: 'one 3' }], [{ name: 'a', reason: 'an error', listed: 'one #' }]]);
+  // It fails as usual first, and for another reason in the try that was made for another case: the page shows both.
+  assert.deepEqual(judge(A, { first: tried({ a: 'one 3' }), second: other }, names).once, [{ name: 'a', reason: 'an error', listed: 'one #' }]);
   // The list may hold a shorter beginning, when the text goes on differently from night to night.
   assert.deepEqual(judge(A, { first: tried({ a: 'one 3 is late' }) }, names).fresh, []);
   // A case that didn't get to run isn't green.
@@ -257,7 +266,7 @@ test('a night tells when a file ran with neither store, when fewer files open on
   assert.deepEqual(page(good, names, { all: true }).problems, ['Only 1 files opened a store, and it was 3 when the list was made.']);
   assert.match(page(good, list(), { gone: ['packages/query/test/old.test.ts'] }).text, /not red: 1\n[^#]*- `packages\/query\/test\/old\.test\.ts`\n {2}- This file is gone\./);
   const red = { [A]: { first: tried({ a: 'an error' }), namespaces: 1 } };
-  assert.match(page([{ machine: 1, control: true, files: red }, good[1]], names).text, / {2}- a: an error \(on the list for another reason: one\)/);
+  assert.match(page([{ machine: 1, control: true, files: red }, good[1]], names).text, / {2}- a: an error \(on the list for another reason: one\) \(no result from a second try and a try on Oxigraph\)/);
 });
 
 test('the next list takes the new cases with their reasons and drops those that are not red any more', () => {

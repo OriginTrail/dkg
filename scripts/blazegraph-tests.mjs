@@ -7,7 +7,7 @@
  *   blazegraph-tests.mjs run PLAN MACHINE OUT   $BLAZEGRAPH_TESTS_SERVER, $MINUTES. Needs an installed and built checkout.
  *   blazegraph-tests.mjs summary PLAN RESULTS OUT   $FILES as above, $COMMIT, $IMAGE. Exits with 1 when something new failed or did not run.
  */
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { discoverVitestFiles } from './ci/discover-vitest-files.mjs';
@@ -17,7 +17,12 @@ import { runFiles } from './lib/qa/blazegraph-tests/run.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const json = (file) => JSON.parse(readFileSync(file, 'utf8'));
-const save = (file, value) => { mkdirSync(dirname(resolve(file)), { recursive: true }); writeFileSync(file, `${JSON.stringify(value, null, 1)}\n`); };
+/** Writes beside the file and renames, so a machine that is stopped meanwhile leaves the results it had. */
+const save = (file, value) => {
+  mkdirSync(dirname(resolve(file)), { recursive: true });
+  writeFileSync(`${file}.part`, `${JSON.stringify(value, null, 1)}\n`);
+  renameSync(`${file}.part`, file);
+};
 const known = () => json(join(root, 'scripts/lib/qa/blazegraph-tests/known.json'));
 const [command, ...args] = process.argv.slice(2);
 
