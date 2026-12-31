@@ -594,6 +594,8 @@ describe('a share into a public graph that has followers', () => {
         });
       }
       expect(answer).toHaveBeenCalledTimes(stage === 'watchdog' ? 2 : 1);
+      expect(agent.getSwmAckQuorumRecordSnapshotForTests('share-1')).toBeUndefined();
+      expect(agent.getOrCreateSwmAckQuorum().stats()).toMatchObject({ completed: 0, deadlineExpired: 0 });
       expect(agent.getSwmFanoutPeerOutcomeForTests(GRAPH, PEER_A)).toBeUndefined();
       expect(await share(null)).toEqual([]);
       expect(await share('reports')).toEqual([PEER_A]);
@@ -610,6 +612,7 @@ describe('a share into a public graph that has followers', () => {
         shareOperationId: 'share-1', cgId: GRAPH, payload: new Uint8Array([1, 2, 3, 1]), missingPeers: [PEER_A],
       });
       expect(agent.getSwmAckQuorumRecordSnapshotForTests('share-1')).toBeUndefined();
+      expect(agent.getOrCreateSwmAckQuorum().stats()).toMatchObject({ completed: 0, deadlineExpired: 1 });
       expect(agent.getSwmFanoutPeerOutcomeForTests(GRAPH, PEER_A)).toBe('failed');
       expect(await share(null)).toEqual([]);
       expect(await share('reports')).toEqual([]);
