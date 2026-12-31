@@ -211,7 +211,7 @@ export const PUBLISHER_TAGGING_ROWS: readonly TaggingRow[] = [
     sources: [
       'getStatus', 'lookupVmPublishIntent', 'readJournalEntries', 'retryList',
       'findActiveVmPublish', 'claimCandidates', 'nextAccepted',
-      'writeJob', 'writeJobRequest', 'deleteJob', 'deleteJobRequest',
+      'writeJob', 'writeJobRequest', 'verifyJob', 'deleteJob', 'deleteJobRequest',
       'walletLock.write', 'walletLock.delete', 'walletLock.read', 'walletLock.ownership', 'walletLock.sweep',
       'appendJournalEntry', 'allocateJournalSeq',
       // P11: bulk clear's sibling and stored-key reads (under the claim lock and the job lock) and retention's verify, wallet-lock and sibling reads (inside the claim transaction).
@@ -230,9 +230,16 @@ export const PUBLISHER_TAGGING_ROWS: readonly TaggingRow[] = [
     // control path (two slots that a claim or an admission waits for) is not theirs, and a background lane would
     // starve them exactly when an operator needs them. They keep the caller's lane, like the reads they replace.
     id: 'bounded-page-reads',
-    row: 'Bounded page and COUNT reads (P9a): listPage(), getStats(). Decided: normal, the caller\'s lane',
+    row: 'Bounded page and COUNT reads (P9a): listPage(), getStats(), startup included probe. Decided: normal, the caller\'s lane',
     lane: 'normal',
-    sources: ['listPage', 'stats'].map((name) => `${LIFT}${name}`),
+    sources: ['listPage', 'stats', 'hasIncludedJobs'].map((name) => `${LIFT}${name}`),
+  },
+  {
+    // It holds no lock of the queue, and the clean-up that asks it waits for nothing: it keeps the lane of its caller.
+    id: 'unfinished-shares',
+    row: 'The shares that queued publishes still need, asked before expired shares are removed: the caller\'s lane',
+    lane: 'normal',
+    sources: [`${LIFT}unfinishedShares`],
   },
   {
     // P11: the retention candidate scan runs outside the claim lock and is not queue control work, so it is the one background row of the sweep.
@@ -330,21 +337,27 @@ export function auditPublisherCalls(calls: readonly RecordedStoreCall[], audit: 
 }
 
 /** Labels this PR adds map to the base label of the same operation before families are compared (AC2). */
-export const LABEL_TO_BASE: Readonly<Record<string, string>> = Object.freeze({
+export const LABEL_TO_BASE: Readonly<Record<string, string | undefined>> = Object.freeze({
   'publisher.asyncLift.retryList': 'publisher.asyncLift.list',
   // getStats() was a list() until P9a made it a COUNT: one call before, one call after.
   'publisher.asyncLift.stats': 'publisher.asyncLift.list',
+  'publisher.asyncLift.hasIncludedJobs': 'publisher.asyncLift.list',
+  // Catalog repair added diagnostics to existing, previously unlabelled reads.
+  // Keep counting these calls under their original method and resolved lane.
+  'publisher.workspaceSnapshot.read': undefined,
+  'publisher.graphMetadata.read': undefined,
 });
 
 /**
  * Labels of calls the base SHA never made at all: P11's bulk clear reads the lifecycle siblings of each job it removes, and (#3562) the lifecycle-key triples stored
- * for it. They are additions to the workload, not relabelled base calls, so the AC2 traces leave them out (the boundary oracle still audits their lane and tag).
+ * for it. A write that names the record it replaces is read back (`verifyJob`). They are additions to the workload, not relabelled base calls, so the AC2 traces leave
+ * them out (the boundary oracle still audits their lane and tag).
  */
-export const ADDED_LABELS: ReadonlySet<string> = new Set(['publisher.asyncLift.clear.siblings', 'publisher.asyncLift.clear.keys']);
+export const ADDED_LABELS: ReadonlySet<string> = new Set(['publisher.asyncLift.clear.siblings', 'publisher.asyncLift.clear.keys', 'publisher.asyncLift.verifyJob']);
 
 /** A call's source label with the labels this PR adds mapped back to the base label of the same operation. */
 const baseSourceOf = (call: Pick<RecordedStoreCall, 'source'>): string | undefined =>
-  call.source === undefined ? undefined : (LABEL_TO_BASE[call.source] ?? call.source);
+  call.source !== undefined && Object.hasOwn(LABEL_TO_BASE, call.source) ? LABEL_TO_BASE[call.source] : call.source;
 
 const tally = (keys: Iterable<string>): Record<string, number> => {
   const trace: Record<string, number> = {};

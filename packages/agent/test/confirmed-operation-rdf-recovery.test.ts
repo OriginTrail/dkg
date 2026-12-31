@@ -127,7 +127,9 @@ describe('confirmed queued publication with an escaped operation snapshot', () =
         getContextGraphOnChainId: async () => '1', getOrCreateFinalizationHandler: () => handler,
         writeLocks, _writeQueuedKnowledgeAssetVmPublishReceipt: writeReceipt,
         _resolveRecoveredKnowledgeAssetVmLifecycleAuthor: async () => undefined,
-        afterConfirmedGraphScopedVmPublishV1: catalog,
+        observeRfc64ConfirmedVmV1: catalog,
+        // This node has no draft of the asset, so there is no newer content to keep.
+        assertion: { history: async () => null },
       };
       const evidence = positionedEvidence();
       const input = {

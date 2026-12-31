@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { contextGraphLayerUri, MemoryLayer, TrustLevel, readGraphIri, readScope } from '@origintrail-official/dkg-core';
-import { CURRENT_READ_GRAPH_VERSIONS, OxigraphStore, workingMemoryIdentityRule, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import {
+  CURRENT_READ_GRAPH_VERSIONS, OxigraphStore, readGraphStateReset, workingMemoryIdentityRule, type Quad, type TripleStore,
+} from '@origintrail-official/dkg-storage';
 import { prepareSparql } from '@origintrail-official/dkg-rdf-utils/sparql';
 import { DKGQueryEngine } from '../src/dkg-query-engine.js';
 import type { QueryOptions } from '../src/query-engine.js';
@@ -101,6 +103,7 @@ describe('query scope classes', () => {
       .toEqual(cls({ view: 'wm' }));
     expect(classify('SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } }', { contextGraphId: CG, view: 'shared-working-memory' }))
       .toEqual(cls({ view: 'swm', graph: 'variable' }));
+    expect(classify(QUERY, { contextGraphId: CG, includePrivate: 'root-graph' }).private).toBe('true');
     expect(classify(`SELECT ?s WHERE { GRAPH <${ROOT}> { ?s ?p ?o } }`, { contextGraphId: CG, includePrivate: true }))
       .toEqual(cls({ route: 'legacy', graph: 'explicit', private: 'true' }));
     expect(classify(`SELECT ?s WHERE { GRAPH <${ROOT}> { ?s ?p ?o } GRAPH ?g { ?s ?p ?o } }`, { contextGraphId: CG }))
@@ -261,11 +264,14 @@ describe('the query engine', () => {
     const id = 'scope-meters-merged';
     const graph = layerGraph(id, MemoryLayer.VerifiableMemory, 1);
     const readGraph = readGraphIri({ scope: readScope(id), layer: MemoryLayer.VerifiableMemory });
+    const row = { readGraph, state: 'ready' as const, generation: 1, ...CURRENT_READ_GRAPH_VERSIONS };
     try {
       await local.insert([quad(graph, 1), quad(readGraph, 1)]);
+      // A merged answer is checked against the stored row, not only the mirror.
+      await local.update(readGraphStateReset(row));
       const merged = new DKGQueryEngine(local, { readGraphs: {
         keeps: () => true,
-        state: key => key === readGraph ? { readGraph, state: 'ready', generation: 1, ...CURRENT_READ_GRAPH_VERSIONS } : undefined,
+        state: key => key === readGraph ? row : undefined,
         identity: workingMemoryIdentityRule({ defaultAgentAddress: AGENT, peerId: 'scope-meters-peer' }),
       } });
       const query = hasNamed ? `SELECT ?g ?name WHERE { ?s <${NAME}> ?name GRAPH ?g {} }` : QUERY;
@@ -332,13 +338,12 @@ describe('the query engine', () => {
     expect(named(STORE_MS).map(({ value, attributes }) => [attributes.route, value])).toEqual([['view', 30], ['legacy', 60]]);
   });
 
-  it('records the root graph alone when the legacy route falls back to it', async () => {
-    // The graph-set rewrites decline a top-level UNION, so the route reads its root graph alone.
+  it('records every graph of the legacy route for a top-level UNION', async () => {
     const answer = await engine.query(`SELECT ?s WHERE { { ?s <${NAME}> ?o } UNION { ?s <urn:scope-meters:q> ?o } }`, { contextGraphId: UNION_CG });
-    expect(answer.bindings).toEqual([]);
-    expect(named(SLICE)).toEqual([{ metric: SLICE, value: 1, attributes: { route: 'legacy', graph: 'none' } }]);
-    expect(named(OVER_LIMIT)).toEqual([]);
-    expect(named(STORE_MS).map(({ attributes }) => attributes.slice)).toEqual(['le_100']);
+    expect(answer.bindings).toHaveLength(UNION_VM_GRAPHS);
+    expect(named(SLICE)).toEqual([{ metric: SLICE, value: 1 + UNION_VM_GRAPHS, attributes: { route: 'legacy', graph: 'none' } }]);
+    expect(named(OVER_LIMIT)).toEqual([{ metric: OVER_LIMIT, value: 1, attributes: { route: 'legacy', graph: 'none', limit: '1000' } }]);
+    expect(named(STORE_MS).map(({ attributes }) => attributes.slice)).toEqual(['le_2000']);
   });
 
   it('counts an unscoped query and records no slice for it', async () => {

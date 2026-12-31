@@ -12,7 +12,8 @@ import { FileText } from 'lucide-react';
 import { Breadcrumbs } from '../ds/Breadcrumbs.js';
 import { useContextGraphCrumb } from '../../hooks/useContextGraphCrumb.js';
 import { Loading } from '../ds/Loading.js';
-import { MARKETPLACE_TABS } from '../../marketplace/tabs.js';
+import { useLocation } from 'react-router-dom';
+import { MARKETPLACE_TAB, marketplacePageShown } from '../../marketplace/tabs.js';
 
 
 const OperationsView = createRecoverableLazyView(() =>
@@ -236,20 +237,22 @@ export function DocumentViewer({ docRef, contentType: expectedContentType, conte
   );
 }
 
+/** The marketplace tab shows the page its address names. */
+function MarketplacePageView({ activeTabId }: { activeTabId: string }) {
+  const page = marketplacePageShown(activeTabId, useLocation().pathname);
+  if (page === 'browse') return <MarketplaceView />;
+  if (page === 'plans') return <MarketplacePlansView />;
+  if (page === 'access') return <MarketplaceAccessView />;
+  if (page === 'operate') return <MarketplaceOperateView />;
+  return <MarketplaceOverviewView />;
+}
+
 function ViewContainer() {
   const activeTabId = useTabsStore((s) => s.activeTabId);
 
   if (activeTabId === 'dashboard') return <DashboardView />;
 
-  if (activeTabId === MARKETPLACE_TABS.overview.id) return <MarketplaceOverviewView />;
-
-  if (activeTabId === MARKETPLACE_TABS.browse.id) return <MarketplaceView />;
-
-  if (activeTabId === MARKETPLACE_TABS.plans.id) return <MarketplacePlansView />;
-
-  if (activeTabId === MARKETPLACE_TABS.access.id) return <MarketplaceAccessView />;
-
-  if (activeTabId === MARKETPLACE_TABS.operate.id) return <MarketplaceOperateView />;
+  if (activeTabId === MARKETPLACE_TAB.id) return <MarketplacePageView activeTabId={activeTabId} />;
 
   if (activeTabId === 'operations') {
     return <OperationsView />;

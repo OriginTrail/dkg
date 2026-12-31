@@ -20,9 +20,12 @@ export interface FinalizedVmAssetCommitment {
   readonly merkleRootHex: string;
 }
 
+/** What a descriptor commits to, without how its metadata was received. */
+export type CommittedGraphScopedDescriptor = Omit<GraphScopedDescriptor, 'contentScopeVersion' | 'metadataDigestHex'>;
+
 /** Both paths retain the same normalized descriptor and compact public-content digest. */
 export function commitmentFromDescriptor(
-  descriptor: GraphScopedDescriptor, publicQuadsDigest: string,
+  descriptor: CommittedGraphScopedDescriptor, publicQuadsDigest: string,
 ): FinalizedVmAssetCommitment {
   return {
     contextGraphId: descriptor.contextGraphId, ual: descriptor.ual,

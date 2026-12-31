@@ -1,4 +1,5 @@
 import { VIEW_QUERY_SEMANTICS } from '@origintrail-official/dkg-core/query-result';
+import { validateSubGraphName, validateAssertionName } from '@origintrail-official/dkg-core';
 /**
  * DKG MCP read-tool registrations. Every tool:
  *   - Takes a `DkgClient` + resolved `DkgConfig` so it can honour the
@@ -32,8 +33,9 @@ import {
   type EntitySource,
 } from './sparql.js';
 import { EXISTING_CONTEXT_GRAPH_ID_DESCRIPTION } from './tools/context-graph-description.js';
-import { listContextGraphsForScope } from './tools/context-graph-scope.js';
-import { resolveWorkingMemoryAgentAddress } from './tools/working-memory-identity.js';
+import { concreteContextGraphId, listContextGraphsForScope } from './tools/context-graph-scope.js';
+import { resolveWorkingMemoryAgentAddress, normalizeRequestedAgentAddress } from './tools/working-memory-identity.js';
+import { noActivityAnswer, noTriplesAnswer, queryWithNote, readEntityScopes } from './tools/entity-scope-reads.js';
 import { contextGraphDisplayName } from './project-row.js';
 
 type ToolResult = {
@@ -199,6 +201,9 @@ export function registerReadTools(
           .optional()
           .describe(`${EXISTING_CONTEXT_GRAPH_ID_DESCRIPTION} Defaults to .dkg/config.yaml.`),
         subGraphName: z.string().optional().describe('Limit the query to a single sub-graph'),
+        assertionName: z.string().optional().describe('Exact assertion within working-memory view.'),
+        verifiedGraph: z.string().optional().describe('Exact graph within verifiable-memory view.'),
+        agentAddress: z.string().optional().describe('Optional WM owner; defaults to the daemon identity.'),
         view: z
           .enum(['working-memory', 'shared-working-memory', 'verifiable-memory'])
           .optional()
@@ -214,18 +219,25 @@ export function registerReadTools(
         limit: z.number().optional().describe('Row cap when rendering to markdown; does NOT modify the query'),
       },
     },
-    async ({ sparql, projectId, subGraphName, view, semantics, includeSharedMemory, includeContextGraphPartitions, includeSharedMemoryMeta, limit }): Promise<ToolResult> => {
+    async ({ sparql, projectId, subGraphName, assertionName, verifiedGraph, agentAddress: requestedAgentAddress, view, semantics, includeSharedMemory, includeContextGraphPartitions, includeSharedMemoryMeta, limit }): Promise<ToolResult> => {
       const pid = resolveProject(projectId, config);
       if (!pid) return projectErr();
+      if (subGraphName !== undefined && !validateSubGraphName(subGraphName).valid) return err('Invalid subGraphName');
+      if (subGraphName !== undefined && !concreteContextGraphId(pid)) return err('subGraphName requires a concrete projectId, not "all" or an empty id');
+      if (assertionName !== undefined && (view !== 'working-memory' || !validateAssertionName(assertionName).valid)) return err('assertionName requires working-memory and a valid name');
+      if (verifiedGraph !== undefined && (view !== 'verifiable-memory' || !verifiedGraph.trim())) return err('verifiedGraph requires verifiable-memory and a non-empty graph');
       const fullSparql = sparql.startsWith('PREFIX') ? sparql : `${PREFIXES}\n${sparql}`;
       try {
+        const normalizedRequestedAgentAddress = normalizeRequestedAgentAddress(requestedAgentAddress);
         const agentAddress = view === 'working-memory'
-          ? await resolveWorkingMemoryAgentAddress(client)
+          ? normalizedRequestedAgentAddress === undefined ? await resolveWorkingMemoryAgentAddress(client) : normalizedRequestedAgentAddress
           : undefined;
         const result = await client.query({
           sparql: fullSparql,
           contextGraphId: pid,
           subGraphName,
+          assertionName,
+          verifiedGraph,
           view,
           semantics,
           includeSharedMemory,
@@ -233,9 +245,8 @@ export function registerReadTools(
           includeSharedMemoryMeta,
           agentAddress,
         });
-        if (result.type === 'boolean') {
-          return ok(String(result.value));
-        }
+        if (result.denied) return ok(result.denied.message); // Not run: "false" or "no results" would mislead.
+        if (result.type === 'boolean') return ok(String(result.value));
         if (result.type === 'quads') {
           const allQuads = result.quads;
           const cappedQuads = typeof limit === 'number' ? allQuads.slice(0, limit) : allQuads;
@@ -328,18 +339,17 @@ export function registerReadTools(
         const agentAddress = scopes.some((scope) => 'view' in scope && scope.view === 'working-memory')
           ? await resolveWorkingMemoryAgentAddress(client)
           : undefined;
-        // NOTE: no explicit `GRAPH ?g { … }` wrapper here — the query
-        // engine injects one that scopes to the requested CG. Adding our
-        // own skips that scoping and lets results bleed across other
-        // context graphs on the same node. See `wrapWithGraph` in
-        // `@origintrail-official/dkg-query/dkg-query-engine.ts`.
-        const resultPairs = await Promise.all(scopes.map((scope) => Promise.all([
+        // NOTE: no explicit `GRAPH ?g { … }` wrapper here — the query engine
+        // injects one that scopes to the requested CG. Adding our own skips that
+        // scoping and lets results bleed across other context graphs on the same
+        // node. See `wrapWithGraph` in `packages/query/src/dkg-query-engine.ts`.
+        const { results: resultPairs, note, onlyRead } = await readEntityScopes(scopes, (scope, notReadyIsFinal) => Promise.all([
             client.query({
               sparql: `${PREFIXES}
 SELECT DISTINCT ?p ?o WHERE { <${uri}> ?p ?o }`,
               contextGraphId: pid,
               subGraphName,
-              ...scope,
+              ...scope, notReadyIsFinal,
               ...('view' in scope && scope.view === 'working-memory' ? { agentAddress } : {}),
             }),
             client.query({
@@ -347,10 +357,10 @@ SELECT DISTINCT ?p ?o WHERE { <${uri}> ?p ?o }`,
 SELECT DISTINCT ?s ?p WHERE { ?s ?p <${uri}> } LIMIT 50`,
               contextGraphId: pid,
               subGraphName,
-              ...scope,
+              ...scope, notReadyIsFinal,
               ...('view' in scope && scope.view === 'working-memory' ? { agentAddress } : {}),
             }),
-          ])));
+          ]));
         const dedupeBindings = <T>(bindings: T[]): T[] =>
           [...new Map(bindings.map((binding) => [JSON.stringify(binding), binding])).values()];
         const out = dedupeBindings(resultPairs.flatMap(([outgoing]) => outgoing.bindings ?? []));
@@ -364,7 +374,7 @@ SELECT DISTINCT ?s ?p WHERE { ?s ?p <${uri}> } LIMIT 50`,
               : subGraphName && includeSharedMemory === false
                 ? 'working-memory'
                 : 'working-memory∪swm';
-          return ok(`No triples found for <${uri}> in '${pid}' (view=${scopeLabel}).`);
+          return ok(noTriplesAnswer(`<${uri}> in '${pid}'`, scopeLabel, onlyRead));
         }
         const parts: string[] = [`# ${prettyTerm(uri)}`, `<${uri}>`, ''];
         if (out.length) {
@@ -386,7 +396,7 @@ SELECT DISTINCT ?s ?p WHERE { ?s ?p <${uri}> } LIMIT 50`,
               .join('\n'),
           );
         }
-        return ok(parts.join('\n'));
+        return ok(parts.join('\n') + note);
       } catch (e) {
         return err(`Failed to describe entity: ${formatError(e)}`);
       }
@@ -660,13 +670,13 @@ SELECT DISTINCT ?s ?t ?when ?author WHERE {
 ORDER BY DESC(?when)
 LIMIT ${Math.max(1, Math.min(limit ?? 25, 200))}`;
       try {
-        const r = await client.query({
+        const r = await queryWithNote(client, {
           sparql,
           contextGraphId: pid,
           ...scope,
         });
         const rows = r.bindings ?? [];
-        if (!rows.length) return ok('(no activity)');
+        if (!rows.length) return ok(noActivityAnswer(r.onlyRead));
         const lines = rows.map((b) => {
           const when = prettyTerm(bindingValue(b.when)) || '(undated)';
           const type = prettyTerm(bindingValue(b.t));
@@ -675,7 +685,7 @@ LIMIT ${Math.max(1, Math.min(limit ?? 25, 200))}`;
           const author = bindingValue(b.author) ? ` · by ${prettyTerm(bindingValue(b.author))}` : '';
           return `- \`${when}\` · **${type}**${author}\n    ${short}`;
         });
-        return ok(`Recent activity in '${pid}'${subGraph ? ` / ${subGraph}` : ''}:\n\n${lines.join('\n')}`);
+        return ok(`Recent activity in '${pid}'${subGraph ? ` / ${subGraph}` : ''}:\n\n${lines.join('\n')}${r.note}`);
       } catch (e) {
         return err(`Activity query failed: ${formatError(e)}`);
       }
@@ -706,6 +716,7 @@ LIMIT ${Math.max(1, Math.min(limit ?? 25, 200))}`;
       try {
         // Step 1: resolve to a URI if only a handle was given.
         let resolved = agentUri ?? '';
+        let note = '';
         if (!resolved && nameOrHandle) {
           // No explicit `GRAPH ?g { … }` wrapper: `client.query` only scopes
           // to `contextGraphId` when the engine is allowed to inject the
@@ -721,23 +732,24 @@ SELECT DISTINCT ?a ?name WHERE {
   FILTER(CONTAINS(LCASE(STR(?a)), LCASE("${escapeSparqlLiteral(nameOrHandle)}"))
       || CONTAINS(LCASE(STR(COALESCE(?name, ""))), LCASE("${escapeSparqlLiteral(nameOrHandle)}")))
 } LIMIT 1`;
-          const r = await client.query({
+          const r = await queryWithNote(client, {
             sparql: findQ,
             contextGraphId: pid,
             subGraphName: 'meta',
             includeSharedMemory: true,
           });
           resolved = r.bindings?.[0] ? bindingValue(r.bindings[0].a) : '';
+          note = r.note;
         }
         if (!resolved) {
-          return err('Could not resolve an agent. Pass `agentUri` or a narrower `nameOrHandle`.');
+          return err(`Could not resolve an agent. Pass \`agentUri\` or a narrower \`nameOrHandle\`.${note}`);
         }
 
         // Step 2: profile properties — no GRAPH wrapper, same reason as
         // `findQ` above (cross-project leak on shared daemons).
         const profileQ = `${PREFIXES}
 SELECT ?p ?o WHERE { <${resolved}> ?p ?o }`;
-        const profile = await client.query({
+        const profile = await queryWithNote(client, {
           sparql: profileQ,
           contextGraphId: pid,
           subGraphName: 'meta',
@@ -750,7 +762,7 @@ SELECT ?t (COUNT(DISTINCT ?s) AS ?n) WHERE {
   ?s prov:wasAttributedTo <${resolved}> ;
      a ?t .
 } GROUP BY ?t ORDER BY DESC(?n)`;
-        const stats = await client.query({
+        const stats = await queryWithNote(client, {
           sparql: statsQ,
           contextGraphId: pid,
           includeSharedMemory: true,
@@ -780,11 +792,10 @@ SELECT ?t (COUNT(DISTINCT ?s) AS ?n) WHERE {
               .join('\n'),
           );
         }
-        return ok(parts.join('\n'));
+        return ok(parts.join('\n') + (note || profile.note || stats.note));
       } catch (e) {
         return err(`Failed to fetch agent: ${formatError(e)}`);
       }
     },
   );
-
 }

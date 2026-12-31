@@ -7,7 +7,8 @@
  * fan-out after the commit sends exactly the bytes that were signed (the
  * curator-ack gate is asked with the same bytes). A fan-out that still has to
  * sign after its write committed reports a refusal as a failed fan-out, never
- * as a failed write.
+ * as a failed write. The author's statement about a shared asset is asked for
+ * beside the envelope, and a share goes out without it.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
@@ -24,7 +25,8 @@ import { createResolveCurrentWorkspaceGossipPayload } from '@origintrail-officia
 import { DKGAgent } from '../src/index.js';
 import { GOSSIP_ENVELOPE_SIGNING_BUDGET_MS, localGossipSigner, signGossipEnvelopeInTime } from '../src/external-author-signing.js';
 import { HARDHAT_KEYS } from '../../chain/test/hardhat-harness.js';
-import { startFakeRemoteSigner, type FakeSigner } from '../../chain/test/helpers/fake-remote-signer.js';
+import { startFakeRemoteSigner, type FakeSigner, type FakeSignerRequest } from '../../chain/test/helpers/fake-remote-signer.js';
+import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
 
 const PAYER_TOKEN = 'swm-write-payer-credential-3c4d5e6f7a8b';
 const AUTHOR_TOKEN = 'swm-write-author-credential-8b7a6f5e4d3c';
@@ -61,13 +63,22 @@ interface WriterInternals {
 }
 
 let refuseMessages = false;
+/** What the signer does with the author's statement about a share; it signs everything else. */
+let statements: 'signs' | 'refuses' | 'does not answer' = 'signs';
+let endWait: () => void = () => {};
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
   refuseMessages = false;
+  statements = 'signs';
+  endWait();
   vi.restoreAllMocks();
   Logger.setSink(null);
   while (cleanups.length > 0) await cleanups.pop()!();
 });
+
+function isStatement({ method, params }: FakeSignerRequest): boolean {
+  return method === 'eth_sign' && Buffer.from(ethers.getBytes(String(params[1]))).toString('utf8').startsWith('dkg-share-statement/1\n[');
+}
 
 /** A node holding no key: its default agent is the signer's author key, which signs its gossip. */
 async function keylessWriter(): Promise<{ agent: DKGAgent; internals: WriterInternals; fake: FakeSigner; sent: Uint8Array[] }> {
@@ -77,7 +88,14 @@ async function keylessWriter(): Promise<{ agent: DKGAgent; internals: WriterInte
       { token: AUTHOR_TOKEN, keys: [author.privateKey] },
     ],
     // A policy refusal, not an unsupported method: the client has no fallback for it.
-    reject: (method) => (refuseMessages && method === 'eth_sign' ? { code: -32000, message: REFUSAL } : undefined),
+    reject: (method, request) => (
+      method === 'eth_sign' && (refuseMessages || (statements === 'refuses' && isStatement(request)))
+        ? { code: -32000, message: REFUSAL } : undefined
+    ),
+    tamper: async (_method, result, request) => {
+      if (statements === 'does not answer' && isStatement(request)) await new Promise<void>((resolve) => { endWait = resolve; });
+      return result;
+    },
   });
   const remote = await connectRemoteSigners({ url: fake.url, authToken: PAYER_TOKEN, author: { authToken: AUTHOR_TOKEN } });
   const agent = await DKGAgent.create({
@@ -86,6 +104,7 @@ async function keylessWriter(): Promise<{ agent: DKGAgent; internals: WriterInte
     chainAdapter: new ExternallySignedMockChain('mock:31337', payer.address),
     authorSigners: remote.authors,
     nodeRole: 'edge',
+    kaNumberAllocator: makeTestKaNumberAllocator(),
   });
   cleanups.push(async () => {
     await agent.stop().catch(() => {});
@@ -215,6 +234,35 @@ describe('shared-memory writes signed by an external author key', () => {
     expect(ethers.verifyMessage(signed, ethers.hexlify(envelope.signature))).toBe(author.address);
     expect(request.shareOperationId).toBe(shareOperationId);
   });
+
+  it.each(['refuses', 'does not answer'] as const)(
+    'shares an asset without its author\'s statement when the signer %s that text, and does not ask again for the next share',
+    async (behaviour) => {
+      const { agent, fake, sent } = await keylessWriter();
+      const share = async (name: string) => {
+        const [requests, messages] = [fake.calls('eth_sign').length, sent.length];
+        await agent.assertion.create(CG, name);
+        await agent.assertion.write(CG, name, [{ subject: `urn:${name}`, predicate: VALUE, object: `"${name}"` }]);
+        await agent.assertion.promote(CG, name);
+        expect(sent).toHaveLength(messages + 1);
+        return {
+          asked: fake.calls('eth_sign').slice(requests).map((request) => (isStatement(request) ? 'statement' : 'envelope')),
+          statement: signedEnvelope(sent.at(-1)!).request.authorStatement,
+        };
+      };
+      const signed = await share('signed');
+      expect(signed.asked).toEqual(['statement', 'envelope']);
+      expect(signed.statement).toHaveLength(64);
+
+      statements = behaviour;
+      const without = await share('without');
+      expect(without.asked).toEqual(['statement', 'envelope']);
+      expect(without.statement ?? []).toHaveLength(0);
+      const next = await share('next');
+      expect(next.asked).toEqual(['envelope']);
+      expect(next.statement ?? []).toHaveLength(0);
+    },
+  );
 
   it('asks the curator-ack gate with the envelope it signed, and only once it is signed', async () => {
     const { agent, internals, fake, sent } = await keylessWriter();

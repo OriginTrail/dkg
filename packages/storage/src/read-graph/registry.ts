@@ -81,6 +81,31 @@ export async function readReadGraphRegistry(
 
 /** A sub-graph name as the view route decodes it: the lexical form, if `validateSubGraphName` accepts it. */
 export function registeredSubGraphName(value: string | undefined): string | undefined {
-  const name = (value ?? '').replace(/^"/, '').replace(/"(?:\^\^<[^>]+>|@[a-zA-Z-]+)?$/, '');
+  const name = literalLexicalForm(value ?? '');
   return validateSubGraphName(name).valid ? name : undefined;
+}
+
+/**
+ * A literal's lexical form, escapes kept: `value` without an opening `"` and
+ * without its closing part, the longest end of it that is a `"`, a
+ * `"^^<datatype>` (one character or more, none of them `>`) or a `"@language`
+ * (ASCII letters and hyphens). It takes time linear in the value's length,
+ * however many `"^^<` it holds.
+ */
+export function literalLexicalForm(value: string): string {
+  const text = value.startsWith('"') ? value.slice(1) : value;
+  return text.slice(0, closingQuoteOf(text));
+}
+
+/** Where the closing part of {@link literalLexicalForm} starts in `text`, or its length when it has none. */
+function closingQuoteOf(text: string): number {
+  if (text.endsWith('"')) return text.length - 1;
+  if (text.endsWith('>')) {
+    // The first `"^^<` after every other `>`, with a datatype of one character or more.
+    const head = text.slice(0, -1);
+    const start = head.indexOf('"^^<', head.lastIndexOf('>') + 1);
+    return start >= 0 && start + 4 < head.length ? start : text.length;
+  }
+  const at = text.lastIndexOf('"@');
+  return at >= 0 && /^[a-zA-Z-]+$/.test(text.slice(at + 2)) ? at : text.length;
 }

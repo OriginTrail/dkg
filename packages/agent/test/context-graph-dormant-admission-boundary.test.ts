@@ -20,6 +20,7 @@ interface NativeState {
   setContextGraphSubscription(id: string, next: ContextGraphSubInput, options: { persist: false }): ContextGraphSub;
   _publish(contextGraphId: string, quads: Quad[]): Promise<unknown>;
   createV10ACKProvider(contextGraphId: string): unknown;
+  contextGraphBindingState: { release(contextGraphId: string): void };
 }
 
 afterEach(async () => {
@@ -209,6 +210,8 @@ describe('local private working-memory ownership does not grant graph admission'
 
   it('does not bypass chain authority for a numerically bound local-origin graph', async () => {
     const { agent, state, wm } = await localWorkingMemoryFixture();
+    // Its own registration was recorded, which is what lets a number bind.
+    state.contextGraphBindingState.release(CG);
     state.setContextGraphSubscription(CG, {
       ...state.subscribedContextGraphs.get(CG), onChainId: '582',
     }, { persist: false });
@@ -216,6 +219,16 @@ describe('local private working-memory ownership does not grant graph admission'
     const query = vi.spyOn(agent.queryEngine, 'query');
     await expect(agent.query(SELECT, wm)).rejects.toMatchObject({ code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE' });
     expect(query).not.toHaveBeenCalled();
+  });
+
+  it('keeps its owner in when a number arrives that is not from its own registration', async () => {
+    const { agent, state, wm } = await localWorkingMemoryFixture();
+    state.setContextGraphSubscription(CG, {
+      ...state.subscribedContextGraphs.get(CG), onChainId: '582',
+    }, { persist: false });
+    expect(state.subscribedContextGraphs.get(CG)?.onChainId).toBeUndefined();
+    await expect(agent.isLocalFirstUnregisteredContextGraph(CG)).resolves.toBe(true);
+    await expect(agent.query(SELECT, wm)).resolves.toMatchObject({ bindings: [{ s: DRAFT_SUBJECT }] });
   });
 
   it('does not treat replicated declaration and draft RDF as local-create origin', async () => {
@@ -262,6 +275,7 @@ describe('local private working-memory ownership does not grant graph admission'
     const result = agent.query(SELECT, wm);
     try {
       await waiting;
+      state.contextGraphBindingState.release(CG);
       state.setContextGraphSubscription(CG, {
         ...state.subscribedContextGraphs.get(CG),
         ...(change === 'numeric' ? { onChainId: '582' } : { pendingMeta: true }),

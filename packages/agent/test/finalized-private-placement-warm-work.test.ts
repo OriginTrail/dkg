@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { admittedPlacement } from './support/admitted-placement.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,12 +36,12 @@ it('does no per-marker encoding, decision or scope hashing on unchanged real-sto
       readFinalizedPlacementAuthority: (graph) => ({ status: 'active', lane: {
         kind: 'private', acceptsFinalizedVmRepair: true, scopeBase: scopeBaseV1(graph as core.ContextGraphIdV1),
       } }),
-      readRepairRevision: () => null,
+      readRepairObservation: () => ({ kind: 'inactive' }),
       listFinalizedPrivateRepairs: () => store.list(),
       listFinalizedPrivateRepairsAsync: (signal) => store.listAsync(signal),
       readPrivateFailure: (repair) => store.readFailure(repair),
       writePrivateFailures: (entries) => store.writeFailures(entries),
-      repairFinalizedPrivatePlacement: place,
+      repairFinalizedPrivatePlacement: admittedPlacement(place),
       readAppliedCatalogHead: () => ({ inventoryRowCount: '1024' }) as never,
       reconcile: async () => null, warn: () => {},
     });

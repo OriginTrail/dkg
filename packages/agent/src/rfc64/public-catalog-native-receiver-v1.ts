@@ -19,7 +19,6 @@ import {
   AUTHOR_CATALOG_ISSUER_DELEGATION_OBJECT_TYPE_V1,
   AUTHOR_CATALOG_BUCKET_OBJECT_TYPE_V1,
   AUTHOR_CATALOG_DIRECTORY_NODE_OBJECT_TYPE_V1,
-  ASSERTION_SEAL_PREDICATES,
   MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1,
   ZERO_DIGEST32_V1,
   assertAuthorCatalogHeadScopeBindingV1,
@@ -34,9 +33,7 @@ import {
   assertSignedAuthorCatalogDirectoryNodeEnvelopeV1,
   assertSignedAuthorCatalogHeadEnvelopeV1,
   assertSignedAuthorCatalogIssuerDelegationEnvelopeV1,
-  buildCatalogAssertionScopeV1,
   canonicalizeAuthorCatalogBucketPayloadBytesV1,
-  canonicalizeAuthorSealStoreRoundTripRowV1,
   computeAuthorCatalogScopeDigestV1,
   computeControlSignatureVariantDigestHex,
   contextGraphWorkspaceGraphUri,
@@ -70,19 +67,21 @@ import {
 } from '@origintrail-official/dkg-chain';
 import {
   quadsToNQuads,
-  readExactGraphPaged,
+  readExactGraph,
   tryReplaceGraphAndSubjectAtomically,
   type TripleStore,
   invalidateSwmMaterializationWitness,
 } from '@origintrail-official/dkg-storage';
-import { workspacePublicQuadsDigest } from '@origintrail-official/dkg-publisher';
+import { swmKaWriteLockKey, withKeyedLocks, workspacePublicQuadsDigest } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 
 import { parseNQuads } from '../dkg-agent-utils.js';
-import type { Rfc64PublicCatalogNativeCommittedHeadTokenV1 } from
-  './public-catalog-native-committed-head-token-v1.js';
-export type { Rfc64PublicCatalogNativeCommittedHeadTokenV1 } from
-  './public-catalog-native-committed-head-token-v1.js';
+import { leaveListedAssetOutV1 } from '../internal/expired-listed-asset.js';
+import { endRowBesideLaterShareV1, readHeldUnderLockV1, restoreSealsBesideLaterSharesV1 } from '../internal/later-share-than-listed.js';
+import type { LeftForPublishV1, ListsBesideOpenPublishV1 } from '../internal/lists-beside-open-publish.js';
+import type { ListedArrivalsForReceiverV1 } from './listed-arrival-store-v1.js';
+import type { Rfc64PublicCatalogNativeCommittedHeadTokenV1 } from './public-catalog-native-committed-head-token-v1.js';
+export type { Rfc64PublicCatalogNativeCommittedHeadTokenV1 } from './public-catalog-native-committed-head-token-v1.js';
 import type {
   Rfc64PublicCatalogNativeAdmissionPlanV1,
   Rfc64PublicCatalogNativeAppliedHeadLifecycleV1,
@@ -111,10 +110,7 @@ import {
   type VerifiedAuthorCatalogRowAuthorshipV1,
   type VerifiedAuthorCatalogRowAuthorshipSnapshotV1,
 } from './catalog-row-authorship.js';
-import {
-  RFC64_CONTROL_OBJECT_STORE_MAX_STAGE_OBJECTS,
-  type Rfc64ControlObjectOperationsV1,
-} from './control-object-store-v1.js';
+import { RFC64_CONTROL_OBJECT_STORE_MAX_STAGE_OBJECTS, type Rfc64ControlObjectOperationsV1 } from './control-object-store-v1.js';
 import type {
   AppliedCatalogHeadSnapshotV1,
   Rfc64InventoryV1OperationsV1,
@@ -148,12 +144,16 @@ import {
   deactivateRfc64CatalogOwnedProjectionV1 as deactivateExactOwnedPublicProjection,
   deriveRfc64PublicSwmGraphV1 as derivePublicSwmGraph,
   planRfc64CatalogOwnedRowRemovalV1 as planOwnedRowRemoval,
+  releaseRfc64SupersededCatalogRowsV1 as releaseSupersededRows,
   restoreRfc64SemanticTransitionV1 as restoreSemanticTransitionV1,
-  snapshotRfc64SemanticTransitionV1 as snapshotSemanticTransitionV1,
   transitionLocationFromRfc64RemovalV1 as transitionLocationFromRemoval,
   type Rfc64SemanticTransitionLocationV1,
+  type Rfc64SemanticTransitionPreimageV1,
 } from './catalog-semantic-authority-transition-v1.js';
-
+import { endedOwnerListRowsV1, removeEndedOwnerListSealV1 } from '../internal/ended-owner-list-rows.js';
+import { holdsSealRowsV1, unchangedListedAssetV1 } from '../internal/unchanged-listed-asset.js';
+import { assertNoOmittedAuthorSealsV1 } from '../internal/first-list-seals.js';
+import { withSignedCopyGraphsV1 } from '../internal/signed-copy-retention.js';
 import {
   assertDirectAuthorCatalogIssuerDelegationBindingV1,
   loadExactAppliedCatalogRowsV1 as loadExactCatalogRowsForHeadV1,
@@ -213,6 +213,10 @@ export interface Rfc64PublicCatalogNativeReceiverOptionsV1<
     Pick<Rfc64KaBundleOperationsV1, 'putKaBundle'>
     & Partial<Pick<Rfc64KaBundleOperationsV1, 'readKaBundleByDigest'>>;
   readonly store: TripleStore;
+  /** Shared-memory write locks, held while a row is written. The way back from a refused head takes none: it also restores what was removed meanwhile. */
+  readonly writeLocks?: Map<string, Promise<void>>;
+  /** Asked before a share that this node holds is replaced or taken away: one that it publishes stays, and the list is taken without it. */
+  readonly openPublishes?: ListsBesideOpenPublishV1;
   /** Use the service's configured verifier for both network and cache paths. */
   readonly verifyIssuerSignature?: (
     envelope: SignedControlEnvelopeV1,
@@ -263,6 +267,8 @@ export interface Rfc64PublicCatalogNativeReceiverOptionsV1<
     }>[]) => Promise<void>;
     release: () => void;
   }>>;
+  /** What has expired here stays out of shared memory. */
+  readonly listedArrivals?: ListedArrivalsForReceiverV1;
   readonly transportTimeoutMs?: number;
 }
 
@@ -453,6 +459,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
     signal: AbortSignal | undefined,
     failureMessage: string,
     rollback?: (cause: unknown) => Promise<void>,
+    release?: (supersededKaIds: readonly KaIdV1[]) => Promise<void>,
   ): Promise<Readonly<{
     transaction: Rfc64PublicCatalogNativePrecommitTransactionV1 | null;
     afterAppliedHead: ((
@@ -480,6 +487,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         } else if (isAppliedHeadLifecycleV1<TPostHeadExtension>(returned)) {
           transaction = returned.transaction;
           afterAppliedHead = returned.afterAppliedHead;
+          await release?.(returned.supersededKaIds ?? []);
         } else {
           throw new TypeError('catalog applied-head precommit returned an invalid lifecycle');
         }
@@ -1171,10 +1179,11 @@ export class Rfc64PublicCatalogNativeReceiverV1<
     // Every bounded successor is a complete signed exact set. A receiver with
     // no applied-head record can therefore initialize directly from the
     // authenticated current snapshot without replaying historical versions.
+    // Only the seals of ended rows of the list before registration go.
     // Existing receivers still reconstruct their exact durable predecessor so
     // only rows owned by that applied closure may be removed.
     const predecessorRows = historyDisposition === 'cold-bootstrap'
-      ? Object.freeze([]) as readonly Readonly<AuthorCatalogRowV1>[]
+      ? await endedOwnerListRowsV1(this.options, trustedCatalogScope, preparedRows, this.#verifyIssuerSignature)
       : historyDisposition === 'replay'
         // A fresh receiver may initialize directly from a bounded current
         // exact set and therefore has no obligation to stage version N-1.
@@ -1214,23 +1223,21 @@ export class Rfc64PublicCatalogNativeReceiverV1<
           );
         }
       }
+      const targetKaIds = new Set(preparedRows.map(({ row }) => row.kaId));
+      const endedRows = (this.options.openPublishes?.withLeftRows(catalogScopeDigest, predecessorRows) ?? predecessorRows).filter((row) => !targetKaIds.has(row.kaId));
+      const plannedRemovals = endedRows.map((row) => planOwnedRowRemoval(trustedCatalogScope, row));
+      const transitionLocations = [
+        ...plannedRemovals.map((removal) => transitionLocationFromRemoval(removal)),
+        ...preparedRows.map((prepared) => transitionLocationFromTarget(head, prepared.row, prepared.sealBinding)),
+      ];
       if (historyDisposition === 'cold-bootstrap') {
         await assertColdBootstrapHasNoOmittedSemanticStateV1(
           this.options.store,
           trustedCatalogScope,
-          preparedRows.map((prepared) => transitionLocationFromTarget(
-            head,
-            prepared.row,
-            prepared.sealBinding,
-          )),
+          transitionLocations,
           async () => legacySwmBoundaryEvidence.graphAllowlist,
         );
       }
-      const targetKaIds = new Set(preparedRows.map(({ row }) => row.kaId));
-      const plannedRemovals = predecessorRows
-        .filter((row) => !targetKaIds.has(row.kaId))
-        .map((row) => planOwnedRowRemoval(trustedCatalogScope, row));
-
       try {
         // Every exact bundle crossed its immutable durability barrier directly
         // after verification above. This preserves restart/failover progress
@@ -1250,30 +1257,24 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         );
       }
 
-      const transitionJournal = await snapshotSemanticTransitionV1(
-        this.options.store,
-        [
-          ...plannedRemovals.map((removal) => transitionLocationFromRemoval(removal)),
-          ...preparedRows.map((prepared) => transitionLocationFromTarget(
-            head,
-            prepared.row,
-            prepared.sealBinding,
-          )),
-        ],
-      );
+      // What each place held when its turn came, and which of them this list has written to.
+      const transitionJournal: Readonly<Rfc64SemanticTransitionPreimageV1>[] = [];
+      const touched = new Set<Readonly<Rfc64SemanticTransitionPreimageV1>>();
+      // With the write lock of each kept place's asset.
+      const kept = new Map<Readonly<Rfc64SemanticTransitionPreimageV1>, string>();
+      const left: LeftForPublishV1 = { listed: [], ended: [] };
       const removedRows: Rfc64PublicCatalogNativeRemovedRowEvidenceV1[] = [];
       const activatedRows: Rfc64PublicCatalogNativeActivatedRowEvidenceV1[] = [];
       const activatedPrecommitRows: Rfc64PublicCatalogNativePrecommitRowPlanV1[] = [];
       let completion!: ReturnType<typeof verifyRfc64PublicCatalogInventoryCompletenessV1>;
       let activatedTripleCount = 0;
-      let semanticMutationAttempted = false;
       const restoreExactPredecessorAfterFailure = async (
         cause: unknown,
         failureStage: 'semantic transition' | 'catalog applied-head precommit',
       ): Promise<void> => {
-        if (!semanticMutationAttempted) return;
         try {
-          await restoreSemanticTransitionV1(this.options.store, transitionJournal);
+          await restoreSemanticTransitionV1(this.options.store, transitionJournal.filter((place) => touched.has(place)));
+          await restoreSealsBesideLaterSharesV1(this.options.store, this.options.writeLocks ?? new Map(), kept);
         } catch (rollbackCause) {
           fail(
             'catalog-native-receiver-activation',
@@ -1283,23 +1284,42 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         }
       };
       try {
-        for (const removal of plannedRemovals) {
+        for (const [index, removal] of plannedRemovals.entries()) {
           throwIfAborted(signal);
-          semanticMutationAttempted = true;
-          await deactivateExactOwnedPublicProjection(this.options.store, removal);
-          removedRows.push(removal);
+          if (historyDisposition === 'cold-bootstrap') {
+            await removeEndedOwnerListSealV1(this.options.store, this.options.writeLocks ?? new Map(),
+              trustedCatalogScope.contextGraphId, removal, kept);
+            continue;
+          }
+          const lock = swmKaWriteLockKey(head.payload.contextGraphId, undefined, removal.kaUal);
+          const outcome = await withKeyedLocks(this.options.writeLocks ?? new Map(), [lock], async () => {
+            const held = await readHeldUnderLockV1(this.options.store, transitionJournal, transitionLocations[index]!);
+            if (await endRowBesideLaterShareV1(this.options.store, trustedCatalogScope, held, kept, endedRows[index]!)) return 'kept-later-share';
+            if (await this.options.openPublishes?.keepsPlace(trustedCatalogScope, removal.kaUal, held)) {
+              left.ended.push(endedRows[index]!);
+              return 'left-for-publish';
+            }
+            touched.add(held);
+            return deactivateExactOwnedPublicProjection(this.options.store, removal);
+          });
+          if (outcome === 'removed') removedRows.push(removal);
         }
-        for (const prepared of preparedRows) {
+        for (const [index, prepared] of preparedRows.entries()) {
           throwIfAborted(signal);
-          semanticMutationAttempted = true;
-          const activation = await activateExactPublicProjection(
-            this.options.store,
-            head,
-            prepared.row,
-            prepared.projectionMetadata.kaUal,
-            prepared.projectionBytes,
-            Number(prepared.projectionMetadata.publicTripleCount),
-            prepared.sealBinding,
+          const { kaUal, publicTripleCount } = prepared.projectionMetadata;
+          const activation = await withKeyedLocks(
+            this.options.writeLocks ?? new Map(),
+            [swmKaWriteLockKey(head.payload.contextGraphId, undefined, kaUal)],
+            async () => {
+              const place = transitionLocations[plannedRemovals.length + index]!;
+              const held = await readHeldUnderLockV1(this.options.store, transitionJournal, place);
+              const unwritten = unchangedListedAssetV1(held, prepared)
+                ?? await leaveListedAssetOutV1(this.options, trustedCatalogScope, held, kept, left, prepared);
+              if (unwritten !== undefined) return unwritten;
+              touched.add(held);
+              return activateExactPublicProjection(this.options.store, head, prepared.row, kaUal,
+                prepared.projectionBytes, Number(publicTripleCount), prepared.sealBinding);
+            },
           );
           activatedRows.push(Object.freeze({
             ...activation.evidence,
@@ -1362,6 +1382,8 @@ export class Rfc64PublicCatalogNativeReceiverV1<
           cause,
           'catalog applied-head precommit',
         ),
+        (kaIds) => releaseSupersededRows(this.options.store, this.options.writeLocks ?? new Map(),
+          trustedCatalogScope.contextGraphId, predecessorRows, preparedRows, transitionJournal, touched, kaIds),
       );
 
       let appliedHeadStatus: 'applied' | 'existing';
@@ -1463,6 +1485,8 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         // Once the exact target head is known durable, SWM and VM are the target
         // generation. Finalize that recovery unit before a diagnostic post-read:
         // a later read fault must never restore VM behind the committed head.
+        // What the list lacks is noted first: it is the applied one from here on, whatever fails after this.
+        this.options.openPublishes?.note(catalogScopeDigest, head.objectDigest, left);
         await finalizeTargetTransition();
         const durablePostRead = this.options.inventory.readAppliedCatalogHeadV1(
           catalogScopeDigest,
@@ -1484,6 +1508,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         } else {
           // A confirmed or possibly committed CAS fences predecessor rollback.
           // Keep both semantic journals on the target for exact durable repair.
+          this.options.openPublishes?.note(catalogScopeDigest, head.objectDigest, left);
           await finalizeTargetTransition();
         }
         throw cause;
@@ -1505,6 +1530,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
           assertionVersion: prepared.row.assertionVersion,
         })
       )));
+      this.options.openPublishes?.assertComplete(left);
 
       if (activatedRows.length === 1) {
         const [only] = activatedRows;
@@ -2111,7 +2137,6 @@ async function assertColdBootstrapHasNoOmittedSemanticStateV1(
   ) => Promise<ReadonlySet<string>>) | undefined,
 ): Promise<void> {
   const allowedGraphs = new Set(targets.map((target) => target.swmGraph));
-  const allowedSealSubjects = new Set(targets.map((target) => target.sealSubject));
   const swmPrefix = `${contextGraphWorkspaceGraphUri(scope.contextGraphId)}`
     + `/${scope.authorAddress}/`;
   let existingGraphs: string[];
@@ -2134,7 +2159,7 @@ async function assertColdBootstrapHasNoOmittedSemanticStateV1(
   let legacySwmGraphAllowlist: ReadonlySet<string> = new Set();
   if (omittedGraphs.length > 0 && resolveLegacySwmGraphAllowlist !== undefined) {
     try {
-      legacySwmGraphAllowlist = await resolveLegacySwmGraphAllowlist(scope);
+      legacySwmGraphAllowlist = await withSignedCopyGraphsV1(store, scope, await resolveLegacySwmGraphAllowlist(scope));
       if (typeof legacySwmGraphAllowlist?.has !== 'function') {
         throw new Error('legacy SWM graph allowlist is malformed');
       }
@@ -2157,36 +2182,7 @@ async function assertColdBootstrapHasNoOmittedSemanticStateV1(
     );
   }
 
-  const metaGraph = `did:dkg:context-graph:${buildCatalogAssertionScopeV1(scope)}/_meta`;
-  let sealSubjects;
-  try {
-    sealSubjects = await store.query(
-      `SELECT DISTINCT ?s WHERE { GRAPH <${metaGraph}> { `
-        + `?s <${ASSERTION_SEAL_PREDICATES.AUTHOR_ADDRESS}> `
-        + `${JSON.stringify(scope.authorAddress)} } } `
-        + `LIMIT ${MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1 + 1}`,
-      {
-        source: 'rfc64-cold-bootstrap-namespace-proof',
-        maxResponseBytes: 1024 * 1024,
-      },
-    );
-  } catch (cause) {
-    fail(
-      'catalog-native-receiver-history',
-      'cold bootstrap could not prove the author-seal namespace is exact',
-      cause,
-    );
-  }
-  if (
-    sealSubjects.type !== 'bindings'
-    || sealSubjects.bindings.length > MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1
-    || sealSubjects.bindings.some(({ s }) => typeof s !== 'string' || !allowedSealSubjects.has(s))
-  ) {
-    fail(
-      'catalog-native-receiver-history',
-      'cold bootstrap found author-seal materialization omitted by the fetched exact head',
-    );
-  }
+  await assertNoOmittedAuthorSealsV1(store, scope, new Set(targets.map((target) => target.sealSubject)));
 }
 
 async function resolveLegacySwmBoundaryEvidenceV1(
@@ -2414,7 +2410,9 @@ async function activateExactPublicProjection(
 
   let readBack;
   try {
-    readBack = await readExactGraphPaged(store, swmGraph, {
+    readBack = await readExactGraph(store, swmGraph, {
+      profile: 'bounded-single-result',
+      askSizeFirst: true,
       expectedQuadCount: expectedTripleCount,
       maxQuadCount: expectedTripleCount,
       // The store may return a term in a longer form than the canonical one.
@@ -2426,7 +2424,7 @@ async function activateExactPublicProjection(
     fail('catalog-native-receiver-activation', 'exact SWM post-read failed', cause);
   }
   if (!readBackHoldsProjectionV1(projectionBytes, readBack)) {
-    const readBackText = `${quadsToNQuads(readBack)}\n`;
+    const readBackText = `${quadsToNQuads(readBack).split('\n').sort().join('\n')}\n`;
     const digest = (value: string) => createHash('sha256').update(value).digest('hex');
     fail(
       'catalog-native-receiver-activation',
@@ -2461,7 +2459,7 @@ async function assertExactAuthorSealPostRead(
   store: TripleStore,
   binding: VerifiedCatalogSealBindingSnapshotV1,
 ): Promise<void> {
-  const expected = [...binding.sealRows].sort(compareQuads);
+  const expected = binding.sealRows;
   let result;
   try {
     result = await store.query(
@@ -2489,25 +2487,13 @@ async function assertExactAuthorSealPostRead(
       object: row.o,
       graph: binding.placement.metaGraph,
     };
-  }).sort(compareQuads);
-  const normalizedActual = actual.map(canonicalizeAuthorSealStoreRoundTripRowV1);
-  const normalizedExpected = expected.map(canonicalizeAuthorSealStoreRoundTripRowV1);
-  if (quadsToNQuads(normalizedActual) !== quadsToNQuads(normalizedExpected)) {
+  });
+  if (!holdsSealRowsV1(actual, expected)) {
     fail(
       'catalog-native-receiver-activation',
       'author-seal post-read differs from verified seal',
     );
   }
-}
-
-function compareQuads(
-  left: { subject: string; predicate: string; object: string; graph: string },
-  right: { subject: string; predicate: string; object: string; graph: string },
-): number {
-  return left.predicate.localeCompare(right.predicate)
-    || left.object.localeCompare(right.object)
-    || left.subject.localeCompare(right.subject)
-    || left.graph.localeCompare(right.graph);
 }
 
 export function rfc64CatalogSignatureVariantDigestV1(

@@ -1,55 +1,13 @@
-import {
-  ASSERTION_SEAL_PREDICATES,
-  buildAssertionSealQuads,
-  buildAuthorAttestationTypedData,
-  computeCanonicalGraphScopedAuthorSealDigestV1,
-  computeKaProjectionDigestV1,
-  contextGraphAssertionUri,
-  contextGraphMetaUri,
-  contextGraphPrivateUri,
-  createGraphKnowledgeAssetScope,
-  encodeCanonicalCgSharedPublicRootProjectionV1,
-  knowledgeAssetLayerGraphUri,
-  MemoryLayer,
-  type CanonicalGraphScopedAuthorSealV1,
-  type ContextGraphIdV1,
-  type Digest32V1,
-  type EvmAddressV1,
-  type SwmAuthorInventoryRowV1,
-} from '@origintrail-official/dkg-core';
-import {
-  computeFlatKCRootV10,
-  generateGraphKnowledgeAssetMetadata,
-  storeKnowledgeAssetOperationPublicQuads,
-  storeKnowledgeAssetWorkspaceHead,
-} from '@origintrail-official/dkg-publisher';
-import { GraphManager, OxigraphStore, StoreSchedulerBusyError, type Quad } from '@origintrail-official/dkg-storage';
+import { ASSERTION_SEAL_PREDICATES, computeCanonicalGraphScopedAuthorSealDigestV1, contextGraphAssertionUri, contextGraphMetaUri, contextGraphPrivateUri, type CanonicalGraphScopedAuthorSealV1, type Digest32V1, type EvmAddressV1, type SwmAuthorInventoryRowV1 } from '@origintrail-official/dkg-core';
+import { storeKnowledgeAssetOperationPublicQuads, storeKnowledgeAssetWorkspaceHead } from '@origintrail-official/dkg-publisher';
+import { GraphManager, OxigraphStore, StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { catalogRepairDiagnosticV1 } from '../src/rfc64/catalog-repair-diagnostics-v1.js';
 
-import {
-  resolveRfc64ConfirmedVmRepairCatalogAssetV1,
-  resolveRfc64InventoryWorkspaceCatalogAssetV1,
-} from
-  '../src/rfc64/swm-catalog-durable-asset-resolver-v1.js';
+import { resolveRfc64ConfirmedVmRepairCatalogAssetV1, resolveRfc64InventoryWorkspaceCatalogAssetV1 } from '../src/rfc64/swm-catalog-durable-asset-resolver-v1.js';
 
-const AUTHOR_WALLET = new ethers.Wallet(`0x${'73'.repeat(32)}`);
-const AUTHOR = AUTHOR_WALLET.address.toLowerCase() as EvmAddressV1;
-const CONTEXT_GRAPH_ID =
-  '0x1111111111111111111111111111111111111111/durable-vm-fallback' as ContextGraphIdV1;
-const ASSERTION_COORDINATE = 'retained-finalized-private-row';
-const KAV10 = '0x4444444444444444444444444444444444444444' as EvmAddressV1;
-const KA_NUMBER = 17n;
-const PROJECTION_QUADS: readonly Quad[] = Object.freeze([
-  Object.freeze({
-    subject: 'https://example.org/alice',
-    predicate: 'https://schema.org/name',
-    object: '"Alice"',
-    graph: '',
-  }),
-]);
-const PROJECTION_BYTES = encodeCanonicalCgSharedPublicRootProjectionV1(PROJECTION_QUADS);
+import { AUTHOR_WALLET, AUTHOR, CONTEXT_GRAPH_ID, ASSERTION_COORDINATE, PROJECTION_QUADS, PROJECTION_BYTES, createInventoryRow, createSeal, seedDurableSeal, seedVmProjection } from './support/durable-catalog-asset-fixture.js';
 
 let store: OxigraphStore;
 let seal: CanonicalGraphScopedAuthorSealV1;
@@ -133,6 +91,52 @@ describe('RFC-64 durable SWM inventory catalog asset resolver', () => {
       projectionBytes: PROJECTION_BYTES,
       seal,
     });
+  });
+
+  // A publish stores the copy it confirms under an operation of its own. When the chain refuses the
+  // publish, nothing finalizes the asset, and the row goes on naming the operation of the share.
+  it.each(['public', 'private'] as const)('keeps a %s row resolvable after a refused publish of its version', async (laneKind) => {
+    const accessPolicy = laneKind === 'public' ? 'public' : 'ownerOnly';
+    await shareUnder(row.shareOperationId, { accessPolicy });
+    await shareUnder('copy-of-the-refused-publish', { accessPolicy });
+
+    await expect(resolve(laneKind)).resolves.toMatchObject({
+      assertionCoordinate: ASSERTION_COORDINATE,
+      projectionBytes: PROJECTION_BYTES,
+      seal,
+    });
+  });
+
+  it('refuses a copy of the version under another operation when it is not the content the row signs', async () => {
+    await shareUnder(row.shareOperationId);
+    await shareUnder('other-content', {
+      quads: PROJECTION_QUADS.map((quad) => ({ ...quad, object: '"something else"' })),
+    });
+    const error = await resolve('public').catch((failure: unknown) => failure);
+    expect(catalogRepairDiagnosticV1(error)).toMatchObject({ kind: 'integrity', stage: 'projection_validation' });
+  });
+
+  it.each([
+    ['has more triples', { quads: [...PROJECTION_QUADS, { ...PROJECTION_QUADS[0]!, object: '"one more"' }] }],
+    ['has private triples the row does not', {
+      privateTripleCount: 1, privateMerkleRoot: ethers.getBytes(`0x${'5e'.repeat(32)}`),
+    }],
+    ['is not public', { accessPolicy: 'ownerOnly' }],
+  ] as const)('refuses a copy of the version under another operation that %s', async (_case, copy) => {
+    await shareUnder(row.shareOperationId);
+    await shareUnder('another-operation', copy);
+    await expect(resolve('public')).rejects.toThrow('durable RFC-64 workspace head differs');
+  });
+
+  // Before 10.2.7 a direct update took the head over with the default settings, and only a new share gives it others.
+  it('leaves a copy without settings of its own out of the private lane until the asset is shared again', async () => {
+    await shareUnder(row.shareOperationId, { accessPolicy: 'ownerOnly' });
+    await shareUnder('refused-update', { accessPolicy: undefined });
+    // The private lane looks for the published asset instead, and there is none.
+    await expect(resolve('private')).rejects.toThrow('durable finalized VM projection differs');
+
+    await shareUnder('shared-again', { accessPolicy: 'ownerOnly' });
+    await expect(resolve('private')).resolves.toMatchObject({ projectionBytes: PROJECTION_BYTES });
   });
 
   it('uses an exact finalized VM projection for a retained private row without an SWM head', async () => {
@@ -612,6 +616,35 @@ async function reopenForEditing(target: OxigraphStore): Promise<void> {
   await target.deleteByPattern({ graph: metaGraph, subject: assertionUri });
 }
 
+/** The asset's shared copy under `shareOperationId`, which the head names from now on. */
+async function shareUnder(
+  shareOperationId: string,
+  copy: Partial<Pick<
+    Parameters<typeof storeKnowledgeAssetOperationPublicQuads>[0],
+    'quads' | 'accessPolicy' | 'privateTripleCount' | 'privateMerkleRoot'
+  >> = {},
+): Promise<void> {
+  const asset = {
+    store,
+    graphManager: new GraphManager(store),
+    contextGraphId: CONTEXT_GRAPH_ID,
+    shareOperationId,
+    kaUal: seal.kaUal,
+    assertionVersion: seal.assertionVersion,
+  };
+  await storeKnowledgeAssetOperationPublicQuads({
+    ...asset,
+    quads: PROJECTION_QUADS,
+    privateTripleCount: 0,
+    publisherPeerId: 'rfc64-finalized-catalog-test',
+    accessPolicy: 'public',
+    agentAddress: AUTHOR,
+    timestamp: new Date('2026-09-01T00:00:00.000Z'),
+    ...copy,
+  });
+  await storeKnowledgeAssetWorkspaceHead(asset);
+}
+
 function resolve(laneKind: 'public' | 'private') {
   return resolveRfc64InventoryWorkspaceCatalogAssetV1({
     store,
@@ -620,140 +653,4 @@ function resolve(laneKind: 'public' | 'private') {
     laneKind,
     row,
   });
-}
-
-function createInventoryRow(
-  canonicalSeal: CanonicalGraphScopedAuthorSealV1,
-): SwmAuthorInventoryRowV1 {
-  return Object.freeze({
-    assertionCoordinate: ASSERTION_COORDINATE,
-    assertionVersion: canonicalSeal.assertionVersion,
-    kaUal: canonicalSeal.kaUal,
-    shareOperationId: 'retired-workspace-operation',
-    projectionDigest: computeKaProjectionDigestV1(PROJECTION_BYTES),
-    publicTripleCount: canonicalSeal.publicTripleCount,
-    privateTripleCount: canonicalSeal.privateTripleCount,
-    sealDigest: computeCanonicalGraphScopedAuthorSealDigestV1(canonicalSeal),
-    sharedAt: '1788192000000',
-    expiresAt: null,
-  }) as SwmAuthorInventoryRowV1;
-}
-
-async function createSeal(options: Readonly<{
-  assertionVersion?: string;
-  privateMerkleRoot?: Digest32V1;
-}> = {}): Promise<CanonicalGraphScopedAuthorSealV1> {
-  const privateMerkleRoot = options.privateMerkleRoot ?? null;
-  const assertionMerkleRoot = ethers.hexlify(
-    computeFlatKCRootV10(
-      [...PROJECTION_QUADS],
-      privateMerkleRoot === null ? [] : [ethers.getBytes(privateMerkleRoot)],
-    ),
-  ) as Digest32V1;
-  const reservedKaId = ((BigInt(AUTHOR) << 96n) | KA_NUMBER).toString();
-  const typedData = buildAuthorAttestationTypedData({
-    chainId: 20430n,
-    kav10Address: KAV10,
-    merkleRoot: ethers.getBytes(assertionMerkleRoot),
-    authorAddress: AUTHOR,
-    reservedKaId: BigInt(reservedKaId),
-  });
-  const signature = ethers.Signature.from(await AUTHOR_WALLET.signTypedData(
-    typedData.domain,
-    typedData.types,
-    typedData.message,
-  ));
-  return Object.freeze({
-    assertionMerkleRoot,
-    authorAddress: AUTHOR,
-    authorAttestationR: signature.r,
-    authorAttestationVS: signature.yParityAndS,
-    authorSchemeVersion: '1',
-    assertedAtChainId: '20430',
-    assertedAtKav10Address: KAV10,
-    reservedKaId,
-    assertionFinalizedAt: '2026-09-01T00:00:00.000Z',
-    contentScopeVersion: '2',
-    kaUal: `did:dkg:otp:20430/${AUTHOR}/${KA_NUMBER}`,
-    assertionVersion: options.assertionVersion ?? '1',
-    publicTripleCount: String(PROJECTION_QUADS.length),
-    privateTripleCount: privateMerkleRoot === null ? '0' : '1',
-    privateMerkleRoot,
-  }) as CanonicalGraphScopedAuthorSealV1;
-}
-
-async function seedDurableSeal(
-  target: OxigraphStore,
-  canonicalSeal: CanonicalGraphScopedAuthorSealV1,
-): Promise<void> {
-  const assertionUri = contextGraphAssertionUri(
-    CONTEXT_GRAPH_ID,
-    AUTHOR,
-    ASSERTION_COORDINATE,
-  );
-  await target.insert(buildAssertionSealQuads({
-    assertionUri,
-    metaGraph: contextGraphMetaUri(CONTEXT_GRAPH_ID),
-    merkleRoot: ethers.getBytes(canonicalSeal.assertionMerkleRoot),
-    authorAddress: canonicalSeal.authorAddress,
-    authorAttestationR: ethers.getBytes(canonicalSeal.authorAttestationR),
-    authorAttestationVS: ethers.getBytes(canonicalSeal.authorAttestationVS),
-    authorSchemeVersion: 1,
-    chainId: BigInt(canonicalSeal.assertedAtChainId),
-    kav10Address: canonicalSeal.assertedAtKav10Address,
-    reservedKaId: BigInt(canonicalSeal.reservedKaId),
-    finalizedAtIso: canonicalSeal.assertionFinalizedAt,
-    contentScopeVersion: 2,
-    kaUal: canonicalSeal.kaUal,
-    assertionVersion: canonicalSeal.assertionVersion,
-    publicTripleCount: Number(canonicalSeal.publicTripleCount),
-    ...(canonicalSeal.privateMerkleRoot === null
-      ? {}
-      : { privateMerkleRoot: ethers.getBytes(canonicalSeal.privateMerkleRoot) }),
-    privateTripleCount: Number(canonicalSeal.privateTripleCount),
-  }));
-}
-
-async function seedVmProjection(
-  target: OxigraphStore,
-  canonicalSeal: CanonicalGraphScopedAuthorSealV1,
-  quads: readonly Quad[],
-): Promise<void> {
-  const vmGraph = knowledgeAssetLayerGraphUri(
-    CONTEXT_GRAPH_ID,
-    MemoryLayer.VerifiableMemory,
-    createGraphKnowledgeAssetScope(
-      canonicalSeal.kaUal,
-      canonicalSeal.assertionVersion,
-    ),
-  );
-  await target.insert([
-    ...quads.map((quad) => ({ ...quad, graph: vmGraph })),
-    ...generateGraphKnowledgeAssetMetadata({
-      contextGraphId: CONTEXT_GRAPH_ID,
-      ual: canonicalSeal.kaUal,
-      merkleRoot: ethers.getBytes(canonicalSeal.assertionMerkleRoot),
-      publisherPeerId: 'rfc64-finalized-catalog-test',
-      authorAddress: canonicalSeal.authorAddress,
-      accessPolicy: 'ownerOnly',
-      allowedPeers: [],
-      timestamp: new Date(canonicalSeal.assertionFinalizedAt),
-      assertionVersion: canonicalSeal.assertionVersion,
-      publicTripleCount: Number(canonicalSeal.publicTripleCount),
-      privateTripleCount: Number(canonicalSeal.privateTripleCount),
-      ...(canonicalSeal.privateMerkleRoot === null
-        ? {}
-        : { privateMerkleRoot: ethers.getBytes(canonicalSeal.privateMerkleRoot) }),
-      assertionGraph: vmGraph,
-    }, {
-      status: 'confirmed',
-      confirmation: {
-        kind: 'finalized-materialization',
-        provenance: {
-          batchId: BigInt(canonicalSeal.reservedKaId),
-          materializedVersion: { blockNumber: 1, txIndex: 0 },
-        },
-      },
-    }),
-  ]);
 }

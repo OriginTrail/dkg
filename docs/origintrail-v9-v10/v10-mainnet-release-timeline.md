@@ -3,6 +3,7 @@ status: historical
 version: v10
 audience: human
 doc_type: historical
+description: "Historical launch plan for DKG V10 mainnet from April 2026, kept for reference. See the current pages for networks and staking steps."
 ---
 
 # V10 Mainnet Release Timeline

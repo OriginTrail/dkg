@@ -30,10 +30,11 @@ import {
   IMPORTED_ARTIFACT_MAX_PAGE_BYTES,
   isDkgContentHash,
   verifyDkgContentHash,
+  type ImportedArtifactMetadataSource,
 } from "@origintrail-official/dkg-core";
-import { findReservedSubjectPrefix, isSkolemizedUri, snapshotAssertionScopedGraphs, createAssertionScopedGraphReplacement, type AssertionScopedGraphReplacement, SubGraphNotFoundError } from "@origintrail-official/dkg-publisher";
-import { deleteByPatternWithoutCount } from "@origintrail-official/dkg-storage";
-import type { RequestContext } from "./context.js";
+import { findReservedSubjectPrefix, isSkolemizedUri, snapshotAssertionScopedGraphs, createAssertionScopedGraphReplacement, type AssertionScopedGraphReplacement, subGraphRefusal } from "@origintrail-official/dkg-publisher";
+import { deleteByPatternWithoutCount, type Quad } from "@origintrail-official/dkg-storage";
+import type { RequestContext } from "./context.js"; import { respondSubGraphRefusal } from './knowledge-assets-error-mapping.js';
 import {
   jsonResponse,
   readBody,
@@ -62,15 +63,17 @@ import {
   isContextGraphAuthorizedReadAgent,
   type ImportedArtifactResolution,
 } from "./shared-assertion-helpers.js";
+import { mayReadLocalCopy } from "./imported-file-access.js";
 import { parseBoundary, parseMultipart, MultipartParseError } from "../../http/multipart.js";
 import { normalizeDetectedContentType, inferContentTypeFromFilename } from "../manifest.js";
-import { extractFromMarkdown } from "../../extraction/index.js";
+import { extractFromMarkdown, MARKITDOWN_CONTENT_TYPES } from "../../extraction/index.js";
 import {
   type ExtractionStatusRecord,
   getExtractionStatusRecord,
   setExtractionStatusRecord,
 } from "../../extraction-status.js";
 import { authenticatedAgentAddress, SignedRequestRejectedError } from "../../auth.js";
+import { refuseImportOverFinishedAsset } from "./import-over-finished-asset.js";
 
 type AssertionArtifactKind = 'source' | 'markdown' | 'original';
 
@@ -78,6 +81,8 @@ type AssertionArtifactResolution = ImportedArtifactResolution & {
   kind: AssertionArtifactKind;
   hash: string;
   contentType: string;
+  /** What named the hash: the import record of this node, shared content, or only the request. */
+  namedBy: ImportedArtifactMetadataSource | 'request';
 };
 
 type AssertionArtifactFetchResult = Awaited<
@@ -196,6 +201,7 @@ async function resolveAssertionArtifact(
   }
 
   let artifact: ImportedArtifactResolution;
+  let namedBy: AssertionArtifactResolution['namedBy'] = 'request';
   try {
     artifact = await resolveImportedArtifactForRead(
       ctx,
@@ -204,7 +210,7 @@ async function resolveAssertionArtifact(
         fileHash: undefined,
       },
       'Import artifact bytes can only be read from imported assertions owned by the requesting agent',
-      { allowSharedMemoryFallback: true },
+      { allowSharedMemoryFallback: true, onMetadataSource: (source) => { namedBy = source; } },
     );
   } catch (err) {
     const directRemote = await resolveExplicitAuthorizedRemoteArtifact(ctx, raw, kind, requestedHash, err);
@@ -224,6 +230,7 @@ async function resolveAssertionArtifact(
     ...artifact,
     kind,
     hash: resolvedHash,
+    namedBy,
     contentType: kind === 'markdown' ? 'text/markdown' : artifact.sourceContentType,
   };
 }
@@ -270,6 +277,7 @@ async function resolveExplicitAuthorizedRemoteArtifact(
     ...(kind === 'markdown' ? { markdownHash: requestedHash } : {}),
     kind,
     hash: requestedHash,
+    namedBy: 'request',
     contentType: sourceContentType,
   };
 }
@@ -280,25 +288,18 @@ function isMissingImportMetadataError(err: unknown): boolean {
     && /No completed import metadata found for assertionUri/i.test(err.message);
 }
 
-function importedArtifactReadOwnerGuard(
-  ctx: RequestContext,
-  message: string,
-) {
-  return {
-    requestAgentAddress: ctx.requestAgentAddress,
-    message,
-    relaxOnPublicOpenCg: true,
-    relaxOnAuthorizedReadCg: true,
-  };
-}
-
 function resolveImportedArtifactForRead(
   ctx: RequestContext,
   raw: Record<string, unknown>,
   message: string,
-  opts?: { allowSharedMemoryFallback?: boolean },
+  opts?: Parameters<typeof resolveImportedArtifact>[3],
 ): Promise<ImportedArtifactResolution> {
-  return resolveImportedArtifact(ctx, raw, importedArtifactReadOwnerGuard(ctx, message), opts);
+  const guard = { requestAgentAddress: ctx.requestAgentAddress, message, relaxOnPublicOpenCg: true, relaxOnAuthorizedReadCg: true };
+  return resolveImportedArtifact(ctx, raw, guard, opts);
+}
+
+async function mayReadLocalArtifact(ctx: RequestContext, { namedBy, hash, contextGraphId, assertionAgentAddress }: AssertionArtifactResolution): Promise<boolean> {
+  return namedBy === 'durable' || mayReadLocalCopy(ctx, { hash, contextGraphId, agentAddress: assertionAgentAddress, knownFromContent: namedBy === 'shared-memory' });
 }
 
 // POST /api/knowledge-assets/import-artifact/resolve
@@ -343,7 +344,8 @@ export async function handleKaImportArtifactRead(ctx: RequestContext): Promise<v
       });
     }
 
-    const statResult = await fileStore.stat(resolved.hash);
+    // A copy the caller may not read here is asked for from the other nodes, like one that is not here.
+    const statResult = await mayReadLocalArtifact(ctx, resolved) ? await fileStore.stat(resolved.hash) : null;
     if (statResult) {
       const bytes = await fileStore.readRange(resolved.hash, offset, maxBytes);
       if (bytes) {
@@ -489,11 +491,12 @@ export async function handleKaImportArtifactReadMarkdown(ctx: RequestContext): P
   const parsed = safeParseJson(body, res);
   if (!parsed) return;
   try {
+    let namedBy: AssertionArtifactResolution['namedBy'] = 'request';
     const artifact = await resolveImportedArtifactForRead(
       ctx,
       parsed as Record<string, unknown>,
       'Import artifact Markdown can only be read from imported assertions owned by the requesting agent',
-      { allowSharedMemoryFallback: true },
+      { allowSharedMemoryFallback: true, onMetadataSource: (source) => { namedBy = source; } },
     );
     const maxBytes = normalizeMarkdownReadLimit((parsed as Record<string, unknown>).maxBytes);
     if (!artifact.markdownHash) {
@@ -502,14 +505,11 @@ export async function handleKaImportArtifactReadMarkdown(ctx: RequestContext): P
         artifact,
       });
     }
-    const bytes = await fileStore.get(artifact.markdownHash);
+    const resolved: AssertionArtifactResolution = {
+      ...artifact, kind: 'markdown', hash: artifact.markdownHash, namedBy, contentType: 'text/markdown',
+    };
+    const bytes = await mayReadLocalArtifact(ctx, resolved) ? await fileStore.get(artifact.markdownHash) : null;
     if (!bytes) {
-      const resolved: AssertionArtifactResolution = {
-        ...artifact,
-        kind: 'markdown',
-        hash: artifact.markdownHash,
-        contentType: 'text/markdown',
-      };
       const rawSourcePeerId = (parsed as Record<string, unknown>).sourcePeerId;
       const sourcePeerId = typeof rawSourcePeerId === 'string' && rawSourcePeerId.trim()
         ? rawSourcePeerId.trim()
@@ -824,27 +824,14 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
       // Registered here, or found at the graph's peers like every other write (#3293).
       const resolution = await agent.resolveSubGraphRegistration(contextGraphId!, subGraphName);
       if (!resolution.registered) {
-        const refusal = new SubGraphNotFoundError(contextGraphId!, subGraphName, resolution.detail);
-        return jsonResponse(res, 400, { code: refusal.code, error: refusal.message });
+        respondSubGraphRefusal(res, subGraphRefusal(contextGraphId!, subGraphName, resolution));
+        return;
       }
     } catch (err: any) {
       return jsonResponse(res, 500, {
         error: `Failed to verify sub-graph registration: ${err.message}`,
       });
     }
-  }
-
-  // Persist the original upload to the file store.
-  let fileStoreEntry;
-  try {
-    fileStoreEntry = await fileStore.put(
-      filePart.content,
-      detectedContentType,
-    );
-  } catch (err: any) {
-    return jsonResponse(res, 500, {
-      error: `Failed to store uploaded file: ${err.message}`,
-    });
   }
 
   const assertionUri = contextGraphAssertionUri(
@@ -858,30 +845,10 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
 
   // ── Round 14 Bug 42: per-assertion mutex BEFORE extraction ──
   //
-  // Round 6 originally acquired this lock just before the
-  // snapshot→insert→rollback critical section, AFTER Phase 1 and
-  // Phase 2 extraction had already run. Concurrent imports of the
-  // same assertion name then raced during extraction, and the one
-  // whose extraction finished LAST committed LAST — regardless of
-  // which request arrived first. Final stored state depended on
-  // extraction duration (bytes-to-parse, converter latency, PDF
-  // complexity), not request order.
-  //
-  // Option 42A fix: move the lock acquisition here, before any
-  // extraction work begins. This serializes the entire import-file
-  // handler per assertion name so concurrent imports commit in
-  // request order, not in extraction-finish order.
-  //
-  // Tradeoff: a long-running extraction (large PDF through the
-  // MarkItDown converter) now holds the lock and blocks other
-  // imports of the SAME assertion name for the duration. In
-  // practice, same-name re-imports should be rare (name collision
-  // is usually a user mistake, not a workflow), so this is an
-  // acceptable tradeoff for correctness. Imports of DIFFERENT
-  // assertion names are unaffected — the lock is per-URI, not
-  // global. Async extraction (if/when it lands) will need a
-  // different locking story, but for V10.0's synchronous
-  // extraction this is correct by construction.
+  // One import per asset at a time, from before the first look at the asset
+  // to the answer, so that imports of the same name take effect in the order
+  // in which they arrive, not in the order in which their extraction ends. A
+  // long extraction holds up other imports of the same name only.
   //
   // `releaseLock` is invoked in the outer `finally` block at the
   // bottom of the handler so the next waiter unblocks regardless
@@ -896,7 +863,35 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
   assertionImportLocks.set(assertionUri, chainedLock);
   await previousLock;
 
+  let releaseDraft: () => void = () => {};
   try {
+    const previousExtractionStatusRecord = getExtractionStatusRecord(
+      extractionStatus,
+      assertionUri,
+    );
+    // Asked before anything is stored and again before and after the create,
+    // which leaves a finalized asset alone without saying so: the asset can be
+    // finalized or shared while its file is being read. The last time, other
+    // changes of the asset wait until the draft is replaced.
+    const refused = (hold?: (release: () => void) => void) => refuseImportOverFinishedAsset(
+      ctx, { contextGraphId: contextGraphId!, name: assertionName, subGraphName }, assertionUri, previousExtractionStatusRecord, hold,
+    );
+    const holdDraft = (release: () => void) => { releaseDraft = release; };
+    if (await refused()) return;
+
+    // Persist the original upload to the file store.
+    let fileStoreEntry: Awaited<ReturnType<typeof fileStore.put>>;
+    try {
+      fileStoreEntry = await fileStore.put(
+        filePart.content,
+        detectedContentType,
+      );
+    } catch (err: any) {
+      return jsonResponse(res, 500, {
+        error: `Failed to store uploaded file: ${err.message}`,
+      });
+    }
+
     // ── Phase 1: converter lookup + MD intermediate resolution ──
     // text/markdown is deliberately NOT a registered converter content type.
     // The raw uploaded bytes ARE the Markdown intermediate, so Phase 1 is skipped.
@@ -982,10 +977,6 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
         ...details,
       });
     };
-    const previousExtractionStatusRecord = getExtractionStatusRecord(
-      extractionStatus,
-      assertionUri,
-    );
     const importMetaValue = (
       snapshot: Array<{
         subject: string;
@@ -1219,18 +1210,8 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
         }));
       };
       const restoreCreateSnapshot = async (
-        metaSnapshot: Array<{
-          subject: string;
-          predicate: string;
-          object: string;
-          graph: string;
-        }>,
-        dataSnapshot: Array<{
-          subject: string;
-          predicate: string;
-          object: string;
-          graph: string;
-        }>,
+        metaSnapshot: Quad[],
+        dataSnapshot: Quad[],
         hadDataGraphBeforeCreate: boolean,
       ): Promise<void> => {
         const restoreErrors: string[] = [];
@@ -1261,19 +1242,10 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
         }
       };
 
+      if (await refused()) return;
       let preCreateDataGraphExisted = false;
-      let preCreateDataSnapshot: Array<{
-        subject: string;
-        predicate: string;
-        object: string;
-        graph: string;
-      }>;
-      let preCreateMetaSnapshot: Array<{
-        subject: string;
-        predicate: string;
-        object: string;
-        graph: string;
-      }>;
+      let preCreateDataSnapshot: Quad[];
+      let preCreateMetaSnapshot: Quad[];
       try {
         preCreateDataGraphExisted = await agent.store.hasGraph(assertionUri);
         preCreateDataSnapshot = await snapshotCreateDataGraph();
@@ -1365,6 +1337,7 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
         }
       }
 
+      if (await refused(holdDraft)) return;
       const skippedMetaQuads: Array<{
         subject: string;
         predicate: string;
@@ -1428,15 +1401,23 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
       }
 
       let skippedMetaCleanupSucceeded = false;
-      let skippedDataDropSucceeded = false;
+      let draftReplacement: AssertionScopedGraphReplacement | undefined;
       try {
+        // The earlier draft usually lives in its numbered graph. This names the Working Memory graph only.
+        const draftGraph = await agent.publisher.wmGraphUri(contextGraphId!, requestAgentAddress, assertionName, subGraphName);
+        const draft = await snapshotAssertionScopedGraphs(agent.store, draftGraph);
+        // A draft without a number lives in the graph with the asset's name; the snapshot before the create restores that one.
+        draftReplacement = createAssertionScopedGraphReplacement(agent.store, {
+          ...draft, quads: draft.quads.filter((quad) => quad.graph !== assertionUri),
+        });
         await deleteByPatternWithoutCount(agent.store, {
           subject: assertionUri,
           graph: skippedMetaGraph,
         });
         skippedMetaCleanupSucceeded = true;
+        await draftReplacement.drop();
+        // An older version may have left contents in the graph with the asset's name.
         await agent.store.dropGraph(assertionUri);
-        skippedDataDropSucceeded = true;
         await agent.store.insert(skippedMetaQuads);
       } catch (err: any) {
         const writeMsg = err?.message ?? String(err);
@@ -1452,6 +1433,11 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
               `partial _meta cleanup failed: ${partialMetaCleanupErr?.message ?? partialMetaCleanupErr}`,
             );
           }
+        }
+        try {
+          await draftReplacement?.restoreDropped();
+        } catch (dataRollbackErr: any) {
+          rollbackErrors.push(`data rollback failed: ${dataRollbackErr?.message ?? dataRollbackErr}`);
         }
         try {
           await restoreCreateSnapshot(
@@ -1512,7 +1498,10 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
         status: "skipped",
         tripleCount: 0,
         pipelineUsed: null,
-        skipReason: `no extraction pipeline registered for content type "${detectedContentType}" — the file was stored as a blob; pass an explicit contentType form field (e.g. text/markdown) or upload with a recognized file extension to enable extraction`,
+        // A converter reads each of these types, so a node that skips one of them has none.
+        skipReason: MARKITDOWN_CONTENT_TYPES.some((type) => type === detectedContentType)
+          ? "this node has no document converter, so the file was stored but no text was taken from it; to add one, install markitdown with its pdf, docx, pptx and xlsx extras on the node's PATH, restart the node and import the file again"
+          : `no extraction pipeline registered for content type "${detectedContentType}" — the file was stored as a blob; pass an explicit contentType form field (e.g. text/markdown) or upload with a recognized file extension to enable extraction`,
       });
     }
 
@@ -1867,6 +1856,7 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
     // wraps only the assertion.create + snapshot + cleanup + insert
     // + rollback sequence. See the lock-acquisition site above for
     // the full rationale.
+    if (await refused()) return;
     try {
       // Ensure the assertion graph exists even when Phase 2 yields zero
       // content triples, so a completed import always materializes the
@@ -1900,6 +1890,8 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
           return respondWithFailedExtraction(500, message, triples.length);
         }
       }
+
+      if (await refused(holdDraft)) return;
 
       // rc.17 uniform per-KA WM: `assertionCreate` above minted the KA number and
       // registered the canonical `…/_working_memory/{addr}/{number}` graph (plus the
@@ -2166,6 +2158,7 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
     // the queue — if another waiter has chained on after us, its
     // chained promise has already replaced our slot in the map
     // and we leave it alone.
+    releaseDraft();
     releaseLock();
     if (assertionImportLocks.get(assertionUri) === chainedLock) {
       assertionImportLocks.delete(assertionUri);

@@ -18,8 +18,8 @@ const MARKETPLACE_METHODS = [
   'maxBudgetsPerSubscription', 'getAccountBuyers', 'listBuyerAccounts', 'grantDigest',
   'submitReceiptBatch', 'rebroadcastReceiptBatch', 'getReceiptBatchOutcome', 'listReceiptsLanded', 'budgetLeft', 'stakeFactor', 'epochPool', 'queryInferenceGross',
   'batchState', 'nonceWord', 'budgetUsed', 'fundingIn', 'getEpochTotals', 'getNodeEpoch',
-  'getShardingTableNodeId', 'getNodeEpochScore', 'profileExists', 'getNodeStake', 'getMinimumStake',
-  'getProtocolTreasury', 'getWalletBalances', 'getMinedNonce', 'getBaseFee', 'extendKnowledgeAssetLifetime',
+  'getShardingTableNodeId', 'getNodeEpochScore', 'getNodeName', 'profileExists', 'getNodeStake', 'getMinimumStake',
+  'getProtocolTreasury', 'getWalletBalances', 'getMinedNonce', 'getBaseFee', 'extendKnowledgeAssetLifetime', 'getKnowledgeAssetExtensionOutcome',
 ] as const;
 const ADAPTER_METHODS = [
   'getPublishingConvictionAccountInfo', 'getConvictionAccountLockDurationEpochs', 'getPublishingConvictionAgents',

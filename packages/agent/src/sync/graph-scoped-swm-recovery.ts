@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { validateSubGraphName } from '@origintrail-official/dkg-core';
-import { workspacePublicQuadsDigest, type WorkspacePublicSnapshotStore } from '@origintrail-official/dkg-publisher';
+import { rowsForEveryStore, workspacePublicQuadsDigest, type WorkspacePublicSnapshotStore } from '@origintrail-official/dkg-publisher';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import { stripMetadataLiteral as stripLiteral } from './metadata-literal.js';
 import { SWM_SHARE_OPERATION_ID as SHARE_OPERATION_ID, type GraphScopedSwmRecoveryDescriptor } from './graph-scoped-swm-head-parser.js';
@@ -123,7 +123,7 @@ export async function materializeGraphScopedSwmRecoveryAsset(params: {
     throw new Error(`Graph-scoped SWM snapshot is missing for ${descriptor.kaUal}`);
   }
   const normalized = raw.map((quad) => ({ ...quad, graph: '' }));
-  const actualDigest = workspacePublicQuadsDigest(normalized);
+  const actualDigest = workspacePublicQuadsDigest(normalized, descriptor.publicQuadsDigest);
   if (
     normalized.length !== descriptor.publicQuadsCount
     || actualDigest !== descriptor.publicQuadsDigest
@@ -136,6 +136,7 @@ export async function materializeGraphScopedSwmRecoveryAsset(params: {
   }
   return {
     ...descriptor,
-    quads: normalized.map((quad) => ({ ...quad, graph: descriptor.assertionGraph })),
+    // Checked as they came, written as every store takes them.
+    quads: rowsForEveryStore(normalized).map((quad) => ({ ...quad, graph: descriptor.assertionGraph })),
   };
 }

@@ -280,6 +280,10 @@ describe('a call through the gateway', () => {
     backend.next = refused('ResultTooLarge', 'too many rows');
     const tooLarge = await run({ service: CALL, inputs: INPUTS });
     expect([tooLarge.status, body(tooLarge).sellerCode]).toEqual([502, 'ResultTooLarge']);
+    // Only a model has a context: a seller that says a call to a call service is too long for one is not taken at its word.
+    tamper = () => ({ ok: false, code: 'BadRequest', retry: false, tooLong: true });
+    const tooLong = await run({ service: CALL, inputs: { ...INPUTS, limit: 4 } });
+    expect([tooLong.status, body(tooLong).sellerCode]).toEqual([502, 'BadRequest']);
     backend.next = OUTPUT;
     tamper = (a) => (a.ok ? { ...a, result: { kind: 'call', output: { bindings: [] } } } : a);
     const other = await run({ service: CALL, inputs: { ...INPUTS, limit: 3 } });

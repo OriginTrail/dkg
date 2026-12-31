@@ -14,7 +14,20 @@ export interface SessionPlanMemo<T> {
   get(
     key: string,
     load: () => Promise<T>,
-    options?: { refresh?: boolean; refreshGeneration?: string; requireExisting?: boolean; signal?: AbortSignal },
+    options?: {
+      refresh?: boolean;
+      /**
+       * The session generation the caller belongs to. A plan built for another
+       * generation of the same key is not this session's plan: it is replaced
+       * (or, with `requireExisting`, reported as missing), whether or not this
+       * call carries `refresh`. A session's one refresh can be spent on a
+       * request that fails before the plan is built; without the generation
+       * its retry would walk the previous session's plan.
+       */
+      refreshGeneration?: string;
+      requireExisting?: boolean;
+      signal?: AbortSignal;
+    },
   ): Promise<T | null>;
 }
 

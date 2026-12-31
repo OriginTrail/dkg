@@ -5,6 +5,7 @@ import { DKGNode } from '@origintrail-official/dkg-core';
 import { createEVMAdapter, getSharedContext, createProvider, takeSnapshot, revertSnapshot, HARDHAT_KEYS } from '../../chain/test/evm-test-context.js';
 import { mintTokens } from '../../chain/test/hardhat-harness.js';
 import { ethers } from 'ethers';
+import { RelayOnlyNetwork, connectThroughRelay, expectRelayOnlyLink } from './_helpers/relay-only-network.js';
 
 type DKGAgent = RealDKGAgent;
 const DKGAgent = {
@@ -17,7 +18,7 @@ const DKGAgent = {
 };
 
 const agents: DKGAgent[] = [];
-const nodes: DKGNode[] = [];
+const nodes: Array<DKGNode | RelayOnlyNetwork> = [];
 
 let _fileSnapshot: string;
 beforeAll(async () => {
@@ -257,70 +258,38 @@ describe('Relay E2E', () => {
     expect(relayConn).toBeDefined();
   }, 15000);
 
-  it('agents exchange encrypted chat through a relay (DCUtR upgrade)', async () => {
-    const relay = new DKGNode({
-      listenAddresses: ['/ip4/127.0.0.1/tcp/0'],
-      enableRelayServer: true,
-      enableMdns: false,
-    });
-    nodes.push(relay);
-    await relay.start();
+  it('agents that reach each other only through a relay exchange encrypted chat over it', async () => {
+    const network = await RelayOnlyNetwork.start();
+    nodes.push(network);
+    const start = async (name: string) => {
+      const agent = await DKGAgent.create({
+        kaNumberAllocator: makeTestKaNumberAllocator(),
+        name,
+        listenPort: 0,
+        listenHost: '127.0.0.1',
+        skills: [],
+        ...await network.addressing(),
+        chainAdapter: createEVMAdapter(HARDHAT_KEYS.CORE_OP),
+      });
+      agents.push(agent);
+      const received: string[] = [];
+      agent.onChat((text) => { received.push(text); });
+      await agent.start();
+      return { agent, received };
+    };
+    const a = await start('RelayAgentA');
+    const b = await start('RelayAgentB');
+    await connectThroughRelay(network, b.agent, a.agent);
+    expectRelayOnlyLink(network, b.agent, a.agent, 'before the chat');
 
-    const relayAddr = relay.multiaddrs.find(a => a.includes('/tcp/') && !a.includes('/ws'))!;
-    expect(relayAddr).toBeDefined();
-
-    // Use 127.0.0.1 so libp2p's connection manager can upgrade relay→direct
-    // when dialProtocol triggers a peerStore.merge (on 0.0.0.0 the address
-    // resolution includes multi-homed IPs that the CM doesn't auto-dial).
-    const agentA = await DKGAgent.create({
-      kaNumberAllocator: makeTestKaNumberAllocator(),
-      name: 'RelayAgentA',
-      listenPort: 0,
-      listenHost: '127.0.0.1',
-      skills: [],
-      relayPeers: [relayAddr],
-      chainAdapter: createEVMAdapter(HARDHAT_KEYS.CORE_OP),
-    });
-    agents.push(agentA);
-
-    const agentB = await DKGAgent.create({
-      kaNumberAllocator: makeTestKaNumberAllocator(),
-      name: 'RelayAgentB',
-      listenPort: 0,
-      listenHost: '127.0.0.1',
-      skills: [],
-      relayPeers: [relayAddr],
-      chainAdapter: createEVMAdapter(HARDHAT_KEYS.CORE_OP),
-    });
-    agents.push(agentB);
-
-    const receivedOnA: string[] = [];
-    const receivedOnB: string[] = [];
-    agentA.onChat((text) => { receivedOnA.push(text); });
-    agentB.onChat((text) => { receivedOnB.push(text); });
-
-    await agentA.start();
-    await agentB.start();
-
-    await sleep(2000);
-
-    // B dials A through the relay circuit
-    const circuitAddr = `${relayAddr}/p2p-circuit/p2p/${agentA.peerId}`;
-    await agentB.connectTo(circuitAddr);
-
-    // ProtocolRouter.send has retry logic; relay→direct upgrade can still
-    // cause the first send to fail. Wait for connection to stabilise, then
-    // sendChat now has built-in retry with exponential backoff
-    await sleep(3000);
-
-    // B sends encrypted chat to A
-    const r1 = await agentB.sendChat(agentA.peerId, 'hello through relay');
+    const r1 = await b.agent.sendChat(a.agent.peerId, 'hello through relay');
     expect(r1.delivered, `chat B→A failed: ${r1.error}`).toBe(true);
-    expect(receivedOnA).toContain('hello through relay');
+    expect(a.received).toEqual(['hello through relay']);
 
-    // A sends encrypted chat back to B
-    const r2 = await agentA.sendChat(agentB.peerId, 'relay reply from A');
+    const r2 = await a.agent.sendChat(b.agent.peerId, 'relay reply from A');
     expect(r2.delivered, `chat A→B failed: ${r2.error}`).toBe(true);
-    expect(receivedOnB).toContain('relay reply from A');
-  }, 45000);
+    expect(b.received).toEqual(['relay reply from A']);
+    // No direct connection opened meanwhile that could have carried the messages.
+    expectRelayOnlyLink(network, b.agent, a.agent, 'after the chat');
+  }, 90_000);
 });

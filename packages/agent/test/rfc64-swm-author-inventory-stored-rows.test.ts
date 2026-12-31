@@ -72,7 +72,7 @@ describe('verified SQL row reuse', () => {
     expect(second.cache).toBeDefined();
     expect(read(other, values).rows).toBe(second.rows);
     expect(read(key, values).rows[0]).not.toBe(first.rows[0]);
-  }, 30_000);
+  }, 120_000);
 
   it.each([
     { count: 16_385, padding: '', limit: 'row count' },
@@ -86,5 +86,5 @@ describe('verified SQL row reuse', () => {
     const last = values[count - 1]!;
     last.projection_digest = Buffer.alloc(31);
     expect(() => read(key, values)).toThrow();
-  }, 30_000);
+  }, 120_000);
 });

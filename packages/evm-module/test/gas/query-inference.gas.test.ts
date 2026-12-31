@@ -59,12 +59,13 @@ describe('@gas Receipt settlement of the query/inference pool', function () {
     hre.helpers.resetDeploymentsJson();
     f = await loadFixture(deployFixture);
     domain = await queryInferenceDomain(f.QIS);
+    // Both settings are ParametersStorage's.
     await f.Hub.forwardCall(
-      await f.SSS.getAddress(),
-      f.SSS.interface.encodeFunctionData('setMaxBudgetsPerSubscription', [32n]),
+      await f.Params.getAddress(),
+      f.Params.interface.encodeFunctionData('setMaxBudgetsPerSubscription', [32n]),
     );
     // λ 0.5, as the development deploy sets it, so a node's gross has both terms.
-    await f.Hub.forwardCall(await f.QIS.getAddress(), f.QIS.interface.encodeFunctionData('setLambdaBps', [5_000n]));
+    await f.Hub.forwardCall(await f.Params.getAddress(), f.Params.interface.encodeFunctionData('setLambdaBps', [5_000n]));
     seller = {
       identityId: await createNode({
         ...f,

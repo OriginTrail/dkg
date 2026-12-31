@@ -274,6 +274,21 @@ describe('#1837 lift publisher clearTerminalJob', () => {
     expect(await p.getStatus(validated)).toBeNull();
   });
 
+  it('clears a finished job for its agent, and for a caller without one', async () => {
+    const OWNER = '0xCCcCCc00000000000000000000000000000000Cc';
+    const OTHER = '0xBBbBBb00000000000000000000000000000000Bb';
+    const p = createPublisher();
+    const owned = await driveToFinalized(p, {}, { admittedByAgentAddress: OWNER });
+    expect(await p.clearTerminalJob(owned, { callerAgentAddress: OTHER })).toEqual({ outcome: 'rejected', reason: 'unknown' });
+    expect((await p.getStatus(owned))?.status).toBe('finalized');
+    expect(await p.clearTerminalJob(owned, { callerAgentAddress: OWNER.toLowerCase() })).toEqual({ outcome: 'cleared' });
+
+    const unnamed = await driveToFinalized(p, { name: 'no-agent' });
+    expect(await p.clearTerminalJob(unnamed, { callerAgentAddress: OWNER })).toEqual({ outcome: 'rejected', reason: 'unknown' });
+    expect(await p.clearTerminalJob(unnamed)).toEqual({ outcome: 'cleared' });
+    expect(await p.clearTerminalJob(unnamed, { callerAgentAddress: OTHER })).toEqual({ outcome: 'already_absent' });
+  });
+
   it('rejects a broadcast job as nonterminal without mutation', async () => {
     const p = createPublisher();
     const broadcast = await driveToValidated(p);

@@ -30,6 +30,7 @@ import {
   readProfileQueryCatalog,
   writeProfileQueryCatalog,
   listAssertions,
+  createContextGraph,
   ensureContextGraphOnChain,
   fetchAssertionUals,
   createSavedQuery,
@@ -925,6 +926,15 @@ describe('UI API tests', () => {
       // must POST /api/context-graph/register so VM publish (on-chain) can proceed.
       await ensureContextGraphOnChain('cg1');
       expect(requestLog.some(r => r.method === 'POST' && r.url.includes('/api/context-graph/register'))).toBe(true);
+    });
+
+    it('createContextGraph passes on why the registration failed', async () => {
+      const body = {
+        created: 'cg-2', uri: 'did:dkg:context-graph:cg-2', registered: false,
+        registerError: 'The name is taken', registerErrorCode: 'CONTEXT_GRAPH_NAME_TAKEN',
+      };
+      responseOverrides.push({ match: (url, method) => method === 'POST' && url === '/api/context-graph/create', status: 200, body });
+      expect(await createContextGraph('cg-2', 'Second', undefined, { register: true })).toEqual(body);
     });
 
     it('createSavedQuery sends POST', async () => {

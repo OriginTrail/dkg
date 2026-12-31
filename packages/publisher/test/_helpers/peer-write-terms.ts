@@ -10,7 +10,7 @@
  * suite on the pinned oxigraph-server
  * (`packages/cli/test/peer-write-term-validation-oxigraph-server.test.ts`).
  */
-import { randomUUID } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION,
@@ -246,7 +246,8 @@ export async function legacyUpdate(
   variant: PeerWritePayload,
 ): Promise<PeerWriteOutcome> {
   const contextGraphId = uniqueContextGraph();
-  const batchId = 77n;
+  // Its own number: some of the stores are shared, and a number belongs to one graph.
+  const batchId = BigInt(randomInt(1, 2 ** 40));
   const written = payload(variant, `urn:term-validation:${randomUUID()}`, SCHEMA_DESCRIPTION);
   const root = written.subject;
   const labelGraph = contextGraphDataUri(contextGraphId);
@@ -265,11 +266,14 @@ export async function legacyUpdate(
     chainId: 'mock:31337',
     verifyKAUpdate: async () => ({ verified: true, onChainMerkleRoot: merkleRoot, blockNumber: 250, txIndex: 1 }),
     getDKGKnowledgeAssetsAddress: async () => '0x2222222222222222222222222222222222222222',
+    getKAContextGraphId: async () => 42n,
   } as unknown as ChainAdapter;
   await new GraphManager(store).ensureContextGraph(contextGraphId);
   const before = await store.countQuads();
   const recorder = recordStoreWrites(store);
-  const handler = new api.UpdateHandler(recorder.store, chain, new TypedEventBus());
+  const handler = new api.UpdateHandler(recorder.store, chain, new TypedEventBus(), {
+    resolveOnChainCgId: async (name) => name === contextGraphId ? '42' : null,
+  });
   await handler.handle(encodeKAUpdateRequest({
     contextGraphId,
     batchId,

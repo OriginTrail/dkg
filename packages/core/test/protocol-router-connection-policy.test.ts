@@ -168,6 +168,26 @@ describe('scoped duplex ownership', () => {
     expect(f.stream.abort).toHaveBeenCalled();
   });
 
+  it.each([
+    ['allow-peer-reset', 'reset', []], ['allow-peer-reset', 'closed', []],
+    ['allow-peer-reset', 'aborted', ['close']], ['allow-peer-reset', 'unsent', ['close']],
+    [undefined, 'closed', []], [undefined, 'reset', ['close']], [undefined, 'aborted', ['close']],
+  ] as const)('after a handler that returns %s, reports a stream that ends %s at %j', async (end, status, reported) => {
+    const f = fixture();
+    const onInboundFailure = vi.fn();
+    f.stream.close = async () => {
+      if (status === 'unsent') throw new Error('the last bytes could not be sent');
+      setImmediate(() => { f.stream.status = status; f.stream.dispatchEvent(new Event('close')); });
+    };
+    f.router.registerDuplexStream(PROTOCOL,
+      async () => ({ requestData: REQUEST, continuation: undefined }), async () => end,
+      { ...OPTIONS, maxRequestBytes: 10, onInboundFailure });
+    const inbound = f.handle.mock.calls[0]![1] as (stream: Stream, connection: ReturnType<typeof f.connection>) => Promise<void>;
+    await inbound(f.stream as unknown as Stream, f.connection());
+    expect(onInboundFailure.mock.calls.map(([failure]) => failure.stage)).toEqual(reported);
+    expect(getEventListeners(f.stream, 'close')).toHaveLength(0);
+  });
+
   it('isolates rejecting async open and failure observers from admission and cleanup', async () => {
     const f = fixture();
     f.admission.mockResolvedValue(false);
@@ -233,5 +253,48 @@ describe('scoped duplex ownership', () => {
     expect(relay.newStream).not.toHaveBeenCalled();
     expect(f.stream.sent).toEqual([REQUEST]);
     expect(f.stream.abort).toHaveBeenCalledOnce();
+  });
+});
+
+describe('telling the caller its payload is on a stream to the peer', () => {
+  const singleUse = (onPayloadSubmitted: () => void) => ({
+    timeoutMs: OPTIONS.timeoutMs, payloadReuse: 'single-use' as const, onPayloadSubmitted,
+  });
+
+  it('tells nothing while admission or the dial is pending, tells as the payload is written, and ignores a throwing hook', async () => {
+    const f = fixture();
+    const events: string[] = [];
+    let admit!: (accepted: boolean) => void;
+    f.admission.mockImplementation(() => new Promise<boolean>((resolve) => { admit = resolve; }));
+    let finishDial!: () => void;
+    f.dial.mockImplementation(() => new Promise<Stream>((resolve) => {
+      finishDial = () => resolve(f.stream as unknown as Stream);
+    }));
+    const write = f.stream.send.bind(f.stream);
+    f.stream.send = (data: Uint8Array) => { events.push('write'); return write(data); };
+
+    const response = f.router.send(PEER, PROTOCOL, REQUEST, singleUse(() => {
+      events.push('submitted');
+      throw new Error('a failing hook');
+    }));
+    await vi.waitFor(() => expect(f.admission).toHaveBeenCalledOnce());
+    expect(events).toEqual([]);
+    admit(true);
+    await vi.waitFor(() => expect(f.dial).toHaveBeenCalledOnce());
+    expect(events).toEqual([]);
+    finishDial();
+
+    await expect(response).resolves.toEqual(RESPONSE);
+    expect(events).toEqual(['write', 'submitted']);
+  });
+
+  it('tells nothing when the send fails before it writes the payload', async () => {
+    const f = fixture();
+    f.dial.mockRejectedValue(new Error('dial failed'));
+    const told = vi.fn();
+
+    await expect(f.router.send(PEER, PROTOCOL, REQUEST, singleUse(told))).rejects.toThrow();
+    expect(f.dial).toHaveBeenCalled();
+    expect(told).not.toHaveBeenCalled();
   });
 });

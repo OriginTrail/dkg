@@ -26,6 +26,18 @@ const chainAuthorityReadBudgets = await import(
   '@origintrail-official/dkg-agent/chain-authority-read-budgets'
 );
 const inventoryRollback = await import('@origintrail-official/dkg-agent/rfc64/inventory-v1/rollback');
+const inventoryOpener = await import('@origintrail-official/dkg-agent/dist/rfc64/inventory-v1/open.js');
+for (const name of [
+  'acquireInventoryLease', 'releaseInventoryLease', 'readIdentity', 'schemaMatches',
+  'isBusySqliteError', 'readValidSqliteHeaderIdentity', 'prepareSecureDirectory',
+  'assertOwnedUnitOwners', 'rejectOwnedFileSymlinks', 'rejectOrphanedSqliteSidecars',
+  'assertOwnedRegularFile', 'fsyncRegularFile', 'pathEntryExists', 'recoveryMarkerPath',
+  'fsyncDirectory', 'assertTargetJournalModeCoherence',
+]) {
+  if (typeof inventoryOpener[name] !== 'function') {
+    throw new Error(`published inventory opener lost compatibility export ${name}`);
+  }
+}
 const registeredAuthorityContract = await import(
   '@origintrail-official/dkg-agent/dist/registered-context-graph-authority.js'
 );
@@ -338,11 +350,15 @@ const blockedRfc64Modules = [
   'unregistered-authority-transport-v1.js',
   'control-object-store-v1-internal.js',
   'control-object-store-v1.js',
+  'control-object-content-v1.js',
   'durable-file-store-v1.js',
   'inventory-v1/exact-record.js',
   'inventory-persistence-failure.js',
   'inventory-v1/open-error.js',
   'inventory-v1/sqlite-header.js',
+  'inventory-v1/database-identity.js',
+  'inventory-v1/lease.js',
+  'inventory-v1/owned-files.js',
   'inventory-v1/swm-author-inventory-auth-v1.js',
   'inventory-v1/swm-author-inventory-commit-plan.js',
   'inventory-v1/swm-author-inventory-contracts.js',
@@ -359,10 +375,12 @@ const blockedRfc64Modules = [
   'finalized-swm-retirement-lifecycle-receipt-v1.js',
   'finalized-vm-agent-precommit-v1.js',
   'finalized-vm-composer-v1.js',
+  'finalized-vm-held-copy-memory-v1.js',
   'finalized-vm-runtime-v1.js',
   'finalized-vm-store-materializer-v1.js',
   'ka-bundle-store-v1-internal.js',
   'ka-bundle-store-v1.js',
+  'listed-arrival-store-v1.js',
   'open-catalog-policy-v1.js',
   'persistence-layout-v1.js',
   'persistence-root-ownership-v1-internal.js',
@@ -380,7 +398,9 @@ const blockedRfc64Modules = [
   'public-catalog-reconciliation-outcome-v1.js',
   'public-catalog-receiver-task-lifecycle-v1.js',
   'announced-current-head-retry-v1.js',
+  'applied-head-replay-budget-v1.js',
   'public-catalog-receiver-v1.js',
+  'public-catalog-reconciler-contract-v1.js',
   'public-catalog-service-v1.js',
   'public-catalog-head-delivery-v1.js',
   'public-catalog-head-fanout-v1.js',

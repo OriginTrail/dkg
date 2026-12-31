@@ -1,3 +1,4 @@
+import { graphCandidates, mergeGraphCandidates, type GraphCandidate } from './graph-candidates.js';
 import { validateSubGraphName } from '@origintrail-official/dkg-core';
 // SPDX-License-Identifier: Apache-2.0
 import { contextGraphDataUri, contextGraphSharedMemoryMetaUri } from '@origintrail-official/dkg-core';
@@ -50,9 +51,12 @@ export function selectScopedRoutePartitions(policy: RoutePolicy, partitions: rea
   return selectScopedRouteGraphs(policy, partitions).map(graph => ({ graph, admission: shared.has(graph) ? 'shared-memory' : 'public' }));
 }
 /** Legacy explicit IRIs retain prefix authority without gaining classified draft expansion. */
-export function selectLegacyScopedRouteGraphs(policy: RoutePolicy, partitions: ReadonlyMap<string, readonly string[]>): string[] {
-  return mergeRouteGraphs(policy, scopedRouteContentPrefixes(policy).flatMap(({ root }) =>
-    (partitions.get(root) ?? []).filter(graph => !isExcludedContentGraph(graph, policy.rootGraph))));
+export function selectLegacyScopedRouteCandidates(policy: RoutePolicy, partitions: ReadonlyMap<string, readonly string[]>): GraphCandidate[] {
+  return mergeGraphCandidates(
+    graphCandidates([...policy.staticContentGraphs, ...policy.metaAllowList], 'static'),
+    graphCandidates(scopedRouteContentPrefixes(policy).flatMap(({ root }) =>
+      (partitions.get(root) ?? []).filter(graph => !isExcludedContentGraph(graph, policy.rootGraph))), 'inventory'),
+  );
 }
 export function isScopedRoutePartition(policy: RoutePolicy,
   graph: string, registeredSubGraphs: Set<string>, registeredAssertionGraphs: Set<string>, children: Set<string>): boolean {

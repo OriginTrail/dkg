@@ -268,7 +268,7 @@ it('distinguishes real scheduler rejection from admitted execution of the confli
 });
 
 it('expires old observations and rechecks externally modified queue state', async () => {
-  let now = performance.now(); vi.spyOn(performance, 'now').mockImplementation(() => now);
+  let now = Math.ceil(performance.now()); vi.spyOn(performance, 'now').mockImplementation(() => now);
   const { queue, inner, config } = fixture(async (_method, _args, run) => run());
   const id = await queue.enqueue(request);
   // Another store handle represents an external writer unknown to this cache.

@@ -50,7 +50,12 @@ describe('main-thread turn', () => {
     spin(50);
     expect(read).toBe(false);
 
-    for (let turn = 0; turn < 50 && !read; turn += 1) await yieldMainThread();
+    // The read takes several thread-pool steps (open, stat, read, close), and
+    // a turn can end before the pool finishes the next one. So bound the wait
+    // by time, not by a count of turns: a yield that never reaches the I/O
+    // phase still leaves the read undelivered.
+    const until = performance.now() + 5_000;
+    while (!read && performance.now() < until) await yieldMainThread();
 
     expect(read).toBe(true);
   });

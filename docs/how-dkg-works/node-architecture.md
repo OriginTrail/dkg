@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: architecture
+description: "See the parts inside a DKG node, including its API, storage, peer connections and publisher, and how they handle a request together."
 ---
 
 # Node Components

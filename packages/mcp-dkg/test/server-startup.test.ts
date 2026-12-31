@@ -2,7 +2,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { main } from '../src/index.js';
+import { main } from '../src/main.js';
 import { loadConfig } from '../src/config.js';
 import { makeConfig } from './harness.js';
 const bridge = vi.hoisted(() => ({ server: undefined as unknown }));
@@ -80,12 +80,12 @@ it('dispatches the supplied CLI arguments and exits without starting an MCP tran
   expect(loadConfig).not.toHaveBeenCalled();
 });
 
-it('does not self-start when imported by an evaluator without a script argument', async () => {
+it('does not start when the package root is imported', async () => {
   vi.resetModules();
   vi.spyOn(process, 'argv', 'get').mockReturnValue(['node']);
   const config = await import('../src/config.js');
   vi.mocked(config.loadConfig).mockClear();
-  await import('../src/index.js');
+  await import('../src/main.js');
   expect(config.loadConfig).not.toHaveBeenCalled();
 });
 

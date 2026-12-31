@@ -15,7 +15,8 @@ import { contextGraphDataGraphUri, contextGraphMetaGraphUri, contextGraphDataUri
 import { GraphManager, type Quad } from '@origintrail-official/dkg-storage';
 import { assertContextGraphAuthorityIndexId, type ContextGraphAuthorityProjectionServedEvidence, type ContextGraphAuthoritySnapshot } from '@origintrail-official/dkg-chain';
 import { ethers } from 'ethers';
-import { withCallerJoinState } from './internal/context-graph-authority/approved-member-metadata-pending.js';
+import { ContextGraphRegistrationInFlightError } from './internal/registration-for-publish.js';
+import { withCallerJoinStates } from './internal/context-graph-authority/approved-member-metadata-pending.js';
 import { buildSyncRequestEnvelope, type SyncPhase } from './sync/auth/request-build.js';
 import { claimedAgentSyncRequestSigner } from './sync/auth/request-signing.js';
 import { normalizeExactSyncResponseEncoding } from './sync/wire-compression.js';
@@ -24,11 +25,10 @@ import { decodePipeSyncRequestTail, normalizeByteBudgetPageHint } from './sync/a
 import { authorizePrivateSyncRequest, syncAgentGateOf } from './sync/auth/request-authorize.js';
 import { syncContextGraphIdRefusal } from './sync/auth/sync-context-graph-id.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
-// (durable, SQLite-backed) replaces it. We keep a minimal local
-// type alias so listPendingJoinApprovalRetries() retains its old
-// public shape while it stubs out to []. PR-12 rebuilds the operator
-// diagnostic surface on top of the substrate outbox and will return
-// real entries with substrate-shaped metadata.
+// (durable, SQLite-backed) replaces it. pending-join-approvals.ts reads
+// the approvals that still wait there, for listPendingJoinApprovalRetries(),
+// and exports the type of its entries. This local copy of that type is
+// not used.
 type JoinApprovalRetryEntry = {
   contextGraphId: string;
   agentAddress: string;
@@ -82,6 +82,7 @@ import { mapWithConcurrency } from './map-with-concurrency.js';
 import { runCuratorMetaRefresh, type CuratorMetaRefreshOptions } from './curator-meta-refresh.js';
 import { enrichContextGraphListAuthorityV1, type ListContextGraphsRow } from './context-graph-list-authority-enrichment.js';
 import { annotateContextGraphListRows, isWireOnlyContextGraphListRow, normalizeContextGraphListFilter, contextGraphListFilterCacheKey, partitionWireOnlyContextGraphListRows, UNFILTERED_CONTEXT_GRAPH_LIST, type ContextGraphListChainState, type ContextGraphListFilter, type NormalizedContextGraphListFilter } from './context-graph-list-filter.js';
+import { approvingCuratorPeerId, signedPeerWalletsOf } from './private-graph-member-proof.js';
 import { CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES, withRpcUsageSite } from '@origintrail-official/dkg-chain';
 
 type InternalContextGraphListRow = ListContextGraphsRow & {
@@ -111,6 +112,12 @@ async function mapContextGraphListRowsSettled<T, R>(
     }
   });
 }
+
+/** One limit for all join states of a listing: they are optional, so a slow store must not hold it up. */
+const LISTING_JOIN_STATE_LIMITS = {
+  timeoutMs: DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS,
+  concurrency: DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY,
+} as const;
 
 function listContextGraphsProjectionEnabled(): boolean {
   // Before enabling this default-on: thread the caller signal into getCgMeta
@@ -179,14 +186,12 @@ async function applyContextGraphListPrivacy(
   const annotated = await mapContextGraphListRows(visibleRows, async (r) => {
     const curatorMatch = agent.curatorDidMatchesChecksumAgent(r.curator, checksum);
     const allowlisted = await agent.callerIsAllowlistedAgentParticipant(r.id, checksum);
-    return withCallerJoinState(agent, { ...r, callerInvolved: curatorMatch || allowlisted }, checksum);
+    return { ...r, callerInvolved: curatorMatch || allowlisted };
   });
-
-  return annotated
-    .filter((r) => {
-      if (r.callerInvolved === true) return true;
-      return contextGraphListRowPrivacy(r.accessPolicy) === 'public';
-    })
+  const visible = annotated.filter((r) => (
+    r.callerInvolved === true || contextGraphListRowPrivacy(r.accessPolicy) === 'public'
+  ));
+  return (await withCallerJoinStates(agent, visible, checksum, LISTING_JOIN_STATE_LIMITS)).rows
     .map(({ policyKnown: _policyKnown, ...row }) => row);
 }
 
@@ -326,6 +331,12 @@ async function resolveCuratorSyncPeerWithRegistry(
       meta.creator,
       ...meta.creators,
     ].filter((value): value is string => Boolean(value));
+    // The peer that approved this node, or one the curator's wallet signed on, before one only named here.
+    const wallets = signedPeerWalletsOf(agent);
+    const provenPeerId = await approvingCuratorPeerId(agent, contextGraphId) ?? creatorCandidates
+      .map((did) => did.slice(didPrefix.length))
+      .find((peerId) => wallets.walletOf(contextGraphId, peerId) === curatorIdentifier.toLowerCase());
+    if (provenPeerId !== undefined) creatorCandidates.unshift(`${didPrefix}${provenPeerId}`);
     for (const creatorDid of creatorCandidates) {
       if (creatorDid.startsWith(didPrefix)) {
         const creatorId = creatorDid.slice(didPrefix.length);
@@ -726,6 +737,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
         authPurpose: typeof parsed.authPurpose === 'string' ? parsed.authPurpose : undefined,
         authSelector: typeof parsed.authSelector === 'string' ? parsed.authSelector : undefined,
         ...normalizeByteBudgetPageHint(parsed.pageMode, parsed.pageRowsHint),
+        refusalV1: parsed.refusalV1 === true,
         responseEncoding: normalizeExactSyncResponseEncoding(parsed.responseEncoding),
         targetPeerId: parsed.targetPeerId,
         requesterPeerId: parsed.requesterPeerId,
@@ -896,10 +908,9 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       requesterPeerId: this.peerId,
       phase,
       snapshotRef,
-      // Phase C: only forwarded for the durable DATA phase — SWM has no
-      // `dkg:batchId` (pre-chain) and meta must never be narrowed. The hint
-      // is gap-safe only when it comes from a CONTIGUOUS watermark, so it is
-      // supplied explicitly by callers, never auto-derived from local MAX().
+      gzipForSeveral: true,
+      refusalV1: phase === 'data' && !!syncSessionId && !includeSharedMemory && !exactAssetUals && !recovery,
+      // Only a caller-supplied contiguous durable DATA watermark is gap-safe.
       sinceBatchId: phase === 'data' && !includeSharedMemory ? sinceBatchId : undefined,
       assetUals: !includeSharedMemory && phase !== 'catalog' ? exactAssetUals : undefined,
       syncSessionId: phase === 'snapshot' ? undefined : syncSessionId,
@@ -907,6 +918,10 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       // R9: forces the EDGE (member-agent-key) signing path so the responder
       // recovers the member agent address and matches it against the gate.
       recovery,
+      // A member's own signature proves the member to any peer; the node's key needs a delegation too.
+      forceClaimedAgentSignature: needsAuth && isPrivate && claimedAgent?.privateKey !== undefined
+        && await this.getContextGraphAllowedAgents(contextGraphId).then(
+          (members) => members.some((member) => member.toLowerCase() === claimedAgentAddress!.toLowerCase()), () => false),
       computeSyncDigest: this.computeSyncDigest.bind(this),
       getIdentityId: () => this.chain.getIdentityId(),
       signMessage: typeof this.chain.signMessage === 'function' ? this.chain.signMessage.bind(this.chain) : undefined,
@@ -1039,6 +1054,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
         : undefined,
       getParticipants: (contextGraphId, lookupOptions) => this.getPrivateContextGraphParticipants(contextGraphId, lookupOptions),
       getAllowedPeers: (contextGraphId, lookupOptions) => this.getContextGraphAllowedPeers(contextGraphId, lookupOptions),
+      onMemberWalletSigned: (wallet) => signedPeerWalletsOf(this).note(request.contextGraphId, remotePeerId, wallet),
       getAgentGate: async (contextGraphId, lookupOptions) => syncAgentGateOf(await this.resolveContextGraphAgentGateAuthority(contextGraphId, lookupOptions), (await this.getCgMeta(contextGraphId, lookupOptions)).revokedAgents),
       getAllowedDelegateePeers: (contextGraphId, lookupOptions) => this.getContextGraphAllowedDelegateePeers(contextGraphId, lookupOptions),
       getAllowedDelegateeKeys: (contextGraphId, lookupOptions) => this.getContextGraphAllowedDelegateeKeys(contextGraphId, lookupOptions),
@@ -1088,6 +1104,8 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
        * callers keep current-state reads. Defaults to `live-current`.
        */
       authorityReadMode?: ContextGraphAuthorityReadMode;
+      /** The owner's change of the members on chain: also the agents that only the chain has. */
+      wholeRoster?: boolean;
       /**
        * With a finalized read mode: consume the snapshot only to prove the
        * immutable PUBLIC policy bit. A PRIVATE snapshot is not consumed for
@@ -1189,7 +1207,9 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       return { ...accessPolicyState, onChainId };
     }
     const accessPolicy = accessPolicyState.accessPolicy;
-    if (accessPolicy === 0) return { kind: 'public', onChainId };
+    if (accessPolicy === 0) {
+      return this.authorityOfPublicRegistration(contextGraphId, onChainId, { signal: options.signal });
+    }
 
     const cacheKey = onChainId.toString();
     // A roster observed in the SAME storage read as liveness and policy is
@@ -1198,7 +1218,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
     if (snapshotRoster === undefined && options.allowCachedRoster) {
       const cached = this.onChainParticipantAgentsCache.get(cacheKey);
       if (cached !== undefined) {
-        return { kind: 'private', onChainId, participantAgents: [...cached] };
+        return this.confirmPrivateRegistrationRoster(contextGraphId, onChainId, [...cached], { signal: options.signal });
       }
     }
     let rawAgents: string[];
@@ -1264,7 +1284,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       participantAgents.push(checksum);
     }
     this.onChainParticipantAgentsCache.set(cacheKey, participantAgents);
-    return { kind: 'private', onChainId, participantAgents };
+    return this.confirmPrivateRegistrationRoster(contextGraphId, onChainId, participantAgents, { signal: options.signal, wholeRoster: options.wholeRoster });
   }
 
   /**
@@ -1607,11 +1627,9 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
     | { onChainId: string; provenance: 'reverse-name-hash'; nameHash: string }
   ) | undefined> {
     const target = this.resolveContextGraphNameHashBindingTarget(requestedId);
-    if (target === null) return undefined;
+    if (target === null || this.contextGraphBindingState.isWithheld(target.localId)) return undefined;
     if (this.contextGraphRegistrationsInFlight?.has(target.localId)) {
-      throw new Error(
-        `Context Graph "${target.localId}" registration is in flight; chain binding discovery is suspended`,
-      );
+      throw new ContextGraphRegistrationInFlightError(target.localId);
     }
 
     const currentBinding = this.contextGraphBindingState.currentBindingFor(
@@ -1696,7 +1714,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
     const localId = this.wireIdToLocalCgId.get(wireId);
     if (localId === undefined) return null;
     const current = this.subscribedContextGraphs.get(localId);
-    if (current === undefined) return null;
+    if (current === undefined || this.contextGraphBindingState.isWithheld(localId)) return null;
     // Discovery proves a name commitment, which need not identify a unique
     // registry slot. It may enrich this binding, but only an explicit verified
     // transition may replace a previously recorded numeric id.
@@ -2541,15 +2559,9 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       };
     }
 
-    const annotatedSettled = await mapContextGraphListRowsSettled(rows, async (r): Promise<{
-      row: ListContextGraphsRow;
-      privacy: ListContextGraphsPrivacy;
-    }> => {
-      const privacy = rowPrivacy(r);
+    const annotatedSettled = await mapContextGraphListRowsSettled(rows, async (r): Promise<ListContextGraphsRow> => {
       const curatorMatch = this.curatorDidMatchesChecksumAgent(r.curator, checksum);
-      if (curatorMatch) {
-        return { row: { ...r, callerInvolved: true }, privacy };
-      }
+      if (curatorMatch) return { ...r, callerInvolved: true };
       let usedLiveChainAuth = false;
       const allowlistRead = await withBudget(
         (signal) => this.callerIsAllowlistedAgentParticipant(r.id, checksum, {
@@ -2563,24 +2575,19 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       if (!allowlistRead.ok) cacheable = false;
       // `callerInvolved` must reflect ONLY the provided caller wallet.
       // Using local node identity (`creatorIsSelf`) leaks curated rows to unrelated callers.
-      if (!allowlistRead.ok) return { row: r, privacy };
-      return { row: await withCallerJoinState(this, { ...r, callerInvolved: allowlistRead.value }, checksum), privacy };
+      return allowlistRead.ok ? { ...r, callerInvolved: allowlistRead.value } : r;
     });
-    const annotated = annotatedSettled.map((entry, index) => {
+    const annotated = annotatedSettled.map((entry) => {
       if (entry.status === 'fulfilled') return entry.value;
       throw entry.reason;
     });
+    const visible = annotated.filter((row) => row.callerInvolved === true || rowPrivacy(row) === 'public');
+    const joinStates = await withCallerJoinStates(this, visible, checksum, LISTING_JOIN_STATE_LIMITS);
+    if (!joinStates.complete) cacheable = false;
 
     return {
       rows: annotateContextGraphListRows(
-        annotated
-          .filter(({ row, privacy }) => {
-            if (row.callerInvolved === true) return true;
-            if (privacy === 'unknown') return false;
-            if (privacy === 'private') return false;
-            return true;
-          })
-          .map(({ row }) => row),
+        joinStates.rows,
         wireOnlyRows,
         chainState,
         filter,

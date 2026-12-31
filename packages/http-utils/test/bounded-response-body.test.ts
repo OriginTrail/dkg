@@ -51,6 +51,97 @@ describe('bounded response body collection', () => {
       .resolves.toEqual(new Uint8Array());
   });
 
+  it('copies a fragment before the next read reuses its backing store', async () => {
+    const scratch = new Uint8Array(1024 * 1024);
+    let sent = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent === 256) return controller.close();
+        scratch[0] = sent++;
+        controller.enqueue(scratch.subarray(0, 1));
+      },
+    }, { highWaterMark: 0 });
+    const result = await readResponseBodyBytesBounded(new Response(stream), 256);
+    expect(result).toEqual(Uint8Array.from({ length: 256 }, (_, i) => i));
+    expect(result.buffer.byteLength).toBe(256);
+  });
+
+  // Measure allocation of *new backing stores*. A subarray of the
+  // source is free, whereas slice() chooses its constructor through the
+  // receiver's species and must be charged even on a pre-existing view.
+  async function measureFragments(collect: typeof readResponseBodyBytesBounded) {
+    const size = 8_192;
+    const scratch = new Uint8Array(1024 * 1024);
+    const buffers = new Set<ArrayBufferLike>();
+    let bytes = 0;
+    const measured = new Proxy(Uint8Array, {
+      construct(target, args) {
+        const view = Reflect.construct(target, args) as Uint8Array;
+        if (view.buffer !== scratch.buffer && !buffers.has(view.buffer)) {
+          buffers.add(view.buffer);
+          bytes += view.buffer.byteLength;
+          if (bytes > 256 * 1024 || buffers.size > 64) throw new Error('fragment allocation budget exceeded');
+        }
+        return view;
+      },
+    });
+    const constructor = { [Symbol.species]: measured };
+    const response = new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let i = 0; i < size; i++) {
+          const part = scratch.subarray(i, i + 1);
+          Object.defineProperty(part, 'constructor', { value: constructor });
+          controller.enqueue(part);
+        }
+        controller.close();
+      },
+    }));
+    try {
+      vi.stubGlobal('Uint8Array', measured);
+      const result = await collect(response, size);
+      expect(result.length).toBe(size);
+      expect(buffers.has(result.buffer)).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    return { bytes, allocations: buffers.size };
+  }
+
+  it('bounds intermediate allocations for thousands of one-byte views of a large buffer', async () => {
+    const cost = await measureFragments(readResponseBodyBytesBounded);
+    expect(cost.bytes).toBeLessThanOrEqual(256 * 1024);
+    expect(cost.allocations).toBeLessThanOrEqual(64);
+  });
+
+  it('detects a collector retaining a separate slice of every fragment', async () => {
+    await expect(measureFragments(async (response, limit) => {
+      const parts: Uint8Array[] = [];
+      const size = await consumeResponseBodyChunks(response, limit, chunk => { parts.push(chunk.slice()); });
+      const body = new Uint8Array(size);
+      let offset = 0;
+      for (const part of parts) {
+        body.set(part, offset);
+        offset += part.length;
+      }
+      return body;
+    })).rejects.toThrow('fragment allocation budget exceeded');
+  });
+
+  it('preserves split UTF-8 and empty chunks across multiple blocks with a short tail', async () => {
+    const bytes = new TextEncoder().encode('猫🌐'.repeat(32_769));
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const part of [bytes.subarray(0, 1), new Uint8Array(), bytes.subarray(1, 2), bytes.subarray(2)]) {
+          controller.enqueue(part);
+        }
+        controller.close();
+      },
+    });
+    const result = await readResponseBodyBytesBounded(new Response(stream), Number.MAX_SAFE_INTEGER);
+    expect(result.buffer.byteLength).toBe(bytes.length);
+    expect(new TextDecoder().decode(result)).toBe(new TextDecoder().decode(bytes));
+  });
+
   it('supports incremental consumers and cancels when the consumer rejects', async () => {
     let cancelled = false;
     const body = new ReadableStream<Uint8Array>({

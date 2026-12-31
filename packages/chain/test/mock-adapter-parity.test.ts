@@ -85,6 +85,12 @@ const EVM_INTERNAL_METHODS = new Set<string>([
   // TS-private receipt facts/history beneath the verifier and confirmation reader.
   // TypeScript erases private visibility on the prototype; the mock implements
   // the public capabilities from its event state without ethers logs or root history.
+  // Sealed reads resolve a Hub storage contract at the receipt block.
+  // These private/protected bindings have no offline contract handle to mirror.
+  'receiptSource',
+  'sealedStorageAt',
+  'snapshotBlock', // Private endpoint check and confirmed header read.
+  'snapshotStoragePolicy', // Private binding policy for version reads.
   'firstMatchingUpdateReceiptFacts',
   'authenticateUpdateReceipt',
   // Physical EVM contract-binding and one-log generation fences. These are
@@ -98,9 +104,9 @@ const EVM_INTERNAL_METHODS = new Set<string>([
   // its in-memory membership state and has no contract handle to bind.
   'readRandomSamplingLifecycleMembership',
   'contractBindingAddress',
-  // TS-private plan of the two marketplace `BuyerAdded` scans, behind the public `listBuyerAccounts` and
+  // TS-private read of the marketplace's `BuyerAdded` events, behind the public `listBuyerAccounts` and
   // `grantDigest`. The mock answers both from its in-memory grants and has no event logs to page through.
-  'buyerAddedPlan',
+  'buyerGrants',
 ]);
 
 // Methods that are *intentionally* absent from the mock or from NoChainAdapter.
@@ -117,6 +123,9 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // OPINION: the mock returning a number here would override the operator's
   // configured value in mock mode rather than deferring to it.
   'getFinalityConfirmations',
+  // Optional scan reuse is an explicit capability. Without a stable source epoch,
+  // the mock keeps independent event reads; it must not invent EVM binding evidence.
+  'getEventScanSourceId',
   'getProvider',            // returns a JsonRpcProvider; mock has none
   'getReadProvider',        // @deprecated bare-primary accessor; mock has no RPC provider
   'getSignerAddress',       // mock exposes `signerAddress` as a field
@@ -131,6 +140,18 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // which never keeps a wallet out.
   'readPublisherWalletBalances',
   'getRequiredPublishTokenAmount', // TODO: missing on mock, cross-check below
+  // Optional: the asset count out of the persisted one-log, with the block it is true for. The
+  // mock keeps no such log; without the method its callers read `getContextGraphKCCount`.
+  'getIndexedContextGraphKCCount',
+  // Optional: reads who a conviction account's allocation went to, for a publish result that carries
+  // `convictionCostCovered`. The mock's results never do; the routes leave the field out without it.
+  'readPublishAttribution',
+  // Optional: the views of several assets in one Multicall3 request. The mock sends no requests that
+  // could be shared; without the method its callers read one asset at a time.
+  'readKnowledgeAssetChainViews',
+  // Optional: who signed an earlier version. The mock keeps only an asset's latest version; without
+  // the method its callers go by the author named in the UAL.
+  'getKnowledgeAssetVersionAuthor',
   // Snapshot reuse requires a finalized block hash plus the exact physical
   // DKGKnowledgeAssets address and binding generation. Mock snapshots
   // intentionally carry none of that EVM evidence, so absence preserves the
@@ -139,6 +160,13 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // Optional finalized snapshot capability requires a canonical block hash and
   // deployment addresses. Fixtures opt in explicitly; the mock must not invent evidence.
   'readPublicGraphSnapshot',
+  // Optional: whether the transaction of a registration can still be mined, from the wallet's count
+  // at a finalized block. The mock mines at once and signs nothing. Without the method a pending
+  // registration stays pending, so the mock never says that a second one may be sent.
+  'readFinalizedRegistryPastNonce',
+  // Optional, too, for the same reason: the mock never loses a registration that it could send again.
+  'resendContextGraphRegistration',
+  'pricedForNow',
   // TypeScript `private` is erased at runtime; these are adapter-internal
   // helpers that survived into the prototype and are not part of the
   // ChainAdapter contract. They must remain EVM-only.
@@ -187,6 +215,10 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   'poolHasFundableSigner',
   'enrichInsufficientPublisherFundsError',
   'looksLikeFundsRevert',
+  // Which wallet sends a publish when the chosen one is short of gas: the mock has one wallet and no balances.
+  'noteShortWallet',
+  'nextPublishWallet',
+  'nativeFloorFor',
   'walletKeyHash',
   'hasAdminPurpose',
   'hasOperationalPurpose',
@@ -315,6 +347,9 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // wallet `opts.from`, the Hub self-heal retry and the revert decoding. The
   // writes it sends are mirrored on MockChainAdapter (mock-adapter-marketplace.ts).
   'marketplaceSend',
+  // Behind that one and a receipt batch's send: the hooks around the signature;
+  // and the time of an extension's block, read for its epoch.
+  'sendRecorded', 'epochPaidIn',
   // Identity read-cache helpers are EVM-only: the mock's identity registry is
   // in-memory and its writes are already immediately visible.
   'invalidateIdentityStorageBinding',
@@ -332,7 +367,7 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // round-trips to cache in the first place; a no-op shim would just
   // pad parity for no behavioural reason.
   'invalidatePublishPreflightCache',
-  'ensureConfiguredStaticChainIdValidated',
+  'validatedRpcEndpoint',
   // #820 (RFC-39 ciphertext/immutable ACK binding): EVM-only surfaces.
   //  - `computeV10UpdateAckDigest` mirrors the on-chain
   //    `KnowledgeAssetsLifecycle._executeUpdateCore` ACK-digest packing for

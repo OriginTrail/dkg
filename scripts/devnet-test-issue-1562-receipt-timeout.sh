@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # Live-devnet config/deadline regression for #1562. A temporary node uses a 3s
 # receipt deadline; Hardhat automine is paused and the publish must return the
-# configured RPC_TIMEOUT near that deadline (not after the transport's 5s attempt
+# configured RPC_TIMEOUT on that deadline (not after the transport's 5s attempt
 # plus poll sleep, and not the old hard-coded timeout).
+#
+# A transaction that is still unmined at the deadline is sent again with a higher
+# fee and waited for again, at most twice (stuck-transaction-recovery.ts), so the
+# whole wait is three deadlines: 9s here, plus what the publish does before it
+# sends.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEVNET_DIR="${DEVNET_DIR:-$ROOT/.devnet}"
 API_PORT_BASE="${API_PORT_BASE:-9201}"
-RPC="${DEVNET_RPC:-http://127.0.0.1:8545}"
 NODE="${RECEIPT_TIMEOUT_TEST_NODE:-7}"
 NODE_DIR="$DEVNET_DIR/node$NODE"
 CG="${DEVNET_CONTEXT_GRAPH:-devnet-test}"
@@ -26,8 +30,18 @@ cleanup() {
   "$ROOT/scripts/devnet.sh" stop-node "$NODE" >/dev/null 2>&1 || true
   rm -rf "$NODE_DIR"
 }
-trap cleanup EXIT INT TERM
+# The clean-up removes node $NODE, so it is set up only once we know that the
+# node is not there yet: it is this run's own.
 [[ ! -d "$NODE_DIR" ]] || fail "$NODE_DIR already exists"
+# Mining is paused on the chain of this network, the one its node 1 was started
+# against, and never on whatever else listens on the default port.
+network_rpc="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).chain.rpcUrl' \
+  "$DEVNET_DIR/node1/config.json" 2>/dev/null)" || network_rpc=""
+[[ "$network_rpc" =~ ^http://127\.0\.0\.1:([0-9]+)$ ]] \
+  || fail "no local chain address in $DEVNET_DIR/node1/config.json; start the network first"
+export HARDHAT_PORT="${BASH_REMATCH[1]}" # devnet.sh configures the new node with it
+RPC="${DEVNET_RPC:-$network_rpc}"
+trap cleanup EXIT INT TERM
 "$ROOT/scripts/devnet.sh" addnode "$NODE" edge >/dev/null
 "$ROOT/scripts/devnet.sh" stop-node "$NODE" >/dev/null
 NODE_DIR="$NODE_DIR" node --input-type=module <<'NODE'
@@ -67,5 +81,6 @@ elapsed_ms=$(( $(node -e 'process.stdout.write(String(Date.now()))') - started_m
 body="$(body_of "$response")"
 [[ "$(code_of "$response")" == 504 ]] || fail "expected 504 RPC timeout, got $(code_of "$response"): $body"
 [[ "$body" == *3000ms* ]] || fail "response did not report configured 3000ms deadline: $body"
-[[ "$elapsed_ms" -ge 2500 && "$elapsed_ms" -lt 6000 ]] || fail "overall deadline took ${elapsed_ms}ms"
-echo "[#1562] PASS: live receipt wait honored the configured overall deadline (${elapsed_ms}ms)"
+[[ "$body" == *"deadline renewed 2x"* ]] || fail "response did not report the two further waits: $body"
+[[ "$elapsed_ms" -ge 9000 && "$elapsed_ms" -lt 15000 ]] || fail "overall deadline took ${elapsed_ms}ms"
+echo "[#1562] PASS: live receipt wait honored the configured deadline, three times over (${elapsed_ms}ms)"

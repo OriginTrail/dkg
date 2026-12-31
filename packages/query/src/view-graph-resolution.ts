@@ -164,7 +164,7 @@ export function resolveViewGraphs(
 
       if (opts?.verifiedGraph) {
         return {
-          graphs: [contextGraphVerifiableMemoryUri(contextGraphId, opts.verifiedGraph)],
+          graphs: [contextGraphVerifiableMemoryUri(contextGraphId, opts.verifiedGraph, opts.subGraphName)],
           graphPrefixes: [],
           oneSegmentPrefixes: [],
         };

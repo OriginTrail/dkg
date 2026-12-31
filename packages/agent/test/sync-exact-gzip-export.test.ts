@@ -51,6 +51,8 @@ async function fixture(rowCount = 10_000) {
       } }));
     } catch { res.statusCode = 500; res.end('test-store-failure'); }
   });
+  // The store and this server share one event loop: where it is busy for the usual 5 s, the server closes the connection the next read uses.
+  server.keepAliveTimeout = 0;
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Test HTTP address absent');
@@ -115,7 +117,7 @@ describe('native exact compressed export integration', () => {
       expect(bodies.filter((body) => body.byteLength > 0).every(isExactSyncGzipFrame)).toBe(true);
       expect(envelopes.every((value) => value.requesterSignatureR && value.responseEncoding === EXACT_SYNC_GZIP_ENCODING)).toBe(true);
       expect(f.authorize).toHaveBeenCalledTimes(bodies.length);
-      expect(f.physicalReads.filter((read) => read.source === 'sync.responder.exactAssetExport.payload')).toHaveLength(3);
+      expect(f.physicalReads.filter((read) => read.source === 'sync.responder.exactAssetExport.payload')).toHaveLength(2);
       expect(f.physicalReads.filter((read) => read.source === 'sync.responder.readExactGraphRowsPage')).toHaveLength(0);
       const metadata = await f.invoke({ ...f.base, phase: 'meta' });
       const decoded = await decodeNegotiatedExactSyncResponse(metadata, { allowCompression: true });
@@ -143,7 +145,7 @@ describe('native exact compressed export integration', () => {
     } finally { await f.close(); }
   });
 
-  it('keeps an unnegotiated plain request on the old 512-row and 64-row physical read path', async () => {
+  it('keeps an unnegotiated plain request on the old 512-row pages, each of them one read of the store', async () => {
     const f = await fixture(700);
     try {
       const body = await f.invoke({ ...f.base, responseEncoding: undefined });
@@ -151,8 +153,7 @@ describe('native exact compressed export integration', () => {
       expect(new TextDecoder().decode(body).split('\n')).toHaveLength(512);
       expect(f.physicalReads.filter((read) => read.source === 'sync.responder.exactAssetExport.payload')).toHaveLength(0);
       const reads = f.physicalReads.filter((read) => read.source === 'sync.responder.readExactGraphRowsPage');
-      expect(reads).toHaveLength(8);
-      expect(reads.every((read) => Number(/LIMIT\s+(\d+)/i.exec(read.query)?.[1]) <= 64)).toBe(true);
+      expect(reads.map((read) => Number(/LIMIT\s+(\d+)/i.exec(read.query)?.[1]))).toEqual([512]);
       expect(f.authorize).toHaveBeenCalledOnce();
     } finally { await f.close(); }
   });

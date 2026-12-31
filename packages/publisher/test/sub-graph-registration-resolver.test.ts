@@ -15,10 +15,13 @@ import { DKGPublisher } from '../src/dkg-publisher.js';
 import { generateSubGraphRegistration } from '../src/metadata.js';
 import {
   requireSubGraphRegistration,
+  SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE,
   SUB_GRAPH_NOT_FOUND_CODE,
+  SubGraphLookupUnavailableError,
   SubGraphNotFoundError,
   type UnregisteredSubGraphResolver,
 } from '../src/index.js';
+import { rethrowDraftVerificationFailure } from '../src/assertion-draft-recovery.js';
 
 const CG = 'sub-graph-resolver';
 const AUTHOR = `0x${'22'.repeat(20)}`;
@@ -108,6 +111,56 @@ describe('requireSubGraphRegistration', () => {
       `Sub-graph "${SUB_GRAPH}" has not been registered in context graph "${CG}" `
       + '(none of the 2 peer(s) of the context graph asked holds it). Create it first',
     );
+  });
+
+  it('says to try again, and names the way out, while the owner has not answered', async () => {
+    const resolve = vi.fn<UnregisteredSubGraphResolver>(async () => ({
+      registered: false, retryable: true, detail: 'the node of the graph\'s owner could not be reached',
+    }));
+
+    const refusal = await requireSubGraphRegistration(openStore(), CG, SUB_GRAPH, resolve).catch((error: unknown) => error);
+    expect(refusal).toBeInstanceOf(SubGraphLookupUnavailableError);
+    expect(refusal).toMatchObject({
+      name: 'SubGraphLookupUnavailableError', code: SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE, retryable: true,
+      contextGraphId: CG, subGraphName: SUB_GRAPH,
+      message: `This node does not know yet whether context graph "${CG}" has a sub-graph "${SUB_GRAPH}" `
+        + '(the node of the graph\'s owner could not be reached). Send the same write again in half a minute. '
+        + 'If the owner can\'t be reached and you know that the sub-graph doesn\'t exist, create it on this node: '
+        + 'POST /api/sub-graph/create.',
+    });
+    // The check of an exact draft passes it on as it is.
+    expect(() => rethrowDraftVerificationFailure(refusal)).toThrow(refusal as Error);
+  });
+});
+
+describe('a sub-graph name that belongs to another context graph', () => {
+  it('is refused like an unregistered one, although it is registered, and the resolver is not asked', async () => {
+    const store = openStore();
+    await store.insert(registration());
+    const resolve = vi.fn<UnregisteredSubGraphResolver>();
+
+    await expect(requireSubGraphRegistration(store, CG, SUB_GRAPH, resolve, async () => false)).resolves.toBeUndefined();
+    const refusal = await requireSubGraphRegistration(store, CG, SUB_GRAPH, resolve, async () => true).catch((error: unknown) => error);
+    expect(refusal).toEqual(await requireSubGraphRegistration(openStore(), CG, SUB_GRAPH).catch((error: unknown) => error));
+    expect(refusal).toBeInstanceOf(SubGraphNotFoundError);
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it('takes no create, share or publish of the publisher', async () => {
+    const store = openStore();
+    await store.insert(registration());
+    const isForeignSubGraph = vi.fn(async () => true);
+    const publisher = new DKGPublisher({
+      store, chain: new MockChainAdapter(), eventBus: new TypedEventBus(), keypair: await generateEd25519Keypair(), isForeignSubGraph,
+    });
+    const quads = [{ subject: 'urn:test:foreign-name', predicate: 'http://schema.org/name', object: '"x"', graph: '' }];
+    const before = await store.countQuads();
+
+    await expect(publisher.assertionCreate(CG, 'draft', AUTHOR, SUB_GRAPH)).rejects.toBeInstanceOf(SubGraphNotFoundError);
+    await expect(publisher.writeToWorkspace(CG, quads, { publisherPeerId: 'peer', subGraphName: SUB_GRAPH })).rejects.toBeInstanceOf(SubGraphNotFoundError);
+    await expect(publisher.publish({ contextGraphId: CG, quads, subGraphName: SUB_GRAPH })).rejects.toBeInstanceOf(SubGraphNotFoundError);
+    expect(isForeignSubGraph).toHaveBeenCalledWith(CG, SUB_GRAPH);
+    await expect(store.countQuads()).resolves.toBe(before);
   });
 });
 

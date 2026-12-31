@@ -149,7 +149,7 @@ export async function startMarketplaceGateway(options: MarketplaceGatewayOptions
     offers,
     callOffers,
     // The router reads the answer as a quote.
-    quote: async (peerId, services) => decodeMessage(await agent.sendMarketplaceMessage(peerId, 'quote', encodeMessage({ services }), {
+    quote: async (peerId, services, large) => decodeMessage(await agent.sendMarketplaceMessage(peerId, 'quote', encodeMessage({ services, ...(large ? { large } : {}) }), {
       timeoutMs: PEER_LIMITS.quoteTimeoutMs, maxReadBytes: PEER_LIMITS.quoteResponseBytes,
     })),
     // The sellers the plan in force for a call's epoch pins: a plan saved for a later epoch moves no call before then.
@@ -162,21 +162,32 @@ export async function startMarketplaceGateway(options: MarketplaceGatewayOptions
   } catch (err) {
     options.log?.(`[marketplace] ${err instanceof Error ? err.message : String(err)}: the catalog shows no USD`);
   }
+  const keys = new AccessKeys(dir);
   const gateway = new Gateway({
     chain: buyer.chain,
     buyerWallet: buyer.buyerWallet,
     store: buyer.store,
     router,
-    keys: new AccessKeys(dir),
+    keys,
     send: (peerId, payload, messageId) => agent.sendMarketplaceMessage(peerId, 'serve', payload, {
       timeoutMs: PEER_LIMITS.serveTimeoutMs, maxReadBytes: PEER_LIMITS.serveResponseBytes, messageId,
     }),
+    large: {
+      peerId: agent.peerId,
+      send: (peerId, payload, messageId, timeoutMs) => agent.sendMarketplaceMessage(peerId, 'serve-large', payload, {
+        timeoutMs, maxReadBytes: PEER_LIMITS.serveResponseBytes, messageId,
+      }),
+    },
     modelOf: async (serviceId, epoch) => (await router.offersOf([epoch])).find((o) => o.serviceId === serviceId)?.model,
     fx,
     ...(options.log ? { log: options.log } : {}),
   });
   await gateway.load();
   gateway.start(buyer.config.tickSeconds);
+  // The buyer's automatic top-ups read the node's calls from the keys' ledger once the gateway has looked which of
+  // them landed: before that, a call that landed without an answer would count at the most it could have cost. Each
+  // top-up has the gateway look again first.
+  void gateway.looked.then(() => buyer.useCalls(keys.ledger, () => gateway.look()));
   if (contextGraphId) {
     try {
       // Asked until the graph admits the node, or until the gateway stops.
@@ -221,8 +232,8 @@ export interface MarketplaceParts {
  * the boot: a buyer whose gateway fails stops with it, since nothing could
  * spend what it funds. Both use the network's Marketplace Context Graph unless
  * the node's config names its own. On a chain without the marketplace's
- * contracts (the mainnets, for now) both stay off, logged once: the buyer's
- * job would fail on every tick, and a seller could offer nothing.
+ * contracts both stay off, logged once: the buyer's job would fail on every
+ * tick, and a seller could offer nothing.
  */
 export async function startMarketplace(options: MarketplaceStartOptions): Promise<MarketplaceParts> {
   const { agent, wallets, dataDir, dashDb, log } = options;

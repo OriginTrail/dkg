@@ -72,7 +72,8 @@ function effectiveMode(modes: ReadGraphModes | undefined, contextGraph: ReadGrap
  * (every pattern inside one asset graph) or `merged` (the view's asset graphs
  * as one set of triples). The same values as the request option.
  */
-export type ViewSemantics = 'per-asset' | 'merged';
+export type { ViewQuerySemantics as ViewSemantics } from '@origintrail-official/dkg-core';
+import type { ViewQuerySemantics as ViewSemantics } from '@origintrail-official/dkg-core';
 export const VIEW_SEMANTICS: readonly ViewSemantics[] = Object.freeze(['per-asset', 'merged']);
 
 /** The node's default, and defaults for single context graphs. */

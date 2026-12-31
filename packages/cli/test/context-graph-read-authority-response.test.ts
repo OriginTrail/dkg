@@ -102,6 +102,26 @@ describe('respondIfContextGraphReadAuthorityUnavailable', () => {
     expect(res.body).not.toContain('chain-access-policy-timeout');
   });
 
+  it('says that shared memory is still loading only where that is all a caller waits for', () => {
+    const answer = (reason: string) => {
+      const res = mockResponse();
+      respondIfContextGraphReadAuthorityUnavailable(res, Object.assign(authorityUnavailableError(), { reason }));
+      expect(res.statusCode).toBe(503);
+      expect(res.headers['Retry-After']).toBe('3');
+      return JSON.parse(res.body ?? '{}');
+    };
+    const retryable = { code: CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE_CODE, retryable: true };
+
+    expect(answer('shared-memory-catalog-authority-pending')).toEqual({
+      ...retryable,
+      error: 'Shared memory of this Context Graph is still loading. Ask again shortly, or ask for published data only.',
+    });
+    expect(answer('shared-memory-metadata-unconfirmed')).toEqual({
+      ...retryable,
+      error: 'Context Graph read authority is temporarily unavailable; retry once chain and metadata access recover.',
+    });
+  });
+
   it('declines unrelated errors so the caller falls through', () => {
     const res = mockResponse();
     expect(respondIfContextGraphReadAuthorityUnavailable(res, new Error('boom'))).toBe(false);

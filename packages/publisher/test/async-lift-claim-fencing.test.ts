@@ -9,7 +9,7 @@ import {
   TripleStoreAsyncLiftPublisher,
   type AsyncLiftPublisherConfig,
 } from '../src/index.js';
-import type { LiftJob, LiftJobBroadcast, RawLiftRequest } from '../src/lift-job.js';
+import type { LiftJob, LiftJobBroadcast, PersistedLiftJob, RawLiftRequest } from '../src/lift-job.js';
 import {
   AsyncLiftClaimCoordinator,
   classifyLiftJobOwnershipMode,
@@ -32,6 +32,7 @@ import {
   walletLockSubject,
 } from '../src/async-lift-control-plane.js';
 import { seedLegacyRawLiftTestJob } from './_helpers/legacy-raw-lift.js';
+import { interceptJobWrites } from './_helpers/lift-job-writes.js';
 
 function deferred(): { promise: Promise<void>; resolve(): void } {
   let resolve!: () => void;
@@ -345,6 +346,11 @@ describe('async-lift claim fencing', () => {
     ));
   });
 
+  it('fails closed if a future or corrupt state reaches ownership classification', () => {
+    const malformed = { status: 'future-state' } as unknown as PersistedLiftJob;
+    expect(() => classifyLiftJobOwnershipMode(malformed)).toThrow('Unsupported lift job ownership state');
+  });
+
   it('leases a signer-less legacy proof hold only until its claim expires', async () => {
     const publisher = createPublisher();
     const jobId = await seedLegacyRawLiftTestJob(store, rawLiftRequest(), {
@@ -647,14 +653,13 @@ describe('async-lift claim fencing', () => {
   it('always releases the processing marker when claim execution escapes with a persistence fault', async () => {
     let failNextJobWrite = false;
     let jobId = '';
-    const originalReplaceSubject = store.replaceSubjectAndInsert.bind(store);
-    store.replaceSubjectAndInsert = async (...args) => {
-      if (failNextJobWrite && args[1].includes(jobId)) {
+    interceptJobWrites(store, async (_status, write) => {
+      if (failNextJobWrite) {
         failNextJobWrite = false;
         throw new Error('injected job persistence fault');
       }
-      await originalReplaceSubject(...args);
-    };
+      await write();
+    });
     const publisher = createPublisher({
       knowledgeAssetVmPublishHandler: {
         preflight: async () => {},

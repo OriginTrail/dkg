@@ -1,3 +1,4 @@
+import { afterConfirmedGraphScopedVmPublishV1 } from '../../src/internal/confirmed-publish-tail.js';
 import type { ConfirmedCatalogTransactionEvidenceV1 } from '../../src/confirmed-catalog-obligation-error.js';
 /**
  * GH#3081 — one author whose confirmed private placements run through the real post-confirmation
@@ -45,6 +46,7 @@ import {
   TripleStoreAsyncLiftPublisher,
   generateAssertionCreatedMetadata,
   generateAssertionPromotedMetadata,
+  generateGraphKnowledgeAssetMetadata, materializedVersionQuad,
   type AsyncKnowledgeAssetVmPublishRecoveryEvidence,
   type AsyncLiftPublisherConfig,
   type KnowledgeAssetVmPublishRequest,
@@ -250,20 +252,6 @@ interface StartPlacementAgentOptionsV1 {
   readonly beforeStart?: (agent: DKGAgent) => void | Promise<void>;
 }
 
-/** What the agent's completion tail takes; both completion paths build it from the queued request. */
-interface ConfirmedVmPublishTailInputV1 {
-  readonly status: PublishResult['status'];
-  readonly confirmedTransaction?: ConfirmedCatalogTransactionEvidenceV1;
-  readonly contextGraphId: string;
-  readonly subGraphName?: string;
-  readonly assertionCoordinate: string;
-  readonly shareOperationId?: string;
-  readonly seal: AssertionSeal;
-  readonly assertionUri: string;
-  readonly ctx: OperationContext;
-  readonly publicationLabel: 'publish' | 'queued publish';
-}
-
 /**
  * The protected and private members of the agent that the fixture instruments or calls, with the
  * signatures their owning classes declare. {@link internalsOf} is the one place the fixture steps
@@ -279,7 +267,7 @@ interface PlacementAgentInternalsV1 {
   repairObservedRfc64FinalizedPrivateCatalogPlacementV1(
     repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>,
     placement: CatalogPlacementAttemptV1,
-  ): Promise<'repaired' | 'already-complete'>;
+  ): import('../../src/internal/confirmed-placement-repair.js').PlacementAdmission;
   publishRfc64FinalizedPrivateCatalogPlacementV1(
     repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>,
     placement: CatalogPlacementAttemptV1,
@@ -291,7 +279,6 @@ interface PlacementAgentInternalsV1 {
     }>,
     observer: CatalogPlacementWaiterObserverV1,
   ): Rfc64FinalizedPrivatePlacementRepairRequestV1;
-  afterConfirmedGraphScopedVmPublishV1(input: ConfirmedVmPublishTailInputV1): Promise<void>;
 }
 
 function internalsOf(agent: DKGAgent): PlacementAgentInternalsV1 {
@@ -535,7 +522,7 @@ export async function observeConfirmedV1(
 export async function confirmedSynchronousPublishTailV1(
   agent: DKGAgent, asset: PlacementAssetV1, confirmedTransaction?: ConfirmedCatalogTransactionEvidenceV1,
 ): Promise<void> {
-  await internalsOf(agent).afterConfirmedGraphScopedVmPublishV1({
+  await afterConfirmedGraphScopedVmPublishV1(agent, {
     status: 'confirmed',
     confirmedTransaction,
     contextGraphId: CONTEXT_GRAPH_ID,
@@ -708,9 +695,10 @@ export interface PublicationPathV1 {
 export function createPublicationPathV1(
   fixture: PlacementAgentV1,
   config: Partial<AsyncLiftPublisherConfig> = {},
+  /** The VM content is here, stamped with this block; the transaction is mined in block 77. */
+  seededVersionBlock?: number,
 ): PublicationPathV1 {
   const { agent, clock } = fixture;
-  const internals = internalsOf(agent);
   let ids = 0;
   const queued = new Map<string, { request: KnowledgeAssetVmPublishRequest; asset: PlacementAssetV1 }>();
   const byTxHash = (txHash: string) => {
@@ -721,10 +709,13 @@ export function createPublicationPathV1(
   const path: Pick<PublicationPathV1, 'materialization'> = { materialization: 'promoted' };
   vi.spyOn(agent, 'getContextGraphOnChainId').mockResolvedValue('1');
   // Recovery asks the agent's own finalization handler whether the VM content is there; only that
-  // answer is staged.
-  vi.spyOn(agent.getOrCreateFinalizationHandler(), 'handleChainReconciledKC').mockImplementation(async () => {
-    fixture.record(`vm-materialization:${path.materialization}`);
-    return path.materialization;
+  // answer is staged, unless the VM content is seeded with a version stamp: then the handler itself looks.
+  const handler = agent.getOrCreateFinalizationHandler();
+  const reconcile = handler.handleChainReconciledKC.bind(handler);
+  vi.spyOn(handler, 'handleChainReconciledKC').mockImplementation(async (input, ctx) => {
+    const outcome = seededVersionBlock === undefined ? path.materialization : await reconcile(input, ctx);
+    fixture.record(`vm-materialization:${outcome}`);
+    return outcome;
   });
 
   const publisher = new TripleStoreAsyncLiftPublisher(agent.store, {
@@ -755,8 +746,28 @@ export function createPublicationPathV1(
         // The last thing the agent's queued executor does once the publisher reports `confirmed`,
         // with the seal it rebuilds from the queued request.
         const seal = assertionSealFromQueuedKnowledgeAssetVmPublishRequest(request);
+        if (seededVersionBlock !== undefined) {
+          // The executor materialized VM before catalog placement started.
+          const ual = request.kaUal!;
+          const scope = createGraphKnowledgeAssetScope(ual, request.assertionVersion!);
+          const graph = knowledgeAssetLayerGraphUri(CONTEXT_GRAPH_ID, MemoryLayer.VerifiableMemory, scope);
+          await agent.store.insert([
+            ...PROJECTION_QUADS.map(q => ({ ...q, graph })),
+            ...generateGraphKnowledgeAssetMetadata({
+              contextGraphId: CONTEXT_GRAPH_ID, ual, assertionVersion: scope.assertionVersion, merkleRoot: seal.merkleRoot,
+              assertionGraph: graph, publicTripleCount: Number(seal.publicTripleCount), privateTripleCount: 0,
+              publisherPeerId: agent.peerId, timestamp: new Date(), authorAddress: request.seal.authorAddress,
+              accessPolicy: request.accessPolicy ?? 'ownerOnly', allowedPeers: [...(request.allowedPeers ?? [])],
+            }, { status: 'confirmed', confirmation: { kind: 'transaction', provenance: {
+              batchId: BigInt(request.seal.reservedKaId!), txHash: asset.txHash, blockNumber: 77,
+              blockTimestamp: 1, chainId: 'mock', publisherAddress: AUTHOR,
+            } } }),
+            materializedVersionQuad(contextGraphMetaUri(CONTEXT_GRAPH_ID), ual, { blockNumber: seededVersionBlock, txIndex: 4 }),
+          ]);
+          vi.spyOn(handler as any, 'verifyChainCgBinding').mockResolvedValue(true);
+        }
         try {
-          await internals.afterConfirmedGraphScopedVmPublishV1({
+          await afterConfirmedGraphScopedVmPublishV1(agent, {
             status: 'confirmed',
             contextGraphId: request.contextGraphId,
             subGraphName: request.subGraphName,

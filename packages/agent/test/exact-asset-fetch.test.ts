@@ -182,6 +182,9 @@ describe('exact Context Graph asset fetch', () => {
       wireIdToLocalCgId: new Map<string, string>(),
       contextGraphWireId: (value: string) => value.toLowerCase(),
       contextGraphNameCommitment: () => NAME_HASH,
+      getCgMeta: vi.fn(async () => ({ ownRegistration: { curators: [] } })),
+      confirmPrivateRegistrationRoster: DKGAgent.prototype.confirmPrivateRegistrationRoster,
+      isOwnCreation: DKGAgent.prototype.isOwnCreation,
       localCgIdForWireId: DKGAgent.prototype.localCgIdForWireId,
       resolveContextGraphNameHashBindingTarget:
         DKGAgent.prototype.resolveContextGraphNameHashBindingTarget,
@@ -256,6 +259,7 @@ describe('exact Context Graph asset fetch', () => {
       authorAddress: '0x00000000000000000000000000000000000000a1',
       publisherAddress: '0x00000000000000000000000000000000000000b1',
       versionBlock: 100,
+      minFinalizedBlock: 100,
     });
     expect(scalarRoot).not.toHaveBeenCalled();
     expect(scalarPublisher).not.toHaveBeenCalled();
@@ -364,6 +368,24 @@ describe('exact Context Graph asset fetch', () => {
       CONTEXT_GRAPH,
       [UALS[0]],
     )).rejects.toBeInstanceOf(VmReconcileQueueClosedError);
+  });
+
+  it('asks the peer while other work of the shared index goes on, and keeps that work in the lifecycle', async () => {
+    const { host, exactFetch } = createFetchHost();
+    let releaseIdle!: () => void;
+    const idle = new Promise<void>((resolve) => { releaseIdle = resolve; });
+    Object.assign(host.chain, { contextGraphAuthorityIndexRevisionReader: { whenIdle: () => idle } });
+
+    await expect(SwmHostModeMethods.prototype.fetchContextGraphAssets.call(
+      host as never,
+      CONTEXT_GRAPH,
+      [UALS[0]],
+      { peerIds: [PEER] },
+    )).resolves.toMatchObject({ status: 'complete' });
+    expect(exactFetch).toHaveBeenCalledOnce();
+    expect(host.workLifetime.physicalRuns.size).toBe(1);
+    releaseIdle();
+    await vi.waitFor(() => expect(host.workLifetime.physicalRuns.size).toBe(0));
   });
 
   it('drains a cancelled preauthorization read before releasing lifecycle ownership', async () => {

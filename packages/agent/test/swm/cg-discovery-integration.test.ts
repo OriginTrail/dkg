@@ -99,7 +99,7 @@ describe('CG discovery beacon — agent-level integration', () => {
 
   afterEach(async () => {
     await Promise.all(agents.splice(0).map((a) => a.stop().catch(() => {}).then(() => a.store.close().catch(() => {}))));
-    await Promise.all(tempDirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
+    await Promise.all(tempDirs.splice(0).map((d) => rm(d, { recursive: true, force: true, maxRetries: 5 })));
   });
 
   it('curator broadcasts a beacon that the core verifies and uses to engage host-mode reconcile', async () => {

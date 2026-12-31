@@ -5,6 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Address, Hex } from 'viem';
 import { IdentityWalletApiDecodeError } from '../src/ui/identity-wallet-api.js';
+import { HttpError, OPERATOR_ONLY_MESSAGE } from '../src/ui/http.js';
 
 const mocks = vi.hoisted(() => ({
   fetchOperationalWallets: vi.fn(),
@@ -219,6 +220,15 @@ describe('IdentityWalletsSection', () => {
       'identity contracts unavailable',
     );
     expect(container.querySelector('[role="alert"]')).toBeNull();
+    await unmount();
+  });
+
+  it('says that only the operator sees the identity wallets, without a Retry', async () => {
+    mocks.fetchOperationalWallets.mockRejectedValue(new HttpError(403, 'refused'));
+    const { container, unmount } = await renderSection();
+    await waitFor(() => container.textContent?.includes(OPERATOR_ONLY_MESSAGE) === true, 'operator-only message');
+    expect(container.textContent).not.toContain('refused');
+    expect([...container.querySelectorAll('button')].some((button) => button.textContent === 'Retry')).toBe(false);
     await unmount();
   });
 

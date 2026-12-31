@@ -14,6 +14,7 @@ import {
   StoreSchedulerBusyError,
 } from '@origintrail-official/dkg-storage';
 import { captureUnscopedQueryConsistency } from '../../agent/src/unscoped-query-consistency.js';
+import { UnscopedReadGraphQueryError } from '../../query/src/unscoped-read-graph-scope.js';
 import { SemanticsUnsupportedError, VIEW_NOT_READY_RETRY_AFTER_SECONDS, ViewNotReadyError } from '../../query/src/view-dataset-plan.js';
 import {
   configureApiQueryPriority,
@@ -794,9 +795,25 @@ describe('/api/query request lifecycle', () => {
   });
 
   it.each([
+    ['whose store cannot certify all writers', thrownBy(() => captureUnscopedQueryConsistency({}, () => 0)),
+      'Unscoped query requires a store with all-writer consistency coverage; specify contextGraphId to scope the query'],
+    ['that the store cannot keep out of the read graphs', new UnscopedReadGraphQueryError('A property path'),
+      'Scoped query violation: A property path cannot be answered without a context graph on this store; '
+      + 'give the query a context graph'],
+  ])('answers an unscoped query %s with a coded 400 that offers no retry', async (_label, error, sentence) => {
+    const res = new ResponseStub();
+    await handleQueryRoutes(queryRouteContext(new RequestStub(), res, {
+      query: vi.fn(async () => { throw error; }),
+    }, {
+      start: vi.fn(), startPhase: vi.fn(), completePhase: vi.fn(), complete: vi.fn(), fail: vi.fn(), cancel: vi.fn(),
+    }));
+    expect(res.statusCode).toBe(400);
+    expect(res.headers['Retry-After']).toBeUndefined();
+    expect(JSON.parse(res.body)).toEqual({ error: sentence, code: 'UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH' });
+  });
+
+  it.each([
     ['the same code without the retryable mark', { code: 'UNSCOPED_QUERY_INVALIDATED' }],
-    // Retrying cannot give a store the coverage an unscoped query needs.
-    ['a store that can never serve an unscoped query', thrownBy(() => captureUnscopedQueryConsistency({}, () => 0))],
     ['no error object at all', undefined],
   ])('leaves %s to the top-level mapping, which offers no retry', async (_label, error) => {
     const unanswered = new ResponseStub();

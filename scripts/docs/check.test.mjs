@@ -4,6 +4,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { sequenceDiagramFaults } from './sequence-diagrams.mjs';
 
 const pages = [
   ['docs/references/availability.md', 'capabilities'],
@@ -19,7 +20,9 @@ function fixture(t) {
   };
   const read = path => readFileSync(join(root, path), 'utf8');
   write('scripts/docs/check.mjs', '');
-  copyFileSync(new URL('./check.mjs', import.meta.url), join(root, 'scripts/docs/check.mjs'));
+  for (const file of ['check.mjs', 'sequence-diagrams.mjs']) {
+    copyFileSync(new URL(`./${file}`, import.meta.url), join(root, 'scripts/docs', file));
+  }
   write('scripts/docs/capabilities.json', JSON.stringify([{
     name: 'Test capability', page: pages[0][0], availability: 'released baseline',
     baseline: '1.2.3', owner: 'Test maintainer', reviewedOn: '2026-10-14',
@@ -30,12 +33,24 @@ function fixture(t) {
   write('packages/cli/skills/dkg-node/SKILL.md', '| Tool | Wraps | Short description |\n|---|---|---|\n| `dkg_status` | `GET /api/status` | Status |\n\n');
   const turtle = '<urn:atlas> <urn:name> "Atlas" .\n';
   write('examples/docs/atlas.ttl', turtle);
+  write('examples/README.md', '[Atlas](docs/atlas.ttl)');
   write('docs/getting-started/quickstart.md', `\x60\x60\x60turtle\n${turtle}\x60\x60\x60\n`);
   const run = (...args) => spawnSync(process.execPath, [join(root, 'scripts/docs/check.mjs'), ...args], {
     cwd: root, encoding: 'utf8', timeout: 10_000,
   });
   return { read, write, run };
 }
+
+test('the repository examples index must link to existing files', t => {
+  const f = fixture(t);
+  f.write('examples/demo/epcis-bike/README.md', '# Bike');
+  f.write('examples/README.md', '[Bike](demo/epcis-bike/README.md)');
+  assert.equal(f.run('--write').status, 0);
+  f.write('examples/README.md', '[Bike](../demo/epcis-bike/README.md)');
+  const result = f.run();
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /examples\/README\.md: missing.*\.\.\/demo\/epcis-bike\/README\.md/);
+});
 
 function outsideTable(content, id) {
   const begin = `<!-- BEGIN GENERATED: ${id} -->`;
@@ -110,3 +125,36 @@ for (const [path, id] of pages) {
     });
   }
 }
+
+const diagram = (...lines) => ['# Page', '', '```mermaid', ...lines, '```', ''].join('\n');
+
+test('a sequence diagram that Mermaid cannot read is named with its line, also on an unpublished page', t => {
+  const f = fixture(t);
+  f.write('docs/archive/flow.md', diagram('sequenceDiagram', '  A->>B: ask #59; wait', '  B->>B: store it; answer'));
+  f.write('packages/node/docs/flow.md', diagram('sequenceDiagram', '  Note over A,B,C: all three'));
+  f.write('packages/node/node_modules/other/flow.md', diagram('sequenceDiagram', '  A->>B: one; two'));
+  const result = f.run('--write');
+  assert.equal(result.status, 1);
+  assert.deepEqual(result.stderr.trim().split('\n'), [
+    'docs/archive/flow.md:6: a ";" ends the text of a sequence diagram; write #59; instead',
+    'packages/node/docs/flow.md:5: a note can span two participants at most; name the first and the last',
+  ]);
+});
+
+test('what Mermaid can read is left alone', () => {
+  for (const lines of [
+    ['sequenceDiagram', '  A->>B: said #quot;yes#quot;#59; done', '  Note over A,B: one, two, three'],
+    ['sequenceDiagram', '  A->>B: the statement ends here;', '  %% a comment; with two parts'],
+    ['---', 'title: Flow', '---', 'sequenceDiagram', '  Note right of A: alone'],
+    ['flowchart LR', '  A --> B; B --> C;'],
+  ]) assert.deepEqual(sequenceDiagramFaults(diagram(...lines)), []);
+  assert.deepEqual(sequenceDiagramFaults('No diagram; only text, and a note over a, b, c: here.\n'), []);
+});
+
+test('faults are found in every diagram of a page, in either kind of fence and in a list', () => {
+  const page = [
+    '~~~mermaid', '%% first', 'sequenceDiagram', 'A->>B: one; two', '~~~',
+    '- item', '  ```mermaid', '  sequenceDiagram', '  note over A, B, C: x; y', '  ```', '',
+  ].join('\n');
+  assert.deepEqual(sequenceDiagramFaults(page).map(({ line }) => line), [4, 9, 9]);
+});

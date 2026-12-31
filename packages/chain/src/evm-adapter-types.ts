@@ -12,6 +12,7 @@ import type { ContextGraphAuthorityIndexStore } from './context-graph-authority-
 import type { ContextGraphAuthorityIndexBootstrap } from './context-graph-authority-index-snapshot.js';
 import type { ChainEventLogStore } from './chain-index/index.js';
 import type { ChainEventLogBindingSource } from './chain-event-log-binding.js';
+import type { EventScanFile } from './incremental-event-scan.js';
 import type { RpcRequestAdmission } from './rpc-request-transport.js';
 import type { OperationalSignerSource } from './evm-signer.js';
 
@@ -59,7 +60,9 @@ export interface EVMAdapterBaseConfig {
    * read the index declines falls through to the chain.
    *
    * It exists as a switch so that a suspect index can be taken out of the
-   * answer without a deploy.
+   * answer without a deploy. That covers these reads only: the agent's
+   * read-only host and sync checks, and its reconcile passes, ask the index
+   * themselves (`finalized-index-or-live`) and may be allowed by it either way.
    */
   boundedAuthorityReads?: boolean;
   /**
@@ -129,6 +132,12 @@ export interface EVMAdapterBaseConfig {
    * repeating a historical `eth_getLogs` walk.
    */
   contextGraphRegistryScanCursorStore?: ContextGraphRegistryScanCursorStore;
+  /**
+   * Optional file for the grants the marketplace found in the chain's logs, and how far it read them. With it,
+   * `listBuyerAccounts` and `grantDigest` go on from there after a restart instead of from the contract's first block.
+   * Not used on a local test chain.
+   */
+  buyerGrantsFile?: EventScanFile;
   /**
    * Optional durable finalized authority-history checkpoints. This explicitly
    * named composition input must point to process-owned local storage; the

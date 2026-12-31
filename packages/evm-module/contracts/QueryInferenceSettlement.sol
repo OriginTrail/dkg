@@ -101,7 +101,10 @@ contract QueryInferenceSettlement is INamed, IVersioned, ContractStatus, IInitia
     // Version history:
     //   1.0.0 — receipt batches that count as they land, up to what the budget
     //           has left, and the read of an epoch's pool (OT-RFC-27).
-    string private constant _VERSION = "1.0.0";
+    //   1.1.0 — the batch bounds are read from `ParametersStorage` (10.1.0 or
+    //           later), where they moved from `QueryInferenceStorage`; the
+    //           activation and the pause from `QueryInferenceStorage.fundingState`.
+    string private constant _VERSION = "1.1.0";
 
     uint256 internal constant _SCALE18 = 1e18;
     uint256 internal constant _BPS = 10_000;
@@ -257,8 +260,8 @@ contract QueryInferenceSettlement is INamed, IVersioned, ContractStatus, IInitia
     /// @notice The sender's node has a profile but no place in the sharding
     ///         table.
     error NodeNotInShardingTable(uint72 identityId);
-    /// @notice A batch has 1 to `maxGroupsPerBatch` groups and 1 to
-    ///         `maxItemsPerBatch` items.
+    /// @notice A batch has 1 to `ParametersStorage.maxGroupsPerBatch` groups
+    ///         and 1 to `ParametersStorage.maxItemsPerBatch` items.
     error BatchOutOfBounds(uint256 groupCount, uint256 itemCount);
     /// @notice Group `groupIndex` of the batch is refused.
     error GroupFault(uint256 groupIndex, Fault fault);
@@ -371,7 +374,7 @@ contract QueryInferenceSettlement is INamed, IVersioned, ContractStatus, IInitia
      */
     function submitReceiptBatch(ReceiptGroup[] calldata groups) external returns (bytes32 batchDigest) {
         QueryInferenceStorage qis = queryInferenceStorage;
-        (uint40 activation, bool isPaused, uint8 maxGroups, uint16 maxItems) = qis.batchState();
+        (uint40 activation, bool isPaused) = qis.fundingState();
         uint256 current = _requireLive(activation, isPaused);
         uint72 seller = _coreNodeOf(msg.sender);
         if (randomSamplingStorage.getNodeEpochScore(current, seller) == 0) revert NoNodeScore(seller, current);
@@ -381,7 +384,13 @@ contract QueryInferenceSettlement is INamed, IVersioned, ContractStatus, IInitia
         for (uint256 g; g < groupCount; g++) {
             itemCount += groups[g].items.length;
         }
-        if (groupCount == 0 || groupCount > maxGroups || itemCount == 0 || itemCount > maxItems) {
+        ParametersStorage params = parametersStorage;
+        if (
+            groupCount == 0 ||
+            groupCount > params.maxGroupsPerBatch() ||
+            itemCount == 0 ||
+            itemCount > params.maxItemsPerBatch()
+        ) {
             revert BatchOutOfBounds(groupCount, itemCount);
         }
 

@@ -12,6 +12,8 @@ export interface DurableRootMaterializationIdentity {
   readonly kaUal: string;
   readonly assertionVersion: string;
   readonly shareOperationId: string;
+  /** The author's seal in the form that the share carried it, if the share came from another node with one. */
+  readonly authorSeal?: Uint8Array;
 }
 
 /** One metadata subject that must share the root SWM graph's atomic commit. */
@@ -19,6 +21,12 @@ export interface DurableRootAtomicCompanion {
   readonly graphUri: string;
   readonly subject: string;
   readonly quads: readonly Quad[];
+  /**
+   * Asked right before the write, when what the resolver holds already protects
+   * the answer: whether the graph with this content needs the companion's quads.
+   * If it does not, only the graph is replaced, and `settle` hears `false`.
+   */
+  readonly isNeededFor?: (quads: readonly Quad[]) => Promise<boolean>;
   /**
    * `true` is a known compound commit, `false` a clean capability refusal,
    * and `undefined` preserves conservative state after indeterminate dispatch.
@@ -37,10 +45,12 @@ export interface DurableRootAtomicCompanionResolver {
  * that passes on its own. It resolves once the resolver would admit this
  * asset, or when its own bound ends; it never rejects and reserves nothing,
  * so the resolver may still refuse afterwards. A seam that can wait calls it
- * right before the synchronous resolve.
+ * right before the synchronous resolve, or after a refusal, and never while it
+ * holds a lock that whoever makes the resolver refuse may need. `limitMs` is
+ * the time the caller has left; a wait with a shorter bound of its own keeps it.
  */
 export type DurableRootCompanionAdmissionWait = (
-  input: Readonly<Pick<DurableRootMaterializationIdentity, 'contextGraphId' | 'kaUal'>>,
+  input: Readonly<Pick<DurableRootMaterializationIdentity, 'contextGraphId' | 'kaUal'> & { limitMs?: number }>,
 ) => Promise<void>;
 
 /**
@@ -61,6 +71,9 @@ export async function tryReplaceGraphWithDurableRootCompanionAtomically(
 
   let outcome: boolean | undefined = false;
   try {
+    if (companion.isNeededFor !== undefined && !await companion.isNeededFor(quads)) {
+      return await tryReplaceGraphAtomically(store, graphUri, [...quads], options);
+    }
     // Once dispatched, a rejection may describe either complete atomic
     // outcome. Only an explicit false is a proven preflight non-commit.
     outcome = undefined;

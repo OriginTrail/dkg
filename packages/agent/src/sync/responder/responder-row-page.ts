@@ -1,10 +1,8 @@
 import type { SessionPlanMemo } from './session-plan-memo.js';
+import { isChangedPlan, type SessionPlanGetter } from './changed-plan.js';
 import type { SyncRow, SyncRowListMemo } from './snapshot-cache.js';
-import {
-  SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_BYTES_ESTIMATE, SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_ROWS,
-  SYNC_RESPONDER_SNAPSHOT_BUILD_PAGE_ROWS, isSyncRowSnapshotPagingRequiredError,
-} from './snapshot-cache.js';
-import { SyncRowSnapshotBudgetError } from './snapshot-budget.js';
+import { isSyncRowSnapshotPagingRequiredError } from './snapshot-cache.js';
+import { snapshotBuildLimits } from './snapshot-build-limits.js';
 import { estimateStringRowHeapBytes } from '../memory-telemetry.js';
 import { metaSubjectKey } from './row-serialization.js';
 const COMPLETED_SYNC_RESPONDER_SESSION_GRACE_MS = 30_000;
@@ -20,8 +18,8 @@ export interface RowListCache {
 }
 
 /**
- * Session-plan getter shared by the plan-backed lanes (exact-graph and TTL SWM
- * meta), owning the one lifecycle both must agree on:
+ * Session-plan getter shared by the plan-backed lanes (exact-graph, and TTL
+ * SWM data and meta), owning the one lifecycle all must agree on:
  *
  *  - the explicit session refresh is consumed exactly ONCE, so when a snapshot
  *    build crosses its budget, the immediate page-zero fallback reuses the
@@ -30,10 +28,6 @@ export interface RowListCache {
  *  - offset>0 REQUIRES the existing plan — silently rebuilding against moved
  *    data would make the numeric offset skip or duplicate rows;
  *  - memo expiry becomes the lane's session-expired error.
- *
- * The SWM data lane intentionally does not use this helper: it has no snapshot
- * lane, so a single plan access per page means per-call refresh semantics are
- * equivalent and simpler there.
  */
 /**
  * Sessionless callers (no `syncSessionId` => no memo cache key) rebuild the
@@ -49,22 +43,32 @@ export function createSessionPlanGetter<T>(
   memo: SessionPlanMemo<T> | undefined,
   cacheKey: string | undefined,
   initialRefreshPending: boolean,
-  loadPlan: (signal?: AbortSignal) => Promise<T>,
+  loadPlan: (signal?: AbortSignal, changedGraph?: string) => Promise<T>,
   expiredMessage: string,
+  /** The session generation of the request; see {@link SessionPlanMemo.get}. */
   refreshGeneration?: string,
-): (pageOffset: number, pageSignal: AbortSignal | undefined) => Promise<T> {
+  /**
+   * False when the store has moved on from what the kept plan describes. A
+   * request for page zero then gets a new plan: a requester that starts again
+   * under the same token has used no page of the old one. Later pages keep it.
+   */
+  isCurrent?: (plan: T) => boolean,
+): SessionPlanGetter<T> {
   let planRefreshPending = initialRefreshPending;
-  return async (pageOffset, pageSignal) => {
+  return async (pageOffset, pageSignal, changedGraph) => {
     const refreshPlan = pageOffset === 0 && planRefreshPending;
     if (refreshPlan) planRefreshPending = false;
-    const plan = memo && cacheKey
-      ? await memo.get(cacheKey, () => loadPlan(pageSignal), {
-        refresh: refreshPlan,
-        refreshGeneration,
-        requireExisting: pageOffset > 0,
-        signal: pageSignal,
-      })
-      : await loadPlan(pageSignal);
+    const keptPlan = (refresh: boolean) => memo!.get(cacheKey!, () => loadPlan(pageSignal, changedGraph), {
+      refresh,
+      refreshGeneration,
+      requireExisting: pageOffset > 0,
+      signal: pageSignal,
+    });
+    let plan = memo && cacheKey ? await keptPlan(refreshPlan) : await loadPlan(pageSignal, changedGraph);
+    if (memo && cacheKey && plan) {
+      if (pageOffset > 0) plan = isChangedPlan(plan) ? null : plan;
+      else if (isChangedPlan(plan) || isCurrent?.(plan) === false) plan = await keptPlan(true);
+    }
     if (!plan) throw new Error(expiredMessage);
     return plan;
   };
@@ -105,47 +109,23 @@ async function loadStorePagedSnapshot(
   cache: RowListCache,
   loadPage: StorePageLoader,
 ): Promise<readonly SyncRow[]> {
-  const limits = cache.memo.snapshotLoadLimits ?? {
-    maxRows: SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_ROWS,
-    maxBytesEstimate: SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_BYTES_ESTIMATE,
-    pageRows: SYNC_RESPONDER_SNAPSHOT_BUILD_PAGE_ROWS,
-  };
   const rows: SyncRow[] = [];
   let bytesEstimate = 0;
   let offset = 0;
-  // Read at most one row beyond the configured row cap. Tiny-budget tests and
-  // operators therefore never receive a 500-row temporary page merely to learn
-  // that a one-row snapshot is oversized.
-  const pageRows = Math.max(
-    1,
-    Math.min(Math.floor(limits.pageRows), Math.floor(limits.maxRows) + 1),
-  );
-
   while (true) {
+    const limits = snapshotBuildLimits(cache);
+    if (offset > limits.maxRows) throw limits.overflow('rows', offset, bytesEstimate);
+    if (bytesEstimate > limits.maxBytesEstimate) throw limits.overflow('bytes', offset, bytesEstimate);
+    // One sentinel distinguishes a complete snapshot from an overfull one.
+    const pageRows = Math.max(1, Math.min(Math.floor(limits.pageRows), limits.readLimit(offset, bytesEstimate)));
     // The shared snapshot load is owner-independent: an individual request
     // abort must not cancel a load used by coalesced waiters.
     const page = await loadPage(offset, pageRows, undefined);
     for (const row of page) {
       const nextRows = rows.length + 1;
       const nextBytes = bytesEstimate + estimateStringRowHeapBytes(row.s, row.p, row.o, row.g);
-      if (nextRows > limits.maxRows) {
-        throw new SyncRowSnapshotBudgetError({
-          key: cache.key,
-          reason: 'snapshot_rows',
-          rows: nextRows,
-          bytesEstimate: nextBytes,
-          limit: limits.maxRows,
-        });
-      }
-      if (nextBytes > limits.maxBytesEstimate) {
-        throw new SyncRowSnapshotBudgetError({
-          key: cache.key,
-          reason: 'snapshot_bytes',
-          rows: nextRows,
-          bytesEstimate: nextBytes,
-          limit: limits.maxBytesEstimate,
-        });
-      }
+      if (nextRows > limits.maxRows) throw limits.overflow('rows', nextRows, nextBytes);
+      if (nextBytes > limits.maxBytesEstimate) throw limits.overflow('bytes', nextRows, nextBytes);
       rows.push(row);
       bytesEstimate = nextBytes;
     }

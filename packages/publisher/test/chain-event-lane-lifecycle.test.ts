@@ -37,10 +37,43 @@ describe('ChainEventPoller lifecycle', () => {
     await expect(stopped).resolves.toBeUndefined();
   });
 
+  it('clears its timer and asks the chain no more once it was stopped, also when stopped twice and after a new start', async () => {
+    let asked = 0;
+    const { adapter } = makeChain({ head: 100, events: [], onHead: () => { asked += 1; } });
+    const poller = new ChainEventPoller({
+      chain: adapter,
+      publishHandler: makeHandler(),
+      intervalMs: 5,
+      onContextGraphCreated: async () => { /* activate one polling lane */ },
+    });
+    const made = vi.spyOn(globalThis, 'setInterval');
+    const cleared = vi.spyOn(globalThis, 'clearInterval');
+
+    try {
+      for (let round = 0; round < 2; round += 1) {
+        const before = asked;
+        await poller.start();
+        const timer = made.mock.results[made.mock.calls.findLastIndex(([, ms]) => ms === 5)]!.value;
+        // The first poll follows the start at once, the next ones the timer.
+        await vi.waitFor(() => expect(asked).toBeGreaterThan(before + 2), { timeout: 10_000 });
+        await poller.stop();
+        await poller.stop();
+        // A timer that is left behind would ask nothing either, but it would go on for ever.
+        expect(cleared.mock.calls.flat()).toContain(timer);
+        const stoppedAt = asked;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(asked).toBe(stoppedAt);
+      }
+    } finally {
+      made.mockRestore();
+      cleared.mockRestore();
+    }
+  });
+
   it('does not install a timer or initial poll when stopped during async startup restore', async () => {
     const { adapter, filters } = makeChain({ head: 100, events: [] });
     const handler = makeHandler();
-    markPending(handler, true);
+    await markPending(handler, true);
     let releaseRestore: () => void = () => {};
     let restoreStarted: () => void = () => {};
     const restoreStartedPromise = new Promise<void>((resolve) => { restoreStarted = resolve; });

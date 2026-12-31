@@ -1,14 +1,19 @@
 import { assertPromoteAuthor } from './assertion-promote-seal.js';
 import type { PromoteOwnershipReader } from './async-promote-ownership.js';
+import type { PromoteRecoveryReason } from './promote-recovery-reason.js';
 import { readAssertionPromoteEvidence } from './assertion-promote-evidence.js';
 import {
-  canonicalGraphScopedAuthorSealFromAssertionSealV1,
+  assertSafeIri, canonicalGraphScopedAuthorSealFromAssertionSealV1,
   computeCanonicalGraphScopedAuthorSealDigestV1, type AssertionSeal,
 } from '@origintrail-official/dkg-core';
-import type { TripleStore } from '@origintrail-official/dkg-storage';
+import { GraphManager, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { PublisherAssertionPromoteOptions, AssertionPromoteResult } from './assertion-promote-types.js';
-import { createShareOperationId, createPromoteOperationIntent, validatePromoteOperationIntent, assertPromoteOperationIntent,
+import { createShareOperationId, createPromoteOperationIntent, normalizeNamedAccess, validatePromoteOperationIntent, assertPromoteOperationIntent,
   serializePromoteOperationIntent, type PromoteOperationIntent } from './promote-operation-intent.js';
+import { decodeWorkspaceOperationTimestamp } from './workspace-operation-timestamp.js';
+
+/** The last time that a date can state. */
+const LAST_DATE_MS = 8.64e15;
 
 /** Immutable replay authority. This is produced internally, never accepted from HTTP. */
 export interface PromoteRecoveryBinding {
@@ -16,7 +21,16 @@ export interface PromoteRecoveryBinding {
   readonly sealDigest: string;
   readonly intent: PromoteOperationIntent;
   readonly inventoryRequired: boolean;
+  /** Whether the caller of the share named the intent's access policy. Missing where that is not known. */
+  readonly accessPolicyNamed?: boolean;
+  /**
+   * What the caller of a repeated share names for the private part. The intent is that of the first share and stays:
+   * it says how the operation was announced.
+   */
+  readonly namedAccess?: NamedShareAccess;
 }
+
+export type NamedShareAccess = Pick<PromoteOperationIntent, 'accessPolicy' | 'allowedPeers'>;
 
 export function recoveryBindingConflict(message: string): Error {
   return Object.assign(new Error(message), { code: 'KA_PROMOTE_RECOVERY_BINDING_CONFLICT' });
@@ -31,11 +45,36 @@ export class PromoteStaleAdmissionError extends Error {
   }
 }
 
+/** Whether the caller of a share named its access policy, or left it to the context graph or the content. */
+function namesAccessPolicy(opts?: PublisherAssertionPromoteOptions): opts is PublisherAssertionPromoteOptions & Pick<NamedShareAccess, 'accessPolicy'> {
+  return opts?.accessPolicy !== undefined && opts.accessPolicyNamed !== false;
+}
+
+/**
+ * Who may read the private part, as far as the caller of this share names it: null when it names nothing, undefined
+ * when that is not known, as for a job of an earlier release.
+ */
+export function namedAccessOfShare(opts?: PublisherAssertionPromoteOptions): NamedShareAccess | null | undefined {
+  const binding = opts?.recoveryBinding;
+  if (!binding) return namesAccessPolicy(opts) ? normalizeNamedAccess(opts) : null;
+  if (binding.namedAccess) return binding.namedAccess;
+  return binding.accessPolicyNamed ? normalizeNamedAccess(binding.intent) : binding.accessPolicyNamed === false ? null : undefined;
+}
+
+function isNamedAccess(value: unknown): value is NamedShareAccess {
+  const { accessPolicy, allowedPeers } = (value ?? {}) as Partial<NamedShareAccess>;
+  return (accessPolicy === 'public' || accessPolicy === 'ownerOnly' || accessPolicy === 'allowList')
+    && Array.isArray(allowedPeers) && allowedPeers.every((peer) => typeof peer === 'string' && peer.trim() !== '')
+    && (accessPolicy === 'allowList') === (allowedPeers.length > 0);
+}
+
 function assertBindingHeader(value: unknown): asserts value is Omit<PromoteRecoveryBinding, 'intent'> & { intent: { operationId: string } } {
   const candidate = value as Partial<PromoteRecoveryBinding> | undefined;
   if (candidate?.version !== 1 || typeof candidate.sealDigest !== 'string'
     || !/^0x[0-9a-f]{64}$/.test(candidate.sealDigest)
     || typeof candidate.inventoryRequired !== 'boolean'
+    || !['boolean', 'undefined'].includes(typeof candidate.accessPolicyNamed)
+    || (candidate.namedAccess !== undefined && !isNamedAccess(candidate.namedAccess))
     || typeof candidate.intent?.operationId !== 'string'
     || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(candidate.intent.operationId)) {
     throw recoveryBindingConflict('Missing or invalid immutable share recovery binding');
@@ -55,7 +94,9 @@ export function validatePromoteRecoveryBinding(value: unknown): PromoteRecoveryB
   assertBindingHeader(value);
   const intent = validatePromoteOperationIntent(value.intent, value.intent.operationId);
   return Object.freeze({ version: 1, sealDigest: value.sealDigest, intent,
-    inventoryRequired: value.inventoryRequired });
+    inventoryRequired: value.inventoryRequired,
+    ...(value.accessPolicyNamed === undefined ? {} : { accessPolicyNamed: value.accessPolicyNamed }),
+    ...(value.namedAccess === undefined ? {} : { namedAccess: normalizeNamedAccess(value.namedAccess) }) });
 }
 
 export type PromoteRecoveryAdmission = PromoteRecoveryBinding | { completedResult: AssertionPromoteResult };
@@ -70,6 +111,22 @@ async function readPromoteRecoveryEvidence(
   assertPromoteAuthor(seal, opts?.authorAgentAddress);
   return { ...evidence, seal,
     sealDigest: computeCanonicalGraphScopedAuthorSealDigestV1(canonicalGraphScopedAuthorSealFromAssertionSealV1(seal)) };
+}
+
+/**
+ * The time of a new share. Of two shares of one version every node keeps the later one, so it is never as old as the
+ * one that this node holds, also when the clock was set back or the two are made in the same millisecond.
+ */
+export async function timeOfNextShare(
+  store: TripleStore, { contextGraphId, subGraphName, ual }: { contextGraphId: string; subGraphName?: string; ual: string },
+): Promise<number> {
+  const metaGraph = new GraphManager(store).sharedMemoryMetaUri(contextGraphId, subGraphName);
+  const held = await store.query(
+    `SELECT ?at WHERE { GRAPH <${metaGraph}> { ?share <http://dkg.io/ontology/kaUal> <${assertSafeIri(ual)}> ; <http://dkg.io/ontology/publishedAt> ?at } }`,
+    { source: 'publisher.promoteWmToSwm.heldShareTimes' },
+  );
+  const times = held.type === 'bindings' ? held.bindings.map((row) => decodeWorkspaceOperationTimestamp(row['at']!)) : [];
+  return Math.max(Date.now(), ...times.flatMap((at) => at < LAST_DATE_MS ? [at + 1] : []));
 }
 
 /** Called under the lifecycle lock; only admission may create a new intent. */
@@ -96,7 +153,8 @@ export async function preparePromoteRecoveryBinding(
     if (owner) {
       await retireCompletion();
       throw Object.assign(new Error('The admitted share lost its immutable intent; its original recovery owner requires inspection'),
-        { code: 'KA_PROMOTE_RECOVERY_REQUIRED', recoveryJobId: owner.jobId });
+        { code: 'KA_PROMOTE_RECOVERY_REQUIRED', recoveryReason: 'share-intent-missing' satisfies PromoteRecoveryReason,
+          recoveryJobId: owner.jobId });
     }
     const completedResult = await verifyCompleted(seal, operation.kind === 'legacy' ? operation.operationId : undefined);
     if (completedResult) return { completedResult };
@@ -115,10 +173,13 @@ export async function preparePromoteRecoveryBinding(
     if (!owner && !committed) await beforeUncommittedAdmission();
   }
   const intent = operation.kind === 'complete' ? operation.intent
-    : createPromoteOperationIntent({ operationId: createShareOperationId(), timestampMs: Date.now(),
+    : createPromoteOperationIntent({ operationId: createShareOperationId(),
+      timestampMs: await timeOfNextShare(store, { contextGraphId, subGraphName: opts?.subGraphName, ual: seal.kaUal! }),
       publisherPeerId: opts?.publisherPeerId, confirmationRequired: opts?.confirmBeforeCommit !== undefined,
       accessPolicy: opts?.accessPolicy ?? (seal.privateTripleCount ? 'ownerOnly' : 'public'), allowedPeers: opts?.allowedPeers });
-  return validatePromoteRecoveryBinding({ version: 1, intent, inventoryRequired, sealDigest });
+  return validatePromoteRecoveryBinding({ version: 1, intent, inventoryRequired, sealDigest,
+    ...(operation.kind !== 'complete' ? { accessPolicyNamed: namesAccessPolicy(opts) }
+      : namesAccessPolicy(opts) ? { namedAccess: normalizeNamedAccess(opts) } : {}) });
 }
 
 /** Recheck immutable stored evidence before entering any replay mutation. */

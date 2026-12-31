@@ -20,6 +20,7 @@ import {
   Rfc64AuthorityReadCoordinatorV1,
   isRfc64AuthorityRpcCircuitOpenErrorV1,
 } from '../src/rfc64/authority-rpc-circuit-breaker-v1.js';
+import { scriptedChain } from './_helpers/scripted-chain-member.js';
 import { RFC64_CATALOG_AUTHORITY_REFRESH_POLICY_V1 } from
   '../src/rfc64/catalog-authority-config-v1.js';
 
@@ -1042,5 +1043,25 @@ describe('RFC-64 authority RPC circuit breaker', () => {
     expect(() => new Rfc64AuthorityReadCoordinatorV1({
       jitterRatio: 1.1,
     })).toThrow(/between 0 and 1/u);
+  });
+
+  it('ends its pause when the chain confirms that a name is not registered, so the pauses do not grow', async () => {
+    const chain = scriptedChain();
+    vi.spyOn(Date, 'now').mockImplementation(() => chain.nowMs);
+    try {
+      const breaker = new Rfc64AuthorityReadCoordinatorV1({
+        baseBackoffMs: 1_000, maxBackoffMs: 800_000, jitterRatio: 0, now: () => chain.nowMs,
+      });
+      for (let outage = 0; outage < 4; outage += 1) {
+        await expect(breaker.run(undefined, async () => { throw exhausted(); })).rejects.toThrow();
+        expect(breaker.snapshot().retryAtMs! - chain.nowMs).toBe(1_000);
+        chain.pass(2);
+        const found = await breaker.runForeground(undefined, (signal, evidence) => (
+          chain.reader.resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes!(
+            [`0x${'77'.repeat(32)}`], evidence.agentResolverReadOptions(signal))));
+        expect(found.size).toBe(0);
+        expect(breaker.snapshot().state).toBe('closed');
+      }
+    } finally { vi.restoreAllMocks(); }
   });
 });

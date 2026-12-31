@@ -142,7 +142,7 @@ describe('real DashboardView size presentation', () => {
     const preview = await render();
     expect(preview.values).toEqual(['1+', '~3']);
     expect(preview.labels[1].textContent).toBe('triples so far');
-    expect(preview.row.textContent).toContain('~3 triples · loaded so far');
+    expect(preview.row.textContent).toContain('~3 triples loaded so far');
     // The qualification lives behind the size card's info button: open it, check it, close it.
     const toggle = preview.card.querySelector<HTMLButtonElement>('.stat-about-toggle')!;
     const panel = preview.card.querySelector<HTMLElement>(`#${CSS.escape(toggle.getAttribute('aria-controls')!)}`)!;
@@ -162,7 +162,7 @@ describe('real DashboardView size presentation', () => {
     ] });
     const complete = await render();
     expect(complete.values).toEqual(['2', '2']);
-    expect(complete.row.textContent).toContain('2 entities · 2 triples');
+    expect(complete.row.textContent).toContain('2 entities, 2 triples');
     expect(complete.card.textContent).not.toContain('Partial:');
   });
 
@@ -172,7 +172,7 @@ describe('real DashboardView size presentation', () => {
     expect(values).toEqual([`${(1_251).toLocaleString()}+`, `~${(50_001).toLocaleString()}`]);
     expect(labels.map((element) => element.textContent)).toEqual(['entities loaded', 'triples so far']);
     expect(row.textContent).toContain(`${(1_251).toLocaleString()}+ entities`);
-    expect(row.textContent).toContain(`~${(50_001).toLocaleString()} triples · loaded so far`);
+    expect(row.textContent).toContain(`~${(50_001).toLocaleString()} triples loaded so far`);
     expect(row.querySelector('[title]')?.getAttribute('title')).toMatch(/capped or unavailable.*rise or fall/);
     expect(card.textContent).toContain('Partial:');
     expect(card.querySelectorAll('.v10-layerbar')).toHaveLength(2);
@@ -183,7 +183,7 @@ describe('real DashboardView size presentation', () => {
     const { row, card, values, labels } = await render();
     expect(values).toEqual(['2', (2_003).toLocaleString()]);
     expect(labels.map((element) => element.textContent)).toEqual(['entities / Knowledge Assets', 'triples']);
-    expect(row.textContent).toContain('2 entities · 2k triples');
+    expect(row.textContent).toContain('2 entities, 2k triples');
     expect(card.textContent).not.toContain('Partial:');
     expect(card.querySelectorAll('.v10-layerbar')).toHaveLength(2);
   });
@@ -193,10 +193,10 @@ describe('real DashboardView size presentation', () => {
     addGraph('summary', { error: 'query unavailable', assets: 7 });
     const { card, values, labels } = await render();
     expect(values).toEqual(['~9', '~5']);
-    expect(labels.map((element) => element.textContent)).toEqual(['entities / Knowledge Assets · approx.', 'triples']);
+    expect(labels.map((element) => element.textContent)).toEqual(['entities / Knowledge Assets (approx.)', 'triples']);
     expect(labels[0].getAttribute('title')).toContain('mixes summary and live counts');
     expect(card.querySelectorAll('.v10-layerbar')).toHaveLength(0);
-    expect(container.querySelectorAll('.v10-cg-row .v10-cg-size')[1].textContent).toContain('7 Knowledge Assets (summary) · — triples');
+    expect(container.querySelectorAll('.v10-cg-row .v10-cg-size')[1].textContent).toContain('7 Knowledge Assets (summary), — triples');
   });
 
   it('shows unavailable triples as unknown when only a Knowledge-Asset summary is available', async () => {
@@ -205,7 +205,7 @@ describe('real DashboardView size presentation', () => {
     expect(values).toEqual(['7', '—']);
     expect(labels.map((element) => element.textContent)).toEqual(['Knowledge Assets (summary)', 'triples']);
     expect(labels[0].getAttribute('title')).toContain('not the full WM/SWM/VM entity total');
-    expect(row.textContent).toContain('7 Knowledge Assets (summary) · — triples');
+    expect(row.textContent).toContain('7 Knowledge Assets (summary), — triples');
     expect(card.querySelectorAll('.v10-layerbar')).toHaveLength(0);
   });
 

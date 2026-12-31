@@ -28,7 +28,7 @@ import {
   MANAGED_OXIGRAPH_BACKEND,
   DEFAULT_OXIGRAPH_PORT,
 } from '../src/daemon/oxigraph-managed.js';
-import { spawnOrphan, waitForCondition } from './fixtures/oxigraph-server-real-fixture.js';
+import { pinStandinRelease, spawnOrphan, waitForCondition } from './fixtures/oxigraph-server-real-fixture.js';
 
 let systemOxigraphDir: string | undefined;
 let originalPath: string | undefined;
@@ -693,11 +693,8 @@ require('node:http').createServer((_req, res) => res.end('orphan')).listen(Numbe
   });
 
   it('reclaims an earlier release\'s orphan that runs the oxigraph on PATH while the bundled binary launches', async () => {
-    // STABLE cache, as in the real-download test: the launch binary is the
-    // pinned release, so only the forwarded PATH binary identifies the
-    // orphan's binary as this node's.
-    const cacheDir = join(tmpdir(), 'dkg-test-oxigraph-cache');
-    await mkdir(cacheDir, { recursive: true });
+    // The launch binary is the pinned release (a stand-in: nothing is downloaded),
+    // so only the forwarded PATH binary identifies the orphan's as this node's.
     const dataDir = await mkdtemp(join(tmpdir(), 'oxi-managed-'));
     const port = await freePort();
     const location = join(dataDir, 'oxigraph-data');
@@ -711,6 +708,7 @@ require('node:http').createServer((_req, res) => res.end('orphan')).listen(Numbe
     } finally {
       delete process.env.OXIGRAPH_STANDIN_HOLD_LOCK;
     }
+    const pinned = await pinStandinRelease(join(systemOxigraphDir!, 'oxigraph'));
     const lines: string[] = [];
     let result: Awaited<ReturnType<typeof startManagedOxigraph>> = null;
     try {
@@ -718,11 +716,12 @@ require('node:http').createServer((_req, res) => res.end('orphan')).listen(Numbe
         try { return (await fetch(`http://127.0.0.1:${port}/`)).ok; } catch { return false; }
       })).toBe(true);
       result = await startManagedOxigraph({
-        config: { store: { backend: MANAGED_OXIGRAPH_BACKEND, options: { port, cacheDir } } },
+        config: { store: { backend: MANAGED_OXIGRAPH_BACKEND, options: { port, cacheDir: pinned.cacheDir } } },
         dataDir,
         log: (line) => lines.push(line),
         readyTimeoutMs: 30_000,
       });
+      expect(lines.join('\n')).toContain(`binary cached at ${pinned.binaryPath}`);
       expect(lines.join('\n')).toContain(
         `stopping orphaned Oxigraph pid ${orphanPid} (it was reparented to PID 1)`,
       );
@@ -734,6 +733,7 @@ require('node:http').createServer((_req, res) => res.end('orphan')).listen(Numbe
       expect(answer.ok).toBe(true);
     } finally {
       await result?.handle.stop();
+      await pinned.release();
       try { process.kill(orphanPid, 'SIGKILL'); } catch { /* already gone */ }
       await rm(dataDir, { recursive: true, force: true });
     }

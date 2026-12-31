@@ -86,11 +86,56 @@ describe('read-graph state mirror and registry cache', () => {
     registries.set({ contextGraphId: 'a', subGraphNames: names, childContextGraphRoots: [] });
     names.push('docs');
     expect(registries.get('a')?.subGraphNames).toEqual(['code']);
+    registries.set(registries.get('a')!, []);
+    expect(registries.facts('a')).toEqual([]);
+    const version = registries.version('a');
+    registries.forgetFacts('a');
+    // The snapshot stays in use, and a reading that began before this is not installed.
+    expect(registries.facts('a')).toBeUndefined();
+    expect(registries.get('a')?.subGraphNames).toEqual(['code']);
+    expect(registries.isUnread('a')).toBe(false);
+    expect(registries.version('a')).toBeGreaterThan(version);
     registries.invalidate('a');
     expect(registries.get('a')).toBeUndefined();
     registries.set({ contextGraphId: 'b', subGraphNames: [], childContextGraphRoots: [] });
     registries.clear();
     expect(registries.get('b')).toBeUndefined();
+  });
+
+  it('has a registry read again after a write that may have changed it, not for want of its facts', () => {
+    const registries = new ReadGraphRegistryCache();
+    const snapshot = { contextGraphId: 'a', subGraphNames: [], childContextGraphRoots: [] };
+    // A check that reads a registry for itself keeps the snapshot alone.
+    registries.set(snapshot);
+    expect([registries.facts('a'), registries.isUnread('a')]).toEqual([undefined, false]);
+    registries.leaveUnread('a');
+    expect([registries.get('a'), registries.isUnread('a')]).toEqual([snapshot, true]);
+    registries.set(snapshot, []);
+    expect([registries.facts('a'), registries.isUnread('a')]).toEqual([[], false]);
+    for (const forget of [() => registries.invalidate('a'), () => registries.clear()]) {
+      registries.leaveUnread('a');
+      forget();
+      expect(registries.isUnread('a')).toBe(false);
+    }
+  });
+
+  it('knows no registry facts while a write that was given up on may still change them', () => {
+    const registries = new ReadGraphRegistryCache();
+    const snapshot = { contextGraphId: 'a', subGraphNames: [], childContextGraphRoots: [] };
+    registries.set(snapshot, []);
+    const before = registries.version('a');
+    registries.giveUpOnWrite('a');
+    // Neither a later reading settles it, nor an update that was sent before it was given up on.
+    registries.set(snapshot, []);
+    registries.outlasted('a', before);
+    expect([registries.mayStillChange('a'), registries.facts('a')]).toEqual([true, undefined]);
+    registries.outlasted('a', registries.version('a'));
+    expect([registries.mayStillChange('a'), registries.facts('a')]).toEqual([false, []]);
+    // Forgetting what was read does not end it.
+    registries.giveUpOnWrite('a');
+    registries.clear();
+    expect(registries.mayStillChange('a')).toBe(true);
+    expect(registries.mayStillChange('b')).toBe(false);
   });
 });
 

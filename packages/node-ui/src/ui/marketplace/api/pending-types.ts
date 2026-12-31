@@ -91,13 +91,15 @@ export interface PaySchedule {
 /**
  * `POST /plan/changes`: a plan from an epoch on, never the running one, and,
  * only when asked, what to add to the running epoch now. The node pays
- * nothing for the running epoch unless `addNow` names it.
+ * nothing for the running epoch unless `addNow` names it. An addition goes
+ * with a key (`idempotencyKey`): the node sends it at most once for its key,
+ * so a retry with the same key cannot pay it twice, and refuses one without
+ * as `IdempotencyKeyRequired`, before anything is sent.
  */
-export interface PlanChangeRequest {
-  plan: PlanRequest;
-  fromEpoch: number;
-  addNow?: { epoch: number; services: ServiceRequest[] };
-}
+export type PlanChangeRequest = { plan: PlanRequest; fromEpoch: number } & (
+  | { addNow?: undefined; idempotencyKey?: undefined }
+  | { addNow: { epoch: number; services: ServiceRequest[] }; idempotencyKey: string }
+);
 
 export interface PlanChangeAnswer {
   plan: Plan;
@@ -119,7 +121,7 @@ export interface Earnings {
   /**
    * This node's share of the pool, as the chain computes it (QueryInferenceSettlement.queryInferenceGross): its counted
    * value R against every node's ΣR, and its value at its stake factor (QueryInferenceScore) against every node's,
-   * blended by the epoch's λ: (1 − λ) · R/ΣR + λ · QIS/ΣQIS. With no value at a stake factor on the network, the
+   * blended by the epoch's λ: (1 − λ) × R/ΣR + λ × QIS/ΣQIS. With no value at a stake factor on the network, the
    * second part takes the first's share.
    */
   share: {

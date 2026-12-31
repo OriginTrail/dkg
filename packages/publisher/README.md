@@ -79,3 +79,6 @@ active seal after a completed share. In that interrupted-pull case, use pull-fro
 again. Missing, corrupt, or superseded recovery evidence remains blocked; do not
 clear lifecycle metadata to bypass the guard. Ordinary create/write/discard
 operations do not receive this archive-based exception.
+
+`recoveryReason` on the error names the check that failed; `PROMOTE_RECOVERY_REASONS`
+lists the closed set. A removed active seal reports `active-seal-unavailable`.

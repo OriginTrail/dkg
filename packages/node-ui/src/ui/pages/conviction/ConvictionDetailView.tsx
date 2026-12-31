@@ -65,7 +65,7 @@ export function ConvictionDetailView({ accountId }: { accountId: string }) {
   // #1375 — the single owner-access model. Called before the early returns (Rules of
   // Hooks); while the snapshot is still loading `owner` is undefined and this render path
   // returns early below, so the resulting access is never consumed on that path.
-  const access = usePcaOwnerAccess({ owner: snapshot?.owner, primaryWallet: wallets[0], primaryWalletState });
+  const access = usePcaOwnerAccess({ owner: snapshot?.owner, walletRead: primaryWalletState });
 
   useWalletBootstrap();
 

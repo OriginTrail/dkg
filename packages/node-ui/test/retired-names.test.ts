@@ -1,4 +1,4 @@
-// A retired class or token goes in the PR that replaces it (DESIGN.md · Changing
+// A retired class or token goes in the PR that replaces it (DESIGN.md, Changing
 // the system). This finds what such a PR left behind: stylesheet classes no
 // markup uses, tokens nothing reads, and e2e selectors for classes that no longer
 // exist. e2e doesn't run with the normal suite, so a stale selector stays hidden
@@ -27,7 +27,7 @@ export function selectorClasses(source: string): string[] {
     .flatMap((m) => [...m[1]!.matchAll(/\.(-?[a-zA-Z_][\w-]*)/g)].map((c) => c[1]!));
 }
 
-/** Names `DESIGN.md · Names kept for now` lists, each with its reason. */
+/** Names `DESIGN.md, Names kept for now` lists, each with its reason. */
 const section = /### Names kept for now\r?\n([\s\S]*?)(?=\r?\n##)/.exec(read(join(ROOT, 'DESIGN.md')))?.[1] ?? '';
 const kept = new Set([...section.matchAll(/`([^`]+)`/g)].map((m) => m[1]!.replace(/^\./, '')));
 

@@ -1,3 +1,4 @@
+import { isStoredNameWord } from './context-graph-name-owner.js';
 import { MemoryLayer, memoryLayerSlug } from './memory-model.js';
 import { STORAGE_ACK_MAX_STAGING_BYTES } from './protocol-limits.js';
 import { assertSafeIri } from './sparql-safe.js';
@@ -74,6 +75,8 @@ export const PROTOCOL_QUERY_REMOTE = '/dkg/10.0.1/query-remote';
 // live terms (`quote`) and one paid call (`serve`), each request and response.
 export const PROTOCOL_MARKETPLACE_QUOTE = '/dkg/10.0.1/marketplace-quote';
 export const PROTOCOL_MARKETPLACE_SERVE = '/dkg/10.0.1/marketplace-serve';
+// A call past `serve`'s size or messages, sent only to a seller that says it takes such calls.
+export const PROTOCOL_MARKETPLACE_SERVE_LARGE = '/dkg/10.0.1/marketplace-serve-large';
 // rc.9 PR-8: bumped from /dkg/10.0.0/swm-sender-key to opt into the
 // Universal Messenger substrate (same rationale as PROTOCOL_ACCESS).
 // SWM sender-key send sites in dkg-agent.ts route through
@@ -377,8 +380,8 @@ export function contextGraphVerifiableMemoryRootUri(contextGraphId: string, subG
   return contextGraphLayerBaseUri(contextGraphId, MemoryLayer.VerifiableMemory, subGraphName);
 }
 
-export function contextGraphVerifiableMemoryUri(contextGraphId: string, verifiableMemoryId: string): string {
-  return `${contextGraphVerifiableMemoryRootUri(contextGraphId)}/${verifiableMemoryId}`;
+export function contextGraphVerifiableMemoryUri(contextGraphId: string, verifiableMemoryId: string, subGraphName?: string): string {
+  return `${contextGraphVerifiableMemoryRootUri(contextGraphId, subGraphName)}/${verifiableMemoryId}`;
 }
 
 export function contextGraphVerifiableMemoryMetaUri(contextGraphId: string, verifiableMemoryId: string): string {
@@ -750,16 +753,13 @@ export function deriveCuratorDidFromCgId(contextGraphId: string): string | null 
   return `did:dkg:agent:${match[1]}`;
 }
 
-/**
- * Validates a sub-graph name: must be non-empty, no leading underscore
- * (reserved for protocol graphs), no slashes (flat namespace), and safe for IRIs.
- */
+/** Validates a sub-graph name: non-empty, no slash, safe for IRIs, and no word that stored names use. */
 export function validateSubGraphName(name: string): { valid: boolean; reason?: string } {
   if (!name || name.length === 0) return { valid: false, reason: 'Sub-graph name cannot be empty' };
   if (name.startsWith('_')) return { valid: false, reason: 'Sub-graph names starting with "_" are reserved for protocol graphs' };
   if (name.includes('/')) return { valid: false, reason: 'Sub-graph names cannot contain "/"' };
   if (/[<>"{}|^`\\\s]/.test(name)) return { valid: false, reason: 'Sub-graph name contains characters unsafe for IRIs' };
-  if (name === 'context' || name === 'assertion' || name === 'draft') return { valid: false, reason: `"${name}" is a reserved path segment` };
+  if (isStoredNameWord(name)) return { valid: false, reason: `"${name}" is a reserved path segment` };
   return { valid: true };
 }
 

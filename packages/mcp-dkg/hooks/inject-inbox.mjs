@@ -76,7 +76,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import { notSentNote, readTokenFile, savedEndpoint } from './workspace-token.mjs';
+import { startedDirectly } from './started-directly.mjs';
+import { mayReceiveFileToken } from './token-address.mjs';
 
 const LOG_FILE = process.env.DKG_INBOX_LOG ?? '/tmp/dkg-inject-inbox.log';
 const STATE_DIR = path.join(os.homedir(), '.cache', 'dkg-mcp');
@@ -169,7 +171,15 @@ function tokenFromFile(filePath) {
   return line ? line.trim() : null;
 }
 
-function loadDaemonConfig() {
+/** A token read from `file`, or '' when `api` is not an address it may be sent to. */
+function fileTokenFor(api, namedApi, token, file, tokenFolder) {
+  if (!token) return '';
+  if (mayReceiveFileToken(api, namedApi)) return token;
+  log(notSentNote(file, api, tokenFolder));
+  return '';
+}
+
+export function loadDaemonConfig() {
   const envApi = process.env.DKG_API ?? process.env.DEVNET_API;
   const envToken =
     process.env.DKG_TOKEN ?? process.env.DEVNET_TOKEN ?? process.env.DKG_AUTH;
@@ -183,12 +193,13 @@ function loadDaemonConfig() {
     if (fs.existsSync(jsonPath)) {
       try {
         const parsed = JSON.parse(fs.readFileSync(jsonPath, 'utf-8'));
-        const apiPort = typeof parsed.apiPort === 'number' ? parsed.apiPort : 9200;
+        const { port, namedApi } = savedEndpoint(parsed);
         const tokenPath = path.join(dkgHome, 'auth.token');
         const fileToken = fs.existsSync(tokenPath) ? tokenFromFile(tokenPath) : null;
+        const api = envApi ?? `http://localhost:${port}`;
         return {
-          api: envApi ?? `http://localhost:${apiPort}`,
-          token: envToken ?? fileToken ?? '',
+          api,
+          token: envToken ?? fileTokenFor(api, namedApi, fileToken, tokenPath),
           source: jsonPath,
         };
       } catch (err) {
@@ -213,7 +224,10 @@ function loadDaemonConfig() {
     }
   }
 
+  const nodeApi = fromFile.node?.api;
+  const api = nodeApi ?? envApi ?? DEFAULT_API;
   let token = envToken ?? fromFile.node?.token ?? '';
+  if (envToken === undefined && token) token = fileTokenFor(api, nodeApi, token, cfgPath);
   if (!token && fromFile.node?.tokenFile && cfgPath) {
     const raw = fromFile.node.tokenFile;
     const expanded =
@@ -225,11 +239,12 @@ function loadDaemonConfig() {
     const abs = path.isAbsolute(expanded)
       ? expanded
       : path.resolve(path.dirname(cfgPath), expanded);
-    token = tokenFromFile(abs) ?? '';
+    const read = readTokenFile(abs, cfgPath, nodeApi);
+    token = fileTokenFor(api, read.namedApi, read.token, abs, nodeApi && path.dirname(cfgPath));
   }
 
   return {
-    api: fromFile.node?.api ?? envApi ?? DEFAULT_API,
+    api,
     token,
     source: cfgPath,
   };
@@ -548,26 +563,7 @@ async function main() {
 // side effects must NOT kick off a daemon fetch when this file is
 // imported from tests (vitest imports `renderNotice` /
 // `daemonIdentityHash` to unit-test them in isolation).
-//
-// Codex PR #510 round 4 caught that `process.argv[1]` is whatever path
-// node was invoked with — `.cursor/hooks.json` runs us as
-// `node packages/mcp-dkg/hooks/inject-inbox.mjs` (relative), while
-// `fileURLToPath(import.meta.url)` is always absolute. Without
-// resolving argv[1] first, the equality check is permanently false
-// for the typical hook invocation and `main()` silently never runs —
-// the inbox notice never reaches the prompt. `path.resolve()`
-// canonicalises both sides so the comparison actually works.
-// `capture-chat.mjs` already uses this pattern.
-const isDirectEntrypoint = (() => {
-  if (!process.argv[1]) return false;
-  try {
-    return fileURLToPath(import.meta.url) === path.resolve(process.argv[1]);
-  } catch {
-    return false;
-  }
-})();
-
-if (isDirectEntrypoint) {
+if (startedDirectly(import.meta.url)) {
   main().catch((err) => {
     log(`unhandled: ${err?.stack ?? err?.message ?? err}`);
     // FAIL OPEN — always exit 0 with an empty object so the prompt

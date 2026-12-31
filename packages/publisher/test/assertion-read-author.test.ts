@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NoChainAdapter } from '@origintrail-official/dkg-chain';
 import { MemoryLayer, TypedEventBus, assertionLifecycleUri, contextGraphAssertionUri,
   contextGraphLayerUri, generateEd25519Keypair } from '@origintrail-official/dkg-core';
-import { BlazegraphNamespaceManager, BlazegraphStore, OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
+import { BlazegraphNamespaceManager, blazegraphNamespaceApiUrlFromSparqlEndpoint, BlazegraphStore, OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
 import { DKGPublisher } from '../src/dkg-publisher.js';
 import { generateAssertionCreatedMetadata } from '../src/metadata.js';
 import { assertionScopedGraphUri } from '../src/assertion-scoped-graphs.js';
@@ -23,9 +23,10 @@ afterEach(async () => {
 
 async function fixture() {
   let store: TripleStore = new OxigraphStore();
-  const url = process.env.DKG_WM_AUTHOR_BLAZEGRAPH_URL;
+  const url = process.env.BLAZEGRAPH_TEST_URL;
+  if (process.env.DKG_REQUIRE_BLAZEGRAPH === '1' && !url) throw new Error('Blazegraph endpoint required');
   if (url) {
-    const manager = new BlazegraphNamespaceManager({ namespaceApiUrl: `${url}/namespace` });
+    const manager = new BlazegraphNamespaceManager({ namespaceApiUrl: blazegraphNamespaceApiUrlFromSparqlEndpoint(url) });
     const handles = await manager.acquireMany([`wm-author-${randomUUID()}`]);
     cleanups.push(() => manager.disposeAll(handles));
     store = new BlazegraphStore(handles[0]!.sparqlUrl);

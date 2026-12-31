@@ -4,6 +4,7 @@ export { workerThreadEnv } from './worker-thread-env.js';
 export * from './constants.js';
 export * from './storage-ack-protocols.js';
 export * from './context-graph-storage-uri.js';
+export * from './context-graph-name-owner.js';
 export * from './context-graph-snapshot-uri.js';
 export * from './context-graph-on-chain-binding.js';
 export * from './context-graph-metadata-placement.js';
@@ -14,6 +15,7 @@ export * from './protocol-limits.js';
 export * from './context-graph-join-policy.js';
 export * from './catalog.js';
 export { parseDotenvValue } from './dotenv.js';
+export { restoreBackupSync, writeCopyLikeSync } from './file-copy-access.js';
 export * from './memory-model.js';
 export * from './read-graph-names.js';
 export * from './memory-view-selection.js';
@@ -24,13 +26,16 @@ export * from './graph-knowledge-asset-metadata.js';
 export * from './trust.js';
 export * from './sparql-operation.js';
 export * from './code-point-order.js';
+export { compareInOneLanguage } from './text-order.js';
 export { BoundedLruCache } from './bounded-lru-cache.js';
 export * from './coalescing-recurring-task.js';
+export * from './look-again.js';
 export { applyMixins } from './apply-mixins.js';
 export * from './query-result.js';
 export * from './publisher-extension.js';
 export * from './imported-artifact-bytes.js';
 export * from './imported-artifact-metadata.js';
+export * from './imported-file-records.js';
 export * from './sync-control-object.js';
 export * from './sync-checkpoint-state.js';
 export * from './cg-policy-objects.js';
@@ -104,6 +109,7 @@ export {
 export * from './typed-rdf-store-row-v1.js';
 export * from './event-bus.js';
 export * from './backpressure-observability.js';
+export { GENERAL_PRESSURE_POOL } from './backpressure-pools.js';
 export {
   Logger,
   createOperationContext,
@@ -152,6 +158,7 @@ export {
   RELAY_RESERVATION_TTL_MS,
   EDGE_NODE_MAX_CONNECTIONS,
   deriveRelayCaps,
+  resolveRelayServer,
   validateRelayServerCapacity,
   type RelayCapacityValidation,
   type DerivedRelayCaps,
@@ -408,6 +415,7 @@ export {
   assertSafeRdfTerm,
   UnsafeSparqlValueError,
 } from './sparql-safe.js';
+export { memorySearchWords, memoryRowRanker, compareMemoryRanks, unseenMemoryWords, addUnseenMemoryRows, MEMORY_SEARCH_CANDIDATES, MEMORY_SEARCH_SECOND_ROWS, type MemoryRowRank } from './memory-search-words.js';
 export {
   formatIriPrefix,
   formatSparqlTerm,
@@ -455,6 +463,10 @@ export {
   AMBIGUOUS_ASSERTION_AUTHOR_CODE,
   ASSERTION_AUTHOR_NOT_RESIDENT_CODE,
   PUBLISH_AUTHOR_SELECTION_CONFLICT_CODE,
+  CG_NOT_REGISTERED_CODE,
+  PUBLISH_NOT_FULL_SHARE_CODE,
+  KA_VM_RECOVERY_INCONSISTENT_CODE,
+
   ASYNC_PUBLISH_FOREIGN_AUTHOR_CODE,
   RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE,
   SWM_INVENTORY_HANDOFF_PENDING_CODE,
@@ -465,6 +477,10 @@ export {
   isQueryAccessDeniedError,
   UNSCOPED_QUERY_INVALIDATED_CODE,
   UNSCOPED_QUERY_INVALIDATED_MESSAGE,
+  UNSCOPED_QUERY_DENIED_CODE,
+  UNSCOPED_QUERY_DENIED_MESSAGE,
+  UNSCOPED_QUERY_UNCHECKED_MESSAGE,
+  UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH_CODE,
   messageIndicatesNoFundedPublisherWallet,
   messageIndicatesPublishAuthorNotCustodial,
   formatPublishAuthorNotCustodialMessage,
@@ -484,6 +500,7 @@ export {
   loadAuthToken,
   toEip55Checksum,
 } from './dkg-home.js';
+export { isThisComputer } from './this-computer.js';
 export * from './node-key-store.js';
 export {
   type Quad as ExtractionQuad,
@@ -557,13 +574,17 @@ export { canonicalizeJson, type CanonicalJsonValue } from './canonical-json.js';
 export * from './bulk-graph-wire.js';
 export * from './bulk-graph-transport.js';
 
-export { ProtocolReadLimitError } from './bounded-stream-read.js';
+export { ProtocolReadLimitError, type InboundReadGrant, type InboundReadGrants } from './bounded-stream-read.js';
 
 export * from './async-admission-usage.js';
+export * from './sync-progress-usage.js';
 export * from './async-admission-diagnostic-context.js';
+export * from './write-answer-deadline.js';
 
 // Exact store readback form; unlike the hash canonicalizer, rejects precision loss.
 export { canonicalizeAuthorSealStoreXsdDateTimeValue as canonicalizeExactStoreDateTime } from './xsd-date-time.js';
 export { canonicalContextGraphAgentDid, contextGraphBelongsToAgent, type ContextGraphMembership } from './context-graph-membership.js';
 
 export { observeSafely } from './observe-safely.js';
+
+export { recordStoreInternalLimit, STORE_GRAPH_CATALOG_LIMIT_NAME, QUERY_CATALOG_LIMIT_NAME } from './query-internal-limit-metric.js';

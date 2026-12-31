@@ -180,7 +180,34 @@ export interface Plan {
   renewUntilEpoch?: number;
   /** The next renewal; `refusalArgs` are its refusal's arguments, from the node versions that send them. */
   next?: { epoch: number; at: number; cost: string; costTrac: string; refusal?: string; refusalArgs?: string[] };
+  /**
+   * The most automatic top-ups add to each budget in an epoch, as a multiple of what the budget held before them; 0
+   * turns them off. The node sends the one in force, its default for a plan saved without one.
+   */
+  topUpLimit?: number;
+  /** The running epoch's automatic top-ups; none before the node reads its calls, or without a subscription. */
+  topUps?: PlanTopUps;
 }
+
+/**
+ * A budget's automatic top-ups in the running epoch: what it held of its own (before the first), what they added,
+ * the most they may add (`limit`), and when it is expected to run out and to be topped up at its rate; a time is
+ * null when the budget lasts the epoch, or when no top-up would come.
+ */
+export interface BudgetTopUps {
+  serviceId: string;
+  own: string;
+  ownTrac: string;
+  toppedUp: string;
+  toppedUpTrac: string;
+  limit: string;
+  limitTrac: string;
+  runsOutAt: number | null;
+  topUpAt: number | null;
+}
+
+/** The running epoch's automatic top-ups, budget by budget, and the last one's refusal, if it had one. */
+export interface PlanTopUps { epoch: number; refusal?: string; refusalArgs?: string[]; services: BudgetTopUps[] }
 
 export interface Grant {
   buyer: string;
@@ -241,16 +268,22 @@ export interface ConsentSigned {
   consent: Consent;
 }
 
-/**
- * `accountsPending`: the node was still reading the account list, and `accounts` is the list it read last.
- * `accountsError`: why the last read that finished failed, when it did and none has succeeded since.
- * `consents`: not in the node's answer yet (pending-routes.ts): the consents this node signed, which it does not keep today.
- */
-export interface AccountsAnswer { accounts: Account[]; accountsPending?: boolean; accountsError?: string; consents?: ConsentSigned[] }
+/** An answer that lists the node's accounts. */
+export interface AccountListAnswer {
+  accounts: Account[];
+  /** The node was still reading the account list, or its read failed: `accounts` is the list it read last, and may be empty. */
+  accountsPending?: boolean;
+  /** Why the node's last account-list read that finished failed, when it did and none has succeeded since. */
+  accountsError?: string;
+}
 
-export interface Funding {
+/** `consents`: not in the node's answer yet (pending-routes.ts): the consents this node signed, which it does not keep today. */
+export interface AccountsAnswer extends AccountListAnswer { consents?: ConsentSigned[] }
+
+export interface Funding extends AccountListAnswer {
   buyerWallet: {
-    address: string;
+    /** Null for a caller other than the node operator. */
+    address: string | null;
     eth: string;
     ethEther: string;
     trac: string;
@@ -258,18 +291,13 @@ export interface Funding {
     walletContractAllowance: string;
     walletContractAllowanceTrac: string;
   };
-  accounts: Account[];
-  /** The node was still reading the account list: `accounts` is the list it read last, and may be empty. */
-  accountsPending?: boolean;
-  /** Why the node's last account-list read that finished failed, when it did and none has succeeded since. */
-  accountsError?: string;
   epoch: number;
   epochEndsAt: number;
 }
 
 export interface Contracts {
   chainId: number;
-  buyerWallet: string;
+  buyerWallet: string | null;
   addresses: Record<
     'ServiceSubscriptions' | 'ServiceSubscriptionsWallet' | 'ServiceSubscriptionsStorage'
     | 'QueryInferenceSettlement' | 'QueryInferenceStorage' | 'DKGPublishingConvictionNFT' | 'Token',
@@ -298,7 +326,8 @@ export interface Call {
   units: number;
   value: string;
   valueTrac: string;
-  state: 'held' | 'landed' | 'missed';
+  /** `refused`: its seller refused it, and another call took its place and landed. */
+  state: 'held' | 'landed' | 'missed' | 'refused';
 }
 
 export interface ActivityAnswer { calls: Call[] }
@@ -347,7 +376,7 @@ export interface MadeKey extends Key { secret: string }
 
 /** Why a seller's offer is not listed, or why its last publish or extension failed. */
 export type ListingProblem =
-  | 'not-core-node' | 'not-admitted' | 'no-trac' | 'no-ack-quorum' | 'graph-not-registered' | 'catalog-pending' | 'expired' | 'error';
+  | 'not-core-node' | 'not-admitted' | 'no-trac' | 'no-gas' | 'no-ack-quorum' | 'graph-not-registered' | 'catalog-pending' | 'expired' | 'error';
 
 /**
  * Whether a service's offer is in the catalog: published to Verifiable
@@ -416,7 +445,7 @@ export interface SellerStatus {
   identityId: number;
   gate: Gate;
   scoredThisEpoch: boolean;
-  wallets: Array<{ address: string; eth: string; ethEther: string }>;
+  wallets: Array<{ address: string | null; eth: string; ethEther: string }>;
   offerings: Offering[];
   /**
    * This epoch's receipts by the state each is in now, as the seller's ledger counts them: served and not sent yet,
@@ -524,7 +553,7 @@ export interface FundingRequest { epoch: 'current' | 'next' | number; source: So
  */
 export interface TopUpRequest { services: ServiceRequest[]; idempotencyKey: string }
 
-export interface PlanRequest { services: ServiceRequest[]; source: SourceRequest; renew: boolean; renewUntilEpoch?: number }
+export interface PlanRequest { services: ServiceRequest[]; source: SourceRequest; renew: boolean; renewUntilEpoch?: number; topUpLimit?: number }
 
 export interface KeyRequest {
   label: string; budget: string; services?: string[] | null; rps?: number; expiresAt?: number | null;

@@ -59,38 +59,70 @@ export class VmReconcileLocalRpcRefusalError extends Error {
   }
 }
 
+export type VmReadRefusal = {
+  readonly reason: { code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL' };
+  readonly confirmedVm: boolean;
+  readonly ual?: string;
+};
+export type VmRecoveryObservation = {
+  readonly refusal?: VmReadRefusal;
+  readonly committed: boolean;
+};
+
+/** Capture observations locally while concurrent ordinal checks are running.
+ * The caller settles these in ordinal order after its currency check. */
+export async function observeVmRead<T>(
+  read: (record: (error: unknown, confirmedVm: boolean, ual?: string) => void) => Promise<T>,
+) {
+  let refusal: VmReadRefusal | undefined;
+  const outcome = await read((reason, confirmedVm, ual) => {
+    if (isRpcRequestGovernorQueueFullError(reason)) refusal = { reason, confirmedVm, ual };
+  });
+  return { outcome, refusal };
+}
+
 /**
  * The reads of one slice that failed where the pass goes on without them: the
  * head block, and the reads that resolve one ordinal.
  *
- * Such a slice is asked again shortly only when asking again repeats nothing
- * the slice did. That is so when it did no work: it had no head block, or
- * none of the ordinals it visited could be resolved. And it is so when the
- * ordinals it could not resolve are all that is still outstanding for the
- * graph. Otherwise the next pass reads again what this one resolved and left
- * pending for reasons of its own, and that is the periodic sweep's work, not
- * the retry of a read that was not sent.
+ * Such a slice is asked again shortly only when asking again repeats little of
+ * what the slice did. That is so when it settled nothing: it had no head
+ * block, or every ordinal it visited met a refused read. When that read was
+ * the check of the binding, the next pass resolves the ordinals of this one
+ * slice again. And it is so when the ordinals with a refused read are all that
+ * is still outstanding for the graph. Otherwise the next pass reads again what
+ * this one resolved and left pending for reasons of its own, and that is the
+ * periodic sweep's work, not the retry of a read that was not sent.
  */
 export class VmReconcileRefusedSliceReads {
   #headBlock: unknown;
-  #ordinal: unknown;
-  #ordinals = 0;
+  #sawLocalRefusal = false;
+  readonly #ordinals = new Map<number, unknown>();
 
   /** The head-block read failed with `error`. */
   headBlockFailed(error: unknown): void {
     if (isLocalRpcRefusal(error)) this.#headBlock = error;
   }
 
-  /** The reads that resolve one ordinal failed with `error`. */
-  ordinalFailed(error: unknown): void {
+  /** The final local check supersedes any earlier observation for that ordinal. */
+  afterRecovery(ordinal: number, observation: VmRecoveryObservation): void {
+    this.#ordinals.delete(ordinal);
+    const { refusal, committed } = observation;
+    if (!refusal) return;
+    this.#sawLocalRefusal = true;
+    if (refusal.confirmedVm || committed) this.#ordinals.set(ordinal, refusal.reason);
+  }
+
+  /** During the scan no recovery has been attempted yet. */
+  ordinalFailed(error: unknown, ordinal: number): void {
     if (!isLocalRpcRefusal(error)) return;
-    this.#ordinal ??= error;
-    this.#ordinals += 1;
+    this.#sawLocalRefusal = true;
+    if (!this.#ordinals.has(ordinal)) this.#ordinals.set(ordinal, error);
   }
 
   /** Whether the slice met a refused read at all, asked again for or not. */
   get met(): boolean {
-    return this.#headBlock !== undefined || this.#ordinals > 0;
+    return this.#headBlock !== undefined || this.#sawLocalRefusal;
   }
 
   /**
@@ -101,8 +133,8 @@ export class VmReconcileRefusedSliceReads {
   askAgainFor(slice: { readonly visited: number; readonly outstanding: number }): unknown {
     if (this.#headBlock !== undefined) return this.#headBlock;
     // With no ordinal refused there is no refusal to return either way.
-    return this.#ordinals === slice.visited || this.#ordinals === slice.outstanding
-      ? this.#ordinal
+    return this.#ordinals.size === slice.visited || this.#ordinals.size === slice.outstanding
+      ? this.#ordinals.values().next().value
       : undefined;
   }
 }

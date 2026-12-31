@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: reference
+description: "Find the HTTP API route behind each DKG agent tool, such as creating, sharing, publishing or querying a Knowledge Asset, in one table."
 ---
 
 # Tool and route map

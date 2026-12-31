@@ -268,7 +268,7 @@ export function registerMarketplaceCommand(program: Command): void {
     .action((identityId: string) => call('GET', `/sellers/${id(identityId)}`));
   cmd
     .command('activity')
-    .description("The calls through the gateway, this epoch's by default, and whether each is held, landed or missed")
+    .description("The calls through the gateway, this epoch's by default, and whether each is held, landed, missed or refused")
     .option('--epoch <epoch>', 'current, next or an epoch number')
     .option('--key <keyId>', "one access key's calls")
     .action((opts: { epoch?: string; key?: string }) => {
@@ -344,7 +344,7 @@ export function registerMarketplaceCommand(program: Command): void {
     .action((file: string, opts: { backendKeyEnv?: string }) => call('POST', '/seller/offerings/test', async () => withBackendKey(await jsonFile(file), opts.backendKeyEnv)));
   sell
     .command('add-service <file>')
-    .description('Add a model service from a JSON file of its setup and the epoch it is listed from; the node serves it once it restarts')
+    .description('Add a model service from a JSON file with setup and optional fromEpoch (default current epoch). Restart to serve it. Price changes start next epoch.')
     .option('--backend-key-env <name>', "an environment variable of this shell holding the backend's key, which the node keeps in a file only it reads")
     .action((file: string, opts: { backendKeyEnv?: string }) => call('POST', '/seller/offerings', async () => withBackendKey(await jsonFile(file), opts.backendKeyEnv)));
 

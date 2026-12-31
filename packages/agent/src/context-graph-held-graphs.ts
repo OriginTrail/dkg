@@ -9,12 +9,13 @@ import type { TripleStore } from '@origintrail-official/dkg-storage';
  * alone. Other graphs under `<root>/` are not counted: a child context graph may own them, with
  * names that match this context graph's own layouts exactly (a child `<id>/context/7` and the
  * per-context-ID graph `<root>/context/7` are one IRI). An id that cannot be written as an IRI
- * holds nothing.
+ * holds nothing. `exceptMeta` leaves the `_meta` graph out.
  */
 export async function holdsContextGraphGraphs(
   store: Pick<TripleStore, 'hasGraph' | 'listGraphs' | 'listGraphsByPrefix'>,
   contextGraphId: string,
   signal?: AbortSignal,
+  { exceptMeta = false }: { readonly exceptMeta?: boolean } = {},
 ): Promise<boolean> {
   const root = `did:dkg:context-graph:${contextGraphId}`;
   if (!isSafeIri(root)) return false;
@@ -23,5 +24,5 @@ export async function holdsContextGraphGraphs(
   const graphs = store.listGraphsByPrefix
     ? await store.listGraphsByPrefix(prefix, { signal })
     : (await store.listGraphs({ signal })).filter((graph) => graph.startsWith(prefix));
-  return graphs.length > 0;
+  return exceptMeta ? graphs.some((graph) => graph !== `${root}/_meta`) : graphs.length > 0;
 }

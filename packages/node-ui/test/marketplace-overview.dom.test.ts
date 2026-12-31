@@ -9,6 +9,7 @@ import { useMarketplaceDraftStore } from '../src/ui/marketplace/draftStore.js';
 import { useSubpages } from '../src/ui/marketplace/subpages.js';
 import { FIXTURE_IDS } from '../src/ui/marketplace/api/fixtures.js';
 import { MISSING_COPY, byTestId, click, reloadPage, render, type, unmountAll, useNode, waitForText } from './helpers/marketplace-render.js';
+import { editedNode } from './helpers/marketplace-nodes.js';
 
 const overview = () => React.createElement(OverviewView);
 const text = (c: HTMLElement, id: string) => byTestId(c, id)?.textContent ?? '';
@@ -28,15 +29,15 @@ describe('marketplace Overview', () => {
     expect(text(c, 'mkt-epoch-clock')).toContain('Base Sepolia');
     const buying = text(c, 'mkt-ov-buying');
     expect(buying).toContain('5 TRAC paid into the network\'s pool');
-    expect(buying).toContain('1.37 TRAC landed · 0.155 held · 3.475 left across 3 budgets');
+    expect(buying).toContain('1.37 TRAC used, 0.155 held, 3.475 left across 3 budgets');
     expect(text(c, 'mkt-ov-next')).toContain('Funded: 5 TRAC from the buyer wallet');
     expect(text(c, 'mkt-ov-renews')).toContain('Each epoch until 670: 25 TRAC still to pay');
     const selling = text(c, 'mkt-ov-selling');
     expect(selling).toContain('4 of 5 services listed');
     expect(selling).toContain('≈ 0.5 TRAC estimated reward this epoch');
-    expect(selling).toContain('4% of a 12.5 TRAC pool so far · operator fee 10%, about 0.05 TRAC');
-    expect(selling).toContain('414 calls · 0.25 TRAC of receipts');
-    expect(selling).toContain('360 receipts · 52 waiting');
+    expect(selling).toContain('4% of a 12.5 TRAC pool so far. Operator fee: 10%, about 0.05 TRAC');
+    expect(selling).toContain('414 calls for 0.25 TRAC of receipts');
+    expect(selling).toContain('360 receipts, 52 waiting');
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
 
@@ -45,7 +46,7 @@ describe('marketplace Overview', () => {
     const c = await render(overview());
     await waitForText(c, 'is at its soft ceiling');
     const needs = byTestId(c, 'mkt-ov-needs')!;
-    expect(needs.querySelectorAll('.mkt-item')).toHaveLength(3);
+    expect(needs.querySelectorAll('.ds-item')).toHaveLength(3);
     expect(text(c, 'mkt-ov-alert-budget-ceiling')).toContain('llama-3.1-8b-instruct is at its soft ceiling.');
     expect(text(c, 'mkt-ov-alert-offer-unlisted')).toContain('No operational wallet holds the TRAC to publish its offer.');
     expect(text(c, 'mkt-ov-alert-backend-down')).toContain('Nothing is charged for calls it does not serve.');
@@ -61,15 +62,26 @@ describe('marketplace Overview', () => {
     await waitForText(c, 'Still not answering: checked just now.');
   });
 
+  it('says that gas is missing for an offer when it is, and opens the wallets', async () => {
+    editedNode('active', (_method, _url, body) => {
+      for (const alert of (body.alerts ?? []) as Array<{ kind: string; facts: Record<string, unknown> }>) if (alert.kind === 'offer-unlisted') alert.facts.problem = 'no-gas';
+    });
+    const c = await render(overview());
+    await waitForText(c, 'No operational wallet has enough gas to publish its offer.');
+    expect(text(c, 'mkt-ov-alert-offer-unlisted')).not.toContain('TRAC');
+    await click(byTestId(c, `mkt-ov-fix-unlisted-${FIXTURE_IDS.qwen7b}`));
+    expect(useSubpages.getState().operate).toBe('wallets');
+  });
+
   it('saves the node\'s settings, saying first what turning buying off stops, and that they apply when the node restarts', async () => {
     const node = useNode('active');
     let c = await render(overview());
-    await waitForText(c, 'Marketplace on this node');
-    expect(text(c, 'mkt-ov-node-facts')).toContain('On: Core node, identity 12');
-    expect(text(c, 'mkt-ov-node-facts')).toContain('Base Sepolia · Marketplace graph testnet-marketplace, admitted');
+    await waitForText(c, 'NeuroSymbolic Marketplace on this node');
+    expect(text(c, 'mkt-ov-node-facts')).toContain('On: Core Node, identity 12');
+    expect(text(c, 'mkt-ov-node-facts')).toContain('Base Sepolia. Marketplace graph testnet-marketplace: admitted');
     await click(byTestId(c, 'mkt-ov-settings'));
     await click(byTestId(c, 'mkt-settings-buying'));
-    expect(text(c, 'mkt-ov-settings-form')).toContain('Turning buying off refuses calls through this node\'s gateway once it applies.');
+    expect(text(c, 'mkt-ov-settings-form')).toContain('If you turn buying off, your agents can\'t use marketplace services through this node, and your plan stops renewing.');
     await type(byTestId(c, 'mkt-settings-rate'), '0.3');
     await click(byTestId(c, 'mkt-settings-save'));
     // The node reads its marketplace config when it starts: until it restarts, it runs as before.
@@ -83,13 +95,13 @@ describe('marketplace Overview', () => {
     node.restart();
     await reloadPage();
     c = await render(overview());
-    await waitForText(c, 'The NS Marketplace is off on this node');
+    await waitForText(c, 'The NeuroSymbolic Marketplace is off on this node');
     expect(byTestId(c, 'mkt-overview')?.getAttribute('data-state')).toBe('off');
     expect(text(c, 'mkt-ov-node-facts')).toContain('1 TRAC ≈ $0.3');
     expect(byTestId(c, 'mkt-restart-needed')).toBeNull();
   });
 
-  it('offers a node that never bought a start, and tells an Edge node it buys but cannot sell', async () => {
+  it('offers a node that never bought a start, and tells an Edge Node it buys but can’t sell', async () => {
     useNode('none');
     let c = await render(overview());
     await waitForText(c, 'Not buying yet');
@@ -98,9 +110,9 @@ describe('marketplace Overview', () => {
 
     useNode('edge');
     c = await render(overview());
-    await waitForText(c, 'This node runs as Edge: it can buy but not sell.');
+    await waitForText(c, 'This is an Edge Node: it can buy but not sell.');
     expect(byTestId(c, 'mkt-ov-selling')?.getAttribute('data-state')).toBe('edge');
-    expect(text(c, 'mkt-ov-node-facts')).toContain('Off: an Edge node buys but cannot sell');
+    expect(text(c, 'mkt-ov-node-facts')).toContain("Off: an Edge Node buys but can't sell");
     await click(byTestId(c, 'mkt-ov-settings'));
     expect((byTestId(c, 'mkt-settings-selling') as HTMLInputElement).disabled).toBe(true);
   });

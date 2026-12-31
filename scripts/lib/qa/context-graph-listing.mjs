@@ -22,7 +22,7 @@
 // It prints the answer, with the reason after `unknown`, and exits 0 for
 // following / defined, 1 for not-following / undefined, 2 for unknown.
 
-import { pathToFileURL } from 'node:url';
+import { startedDirectly } from '../started-directly.mjs';
 
 const unknown = reason => ({ state: 'unknown', reason });
 
@@ -79,6 +79,6 @@ function main([question, contextGraphId]) {
   });
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (startedDirectly(import.meta.url)) {
   try { main(process.argv.slice(2)); } catch (error) { console.error(error.message); process.exitCode = 2; }
 }

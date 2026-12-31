@@ -1,6 +1,8 @@
 import { HardhatRuntimeEnvironment } from 'hardhat/types';
 import { DeployFunction } from 'hardhat-deploy/types';
 
+import { deployerMayCallHub } from '../../utils/hub-owner';
+
 // OT-RFC-53 anti-spam: the per-CG registration deposit ships at 0 in the
 // ParametersStorage constructor (so isolated test fixtures are unaffected) and
 // is set to its live value here as part of the standard deploy. This protects
@@ -59,6 +61,27 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
   if (current === CONTEXT_GRAPH_REGISTRATION_DEPOSIT) {
     console.log(
       `contextGraphRegistrationDeposit already ${current} (100 TRAC), skipping`,
+    );
+    return;
+  }
+
+  // The setter is owner-only, like the Hub transaction of 998. A deployer that
+  // may not send that transaction (998 printed it for the Hub owner instead) may
+  // not set the deposit either. Where parameters.json lists the deposit, as on
+  // mainnet, that transaction already forwards it; say so and leave it to the
+  // Hub owner, rather than fail the run after 998 and skip the steps after it.
+  const { deployer } = await hre.getNamedAccounts();
+  const Hub = await hre.ethers.getContractAt(
+    'Hub',
+    hre.helpers.contractDeployments.contracts['Hub'].evmAddress,
+  );
+  const hubOwner: string = await Hub.owner();
+  if (!(await deployerMayCallHub(hre, hubOwner, deployer))) {
+    console.log(
+      `contextGraphRegistrationDeposit reads ${current}. The deployer ${deployer} is neither the Hub owner ` +
+        `${hubOwner} nor an owner it reports, so the Hub owner sets it to ${CONTEXT_GRAPH_REGISTRATION_DEPOSIT}: ` +
+        'the Hub transaction above forwards it where parameters.json lists it; otherwise send ' +
+        `Hub.forwardCall(ParametersStorage, setContextGraphRegistrationDeposit(${CONTEXT_GRAPH_REGISTRATION_DEPOSIT})).`,
     );
     return;
   }

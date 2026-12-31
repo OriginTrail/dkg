@@ -68,10 +68,10 @@ describe('the read-graph source of merged view queries', () => {
     expect([source.keeps(swm('served')), source.serves?.(swm('served'))]).toEqual([true, false]);
     expect([source.keeps(vm('other')), source.serves?.(vm('other'))]).toEqual([false, false]);
     const readGraphOfVm = readGraphIri(vm('served'));
-    await source.withWriteLock?.(readGraphOfVm, async () => {
-      // The layer's own lock, which every maintained write of that read graph takes.
-      expect(store.runtime.locks.isLocked(readGraphOfVm)).toBe(true);
-    });
+    // The view sample excludes writers but does not interrupt a full check.
+    const observed = await store.runtime.locks.observe(readGraphOfVm, async () =>
+      source.withWriteLock?.(readGraphOfVm, async () => store.runtime.locks.isLocked(readGraphOfVm)));
+    expect(observed).toEqual({ overlapped: false, value: true });
     expect(store.runtime.locks.isLocked(readGraphOfVm)).toBe(false);
     expect(source.defaultSemantics?.('served')).toBe('merged');
     expect(source.defaultSemantics?.('other')).toBe('per-asset');
@@ -81,10 +81,30 @@ describe('the read-graph source of merged view queries', () => {
     const row = { readGraph, state: 'ready' as const, generation: 1, ruleVersion: 1, builderVersion: 1 };
     store.runtime.mirror.set(row);
     expect(source.state(readGraph)).toEqual(row);
+    store.runtime.registries.leaveUnread('served');
+    expect([vm('served'), swm('served'), vm('other')].map((key) => source.registryTimesUnread?.(readGraphIri(key)))).toEqual([1, 1, 0]);
 
     const rule = workingMemoryIdentityRule({ defaultAgentAddress: AGENT });
     store.runtime.workingMemoryIdentity = rule;
     expect(source.identity).toBe(rule);
+  });
+
+  it('adopts an external ready generation through the agent source while retaining a local dirty fence', async () => {
+    const store = layered({ modes: { default: 'serve' } });
+    const readGraph = readGraphIri(vm('external-ready'));
+    try {
+      await seedReady(store, [readGraph]);
+      const external = { ...ready(readGraph), generation: 2 };
+      await store.innerStore.update!(readGraphStateCompareAndSet(ready(readGraph), external));
+      const source = viewReadGraphsOf(store)!;
+      expect(source.state(readGraph)?.generation).toBe(1);
+      await source.refreshReadyState!(readGraph, { source: 'test.agentExternalReady' });
+      expect(source.state(readGraph)).toEqual(external);
+      const dirty = { ...external, generation: 3, state: 'dirty' as const };
+      store.runtime.mirror.set(dirty);
+      await source.refreshReadyState!(readGraph);
+      expect(source.state(readGraph)).toEqual(dirty);
+    } finally { await store.close(); }
   });
 
   it('installs the node\'s working-memory rule, marking dirty the read graphs whose drafts change owner in the same step', async () => {
@@ -271,6 +291,7 @@ describe('the agent', () => {
       const readGraph = readGraphIri(vm('sampled'));
       await store.innerStore.insert([{ subject: 'urn:sampled:s', predicate: 'urn:sampled:p', object: '"o"', graph: readGraph }]);
       store.runtime.mirror.set(ready(readGraph));
+      await store.innerStore.update!(readGraphStateCompareAndSet(undefined, ready(readGraph)));
       random.mockReturnValue(0);
       await agent.query('SELECT ?s WHERE { ?s ?p ?o }', { contextGraphId: 'sampled', view: 'verifiable-memory' });
       await vi.waitFor(async () => {

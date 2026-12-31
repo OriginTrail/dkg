@@ -154,6 +154,53 @@ describe('CreateProjectModal partial registration flow', () => {
     expect(useProjectsStore.getState().activeProjectId).toBe(cgId);
     expect(container!.querySelector('[data-testid="wire-workspace"]')).toBeTruthy();
     expect(container!.textContent).toContain('On-chain registration failed: rpc unavailable');
+    expect(container!.textContent).toContain("Retry registration from the project's Settings when ready.");
+  });
+
+  it.each([
+    ['is still being shared', { recoveryState: 'pending' }, '.v10-modal-tip', 'The project ontology is still being shared (store is busy).'],
+    ['was refused', {}, '.v10-modal-warning', 'Context graph created, but ontology install failed: store is busy'],
+  ])('says in the next step that the ontology %s', async (_case, body, selector, text) => {
+    const { HttpError } = await import('../src/ui/http.js');
+    createContextGraphMock.mockResolvedValue({ created: cgId });
+    installOntologyMock.mockRejectedValue(new HttpError(503, 'store is busy', body));
+    await renderModal();
+    await act(async () => { setInputValue(findNameInput(), 'Partial Registration'); });
+    await flush();
+    await act(async () => { findCreateButton().dispatchEvent(new MouseEvent('click', { bubbles: true })); });
+    await flush();
+    await flush();
+    expect(container!.querySelector('[data-testid="wire-workspace"]')).toBeTruthy();
+    expect([...container!.querySelectorAll('.v10-modal-tip, .v10-modal-warning')].map((note) => note.textContent))
+      .toEqual([expect.stringContaining(text)]);
+    expect(container!.querySelector(selector)).toBeTruthy();
+  });
+
+  it('ends after the reason and what still works when the name is taken', async () => {
+    createContextGraphMock.mockResolvedValue({
+      created: cgId,
+      registered: false,
+      registerError: 'Its name is on chain as 7. Use another id.',
+      registerErrorStatus: 403,
+      registerErrorCode: 'CONTEXT_GRAPH_NAME_TAKEN',
+      hint: 'CG created locally. Its name cannot be used from this node.',
+    });
+    await renderModal();
+    await act(async () => {
+      setInputValue(container!.querySelector('input[type="text"]') as HTMLInputElement, 'Partial Registration');
+      (container!.querySelector('input[type="checkbox"]') as HTMLInputElement).click();
+    });
+    await flush();
+    await act(async () => {
+      findCreateButton().dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+    await flush();
+
+    expect(container!.querySelector('.v10-modal-warning')?.textContent).toBe(
+      'On-chain registration failed: Its name is on chain as 7. Use another id. '
+      + 'Project is created locally and usable for everything except Verifiable Memory publishing.',
+    );
   });
 
   // ─────────────────────────────────────────────────────────────────────

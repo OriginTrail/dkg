@@ -5,7 +5,7 @@ import type { OperationContext } from '@origintrail-official/dkg-core';
 import { LOCAL_TRUSTED_KA_CONTROLS_GRAPH, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { DurableRecoveryHost } from './durable-recovery-host.js';
 import type { StoreContentFence } from './internal/store-content-fence.js';
-import { readHeldGraphScopedAssets } from './sync/requester/stored-graph-assets.js';
+import { checkHeldGraphScopedAssets } from './sync/requester/stored-graph-assets.js';
 
 /** Bind private content ownership and existing SWM housekeeping at composition. */
 export function createDurableHeldStore(
@@ -16,7 +16,7 @@ export function createDurableHeldStore(
 ): DurableRecoveryHost['heldStore'] {
   if (!fence) return undefined;
   return {
-    prove: async request => {
+    prove: async (request, { limited, brief } = {}) => {
       const scopeOf = (descriptors: typeof request.descriptors) => ({
         graphs: [...descriptors.map(d => d.assertionGraph), LOCAL_TRUSTED_KA_CONTROLS_GRAPH],
         metadataGraph: contextGraphMetaUri(request.contextGraphId), subjects: descriptors.map(d => d.ual) });
@@ -24,9 +24,10 @@ export function createDurableHeldStore(
       if (!proof) return undefined;
       try {
         request.signal?.throwIfAborted();
-        const held = await readHeldGraphScopedAssets(store, request, undefined, confirmation());
+        const { held, unchecked, contentReads, lostContent } = await checkHeldGraphScopedAssets(store, request,
+          { confirmation: confirmation(), verified: proof.verified, limited, brief });
         proof.assertCurrent(); request.signal?.throwIfAborted();
-        return { held, assertCurrent: proof.assertCurrent, close: proof.close,
+        return { held, ...(unchecked.size > 0 ? { unfinished: { assets: unchecked, contentReads, lostContent } } : {}), assertCurrent: proof.assertCurrent, close: proof.close,
           retain: uals => {
             proof.assertCurrent();
             if ([...uals].some(ual => !held.has(ual))) throw new Error('Cannot retain an unproven held asset');
