@@ -1124,7 +1124,7 @@ describe('KnowledgeAssetUpdated nudge (#2858)', () => {
 
     expect(logLines(info)).toEqual([
       `VM refresh: ${kas[0]!.ual} in "${CG}" does not hold its update's root and stages a newer `
-        + 'version; refresh queued in 30s unless that version is promoted first',
+        + 'version; refresh queued in 10s unless that version is promoted first',
     ]);
     expect(internals.vmRefreshQueue.snapshot()).toEqual([expect.objectContaining({
       merkleRoot: ethers.hexlify(rootB),
@@ -1313,14 +1313,14 @@ describe('VM refresh worker (#2858)', () => {
     expect(await localRootHex(internals.store, ual)).toBe(rootA);
     expect(logLines(info)).toContain(
       `VM refresh of ${ual} in "${CG}" did not complete `
-        + '(no peer served the current version; 1 peer attempt(s)); retrying in 60s',
+        + '(no peer served the current version; 1 peer attempt(s)); retrying in 20s',
     );
     expect(internals.vmRefreshQueue.snapshot()).toEqual([
-      expect.objectContaining({ failures: 1, nextAttemptAt: Date.now() + 60_000 }),
+      expect.objectContaining({ failures: 1, nextAttemptAt: Date.now() + 20_000 }),
     ]);
 
     expect(internals.vmRefreshQueue.pressure().graphs[0]?.nextRetry).toEqual({
-      at: Date.now() + 60_000, failures: 1, reason: 'no-current-copy',
+      at: Date.now() + 20_000, failures: 1, reason: 'no-current-copy',
     });
 
     // Not due yet: the next sweep leaves it alone.
@@ -1328,7 +1328,7 @@ describe('VM refresh worker (#2858)', () => {
     expect(fetches.calls).toHaveLength(1);
 
     transport.peerHasCurrent = true;
-    vi.setSystemTime(Date.now() + 60_000);
+    vi.setSystemTime(Date.now() + 20_000);
     await internals.runVmRefreshesForCg(CG, CG, () => true);
     expect(fetches.calls).toHaveLength(2);
     expect(fetches.calls[1]?.[3]?.exactFetchPurpose).toBe('vm-update-refresh');
@@ -1353,7 +1353,7 @@ describe('VM refresh worker (#2858)', () => {
     expect(fetches.calls.map(([peerId]) => peerId)).toEqual(peers.slice(0, 3));
     expect(internals.vmRefreshQueue.size).toBe(1);
 
-    vi.setSystemTime(Date.now() + 60_000);
+    vi.setSystemTime(Date.now() + 20_000);
     await internals.runVmRefreshesForCg(CG, CG, () => true);
     expect(fetches.calls.map(([peerId]) => peerId).slice(3)).toEqual(['12D3KooWRefreshPeerD']);
     expect(await localRootHex(internals.store, ual)).toBe(ethers.hexlify(rootB));
@@ -1410,7 +1410,7 @@ describe('VM refresh worker (#2858)', () => {
     await internals.runVmRefreshesForCg(CG, CG, () => true);
     expect(logLines(info)).toContain(
       `VM refresh of ${ual} in "${CG}" did not complete (the chain view at block 140 is behind `
-        + "the update's block 150); retrying in 60s",
+        + "the update's block 150); retrying in 20s",
     );
     expect(rootReads.calls).toHaveLength(1);
     expect(snapshotReads.calls).toHaveLength(1);
@@ -1424,7 +1424,7 @@ describe('VM refresh worker (#2858)', () => {
     view.laggingRoot = false;
     view.laggingSnapshot = false;
     view.blockNumber = 160;
-    vi.setSystemTime(Date.now() + 60_000);
+    vi.setSystemTime(Date.now() + 20_000);
     await internals.runVmRefreshesForCg(CG, CG, () => true);
     expect(fetches.calls).toHaveLength(1);
     expect(await localRootHex(internals.store, ual)).toBe(ethers.hexlify(rootB));
@@ -1470,7 +1470,7 @@ describe('VM refresh worker (#2858)', () => {
     await internals.runVmRefreshesForCg(CG, CG, () => true);
     expect(logLines(info)).toContain(
       `VM refresh of ${ual} in "${CG}" did not complete (the chain view of ${ual} at block 148 `
-        + 'is behind block 150); retrying in 60s',
+        + 'is behind block 150); retrying in 20s',
     );
     expect(fetches.calls).toEqual([]);
     expect(await localRootHex(internals.store, ual)).toBe(rootA);
@@ -1478,7 +1478,7 @@ describe('VM refresh worker (#2858)', () => {
 
     view.laggingSnapshot = false;
     view.blockNumber = 151;
-    vi.setSystemTime(Date.now() + 60_000);
+    vi.setSystemTime(Date.now() + 20_000);
     await internals.runVmRefreshesForCg(CG, CG, () => true);
     expect(await localRootHex(internals.store, ual)).toBe(ethers.hexlify(rootB));
     expect(internals.vmRefreshQueue.size).toBe(0);
@@ -1621,7 +1621,7 @@ describe('VM refresh worker (#2858)', () => {
     ]);
 
     view.blockNumber = 200;
-    vi.setSystemTime(Date.now() + 60_000);
+    vi.setSystemTime(Date.now() + 20_000);
     await internals.runVmRefreshesForCg(CG, CG, () => true);
     expect(await localVersion(internals.store, ual)).toBe('2');
     expect(fetches.calls).toHaveLength(1);
@@ -2007,11 +2007,11 @@ describe('retry and delayed start (#2858)', () => {
     await idle();
     expect(fetches.calls).toHaveLength(1);
     expect(internals.vmRefreshQueue.snapshot()).toMatchObject([
-      { failures: 1, nextAttemptAt: START.getTime() + 60_000 },
+      { failures: 1, nextAttemptAt: START.getTime() + 20_000 },
     ]);
 
     transport.peerHasCurrent = true;
-    await vi.advanceTimersByTimeAsync(START.getTime() + 59_999 - Date.now());
+    await vi.advanceTimersByTimeAsync(START.getTime() + 19_999 - Date.now());
     await idle();
     expect(fetches.calls).toHaveLength(1);
 
@@ -2031,7 +2031,7 @@ describe('retry and delayed start (#2858)', () => {
 
     // The graph's turn in the sweep comes two seconds early and is still
     // reading the chain when the retry falls due.
-    await vi.advanceTimersByTimeAsync(START.getTime() + 58_000 - Date.now());
+    await vi.advanceTimersByTimeAsync(START.getTime() + 18_000 - Date.now());
     let finishRead!: () => void;
     const read = new Promise<void>((resolve) => { finishRead = resolve; });
     const readCount = chain.getContextGraphKCCount.bind(chain);
@@ -2041,7 +2041,7 @@ describe('retry and delayed start (#2858)', () => {
     });
     const earlyPass = internals.runVmReconcileForCg(CG, 'periodic');
     await vi.waitFor(() => expect(countReads).toHaveBeenCalledTimes(1));
-    await vi.advanceTimersByTimeAsync(START.getTime() + 60_000 - Date.now());
+    await vi.advanceTimersByTimeAsync(START.getTime() + 20_000 - Date.now());
     expect(fetches.calls).toHaveLength(1);
 
     finishRead();

@@ -19,6 +19,11 @@
  *    share is taken only when the contract confirms the seal. When the chain
  *    gives no answer, the sender may offer the share again.
  *
+ * An author who states the share (`share-author-statement.ts`) has signed it as
+ * well, whichever agent of the node signed the envelope around it. That is asked
+ * only where another agent did. A share that a member's record brings has no
+ * envelope: there the statement alone proves the author, or the share is refused.
+ *
  * The recorded author is the agent that signed the envelope, or without one the
  * author the seal proves. Where neither signature holds, the name is kept as a
  * claim (`share-author-record.ts`).
@@ -45,6 +50,7 @@ import {
   type SharedMemoryShareDelivery,
   type StoredSharedMemoryShare,
 } from './shared-memory-author-seal.js';
+import { statesReceivedShare, type StatedShare } from './share-author-statement.js';
 
 /**
  * What the chain says about a seal of an author whose key does not recover from
@@ -57,7 +63,7 @@ export type ContractAuthorSealOracle = (
 ) => Promise<ContractAuthorSealAnswer>;
 
 export interface ShareAuthorInput {
-  readonly share: StoredSharedMemoryShare;
+  readonly share: StoredSharedMemoryShare & StatedShare;
   readonly scope: Pick<GraphKnowledgeAssetScope, 'ual' | 'assertionVersion' | 'agentAddress'>;
   /** The public content as parsed from the message. */
   readonly quads: readonly Quad[];
@@ -69,6 +75,10 @@ export interface ShareAuthorInput {
   /** The peer that published the share. */
   readonly sender: string;
   readonly contractAuthorSeal?: ContractAuthorSealOracle;
+  /** The deployment this node's chain adapter names; without it no statement holds. */
+  readonly deploymentId?: string;
+  /** The share comes from a record of it: only the author's statement proves it. */
+  readonly byStatementOnly?: boolean;
 }
 
 export type ShareAuthorVerdict =
@@ -76,8 +86,10 @@ export type ShareAuthorVerdict =
       readonly accepted: true;
       /** The agent that signed the envelope, when it did. */
       readonly signer?: string;
-      /** The asset's author signed the envelope. */
+      /** The asset's author signed the envelope, or the statement in the share. */
       readonly signedByAuthor?: boolean;
+      /** Another agent signed the envelope, and the author the statement. */
+      readonly provenByStatement?: boolean;
       /** Nobody signed the envelope, and the seal proves the author. */
       readonly provenBySeal?: boolean;
       readonly agentAddress?: string;
@@ -113,17 +125,25 @@ function judgeSeal({ share, scope, quads }: ShareAuthorInput): SharedMemoryAutho
 }
 
 /**
- * Judge one share. One signature check for a share its author signed; the seal
- * is looked at only where the envelope does not settle it.
+ * Judge one share. One signature check for a share whose author signed the
+ * envelope, and one more for the statement in another agent's; the seal is
+ * looked at only where these do not settle it.
  */
 export async function proveShareAuthor(input: ShareAuthorInput): Promise<ShareAuthorVerdict> {
   const { share, scope, delivery, rostered, envelopeVerified, sender } = input;
+  if (input.byStatementOnly) {
+    if (!statesReceivedShare(input.deploymentId, share, scope, input.quads)) return { accepted: false, retryable: false };
+    const author = ethers.getAddress(scope.agentAddress);
+    return { accepted: true, signer: author, signedByAuthor: true, agentAddress: author };
+  }
   const signer = checksummed(envelopeVerified
     ? delivery.envelope?.agentAddress
     : sharedMemoryShareSigner(delivery, share.contextGraphId));
-  const signedByAuthor = signer !== undefined && knowledgeAssetAgentAddressesEqual(signer, scope.agentAddress);
+  const signsAsAuthor = signer !== undefined && knowledgeAssetAgentAddressesEqual(signer, scope.agentAddress);
+  const provenByStatement = signer !== undefined && !signsAsAuthor && statesReceivedShare(input.deploymentId, share, scope, input.quads);
+  const signedByAuthor = signsAsAuthor || provenByStatement;
   if (signer !== undefined && (rostered || !share.subGraphName || signedByAuthor)) {
-    return { accepted: true, signer, signedByAuthor, agentAddress: signer };
+    return { accepted: true, signer, signedByAuthor, provenByStatement, agentAddress: signer };
   }
   const author = ethers.getAddress(scope.agentAddress);
   const seal = judgeSeal(input);

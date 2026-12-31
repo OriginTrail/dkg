@@ -60,7 +60,7 @@ sequenceDiagram
     participant W as Workspace Graph
     participant S as Graph Sync Reconciler (B)
 
-    Note over A,B,C: Swarm is initially recruiting
+    Note over A,C: Swarm is initially recruiting
     A->>W: write swarmCreated(status=recruiting)
     A->>B: gossip swarm:created
     A->>C: gossip swarm:created

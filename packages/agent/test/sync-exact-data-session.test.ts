@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { MemoryLayer, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
 import { computeFlatKCRootV10, generateGraphKnowledgeAssetMetadata } from '@origintrail-official/dkg-publisher';
-import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { BlazegraphStore, OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { createGraphMembershipSnapshot } from '../src/sync/graph-membership-snapshot.js';
 import { createResponderExactDataSessionMemo, readExactDataSessionPage } from '../src/sync/responder/exact-data-session.js';
 import {
@@ -11,21 +11,11 @@ import {
 } from '../src/sync/responder/graph-plan.js';
 import type { ExactAssetExportCache, ExactAssetExportLease } from '../src/sync/responder/exact-asset-export-cache.js';
 import { createSyncResponderSnapshotBudget } from '../src/sync/responder/snapshot-budget.js';
+import { confirmedAsset } from './_helpers/confirmed-asset.js';
 
 async function fixture() {
   const contextGraphId = 'exact-session-owner';
-  const assetUal = 'did:dkg:hardhat:31337/0x00000000000000000000000000000000000000ab/1';
-  const graph = knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(assetUal, 1));
-  const payload: Quad[] = Array.from({ length: 4 }, (_, index) => ({ graph,
-    subject: `urn:owner:${index}`, predicate: 'urn:value', object: `"${index}"` }));
-  const metadata = generateGraphKnowledgeAssetMetadata({
-    ual: assetUal, contextGraphId, assertionGraph: graph, assertionVersion: '1',
-    merkleRoot: computeFlatKCRootV10(payload, []), publisherPeerId: 'publisher',
-    accessPolicy: 'public', timestamp: new Date(0), publicTripleCount: payload.length, privateTripleCount: 0,
-  }, { status: 'confirmed', confirmation: { kind: 'transaction', provenance: {
-    txHash: `0x${'11'.repeat(32)}`, batchId: 1n, blockNumber: 1, blockTimestamp: 0,
-    publisherAddress: '0x00000000000000000000000000000000000000ab', chainId: '31337',
-  } } });
+  const { assetUal, graph, payload, metadata } = confirmedAsset(contextGraphId, 1, 4);
   const store = new OxigraphStore();
   await store.insert([...metadata, ...payload]);
   const originalQuery = store.query.bind(store);
@@ -118,6 +108,67 @@ describe('exact DATA session owner boundaries', () => {
       await expect(readExactDataSessionPage({ ...params, offset: 2 })).rejects.toThrow(/store revision changed/);
       expect(acquire).toHaveBeenCalledOnce();
       expect(f.query.mock.calls.some(([, options]) => options?.source === 'sync.responder.readExactGraphRowsPage')).toBe(false);
+    } finally { await f.close(); }
+  });
+
+  it.each(['limits its answers', 'is asked for the size'] as const)('reads the assets of a page one after the other, and none beyond the one that fills it, from a store that %s', async kind => {
+    const f = await fixture();
+    try {
+      const more = [2, 3].map(number => confirmedAsset(f.params.contextGraphId, number, 100));
+      await f.store.insert(more.flatMap(asset => [...asset.metadata, ...asset.payload]));
+      const http = new BlazegraphStore('http://127.0.0.1:1/unused');
+      vi.spyOn(http, 'query').mockImplementation((sparql, options) => f.store.query(sparql, options));
+      const assets = [{ graph: f.graph, payload: f.payload }, ...more];
+      const wanted = assets.flatMap(asset => asset.payload);
+      const { signal } = new AbortController();
+      const read = async (offset: number) => {
+        f.query.mockClear();
+        const { rows } = await readExactDataSessionPage({ ...f.params, store: kind === 'limits its answers' ? http : f.store, signal,
+          offset, limit: 1_000, maxPageBytes: 6_000, assetUals: [...f.params.assetUals, ...more.map(asset => asset.assetUal)] });
+        const of = (source: string) => f.query.mock.calls.filter(([, options]) => options?.source === source).map(([sparql, options]) => {
+          expect(options?.priority).toBe('background');
+          expect(options?.signal).toBe(signal);
+          return `${1 + assets.findIndex(({ graph }) => sparql.includes(`<${graph}>`))}: ${/LIMIT (\d+)/.exec(sparql)?.[1] ?? 'size'}`;
+        });
+        return { rows, reads: of('sync.responder.readExactGraphRowsPage'), sizes: of('sync.responder.readExactGraphSize') };
+      };
+      const pages = [await read(0)];
+      const rows = [...pages[0]!.rows];
+      while (rows.length < wanted.length) { pages.push(await read(rows.length)); rows.push(...pages.at(-1)!.rows); }
+      expect(rows.map(row => [row.g, row.s, row.o])).toEqual(wanted.map(quad => [quad.graph, quad.subject, quad.object]));
+      expect(pages[0]!.reads).toEqual(['1: 5', '2: 101']);
+      // Every page: the rest of the asset that it starts in, then whole ones up to the row that no longer fits. Always one row more, which must not be there. A page that starts in the middle of an asset also reads the row before it.
+      const ends = [4, 104, 204];
+      let from = 0;
+      for (const page of pages) {
+        const [first, last] = [from, Math.min(from + page.rows.length, 203)].map(offset => ends.findIndex(end => offset < end)) as [number, number];
+        expect(page.reads).toEqual(ends.slice(first, last + 1).map((end, i) => {
+          const starts = [0, ...ends][first + i]!;
+          return `${first + i + 1}: ${end + 1 - (from > starts ? from - 1 : starts)}`;
+        }));
+        from += page.rows.length;
+      }
+      // Each asset once, however many pages it takes. No question for the first one, whose rows fit whatever their length.
+      expect(pages.length).toBeGreaterThan(3);
+      expect(pages.flatMap(page => page.sizes)).toEqual(kind === 'limits its answers' ? [] : ['2: size', '3: size']);
+    } finally { await f.close(); }
+  });
+
+  it('asks for the size of an asset again when the question has failed', async () => {
+    const f = await fixture();
+    try {
+      const { assetUal, metadata, payload } = confirmedAsset(f.params.contextGraphId, 2, 100);
+      await f.store.insert([...metadata, ...payload]);
+      const isSize = (options?: { source?: string }) => options?.source === 'sync.responder.readExactGraphSize';
+      let fails = true;
+      f.query.mockImplementation(async (sparql, options) => {
+        if (fails && isSize(options)) { fails = false; throw new Error('store is busy'); }
+        return f.originalQuery(sparql, options);
+      });
+      const page = () => readExactDataSessionPage({ ...f.params, assetUals: [assetUal], limit: 1_000, maxPageBytes: 1024 * 1024 });
+      await expect(page()).rejects.toThrow('store is busy');
+      expect((await page()).rows.map(({ s }) => s)).toEqual(payload.map(({ subject }) => subject));
+      expect(f.query.mock.calls.filter(([, options]) => isSize(options))).toHaveLength(2);
     } finally { await f.close(); }
   });
 

@@ -156,7 +156,8 @@ export function readPublishErrorFacts(error: unknown): { code: unknown; message:
 /**
  * GH#1786 — is this a PERMANENT author-capability refusal? The node cannot re-sign the
  * selected author's `UpdateAuthorAttestation` (no custodial key on file, and the author is
- * not the publisher EOA).
+ * not the publisher EOA), or the chain names another owner of the asset than that author. An
+ * owner that could not be read is no refusal: that error has its own code and stays retryable.
  *
  * One canonical predicate because THREE independent decisions key off it, and a copy that
  * drifted would silently change the outcome depending on where the error surfaced:
@@ -173,6 +174,7 @@ export function readPublishErrorFacts(error: unknown): { code: unknown; message:
 export function isPermanentAuthorCapabilityFailure(error: unknown): boolean {
   const { code, lowerMessage } = readPublishErrorFacts(error);
   return code === PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE
+    || code === 'KA_UPDATE_AUTHOR_NOT_OWNER'
     || messageIndicatesPublishAuthorNotCustodial(lowerMessage);
 }
 

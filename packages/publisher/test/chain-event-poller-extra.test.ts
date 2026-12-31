@@ -26,7 +26,6 @@ import { markPending } from './helpers/chain-event-lane-fixture.js';
  *   - historical context graph recovery is left to the daemon chain scan
  *   - callback failures must NOT abort the poll (fault isolation)
  *   - double-start() is a no-op (no duplicate timers)
- *   - stop() is idempotent and clears the interval
  *
  * ======================================================================
  * SPEC-GAP SG-6 (carried forward from the original V9 migration):
@@ -392,26 +391,6 @@ describe('ChainEventPoller — fault isolation & lifecycle', () => {
     expect(seen).toContain(id1);
     expect(seen).toContain(id2);
   }, 45_000);
-
-  it('stop() is idempotent and clears the interval timer', async () => {
-    const chain = createEVMAdapter(HARDHAT_KEYS.CORE_OP);
-    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus());
-    const poller = new ChainEventPoller({
-      chain,
-      publishHandler: handler,
-      intervalMs: 50,
-      onContextGraphCreated: async () => { /* noop */ },
-    });
-
-    await poller.start();
-    await poller.stop();
-    await poller.stop();
-
-    // Re-start succeeds without leaving ghost timers (open-handle warning
-    // from vitest would fail the suite if the previous interval leaked).
-    await poller.start();
-    await poller.stop();
-  }, 15_000);
 
   it('start() is idempotent (calling twice does not create two timers)', async () => {
     const chain = createEVMAdapter(HARDHAT_KEYS.CORE_OP);

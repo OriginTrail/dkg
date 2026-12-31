@@ -211,8 +211,9 @@ export function judgeTopology({ observations, links, members, known }) {
     const mine = seen.connections.filter(c => c.peerId === to.peerId);
     return { readable: true, total: mine.length, relayed: mine.filter(c => c.transport === 'relayed').length };
   };
-  const judged = links.map(([one, other, expect]) => [[one, other], [other, one]]
-    .map(([from, to]) => judgeLink(between(from, to), expect, from.label, to.label)));
+  const faultyLinks = links
+    .map(([one, other, expect]) => [[one, other], [other, one]].map(([from, to]) => judgeLink(between(from, to), expect, from.label, to.label)))
+    .filter(ends => ends.some(({ verdict }) => verdict !== 'ok'));
   const strangers = members.flatMap(member => {
     const seen = observations.get(member.number);
     if (!seen?.readable) return []; // reported by the link checks
@@ -220,11 +221,11 @@ export function judgeTopology({ observations, links, members, known }) {
     if (ids.length === 0) return [];
     return [`${member.label} is connected to ${ids.length} peer(s) that are no node of this devnet (${ids.map(id => id.slice(-8)).join(', ')}): they could carry the graph`];
   });
-  const wrong = judged.filter(ends => ends.some(({ problem }) => problem));
-  const oneEndLacksIt = ends => ['missing', 'ok'].every(wanted => ends.some(({ verdict }) => verdict === wanted));
+  // One end lacks the link, and the other lists it as it should be.
+  const settles = ([there, back]) => (there.verdict === 'missing' && back.verdict === 'ok') || (there.verdict === 'ok' && back.verdict === 'missing');
   return {
-    problems: [...wrong.flat().map(({ problem }) => problem).filter(Boolean), ...strangers],
-    settling: strangers.length === 0 && wrong.length > 0 && wrong.every(oneEndLacksIt),
+    problems: [...faultyLinks.flat().map(({ problem }) => problem).filter(Boolean), ...strangers],
+    settling: faultyLinks.length > 0 && faultyLinks.every(settles) && strangers.length === 0,
   };
 }
 

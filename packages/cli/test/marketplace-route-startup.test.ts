@@ -108,6 +108,27 @@ describe('the marketplace at boot', () => {
     await parts.marketplace!.stop();
   });
 
+  it('sends a large call on its own protocol for as long as the gateway gives it, and asks its seller first in a quote', async () => {
+    const sent: unknown[][] = [];
+    agent.sendMarketplaceMessage = async (...args: unknown[]) => { sent.push(args); return new TextEncoder().encode('{}'); };
+    const parts = await startMarketplace(options({ enabled: true, tickSeconds: 3_600 }));
+    const { deps, router } = parts.marketplaceGateway as unknown as {
+      deps: { large: { peerId: string; send(peerId: string, payload: Uint8Array, id: string, timeoutMs: number): Promise<Uint8Array> } };
+      router: { deps: { quote(peerId: string, services: string[], large?: unknown): Promise<unknown> } };
+    };
+    expect(deps.large.peerId).toBe('node-peer');
+    const payload = new Uint8Array([1]);
+    await deps.large.send('seller-peer', payload, 'call:0', 270_000);
+    expect(sent[0]).toEqual(['seller-peer', 'serve-large', payload, { timeoutMs: 270_000, maxReadBytes: expect.any(Number), messageId: 'call:0' }]);
+    await router.deps.quote('seller-peer', ['s'], { bytes: 1 });
+    await router.deps.quote('seller-peer', ['s']);
+    expect(sent.slice(1).map(([, kind, bytes]) => [kind, JSON.parse(new TextDecoder().decode(bytes as Uint8Array))])).toEqual([
+      ['quote', { services: ['s'], large: { bytes: 1 } }], ['quote', { services: ['s'] }],
+    ]);
+    await parts.marketplaceGateway!.stop();
+    await parts.marketplace!.stop();
+  });
+
   it('starts both parts when both can', async () => {
     const parts = await startMarketplace(options({ enabled: true, tickSeconds: 3_600, seller: SELLING }));
     expect(parts.marketplace).toBeInstanceOf(Buyer);
@@ -174,7 +195,7 @@ describe("the network's Marketplace Context Graph", () => {
     await parts.marketplace!.stop();
   });
 
-  it('leaves a node without one on a network that names none, as on Gnosis mainnet', async () => {
+  it('leaves a node without one on a network that names none', async () => {
     const parts = await startMarketplace({ ...options({ enabled: true, tickSeconds: 3_600, seller: SELLING }), network: { networkName: 'mainnet' } });
     expect(parts.marketplaceSeller?.seller).toBeDefined();
     // Two turns of the event loop: room for an admission read, had either part a graph.

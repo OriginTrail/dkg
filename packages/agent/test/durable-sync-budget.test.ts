@@ -695,10 +695,8 @@ describe('durable sync deadline budget', () => {
     expect(result.complete).toBe(true);
     expect(storeInsert).toHaveBeenCalledTimes(2);
     for (const [request] of storeInsert.mock.calls) {
-      expect(request).toMatchObject({
-        quads: expect.any(Array),
-        signal: controller.signal,
-      });
+      expect(request.quads).toBeInstanceOf(Array);
+      expect(request.signal).toBe(controller.signal);
     }
   });
 

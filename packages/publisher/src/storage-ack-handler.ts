@@ -510,6 +510,11 @@ export interface StorageACKHandlerConfig extends StorageAckDigestDomain {
    */
   pendingAckTxWindowMs?: number;
   /**
+   * Whether this core publishes the asset itself, or has sent a transaction for it whose result is not known. The copy
+   * that it holds then stays, and another publisher's other content is declined for now.
+   */
+  isPublishOpen?: (contextGraphId: string, kaUal: string) => Promise<boolean>;
+  /**
    * Optional live confirmation hook. When provided, the handler calls it
    * immediately before signing so removed/unregistered operational keys stop
    * producing ACKs without needing a process restart.

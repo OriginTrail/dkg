@@ -20,7 +20,7 @@ The marketplace is off by default. A node opts in with `marketplace.enabled: tru
 | --- | --- | --- |
 | Base Sepolia (testnet) | Deployed, since 10.1.0 | `testnet-marketplace` |
 | Base (mainnet) | Deployed | `mainnet-base-marketplace`, since 10.2.2 |
-| Gnosis (mainnet) | Deployed | None: set `marketplace.contextGraphId` yourself |
+| Gnosis (mainnet) | Deployed | `mainnet-gnosis-marketplace`, in releases after 10.2.8. On 10.2.8 and earlier, set `marketplace.contextGraphId` to it yourself |
 
 Contracts being deployed doesn't mean that a seller is offering the service you want. Check the current offers on the node UI's Marketplace pages before you save a plan.
 
@@ -36,6 +36,25 @@ and JSON body.
 
 A request that leaves out `stream`, or sets it to `null` or `false`, gets one
 JSON answer. Any other value that isn't a boolean is refused with HTTP 400.
+
+## Large calls
+
+A call's JSON body can always be about 500 KB, with up to 256 messages. A seller can take larger calls for a model whose context holds more: up to 5 MB and 4,096 messages. Both the buyer's and the seller's node need 10.2.9 or later.
+
+- **What a model takes.** `GET /api/marketplace/v1/models` shows `max_request_bytes` for each model you have a budget for, and `context_length` when a seller states the model's context. The catalog shows `maxRequestBytes` for each seller your node has asked. Your node picks a seller that takes the call's size. If none does, it answers HTTP 413 `request_too_large` with the largest `max_request_bytes`, and nothing is paid. A call can fit that size and still have more tokens than the model takes: your node then answers HTTP 413 `request_too_large` too, with `context_length` when the seller states it, so shorten the conversation or lower `max_tokens`.
+- **Allow five minutes.** A large call can take up to 270 seconds, and the whole answer has to be ready within that time. Set your client's timeout to at least 300 seconds. The DKG CLI and MCP server wait 240 seconds by default: set `DKG_API_LONG_TIMEOUT_MS=280000` where they run. The OpenClaw and Hermes tools always wait 240 seconds, so send your largest calls to the API directly. For long outputs, choose a smaller `max_tokens` or a smaller call.
+- **One at a time.** Your node asks the seller for a place before it signs a large call. While the call runs, other calls for the same model wait, and from the fifth waiting call they get HTTP 429, as for any slow call. Calls for your other models go to another seller, or wait too. If the seller or your node has no room, you get HTTP 503 `large_calls_busy` with `Retry-After`, and nothing is paid. Near the end of an epoch, large calls stop about five minutes before other calls do.
+
+### Budget for large calls
+
+A call sets aside the most it could cost until its answer arrives. Then you pay only for the tokens the model counted.
+
+- **How much a large call sets aside.** One token for each byte of the call, up to the model's context plus 5% (never less than 524,288 tokens), plus `max_tokens`. For a model with a context of 1 million tokens, that is up to 1,050,000 tokens plus `max_tokens`, at the seller's price. A call of 500 KB sets aside about half of that.
+- **A refused call keeps its amount set aside until a later call takes its place.** This applies when the model's provider refused the call or failed, when the request was not acceptable (too long, for example), or when the seller counted too little budget left. The seller is not paid for the refused call. The next call for that model to the same seller with the same access key uses the same set-aside amount, and only what it needs beyond that is added. When that next call has been answered and settled on the chain, which sellers do about every two hours, the whole amount is free again. After a refusal, your node tries other sellers first for about ten minutes, so when a model has several sellers, the amount can stay set aside longer.
+- **Other failed calls keep their amount longer.** This applies when no answer arrives, and when the seller was busy, had just changed its price or was about to stop for the epoch. The amount then stays set aside until the call is settled or the epoch ends. The same goes for a refused call when no later call goes to that seller with that access key, and for calls to call services. Unused budget is not refunded, so what is still set aside when the epoch ends is gone. After eight failed calls in an epoch, refused ones included, but not those with more tokens than the model takes, your node leaves that seller out for the rest of the epoch, and what is still set aside there stays so until the epoch ends.
+- **Automatic top-ups count it.** They see the amount set aside as spent, and they want room for one more call of that size. With the default limit, one large call that sets aside 1 million tokens can make the node add a budget of 2 million tokens a second time at once. A budget of 5 million tokens gets no top-up from it. The top-ups never go past `topUpLimit`, and `0` turns them off.
+- **How much budget to have.** Give the service at least five times what one of its large calls sets aside: about 5 million tokens for a model with a context of 1 million.
+- **Dense text needs care.** Numbers, code and some languages use more tokens per byte than English. A call can fit the size and still be too long for the model. The backend then refuses it, and the amount stays set aside until a later call has taken its place. Leave a margin when you don't know how many tokens your text has.
 
 ## How the node pays
 

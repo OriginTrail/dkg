@@ -25,7 +25,7 @@ import { skolemizeKnowledgeAssetParts } from './auto-partition.js';
 import { swmKaWriteLockKey, withKeyedLocks } from './keyed-lock.js';
 import { computeFlatKCRootV10, computePrivateRootV10, computePublicRootV10 } from './merkle.js';
 import { workspaceKnowledgeAssetHeadSubject } from './workspace-metadata-subjects.js';
-import type { KnowledgeAssetWorkspaceHead } from './workspace-resolution.js';
+import { tryResolveKnowledgeAssetWorkspaceHead, type KnowledgeAssetWorkspaceHead } from './workspace-resolution.js';
 import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
 
 interface SharedAsset {
@@ -118,7 +118,7 @@ export async function isLaterShareOfVersion(
   const privateRoot = head.privateMerkleRoot?.toLowerCase();
   if (privateRoot === (confirmed.privateMerkleRoot && ethers.hexlify(confirmed.privateMerkleRoot))) {
     const publicQuads = confirmed.publicQuads.filter((quad) => !isSwmMerkleExcludedQuad(quad));
-    if (head.publicQuadsDigest === workspacePublicQuadsDigest(publicQuads)) return false;
+    if (head.publicQuadsDigest === workspacePublicQuadsDigest(publicQuads, head.publicQuadsDigest)) return false;
     // A digest is over the terms as they were written, and a store may hold them in another form.
     // The Merkle root is the same for both.
     const held = await heldPublicQuads(store, asset);
@@ -134,9 +134,32 @@ export async function isLaterShareOfVersion(
 }
 
 /**
+ * Whether the asset's shared graph holds other content under the number of the published version. Its author shared
+ * that while the publication waited for the chain, and opens it again to give it the next number.
+ */
+async function holdsOtherShareOfVersion(store: TripleStore, asset: SharedAsset, version: bigint, confirmed: ConfirmedShareContentV1): Promise<boolean> {
+  const { contextGraphId, subGraphName, scope } = asset;
+  const resolution = await tryResolveKnowledgeAssetWorkspaceHead({
+    store, graphManager: new GraphManager(store), contextGraphId, kaUal: scope.ual, subGraphName });
+  if (resolution.status === 'resolved') {
+    const { head } = resolution;
+    if (BigInt(head.assertionVersion) !== version) return false;
+    const sameRoot = head.privateMerkleRoot?.toLowerCase() === (confirmed.privateMerkleRoot && ethers.hexlify(confirmed.privateMerkleRoot));
+    // With another private part it is another share, also on a node that may not hold that part.
+    return sameRoot ? isLaterShareOfVersion(store, asset, head, confirmed)
+      : (await heldPublicQuads(store, asset)).length === head.publicTripleCount;
+  }
+  // Without a head, the author's seal in the catalog says which share the content belongs to.
+  if (resolution.status === 'corrupt' || await newerCatalogShareVersion(store, asset, version - 1n) !== version) return false;
+  const [held, published] = [await heldPublicQuads(store, asset), confirmed.publicQuads.filter((quad) => !isSwmMerkleExcludedQuad(quad))].map(computePublicRootV10);
+  return (held && ethers.hexlify(held)) !== (published && ethers.hexlify(published));
+}
+
+/**
  * A receiving node has stored the published version `asset.scope` names: drop the asset's shared
- * graph, unless a newer version was shared in the meantime. A gossiped share names its version in
- * the shared-memory head, a catalog share in its seal. Returns the version that was kept.
+ * graph, unless a newer version was shared in the meantime, or other content than `confirmed` with
+ * the same number. A gossiped share names its version in the shared-memory head, a catalog share in
+ * its seal. Returns the version that was kept. Without `confirmed` the number alone decides.
  *
  * This takes the asset's shared-memory write lock, so no share arrives between check and removal.
  * Call it without the materialization lock: other work may take the two in the other order.
@@ -145,6 +168,7 @@ export async function dropPublishedShare(
   store: TripleStore,
   writeLocks: Map<string, Promise<void>>,
   asset: { readonly contextGraphId: string; readonly subGraphName?: string; readonly scope: GraphKnowledgeAssetScope },
+  confirmed?: ConfirmedShareContentV1,
 ): Promise<bigint | undefined> {
   const { contextGraphId, scope } = asset;
   const subGraphName = asset.subGraphName || undefined;
@@ -159,7 +183,8 @@ export async function dropPublishedShare(
       .map((row) => /^"(\d+)"/.exec(row['version'] ?? '')?.[1])
       .map((version) => (version === undefined ? 0n : BigInt(version)))
       .find((version) => version > published);
-    const newer = newerHead ?? await newerCatalogShareVersion(store, asset, published);
+    const newer = newerHead ?? await newerCatalogShareVersion(store, asset, published)
+      ?? (confirmed && await holdsOtherShareOfVersion(store, { contextGraphId, subGraphName, scope }, published, confirmed) ? published : undefined);
     if (newer === undefined) {
       await store.dropGraph(knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.SharedWorkingMemory, scope, subGraphName));
     }

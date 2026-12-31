@@ -58,6 +58,48 @@ describe('publication lifecycle projection reuse', () => {
     expect(await raw.query(`ASK { GRAPH <${GRAPH}> { <${SUBJECT}> <${MARKER}> ?value } }`))
       .toEqual({ type: 'boolean', value: false });
   });
+
+  it('keeps the cached authority over an update that declares its whole change, and drops it over one that does not', async () => {
+    const { store, projection } = await stack();
+    const graph = 'urn:test:control-plane';
+    const subject = 'urn:test:job';
+    const update = `INSERT DATA { GRAPH <${graph}> { <${subject}> <urn:test:status> "broadcast" } }`;
+    const revision = projection.readContextGraphAuthorityFactsRevision(CG);
+    const change = { removals: [{ graph, subject }], quads: [{ graph, subject, predicate: 'urn:test:status', object: '"broadcast"' }] };
+    await store.update!(update, { writtenGraphs: [graph], change });
+    expect(projection.readContextGraphAuthorityFactsRevision(CG)).toBe(revision);
+    await store.update!(update, { writtenGraphs: [graph] });
+    expect(projection.readContextGraphAuthorityFactsRevision(CG)).not.toBe(revision);
+  });
+
+  it.each([
+    { entry: 'roster entry', field: 'allowedAgents', subject: contextGraphDataUri(CG), predicate: DKG_ONTOLOGY.DKG_ALLOWED_AGENT },
+    { entry: 'delegation', field: 'delegations', subject: `did:dkg:agent-delegation:${CG}:${AUTHOR}`, predicate: DKG_ONTOLOGY.DKG_DELEGATION_AGENT },
+  ] as const)('drops the cached authority over an update that declares a removed or added $entry', async ({ field, subject, predicate }) => {
+    const { raw, store, projection } = await stack();
+    const quad = { graph: GRAPH, subject, predicate, object: `"${AUTHOR}"` };
+    const pattern = `GRAPH <${GRAPH}> { <${subject}> <${predicate}> `;
+    await raw.insert([quad]);
+    projection.markDirty(CG);
+    const query = vi.spyOn(raw, 'query');
+    expect((await projection.get(CG))[field]).toHaveLength(1);
+    const reads = query.mock.calls.length;
+    expect((await projection.get(CG))[field]).toHaveLength(1);
+    expect(query).toHaveBeenCalledTimes(reads); // from the cache
+
+    // Revoked: only the declared removal says so, there is nothing to insert.
+    const granted = projection.readContextGraphAuthorityFactsRevision(CG);
+    await store.update!(`DELETE WHERE { ${pattern} ?agent } }`, { writtenGraphs: [GRAPH], change: { removals: [{ graph: GRAPH, subject }], quads: [] } });
+    const revoked = projection.readContextGraphAuthorityFactsRevision(CG);
+    expect(revoked).not.toBe(granted);
+    expect((await projection.get(CG))[field]).toEqual([]);
+
+    // Granted again: only the declared quad says so, there is nothing to remove.
+    await store.update!(`INSERT DATA { ${pattern} "${AUTHOR}" } }`, { writtenGraphs: [GRAPH], change: { removals: [], quads: [quad] } });
+    expect(projection.readContextGraphAuthorityFactsRevision(CG)).not.toBe(revoked);
+    expect((await projection.get(CG))[field]).toHaveLength(1);
+  });
+
   it('invalidates real roster and delegation removals even on a lifecycle-shaped subject', async () => {
     const { raw, store, projection } = await stack();
     await store.insert([{ graph: GRAPH, subject: SUBJECT,

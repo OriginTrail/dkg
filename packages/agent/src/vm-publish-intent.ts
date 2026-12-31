@@ -2,19 +2,41 @@ import { PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE } from '@origintrail-official/dkg-cor
 import type { FinalizedAssertionVmPublishIntentOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { DEFAULT_SWM_TTL_MS } from './dkg-agent-constants.js';
-import { settleBesideQueue } from './late-publish-record.js';
+import { bareRoot, settleBesideQueue } from './late-publish-record.js';
 import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publication-admission.js';
 import { planKnowledgeAssetVmPublication, type KnowledgeAssetVmPublishRequestWithoutIntentKey, createKnowledgeAssetVmPublishIntentKey } from './internal/knowledge-asset-vm-publish-request.js';
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
-import { contextGraphMetaUri, contextGraphAssertionUri, parseAssertionSealQuads, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope, ASYNC_PUBLISH_FOREIGN_AUTHOR_CODE, type ContextGraphIdV1 } from '@origintrail-official/dkg-core';
+import { contextGraphMetaUri, contextGraphAssertionUri, assertionLifecycleUri, parseAssertionSealQuads, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope, ASYNC_PUBLISH_FOREIGN_AUTHOR_CODE, type ContextGraphIdV1 } from '@origintrail-official/dkg-core';
 import { controlStoreOptions, GraphManager } from '@origintrail-official/dkg-storage';
-import { DKGPublisher, resolveKnowledgeAssetWorkspaceHead, workspaceHeadIncludesShareOperationId, type LiftRequestAuthorSeal, type KnowledgeAssetVmPublishRequest, type AsyncKnowledgeAssetVmPublishPreflightResult } from '@origintrail-official/dkg-publisher';
+import { DKGPublisher, SWM_CURRENT_ASSERTION_PRED, assertionLifecycleWriteLockKey, tryWithKeyedLocks, resolveKnowledgeAssetWorkspaceHead, workspaceHeadIncludesShareOperationId, type LiftRequestAuthorSeal, type KnowledgeAssetVmPublishRequest, type AsyncKnowledgeAssetVmPublishPreflightResult } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { resolveDurableGraphScopedAuthorSealCandidateV1 } from './durable-author-seal-resolver-v1.js';
 import { packKnowledgeAssetIdFromIdentity } from './ka-identity.js';
 import { latestShareOperationId, notFullShareError, versionGapError } from './vm-publish-workflow-helpers.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import { readCatalogShareAuthorSeal } from './catalog-share-author-seal.js';
+
+type AssertionRecord = NonNullable<Awaited<ReturnType<DKGAgent['assertion']['history']>>>;
+
+/**
+ * A share names its version on the asset's record only once it has told the other nodes. Until then, and when the node
+ * stopped in between, the record of an asset that was shared or published before still names that earlier version as the
+ * shared one, and the queued job would be refused for that. So this names it, for a share that is complete here. Whoever
+ * changes the asset right now has the lock: then, and when the record no longer is that of the share, nothing is
+ * written. Returns the record.
+ */
+async function nameSharedVersion(agent: DKGAgent, found: AssertionRecord, shareOperationId: string, root: string, subGraphName?: string): Promise<AssertionRecord> {
+  const { contextGraphId, name, agentAddress } = found;
+  const named = await tryWithKeyedLocks(agent['writeLocks'], [assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress, subGraphName)], async () => {
+    const now = await agent.assertion.history(contextGraphId, name, { agentAddress, subGraphName });
+    if (now?.state !== 'promoted' || latestShareOperationId(now) !== shareOperationId
+      || bareRoot(now.wmCurrentAssertion) !== root || bareRoot(now.vmCurrentAssertion) !== bareRoot(found.vmCurrentAssertion)) return found;
+    await agent._stampPointerIfDivergedFromVm(assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName),
+      SWM_CURRENT_ASSERTION_PRED, root, contextGraphMetaUri(contextGraphId));
+    return { ...now, swmCurrentAssertion: root };
+  });
+  return named.acquired ? named.value : found;
+}
 
 export class VmPublishIntentMethods extends DKGAgentBase {
   async resolveFinalizedAssertionVmPublishIntent(this: DKGAgent,
@@ -32,7 +54,7 @@ export class VmPublishIntentMethods extends DKGAgentBase {
     // default — again exactly as the sync lane does.
     const callerAgentAddress = opts?.callerAgentAddress ?? opts?.agentAddress;
     const publisher = opts?.publisherOverride ?? this.publisher;
-    const history = await this.assertion.history(contextGraphId, name, {
+    let history = await this.assertion.history(contextGraphId, name, {
       agentAddress,
       ...(opts?.subGraphName ? { subGraphName: opts.subGraphName } : {}),
     });
@@ -202,6 +224,10 @@ export class VmPublishIntentMethods extends DKGAgentBase {
         throw versionGapError(seal.kaUal, seal.assertionVersion, requiredVersion);
       }
     }
+    // A first share has no earlier version on the record, and needs nothing.
+    if (history.swmCurrentAssertion && bareRoot(history.swmCurrentAssertion) !== merkleBare) {
+      history = await nameSharedVersion(this, history, shareOperationId, merkleBare, opts?.subGraphName);
+    }
     const sealMerkleRoot = (merkleBare.startsWith('0x') ? merkleBare : `0x${merkleBare}`) as `0x${string}`;
     const queuedSeal: LiftRequestAuthorSeal = {
       merkleRoot: ethers.hexlify(seal.merkleRoot) as `0x${string}`,
@@ -272,11 +298,6 @@ export class VmPublishIntentMethods extends DKGAgentBase {
     const { graphScopedRequest: request } = admitQueuedCatalogPublicationV1(this, inputRequest);
     if (!request) throw new LegacyKnowledgeAssetReadOnlyError();
     createGraphKnowledgeAssetScope(request.kaUal, request.assertionVersion);
-    const bareRoot = (value?: string | null): string | undefined => {
-      const trimmed = value?.trim().toLowerCase();
-      if (!trimmed) return undefined;
-      return trimmed.startsWith('0x') ? trimmed.slice(2) : trimmed;
-    };
     const stale = (message: string): Error & { code: 'PUBLISH_INTENT_STALE' } =>
       Object.assign(new Error(message), { code: 'PUBLISH_INTENT_STALE' as const });
 

@@ -730,7 +730,8 @@ export class UpdateHandler {
       );
       return;
     }
-    const newer = await dropPublishedShare(this.store, this.writeLocks, { contextGraphId: request.contextGraphId, ...graphUpdate });
+    const newer = await dropPublishedShare(this.store, this.writeLocks, { contextGraphId: request.contextGraphId, ...graphUpdate },
+      { publicQuads, privateMerkleRoot: graphUpdate.privateMerkleRoot });
     if (newer !== undefined) this.log.info(ctx, `Kept the shared version ${newer} of ${graphUpdate.scope.ual}`);
 
     if (verifiedBlockNumber !== undefined) {

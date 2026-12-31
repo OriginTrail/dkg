@@ -186,4 +186,30 @@ describe("the agents' routes", () => {
     expect(status.body.calls).toMatchObject({ enabled: true, keyId: key.keyId, budget: String(TRAC), left: String(TRAC) });
     for (const text of [answer.text, status.text]) expect(text).not.toContain(secret);
   });
+
+  it('answer 503, to try again, to a chat call past 512 KiB the node has no room for, and the gateway answers one it has room for', async () => {
+    const { key } = await gateway.keys.make({ label: 'agent calls', budget: TRAC, services: null, rps: 1_000, expiresAt: null }, 1);
+    settings = { ...settings, callKey: key.keyId };
+    const chat = { model: MODEL_A, messages: [{ role: 'user', content: 'x'.repeat(600 * 1024) }] };
+    const room = gateway.largeRoom;
+    const before = room.free;
+    const held = Array.from({ length: before }, () => room.take()!);
+    try {
+      expect(await api('POST', '/api/marketplace/agent/chat', chat)).toMatchObject({ status: 503, body: { code: 'large_calls_busy', retryable: true } });
+    } finally {
+      for (const giveBack of held) giveBack();
+    }
+    expect(await api('POST', '/api/marketplace/agent/chat', chat)).toMatchObject({ status: 402, body: { error: { code: 'no_subscription' } } });
+    expect(room.free).toBe(before);
+  });
+
+  it('answer 413 to a chat call whose body is over the limit', async () => {
+    const { key } = await gateway.keys.make({ label: 'agent calls', budget: TRAC, services: null, rps: 1, expiresAt: null }, 1);
+    settings = { ...settings, callKey: key.keyId };
+    const chat = { model: MODEL_A, messages: [{ role: 'user', content: 'x'.repeat(5 * 1024 * 1024) }] };
+    expect(await api('POST', '/api/marketplace/agent/chat', chat)).toMatchObject({
+      status: 413,
+      body: { code: 'request_too_large', retryable: false, error: 'the body is larger than 5242880 bytes: send a shorter conversation', max_request_bytes: 5_234_688 },
+    });
+  });
 });

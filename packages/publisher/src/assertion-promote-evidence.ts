@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import {
   assertionLifecycleUri, assertSafeIri, contextGraphAssertionUri, contextGraphMetaUri,
   parseAssertionSealQuads,
@@ -75,16 +76,38 @@ function claimColumn(result: QueryResult, column: 'id' | 'intent', expected: str
   return 'malformed';
 }
 
-/** Compare both independent reads. Missing data alone is no evidence of another writer. */
-export function promoteClaimRefusal(
-  ids: QueryResult, intents: QueryResult, operationId: string, serializedIntent: string,
-) {
+/** What the two reads say about a claim. Holds no raw values either. */
+function compareClaim(ids: QueryResult, intents: QueryResult, operationId: string, serializedIntent: string) {
   const id = claimColumn(ids, 'id', operationId);
   const intent = claimColumn(intents, 'intent', serializedIntent);
-  if (id === 'match' && intent === 'match') return;
-  const corrupt = id === 'malformed' || intent === 'malformed';
-  const other = id === 'different' || intent === 'different' || id === 'multiple' || intent === 'multiple';
-  const outcome = corrupt ? 'corrupt' : other ? 'conflicting' : 'inconclusive';
+  const outcome = id === 'match' && intent === 'match' ? 'match'
+    : id === 'malformed' || intent === 'malformed' ? 'corrupt'
+      : id === 'different' || intent === 'different' || id === 'multiple' || intent === 'multiple' ? 'conflicting'
+        : 'inconclusive';
+  return { outcome, id, intent } as const;
+}
+
+/** How long to wait before each further look at a claim that came back without one of its values. */
+const CLAIM_LOOK_PAUSES_MS = [10, 100, 500];
+
+/**
+ * Compare both independent reads. Missing data alone is no evidence of another writer: a store
+ * can answer one read without a value that it has, and gives it at the next one. So both are
+ * read again then, and only a claim that stays incomplete is refused.
+ */
+export async function promoteClaimRefusal(
+  readClaim: () => Promise<readonly [ids: QueryResult, intents: QueryResult]>,
+  operationId: string, serializedIntent: string,
+) {
+  const look = async () => compareClaim(...await readClaim(), operationId, serializedIntent);
+  let claim = await look();
+  for (const pauseMs of CLAIM_LOOK_PAUSES_MS) {
+    if (claim.outcome !== 'inconclusive') break;
+    await sleep(pauseMs);
+    claim = await look();
+  }
+  const { outcome, id, intent } = claim;
+  if (outcome === 'match') return;
   const code = id === 'malformed' ? 'KA_SHARE_OPERATION_ID_CORRUPT'
     : intent === 'malformed' ? 'KA_PROMOTE_OPERATION_INTENT_CORRUPT' : 'KA_SHARE_OPERATION_ID_CONFLICT';
   const error = Object.assign(
@@ -93,5 +116,5 @@ export function promoteClaimRefusal(
   );
   // Malformed literals previously threw before withdrawal. Leave the records
   // intact in that case. A mismatch withdraws only the two quads we wrote.
-  return { error, withdraw: !corrupt };
+  return { error, withdraw: outcome !== 'corrupt' };
 }

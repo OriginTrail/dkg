@@ -17,6 +17,8 @@ import { ContextGraphResolveMethods } from '../../src/dkg-agent-cg-resolve.js';
 import { LifecycleSyncMethods } from '../../src/dkg-agent-lifecycle.js';
 import { SyncVerifyWorker } from '../../src/sync-verify-worker.js';
 import { createDurableSyncAccumulator, finalizeDurableSyncCompletion } from '../../src/sync/durable-progress.js';
+import { DurableRecoveryProgress } from '../../src/sync/durable-recovery-progress.js';
+import { DurableRecoveryRunner } from '../../src/sync/durable-recovery-runner.js';
 import { createChallengePinnedExactAssetSelection, createUalOnlyExactAssetSelection } from '../../src/sync/exact-assets.js';
 import { EXACT_BATCH_STREAM_PROTOCOL, EXACT_BATCH_FRAME_KIND as K, type ExactBatchFrame } from '../../src/sync/exact-batch-stream-contract.js';
 import type { ExactBatchAgentSession } from '../../src/sync/requester/exact-batch-stream.js';
@@ -24,6 +26,7 @@ import type { ExactRecoveryTransportMode } from '../../src/sync/requester/exact-
 import {
   type VmRecoveryRegisteredPublicEvidence
 } from '../../src/vm-recovery-pass-authority.js';
+import { syncScopeOwner } from './sync-scope.js';
 
 export const CG = 'exact-batch-host-verdict';
 export const ctx = { operationId: 'exact-batch-host-verdict', operationName: 'sync' } as OperationContext;
@@ -57,6 +60,7 @@ export function createExactBatchHostFixture(cleanups: Array<() => Promise<void>>
   });
   const byId = new Map(items.map(item => [item.kaId, item]));
   const wallet = ethers.Wallet.createRandom();
+  const durableRecoveryProgress = new DurableRecoveryProgress(syncScopeOwner(CG).syncScope);
   // The fake host follows the established prototype-call pattern: only host
   // dependencies used by this lifecycle seam are supplied, with an owned store.
   const host: any = {
@@ -82,6 +86,7 @@ export function createExactBatchHostFixture(cleanups: Array<() => Promise<void>>
     fetchSyncPages: vi.fn(), insertSyncedQuadsAndInvalidateListCache: vi.fn(),
     subscribedContextGraphs: new Map([[CG, { onChainId: '14' }]]),
     contextGraphBindingState: new ContextGraphBindingState(), graphScopedStoreClosed: false,
+    durableRecoveryProgress, durableRecovery: new DurableRecoveryRunner({ observer: durableRecoveryProgress }),
     workLifetime: new AgentWorkLifetime(),
     captureExperimentalExactBatchRefusalScope: LifecycleSyncMethods.prototype.captureExperimentalExactBatchRefusalScope,
     requireLocalCgMatchesOnChainSlot: vi.fn(async (cg: string, id: string) => cg === CG && id === '14'),

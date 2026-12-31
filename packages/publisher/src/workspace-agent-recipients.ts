@@ -15,7 +15,7 @@ import { resolveWorkspaceAgentRecipientKeys } from './workspace-agent-recipient-
 export { resolveWorkspaceAgentRecipientKeys } from './workspace-agent-recipient-keys.js';
 
 import { WorkspaceAgentEncryptionKeyMissingError, isWorkspaceAgentEncryptionKeyMissingError } from './workspace-recipient-key-errors.js';
-export { WorkspaceAgentEncryptionKeyMissingError, isWorkspaceAgentEncryptionKeyMissingError } from './workspace-recipient-key-errors.js';
+export { WorkspaceAgentEncryptionKeyMissingError, WORKSPACE_RECIPIENT_KEY_MISSING_CODE, isWorkspaceAgentEncryptionKeyMissingError } from './workspace-recipient-key-errors.js';
 
 import { WORKSPACE_RECIPIENT_DEPENDENCIES } from './workspace-recipient-dependencies.js';
 import { stringBinding, stripRdfLiteral } from './sparql-binding-literal.js';

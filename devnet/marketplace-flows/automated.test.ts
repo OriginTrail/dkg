@@ -20,12 +20,14 @@
  *      buyer is granted by the account owner's wallet and pays from the
  *      account's base. The chain and each buyer's records agree.
  *   3. Calls through both gateways reach the seller, which serves them from
- *      its backend: plain calls; a call with tools to C, and the call with the
+ *      its backend: plain calls; a call of 3 MB to A, which states its context;
+ *      a call with tools to C, and the call with the
  *      tool's result; and streamed calls, which the gateway answers whole once
  *      they are paid. The seller lands the receipts once it has a proof score;
  *      the chain, the buyers' reconciliations and statements and the seller's
- *      earnings agree. The seller withdraws service B, and its offer leaves the
- *      catalog.
+ *      earnings agree. A call its backend refuses holds its most of the budget
+ *      until the next one, signed under the same nonce, has landed. The seller
+ *      withdraws service B, and its offer leaves the catalog.
  *   4. Mid-epoch, ServiceSubscriptions is replaced through the Hub, as a deploy
  *      on a live network replaces it. Both buyers' nodes take up the new
  *      contract; a grant consent signed for the old one and not yet sent is
@@ -111,6 +113,9 @@ const SERVICE_A = ethers.id(MODEL_A).toLowerCase();
 const SERVICE_B = ethers.id(MODEL_B).toLowerCase();
 const SERVICE_C = ethers.id(MODEL_C).toLowerCase();
 const BACKEND_KEY_B = `devnet-backend-key-${STAMP}`;
+/** The context the seller states for A, in tokens, the most a setting may: A takes the largest calls there are, 5 MiB. */
+const CONTEXT_A = 1_048_576;
+const LARGEST_BODY_A = 5 * CONTEXT_A - 8_192;
 /** Wei per token: what the seller asks, and the most the buyers pay. */
 const PRICE = 1_000_000_000_000n;
 const MAX_PRICE = 2n * PRICE;
@@ -135,10 +140,10 @@ const ASK = { role: 'user', content: 'Look up the word devnet.' };
 const LISTING_TIMEOUT_MS = 420_000;
 const SCORE_TIMEOUT_MS = 600_000;
 
-const setupOf = (model: string, backendModel: string, options: { backendKey?: string; api?: 'responses' } = {}) => ({
+const setupOf = (model: string, backendModel: string, options: { backendKey?: string; api?: 'responses'; contextTokens?: number } = {}) => ({
   kind: 'model',
   config: {
-    model, pricePerUnit: String(PRICE), capacity: 4,
+    model, pricePerUnit: String(PRICE), capacity: 4, ...(options.contextTokens ? { contextTokens: options.contextTokens } : {}),
     backend: { kind: 'openai', baseUrl: stub.baseUrl, model: backendModel, timeoutMs: 20_000, ...(options.api ? { api: options.api } : {}) },
   },
   ...(options.backendKey !== undefined ? { backendKey: options.backendKey } : {}),
@@ -384,7 +389,7 @@ describe.sequential('the marketplace on devnet nodes', () => {
     expect(stub.answeredFor('echo-tools').map((c) => c.path), "C's backend is called through the Responses API").toEqual(['/v1/responses']);
 
     // An offer prices the epoch it is published in and the next: a service is listed from the running epoch on.
-    const addedA = ok(await api(seller, 'POST', `${M}/seller/offerings`, { setup: setupOf(MODEL_A, 'echo-a'), fromEpoch: E + 1 }), 'add A');
+    const addedA = ok(await api(seller, 'POST', `${M}/seller/offerings`, { setup: setupOf(MODEL_A, 'echo-a', { contextTokens: CONTEXT_A }), fromEpoch: E + 1 }), 'add A');
     expect(addedA).toMatchObject({ serviceId: SERVICE_A, waitsForRestart: true, restartNeeded: true, listing: null });
     const addedB = ok(await api(seller, 'POST', `${M}/seller/offerings`, { setup: setupOf(MODEL_B, 'echo-b', { backendKey: BACKEND_KEY_B }), fromEpoch: E + 1 }), 'add B');
     expect(addedB).toMatchObject({ serviceId: SERVICE_B, waitsForRestart: true });
@@ -553,6 +558,36 @@ describe.sequential('the marketplace on devnet nodes', () => {
     expect(BigInt(view.ledger.heldValue), 'the seller holds a receipt of each call').toBe(valueOf('wallet') + valueOf('account'));
   }, 180_000);
 
+  step('3a2. calls of 3 MB and of the largest body A states reach it and pay for the tokens the backend counted; one past what A takes is refused unsent', async () => {
+    const models = ok(await api(buyer, 'GET', `${M}/v1/models`, undefined, accessKey.secret), 'models').data;
+    expect(models.find((m: any) => m.service_id === SERVICE_A)).toMatchObject({ max_request_bytes: LARGEST_BODY_A, context_length: CONTEXT_A });
+    expect(models.find((m: any) => m.service_id === SERVICE_B)).toMatchObject({ max_request_bytes: 516_096 });
+
+    const content = 'A synthetic line of devnet text. '.repeat(91_000);
+    const answered = stub.answeredFor('echo-a').length;
+    const large = await servedCall(buyer, accessKey, MODEL_A, 'wallet', { messages: [{ role: 'user', content }] });
+    expect(Number(large.marketplace.units), "the backend's count, not the call's size").toBe(UNITS_PER_CALL);
+    const taken = stub.answeredFor('echo-a').slice(answered);
+    expect(taken, 'the backend answered it once').toHaveLength(1);
+    expect((taken[0]!.body.messages as Array<{ content: string }>)[0]!.content.length, 'it got the whole text').toBe(content.length);
+
+    // The largest body, to the byte: past the 4 MiB that stream buffers often stop at.
+    const filled = (bytes: number) => ({ messages: [{ role: 'user', content: 'x'.repeat(bytes) }], max_tokens: 16 });
+    const most = LARGEST_BODY_A - JSON.stringify({ model: MODEL_A, ...filled(0) }).length;
+    const largest = await servedCall(buyer, accessKey, MODEL_A, 'wallet', filled(most));
+    expect(Number(largest.marketplace.units)).toBe(UNITS_PER_CALL);
+    const all = stub.answeredFor('echo-a').slice(answered);
+    expect(all, 'the backend answered each once').toHaveLength(2);
+    expect((all[1]!.body.messages as Array<{ content: string }>)[0]!.content.length, 'it got all of the largest').toBe(most);
+
+    // One the route still reads and the gateway refuses, and one the route does not read.
+    for (const bytes of [most + 8_192, 5 * CONTEXT_A + 1]) {
+      expect(await chat(buyer, accessKey.secret, MODEL_A, filled(bytes)), 'a call past what A takes')
+        .toMatchObject({ status: 413, json: { error: { code: 'request_too_large' }, max_request_bytes: LARGEST_BODY_A } });
+    }
+    expect(stub.answeredFor('echo-a')).toHaveLength(answered + 2);
+  }, 240_000);
+
   step("3b. a call with tools reaches C, which the seller calls through its backend's Responses API; the tool's result goes back in the next call", async () => {
     const sent = stub.calls.length;
     const asked = await servedCall(buyer, accessKey, MODEL_C, 'wallet', { ...C_CALL, messages: [ASK], tools: [TOOL], tool_choice: 'auto' });
@@ -638,6 +673,39 @@ describe.sequential('the marketplace on devnet nodes', () => {
     expect(keys.find((k: any) => k.keyId === accessKey.keyId), 'the key is listed, without its secret').toBeDefined();
     expect(JSON.stringify(keys)).not.toContain(accessKey.secret);
   }, 120_000);
+
+  step("3e2. a refused call's amount is free once the next one, under the same nonce, has landed, and the chain counts that one alone", async () => {
+    const budgetOfA = async () => {
+      const listed = ok(await api(buyer, 'GET', `${M}/subscriptions`), 'subscriptions').subscriptions
+        .find((s: any) => s.subscriptionId.toLowerCase() === walletSubscription.toLowerCase());
+      return listed.budgets.find((b: any) => b.serviceId.toLowerCase() === SERVICE_A);
+    };
+    await waitFor(`node${BUYER} has seen its calls land`, 60_000, 2_000, async () => ((await budgetOfA()).held === '0' ? true : null));
+    const index = (await budgetOfA()).budgetIndex;
+    const usedBefore = await chain.qis.budgetUsed(walletSubscription, index);
+    // The seller's place among the subscription's nonces: the word its next one is in, before and after.
+    const nonceBits = async () => {
+      const word = BigInt(await chain.qis.nonceWord(walletSubscription, sellerId, 0));
+      return word.toString(2).replaceAll('0', '').length;
+    };
+    const noncesBefore = await nonceBits();
+
+    stub.refuseNext('echo-a', 400);
+    const refused = await chat(buyer, accessKey.secret, MODEL_A, { max_tokens: 4_000 });
+    expect(refused, "the backend's refusal").toMatchObject({ status: 502, json: { error: { code: 'seller_refused' }, sellerCode: 'BadRequest' } });
+    const { held: most } = await budgetOfA();
+    expect(BigInt(most), "the refused call's most, more than its output limit costs").toBeGreaterThan(4_000n * PRICE);
+
+    // The next one is served, and holds nothing more.
+    await servedCall(buyer, accessKey, MODEL_A, 'wallet');
+    expect((await budgetOfA()).held).toBe(most);
+    await landAll();
+    await waitFor(`node${BUYER} holds nothing of A's budget any more`, 60_000, 2_000, async () => ((await budgetOfA()).held === '0' ? true : null));
+    expect(await chain.qis.budgetUsed(walletSubscription, index) - usedBefore, 'the chain charged the receipt alone').toBe(BigInt(UNITS_PER_CALL) * PRICE);
+    expect(await nonceBits() - noncesBefore, 'one nonce for the two calls').toBe(1);
+    await expectLandedOnChain();
+    await expectLedgersAgree();
+  }, 480_000);
 
   step('3f. the seller withdraws service B: its offer leaves the catalog, and calls to it stop', async () => {
     ok(await api(seller, 'POST', `${M}/seller/offerings/${SERVICE_B}/withdraw`), 'withdraw B');

@@ -17,7 +17,10 @@
  *      once (429, or 503 for the gateway);
  *   5. a seller, from the router; a call with tools (`usesTools`) only one
  *      whose quote says it takes them, and 400 `tools_unsupported` before
- *      anything is signed when no seller that serves now does;
+ *      anything is signed when no seller that serves now does. A large call
+ *      (large-calls.ts) goes only to one that takes its size, else 413, and
+ *      has that seller to itself among the subscription's calls
+ *      (gateway-large.ts);
  *   6. the soft ceiling: what the budget used on chain, what this node's calls
  *      on it may still cost, and this call's most value stay under 95% of the
  *      budget. A call that landed is in the first two until the gateway has
@@ -25,8 +28,12 @@
  *      the budget again, which a top-up may have raised;
  *   7. the key's own budget: the call reserves its most value of it, beside
  *      the key's other calls in flight;
- *   8. the request, signed by the subscription's session key: a nonce from a
- *      counter per subscription and seller, written before it is signed;
+ *   8. for a large call, a place at its seller, asked for before it is signed;
+ *      then the request, signed by the subscription's session key: the nonce of
+ *      a call this seller refused, when the call may take it over
+ *      (nonce-costs.ts), and steps 6 and 7 then count only what its most value
+ *      is more; otherwise a new one from a counter per subscription and seller,
+ *      written before it is signed;
  *      `issuedAt` half a minute before the chain's time, for a seller whose
  *      head is a block or two behind, and never before `startsAt`; an expiry
  *      ten minutes on, or at the stop time if that is sooner; `maxUnits` the
@@ -51,9 +58,11 @@
  * key signed: one refused, unanswered, or answered with a receipt that fails a
  * check counts at its request's most value, against the budget until the chain
  * shows its nonce used, and against its key until the epoch is made final,
- * when the key is charged that value if the request landed. A seller that
- * refuses or leaves unanswered `MAX_UNSETTLED_PER_SELLER` calls in an epoch is
- * out of routing for the rest of it, so its calls hold no more. The activity
+ * when the key is charged that value if the request landed. Calls under one
+ * nonce count at the most value of them all, once, and at the receipt of the
+ * one that was served once the chain shows the nonce used. A seller that
+ * refuses or leaves unanswered `MAX_UNSETTLED_PER_SELLER` calls in an epoch,
+ * but for those too long for its model, is out of routing for the rest of it. The activity
  * lists these calls too, at their most value, with why.
  *
  * Its job, every tick: the calls whose nonces the chain shows used have
@@ -82,31 +91,40 @@ import {
 import { migrateReceipts } from './gateway-receipt-domains.js';
 import { NO_FX, type Fx } from './config.js';
 import type { BuyerLedger } from './buyer-ledger.js';
-import { budgetOf, callOutcome, exposureOf, isKept, SOFT_CEILING_PERCENT, type HeldReceipt, type OpenReceipt, type CallOutcome, type UnresolvedReceipt } from './gateway-book.js';
+import { budgetOf, callOutcome, SOFT_CEILING_PERCENT, type HeldReceipt, type OpenReceipt, type CallOutcome, type UnresolvedReceipt } from './gateway-book.js';
 import { CallerGone, Turns, TurnsFull, type TurnLimits } from './gateway-turns.js';
-import type { AccessKey, AccessKeys } from './keys.js';
+import type { AccessKeys } from './keys.js';
 import { serviceIdOf } from './offers.js';
 import { chatShape, type GatewayChatAnswer } from './gateway-chat.js';
+import { SellerTurns, askForPlace, largeSizeAt, noRoute, sellerTurn, sendLargeCall, serveMessage } from './gateway-large.js';
+import {
+  epochEnding, fail, gone, isTooLong, tooLarge, tooManyTokens,
+  type CallOptions, type CallShape, type GatewayAnswer, type GatewayCaller, type PaidAnswer, type PreparedCall,
+  type ServedForCaller, type ShapedResponse,
+} from './gateway-types.js';
+import { LARGE_CALLS, NODE_LARGE_ROOM, largestBodyFor, takesSize, type LargeRoom } from './large-calls.js';
 export { unitsBound, type GatewayChatAnswer } from './gateway-chat.js';
+export type {
+  CallOptions, CallShape, GatewayAnswer, GatewayCaller, PaidAnswer, PreparedCall, ServedForCaller, ShapedResponse,
+} from './gateway-types.js';
+import { TOO_LONG, addedBy, byNonce, isKept, nonceCost, nonceToTake, usedOf } from './nonce-costs.js';
 import { reconcileSubscription, type ReconciledRow } from './reconcile.js';
-import { CALL_RETRY_MS, type Route, type RouteNeeds, type Router } from './router.js';
+import { CALL_RETRY_MS, type Route, type Router } from './router.js';
 import { receiptSignerOf, DEFAULT_STOP_SERVING_SECONDS } from './seller.js';
 import type { BuyerStore } from './store.js';
 import { amount } from './views.js';
 import {
+  LARGE_CALL_MESSAGES,
   PEER_LIMITS,
   WireError,
   decodeMessage,
-  encodeMessage,
   inferenceBodyFromWire,
   receiptFromWire,
   receiptToWire,
   requestToWire,
   type InferenceBody,
   type ReceiptWire,
-  type ServeAnswerReceived,
   type ServeRefusal,
-  type ServeUsage,
 } from './wire.js';
 
 /** How long a request may wait for its seller. */
@@ -117,6 +135,8 @@ const REQUEST_LIFETIME_SECONDS = 600;
  * so a call that cannot have this long before the sellers' stop time waits for the next epoch.
  */
 export const MIN_REQUEST_SECONDS = Math.ceil(PEER_LIMITS.serveTimeoutMs / 1_000) + 30;
+/** The same for a large call, which is given longer. */
+export const MIN_LARGE_REQUEST_SECONDS = Math.ceil(LARGE_CALLS.serveTimeoutMs / 1_000) + 30;
 /** How long a caller refused for want of room is asked to wait. */
 const BUSY_RETRY_AFTER_SECONDS = 5;
 /** How far a request's `issuedAt` is before the chain's time as read: a seller whose head is behind takes it. */
@@ -124,26 +144,6 @@ export const ISSUED_BEFORE_SECONDS = 30;
 /** The calls one seller may refuse or leave unanswered in an epoch before it is out of routing for the rest of it. */
 export const MAX_UNSETTLED_PER_SELLER = 8;
 const DEFAULT_MAX_TOKENS = 512;
-
-export interface GatewayAnswer {
-  status: number;
-  body: unknown;
-  headers?: Record<string, string>;
-}
-
-type Refusal = GatewayAnswer & { kind: 'refusal' };
-export type PaidAnswer<Output> = Refusal
-  | { kind: 'completion'; status: 200; body: Output; headers?: Record<string, string> };
-
-/** Who calls, once checked: a live access key. A node or agent token is not one. */
-export interface GatewayCaller {
-  key: AccessKey;
-}
-
-export interface CallOptions {
-  /** Aborted when the call's client goes away. */
-  signal?: AbortSignal;
-}
 
 export interface GatewayDeps {
   chain: MarketplaceChainAdapter;
@@ -155,6 +155,13 @@ export interface GatewayDeps {
   keys: AccessKeys;
   /** Send a `serve` message to a seller and read the answer's bytes. */
   send(peerId: string, payload: Uint8Array, messageId: string): Promise<Uint8Array>;
+  /**
+   * The same on `serve-large`, within `timeoutMs`, and this node's peer id, which the question before a large call
+   * names. Without them the gateway sends no large calls.
+   */
+  large?: { peerId: string; send(peerId: string, payload: Uint8Array, messageId: string, timeoutMs: number): Promise<Uint8Array> };
+  /** The node's room for large calls; the one its seller shares, by default. */
+  largeRoom?: LargeRoom;
   /** The model URN of a service in an epoch, from the offers, for listing models. */
   modelOf?(serviceId: string, epoch: number): Promise<string | undefined>;
   /** The sellers' stop time before an epoch's end. Default 180. */
@@ -184,55 +191,14 @@ export interface CallView {
   units: number;
   value: string;
   valueTrac: string;
-  state: 'held' | 'landed' | 'missed';
+  state: 'held' | 'landed' | 'missed' | 'refused';
   outcome: CallOutcome;
   /**
-   * Set on a call with no receipt the node relies on: its seller's refusal code, `unanswered`, `sent` (the node
+   * Set on a call with no receipt the node relies on: its seller's refusal code, `TooLong`, `unanswered`, `sent` (the node
    * stopped while it waited), or the check its receipt failed. Its `units` and `value` are then the most its request
-   * allows, which it holds until it lands or its epoch ends.
+   * allows, which its nonce holds until it lands or its epoch ends (nonce-costs.ts).
    */
   problem?: string;
-}
-
-/** A seller's answer read as one kind of call reads it: a refusal, or a result of that kind with its receipt as it came. */
-export type ShapedResponse<R> = ServeRefusal | (Omit<ServeAnswerReceived, 'result'> & { result: R });
-
-/** What a served call is, once its receipt checked and was kept: for the caller's answer. */
-export interface ServedForCaller {
-  callId: string;
-  receipt: QueryInferenceReceipt;
-  usage?: ServeUsage;
-  seller: bigint;
-  /** What the budget has left, less what this node's calls on it may still cost. */
-  budgetLeft: bigint;
-}
-
-/**
- * What one kind of call brings to the gateway's flow, whose steps are the module comment's: the service and the class
- * of budget it spends, the most units it may take and what its seller must take, the body its seller reads, how its
- * answer reads and what its receipt commits to, and the caller's answer. A chat completion is one (`chatCompletion`);
- * a call to a call service another (gateway-calls.ts).
- */
-export interface CallShape<R = unknown, Output = unknown> {
-  serviceId: string;
-  serviceClass: number;
-  maxUnits: bigint;
-  needs: RouteNeeds;
-  /** The body its seller reads. */
-  body: unknown;
-  /** The seller's answer as it came; throws for one that does not read as an answer, as no answer counts. */
-  read(raw: unknown): ShapedResponse<R>;
-  /** What a receipt must commit to for `result`. */
-  commitmentOf(result: R): string;
-  /** The caller's answer to a served call. */
-  answer(result: R, served: ServedForCaller): Output;
-}
-
-/** A call whose shape needs what its epoch offers: made once the call has its place in the gateway, as its first read. */
-export interface PreparedCall<Output = unknown> {
-  serviceId: string;
-  /** The call's shape in `epoch`, or the answer that refuses it. */
-  prepare(epoch: number): Promise<CallShape<unknown, Output> | GatewayAnswer>;
 }
 
 /** A call in its budget's turn: what the checks before it found. */
@@ -252,15 +218,6 @@ interface BudgetCall<Output> {
   signal: AbortSignal | undefined;
 }
 
-const fail = (status: number, code: string, message: string, more: Record<string, unknown> = {}, headers?: Record<string, string>): Refusal =>
-  ({ kind: 'refusal', status, body: { error: { code, message, type: 'marketplace' }, ...more }, ...(headers ? { headers } : {}) });
-/** The answer to a call too near the epoch's end, at the chain's time `now`. */
-const epochEnding = (endsAt: number, now: number): Refusal =>
-  fail(503, 'epoch_ending', 'the epoch is ending; calls resume when the next one starts', { nextEpochAt: endsAt },
-    { 'Retry-After': String(Math.max(1, endsAt - now)) });
-/** The answer to a call whose client went away before it was sent: nobody reads it. */
-const gone = (): Refusal => fail(499, 'client_gone', 'the client went away before its call was sent');
-
 export class Gateway {
   /**
    * The keys' ledger: the nonce counters, the calls sent and not made final with what each may still cost, and the
@@ -268,6 +225,8 @@ export class Gateway {
    */
   private readonly ledger: BuyerLedger;
   private readonly turns: Turns;
+  /** The turns of its calls at the sellers, which a large call has to itself. */
+  private readonly sellerTurns = new SellerTurns();
   private readonly clock: () => number;
   /** subscription id => the groups landed for it, read up to `toBlock`. */
   private readonly scans = new Map<string, { toBlock: number; groups: LandedGroup[] }>();
@@ -301,6 +260,11 @@ export class Gateway {
     return this.deps.chain;
   }
 
+  /** The node's room for large calls: a route takes some before it reads a large body. */
+  get largeRoom(): LargeRoom {
+    return this.deps.largeRoom ?? NODE_LARGE_ROOM;
+  }
+
   get buyerWallet(): string {
     return this.deps.buyerWallet;
   }
@@ -322,18 +286,20 @@ export class Gateway {
   /**
    * An epoch's calls (`Call`), newest first, at most `ACTIVITY_LIMIT`, or one
    * access key's: held while the chain shows its nonce unused, landed once it
-   * shows it used, and missed once the epoch ended without it. A call with
-   * no receipt the node relies on is listed at its most value, from when it
-   * was issued, with its `problem`. An epoch made final keeps its
-   * reconciliation, not its calls.
+   * shows it used, and missed once the epoch ended without it. A call its seller
+   * refused stays refused once another call under its nonce landed. A call with no receipt the node relies on is
+   * listed at its most value, from when it was issued, with its `problem`. An
+   * epoch made final keeps its reconciliation, not its calls.
    */
   async activity(epoch?: number, keyId?: string): Promise<{ calls: CallView[] }> {
     const times = await this.deps.chain.getEpochTimes();
     const asked = epoch ?? times.epoch;
     const kept = this.ledger.callsOf(asked).filter((r) => keyId === undefined || r.keyId === keyId);
-    const used = await this.usedOf(kept);
+    const used = await usedOf(this.deps.chain, kept);
+    // Of the calls under one nonce, one landed at most: the one not refused, which is the last, if there is one.
+    const counted = new Set(byNonce(kept).map((same) => (same.find((r) => callOutcome(r) !== 'seller_refused') ?? nonceCost(same).call).callId));
     const calls: CallView[] = kept.map((r) => {
-      const state = used.has(r.callId) ? 'landed' : asked < times.epoch ? 'missed' : 'held';
+      const state = used.has(r.callId) ? (counted.has(r.callId) ? 'landed' : 'refused') : asked < times.epoch ? 'missed' : 'held';
       const of = { callId: r.callId, serviceId: r.request.serviceId, seller: Number(r.seller), keyId: r.keyId, state } as const;
       if (isKept(r)) return { ...of, outcome: 'answered', at: r.receipt.completedAt, units: Number(r.receipt.units), ...amount('value', BigInt(r.receipt.valueWei)) };
       return {
@@ -390,8 +356,11 @@ export class Gateway {
     await this.landedIn(epoch);
     // An ended epoch takes no more receipts: what did not land by then never will.
     const ended = this.ledger.keyHeldBefore(epoch);
-    const landed = await this.usedOf(ended);
-    for (const r of ended) if (!landed.has(r.callId)) this.ledger.releaseCall(r);
+    const landed = await usedOf(this.deps.chain, ended);
+    for (const r of ended) {
+      if (landed.has(r.callId)) this.ledger.landed(r);
+      else this.ledger.releaseCall(r);
+    }
     for (const e of this.ledger.epochsBefore(epoch - 1)) await this.finalize(e);
   }
 
@@ -406,7 +375,7 @@ export class Gateway {
   /** Which of an epoch's calls landed: all of them, or those on one budget, by its key. */
   private async landedIn(epoch: number, budget?: string): Promise<void> {
     const open = this.ledger.unlandedOf(epoch).filter((r) => !budget || budgetOf(r) === budget);
-    const used = await this.usedOf(open);
+    const used = await usedOf(this.deps.chain, open);
     for (const r of open) if (used.has(r.callId)) this.ledger.landed(r);
     if (!budget) this.seenLanded();
   }
@@ -424,16 +393,22 @@ export class Gateway {
     return { epoch: asked, final: asked < times.epoch, rows: await this.rowsOf(asked) };
   }
 
-  /** The models this epoch's subscription funds, as OpenAI models: its inference budgets; call services are listed apart. */
+  /**
+   * The models this epoch's subscription funds, as OpenAI models: its inference budgets; call services are listed apart.
+   * Each with the largest body a call may have, and the model's context when a seller states it.
+   */
   async models(): Promise<GatewayAnswer> {
     const { epoch } = await this.deps.chain.getEpochTimes();
     const id = subscriptionIdOf(this.deps.buyerWallet, epoch);
     const budgets = (await this.deps.chain.subscriptionExists(id)) ? await this.deps.chain.getBudgets(id) : [];
-    const data = [];
-    for (const b of budgets.filter((budget) => budget.serviceClass === SERVICE_CLASS_INFERENCE)) {
+    const data = await Promise.all(budgets.filter((budget) => budget.serviceClass === SERVICE_CLASS_INFERENCE).map(async (b) => {
       const serviceId = b.serviceId.toLowerCase();
-      data.push({ id: (await this.deps.modelOf?.(serviceId, epoch)) ?? serviceId, object: 'model', owned_by: 'dkg-marketplace', service_id: serviceId });
-    }
+      const large = this.deps.large && await this.deps.router.largestOf(serviceId, epoch, b.maxPricePerUnit);
+      return {
+        id: (await this.deps.modelOf?.(serviceId, epoch)) ?? serviceId, object: 'model', owned_by: 'dkg-marketplace', service_id: serviceId,
+        max_request_bytes: largestBodyFor(large), ...(large ? { context_length: large.contextTokens } : {}),
+      };
+    }));
     return { status: 200, body: { object: 'list', data } };
   }
 
@@ -461,7 +436,7 @@ export class Gateway {
       body = inferenceBodyFromWire({
         messages: call.messages, max_tokens: call.max_tokens ?? DEFAULT_MAX_TOKENS,
         tools: call.tools, tool_choice: call.tool_choice, parallel_tool_calls: call.parallel_tool_calls,
-      });
+      }, LARGE_CALL_MESSAGES);
     } catch (err) {
       return invalid(err instanceof WireError ? err.message : 'bad request');
     }
@@ -527,40 +502,59 @@ export class Gateway {
   private async callInTurn<Output>(c: BudgetCall<Output>): Promise<PaidAnswer<Output>> {
     // Its client left while it waited: nothing is done for it.
     if (c.signal?.aborted) return gone();
-    const picked = await this.deps.router.pickFor(c.serviceId, c.times.epoch, c.budget.maxPricePerUnit, c.shape.needs);
-    if (!picked.route) {
-      return picked.reason === 'tools_unsupported'
-        ? fail(400, 'tools_unsupported', 'no seller of this service takes tool calls now', { serviceId: c.serviceId })
-        : fail(503, 'no_seller', 'no seller serves this service now', { serviceId: c.serviceId });
+    const at = await sellerTurn(this.deps.router, this.sellerTurns, {
+      subscriptionId: c.subscriptionId, serviceId: c.serviceId, epoch: c.times.epoch, maxPricePerUnit: c.budget.maxPricePerUnit,
+      needs: this.deps.large ? c.shape.needs : { ...c.shape.needs, noLarge: true }, signal: c.signal,
+    }, (route) => largeSizeAt(c.shape, route, c) !== undefined);
+    if (!at.route) return noRoute(c.serviceId, c.shape.needs, at);
+    try {
+      return await this.callAt(c, at.route);
+    } finally {
+      at.leave();
     }
-    const route = picked.route;
-    const maxUnits = c.shape.maxUnits;
+  }
+
+  /** A call with its turn at the seller of `route`: its budget and key, then its request, signed and sent. */
+  private async callAt<Output>(c: BudgetCall<Output>, route: Route): Promise<PaidAnswer<Output>> {
+    const size = largeSizeAt(c.shape, route, c);
+    const large = size && route.large;
+    if (large && !takesSize(large, size)) return tooLarge(large);
+    const maxUnits = large ? c.shape.unitsUnder!(large) : c.shape.maxUnits;
     const maxValueWei = maxUnits * route.pricePerUnit;
+    const needsSeconds = large ? MIN_LARGE_REQUEST_SECONDS : MIN_REQUEST_SECONDS;
+    const keyId = c.caller.key.keyId;
+    // The nonce of a refused call it takes over, chosen for the domain it is then signed under: only `adds()` is new.
+    const domain = await this.domainOf();
+    const from = { subscriptionId: c.subscriptionId, budgetIndex: c.budgetIndex, seller: route.seller.toString(), keyId, serviceClass: c.shape.serviceClass, domain };
+    const toTake = () => nonceToTake(this.ledger.unlandedOf(c.times.epoch), from);
+    let taken = toTake();
+    const adds = () => addedBy(maxValueWei, taken);
     let { used, held, landed } = await this.countsOf(c);
     const left = (): bigint => (c.budget.value * SOFT_CEILING_PERCENT) / 100n - used - held;
-    if (maxValueWei > left()) {
+    if (adds() > left()) {
       try {
         // A call that landed since the gateway last looked is in both `used` and `held`. There can be one only when the
         // chain counts more than the calls seen landed: a budget that is really used up costs no look per refused call.
         if (held > 0n && used > landed) {
           await this.landedIn(c.times.epoch, c.budgetKey);
+          taken = toTake();
           ({ used, held, landed } = await this.countsOf(c, used));
         }
         // The budget may have been topped up since the call read it.
-        if (maxValueWei > left()) c.budget = (await this.deps.chain.getBudgets(c.subscriptionId))[c.budgetIndex] ?? c.budget;
+        if (adds() > left()) c.budget = (await this.deps.chain.getBudgets(c.subscriptionId))[c.budgetIndex] ?? c.budget;
       } catch (err) {
         this.deps.log?.(`[marketplace] could not read what a budget has left: ${err instanceof Error ? err.message : String(err)}`);
         return fail(503, 'gateway_busy', 'the chain did not answer what the budget has left; try again shortly', { serviceId: c.serviceId },
           { 'Retry-After': String(BUSY_RETRY_AFTER_SECONDS) });
       }
     }
-    if (maxValueWei > left()) {
+    if (adds() > left()) {
       return fail(402, 'soft_ceiling', 'the budget is at its soft ceiling', {
         serviceId: c.serviceId, ...amount('left', left() > 0n ? left() : 0n), fork: { topUp: true, nextEpochAt: c.times.endsAt },
       });
     }
-    const keyId = c.caller.key.keyId;
-    if (!(await this.deps.keys.reserve(keyId, maxValueWei, c.times.epoch))) {
+    const reserved = adds();
+    if (!(await this.deps.keys.reserve(keyId, reserved, c.times.epoch))) {
       return fail(402, 'key_budget', "the call could cost more than the access key's budget has left");
     }
     // The reservation goes unless the call is sent: a sent call settles it, or keeps it while its cost is not known.
@@ -568,26 +562,32 @@ export class Gateway {
     try {
       const sessionKey = await this.sessionKeyOf(c.subscriptionId, c.subscription.sessionKey);
       if (!sessionKey) return fail(500, 'session_key_missing', "this node does not hold the subscription's session key");
-      const domain = await this.domainOf();
       if (c.signal?.aborted) return gone();
       // The chain's time now, by how long the call has waited since it was read: a turn that came too near the stop
       // time is not sent. `issuedAt` is before the time read, which the chain and the seller have passed.
-      const now = c.times.now + Math.floor((this.clock() - c.readAt) / 1_000);
-      if (now > c.stopAt - MIN_REQUEST_SECONDS) return epochEnding(c.times.endsAt, now);
+      const chainNow = () => c.times.now + Math.floor((this.clock() - c.readAt) / 1_000);
+      if (chainNow() > c.stopAt - needsSeconds) return epochEnding(c.times.endsAt, chainNow());
+      // A large call is signed only once its seller keeps a place for it: a signed one counts, whatever comes back.
+      const ask = (call?: string) => askForPlace(this.deps.router, route, sessionKey, domain, this.deps.large!.peerId, c,
+        { ...size!, maxUnits: maxUnits.toString(), askedAt: chainNow(), ...(call ? { call } : {}) });
+      const notReady = large && await ask();
+      if (notReady) return notReady;
+      const now = chainNow();
+      if (c.signal?.aborted) return gone();
       const request: ServiceRequest = {
         subscriptionId: c.subscriptionId, serviceId: c.serviceId, seller: route.seller,
-        nonce: await this.ledger.takeNonce(c.times.epoch, c.subscriptionId, route.seller),
+        nonce: taken?.nonce ?? await this.ledger.takeNonce(c.times.epoch, c.subscriptionId, route.seller),
         pricePerUnit: route.pricePerUnit, maxUnits, maxValueWei,
         issuedAt: Math.max(c.times.now - ISSUED_BEFORE_SECONDS, c.subscription.startsAt),
-        expiry: Math.min(now + REQUEST_LIFETIME_SECONDS, c.stopAt),
+        expiry: Math.min(now + (large ? LARGE_CALLS.serveTimeoutMs / 1_000 : REQUEST_LIFETIME_SECONDS), c.stopAt),
       };
-      const callId = hashServiceRequest(domain, request);
+      let callId = hashServiceRequest(domain, request);
+      // The same request again would be answered with the refusal its seller kept, and take its record's place here.
+      for (; taken?.callIds.has(callId); callId = hashServiceRequest(domain, request)) request.expiry--;
       const signature = signServiceRequest(sessionKey.privateKey, domain, request);
-      const message = encodeMessage({ request: requestToWire(request), signature, body: c.shape.body });
+      const message = serveMessage(request, signature, c.shape.json);
       // A message over the seller's cap would be refused before it is read: that is the caller's, not the seller's.
-      if (message.length + PEER_LIMITS.envelopeBytes > PEER_LIMITS.serveRequestBytes) {
-        return fail(413, 'request_too_large', 'the call is larger than a seller takes');
-      }
+      if (message.length + PEER_LIMITS.envelopeBytes > (large?.maxBytes ?? PEER_LIMITS.serveRequestBytes)) return tooLarge(large);
       // The last moment its client's leaving stops the call.
       if (c.signal?.aborted) return gone();
       const kept: OpenReceipt = {
@@ -595,11 +595,15 @@ export class Gateway {
         request: requestToWire(request), signature, state: 'open',
       };
       // On disk before it goes, with the key's reservation: a node that stops while it waits still counts it.
-      await this.ledger.recordSent({ ...kept, problem: 'sent' });
+      await this.ledger.recordSent({ ...kept, problem: 'sent' }, reserved);
       sent = true;
-      return await this.sendAndKeep(c, route, domain, request, message, kept, used);
+      const over = this.deps.large;
+      const sendLarge = large && over && (() => sendLargeCall(
+        (id, timeoutMs) => over.send(route.peerId, message, id, timeoutMs), async () => !(await ask(callId)), callId, LARGE_CALLS.serveTimeoutMs,
+      ));
+      return await this.sendAndKeep(c, route, domain, request, message, kept, used, sendLarge);
     } finally {
-      if (!sent) this.deps.keys.release(keyId, maxValueWei);
+      if (!sent) this.deps.keys.release(keyId, reserved);
     }
   }
 
@@ -630,12 +634,13 @@ export class Gateway {
     message: Uint8Array,
     kept: OpenReceipt,
     used: bigint,
+    sendLarge: (() => Promise<Uint8Array>) | undefined,
   ): Promise<PaidAnswer<Output>> {
     const router = this.deps.router;
     const started = Date.now();
     let answer: ShapedResponse<unknown>;
     try {
-      answer = await this.sendServe(route.peerId, message, kept.callId, c.shape);
+      answer = sendLarge ? c.shape.read(decodeMessage(await sendLarge())) : await this.sendServe(route.peerId, message, kept.callId, c.shape);
     } catch {
       // No answer, or none that reads as one: the seller may have served it, and it counts as such.
       router.unreachable(route.seller);
@@ -645,11 +650,14 @@ export class Gateway {
     router.measured(route.seller, Date.now() - started);
     if (!answer.ok) {
       if (answer.code === 'WrongPrice') router.requote(route.seller);
+      // Also for a call too long for its model: another seller of it may have a larger context, and goes first then.
       else if (!answer.retry) router.demote(route.seller);
       // A call service's refusal to retry leaves its seller out for a short while; a model's, for ten minutes.
       else if (answer.code !== 'EpochEnding' && c.shape.needs.call) router.unreachable(route.seller, CALL_RETRY_MS);
       else if (answer.code !== 'EpochEnding') router.unreachable(route.seller);
-      await this.keepUnsettled({ ...kept, problem: answer.code });
+      const tooLong = isTooLong(answer, c.shape, route.large);
+      await this.keepUnsettled({ ...kept, problem: tooLong ? TOO_LONG : answer.code });
+      if (tooLong) return tooManyTokens(route.large?.contextTokens);
       return fail(502, 'seller_refused', `the seller refused the call: ${answer.code}`, { sellerCode: answer.code, retry: answer.retry });
     }
     const checked = await this.checkReceipt(domain, request, kept.callId, c.budgetIndex, answer, c.shape);
@@ -724,27 +732,13 @@ export class Gateway {
   private unsettled(r: HeldReceipt): void {
     if (this.ledger.unsettledBy(r) >= MAX_UNSETTLED_PER_SELLER) this.deps.router.failed(BigInt(r.seller), r.epoch);
   }
-
-  /** The call ids of `receipts` whose nonces the chain shows used. */
-  private async usedOf(receipts: readonly HeldReceipt[]): Promise<Set<string>> {
-    const words = new Map<string, bigint>();
-    const used = new Set<string>();
-    for (const r of receipts) {
-      const nonce = BigInt(r.request.nonce);
-      const key = `${r.subscriptionId}:${r.seller}:${nonce >> 8n}`;
-      if (!words.has(key)) words.set(key, await this.deps.chain.nonceWord(r.subscriptionId, BigInt(r.seller), nonce >> 8n));
-      if ((words.get(key)! >> (nonce & 0xffn)) & 1n) used.add(r.callId);
-    }
-    return used;
-  }
-
   private async rowsOf(epoch: number): Promise<ReconciledRow[]> {
     const chain = this.deps.chain;
     const subscriptionId = subscriptionIdOf(this.deps.buyerWallet, epoch);
     const receipts = this.ledger.callsOf(epoch).filter(isKept);
     if (!(await chain.subscriptionExists(subscriptionId))) return [];
     const budgets = await chain.getBudgets(subscriptionId);
-    const used = await this.usedOf(receipts);
+    const used = await usedOf(this.deps.chain, receipts);
     const domain = await this.domainOf();
     const landed = await this.landedFor(subscriptionId);
     const recovered = await migrateReceipts(this.ledger, this.deps.chain, receipts, domain, landed, used);
@@ -768,15 +762,16 @@ export class Gateway {
   }
 
   /**
-   * Keep an ended epoch's reconciliation, and drop its calls and nonce counters: the ledger's compaction. A refused or
-   * open call whose request landed charges its key the most the request allowed, which is all this node can tell of
-   * what landed for it, in the same rewrite; one that did not land charges nothing.
+   * Keep an ended epoch's reconciliation, and drop its calls and nonce counters: the ledger's compaction. A nonce that
+   * landed with no call served charges its key the most one of its calls allowed, which is all this node can tell of
+   * what landed for it, in the same rewrite; one that did not land charges nothing, and one with a call served, whose
+   * receipt was charged when it came, nothing more.
    */
   private async finalize(epoch: number): Promise<void> {
     const rows = await this.rowsOf(epoch);
-    const unknown = this.ledger.callsOf(epoch).filter((r) => !isKept(r));
-    const landed = await this.usedOf(unknown);
-    const charges = unknown.filter((r) => landed.has(r.callId)).map((r) => ({ keyId: r.keyId, value: exposureOf(r), at: r.request.issuedAt }));
+    const unknown = byNonce(this.ledger.callsOf(epoch)).map(nonceCost).filter((n) => n.charged === undefined);
+    const landed = await usedOf(this.deps.chain, unknown.map((n) => n.call));
+    const charges = unknown.filter(({ call }) => landed.has(call.callId)).map(({ call, most }) => ({ keyId: call.keyId, value: most, at: call.request.issuedAt }));
     const subscriptionId = subscriptionIdOf(this.deps.buyerWallet, epoch);
     await this.ledger.finalize(epoch, subscriptionId, rows, charges);
     this.scans.delete(subscriptionId);

@@ -138,10 +138,8 @@ async function main() {
   const contractsJson = JSON.parse(fs.readFileSync(CONTRACTS_PATH, 'utf8'));
   const c = (name) => contractsJson.contracts && contractsJson.contracts[name] && contractsJson.contracts[name].evmAddress;
 
-  const provider = new ethers.JsonRpcProvider(RPC, {
-    chainId: 31337,
-    name: 'localhost',
-  });
+  // Remembers nothing, like devnetProvider() in gas-margin-provider.ts.
+  const provider = new ethers.JsonRpcProvider(RPC, { chainId: 31337, name: 'localhost' }, { cacheTimeout: -1 });
 
   const tokenAddr = c('Token');
   const stakingV10Addr = c('StakingV10');

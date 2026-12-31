@@ -27,7 +27,7 @@ import {
   readGraphStateReset,
   readGraphStateRowsQuery,
 } from '@origintrail-official/dkg-storage';
-import { hasUnconfirmedPublish } from '../../agent/src/late-publish-record.js';
+import { hasUnconfirmedPublish } from '../../agent/src/late-publish-store.js';
 import { LocalContextGraphRegistrationStatusStore } from '../../agent/src/local-context-graph-registration-status.js';
 import { chainResetWipe } from '../src/daemon/chain-reset-wipe.js';
 import { checkExternalStoreReachable, checkOrSetStoreIdentity } from '../src/daemon/store-health-check.js';
@@ -138,7 +138,8 @@ describe('direct store writers before the agent starts', () => {
     const [asset, publishes] = ['did:dkg:test/1/1', 'urn:dkg:local:unconfirmed-publishes'];
     await store.insert([
       { graph: publishes, subject: `${publishes}:0x04`, predicate: `${publishes}:ual`, object: `"${asset}"` },
-      { graph: publishes, subject: `${publishes}:0x04`, predicate: `${publishes}:record`, object: `"${Buffer.from('{"signedAtMs":1}').toString('base64url')}"` },
+      { graph: publishes, subject: `${publishes}:0x04`, predicate: `${publishes}:record`, object: `"${Buffer.from(JSON.stringify(
+        { txHash: '0x04', signedAtMs: 1, request: { kaUal: asset } })).toString('base64url')}"` },
       { graph: SWM_MATERIALIZATION_WITNESS_GRAPH, subject: 'urn:test:witness', predicate: 'urn:test:digest', object: '"1"' },
     ]);
     expect(await statuses.read(CONTEXT_GRAPH)).toBe('pending');

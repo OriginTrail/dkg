@@ -14,13 +14,14 @@
 
 import type { EventEmitter } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { type GatewayChatAnswer, PEER_LIMITS, callServicesView, runCall } from '@origintrail-official/dkg-marketplace';
-import { jsonResponse, readBody, serializeJsonResponse, sendSerializedJsonResponse } from '../http-utils.js';
+import { type Gateway, type GatewayCaller, type GatewayChatAnswer, PEER_LIMITS, callServicesView, runCall } from '@origintrail-official/dkg-marketplace';
+import { isPayloadTooLargeError, jsonResponse, readBody, serializeJsonResponse, sendSerializedJsonResponse } from '../http-utils.js';
 import { MARKETPLACE_GATEWAY_ROUTES, isMarketplaceGatewayRoute } from './marketplace-gateway-paths.js';
 import type { RequestContext } from './context.js';
+import { readChatBody } from './marketplace-chat-body.js';
 
-/** A chat call's body: no more than a seller takes in one message. */
-const CHAT_BODY_BYTES = PEER_LIMITS.serveRequestBytes;
+/** The body of a call to a call service: no more than a seller takes in one message. */
+const CALL_BODY_BYTES = PEER_LIMITS.serveRequestBytes;
 
 const refuse = (code: string, message: string) => ({ error: { code, message, type: 'marketplace' } });
 
@@ -57,22 +58,39 @@ export async function handleMarketplaceGatewayRoutes(ctx: RequestContext): Promi
     const answer = path === MARKETPLACE_GATEWAY_ROUTES.models.path ? await gateway.models() : await callServicesView(gateway);
     return jsonResponse(res, answer.status, answer.body);
   }
+  if (path === MARKETPLACE_GATEWAY_ROUTES.runCall.path) return runCallRoute(ctx, gateway, checked.caller);
+  const read = await readChatBody(req, gateway.largeRoom);
+  if (!read.ok) {
+    return jsonResponse(res, read.status, { ...refuse(read.code, read.message), ...read.more }, undefined, read.status === 503 ? { 'Retry-After': '15' } : undefined);
+  }
+  const client = clientSignal(req, res);
+  try {
+    const answer = await gateway.chatCompletion(checked.caller, read.body, { signal: client.signal });
+    if (client.signal.aborted || res.destroyed) return;
+    return sendChatAnswer(res, answer);
+  } finally {
+    client.dispose();
+    read.release();
+  }
+}
+
+/** A call to a call service: its inputs are never larger than `serve` takes. */
+async function runCallRoute(ctx: RequestContext, gateway: Gateway, caller: GatewayCaller): Promise<void> {
+  const { req, res } = ctx;
   let body: unknown;
   try {
-    body = JSON.parse(await readBody(req, CHAT_BODY_BYTES));
-  } catch {
+    body = JSON.parse(await readBody(req, CALL_BODY_BYTES));
+  } catch (error) {
+    if (isPayloadTooLargeError(error)) {
+      return jsonResponse(res, 413, refuse('request_too_large', `the body is larger than ${CALL_BODY_BYTES / 1024} KiB: send shorter inputs to a call service`));
+    }
     return jsonResponse(res, 400, refuse('bad_request', 'the body must be JSON'));
   }
   const client = clientSignal(req, res);
   try {
-    if (path === MARKETPLACE_GATEWAY_ROUTES.runCall.path) {
-      const answer = await runCall(gateway, checked.caller, body, { signal: client.signal });
-      if (client.signal.aborted || res.destroyed) return;
-      return jsonResponse(res, answer.status, answer.body, undefined, answer.headers);
-    }
-    const answer = await gateway.chatCompletion(checked.caller, body, { signal: client.signal });
+    const answer = await runCall(gateway, caller, body, { signal: client.signal });
     if (client.signal.aborted || res.destroyed) return;
-    return sendChatAnswer(res, answer);
+    return jsonResponse(res, answer.status, answer.body, undefined, answer.headers);
   } finally {
     client.dispose();
   }
