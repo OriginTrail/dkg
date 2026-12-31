@@ -210,12 +210,15 @@ describe('a full listing that writes overtake', () => {
       while (writing) { await store.insert([q(`urn:asset:${written++}`)]); await turns(1); }
     })();
     const reading = store.listGraphs();
-    await hold.reached;
-    await vi.waitFor(() => expect(written).toBeGreaterThan(10), { timeout: 10_000 });
-    hold.release();
-    await reading;
-    writing = false;
-    await writer;
+    try {
+      await hold.reached;
+      await vi.waitFor(() => expect(written).toBeGreaterThan(10), { timeout: 10_000 });
+    } finally {
+      hold.release();
+      await reading;
+      writing = false;
+      await writer;
+    }
     expect(inner.listings).toBe(2);
     expect((await store.listGraphs()).sort()).toEqual(await inner.held());
   });
