@@ -23,9 +23,10 @@ describe('a write after a transaction of this node', () => {
     vi.restoreAllMocks();
   });
 
-  it('does not wait for another runtime on an independent ledger with the same chain ID', async () => {
-    const first = setup({ signerWrites: new SignerWriteRegistry() });
-    const other = setup({ signerWrites: new SignerWriteRegistry() });
+  it.each(['explicit', 'default'])('isolates independent ledgers with the same chain ID (%s registry)', async mode => {
+    const runtime = () => setup(mode === 'explicit' ? { signerWrites: new SignerWriteRegistry() } : {});
+    const first = runtime();
+    const other = runtime();
     expect((await settled(first.write())).error).toBeUndefined();
     const second = await settled(other.write());
     expect(second.error).toBeUndefined();

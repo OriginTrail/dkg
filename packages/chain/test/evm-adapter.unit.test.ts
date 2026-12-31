@@ -2,6 +2,7 @@
  * Unit tests for evm-adapter pure helpers and constructor-only surface (07 EVM_MODULE —
  * revert decoding used across chain operations). No live RPC / Hardhat.
  */
+import { WalletTestAdapter, walletRegistry } from './helpers/wallet-test-adapter.js';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -91,13 +92,14 @@ it('accepts a narrow RPC admission capability without a concrete governor', () =
 });
 
 it('derives the signer-lane no-progress threshold from the receipt deadline', () => {
+  const { signerWrites, configured } = walletRegistry();
   const a = new EVMChainAdapter(minimalConfig({
     receiptTimeoutMs: 1_000,
     rpcUrls: ['http://127.0.0.1:59997'],
+    signerWrites, staticNetwork: true,
   }));
-  expect((a as any).signerWrites.bound.serializer.options.stallAfterMs).toBe(
-    resolveTxSerializerStallAfterMs(1_000),
-  );
+  expect(configured()?.stallAfterMs).toBe(resolveTxSerializerStallAfterMs(1_000));
+  a.destroy();
 });
 
 it('defaults mined-receipt finality to one confirmation', () => {
@@ -4333,7 +4335,7 @@ describe('createKnowledgeAssets / updateKnowledgeCollectionV10 — approval sign
     extraOperationalKeys: string[] = [],
     configOverrides: Partial<EVMAdapterConfig> = {},
   ) {
-    const a = new EVMChainAdapter(minimalConfig({
+    const a = new WalletTestAdapter(minimalConfig({
       privateKey: DEPLOYER_PK,
       additionalKeys: [OTHER_PK, ...extraOperationalKeys],
       ...configOverrides,
@@ -5909,7 +5911,7 @@ describe('createKnowledgeAssets — funding-aware wallet selection', () => {
       nativeByAddr.set(lc(walletA.address), 0n); nativeByAddr.set(lc(walletB.address), ONE);
       let release!: () => void;
       const gate = new Promise<void>((r) => { release = r; });
-      void (a as any).signerWrites.bound.serializer.run(walletA.address, () => gate, 'test hold');
+      void a.hold(walletA.address, gate, 'test hold');
       try {
         const chosen = await (a as any).selectSigner({ txClass: 'rotatable-free', funding: nativeOnly, preferIdle: true });
         expect(chosen.address).toBe(walletA.address); // registered pool[0], despite gas-poor + busy
@@ -5923,7 +5925,7 @@ describe('createKnowledgeAssets — funding-aware wallet selection', () => {
       // Both funded (helper default). Hold walletA (the round-robin head) busy.
       let release!: () => void;
       const gate = new Promise<void>((r) => { release = r; });
-      void (a as any).signerWrites.bound.serializer.run(walletA.address, () => gate, 'test hold');
+      void a.hold(walletA.address, gate, 'test hold');
       try {
         const chosen = await (a as any).selectSigner({ txClass: 'rotatable-free', funding: nativeOnly, preferIdle: true });
         expect(chosen.address).toBe(walletB.address); // idle wallet preferred over the busy head
@@ -5936,8 +5938,8 @@ describe('createKnowledgeAssets — funding-aware wallet selection', () => {
       let releaseA!: () => void; let releaseB!: () => void;
       const gA = new Promise<void>((r) => { releaseA = r; });
       const gB = new Promise<void>((r) => { releaseB = r; });
-      void (a as any).signerWrites.bound.serializer.run(walletA.address, () => gA, 'test hold A');
-      void (a as any).signerWrites.bound.serializer.run(walletB.address, () => gB, 'test hold B');
+      void a.hold(walletA.address, gA, 'test hold A');
+      void a.hold(walletB.address, gB, 'test hold B');
       try {
         const chosen = await (a as any).selectSigner({ txClass: 'rotatable-free', funding: nativeOnly, preferIdle: true });
         expect(chosen.address).toBe(walletA.address); // both busy → first funded (head), not excluded
@@ -5949,40 +5951,29 @@ describe('createKnowledgeAssets — funding-aware wallet selection', () => {
     // inherits the wedge invisibly — the exact failure the issue reports.
     // A stalled lane is now ranked below a merely-busy one.
     it('prefers a busy wallet over one whose lane has stalled', async () => {
-      const { a, walletA, walletB } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
-      registerPool(a);
-      // Drive the serializer's own clock so one lane can be aged past the
-      // canonical no-progress threshold while the other is not.
       let clock = 0;
-      const stallAfterMs = resolveTxSerializerStallAfterMs(
-        (a as any).receiptTimeoutMs,
-        (a as any).rpcUrls.length,
-      );
-      const Ctor = (a as any).signerWrites.bound.serializer.constructor;
-      (a as any).signerWrites.bound.serializer = new Ctor({
-        observeAfterMs: 30_000,
-        observeIntervalMs: 60_000,
-        stallAfterMs,
-        now: () => clock,
-        onObserve: () => {},
-      });
+      const { signerWrites, configured } = walletRegistry({ now: () => clock, onObserve: () => {} });
+      const { a, walletA, walletB } = makeMultiWalletV10Adapter(makeAllowanceByOwner(), undefined, [], { signerWrites, staticNetwork: true });
+      registerPool(a);
+      const stallAfterMs = configured()!.stallAfterMs;
+      const serializer = await a.serializer();
 
       let releaseA!: () => void; let releaseB!: () => void;
       const gA = new Promise<void>((r) => { releaseA = r; });
       const gB = new Promise<void>((r) => { releaseB = r; });
 
       // A is the round-robin head, and it wedges FIRST.
-      void (a as any).signerWrites.bound.serializer.run(walletA.address, () => gA, 'wedged publish');
+      void a.hold(walletA.address, gA, 'wedged publish');
       await Promise.resolve(); await Promise.resolve();
 
       try {
         // Age A past the threshold BEFORE B ever starts, so only A is stalled.
         clock += stallAfterMs;
-        void (a as any).signerWrites.bound.serializer.run(walletB.address, () => gB, 'healthy publish');
+        void a.hold(walletB.address, gB, 'healthy publish');
         await Promise.resolve(); await Promise.resolve();
 
-        expect((a as any).signerWrites.bound.serializer.state(walletA.address)).toBe('stalled');
-        expect((a as any).signerWrites.bound.serializer.state(walletB.address)).toBe('busy');
+        expect(serializer.state(walletA.address)).toBe('stalled');
+        expect(serializer.state(walletB.address)).toBe('busy');
 
         // Neither is idle, so the old rule would return the head (A) and
         // queue the new write behind the wedge. It must pick B.
@@ -6085,7 +6076,7 @@ describe('createKnowledgeAssets — funding-aware wallet selection', () => {
         registerPool(a);
         let release!: () => void;
         const gate = new Promise<void>((r) => { release = r; });
-        void (a as any).signerWrites.bound.serializer.run(walletA.address, () => gate, 'test hold');
+        void a.hold(walletA.address, gate, 'test hold');
         try {
           const chosen = await (a as any).selectSigner({ txClass: 'rotatable-free', funding: nativeOnly, preferIdle: true });
           expect(chosen.address).toBe(walletA.address); // idle bias disabled → busy head still chosen
