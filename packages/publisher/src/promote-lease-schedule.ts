@@ -1,6 +1,6 @@
 import { asGraphWriteRevisionSource, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { PromoteJob, PromoteRecoverySummary } from './async-promote-queue-types.js';
-import { countLeaseRecovery } from './async-promote-recovery-policy.js';
+import { asyncAdmissionUsage } from '@origintrail-official/dkg-core';
 import { readWorkerSnapshot } from './promote-worker-snapshot.js';
 import { damagedLeaseExpiry, type DamagedRecord } from './promote-records.js';
 import type { InspectionScan } from './promote-record-inspection.js';
@@ -74,6 +74,11 @@ export class PromoteLeaseSchedule {
       const finish = this.beginRead();
       const snapshot = await read(scope);
       const summary: PromoteRecoverySummary = { reclaimed: 0, abandoned: 0 };
+      // Count after each committed write, including when a later write fails.
+      const committed = (outcome: 'reclaimed' | 'abandoned') => {
+        summary[outcome]++;
+        asyncAdmissionUsage.recordShareLeaseOutcome(outcome);
+      };
       if (snapshot.inspection.length) summary.inspection = snapshot.inspection;
       let next = Infinity;
       for (const job of snapshot.recoverable) {
@@ -81,7 +86,7 @@ export class PromoteLeaseSchedule {
         if (expiresAt > now) { next = Math.min(next, expiresAt); continue; }
         const result = await work.recover(job, now);
         if (result === 'pending') { next = Math.min(next, now + RETRY_PENDING_MS); continue; }
-        countLeaseRecovery(summary, result);
+        committed(result);
       }
       // A damaged record can be neither cancelled nor cleared, so its lease ends it as well.
       for (const record of snapshot.damaged) {
@@ -89,7 +94,7 @@ export class PromoteLeaseSchedule {
         if (expiresAt > now) { next = Math.min(next, expiresAt); continue; }
         const result = await work.endDamaged(record, now);
         if (result === 'pending') { next = Math.min(next, now + RETRY_PENDING_MS); continue; }
-        countLeaseRecovery(summary, result);
+        committed(result);
       }
       const changed = summary.reclaimed + summary.abandoned > 0;
       finish(next, changed);

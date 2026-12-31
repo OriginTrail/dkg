@@ -132,6 +132,20 @@ describe('AsyncAdmissionUsage HTTP outcomes', () => {
 });
 
 describe('AsyncAdmissionUsage share queue', () => {
+  it('counts each committed transition once without requiring a sweep summary', async () => {
+    const usage = new AsyncAdmissionUsage();
+    const recorded = await captureMetrics(() => {
+      expect(usage.recordShareLeaseOutcome('abandoned')).toBeUndefined();
+      usage.recordShareLeaseOutcome('reclaimed');
+      usage.recordShareLeaseOutcome('invalid' as never);
+    });
+    expect(usage.take()).toMatchObject({ shareReclaimed: 1, shareAbandoned: 1 });
+    expect(recorded).toEqual([
+      { metric: 'dkg.async_queue.lease_recoveries_total', value: 1, attributes: { queue: 'share', outcome: 'abandoned' } },
+      { metric: 'dkg.async_queue.lease_recoveries_total', value: 1, attributes: { queue: 'share', outcome: 'reclaimed' } },
+    ]);
+  });
+
   it('counts reclaimed and abandoned leases, returns the summary itself and survives garbage', async () => {
     const usage = new AsyncAdmissionUsage();
     const summary = { reclaimed: 2, abandoned: 1 };
