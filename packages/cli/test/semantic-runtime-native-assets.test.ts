@@ -78,10 +78,14 @@ it('seals one value that is given in two spellings', async () => {
   try { expect((await f.run()).status).toBe('succeeded'); } finally { await f.close(); }
 });
 it.each([
-  ['1.50', '1.5', 'decimal', true], ['1.50', '1.51', 'decimal', false], ['01', '1', 'integer', true], ['PT60S', 'PT1M', 'duration', true],
+  ['1.50', '1.5', 'decimal', true], ['1.50', '1.51', 'decimal', false], ['01', '1', 'integer', true], ['01', '10', 'integer', false],
+  ['1.50', '1.5', 'double', true], ['1.50', '1.51', 'double', false], ['1', 'true', 'boolean', true], ['1', 'false', 'boolean', false],
+  ['PT60S', 'PT1M', 'duration', true], ['PT60S', 'PT2M', 'duration', false],
   ['10:40:28.300+00:00', '10:40:28.3Z', 'time', true], ['10:40:28+01:00', '09:40:28Z', 'time', true], ['10:40:28.300', '10:40:28.3', 'time', true],
   ['10:40:28.30010Z', '10:40:28.3001Z', 'time', true], ['10:40:28.3001Z', '10:40:28.3Z', 'time', false], ['10:40:28', '10:40:28Z', 'time', false],
   ['2026-11-03T10:40:28.000', '2026-11-03T10:40:28', 'dateTime', true], ['2026-11-03T10:40:28', '2026-11-03T10:40:28Z', 'dateTime', false],
+  ['2026-11-03T24:00:00', '2026-11-04T00:00:00', 'dateTime', true], ['a.b', 'ab', 'dateTime', false],
+  ['2026-11-03T11:40:28.3001+01:00', '2026-11-03T10:40:28.3001Z', 'dateTime', true],
   ['2026-11-03+00:00', '2026-11-03Z', 'date', true], ['2026-11-03Z', '2026-11-03', 'date', false], ['2026-11-03+01:00', '2026-11-02Z', 'date', false],
   ['2026-11-03+01:00', '2026-11-02', 'date', false], ['---03+00:00', '---03Z', 'gDay', true], ['---03Z', '---03', 'gDay', false],
 ] as const)('takes %s and %s (%s) as the same: %s', (one, other, type, same) => {
@@ -92,6 +96,8 @@ it.each([
   [moment, dt('2026-11-03T11:40:28.300+01:00'), true], [moment, dt('2026-11-03T10:40:28.301Z'), false],
   [moment, dt('2026-11-03T10:40:28.3001Z'), false], [moment, '"2026-11-03T10:40:28.300Z"', false], [moment, 'urn:different', false],
   [price, typed('1.5', 'decimal'), true], [price, typed('1.51', 'decimal'), false], [price, typed('1.50', 'double'), false], [price, '"1.50"', false],
+  [typed('PT60S', 'duration'), typed('PT2M', 'duration'), false], [typed('1', 'boolean'), typed('false', 'boolean'), false],
+  [typed('1.50', 'double'), typed('1.51', 'double'), false],
   [typed('10:40:28.3001Z', 'time'), typed('10:40:28.300Z', 'time'), false],
   [typed('2026-11-03+01:00', 'date'), typed('2026-11-02Z', 'date'), false],
 ] as const)('compares owned partial writes by exact typed value: %s, stored %s', async (asked, stored, equal) => {
