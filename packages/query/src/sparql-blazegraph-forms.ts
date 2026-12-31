@@ -3,23 +3,13 @@ import { isSparqlKeyword, type PreparedSparqlQuery } from '@origintrail-official
 import type { QueryResult } from '@origintrail-official/dkg-storage';
 import { transitionGraphScope } from './sparql-query-transition.js';
 import { createVariableAllocator } from './sparql-rewrite-names.js';
+import { applySourceEdits, type SourceEdit } from './sparql-source-edits.js';
 
 // Query forms that Blazegraph answers with other rows than SPARQL asks for, written so that it answers them right,
 // and the names it gives to new blank nodes.
 
-interface Replacement { readonly start: number; readonly end: number; readonly text: string }
-
-/** The scope with these ranges replaced. They are in the order of the text. */
-function replaceRanges(scope: PreparedSparqlQuery, replacements: readonly Replacement[]): PreparedSparqlQuery {
-  if (!replacements.length) return scope;
-  const parts: string[] = [];
-  let from = 0;
-  for (const { start, end, text } of replacements) {
-    parts.push(scope.source.slice(from, start), text);
-    from = end;
-  }
-  return transitionGraphScope(scope, `${parts.join('')}${scope.source.slice(from)}`);
-}
+const edited = (scope: PreparedSparqlQuery, edits: readonly SourceEdit[]): PreparedSparqlQuery =>
+  edits.length ? transitionGraphScope(scope, applySourceEdits(scope.source, edits)) : scope;
 
 /** Reads the symbols of a query, and steps over a group in brackets to its closing one. */
 function symbolsOf({ prepared: { tokens }, structure: { braces, parentheses } }: PreparedSparqlQuery) {
@@ -77,7 +67,7 @@ export function countRowsWithoutBindings(scope: PreparedSparqlQuery): PreparedSp
     }
     if (counts.length && pattern >= 0 && !bindsInEveryRow(scope, pattern, closing(pattern))) stars.push(...counts);
   }
-  return replaceRanges(scope, stars.sort((a, b) => a - b)
+  return edited(scope, stars
     .map(index => ({ start: tokens[index].start, end: tokens[index].end, text: '1' })));
 }
 
@@ -85,20 +75,38 @@ export function countRowsWithoutBindings(scope: PreparedSparqlQuery): PreparedSp
  * `GRAPH ?g {}` names every graph that holds something. Blazegraph gives no row for it once a VALUES list binds
  * `?g`, as it does in every scoped read. With a fixed name it gives a row for every statement of the graph, or an
  * error. So the block asks for any triple there, which takes as long as reading these graphs. The list stays: it is
- * what limits the names. A block with a fixed name in an ASK's own group is right as it is, and faster.
+ * what limits the names. A caller's own list may come after the block. Then the block names those graphs itself, so
+ * that what stands between the two knows them. A block with a fixed name in an ASK's own group is right as it is, and
+ * faster.
  */
 export function readEmptyGraphBlocks(scope: PreparedSparqlQuery): PreparedSparqlQuery {
   const { tokens } = scope.prepared;
   const { is } = symbolsOf(scope);
   const allocate = createVariableAllocator(scope);
-  return replaceRanges(scope, scope.graphTargets.flatMap(({ kind, keywordTokenIndex, targetTokenIndex, braceDepth }) => {
+  return edited(scope, scope.graphTargets.flatMap(({ kind, keywordTokenIndex, targetTokenIndex, braceDepth }) => {
     if (kind === 'invalid' || (kind === 'iri' && scope.operation === 'ASK' && braceDepth === 1)) return [];
     if (!is(targetTokenIndex + 1, '{') || !is(targetTokenIndex + 2, '}')) return [];
     const triple = ['Subject', 'Predicate', 'Object'].map(term => allocate(`__dkgHeld${term}`)).join(' ');
     const name = scope.source.slice(tokens[targetTokenIndex].start, tokens[targetTokenIndex].end);
     return [{ start: tokens[keywordTokenIndex].start, end: tokens[targetTokenIndex + 2].end,
-      text: `FILTER EXISTS { GRAPH ${name} { ${triple} } }` }];
+      text: `${kind === 'variable' ? laterList(scope, targetTokenIndex, braceDepth) : ''}FILTER EXISTS { GRAPH ${name} { ${triple} } }` }];
   }));
+}
+
+/**
+ * A list with the names, each once, that the caller's own list gives this variable further on. The two are in one group:
+ * a scoped read refuses a GRAPH variable anywhere but in the query's own group.
+ */
+function laterList({ source, prepared: { tokens }, structure: { braces } }: PreparedSparqlQuery, variable: number, depth: number): string {
+  const nameAt = (index: number) => {
+    const token = tokens[index];
+    return token?.kind === 'variable' ? token.logicalValue.slice(1) : null;
+  };
+  const list = tokens.findIndex((_token, index) => isSparqlKeyword(tokens, index, 'VALUES')
+    && braces.depthBefore[index] === depth && nameAt(index + 1) === nameAt(variable));
+  if (list < variable) return '';
+  const names = tokens.slice(list + 3, braces.matchingTokenIndexes[list + 2]).map(({ start, end }) => source.slice(start, end));
+  return `VALUES ${tokens[variable].raw} { ${[...new Set(names)].join(' ')} } `;
 }
 
 /**
