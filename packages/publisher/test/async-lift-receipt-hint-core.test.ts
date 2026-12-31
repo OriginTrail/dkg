@@ -1,7 +1,7 @@
 /**
  * GH#2359 receipt-hint lane, core/evidence rows (split from the monolithic suite, r21\n * 3878490032): hint validation, proof gating, single payment, terminal verdicts, evidence\n * binding, stale-cache and update rails.
  */
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AsyncLiftRunner } from '../src/index.js';
 import {
   KA_VM_EXECUTOR_TX_HASH,
@@ -122,7 +122,7 @@ describe('receipt-hint lane: core and evidence', () => {
       // NOT finalized - the mutating repair must wait for the executor to settle (r26).
       expect((await publisher.getStatus(job1))?.status).toBe('included');
       // job2 went all the way to its own executor through the freed wallet.
-      expect(executions).toBeGreaterThanOrEqual(2);
+      await vi.waitFor(() => expect(executions).toBeGreaterThanOrEqual(2), { timeout: 5_000 });
 
       releaseTail();
       await h.waitForStatus(

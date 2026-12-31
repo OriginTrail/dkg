@@ -54,6 +54,14 @@ function rewrite(source: string, selected: readonly string[] = graphs) {
   return result.value;
 }
 
+/** Copies the triples of all graphs into one with a name: without a name, some stores read all their graphs together. */
+const COPY = 'urn:graph:copy';
+const copyAll = (store: OxigraphStore) => store.update(
+  `INSERT { GRAPH <${COPY}> { ?s ?p ?o } } WHERE { VALUES ?g { ${graphs.map((g) => `<${g}>`).join(' ')} } GRAPH ?g { ?s ?p ?o } }`,
+);
+/** The same query over that copy. */
+const overCopy = (query: string) => materializePreparedSparql(scope(query.replace('WHERE', `FROM <${COPY}> WHERE`)).prepared);
+
 function bag(rows: Record<string, string>[]) {
   return rows.map((row) => JSON.stringify(
     Object.fromEntries(Object.entries(row).sort()),
@@ -116,16 +124,13 @@ describe('graph-set deduplication routes', () => {
       // RDF union removes mirrored triples, but different hidden triple
       // variables must still produce duplicate caller projections. Copy inside
       // one store so blank-node identity is preserved rather than reallocated.
-      await store.update(`INSERT { ?s ?p ?o } WHERE {
-        VALUES ?g { ${graphs.map((g) => `<${g}>`).join(' ')} }
-        GRAPH ?g { ?s ?p ?o }
-      }`);
+      await copyAll(store);
       const rewritten = rewrite(query, [...graphs, graphs[0]]);
       expect(rewritten.source).toContain('SELECT DISTINCT');
       expect(rewritten.source).not.toContain('FILTER NOT EXISTS');
       const [actual, expected] = await Promise.all([
         store.query(materializePreparedSparql(rewritten.prepared)),
-        store.query(materializePreparedSparql(scope(query).prepared)),
+        store.query(overCopy(query)),
       ]);
       expect(bag(actual.bindings)).toEqual(bag(expected.bindings));
       expect(actual.bindings.some((row) => Object.values(row).includes('urn:forbidden')))
@@ -204,12 +209,12 @@ describe('graph-set deduplication routes', () => {
     const store = new OxigraphStore();
     try {
       await store.insert(data);
-      await store.update(`INSERT { ?s ?p ?o } WHERE { VALUES ?g { ${graphs.map((g) => `<${g}>`).join(' ')} } GRAPH ?g { ?s ?p ?o } }`);
+      await copyAll(store);
       const rewritten = rewrite(query);
       expect(rewritten.source).toContain('MIN(?__dkgDedupMatchGraph)');
       const [actual, reference] = await Promise.all([
         store.query(materializePreparedSparql(rewritten.prepared)),
-        store.query(materializePreparedSparql(scope(query).prepared)),
+        store.query(overCopy(query)),
       ]);
       expect(bag(actual.bindings)).toEqual(bag(reference.bindings));
       const rows = query.includes('COUNT') ? Number(/^"?(\d+)/.exec(actual.bindings[0]?.n ?? '')?.[1]) : actual.bindings.length;
@@ -445,11 +450,11 @@ describe('graph-set deduplication routes', () => {
     try {
       await store.insert(data);
       // The selected graphs' RDF union in the default graph, copied inside the store so blank nodes keep their identity.
-      await store.update(`INSERT { ?s ?p ?o } WHERE { VALUES ?g { ${graphs.map((g) => `<${g}>`).join(' ')} } GRAPH ?g { ?s ?p ?o } }`);
+      await copyAll(store);
       const rewritten = rewrite(query);
       const [actual, reference] = await Promise.all([
         store.query(materializePreparedSparql(rewritten.prepared)),
-        store.query(materializePreparedSparql(scope(query).prepared)),
+        store.query(overCopy(query)),
       ]);
       const count = (result: typeof actual) => Number(/^"?(\d+)/.exec(result.bindings[0]?.n ?? '')?.[1]);
       expect(count(reference)).toBe(expected);
@@ -512,13 +517,13 @@ describe('graph-set deduplication routes', () => {
     const store = new OxigraphStore();
     try {
       await store.insert(lists);
-      await store.update(`INSERT { ?s ?p ?o } WHERE { VALUES ?g { ${graphs.map((g) => `<${g}>`).join(' ')} } GRAPH ?g { ?s ?p ?o } }`);
+      await copyAll(store);
       const query = 'SELECT (COUNT(*) AS ?n) WHERE { ( "x" ) <urn:p:tag> "hit" }';
       const routed = rewriteGraphSet(scope(query), graphs, 'deduplicated-values-union', 'oxigraph');
       if (routed.kind !== 'ready') throw new Error(`Unexpected fallback: ${routed.reason}`);
       const [actual, reference] = await Promise.all([
         store.query(materializePreparedSparql(routed.value.prepared)),
-        store.query(materializePreparedSparql(scope(query).prepared)),
+        store.query(overCopy(query)),
       ]);
       expect(actual.bindings).toEqual(reference.bindings);
       expect(actual.bindings).toEqual([{ n: `"2"^^<${integer}>` }]);

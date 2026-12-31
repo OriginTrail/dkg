@@ -169,6 +169,7 @@ describe('ProvenanceTrail', () => {
   let root: Root;
   let container: HTMLDivElement;
   let fetchMock: ReturnType<typeof vi.fn>;
+  let reading = 0; // questions that the store is answering
 
   beforeEach(() => {
     store = new OxigraphStore();
@@ -178,8 +179,11 @@ describe('ProvenanceTrail', () => {
     root = createRoot(container);
     fetchMock = vi.fn(async (_url: unknown, init: RequestInit) => {
       const { sparql, ...scope } = JSON.parse(String(init.body));
-      const { bindings } = await new DKGQueryEngine(store).query(sparql, scope);
-      return Response.json({ result: { bindings } });
+      reading += 1;
+      try {
+        const { bindings } = await new DKGQueryEngine(store).query(sparql, scope);
+        return Response.json({ result: { bindings } });
+      } finally { reading -= 1; }
     });
     vi.stubGlobal('fetch', fetchMock);
   });
@@ -191,7 +195,9 @@ describe('ProvenanceTrail', () => {
   });
 
   const settle = async () => {
-    for (let i = 0; i < 6; i++) await act(async () => { await new Promise(r => setTimeout(r, 0)); });
+    for (let i = 0; i < 6; i++) await act(async () => {
+      do await new Promise(r => setTimeout(r, 0)); while (reading > 0);
+    });
   };
   const steps = (): Step[] => [...container.querySelectorAll('.v10-ka-event')].map(event => ({
     title: event.querySelector('.v10-ka-event-title')!.textContent!,

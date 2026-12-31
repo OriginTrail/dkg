@@ -417,7 +417,7 @@ describe('durable graph-scoped KA materialization', () => {
       metadataQuads: metadata(1),
     };
     const noChain = { chainId: 'none' } as ChainAdapter;
-    const firstReceivedAt = new Date('2026-07-16T08:00:00.000Z');
+    const firstReceivedAt = new Date('2026-07-16T08:00:00.123Z');
     const authenticated = await authenticateVerifiedGraphScopedAsset(
       noChain,
       asset,
@@ -429,7 +429,7 @@ describe('durable graph-scoped KA materialization', () => {
       .resolves.toBe('applied');
     expect(await values(store, 'status')).toEqual(['"tentative"']);
     expect(await values(store, 'publishedAt')).toEqual([
-      `"2026-07-16T08:00:00Z"^^<${XSD_DATE_TIME}>`,
+      `"2026-07-16T08:00:00.123Z"^^<${XSD_DATE_TIME}>`,
     ]);
     const visible = await store.query(`ASK { GRAPH <${metaGraph}> {
       <${ual}> <${DKG}status> ?status ; <${DKG}publishedAt> ?publishedAt .
@@ -446,7 +446,7 @@ describe('durable graph-scoped KA materialization', () => {
     await expect(materializeVerifiedGraphScopedAsset({ store, asset: replayed.asset }))
       .resolves.toBe('applied');
     expect(await values(store, 'publishedAt')).toEqual([
-      `"2026-07-16T08:00:00Z"^^<${XSD_DATE_TIME}>`,
+      `"2026-07-16T08:00:00.123Z"^^<${XSD_DATE_TIME}>`,
     ]);
   });
 
@@ -1521,7 +1521,7 @@ describe('durable graph-scoped KA materialization', () => {
           chain,
           asset,
           strictContextGraphBindingVerifier(chain),
-          new Date('2026-07-16T08:30:00.000Z'),
+          new Date('2026-07-16T08:30:00.123Z'),
         )).asset,
       }),
     };
@@ -1579,7 +1579,7 @@ describe('durable graph-scoped KA materialization', () => {
     ]);
     expect(await values(store, 'status')).toEqual(['"confirmed"']);
     expect(await values(store, 'publishedAt')).toEqual([
-      `"2026-07-16T08:30:00Z"^^<${XSD_DATE_TIME}>`,
+      `"2026-07-16T08:30:00.123Z"^^<${XSD_DATE_TIME}>`,
     ]);
     expect(await values(store, 'transactionHash')).toEqual([`"${transactionHash(2)}"`]);
     expect(await values(store, 'materializedVersion')).toEqual(['"123:4"']);
@@ -1695,7 +1695,6 @@ describe('durable graph-scoped KA materialization', () => {
   });
 
   it('recovers a field-sized exact KA across delayed byte pages and keeps an incomplete attempt atomic', async () => {
-    vi.useFakeTimers();
     const requesterStore = new OxigraphStore();
     const fieldSizedData = Array.from({ length: 10_000 }, (_, index): Quad => ({
       subject: `http://example.com/field-sized/${index}`,
@@ -1773,7 +1772,7 @@ describe('durable graph-scoped KA materialization', () => {
     ): Promise<SyncPageResult> => {
       const received: Quad[] = [];
       for (let offset = 0; offset < quads.length; offset += 500) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 5));
+        await new Promise<void>((resolve) => setTimeout(resolve, 1));
         received.push(...quads.slice(offset, offset + 500));
       }
       return {
@@ -1802,30 +1801,24 @@ describe('durable graph-scoped KA materialization', () => {
       logDebug: () => {},
     });
 
-    try {
-      const incomplete = run(fieldSizedData.slice(0, -1), false);
-      await vi.runAllTimersAsync();
-      await expect(incomplete).resolves.toMatchObject({
-        insertedTriples: 0,
-        complete: false,
-      });
-      expect(materialize).not.toHaveBeenCalled();
-      expect(deleteCheckpoint).not.toHaveBeenCalled();
-      expect(setCheckpoint).not.toHaveBeenCalled();
-      expect(await graphQuads(requesterStore, assertionGraph)).toEqual([]);
+    const incomplete = run(fieldSizedData.slice(0, -1), false);
+    await expect(incomplete).resolves.toMatchObject({
+      insertedTriples: 0,
+      complete: false,
+    });
+    expect(materialize).not.toHaveBeenCalled();
+    expect(deleteCheckpoint).not.toHaveBeenCalled();
+    expect(setCheckpoint).not.toHaveBeenCalled();
+    expect(await graphQuads(requesterStore, assertionGraph)).toEqual([]);
 
-      const complete = run(fieldSizedData, true);
-      await vi.runAllTimersAsync();
-      await expect(complete).resolves.toMatchObject({
-        insertedDataTriples: 10_000,
-        complete: true,
-      });
-      expect(materialize).toHaveBeenCalledTimes(1);
-      expect(await graphQuads(requesterStore, assertionGraph)).toHaveLength(10_000);
-      expect(await values(requesterStore, 'status')).toEqual(['"confirmed"']);
-    } finally {
-      vi.useRealTimers();
-    }
+    const complete = run(fieldSizedData, true);
+    await expect(complete).resolves.toMatchObject({
+      insertedDataTriples: 10_000,
+      complete: true,
+    });
+    expect(materialize).toHaveBeenCalledTimes(1);
+    expect(await graphQuads(requesterStore, assertionGraph)).toHaveLength(10_000);
+    expect(await values(requesterStore, 'status')).toEqual(['"confirmed"']);
   });
 
   it('does not downgrade same-version local receipt provenance during finalized durable replay', async () => {
@@ -1842,7 +1835,7 @@ describe('durable graph-scoped KA materialization', () => {
         ['publicTripleCount', `"1"^^<${XSD_INTEGER}>`],
         ['privateTripleCount', `"0"^^<${XSD_INTEGER}>`],
         ['status', '"confirmed"'],
-        ['publishedAt', `"2026-07-16T08:00:00.000Z"^^<${XSD_DATE_TIME}>`],
+        ['publishedAt', `"2026-07-16T08:00:00.123Z"^^<${XSD_DATE_TIME}>`],
         ['materializedVersion', '"456:7"'],
       ].map(([predicate, object]) => ({
         subject: ual,
@@ -1904,7 +1897,7 @@ describe('durable graph-scoped KA materialization', () => {
     expect(await values(requesterStore, 'confirmationKind')).toEqual(['"transaction"']);
     expect(await values(requesterStore, 'materializedVersion')).toEqual(['"456:7"']);
     expect(await values(requesterStore, 'publishedAt')).toEqual([
-      `"2026-07-16T08:00:00Z"^^<${XSD_DATE_TIME}>`,
+      `"2026-07-16T08:00:00.123Z"^^<${XSD_DATE_TIME}>`,
     ]);
   });
 

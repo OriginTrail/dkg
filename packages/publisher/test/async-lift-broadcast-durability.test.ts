@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -169,13 +169,14 @@ describe('async lift publisher broadcast durability', () => {
       },
     );
 
-    // Let microtasks + a macrotask drain: processNext must still be pending,
-    // blocked on the in-flight pre-send fsync.
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(flushStarted).toBe(true);
-    expect(settled).toBe(false);
-
-    gate.release();
+    try {
+      // Once the pre-send fsync is in flight, processNext must stay pending, blocked on it.
+      await vi.waitFor(() => expect(flushStarted).toBe(true), { timeout: 5_000 });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(settled).toBe(false);
+    } finally {
+      gate.release();
+    }
     await proc;
     expect(settled).toBe(true);
   });

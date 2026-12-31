@@ -95,7 +95,9 @@ describe('content that is shared while a publish of the same asset is open', () 
 
   /** A node process over the same store. The lifecycle locks are those of the publisher, as on a node. */
   async function startNode() {
-    const { agent, publisher } = await createPromotionAgentForTest(store, { agentAddress: wallet.address, peerId: 'peer', chain });
+    // What a publish still writes after its test must not reach the store of the next one.
+    const own = store;
+    const { agent, publisher } = await createPromotionAgentForTest(own, { agentAddress: wallet.address, peerId: 'peer', chain });
     delete agent.prepareAtomicAssertionShare;
     Object.assign(agent, {
       kaNumberAllocator: allocator, reconciledKaAuthors: new Set(),
@@ -104,7 +106,7 @@ describe('content that is shared while a publish of the same asset is open', () 
       resolveFinalizedAssertionPublishAuthor: async () => wallet.address, _resolveInlineEncryption: async () => ({}),
       createV10UpdateACKProvider: () => undefined, createV10ACKProvider: () => undefined, node: { peerId: 'peer' }, getContextGraphOnChainId: async () => '5',
       invalidateListContextGraphsCache: () => {}, observeRfc64ConfirmedVmV1: async () => {}, retireLegacySwmAfterVerifiedVmTwin: async () => {},
-      publishedNamedKaVmLifecycleWriter: (input: Parameters<typeof applyPublishedNamedKaVmLifecycle>[1]) => applyPublishedNamedKaVmLifecycle(store, input),
+      publishedNamedKaVmLifecycleWriter: (input: Parameters<typeof applyPublishedNamedKaVmLifecycle>[1]) => applyPublishedNamedKaVmLifecycle(own, input),
       // A first publish without the network: signed, sent and, once it is mined, the published copy and its record.
       publishFromSharedMemory: async (_graph: string, _selection: string, options: any) => {
         const { kaUal: ual, assertionVersion, reservedKaId, sharedMemoryScope, publicTripleCount, privateTripleCount, privateMerkleRoot } = options;
@@ -238,6 +240,7 @@ describe('content that is shared while a publish of the same asset is open', () 
     return { agent, ual: kaUal!, mine: () => chain.mineFirst(ethers.getBytes(sealMerkleRoot), BigInt(wallet.address) << 96n | BigInt(kaUal!.split('/').at(-1)!)) };
   }
   const expectShared = async (agent: DKGAgent, ual: string, version: string) => {
+    openPublishWait.timeoutMs = timeoutMs;
     await expect(share(agent)).resolves.toMatchObject({ sealed: true, publishReady: true });
     expect(await intent(agent)).toMatchObject({ kaUal: ual, assertionVersion: version });
     expect(await secretsOf(ual, version)).toEqual(['"secret new"']);
@@ -661,6 +664,7 @@ describe('content that is shared while a publish of the same asset is open', () 
     const content = { contextGraphId, name, agentAddress: wallet.address, kaUal: ual };
     await expect(waitForOpenPublish(agent, content)).rejects.toMatchObject(inProgress);
     mine();
+    openPublishWait.timeoutMs = timeoutMs;
     await expect(waitForOpenPublish(agent, content)).resolves.toBeUndefined();
   });
 

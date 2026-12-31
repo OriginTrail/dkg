@@ -1,7 +1,7 @@
 import type { MeasuredDiscovery } from '../src/query-store-read-context.js';
 import { createQueryStoreReadContext, QueryMaterializationBudget } from '../src/query-store-read-context.js';
 import type { ScopedContentGraphDiscoverySnapshot } from '../src/scoped-content-graph-discovery-memo.js';
-import { describe, it, expect, beforeEach, expectTypeOf, vi } from 'vitest';
+import { describe, it, expect, beforeEach, expectTypeOf, vi, onTestFinished } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -260,6 +260,8 @@ describe('DKGQueryEngine', () => {
     const discoveryGate = new Promise<void>((resolve) => {
       releaseDiscovery = resolve;
     });
+    // Also when a check fails: a held read would take the place of the next test's.
+    onTestFinished(releaseDiscovery);
     let discoveryStarted!: () => void;
     const started = new Promise<void>((resolve) => {
       discoveryStarted = resolve;
@@ -327,6 +329,7 @@ describe('DKGQueryEngine', () => {
   it('coalesces bounded discovery and charges no request for its registry answer', async () => {
     let releaseDiscovery!: () => void;
     const discoveryGate = new Promise<void>((resolve) => { releaseDiscovery = resolve; });
+    onTestFinished(releaseDiscovery);
     let discoveryStarted!: () => void;
     const started = new Promise<void>((resolve) => { discoveryStarted = resolve; });
 
