@@ -219,19 +219,20 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
     }
     const wallet = ownerDid.slice(AGENT_DID_PREFIX.length);
     const local = () => localAgentKeyOf(this.localAgents, wallet) !== undefined;
-    for (let pass = 0; pass < 2; pass++) {
+    const discover = async () => {
       signal?.throwIfAborted();
-      if (local()) return [];
+      if (local()) return null;
       const found = await this.discovery.findCurrentAgentPeerIds(wallet, {
         limit: AGENT_CURRENT_PEERS_LIMIT, signal, isLive: peers.isConnected,
       });
       signal?.throwIfAborted();
-      if (local()) return [];
-      const peerIds = found.filter(peerId => peerId !== this.peerId);
-      if (pass === 1 || peerIds.some(ownerPeerEligibility(this, wallet, need, peers).eligible)) return peerIds;
-      await this.ensureAgentsInOnDemandPhonebook([wallet], signal, need);
-    }
-    return [];
+      return local() ? null : found.filter(peerId => peerId !== this.peerId);
+    };
+    const first = await discover();
+    if (!first) return [];
+    if (first.some(ownerPeerEligibility(this, wallet, need, peers).eligible)) return first;
+    await this.ensureAgentsInOnDemandPhonebook([wallet], signal, need);
+    return (await discover()) ?? [];
   }
 
   /** The memory of graph owners' peers, the same one shares use. */
