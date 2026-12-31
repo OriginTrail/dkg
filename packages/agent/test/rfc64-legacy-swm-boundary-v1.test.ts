@@ -38,6 +38,7 @@ import {
 import { createStartStoreRead, START_STORE_READ_RETRY_MS } from '../src/start-store-read.js';
 import { legacySwmBoundaryFixtureQuadsV1 } from
   './_helpers/legacy-swm-boundary-fixture.js';
+import { openStoreCalls } from './_helpers/open-store-calls.js';
 
 const CONTEXT_GRAPH_ID = '0x1111111111111111111111111111111111111111/legacy-boundary';
 const SECOND_CONTEXT_GRAPH_ID =
@@ -1100,6 +1101,8 @@ describe('RFC-64 10.0.16 legacy SWM boundary', () => {
     const HEADS = 'agent.rfc64.legacySwmBoundary.readHeads';
     const MARKERS = 'agent.rfc64.legacySwmBoundary.readLate';
     const READ_LIMIT_MS = 30_000;
+    /** What the real store has not answered yet: the clock waits for it. */
+    let open: () => number = () => 0;
 
     afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
@@ -1117,6 +1120,7 @@ describe('RFC-64 10.0.16 legacy SWM boundary', () => {
      */
     async function slowStore(slow: Record<string, number>, failure?: () => Error) {
       const store = new OxigraphStore();
+      open = openStoreCalls(store);
       await store.insert(legacySwmBoundaryFixtureQuadsV1({
         graph: META_GRAPH,
         contextGraphId: CONTEXT_GRAPH_ID,
@@ -1151,7 +1155,7 @@ describe('RFC-64 10.0.16 legacy SWM boundary', () => {
         .then(() => undefined, (error: unknown) => error as Error)
         .finally(() => { settled = true; });
       while (!settled) {
-        if (vi.getTimerCount() > 0) await vi.advanceTimersToNextTimerAsync();
+        if (open() === 0 && vi.getTimerCount() > 0) await vi.advanceTimersToNextTimerAsync();
         await new Promise((resolve) => { setImmediate(resolve); });
       }
       return { owner, root, warnings, error: await outcome, tookMs: performance.now() - startedAt };
