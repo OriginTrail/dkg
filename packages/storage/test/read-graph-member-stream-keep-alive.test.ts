@@ -224,14 +224,20 @@ describe('read-graph member stream keep-alive', () => {
       else await stopped.cancel();
       await expect(stopped.take()).rejects.toMatchObject({ message: 'A streamed read broke off' });
     }
+  });
 
-    // The copy: windows of six triples, the first read breaking off at row 15 while the copy waits after its first window.
+  const indices = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => from + i);
+  it.each([
+    { batch: 5, breakAt: 15, opened: 1, windows: [indices(0, 6), indices(6, 12)] },
+    { batch: 4, breakAt: 12, opened: 2, windows: [indices(0, 6)] },
+  ])('reopens a read broken at $breakAt after copying a six-row window', async ({ batch, breakAt, opened, windows }) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const graph = 'urn:graph:big';
     const readGraph = readGraphIri({ scope: readScope('keepalive'), layer: MemoryLayer.VerifiableMemory });
     const reads: Array<ReturnType<typeof fakeRead>> = [];
     const streaming: ReadGraphStreamingAdapter = {
       async streamSelect() {
-        reads.push(fakeRead(20, { batch: 5, breakAt: reads.length === 0 ? 15 : undefined }));
+        reads.push(fakeRead(20, { batch, breakAt: reads.length === 0 ? breakAt : undefined }));
         return reads.at(-1)!.stream;
       },
     };
@@ -240,24 +246,24 @@ describe('read-graph member stream keep-alive', () => {
       store, options: {}, readGraph, fence: { state: 'building', generation: 1 }, budget: 6, send, trace: new ReadGraphBuildTrace(),
     };
     const copy = new MemberStreamCopy(context, graph, streaming);
-    const rows = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => from + i);
     expect(await copy.advance()).toBe(false);
-    expect(sent).toEqual([rows(0, 6)]);
+    expect(sent).toEqual([indices(0, 6)]);
     // While the copy waits for its next hold, the keep-alive reads on, and the read breaks off.
     await waits(2);
-    expect(reads[0]!.seen).toMatchObject({ rows: 15, ended: true });
-    // The next hold copies the window the read took whole, with the row after it, from the same read.
+    expect(reads[0]!.seen).toMatchObject({ rows: breakAt, ended: true });
+    // Six waiting rows alone cannot prove EOF. A successor row lets
+    // us commit the window, otherwise the copy has to reopen first.
     expect(await copy.advance()).toBe(false);
-    expect(reads).toHaveLength(1);
-    expect(sent).toEqual([rows(0, 6), rows(6, 12)]);
-    // Then the break: the read opens again from the graph's start, leaves out what the read graph holds, and copies the rest.
+    expect(reads).toHaveLength(opened);
+    expect(sent).toEqual(windows);
+    // Reopening skips the rows the read graph already holds.
     let end = false;
     for (let hold = 0; hold < 6 && !end; hold += 1) end = await copy.advance();
     expect(end).toBe(true);
     expect(reads).toHaveLength(2);
     expect(reads[1]!.seen).toMatchObject({ rows: 20, ended: true });
-    expect(sent).toEqual([rows(0, 6), rows(6, 12), rows(12, 18), rows(18, 20)]);
-    expect([...held].sort((a, b) => a - b)).toEqual(rows(0, 20));
+    expect(sent).toEqual([indices(0, 6), indices(6, 12), indices(12, 18), indices(18, 20)]);
+    expect([...held].sort((a, b) => a - b)).toEqual(indices(0, 20));
     expect(vi.getTimerCount()).toBe(0);
   });
 
