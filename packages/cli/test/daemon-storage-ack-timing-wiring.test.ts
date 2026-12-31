@@ -565,6 +565,21 @@ describe('runDaemonInner StorageACK timing wiring', () => {
     }
   });
 
+  it('rejects an environment-induced sender mismatch before chain reset or startup', async () => {
+    vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '65000');
+    try {
+      await expect(runDaemonInner(true, {
+        name: 'storage-ack-incompatible-environment',
+        networkConfig: 'mainnet-gnosis', listenPort: 0, nodeRole: 'core',
+        storageAck: { handlerDeadlineMs: 15_000, sendTimeoutMs: 20_000 },
+      } as any, Date.now(), resolveShutdownPolicy(undefined))).rejects.toThrow(/sendTimeoutMs/);
+      expect(mocks.chainResetWipe).not.toHaveBeenCalled();
+      expect(mocks.agentCreate).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('rejects an invalid handler fallback before chain-reset wipe or startup', async () => {
     await expect(runDaemonInner(true, {
       name: 'storage-ack-invalid-fallback-test',
