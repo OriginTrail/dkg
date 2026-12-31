@@ -9,6 +9,7 @@ const graphs = ['urn:control:a', 'urn:control:b'];
 const quad = (graph) => ({ subject: 'urn:control:s', predicate: 'urn:control:p', object: '"1"', graph });
 const named = async (store, asked) => {
   const list = asked.map((graph) => `<${graph}>`).join(' ');
+  // sparql-scan-allow: R2 -- the store holds two statements, and Blazegraph answers exactly this form with nothing
   const { bindings } = await store.query(`SELECT DISTINCT ?g WHERE { VALUES ?g { ${list} } GRAPH ?g { ?s ?p ?o } }`);
   return bindings.map(({ g }) => g).sort();
 };
