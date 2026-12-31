@@ -157,20 +157,32 @@ on planted workflows, runs and install hooks, sharing `load-closure.mjs`),
   fails that PR's CI. The check runs under the controller it checks, which
   decides whether the repository checks job runs and whether a failure fails
   the gate: it catches a mistaken rotation, but not a malicious pin or a PR
-  that edits the check. Review of rotations still matters, and the scheduled
-  report below remains the independent provenance check.
+  that edits the check. Review of rotations still matters. The protected
+  report below checks provenance independently.
 - `CONTROLLER_POLICY_FILES` in `scripts/ci/trusted-controller-pins.mjs` is the
   single manifest for the narrow controller boundary. The semantic workflow
   validator parses every trusted checkout and rejects missing, extra, or
   malformed sparse-checkout entries; there is no second text-rewrite model.
   File ordering is not part of the security contract.
-- Ruleset and controller-tree inspection is a scheduled protected-branch
-  report, not a merge prerequisite. A pull-request workflow controls its own
-  execution envelope and cannot safely attest that it ran a validator; the
-  read-only token may also hide ruleset bypass actors. The report therefore
-  warns on missing or non-authoritative metadata, and no candidate-controlled
-  job is presented as a fail-closed policy gate. A future merge prerequisite
-  requires an independently protected check or attestation mechanism.
+- The **Supply chain scan** workflow inspects the ruleset and controller on
+  relevant protected pushes, weekly and on manual runs from protected
+  `main` or `testnet-canary`. The report is advisory. A PR controls its own
+  execution and cannot attest to its own policy. The read-only token may
+  also hide ruleset bypass actors, which the report flags separately.
+- The inspector's `--routes` option checks the workflow pin against the
+  protected `testnet-canary` tip. It verifies protected ancestry and
+  downloads the planner modules by immutable revision. It simulates one PR
+  modification per tracked path, including docs and fixtures, with no
+  labels or manifest contents. The summary names the missing lanes, EVM
+  scopes, build and ABI checks for up to 100 paths. The `ci-policy` artifact
+  keeps the full list for 14 days. This probes single edits only. Multi-file
+  changes and manifest field changes still need the routing tests.
+- If routes are missing, use `ci:full` on affected PRs while reviewing a
+  follow-up rotation. Check the protected push report again after it lands.
+  Missing provenance, an incomplete tree or unusable planner data fails
+  the audit step and marks the report incomplete. Never treat incomplete
+  results as zero omissions. Neither the report nor the weekly tooling
+  checks change the merge gates.
 - The merge queue tests every Node/EVM lane and the sharded Solidity suite
   against the exact combined commit before it lands. Protected-branch pushes
   rerun the four Hardhat shards on the merged commit, and the nightly runs

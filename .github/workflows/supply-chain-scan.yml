@@ -48,6 +48,7 @@ on:
       - '.github/dependency-deny-list.json'
       - 'scripts/check-dependency-deny-list.mjs'
       - 'scripts/ci/inspect-ci-policy.mjs'
+      - 'scripts/ci/inspect-ci-routes.mjs'
       - 'scripts/ci/trusted-controller-pins.mjs'
       - 'scripts/ci/validate-delta-rollout-ruleset.mjs'
       # Recursive filename deny-list entries that are themselves IoCs.
@@ -67,7 +68,14 @@ on:
       - '.npmrc'
       - '.github/dependency-deny-list.json'
       - 'scripts/check-dependency-deny-list.mjs'
+      # Run the advisory replay as soon as a new controller lands.
+      - 'scripts/ci/plan-ci.mjs'
+      - 'scripts/ci/assert-ci-results.mjs'
+      - 'scripts/lib/ci-delta.mjs'
+      - 'scripts/lib/ci-results.mjs'
+      - 'scripts/lib/ci-routing.mjs'
       - 'scripts/ci/inspect-ci-policy.mjs'
+      - 'scripts/ci/inspect-ci-routes.mjs'
       - 'scripts/ci/trusted-controller-pins.mjs'
       - 'scripts/ci/validate-delta-rollout-ruleset.mjs'
       - '.cursorrules'
@@ -605,11 +613,14 @@ jobs:
     # surface stale pins, not to block PRs. Bumps still go through a
     # normal review PR.
     #
-    # Only runs on the weekly cron + manual dispatch — drift is a
-    # cadence problem, not a per-PR problem.
+    # Replay policy on protected pushes, weekly and on protected dispatches.
+    # Never import controller modules from candidate PRs or arbitrary refs.
     runs-on: ubuntu-24.04
-    timeout-minutes: 3
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    timeout-minutes: 5
+    if: >-
+      github.repository == 'OriginTrail/dkg' && github.ref_protected &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/testnet-canary') &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'push')
     permissions:
       contents: read
     continue-on-error: true
@@ -625,7 +636,25 @@ jobs:
       - name: Install policy parser
         run: pnpm install --frozen-lockfile --ignore-scripts
 
-      - name: Compare pinned CI tooling and controller policy
+      - name: Inspect the protected controller and replay single-file PRs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node scripts/ci/inspect-ci-policy.mjs \
+            --workflow .github/workflows/ci.yml \
+            --workflow .github/workflows/evm-integration.yml \
+            --routes --output ci-policy.json --summary "${GITHUB_STEP_SUMMARY}"
+      - name: Upload the full policy report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ci-policy
+          path: ci-policy.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Compare pinned CI tooling
+        if: always() && github.event_name != 'push'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -700,14 +729,6 @@ jobs:
               report 'crytic/slither-action' "${SLITHER_PINNED:-?}" "${SLITHER_LATEST:-?}" '⚠ unable to compare'
             fi
           fi
-
-          # This protected-branch scheduled report is intentionally not a PR
-          # merge gate. Candidate-owned workflows cannot safely self-attest
-          # their own execution, and read-only tokens may hide bypass actors.
-          node scripts/ci/inspect-ci-policy.mjs \
-            --workflow .github/workflows/ci.yml \
-            --workflow .github/workflows/evm-integration.yml \
-            --summary "${GITHUB_STEP_SUMMARY}"
 
           # shellcheck disable=SC2016
           # Backticks in the markdown string below are intentional

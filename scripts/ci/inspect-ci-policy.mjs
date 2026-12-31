@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { inspectCiRoutes, routeReport } from './inspect-ci-routes.mjs';
 import {
   CONTROLLER_POLICY_FILES,
   isProtectedHistoryComparison,
@@ -214,6 +215,7 @@ export function parseCiPolicyArguments(argv) {
       workflow: { type: 'string', multiple: true, default: [] },
       output: { type: 'string' },
       summary: { type: 'string' },
+      routes: { type: 'boolean' },
     },
     strict: true,
     allowPositionals: false,
@@ -276,6 +278,8 @@ export function renderCiPolicyReport(snapshot) {
     warnings.push(`${policy.label} inspection did not run`);
   }
 
+  const routes = snapshot.checks?.routes && routeReport(snapshot.checks.routes, pinned);
+  if (routes?.warning) warnings.push(routes.warning);
   const markdown = [
     '## Protected CI policy',
     '',
@@ -284,16 +288,19 @@ export function renderCiPolicyReport(snapshot) {
     `| trusted CI controller | \`${pinned}\` | \`${controllerExpected}\` | ${controllerStatus} |`,
     `| ${policy.label} | \`${safeguardsPinned}\` | \`${policy.expected}\` | ${safeguardsStatus} |`,
     '',
+    ...(routes ? [...routes.lines, ''] : []),
   ].join('\n');
   return { markdown, warnings };
 }
 
 function writePolicySummary(filePath, snapshot) {
-  if (!filePath) return;
+  if (!filePath && !snapshot.checks.routes) return;
   const report = renderCiPolicyReport(snapshot);
-  fs.appendFileSync(filePath, report.markdown);
+  if (filePath) fs.appendFileSync(filePath, report.markdown);
+  else console.log(report.markdown);
   for (const warning of report.warnings) {
-    console.log(`::warning title=CI policy inspection::${warning}`);
+    const message = warning.replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A');
+    console.log(`::warning title=CI policy inspection::${message}`);
   }
 }
 
@@ -327,8 +334,19 @@ export async function runCiPolicyInspector(argv, { token = process.env.GH_TOKEN,
       snapshot = await inspectCiPolicyProtections({ workflows, token, requestJson });
     }
     snapshot = await inspectCiPolicyFreshness({ inspection: snapshot, token, requestJson });
+    if (options.routes) {
+      try {
+        const details = await inspectCiRoutes(snapshot, (endpoint) => (
+          (requestJson ?? githubRequest)(`repos/${snapshot.policy.repository}/${endpoint}`, token)
+        ));
+        snapshot.checks.routes = checkResult(details.omissions.length ? 'fail' : 'pass', details);
+      } catch (error) {
+        snapshot.checks.routes = checkResult('error', null, error.message);
+      }
+    }
     writeSnapshot(options.output, snapshot);
     writePolicySummary(options.summary, snapshot);
+    if (snapshot.checks.routes?.status === 'error') return 1;
     if (!policyChecksPass(snapshot)) {
       console.error(`ci-policy-inspection: report detected issues: ${policyFailureSummary(snapshot)}`);
     } else {
@@ -337,7 +355,7 @@ export async function runCiPolicyInspector(argv, { token = process.env.GH_TOKEN,
     return 0;
   } catch (error) {
     console.error(`ci-policy-inspection: ${error.message}`);
-    return 0;
+    return options.routes ? 1 : 0;
   }
 }
 
