@@ -124,6 +124,33 @@ describe('the member list before a share', () => {
     await Promise.all(stores.splice(0).map((store) => store.close()));
   });
 
+  it.each([DKG_ONTOLOGY.DKG_ALLOWED_AGENT, DKG_ONTOLOGY.DKG_PARTICIPANT_AGENT])(
+    'keeps a wallet-only graph using %s free of peer restrictions', async predicate => {
+      const rows = ownerRows([OWNER, FIRST, LATE]).map(row =>
+        row.predicate === DKG_ONTOLOGY.DKG_ALLOWED_AGENT ? { ...row, predicate } : row);
+      await expect(afterPeerInvitations(rows, FIRST_PEER)).rejects.toMatchObject({
+        code: 'CONTEXT_GRAPH_WALLET_MEMBERSHIP',
+      });
+      const persisted = await new ContextGraphMetaProjection(stores.at(-1)!).get(GRAPH);
+      expect(persisted.allowedPeers).toEqual([]);
+      expect([...persisted.allowedAgents, ...persisted.participantAgents]).toHaveLength(3);
+    },
+  );
+
+  it('still invites a peer to a public graph with wallet members', async () => {
+    const rows = ownerRows([OWNER, FIRST]).map(row =>
+      row.predicate === DKG_ONTOLOGY.DKG_ACCESS_POLICY ? { ...row, object: '"public"' } : row);
+    await afterPeerInvitations(rows, FIRST_PEER);
+    const persisted = await new ContextGraphMetaProjection(stores.at(-1)!).get(GRAPH);
+    expect(persisted.allowedPeers).toContain(FIRST_PEER);
+  });
+
+  it('keeps the curator when a private graph without wallet members gets its first peer', async () => {
+    await afterPeerInvitations(ownerRows([]), FIRST_PEER);
+    const persisted = await new ContextGraphMetaProjection(stores.at(-1)!).get(GRAPH);
+    expect([...persisted.allowedPeers].sort()).toEqual([OWNER_PEER, FIRST_PEER].sort());
+  });
+
   /** The owner's rows after the owner invited these peers, one after the other, the way its node writes them. */
   async function afterPeerInvitations(rows: readonly Quad[], ...peers: readonly string[]): Promise<Quad[]> {
     const store = new OxigraphStore();
@@ -490,13 +517,13 @@ describe('the member list before a share', () => {
   it.each([
     ['this node\'s own', LATE_PEER, FIRST_PEER],
     ['another member\'s', FIRST_PEER, LATE_PEER],
-  ])('still reaches every member when the owner\'s first invitation by peer leaves out %s peer', async (_whose, invited, leftOut) => {
+  ])('still reaches every member when the owner\'s existing node list leaves out %s peer', async (_whose, invited, leftOut) => {
     const { host, owner, share } = await memberNode();
     host.transportKind = 'approved-private-replica';
     owner.rows = ownerRows([OWNER, FIRST, LATE]);
     expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
 
-    owner.rows = await afterPeerInvitations(ownerRows([OWNER, FIRST, LATE]), invited);
+    owner.rows = await afterPeerInvitations([...ownerRows([OWNER, FIRST, LATE]), peerRow(OWNER_PEER)], invited);
     expect(owner.rows.filter(({ predicate }) => predicate === DKG_ONTOLOGY.DKG_ALLOWED_PEER).map(({ object }) => object).sort())
       .toEqual([`"${OWNER_PEER}"`, `"${invited}"`].sort());
     vi.advanceTimersByTime(SHARE_MEMBER_LIST_MIN_PAUSE_MS);
@@ -504,7 +531,7 @@ describe('the member list before a share', () => {
     expect((await host.getCgMeta(GRAPH)).allowedPeers).toEqual([]);
 
     // With everybody invited nobody loses anything, and the answer is taken.
-    owner.rows = await afterPeerInvitations(ownerRows([OWNER, FIRST, LATE]), invited, leftOut);
+    owner.rows = await afterPeerInvitations([...ownerRows([OWNER, FIRST, LATE]), peerRow(OWNER_PEER)], invited, leftOut);
     vi.advanceTimersByTime(SHARE_MEMBER_LIST_UNCHANGED_PAUSE_MS);
     expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
     expect([...(await host.getCgMeta(GRAPH)).allowedPeers].sort()).toEqual([OWNER_PEER, FIRST_PEER, LATE_PEER].sort());
@@ -513,9 +540,9 @@ describe('the member list before a share', () => {
   it('waits with a new member who comes together with such a list of allowed peers', async () => {
     const { host, owner, share } = await memberNode();
     host.transportKind = 'approved-private-replica';
-    owner.rows = await afterPeerInvitations(ownerRows([OWNER, FIRST, LATE]), LATE_PEER);
+    owner.rows = await afterPeerInvitations([...ownerRows([OWNER, FIRST, LATE]), peerRow(OWNER_PEER)], LATE_PEER);
     expect(await share()).toEqual(addressesOf(OWNER, FIRST));
-    owner.rows = await afterPeerInvitations(ownerRows([OWNER, FIRST, LATE]), LATE_PEER, FIRST_PEER);
+    owner.rows = await afterPeerInvitations([...ownerRows([OWNER, FIRST, LATE]), peerRow(OWNER_PEER)], LATE_PEER, FIRST_PEER);
     vi.advanceTimersByTime(SHARE_MEMBER_LIST_MIN_PAUSE_MS);
     expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
   });
@@ -525,7 +552,7 @@ describe('the member list before a share', () => {
     host.transportKind = 'approved-private-replica';
     owner.rows = ownerRows([OWNER, FIRST, LATE]);
     expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
-    owner.rows = await afterPeerInvitations(ownerRows([OWNER, FIRST], [LATE]), FIRST_PEER);
+    owner.rows = await afterPeerInvitations([...ownerRows([OWNER, FIRST], [LATE]), peerRow(OWNER_PEER)], FIRST_PEER);
     vi.advanceTimersByTime(SHARE_MEMBER_LIST_MIN_PAUSE_MS);
     expect(await share()).toEqual(addressesOf(OWNER, FIRST));
     expect([...(await host.getCgMeta(GRAPH)).allowedPeers].sort()).toEqual([OWNER_PEER, FIRST_PEER].sort());
