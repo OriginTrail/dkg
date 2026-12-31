@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createOperationContext, PROTOCOL_SYNC_CHANGELOG, SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
+import { createOperationContext, PROTOCOL_SYNC_CHANGELOG, syncProgressUsage, SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
 import {
   runDurableSync,
   type DurableSyncFetchRequest,
@@ -14,6 +14,7 @@ import {
 } from '../src/sync/backpressure.js';
 import { syncPriorityClass } from '../src/sync/policy.js';
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
+import { toSyncTransportFailureError } from '../src/sync/error-tags.js';
 import { createSwmTargetExecutorSessionFactoryForTest } from
   './_helpers/swm-target-executor-session-fixture.js';
 
@@ -177,8 +178,34 @@ describe('requester per-CG priority admission', () => {
     expect(summary.complete).toBe(false);
   });
 
-  it('marks changelog admission pressure deferred without routing that graph to legacy', async () => {
+  it.each([
+    ['summary with diagnostics', 'summary', 'queue_full', 'slots=full', 0],
+    ['summary without diagnostics', 'summary', 'queue_full', undefined, 0],
+    ['logged without diagnostics', 'logged', 'queue_full', undefined, 0],
+    ['unreported with diagnostics', 'not-reported', 'queue_full', 'slots=full', 1],
+    ['displaced with diagnostics', 'not-reported', 'displaced', 'slots=full', 1],
+    ['timed out', 'not-reported', 'queue_timeout', undefined, 1],
+  ] as const)('logs a durable deferral %s according to its reporting disposition', async (_case, reported, reason, state, count) => {
+    const lines: string[] = [];
+    const refusal = Object.assign(new SyncBackpressureBusyError('busy', reason, state), { reported });
+    const agent = lifecycleAgent({}, async (contextGraphId, work) => {
+      if (contextGraphId === 'second') throw new Error('wrapped refusal', { cause: refusal });
+      return work();
+    });
+    (agent.log as { info: (ctx: unknown, message: string) => void }).info = (_ctx, message) => { lines.push(message); };
+    syncProgressUsage.reset();
+    const summary = await (LifecycleSyncMethods.prototype.runLegacyDurableSync as any).call(agent, ctx, 'peer', ['first', 'second']);
+    expect(summary.deferredBackpressure).toBe(1);
+    // Counted for the `sync_progress` line whoever reported it, once, for the graph that was put off.
+    expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: 1 });
+    expect(lines.filter((line) => line.startsWith('Deferring'))).toEqual(count === 0 ? [] : [
+      'Deferring durable sync at CG second due to local backpressure: busy',
+    ]);
+  });
+
+  it.each(['summary', 'logged', 'not-reported'] as const)('marks changelog admission pressure deferred without routing that graph to legacy, and counts it once: %s', async (reported) => {
     const admissions: string[] = [];
+    const lines: string[] = [];
     const emptyResult = {
       insertedTriples: 0,
       fetchedMetaTriples: 0,
@@ -213,13 +240,14 @@ describe('requester per-CG priority admission', () => {
       ) => {
         admissions.push(contextGraphId);
         if (contextGraphId === 'second') {
-          throw new SyncBackpressureBusyError('queue full');
+          throw Object.assign(new SyncBackpressureBusyError('queue full'), { reported });
         }
         return work();
       },
       runChangelogSyncForCg: async () => ({ ...emptyResult, completedPhases: 1 }),
-      log: { info: noop, warn: noop },
+      log: { info: (_ctx: unknown, message: string) => { lines.push(message); }, warn: noop },
     };
+    syncProgressUsage.reset();
 
     const lane = await (LifecycleSyncMethods.prototype.runChangelogLane as any).call(
       agent,
@@ -232,6 +260,9 @@ describe('requester per-CG priority admission', () => {
     expect(lane.result.completedPhases).toBe(1);
     expect(lane.result.deferredBackpressure).toBe(1);
     expect(lane.remainingLegacyCgs).toEqual([]);
+    expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: 1 });
+    // This lane has its line in every case, as before.
+    expect(lines).toEqual(['Deferring changelog sync at CG second due to local backpressure: queue full']);
   });
 
   it('preserves completed shared-memory progress when a later admission is deferred', async () => {
@@ -289,6 +320,7 @@ describe('requester per-CG priority admission', () => {
       },
       resolveRfc64CompleteSwmProviderPeerIdsV1: () => [],
       resolveRfc64CatalogReceiverAuthorityV1: () => ({ legacySyncAllowed: true }),
+      rfc64LegacySwmGossipAllowedForContextGraph: () => true,
       createSwmTargetExecutorSessionV1: () => {
         createTargetExecutorSession ??=
           createSwmTargetExecutorSessionFactoryForTest(agent as never);
@@ -318,15 +350,35 @@ describe('requester per-CG priority admission', () => {
     expect(summary.backoffWorthyFailures).toBe(0);
   });
 
-  it('counts several failed Context Graphs from one remote as one failed peer', async () => {
-    const contextGraphIds = ['private-a', 'private-b'];
+  it.each([
+    {
+      name: 'counts several failed Context Graphs from one remote as one failed peer',
+      failure: () => toSyncTransportFailureError(new Error('the peer went away')),
+      counters: { failedPeers: 1, failedPhases: 0, deniedPhases: 0, backoffWorthyFailures: 2 },
+    },
+    {
+      name: 'counts each refused Context Graph as denied, with no reason to pause the peer',
+      failure: (graphId: string) => Object.assign(
+        new Error(`Sync denied by peer for "${graphId}" (meta)`), { syncDenied: true },
+      ),
+      counters: { failedPeers: 0, failedPhases: 0, deniedPhases: 2, backoffWorthyFailures: 0 },
+    },
+    {
+      name: 'counts each local error as a failed phase and does not put it on the peer',
+      failure: () => new Error('local lookup failed'),
+      counters: { failedPeers: 0, failedPhases: 2, deniedPhases: 0, backoffWorthyFailures: 0 },
+    },
+  ])('$name', async ({ failure, counters }) => {
+    // Words that a broken connection's message has too.
+    const contextGraphIds = ['closed-beta', 'presets'];
     let createTargetExecutorSession:
       | ReturnType<typeof createSwmTargetExecutorSessionFactoryForTest>
       | undefined;
     const agent = {
       config: { syncContextGraphPriorities: {} },
       store: {},
-      listSubGraphs: async () => { throw new Error('local admission lookup failed'); },
+      listSubGraphs: async () => [],
+      fetchSyncPages: async (_ctx: unknown, _peerId: string, graphId: string) => { throw failure(graphId); },
       createContextGraphSyncDeadline: () => Date.now() + 1_000,
       runContextGraphSyncWithBackpressure: async (
         _ctx: unknown,
@@ -339,6 +391,7 @@ describe('requester per-CG priority admission', () => {
       workspaceOwnedEntities: new Map(),
       log: { info: noop, warn: noop, debug: noop },
       resolveRfc64CompleteSwmProviderPeerIdsV1: () => [],
+      rfc64LegacySwmGossipAllowedForContextGraph: () => true,
       createSwmTargetExecutorSessionV1: () => {
         createTargetExecutorSession ??=
           createSwmTargetExecutorSessionFactoryForTest(agent as never);
@@ -359,8 +412,7 @@ describe('requester per-CG priority admission', () => {
       },
     });
 
-    expect(summary.failedPeers).toBe(1);
-    expect(summary.backoffWorthyFailures).toBe(2);
+    expect(summary).toMatchObject(counters);
   });
 
   it('runs a mixed durable list in the supplied stable priority order', async () => {

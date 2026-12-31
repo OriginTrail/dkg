@@ -2,9 +2,82 @@ import { describe, expect, it } from 'vitest';
 import { ChainEventPoller } from '../src/chain-event-poller.js';
 import type { ChainEventPollerLane } from '../src/chain-event-poller.js';
 import type { LaneCursorPersistence } from '../src/chain-event-poller.js';
+import type { ChainEventPollerLaneSpec } from '../src/chain-event-lane-runner.js';
 import { makeChain, makeHandler, markPending } from './helpers/chain-event-lane-fixture.js';
 
+/**
+ * A LEGACY aggregate store: `load`/`save` only, never `loadLane`/`saveLane`.
+ *
+ * This shape matters. `createLaneCursorStore` resolves anything carrying
+ * `loadLane`/`saveLane` to `kind: 'lane'`, and `loadPersistedLaneCursor` then
+ * returns before the `legacyAggregateCursor` marker is ever read - so a fixture
+ * given lane persistence passes these assertions vacuously.
+ */
+function legacyCursorStore(initial?: number) {
+  return {
+    loaded: initial,
+    loadCalls: 0,
+    saved: [] as number[],
+    async load(): Promise<number | undefined> {
+      this.loadCalls += 1;
+      return this.loaded;
+    },
+    async save(n: number): Promise<void> {
+      this.saved.push(n);
+      this.loaded = n;
+    },
+  };
+}
+
 describe('ChainEventPoller cursor persistence', () => {
+  it('advances a legacy aggregate cursor when two lanes could each scan under a lease', async () => {
+    const cursor = legacyCursorStore();
+    // One chain index covers both VM lanes' event families.
+    const { adapter, filters } = makeChain({
+      head: 100,
+      eventScanLease: () => ({ throughBlockNumber: 100, holds: async () => true }),
+      events: [
+        {
+          type: 'KnowledgeAssetRegisteredToContextGraph',
+          blockNumber: 50,
+          data: { contextGraphId: '1', kaId: '1', txHash: '0xtx', txIndex: 0 },
+        },
+        {
+          type: 'KnowledgeAssetUpdated',
+          blockNumber: 60,
+          data: { merkleRoot: '0x' + '44'.repeat(32), batchId: '1' },
+        },
+      ],
+    });
+    const dispatched: string[] = [];
+    let now = 0;
+    const poller = new ChainEventPoller({
+      chain: adapter,
+      publishHandler: makeHandler(),
+      intervalMs: 12_000,
+      clock: () => now,
+      cursorPersistence: cursor,
+      onKARegisteredToContextGraph: async () => { dispatched.push('registered'); },
+      onCollectionUpdated: async () => { dispatched.push('updated'); },
+    });
+    const poll = () => (poller as unknown as { poll(): Promise<void> }).poll();
+
+    await poll();
+    now = 60_000;
+    await poll();
+    now = 120_000;
+    await poll();
+
+    // Each event is dispatched once and the aggregate cursor reaches the head;
+    // the update lane revisits its reorg window without redispatching a replay.
+    expect(dispatched.sort()).toEqual(['registered', 'updated']);
+    expect(cursor.saved.at(-1)).toBe(100);
+    expect(filters.filter((filter) => filter.eventTypes.includes('KnowledgeAssetRegisteredToContextGraph')))
+      .toHaveLength(1);
+    expect(filters.filter((filter) => filter.eventTypes.includes('KnowledgeAssetUpdated')))
+      .toHaveLength(3);
+  });
+
   it('saves and restores a legacy aggregate cursor when active lanes can safely share it', async () => {
     const cursor = {
       loaded: undefined as number | undefined,
@@ -152,6 +225,105 @@ describe('ChainEventPoller cursor persistence', () => {
     expect(cursor.saved).toEqual([100, 150]);
   });
 
+  it.each([
+    ['collectionUpdates', { onCollectionUpdated: async () => { /* sink */ } }],
+    ['allowListUpdates', { onAllowListUpdated: async () => { /* sink */ } }],
+    ['profileEvents', { onProfileEvent: async () => { /* sink */ } }],
+  ] as const)('shares the legacy aggregate cursor with the %s lane', async (_lane, wiring) => {
+    const cursor = legacyCursorStore();
+    const { adapter, filters } = makeChain({ head: 10_000, events: [] });
+    const poller = new ChainEventPoller({
+      chain: adapter,
+      publishHandler: makeHandler(),
+      intervalMs: 60_000,
+      cursorPersistence: cursor,
+      ...wiring,
+    });
+
+    await poller.start();
+    await poller.waitForCurrentPoll();
+    await poller.stop();
+
+    expect(filters).toHaveLength(1);
+    expect(filters[0].fromBlock).toBe(9501);
+    expect(filters[0].toBlock).toBe(10_000);
+    // Both directions of the marker, so deleting it from the lane literal fails
+    // here: the load consults the shared cursor, and the save advances it.
+    expect(cursor.loadCalls).toBe(1);
+    expect(cursor.saved).toEqual([10_000]);
+  });
+
+  it('keeps the live publish lane out of the legacy aggregate cursor', async () => {
+    const cursor = legacyCursorStore(5_000);
+    const { adapter, filters } = makeChain({ head: 10_000, events: [] });
+    const handler = makeHandler();
+    await markPending(handler, false, 1_001);
+    const poller = new ChainEventPoller({
+      chain: adapter,
+      publishHandler: handler,
+      intervalMs: 60_000,
+      cursorPersistence: cursor,
+    });
+
+    await poller.start();
+    await poller.waitForCurrentPoll();
+    await poller.stop();
+
+    // The pending receipt owns its lower bound. An unrelated shared cursor
+    // must neither skip the receipt nor advance on behalf of other lanes.
+    expect(cursor.loadCalls).toBe(0);
+    expect(cursor.saved).toEqual([]);
+    expect(filters).toHaveLength(1);
+    expect(filters[0].eventTypes).toEqual(['KCCreated']);
+    // The receipt bound, not the shared cursor plus one.
+    expect(filters[0].fromBlock).toBe(1_001);
+    expect(filters[0].toBlock).toBe(10_000);
+  });
+
+  it('states an explicit legacy-aggregate marker on every poller lane', async () => {
+    const { adapter } = makeChain({ head: 100, events: [] });
+    const handler = makeHandler();
+    const poller = new ChainEventPoller({
+      chain: adapter,
+      publishHandler: handler,
+      intervalMs: 60_000,
+      onKnowledgeAssetCreated: async () => { /* sink */ },
+      onContextGraphCreated: async () => { /* sink */ },
+      onKARegisteredToContextGraph: async () => { /* sink */ },
+      onCollectionUpdated: async () => { /* sink */ },
+      onAllowListUpdated: async () => { /* sink */ },
+      onProfileEvent: async () => { /* sink */ },
+    });
+    const laneSpecs = (poller as unknown as {
+      laneSpecs(): ChainEventPollerLaneSpec[];
+    }).laneSpecs();
+    const contract = (): Record<string, { legacyAggregateCursor: boolean }> =>
+      Object.fromEntries(laneSpecs.map((spec) => {
+        const policy = spec.cursorPolicy();
+        return [spec.name, {
+          legacyAggregateCursor: policy.legacyAggregateCursor,
+        }];
+      }));
+
+    await markPending(handler, false);
+    expect(contract()).toEqual({
+      publish: { legacyAggregateCursor: false },
+      allocatorReconcile: { legacyAggregateCursor: false },
+      contextGraphDiscovery: { legacyAggregateCursor: true },
+      vmReconcile: { legacyAggregateCursor: true },
+      collectionUpdates: { legacyAggregateCursor: true },
+      allowListUpdates: { legacyAggregateCursor: true },
+      profileEvents: { legacyAggregateCursor: true },
+    });
+
+    // Restored publications use the same per-pending evidence, with safe
+    // history fallback when an older journal has no bound.
+    await markPending(handler, true);
+    expect(contract()['publish']).toEqual({
+      legacyAggregateCursor: false,
+    });
+  });
+
   it('restores and saves independent lane cursors when lane persistence is available', async () => {
     const saved = new Map<ChainEventPollerLane, number>([
       ['contextGraphDiscovery', 10],
@@ -198,7 +370,7 @@ describe('ChainEventPoller cursor persistence', () => {
     ]);
   });
 
-  it('lazy-restores a lane cursor when the lane becomes active after startup', async () => {
+  it('loads the newly active lane cursor but does not let it skip unknown pending work', async () => {
     const saved = new Map<ChainEventPollerLane, number>([
       ['publish', 12_000],
       ['contextGraphDiscovery', 50],
@@ -225,7 +397,7 @@ describe('ChainEventPoller cursor persistence', () => {
 
     await poller.start();
     await poller.waitForCurrentPoll();
-    markPending(handler, true);
+    await markPending(handler, true);
     await new Promise((r) => setTimeout(r, 80));
     await poller.stop();
 
@@ -233,6 +405,6 @@ describe('ChainEventPoller cursor persistence', () => {
     expect(loadCalls).toContain('publish');
     const publishFilter = filters.find((f) => f.eventTypes.includes('KCCreated'));
     expect(publishFilter).toBeDefined();
-    expect(publishFilter!.fromBlock).toBe(12_001);
+    expect(publishFilter!.fromBlock).toBe(1);
   });
 });

@@ -25,7 +25,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import {
   DKGPublisher,
-  type DurableRootPromotionAtomicCompanion,
+  type DurableRootPromotionAtomicCompanionResolver,
   type DurableRootPromotionIdentity,
   getPromoteFailureDisposition,
   createPromoteRetryableFailure,
@@ -125,9 +125,7 @@ describe('Working Memory Assertion Lifecycle', () => {
   const createPublisher = async (
     writeLocks?: Map<string, Promise<void>>,
     publisherStore: OxigraphStore = store,
-    resolveDurableRootPromotionAtomicCompanion?: (
-      input: Readonly<DurableRootPromotionIdentity>,
-    ) => Readonly<DurableRootPromotionAtomicCompanion> | undefined,
+    resolveDurableRootPromotionAtomicCompanion?: DurableRootPromotionAtomicCompanionResolver,
   ): Promise<DKGPublisher> => {
     const chain = createEVMAdapter(HARDHAT_KEYS.CORE_OP);
     const keypair = await generateEd25519Keypair();
@@ -691,17 +689,14 @@ describe('Working Memory Assertion Lifecycle', () => {
     // descriptor + provenance rows straight into the mutable WM assertion
     // graph. Rootless finalization filters them before sealing and relocates
     // only the exact user RDF set into the canonical UAL-derived WM graph.
-    await store.insert([{
-      subject: 'urn:dkg:file:report-descriptor',
-      predicate: 'http://schema.org/name',
-      object: '"report.pdf"',
-      graph: sourceWmGraph,
-    }]);
+    await store.insert(['urn:dkg:file:report-descriptor', 'urn:dkg:extraction:report-run'].map((subject) => ({
+      subject, predicate: 'http://schema.org/name', object: '"report.pdf"', graph: sourceWmGraph,
+    })));
+    expect(await store.countQuads(sourceWmGraph)).toBe(3);
 
     const finalized = await finalizeAssertion(name);
     const wmGraph = finalized.graphUri;
-    expect(finalized.publicQuads.map((quad) => quad.subject))
-      .not.toContain('urn:dkg:file:report-descriptor');
+    expect(finalized.publicQuads.map((quad) => quad.subject)).toEqual(['urn:test:root']);
     expect(await store.hasGraph(sourceWmGraph)).toBe(false);
 
     const dropped: string[] = [];
@@ -792,6 +787,7 @@ describe('Working Memory Assertion Lifecycle', () => {
     expect(resolverCalls).toBe(1);
     expect(result.gossipPayload).toEqual({
       message: expect.any(Uint8Array),
+      scope: { kind: 'known', subGraphName: null },
       fanout: {
         kind: 'captured',
         snapshot: {
@@ -1251,7 +1247,13 @@ describe('Working Memory Assertion Lifecycle', () => {
     const companionPredicate = 'urn:test:root-promotion-companion';
     const identities: DurableRootPromotionIdentity[] = [];
     const settle = vi.fn();
-    const hookedPublisher = await createPublisher(undefined, store, (input) => {
+    // The promote stays behind the resolver's admission wait until it ends.
+    let admit!: () => void;
+    const admission = new Promise<void>((resolve) => { admit = resolve; });
+    const awaitAdmission = vi.fn(() => admission);
+    const hookedPublisher = await createPublisher(undefined, store, Object.assign((
+      input: Readonly<DurableRootPromotionIdentity>,
+    ) => {
       identities.push(input);
       const subject = `urn:test:root-promotion:${input.shareOperationId}`;
       return {
@@ -1265,7 +1267,7 @@ describe('Working Memory Assertion Lifecycle', () => {
         }],
         settle,
       };
-    });
+    }, { awaitAdmission }));
     const confirmBeforeCommit = vi.fn(async () => {
       expect(identities).toHaveLength(1);
       expect(await store.hasGraph(companionGraph)).toBe(false);
@@ -1273,15 +1275,26 @@ describe('Working Memory Assertion Lifecycle', () => {
       return { applied: true };
     });
 
-    const promoted = await hookedPublisher.assertionPromote(
+    const promoting = hookedPublisher.assertionPromote(
       CG_ID,
       ASSERTION_NAME,
       AGENT,
       { publisherPeerId: PEER, confirmBeforeCommit },
     );
+    await vi.waitFor(() => expect(awaitAdmission).toHaveBeenCalledOnce());
+    await new Promise<void>((resolve) => { setTimeout(resolve, 25); });
+    expect(identities).toHaveLength(0);
+    expect(confirmBeforeCommit).not.toHaveBeenCalled();
+    admit();
+    const promoted = await promoting;
     expect(confirmBeforeCommit).toHaveBeenCalledTimes(1);
+    // The same contract as a share: the message and the payload it belongs to, which the promote returns.
+    expect(promoted.gossipPayload).toBeDefined();
+    expect(confirmBeforeCommit).toHaveBeenCalledWith(promoted.gossipPayload!.message, promoted.gossipPayload);
     expect(settle).toHaveBeenCalledOnce();
     expect(settle).toHaveBeenCalledWith(true);
+    expect(awaitAdmission).toHaveBeenCalledOnce();
+    expect(awaitAdmission).toHaveBeenCalledWith({ contextGraphId: CG_ID, kaUal: finalized.kaUal });
     expect(identities).toEqual([expect.objectContaining({
       contextGraphId: CG_ID,
       assertionCoordinate: ASSERTION_NAME,
@@ -1720,12 +1733,18 @@ describe('Working Memory Assertion Lifecycle', () => {
       object: '"Stable"',
       graph: '',
     }];
+    // Reopen the sealed, unpublished draft explicitly after rejection. Queue
+    // the write now so the snapshot still precedes the lifecycle-lock wait.
+    const discard = publisher.assertionDiscard(CG_ID, ASSERTION_NAME, AGENT);
+    const create = publisher.assertionCreate(CG_ID, ASSERTION_NAME, AGENT);
     const write = publisher.assertionWritePrivate(CG_ID, ASSERTION_NAME, AGENT, input);
     input[0]!.subject = 'urn:dkg:file:mutated-after-validation';
     input[0]!.graph = 'urn:test:named-after-validation';
     releaseConfirmation();
 
     await expect(promote).rejects.toMatchObject({ name: 'CuratorRejectedError' });
+    await discard;
+    await create;
     await expect(write).resolves.toBeUndefined();
     expect(await publisher.assertionQueryPrivate(CG_ID, ASSERTION_NAME, AGENT)).toEqual([
       expect.objectContaining({ subject: 'urn:test:private:stable', graph: '' }),
@@ -1760,7 +1779,7 @@ describe('Working Memory Assertion Lifecycle', () => {
     await publisher.assertionPromote(CG_ID, ASSERTION_NAME, AGENT, { publisherPeerId: PEER });
     expect(await publisher.hasSwmShareComplete(CG_ID, ASSERTION_NAME, AGENT)).toBe(true);
 
-    await publisher.assertionCreate(CG_ID, ASSERTION_NAME, AGENT);
+    await publisher.assertionPullFrom(CG_ID, ASSERTION_NAME, AGENT, 'swm');
     await publisher.assertionWrite(CG_ID, ASSERTION_NAME, AGENT, [{
       subject: 'urn:test:entity:new-version',
       predicate: 'http://schema.org/name',
@@ -1783,6 +1802,61 @@ describe('Working Memory Assertion Lifecycle', () => {
 
     expect(await publisher.hasSwmShareComplete(CG_ID, ASSERTION_NAME, AGENT)).toBe(false);
     expect(await readShareOperationId()).toBeTruthy();
+  });
+
+  it.each([
+    ['missing',   'match',     'inconclusive'],
+    ['unbound',   'match',     'inconclusive'],
+    ['different', 'match',     'conflicting'],
+    ['multiple',  'match',     'conflicting'],
+    ['malformed', 'match',     'corrupt'],
+    ['match',     'missing',   'inconclusive'],
+    ['match',     'different', 'conflicting'],
+    ['match',     'malformed', 'corrupt'],
+    ['different', 'malformed', 'corrupt'],
+  ] as const)('reports claim id=%s and intent=%s before any external effect', async (id, intent, outcome) => {
+    await publisher.assertionCreate(CG_ID, ASSERTION_NAME, AGENT);
+    await publisher.assertionWrite(CG_ID, ASSERTION_NAME, AGENT, TRIPLES);
+    const finalized = await finalizeAssertion();
+    const query = store.query.bind(store);
+    const confirm = vi.fn(async () => ({ applied: true }));
+    const reads: string[] = [];
+    store.query = async (sparql, options) => {
+      const column = sparql.includes('SELECT ?id WHERE') && sparql.includes(`<${SHARE_OPERATION_ID_PREDICATE}>`) ? 'id'
+        : sparql.includes('SELECT ?intent WHERE') && sparql.includes(`<${PROMOTE_OPERATION_INTENT_PREDICATE}>`) ? 'intent'
+        : undefined;
+      if (!column) return query(sparql, options);
+      reads.push(column);
+      const state = column === 'id' ? id : intent;
+      if (state === 'match') return query(sparql, options);
+      const other = { [column]: '"private-other-value"' };
+      const bindings = state === 'missing' ? [] : state === 'unbound' ? [{}]
+        : state === 'multiple' ? [other, { [column]: '"second"' }]
+        : state === 'malformed' ? [{ [column]: 'private-bad-literal' }] : [other];
+      return { type: 'bindings', bindings };
+    };
+    try {
+      const error = await publisher.assertionPromote(CG_ID, ASSERTION_NAME, AGENT, {
+        publisherPeerId: PEER, confirmBeforeCommit: confirm,
+      }).then(() => undefined, cause => cause);
+      expect(error).toMatchObject({
+        code: id === 'malformed' ? 'KA_SHARE_OPERATION_ID_CORRUPT'
+          : intent === 'malformed' ? 'KA_PROMOTE_OPERATION_INTENT_CORRUPT' : 'KA_SHARE_OPERATION_ID_CONFLICT',
+        readback: { outcome, id, intent },
+      });
+      expect(error.message).not.toContain('private-');
+      expect(error.message).not.toContain(ASSERTION_NAME);
+    } finally {
+      store.query = query;
+    }
+    // Nothing speaks for another writer when a value is only missing, so both are read again, three times at most.
+    const looks = outcome === 'inconclusive' ? 4 : 1;
+    expect(reads.sort()).toEqual([...Array(looks).fill('id'), ...Array(looks).fill('intent')]);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(Boolean(await readShareOperationId())).toBe(outcome === 'corrupt');
+    expect(await hasPromoteOperationIntent()).toBe(outcome === 'corrupt');
+    expect(await store.query(`ASK { GRAPH <${finalized.sharedGraphUri}> { ?s ?p ?o } }`))
+      .toEqual({ type: 'boolean', value: false });
   });
 
   it('allows at most one cross-instance promote claim to reach confirmation', async () => {
@@ -1813,12 +1887,12 @@ describe('Working Memory Assertion Lifecycle', () => {
     const bothClaimsInserted = new Promise<void>((resolve) => {
       releaseClaims = resolve;
     });
-    const shareOperationIdPredicateToken = `<${SHARE_OPERATION_ID_PREDICATE}>`;
     store.query = async (sparql) => {
       const result = await query(sparql);
       if (
-        sparql.includes('SELECT ?shareOperationId')
-        && sparql.split(/\s+/u).some((token) => token === shareOperationIdPredicateToken)
+        sparql.includes('CONSTRUCT { ?s ?p ?o }')
+        && sparql.includes('VALUES ?s')
+        && sparql.includes(assertionLifecycleUri(CG_ID, AGENT, ASSERTION_NAME))
       ) {
         initialClaimReads += 1;
         if (initialClaimReads === 2) releaseInitialReads();
@@ -1915,7 +1989,7 @@ describe('Working Memory Assertion Lifecycle', () => {
     expect(await publisher.hasSwmShareComplete(CG_ID, ASSERTION_NAME, AGENT)).toBe(true);
   });
 
-  it('fails closed when a legacy durable operation ID has no immutable intent', async () => {
+  it.each(['ordinary', 'durable'])('fails closed when a legacy durable operation ID has no immutable intent (%s)', async path => {
     await publisher.assertionCreate(CG_ID, ASSERTION_NAME, AGENT);
     await publisher.assertionWrite(CG_ID, ASSERTION_NAME, AGENT, TRIPLES);
     await finalizeAssertion();
@@ -1935,14 +2009,16 @@ describe('Working Memory Assertion Lifecycle', () => {
       subject: lifecycle,
       predicate: PROMOTE_OPERATION_INTENT_PREDICATE,
     });
+    await publisher.markSwmShareComplete(CG_ID, ASSERTION_NAME, AGENT);
     await expect(
-      publisher.assertionPromote(CG_ID, ASSERTION_NAME, AGENT, { publisherPeerId: PEER }),
-    ).rejects.toMatchObject({ code: 'KA_PROMOTE_OPERATION_INTENT_MISSING' });
+      path === 'ordinary' ? publisher.assertionPromote(CG_ID, ASSERTION_NAME, AGENT, { publisherPeerId: PEER })
+        : publisher.prepareAssertionPromoteRecovery(CG_ID, ASSERTION_NAME, AGENT, { publisherPeerId: PEER }, false),
+    ).rejects.toMatchObject({ code: path === 'ordinary' ? 'KA_PROMOTE_OPERATION_INTENT_MISSING' : 'KA_PROMOTE_RECOVERY_BINDING_CONFLICT' });
     expect(await readShareOperationId()).toBeTruthy();
     expect(await publisher.hasSwmShareComplete(CG_ID, ASSERTION_NAME, AGENT)).toBe(false);
   });
 
-  it('clears a stale completion marker before rejecting corrupt recovery intent', async () => {
+  it.each(['ordinary', 'durable'])('clears a stale completion marker before rejecting corrupt recovery intent (%s)', async path => {
     await publisher.assertionCreate(CG_ID, ASSERTION_NAME, AGENT);
     await publisher.assertionWrite(CG_ID, ASSERTION_NAME, AGENT, TRIPLES);
     await finalizeAssertion();
@@ -1972,7 +2048,8 @@ describe('Working Memory Assertion Lifecycle', () => {
     }]);
 
     await expect(
-      publisher.assertionPromote(CG_ID, ASSERTION_NAME, AGENT, { publisherPeerId: PEER }),
+      path === 'ordinary' ? publisher.assertionPromote(CG_ID, ASSERTION_NAME, AGENT, { publisherPeerId: PEER })
+        : publisher.prepareAssertionPromoteRecovery(CG_ID, ASSERTION_NAME, AGENT, { publisherPeerId: PEER }, false),
     ).rejects.toMatchObject({ code: 'KA_PROMOTE_OPERATION_INTENT_CORRUPT' });
     expect(await publisher.hasSwmShareComplete(CG_ID, ASSERTION_NAME, AGENT)).toBe(false);
   });
@@ -2764,6 +2841,7 @@ describe('Working Memory Assertion Lifecycle', () => {
       { subject: `did:dkg:context-graph:${CG_ID}`, predicate: RDF_TYPE, object: `${DKG}ContextGraph`, graph: CG_META },
     ]);
 
+    // A profile proves nothing about a share, so each agent is kept as a claim.
     // First pass: rewrite resolvable rows (OP_KNOWN + SNAPSHOT_LEGACY = 2),
     // leave the unresolved one, drop a marker.
     const r1 = await publisher.migrateSwmAttributionToAgentDid();
@@ -2771,7 +2849,7 @@ describe('Working Memory Assertion Lifecycle', () => {
     expect(r1.skipped).toBe(1);
 
     const rowsAfter = await store.query(
-      `SELECT ?s ?o WHERE { GRAPH <${SWM_META}> { ?s <${PROV}wasAttributedTo> ?o } }`,
+      `SELECT ?s ?o WHERE { GRAPH <${SWM_META}> { { ?s <${DKG}claimedAuthor> ?o } UNION { ?s <${PROV}wasAttributedTo> ?o . FILTER(isLiteral(?o)) } } }`,
     );
     expect(rowsAfter.type).toBe('bindings');
     if (rowsAfter.type === 'bindings') {
@@ -2882,9 +2960,9 @@ describe('Working Memory Assertion Lifecycle', () => {
     const r = await publisher.migrateSwmAttributionToAgentDid();
     expect(r.rewritten).toBeGreaterThanOrEqual(1);
 
-    // After cleanup, exactly ONE wasAttributedTo (the URI form) remains.
+    // After cleanup, exactly ONE name (the URI form, as a claim) remains.
     const after = await store.query(
-      `SELECT ?o WHERE { GRAPH <${SWM_META_LOCAL}> { <${OP}> <${PROV}wasAttributedTo> ?o } }`,
+      `SELECT ?o WHERE { GRAPH <${SWM_META_LOCAL}> { <${OP}> <${PROV}wasAttributedTo>|<${DKG}claimedAuthor> ?o } }`,
     );
     if (after.type === 'bindings') {
       expect(after.bindings.length).toBe(1);
@@ -2939,7 +3017,7 @@ describe('Working Memory Assertion Lifecycle', () => {
 
     // Curated CG's SWM-meta row was rewritten to URI form.
     const after = await store.query(
-      `SELECT ?o WHERE { GRAPH <${CURATED_SWM_META}> { <${OP}> <${PROV}wasAttributedTo> ?o } }`,
+      `SELECT ?o WHERE { GRAPH <${CURATED_SWM_META}> { <${OP}> <${DKG}claimedAuthor> ?o } }`,
     );
     if (after.type === 'bindings') {
       expect(after.bindings.length).toBe(1);
@@ -3040,12 +3118,11 @@ describe('Working Memory Assertion Lifecycle', () => {
     expect(r.skipped).toBe(0);
 
     const after = await store.query(
-      `SELECT ?o WHERE { GRAPH <${SWM_META}> { <${OP}> <${PROV}wasAttributedTo> ?o } }`,
+      `SELECT ?p ?o WHERE { GRAPH <${SWM_META}> { <${OP}> ?p ?o . FILTER(?p IN (<${PROV}wasAttributedTo>, <${DKG}claimedAuthor>)) } }`,
     );
-    if (after.type === 'bindings') {
-      expect(after.bindings.length).toBe(1);
-      expect(after.bindings[0]['o']).toBe(`did:dkg:agent:${ADDR}`);
-    }
+    // One agent, kept as a claim: a profile proves nothing about a share.
+    expect(after.type === 'bindings' ? after.bindings.map((row) => [row['p'], row['o']]) : after.type)
+      .toEqual([[`${DKG}claimedAuthor`, `did:dkg:agent:${ADDR}`]]);
   });
 
   it('GH #748 Codex round 2: ambiguous peer→agent mapping (multi-agent-per-node) leaves literal in place', async () => {
@@ -3372,6 +3449,7 @@ describe('Assertion Lifecycle Provenance (Event-Sourced, PROV-O)', () => {
   // assertions in the tests below now pin the DERIVATION contract.
   const LAYER_BY_EVENT_TYPE: Record<string, { from: string; to: string }> = {
     AssertionCreated: { from: 'none', to: 'WM' },
+    AssertionWritten: { from: 'WM', to: 'WM' },
     AssertionPromoted: { from: 'WM', to: 'SWM' },
     AssertionUpdated: { from: 'VM', to: 'VM' },
     AssertionDiscarded: { from: 'WM', to: 'none' },
@@ -3449,10 +3527,11 @@ describe('Assertion Lifecycle Provenance (Event-Sourced, PROV-O)', () => {
     await publisher.assertionPromote(CG_ID, ASSERTION_NAME, AGENT);
 
     const events = await queryEvents();
-    expect(events).toHaveLength(2);
-    expect(events[1].type).toBe('AssertionPromoted');
-    expect(events[1].fromLayer).toBe('WM');
-    expect(events[1].toLayer).toBe('SWM');
+    expect(events).toEqual([
+      { type: 'AssertionCreated', fromLayer: 'none', toLayer: 'WM' },
+      { type: 'AssertionWritten', fromLayer: 'WM', toLayer: 'WM' },
+      { type: 'AssertionPromoted', fromLayer: 'WM', toLayer: 'SWM' },
+    ]);
   });
 
   it('promote records shareOperationId without root-entity member metadata', async () => {
@@ -3528,9 +3607,11 @@ describe('Assertion Lifecycle Provenance (Event-Sourced, PROV-O)', () => {
     await publisher.assertionDiscard(CG_ID, ASSERTION_NAME, AGENT);
 
     const events = await queryEvents();
-    expect(events).toHaveLength(2);
-    expect(events[0].type).toBe('AssertionCreated');
-    expect(events[1].type).toBe('AssertionDiscarded');
+    expect(events).toEqual([
+      { type: 'AssertionCreated', fromLayer: 'none', toLayer: 'WM' },
+      { type: 'AssertionWritten', fromLayer: 'WM', toLayer: 'WM' },
+      { type: 'AssertionDiscarded', fromLayer: 'WM', toLayer: 'none' },
+    ]);
   });
 
   it('different agents have separate lifecycle records', async () => {

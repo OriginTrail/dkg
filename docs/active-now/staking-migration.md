@@ -1,8 +1,11 @@
 ---
 icon: rotate
+description: "Stake TRAC on a DKG node or move your V8 stake to V10 with the staking dashboard: lock periods, reward multipliers and withdrawals."
 ---
 
 # Staking & Migration (V8 → V10)
+
+**Open the staking dashboard: [staking.origintrail.io](https://staking.origintrail.io)**
 
 This is the operator companion to [Conviction & Economics](../how-dkg-works/conviction-and-economics.md). That page documents the contract model. This page walks you through the **staking dashboard end-to-end** and covers the two journeys most people arrive with:&#x20;
 
@@ -75,7 +78,7 @@ The _**All Nodes**_ table columns:&#x20;
 * _Rewards:_ Rewards accrued/available on the node.&#x20;
 * _Operator Fee:_ The cut the node operator takes before staker rewards.&#x20;
 
-Supported chains throughout: Base, Gnosis, and NeuroWeb.
+You can stake on Base and Gnosis. TRAC that was held or staked on NeuroWeb moved to Ethereum in December 2026: [claim it there](https://claim.origintrail.io).
 
 ## DKG v10 Staking UI & migration walkthrough
 
@@ -89,9 +92,9 @@ Supported chains throughout: Base, Gnosis, and NeuroWeb.
 
 Migration moves your existing V8 stake into the V10 conviction model **on the same chain — no bridging, no unstaking first, and without waiting out the 28-day cooldown**. Your V8 TRAC becomes a _migrated balance_ that you then stake into a conviction tier.&#x20;
 
-There is also a one-time **migration credit** (the "sweetener"). TRAC that has been locked since the V8 snapshot — the point at which V8 paused reward distribution — earns roughly a **60-day credit** (the walkthrough cites 60–70 days).&#x20;
+There is also a one-time **migration credit** (the "sweetener"). TRAC that has been locked since the V8 snapshot — the point at which V8 paused reward distribution — gets a **70-day credit**.&#x20;
 
-The credit **shortens the duration of the highest conviction tiers:** placing an eligible balance on a 6- or 12-month lock unlocks about **60 days sooner**. The exact daily credit is calculated on the day the network is fully deployed.&#x20;
+The credit **shortens the duration of the highest conviction tiers:** placing an eligible balance on a 6- or 12-month lock unlocks **70 days sooner**.&#x20;
 
 ### Step A1 — Open Migrate and connect your wallet&#x20;
 
@@ -102,14 +105,16 @@ On the dashboard, open the migration flow. The "Migrate your stake to V10" modal
 DKG V10 introduces **conviction staking**. Move your existing V8 stake into V10 — same chain, no bridging, and without unstaking first or waiting the 28-day cooldown.
 
 1. **Migrate stake.** One transaction per chain drains your V8 stake.
-2. **It becomes a migrated balance.** Per chain (Base, Gnosis, NeuroWeb\*), ready to stake or withdraw.
-3. **Stake it like normal.** At the confirm step, you choose your TRAC source — either wallet or V8-migrated balance. Eligible balance on a 6/12-month lock unlocks 60 days sooner.
+2. **It becomes a migrated balance.** Per chain (Base, Gnosis), ready to stake or withdraw.
+3. **Stake it like normal.** At the confirm step, you choose your TRAC source — either wallet or V8-migrated balance. Eligible balance on a 6/12-month lock unlocks 70 days sooner.
 
-#### **NeuroWeb is exempt for now — no live nodes.**&#x20;
+#### **TRAC from NeuroWeb**
 
-There are no nodes running on NeuroWeb yet, so there is nothing to delegate to on that chain, and its Migrate/Stake action is greyed out. Any migrated NeuroWeb balance can still be withdrawn.&#x20;
+Do your migration and staking on **Base and Gnosis**. You can't stake on NeuroWeb, although the dashboard's migration message still names it.
 
-Until nodes come online there, do your migration and staking on **Base and Gnosis**.&#x20;
+TRAC that was held or staked on NeuroWeb moved to Ethereum in December 2026. [Claim it on Ethereum](https://claim.origintrail.io), then [bridge it](../general/bridging-trac.md) to Base or Gnosis if you want to stake it. [Why the TRAC moved](../general/towards-a-quantum-resistant-origintrail.md).
+
+#### **Connect your wallet**
 
 1. Choose _**Migrate stake**_ (or _**Not now — go to staking**_ to skip straight to fresh staking).&#x20;
 2. **Pick a wallet from the connect prompt**. The dashboard uses EIP-6963 provider discovery, so it auto-detects any compatible browser extension wallet you have installed (MetaMask, Rabby, Coinbase Wallet, Brave, Phantom, …). There is no WalletConnect, so the connection is via a browser extension rather than a mobile QR pairing.&#x20;
@@ -117,13 +122,13 @@ Until nodes come online there, do your migration and staking on **Base and Gnosi
 
 ### Step A2 — Review your migrated balances per chain&#x20;
 
-The Migrate V8 → V10 screen lists _**Your migrated TRAC**_, one row per chain (Base, Gnosis, NeuroWeb), each showing that chain's migrated balance with **Stake** and **Withdraw** actions.
+The Migrate V8 → V10 screen lists _**Your migrated TRAC**_, one row per chain, each showing that chain's migrated balance with **Stake** and **Withdraw** actions.
 
 **Migration runs one transaction per chain** — each drains that chain's V8 stake into its migrated balance. You can migrate one chain, several, or all.&#x20;
 
 ### Step A3 — Confirm credit eligibility&#x20;
 
-On the confirm step, you'll see **your eligibility spelled out** — your migrated balance on that chain, and how much of it is eligible for the 60-day credit.&#x20;
+On the confirm step, you'll see **your eligibility spelled out** — your migrated balance on that chain, and how much of it is eligible for the 70-day credit.&#x20;
 
 Eligible balance gets the shortened unlock when you place it on a 6- or 12-month tier. So if you intend to claim the credit, stake into the **3.5× (180-day)** or **6× (365-day)** tier.&#x20;
 
@@ -181,7 +186,7 @@ Open _**All Nodes**_ and compare candidates. A reasonable first pass:&#x20;
 Click _**Stake TRAC**_ to open the same **Delegate TRAC** wizard (**Conviction → Chain → Node → Confirm**):&#x20;
 
 1. **Conviction.** Pick your lock tier. If you want liquidity, start at 1× (No lock — withdraw anytime); for a larger reward share, lock longer.&#x20;
-2. **Chain.** Pick Base or Gnosis — choose the chain where you hold TRAC and want the position to live. (No live nodes currently available on NeuroWeb)
+2. **Chain.** Pick Base or Gnosis — choose the chain where you hold TRAC and want the position to live.
 3. **Node.** Select your node from the list.&#x20;
 4. **Confirm.** On Amount & confirm:&#x20;
    1. Set _Stake from → Your wallet balance_
@@ -209,3 +214,10 @@ Each position is an ERC-721 NFT. From My Positions you can:&#x20;
 
 A longer lock trades liquidity for a higher multiplier: there is **no early exit**, so pick a tier you are comfortable committing to for its full duration.
 
+## Other TRAC from before V10
+
+| Where your TRAC was | What to do |
+| --- | --- |
+| Staked on V8, on Base or Gnosis | Follow [Journey A](#journey-a-migrate-your-v8-stake-to-v10). |
+| Held or staked on NeuroWeb | [Claim it on Ethereum](https://claim.origintrail.io). |
+| Anywhere else, such as a V6 node | This guide doesn't cover it. [Ask for help](../use-dkg/troubleshooting.md#get-help) before you move anything. |

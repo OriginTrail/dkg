@@ -1,3 +1,8 @@
+import { fixtureRoot } from './verified-asset-root-fixture.js';
+import { normalizePublicGraphSnapshot, sealPublicGraphSnapshot } from "@origintrail-official/dkg-chain";
+import { ethers } from "ethers";
+import { PublicSnapshotEvidence } from "../src/public-snapshot-evidence.js";
+import { materializeVerifiedGraphScopedAsset } from "../src/sync/requester/graph-scoped-materialization.js";
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -10,11 +15,14 @@ import {
   encodeFinalizationMessage,
   knowledgeAssetLayerGraphUri,
   type FinalizationMessageMsg,
+  Logger,
+  type LogRecord,
 } from '@origintrail-official/dkg-core';
 import {
   GraphManager,
   ExactGraphReadError,
   OxigraphStore,
+  PrivateContentStore,
   StoreSchedulerBusyError,
   type Quad,
   type QueryResult,
@@ -26,6 +34,7 @@ import {
   computePrivateRootV10,
   generateAssertionCreatedMetadata,
   generateGraphKnowledgeAssetMetadata,
+  generateKCMetadata,
   replaceLocallyTrustedKnowledgeAssetControls,
   resolveKnowledgeAssetWorkspaceHead,
   storeKnowledgeAssetOperationPublicQuads,
@@ -35,7 +44,16 @@ import {
   workspacePublicQuadsDigest,
 } from '@origintrail-official/dkg-publisher';
 import { FinalizationHandler } from '../src/finalization-handler.js';
-import { resolveConfirmedGraphScopedVm } from '../src/confirmed-graph-scoped-vm-resolver.js';
+import { parseGraphScopedFinalization } from '../src/finalization-graph-envelope.js';
+import {
+  resolveExactVerifiedMemoryCopy,
+  reportUnmatchedGraphScopedSwmHead,
+} from '../src/finalization-verified-memory-copy.js';
+import {
+  resolveConfirmedGraphScopedVm,
+  resolveLocallyConfirmedGraphScopedVm,
+} from '../src/confirmed-graph-scoped-vm-resolver.js';
+import * as confirmedVm from '../src/confirmed-graph-scoped-vm-resolver.js';
 import { verifyExactGraphContent } from '../src/exact-graph-content-verifier.js';
 import {
   openSqliteFinalizationRecoveryStore,
@@ -53,17 +71,25 @@ import { createCursorState } from '../src/reconcile-cursor.js';
 import {
   createRetireConfirmedGraphScopedSwmTwinIfOrphaned,
   reconcileFinalizedSwmTwinFromCatalogProjection,
+  type RetireConfirmedGraphScopedSwmTwinIfOrphaned,
 } from
   '../src/sync/requester/finalized-swm-twin-reconciliation.js';
-
-const CG = 'rootless-finalization';
-const AUTHOR = '0x1111111111111111111111111111111111111111';
-const PUBLISHER = '0x2222222222222222222222222222222222222222';
-const UAL = `did:dkg:otp:20430/${AUTHOR}/7`;
-const SHARE_ID = 'graph-finalization-share';
-const VERSION = '1';
-const PACKED_KA_ID = (BigInt(AUTHOR) << 96n) | 7n;
-const RECOVERY_BLOCK_HASH = `0x${'cd'.repeat(32)}`;
+import {
+  AUTHOR,
+  CG,
+  PACKED_KA_ID,
+  PUBLISHER,
+  RECOVERY_BLOCK_HASH,
+  SHARE_ID,
+  UAL,
+  VERSION,
+  createGraphFinalizationFixture,
+  graphReconcileInput,
+  legacyFinalizationChain,
+  reconcileGraphScoped,
+  trustedRecoveryEvidence,
+  type GraphFinalizationFixture,
+} from './_helpers/graph-finalization-fixture.js';
 
 function canonicalReceipt(
   message: FinalizationMessageMsg,
@@ -86,60 +112,6 @@ function canonicalReceipt(
       endKAId: PACKED_KA_ID,
     },
   };
-}
-
-function legacyFinalizationChain(
-  txIndex: number | null = 4,
-  overrides: Partial<ChainAdapter> = {},
-): ChainAdapter {
-  const privateMerkleRoot = computePrivateRootV10([{
-    subject: 'urn:asset:secret',
-    predicate: 'urn:predicate:value',
-    object: '"hidden"',
-    graph: '',
-  }]);
-  const privateOnlyMerkleRoot = computePrivateRootV10([{
-    subject: 'urn:asset:private-only',
-    predicate: 'urn:predicate:value',
-    object: '"hidden"',
-    graph: '',
-  }]);
-  if (!privateMerkleRoot || !privateOnlyMerkleRoot) {
-    throw new Error('expected test private commitments');
-  }
-  const standardRoot = computeFlatKCRootV10([
-    { subject: 'urn:asset:one', predicate: 'urn:predicate:value', object: '"one"', graph: '' },
-    { subject: 'urn:asset:two', predicate: 'urn:predicate:value', object: '"two"', graph: '' },
-  ], [privateMerkleRoot]);
-  const privateOnlyRoot = computeFlatKCRootV10([], [privateOnlyMerkleRoot]);
-  return {
-    chainId: 'legacy:1',
-    isV10Ready: () => true,
-    listenForEvents: async function* (filter) {
-      if (
-        !filter.eventTypes.includes('KCCreated')
-        && !filter.eventTypes.includes('KnowledgeBatchCreated')
-      ) return;
-      for (const [txHash, merkleRoot] of [
-        [`0x${'ab'.repeat(32)}`, standardRoot],
-        [`0x${'cd'.repeat(32)}`, privateOnlyRoot],
-      ] as const) {
-        yield {
-          blockNumber: 123,
-          data: {
-            txHash,
-            merkleRoot,
-            publisherAddress: PUBLISHER,
-            startKAId: PACKED_KA_ID.toString(),
-            endKAId: PACKED_KA_ID.toString(),
-            author: AUTHOR,
-            ...(txIndex !== null ? { txIndex } : {}),
-          },
-        };
-      }
-    },
-    ...overrides,
-  } as ChainAdapter;
 }
 
 async function closeInbox(inbox: SqliteFinalizationRecoveryStore | undefined): Promise<void> {
@@ -189,107 +161,48 @@ describe('graph-scoped finalization handler', () => {
   let store: OxigraphStore;
   let graphManager: GraphManager;
   let handler: FinalizationHandler;
+  let stageGraph: GraphFinalizationFixture['stageGraph'];
+  let makeReconcileHandler: GraphFinalizationFixture['makeReconcileHandler'];
+  let makePublicReconcileHandler: GraphFinalizationFixture['makePublicReconcileHandler'];
+  let expectGraphScopedMetadata: GraphFinalizationFixture['expectGraphScopedMetadata'];
 
   beforeEach(() => {
-    store = new OxigraphStore();
-    graphManager = new GraphManager(store);
+    ({
+      store,
+      graphManager,
+      stageGraph,
+      makeReconcileHandler,
+      makePublicReconcileHandler,
+      expectGraphScopedMetadata,
+    } = createGraphFinalizationFixture());
     handler = new FinalizationHandler(store, legacyFinalizationChain());
   });
 
-  async function stageGraph(durableAccess?: {
-    accessPolicy: 'ownerOnly' | 'allowList';
-    allowedPeers?: string[];
-  }, subGraphName?: string): Promise<{
-    message: FinalizationMessageMsg;
-    swmGraph: string;
-    vmGraph: string;
-  }> {
-    const scope = createGraphKnowledgeAssetScope(UAL, VERSION);
-    const swmGraph = knowledgeAssetLayerGraphUri(
-      CG,
-      MemoryLayer.SharedWorkingMemory,
-      scope,
-      subGraphName,
-    );
-    const vmGraph = knowledgeAssetLayerGraphUri(
-      CG,
-      MemoryLayer.VerifiableMemory,
-      scope,
-      subGraphName,
-    );
-    const publicQuads: Quad[] = [
-      { subject: 'urn:asset:one', predicate: 'urn:predicate:value', object: '"one"', graph: swmGraph },
-      { subject: 'urn:asset:two', predicate: 'urn:predicate:value', object: '"two"', graph: swmGraph },
-    ];
-    const privateQuads: Quad[] = [
-      { subject: 'urn:asset:secret', predicate: 'urn:predicate:value', object: '"hidden"', graph: '' },
-    ];
-    const privateMerkleRoot = computePrivateRootV10(privateQuads);
-    if (!privateMerkleRoot) throw new Error('expected private commitment');
-    const merkleRoot = computeFlatKCRootV10(
-      publicQuads.map((quad) => ({ ...quad, graph: '' })),
-      [privateMerkleRoot],
-    );
-
-    await store.insert(publicQuads);
-    await store.insert([{
-      subject: 'urn:stale:must-be-replaced',
-      predicate: 'urn:predicate:value',
-      object: '"stale"',
-      graph: vmGraph,
-    }]);
-    await storeKnowledgeAssetOperationPublicQuads({
-      store,
-      graphManager,
-      contextGraphId: CG,
-      shareOperationId: SHARE_ID,
-      kaUal: scope.ual,
-      assertionVersion: scope.assertionVersion,
-      quads: publicQuads,
-      privateMerkleRoot,
-      privateTripleCount: privateQuads.length,
-      publisherPeerId: '12D3KooWPublisher',
-      accessPolicy: durableAccess?.accessPolicy,
-      allowedPeers: durableAccess?.allowedPeers,
-      subGraphName,
-    });
-    await storeKnowledgeAssetWorkspaceHead({
-      store,
-      graphManager,
-      contextGraphId: CG,
-      shareOperationId: SHARE_ID,
-      kaUal: scope.ual,
-      assertionVersion: scope.assertionVersion,
-      subGraphName,
-    });
-
-    return {
-      swmGraph,
-      vmGraph,
-      message: {
-        ual: scope.ual,
-        contextGraphId: CG,
-        kcMerkleRoot: merkleRoot,
-        txHash: `0x${'ab'.repeat(32)}`,
-        blockNumber: 123,
-        txIndex: 4,
-        batchId: PACKED_KA_ID,
-        startKAId: PACKED_KA_ID,
-        endKAId: PACKED_KA_ID,
-        publisherAddress: PUBLISHER,
-        rootEntities: [],
-        timestampMs: Date.now(),
-        operationId: 'graph-finalization-op',
-        targetContextGraphId: '42',
-        contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
-        assertionVersion: scope.assertionVersion,
-        publicTripleCount: publicQuads.length,
-        privateMerkleRoot,
-        privateTripleCount: privateQuads.length,
-        subGraphName,
-      },
-    };
-  }
+  it.each([0,200])('preserves a snapshot-imported v2 against delayed v1 finalization (stamp %s)', async block => {
+    const {message,vmGraph} = await stageGraph();
+    const metaGraph = `did:dkg:context-graph:${CG}/_meta`;
+    const dataQuads = [{subject:'urn:newer-snapshot',predicate:'urn:value',object:'"v2"',graph:vmGraph}];
+    const root = computeFlatKCRootV10(dataQuads.map(q=>({...q,graph:''})), []);
+    const metadataQuads = generateGraphKnowledgeAssetMetadata({contextGraphId:CG,ual:UAL,
+      merkleRoot:root,publisherPeerId:'core',accessPolicy:'public',allowedPeers:[],timestamp:new Date(),
+      assertionVersion:2,authorAddress:AUTHOR,publicTripleCount:1,privateTripleCount:0,assertionGraph:vmGraph},
+      {status:'confirmed',confirmation:{kind:'finalized-materialization',provenance:{batchId:PACKED_KA_ID,materializedVersion:{blockNumber:block,txIndex:0}}}});
+    const snapshot = sealPublicGraphSnapshot({version:1,chainId:'otp:20430',deploymentId:'test',contextGraphId:CG,
+      onChainId:'42',nameHash:ethers.id(CG),contextGraphStorage:AUTHOR,assetStorage:AUTHOR,blockNumber:String(block),
+      blockHash:RECOVERY_BLOCK_HASH,finalityConfirmations:1,observedAt:Date.now(),expiresAt:Date.now()+10000,
+      accessPolicy:0,assets:[{id:PACKED_KA_ID.toString(),root:ethers.hexlify(root),version:'2'}]});
+    const imported = new PublicSnapshotEvidence({snapshot:normalizePublicGraphSnapshot(snapshot, snapshot),mode:'core-cache',sourceCore:'core'},()=>true).authenticate({
+      merkleRootHex: fixtureRoot(metadataQuads),
+      contextGraphId:CG,ual:UAL,assertionVersion:2n,assertionGraph:vmGraph,metaGraph,dataQuads,metadataQuads});
+    expect(await materializeVerifiedGraphScopedAsset({store,asset:imported.asset})).toBe('applied');
+    const query = `SELECT ?s ?p ?o WHERE { GRAPH <${vmGraph}> { ?s ?p ?o } } ORDER BY ?s ?p ?o`;
+    const metaQuery = `SELECT ?p ?o WHERE { GRAPH <${metaGraph}> { <${UAL}> ?p ?o } } ORDER BY ?p ?o`;
+    const before = await store.query(query), metaBefore = await store.query(metaQuery);
+    await handler.handleFinalizationMessage(encodeFinalizationMessage(message),CG);
+    expect(await store.query(query)).toEqual(before);
+    expect(await store.query(metaQuery)).toEqual(metaBefore);
+    await store.close();
+  });
 
   async function stageNewerWorkspaceAssertion(
     swmGraph: string,
@@ -369,108 +282,6 @@ describe('graph-scoped finalization handler', () => {
     await replaceLocallyTrustedKnowledgeAssetControls(store, scope.ual, metadata);
   }
 
-  function trustedRecoveryEvidence(
-    message: FinalizationMessageMsg,
-    accessPolicy: 'public' | 'ownerOnly' | 'allowList' = 'ownerOnly',
-    allowedPeers: string[] = [],
-  ) {
-    const txIndex = Number(message.txIndex);
-    if (!Number.isSafeInteger(txIndex) || txIndex < 0) {
-      throw new Error('trusted test evidence requires an exact transaction index');
-    }
-    return {
-      assertionVersion: message.assertionVersion!,
-      publicTripleCount: message.publicTripleCount!,
-      ...(message.privateMerkleRoot
-        ? { privateMerkleRoot: `0x${Buffer.from(message.privateMerkleRoot).toString('hex')}` }
-        : {}),
-      privateTripleCount: message.privateTripleCount!,
-      publisherPeerId: '12D3KooWPublisher',
-      publisherAddress: message.publisherAddress,
-      transactionHash: message.txHash,
-      blockNumber: Number(message.blockNumber),
-      blockHash: RECOVERY_BLOCK_HASH,
-      txIndex,
-      authorAddress: AUTHOR,
-      accessPolicy,
-      allowedPeers,
-    };
-  }
-
-  type GraphReconcileInput = Parameters<FinalizationHandler['handleChainReconciledKC']>[0];
-
-  function graphReconcileInput(
-    message: FinalizationMessageMsg,
-    overrides: Partial<GraphReconcileInput> = {},
-  ): GraphReconcileInput {
-    return {
-      contextGraphId: CG,
-      onChainCgId: '42',
-      ual: UAL,
-      merkleRoot: message.kcMerkleRoot,
-      publisherAddress: PUBLISHER,
-      kaId: PACKED_KA_ID,
-      batchId: message.batchId,
-      versionBlock: 123,
-      authorAddress: AUTHOR,
-      ...overrides,
-    };
-  }
-
-  function makeReconcileHandler(
-    chainOverrides: Partial<ChainAdapter>,
-    options: { forbidLegacyRootScan?: boolean } = {},
-  ): FinalizationHandler {
-    const reconcileHandler = new FinalizationHandler(
-      store,
-      legacyFinalizationChain(4, chainOverrides),
-    );
-    const internals = reconcileHandler as unknown as {
-      verifyChainCgBinding: (kaId: bigint, cgId: string) => Promise<boolean>;
-      findSwmSnapshotForMerkleRoot?: () => Promise<never>;
-    };
-    internals.verifyChainCgBinding = async () => true;
-    if (options.forbidLegacyRootScan) {
-      internals.findSwmSnapshotForMerkleRoot = async () => {
-        throw new Error('legacy root scan must not run for graph-scoped SWM');
-      };
-    }
-    return reconcileHandler;
-  }
-
-  function makePublicReconcileHandler(
-    message: FinalizationMessageMsg,
-    chainOverrides: Partial<ChainAdapter> = {},
-  ): FinalizationHandler {
-    return makeReconcileHandler({
-      isContextGraphActiveOnChain: async () => true,
-      getContextGraphAccessPolicy: async () => 0,
-      getMerkleRootCount: async () => 1n,
-      getLatestMerkleRoot: async () => message.kcMerkleRoot,
-      ...chainOverrides,
-    }, { forbidLegacyRootScan: true });
-  }
-
-  function reconcileGraphScoped(
-    reconcileHandler: FinalizationHandler,
-    message: FinalizationMessageMsg,
-    overrides: Partial<GraphReconcileInput> = {},
-  ) {
-    return reconcileHandler.handleChainReconciledKC(
-      graphReconcileInput(message, overrides),
-      createOperationContext('system'),
-    );
-  }
-
-  async function expectGraphScopedMetadata(
-    pattern: string,
-    present = true,
-  ): Promise<void> {
-    await expect(store.query(
-      `ASK { GRAPH <did:dkg:context-graph:${CG}/_meta> { <${UAL}> ${pattern} } }`,
-    )).resolves.toMatchObject({ type: 'boolean', value: present });
-  }
-
   async function retainExactContentOnlyInVm(
     swmGraph: string,
     vmGraph: string,
@@ -538,6 +349,36 @@ describe('graph-scoped finalization handler', () => {
       `ASK { GRAPH <${metaGraph}> { ?s <http://dkg.io/ontology/rootEntity> ?root } }`,
     );
     expect(legacyRoots).toMatchObject({ type: 'boolean', value: false });
+  });
+
+  it.each([
+    { source: 'a finalization message', privatePart: true },
+    { source: 'the chain', privatePart: true },
+    { source: 'a finalization message', privatePart: false },
+    { source: 'the chain', privatePart: false },
+  ])('replaces a root-scoped asset from $source only when its private part is not here (here: $privatePart)', async ({ source, privatePart }) => {
+    const { message, vmGraph } = await stageGraph();
+    const member = 'urn:asset:one';
+    await store.insert(generateKCMetadata(
+      { ual: UAL, contextGraphId: CG, merkleRoot: message.kcMerkleRoot, publisherPeerId: '12D3KooWOwner', accessPolicy: 'ownerOnly', timestamp: new Date(0) },
+      [{ rootEntity: member, kcUal: UAL, tokenId: 1n, publicTripleCount: 1, privateTripleCount: 1 }],
+    ));
+    if (privatePart) {
+      await new PrivateContentStore(store, graphManager).storePrivateTriples(
+        CG, member, [{ subject: member, predicate: 'urn:predicate:value', object: '"hidden"', graph: '' }],
+      );
+    }
+
+    if (source === 'the chain') {
+      expect(await reconcileGraphScoped(makePublicReconcileHandler(message), message)).toBe(privatePart ? 'stale-target' : 'promoted');
+    } else {
+      await handler.handleFinalizationMessage(encodeFinalizationMessage(message), CG, '12D3KooWPublisher');
+    }
+
+    await expectGraphScopedMetadata(`<http://dkg.io/ontology/rootEntity> <${member}> ; <http://dkg.io/ontology/publisherPeerId> "12D3KooWOwner" .`, privatePart);
+    await expectGraphScopedMetadata('<http://dkg.io/ontology/assertionVersion> ?version .', !privatePart);
+    // What the fixture left in this graph is still there exactly when nothing was replaced.
+    await expect(store.query(`ASK { GRAPH <${vmGraph}> { <urn:stale:must-be-replaced> ?p ?o } }`)).resolves.toMatchObject({ value: privatePart });
   });
 
   it('accepts adapter batch metadata when the singleton KA range matches the UAL', async () => {
@@ -1437,10 +1278,13 @@ describe('graph-scoped finalization handler', () => {
         attemptCount: 1,
         lastError: 'store scheduler remained busy',
       }]);
-      expect(await inbox.health()).toMatchObject({
-        ready: false,
-        degradedReason: 'capacity-exhausted',
+      // The full graph quota defers only that graph's next finalization.
+      const pressuredHealth = await inbox.health();
+      expect(pressuredHealth).toMatchObject({
+        ready: true,
+        fullQuotas: { sourcePeers: 0, contextGraphs: 1 },
       });
+      expect(pressuredHealth).not.toHaveProperty('degradedReason');
 
       store.query = query;
       await inbox.close();
@@ -1459,7 +1303,10 @@ describe('graph-scoped finalization handler', () => {
       }, { timeout: 7_000 });
       expect(await store.countQuads(vmGraph)).toBe(2);
       const health = await inbox.health();
-      expect(health.ready).toBe(true);
+      expect(health).toMatchObject({
+        ready: true,
+        fullQuotas: { sourcePeers: 0, contextGraphs: 0 },
+      });
       expect(health).not.toHaveProperty('degradedReason');
     } finally {
       store.query = query;
@@ -1519,7 +1366,7 @@ describe('graph-scoped finalization handler', () => {
         deferredEntries: 1,
         dueEntries: 1,
       });
-      await expect(inbox.transition(fillerKey, 0, 'SUPERSEDED')).resolves.toBe(true);
+      await expect(inbox.transition(fillerKey, 0, 'SUPERSEDED')).resolves.toEqual({ status: 'changed' });
 
       recoveryHandler.startRecoveryWorker();
       await vi.waitFor(async () => {
@@ -1654,7 +1501,7 @@ describe('graph-scoped finalization handler', () => {
         isAttemptDue: () => true,
         listDue: async () => [],
         listForKnowledgeAsset: async () => [],
-        transition: async () => false,
+        transition: async () => ({ status: 'stale' }),
         recordAttempt: async () => ({ status: 'stale' }),
         health: async () => ({
           available: true,
@@ -2321,7 +2168,7 @@ describe('graph-scoped finalization handler', () => {
     }
   });
 
-  it('never persists structurally invalid or legacy envelopes under store pressure', async () => {
+  it('never persists structurally invalid or non-graph-scoped envelopes, and never reads the store for the latter', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'dkg-finalization-recovery-'));
     let inbox: SqliteFinalizationRecoveryStore | undefined;
     try {
@@ -2339,15 +2186,18 @@ describe('graph-scoped finalization handler', () => {
       expect(await inbox.list()).toEqual([]);
 
       const query = store.query.bind(store);
+      let queries = 0;
       store.query = async () => {
+        queries += 1;
         throw new StoreSchedulerBusyError('queue_wait_timeout', 'normal', 'sparql-http.query');
       };
       await expect(pressured.handleFinalizationMessage(encodeFinalizationMessage({
         ...message,
         contentScopeVersion: 0,
         rootEntities: ['urn:legacy:root'],
-      }), CG)).rejects.toBeInstanceOf(StoreSchedulerBusyError);
+      }), CG)).resolves.toBeUndefined();
       store.query = query;
+      expect(queries).toBe(0);
       expect(await inbox.list()).toEqual([]);
     } finally {
       await closeInbox(inbox);
@@ -2368,6 +2218,32 @@ describe('graph-scoped finalization handler', () => {
       CG,
     )).rejects.toBeInstanceOf(StoreSchedulerBusyError);
     store.query = query;
+  });
+
+  it('reports a failed unjournaled apply and materializes nothing', async () => {
+    const { message, vmGraph } = await stageGraph();
+    const quadsBefore = await store.countQuads(vmGraph);
+    const unjournaled = new FinalizationHandler(store, legacyFinalizationChain(4));
+    (unjournaled as unknown as {
+      recovery: { processUnjournaled: () => Promise<never> };
+    }).recovery.processUnjournaled = async () => {
+      throw new Error('materializer unavailable');
+    };
+    const entries: LogRecord[] = [];
+    Logger.setSink((entry) => entries.push(entry));
+    try {
+      await expect(unjournaled.handleFinalizationMessage(
+        encodeFinalizationMessage(message),
+        CG,
+      )).resolves.toBeUndefined();
+    } finally {
+      Logger.setSink(null);
+    }
+
+    expect(await store.countQuads(vmGraph)).toBe(quadsBefore);
+    const warnings = entries.filter((entry) => entry.level === 'warn').map((entry) => entry.message);
+    expect(warnings).toContain('Finalization: failed to process message: materializer unavailable');
+    expect(warnings.some((message_) => message_.includes('event=finalization_failed'))).toBe(true);
   });
 
   it('does not delete a newer SWM assertion staged after source verification', async () => {
@@ -2458,6 +2334,53 @@ describe('graph-scoped finalization handler', () => {
     `);
   });
 
+  it('threads exact-fetch version evidence without repeating version RPCs', async () => {
+    const { message, vmGraph } = await stageGraph();
+    const active = vi.fn(async () => true);
+    const access = vi.fn(async () => 0);
+    const getMerkleRootCount = vi.fn(async () => {
+      throw new Error('coherent snapshot must replace root-count rereads');
+    });
+    const getLatestMerkleRoot = vi.fn(async () => {
+      throw new Error('coherent snapshot must replace latest-root rereads');
+    });
+    const getLatestMerkleRootAuthor = vi.fn(async () => {
+      throw new Error('coherent snapshot must replace author rereads');
+    });
+    const knowledgeAssetVersionSnapshotIsCurrent = vi.fn(async () => true);
+    const publicHandler = makePublicReconcileHandler(message, {
+      isContextGraphActiveOnChain: active,
+      getContextGraphAccessPolicy: access,
+      getMerkleRootCount,
+      getLatestMerkleRoot,
+      getLatestMerkleRootAuthor,
+      knowledgeAssetVersionSnapshotIsCurrent,
+    });
+
+    await expect(reconcileGraphScoped(publicHandler, message, {
+      assertionVersion: 1n,
+      versionSnapshot: {
+        knowledgeAssetId: PACKED_KA_ID,
+        latestRoot: message.kcMerkleRoot,
+        rootCount: 1n,
+        latestAuthor: AUTHOR,
+        latestPublisher: PUBLISHER,
+        blockNumber: 123,
+        blockHash: `0x${'44'.repeat(32)}`,
+        knowledgeAssetStorageAddress: `0x${'33'.repeat(20)}`,
+        knowledgeAssetStorageGeneration: 1,
+      },
+    })).resolves.toBe('promoted');
+
+    expect(active).toHaveBeenCalledOnce();
+    expect(access).toHaveBeenCalledOnce();
+    expect(getMerkleRootCount).not.toHaveBeenCalled();
+    expect(getLatestMerkleRoot).not.toHaveBeenCalled();
+    expect(getLatestMerkleRootAuthor).not.toHaveBeenCalled();
+    expect(knowledgeAssetVersionSnapshotIsCurrent).toHaveBeenCalledOnce();
+    expect(await store.countQuads(vmGraph)).toBe(2);
+  });
+
   it('retires the exact SWM twin after receiptless public chain promotion', async () => {
     const { message, swmGraph, vmGraph } = await stageGraph();
     const writeLocks = new Map<string, Promise<void>>();
@@ -2487,12 +2410,8 @@ describe('graph-scoped finalization handler', () => {
     );
     const internals = publicHandler as unknown as {
       verifyChainCgBinding: () => Promise<boolean>;
-      findSwmSnapshotForMerkleRoot?: () => Promise<never>;
     };
     internals.verifyChainCgBinding = async () => true;
-    internals.findSwmSnapshotForMerkleRoot = async () => {
-      throw new Error('legacy root scan must not run for graph-scoped SWM');
-    };
 
     await expect(reconcileGraphScoped(publicHandler, message)).resolves.toBe('promoted');
 
@@ -2541,12 +2460,8 @@ describe('graph-scoped finalization handler', () => {
     );
     const internals = restarted as unknown as {
       verifyChainCgBinding: () => Promise<boolean>;
-      findSwmSnapshotForMerkleRoot?: () => Promise<never>;
     };
     internals.verifyChainCgBinding = async () => true;
-    internals.findSwmSnapshotForMerkleRoot = async () => {
-      throw new Error('legacy root scan must not run for matching graph-scoped VM metadata');
-    };
 
     await expect(reconcileGraphScoped(restarted, message)).resolves.toBe('already-confirmed');
 
@@ -2572,6 +2487,15 @@ describe('graph-scoped finalization handler', () => {
     });
 
     await expect(reconcileGraphScoped(publicHandler, message)).resolves.toBe('promoted');
+    // An earlier release copied version 1 into the graph under the on-chain id.
+    const copyGraph = `did:dkg:context-graph:${CG}/context/42`;
+    const first = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${vmGraph}> { ?s ?p ?o } }`);
+    await store.insert([
+      ...(first.type === 'quads' ? first.quads : []).map(quad => ({ ...quad, graph: copyGraph })),
+      { subject: UAL, predicate: 'http://dkg.io/ontology/merkleRoot', graph: `${copyGraph}/_meta`,
+        object: `"${Buffer.from(message.kcMerkleRoot).toString('hex')}"` },
+    ]);
+    expect(await store.countQuads(copyGraph)).toBeGreaterThan(0);
 
     await stageNewerWorkspaceAssertion(
       swmGraph,
@@ -2603,6 +2527,8 @@ describe('graph-scoped finalization handler', () => {
     await expect(reconcileGraphScoped(publicHandler, message, reconcileUpdate)).resolves.toBe('already-confirmed');
 
     expect(await store.countQuads(vmGraph)).toBe(2);
+    expect(await store.countQuads(copyGraph)).toBe(0);
+    expect(await store.countQuads(`${copyGraph}/_meta`)).toBe(0);
     expect(await store.countQuads(swmGraph)).toBe(2);
     await expect(store.query(
       `ASK { GRAPH <${vmGraph}> { <urn:asset:newer-unpublished> `
@@ -2747,7 +2673,7 @@ describe('graph-scoped finalization handler', () => {
       getContextGraphAccessPolicy: async () => 1,
       getMerkleRootCount: async () => 1n,
       getLatestMerkleRoot: async () => message.kcMerkleRoot,
-    }, { forbidLegacyRootScan: true });
+    });
 
     await expect(reconcileGraphScoped(privateHandler, message))
       .resolves.toBe('verified-vm-metadata-pending');
@@ -3533,6 +3459,31 @@ describe('graph-scoped finalization handler', () => {
       scope: { ual: UAL },
     });
 
+    // An intact copy asked about another version (an update it has not
+    // received yet) is not current; a copy naming another KA batch is foreign.
+    await expect(resolveConfirmedGraphScopedVm(store, {
+      contextGraphId: CG,
+      ual: UAL,
+      merkleRoot: new Uint8Array(32).fill(0x5a),
+      kaId: PACKED_KA_ID,
+      batchId: PACKED_KA_ID,
+    })).resolves.toEqual({ status: 'invalid', reason: 'not-current' });
+    await expect(resolveConfirmedGraphScopedVm(store, {
+      contextGraphId: CG,
+      ual: UAL,
+      assertionVersion: BigInt(VERSION) + 1n,
+      merkleRoot: message.kcMerkleRoot,
+      kaId: PACKED_KA_ID,
+      batchId: PACKED_KA_ID,
+    })).resolves.toEqual({ status: 'invalid', reason: 'not-current' });
+    await expect(resolveConfirmedGraphScopedVm(store, {
+      contextGraphId: CG,
+      ual: UAL,
+      merkleRoot: new Uint8Array(32).fill(0x5a),
+      kaId: PACKED_KA_ID,
+      batchId: PACKED_KA_ID + 1n,
+    })).resolves.toEqual({ status: 'invalid', reason: 'identity' });
+
     await store.insert([{
       graph: `did:dkg:context-graph:${CG}/_meta`,
       subject: UAL,
@@ -3546,6 +3497,38 @@ describe('graph-scoped finalization handler', () => {
       kaId: PACKED_KA_ID,
       batchId: PACKED_KA_ID,
     })).resolves.toEqual({ status: 'invalid', reason: 'metadata' });
+  });
+
+  // Only the rule for a copy below another workspace version refuses these. The
+  // callers of the shared resolver recognize intact content whatever they say.
+  it.each([
+    ['access state', 'accessPolicy', ['"everyone"']],
+    ['context binding', 'contextGraph', ['did:dkg:context-graph:elsewhere']],
+    ['publisher identity', 'publisherPeerId', ['"12D3KooWPublisher"', '"12D3KooWOther"']],
+  ])('verifies an intact confirmed copy whatever its %s', async (_name, field, objects) => {
+    const { message } = await stageGraph();
+    await handler.handleFinalizationMessage(encodeFinalizationMessage(message), CG);
+    const row = { graph: `did:dkg:context-graph:${CG}/_meta`, subject: UAL, predicate: `http://dkg.io/ontology/${field}` };
+    await store.deleteByPattern(row);
+    await store.insert(objects.map((object) => ({ ...row, object })));
+
+    const copy = { contextGraphId: CG, ual: UAL, kaId: PACKED_KA_ID, batchId: PACKED_KA_ID };
+    const verified = { status: 'verified', envelope: { assertionVersion: VERSION } };
+    await expect(resolveConfirmedGraphScopedVm(store, { ...copy, merkleRoot: message.kcMerkleRoot }))
+      .resolves.toMatchObject(verified);
+    await expect(resolveLocallyConfirmedGraphScopedVm(store, copy)).resolves.toMatchObject(verified);
+  });
+
+  it('settles an intact confirmed copy without a workspace head whatever its access state', async () => {
+    const { message, swmGraph } = await stageGraph();
+    await handler.handleFinalizationMessage(encodeFinalizationMessage(message), CG);
+    await store.dropGraph(swmGraph);
+    await store.deleteByPattern({ graph: graphManager.sharedMemoryMetaUri(CG), subject: `${UAL}#dkg-swm-head` });
+    const policy = { graph: `did:dkg:context-graph:${CG}/_meta`, subject: UAL, predicate: 'http://dkg.io/ontology/accessPolicy' };
+    await store.deleteByPattern(policy);
+    await store.insert([{ ...policy, object: '"everyone"' }]);
+
+    await expect(reconcileGraphScoped(makePublicReconcileHandler(message), message)).resolves.toBe('already-confirmed');
   });
 
   it('uses one verifier for exact graph content, count, root, and digest checks', async () => {
@@ -3700,6 +3683,295 @@ describe('graph-scoped finalization handler', () => {
     }
   });
 
+  describe('a finalization that reaches a node without the SWM copy (#2351)', () => {
+    const HEAD_MISS = 'no matching graph-scoped SWM head';
+
+    function recoveryChain(message: FinalizationMessageMsg): ChainAdapter {
+      return {
+        chainId: 'base:84532',
+        getLatestMerkleRoot: async () => message.kcMerkleRoot,
+        getMerkleRootCount: async () => 1n,
+        getKAContextGraphId: async () => 42n,
+        resolveCanonicalFinalizationReceipt: async () => canonicalReceipt(message),
+      } as ChainAdapter;
+    }
+
+    async function dropWorkspaceCopy(swmGraph: string): Promise<void> {
+      await store.dropGraph(swmGraph);
+      await store.deleteByPattern({
+        graph: graphManager.sharedMemoryMetaUri(CG),
+        subject: `${UAL}#dkg-swm-head`,
+      });
+    }
+
+    /** The node holds only the copy chain reconciliation put in VM, without a receipt. */
+    async function holdReceiptlessVmCopyOnly() {
+      const staged = await stageGraph();
+      await expect(reconcileGraphScoped(makePublicReconcileHandler(staged.message), staged.message))
+        .resolves.toBe('promoted');
+      await dropWorkspaceCopy(staged.swmGraph);
+      await expectGraphScopedMetadata(
+        '<http://dkg.io/ontology/confirmationKind> "finalized-materialization"',
+      );
+      return staged;
+    }
+
+    async function receiveAndReconcile(message: FinalizationMessageMsg, directory: string) {
+      const entries: LogRecord[] = [];
+      const inbox = await openSqliteFinalizationRecoveryStore(directory, { maxPerPeer: 1 });
+      try {
+        const recoveryHandler = new FinalizationHandler(store, recoveryChain(message), recoveryOptions(inbox));
+        Logger.setSink((entry) => entries.push(entry));
+        try {
+          await recoveryHandler.handleFinalizationMessage(
+            encodeFinalizationMessage(message),
+            CG,
+            '12D3KooWPublisher',
+          );
+          const received = await inbox.list();
+          // The source's single slot is full, and the node stays ready.
+          const fullHealth = await inbox.health();
+          const reads = vi.spyOn(confirmedVm, 'resolveConfirmedGraphScopedVm');
+          try {
+            const outcome = await recoveryHandler.handleExactChainReconciledKC(
+              graphReconcileInput(message),
+              createOperationContext('system'),
+            );
+            return { inbox, entries, received, fullHealth, outcome, vmReads: reads.mock.calls.length };
+          } finally { reads.mockRestore(); }
+        } finally {
+          Logger.setSink(null);
+        }
+      } catch (error) {
+        await closeInbox(inbox);
+        throw error;
+      }
+    }
+
+    it('closes the entry at once when reconciliation already holds the exact assertion in VM', async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'dkg-finalization-vm-held-'));
+      let inbox: SqliteFinalizationRecoveryStore | undefined;
+      try {
+        const { message, vmGraph } = await holdReceiptlessVmCopyOnly();
+        const run = await receiveAndReconcile(message, directory);
+        inbox = run.inbox;
+
+        expect(run.received).toMatchObject([{
+          state: 'RECEIVED',
+          failureSignature: 'workspace-unavailable',
+        }]);
+        expect(run.fullHealth).toMatchObject({
+          ready: true,
+          fullQuotas: { sourcePeers: 1, contextGraphs: 0 },
+        });
+        expect(run.fullHealth).not.toHaveProperty('degradedReason');
+        expect(run.outcome).toBe('already-confirmed');
+        // One lookup serves all replay phases; the caller's independent exact reconciliation reads once more.
+        expect(run.vmReads).toBe(2);
+        expect(await inbox.list()).toMatchObject([{
+          state: 'SUPERSEDED',
+          lastError: 'exact assertion is already confirmed in Verified Memory',
+        }]);
+        expect(await inbox.health()).toMatchObject({
+          ready: true,
+          fullQuotas: { sourcePeers: 0, contextGraphs: 0 },
+        });
+        expect(await store.countQuads(vmGraph)).toBe(2);
+        const messages = run.entries.map((entry) => entry.message);
+        expect(messages.filter((text) => text.includes(HEAD_MISS))).toEqual([]);
+        expect(messages).toContain(
+          `Finalization: ${UAL} is already in Verified Memory; it needs no graph-scoped SWM head`,
+        );
+      } finally {
+        await closeInbox(inbox);
+        await rm(directory, { recursive: true, force: true });
+      }
+    });
+
+    it('keeps the entry owed and the warning when VM does not hold the assertion', async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'dkg-finalization-vm-missing-'));
+      let inbox: SqliteFinalizationRecoveryStore | undefined;
+      try {
+        const { message, swmGraph, vmGraph } = await stageGraph();
+        await dropWorkspaceCopy(swmGraph);
+        const run = await receiveAndReconcile(message, directory);
+        inbox = run.inbox;
+
+        expect(run.outcome).toBe('no-swm');
+        expect(await inbox.list()).toMatchObject([{
+          state: 'RECEIVED',
+          failureSignature: 'workspace-unavailable',
+          attemptCount: 2,
+        }]);
+        expect(await store.countQuads(vmGraph)).toBe(1);
+        const warnings = run.entries
+          .filter((entry) => entry.level === 'warn' && entry.message.includes(HEAD_MISS))
+          .map((entry) => entry.message);
+        expect(warnings.length).toBeGreaterThan(0);
+        expect(warnings).toContain(`Finalization: ${HEAD_MISS} for ${UAL}`);
+      } finally {
+        await closeInbox(inbox);
+        await rm(directory, { recursive: true, force: true });
+      }
+    });
+
+    function candidateFor(message: FinalizationMessageMsg) {
+      const parsed = parseGraphScopedFinalization(message, CG);
+      if (!parsed.ok) throw new Error(`unexpected admission failure: ${parsed.reason}`);
+      return parsed.value;
+    }
+
+    it.each([
+      ['the exact assertion', {}, undefined, 'receiptless'],
+      ['another transaction, which the receiptless copy does not record', { txHash: `0x${'ef'.repeat(32)}` }, undefined, 'receiptless'],
+      ['another assertion version', { assertionVersion: '2' }, undefined, 'unmatched'],
+      ['another public triple count', { publicTripleCount: 3 }, undefined, 'unmatched'],
+      ['another private triple count', { privateTripleCount: 2 }, undefined, 'unmatched'],
+      ['another private commitment', { privateMerkleRoot: new Uint8Array(32).fill(9) }, undefined, 'unmatched'],
+      ['another batch', { batchId: 42n }, undefined, 'unmatched'],
+      ['another namespace', { subGraphName: 'other-scope' }, undefined, 'unmatched'],
+      ['another root', {}, new Uint8Array(32).fill(7), 'unmatched'],
+    ] as const)('recognizes only the exact VM assertion: %s', async (_label, variant, merkleRoot, expected) => {
+      const { message } = await holdReceiptlessVmCopyOnly();
+      await expect(resolveExactVerifiedMemoryCopy(store, {
+        contextGraphId: CG,
+        candidate: candidateFor({ ...message, ...variant }),
+        merkleRoot: merkleRoot ?? message.kcMerkleRoot,
+      })).resolves.toEqual({ kind: expected });
+    });
+
+    it('does not take a copy recorded under another transaction for this assertion', async () => {
+      const staged = await stageGraph({ accessPolicy: 'ownerOnly' });
+      const message = { ...staged.message, batchId: 42n };
+      await seedAuthenticatedLocalControls(message);
+      await handler.handleFinalizationMessage(encodeFinalizationMessage(message), CG, '12D3KooWPublisher');
+      await dropWorkspaceCopy(staged.swmGraph);
+      const query = { contextGraphId: CG, merkleRoot: message.kcMerkleRoot };
+
+      await expect(resolveExactVerifiedMemoryCopy(store, { ...query, candidate: candidateFor(message) }))
+        .resolves.toMatchObject({ kind: 'receipt-backed', resolution: { status: 'verified' } });
+      await expect(resolveExactVerifiedMemoryCopy(store, {
+        ...query,
+        candidate: candidateFor({ ...message, txHash: `0x${'EF'.repeat(32)}` }),
+      })).resolves.toEqual({ kind: 'unmatched' });
+      await expect(resolveExactVerifiedMemoryCopy(store, {
+        ...query,
+        candidate: candidateFor({ ...message, txHash: message.txHash.toUpperCase().replace('0X', '0x') }),
+      })).resolves.toMatchObject({ kind: 'receipt-backed', resolution: { status: 'verified' } });
+    });
+
+    it('leaves a receipt-backed copy to evidence recovery until its pending receipt moves, then settles', async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'dkg-finalization-vm-receipt-pending-'));
+      let inbox: SqliteFinalizationRecoveryStore | undefined;
+      try {
+        const staged = await stageGraph({ accessPolicy: 'ownerOnly' });
+        const message = { ...staged.message, batchId: 42n };
+        await seedAuthenticatedLocalControls(message);
+        await handler.handleFinalizationMessage(encodeFinalizationMessage(message), CG, '12D3KooWPublisher');
+        expect(await store.countQuads(staged.vmGraph)).toBe(2);
+        await store.deleteByPattern({
+          graph: graphManager.sharedMemoryMetaUri(CG),
+          subject: `${UAL}#dkg-swm-head`,
+        });
+
+        const moved = canonicalReceipt(message);
+        moved.receipt = {
+          ...moved.receipt,
+          blockNumber: 124,
+          blockHash: `0x${'ef'.repeat(32)}`,
+          txIndex: 7,
+        };
+        let receiptPending = true;
+        const chain = {
+          ...recoveryChain(message),
+          resolveCanonicalFinalizationReceipt: async () => (
+            receiptPending ? { status: 'pending' as const } : moved
+          ),
+        } as ChainAdapter;
+        inbox = await openSqliteFinalizationRecoveryStore(directory);
+        const recoveryHandler = new FinalizationHandler(store, chain, recoveryOptions(inbox));
+        await recoveryHandler.handleFinalizationMessage(
+          encodeFinalizationMessage(message),
+          CG,
+          '12D3KooWPublisher',
+        );
+        await recoveryHandler.handleExactChainReconciledKC(
+          graphReconcileInput(message),
+          createOperationContext('system'),
+        );
+        // The receipt is not recoverable yet: the entry stays owed for the next replay.
+        expect(await inbox.list()).toMatchObject([{
+          state: 'RECEIVED',
+          failureSignature: 'workspace-unavailable',
+        }]);
+
+        receiptPending = false;
+        await expect(recoveryHandler.handleExactChainReconciledKC(
+          graphReconcileInput(message),
+          createOperationContext('system'),
+        )).resolves.toBe('already-confirmed');
+        expect(await inbox.list()).toMatchObject([{
+          state: 'SETTLED',
+          generation: 1,
+          verifiedEvidence: {
+            transactionHash: message.txHash,
+            blockNumber: 124,
+            blockHash: `0x${'ef'.repeat(32)}`,
+            txIndex: 7,
+          },
+        }]);
+      } finally {
+        await closeInbox(inbox);
+        await rm(directory, { recursive: true, force: true });
+      }
+    });
+
+    it('keeps the warning when the Verified Memory read fails', async () => {
+      const { message } = await stageGraph();
+      const failing = {
+        query: async () => { throw new Error('store offline'); },
+      } as unknown as TripleStore;
+      const log = { info: vi.fn(), warn: vi.fn() };
+      const ctx = createOperationContext('gossip');
+
+      await reportUnmatchedGraphScopedSwmHead(failing, log, ctx, CG, candidateFor(message));
+
+      expect(log.warn).toHaveBeenCalledWith(ctx, `Finalization: ${HEAD_MISS} for ${UAL}`);
+      expect(log.info).not.toHaveBeenCalled();
+    });
+
+    it('keeps the entry owed when VM holds another version of the asset', async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'dkg-finalization-vm-other-version-'));
+      let inbox: SqliteFinalizationRecoveryStore | undefined;
+      try {
+        const { message } = await holdReceiptlessVmCopyOnly();
+        const newer = { ...message, assertionVersion: '2', txHash: `0x${'ef'.repeat(32)}` };
+        const chain = {
+          ...recoveryChain(newer),
+          getMerkleRootCount: async () => 2n,
+        } as ChainAdapter;
+        inbox = await openSqliteFinalizationRecoveryStore(directory);
+        const recoveryHandler = new FinalizationHandler(store, chain, recoveryOptions(inbox));
+        await recoveryHandler.handleFinalizationMessage(
+          encodeFinalizationMessage(newer),
+          CG,
+          '12D3KooWPublisher',
+        );
+        await recoveryHandler.handleExactChainReconciledKC(
+          graphReconcileInput(newer),
+          createOperationContext('system'),
+        );
+        expect(await inbox.list()).toMatchObject([{
+          state: 'RECEIVED',
+          failureSignature: 'workspace-unavailable',
+        }]);
+      } finally {
+        await closeInbox(inbox);
+        await rm(directory, { recursive: true, force: true });
+      }
+    });
+  });
+
   it('uses the confirmed VM namespace when a named workspace head is lost', async () => {
     const { message, vmGraph } = await stageGraph(undefined, 'named-scope');
     await store.insert(generateAssertionCreatedMetadata({
@@ -3817,6 +4089,262 @@ describe('graph-scoped finalization handler', () => {
       .resolves.toBe('already-confirmed');
 
     expect(await store.countQuads(vmGraph)).toBe(2);
+  });
+
+  describe('a torn SWM head on one confirmed KA during a graph reconcile', () => {
+    const HEALTHY_UAL = `did:dkg:otp:20430/${AUTHOR}/8`;
+    const HEALTHY_KA_ID = (BigInt(AUTHOR) << 96n) | 8n;
+    const HEAD_SUBJECT = `${UAL}#dkg-swm-head`;
+
+    /**
+     * The residue seen on a live receiver: the KA is confirmed in VM, its SWM
+     * graph was already retired, and the head kept `assertionGraph`,
+     * `assertionVersion`, `contentScopeVersion` and `kaUal` but lost
+     * `shareOperationId`. The operation subject it once named stays complete.
+     */
+    async function tearConfirmedHead(
+      swmGraph: string,
+      headVersion?: string,
+    ): Promise<void> {
+      const swmMetaGraph = graphManager.sharedMemoryMetaUri(CG);
+      await store.deleteByPattern({
+        graph: swmMetaGraph,
+        subject: HEAD_SUBJECT,
+        predicate: 'http://dkg.io/ontology/shareOperationId',
+      });
+      if (headVersion !== undefined) {
+        await store.deleteByPattern({
+          graph: swmMetaGraph,
+          subject: HEAD_SUBJECT,
+          predicate: 'http://dkg.io/ontology/assertionVersion',
+        });
+        await store.insert([{
+          graph: swmMetaGraph,
+          subject: HEAD_SUBJECT,
+          predicate: 'http://dkg.io/ontology/assertionVersion',
+          object: `"${headVersion}"^^<http://www.w3.org/2001/XMLSchema#integer>`,
+        }]);
+      }
+      await store.dropGraph(swmGraph);
+      await expect(resolveKnowledgeAssetWorkspaceHead({
+        store,
+        graphManager,
+        contextGraphId: CG,
+        kaUal: UAL,
+      })).rejects.toThrow(/incomplete head or operation metadata/);
+    }
+
+    async function headRowCount(): Promise<number> {
+      const rows = await store.query(
+        `SELECT ?p ?o WHERE { GRAPH <${graphManager.sharedMemoryMetaUri(CG)}> { <${HEAD_SUBJECT}> ?p ?o } }`,
+      );
+      return rows.type === 'bindings' ? rows.bindings.length : -1;
+    }
+
+    /** A second, healthy public KA in the same graph, staged in SWM only. */
+    async function stageHealthyPublicKnowledgeAsset(): Promise<{
+      merkleRoot: Uint8Array;
+      vmGraph: string;
+    }> {
+      const scope = createGraphKnowledgeAssetScope(HEALTHY_UAL, VERSION);
+      const swmGraph = knowledgeAssetLayerGraphUri(CG, MemoryLayer.SharedWorkingMemory, scope);
+      const vmGraph = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, scope);
+      const publicQuads: Quad[] = [
+        { subject: 'urn:asset:healthy', predicate: 'urn:predicate:value', object: '"healthy"', graph: swmGraph },
+      ];
+      await store.insert(publicQuads);
+      await storeKnowledgeAssetOperationPublicQuads({
+        store,
+        graphManager,
+        contextGraphId: CG,
+        shareOperationId: 'healthy-share',
+        kaUal: scope.ual,
+        assertionVersion: scope.assertionVersion,
+        quads: publicQuads,
+        privateTripleCount: 0,
+        publisherPeerId: '12D3KooWPublisher',
+      });
+      await storeKnowledgeAssetWorkspaceHead({
+        store,
+        graphManager,
+        contextGraphId: CG,
+        shareOperationId: 'healthy-share',
+        kaUal: scope.ual,
+        assertionVersion: scope.assertionVersion,
+      });
+      return {
+        merkleRoot: computeFlatKCRootV10(publicQuads.map((quad) => ({ ...quad, graph: '' })), []),
+        vmGraph,
+      };
+    }
+
+    /**
+     * Production wiring: the orphan-twin retirement callback the agent
+     * installs, and a sweep whose ordinals call `handleChainReconciledKC`
+     * without catching anything, so an escaping error fails the whole pass.
+     */
+    async function reconcileBothKnowledgeAssets(
+      message: FinalizationMessageMsg,
+      healthy: { merkleRoot: Uint8Array },
+      retire: RetireConfirmedGraphScopedSwmTwinIfOrphaned,
+      onTornHeadRemoved?: (message: string) => void,
+    ) {
+      const reconciler = new FinalizationHandler(
+        store,
+        legacyFinalizationChain(4, {
+          isContextGraphActiveOnChain: async () => true,
+          getContextGraphAccessPolicy: async () => 0,
+          getMerkleRootCount: async () => 1n,
+          getLatestMerkleRoot: async (kaId) => kaId === HEALTHY_KA_ID
+            ? healthy.merkleRoot
+            : message.kcMerkleRoot,
+          getLatestMerkleRootAuthor: async () => AUTHOR,
+        }),
+        {
+          retireConfirmedGraphScopedSwmTwinIfOrphaned:
+            createRetireConfirmedGraphScopedSwmTwinIfOrphaned({
+              store,
+              writeLocks: new Map(),
+              retire,
+              ...(onTornHeadRemoved ? { onTornHeadRemoved } : {}),
+            }),
+        },
+      );
+      const internals = reconciler as unknown as {
+        verifyChainCgBinding: () => Promise<boolean>;
+      };
+      internals.verifyChainCgBinding = async () => true;
+      const inputs = [
+        graphReconcileInput(message),
+        graphReconcileInput(message, {
+          ual: HEALTHY_UAL,
+          merkleRoot: healthy.merkleRoot,
+          kaId: HEALTHY_KA_ID,
+          batchId: HEALTHY_KA_ID,
+        }),
+      ];
+      const persistedWatermarks: number[] = [];
+      const sweep = await reconcileContextGraph({
+        getKCCount: async () => inputs.length,
+        getHeadBlock: async () => undefined,
+        reconcileOrdinal: async (_contextGraphId, _onChainCgId, ordinal) => {
+          const outcome = await reconciler.handleChainReconciledKC(
+            inputs[ordinal]!,
+            createOperationContext('system'),
+          );
+          if (outcome === 'promoted') return { status: 'reconciled', blockNumber: 123 };
+          if (outcome === 'already-confirmed' || outcome === 'stale-target') {
+            return { status: 'already', blockNumber: 123 };
+          }
+          return { status: 'pending' };
+        },
+        persistWatermark: (_contextGraphId, watermark) => {
+          persistedWatermarks.push(watermark);
+        },
+        confirmationDepth: 0,
+        log: () => {},
+      }, createCursorState(0), CG, 42n);
+      return { sweep, persistedWatermarks };
+    }
+
+    it('heals a head superseded by the confirmed VM copy and still promotes the rest of the graph', async () => {
+      const staged = await stageGraph();
+      await handler.handleFinalizationMessage(encodeFinalizationMessage(staged.message), CG);
+      expect(await store.countQuads(staged.vmGraph)).toBe(2);
+      await tearConfirmedHead(staged.swmGraph);
+      const healthy = await stageHealthyPublicKnowledgeAsset();
+      const retire = vi.fn(async (candidate: { contextGraphId: string; ual: string }) => {
+        await store.dropGraph(knowledgeAssetLayerGraphUri(
+          candidate.contextGraphId,
+          MemoryLayer.SharedWorkingMemory,
+          createGraphKnowledgeAssetScope(candidate.ual, 1),
+        ));
+      });
+
+      const removals: string[] = [];
+      const { sweep, persistedWatermarks } = await reconcileBothKnowledgeAssets(
+        staged.message,
+        healthy,
+        retire,
+        (message) => { removals.push(message); },
+      );
+
+      expect(sweep).toMatchObject({ head: 2, watermark: 2, reconciled: 2, pending: 0 });
+      expect(persistedWatermarks).toEqual([2]);
+      expect(await store.countQuads(healthy.vmGraph)).toBe(1);
+      await expect(store.query(
+        `ASK { GRAPH <did:dkg:context-graph:${CG}/_meta> { <${HEALTHY_UAL}> `
+          + '<http://dkg.io/ontology/status> "confirmed" . } }',
+      )).resolves.toMatchObject({ type: 'boolean', value: true });
+      // The torn head is gone and the confirmed VM copy is untouched.
+      expect(await headRowCount()).toBe(0);
+      await expect(resolveKnowledgeAssetWorkspaceHead({
+        store,
+        graphManager,
+        contextGraphId: CG,
+        kaUal: UAL,
+      })).resolves.toBeUndefined();
+      expect(await store.countQuads(staged.vmGraph)).toBe(2);
+      expect(retire).toHaveBeenCalledOnce();
+      expect(retire).toHaveBeenCalledWith(
+        expect.objectContaining({ ual: UAL, assertionVersion: 1n }),
+        expect.anything(),
+      );
+      expect(removals).toEqual([
+        `Removed torn graph-scoped SWM head for ${UAL} (head version 1, no share operation) `
+          + 'superseded by confirmed VM version 1',
+      ]);
+    });
+
+    it('keeps a torn head that claims a newer assertion but still reconciles the graph', async () => {
+      const staged = await stageGraph();
+      await handler.handleFinalizationMessage(encodeFinalizationMessage(staged.message), CG);
+      await tearConfirmedHead(staged.swmGraph, '2');
+      const healthy = await stageHealthyPublicKnowledgeAsset();
+      const retire = vi.fn(async () => {});
+      const removals: string[] = [];
+
+      const { sweep } = await reconcileBothKnowledgeAssets(
+        staged.message,
+        healthy,
+        retire,
+        (message) => { removals.push(message); },
+      );
+
+      expect(sweep).toMatchObject({ head: 2, watermark: 2, reconciled: 2, pending: 0 });
+      expect(await store.countQuads(healthy.vmGraph)).toBe(1);
+      expect(await store.countQuads(staged.vmGraph)).toBe(2);
+      // Newer than the confirmed VM version: not provably stale, so it stays.
+      expect(await headRowCount()).toBe(4);
+      expect(retire).not.toHaveBeenCalled();
+      expect(removals).toEqual([]);
+    });
+
+    it('never deletes a corrupt head that still names a share operation', async () => {
+      const staged = await stageGraph();
+      await handler.handleFinalizationMessage(encodeFinalizationMessage(staged.message), CG);
+      await store.insert([{
+        graph: graphManager.sharedMemoryMetaUri(CG),
+        subject: HEAD_SUBJECT,
+        predicate: 'http://dkg.io/ontology/shareOperationId',
+        object: '"storage-ack-missing"',
+      }]);
+      await expect(resolveKnowledgeAssetWorkspaceHead({
+        store,
+        graphManager,
+        contextGraphId: CG,
+        kaUal: UAL,
+      })).rejects.toThrow(/head references a missing share operation/);
+      const healthy = await stageHealthyPublicKnowledgeAsset();
+      const retire = vi.fn(async () => {});
+
+      const { sweep } = await reconcileBothKnowledgeAssets(staged.message, healthy, retire);
+
+      expect(sweep).toMatchObject({ head: 2, watermark: 2, reconciled: 2, pending: 0 });
+      expect(await store.countQuads(healthy.vmGraph)).toBe(1);
+      expect(await headRowCount()).toBe(6);
+      expect(retire).not.toHaveBeenCalled();
+    });
   });
 
   it('resolves an equivalent storage-ACK workspace-head alias during finalization', async () => {
@@ -3950,15 +4478,11 @@ describe('graph-scoped finalization handler', () => {
     let bindingVerified = false;
     const internals = handler as unknown as {
       verifyChainCgBinding: () => Promise<boolean>;
-      findSwmSnapshotForMerkleRoot: () => Promise<never>;
       graphScopedMetadataState: (...args: unknown[]) => Promise<'matching' | 'different' | 'absent'>;
     };
     internals.verifyChainCgBinding = async () => {
       bindingVerified = true;
       return true;
-    };
-    internals.findSwmSnapshotForMerkleRoot = async () => {
-      throw new Error('legacy root scan must not run for exact VM metadata repair');
     };
     const graphScopedMetadataState = internals.graphScopedMetadataState.bind(handler);
     internals.graphScopedMetadataState = async (...args) => {
@@ -4056,12 +4580,8 @@ describe('graph-scoped finalization handler', () => {
 
     const internals = handler as unknown as {
       verifyChainCgBinding: (kaId: bigint, cgId: string) => Promise<boolean>;
-      findSwmSnapshotForMerkleRoot: () => Promise<never>;
     };
     internals.verifyChainCgBinding = async () => true;
-    internals.findSwmSnapshotForMerkleRoot = async () => {
-      throw new Error('legacy root scan must not run for VM metadata recovery');
-    };
 
     const outcome = await handler.handleChainReconciledKC({
       contextGraphId: CG,
@@ -4108,12 +4628,8 @@ describe('graph-scoped finalization handler', () => {
 
     const internals = handler as unknown as {
       verifyChainCgBinding: (kaId: bigint, cgId: string) => Promise<boolean>;
-      findSwmSnapshotForMerkleRoot: () => Promise<never>;
     };
     internals.verifyChainCgBinding = async () => true;
-    internals.findSwmSnapshotForMerkleRoot = async () => {
-      throw new Error('legacy root scan must not run for VM metadata-tail recovery');
-    };
 
     await expect(handler.handleChainReconciledKC({
       contextGraphId: CG,
@@ -4154,12 +4670,8 @@ describe('graph-scoped finalization handler', () => {
 
     const internals = handler as unknown as {
       verifyChainCgBinding: (kaId: bigint, cgId: string) => Promise<boolean>;
-      findSwmSnapshotForMerkleRoot: () => Promise<never>;
     };
     internals.verifyChainCgBinding = async () => true;
-    internals.findSwmSnapshotForMerkleRoot = async () => {
-      throw new Error('legacy root scan must not run for corrupt V2 content');
-    };
 
     await expect(handler.handleChainReconciledKC({
       contextGraphId: CG,
@@ -4286,12 +4798,8 @@ describe('graph-scoped finalization handler', () => {
 
     const internals = handler as unknown as {
       verifyChainCgBinding: (kaId: bigint, cgId: string) => Promise<boolean>;
-      findSwmSnapshotForMerkleRoot: () => Promise<never>;
     };
     internals.verifyChainCgBinding = async () => true;
-    internals.findSwmSnapshotForMerkleRoot = async () => {
-      throw new Error('legacy root scan must not run for VM metadata recovery');
-    };
 
     const outcome = await handler.handleChainReconciledKC({
       contextGraphId: CG,
@@ -4440,12 +4948,8 @@ describe('graph-scoped finalization handler', () => {
     );
     const internals = handler as unknown as {
       verifyChainCgBinding: (kaId: bigint, cgId: string) => Promise<boolean>;
-      findSwmSnapshotForMerkleRoot: () => Promise<never>;
     };
     internals.verifyChainCgBinding = async () => true;
-    internals.findSwmSnapshotForMerkleRoot = async () => {
-      throw new Error('legacy root scan must not run for a V2 update');
-    };
 
     const outcome = await handler.handleChainReconciledKC({
       contextGraphId: CG,
@@ -4467,5 +4971,264 @@ describe('graph-scoped finalization handler', () => {
       } }`,
     );
     expect(version).toMatchObject({ type: 'boolean', value: false });
+  });
+
+  /**
+   * The sweep asks `classifyChainReconcileLocalCandidate` before any chain
+   * read. Each case pins the classification next to what the chain-backed
+   * `handleChainReconciledKC` answers for the same local state, so the two
+   * cannot drift apart unnoticed.
+   */
+  describe('local-first classification before chain reads', () => {
+    const UNRELATED_ROOT = new Uint8Array(32).fill(0x5a);
+    const localInput = (overrides: { subGraphName?: string } = {}) => ({
+      contextGraphId: CG,
+      onChainCgId: '42',
+      ual: UAL,
+      kaId: PACKED_KA_ID,
+      batchId: PACKED_KA_ID,
+      ...overrides,
+    });
+
+    function classify(
+      target: FinalizationHandler,
+      overrides: { subGraphName?: string } = {},
+    ) {
+      return target.classifyChainReconcileLocalCandidate(
+        localInput(overrides),
+        createOperationContext('system'),
+      );
+    }
+
+    function trustBinding(target: FinalizationHandler): FinalizationHandler {
+      (target as unknown as { verifyChainCgBinding: () => Promise<boolean> })
+        .verifyChainCgBinding = async () => true;
+      return target;
+    }
+
+    function reconcileAt(target: FinalizationHandler, merkleRoot: Uint8Array) {
+      return target.handleChainReconciledKC({
+        ...localInput(),
+        merkleRoot,
+        publisherAddress: PUBLISHER,
+        versionBlock: 124,
+        authorAddress: AUTHOR,
+      }, createOperationContext('system'));
+    }
+
+    /** Finalize the staged KA, then drop its mutable head (the retired steady state). */
+    async function confirmHeadless(): Promise<Awaited<ReturnType<typeof stageGraph>>> {
+      const staged = await stageGraph();
+      await handler.handleFinalizationMessage(encodeFinalizationMessage(staged.message), CG);
+      await store.deleteByPattern({
+        graph: graphManager.sharedMemoryMetaUri(CG),
+        subject: `${UAL}#dkg-swm-head`,
+      });
+      return staged;
+    }
+
+    it('answers none when nothing is held locally, where the chain path can only say no-swm', async () => {
+      trustBinding(handler);
+
+      await expect(classify(handler)).resolves.toEqual({ kind: 'none' });
+      await expect(reconcileAt(handler, UNRELATED_ROOT)).resolves.toBe('no-swm');
+    });
+
+    it('routes a staged workspace head to the chain path', async () => {
+      await stageGraph();
+
+      await expect(classify(handler)).resolves.toEqual({ kind: 'present' });
+    });
+
+    it('settles a headless confirmed copy locally, as the chain path does at its root', async () => {
+      const { message } = await confirmHeadless();
+      trustBinding(handler);
+
+      await expect(classify(handler)).resolves.toEqual({
+        kind: 'confirmed-vm',
+        layout: 'graph-scoped',
+      });
+      await expect(reconcileAt(handler, message.kcMerkleRoot)).resolves.toBe('already-confirmed');
+    });
+
+    it('leaves an orphaned SWM twin to the chain path that retires it', async () => {
+      const { message, swmGraph } = await confirmHeadless();
+      expect(await store.countQuads(swmGraph)).toBe(2);
+      const retiring = trustBinding(new FinalizationHandler(store, legacyFinalizationChain(), {
+        retireConfirmedGraphScopedSwmTwinIfOrphaned: createRetireConfirmedGraphScopedSwmTwinIfOrphaned({
+          store,
+          writeLocks: new Map(),
+          retire: async () => { await store.dropGraph(swmGraph); },
+        }),
+      }));
+
+      await expect(classify(retiring)).resolves.toEqual({ kind: 'present' });
+      await expect(reconcileAt(retiring, message.kcMerkleRoot)).resolves.toBe('already-confirmed');
+      expect(await store.countQuads(swmGraph)).toBe(0);
+      await expect(classify(retiring)).resolves.toEqual({
+        kind: 'confirmed-vm',
+        layout: 'graph-scoped',
+      });
+    });
+
+    it('keeps a confirmed copy with a newer staged assertion on the chain path so the update promotes', async () => {
+      const { message, swmGraph, vmGraph } = await stageGraph();
+      let latestRoot = message.kcMerkleRoot;
+      let rootCount = 1n;
+      const publicHandler = makePublicReconcileHandler(message, {
+        getMerkleRootCount: async () => rootCount,
+        getLatestMerkleRoot: async () => latestRoot,
+        getLatestMerkleRootAuthor: async () => AUTHOR,
+      });
+      await expect(reconcileGraphScoped(publicHandler, message)).resolves.toBe('promoted');
+
+      await stageNewerWorkspaceAssertion(swmGraph, message.privateMerkleRoot, message.privateTripleCount);
+      latestRoot = computeFlatKCRootV10([
+        { subject: 'urn:asset:newer-unpublished', predicate: 'urn:predicate:value', object: '"newer"', graph: '' },
+        { subject: 'urn:asset:newer-unpublished-two', predicate: 'urn:predicate:value', object: '"newer-two"', graph: '' },
+      ], message.privateMerkleRoot?.length ? [message.privateMerkleRoot] : []);
+      rootCount = 2n;
+
+      await expect(classify(publicHandler)).resolves.toEqual({ kind: 'present' });
+      await expect(reconcileGraphScoped(publicHandler, message, {
+        merkleRoot: latestRoot,
+        versionBlock: 124,
+      })).resolves.toBe('promoted');
+      await expect(store.query(
+        `ASK { GRAPH <${vmGraph}> { <urn:asset:newer-unpublished> ?p ?o } }`,
+      )).resolves.toMatchObject({ type: 'boolean', value: true });
+    });
+
+    it('keeps a damaged confirmed copy on the chain path', async () => {
+      const { message, vmGraph } = await confirmHeadless();
+      trustBinding(handler);
+      const vmResult = await store.query(
+        `CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${vmGraph}> { ?s ?p ?o } }`,
+      );
+      if (vmResult.type !== 'quads') throw new Error('expected finalized VM quads');
+      await store.dropGraph(vmGraph);
+      await store.insert(vmResult.quads.map((quad, index) => index === 0
+        ? { ...quad, object: '"same-count-corruption"', graph: vmGraph }
+        : { ...quad, graph: vmGraph }));
+
+      await expect(classify(handler)).resolves.toEqual({ kind: 'present' });
+      await expect(reconcileAt(handler, message.kcMerkleRoot)).resolves.toBe('no-swm');
+    });
+
+    it('settles the legacy confirmed marker locally, as the chain path does for any root', async () => {
+      trustBinding(handler);
+      await store.insert([{
+        subject: UAL,
+        predicate: 'http://dkg.io/ontology/status',
+        object: '"confirmed"',
+        graph: `did:dkg:context-graph:${CG}/_meta`,
+      }]);
+
+      await expect(classify(handler)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
+      await expect(reconcileAt(handler, UNRELATED_ROOT)).resolves.toBe('already-confirmed');
+    });
+
+    it('answers no-swm, without the marker shortcut, when the lifecycle metadata of the KA is ambiguous', async () => {
+      trustBinding(handler);
+      const metaGraph = `did:dkg:context-graph:${CG}/_meta`;
+      await store.insert([
+        { subject: 'urn:dkg:lifecycle:first', predicate: 'http://dkg.io/ontology/reservedUal', object: `"${UAL}"`, graph: metaGraph },
+        { subject: 'urn:dkg:lifecycle:second', predicate: 'http://dkg.io/ontology/reservedUal', object: `"${UAL}"`, graph: metaGraph },
+        { subject: UAL, predicate: 'http://dkg.io/ontology/status', object: '"confirmed"', graph: metaGraph },
+      ]);
+      const entries: LogRecord[] = [];
+      Logger.setSink((entry) => entries.push(entry));
+      try {
+        await expect(classify(handler)).resolves.toEqual({ kind: 'present' });
+        await expect(reconcileAt(handler, UNRELATED_ROOT)).resolves.toBe('no-swm');
+      } finally {
+        Logger.setSink(null);
+      }
+      expect(entries.map((entry) => entry.message))
+        .toContain(`Chain-reconcile: lifecycle metadata for ${UAL} is ambiguous`);
+    });
+
+    it('answers no-swm for a named KA whose graph-scoped metadata has neither a workspace head nor a confirmed copy', async () => {
+      trustBinding(handler);
+      const metaGraph = `did:dkg:context-graph:${CG}/_meta`;
+      await store.insert([
+        { subject: 'urn:dkg:lifecycle:only', predicate: 'http://dkg.io/ontology/reservedUal', object: `"${UAL}"`, graph: metaGraph },
+        { subject: UAL, predicate: 'http://dkg.io/ontology/kaUal', object: `"${UAL}"`, graph: metaGraph },
+      ]);
+      const entries: LogRecord[] = [];
+      Logger.setSink((entry) => entries.push(entry));
+      try {
+        await expect(classify(handler)).resolves.toEqual({ kind: 'present' });
+        await expect(reconcileAt(handler, UNRELATED_ROOT)).resolves.toBe('no-swm');
+      } finally {
+        Logger.setSink(null);
+      }
+      expect(entries.map((entry) => entry.message)).toContain(
+        `Chain-reconcile: graph-scoped metadata exists for ${UAL} but its durable workspace head is missing`,
+      );
+    });
+
+    it('does not count historical workspace operations as a local candidate', async () => {
+      await store.insert([{
+        subject: 'urn:dkg:share:unrelated-legacy-share',
+        predicate: 'http://dkg.io/ontology/rootEntity',
+        object: 'urn:asset:unrelated-legacy-root',
+        graph: graphManager.sharedMemoryMetaUri(CG),
+      }]);
+
+      // Chain reconcile never searches them, in any namespace.
+      await expect(classify(handler)).resolves.toEqual({ kind: 'none' });
+      await expect(classify(handler, { subGraphName: 'elsewhere' }))
+        .resolves.toEqual({ kind: 'none' });
+    });
+
+    it('keeps a KA with a recovery-inbox entry on the chain path', async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'dkg-local-candidate-inbox-'));
+      let inbox: SqliteFinalizationRecoveryStore | undefined;
+      try {
+        const { message, swmGraph } = await stageGraph();
+        const chain = {
+          chainId: 'base:84532',
+          getLatestMerkleRoot: async () => message.kcMerkleRoot,
+          getMerkleRootCount: async () => 0n,
+          getKAContextGraphId: async () => 42n,
+          resolveCanonicalFinalizationReceipt: async () => ({ status: 'pending' as const }),
+        } as ChainAdapter;
+        inbox = await openSqliteFinalizationRecoveryStore(directory);
+        const journaled = new FinalizationHandler(store, chain, recoveryOptions(inbox));
+        const query = store.query.bind(store);
+        let busyReads = 3;
+        store.query = async (sparql, options) => {
+          if (busyReads > 0) {
+            busyReads -= 1;
+            throw new StoreSchedulerBusyError('queue_wait_timeout', 'normal', 'sparql-http.query');
+          }
+          return query(sparql, options);
+        };
+        await journaled.handleFinalizationMessage(
+          encodeFinalizationMessage(message),
+          CG,
+          '12D3KooWPublisher',
+        );
+        store.query = query;
+        expect(await inbox.list()).toHaveLength(1);
+        // Only the inbox entry is left locally.
+        await store.dropGraph(swmGraph);
+        await store.deleteByPattern({
+          graph: graphManager.sharedMemoryMetaUri(CG),
+          subject: `${UAL}#dkg-swm-head`,
+        });
+
+        await expect(journaled.classifyChainReconcileLocalCandidate({
+          ...localInput(),
+          batchId: message.batchId,
+        }, createOperationContext('system'))).resolves.toEqual({ kind: 'present' });
+        // The same store without that inbox holds nothing for the KA.
+        await expect(classify(handler)).resolves.toEqual({ kind: 'none' });
+      } finally {
+        await closeInbox(inbox);
+        await rm(directory, { recursive: true, force: true });
+      }
+    });
   });
 });

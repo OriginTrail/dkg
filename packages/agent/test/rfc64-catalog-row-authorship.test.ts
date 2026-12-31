@@ -1,30 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
-
 import {
-  AUTHOR_CATALOG_BUCKET_OBJECT_TYPE_V1,
-  AUTHOR_CATALOG_DIRECTORY_NODE_OBJECT_TYPE_V1,
-  AUTHOR_CATALOG_HEAD_OBJECT_TYPE_V1,
-  AUTHOR_CATALOG_ISSUER_DELEGATION_OBJECT_TYPE_V1,
   canonicalizeAuthorCatalogBucketPayloadBytesV1,
   canonicalizeAuthorCatalogRowV1,
-  computeAuthorCatalogScopeDigestV1,
-  computeControlObjectDigestHex,
-  verifyAuthorCatalogDirectoryPathV1,
-  type AuthorCatalogRowV1,
-  type AuthorCatalogScopeV1,
-  type KaIdV1,
-  type SignedAuthorCatalogBucketEnvelopeV1,
-  type SignedAuthorCatalogDirectoryNodeEnvelopeV1,
-  type SignedAuthorCatalogHeadEnvelopeV1,
-  type SignedAuthorCatalogIssuerDelegationEnvelopeV1,
-  type SignedControlEnvelopeV1,
-  type UnsignedControlEnvelopeV1,
 } from '@origintrail-official/dkg-core';
-import {
-  verifyControlEnvelopeIssuerSignatureV1,
-} from '@origintrail-official/dkg-chain';
-
 import { computeDelegationDigest } from '../src/auth/agent-delegation.js';
 import {
   AUTHOR_CATALOG_ROW_AUTHORSHIP_ERROR_CODES_V1,
@@ -35,25 +14,40 @@ import {
   computeAuthorAgentDelegationEvidenceDigestV1,
   computeAuthorCatalogAgentScopeDigestV1,
   readVerifiedAuthorCatalogRowAuthorshipV1,
+  verifyAuthorCatalogBucketRowAuthorshipsV1,
   verifyAuthorCatalogRowAuthorshipV1,
   type AuthorAgentDelegationEvidenceV1,
   type AuthorCatalogAgentScopeV1,
   type VerifyAuthorCatalogRowAuthorshipInputV1,
 } from '../src/rfc64/catalog-row-authorship.js';
+import {
+  AUTHOR,
+  CATALOG_ISSUER,
+  TARGET_KA_ID,
+  authorWallet,
+  buildFixture,
+  signParentEvidence,
+  defaultAgentScope,
+  withoutSignature,
+  makeHighS,
+  canonicalizeFixtureJson,
+} from './support/catalog-row-authorship-fixture.js';
 
-const AUTHOR_PRIVATE_KEY = `0x${'11'.repeat(32)}`;
-const CATALOG_PRIVATE_KEY = `0x${'22'.repeat(32)}`;
+/** Counts whole-bucket canonicalizations; the wrapped function is the real one. */
+const bucketCanonicalizations = vi.hoisted(() => ({ count: 0 }));
+vi.mock('@origintrail-official/dkg-core', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@origintrail-official/dkg-core')>();
+  return {
+    ...actual,
+    canonicalizeSignedAuthorCatalogBucketEnvelopeBytesV1: (
+      ...args: Parameters<typeof actual.canonicalizeSignedAuthorCatalogBucketEnvelopeBytesV1>
+    ) => {
+      bucketCanonicalizations.count += 1;
+      return actual.canonicalizeSignedAuthorCatalogBucketEnvelopeBytesV1(...args);
+    },
+  };
+});
 const THIRD_PRIVATE_KEY = `0x${'33'.repeat(32)}`;
-const AUTHOR = '0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a';
-const CATALOG_ISSUER = '0x1563915e194d8cfba1943570603f7606a3115508';
-const CONTEXT_GRAPH_ID = '0x1111111111111111111111111111111111111111/catalog-fixture';
-const GOVERNANCE_CONTRACT = '0x2222222222222222222222222222222222222222';
-const ZERO_DIGEST = `0x${'00'.repeat(32)}`;
-const BLOB_DIGEST = `0x${'11'.repeat(32)}`;
-const CHUNK_ROOT = `0x${'22'.repeat(32)}`;
-const SEAL_DIGEST = `0x${'44'.repeat(32)}`;
-const TARGET_KA_ID =
-  '11717532788646872703907650691873846707067843023881409494733446432351458426881';
 const TARGET_KA_ID_2 =
   '11717532788646872703907650691873846707067843023881409494733446432351458426882';
 const WRONG_AUTHOR_KA_ID =
@@ -82,44 +76,7 @@ const EXPECTED_ROW_DIGEST =
   '0x0a8cb39f5593176e2eedf8a31b0b96465cc371115340f4f037e58610f04265bd';
 const EXPECTED_TRANSFER_DIGEST =
   '0x007c995fd7d001736d39af9f2d3c79177c99b55682a1ff4d002fbc3e0345db25';
-
-const authorWallet = new ethers.Wallet(AUTHOR_PRIVATE_KEY);
-const catalogWallet = new ethers.Wallet(CATALOG_PRIVATE_KEY);
 const thirdWallet = new ethers.Wallet(THIRD_PRIVATE_KEY);
-
-interface FixtureOptions {
-  readonly mode?: 'direct' | 'delegated';
-  readonly contextGraphId?: string;
-  readonly subGraphName?: string | null;
-  readonly effectiveAt?: string;
-  readonly delegationExpiresAt?: string;
-  readonly headIssuedAt?: string;
-  readonly parentIssuedAt?: string;
-  readonly parentExpiresAt?: string;
-  readonly parentEvidence?: AuthorAgentDelegationEvidenceV1;
-  readonly evidenceDigestOverride?: string | null;
-  readonly delegationSigner?: ethers.Wallet;
-  readonly catalogIssuerKey?: string;
-  readonly headSigner?: ethers.Wallet;
-  readonly directorySigner?: ethers.Wallet;
-  readonly bucketSigner?: ethers.Wallet;
-  readonly kaId?: string;
-  readonly targetKaId?: string;
-  readonly assertionCoordinate?: string;
-  readonly duplicateTarget?: boolean;
-  readonly bucketIdOverride?: string;
-  readonly delegationPayloadOverride?: Record<string, unknown>;
-  readonly headPayloadOverride?: Record<string, unknown>;
-}
-
-interface Fixture {
-  readonly input: VerifyAuthorCatalogRowAuthorshipInputV1;
-  readonly parentEvidence: AuthorAgentDelegationEvidenceV1 | null;
-  readonly delegation: SignedAuthorCatalogIssuerDelegationEnvelopeV1;
-  readonly head: SignedAuthorCatalogHeadEnvelopeV1;
-  readonly directory: SignedAuthorCatalogDirectoryNodeEnvelopeV1;
-  readonly bucket: SignedAuthorCatalogBucketEnvelopeV1;
-}
 
 describe('RFC-64 catalog-row authorship normative closure', () => {
   it('pins the delegated parent, object, path, row, and transfer vectors', async () => {
@@ -568,268 +525,159 @@ describe('RFC-64 exact target row and capability closure', () => {
   });
 });
 
-async function buildFixture(options: FixtureOptions = {}): Promise<Fixture> {
-  const mode = options.mode ?? 'delegated';
-  const contextGraphId = options.contextGraphId ?? CONTEXT_GRAPH_ID;
-  const subGraphName = options.subGraphName ?? null;
-  const effectiveAt = options.effectiveAt ?? '1700000000000';
-  const delegationExpiresAt = options.delegationExpiresAt ?? '1700000120000';
-  const headIssuedAt = options.headIssuedAt ?? '1700000000123';
-  const delegationSigner = options.delegationSigner
-    ?? (mode === 'direct' ? authorWallet : catalogWallet);
-  const catalogIssuerKey = (options.catalogIssuerKey ?? CATALOG_ISSUER).toLowerCase();
+function bucketInput(
+  input: VerifyAuthorCatalogRowAuthorshipInputV1,
+): Parameters<typeof verifyAuthorCatalogBucketRowAuthorshipsV1>[0] {
+  const { targetKaId: _target, ...closure } = input;
+  return closure;
+}
 
-  const agentScope = defaultAgentScope({ contextGraphId, subGraphName });
-  let parentEvidence: AuthorAgentDelegationEvidenceV1 | null = null;
-  if (mode === 'delegated') {
-    parentEvidence = options.parentEvidence ?? await signParentEvidence({
-      authorAddress: AUTHOR,
-      delegateeOpKey: delegationSigner.address.toLowerCase(),
-      delegateePeerId: null,
-      expiresAt: options.parentExpiresAt ?? '1700000121000',
-      issuedAt: options.parentIssuedAt ?? '1700000000000',
-      scope: buildAuthorCatalogAgentScopeV1(agentScope),
-    }, authorWallet);
-  }
-  const evidenceDigest = options.evidenceDigestOverride !== undefined
-    ? options.evidenceDigestOverride
-    : parentEvidence === null
-      ? null
-      : computeAuthorAgentDelegationEvidenceDigestV1(parentEvidence);
-
-  const delegationPayload = {
-    authorAddress: AUTHOR,
-    authorAuthorityEvidenceDigest: evidenceDigest,
-    catalogEra: '0',
-    catalogIssuerKey,
-    contextGraphId,
-    effectiveAt,
-    expiresAt: delegationExpiresAt,
-    governanceChainId: '20430',
-    governanceContractAddress: GOVERNANCE_CONTRACT,
-    networkId: 'otp:20430',
-    ownershipTransitionDigest: null,
-    previousDelegationDigest: null,
-    subGraphName,
-    ...options.delegationPayloadOverride,
-  };
-  const delegation = await signControlEnvelope({
-    issuer: delegationSigner.address.toLowerCase(),
-    objectType: AUTHOR_CATALOG_ISSUER_DELEGATION_OBJECT_TYPE_V1,
-    payload: delegationPayload,
-    signatureEvidence: { kind: 'none' },
-    signatureSuite: 'eip191-personal-sign-digest-v1',
-  }, delegationSigner) as SignedAuthorCatalogIssuerDelegationEnvelopeV1;
-
-  const scope = {
-    authorAddress: AUTHOR,
-    bucketCount: '1',
-    contextGraphId,
-    era: '0',
-    governanceChainId: '20430',
-    governanceContractAddress: GOVERNANCE_CONTRACT,
-    networkId: 'otp:20430',
-    ownershipTransitionDigest: null,
-    subGraphName,
-  } as AuthorCatalogScopeV1;
-  const scopeDigest = computeAuthorCatalogScopeDigestV1(scope);
-  const kaId = (options.kaId ?? TARGET_KA_ID) as KaIdV1;
-  const row: AuthorCatalogRowV1 = {
-    assertionCoordinate: (options.assertionCoordinate ?? 'fixture') as AuthorCatalogRowV1['assertionCoordinate'],
-    assertionVersion: '1',
-    kaId,
-    projectionDigest: ZERO_DIGEST,
-    projectionId: 'cg-shared-v1',
-    sealDigest: SEAL_DIGEST,
-    transfer: {
-      blobDigest: BLOB_DIGEST,
-      byteLength: '16',
-      chunkCount: '1',
-      chunkSize: '262144',
-      chunkTreeRoot: CHUNK_ROOT,
-      codec: 'dkg-ka-bundle-v1',
-      projectionDigest: ZERO_DIGEST,
-      projectionId: 'cg-shared-v1',
-    },
-  };
-  const rows = options.duplicateTarget ? [row, structuredClone(row)] : [row];
-  const bucketPayload = {
-    bucketCount: '1',
-    bucketId: options.bucketIdOverride ?? '0',
-    catalogScopeDigest: scopeDigest,
-    era: '0',
-    rows,
-  };
-  const bucketSigner = options.bucketSigner ?? catalogWallet;
-  const bucket = await signControlEnvelope({
-    issuer: bucketSigner.address.toLowerCase(),
-    objectType: AUTHOR_CATALOG_BUCKET_OBJECT_TYPE_V1,
-    payload: bucketPayload,
-    signatureEvidence: { kind: 'none' },
-    signatureSuite: 'eip191-personal-sign-digest-v1',
-  }, bucketSigner) as SignedAuthorCatalogBucketEnvelopeV1;
-
-  const bucketPayloadBytes = canonicalPayloadBytes(bucketPayload);
-  const directoryPayload = {
-    catalogScopeDigest: scopeDigest,
-    entries: [{
-      bucketDigest: bucket.objectDigest,
-      bucketId: '0',
-      byteLength: String(bucketPayloadBytes.byteLength),
-      rowCount: String(rows.length),
-    }],
-    era: '0',
-    firstBucketId: '0',
-    level: '0',
-  };
-  const directorySigner = options.directorySigner ?? catalogWallet;
-  const directory = await signControlEnvelope({
-    issuer: directorySigner.address.toLowerCase(),
-    objectType: AUTHOR_CATALOG_DIRECTORY_NODE_OBJECT_TYPE_V1,
-    payload: directoryPayload,
-    signatureEvidence: { kind: 'none' },
-    signatureSuite: 'eip191-personal-sign-digest-v1',
-  }, directorySigner) as SignedAuthorCatalogDirectoryNodeEnvelopeV1;
-
-  const headPayload = {
-    authorAddress: AUTHOR,
-    bucketCount: '1',
-    catalogIssuerDelegationDigest: delegation.objectDigest,
-    contextGraphId,
-    directoryHeight: '0',
-    directoryRootDigest: directory.objectDigest,
-    era: '0',
-    governanceChainId: '20430',
-    governanceContractAddress: GOVERNANCE_CONTRACT,
-    issuedAt: headIssuedAt,
-    networkId: 'otp:20430',
-    ownershipTransitionDigest: null,
-    previousHeadDigest: null,
-    subGraphName,
-    totalRows: String(rows.length),
-    version: '0',
-    ...options.headPayloadOverride,
-  };
-  const headSigner = options.headSigner ?? catalogWallet;
-  const head = await signControlEnvelope({
-    issuer: headSigner.address.toLowerCase(),
-    objectType: AUTHOR_CATALOG_HEAD_OBJECT_TYPE_V1,
-    payload: headPayload,
-    signatureEvidence: { kind: 'none' },
-    signatureSuite: 'eip191-personal-sign-digest-v1',
-  }, headSigner) as SignedAuthorCatalogHeadEnvelopeV1;
-
-  const delegationProof = await verifyControlEnvelopeIssuerSignatureV1(delegation);
-  const headProof = await verifyControlEnvelopeIssuerSignatureV1(head);
-  const directoryProof = await verifyControlEnvelopeIssuerSignatureV1(directory);
-  const bucketProof = await verifyControlEnvelopeIssuerSignatureV1(bucket);
-  let pathProof: ReturnType<typeof verifyAuthorCatalogDirectoryPathV1>;
+function errorCodeOf(operation: () => unknown): string | null {
   try {
-    pathProof = verifyAuthorCatalogDirectoryPathV1(head, [directory], '0');
-  } catch {
-    // Some negative fixtures are intentionally structurally invalid before the
-    // authorship verifier maps their closed error. Borrow a valid opaque proof;
-    // verification will fail before it can grant authority.
-    const valid = await buildFixture();
-    pathProof = valid.input.directoryPathProof;
+    operation();
+    return null;
+  } catch (error) {
+    expect(error).toBeInstanceOf(AuthorCatalogRowAuthorshipErrorV1);
+    return (error as AuthorCatalogRowAuthorshipErrorV1).code;
   }
-
-  return {
-    parentEvidence,
-    delegation,
-    head,
-    directory,
-    bucket,
-    input: {
-      catalogBucket: bucket,
-      catalogBucketSignature: bucketProof,
-      catalogHead: head,
-      catalogHeadSignature: headProof,
-      catalogIssuerDelegation: delegation,
-      catalogIssuerDelegationSignature: delegationProof,
-      directoryPathEnvelopes: [directory],
-      directoryPathProof: pathProof,
-      directoryPathSignatures: [directoryProof],
-      parentAuthorAgentEvidence: parentEvidence,
-      targetKaId: (options.targetKaId ?? kaId) as KaIdV1,
-    },
-  };
 }
 
-async function signControlEnvelope(
-  unsigned: UnsignedControlEnvelopeV1,
-  wallet: ethers.Wallet,
-): Promise<SignedControlEnvelopeV1> {
-  const objectDigest = computeControlObjectDigestHex(unsigned);
-  return {
-    ...unsigned,
-    objectDigest,
-    signature: await wallet.signMessage(ethers.getBytes(objectDigest)),
-  };
-}
+describe('RFC-64 bucket row authorship verification (#2812)', () => {
+  it('mints, in bucket order, the same capabilities as verifying each row on its own', async () => {
+    const fixture = await buildFixture({ rowCount: 8 });
+    const rows = fixture.bucket.payload.rows;
 
-async function signParentEvidence(
-  unsigned: Omit<AuthorAgentDelegationEvidenceV1, 'signature'>,
-  wallet: ethers.Wallet,
-): Promise<AuthorAgentDelegationEvidenceV1> {
-  const signature = await wallet.signMessage(computeDelegationDigest({
-    agentAddress: unsigned.authorAddress,
-    scope: unsigned.scope,
-    issuedAtMs: Number(unsigned.issuedAt),
-    expiresAtMs: Number(unsigned.expiresAt),
-    delegateePeerId: unsigned.delegateePeerId ?? undefined,
-    delegateeOpKey: unsigned.delegateeOpKey,
-  }));
-  return { ...unsigned, signature };
-}
+    const batch = verifyAuthorCatalogBucketRowAuthorshipsV1(bucketInput(fixture.input));
+    const single = rows.map((row) =>
+      verifyAuthorCatalogRowAuthorshipV1({ ...fixture.input, targetKaId: row.kaId }));
 
-function defaultAgentScope(
-  options: { readonly contextGraphId?: string; readonly subGraphName?: string | null } = {},
-): AuthorCatalogAgentScopeV1 {
-  return {
-    authorAddress: AUTHOR,
-    contextGraphId: (options.contextGraphId ?? CONTEXT_GRAPH_ID) as AuthorCatalogAgentScopeV1['contextGraphId'],
-    governanceChainId: '20430',
-    governanceContractAddress: GOVERNANCE_CONTRACT,
-    networkId: 'otp:20430' as AuthorCatalogAgentScopeV1['networkId'],
-    ownershipTransitionDigest: null,
-    subGraphName: (options.subGraphName ?? null) as AuthorCatalogAgentScopeV1['subGraphName'],
-  };
-}
+    expect(Object.isFrozen(batch)).toBe(true);
+    expect(batch.map((capability) => readVerifiedAuthorCatalogRowAuthorshipV1(capability).row.kaId))
+      .toEqual(rows.map((row) => row.kaId));
+    expect(batch.map(readVerifiedAuthorCatalogRowAuthorshipV1))
+      .toEqual(single.map(readVerifiedAuthorCatalogRowAuthorshipV1));
+    for (const [index, capability] of batch.entries()) {
+      const own = readVerifiedAuthorCatalogRowAuthorshipV1(single[index]);
+      const other = readVerifiedAuthorCatalogRowAuthorshipV1(single[(index + 1) % single.length]);
+      expect(() => assertVerifiedAuthorCatalogRowAuthorshipForTargetV1(
+        capability,
+        own.catalogRowDigest,
+        own.transferIdentityDigest,
+      )).not.toThrow();
+      expectCode(() => assertVerifiedAuthorCatalogRowAuthorshipForTargetV1(
+        capability,
+        other.catalogRowDigest,
+        other.transferIdentityDigest,
+      ), 'AUTHORSHIP_CAPABILITY_INVALID');
+    }
+  });
 
-function withoutSignature(
-  evidence: AuthorAgentDelegationEvidenceV1,
-): Omit<AuthorAgentDelegationEvidenceV1, 'signature'> {
-  const { signature: _signature, ...unsigned } = evidence;
-  return unsigned;
-}
+  it('verifies the bucket closure once, not once per row', async () => {
+    const small = await buildFixture({ rowCount: 2 });
+    const large = await buildFixture({ rowCount: 16 });
+    const countFor = (operation: () => unknown): number => {
+      bucketCanonicalizations.count = 0;
+      operation();
+      return bucketCanonicalizations.count;
+    };
 
-function makeHighS(
-  evidence: AuthorAgentDelegationEvidenceV1,
-): AuthorAgentDelegationEvidenceV1 {
-  const n = BigInt('0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141');
-  const r = evidence.signature.slice(2, 66);
-  const lowS = BigInt(`0x${evidence.signature.slice(66, 130)}`);
-  const highS = (n - lowS).toString(16).padStart(64, '0');
-  return {
-    ...evidence,
-    signature: `0x${r}${highS}${evidence.signature.slice(130)}`,
-  };
-}
+    const perRowSingle = countFor(() => verifyAuthorCatalogRowAuthorshipV1(small.input));
+    expect(perRowSingle).toBeGreaterThan(0);
+    expect(countFor(() => verifyAuthorCatalogBucketRowAuthorshipsV1(bucketInput(small.input)))).toBe(perRowSingle);
+    expect(countFor(() => verifyAuthorCatalogBucketRowAuthorshipsV1(bucketInput(large.input)))).toBe(perRowSingle);
+  });
 
-function canonicalPayloadBytes(payload: unknown): Uint8Array {
-  // Every fixture payload contains only canonical JSON strings/null/arrays.
-  // The production codec independently revalidates the exact JCS byte length.
-  return new TextEncoder().encode(canonicalizeFixtureJson(payload));
-}
+  it.each([
+    ['direct issuance with parent evidence', async () => {
+      const direct = await buildFixture({ mode: 'direct', rowCount: 3 });
+      const delegated = await buildFixture();
+      return { ...direct.input, parentAuthorAgentEvidence: delegated.parentEvidence };
+    }],
+    ['inconsistent evidence branch', async () => (await buildFixture({ evidenceDigestOverride: null, rowCount: 3 })).input],
+    ['bucket signed by another issuer', async () => (await buildFixture({ bucketSigner: thirdWallet, rowCount: 3 })).input],
+    ['wrong bucket id', async () => (await buildFixture({ bucketIdOverride: '1', rowCount: 3 })).input],
+    ['a later row packed with another author', async () => (await buildFixture({
+      rowCount: 3,
+      lastRowKaId: WRONG_AUTHOR_KA_ID,
+    })).input],
+  ] as const)('fails with the code each row fails with on its own: %s', async (_label, build) => {
+    const input = await build() as VerifyAuthorCatalogRowAuthorshipInputV1;
+    const rows = input.catalogBucket.payload.rows;
 
-function canonicalizeFixtureJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalizeFixtureJson).join(',')}]`;
-  const record = value as Record<string, unknown>;
-  return `{${Object.keys(record).sort().map((key) =>
-    `${JSON.stringify(key)}:${canonicalizeFixtureJson(record[key])}`).join(',')}}`;
-}
+    const batchCode = errorCodeOf(() => verifyAuthorCatalogBucketRowAuthorshipsV1(bucketInput(input)));
+    expect(batchCode).not.toBeNull();
+    // Every failure here is shared by the whole bucket, so each row fails alone with the same code.
+    for (const row of rows) {
+      expect(errorCodeOf(() => verifyAuthorCatalogRowAuthorshipV1({ ...input, targetKaId: row.kaId })))
+        .toBe(batchCode);
+    }
+  });
+
+  it('snapshots its closure input like the row verifier', async () => {
+    const fixture = await buildFixture({ rowCount: 2 });
+    const closure = bucketInput(fixture.input);
+
+    expectCode(() => verifyAuthorCatalogBucketRowAuthorshipsV1({
+      ...closure,
+      targetKaId: TARGET_KA_ID,
+    } as unknown as Parameters<typeof verifyAuthorCatalogBucketRowAuthorshipsV1>[0]), 'AUTHORSHIP_INPUT_INVALID');
+    expectCode(() => verifyAuthorCatalogBucketRowAuthorshipsV1({
+      ...closure,
+      catalogBucket: null,
+    } as unknown as Parameters<typeof verifyAuthorCatalogBucketRowAuthorshipsV1>[0]), 'AUTHORSHIP_DEPENDENCY_MISSING');
+    const { catalogHead: _head, ...withoutHead } = closure;
+    expectCode(() => verifyAuthorCatalogBucketRowAuthorshipsV1(
+      withoutHead as unknown as Parameters<typeof verifyAuthorCatalogBucketRowAuthorshipsV1>[0],
+    ), 'AUTHORSHIP_DEPENDENCY_MISSING');
+    expectCode(() => verifyAuthorCatalogBucketRowAuthorshipsV1(
+      'not an input' as unknown as Parameters<typeof verifyAuthorCatalogBucketRowAuthorshipsV1>[0],
+    ), 'AUTHORSHIP_INPUT_INVALID');
+  });
+});
+
+describe('authorship input snapshot classification', () => {
+  it('preserves missing-dependency versus invalid-input precedence for row and bucket verification', async () => {
+    const { input } = await buildFixture({ mode: 'direct' });
+    const getter = vi.fn(() => { throw new Error('must not execute'); });
+    const verifyRow = (value: unknown) => verifyAuthorCatalogRowAuthorshipV1(value as VerifyAuthorCatalogRowAuthorshipInputV1);
+    const verifyBucket = (value: unknown) => verifyAuthorCatalogBucketRowAuthorshipsV1(
+      value as Parameters<typeof verifyAuthorCatalogBucketRowAuthorshipsV1>[0]);
+    for (const [base, verify] of [[input, verifyRow], [bucketInput(input), verifyBucket]] as const) {
+      const withoutHead: Record<string, unknown> = { ...base };
+      delete withoutHead.catalogHead;
+      expectCode(() => verify(withoutHead), 'AUTHORSHIP_DEPENDENCY_MISSING');
+      expectCode(() => verify({ ...withoutHead, extra: 1 }), 'AUTHORSHIP_INPUT_INVALID');
+      expectCode(() => verify({ ...withoutHead, [Symbol('extra')]: 1 }), 'AUTHORSHIP_INPUT_INVALID');
+      expectCode(() => verify({ ...base, catalogHead: undefined }), 'AUTHORSHIP_DEPENDENCY_MISSING');
+      const accessor = Object.defineProperty({ ...base, catalogHead: null }, 'catalogBucket', { enumerable: true, get: getter });
+      expectCode(() => verify(accessor), 'AUTHORSHIP_INPUT_INVALID');
+      const hidden = Object.defineProperty({ ...base }, 'catalogHead', { value: base.catalogHead, enumerable: false });
+      expectCode(() => verify(hidden), 'AUTHORSHIP_INPUT_INVALID');
+      // Missing keys are refused before descriptor checks, as before the shared snapshot.
+      const missingAndAccessor = Object.defineProperty(withoutHead, 'catalogBucket', { enumerable: true, get: getter });
+      expectCode(() => verify(missingAndAccessor), 'AUTHORSHIP_DEPENDENCY_MISSING');
+      expectCode(() => verify(Object.create(base)), 'AUTHORSHIP_INPUT_INVALID');
+      expect(() => verify(Object.assign(Object.create(null), base))).not.toThrow();
+    }
+    const missingTarget: Record<string, unknown> = { ...input };
+    delete missingTarget.targetKaId;
+    expectCode(() => verifyRow(missingTarget), 'AUTHORSHIP_INPUT_INVALID');
+    delete missingTarget.catalogHead;
+    expectCode(() => verifyRow(missingTarget), 'AUTHORSHIP_INPUT_INVALID');
+    expect(getter).not.toHaveBeenCalled();
+  });
+
+  it('observes each top-level descriptor once and keeps the direct-author null evidence valid', async () => {
+    const { input } = await buildFixture({ mode: 'direct' });
+    const ownKeys = vi.fn(Reflect.ownKeys);
+    const descriptor = vi.fn(Object.getOwnPropertyDescriptor);
+    const proxied = new Proxy(input, { ownKeys, getOwnPropertyDescriptor: descriptor });
+    expect(input.parentAuthorAgentEvidence).toBeNull();
+    expect(() => verifyAuthorCatalogRowAuthorshipV1(proxied)).not.toThrow();
+    expect(ownKeys).toHaveBeenCalledOnce();
+    expect(descriptor.mock.calls.map(([, key]) => key).sort()).toEqual(Object.keys(input).sort());
+  });
+});
 
 function expectCode(
   operation: () => unknown,

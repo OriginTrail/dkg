@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { ethers } from 'ethers';
+import type { Rfc64CatalogResponsibilitySelectionV1 } from './catalog-responsibility-registry-v1.js';
+import type { ResolvedRfc64CatalogAuthoringPolicyV1 } from './public-catalog-activation-config-v1.js';
 
 /** Restart-stable authority selection for one explicitly selected CG. */
 export type Rfc64CatalogRolloutModeV1 = 'legacy' | 'shadow' | 'catalog';
@@ -56,6 +58,8 @@ export type Rfc64CatalogAuthorityPolicyV1 =
   }>)
   | (Rfc64CatalogAuthorityPolicyCommonV1 & Readonly<{
     reconciliationLane: 'disabled';
+    /** A temporary authority fence; absence means the receiver is deliberately inactive. */
+    suspensionReason?: 'authority-refresh';
     mode: Rfc64CatalogRolloutModeV1;
     legacySyncAllowed: boolean;
     track2Enabled: false;
@@ -87,12 +91,34 @@ export type Rfc64CatalogAuthorityPolicyV1 =
     authoringAllowed: true;
   }>);
 
+/**
+ * What an RFC-64 receiver policy means for SWM transport on one graph, the one
+ * projection shared-memory admission and the SWM public-policy fence both use.
+ *
+ * - `legacy`: the kill switch is on or the graph is not in catalog mode, so
+ *   legacy authority decides.
+ * - `catalog-blocked`: catalog authority owns the graph but cannot govern
+ *   transport right now (inactive, or outside the catalog-apply lane); callers
+ *   fail closed.
+ * - `catalog-active`: catalog authority governs transport.
+ */
+export type Rfc64CatalogTransportStateV1 = 'legacy' | 'catalog-blocked' | 'catalog-active';
+
+export function projectRfc64CatalogTransportStateV1(
+  policy: Pick<Rfc64CatalogAuthorityPolicyV1, 'killSwitchActive' | 'mode' | 'active' | 'reconciliationLane'>,
+): Rfc64CatalogTransportStateV1 {
+  if (policy.killSwitchActive || policy.mode !== 'catalog') return 'legacy';
+  if (!policy.active || policy.reconciliationLane !== 'catalog-apply') return 'catalog-blocked';
+  return 'catalog-active';
+}
+
 export interface Rfc64CatalogReceiverActivityV1 {
   /**
    * Edge nodes derive this value from the canonical subscription registry.
    * Core nodes and configured serving/authoring resolution omit it.
    */
   readonly active: boolean;
+  readonly suspensionReason?: 'authority-refresh';
 }
 
 export type Rfc64CatalogReconciliationLaneV1 =
@@ -200,6 +226,36 @@ export function resolveRfc64CatalogExecutionPlanModeV1(
   return plan.selectedAuthority[contextGraphId]?.mode
     ?? plan.contextGraphModes[contextGraphId]
     ?? plan.responsibilityDefaultMode;
+}
+
+/** Accepted private policy deliberately excludes the legacy public-only fallback. */
+export function isRfc64PublicOnlyAuthoringExclusionV1(
+  authoring: ResolvedRfc64CatalogAuthoringPolicyV1 | undefined, contextGraphId: string, acceptedAccessPolicy: number | undefined,
+): boolean {
+  return authoring?.publicDefault !== undefined && authoring.byContextGraph[contextGraphId] === undefined
+    && acceptedAccessPolicy === 1;
+}
+
+/** Desired confirmed work is independent of whether a catalog lane is ready now. */
+export function selectRfc64ConfirmedCatalogObligationV1(input: Readonly<{
+  plan: Rfc64CatalogExecutionPlanV1;
+  contextGraphId: string;
+  subGraphName: string | null;
+  authoring: ResolvedRfc64CatalogAuthoringPolicyV1 | undefined;
+  readResponsibility: () => Rfc64CatalogResponsibilitySelectionV1;
+  readServingAuthority: () => Rfc64CatalogAuthorityPolicyV1;
+  readAcceptedAccessPolicy?: () => number | undefined;
+}>): 'required' | 'excluded' {
+  const { plan, contextGraphId, authoring } = input;
+  if (input.subGraphName !== null || plan.killSwitchActive
+    || resolveRfc64CatalogExecutionPlanModeV1(plan, contextGraphId) === 'legacy') return 'excluded';
+  if (authoring?.publicDefault !== undefined && authoring.byContextGraph[contextGraphId] === undefined
+    && isRfc64PublicOnlyAuthoringExclusionV1(authoring, contextGraphId, input.readAcceptedAccessPolicy?.())) return 'excluded';
+  if (authoring?.publicDefault !== undefined || authoring?.byContextGraph[contextGraphId] !== undefined
+    || plan.selectedAuthority[contextGraphId]?.selected === true) return 'required';
+  const entry = input.readResponsibility();
+  const responsible = resolveRfc64CatalogResponsibilityAuthorityV1({ ...entry, killSwitchActive: plan.killSwitchActive }).authoringAllowed;
+  return responsible || input.readServingAuthority().authoringAllowed ? 'required' : 'excluded';
 }
 
 export interface Rfc64CatalogResponsibilityAuthorityInputV1 {
@@ -500,6 +556,7 @@ export function projectRfc64CatalogReceiverAuthorityV1(
     track2Enabled: false,
     authoringAllowed: false,
     reconciliationLane: 'disabled',
+    ...(activity.suspensionReason ? { suspensionReason: activity.suspensionReason } : {}),
   });
 }
 
@@ -623,6 +680,9 @@ export function resolveRfc64CatalogExecutionPlanV1(input: Readonly<{
     ...input.configuredContextGraphs,
     ...input.activation.selectedPublicContextGraphs,
   ])].filter((contextGraphId) => {
+    // The global stop restores ordinary sync for every configured graph,
+    // including a selected catalog graph whose raw policy remains catalog.
+    if (rollout.killSwitch) return true;
     const configuredAuthority = selectedAuthority[contextGraphId];
     if (configuredAuthority !== undefined) {
       return configuredAuthority.legacySyncAllowed;

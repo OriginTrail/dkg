@@ -25,6 +25,10 @@ import {
 } from './_helpers/rootless-workspace.js';
 
 let CONTEXT_GRAPH: string;
+/** The graph in these tests is named by its number on chain. */
+const resolveOnChainCgId = async (contextGraphId: string) => (
+  /^[1-9]\d*$/.test(contextGraphId) ? contextGraphId : null
+);
 let _kav10Address: string;
 let _provider: ethers.JsonRpcProvider;
 const _author = new ethers.Wallet(HARDHAT_KEYS.CORE_OP);
@@ -239,7 +243,7 @@ describe('Prefix deletion safety', () => {
         publisherPrivateKey: HARDHAT_KEYS.CORE_OP,
         publisherNodeIdentityId: BigInt(getSharedContext().coreProfileId),
       });
-      handler = new UpdateHandler(store, chain, eventBus);
+      handler = new UpdateHandler(store, chain, eventBus, { resolveOnChainCgId });
     });
 
     afterEach(async () => {
@@ -615,7 +619,7 @@ describe('Same-block ordering', () => {
       quads: update2Quads,
     });
 
-    const handler = new UpdateHandler(store, chain, eventBus);
+    const handler = new UpdateHandler(store, chain, eventBus, { resolveOnChainCgId });
 
     const buildMsg = (quads: Quad[], txHash: string, blockNumber: number) =>
       encodeKAUpdateRequest({
@@ -663,7 +667,7 @@ describe('Same-block ordering', () => {
       publisherPrivateKey: HARDHAT_KEYS.CORE_OP,
       publisherNodeIdentityId: BigInt(getSharedContext().coreProfileId),
     });
-    const handler = new UpdateHandler(store, chain, eventBus);
+    const handler = new UpdateHandler(store, chain, eventBus, { resolveOnChainCgId });
 
     const original = await publisher.publish({
       contextGraphId: CONTEXT_GRAPH,
@@ -876,7 +880,7 @@ describe('Cross-contextGraph binding (trusted source)', () => {
       publisherNodeIdentityId: BigInt(getSharedContext().coreProfileId),
       knownBatchContextGraphs,
     });
-    const handler = new UpdateHandler(store, chain, eventBus, { knownBatchContextGraphs });
+    const handler = new UpdateHandler(store, chain, eventBus, { knownBatchContextGraphs, resolveOnChainCgId });
 
     // Publish on the correct contextGraph — binding is registered automatically
     const original = await publisher.publish({
@@ -995,7 +999,7 @@ describe('Same-block txIndex ordering', () => {
 
     expect(update2.onChainResult!.blockNumber).toBeGreaterThanOrEqual(update1.onChainResult!.blockNumber);
 
-    const handler = new UpdateHandler(store, chain, eventBus);
+    const handler = new UpdateHandler(store, chain, eventBus, { resolveOnChainCgId });
 
     // Apply update2 (later) first
     const msg2 = encodeKAUpdateRequest({
@@ -1066,7 +1070,7 @@ describe('lookupBatchContextGraph typed-literal SPARQL', () => {
     expect(original.status).toBe('confirmed');
 
     // UpdateHandler without pre-registered binding — should discover it via SPARQL lookup
-    const handler = new UpdateHandler(store, chain, eventBus);
+    const handler = new UpdateHandler(store, chain, eventBus, { resolveOnChainCgId });
 
     const q2 = [q('urn:typed-lit', 'http://schema.org/name', '"Updated"')];
     const update = await publisher.update(original.kaId, { contextGraphId: CONTEXT_GRAPH, quads: q2 });
@@ -1115,7 +1119,7 @@ describe('lookupBatchContextGraph typed-literal SPARQL', () => {
     expect(original.status).toBe('confirmed');
 
     const evilContextGraph = 'evil-contextGraph';
-    const handler = new UpdateHandler(store, chain, eventBus);
+    const handler = new UpdateHandler(store, chain, eventBus, { resolveOnChainCgId });
 
     const q2 = [q('urn:xpara-lookup', 'http://schema.org/name', '"Evil"')];
     const update = await publisher.update(original.kaId, { contextGraphId: CONTEXT_GRAPH, quads: q2 });
@@ -1221,7 +1225,7 @@ describe('Gossip-only batch→contextGraph binding rejected', () => {
     expect(original.status).toBe('confirmed');
 
     // Handler with separate knownBatchContextGraphs (empty) — no trusted binding
-    const handler = new UpdateHandler(store, chain, eventBus);
+    const handler = new UpdateHandler(store, chain, eventBus, { resolveOnChainCgId });
 
     const q2 = [q('urn:gossip-bind', 'http://schema.org/name', '"Updated"')];
     const update = await publisher.update(original.kaId, { contextGraphId: CONTEXT_GRAPH, quads: q2 });

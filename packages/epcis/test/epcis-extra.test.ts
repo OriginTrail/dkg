@@ -1,28 +1,13 @@
 /**
- * packages/epcis — extra QA coverage.
+ * Capture and query through the package's own handlers: `createValidator()` and
+ * `handleCaptureAsync()` for a capture, `buildEpcisQuery()`, `handleEventsQuery()`
+ * and `toEpcisEvent()` for a query, against a small in-memory publisher and query
+ * engine that implement the two interfaces of `src/types.ts`.
  *
- * Findings covered (see .test-audit/BUGS_FOUND.md):
- *
- *   K-6  TEST-DEBT  `epcis-api.e2e.test.ts` wraps every `it` in a
- *                   `beforeEach(({skip}) => { if (!nodeReachable) skip(); })`
- *                   hook, so on any machine without a live devnet the entire
- *                   suite silently skips. This file replaces that gap with
- *                   a stub-based **contract test that ALWAYS runs**,
- *                   exercising the REAL production code paths:
- *                     - createValidator() + handleCaptureAsync() for capture
- *                     - buildEpcisQuery() + handleEventsQuery() for query
- *                     - toEpcisEvent() shape of the EPCISQueryDocument envelope
- *                   …against a small in-memory AsyncPublisher + QueryEngine that
- *                   implement the two DI boundaries defined in `src/types.ts`.
- *                   No mocks on the code under test.
- *
- * Per QA policy: no production-code edits.
+ * The same routes on a running node are in `packages/cli/test/epcis-api-live.test.ts`.
  */
 import { createRequire } from 'node:module';
-import { describe, it, expect, beforeAll } from 'vitest';
-import { readFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
+import { describe, it, expect, beforeEach } from 'vitest';
 import { handleCaptureAsync, handleEventsQuery, EpcisQueryError, EpcisValidationError } from '../src/handlers.js';
 import type { AsyncPublisher, QueryEngine, CaptureOptions, EPCISDocument } from '../src/types.js';
 import {
@@ -34,9 +19,6 @@ import {
 
 const CONTEXT_GRAPH_ID = 'epcis-contract-test';
 const BASE_PATH = '/api/epcis/events';
-
-const HERE = dirname(fileURLToPath(import.meta.url));
-const E2E_PATH = resolve(HERE, 'epcis-api.e2e.test.ts');
 
 // ─────────────────────────────────────────────────────────────────────────────
 // In-memory DI implementations of AsyncPublisher + QueryEngine. These are the
@@ -96,7 +78,7 @@ function inMemoryQueryEngine(store: Captured[]): QueryEngine & { lastSparql?: st
       // `{ ?event epcis:epcList "<epc>" }` UNION form. Parse the new
       // shape so our fake engine narrows results the way the daemon
       // would (match on epcList OR childEPCs, mirroring the VALUES set).
-      const epcPredMatch = sparql.match(/\?event \?_epcPred "([^"]+)"/);
+      const epcPredMatch = sparql.match(/FILTER\(STR\(\?_epcValue\) = "([^"]+)"\)/);
       const wantEpc = epcPredMatch?.[1];
       for (const c of store) {
         const doc = await capturedDocument(c.content);
@@ -135,32 +117,20 @@ function inMemoryQueryEngine(store: Captured[]): QueryEngine & { lastSparql?: st
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// K-6  e2e skip gap — static evidence
+// The full capture → query flow
 // ─────────────────────────────────────────────────────────────────────────────
-describe('[K-6] e2e suite skip pattern exists (evidence this file is needed)', () => {
-  it('epcis-api.e2e.test.ts still contains a beforeEach(..., skip()) hook', async () => {
-    const src = await readFile(E2E_PATH, 'utf8');
-    // Be tolerant of whitespace / destructuring style; only require that some
-    // beforeEach somewhere in the file invokes skip().
-    expect(src).toMatch(/beforeEach\(\s*\([^)]*skip[^)]*\)\s*=>/);
-    expect(src).toMatch(/skip\(\)/);
-  });
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// K-6  Contract test — always runs; exercises the full capture → query flow
-// ─────────────────────────────────────────────────────────────────────────────
-describe('[K-6] EPCIS capture → query contract (always runs, no devnet)', () => {
+describe('EPCIS capture → query contract', () => {
   const store: Captured[] = [];
   let publisher: AsyncPublisher;
   let engine: QueryEngine & { lastSparql?: string };
 
-  beforeAll(() => {
+  beforeEach(() => {
+    store.length = 0;
     publisher = inMemoryPublisher(store);
     engine = inMemoryQueryEngine(store);
   });
 
-  describe('Category A: capture happy path (mirrors e2e Category 3)', () => {
+  describe('Category A: capture happy path', () => {
     it('ObjectEvent: validates, publishes, returns receipt', async () => {
       const result = await handleCaptureAsync(
         { epcisDocument: VALID_OBJECT_EVENT_DOC },
@@ -182,19 +152,22 @@ describe('[K-6] EPCIS capture → query contract (always runs, no devnet)', () =
     });
 
     it('publisher received private content preserving the submitted event fields', async () => {
-      expect(store.length).toBeGreaterThanOrEqual(2);
+      for (const epcisDocument of [VALID_OBJECT_EVENT_DOC, VALID_TRANSFORMATION_EVENT_DOC]) {
+        await handleCaptureAsync({ epcisDocument }, { contextGraphId: CONTEXT_GRAPH_ID, publisher });
+      }
+      expect(store).toHaveLength(2);
       const actual = await jsonld.toRDF((store[0].content as { private: unknown }).private, { format: 'application/n-quads' });
       const original = await jsonld.toRDF(VALID_OBJECT_EVENT_DOC, { format: 'application/n-quads' });
       expect(actual.split('\n').filter(line => !line.includes('<http://dkg.io/ontology/epcisEventType>')).sort())
         .toEqual(original.split('\n').sort());
-const transformed = await jsonld.toRDF((store[1].content as { private: unknown }).private, { format: 'application/n-quads' });
+      const transformed = await jsonld.toRDF((store[1].content as { private: unknown }).private, { format: 'application/n-quads' });
       const transformation = await jsonld.toRDF(VALID_TRANSFORMATION_EVENT_DOC, { format: 'application/n-quads' });
       expect(transformed.split('\n').filter(line => !line.includes('<http://dkg.io/ontology/epcisEventType>')).sort())
         .toEqual(transformation.split('\n').sort());
     });
   });
 
-  describe('Category B: capture validation boundaries (mirrors e2e Category 5)', () => {
+  describe('Category B: capture validation boundaries', () => {
     it('INVALID_DOC is rejected with EpcisValidationError', async () => {
       await expect(
         handleCaptureAsync(
@@ -231,7 +204,7 @@ const transformed = await jsonld.toRDF((store[1].content as { private: unknown }
     });
   });
 
-  describe('Category C: capture with publishOptions (mirrors e2e Category 11)', () => {
+  describe('Category C: capture with publishOptions', () => {
     it('forwards accessPolicy + allowedPeers to AsyncPublisher', async () => {
       const scratch: Captured[] = [];
       const p = inMemoryPublisher(scratch);
@@ -250,7 +223,12 @@ const transformed = await jsonld.toRDF((store[1].content as { private: unknown }
     });
   });
 
-  describe('Category D: query round-trip (mirrors e2e Category 4)', () => {
+  describe('Category D: query round-trip', () => {
+    beforeEach(async () => {
+      for (const epcisDocument of [VALID_OBJECT_EVENT_DOC, VALID_TRANSFORMATION_EVENT_DOC]) {
+        await handleCaptureAsync({ epcisDocument }, { contextGraphId: CONTEXT_GRAPH_ID, publisher });
+      }
+    });
     it('returns an EPCISQueryDocument with correct shape', async () => {
       const { body } = await handleEventsQuery(
         new URLSearchParams(''),
@@ -286,30 +264,27 @@ const transformed = await jsonld.toRDF((store[1].content as { private: unknown }
     });
   });
 
-  describe('Category E: query parameter edge cases (mirrors e2e Category 7)', () => {
+  describe('Category E: query parameter edge cases', () => {
     it('invalid from/to range → EpcisQueryError(400)', async () => {
       await expect(
         handleEventsQuery(
           new URLSearchParams('from=2024-12-31T00:00:00Z&to=2024-01-01T00:00:00Z'),
           { contextGraphId: CONTEXT_GRAPH_ID, queryEngine: engine, basePath: BASE_PATH },
         ),
-      ).rejects.toMatchObject({ statusCode: 400, message: /date range/i });
+      ).rejects.toMatchObject({ statusCode: 400, message: expect.stringMatching(/date range/i) });
     });
 
     it('EpcisQueryError is a real class (not just a tagged Error)', async () => {
-      try {
-        await handleEventsQuery(
-          new URLSearchParams('from=2024-12-31T00:00:00Z&to=2024-01-01T00:00:00Z'),
-          { contextGraphId: CONTEXT_GRAPH_ID, queryEngine: engine, basePath: BASE_PATH },
-        );
-      } catch (err) {
-        expect(err).toBeInstanceOf(EpcisQueryError);
-        expect((err as EpcisQueryError).statusCode).toBe(400);
-      }
+      const result = handleEventsQuery(
+        new URLSearchParams('from=2024-12-31T00:00:00Z&to=2024-01-01T00:00:00Z'),
+        { contextGraphId: CONTEXT_GRAPH_ID, queryEngine: engine, basePath: BASE_PATH },
+      );
+      await expect(result).rejects.toBeInstanceOf(EpcisQueryError);
+      await expect(result).rejects.toMatchObject({ statusCode: 400 });
     });
   });
 
-  describe('Category F: pagination (mirrors e2e Link-header expectations)', () => {
+  describe('Category F: pagination', () => {
     it('produces Link header when capture volume exceeds perPage', async () => {
       const many: Captured[] = [];
       const p = inMemoryPublisher(many);
@@ -351,7 +326,7 @@ const transformed = await jsonld.toRDF((store[1].content as { private: unknown }
     });
   });
 
-  describe('Category G: concurrent captures (mirrors e2e Category 14)', () => {
+  describe('Category G: concurrent captures', () => {
     it('handles 8 parallel captures without data corruption', async () => {
       const ccStore: Captured[] = [];
       const p = inMemoryPublisher(ccStore);

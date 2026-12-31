@@ -28,10 +28,13 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline/promises';
 
-import { loadConfig } from '../config.js';
+import { resolveCredential, tokenFilePath } from '../config.js';
+import { heldBackTokenHelp } from '../auth-diagnostics.js';
+import { isThisComputer, mayReceiveFileToken } from '../token-address.js';
+import { readTokenFile } from '../../hooks/workspace-token.mjs';
 import { DkgClient, DkgHttpError } from '../client.js';
 import { fetchManifest } from '../manifest/fetch.js';
-import { planInstall, writeInstall, buildReviewMarkdown } from '../manifest/install.js';
+import { planInstall, writeInstall, buildReviewMarkdown, commandsIn } from '../manifest/install.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const KNOWN_SUBCOMMANDS = new Set(['join', 'status', 'help', '--help', '-h']);
@@ -69,8 +72,9 @@ USAGE
 
 COMMANDS
   join     Subscribe to a project on the DKG and install its workspace
-           files (Cursor MCP wiring, hooks, rule, AGENTS.md, .dkg/config.yaml,
-           Claude Code settings) per the project's published manifest.
+           files (Cursor MCP wiring, hooks, rule, .dkg/config.yaml, Claude
+           Code settings). The files come with this package; the project's
+           published manifest decides which of them apply.
 
   status   Show the current install state of this workspace + which DKG
            projects this node is subscribed to.
@@ -115,6 +119,7 @@ interface JoinOptions {
   daemonUrl: string;
   token?: string;
   tokenFile: string;
+  tokenFileExplicit: boolean;
   yes: boolean;
   dryRun: boolean;
   noSubscribe: boolean;
@@ -155,11 +160,33 @@ function parseJoinArgs(args: string[]): JoinOptions {
     // at a file that doesn't exist, so the first MCP/hook calls 401'd
     // until the user noticed and edited the YAML by hand.
     tokenFile: values['token-file'] ?? path.join(os.homedir(), '.dkg', 'auth.token'),
+    tokenFileExplicit: values['token-file'] !== undefined,
     yes: values.yes,
     dryRun: values['dry-run'],
     noSubscribe: values['no-subscribe'],
     skipClaude: values['skip-claude'],
   };
+}
+
+/** Whether the config.yaml that join writes can use `tokenFile` for its daemon, and whether a token is there already. */
+function forWorkspace(tokenFile: string, { workspace, daemonUrl }: JoinOptions): { usable: boolean; saved: boolean } {
+  const configPath = path.join(workspace, '.dkg', 'config.yaml');
+  const { token, namedApi } = readTokenFile(tokenFilePath(tokenFile, configPath), configPath, daemonUrl);
+  const usable = mayReceiveFileToken(daemonUrl, namedApi);
+  return { usable, saved: usable && token !== null };
+}
+
+/**
+ * Name of the file in a workspace's .dkg folder for the token of the node at
+ * `api`. It spells out the whole address, so no two nodes share a file. What a
+ * file system may refuse or not tell apart, such as `:` or a capital letter, is
+ * written as `%` and its code.
+ */
+function tokenFileNameFor(api: string): string {
+  const { protocol, hostname, port, pathname } = new URL(api);
+  const scheme = protocol.slice(0, -1);
+  const address = `${scheme}-${hostname}-${port || (scheme === 'https' ? 443 : 80)}${pathname.replace(/\/$/, '')}`;
+  return `${address.replace(/[^a-z0-9._-]/g, (char) => `%${char.charCodeAt(0).toString(16)}`)}.token`;
 }
 
 export interface ParsedInvite {
@@ -216,6 +243,12 @@ async function prompt(question: string, defaultValue?: string): Promise<string> 
   }
 }
 
+/** The value a hook command line sets for `name`, without its shell quotes. */
+function envValue(command: string, name: string): string | undefined {
+  const quoted = command.match(new RegExp(`(?:^|\\s)${name}=((?:'[^']*'|\\\\'|[^\\s'])+)`))?.[1];
+  return quoted?.replace(/'([^']*)'|\\'/g, (_part, inner?: string) => inner ?? "'");
+}
+
 async function cmdJoin(args: string[]): Promise<number> {
   let opts: JoinOptions;
   try {
@@ -238,41 +271,31 @@ async function cmdJoin(args: string[]): Promise<number> {
 
   // ── 1. Sanity-check the daemon ──
   console.log(`[join] checking local daemon at ${opts.daemonUrl}...`);
-  const config = loadConfig(opts.workspace);
   // Resolve the bearer token BEFORE the first daemon call so fresh
-  // machines don't 401 on the very first `listProjects()`. Priority:
+  // machines don't 401 on the very first `listProjects()`. The config
+  // resolver owns the order:
   //
-  //   1. --token / DKG_TOKEN / DEVNET_TOKEN (explicit opts.token)
-  //   2. existing .dkg/config.yaml (config.token from loadConfig)
-  //   3. --token-file (explicit or default ~/.dkg/auth.token)
+  //   1. --token / DKG_TOKEN / DEVNET_TOKEN, then an explicit --token-file
+  //   2. an existing .dkg/config.yaml or DKG_HOME binding
+  //   3. automatic: the active node home for this endpoint, then a
+  //      token-only home at its local runtime/default port
   //
-  // Previously (3) was silently ignored here, so `dkg-mcp join` on a
-  // first-run machine with only a daemon-written auth.token file would
-  // send an empty Bearer, get 401 on /listProjects, and abort before
-  // the generated config.yaml could even be written. loadConfig already
-  // resolves `.dkg/config.yaml`'s tokenFile field, but that file doesn't
-  // exist yet the first time you run `join` — so we also read the CLI
-  // tokenFile ourselves.
-  let resolvedToken = opts.token ?? config.token ?? null;
-  if (!resolvedToken && opts.tokenFile) {
-    try {
-      const raw = fs.readFileSync(opts.tokenFile, 'utf-8');
-      const lines = raw.split(/\r?\n/).filter((l) => l && !l.startsWith('#'));
-      const candidate = lines.join('').trim();
-      if (candidate) resolvedToken = candidate;
-    } catch {
-      // tokenFile doesn't exist / isn't readable yet — fall through and
-      // let the daemon call 401 with a helpful error below. Don't fail
-      // hard here because the user may legitimately have set a literal
-      // --token or DKG_TOKEN that we already picked up.
-    }
-  }
-  const effectiveConfig = {
-    ...config,
+  // The token file is read here because the generated config.yaml does
+  // not exist yet on the first `join`. The install records the file the
+  // token came from, so the workspace keeps the credential join used.
+  const credential = resolveCredential(opts.workspace, {
     api: opts.daemonUrl,
-    token: resolvedToken ?? '',
+    token: opts.token,
+    tokenFile: opts.tokenFileExplicit ? opts.tokenFile : undefined,
+    fallbackTokenFile: opts.tokenFile,
+  });
+  const effectiveConfig = {
+    ...credential.config,
+    api: opts.daemonUrl,
     defaultProject: invite.contextGraphId,
   };
+  const heldBack = heldBackTokenHelp(effectiveConfig);
+  if (heldBack) console.error(`[join] ${heldBack}`);
   const client = new DkgClient({ config: effectiveConfig });
 
   let daemonAlive = false;
@@ -370,7 +393,7 @@ async function cmdJoin(args: string[]): Promise<number> {
     return 1;
   }
   console.log(`[join] manifest fetched: ${manifest.uri}`);
-  console.log(`[join]   network: ${manifest.network} | tools: ${manifest.supportedTools.join(', ')}${manifest.publishedBy ? ` | published by: ${manifest.publishedBy}` : ''}`);
+  console.log(`[join]   network: ${manifest.network} | tools: ${manifest.supportedTools.join(', ')}`);
 
   // ── 4. Resolve agent slug ──
   let agentSlug = opts.agentSlug;
@@ -425,6 +448,24 @@ async function cmdJoin(args: string[]): Promise<number> {
   }
 
   // ── 5. Plan + show preview ──
+  // The generated config.yaml names the daemon beside its token file. For a
+  // daemon on another computer it names a file that it can use there (see
+  // hooks/workspace-token.mjs), never this computer's default token file.
+  const chosenTokenFile = credential.tokenFile
+    ?? (opts.tokenFileExplicit || isThisComputer(opts.daemonUrl) ? opts.tokenFile : null);
+  let daemonTokenFile = chosenTokenFile;
+  if (!daemonTokenFile || !forWorkspace(daemonTokenFile, opts).usable) {
+    daemonTokenFile = tokenFileNameFor(opts.daemonUrl);
+    const file = path.join(opts.workspace, '.dkg', daemonTokenFile);
+    console.log(
+      `[join] ${opts.daemonUrl} is on another computer: ` +
+      (forWorkspace(daemonTokenFile, opts).saved
+        ? `the installed config.yaml uses the token that is already in ${file}. Replace it there if that node's token has changed.`
+        : `set DKG_TOKEN to that node's own token, or save it in ${file} and keep the .dkg folder out of version control.`) +
+      (chosenTokenFile
+        ? ` The installed config.yaml cannot use ${chosenTokenFile}: it needs a file for that node in its own folder, and a link to one elsewhere does not count.` : ''),
+    );
+  }
   const ctx = {
     manifest,
     workspaceAbsPath: opts.workspace,
@@ -432,7 +473,7 @@ async function cmdJoin(args: string[]): Promise<number> {
     ...(agentUri ? { agentUri } : {}),
     ...(agentAddress ? { agentAddress } : {}),
     daemonApiUrl: opts.daemonUrl,
-    daemonTokenFile: opts.tokenFile,
+    daemonTokenFile,
     mcpDkgDistAbsPath: path.resolve(HERE, '..', 'index.js'),
     mcpDkgPackageDir: path.resolve(HERE, '..', '..'),
     mcpDkgSrcAbsPath: path.resolve(HERE, '..', '..', 'src', 'index.ts'),
@@ -451,29 +492,27 @@ async function cmdJoin(args: string[]): Promise<number> {
       plan.warnings.push('--skip-claude set; ~/.claude/settings.json will not be touched.');
     }
   }
-  // Safety guard: if ~/.claude/settings.json already has DKG hooks pointing
-  // at a DIFFERENT workspace/agent, warn the operator before clobbering them.
-  // (Common in dev: switching between two test workspaces silently breaks
-  // the operator's main one without this check.)
+  // If ~/.claude/settings.json already has DKG hooks for a DIFFERENT
+  // workspace/agent, say so: they stay, and run beside the new ones.
   const claudeFile = plan.files.find((f) => f.field === 'claudeHooksTemplate');
   if (claudeFile && claudeFile.exists) {
     try {
       const existing = JSON.parse(fs.readFileSync(claudeFile.absPath, 'utf-8'));
-      const existingHooks = JSON.stringify(existing?.hooks ?? {});
-      const existingWs = existingHooks.match(/DKG_WORKSPACE=([^\s]+)/)?.[1];
-      const existingAgent = existingHooks.match(/DKG_AGENT_URI=([^\s]+)/)?.[1];
-      if (existingWs && existingWs !== opts.workspace) {
+      const commands = commandsIn(existing?.hooks);
+      const existingWs = commands.map((c) => envValue(c, 'DKG_WORKSPACE')).find((ws) => ws && ws !== opts.workspace);
+      if (existingWs) {
         plan.warnings.push(
-          `~/.claude/settings.json currently has DKG hooks bound to workspace "${existingWs}" — installing into "${opts.workspace}" will REPLACE them. Use --skip-claude to keep your existing wiring, or this will silently break Claude Code in the other workspace.`,
+          `~/.claude/settings.json already has DKG hooks for workspace "${existingWs}". They stay, and the hooks for "${opts.workspace}" are added beside them, so Claude Code runs both. Remove the ones you no longer need, or use --skip-claude to add none.`,
         );
       }
       // Compare against the wallet-derived URI if available (matches
       // what planInstall will actually template in); otherwise fall
       // back to the slug-based form we used historically.
       const plannedAgentUri = agentUri ?? `urn:dkg:agent:${agentSlug}`;
-      if (existingAgent && existingAgent !== plannedAgentUri) {
+      const existingAgent = commands.map((c) => envValue(c, 'DKG_AGENT_URI')).find((uri) => uri && uri !== plannedAgentUri);
+      if (existingAgent) {
         plan.warnings.push(
-          `~/.claude/settings.json currently has DKG hooks attributed to "${existingAgent}" — installing as "${plannedAgentUri}" will REPLACE that attribution.`,
+          `~/.claude/settings.json already has DKG hooks attributed to "${existingAgent}". They stay, and hooks attributed to "${plannedAgentUri}" are added beside them.`,
         );
       }
     } catch {
@@ -529,12 +568,14 @@ async function cmdStatus(args: string[]): Promise<number> {
       token:   { type: 'string' },
     },
   });
-  const daemonUrl = values.daemon ?? process.env.DKG_API ?? 'http://localhost:9200';
-  const token = values.token ?? process.env.DKG_TOKEN ?? process.env.DEVNET_TOKEN ?? '';
-  const config = loadConfig();
-  const client = new DkgClient({
-    config: { ...config, api: daemonUrl, token: token || config.token },
+  const { config } = resolveCredential(process.cwd(), {
+    api: values.daemon,
+    token: values.token ?? process.env.DKG_TOKEN ?? process.env.DEVNET_TOKEN,
   });
+  const daemonUrl = config.api;
+  const client = new DkgClient({ config });
+  const heldBack = heldBackTokenHelp(config);
+  if (heldBack) console.error(heldBack);
 
   console.log(`Daemon:    ${daemonUrl}`);
   let projects;
@@ -559,7 +600,6 @@ async function cmdStatus(args: string[]): Promise<number> {
     ['.cursor/hooks.json',                   path.join(cwd, '.cursor', 'hooks.json')],
     ['.cursor/rules/dkg-annotate.mdc',       path.join(cwd, '.cursor', 'rules', 'dkg-annotate.mdc')],
     ['.dkg/config.yaml',                     path.join(cwd, '.dkg', 'config.yaml')],
-    ['AGENTS.md',                            path.join(cwd, 'AGENTS.md')],
   ];
   for (const [label, p] of checks) {
     const exists = fs.existsSync(p);

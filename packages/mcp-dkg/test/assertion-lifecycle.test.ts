@@ -253,6 +253,7 @@ describe('assertion CRUD quintet — round-trip with @en literal preservation', 
         created: true,
         status: 'wm-sealed',
         sealed: true,
+        publishReady: false,
         errors: [{ phase: 'swm-share', error: 'shared memory write rejected' }],
       }),
     });
@@ -375,15 +376,18 @@ describe('assertion CRUD quintet — round-trip with @en literal preservation', 
     expect(captured).toEqual({});
   });
 
-  it('discard marks the assertion discarded; subsequent writes fail', async () => {
+  it('discard drops the draft, and a write to the same name opens a new one', async () => {
     await server.call('dkg_knowledge_asset_create', { name: 'rollback' });
     await server.call('dkg_knowledge_asset_discard', { name: 'rollback' });
     expect(client.assertions.get('test-cg::rollback')!.discarded).toBe(true);
+    // As the daemon's wm/write does: a discarded name is created again first.
     const writeAfterDiscard = await server.call('dkg_knowledge_asset_write', {
       name: 'rollback',
       quads: [{ subject: 'urn:r', predicate: 'urn:p', object: '"v"' }],
     });
-    expect(writeAfterDiscard.isError).toBe(true);
+    expect(writeAfterDiscard.isError).toBeFalsy();
+    expect(client.assertions.get('test-cg::rollback')!.discarded).toBe(false);
+    expect(client.assertions.get('test-cg::rollback')!.quads).toHaveLength(1);
   });
 
   it('query without a project returns the canonical "no project specified" hint', async () => {
@@ -445,6 +449,17 @@ describe('rc.17 lifecycle verbs — finalize / publish / pull_from (parity with 
     expect(sealed.isError).toBeFalsy();
     expect(sealed.content[0].text).toMatch(/Finalized \(sealed\) knowledge asset 'doc'/);
     expect(client.assertions.get('test-cg::doc')!.finalized).toBe(true);
+  });
+
+  it('a write to a sealed knowledge asset is an error that says how to go on', async () => {
+    const quads = [{ subject: 'urn:a', predicate: 'urn:p', object: '"v"' }];
+    await server.call('dkg_knowledge_asset_create', { name: 'sealed-doc' });
+    await server.call('dkg_knowledge_asset_write', { name: 'sealed-doc', quads });
+    await server.call('dkg_knowledge_asset_finalize', { name: 'sealed-doc' });
+    const late = await server.call('dkg_knowledge_asset_write', { name: 'sealed-doc', quads });
+    expect(late.isError).toBe(true);
+    expect(late.content[0].text).toContain('already finalized');
+    expect(late.content[0].text).toContain('wm/pull-from');
   });
 
   // publish must NOT expose author/selection overrides — the seal selects them
@@ -786,8 +801,37 @@ describe('rc.17 lifecycle verbs — finalize / publish / pull_from (parity with 
 
     const res = await localServer.call('dkg_knowledge_asset_share', { name: 'doc' });
     expect(res.isError).toBeFalsy();
-    expect(res.content[0].text).toContain('sealed:true, publish-ready');
+    expect(res.content[0].text).toBe("Shared complete knowledge asset 'doc' (project 'test-cg') to SWM (sealed:true, publish-ready).");
     expect(res.content[0].text).not.toContain('NOT publish-ready');
+  });
+
+  it('share names a pending catalog handoff and the recovery job that completes it, as the CLI does (#3364)', async () => {
+    const catalogHandoff = {
+      state: 'pending' as const,
+      reason: 'inactive-lane',
+      recoveryJobId: 'share-job-7',
+      recoveryStatusUrl: '/api/knowledge-assets/swm/share-jobs/share-job-7',
+    };
+    const replyTo = async (handoff: typeof catalogHandoff | Omit<typeof catalogHandoff, 'recoveryStatusUrl'>) => {
+      const localClient = new FakeClient({
+        knowledgeAssetShare: async () => ({
+          swmShared: true, promotedCount: 2, sealed: true, publishReady: true, shareOperationId: 'op-7', catalogHandoff: handoff,
+        }),
+      });
+      const localServer = new FakeServer();
+      registerAssertionTools(localServer.asMcpServer(), localClient.asDkgClient(), makeConfig());
+      const res = await localServer.call('dkg_knowledge_asset_share', { name: 'doc' });
+      expect(res.isError).toBeFalsy();
+      return res.content[0].text;
+    };
+
+    expect(await replyTo(catalogHandoff)).toBe(
+      "Shared complete knowledge asset 'doc' (project 'test-cg') to SWM (sealed:true, publish-ready). "
+      + 'Its catalog handoff is still pending (inactive-lane): recovery job share-job-7 completes it. '
+      + 'Follow it with dkg ka share-job share-job-7 or GET /api/knowledge-assets/swm/share-jobs/share-job-7.',
+    );
+    const { recoveryStatusUrl: _url, ...withoutUrl } = catalogHandoff;
+    expect(await replyTo(withoutUrl)).toMatch(/recovery job share-job-7 completes it\. Follow it with dkg ka share-job share-job-7\.$/);
   });
 
   it('share replaces obsolete UNSEALED_SHARE_BLOCKED recovery with atomic guidance (#1116)', async () => {

@@ -1,3 +1,4 @@
+import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { createOperationContext, SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
@@ -16,14 +17,14 @@ interface Internals {
   localContextGraphProvenance: { recordLocalCreate(id: string): void };
   node: unknown;
   vmReconcileScheduling: VmReconcileSchedulingRuntime<boolean>;
-  vmReconcileLifecycleController: AbortController;
-  vmReconcilePhysicalRuns: Set<Promise<unknown>>;
+  workLifetime: AgentWorkLifetime;
   resolveVmReconcileTarget(cg: string, isCurrent?: () => boolean, signal?: AbortSignal): Promise<unknown>;
   runVmReconcileSweep(): Promise<void>;
   scheduleVmReconcileSweep(): void;
   handleKARegisteredNudge(id: string, ka: bigint, context: ReturnType<typeof createOperationContext>): Promise<string | null>;
   openVmReconcileRotationState(): void;
   closeVmReconcileRotationState(): void;
+  log: { warn(ctx: unknown, message: string): void };
   resolveContextGraphOnChainIdBinding(id: string): Promise<{ onChainId: string; provenance: 'ontology' } | null>;
 }
 const agents: DKGAgent[] = [];
@@ -45,7 +46,7 @@ async function fixture(unbound: number, maxPending = 64) {
   agents.push(agent);
   const internals = agent as unknown as Internals;
   internals.node = { peerId: '12D3KooWSelfPrimeBudget', libp2p: { getPeers: () => [] } };
-  internals.openVmReconcileRotationState();
+  internals.workLifetime.open(); internals.openVmReconcileRotationState();
   for (let i = 0; i < unbound; i++) internals.subscribedContextGraphs.set(`cg-${i}`, { subscribed: true });
   const order: string[] = [];
   const canRead = vi.spyOn(agent, 'canReadContextGraph').mockResolvedValue(true);
@@ -53,7 +54,7 @@ async function fixture(unbound: number, maxPending = 64) {
     order.push(`resolve:${id}`); return null;
   });
   const installDispatcher = () => {
-    const signal = internals.vmReconcileLifecycleController.signal;
+    const signal = internals.workLifetime.signal;
     const dispatcher = installVmReconcileScheduling(internals, new VmReconcileSchedulingRuntime(async (cg) => {
       order.push(`dispatch:${cg}`);
       await internals.resolveVmReconcileTarget(cg, () => !signal.aborted, signal);
@@ -154,7 +155,7 @@ it('enforces the production unbound batch size through the agent-owned runtime',
     peerId: '12D3KooWProductionSelfPrimeBudget',
     libp2p: { getPeers: () => [] },
   };
-  internals.openVmReconcileRotationState();
+  internals.workLifetime.open(); internals.openVmReconcileRotationState();
   for (let i = 0; i < count; i++) {
     internals.subscribedContextGraphs.set(`production-cg-${i}`, { subscribed: true });
   }
@@ -167,12 +168,133 @@ it('enforces the production unbound batch size through the agent-owned runtime',
   expect(canRead).toHaveBeenCalledTimes(DKGAgentBase.VM_RECONCILE_UNBOUND_BATCH_SIZE);
 });
 
+it('forwards the configured periodic bound cap through the production runtime factory', async () => {
+  const configuration = DKGAgentBase as unknown as { VM_RECONCILE_PERIODIC_BOUND_BATCH_SIZE: number };
+  const original = configuration.VM_RECONCILE_PERIODIC_BOUND_BATCH_SIZE;
+  configuration.VM_RECONCILE_PERIODIC_BOUND_BATCH_SIZE = 2;
+  try {
+    const agent = await DKGAgent.create({
+      name: 'ProductionBoundTimerCap',
+      chainAdapter: new MockChainAdapter(),
+      syncReconcilerEnabled: true,
+    });
+    agents.push(agent);
+    const internals = agent as unknown as Internals;
+    internals.node = {
+      peerId: '12D3KooWProductionBoundTimerCap',
+      libp2p: { getPeers: () => [] },
+    };
+    internals.workLifetime.open(); internals.openVmReconcileRotationState();
+    for (let i = 0; i < 5; i++) {
+      internals.subscribedContextGraphs.set(`bound-cg-${i}`, {
+        subscribed: true,
+        onChainId: String(i + 1),
+      });
+    }
+    const run = vi.spyOn(agent, 'executeVmReconcileForCg').mockResolvedValue({} as never);
+    agent.ensureVmReconcileScheduling();
+    internals.scheduleVmReconcileSweep();
+    await internals.vmReconcileScheduling.waitForIdle();
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(new Set(run.mock.calls.map(([id]) => id)).size).toBe(2);
+  } finally {
+    configuration.VM_RECONCILE_PERIODIC_BOUND_BATCH_SIZE = original;
+  }
+});
+
+it('runs one live pass of a registered graph after its subscription, and none for a graph the sweep would not take as bound', async () => {
+  const agent = await DKGAgent.create({ name: 'PassAfterSubscribe', chainAdapter: new MockChainAdapter() });
+  agents.push(agent);
+  const internals = agent as unknown as Internals;
+  internals.node = { peerId: '12D3KooWPassAfterSubscribe', libp2p: { getPeers: () => [] } };
+  internals.workLifetime.open(); internals.openVmReconcileRotationState();
+  internals.subscribedContextGraphs.set('registered', { subscribed: true, onChainId: '7' });
+  internals.subscribedContextGraphs.set('not-registered', { subscribed: true });
+  internals.subscribedContextGraphs.set('left', { subscribed: false, onChainId: '8' });
+  internals.subscribedContextGraphs.set(SYSTEM_CONTEXT_GRAPHS.AGENTS, { subscribed: true, onChainId: '9' });
+  const run = vi.spyOn(agent, 'executeVmReconcileForCg').mockResolvedValue({} as never);
+  // Nothing is queued before the node has started its reconciler.
+  expect(agent.requestVmReconcilePassAfterSubscribe('registered')).toBe(false);
+
+  const scheduling = agent.ensureVmReconcileScheduling();
+  expect(agent.requestVmReconcilePassAfterSubscribe('registered')).toBe(true);
+  for (const id of ['not-registered', 'left', 'unknown', SYSTEM_CONTEXT_GRAPHS.AGENTS]) {
+    expect(agent.requestVmReconcilePassAfterSubscribe(id)).toBe(false);
+  }
+  await scheduling.waitForIdle();
+  expect(run.mock.calls).toEqual([['registered', 'live']]);
+});
+
+it('runs one pass for a new asset that is due, under the same conditions, and never throws', async () => {
+  const { agent, internals, triggerLive } = await fixture(0);
+  const continueLive = vi.spyOn(internals.vmReconcileScheduling, 'continueLive');
+  internals.subscribedContextGraphs.set('registered', { subscribed: true, onChainId: '7' });
+  internals.subscribedContextGraphs.set('not-registered', { subscribed: true });
+  expect(agent.requestVmReconcilePassForNewAsset('registered')).toBe(true);
+  expect(agent.requestVmReconcilePassForNewAsset('not-registered')).toBe(false);
+  // No news of the graph: the pass may take the asset count that the node knows.
+  expect(triggerLive).not.toHaveBeenCalled();
+  expect(continueLive.mock.calls).toEqual([['registered', 'new-asset']]);
+
+  vi.spyOn(internals.log, 'warn');
+  vi.spyOn(agent, 'vmReconcileEnabled').mockImplementationOnce(() => { throw new Error('no settings'); });
+  expect(agent.requestVmReconcilePassForNewAsset('registered')).toBe(false);
+});
+
+it('queues no pass after a subscription while the VM reconciler is off', async () => {
+  const { agent, internals, order, triggerLive } = await fixture(0);
+  internals.subscribedContextGraphs.set('registered', { subscribed: true, onChainId: '7' });
+  const enabled = vi.spyOn(agent, 'vmReconcileEnabled').mockReturnValue(false);
+  expect(agent.requestVmReconcilePassAfterSubscribe('registered')).toBe(false);
+  expect(triggerLive).not.toHaveBeenCalled();
+  expect(order).toEqual([]);
+
+  enabled.mockReturnValue(true);
+  expect(agent.requestVmReconcilePassAfterSubscribe('registered')).toBe(true);
+});
+
+it('leaves the graph to the sweep and says so when its pass cannot be prepared after a subscription', async () => {
+  const { agent, internals, triggerLive } = await fixture(0);
+  internals.subscribedContextGraphs.set('registered', { subscribed: true, onChainId: '7' });
+  const warn = vi.spyOn(internals.log, 'warn');
+  vi.spyOn(agent, 'vmReconcileEnabled').mockImplementationOnce(() => { throw new Error('no settings'); });
+  expect(agent.requestVmReconcilePassAfterSubscribe('registered')).toBe(false);
+  expect(triggerLive).not.toHaveBeenCalled();
+  expect(warn.mock.calls.map(([, message]) => message))
+    .toEqual(['VM reconcile for "registered" waits for the periodic sweep: no settings']);
+
+  expect(agent.requestVmReconcilePassAfterSubscribe('registered')).toBe(true);
+  expect(warn).toHaveBeenCalledTimes(1);
+});
+
+it('keeps many subscriptions in a row within the queue and leaves the rest to the sweep', async () => {
+  const { agent, internals } = await fixture(0);
+  const graphs = Array.from({ length: 6 }, (_, i) => `subscribed-${i}`);
+  for (const [i, id] of graphs.entries()) internals.subscribedContextGraphs.set(id, { subscribed: true, onChainId: String(i + 1) });
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const ran: string[] = [];
+  const dispatcher = installVmReconcileScheduling(internals, new VmReconcileSchedulingRuntime(async key => {
+    ran.push(key); await held; return true;
+  }, () => {}, { concurrency: 1, maxPending: 3 }));
+  dispatchers.push(dispatcher);
+  try {
+    // One runs, three wait, and the queue takes no more.
+    expect(graphs.map(id => agent.requestVmReconcilePassAfterSubscribe(id))).toEqual([true, true, true, true, false, false]);
+    expect(dispatcher.snapshot()).toMatchObject({ active: 1, queued: 3 });
+  } finally { release(); }
+  await dispatcher.waitForIdle();
+  expect(ran).toEqual(graphs.slice(0, 4));
+  await internals.runVmReconcileSweep();
+  expect(ran).toEqual(expect.arrayContaining(graphs));
+});
+
 it('caps discovery attempts through the production runtime factory', async () => {
   const agent = await DKGAgent.create({ name: 'ProductionSelfPrimeBudget', chainAdapter: new MockChainAdapter() });
   agents.push(agent);
   const internals = agent as unknown as Internals;
   internals.node = { peerId: '12D3KooWSelfPrimeBudget', libp2p: { getPeers: () => [] } };
-  internals.openVmReconcileRotationState();
+  internals.workLifetime.open(); internals.openVmReconcileRotationState();
   const budget = DKGAgentBase.VM_RECONCILE_UNBOUND_BATCH_SIZE;
   expect(budget).toBe(8);
   for (let i = 0; i < budget * 3 + 3; i++) {
@@ -267,10 +389,10 @@ it.each(['binding', 'read-authority'])('stops during %s lookup and starts a new 
   try {
     internals.scheduleVmReconcileSweep();
     await vi.waitFor(() => expect(blocked.mock.calls.length).toBe(1));
-    internals.closeVmReconcileRotationState();
+    internals.workLifetime.close(); internals.closeVmReconcileRotationState();
     await internals.vmReconcileScheduling.close();
     expect(resolve.mock.calls.length).toBe(stage === 'binding' ? 1 : 0);
-    internals.openVmReconcileRotationState();
+    internals.workLifetime.open(); internals.openVmReconcileRotationState();
     installDispatcher();
     resolve.mockClear();
     internals.scheduleVmReconcileSweep();
@@ -470,11 +592,12 @@ it.each(['fulfilled', 'rejected'])('retires a %s authority read before shutdown'
   const run = internals.resolveVmReconcileTarget('cg-0').catch(() => undefined);
   try {
     await vi.waitFor(() => expect(canRead).toHaveBeenCalledOnce());
-    expect(internals.vmReconcilePhysicalRuns.has(authority)).toBe(true);
+    // The whole check is held, whichever reads it takes.
+    expect(internals.workLifetime.physicalRuns.size).toBe(1);
     if (outcome === 'fulfilled') fulfill(true);
     else reject(new Error('authority unavailable'));
     await run;
-    expect(internals.vmReconcilePhysicalRuns.size).toBe(0);
+    expect(internals.workLifetime.physicalRuns.size).toBe(0);
   } finally { fulfill(false); await run; }
 });
 
@@ -526,7 +649,7 @@ it('releases a capacity-waiting sweep on lifecycle closure without admitting its
   const sweep = internals.runVmReconcileSweep();
   try {
     await vi.waitFor(() => expect(canRead).toHaveBeenCalledOnce());
-    internals.closeVmReconcileRotationState();
+    internals.workLifetime.close(); internals.closeVmReconcileRotationState();
     await internals.vmReconcileScheduling.close();
     await sweep;
     expect(order.filter(key => key.startsWith('dispatch:'))).toEqual(['dispatch:bound-0']);

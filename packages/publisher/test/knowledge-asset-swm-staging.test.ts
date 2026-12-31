@@ -4,18 +4,22 @@ import {
   TRUST_LEVEL_PREDICATE,
   TypedEventBus,
   WORKSPACE_OWNER_PREDICATE,
+  createOperationContext,
   generateEd25519Keypair,
 } from '@origintrail-official/dkg-core';
 import { GraphManager, OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 
 import { DKGPublisher } from '../src/dkg-publisher.js';
+import { swmKaWriteLockKey } from '../src/keyed-lock.js';
 import type { StageKnowledgeAssetSharedWorkingMemoryInputV1 } from '../src/knowledge-asset-swm-staging.js';
 import {
   resolveKnowledgeAssetOperationPublicQuads,
   resolveKnowledgeAssetWorkspaceHead,
   storeKnowledgeAssetOperationPublicQuads,
+  storeKnowledgeAssetWorkspaceHead,
 } from '../src/workspace-resolution.js';
 import type { WorkspacePublicSnapshotStore } from '../src/workspace-snapshot-store.js';
+import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
 
 const CONTEXT_GRAPH_ID = 'staging-lock-cg';
 const UAL = 'did:dkg:otp:20430/0x1111111111111111111111111111111111111111/7';
@@ -27,7 +31,67 @@ const B: readonly Quad[] = Object.freeze([
   Object.freeze({ subject: 'urn:asset', predicate: 'urn:value', object: '"b"', graph: '' }),
 ]);
 
+const ALLOW_LIST = { accessPolicy: 'allowList' as const, allowedPeers: ['peer-a', 'peer-b'] };
+
 describe('knowledge-asset SWM staging', () => {
+  it('atomically accompanies a root stage while leaving named staging unchanged', async () => {
+    const store = new OxigraphStore();
+    const keypair = await generateEd25519Keypair();
+    const settle = vi.fn();
+    const markerGraph = 'urn:test:late-root-boundary';
+    const markerSubject = 'urn:test:late-root-boundary:stage';
+    const resolveCompanion = vi.fn(() => ({
+      graphUri: markerGraph,
+      subject: markerSubject,
+      quads: [{
+        subject: markerSubject,
+        predicate: 'urn:test:entry',
+        object: '"stage"',
+        graph: markerGraph,
+      }],
+      settle,
+    }));
+    const publisher = new DKGPublisher({
+      store,
+      chain: { chainId: 'none' } as never,
+      eventBus: new TypedEventBus(),
+      keypair,
+      resolveDurableRootMaterializationAtomicCompanion: resolveCompanion,
+    });
+
+    const staged = await publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
+      contextGraphId: CONTEXT_GRAPH_ID,
+      kaUal: UAL,
+      assertionVersion: VERSION,
+      shareOperationId: 'operation-root-companion',
+      quads: A,
+      privateTripleCount: 0,
+    });
+
+    expect(resolveCompanion).toHaveBeenCalledWith({
+      contextGraphId: CONTEXT_GRAPH_ID,
+      kaUal: UAL,
+      assertionVersion: VERSION,
+      shareOperationId: 'operation-root-companion',
+    });
+    expect(settle).toHaveBeenCalledWith(true);
+    await expect(store.hasGraph(staged.swmGraph)).resolves.toBe(true);
+    await expect(store.query(
+      `ASK { GRAPH <${markerGraph}> { <${markerSubject}> ?p ?o } }`,
+    )).resolves.toMatchObject({ type: 'boolean', value: true });
+
+    await publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
+      contextGraphId: CONTEXT_GRAPH_ID,
+      kaUal: UAL,
+      assertionVersion: '3',
+      shareOperationId: 'operation-named-no-companion',
+      quads: B,
+      privateTripleCount: 0,
+      subGraphName: 'named',
+    });
+    expect(resolveCompanion).toHaveBeenCalledTimes(1);
+  });
+
   it('shares one store-scoped lock domain and preserves an older immutable operation', async () => {
     const store = new OxigraphStore();
     const graphManager = new GraphManager(store);
@@ -236,6 +300,133 @@ describe('knowledge-asset SWM staging', () => {
     if (externalSnapshots) expect(fixture.snapshotStore.getSnapshot).toHaveBeenCalledOnce();
   });
 
+  it.each([{ accessPolicy: 'public' as const }, { accessPolicy: 'ownerOnly' as const }, ALLOW_LIST])('leaves the head of its own share in place when a direct update carries the same content ($accessPolicy)', async (settings) => {
+    const fixture = await createReusableOperation(settings);
+    const before = await resolveKnowledgeAssetWorkspaceHead(fixture.headInput);
+
+    // A direct update names no access policy.
+    const staged = await fixture.publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
+      ...fixture.input, shareOperationId: 'direct-update', accessPolicy: undefined, allowedPeers: undefined, timestamp: new Date(),
+    });
+
+    expect(await resolveKnowledgeAssetWorkspaceHead(fixture.headInput)).toEqual(before);
+    // The update still has rows of its own, and its reference names them.
+    expect(staged).toEqual({ ...fixture.staged, shareOperationId: 'direct-update' });
+    await expect(resolveKnowledgeAssetOperationPublicQuads({
+      ...fixture.headInput, assertionVersion: VERSION, shareOperationId: 'direct-update',
+    })).resolves.toMatchObject({ publicQuadsDigest: staged.publicQuadsDigest });
+    // With the settings of the share: the head goes over to the update when the share expires.
+    await storeKnowledgeAssetWorkspaceHead({ ...fixture.headInput, assertionVersion: VERSION, shareOperationId: 'direct-update' });
+    expect(await resolveKnowledgeAssetWorkspaceHead(fixture.headInput)).toMatchObject({
+      shareOperationIds: ['direct-update'], access: before!.access,
+    });
+  });
+
+  it.each([
+    { field: 'a newer version', changed: { assertionVersion: '3' } },
+    { field: 'other public content', changed: { quads: B } },
+    { field: 'other private content', changed: { privateMerkleRoot: new Uint8Array(32).fill(9) } },
+    { field: 'another private count', changed: { privateTripleCount: 2 } },
+    { field: 'another peer', changed: { publisherPeerId: 'other-publisher' } },
+    { field: 'another access policy', changed: { accessPolicy: 'public' } },
+    { field: 'another list of peers', shared: ALLOW_LIST, changed: { ...ALLOW_LIST, allowedPeers: ['peer-a'] } },
+  ] satisfies { field: string; shared?: Change; changed: Change }[])(
+    'points the head at a direct update with $field', async ({ shared, changed }: { shared?: Change; changed: Change }) => {
+      const fixture = await createReusableOperation(shared);
+      await fixture.publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
+        ...fixture.input, shareOperationId: 'direct-update', accessPolicy: undefined, ...changed,
+      });
+      expect(await resolveKnowledgeAssetWorkspaceHead(fixture.headInput))
+        .toMatchObject({ shareOperationIds: ['direct-update'] });
+    },
+  );
+
+  it('atomically backfills a root boundary when reusing an unmarked queued intent', async () => {
+    const fixture = await createReusableOperation();
+    const markerGraph = 'urn:test:late-root-boundary';
+    const markerSubject = 'urn:test:late-root-boundary:reuse';
+    const settle = vi.fn();
+    const publisher = new DKGPublisher({
+      store: fixture.store,
+      chain: { chainId: 'none' } as never,
+      eventBus: new TypedEventBus(),
+      keypair: await generateEd25519Keypair(),
+      resolveDurableRootMaterializationAtomicCompanion: () => ({
+        graphUri: markerGraph,
+        subject: markerSubject,
+        quads: [{
+          subject: markerSubject,
+          predicate: 'urn:test:entry',
+          object: '"reuse"',
+          graph: markerGraph,
+        }],
+        settle,
+      }),
+    });
+
+    await expect(publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
+      ...fixture.input,
+      reuseExistingOperation: true,
+    })).resolves.toEqual(fixture.staged);
+
+    expect(settle).toHaveBeenCalledWith(true);
+    await expect(readGraphObjects(fixture.store, fixture.staged.swmGraph))
+      .resolves.toEqual(['"a"']);
+    await expect(fixture.store.query(
+      `ASK { GRAPH <${markerGraph}> { <${markerSubject}> ?p ?o } }`,
+    )).resolves.toMatchObject({ type: 'boolean', value: true });
+  });
+
+  it.each([
+    { outcome: 'capability refusal' as const, expected: false },
+    { outcome: 'indeterminate throw' as const, expected: undefined },
+  ])('settles $outcome while refusing an unmarked queued-intent reuse', async ({ outcome, expected }) => {
+    const fixture = await createReusableOperation();
+    const settle = vi.fn();
+    const failure = new Error('compound replacement interrupted');
+    if (outcome === 'capability refusal') {
+      Object.defineProperty(fixture.store, 'replaceGraphAndSubject', {
+        configurable: true,
+        value: undefined,
+      });
+    } else {
+      vi.spyOn(fixture.store, 'replaceGraphAndSubject').mockRejectedValueOnce(failure);
+    }
+    const publisher = new DKGPublisher({
+      store: fixture.store,
+      chain: { chainId: 'none' } as never,
+      eventBus: new TypedEventBus(),
+      keypair: await generateEd25519Keypair(),
+      resolveDurableRootMaterializationAtomicCompanion: () => ({
+        graphUri: 'urn:test:late-root-boundary',
+        subject: 'urn:test:late-root-boundary:reuse-failure',
+        quads: [{
+          subject: 'urn:test:late-root-boundary:reuse-failure',
+          predicate: 'urn:test:entry',
+          object: '"reuse-failure"',
+          graph: 'urn:test:late-root-boundary',
+        }],
+        settle,
+      }),
+    });
+
+    const operation = publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
+      ...fixture.input,
+      reuseExistingOperation: true,
+    });
+    if (outcome === 'capability refusal') {
+      await expect(operation).rejects.toMatchObject({
+        code: 'ATOMIC_GRAPH_REPLACE_UNSUPPORTED',
+      });
+    } else {
+      await expect(operation).rejects.toBe(failure);
+    }
+    expect(settle).toHaveBeenCalledWith(expected);
+    await expect(fixture.store.query(
+      'ASK { GRAPH <urn:test:late-root-boundary> { ?s ?p ?o } }',
+    )).resolves.toMatchObject({ type: 'boolean', value: false });
+  });
+
   it.each([
     { field: 'share identity', changed: { shareOperationId: 'other-operation' } },
     { field: 'assertion version', changed: { assertionVersion: '3' } },
@@ -373,7 +564,179 @@ describe('knowledge-asset SWM staging', () => {
     assertNoWrites();
     expect(fixture.snapshotStore.putSnapshot).not.toHaveBeenCalled();
   });
+
+  describe('when the companion refuses for a reason that passes', () => {
+    const refusal = () => Object.assign(new Error('retirement is in progress'), {
+      code: 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS',
+    });
+
+    /** A publisher over a stand-in resolver that refuses `refusals` times, and a stand-in wait. */
+    async function fencedPublisher(
+      refusals: number,
+      wait?: (store: OxigraphStore, publisher: DKGPublisher) => Promise<void>,
+    ) {
+      const store = new OxigraphStore();
+      const writeLocks = new Map<string, Promise<void>>();
+      const resolve = vi.fn(() => {
+        if (resolve.mock.calls.length <= refusals) throw refusal();
+        return undefined;
+      });
+      const awaitAdmission = vi.fn(async (_input: { contextGraphId: string; kaUal: string; limitMs?: number }) => {
+        // Whoever makes the resolver refuse may need the asset's lock to finish.
+        expect(writeLocks.size).toBe(0);
+        await wait?.(store, publisher);
+      });
+      const publisher = new DKGPublisher({
+        store,
+        chain: { chainId: 'none' } as never,
+        eventBus: new TypedEventBus(),
+        keypair: await generateEd25519Keypair(),
+        writeLocks,
+        resolveDurableRootMaterializationAtomicCompanion: wait === undefined
+          ? resolve : Object.assign(resolve, { awaitAdmission }),
+      });
+      const stage = (extra: Partial<StageKnowledgeAssetSharedWorkingMemoryInputV1> = {}) => (
+        publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
+          contextGraphId: CONTEXT_GRAPH_ID,
+          kaUal: UAL,
+          assertionVersion: VERSION,
+          shareOperationId: 'fenced-operation',
+          quads: A,
+          ...extra,
+        }));
+      return { store, resolve, awaitAdmission, stage };
+    }
+    const noWait = async () => {};
+
+    it('waits without the lock and stages again, within one bound over all its waits', async () => {
+      const { resolve, awaitAdmission, stage } = await fencedPublisher(2, async () => {
+        await new Promise((done) => setTimeout(done, 5));
+      });
+      await expect(stage()).resolves.toMatchObject({ shareOperationId: 'fenced-operation' });
+      expect(resolve).toHaveBeenCalledTimes(3);
+      const [first, second] = awaitAdmission.mock.calls.map(([input]) => input);
+      expect(first).toEqual({ contextGraphId: CONTEXT_GRAPH_ID, kaUal: UAL, limitMs: 30_000 });
+      expect(second!.limitMs).toBeLessThan(30_000);
+    });
+
+    it('does not wait when nothing refuses, and gives up after three waits', async () => {
+      const free = await fencedPublisher(0, noWait);
+      await free.stage();
+      expect(free.awaitAdmission).not.toHaveBeenCalled();
+
+      const stuck = await fencedPublisher(100, noWait);
+      await expect(stuck.stage()).rejects.toMatchObject({ code: refusal().code });
+      expect(stuck.awaitAdmission).toHaveBeenCalledTimes(3);
+      expect(stuck.resolve).toHaveBeenCalledTimes(4);
+    });
+
+    it('passes the refusal on at once for a resolver that has no wait', async () => {
+      const { resolve, stage } = await fencedPublisher(1);
+      await expect(stage()).rejects.toMatchObject({ code: refusal().code });
+      expect(resolve).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves content alone that another share wrote during the wait', async () => {
+      const { store, stage } = await fencedPublisher(1, async (target) => {
+        const newer = {
+          store: target, graphManager: new GraphManager(target), contextGraphId: CONTEXT_GRAPH_ID, kaUal: UAL,
+          assertionVersion: VERSION, shareOperationId: 'newer-share', quads: B, privateTripleCount: 0,
+        };
+        await storeKnowledgeAssetOperationPublicQuads(newer);
+        await storeKnowledgeAssetWorkspaceHead(newer);
+      });
+      await expect(stage()).rejects.toMatchObject({ code: refusal().code });
+      await expect(resolveKnowledgeAssetWorkspaceHead({
+        store, graphManager: new GraphManager(store), contextGraphId: CONTEXT_GRAPH_ID, kaUal: UAL,
+      })).resolves.toMatchObject({ shareOperationId: 'newer-share' });
+    });
+
+    // What a lease does with a finalized copy while the staging waits for it: it removes the copy and its head.
+    it.each([
+      ['stages over', 'an earlier version', '1'],
+      ['gives way after', 'the version being staged', VERSION],
+    ])('%s a head that the clean-up removed, of %s', async (outcome, _of, headVersion) => {
+      const [agentAddress, kaNumber] = UAL.split('/').slice(1);
+      let cleanedUp = false;
+      const { store, stage } = await fencedPublisher(1, async (_store, publisher) => {
+        cleanedUp = await publisher.clearPublishedKnowledgeAssetSwm(
+          CONTEXT_GRAPH_ID,
+          { kind: 'named-lifecycle', identity: { agentAddress: agentAddress!, kaNumber: BigInt(kaNumber!) } },
+          undefined,
+          createOperationContext('system'),
+          UAL,
+        );
+      });
+      const graphManager = new GraphManager(store);
+      const finalized = {
+        store, graphManager, contextGraphId: CONTEXT_GRAPH_ID, kaUal: UAL,
+        assertionVersion: headVersion, shareOperationId: 'finalized-share', quads: B, privateTripleCount: 0,
+      };
+      await storeKnowledgeAssetOperationPublicQuads(finalized);
+      await storeKnowledgeAssetWorkspaceHead(finalized);
+      const head = () => resolveKnowledgeAssetWorkspaceHead({
+        store, graphManager, contextGraphId: CONTEXT_GRAPH_ID, kaUal: UAL,
+      });
+
+      if (outcome === 'stages over') {
+        await expect(stage()).resolves.toMatchObject({ shareOperationId: 'fenced-operation' });
+        await expect(head()).resolves.toMatchObject({ assertionVersion: VERSION, shareOperationId: 'fenced-operation' });
+      } else {
+        await expect(stage()).rejects.toMatchObject({ code: refusal().code, sharedDuringWait: true });
+        await expect(head()).resolves.toBeUndefined();
+      }
+      expect(cleanedUp).toBe(true);
+    });
+  });
+
+  it('lets a share of the same asset write only after a staging in progress has ended', async () => {
+    const agentAddress = '0x1234567890abcdef1234567890abcdef12345678';
+    const store = new OxigraphStore();
+    const publisher = new DKGPublisher({
+      store, chain: { chainId: 'none' } as never, eventBus: new TypedEventBus(), keypair: await generateEd25519Keypair(),
+    });
+    await publisher.assertionCreate(CONTEXT_GRAPH_ID, 'asset', agentAddress);
+    await publisher.assertionWrite(CONTEXT_GRAPH_ID, 'asset', agentAddress, [...B]);
+    const { kaUal, assertionVersion, sharedGraphUri } = await finalizeRootlessAssertionForTest({
+      publisher, store, contextGraphId: CONTEXT_GRAPH_ID, name: 'asset', agentAddress,
+    });
+
+    // Hold the staging between its graph and its head.
+    let reached!: () => void;
+    let goOn!: () => void;
+    const midway = new Promise<void>((resolve) => { reached = resolve; });
+    const held = new Promise<void>((resolve) => { goOn = resolve; });
+    const insert = store.insert.bind(store);
+    vi.spyOn(store, 'insert').mockImplementation(async (quads) => {
+      if (quads.some((quad) => quad.object === '"publish-operation"')) { reached(); await held; }
+      return insert(quads);
+    });
+    const staging = publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
+      contextGraphId: CONTEXT_GRAPH_ID, kaUal, assertionVersion, shareOperationId: 'publish-operation', quads: A,
+    });
+    await midway;
+    const waitsForLock = vi.spyOn(publisher.writeLocks, 'set');
+    let shared = false;
+    const share = publisher.assertionPromote(CONTEXT_GRAPH_ID, 'asset', agentAddress, { publisherPeerId: 'peer' })
+      .then((result) => { shared = true; return result; });
+    const lockKey = swmKaWriteLockKey(CONTEXT_GRAPH_ID, undefined, kaUal);
+    while (!shared && !waitsForLock.mock.calls.some(([key]) => key === lockKey)) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    expect(shared).toBe(false);
+    goOn();
+    await staging;
+    const { shareOperationId } = await share;
+
+    const content = await store.query(`SELECT ?o WHERE { GRAPH <${sharedGraphUri}> { ?s ?p ?o } }`);
+    expect(content).toMatchObject({ bindings: [{ o: '"b"' }] });
+    await expect(resolveKnowledgeAssetWorkspaceHead({
+      store, graphManager: new GraphManager(store), contextGraphId: CONTEXT_GRAPH_ID, kaUal,
+    })).resolves.toMatchObject({ shareOperationId });
+  });
 });
+
+type Change = Partial<StageKnowledgeAssetSharedWorkingMemoryInputV1>;
 
 async function createReusableOperation(
   overrides: Partial<StageKnowledgeAssetSharedWorkingMemoryInputV1> = {},

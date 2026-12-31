@@ -13,10 +13,9 @@
 #      - response carries status=confirmed AND non-empty txHash
 #      - KnowledgeCollectionStorage.getKnowledgeAssetMetadata(kaId)
 #        returns merkleRoots.length > 0 and byteSize > 0
-#      - edge daemon log emitted the LU-5 encryption breadcrumb
-#      - each core daemon log emitted a StorageACK signing breadcrumb for
-#        the encrypted publish-intent (`isEncryptedPayload=true`)
-#      - edge daemon log did NOT emit the old "Identity not set" warn
+#      - edge daemon log emitted the LU-5 encryption breadcrumb, submitted
+#        the publish as a curated catalog and with attributionId=0
+#      - edge daemon log lists the ACKs of the cores and the quorum
 #
 # The script talks ONLY to the daemon HTTP API and the Hardhat JSON-RPC
 # (for the on-chain read-back). No direct library calls, no custom test
@@ -99,7 +98,7 @@ log "Creating curated CG '$CG_LOCAL_ID' on node $EDGE_CURATOR_NODE with $MEMBER_
 
 # Snapshot daemon log line counts BEFORE the publish so we only grep new lines.
 # Using flat env vars instead of `declare -A` for macOS bash 3.x compat.
-LOG_BASELINE_DIR=$(mktemp -d -t lu5-log-baseline)
+LOG_BASELINE_DIR=$(mktemp -d -t lu5-log-baseline.XXXXXX)
 for n in "${CORE_NODES[@]}" "$EDGE_CURATOR_NODE"; do
   f=$(node_log "$n")
   wc -l < "$f" 2>/dev/null | tr -d ' ' > "$LOG_BASELINE_DIR/$n" || echo 0 > "$LOG_BASELINE_DIR/$n"
@@ -149,7 +148,7 @@ WRITE_RESP=$(devnet_create_shared_ka "$EDGE_CURATOR_NODE" "$(cat <<EOF
 EOF
 )")
 log "write response: $WRITE_RESP"
-printf '%s' "$WRITE_RESP" | grep -qE '"triplesWritten":[1-9]' || fail "SWM write did not report triplesWritten > 0"
+grep -qE '"triplesWritten":[1-9]' <<<"$WRITE_RESP" || fail "SWM write did not report triplesWritten > 0"
 
 sleep 2  # let SWM gossip settle
 
@@ -229,7 +228,7 @@ EDGE_BASELINE=$(cat "$LOG_BASELINE_DIR/$EDGE_CURATOR_NODE")
 EDGE_NEW=""
 for _ in $(seq 1 60); do
   EDGE_NEW=$(tail -n "+$((EDGE_BASELINE + 1))" "$EDGE_LOG")
-  if printf '%s' "$EDGE_NEW" | grep -qE 'LU-5: curated CG .* wrapping inline ACK payload with chain-key AEAD'; then
+  if grep -qE 'LU-5: curated CG .* wrapping inline ACK payload with chain-key AEAD' <<<"$EDGE_NEW"; then
     break
   fi
   sleep 1
@@ -238,35 +237,26 @@ done
 # LU-5 breadcrumb: agent layer wraps the inline ACK payload with the
 # chain-key AEAD for curated CGs. Hard-pin the exact log line so a future
 # regression to the publish path is caught immediately.
-if printf '%s' "$EDGE_NEW" | grep -qE 'LU-5: curated CG .* wrapping inline ACK payload with chain-key AEAD'; then
+if grep -qE 'LU-5: curated CG .* wrapping inline ACK payload with chain-key AEAD' <<<"$EDGE_NEW"; then
   log "✓ edge log shows LU-5 chain-key AEAD wrap fired"
 else
   fail "regression: LU-5 encryption breadcrumb missing in edge log (agent layer did not detect curated CG?)"
 fi
 
-# Pin the publisher's ciphertext-byteSize log too — confirms the
-# encrypted-payload byteSize override is in effect.
-if printf '%s' "$EDGE_NEW" | grep -qE 'byteSize=[0-9]+ \[ciphertext\]'; then
-  log "✓ edge log shows ciphertext byteSize override fired"
-else
-  warn "expected '[ciphertext]' marker on the V10 submit log — check publisher byteSize override"
-fi
+# The submit line says what the network sees of the publish: for a curated CG
+# a catalog, not the content.
+grep -qE 'Submitting V10 on-chain publish tx \(.*\[catalog\]' <<<"$EDGE_NEW" \
+  || fail "regression: the edge log has no on-chain publish submitted as a curated catalog"
+log "✓ edge log shows the publish submitted as a curated catalog"
 
 # attribution: edge publishes with attributionId=0 (no-attribution mode,
 # OT-RFC-38 §1.1). This used to be the "skip on-chain" path; the gate
 # fix in dkg-publisher.ts makes it the no-attribution submit path.
-if printf '%s' "$EDGE_NEW" | grep -qE 'Signing on-chain publish \(attributionId=0,'; then
+if grep -qE 'Signing on-chain publish \(attributionId=0,' <<<"$EDGE_NEW"; then
   log "✓ edge log shows attributionId=0 (no-attribution publish, OT-RFC-38 §1.1)"
 else
-  warn "expected attributionId=0 publish — edge agent may have a Profile?"
+  fail "expected an attributionId=0 publish in the edge log — does the edge agent have a Profile?"
 fi
-
-# Gate regression: the OLD "Identity not set (0) — skipping on-chain publish"
-# warn MUST NOT appear.
-if printf '%s' "$EDGE_NEW" | grep -qE 'Identity not set \(0\)'; then
-  fail "regression: edge log still emits the dropped 'Identity not set (0) — skipping on-chain publish' gate"
-fi
-log "✓ no 'Identity not set' regression"
 
 # --- 8. ACK quorum forensics (publisher side) -------------------------------
 
@@ -289,7 +279,7 @@ printf '%s\n' "$ACK_LINES" | sed 's/^/    /'
 # --- 9. Cross-check via /api/context-graph/list -----------------------------
 
 LIST_RESP=$(api_call "$EDGE_CURATOR_NODE" GET /api/context-graph/list)
-if printf '%s' "$LIST_RESP" | grep -q "$CG_LOCAL_ID"; then
+if grep -q "$CG_LOCAL_ID" <<<"$LIST_RESP"; then
   log "✓ CG $CG_LOCAL_ID visible in /api/context-graph/list on edge curator"
 else
   warn "CG missing from /api/context-graph/list (cosmetic, not blocking)"

@@ -1,11 +1,7 @@
 import type { TripleStore, Quad } from '@origintrail-official/dkg-storage';
 import { deleteByPatternWithoutCount, GraphManager } from '@origintrail-official/dkg-storage';
-import type {
-  EventBus,
-  KAUpdateRequestMsg,
-  OperationContext,
-} from '@origintrail-official/dkg-core';
-import type { ChainAdapter, KAUpdateVerification } from '@origintrail-official/dkg-chain';
+import type { EventBus, KAUpdateRequestMsg, OperationContext } from '@origintrail-official/dkg-core';
+import type { ChainAdapter } from '@origintrail-official/dkg-chain';
 import {
   Logger,
   createOperationContext,
@@ -19,14 +15,21 @@ import {
   knowledgeAssetLayerGraphUri,
   validateSubGraphName,
   assertSafeIri,
-  assertSafeRdfTerm,
+  assertSafeRdfTerm, decodeKAUpdateRequest,
 } from '@origintrail-official/dkg-core';
-import { decodeKAUpdateRequest } from '@origintrail-official/dkg-core';
 import { parseSimpleNQuads } from './publish-handler.js';
 import { skolemizeByEntity } from './auto-partition.js';
-import { validateCanonicalGraphScopedKnowledgeAssetPayload } from './validation.js';
+import { inheritedAccessPolicy, storedPrivateContent } from './inherited-access-policy.js';
+import { assertWritableQuadTerms, validateCanonicalGraphScopedKnowledgeAssetPayload } from './validation.js';
+import { assertNoReceivedProtocolMetadata } from './protocol-metadata.js';
 import { computeTripleHashV10 as computeTripleHash, computeFlatKCRootV10 as computeFlatKCRoot } from './merkle.js';
 import { hasValidGraphScopedContent } from './graph-publish-envelope.js';
+import { removeCopyOfReplacedVersion } from './replaced-version-copy.js';
+import { dropPublishedShare } from './newer-catalog-share.js';
+import { isReceivedUpdateByNewOwner } from './update-by-new-owner.js';
+import { UpdateReceiptLooks } from './update-receipt-looks.js';
+import { readStoredAsset } from './root-scoped-metadata.js';
+import { updateGraphMismatch } from './update-graph-binding.js';
 import {
   promoteUpdatedKaToPerCgId,
   resolveUalByBatchId,
@@ -131,6 +134,7 @@ export class UpdateHandler {
   private readonly chain: ChainAdapter;
   private readonly eventBus: EventBus;
   private readonly log = new Logger('UpdateHandler');
+  private readonly receiptLooks = new UpdateReceiptLooks();
 
   /**
    * Track the highest applied (blockNumber, txIndex) per (contextGraphId:batchId).
@@ -152,6 +156,7 @@ export class UpdateHandler {
    * `kc-not-synced` for them, exactly as before this fix).
    */
   private readonly resolveOnChainCgId?: ResolveOnChainCgId;
+  private readonly writeLocks: Map<string, Promise<void>>;
 
   constructor(
     store: TripleStore,
@@ -160,6 +165,8 @@ export class UpdateHandler {
     options?: {
       knownBatchContextGraphs?: Map<string, string>;
       resolveOnChainCgId?: ResolveOnChainCgId;
+      /** The node's shared-memory write locks. */
+      writeLocks?: Map<string, Promise<void>>;
     },
   ) {
     this.store = store;
@@ -168,7 +175,11 @@ export class UpdateHandler {
     this.eventBus = eventBus;
     this.knownBatchContextGraphs = options?.knownBatchContextGraphs ?? new Map();
     this.resolveOnChainCgId = options?.resolveOnChainCgId;
+    this.writeLocks = options?.writeLocks ?? new Map();
   }
+
+  /** Shutdown: updates that wait for their transaction to become visible are dropped. */
+  endWaits(): void { this.receiptLooks.endWaits(); }
 
   async handle(data: Uint8Array, fromPeerId: string): Promise<void> {
     let ctx = createOperationContext('ka-update');
@@ -178,14 +189,7 @@ export class UpdateHandler {
         ctx = createOperationContext('ka-update', request.operationId);
       }
       const graphUpdate = resolveGraphScopedUpdateRequest(request);
-      const {
-        contextGraphId: contextGraphId,
-        batchId,
-        nquads,
-        manifest,
-        publisherAddress,
-        txHash,
-      } = request;
+      const { contextGraphId, batchId, nquads, manifest, publisherAddress, txHash } = request;
 
       this.log.info(
         ctx,
@@ -211,6 +215,7 @@ export class UpdateHandler {
       let verifiedBlockNumber: number | undefined;
       let verifiedTxIndex: number | undefined;
       let verifiedMerkleRootCount: bigint | undefined;
+      let verifiedAuthorAddress: string | undefined;
 
       if (!this.chain.verifyKAUpdate) {
         if (this.chain.chainId !== 'none') {
@@ -218,7 +223,8 @@ export class UpdateHandler {
           return;
         }
       } else {
-        const verification: KAUpdateVerification = await this.chain.verifyKAUpdate(txHash, BigInt(batchId), publisherAddress);
+        const verification = await this.receiptLooks.verify(data, fromPeerId, () => this.chain.verifyKAUpdate!(txHash, BigInt(batchId), publisherAddress));
+        if (!verification) return;
         if (!verification.verified) {
           this.log.warn(ctx, `KA update rejected: tx ${txHash} not verified for batchId=${batchId} publisher=${publisherAddress}`);
           return;
@@ -227,6 +233,7 @@ export class UpdateHandler {
         verifiedBlockNumber = verification.blockNumber;
         verifiedTxIndex = verification.txIndex ?? 0;
         verifiedMerkleRootCount = verification.merkleRootCount;
+        verifiedAuthorAddress = verification.authorAddress;
       }
 
       // Ordering: use canonical (blockNumber, txIndex) for deterministic state across nodes.
@@ -246,30 +253,39 @@ export class UpdateHandler {
         }
       }
 
+      // The transaction gives the asset's content, and the chain the graph the
+      // asset is in: an update is applied in that graph only, in either format.
+      if (this.chain.chainId !== 'none') {
+        const mismatch = await updateGraphMismatch(this.chain, this.resolveOnChainCgId, contextGraphId, BigInt(batchId));
+        if (mismatch !== undefined) {
+          this.log.warn(ctx, `KA update rejected: ${mismatch}`);
+          return;
+        }
+      }
+
+      const wireQuads = assertNoReceivedProtocolMetadata(parseSimpleNQuads(new TextDecoder().decode(nquads)));
       if (graphUpdate) {
         await this.applyGraphScopedUpdate({
           request,
           graphUpdate,
+          wireQuads,
           fromPeerId,
           verifiedMerkleRoot,
           verifiedBlockNumber,
           verifiedTxIndex,
           verifiedMerkleRootCount,
+          verifiedAuthorAddress,
           ctx,
         });
         return;
       }
 
       // Merkle root integrity: recompute from the received payload (flat mode).
-      //
-      // Issue #31: the KC root on-chain is computed over public triple hashes
-      // *plus* each KA's privateMerkleRoot as a synthetic leaf (matches
-      // publisher/dkg-publisher.ts#computeUpdateAndPublish and publish-handler
-      // on ingest). Passing `[]` here would only match updates that carry zero
-      // private quads — any legitimate update with private commitments would be
-      // silently rejected for "merkle root mismatch". The manifest carries each
-      // root's privateMerkleRoot in the same order the publisher used to build
-      // the KC root, so we just forward them.
+      // Issue #31: the KC root on-chain covers public triple hashes *plus* each
+      // KA's privateMerkleRoot as a synthetic leaf (as computeUpdateAndPublish
+      // and publish-handler do). Passing `[]` would reject every update with
+      // private commitments; the manifest carries each root's privateMerkleRoot
+      // in the order the publisher used, so we forward them.
       await this.graphManager.ensureContextGraph(contextGraphId);
       // Uniform layout: a KA update replaces the published data in the SAME per-KA
       // verifiable-memory graph the original publish wrote (…/_verifiable_memory/{author}/{number}),
@@ -281,8 +297,7 @@ export class UpdateHandler {
         '0x' + (vmBatch >> 96n).toString(16).padStart(40, '0'),
         vmBatch & ((1n << 96n) - 1n),
       );
-      const nquadsStr = new TextDecoder().decode(nquads);
-      const quads = parseSimpleNQuads(nquadsStr);
+      const quads = assertWritableQuadTerms(wireQuads, manifest.map((m) => m.rootEntity));
 
       const privateRoots = manifest
         .map((m) => m.privateMerkleRoot)
@@ -341,6 +356,17 @@ export class UpdateHandler {
       if (!ual) {
         ual = await this.deterministicUal(BigInt(batchId));
       }
+      if (ual) {
+        const stored = await readStoredAsset(this.store, { contextGraphId, metaGraph: labelMeta, ual });
+        if (stored.version !== undefined) {
+          this.log.info(ctx, `KA update skipped: ${ual} takes graph-scoped updates`);
+          return;
+        }
+        if (stored.keepsMetadata) {
+          this.log.info(ctx, `KA update skipped: this node keeps the metadata it has for ${ual}`);
+          return;
+        }
+      }
 
       const updateVersion: MaterializedVersion = {
         blockNumber: verifiedBlockNumber ?? 0,
@@ -365,7 +391,7 @@ export class UpdateHandler {
       // and refresh `merkleRoot`. The version guard makes a late stale
       // re-materialisation a no-op.
       if (ual) {
-        await restateLabelGraphForUpdate({
+        const restated = await restateLabelGraphForUpdate({
           store: this.store,
           dataGraph,
           metaGraph: labelMeta,
@@ -375,6 +401,10 @@ export class UpdateHandler {
           privateRootByRoot,
           version: updateVersion,
         });
+        if (!restated) {
+          this.log.info(ctx, `KA update skipped: this node has a newer version of ${ual}`);
+          return;
+        }
       } else {
         // No chain address to mint a UAL: fall back to legacy apply (no
         // prior-root purge). Should not happen on a configured chain.
@@ -394,24 +424,24 @@ export class UpdateHandler {
         const swmMeta = this.graphManager.sharedMemoryMetaUri(contextGraphId);
         const allGraphs = await this.store.listGraphs();
         const swmGraphs = allGraphs.filter((g) => g === swmBucket || g.startsWith(`${swmBucket}/`));
-        for (const m of manifest) {
+        for (const rootEntity of partitioned.keys()) {
           for (const g of swmGraphs) {
-            await this.deleteEntityTriples(g, m.rootEntity);
+            await this.deleteEntityTriples(g, rootEntity);
           }
-          await deleteByPatternWithoutCount(this.store, { graph: swmMeta, subject: m.rootEntity });
+          await deleteByPatternWithoutCount(this.store, { graph: swmMeta, subject: rootEntity });
           // Detach the root from its WorkspaceOperation rows (and drop ops
           // that reference nothing else) so the PROTOCOL_SYNC TTL branch
           // stops serving the drained content to late subscribers.
           const ops = await this.store.query(
-            `SELECT DISTINCT ?op WHERE { GRAPH <${swmMeta}> { ?op (<http://dkg.io/ontology/rootEntity>|<http://dkg.io/ontology/entity>) <${m.rootEntity}> } }`,
+            `SELECT DISTINCT ?op WHERE { GRAPH <${swmMeta}> { ?op (<http://dkg.io/ontology/rootEntity>|<http://dkg.io/ontology/entity>) <${rootEntity}> } }`,
           );
           if (ops.type === 'bindings') {
             for (const row of ops.bindings) {
               const op = row['op'];
               if (!op) continue;
               await this.store.delete([
-                { subject: op, predicate: 'http://dkg.io/ontology/rootEntity', object: m.rootEntity, graph: swmMeta },
-                { subject: op, predicate: 'http://dkg.io/ontology/entity', object: m.rootEntity, graph: swmMeta },
+                { subject: op, predicate: 'http://dkg.io/ontology/rootEntity', object: rootEntity, graph: swmMeta },
+                { subject: op, predicate: 'http://dkg.io/ontology/entity', object: rootEntity, graph: swmMeta },
               ]);
               const remaining = await this.store.query(
                 `ASK { GRAPH <${swmMeta}> { <${op}> (<http://dkg.io/ontology/rootEntity>|<http://dkg.io/ontology/entity>) ?r } }`,
@@ -487,21 +517,25 @@ export class UpdateHandler {
   private async applyGraphScopedUpdate(input: {
     request: KAUpdateRequestMsg;
     graphUpdate: GraphScopedUpdateRequest;
+    wireQuads: Quad[];
     fromPeerId: string;
     verifiedMerkleRoot?: Uint8Array;
     verifiedBlockNumber?: number;
     verifiedTxIndex?: number;
     verifiedMerkleRootCount?: bigint;
+    verifiedAuthorAddress?: string;
     ctx: OperationContext;
   }): Promise<void> {
     const {
       request,
       graphUpdate,
+      wireQuads: parsed,
       fromPeerId,
       verifiedMerkleRoot,
       verifiedBlockNumber,
       verifiedTxIndex,
       verifiedMerkleRootCount,
+      verifiedAuthorAddress,
       ctx,
     } = input;
     const kaId = BigInt(request.batchId);
@@ -516,40 +550,6 @@ export class UpdateHandler {
       );
       return;
     }
-    if (this.chain.chainId !== 'none') {
-      if (!this.chain.getKAContextGraphId || !this.resolveOnChainCgId) {
-        this.log.warn(
-          ctx,
-          'KA update rejected: graph-scoped chain/context-graph binding views are unavailable',
-        );
-        return;
-      }
-      try {
-        const [chainContextGraphId, requestedContextGraphId] = await Promise.all([
-          this.chain.getKAContextGraphId(kaId),
-          this.resolveOnChainCgId(request.contextGraphId),
-        ]);
-        if (
-          requestedContextGraphId === null
-          || BigInt(requestedContextGraphId) !== chainContextGraphId
-        ) {
-          this.log.warn(
-            ctx,
-            `KA update rejected: context graph ${request.contextGraphId} resolves to ` +
-              `${requestedContextGraphId ?? '(unknown)'}, but chain binds kaId=${kaId} to ` +
-              `${chainContextGraphId}`,
-          );
-          return;
-        }
-      } catch (err) {
-        this.log.warn(
-          ctx,
-          `KA update rejected: unable to verify chain/context-graph binding for kaId=${kaId}: ` +
-            `${err instanceof Error ? err.message : String(err)}`,
-        );
-        return;
-      }
-    }
     if (
       verifiedMerkleRootCount !== undefined
       && BigInt(graphUpdate.scope.assertionVersion) !== verifiedMerkleRootCount
@@ -562,7 +562,6 @@ export class UpdateHandler {
       return;
     }
 
-    const parsed = parseSimpleNQuads(new TextDecoder().decode(request.nquads));
     const publicQuads = parsed.map((quad) => ({ ...quad, graph: '' }));
     if (publicQuads.length !== graphUpdate.publicTripleCount) {
       this.log.warn(
@@ -602,12 +601,6 @@ export class UpdateHandler {
       graphUpdate.scope,
       graphUpdate.subGraphName,
     );
-    const swmGraph = knowledgeAssetLayerGraphUri(
-      request.contextGraphId,
-      MemoryLayer.SharedWorkingMemory,
-      graphUpdate.scope,
-      graphUpdate.subGraphName,
-    );
     const metaGraph = contextGraphMetaUri(request.contextGraphId);
     const validation = validateCanonicalGraphScopedKnowledgeAssetPayload(
       parsed,
@@ -621,15 +614,11 @@ export class UpdateHandler {
       );
       return;
     }
-    const prior = await this.readGraphScopedMetadata(
-      metaGraph,
-      graphUpdate.scope.ual,
-    );
-    // An update replaces content but must inherit access control, publisher,
-    // author, and sub-graph identity from the already-synced KA. Applying it
-    // without the V2 label row would invent those security attributes from
-    // gossip. Defer instead; normal durable sync supplies the authoritative
-    // metadata and current graph together.
+    const prior = await this.readGraphScopedMetadata(metaGraph, graphUpdate.scope.ual);
+    // An update replaces content but must inherit access control, publisher and
+    // sub-graph identity from the already-synced KA (sub-graph only, when it is by
+    // a new owner). Without the V2 label row nothing is known to inherit. Defer
+    // instead; durable sync supplies the authoritative metadata and graph together.
     if (
       prior.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION
       || prior.assertionVersion === undefined
@@ -640,9 +629,7 @@ export class UpdateHandler {
       );
       return;
     }
-    if (
-      prior.subGraphName !== graphUpdate.subGraphName
-    ) {
+    if (prior.subGraphName !== graphUpdate.subGraphName) {
       this.log.warn(
         ctx,
         `KA update rejected: subGraphName ${graphUpdate.subGraphName ?? '(root)'} conflicts with ` +
@@ -675,21 +662,25 @@ export class UpdateHandler {
       batchId: kaId,
       chainId: this.chain.chainId,
     };
-    const accessPolicy = prior.accessPolicy
-      ?? (graphUpdate.privateTripleCount > 0 ? 'ownerOnly' : 'public');
+    const recorded = { ...graphUpdate.scope, kaId, metaGraph, authors: prior.authorAddress ? [prior.authorAddress] : [] };
+    const byNewOwner = verifiedAuthorAddress !== undefined && await isReceivedUpdateByNewOwner(
+      this.chain, this.store, recorded, verifiedAuthorAddress, (message) => this.log.warn(ctx, message));
+    const kept: Partial<typeof prior> = byNewOwner ? {} : prior;
+    const accessPolicy = inheritedAccessPolicy(
+      { accessPolicy: kept.accessPolicy, hasPrivateContent: kept.hasPrivateContent ?? false }, graphUpdate.privateTripleCount > 0);
     const metadata = generateGraphKnowledgeAssetMetadata(
       {
         ual: graphUpdate.scope.ual,
         contextGraphId: request.contextGraphId,
         merkleRoot: computedRoot,
-        publisherPeerId: prior.publisherPeerId ?? request.publisherPeerId ?? fromPeerId,
+        publisherPeerId: kept.publisherPeerId ?? request.publisherPeerId ?? fromPeerId,
         accessPolicy,
-        ...(accessPolicy === 'allowList' && prior.allowedPeers.length > 0
-          ? { allowedPeers: prior.allowedPeers }
+        ...(accessPolicy === 'allowList' && kept.allowedPeers?.length
+          ? { allowedPeers: kept.allowedPeers }
           : {}),
         timestamp: new Date(),
         subGraphName: graphUpdate.subGraphName,
-        authorAddress: prior.authorAddress ?? graphUpdate.scope.agentAddress,
+        authorAddress: verifiedAuthorAddress ?? prior.authorAddress ?? graphUpdate.scope.agentAddress,
         assertionVersion: graphUpdate.scope.assertionVersion,
         publicTripleCount: graphUpdate.publicTripleCount,
         privateTripleCount: graphUpdate.privateTripleCount,
@@ -717,13 +708,9 @@ export class UpdateHandler {
         ))) {
           return 'stale' as const;
         }
+        await removeCopyOfReplacedVersion(this.store, { ...graphUpdate.scope, assertionGraph: vmGraph, metaGraph });
         const replaced = await this.replaceGraphScopedMaterializationAtomically({
-          vmGraph,
-          metaGraph,
-          ual: graphUpdate.scope.ual,
-          publicQuads,
-          metadata,
-          version: updateVersion,
+          vmGraph, metaGraph, ual: graphUpdate.scope.ual, publicQuads, metadata, version: updateVersion,
         });
         if (!replaced) {
           throw Object.assign(
@@ -733,7 +720,6 @@ export class UpdateHandler {
             { code: 'KA_MATERIALIZATION_ATOMIC_UPDATE_UNSUPPORTED' },
           );
         }
-        await this.store.dropGraph(swmGraph);
         return 'applied' as const;
       },
     );
@@ -744,6 +730,9 @@ export class UpdateHandler {
       );
       return;
     }
+    const newer = await dropPublishedShare(this.store, this.writeLocks, { contextGraphId: request.contextGraphId, ...graphUpdate },
+      { publicQuads, privateMerkleRoot: graphUpdate.privateMerkleRoot });
+    if (newer !== undefined) this.log.info(ctx, `Kept the shared version ${newer} of ${graphUpdate.scope.ual}`);
 
     if (verifiedBlockNumber !== undefined) {
       this.appliedUpdates.set(`${request.contextGraphId}:${request.batchId}`, {
@@ -806,7 +795,7 @@ export class UpdateHandler {
       `INSERT DATA { GRAPH <${metaGraph}> {\n${metaTriples}\n} }`,
     ].filter(Boolean).join(';\n');
     await this.store.update(update, {
-      touchedGraphs: [vmGraph, metaGraph],
+      touchedGraphs: [vmGraph, metaGraph], writtenGraphs: [vmGraph, metaGraph],
       source: 'publisher.updateHandler.graphScopedMaterialization',
     });
     return true;
@@ -817,6 +806,7 @@ export class UpdateHandler {
     ual: string,
   ): Promise<{
     accessPolicy?: 'public' | 'ownerOnly' | 'allowList';
+    hasPrivateContent: boolean;
     allowedPeers: string[];
     publisherPeerId?: string;
     authorAddress?: string;
@@ -825,9 +815,10 @@ export class UpdateHandler {
     contentScopeVersion?: number;
   }> {
     const result = await this.store.query(
-      `SELECT ?policy ?allowedPeer ?publisherPeerId ?attributedTo ?subGraphName ?version ?scopeVersion WHERE {
+      `SELECT ?policy ?privateCount ?allowedPeer ?publisherPeerId ?attributedTo ?subGraphName ?version ?scopeVersion WHERE {
          GRAPH <${metaGraph}> {
            OPTIONAL { <${ual}> <${DKG_NS}accessPolicy> ?policy }
+           OPTIONAL { <${ual}> <${DKG_NS}privateTripleCount> ?privateCount }
            OPTIONAL { <${ual}> <${DKG_NS}allowedPeer> ?allowedPeer }
            OPTIONAL { <${ual}> <${DKG_NS}publisherPeerId> ?publisherPeerId }
            OPTIONAL { <${ual}> <${PROV_NS}wasAttributedTo> ?attributedTo }
@@ -837,7 +828,7 @@ export class UpdateHandler {
          }
        }`,
     );
-    if (result.type !== 'bindings') return { allowedPeers: [] };
+    if (result.type !== 'bindings') return { hasPrivateContent: false, allowedPeers: [] };
     const allowedPeers = new Set<string>();
     let accessPolicy: 'public' | 'ownerOnly' | 'allowList' | undefined;
     let publisherPeerId: string | undefined;
@@ -869,12 +860,9 @@ export class UpdateHandler {
     }
     return {
       accessPolicy,
+      hasPrivateContent: storedPrivateContent(result.bindings.map((row) => stripRdfLiteral(row['privateCount']))),
       allowedPeers: [...allowedPeers],
-      publisherPeerId,
-      authorAddress,
-      subGraphName,
-      assertionVersion,
-      contentScopeVersion,
+      publisherPeerId, authorAddress, subGraphName, assertionVersion, contentScopeVersion,
     };
   }
 

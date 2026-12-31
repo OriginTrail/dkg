@@ -4,6 +4,8 @@ export type ClosedDataReject = (message: string) => never;
 export interface ClosedDataSnapshotOptions {
   readonly prototypePolicy?: ClosedDataPrototypePolicy;
   readonly reject?: ClosedDataReject;
+  /** Optional domain classification for missing keys, only after unknown/symbol keys are refused. */
+  readonly rejectMissingFields?: (missing: readonly string[]) => never;
 }
 
 /** Canonical prototype check for closed untrusted data records. */
@@ -103,12 +105,20 @@ export function snapshotExactDataRecord<const Keys extends readonly string[]>(
   if (actual.some((key) => typeof key !== 'string')) {
     reject(`${label} must not contain symbol properties`);
   }
-  const strings = actual as string[];
-  const sortedExpected = [...expected].sort();
-  if (
-    strings.length !== sortedExpected.length
-    || [...strings].sort().some((key, index) => key !== sortedExpected[index])
-  ) {
+  // Wire records normally have only 2–8 fields. Sorting and copying both
+  // key lists for every RDF term is unnecessary: own keys are unique, so
+  // equal cardinality plus membership proves exact equality. Use a Set for
+  // wider schemas to avoid quadratic membership checks.
+  const expectedSet = expected.length > 8 ? new Set(expected) : undefined;
+  const hasUnknown = actual.some((key) => expectedSet
+    ? !expectedSet.has(key as string)
+    : !expected.includes(key as string));
+  if (actual.length !== expected.length || hasUnknown) {
+    if (!hasUnknown && options.rejectMissingFields) {
+      const present = new Set(actual);
+      const missing = expected.filter((key) => !present.has(key));
+      if (missing.length > 0) options.rejectMissingFields(Object.freeze(missing));
+    }
     reject(`${label} has unknown or missing fields`);
   }
 

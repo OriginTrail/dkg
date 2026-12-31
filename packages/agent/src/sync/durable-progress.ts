@@ -1,4 +1,4 @@
-import type { DurableSyncResult } from '../dkg-agent-types.js';
+import type { DurableSyncCounters, DurableSyncResult } from '../dkg-agent-types.js';
 
 /**
  * The common progress counters emitted by durable and shared-memory sync.
@@ -11,6 +11,8 @@ export interface DurableProgressSummary {
   readonly insertedMetaTriples?: number;
   readonly metaOnlyResponses?: number;
   readonly verifiedPrivateOnlyResponses?: number;
+  /** Assets of a completed generation already stored and current on chain; durable only. */
+  readonly verifiedHeldAssets?: number;
   readonly dataRejectedMissingMeta?: number;
   readonly rejectedKcs?: number;
   readonly resumedPhases?: number;
@@ -35,7 +37,10 @@ export interface DurableProgressClassification {
   readonly hasInsertedData: boolean;
   readonly hasMetadataEvidence: boolean;
   readonly hasVerifiedPrivateOnlyResponse: boolean;
+  /** A completed generation was found already stored and current: readiness proof without inserts. */
+  readonly hasVerifiedHeldAssets: boolean;
   readonly hasCleanVerifiedPrivateOnlyCompletion: boolean;
+  readonly hasCleanVerifiedHeldCompletion: boolean;
   readonly integrityRejected: boolean;
   readonly metadataOnly: boolean;
   readonly timedOut: boolean;
@@ -68,6 +73,7 @@ export function classifyDurableProgress(
   const checkpointAdvances = progress?.checkpointAdvances ?? 0;
   const resumedPhases = progress?.resumedPhases ?? 0;
   const verifiedPrivateOnlyResponses = progress?.verifiedPrivateOnlyResponses ?? 0;
+  const hasVerifiedHeldAssets = (progress?.verifiedHeldAssets ?? 0) > 0;
 
   const timedOut = (progress?.timedOutPhases ?? 0) > 0;
   const transportFailed = (progress?.failedPeers ?? 0) > 0;
@@ -99,20 +105,29 @@ export function classifyDurableProgress(
     && !denied
     && !integrityRejected;
 
+  const completedWithoutFailure = progress != null
+    && options.complete !== false
+    && completedPhases > 0
+    && !hasBlockingFailure;
+  const hasCleanVerifiedHeldCompletion = hasVerifiedHeldAssets && completedWithoutFailure;
+  const unprovenHeldCompletion = hasVerifiedHeldAssets && !hasCleanVerifiedHeldCompletion;
+
   const metadataOnly = !hasCleanVerifiedPrivateOnlyCompletion
+    && !hasCleanVerifiedHeldCompletion
     && (progress?.insertedDataTriples ?? 0) === 0
     && (
       metaOnlyResponses > 0
       || (insertedMetaTriples > 0 && insertedTriples > 0)
     );
   const insertedDataTriples = progress?.insertedDataTriples
-    ?? (metadataOnly ? 0 : insertedTriples);
+    ?? (hasVerifiedHeldAssets ? Math.max(0, insertedTriples - insertedMetaTriples) : metadataOnly ? 0 : insertedTriples);
   const hasInsertedData = insertedDataTriples > 0;
 
   const madeReconnectProgress = !integrityRejected && (
     hasInsertedData
     || hasCleanVerifiedPrivateOnlyCompletion
-    || (!metadataOnly && (completedPhases > 0 || checkpointAdvances > 0))
+    || hasCleanVerifiedHeldCompletion
+    || (!unprovenHeldCompletion && !metadataOnly && (completedPhases > 0 || checkpointAdvances > 0))
   );
 
   // Explicit catch-up historically also treats a resumed completed phase as
@@ -123,10 +138,6 @@ export function classifyDurableProgress(
     || checkpointAdvances > 0
     || (completedPhases > 0 && resumedPhases > 0);
 
-  const completedWithoutFailure = progress != null
-    && options.complete !== false
-    && completedPhases > 0
-    && !hasBlockingFailure;
 
   return {
     insertedDataTriples,
@@ -134,6 +145,8 @@ export function classifyDurableProgress(
     hasMetadataEvidence,
     hasVerifiedPrivateOnlyResponse,
     hasCleanVerifiedPrivateOnlyCompletion,
+    hasCleanVerifiedHeldCompletion,
+    hasVerifiedHeldAssets,
     integrityRejected,
     metadataOnly,
     timedOut,
@@ -149,13 +162,14 @@ export function classifyDurableProgress(
     madeReadinessProgress,
     completedWithoutFailure,
     completedReadinessCleanly: completedWithoutFailure
-      && (hasInsertedData || hasVerifiedPrivateOnlyResponse),
+      && (hasInsertedData || hasVerifiedPrivateOnlyResponse || hasVerifiedHeldAssets),
     cleanNonMetadataResponse: !transportFailed
       && !phaseFailed
       && !timedOut
       && !denied
       && !integrityRejected
-      && !metadataOnly,
+      && !metadataOnly
+      && !unprovenHeldCompletion,
   };
 }
 
@@ -201,6 +215,7 @@ const DURABLE_SYNC_COUNTER_REDUCERS = {
   emptyResponses: 'sum',
   metaOnlyResponses: 'sum',
   verifiedPrivateOnlyResponses: 'sum',
+  verifiedHeldAssets: 'sum',
   dataRejectedMissingMeta: 'sum',
   rejectedKcs: 'sum',
   failedPeers: 'max',
@@ -209,7 +224,7 @@ const DURABLE_SYNC_COUNTER_REDUCERS = {
   backoffWorthyFailures: 'sum',
   deferredBackpressure: 'sum',
 } as const satisfies Readonly<Record<
-  Exclude<keyof DurableSyncResult, 'complete'>,
+  keyof DurableSyncCounters,
   DurableSyncCounterReducer
 >>;
 
@@ -229,9 +244,8 @@ export class DurableSyncAccumulator {
 
   constructor(result?: DurableSyncResult) {
     if (result) {
-      const { complete, ...diagnostics } = normalizeDurableSyncResult(result);
-      this.diagnostics = diagnostics;
-      this.allTerminalBoundariesReached = complete;
+      this.diagnostics = normalizeDurableSyncDiagnostics(result);
+      this.allTerminalBoundariesReached = result.complete === true;
       this.observedTerminalBoundaries = 1;
       return;
     }
@@ -298,6 +312,8 @@ export class DurableSyncAccumulator {
     return this.observedTerminalBoundaries > 0;
   }
 
+  diagnosticsSnapshot(): InitializedDurableSyncDiagnostics { return { ...this.diagnostics }; }
+
   finalize(): InitializedDurableSyncResult {
     return {
       ...this.diagnostics,
@@ -320,6 +336,17 @@ export function durableSyncAccumulatorFromResult(
   result: DurableSyncResult,
 ): DurableSyncAccumulator {
   return new DurableSyncAccumulator(result);
+}
+
+/**
+ * Counter evidence from locally deferred attempts has no terminal boundary.
+ * Only the admission loop's final reply determines whether to wait again.
+ */
+export function deferredDurableProgress(previous: DurableSyncResult | null, attempt: DurableSyncResult) {
+  const fold = createDurableSyncAccumulator();
+  if (previous) fold.recordDiagnostics(previous);
+  fold.recordDiagnostics(attempt);
+  return { ...fold.diagnosticsSnapshot(), complete: false as const };
 }
 
 function mergeDurableSyncDiagnostics(
@@ -350,23 +377,6 @@ export function mergeDurableSyncResultIntoAccumulator(
   result: DurableSyncResult,
 ): DurableSyncAccumulator {
   return accumulator.merge(durableSyncAccumulatorFromResult(result));
-}
-
-/**
- * Fold repeated admission attempts for one peer into one diagnostic result.
- * The latest attempt owns the public completion verdict; counters retain all
- * attempts so a deferred-then-successful plane cannot under-report work.
- */
-export function mergeDurableSyncResults(
-  previous: DurableSyncResult,
-  current: DurableSyncResult,
-): DurableSyncResult {
-  const accumulator = durableSyncAccumulatorFromResult(previous);
-  mergeDurableSyncResultIntoAccumulator(accumulator, current);
-  return {
-    ...finalizeDurableSyncCompletion(accumulator),
-    complete: current.complete,
-  };
 }
 
 /** Record typed counter deltas without exposing the accumulator's mutable state. */
@@ -417,12 +427,8 @@ export function finalizeDurableSyncCompletion(
   return accumulator.finalize();
 }
 
-export type InitializedDurableSyncResult = DurableSyncResult & Required<Pick<
-  DurableSyncResult,
-  'backoffWorthyFailures' | 'deferredBackpressure'
->>;
-
-export type InitializedDurableSyncDiagnostics = Omit<InitializedDurableSyncResult, 'complete'>;
+export type InitializedDurableSyncDiagnostics = Required<DurableSyncCounters>;
+export type InitializedDurableSyncResult = DurableSyncResult & InitializedDurableSyncDiagnostics;
 
 function createDurableSyncDiagnosticsBase(): InitializedDurableSyncDiagnostics {
   return Object.fromEntries(
@@ -450,18 +456,37 @@ function normalizeDurableSyncDiagnostics(
 export function normalizeDurableSyncResult(
   result: DurableSyncResult,
 ): InitializedDurableSyncResult {
+  if (result.notAttempted) return skippedDurableSync(result.notAttempted);
   return {
     ...normalizeDurableSyncDiagnostics(result),
     complete: result.complete === true,
   };
 }
 
+export function skippedDurableSync<R extends NonNullable<DurableSyncResult['notAttempted']>>(reason: R) {
+  const counters = createDurableSyncDiagnosticsBase() as { [K in keyof InitializedDurableSyncDiagnostics]: 0 };
+  return { ...counters, complete: false as const, notAttempted: reason };
+}
+
 /** No work completed, but the caller must keep retrying. */
-export function createIncompleteDurableSyncResult(): InitializedDurableSyncResult {
+export function createIncompleteDurableSyncResult(): InitializedDurableSyncResult & { notAttempted?: never } {
   return { ...createDurableSyncDiagnosticsBase(), complete: false };
 }
 
 /** A peer attempt failed before producing a usable durable result. */
 export function createFailedPeerDurableSyncResult(): InitializedDurableSyncResult {
   return { ...createIncompleteDurableSyncResult(), failedPeers: 1 };
+}
+
+/** A locally deferred plane counts only if the peer answered before the deferral. */
+export function catchupPhaseResponded(
+  phase: (DurableProgressSummary & { bytesReceived?: number; emptyResponses?: number; notAttempted?: DurableSyncResult['notAttempted'] }) | null | undefined,
+  verdict?: DurableProgressClassification | null,
+): boolean {
+  if (!phase || phase.notAttempted) return false;
+  const progress = verdict ?? classifyDurableProgress(phase);
+  return !progress.transportFailed && (!progress.deferredByBackpressure
+    || (phase.bytesReceived ?? 0) > 0 || (phase.completedPhases ?? 0) > 0
+    || (phase.emptyResponses ?? 0) > 0 || (phase.insertedMetaTriples ?? 0) > 0
+    || (phase.insertedDataTriples ?? phase.insertedTriples ?? 0) > 0);
 }

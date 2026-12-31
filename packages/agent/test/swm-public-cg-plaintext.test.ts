@@ -21,7 +21,9 @@
  */
 import { describe, it, expect, vi } from 'vitest';
 import { ethers } from 'ethers';
+import { RpcUsageTracker, withRpcUsageConsumer } from '@origintrail-official/dkg-chain';
 import { DKGAgent } from '../src/dkg-agent.js';
+import { stubRecipientRevisions } from './_helpers/recipient-fence-stub.js';
 
 // Hand-rolled call recorder: records every invocation's args and delegates to
 // the real impl, replacing the DI-seam spies on this file's agent-like stub.
@@ -49,6 +51,7 @@ function makeAgentLike(opts: {
   exposeAccessPolicy?: boolean;
   cache?: Map<string, number>;
   isPrivate?: boolean;
+  staysPrivate?: boolean;
   onChainIdError?: Error;
   // chain.isContextGraphActiveOnChain liveness probe — the GATE that any
   // "public ⇒ plaintext" decision now depends on. `true` (default) → the slot
@@ -119,6 +122,9 @@ function makeAgentLike(opts: {
     log,
     chain,
     store: { query: storeQuery },
+    contextGraphMetaProjection: { readAuthorityFactsRevision: 0, ...stubRecipientRevisions({ query: storeQuery } as any) },
+    swmSenderKeyStateLoaded: true,
+    loadSwmSenderKeyState: vi.fn(async () => {}),
     subscribedContextGraphs,
     wireIdToLocalCgId,
     onChainAccessPolicyCache: opts.cache ?? new Map<string, number>(),
@@ -129,6 +135,8 @@ function makeAgentLike(opts: {
       return opts.onChainId === undefined ? '1' : opts.onChainId;
     }),
     isPrivateContextGraph: recorder(async () => opts.isPrivate ?? false),
+    // Only the graph's own metadata counts, not the allowlist heuristic above.
+    staysPrivateBesideRegistration: recorder(async () => opts.staysPrivate ?? false),
   };
   if ('localCgExists' in opts || opts.localCgExistsError) {
     agentLike.contextGraphExists = recorder(async () => {
@@ -162,6 +170,12 @@ function makeAgentLike(opts: {
   });
   agentLike.resolveWorkspaceAgentRecipientsForCurrentAuthority =
     (DKGAgent.prototype as any).resolveWorkspaceAgentRecipientsForCurrentAuthority;
+  // No graph here has an accepted owner-signed public policy (#2827), so the
+  // SWM paths keep the on-chain behaviour these tests pin.
+  agentLike.resolveSwmRegisteredAuthority = (DKGAgent.prototype as any).resolveSwmRegisteredAuthority;
+  agentLike.isContextGraphSwmPublic = (DKGAgent.prototype as any).isContextGraphSwmPublic;
+  agentLike.resolveSwmTransportAuthority = (DKGAgent.prototype as any).resolveSwmTransportAuthority;
+  agentLike.hasActiveAcceptedRfc64PublicUnregisteredAuthorityV1 = () => false;
   agentLike._resolveCuratedChainKeyContext = (DKGAgent.prototype as any)._resolveCuratedChainKeyContext;
   return agentLike;
 }
@@ -170,6 +184,23 @@ const isPublic = (a: any, cgId = '0xCURATOR/experimental-music') =>
   (DKGAgent.prototype as any).isContextGraphPublicOnChain.call(a, cgId);
 
 describe('DKGAgent.isContextGraphPublicOnChain', () => {
+  it('attributes the production public-policy probe instead of the shared funnel', async () => {
+    const tracker = new RpcUsageTracker(() => '31337');
+    const agentLike = makeAgentLike({ onChainId: '1', accessPolicy: 0 });
+    agentLike.resolveOnChainAccessPolicyState = async () => withRpcUsageConsumer(
+      'cgStorage.getContextGraph',
+      () => {
+        tracker.record('eth_call');
+        return 0;
+      },
+    );
+
+    await expect(isPublic(agentLike)).resolves.toBe(true);
+    expect(tracker.drainWindow().ethCallByConsumer).toEqual({
+      'cgStorage.getContextGraph:cgAuth.publicProbe': 1,
+    });
+  });
+
   it('preserves the legacy strict binding option while retryable strict reads propagate transport errors', async () => {
     const cgId = '0xCURATOR/experimental-music';
     const agentLike = makeAgentLike({ onChainId: '5', accessPolicy: 0 });
@@ -230,6 +261,11 @@ describe('DKGAgent.isContextGraphPublicOnChain', () => {
     expect((agentLike.chain.isContextGraphActiveOnChain as any).calls.at(-1)).toEqual([1n]);
     expect((agentLike.chain.getContextGraphAccessPolicy as any).calls.at(-1)).toEqual([1n]);
     expect(agentLike.onChainAccessPolicyCache.get('1')).toBe(0);
+  });
+
+  it('returns false for the public registration of another wallet when the own metadata of the graph says private', async () => {
+    const agentLike = makeAgentLike({ onChainId: '1', accessPolicy: 0, isPrivate: true, staysPrivate: true });
+    await expect(isPublic(agentLike)).resolves.toBe(false);
   });
 
   it('returns false for a LIVE CG whose on-chain access policy is private (1)', async () => {

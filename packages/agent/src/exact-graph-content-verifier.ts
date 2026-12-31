@@ -1,11 +1,14 @@
+import { samePublicRdfTriples } from './same-public-rdf-triples.js';
 import {
   computeFlatKCRootV10,
   workspacePublicQuadsDigest,
 } from '@origintrail-official/dkg-publisher';
 import {
   ExactGraphReadError,
-  readExactGraphPaged,
+  isStoreResponseTooLargeError,
+  readExactGraph,
   type Quad,
+  type QueryOptions,
   type TripleStore,
 } from '@origintrail-official/dkg-storage';
 
@@ -13,7 +16,10 @@ export type ExactGraphContentVerification =
   | {
       status: 'verified';
       graphUri: string;
+      /** Exact rows observed in this layer, in the store's spelling. */
       quads: Quad[];
+      /** The digest of `operationQuads` when the store's rows, which are the same triples, have another one as they are written. */
+      equivalentOperationDigest?: string;
       merkleRoot: Uint8Array;
     }
   | {
@@ -35,6 +41,11 @@ export type VerifiedExactGraphContent = Extract<
   { status: 'verified' }
 >;
 
+/** Whether an exact read failed because the graph is larger than it may return. */
+export function exceedsExactGraphReadLimit(error: unknown): boolean {
+  return isStoreResponseTooLargeError(error) || (error instanceof ExactGraphReadError && error.kind === 'limit');
+}
+
 /** Verify the exact public content stored in one named graph. */
 export async function verifyExactGraphContent(
   store: TripleStore,
@@ -44,15 +55,21 @@ export async function verifyExactGraphContent(
     privateMerkleRoot?: Uint8Array;
     expectedMerkleRoot: Uint8Array;
     expectedPublicQuadsDigest?: string;
+    operationQuads?: Quad[];
     source: string;
+    /** Caller-owned whole-asset limits; physical query pages remain storage-bounded. */
+    readLimits?: { maxQuadCount: number; maxNQuadsBytes: number };
+    queryOptions?: Omit<QueryOptions, 'source'>;
   },
 ): Promise<ExactGraphContentVerification> {
   let quads: Quad[];
   try {
-    quads = await readExactGraphPaged(store, input.graphUri, {
+    quads = await readExactGraph(store, input.graphUri, {
+      profile: 'bounded-single-result', askSizeFirst: true,
+      ...input.readLimits,
       expectedQuadCount: input.publicTripleCount,
       outputGraph: '',
-      queryOptions: { source: input.source },
+      queryOptions: { ...input.queryOptions, source: input.source },
     });
   } catch (error) {
     if (
@@ -75,16 +92,29 @@ export async function verifyExactGraphContent(
   if (!equalBytes(merkleRoot, input.expectedMerkleRoot)) {
     return { status: 'merkle-mismatch', graphUri: input.graphUri };
   }
-  if (
-    input.expectedPublicQuadsDigest !== undefined
-    && workspacePublicQuadsDigest(quads) !== input.expectedPublicQuadsDigest
-  ) {
-    return { status: 'head-mismatch', graphUri: input.graphUri };
+  let equivalentOperationDigest: string | undefined;
+  const expected = input.expectedPublicQuadsDigest;
+  if (expected !== undefined && workspacePublicQuadsDigest(quads) !== expected) {
+    // A store may return decoded Unicode where the original operation used escapes.
+    // The chain root alone also equates some *different* RDF literals (e.g. 01 and 1).
+    const original = input.operationQuads;
+    const provenByDigest = workspacePublicQuadsDigest(quads, expected) === expected;
+    if (original && original.length === input.publicTripleCount
+      && workspacePublicQuadsDigest(original, expected) === expected
+      && (provenByDigest || samePublicRdfTriples(original, quads))
+      && equalBytes(computeFlatKCRootV10(original, input.privateMerkleRoot ? [input.privateMerkleRoot] : []), merkleRoot)
+    ) {
+      // Said also when the digest alone proves the rows: the caller clears the operation's shared copy by it.
+      equivalentOperationDigest = expected;
+    } else if (!provenByDigest) {
+      return { status: 'head-mismatch', graphUri: input.graphUri };
+    }
   }
   return {
     status: 'verified',
     graphUri: input.graphUri,
     quads,
+    ...(equivalentOperationDigest === undefined ? {} : { equivalentOperationDigest }),
     merkleRoot,
   };
 }

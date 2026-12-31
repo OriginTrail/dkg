@@ -5,11 +5,10 @@ export const sel = {
   header: {
     root: '.v10-header',
     logo: '.v10-header-logo',
-    logoText: '.v10-header-logo-text',
-    version: '.v10-header-logo-version',
+    logoText: '.v10-header-ot-wordmark',
     sidebarToggle: 'button[title="Toggle sidebar"]',
     agentName: '.v10-header-agent-name',
-    statusDot: '.v10-header-status-dot',
+    status: '.v10-header-meta .ds-badge',
     meta: '.v10-header-meta',
     notifWrap: '.v10-header-notif-wrap',
     notifBadge: '.v10-header-notif-badge',
@@ -24,16 +23,12 @@ export const sel = {
     notifItemText: '.v10-notif-row-detail',
     notifItemTime: '.v10-notif-time',
     themeToggle: 'button[title*="Switch to"]',
-    observabilityBtn: 'button[title="Observability"]',
-    settingsBtn: 'button[title="Settings"]',
     rightPanelToggle: 'button[title="Toggle agent panel"]',
     actions: '.v10-header-actions',
   },
 
   leftPanel: {
     root: '.v10-panel-left',
-    treeHeader: '.v10-tree-header',
-    modeBtn: '.v10-tree-mode-btn',
     // `.v10-collapse-btn` was removed in PR8 — the in-panel ◂ triangle
     // duplicated the always-visible global header toggle. Use the
     // global header `sidebarToggle` instead. `.v10-tree-section-badge`
@@ -44,10 +39,10 @@ export const sel = {
     // PRs); this PR only triages the cases its removals directly broke.
     treeContent: '.v10-tree-content',
     dashboard: '.v10-tree-dashboard',
-    newProjectBtn: '.v10-new-project-btn',
-    emptyCard: '.v10-journey-empty-card',
-    emptyTitle: '.v10-jec-title',
-    emptyHint: '.v10-jec-hint',
+    newProjectBtn: '.v10-sidebar-inline-actions button',
+    emptyCard: '.v10-sidebar-empty',
+    emptyTitle: '.v10-sidebar-empty strong',
+    emptyHint: '.v10-sidebar-empty span',
     section: '.v10-tree-section',
     sectionHeader: '.v10-tree-section-header',
     sectionLabel: '.v10-tree-section-label',
@@ -56,13 +51,11 @@ export const sel = {
     treeItems: '.v10-tree-items',
     treeItem: '.v10-tree-item',
     itemLabel: '.v10-tree-item-label',
-    layerHeader: '.v10-tree-layer-header',
-    oraclePlaceholder: '.v10-oracle-placeholder',
-    integrationDot: '.v10-tree-integration-dot',
     // PR8 sibling-section pattern (My Context Graphs + Integrations):
     peerGroup: '.v10-peer-group',
     peerGroupHeader: '.v10-peer-group-header',
     peerGroupLabel: '.v10-peer-group-label',
+    peerGroupCount: '.v10-peer-group-count',
     peerGroupBody: '.v10-peer-group-body',
   },
 
@@ -70,7 +63,9 @@ export const sel = {
     root: '.v10-panel-center',
     tabs: '.v10-center-tabs',
     tab: '.v10-center-tab',
-    tabLabel: '.v10-center-tab-label',
+    // Tab names come from each tab's `title` (the pinned Dashboard tab shows
+    // only its icon, so it has no visible `.v10-center-tab-label`).
+    activeTab: '.v10-center-tab[aria-selected="true"]',
     tabClose: '.v10-center-tab-close',
     content: '.v10-center-content',
     placeholder: '.v10-view-placeholder',
@@ -146,22 +141,13 @@ export const sel = {
 
   dashboard: {
     root: '.v10-dashboard',
-    title: '.v10-dash-title',
-    subtitle: '.v10-dash-subtitle',
+    title: '.ds-page-title',
+    subtitle: '.ds-page-desc',
     stats: '.v10-dash-stats',
     statCard: '.stat-card',
     statLabel: '.stat-label',
     statValue: '.stat-value',
-    quickAction: '.v10-quick-action',
-    quickActionIcon: '.v10-quick-action-icon',
     sectionHeader: '.v10-dash-section-header',
-    sectionLink: '.v10-dash-section-link',
-    recentOp: '.v10-recent-op',
-    recentOpType: '.v10-recent-op-type',
-    recentOpStatus: '.v10-recent-op-status',
-    projectCard: '.v10-dash-project-card',
-    projectName: '.v10-dash-project-name',
-    projectCount: '.v10-dash-project-count',
   },
 
   modal: {
@@ -185,7 +171,6 @@ export const sel = {
     advancedToggle: '.v10-form-advanced-toggle',
     advancedBody: '.v10-form-advanced-body',
     advChevron: '.v10-form-adv-chevron',
-    layerPreview: '.v10-layer-preview',
   },
 
   importModal: {
@@ -245,10 +230,10 @@ export const sel = {
 
   shareModal: {
     title: '.v10-modal-title',
-    inviteLabel: '.v10-form-label:has-text("Invite Code")',
-    allowedAgents: '.v10-form-label:has-text("Allowed Agents")',
-    pendingRequests: '.v10-form-label:has-text("Pending Join Requests")',
-    copyInviteBtn: 'button:has-text("Copy Invite")',
+    inviteLabel: '.v10-form-label:has-text("Invite code")',
+    allowedAgents: '.v10-form-label:has-text("Allowed agents")',
+    pendingRequests: '.v10-form-label:has-text("Pending join requests")',
+    copyInviteBtn: 'button:has-text("Copy invite")',
   },
 
   myContextGraphs: {
@@ -261,13 +246,13 @@ export const sel = {
   // rewritten page uses the shared `.card`/`.settings-*` design-system classes.
   // Opens as a closable center tab from the header gear button.
   settings: {
-    pageTitle: '.page-title',
+    pageTitle: '.ds-page-title',
     stack: '.settings-stack',
     card: '.settings-stack .card',
     cardTitle: '.settings-stack .card-title',
     fieldLabel: '.settings-field-label',
     fieldValue: '.settings-field-value',
-    onlinePill: '.settings-stack .card-body .mono',
+    nodeStatus: '.settings-node-status .ds-badge',
     telemetrySwitch: 'button[role="switch"][aria-label="Share telemetry with the network"]',
     telemetryDialog: '[role="dialog"][aria-label="Enable Telemetry Streaming?"]',
     retentionSelect: '#retention-select',
@@ -277,12 +262,8 @@ export const sel = {
     shutdownBtn: '.settings-stack .card button',
   },
 
-  // Publisher Conviction (PCA) tab — GREENFIELD (P0). These are the e2e
-  // selector CONTRACT for the new node-UI surface (plan §2.3 file targets +
-  // PCA-NODE-UI-UX-PROPOSAL screens S1–S7/S2b). data-testid is used for every
-  // e2e-critical anchor so specs don't bind to volatile design-system classes;
-  // QA owns this map, Frontend adds the matching attributes. Until the tab
-  // lands, the spec (publishing-conviction.spec.ts) is `test.fixme`.
+  // Publisher Conviction (PCA) tab. data-testid is used for every e2e-critical
+  // anchor so specs don't bind to volatile design-system classes.
   conviction: {
     // Header launch button → openTab({ id:'conviction', ... }) (Header.tsx).
     // Uses a data-testid (not title): the title is the proposal §3.1 benefit-cue
@@ -295,10 +276,9 @@ export const sel = {
     recheckBtn: '[data-testid="pca-recheck-btn"]',
     // S7 role-adaptive landing + S1 overview
     landing: '[data-testid="pca-landing"]',
-    trackToggle: '[data-testid="pca-track-toggle"], .v10-pca-track-toggle', // S1 collapsed "track by id" disclosure (expand first)
-    trackInput: '[data-testid="pca-track-input"]',         // S1 manual accountId paste (P0 pre-discovery)
-    trackSubmit: '[data-testid="pca-track-submit"]',
-    accountCard: '[data-testid="pca-account-card"]',        // S1/S3 PcaAccountCard
+    checkInput: '[data-testid="pca-check-input"]',         // S1 "Already have a PCA?" ID field (opens the Get added check)
+    checkSubmit: '[data-testid="pca-check-submit"]',
+    accountCard: '[data-testid="pca-account-row"]',         // S1 PCA list row
     healthChip: '[data-testid="pca-health-chip"]',          // HealthChip
     tierLadder: '[data-testid="pca-tier-ladder"]',          // DiscountTierLadder
     // S2 create
@@ -307,7 +287,7 @@ export const sel = {
     createTokensInput: '[data-testid="pca-create-tokens"]',
     createPrimaryNode: '[data-testid="pca-create-primary-node"]',
     createSubmit: '[data-testid="pca-create-submit"]',
-    createSuccess: '[data-testid="pca-create-success"]',    // invariant 11: "0/100 wallets approved — discounts nothing yet"
+    createSuccess: '[data-testid="pca-create-success"]',    // invariant 11: "No wallets are approved yet, so no publishes get the discount"
     approveOwnWalletsCta: '[data-testid="pca-approve-own-wallets"]',
     // S3 manage (conviction:<id> detail tab)
     detail: '[data-testid="pca-detail"]',                   // S3 detail root
@@ -320,13 +300,10 @@ export const sel = {
     approveModal: '[data-testid="pca-approve-modal"]',      // ApproveWalletsModal
     approveAddressInput: '[data-testid="pca-approve-address"]',
     approveSubmit: '[data-testid="pca-approve-submit"]',
-    // S5 eligibility (predictive in P0; confirmed B8 in P2). The chip renders
-    // ONLY in a project's SWM/VM layer view (publish CTA) AND only when ≥1 PCA
-    // is tracked → reachable at the capstone/CI-devnet, not a fresh core.
-    publishEligibility: '[data-testid="pca-publish-eligibility"]',  // chip wrapper on the SWM→VM publish CTA (layer-widgets)
-    eligibilityVerdict: '[data-testid="pca-eligibility-verdict"]', // EligibilityVerdictBanner (role=alert on amber/danger)
-    eligibilityChip: '[data-testid="pca-eligibility-chip"]',       // condensed chip label
-    discountBadge: '[data-testid="pca-discount-badge"]',           // DiscountAppliedBadge (B8; degrade-to-hidden)
+    // S5 eligibility: only in the publish box of a graph's Shared Working Memory layer, and
+    // only when at least one PCA is tracked.
+    publishEligibility: '[data-testid="pca-publish-eligibility"]',  // chip wrapper (layer-widgets)
+    eligibilityChip: '[data-testid="pca-eligibility-chip"]',        // the chip; data-verdict says which state
     // S6 edge onboarding
     getSponsoredPanel: '[data-testid="pca-get-sponsored"]',        // GetSponsoredPanel / SponsorshipHandshake
     // Predictive bell (NotificationsPane "Publisher Conviction" section)

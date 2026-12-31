@@ -1,3 +1,4 @@
+import type { ParsedRdf, SimpleQuad } from './rdf-parser.js';
 import { Command } from 'commander';
 import { readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -33,6 +34,7 @@ import { parsePositiveIntegerOption, parsePositiveMsOption } from './cli-option-
 import { promptStoreBackend, applyStoreFlagsToConfig } from './store-wizard.js';
 import { runConfiguredSourceWorker } from './source-worker-runner.js';
 import { batchEntityQuads } from './batching.js';
+import { peerName, peerTextLine, peerTextLines } from './peer-text.js';
 import {
   runDaemon,
   checkForNpmVersionUpdate,
@@ -148,39 +150,43 @@ function loadStructuredFile(filePath: string): any {
   return yaml.load(content);
 }
 
-async function loadQuadsFromInput(
+async function loadRdfFromInput(
   opts: ActionOpts,
   defaultGraph: string,
-): Promise<Array<{ subject: string; predicate: string; object: string; graph: string }>> {
+): Promise<ParsedRdf> {
   const rdfParser = await import('./rdf-parser.js');
 
   if (opts.file) {
     const { readFile } = await import('node:fs/promises');
+    const { pathToFileURL } = await import('node:url');
     const raw = await readFile(opts.file, 'utf-8');
     const format = opts.format ?? rdfParser.detectFormat(opts.file);
-    const quads = await rdfParser.parseRdf(raw, format, defaultGraph);
-    console.log(`Parsed ${quads.length} quad(s) from ${opts.file} (${format})`);
-    return quads;
+    const input = await rdfParser.parseRdfInput(raw, format, defaultGraph, pathToFileURL(opts.file).href);
+    console.log(`Parsed ${input.quads.length} quad(s) from ${opts.file} (${format})`);
+    return input;
   }
 
   if (opts.triples) {
-    const parsed = JSON.parse(opts.triples);
-    return parsed.map((q: Record<string, string>) => ({ ...q, graph: q.graph || defaultGraph }));
+    return rdfParser.parseRdfInput(opts.triples, 'json', defaultGraph);
   }
 
   if (opts.subject && opts.predicate && opts.object) {
-    return [{
+    return { sourceKind: 'legacy-quads', quads: [{
       subject: opts.subject,
       predicate: opts.predicate,
       object: opts.object.startsWith('"') || opts.object.startsWith('http') || opts.object.startsWith('did:')
         ? opts.object
         : `"${opts.object}"`,
       graph: defaultGraph,
-    }];
+    }] };
   }
 
   console.error(`Provide --file (${rdfParser.supportedExtensions().join(', ')}), --triples, or --subject/--predicate/--object`);
   process.exit(1);
+}
+
+async function loadQuadsFromInput(opts: ActionOpts, defaultGraph: string): Promise<SimpleQuad[]> {
+  return (await loadRdfFromInput(opts, defaultGraph)).quads;
 }
 
 function probeHostForApiHost(apiHost: string | undefined): string {
@@ -201,6 +207,9 @@ type CatchupStatusCommandOptions = { watch?: boolean; interval?: string | number
 
 function printCatchupStatus(status: Awaited<ReturnType<ApiClient['catchupStatus']>>) {
   console.log(`Context Graph: ${status.contextGraphId}`);
+  if (status.resolvedContextGraphId) {
+    console.log(`Resolved To:   ${status.resolvedContextGraphId}`);
+  }
   console.log(`Job:           ${status.jobId}`);
   console.log(`Job Status:    ${status.jobStatus}`);
   if (status.graphSync) {
@@ -217,6 +226,9 @@ function printCatchupStatus(status: Awaited<ReturnType<ApiClient['catchupStatus'
       `Result:        peers ${status.result.peersTried}/${status.result.syncCapablePeers} (connected ${totalConnectedPeers}`
       + `${notAttempted > 0 ? `, ${notAttempted} not needed` : ''}), data ${status.result.dataSynced}, shared memory ${status.result.sharedMemorySynced}`,
     );
+    if (status.result.planesNotAttempted?.durable === 'catalog-owned') {
+      console.log("VM Plane:      synced by the graph's catalog, not by catch-up jobs");
+    }
     if (status.result.deferredBackpressure > 0) {
       console.log(`Deferred:      ${status.result.deferredBackpressure} phase(s) by local scheduler backpressure`);
     }
@@ -233,7 +245,10 @@ function printCatchupStatus(status: Awaited<ReturnType<ApiClient['catchupStatus'
     }
   }
   if (status.error) {
-    console.log(`Error:         ${status.error}`);
+    console.log(`Error:         ${peerTextLine(status.error)}`);
+  }
+  if (status.identity && status.identity.message !== status.error) {
+    console.log(`Identity:      ${status.identity.message}`);
   }
   if (
     status.result &&
@@ -273,9 +288,10 @@ function printMessage(
 ) {
   const time = new Date(m.ts).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
   const who = m.direction === 'in'
-    ? (nameMap?.get(m.peer) ?? shortId(m.peer))
+    ? peerName(nameMap?.get(m.peer) ?? shortId(m.peer))
     : selfName;
-  console.log(`  [${time}] ${who}: ${m.text}`);
+  // Ten columns: the further lines of a message start under its sender.
+  console.log(`  [${time}] ${who}: ${peerTextLines(m.text, 10)}`);
 }
 
 function shortId(peerId: string): string {
@@ -374,6 +390,7 @@ export {
   parseOptionalVerifyTimeoutOption,
   loadStructuredFile,
   loadQuadsFromInput,
+  loadRdfFromInput,
   resolveDaemonEntryPoint,
   probeHostForApiHost,
   selectedDkgHomeForEnv,

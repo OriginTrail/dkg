@@ -211,6 +211,8 @@ function collectPlanClass(database: DatabaseSync): PlanClass {
 
 function parametersFor(sql: string): Record<string, Uint8Array | number | string | null> {
   const all: Readonly<Record<string, Uint8Array | number | string | null>> = {
+    digest: hexBytes('77'.repeat(32)),
+    json: '{}',
     session: hexBytes(NEW_SESSION_HEX),
     oldSession: hexBytes(OLD_SESSION_HEX),
     newSession: hexBytes(NEW_SESSION_HEX),
@@ -266,6 +268,7 @@ function parametersFor(sql: string): Record<string, Uint8Array | number | string
     transferCodec: 'dkg-ka-bundle-v1',
     afterKaIdU256be: hexBytes(`${AUTHOR_HEX}${'00'.repeat(11)}01`),
     limit: 256,
+    after: hexBytes('aa'.repeat(32)),
   };
   const names = [...sql.matchAll(/:([A-Za-z][A-Za-z0-9]*)/g)].map((match) => match[1]!);
   return Object.fromEntries([...new Set(names)].map((name) => [name, all[name]!]));
@@ -355,6 +358,16 @@ function expectPlanGate(plans: PlanClass): void {
       `${INVENTORY_V1_STATEMENT_IDS[statementId]} must use its exact scope/UAL key`,
     ).toBe(true);
   }
+
+  for (const statementId of ['getFinalizedPrivatePlacementFailure',
+    'upsertFinalizedPrivatePlacementFailure'] as const) {
+    expect(plans[statementId].some(detail => detail.includes('USING PRIMARY KEY')),
+      `${INVENTORY_V1_STATEMENT_IDS[statementId]} must use its exact repair digest key`).toBe(true);
+  }
+
+  expect(plans.listFinalizedPrivatePlacementRepairs,
+    `${INVENTORY_V1_STATEMENT_IDS.listFinalizedPrivatePlacementRepairs} must start at its cursor and need no sort`)
+    .toEqual([expect.stringMatching(/^SEARCH .* USING PRIMARY KEY \(repair_digest>\?\)$/)]);
 
   expect(
     plans.getUnregisteredAuthoritySeed.some((detail) => detail.includes('USING PRIMARY KEY')),

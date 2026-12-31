@@ -7,46 +7,73 @@
  */
 
 import { loadAuthTokenSync } from '@origintrail-official/dkg-core';
+import { heldBackTokenNote, mayUseHomeToken } from './token-address.js';
 import {
   serializeAgentListOptions,
   serializeRawAgentListArgs,
   type AgentListOptions,
 } from './agent-list.js';
+import type { DkgQueryOptions } from './query-options.js';
+import { repeatDaemonRead } from '@origintrail-official/dkg-core/daemon-request-deadlines';
+import { daemonHttpError, DkgDaemonHttpError } from './daemon-http-error.js';
 
 export type { AgentListOptions } from './agent-list.js';
+export { DkgDaemonHttpError } from './daemon-http-error.js';
+
+/** Deadline for reads and quick mutations, which answer from local daemon state. */
+export const DAEMON_DEFAULT_TIMEOUT_MS = 30_000;
 
 /**
- * Typed daemon HTTP error. Carries the response `status` and the parsed JSON
- * `body` (when the daemon returned JSON) so callers can branch structurally
- * (e.g. a 409 `UNSEALED_SHARE_BLOCKED` recovery hint) instead of re-parsing
- * JSON out of the message string. The human-readable `message` is preserved
- * verbatim (`DKG daemon <path> responded <status>: <text>`) for back-compat
- * with the existing `responded NNN` substring checks (e.g. the chat-turns 404
- * probe and the `wm/import-file` 404 path).
+ * Deadline for the long synchronous mutations: `vm/publish`, `swm/share`, `wm/import-file`,
+ * a create that also shares or publishes, the registration of a context graph, a
+ * subscribe, and adding a participant or approving its request, which can look its
+ * profile up first (30 s).
+ * `vm/publish` holds the request open for the publisher's storage-ACK window
+ * (`ACK_TIMEOUT_MS`, 120 s, in packages/publisher/src/ack-collector.ts) plus chain
+ * confirmation, and an auto-register transaction when the context graph is not
+ * on-chain yet. It stays under the 300 s Node's fetch waits on its own, so this
+ * deadline, and its outcome-unknown report, comes first.
  */
-export class DkgDaemonHttpError extends Error {
-  readonly status: number;
-  readonly body?: unknown;
-  constructor(message: string, status: number, body?: unknown) {
-    super(message);
-    this.name = 'DkgDaemonHttpError';
-    this.status = status;
-    this.body = body;
+export const DAEMON_LONG_MUTATION_TIMEOUT_MS = 240_000;
+
+/**
+ * A long mutation reached the daemon but no response arrived before the client
+ * deadline. The daemon does not abort the operation when the client disconnects,
+ * so it may still complete, and a blind retry can 409 against it. Callers surface
+ * this as "outcome unknown", not as a failure.
+ */
+export class DkgDaemonOutcomeUnknownError extends Error {
+  readonly code = 'OUTCOME_UNKNOWN';
+  readonly path: string;
+  readonly timeoutMs: number;
+  constructor(path: string, timeoutMs: number) {
+    super(
+      `DKG daemon ${path} did not respond within ${Math.round(timeoutMs / 1000)}s; outcome unknown. ` +
+      'The daemon keeps working after the client disconnects, so the operation may still complete. ' +
+      (path === '/api/subscribe' ? 'You can subscribe again.'
+        : `Check ${/\/(?:add-participant|approve-join)$/.test(path) ? 'dkg_participant_list' : 'dkg_knowledge_asset_history'} before retrying.`),
+    );
+    this.name = 'DkgDaemonOutcomeUnknownError';
+    this.path = path;
+    this.timeoutMs = timeoutMs;
   }
 }
 
+type RequestTimeoutClass = 'default' | 'longMutation';
+
 /**
- * Build a {@link DkgDaemonHttpError} from a non-2xx daemon response. Attempts to
- * parse `text` as JSON for the typed `body`; a non-JSON body leaves `body`
- * undefined (the raw text still appears in the message). The message format is
- * fixed -- do NOT change it without auditing the `responded ` substring checks.
+ * Node's fetch (undici) stops waiting on its own after 300 s without response
+ * headers or body progress, rejecting with `fetch failed` / `terminated` and an
+ * `UND_ERR_HEADERS_TIMEOUT` / `UND_ERR_BODY_TIMEOUT` cause: the same unanswered
+ * request as the client deadline expiring.
  */
-function daemonHttpError(message: string, status: number, text: string): DkgDaemonHttpError {
-  let body: unknown;
-  if (text) {
-    try { body = JSON.parse(text); } catch { body = undefined; }
+function isDispatcherTimeout(err: unknown): boolean {
+  try {
+    const code = (err as { cause?: { code?: unknown } } | null)?.cause?.code;
+    return code === 'UND_ERR_HEADERS_TIMEOUT' || code === 'UND_ERR_BODY_TIMEOUT';
+  } catch {
+    return false;
   }
-  return new DkgDaemonHttpError(message, status, body);
 }
 
 export interface DkgClientOptions {
@@ -59,14 +86,19 @@ export interface DkgClientOptions {
    * not supplied. Caller (typically `DkgNodePlugin.register`) passes the
    * runtime-resolved home (`resolveDkgHome({daemonUrl})`) so the constructor
    * fallback reads from the right place when the active daemon is in
-   * `~/.dkg-dev` (monorepo) vs `~/.dkg` (npm). Without this, an absent
-   * `auth.token` in the resolved home would silently fall through to the
-   * default `~/.dkg/auth.token`, picking up a stale npm-side token while
-   * the live daemon is at `~/.dkg-dev` (the very bug T70 set out to fix).
+   * `~/.dkg-dev` (monorepo) vs `~/.dkg` (npm); without it the default home's
+   * token would be picked up. The file is read only for an address that
+   * `mayUseHomeToken` allows.
    */
   dkgHome?: string;
-  /** Request timeout in ms (default: 30 000). */
+  /** Request timeout in ms for reads and quick mutations (default: 30 000). */
   timeoutMs?: number;
+  /**
+   * Request timeout in ms for the long mutations (default:
+   * 240 000, never below `timeoutMs`). A timeout there throws
+   * {@link DkgDaemonOutcomeUnknownError}.
+   */
+  longMutationTimeoutMs?: number;
 }
 
 export interface OpenClawAttachmentRef {
@@ -211,6 +243,15 @@ export function normalizeContextGraphId(value: string): string {
 function optionalContextGraphId(value: string | undefined): string | undefined {
   if (typeof value !== 'string') return undefined;
   return normalizeContextGraphId(value) || undefined;
+}
+
+/**
+ * The one context graph a value names, normalized; '' when the daemon would read
+ * every graph instead (an empty id, or its unscoped 'all' sentinel).
+ */
+export function concreteContextGraphId(value: unknown): string {
+  const id = typeof value === 'string' ? normalizeContextGraphId(value) : '';
+  return id === 'all' ? '' : id;
 }
 
 function normalizeContextGraphRequest<T extends { contextGraphId: string }>(request: T): T {
@@ -375,21 +416,35 @@ function createAlsoPublishVmPayload(value: unknown): boolean | Record<string, un
 export class DkgDaemonClient {
   readonly baseUrl: string;
   private readonly timeoutMs: number;
+  private readonly longMutationTimeoutMs: number;
   private readonly apiToken: string | undefined;
+  /** Says what to set, when a home's token is there and not for `baseUrl`. */
+  readonly heldBackNote: string | undefined;
 
   constructor(opts?: DkgClientOptions) {
     this.baseUrl = stripTrailingSlashes(opts?.baseUrl ?? 'http://127.0.0.1:9200');
-    this.timeoutMs = opts?.timeoutMs ?? 30_000;
-    this.apiToken = opts?.apiToken ?? DkgDaemonClient.loadTokenFromFile(opts?.dkgHome);
+    this.timeoutMs = opts?.timeoutMs ?? DAEMON_DEFAULT_TIMEOUT_MS;
+    // A generous default timeout never shortens the long routes.
+    this.longMutationTimeoutMs = Math.max(
+      opts?.longMutationTimeoutMs ?? DAEMON_LONG_MUTATION_TIMEOUT_MS,
+      this.timeoutMs,
+    );
+    this.apiToken = opts?.apiToken ?? DkgDaemonClient.loadTokenFromFile(this.baseUrl, opts?.dkgHome);
+    this.heldBackNote = this.apiToken ? undefined : heldBackTokenNote(this.baseUrl, opts?.dkgHome);
   }
 
-  private static loadTokenFromFile(dkgHome?: string): string | undefined {
-    return loadAuthTokenSync(dkgHome);
+  private static loadTokenFromFile(baseUrl: string, dkgHome?: string): string | undefined {
+    return mayUseHomeToken(baseUrl, dkgHome) ? loadAuthTokenSync(dkgHome) : undefined;
   }
 
   private authHeaders(): Record<string, string> {
     if (!this.apiToken) return {};
     return { Authorization: `Bearer ${this.apiToken}` };
+  }
+
+  /** Goes after the daemon's own words in a refusal. */
+  private refusalNote(status: number): string {
+    return status === 401 && this.heldBackNote ? ` (${this.heldBackNote})` : '';
   }
 
   getAuthToken(): string | undefined {
@@ -450,31 +505,9 @@ export class DkgDaemonClient {
    * the `/api/query` route accepts -- `view` (`'working-memory' | 'shared-working-memory' | 'verifiable-memory'`),
    * `agentAddress` (required for WM reads), `assertionName` (scopes WM reads
    * to a single per-agent assertion), `subGraphName`, `verifiedGraph`,
-   * `graphSuffix`, `includeSharedMemory`.
+   * `graphSuffix`, `includeSharedMemory`, `semantics`.
    */
-  async query(
-    sparql: string,
-    opts?: {
-      contextGraphId?: string;
-      graphSuffix?: string;
-      includeSharedMemory?: boolean;
-      view?: 'working-memory' | 'shared-working-memory' | 'verifiable-memory';
-      agentAddress?: string;
-      assertionName?: string;
-      subGraphName?: string;
-      verifiedGraph?: string;
-      /**
-       * P-13: minimum trust level. Only meaningful for
-       * `view: "verifiable-memory"`; ignored (silently) on WM/SWM views.
-       *
-       * The daemon implements only `SelfAttested` / `Endorsed` today --
-       * higher tiers (Q-1 follow-up) are rejected with HTTP 400, so the
-       * public client surface only advertises the implementable values.
-       * See `packages/query/src/query-engine.ts QueryOptions.minTrust`.
-       */
-      minTrust?: 'SelfAttested' | 'Endorsed' | 0 | 1;
-    },
-  ): Promise<any> {
+  async query(sparql: string, opts?: DkgQueryOptions): Promise<any> {
     const contextGraphId = optionalContextGraphId(opts?.contextGraphId);
     return this.post('/api/query', {
       sparql,
@@ -482,12 +515,13 @@ export class DkgDaemonClient {
       graphSuffix: opts?.graphSuffix,
       includeSharedMemory: opts?.includeSharedMemory,
       view: opts?.view,
+      semantics: opts?.semantics,
       agentAddress: opts?.agentAddress,
       assertionName: opts?.assertionName,
       subGraphName: opts?.subGraphName,
       verifiedGraph: opts?.verifiedGraph,
       minTrust: opts?.minTrust,
-    });
+    }, 'default', opts?.once, opts?.notReadyIsFinal);
   }
 
   // ---------------------------------------------------------------------------
@@ -522,9 +556,9 @@ export class DkgDaemonClient {
 
   /**
    * Create a per-agent Working Memory assertion graph inside a context graph.
-   * Idempotent on the client side: 400 `"already exists"` errors from the
-   * daemon are swallowed and returned as `{ assertionUri: null, alreadyExists: true }`.
-   * Any other error surfaces normally.
+   * Idempotent: for a name that is taken the daemon answers with that asset's
+   * `assertionUri` and `alreadyExists: true`. Older daemons refuse with "already
+   * exists", which becomes `{ assertionUri: null, alreadyExists: true }`.
    */
   async createAssertion(
     contextGraphId: string,
@@ -533,11 +567,11 @@ export class DkgDaemonClient {
   ): Promise<{ assertionUri: string | null; alreadyExists: boolean }> {
     const cgId = normalizeContextGraphId(contextGraphId);
     try {
-      const response = await this.post<{ assertionUri: string }>(
+      const response = await this.post<{ assertionUri: string; alreadyExists?: boolean }>(
         '/api/knowledge-assets',
         { contextGraphId: cgId, name, subGraphName: opts?.subGraphName },
       );
-      return { assertionUri: response.assertionUri, alreadyExists: false };
+      return { assertionUri: response.assertionUri, alreadyExists: response.alreadyExists === true };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('already exists')) {
@@ -585,13 +619,13 @@ export class DkgDaemonClient {
     return this.post(`/api/knowledge-assets/${encodeURIComponent(name)}/swm/share`, {
       contextGraphId: normalizeContextGraphId(contextGraphId),
       subGraphName: opts?.subGraphName,
-    });
+    }, 'longMutation');
   }
 
   /**
    * Discard a Working Memory assertion without promoting it. Returns
    * `{ discarded: true }` on success; the daemon surfaces 400 for invalid
-   * names or missing assertions.
+   * names and 404 for missing assertions.
    */
   async discardAssertion(
     contextGraphId: string,
@@ -711,24 +745,23 @@ export class DkgDaemonClient {
     if (opts?.ontologyRef) form.append('ontologyRef', opts.ontologyRef);
     if (opts?.subGraphName) form.append('subGraphName', opts.subGraphName);
 
-    const res = await fetch(
-      `${this.baseUrl}/api/knowledge-assets/${encodeURIComponent(name)}/wm/import-file`,
-      {
+    const path = `/api/knowledge-assets/${encodeURIComponent(name)}/wm/import-file`;
+    return this.withDeadline(path, 'longMutation', async (signal) => {
+      const res = await fetch(`${this.baseUrl}${path}`, {
         method: 'POST',
         headers: { Accept: 'application/json', ...this.authHeaders() },
         body: form,
-        signal: AbortSignal.timeout(this.timeoutMs),
-      },
-    );
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      throw daemonHttpError(
-        `DKG daemon /api/knowledge-assets/${name}/wm/import-file responded ${res.status}: ${text}`,
-        res.status,
-        text,
-      );
-    }
-    return res.json() as Promise<Record<string, unknown>>;
+        signal,
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        throw daemonHttpError(
+          `DKG daemon /api/knowledge-assets/${name}/wm/import-file responded ${res.status}: ${text}${this.refusalNote(res.status)}`,
+          res, text, { method: 'POST', path },
+        );
+      }
+      return (await res.json()) as Record<string, unknown>;
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -828,16 +861,17 @@ export class DkgDaemonClient {
 
   /**
    * Persist a chat turn through the daemon's `/api/openclaw-channel/persist-turn`
-   * route, which delegates to `ChatMemoryManager.storeChatExchange`. As of
-   * v1 of the openclaw-dkg-primary-memory work the downstream writer targets
-   * the `'chat-turns'` Working Memory assertion of the `'agent-context'`
-   * context graph via `agent.assertion.write`, not `agent.share`.
+   * route (`persistDurableChatTurn`, then `ChatMemoryManager.storeChatExchange`)
+   * into the `'chat-turns'` Working Memory assertion of the `'agent-context'`
+   * context graph. Keyed by `(sessionId, turnId)`: a resend is a no-op
+   * (`duplicate: true`), a higher `persistenceState` records a transition.
    */
   async storeChatTurn(
     sessionId: string,
     userMessage: string,
     assistantReply: string,
     opts?: {
+      agentAddress?: string;
       turnId?: string;
       toolCalls?: Array<{ name: string; args: Record<string, unknown>; result: unknown }>;
       attachmentRefs?: OpenClawAttachmentRef[];
@@ -849,6 +883,7 @@ export class DkgDaemonClient {
       sessionId,
       userMessage,
       assistantReply,
+      agentAddress: opts?.agentAddress,
       turnId: opts?.turnId,
       toolCalls: opts?.toolCalls,
       attachmentRefs: opts?.attachmentRefs,
@@ -922,7 +957,7 @@ export class DkgDaemonClient {
     agentAddress: string,
   ): Promise<{ ok: boolean; contextGraphId: string; agentAddress: string }> {
     const cgId = normalizeContextGraphId(contextGraphId);
-    return this.post(`/api/context-graph/${encodeURIComponent(cgId)}/add-participant`, { agentAddress });
+    return this.post(`/api/context-graph/${encodeURIComponent(cgId)}/add-participant`, { agentAddress }, 'longMutation');
   }
 
   async removeParticipant(
@@ -960,7 +995,7 @@ export class DkgDaemonClient {
     agentAddress: string,
   ): Promise<{ ok: boolean; status: string; agentAddress: string }> {
     const cgId = normalizeContextGraphId(contextGraphId);
-    return this.post(`/api/context-graph/${encodeURIComponent(cgId)}/approve-join`, { agentAddress });
+    return this.post(`/api/context-graph/${encodeURIComponent(cgId)}/approve-join`, { agentAddress }, 'longMutation');
   }
 
   async rejectJoinRequest(
@@ -1053,7 +1088,7 @@ export class DkgDaemonClient {
     id: string,
     opts?: { accessPolicy?: number },
   ): Promise<{ registered: string; onChainId: string; txHash?: string; hint?: string }> {
-    return this.post('/api/context-graph/register', { id: normalizeContextGraphId(id), ...opts });
+    return this.post('/api/context-graph/register', { id: normalizeContextGraphId(id), ...opts }, 'longMutation');
   }
 
   // ---------------------------------------------------------------------------
@@ -1067,7 +1102,7 @@ export class DkgDaemonClient {
     return this.post('/api/subscribe', {
       contextGraphId: normalizeContextGraphId(contextGraphId),
       includeSharedMemory: opts?.includeSharedMemory,
-    });
+    }, 'longMutation');
   }
 
   // ---------------------------------------------------------------------------
@@ -1076,9 +1111,11 @@ export class DkgDaemonClient {
 
   async getWalletBalances(): Promise<{
     wallets: string[];
-    balances: Array<{ address: string; eth: string; trac: string; symbol: string }>;
+    /** `address` is null, and `wallets` empty, for a token other than the node operator's. */
+    balances: Array<{ address: string | null; eth: string; trac: string; symbol: string }>;
     chainId: string | null;
     rpcUrl: string | null;
+    rpcUrls?: string[];
     error?: string;
   }> {
     return this.get('/api/wallets/balances');
@@ -1105,45 +1142,77 @@ export class DkgDaemonClient {
   // ---------------------------------------------------------------------------
 
   private async get<T>(path: string): Promise<T> {
-    const headers: Record<string, string> = { 'Accept': 'application/json', ...this.authHeaders() };
-    const res = await fetch(`${this.baseUrl}${path}`, {
+    return this.requestJson<T>(path, {
       method: 'GET',
-      headers,
-      signal: AbortSignal.timeout(this.timeoutMs),
+      headers: { 'Accept': 'application/json', ...this.authHeaders() },
     });
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      throw daemonHttpError(`DKG daemon ${path} responded ${res.status}: ${text}`, res.status, text);
-    }
-    return res.json() as Promise<T>;
   }
 
-  private async post<T>(path: string, body: unknown): Promise<T> {
-    const res = await fetch(`${this.baseUrl}${path}`, {
+  private async post<T>(
+    path: string,
+    body: unknown,
+    timeoutClass: RequestTimeoutClass = 'default',
+    once = false, notReadyIsFinal = false,
+  ): Promise<T> {
+    return this.requestJson<T>(path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', ...this.authHeaders() },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      throw daemonHttpError(`DKG daemon ${path} responded ${res.status}: ${text}`, res.status, text);
-    }
-    return res.json() as Promise<T>;
+    }, timeoutClass, once, notReadyIsFinal);
   }
 
   private async put<T>(path: string, body: unknown): Promise<T> {
-    const res = await fetch(`${this.baseUrl}${path}`, {
+    return this.requestJson<T>(path, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', ...this.authHeaders() },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(this.timeoutMs),
     });
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      throw daemonHttpError(`DKG daemon ${path} responded ${res.status}: ${text}`, res.status, text);
+  }
+
+  private async requestJson<T>(
+    path: string,
+    init: RequestInit,
+    timeoutClass: RequestTimeoutClass = 'default',
+    once = false, notReadyIsFinal = false,
+  ): Promise<T> {
+    const route = { method: init.method ?? 'GET', path };
+    return this.withDeadline(path, timeoutClass, (signal, timeoutMs) => {
+      const send = async (): Promise<T> => {
+        const res = await fetch(`${this.baseUrl}${path}`, { ...init, signal });
+        if (!res.ok) {
+          const text = await res.text().catch(() => '');
+          throw daemonHttpError(`DKG daemon ${path} responded ${res.status}: ${text}${this.refusalNote(res.status)}`, res, text, route, notReadyIsFinal);
+        }
+        return (await res.json()) as T;
+      };
+      return once ? send() : repeatDaemonRead(route, timeoutMs, send);
+    });
+  }
+
+  /**
+   * Run one daemon request under its route's deadline. The deadline also covers
+   * a read's repeats and reading the body, so a long mutation whose answer never
+   * fully arrives is reported as outcome-unknown, not as a transport failure.
+   */
+  private async withDeadline<T>(
+    path: string,
+    timeoutClass: RequestTimeoutClass,
+    run: (signal: AbortSignal, timeoutMs: number) => Promise<T>,
+  ): Promise<T> {
+    const timeoutMs = timeoutClass === 'longMutation' ? this.longMutationTimeoutMs : this.timeoutMs;
+    const signal = AbortSignal.timeout(timeoutMs);
+    try {
+      return await run(signal, timeoutMs);
+    } catch (err) {
+      if (
+        timeoutClass === 'longMutation'
+        && !(err instanceof DkgDaemonHttpError)
+        && (signal.aborted || isDispatcherTimeout(err))
+      ) {
+        throw new DkgDaemonOutcomeUnknownError(path, timeoutMs);
+      }
+      throw err;
     }
-    return res.json() as Promise<T>;
   }
 
   // -- OT-RFC-43 Section 10.5 -- GitHub-shaped Knowledge Asset client --------------
@@ -1205,7 +1274,11 @@ export class DkgDaemonClient {
     if (opts?.alsoPublishVm !== undefined) {
       payload.alsoPublishVm = createAlsoPublishVmPayload(opts.alsoPublishVm);
     }
-    return this.post('/api/knowledge-assets', payload);
+    // Judged on the final payload: the share default above runs the share inside
+    // this same request.
+    const sharesOrPublishes = payload.alsoShareSwm === true
+      || (payload.alsoPublishVm !== undefined && payload.alsoPublishVm !== false);
+    return this.post('/api/knowledge-assets', payload, sharesOrPublishes ? 'longMutation' : 'default');
   }
 
   /** GET a KA's per-layer lifecycle state by name. */
@@ -1341,7 +1414,7 @@ export class DkgDaemonClient {
       contextGraphId: normalizeContextGraphId(contextGraphId),
     };
     if (opts?.subGraphName) body.subGraphName = opts.subGraphName;
-    return this.post(`/api/knowledge-assets/${encodeURIComponent(name)}/swm/share`, body);
+    return this.post(`/api/knowledge-assets/${encodeURIComponent(name)}/swm/share`, body, 'longMutation');
   }
 
   /** Publish to VM -- mint or update on chain (git push origin main). */
@@ -1355,7 +1428,7 @@ export class DkgDaemonClient {
       contextGraphId: normalizeContextGraphId(contextGraphId),
       ...(opts?.subGraphName ? { subGraphName: opts.subGraphName } : {}),
       ...(publishOptions ? { options: publishOptions } : {}),
-    });
+    }, 'longMutation');
   }
 }
 

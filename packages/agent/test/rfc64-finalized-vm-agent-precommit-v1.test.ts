@@ -516,4 +516,162 @@ describe('RFC-64 finalized VM agent precommit', () => {
       noncanonicalKnowledgeAssetsLifecycle(plan(), new AbortController().signal),
     ).rejects.toThrow('knowledge assets lifecycle address must be a lowercase 20-byte');
   });
+
+  it('admits a head from its policy and chain binding alone, with no asset-contract read or VM write', async () => {
+    const getOnChainContextGraphId = vi.fn(async () => RFC64_VM_ON_CHAIN_CONTEXT_GRAPH_ID);
+    const getEvmChainId = vi.fn(async () => BigInt(RFC64_VM_CHAIN_ID));
+    const getKnowledgeAssetStorageAddress = vi.fn(async () => RFC64_VM_KA_STORAGE);
+    const getKnowledgeAssetsLifecycleAddress = vi.fn(async () => RFC64_VM_KAV10);
+    const materialize = Object.assign(vi.fn(), {
+      commit: vi.fn(),
+      rollback: vi.fn(async () => {}),
+    });
+    const handler = createRfc64FinalizedVmAgentPrecommitV1({
+      ...baseOptions(),
+      acceptedPolicySnapshotForCatalogScope: () => privateFinalizedSnapshot(),
+      getOnChainContextGraphId,
+      getEvmChainId,
+      getKnowledgeAssetStorageAddress,
+      getKnowledgeAssetsLifecycleAddress,
+      materialize,
+    });
+    const { catalogScope, policyDigest, catalogHeadDigest } = plan();
+
+    await expect(handler.admit!(
+      { catalogScope, policyDigest, catalogHeadDigest },
+      new AbortController().signal,
+    )).resolves.toBeUndefined();
+    expect(getOnChainContextGraphId).toHaveBeenCalledOnce();
+    expect(getEvmChainId).toHaveBeenCalledOnce();
+    expect(getKnowledgeAssetStorageAddress).not.toHaveBeenCalled();
+    expect(getKnowledgeAssetsLifecycleAddress).not.toHaveBeenCalled();
+    expect(materialize).not.toHaveBeenCalled();
+  });
+
+  it('refuses the heads of a graph for ten minutes after its chain read ran out of time', async () => {
+    const start = Math.ceil(performance.now()); // A whole number: fractions round, and 10 minutes later would come out short.
+    let clockAhead = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => start + clockAhead);
+    let readTakesMs = 1_000;
+    const chain = createFinalizedVmLoopbackRpcV1(finalizedChainFixture());
+    // The endpoint passes the first check of a read and fails its first real call, after `readTakesMs`.
+    const server = await rpcHarness.start((call, response) => {
+      const to = (call.params[0] as { to?: string } | undefined)?.to;
+      if (call.method === 'eth_call' && to !== ethers.ZeroAddress) {
+        clockAhead += readTakesMs;
+        response.writeHead(503);
+        response.end();
+        return;
+      }
+      sendJsonRpcResult(response, call, chain.respond(call.method, call.params));
+    });
+    const getOnChainContextGraphId = vi.fn(async () => RFC64_VM_ON_CHAIN_CONTEXT_GRAPH_ID);
+    const handler = createRfc64FinalizedVmAgentPrecommitV1({
+      ...baseOptions(),
+      acceptedPolicySnapshotForCatalogScope: () => privateFinalizedSnapshot(),
+      getOnChainContextGraphId,
+      rpcEndpoints: [server.url],
+    });
+    const head = plan();
+    const { signal } = new AbortController();
+    try {
+      await expect(handler(head, signal)).rejects.toMatchObject({ code: 'rpc-unavailable' });
+      await expect(handler.admit!(head, signal)).resolves.toBeUndefined(); // It failed soon: try again.
+
+      readTakesMs = 60_000;
+      await expect(handler(head, signal)).rejects.toMatchObject({ code: 'rpc-timeout' });
+      getOnChainContextGraphId.mockClear();
+      const calls = server.calls.length;
+      await expect(handler.admit!(head, signal)).rejects.toMatchObject({ code: 'finalized-vm-chain-read-paused' });
+      expect(getOnChainContextGraphId).not.toHaveBeenCalled();
+      expect(server.calls).toHaveLength(calls);
+
+      clockAhead += 600_000;
+      await expect(handler.admit!(head, signal)).resolves.toBeUndefined();
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('takes the next list of a graph after a long read that found an asset missing from the list', async () => {
+    const start = Math.ceil(performance.now());
+    let clockAhead = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => start + clockAhead);
+    const fixture = finalizedChainFixture();
+    // The chain has 25 assets, the list has one of them. Every request takes 0.25 seconds.
+    const chain = createFinalizedVmLoopbackRpcV1({ ...fixture, assets: Array.from({ length: 25 }, (_, index) => (
+      { ...fixture.assets[0]!, kaId: rfc64VmPackKaId(BigInt(index + 1)) })) });
+    const server = await rpcHarness.start((call, response) => {
+      clockAhead += 250;
+      sendJsonRpcResult(response, call, chain.respond(call.method, call.params));
+    });
+    const handler = createRfc64FinalizedVmAgentPrecommitV1({
+      ...baseOptions(),
+      acceptedPolicySnapshotForCatalogScope: () => privateFinalizedSnapshot(),
+      getOnChainContextGraphId: async () => RFC64_VM_ON_CHAIN_CONTEXT_GRAPH_ID,
+      rpcEndpoints: [server.url],
+    });
+    const { signal } = new AbortController();
+    try {
+      await expect(handler(plan(), signal)).rejects.toMatchObject({ code: 'finalized-vm-composition-incomplete' });
+      expect(clockAhead).toBeGreaterThan(24_000);
+      await expect(handler.admit!(plan(), signal)).resolves.toBeUndefined();
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('refuses to admit a private named lane, a missing RPC endpoint, or a policy the chain has not finalized', async () => {
+    const getOnChainContextGraphId = vi.fn(async () => RFC64_VM_ON_CHAIN_CONTEXT_GRAPH_ID);
+    const signal = new AbortController().signal;
+    const privateNamedLane = createRfc64FinalizedVmAgentPrecommitV1({
+      ...baseOptions(),
+      acceptedPolicySnapshotForCatalogScope: () => privateFinalizedSnapshot(),
+      getOnChainContextGraphId,
+    });
+    await expect(privateNamedLane.admit!({
+      ...plan(),
+      catalogScope: { ...plan().catalogScope, subGraphName: 'private-lane' },
+    } as never, signal)).rejects.toMatchObject({
+      name: 'FinalizedVmCompositionErrorV1',
+      code: 'finalized-vm-composition-input',
+    } satisfies Partial<FinalizedVmCompositionErrorV1>);
+
+    const withoutRpc = createRfc64FinalizedVmAgentPrecommitV1({
+      ...baseOptions(),
+      rpcEndpoints: [],
+      getOnChainContextGraphId,
+    });
+    await expect(withoutRpc.admit!(plan(), signal))
+      .rejects.toThrow('requires trusted RPC configuration');
+    expect(getOnChainContextGraphId).not.toHaveBeenCalled();
+
+    const accepted = acceptedRfc64VmPolicySnapshot();
+    const ownerSigned = createRfc64FinalizedVmAgentPrecommitV1({
+      ...baseOptions(),
+      acceptedPolicySnapshotForCatalogScope: () => Object.freeze({
+        ...accepted,
+        policy: Object.freeze({
+          ...accepted.policy,
+          governanceChainId: null,
+          governanceContractAddress: null,
+          source: Object.freeze({
+            kind: 'owner-signed-unregistered' as const,
+            ownerAddress: RFC64_VM_AUTHOR,
+            ownerAuthorityEra: '0' as const,
+          }),
+        }),
+      }),
+      getOnChainContextGraphId,
+    });
+    await expect(ownerSigned.admit!({
+      ...plan(),
+      catalogScope: {
+        ...plan().catalogScope,
+        governanceChainId: null,
+        governanceContractAddress: null,
+      },
+    }, signal)).rejects.toThrow('requires a finalized-chain policy');
+    expect(getOnChainContextGraphId).not.toHaveBeenCalled();
+  });
 });

@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { currentApiToken } from '../lib/apiToken.js';
+import { invalidateQueryCache } from '../api.js';
+import { openNodeEventStream, type NodeEventStream } from '../lib/nodeEventStream.js';
 
 export type MemoryGraphLayer = 'wm' | 'swm' | 'vm';
 
@@ -25,15 +28,20 @@ export type NodeEventType =
   | 'notification'
   | 'connected';
 
+/** A place in this UI where the owner answers a join request. */
+export type JoinDecider = 'overview' | 'share-dialog' | 'bell';
+
 export interface NodeEvent {
   type: NodeEventType;
   data: Record<string, unknown>;
+  /** Set on an event this tab announced itself; the node's own events have none. */
+  from?: JoinDecider;
 }
 
 type Listener = (event: NodeEvent) => void;
 
 const listeners = new Set<Listener>();
-let source: EventSource | null = null;
+let source: NodeEventStream | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 export const MEMORY_GRAPH_REFRESH_DEBOUNCE_MS = 350;
 
@@ -65,13 +73,15 @@ export function isMemoryGraphEventRelevant(
 function connect() {
   if (source) return;
 
-  const token = typeof window !== 'undefined' ? (window as any).__DKG_TOKEN__ : undefined;
-  const url = token ? `/api/events?token=${encodeURIComponent(token)}` : '/api/events';
-  source = new EventSource(url);
+  source = openNodeEventStream('/api/events', currentApiToken());
 
-  const handleEvent = (type: NodeEventType) => (e: MessageEvent) => {
+  const handleEvent = (type: NodeEventType) => (e: { data: string }) => {
     let data: Record<string, unknown> = {};
     try { data = JSON.parse(e.data); } catch { /* empty payload is fine */ }
+    if (type === 'memory_graph_changed' && typeof data.contextGraphId === 'string') {
+      invalidateQueryCache(data.contextGraphId);
+    }
+    if (type === 'connected' || type === 'join_rejected' || type === 'join_approved' || type === 'project_synced') invalidateQueryCache();
     const event: NodeEvent = { type, data };
     for (const fn of listeners) {
       try { fn(event); } catch { /* never crash listeners */ }
@@ -101,13 +111,29 @@ function disconnect() {
   source = null;
 }
 
-function subscribe(fn: Listener): () => void {
+export function subscribeNodeEvents(fn: Listener): () => void {
   listeners.add(fn);
   if (listeners.size === 1) connect();
   return () => {
     listeners.delete(fn);
     if (listeners.size === 0) disconnect();
   };
+}
+
+/**
+ * Tells this tab's listeners that a join request was just approved or rejected here: the node
+ * sends that event to the joining side only. `from` lets the one who answered skip its own.
+ */
+export function announceJoinDecision(
+  type: 'join_approved' | 'join_rejected',
+  contextGraphId: string,
+  from: JoinDecider,
+): void {
+  for (const eventType of [type, 'notification'] as const) {
+    for (const fn of listeners) {
+      try { fn({ type: eventType, data: { contextGraphId }, from }); } catch { /* never crash listeners */ }
+    }
+  }
 }
 
 /**
@@ -120,7 +146,7 @@ export function useNodeEvents(handler: Listener) {
   handlerRef.current = handler;
 
   useEffect(() => {
-    return subscribe((event) => handlerRef.current(event));
+    return subscribeNodeEvents((event) => handlerRef.current(event));
   }, []);
 }
 

@@ -152,7 +152,11 @@ const PINNED_DIGESTS: Record<string, string> = {
   // ContextGraphEscrowSwept + deposit accounting on ContextGraphs/ContextGraphStorage;
   // +contextGraphRegistrationDeposit getter/setter on ParametersStorage. Chain-local
   // ABIs refreshed in lockstep with evm-module/abi.
-  KnowledgeAssetsLifecycle:     '409efa6a580e3d374c0f53c70cd21dd6e78cd904b2f103edc9737803f0829820',
+  // Re-pinned (vendored ABI sync): the chain-local copy had fallen behind
+  // evm-module/abi; +errors `CannotWriteValueToInactiveContextGraph(uint256)` /
+  // `PublicKARequiresMerkleLeafCount(uint256)`. vendored-abi-sync.unit.test.ts
+  // now holds every vendored ABI byte-equal to its evm-module counterpart.
+  KnowledgeAssetsLifecycle:     '1b1a65084d29618cc77e34e7ebe086a384a01ff9ea98438901b01b8daa699ac6',
 
   // Re-pinned for OT-RFC-43 Option-1 (variant 1a, PR #975): deterministic
   // author-namespaced KA identity. `createKnowledgeAsset` now takes an explicit
@@ -188,7 +192,9 @@ const PINNED_DIGESTS: Record<string, string> = {
   // Merged surface: OT-RFC-53 deposit events/functions + main's KC→KA getter
   // rename (getContextGraphKCCount/At/List → getContextGraphKaCount/At/List).
   // Digests recomputed post-merge from the combined ABI.
-  ContextGraphs:                '54583e20167c37f4356247cb6bc657b0dccf6f17f99a3267427674a35a151bcf',
+  // Re-pinned (vendored ABI sync): +event
+  // `ContextGraphRegistrationDepositWaived(uint256,uint256,address)` from evm-module/abi.
+  ContextGraphs:                'c39fb7faf81da5f26782c80d53da2686d63e94fd3db419acb99f5b46b35d3cf8',
   // Repinned: decoupled sampling list (10.0.6). Adds getSamplingKaCount/At
   // (the compacted per-CG list the within-CG draw + keeper use) alongside the
   // RandomSampling-gated `swapRemoveSamplingKnowledgeAssetAt` pruning primitive
@@ -221,7 +227,17 @@ const PINNED_DIGESTS: Record<string, string> = {
   //
   // Updated PR #1083: added `ZeroShardingTableSizeLimit()` for the
   // governance guard that rejects `setShardingTableSizeLimit(0)`.
-  ParametersStorage:            'da6f8b6435f709e02d3730d04d79abe9a2ed27e04ad1a1d058ba00ebccc82aa9',
+  //
+  // Re-pinned (vendored ABI sync): +`minPcaCommitmentForCgWaiver()` getter and
+  // `setMinPcaCommitmentForCgWaiver(uint96)` setter from evm-module/abi.
+  //
+  // Re-pinned (ParametersStorage 10.1.0, the marketplace settings): a getter
+  // and a setter each for `lambdaBps`, `maxItemsPerBatch`, `maxGroupsPerBatch`,
+  // `maxBudgetsPerSubscription`, `subscriptionLeadEpochs` and
+  // `baseServiceCapPerWindow`, the `MAX_LAMBDA_BPS`, `MAX_ITEMS_PER_BATCH` and
+  // `MAX_BUDGETS_PER_SUBSCRIPTION` constants, and `InvalidParameter(string)`.
+  // Additive surface change → new digest.
+  ParametersStorage:            '24b022dbcccc3830842120576da8fc1127e08b0e5b76e20082dcc2b892ceac1d',
   // Added PR #470 round 3: pin the V10 NFT-backed PCA contract so that
   // any drift in its events (CostCovered / WindowSettled /
   // AccountFinalSwept / TokensAddedToEpochRange consumers) or errors
@@ -244,8 +260,8 @@ const PINNED_DIGESTS: Record<string, string> = {
   // pins below capture all three surfaces; chain consumers MUST load
   // both `DKGPublishingConvictionNFT` (for ERC-721 + forwarders) and
   // `PublishingConviction` (for PCA event/error decoding) — see
-  // `getPcaLogicInterface` in `evm-adapter.ts` and the
-  // `ERROR_ABI_CONTRACTS` list update in the same file. This
+  // `getPcaLogicInterface` in `evm-adapter-errors.ts`, whose error decoder
+  // reads every vendored ABI. This
   // intentional break is documented as the v2.x → v3.0.0 wrapper
   // bump in the wrapper NatSpec.
   //
@@ -295,10 +311,63 @@ const PINNED_DIGESTS: Record<string, string> = {
   // `WindowSettled` is no longer emitted (declaration retained — decoding
   // stays valid) and `settle()` reduces to schedule-if-needed + the
   // post-expiry topUp tail. Additive surface change → new digest.
-  PublishingConviction:         '6836d907ef63ba140d60051830a89714a143d7e9154ce64e5ee94958d3dff9d7',
+  // Repinned (Conviction Account service spending, OT-RFC-27, 10.1.0): added
+  // `coverServiceCost(uint256,address,bytes32,uint96)`, callable only by the
+  // Hub-registered `ServiceSubscriptions` and returning the draw split (cost,
+  // window/top-up parts, window, epoch, discount, top-up emission ranges), the
+  // event `ServiceCostCovered(uint256,address,bytes32,uint96,uint96,uint40,uint40,uint96,uint96)`
+  // and the errors `OnlyServiceSubscriptions(address)`,
+  // `ServiceFundingPausedTreasuryWired(address)` and `ZeroServiceValue()`.
+  // `coverPublishingCost` and every other entry are unchanged. Additive
+  // surface change → new digest.
+  // Repinned (Conviction Accounts pay at use time, OT-RFC-27, 10.2.0): added
+  // the permissionless batch `settleMany(uint256[])` (a name of its own, so
+  // `settle` keeps one signature and a bare `settle(id)` call stays
+  // unambiguous in ethers v6) and the error
+  // `EmissionAlreadyScheduled(uint256)`; removed the Hub-owner batch
+  // `migrateEmissionSchedule(uint256[])`; `coverServiceCost` returns the
+  // draw split without the top-up emission ranges. `settle(uint256)`,
+  // `coverPublishingCost`, and every event signature are unchanged
+  // (`EmissionScheduled` now reports each booking of closed windows).
+  // Repinned (accounts scheduled in full pay for services from their base up
+  // to a cap per window, OT-RFC-27, 10.4.0): added the view
+  // `serviceBaseRemaining(uint256)`, the base the cap leaves for services in
+  // the current window. Every other entry, event and error is unchanged.
+  // Additive surface change → new digest.
+  PublishingConviction:         '5916ad9f4c9f13d6512fa700268a9e7cf7d89442e40fffd0a6d377ab98565644',
   // Updated OT-RFC-51: storage surface for the above — primaryNode field on the
   // widened Account tuple + the seeded per-epoch publishing allocation getters.
   PublishingConvictionStorage:  '7eeae71f0efd9183fce232ccc669227dfd70fe4f93b4663392a0a52c1ccba859',
+
+  // The NeuroSymbolic Marketplace (OT-RFC-27):
+  // ServiceSubscriptions 1.2.0 (account grants, fundings and top-ups),
+  // ServiceSubscriptionsWallet 1.0.0 (wallet fundings and top-ups),
+  // ServiceSubscriptionsStorage 1.2.0, QueryInferenceSettlement 1.0.0 (receipt
+  // batches, the pool) and QueryInferenceStorage 1.0.0. The marketplace mixin
+  // (evm-adapter-marketplace.ts) calls all five.
+  // Repinned (the treasury fee on marketplace purchases, OT-RFC-27):
+  // ServiceSubscriptions 1.5.0 and ServiceSubscriptionsWallet 1.1.0 add the
+  // event `SubscriptionFeePaid(bytes32,address,uint96)` and the getter of the
+  // contract each now wires, `convictionStakingStorage()` and
+  // `parametersStorage()`. PublishingConviction 10.5.0 keeps its pin: its
+  // `coverServiceCost` no longer refuses while a treasury is set, and the
+  // spend it returns gains `feeBasis`, the amount the fee is taken on, a tuple
+  // component this digest does not hash. `ServiceFundingPausedTreasuryWired`
+  // stays declared. Every other entry is unchanged. Additive surface change →
+  // new digests.
+  // Repinned (the marketplace settings move into ParametersStorage 10.1.0):
+  // QueryInferenceStorage 1.1.0 drops the `lambdaBps`, `maxItemsPerBatch` and
+  // `maxGroupsPerBatch` getters, their setters and events, and `initialize()`;
+  // ServiceSubscriptionsStorage 1.3.0 drops `setMaxBudgetsPerSubscription`, its
+  // event, `InvalidParameter(string)` and `initialize()`. Both keep the views
+  // the mixin reads, `batchState()` and `maxBudgetsPerSubscription()`, with the
+  // same signatures, answering from ParametersStorage. Removed surface → new
+  // digests.
+  ServiceSubscriptions:         'd7521328a7d67601fddd74e981eca3468c48fd07d706fc8c98241292d8c370cd',
+  ServiceSubscriptionsWallet:   'fdff4b83e4ac375893195823e9baec14e611831cce44c3a1b88d84ae30bde56f',
+  ServiceSubscriptionsStorage:  'e57ea35ed4c461b77bf4a198f37917140c694f4537d5168f8599677ec21fa4ec',
+  QueryInferenceSettlement:     'e41753c87b56d297b2fd79470b8844da32e25313a2148e8e2967aaf557154a4b',
+  QueryInferenceStorage:        '38fbf638408330055cdbcf31705c2b41eb02699a4558cbc5f79948f6711ad1b9',
 };
 
 describe('ABI pin digest — detects silent contract surface drift [CH-5]', () => {

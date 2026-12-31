@@ -3,8 +3,9 @@
 # v10-rc-validation.sh — DKG v10 RC API smoke test
 #
 # 15 sections covering boot, publish, gossip, SWM, WM, promote, sub-graphs,
-# query views, CAS, chat, SKILL.md, identity. Talks only to the public HTTP
-# API of a running 6-node devnet (ports 9201-9205).
+# query views, CAS, chat, SKILL.md, identity. Talks to the public HTTP API
+# of a running 6-node devnet (ports 9201-9205) and, for "not on that node",
+# reads the nodes' local stores.
 #
 # Exit code is non-zero when any sub-test fails — orchestrators key off this.
 #
@@ -33,6 +34,7 @@ REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 NUM_NODES="${NUM_NODES:-6}"
+source "$SCRIPT_DIR/devnet-privacy-helpers.sh"
 # shellcheck source=devnet-update-helpers.sh
 source "$SCRIPT_DIR/devnet-update-helpers.sh"
 if [ -n "${DKG_AUTH:-}" ]; then
@@ -100,6 +102,30 @@ except Exception:
 
 CG="${CG:-devnet-test}"
 
+# A triple node 9201 keeps to itself: what it is, subject, predicate, then the
+# API ports of the nodes that must not have it. Reads the nodes' stores, because
+# a node's API can answer "nothing" about data it holds. Node 9201's own store
+# is the control: without the triple there, the look proves nothing elsewhere.
+stays_on_node1() {
+  local what="$1" subject="$2" predicate="$3" port rows
+  local sparql="SELECT ?o WHERE { GRAPH ?g { <$subject> <$predicate> ?o } }"
+  shift 3
+  rows=$(devnet_storage_query "$DEVNET_DIR" 9201 "$sparql" o rows) || rows=0
+  if [ "$rows" -lt 1 ]; then
+    fail "$what: not in node 9201's own store, so its absence elsewhere proves nothing"
+    return
+  fi
+  ok "$what: in node 9201's own store"
+  for port in "$@"; do
+    if python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("store",{}).get("backend")!="oxigraph")' "$DEVNET_DIR/node$((port-9200))/config.json"; then
+      warn "$what: NOT RUN for node $port. Its store is embedded and can't be read from outside; start the devnet with Docker"
+    elif ! rows=$(devnet_storage_query "$DEVNET_DIR" "$port" "$sparql" o rows); then
+      fail "$what: node $port's store gave no valid answer"
+    elif [ "$rows" = 0 ]; then ok "$what: not in node $port's store"
+    else fail "$what: in node $port's store ($rows rows)"; fi
+  done
+}
+
 # publish_swm <port> <cgid> <quads-json> [<subGraphName>] [<rootEntity>]
 #
 # Two-step SWM write+publish flow. When rootEntity is supplied, we use
@@ -147,9 +173,18 @@ for port in 9201 9202 9203 9204 9205; do
   fi
 done
 
-AGENTS=$(get 9201 /api/agents 2>/dev/null || echo '{}')
-PEER_COUNT=$(echo "$AGENTS" | pyfield "len(d.get('agents',[]))")
-if [ -z "$PEER_COUNT" ]; then PEER_COUNT=0; fi
+# Node 1 learns the other nodes' agent profiles with its first full sync
+# round, a few seconds after the last node has joined. `devnet.sh start`
+# returns when every node lists the two bootstrap graphs, which can be before
+# that round, so the list is read until it is filled instead of once.
+PEER_COUNT=0
+for _ in $(seq 1 "${AGENT_DISCOVERY_WAIT_S:-30}"); do
+  AGENTS=$(get 9201 /api/agents 2>/dev/null || echo '{}')
+  PEER_COUNT=$(echo "$AGENTS" | pyfield "len(d.get('agents',[]))")
+  if [ -z "$PEER_COUNT" ]; then PEER_COUNT=0; fi
+  if [ "$PEER_COUNT" -ge 4 ]; then break; fi
+  sleep 1
+done
 if [ "$PEER_COUNT" -ge 4 ]; then
   ok "Node 1 sees $PEER_COUNT peers (expected ≥4)"
 else
@@ -161,7 +196,7 @@ section "2. CONTEXT GRAPH CREATION"
 
 CG2="v10-validation-$RUN_TAG"
 CG_CREATE=$(post 9201 /api/context-graph/create -H "Content-Type: application/json" -d "{\"id\":\"$CG2\",\"name\":\"V10 Validation CG\"}")
-CG_OK=$(echo "$CG_CREATE" | pyfield "1 if (d.get('created') or d.get('uri') or 'context-graph' in str(d).lower()) else 0")
+CG_OK=$(echo "$CG_CREATE" | pyfield "1 if d.get('created') == '$CG2' else 0")
 if [ "$CG_OK" = "1" ]; then
   ok "Context graph '$CG2' created on node 1"
 else
@@ -180,7 +215,7 @@ REST="${RES#*|}"
 PUB_KCID="${REST%%|*}"
 PUB_RAW="${REST#*|}"
 
-if [ "$PUB_STATUS" = "confirmed" ] || [ "$PUB_STATUS" = "finalized" ] || [ -n "$PUB_KCID" -a "$PUB_KCID" != "?" ]; then
+if [ "$PUB_STATUS" = "confirmed" ] || [ "$PUB_STATUS" = "finalized" ]; then
   ok "Public publish confirmed, kaId=$PUB_KCID, status=$PUB_STATUS"
 else
   fail "Public publish status=$PUB_STATUS, raw=$PUB_RAW"
@@ -190,6 +225,11 @@ sleep 3
 
 # ────────────────────────────────────────────────────────────────────────────
 section "4. PUBLISH WITH PRIVATE TRIPLES (via /api/update)"
+
+# An update replaces the KA's public assertion. Query the new Bob assertion
+# after a confirmed update; Alice belongs to the preceding version.
+VM_REPLICATION_URI="$ALICE_URI"
+VM_REPLICATION_NAME="Alice"
 
 # rc.12 publish path does NOT take privateQuads. Privacy enforcement now lives
 # on the update path: publish a KC first (§3 already did), then issue an
@@ -222,65 +262,18 @@ JSON
   PRIV_STATUS=$(echo "$PRIV_RESULT" | pyfield "d.get('status','?')")
   if [ "$PRIV_STATUS" = "confirmed" ] || [ "$PRIV_STATUS" = "finalized" ]; then
     ok "Update with private triples confirmed, status=$PRIV_STATUS"
+    VM_REPLICATION_URI="$BOB_URI"
+    VM_REPLICATION_NAME="Bob"
   elif echo "$PRIV_RESULT" | grep -Eq 'NO_DATA_IN_SWM|MERKLE_MISMATCH_IN_SWM'; then
-    # OT-RFC-49 (Rung-1 strip): cores hold ZERO private SWM ciphertext, so a
-    # private-quad update on a curated CG cannot draw its ACK quorum FROM the
-    # cores. Depending on whether a peer has already retained the public SWM
-    # snapshot, it declines as NO_DATA_IN_SWM or MERKLE_MISMATCH_IN_SWM. Both
-    # are the privacy model working as intended, not a failure. The durable
-    # private-update path now routes through the curator and is covered by
-    # scripts/devnet-test-curator-ack-gate.sh.
-    warn "Private update declined by core ACK privacy guard — expected post-RFC-49 (curator path covered by devnet-test-curator-ack-gate.sh)"
+    fail "Private update declined by core ACK privacy guard: $PRIV_RESULT"
   else
     fail "Private update status=$PRIV_STATUS: $PRIV_RESULT"
   fi
 
-  sleep 3
-
-  echo ""
-  echo "--- 4b: Private triples NOT visible on other nodes ---"
-  for PORT in 9202 9203 9204; do
-    LEAK=$(post $PORT /api/query -H "Content-Type: application/json" -d "{
-      \"sparql\": \"SELECT ?o WHERE { <$BOB_URI> <http://schema.org/email> ?o }\",
-      \"contextGraphId\": \"$CG\"
-    }")
-    BINDINGS=$(echo "$LEAK" | pyfield "len(d.get('result',{}).get('bindings',[]))")
-    [ -z "$BINDINGS" ] && BINDINGS=0
-    if [ "$BINDINGS" = "0" ]; then
-      ok "Node $PORT: no private triple leak"
-    else
-      fail "Node $PORT: private triple leaked! ($BINDINGS bindings)"
-    fi
-  done
-
-  echo ""
-  echo "--- 4c: Private triples invisible to publisher's own public SPARQL view ---"
-  # rc.12 stores private triples encrypted-at-rest in the PrivateStore. The
-  # /api/update response exposes only { tokenId, rootEntity } per KA — neither
-  # `privateTripleCount` nor `privateMerkleRoot` are part of the public wire
-  # shape (see agent-chat.ts /api/update route). The unit test
-  # core/test/private-store-update.test.ts pins the storage round-trip.
-  #
-  # At the public API surface we can only assert two things:
-  #   (a) §4 above: the update with privateQuads returned status=confirmed
-  #       (i.e., the daemon accepted the private payload without erroring);
-  #   (b) here: the private subject is invisible in the public SPARQL view
-  #       on the PUBLISHER itself — not just on §4b's peer nodes. This is
-  #       the strongest "privacy boundary" assertion we can make without
-  #       leaking the decryption key into a test fixture.
-  PUB_LEAK=$(post 9201 /api/query -H "Content-Type: application/json" -d "{
-    \"sparql\": \"SELECT ?o WHERE { <$BOB_URI> <http://schema.org/email> ?o }\",
-    \"contextGraphId\": \"$CG\"
-  }")
-  PUB_BINDINGS=$(echo "$PUB_LEAK" | pyfield "len(d.get('result',{}).get('bindings',[]))")
-  [ -z "$PUB_BINDINGS" ] && PUB_BINDINGS=0
-  if [ "$PUB_BINDINGS" = "0" ]; then
-    ok "Publisher (node 9201) public view does NOT leak private email — privacy boundary intact"
-  else
-    fail "Publisher (node 9201) public view leaked private email ($PUB_BINDINGS bindings): $PUB_LEAK"
-  fi
+  # Where the private triples may be is checked in §5b, once the other nodes
+  # hold the update that they belong to.
 else
-  warn "Skipping §4 — §3 publish did not yield a kaId (private-update path needs an existing KC)"
+  fail "§4 not run: the publish of §3 did not confirm, and an update needs a published asset"
 fi
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -289,42 +282,79 @@ section "5. VM REPLICATION — public data on other nodes"
 # Closes #774 finding #2 — the original single `sleep 5` + one-shot
 # query was flaky on cold/warming meshes: replication did happen, but
 # the test polled before the first SWM/VM sync arrived at the edge
-# nodes. Switch to a per-node poll-until-found loop with a 60s budget
-# and 2s tick — gives a warm mesh the same fast-path (first tick OK)
-# while letting a cold mesh actually exercise the sync path before we
-# fail. `RC_VALIDATION_GOSSIP_BUDGET_S` lets CI/operators tune this.
+# nodes. Poll all unresolved nodes against one section-wide deadline until
+# the new assertion is visible on each. Catalog repair and chain
+# reconciliation can take longer than a minute on a fresh mesh.
+# `RC_VALIDATION_GOSSIP_BUDGET_S` lets CI/operators tune this.
 #
 # Published KA quads live in the verifiable-memory layer on peer nodes.
 # The default query view is a legacy/local root-graph view and is not a
 # reliable cross-node replication assertion for the per-KA VM layout.
-GOSSIP_BUDGET_S="${RC_VALIDATION_GOSSIP_BUDGET_S:-60}"
+# A core outside the update's storage set gets it by sync. On a devnet started
+# minutes earlier, its first sync attempt was refused, and after a backoff the
+# update came with a later reconcile pass: 187 s against a 180 s budget. The
+# poll still ends as soon as all three nodes see the update, so the longer
+# default only changes runs that would otherwise fail.
+GOSSIP_BUDGET_S="${RC_VALIDATION_GOSSIP_BUDGET_S:-300}"
 # Per-request curl timeout makes the poll budget real: if a node wedges
 # its HTTP socket, a bare `post` (no `--max-time`) would hang the whole
 # script and never let the budget expire. Cap each tick at
 # `GOSSIP_TICK_MAX_S` (default 5s) so we always stay within budget.
 GOSSIP_TICK_MAX_S="${RC_VALIDATION_GOSSIP_TICK_MAX_S:-5}"
 
-for PORT in 9202 9203 9204; do
-  DEADLINE=$(( $(date +%s) + GOSSIP_BUDGET_S ))
-  NAME_VAL=""
-  while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+VM_PORTS=(9202 9203 9204)
+VM_FOUND=(0 0 0)
+VM_LAST=("" "" "")
+VM_DEADLINE=$(( $(date +%s) + GOSSIP_BUDGET_S ))
+while [ "$(date +%s)" -lt "$VM_DEADLINE" ]; do
+  VM_MISSING=0
+  for i in 0 1 2; do
+    [ "${VM_FOUND[$i]}" = 1 ] && continue
+    PORT=${VM_PORTS[$i]}
     REP=$(curl -s --max-time "$GOSSIP_TICK_MAX_S" --connect-timeout 2 \
       -H "$H" -H "Content-Type: application/json" \
       -X POST "http://127.0.0.1:$PORT/api/query" -d "{
-      \"sparql\": \"SELECT ?name WHERE { <$ALICE_URI> <http://schema.org/name> ?name }\",
+      \"sparql\": \"SELECT ?name WHERE { <$VM_REPLICATION_URI> <http://schema.org/name> ?name }\",
       \"contextGraphId\": \"$CG\",
       \"view\": \"verifiable-memory\"
     }" || echo '')
     NAME_VAL=$(echo "$REP" | pyfield "(lambda b: (b[0].get('name') if b else 'EMPTY'))(d.get('result',{}).get('bindings',[]))")
-    echo "$NAME_VAL" | grep -q "Alice" && break
-    sleep 2
+    VM_LAST[$i]="$NAME_VAL"
+    if echo "$NAME_VAL" | grep -q "$VM_REPLICATION_NAME"; then
+      VM_FOUND[$i]=1
+    else
+      VM_MISSING=$((VM_MISSING+1))
+    fi
   done
-  if echo "$NAME_VAL" | grep -q "Alice"; then
-    ok "Node $PORT: replicated Alice data"
+  [ "$VM_MISSING" -eq 0 ] && break
+  sleep 2
+done
+for i in 0 1 2; do
+  PORT=${VM_PORTS[$i]}
+  if [ "${VM_FOUND[$i]}" = 1 ]; then
+    ok "Node $PORT: replicated $VM_REPLICATION_NAME data"
   else
-    fail "Node $PORT: Alice data not found after ${GOSSIP_BUDGET_S}s poll (got: $NAME_VAL)"
+    fail "Node $PORT: $VM_REPLICATION_NAME data not found after ${GOSSIP_BUDGET_S}s shared poll (got: ${VM_LAST[$i]})"
   fi
 done
+
+# ────────────────────────────────────────────────────────────────────────────
+section "5b. THE UPDATE'S PRIVATE TRIPLES STAY ON THE PUBLISHER"
+
+# Only a node that already has the update can show that it came without its
+# private part. The publisher keeps that part as plain RDF in its own store.
+if [ "$VM_REPLICATION_NAME" = "Bob" ]; then
+  UPDATED_PORTS=""
+  for i in 0 1 2; do
+    if [ "${VM_FOUND[$i]}" = 1 ]; then UPDATED_PORTS="$UPDATED_PORTS ${VM_PORTS[$i]}"
+    else fail "Private email: not checked on node ${VM_PORTS[$i]}, which never received the update"; fi
+  done
+  # shellcheck disable=SC2086
+  stays_on_node1 "Private email" "$BOB_URI" "http://schema.org/email" $UPDATED_PORTS
+  rc_publisher_privacy "http://127.0.0.1:9201" "$AUTH" "$BOB_URI" "$CG"
+else
+  fail "§5b not run: the update of §4 did not confirm"
+fi
 
 # ────────────────────────────────────────────────────────────────────────────
 section "6. SHARED WORKING MEMORY (SWM) — direct write"
@@ -371,17 +401,21 @@ fi
 
 echo ""
 echo "--- 6c: SWM data replicated to node 2 ---"
-sleep 3
-SWM_REP=$(post 9202 /api/query -H "Content-Type: application/json" -d "{
-  \"sparql\": \"SELECT ?name WHERE { <$DRAFT_URI> <http://schema.org/name> ?name }\",
-  \"contextGraphId\": \"$CG\",
-  \"includeSharedMemory\": true
-}")
-SWM_REP_FOUND=$(echo "$SWM_REP" | pyfield "(lambda b: (b[0].get('name') if b else 'EMPTY'))(d.get('result',{}).get('bindings',[]))")
+SWM_REP_FOUND=""
+for _ in $(seq 1 60); do
+  SWM_REP=$(post 9202 /api/query -H "Content-Type: application/json" -d "{
+    \"sparql\": \"SELECT ?name WHERE { <$DRAFT_URI> <http://schema.org/name> ?name }\",
+    \"contextGraphId\": \"$CG\",
+    \"includeSharedMemory\": true
+  }")
+  SWM_REP_FOUND=$(echo "$SWM_REP" | pyfield "(lambda b: (b[0].get('name') if b else 'EMPTY'))(d.get('result',{}).get('bindings',[]))")
+  echo "$SWM_REP_FOUND" | grep -q "Q1 Analysis" && break
+  sleep 1
+done
 if echo "$SWM_REP_FOUND" | grep -q "Q1 Analysis"; then
   ok "SWM data replicated to node 2"
 else
-  warn "SWM data not yet on node 2 (may need more time): $SWM_REP_FOUND"
+  fail "SWM data not on node 2 after 60 polls (last answer: $SWM_REP)"
 fi
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -414,7 +448,7 @@ WM_WRITE=$(post 9201 "/api/knowledge-assets/$ASSERT_NAME/wm/write" -H "Content-T
     $(ql "$FINDING_URI" "http://schema.org/abstract" "This is a WM-only research note")
   ]
 }")
-WM_WRITE_OK=$(echo "$WM_WRITE" | pyfield "1 if (d.get('written',0) > 0 or 'ok' in str(d).lower() or d.get('triplesWritten',0) > 0) else 0")
+WM_WRITE_OK=$(echo "$WM_WRITE" | pyfield "1 if d.get('written') == 3 else 0")
 if [ "$WM_WRITE_OK" = "1" ]; then
   ok "WM assertion write succeeded"
 else
@@ -432,17 +466,8 @@ else
 fi
 
 echo "--- 7d: WM data NOT visible on other nodes (isolation) ---"
-WM_LEAK=$(post 9202 /api/query -H "Content-Type: application/json" -d "{
-  \"sparql\": \"SELECT ?name WHERE { <$FINDING_URI> <http://schema.org/name> ?name }\",
-  \"contextGraphId\": \"$CG\"
-}")
-WM_LEAK_COUNT=$(echo "$WM_LEAK" | pyfield "len(d.get('result',{}).get('bindings',[]))")
-[ -z "$WM_LEAK_COUNT" ] && WM_LEAK_COUNT=0
-if [ "$WM_LEAK_COUNT" = "0" ]; then
-  ok "WM data correctly isolated — not visible on node 2"
-else
-  fail "WM data leaked to node 2 ($WM_LEAK_COUNT bindings)"
-fi
+sleep 3
+stays_on_node1 "WM draft" "$FINDING_URI" "http://schema.org/abstract" 9202 9203 9204
 
 # ────────────────────────────────────────────────────────────────────────────
 section "8. PROMOTE WM → SWM"
@@ -482,7 +507,7 @@ SG_CREATE=$(post 9201 /api/sub-graph/create -H "Content-Type: application/json" 
   \"contextGraphId\": \"$CG\",
   \"subGraphName\": \"$SG_NAME\"
 }")
-SG_OK=$(echo "$SG_CREATE" | pyfield "1 if (d.get('created') or 'ok' in str(d).lower() or '$SG_NAME' in str(d)) else 0")
+SG_OK=$(echo "$SG_CREATE" | pyfield "1 if d.get('created') == '$SG_NAME' else 0")
 if [ "$SG_OK" = "1" ]; then
   ok "Sub-graph '$SG_NAME' created"
 else
@@ -521,16 +546,12 @@ else
 fi
 
 echo "--- 10d: Sub-graph data isolated from root graph ---"
-SG_ROOT=$(post 9201 /api/query -H "Content-Type: application/json" -d "{
-  \"sparql\": \"SELECT ?name WHERE { <$DECISION_URI> <http://schema.org/name> ?name }\",
-  \"contextGraphId\": \"$CG\"
-}")
-SG_ROOT_COUNT=$(echo "$SG_ROOT" | pyfield "len(d.get('result',{}).get('bindings',[]))")
-[ -z "$SG_ROOT_COUNT" ] && SG_ROOT_COUNT=0
-if [ "$SG_ROOT_COUNT" = "0" ]; then
-  ok "Sub-graph data correctly isolated from root graph"
+# 10c found the same triple with the sub-graph's name.
+ROOT_ROWS=$(devnet_query_api http://127.0.0.1:9201 "$AUTH" "SELECT ?name WHERE { <$DECISION_URI> <http://schema.org/name> ?name }" name rows "{\"contextGraphId\":\"$CG\"}") || devnet_observation_abort
+if [ "$ROOT_ROWS" = 0 ]; then
+  ok "Sub-graph data not in the root graph's answer"
 else
-  warn "Sub-graph data found in root graph ($SG_ROOT_COUNT bindings) — may be expected depending on query behavior"
+  fail "Sub-graph data in the root graph's answer ($ROOT_ROWS rows)"
 fi
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -538,15 +559,15 @@ section "11. QUERY VIEWS"
 
 echo "--- 11a: Query with view=verifiable-memory ---"
 VM_Q=$(post 9201 /api/query -H "Content-Type: application/json" -d "{
-  \"sparql\": \"SELECT ?name WHERE { <$ALICE_URI> <http://schema.org/name> ?name }\",
+  \"sparql\": \"SELECT ?name WHERE { <$VM_REPLICATION_URI> <http://schema.org/name> ?name }\",
   \"contextGraphId\": \"$CG\",
   \"view\": \"verifiable-memory\"
 }")
 VM_FOUND=$(echo "$VM_Q" | pyfield "(lambda b: (b[0].get('name') if b else 'EMPTY'))(d.get('result',{}).get('bindings',[]))")
-if echo "$VM_FOUND" | grep -q "Alice"; then
-  ok "Verifiable-memory view: Alice data found"
+if echo "$VM_FOUND" | grep -q "$VM_REPLICATION_NAME"; then
+  ok "Verifiable-memory view: $VM_REPLICATION_NAME data found"
 else
-  fail "Verifiable-memory view: Alice data missing (got: $VM_FOUND)"
+  fail "Verifiable-memory view: $VM_REPLICATION_NAME data missing (got: $VM_FOUND)"
 fi
 
 echo "--- 11b: Query with view=shared-working-memory ---"
@@ -559,7 +580,7 @@ SWM_VIEW_FOUND=$(echo "$SWM_VIEW" | pyfield "(lambda b: (b[0].get('name') if b e
 if echo "$SWM_VIEW_FOUND" | grep -q "Q1 Analysis"; then
   ok "Shared-working-memory view: draft report found"
 else
-  warn "SWM view: draft report not found (may have been promoted/published already): $SWM_VIEW_FOUND"
+  fail "SWM view: draft report not found, and nothing published it: $SWM_VIEW_FOUND"
 fi
 
 echo "--- 11c: Query with invalid view returns 400 ---"
@@ -640,8 +661,6 @@ ST_NAME=$(echo "$ST" | pyfield "d.get('name','')")
 
 if [ "$HAS_IDENT" = "1" ] && [ -n "$ST_PEER" ] && [ -n "$ST_NAME" ]; then
   ok "Identity wired: identityId=$IDENT_ID, peerId=${ST_PEER:0:16}…, name=$ST_NAME"
-elif [ -n "$ST_PEER" ] && [ -n "$ST_NAME" ]; then
-  warn "Status OK (peerId=${ST_PEER:0:16}…, name=$ST_NAME) but identity not yet on-chain: $IDENT"
 else
   fail "Status/Identity missing — identity=$IDENT, status=$ST"
 fi

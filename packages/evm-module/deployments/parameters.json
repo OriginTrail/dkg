@@ -10,7 +10,13 @@
             "shardingTableSizeLimit": "500",
             "askUpperBoundFactor": "1467000000000000000",
             "askLowerBoundFactor": "533000000000000000",
-            "v81ReleaseEpoch": "1"
+            "v81ReleaseEpoch": "1",
+            "lambdaBps": "5000",
+            "maxItemsPerBatch": "256",
+            "maxGroupsPerBatch": "32",
+            "maxBudgetsPerSubscription": "16",
+            "subscriptionLeadEpochs": "1",
+            "baseServiceCapPerWindow": "0"
         },
         "Chronos": {
             "epochLength": "2592000"
@@ -78,7 +84,15 @@
             "shardingTableSizeLimit": "500",
             "askUpperBoundFactor": "1467000000000000000",
             "askLowerBoundFactor": "533000000000000000",
-            "v81ReleaseEpoch": "162"
+            "v81ReleaseEpoch": "162",
+            "contextGraphRegistrationDeposit": "100000000000000000000",
+            "protocolTreasuryFee": "0",
+            "lambdaBps": "5000",
+            "maxItemsPerBatch": "256",
+            "maxGroupsPerBatch": "32",
+            "maxBudgetsPerSubscription": "16",
+            "subscriptionLeadEpochs": "1",
+            "baseServiceCapPerWindow": "0"
         },
         "Chronos": {
             "startTime": "1736812800",
@@ -115,6 +129,11 @@
                 "ParametersStorage": {
                     "stakeWithdrawalDelay": "300"
                 }
+            },
+            "gnosis_mainnet": {
+                "ParametersStorage": {
+                    "minimumRequiredSignatures": "3"
+                }
             }
         },
         "ParametersStorage": {
@@ -129,7 +148,13 @@
             "askLowerBoundFactor": "533000000000000000",
             "v81ReleaseEpoch": "6",
             "contextGraphRegistrationDeposit": "100000000000000000000",
-            "minPcaCommitmentForCgWaiver": "25000000000000000000000"
+            "minPcaCommitmentForCgWaiver": "25000000000000000000000",
+            "lambdaBps": "5000",
+            "maxItemsPerBatch": "256",
+            "maxGroupsPerBatch": "32",
+            "maxBudgetsPerSubscription": "16",
+            "subscriptionLeadEpochs": "1",
+            "baseServiceCapPerWindow": "0"
         },
         "Chronos": {
             "startTime": "1736812800",

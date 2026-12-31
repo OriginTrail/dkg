@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { toEip55Checksum } from '@origintrail-official/dkg-core';
 import { DkgNodePlugin } from '../src/DkgNodePlugin.js';
+import { DkgDaemonOutcomeUnknownError } from '../src/dkg-client.js';
 import { DkgChannelPlugin } from '../src/DkgChannelPlugin.js';
 import { ChatTurnWriter } from '../src/ChatTurnWriter.js';
 import { INTERNAL_HOOK_SYMBOL } from '../src/HookSurface.js';
@@ -162,8 +163,10 @@ describe("DkgNodePlugin", () => {
       // from the OUTCOME (parity with MCP) — not the requested flag — or it would send the
       // agent to publish an asset that never reached SWM.
       const { byName } = setupPluginWithFetch({
+        created: true,
         status: 'wm-sealed',
         sealed: true,
+        publishReady: false,
         errors: [{ phase: 'swm-share', error: 'shared memory write rejected' }],
       });
       const res = await byName.get('dkg_knowledge_asset_create')!.execute('tc', {
@@ -323,6 +326,36 @@ describe("DkgNodePlugin", () => {
     });
 
 
+    it('dkg_knowledge_asset_publish reports a client-side timeout as outcome unknown, not a tool error', async () => {
+      const { plugin, byName } = setupPluginWithFetch({});
+      const unknown = new DkgDaemonOutcomeUnknownError('/api/knowledge-assets/notes/vm/publish', 300_000);
+      vi.spyOn((plugin as any).client, 'knowledgeAssetPublish').mockRejectedValue(unknown);
+      const res = await byName.get('dkg_knowledge_asset_publish')!.execute('tc', {
+        context_graph_id: 'ctx',
+        name: 'notes',
+      });
+      expect(res.details).not.toHaveProperty('error');
+      expect(res.details).toEqual({ outcomeUnknown: true, warning: unknown.message });
+      expect(unknown.message).toContain('dkg_knowledge_asset_history');
+    });
+
+    it('dkg_knowledge_asset_publish never reports an unanswered publish as an unreachable daemon', async () => {
+      const { byName } = setupPluginWithFetch({});
+      // Node's fetch stops waiting for headers on its own after 300 s ("fetch failed").
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        if (String(input).includes('/vm/publish')) {
+          throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'UND_ERR_HEADERS_TIMEOUT' } });
+        }
+        return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }) as typeof fetch;
+      const res = await byName.get('dkg_knowledge_asset_publish')!.execute('tc', {
+        context_graph_id: 'ctx',
+        name: 'notes',
+      });
+      expect(res.details).toMatchObject({ outcomeUnknown: true });
+      expect(JSON.stringify(res.details)).not.toContain('not reachable');
+    });
+
     it('dkg_knowledge_asset_publish rejects a non-positive publish_epochs at the adapter boundary', async () => {
       const { fetchMock, byName } = setupPluginWithFetch({});
       const res = await byName.get('dkg_knowledge_asset_publish')!.execute('tc', {
@@ -367,7 +400,7 @@ describe("DkgNodePlugin", () => {
     it('dkg_knowledge_asset_publish surfaces 409 VM_PUBLISH_PRECONDITION verbatim (finalize + share first)', async () => {
       const fetchMock = vi.fn(async () =>
         new Response(
-          JSON.stringify({ error: 'VM_PUBLISH_PRECONDITION', message: 'assertion is not finalized' }),
+          JSON.stringify({ code: 'VM_PUBLISH_PRECONDITION', error: 'assertion is not finalized' }),
           { status: 409, headers: { 'Content-Type': 'application/json' } },
         ),
       );
@@ -383,6 +416,7 @@ describe("DkgNodePlugin", () => {
       });
       expect(res.details?.error).toContain('409');
       expect(res.details?.error).toContain('VM_PUBLISH_PRECONDITION');
+      expect(res.details?.error).toContain('assertion is not finalized');
     });
 
 
@@ -484,7 +518,7 @@ describe("DkgNodePlugin", () => {
 
     it('dkg_knowledge_asset_publish treats "already registered" as success and still publishes', async () => {
       const { byName, calls } = setupPublishWithRoutedFetch({
-        register: () => new Response(JSON.stringify({ error: 'context graph already registered' }), { status: 400, headers: { 'Content-Type': 'application/json' } }),
+        register: () => new Response(JSON.stringify({ error: 'Context graph "ctx" is already registered on-chain (42)' }), { status: 409, headers: { 'Content-Type': 'application/json' } }),
       });
       const res = await byName.get('dkg_knowledge_asset_publish')!.execute('tc', {
         context_graph_id: 'ctx',
@@ -569,7 +603,7 @@ describe("DkgNodePlugin", () => {
     it('dkg_knowledge_asset_pull_from surfaces 409 WM_DRAFT_CONFLICT verbatim (dirty draft)', async () => {
       const fetchMock = vi.fn(async () =>
         new Response(
-          JSON.stringify({ error: 'WM_DRAFT_CONFLICT', message: 'an open draft already exists' }),
+          JSON.stringify({ code: 'WM_DRAFT_CONFLICT', error: 'A WM draft already exists for "notes"' }),
           { status: 409, headers: { 'Content-Type': 'application/json' } },
         ),
       );
@@ -586,6 +620,7 @@ describe("DkgNodePlugin", () => {
       });
       expect(res.details?.error).toContain('409');
       expect(res.details?.error).toContain('WM_DRAFT_CONFLICT');
+      expect(res.details?.error).toContain('A WM draft already exists');
     });
 
 

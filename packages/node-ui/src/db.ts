@@ -1,37 +1,40 @@
 import Database from 'better-sqlite3';
 import { join } from 'node:path';
 import {
-  RESPONSE_CACHE_BYTES,
-  type IdempotencyCheckResult,
-  type KaNumberStore,
-  type MessageDirection,
-  type MessageIdempotencyStore,
   type ContextGraphJoinPolicyRecord,
   parseContextGraphJoinPolicyRecord,
-  DEFAULT_SYNC_CHECKPOINT_TTL_MS,
-  isValidSyncCheckpointEntry,
-  transitionSyncCheckpointManifestOffset,
-  transitionSyncCheckpointOffset,
-  transitionSyncCheckpointResponderSession,
-  withoutSyncCheckpointResponderSession,
-  type DurableManifestDigest,
-  type DurableManifestPrefixDigest,
-  type SyncCheckpointEntry,
 } from '@origintrail-official/dkg-core';
 import {
   RoutineLogRetention,
   installRoutineLogRetentionSchema,
 } from './routine-log-retention.js';
+import {
+  NodeUiDbMaintenance,
+  type LogVolumePruneResult,
+  type NodeUiDbMaintenanceOptions,
+} from './db-maintenance.js';
+export type { LogVolumePruneResult } from './db-maintenance.js';
+// Protocol persistence (outbox, sync checkpoints, changelog cursors, KA
+// numbers, message idempotency, chain log and cursors) moved to
+// `@origintrail-official/dkg-node-store`. `DashboardDB` still opens
+// `node-ui.db` and still owns every table and migration below, so the stores
+// stay re-exported here and existing importers of this module keep working.
 export {
   SqliteChainEventCursorStore,
+  SqliteChangelogCursorStore,
+  SqliteChangelogEraGuard,
   SqliteContextGraphAuthorityIndexStore,
   SqliteContextGraphAuthorityHistoryStore,
   SqliteContextGraphRegistryScanCursorStore,
-} from './chain-cursor-stores.js';
+  SqliteContextGraphStorageDiscoveryStore,
+  SqliteKaNumberStore,
+  SqliteMessageIdempotencyStore,
+  SqliteProtocolOutboxStore,
+  SqliteSyncCheckpointStore,
+  type SqliteProtocolOutboxStoreOptions,
+} from '@origintrail-official/dkg-node-store';
 
-export { SqliteProtocolOutboxStore, type SqliteProtocolOutboxStoreOptions } from './protocol-outbox-store.js';
-
-export const SCHEMA_VERSION = 37;
+export const SCHEMA_VERSION = 38;
 // Default operator retention. Lowered from 90 → 14 days on V15 (2026-05) after
 // a production incident in which the `logs` table + its FTS5 shadow tables
 // grew to ~9 GB on a 12-day-old node and corrupted the SQLite page (header
@@ -47,13 +50,9 @@ export const SCHEMA_VERSION = 37;
 const DEFAULT_RETENTION_DAYS = 14;
 const LEGACY_IMPLICIT_RETENTION_DAYS = 90;
 const DEFAULT_ROUTINE_LOG_ROW_CAP = 1_000_000;
-const DEFAULT_LOG_VOLUME_PRUNE_BATCH_ROWS = 25_000;
-const LOGS_VACUUM_DELETE_THRESHOLD = 10_000;
-// SQLite reports reusable-but-not-yet-reclaimed pages via freelist_count.
-// With the default 4 KiB page size this is roughly 4 MiB, large enough
-// to avoid VACUUM churn on idle nodes but small enough to retry a failed
-// V15 FTS-drop reclamation immediately on the next prune.
-const VACUUM_FREE_PAGE_THRESHOLD = 1_000;
+// One batch is one synchronous DELETE on the daemon's thread: about 10 ms
+// on a 2 GB file (db-maintenance.ts).
+const DEFAULT_LOG_VOLUME_PRUNE_BATCH_ROWS = 250;
 
 /**
  * Rolling window for `assertion_activity` digest collapse (V16
@@ -130,11 +129,8 @@ export interface DashboardDBOptions {
   routineLogRowCap?: number;
   /** Maximum oldest routine rows removed by one bounded catch-up tick. */
   logVolumePruneBatchRows?: number;
-}
-
-export interface LogVolumePruneResult {
-  deleted: number;
-  status: 'more' | 'reclaim-pending' | 'done' | 'done-compacted';
+  /** Batch, slice and pause sizes of the runtime prune (see db-maintenance.ts). */
+  maintenance?: Partial<NodeUiDbMaintenanceOptions>;
 }
 
 export type StoredContextGraphJoinPolicy = ContextGraphJoinPolicyRecord;
@@ -193,6 +189,11 @@ export interface ContextGraphAutomaticApprovalRepairRecord {
   agentAddress: string;
 }
 
+export interface ContextGraphAutomaticApprovalReleaseInput extends ContextGraphAutomaticApprovalRepairInput {
+  timestamp: number;
+  reason: string;
+}
+
 type ContextGraphAutomaticApprovalLedgerState = 'reserved' | 'committed';
 
 interface ContextGraphAutomaticApprovalLedgerRow {
@@ -236,6 +237,7 @@ export class DashboardDB {
   private retentionDays: number;
   private readonly explicitRetentionDays: boolean;
   private readonly routineLogRetention: RoutineLogRetention;
+  private readonly maintenance: NodeUiDbMaintenance;
 
   constructor(opts: DashboardDBOptions) {
     this.dataDir = opts.dataDir;
@@ -257,6 +259,10 @@ export class DashboardDB {
       routineLogRowCap,
       logVolumePruneBatchRows,
     );
+    this.maintenance = new NodeUiDbMaintenance(
+      this.db, this.routineLogRetention, () => this.retentionDays, opts.maintenance,
+    );
+    NodeUiDbMaintenance.requestIncrementalAutoVacuum(this.db);
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('synchronous = NORMAL');
     // Cap the persisted WAL file. A PASSIVE autocheckpoint resets WAL
@@ -264,13 +270,13 @@ export class DashboardDB {
     // that once took a heavy write burst (e.g. the pre-rc.14 sync-page
     // idempotency firehose) keeps a multi-GB -wal on disk forever. With
     // journal_size_limit set, checkpoints truncate the file back to this
-    // cap. Per-connection setting (not persisted), so it is re-applied on
-    // every open. 64 MiB leaves headroom above the ~4 MiB default
+    // cap. Re-apply this per-connection setting on every open. 64 MiB leaves headroom above the ~4 MiB default
     // autocheckpoint while bounding the worst case.
     this.db.pragma('journal_size_limit = 67108864');
     this.migrate();
+    NodeUiDbMaintenance.ensureExpiryIndexes(this.db);
     this.loadRetentionSetting();
-    this.prune();
+    this.maintenance.pruneAtOpen();
   }
 
   getRetentionDays(): number { return this.retentionDays; }
@@ -354,6 +360,91 @@ export class DashboardDB {
         updated_at INTEGER NOT NULL
       );
     `);
+    /**
+     * The node's ONE chain log.
+     *
+     * One cursor, one raw event table, and one coverage record. Everything that
+     * needs an indexed on-chain event reads these tables; there is deliberately
+     * no second cursor, table or scan anywhere in the node.
+     */
+    const ensureChainEventLogSchema = () => this.db.exec(`
+      CREATE TABLE IF NOT EXISTS chain_index_cursor (
+        scope TEXT PRIMARY KEY CHECK (length(trim(scope)) > 0),
+        revision INTEGER NOT NULL CHECK (revision > 0),
+        -- Block hash at the deployment block. Binds the scope to ONE chain
+        -- instance: node-ui.db survives a chain reset, and a deterministic
+        -- redeploy reproduces the same chain id and Hub address.
+        lineage TEXT NOT NULL,
+        deployment_block INTEGER NOT NULL CHECK (deployment_block >= 0),
+        -- -1 means "nothing settled yet", the state a first pass starts from.
+        settled_block INTEGER NOT NULL CHECK (settled_block >= -1),
+        settled_hash TEXT NOT NULL,
+        head_block INTEGER NOT NULL CHECK (head_block >= 0),
+        head_hash TEXT NOT NULL,
+        head_timestamp_seconds INTEGER NOT NULL,
+        head_fetched_at_ms INTEGER NOT NULL,
+        topic_set_version TEXT NOT NULL,
+        suspected_fork_block INTEGER,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS chain_events (
+        scope TEXT NOT NULL,
+        block_number INTEGER NOT NULL CHECK (block_number >= 0),
+        log_index INTEGER NOT NULL CHECK (log_index >= 0),
+        block_hash TEXT NOT NULL,
+        tx_hash TEXT NOT NULL,
+        address TEXT NOT NULL,
+        topic0 TEXT NOT NULL,
+        topic1 TEXT,
+        topic2 TEXT,
+        topic3 TEXT,
+        data TEXT NOT NULL,
+        -- 0 while inside the reorg tail. The tail is replaced wholesale each
+        -- tick; a settled row is written once and never fetched again.
+        settled INTEGER NOT NULL CHECK (settled IN (0, 1)),
+        PRIMARY KEY (scope, block_number, log_index)
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS idx_chain_events_scope_address_topic
+        ON chain_events(scope, address, topic0, topic1, block_number, log_index);
+      CREATE INDEX IF NOT EXISTS idx_chain_events_scope_unsettled
+        ON chain_events(scope, settled);
+      CREATE TABLE IF NOT EXISTS chain_index_coverage (
+        scope TEXT NOT NULL,
+        family TEXT NOT NULL,
+        address TEXT NOT NULL,
+        covered_from_block INTEGER NOT NULL CHECK (covered_from_block >= 0),
+        covered_through_block INTEGER NOT NULL CHECK (covered_through_block >= 0),
+        -- Lowest block that must be held before ABSENCE is knowable at all.
+        floor_block INTEGER NOT NULL CHECK (floor_block >= 0),
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (scope, family, address)
+      );
+    `);
+    /**
+     * The kaToContextGraph point read's index:
+     * KnowledgeAssetRegisteredToContextGraph carries the KA id in topic2.
+     *
+     * Added after V38 shipped, so it relies on running on every open of a
+     * current-version database, and on a populated one the first run builds it
+     * over every stored row (tens of MB and a few hundred ms on a mainnet core).
+     * BEST-EFFORT: it is an optimization the store checks for before pinning,
+     * so a build that fails (SQLITE_FULL on a full disk, say) must not stop the
+     * node from starting. It is retried on the next open.
+     */
+    const ensureChainEventKaPointReadIndex = () => {
+      try {
+        this.db.exec(`
+          CREATE INDEX IF NOT EXISTS idx_chain_events_scope_address_ka
+            ON chain_events(scope, address, topic0, topic2, block_number, log_index);
+        `);
+      } catch (err) {
+        console.warn(
+          '[DashboardDB] could not build idx_chain_events_scope_address_ka; '
+            + 'Knowledge Asset lookups read without it until the next start: '
+            + `${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    };
     const ensureLocalContextGraphOriginSchema = () => this.db.exec(`
       CREATE TABLE IF NOT EXISTS local_context_graph_origins (
         context_graph_id TEXT PRIMARY KEY CHECK (length(trim(context_graph_id)) > 0),
@@ -384,6 +475,8 @@ export class DashboardDB {
       ensureJoinPolicyAuditCapTrigger();
       ensureContextGraphAuthorityIndexSchema();
       ensureLocalContextGraphOriginSchema();
+      ensureChainEventLogSchema();
+      ensureChainEventKaPointReadIndex();
       installRoutineLogRetentionSchema(this.db);
       return;
     }
@@ -856,10 +949,10 @@ export class DashboardDB {
       //      which we never called.
       //
       // V15 deletes the dead infrastructure: triggers first, then the
-      // virtual table (which drops its 4 shadow tables atomically), then
-      // a one-shot VACUUM to actually reclaim disk on existing nodes.
-      // The base `logs` table is preserved — it still backs the
-      // operation-correlated log views (`getOperation`,
+      // virtual table (which drops its 4 shadow tables atomically). The
+      // prune at open, right after migrate(), returns the freed pages to
+      // the OS (db-maintenance.ts). The base `logs` table is preserved — it
+      // still backs the operation-correlated log views (`getOperation`,
       // `getFailedOperations`). Substring/text search moves to
       // /api/node-log, which already supports `?q=`.
       this.db.exec(`
@@ -867,20 +960,6 @@ export class DashboardDB {
         DROP TRIGGER IF EXISTS logs_ad;
         DROP TABLE   IF EXISTS logs_fts;
       `);
-      // VACUUM cannot run inside a transaction; better-sqlite3 wraps
-      // multi-statement exec() in implicit BEGIN/COMMIT, so we issue
-      // it as its own call. Skipped on fresh installs where the
-      // virtual table never existed: VACUUM on an empty DB is cheap
-      // but unnecessary, and is harmless if it runs anyway.
-      try {
-        this.db.exec(`VACUUM`);
-      } catch {
-        // VACUUM can fail if a connection elsewhere holds the DB open
-        // (it requires an exclusive lock). prune() also checks the
-        // freelist size, so the next boot retries as long as dropping
-        // FTS left meaningful reclaimable space behind. We never block
-        // startup on disk reclamation.
-      }
     }
 
     if (version < 16) {
@@ -1237,6 +1316,8 @@ export class DashboardDB {
     // idempotent and keeps the audit bound fail-closed on every open.
     ensureJoinPolicyAuditCapTrigger();
 
+    // Historical V29 schema is retained for compatibility. Its rows are no
+    // longer read, written or pruned by VM reconcile (GH#2990).
     if (version < 29) {
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS vm_reconcile_negative_cache (
@@ -1332,6 +1413,13 @@ export class DashboardDB {
       // Seed the graph-keyed journal once from trusted legacy source labels.
       ensureLocalContextGraphOriginSchema();
     }
+    if (version < 38) {
+      // The one chain log. Empty on arrival: the existing authority checkpoint
+      // keeps its revision and its folded prefix, so the first tick resumes at
+      // that cursor and no node rescans history to adopt this table.
+      ensureChainEventLogSchema();
+      ensureChainEventKaPointReadIndex();
+    }
     this.db.pragma(`user_version = ${SCHEMA_VERSION}`);
     if (upgradedExistingDb && !this.explicitRetentionDays) {
       this.retentionDays = LEGACY_IMPLICIT_RETENTION_DAYS;
@@ -1348,154 +1436,26 @@ export class DashboardDB {
     }
   }
 
-  prune(): void {
-    const cutoff = Date.now() - this.retentionDays * 86_400_000;
-    this.db.prepare(
-      `DELETE FROM logs WHERE ts < ?`,
-    ).run(cutoff);
-    this.db.exec(`DELETE FROM metric_snapshots WHERE ts < ${cutoff}`);
-    this.db.exec(`DELETE FROM operation_phases WHERE started_at < ${cutoff}`);
-    this.db.exec(`DELETE FROM operations WHERE started_at < ${cutoff}`);
-    this.db.exec(`DELETE FROM query_history WHERE ts < ${cutoff}`);
-    this.db.exec(`DELETE FROM chat_messages WHERE ts < ${cutoff}`);
-    this.db.exec(`DELETE FROM chat_persistence_jobs WHERE updated_at < ${cutoff} AND status IN ('stored', 'failed')`);
-    this.db.exec(`DELETE FROM notifications WHERE ts < ${cutoff}`);
-    this.db.exec(`DELETE FROM replication_events WHERE ts < ${cutoff}`);
-    this.db.exec(`DELETE FROM context_graph_join_policy_audit WHERE ts < ${cutoff}`);
-    // The admission ledger has its own typed lifetime. It intentionally does
-    // not depend on whether the corresponding audit rows still exist. Preserve
-    // the historical retention envelope for durable commit idempotency while
-    // allowing fully expired reservation/commit state to age out.
-    this.db.prepare(`
-      DELETE FROM context_graph_join_approval_ledger
-      WHERE reserved_at < ?
-        AND (committed_at IS NULL OR committed_at < ?)
-    `).run(cutoff, cutoff);
-    this.db.prepare(`DELETE FROM sync_checkpoints WHERE expires_at < ?`).run(Date.now());
-    // Reconcile negatives are accelerators, never historical records. Once the
-    // retry window elapses they must not survive indefinitely or accumulate one
-    // row per previously-seen KA across restarts.
-    this.db.prepare(`DELETE FROM vm_reconcile_negative_cache WHERE next_retry_at < ?`).run(Date.now());
-    // Universal Messenger idempotency table. Shorter TTL than the
-    // operator retention: no realistic dedup window extends beyond
-    // a day. The protocol_outbox table is intentionally not pruned
-    // here; its max-age is store policy and must be applied by
-    // SqliteProtocolOutboxStore.dropExpired().
-    const messengerCutoff = Date.now() - 24 * 60 * 60 * 1000;
-    this.db.exec(`DELETE FROM message_idempotency WHERE ts < ${messengerCutoff}`);
-
-    // Avoid rebuilding an oversized DB at startup while millions of routine
-    // rows are still live. The independent volume pruner trims only rows above
-    // the published count cap, in bounded batches, and performs the final
-    // compaction. Ambiguous rows below the cap remain untouched.
-    if (!this.hasRoutineLogOverflow()) {
-      this.reclaimFreePagesIfNeeded(false);
-    }
-
-    // Return the WAL file itself to the OS. journal_size_limit bounds it
-    // in steady state, but a TRUNCATE checkpoint here shrinks it promptly
-    // on the prune cadence (~6h) and after a cleanup VACUUM, which rewrites
-    // the whole DB through the WAL and momentarily grows it. Runs
-    // unconditionally because an idle node still wants its -wal reclaimed.
-    this.truncateWal('prune');
+  /**
+   * Delete rows past retention. Runs as short steps with pauses between them
+   * (db-maintenance.ts), so the daemon keeps serving while it works, and it
+   * never rewrites the file. A full rewrite happens only while the database
+   * opens.
+   */
+  prune(): Promise<void> {
+    return this.maintenance.prune();
   }
 
   /**
-   * Remove one bounded batch of the oldest routine (non-warning/error) logs
-   * above the public count cap. The cap is the only ownership-neutral rule we
-   * can safely apply to pre-upgrade rows: historical daemon sink records and
-   * published compatibility API records have identical schemas.
-   *
-   * Deletion is deliberately incremental so an upgrade does not block node
-   * startup on a multi-GB transaction. Once the backlog reaches the cap, one
-   * VACUUM returns the accumulated free pages to the OS and the file shrinks.
+   * One bounded step of the routine-log count cap: delete one batch of the
+   * oldest routine (non-warning/error) logs above the cap, or, once none are
+   * left, return one slice of free pages to the OS. The cap is the only
+   * ownership-neutral rule we can safely apply to pre-upgrade rows: historical
+   * daemon sink records and published compatibility API records have
+   * identical schemas.
    */
   pruneLogVolumeBatch(): LogVolumePruneResult {
-    const batch = this.routineLogRetention.pruneOverflowBatch();
-    if (!batch.hadOverflow) {
-      const reclaim = this.reclaimFreePagesIfNeeded(false);
-      if (!reclaim.reclaimPending) this.truncateWal('log-volume prune');
-      return {
-        deleted: 0,
-        status: reclaim.reclaimPending
-          ? 'reclaim-pending'
-          : reclaim.compacted
-            ? 'done-compacted'
-            : 'done',
-      };
-    }
-
-    const { deleted, hasMore } = batch;
-    const reclaim = hasMore
-      ? { compacted: false, reclaimPending: false }
-      : this.reclaimFreePagesIfNeeded(deleted > LOGS_VACUUM_DELETE_THRESHOLD);
-    if (!hasMore && !reclaim.reclaimPending) this.truncateWal('log-volume prune');
-    return {
-      deleted,
-      status: hasMore
-        ? 'more'
-        : reclaim.reclaimPending
-          ? 'reclaim-pending'
-          : reclaim.compacted
-            ? 'done-compacted'
-            : 'done',
-    };
-  }
-
-  private hasRoutineLogOverflow(): boolean {
-    return this.routineLogRetention.hasOverflow();
-  }
-
-  private reclaimFreePagesIfNeeded(force: boolean): {
-    compacted: boolean;
-    reclaimPending: boolean;
-  } {
-    // DELETE / DROP only marks pages reusable; VACUUM is what returns them to
-    // the OS. A failed exclusive-lock/disk attempt remains pending for a later
-    // background retry and never prevents the node from running.
-    const freePages = Number(this.db.pragma('freelist_count', { simple: true }) ?? 0);
-    if (!force && freePages <= VACUUM_FREE_PAGE_THRESHOLD) {
-      return { compacted: false, reclaimPending: false };
-    }
-    try {
-      this.db.exec(`VACUUM`);
-      return { compacted: true, reclaimPending: false };
-    } catch {
-      return { compacted: false, reclaimPending: true };
-    }
-  }
-
-  private truncateWal(reason: string): void {
-    try {
-      // wal_checkpoint signals reader contention through its result row
-      // (`busy = 1`), NOT by throwing — so a busy checkpoint leaves the
-      // WAL un-truncated while looking like success. With better-sqlite3's
-      // single synchronous connection this should not happen, but surface
-      // it if it ever does so a silently-failing reclaim is observable
-      // rather than indistinguishable from a real one.
-      const [checkpoint] = this.db.pragma('wal_checkpoint(TRUNCATE)') as Array<{
-        busy: number;
-        log: number;
-        checkpointed: number;
-      }>;
-      if (checkpoint?.busy) {
-        console.warn(
-          `[DashboardDB] wal_checkpoint(TRUNCATE) busy — WAL not reclaimed during ${reason} ` +
-            `(log=${checkpoint.log}, checkpointed=${checkpoint.checkpointed}); retried next prune`,
-        );
-      }
-    } catch (err) {
-      // Reaching here means the pragma threw, which is distinct from the
-      // handled busy case above: contention surfaces as busy>0, not an
-      // exception. Log it (don't swallow) so that if a future SQLite /
-      // better-sqlite3 change turns lock or I/O errors into throws, the
-      // stalled WAL reclaim is visible in the daemon log instead of only
-      // showing up later as unexplained disk growth. Never block prune.
-      console.warn(
-        `[DashboardDB] wal_checkpoint(TRUNCATE) failed — WAL not reclaimed during ${reason}: ` +
-          `${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
+    return this.maintenance.logVolumeStep();
   }
 
   // --- Prepared statements (lazy-initialized) ---
@@ -1878,6 +1838,47 @@ export class DashboardDB {
     return marked.changes === 1;
   }
 
+  /**
+   * Remove an unused reservation, one still reserved and not marked for
+   * repair, with an audit row in the same transaction: an admission that
+   * ended pending before its membership mutation no longer counts toward the
+   * hourly caps. False when there was nothing to release.
+   */
+  releaseContextGraphAutomaticApproval(input: ContextGraphAutomaticApprovalReleaseInput): boolean {
+    const release = this.db.transaction((): boolean => {
+      const reservation = this.stmt('findReleasableContextGraphAutomaticApproval', `
+        SELECT actor, agent_address, policy_version
+        FROM context_graph_join_approval_ledger
+        WHERE context_graph_id = ? AND request_digest = ? AND policy_epoch = ?
+          AND state = 'reserved' AND repair_pending = 0
+        LIMIT 1
+      `).get(input.contextGraphId, input.requestDigest, input.policyEpoch) as Pick<
+        ContextGraphAutomaticApprovalLedgerRow,
+        'actor' | 'agent_address' | 'policy_version'
+      > | undefined;
+      if (!reservation) return false;
+      this.stmt('releaseContextGraphAutomaticApprovalReservation', `
+        DELETE FROM context_graph_join_approval_ledger
+        WHERE context_graph_id = ? AND request_digest = ? AND policy_epoch = ?
+          AND state = 'reserved' AND repair_pending = 0
+      `).run(input.contextGraphId, input.requestDigest, input.policyEpoch);
+      this.appendContextGraphJoinPolicyAudit({
+        timestamp: input.timestamp,
+        contextGraphId: input.contextGraphId,
+        eventType: 'join_auto_reservation',
+        actor: reservation.actor,
+        agentAddress: reservation.agent_address,
+        outcome: 'released',
+        reason: input.reason,
+        requestDigest: input.requestDigest,
+        policyVersion: reservation.policy_version,
+        details: { policyEpoch: input.policyEpoch },
+      });
+      return true;
+    });
+    return release();
+  }
+
   getContextGraphAutomaticApprovalRepair(
     contextGraphId: string,
     requestDigest: string,
@@ -1989,47 +1990,6 @@ export class DashboardDB {
 
   private contextGraphJoinPolicyKey(contextGraphId: string): string {
     return `contextGraphJoinPolicy:${contextGraphId}`;
-  }
-
-  upsertVmReconcileNegative(record: VmReconcileNegativeRow): void {
-    this.stmt('upsertVmReconcileNegative', `
-      INSERT INTO vm_reconcile_negative_cache (
-        cache_key, context_graph_id, failures, next_retry_at, swm_gen,
-        candidate_namespaces, peer_topology_key, updated_at
-      ) VALUES (
-        @cache_key, @context_graph_id, @failures, @next_retry_at, @swm_gen,
-        @candidate_namespaces, @peer_topology_key, @updated_at
-      )
-      ON CONFLICT(cache_key) DO UPDATE SET
-        context_graph_id = excluded.context_graph_id,
-        failures = excluded.failures,
-        next_retry_at = excluded.next_retry_at,
-        swm_gen = excluded.swm_gen,
-        candidate_namespaces = excluded.candidate_namespaces,
-        peer_topology_key = excluded.peer_topology_key,
-        updated_at = excluded.updated_at
-    `).run(record);
-  }
-
-  getVmReconcileNegative(cacheKey: string): VmReconcileNegativeRow | undefined {
-    return this.stmt(
-      'getVmReconcileNegative',
-      'SELECT * FROM vm_reconcile_negative_cache WHERE cache_key = ?',
-    ).get(cacheKey) as VmReconcileNegativeRow | undefined;
-  }
-
-  deleteVmReconcileNegative(cacheKey: string): void {
-    this.stmt(
-      'deleteVmReconcileNegative',
-      'DELETE FROM vm_reconcile_negative_cache WHERE cache_key = ?',
-    ).run(cacheKey);
-  }
-
-  deleteVmReconcileNegativesForContextGraph(contextGraphId: string): void {
-    this.stmt(
-      'deleteVmReconcileNegativesForContextGraph',
-      'DELETE FROM vm_reconcile_negative_cache WHERE context_graph_id = ?',
-    ).run(contextGraphId);
   }
 
   upsertSelectedVmReconcileCursor(record: SelectedVmReconcileCursorRow): void {
@@ -3424,461 +3384,6 @@ export class DashboardDB {
   }
 }
 
-// --- Sync requester checkpoints (issue #1138 A3) ---
-
-export class SqliteSyncCheckpointStore {
-  private readonly db: Database.Database;
-  private readonly clock: () => number;
-  private readonly ttlMs: number;
-
-  constructor(
-    dashboard: DashboardDB,
-    options: { clock?: () => number; ttlMs?: number } = {},
-  ) {
-    this.db = dashboard.db;
-    this.clock = options.clock ?? (() => Date.now());
-    this.ttlMs = options.ttlMs ?? DEFAULT_SYNC_CHECKPOINT_TTL_MS;
-  }
-
-  private readRow(key: string): SyncCheckpointEntry | undefined {
-    const row = this.db.prepare(
-      `SELECT offset, updated_at, expires_at,
-              responder_session_id, responder_session_expires_at, responder_session_offset,
-              manifest_digest, manifest_prefix_digest, terminal
-         FROM sync_checkpoints WHERE key = ?`,
-    ).get(key) as {
-      offset: number;
-      updated_at: number;
-      expires_at: number;
-      responder_session_id: string | null;
-      responder_session_expires_at: number | null;
-      responder_session_offset: number | null;
-      manifest_digest: DurableManifestDigest | null;
-      manifest_prefix_digest: DurableManifestPrefixDigest | null;
-      terminal: number;
-    } | undefined;
-    if (!row) return undefined;
-    return {
-      offset: row.offset,
-      updatedAtMs: row.updated_at,
-      expiresAtMs: row.expires_at,
-      ...(row.terminal === 1 ? { terminal: true } : {}),
-      ...(row.manifest_digest ? { manifestDigest: row.manifest_digest } : {}),
-      ...(row.manifest_prefix_digest
-        ? { manifestPrefixDigest: row.manifest_prefix_digest }
-        : {}),
-      // Preserve each nullable session column independently so the shared
-      // validator can distinguish an absent session from a torn/malformed
-      // persisted session. Collapsing a partial row to no session fields would
-      // turn corrupt durable state into an apparently valid ordinary offset.
-      ...(row.responder_session_id !== null
-        ? { responderSessionId: row.responder_session_id }
-        : {}),
-      ...(row.responder_session_expires_at !== null
-        ? { responderSessionExpiresAtMs: row.responder_session_expires_at }
-        : {}),
-      ...(row.responder_session_offset !== null
-        ? { responderSessionOffset: row.responder_session_offset }
-        : {}),
-    };
-  }
-
-  get(key: string, now = this.clock()): SyncCheckpointEntry | undefined {
-    const entry = this.readRow(key);
-    if (!entry) return undefined;
-    if (!isValidSyncCheckpointEntry(entry) || entry.expiresAtMs < now) {
-      this.delete(key);
-      return undefined;
-    }
-    if (
-      entry.responderSessionId
-      && (entry.responderSessionExpiresAtMs ?? 0) <= now
-    ) {
-      const withoutExpiredSession = withoutSyncCheckpointResponderSession(entry);
-      this.writeEntry(key, withoutExpiredSession);
-      return withoutExpiredSession;
-    }
-    return entry;
-  }
-
-  private writeEntry(key: string, entry: SyncCheckpointEntry): void {
-    this.db.prepare(`
-      INSERT INTO sync_checkpoints (
-        key, offset, updated_at, expires_at,
-        responder_session_id, responder_session_expires_at, responder_session_offset,
-        manifest_digest, manifest_prefix_digest, terminal
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(key) DO UPDATE SET
-        offset = excluded.offset,
-        updated_at = excluded.updated_at,
-        expires_at = excluded.expires_at,
-        responder_session_id = excluded.responder_session_id,
-        responder_session_expires_at = excluded.responder_session_expires_at,
-        responder_session_offset = excluded.responder_session_offset,
-        manifest_digest = excluded.manifest_digest,
-        manifest_prefix_digest = excluded.manifest_prefix_digest,
-        terminal = excluded.terminal
-    `).run(
-      key,
-      entry.offset,
-      entry.updatedAtMs,
-      entry.expiresAtMs,
-      entry.responderSessionId ?? null,
-      entry.responderSessionExpiresAtMs ?? null,
-      entry.responderSessionOffset ?? null,
-      entry.manifestDigest ?? null,
-      entry.manifestPrefixDigest ?? null,
-      entry.terminal ? 1 : 0,
-    );
-  }
-
-  set(
-    key: string,
-    value: number,
-    nowMs = this.clock(),
-    responderSessionOffset?: number,
-  ): void {
-    const transition = this.db.transaction(() => {
-      this.writeEntry(key, transitionSyncCheckpointOffset({
-        key,
-        existing: this.get(key, nowMs),
-        value,
-        nowMs,
-        ttlMs: this.ttlMs,
-        responderSessionOffset,
-      }));
-    });
-    transition();
-  }
-
-  setManifestBoundOffset(
-    key: string,
-    value: number,
-    manifestDigest: DurableManifestDigest,
-    nowMs = this.clock(),
-    manifestPrefixDigest?: DurableManifestPrefixDigest,
-    terminal = false,
-    responderSessionOffset?: number,
-  ): void {
-    const transition = this.db.transaction(() => {
-      this.writeEntry(key, transitionSyncCheckpointManifestOffset({
-        key,
-        existing: this.get(key, nowMs),
-        value,
-        manifestDigest,
-        nowMs,
-        ttlMs: this.ttlMs,
-        manifestPrefixDigest,
-        terminal,
-        responderSessionOffset,
-      }));
-    });
-    transition();
-  }
-
-  setResponderSession(
-    key: string,
-    sessionId: string,
-    expiresAtMs: number,
-    nowMs = this.clock(),
-    manifestDigest?: DurableManifestDigest,
-    manifestPrefixDigest?: DurableManifestPrefixDigest,
-    responderSessionOffset?: number,
-  ): void {
-    if (expiresAtMs <= nowMs) {
-      this.clearResponderSession(key);
-      return;
-    }
-    const transition = this.db.transaction(() => {
-      this.writeEntry(key, transitionSyncCheckpointResponderSession({
-        key,
-        existing: this.get(key, nowMs),
-        sessionId,
-        expiresAtMs,
-        nowMs,
-        ttlMs: this.ttlMs,
-        manifestDigest,
-        manifestPrefixDigest,
-        responderSessionOffset,
-      }));
-    });
-    transition();
-  }
-
-  clearResponderSession(key: string): void {
-    const transition = this.db.transaction(() => {
-      const existing = this.readRow(key);
-      if (existing) this.writeEntry(key, withoutSyncCheckpointResponderSession(existing));
-    });
-    transition();
-  }
-
-  delete(key: string): void {
-    this.db.prepare(`DELETE FROM sync_checkpoints WHERE key = ?`).run(key);
-  }
-
-  pruneExpired(nowMs = this.clock()): number {
-    return this.db.prepare(`DELETE FROM sync_checkpoints WHERE expires_at < ?`).run(nowMs).changes;
-  }
-}
-
-/**
- * OT-RFC-59 SC5 durable changelog cursor store (duck-compatible with the agent's
- * ChangelogCursorStore). Keyed by (peer_id, context_graph_id); stores the last
- * APPLIED (era, seq) from that responder. Like `ka_numbers` / `protocol_outbox`
- * this state is durable: it is NEVER added to `prune()` — a TTL would defeat the
- * O(delta) cross-restart catch-up the changelog lane exists for.
- */
-export class SqliteChangelogCursorStore {
-  private readonly db: Database.Database;
-  private readonly clock: () => number;
-
-  constructor(dashboard: DashboardDB, options: { clock?: () => number } = {}) {
-    this.db = dashboard.db;
-    this.clock = options.clock ?? (() => Date.now());
-  }
-
-  get(peerId: string, contextGraphId: string): { era: string; seq: number; updatedAtMs: number } | undefined {
-    const row = this.db.prepare(
-      `SELECT era, seq, updated_at FROM changelog_cursors WHERE peer_id = ? AND context_graph_id = ?`,
-    ).get(peerId, contextGraphId) as { era: string; seq: number; updated_at: number } | undefined;
-    if (!row) return undefined;
-    return { era: row.era, seq: row.seq, updatedAtMs: row.updated_at };
-  }
-
-  set(peerId: string, contextGraphId: string, era: string, seq: number, nowMs = this.clock()): void {
-    if (!Number.isSafeInteger(seq) || seq < 0) {
-      throw new Error(`Invalid changelog cursor seq for ${peerId}/${contextGraphId}: ${seq}`);
-    }
-    this.db.prepare(`
-      INSERT INTO changelog_cursors (peer_id, context_graph_id, era, seq, updated_at)
-      VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(peer_id, context_graph_id) DO UPDATE SET
-        era = excluded.era,
-        seq = excluded.seq,
-        updated_at = excluded.updated_at
-    `).run(peerId, contextGraphId, era, seq, nowMs);
-  }
-}
-
-/**
- * OT-RFC-59 §6 P0 durable era guard (duck-compatible with storage's
- * ChangelogEraGuard). Persists the single (era, high_seq) high-water in
- * node-ui.db — which a `store.nq` RDF-store restore does NOT roll back — so the
- * write-side ChangelogStore can detect a restore/rollback (seq regressed under
- * the same era) and rotate the era, forcing peers to full-resync instead of
- * silently skipping. `save` is called after every committed seq, so it must be a
- * single fast upsert.
- */
-export class SqliteChangelogEraGuard {
-  private readonly db: Database.Database;
-  private readonly clock: () => number;
-
-  constructor(dashboard: DashboardDB, options: { clock?: () => number } = {}) {
-    this.db = dashboard.db;
-    this.clock = options.clock ?? (() => Date.now());
-  }
-
-  async load(): Promise<{ era: string; highSeq: number } | null> {
-    const row = this.db.prepare(
-      `SELECT era, high_seq FROM changelog_era WHERE id = 1`,
-    ).get() as { era: string; high_seq: number } | undefined;
-    return row ? { era: row.era, highSeq: row.high_seq } : null;
-  }
-
-  async save(era: string, highSeq: number): Promise<void> {
-    if (!Number.isSafeInteger(highSeq) || highSeq < 0) {
-      throw new Error(`Invalid changelog era high_seq: ${highSeq}`);
-    }
-    this.db.prepare(`
-      INSERT INTO changelog_era (id, era, high_seq, updated_at)
-      VALUES (1, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        era = excluded.era,
-        high_seq = excluded.high_seq,
-        updated_at = excluded.updated_at
-    `).run(era, highSeq, this.clock());
-  }
-}
-
-// --- Universal Messenger substrate stores (rc.9 plan PR-1) ---
-
-/**
- * SQLite-backed `MessageIdempotencyStore` against the V12
- * `message_idempotency` table in `DashboardDB`. Receiver-side dedup
- * cache + sender-side "did we deliver this" cache, keyed by
- * `(peer, protocol, message_id, direction)`.
- *
- * Constructed against an already-opened `DashboardDB` so all DKG
- * persistence shares a single SQLite file (one WAL, one fsync, one
- * pragma surface). Doesn't open the DB itself — the daemon's
- * `lifecycle.ts` owns DB lifecycle and hands one in here in PR-2.
- *
- * Response caching policy lives in `RESPONSE_CACHE_BYTES` (256 KiB
- * fixed limit, exported from `@origintrail-official/dkg-core`).
- * Responses up to the limit are stored inline in `response_blob`;
- * larger responses store `response_blob = NULL` with the actual
- * size in `response_size` (mark-only). Duplicate receives whose
- * original was mark-only surface as `RESPONSE_GONE` to the sender
- * — see `RESPONSE_GONE_MARKER` for the canonical signal string.
- */
-export class SqliteMessageIdempotencyStore implements MessageIdempotencyStore {
-  private readonly db: Database.Database;
-  private readonly clock: () => number;
-
-  /** @param clock injectable for deterministic tests. Defaults to `Date.now`. */
-  constructor(dashboard: DashboardDB, options: { clock?: () => number } = {}) {
-    this.db = dashboard.db;
-    this.clock = options.clock ?? (() => Date.now());
-  }
-
-  check(
-    peer: string,
-    protocol: string,
-    messageId: string,
-    direction: MessageDirection,
-  ): IdempotencyCheckResult {
-    const row = this.db
-      .prepare(
-        `SELECT response_blob FROM message_idempotency
-         WHERE peer_id = ? AND protocol = ? AND message_id = ? AND direction = ?`,
-      )
-      .get(peer, protocol, messageId, direction) as
-      | { response_blob: Buffer | null }
-      | undefined;
-    if (!row) return { seen: false };
-    // better-sqlite3 returns Node Buffer for BLOB columns; copy into a
-    // Uint8Array so callers cannot mutate the cached DB snapshot.
-    if (row.response_blob === null) return { seen: true };
-    return {
-      seen: true,
-      cachedResponse: new Uint8Array(row.response_blob),
-    };
-  }
-
-  record(
-    peer: string,
-    protocol: string,
-    messageId: string,
-    direction: MessageDirection,
-    response?: Uint8Array,
-  ): void {
-    const responseSize = response?.length ?? 0;
-    // Mark-only when over the cache limit. Stores NULL blob + the
-    // actual size, so a future duplicate receive can surface
-    // `RESPONSE_GONE`. The 256 KiB cutoff is the rc.9 plan's locked
-    // design decision — no per-protocol/per-call knob.
-    const blob =
-      response !== undefined && response.length <= RESPONSE_CACHE_BYTES
-        ? Buffer.from(response)
-        : null;
-    // Targeted ON CONFLICT — never the broader INSERT OR IGNORE which
-    // would silently swallow unrelated constraint violations (the
-    // Codex #534 lesson). Idempotent re-record on the same key is a
-    // no-op; any other constraint violation surfaces as a thrown
-    // SqliteError so the substrate's bug doesn't disguise itself as
-    // a normal duplicate.
-    this.db
-      .prepare(
-        `INSERT INTO message_idempotency
-           (peer_id, protocol, message_id, direction, response_blob, response_size, ts)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (peer_id, protocol, message_id, direction) DO NOTHING`,
-      )
-      .run(peer, protocol, messageId, direction, blob, responseSize, this.clock());
-  }
-
-  pruneOlderThan(tsMs: number): number {
-    const result = this.db
-      .prepare(`DELETE FROM message_idempotency WHERE ts < ?`)
-      .run(tsMs);
-    return result.changes;
-  }
-}
-
-/**
- * SQLite-backed `KaNumberStore` against the V20 `ka_numbers` table.
- * Per-author durable KA-number allocator for OT-RFC-43 Option-1
- * deterministic KA identity (B2 allocator core, OFF-CHAIN only).
- *
- * Keyed by the attested author address (stored lowercase). Every
- * method is a single prepared statement; the read-and-increment in
- * `allocate` is atomic via `INSERT … ON CONFLICT DO UPDATE …
- * RETURNING`, so concurrent allocations under the same author never
- * collide on a number (the same atomic-single-statement contract the
- * other Sqlite*Store classes rely on — there is no `.transaction()`
- * in this module).
- *
- * **Counter width (codex PR #976 F6):** every value crossing the
- * `KaNumberStore` interface is a `bigint`. `better-sqlite3` returns
- * INTEGER columns as JS `number` by default — which silently truncates
- * once a counter passes `Number.MAX_SAFE_INTEGER (2^53 - 1)`. Each
- * statement here opts into `.safeIntegers(true)`, returning `bigint`
- * directly so `allocate()`, `peekNext()` and `observed + 1n` stay
- * exact across the full SQLite signed INTEGER range (`2^63 - 1`). The
- * RFC's worst-case load ("1000 alloc/s × 1M years ≈ 2^55") sits well
- * past the `2^53` precision cliff and far under the `2^63` hard
- * ceiling; if a single author ever does approach `2^63`, SQLite raises
- * an INTEGER overflow on the next increment — a fail-loud surface
- * that's strictly preferable to a silent kaId-collision risk.
- *
- * Like `protocol_outbox`, this state is durable: it is NEVER added to
- * `prune()`. Reclaiming a number could re-mint a kaId already used
- * on-chain under that author.
- */
-export class SqliteKaNumberStore implements KaNumberStore {
-  private readonly db: Database.Database;
-
-  constructor(dashboard: DashboardDB) {
-    this.db = dashboard.db;
-  }
-
-  allocate(authorAddress: string): bigint {
-    const author = authorAddress.toLowerCase();
-    // Atomic read-and-increment. `next_number` is the value to hand
-    // out; we increment it and RETURN the value just consumed
-    // (`next_number - 1` after the update), so the first call for an
-    // author returns 0n. On first insert `next_number` starts at 1, so
-    // `1 - 1 = 0` is returned there too — uniform either way.
-    // `safeIntegers(true)` opts INTO bigint returns so the counter is
-    // exact past `Number.MAX_SAFE_INTEGER` (codex PR #976 F6).
-    const row = this.db
-      .prepare(
-        `INSERT INTO ka_numbers (author_address, next_number)
-         VALUES (?, 1)
-         ON CONFLICT(author_address) DO UPDATE SET next_number = next_number + 1
-         RETURNING next_number - 1 AS number`,
-      )
-      .safeIntegers(true)
-      .get(author) as { number: bigint };
-    return row.number;
-  }
-
-  reconcileFloor(authorAddress: string, nextNumberFloor: bigint): void {
-    const author = authorAddress.toLowerCase();
-    // Raise `next_number` to at least the floor, never lowering it.
-    // `excluded.next_number` is the proposed floor from the VALUES row.
-    // `better-sqlite3` accepts bigint statement parameters natively.
-    this.db
-      .prepare(
-        `INSERT INTO ka_numbers (author_address, next_number)
-         VALUES (?, ?)
-         ON CONFLICT(author_address) DO UPDATE SET
-           next_number = MAX(next_number, excluded.next_number)`,
-      )
-      .run(author, nextNumberFloor);
-  }
-
-  peekNext(authorAddress: string): bigint {
-    const author = authorAddress.toLowerCase();
-    const row = this.db
-      .prepare(`SELECT next_number FROM ka_numbers WHERE author_address = ?`)
-      .safeIntegers(true)
-      .get(author) as { next_number: bigint } | undefined;
-    return row?.next_number ?? 0n;
-  }
-}
-
 // --- Row types ---
 
 export interface MetricSnapshotRow {
@@ -4096,17 +3601,6 @@ export interface ContextGraphReadinessProvenance {
   durableVerified: boolean;
   sharedMemoryVerified: boolean;
   updatedAt: number;
-}
-
-export interface VmReconcileNegativeRow {
-  cache_key: string;
-  context_graph_id: string;
-  failures: number;
-  next_retry_at: number;
-  swm_gen: string;
-  candidate_namespaces: string;
-  peer_topology_key: string;
-  updated_at: number;
 }
 
 export interface SelectedVmReconcileCursorRow {

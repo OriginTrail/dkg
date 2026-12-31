@@ -17,6 +17,10 @@ export class MemoryPageIndexStore implements SnapshotPageIndexStore {
     this.writes += 1;
     this.records.set(record.snapshotDigest, record);
   }
+
+  async delete(snapshotDigest: string): Promise<void> {
+    this.records.delete(snapshotDigest);
+  }
 }
 
 export function makeQuads(count: number, label = 'entity') {

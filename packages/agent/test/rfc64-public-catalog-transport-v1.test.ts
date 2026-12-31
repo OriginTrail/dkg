@@ -27,6 +27,7 @@ import {
   RFC64_PUBLIC_CATALOG_HEAD_REPLAY_KIND_V1,
   RFC64_PUBLIC_CATALOG_HEAD_REPLAY_PROTOCOL_V1,
   RFC64_PUBLIC_CATALOG_HEAD_REPLAY_PROTOCOL_V2,
+  Rfc64PeerRefusedReplayErrorV1,
   Rfc64PublicCatalogTransportV1,
   encodeRfc64PublicCatalogHeadAnnouncementV1,
   encodeRfc64PublicCatalogHeadReplayCompletionV2,
@@ -34,9 +35,10 @@ import {
   type Rfc64PublicCatalogHeadAnnouncementV1,
   type Rfc64PublicCatalogHeadReplayRequestV1,
   type Rfc64PublicCatalogReplayOverloadRetryV1,
-  type Rfc64PublicCatalogTransportOptionsV1,
 } from '../src/rfc64/public-catalog-transport-v1.js';
+import { outboundTransport, scriptedRouter, type OutboundPolicy } from './support/rfc64-outbound-catalog-transport.js';
 import { createRfc64CatalogAccessPolicyRegistryFixture } from './support/rfc64-catalog-access-policy-fixture.js';
+import { Rfc64CatalogReplaySnapshotChangedErrorV1 } from '../src/rfc64/catalog-replay-provider-contract-v1.js';
 
 const AUTHOR_WALLET = new ethers.Wallet(`0x${'64'.repeat(32)}`);
 const AUTHOR = AUTHOR_WALLET.address.toLowerCase() as EvmAddressV1;
@@ -176,27 +178,72 @@ function replayRequest(): Rfc64PublicCatalogHeadReplayRequestV1 {
 function requesterTransportForReplay(
   send: ProtocolRouter['send'],
   replayOverloadRetry: Rfc64PublicCatalogReplayOverloadRetryV1,
-  authorizeCatalogOperation: NonNullable<
-    Rfc64PublicCatalogTransportOptionsV1['authorizeCatalogOperation']
-  > = OPEN_POLICY,
+  authorizeCatalogOperation: OutboundPolicy = OPEN_POLICY,
 ): Rfc64PublicCatalogTransportV1 {
-  const transport = new Rfc64PublicCatalogTransportV1({
-    register: () => {},
-    unregister: () => {},
-    send,
-  } as unknown as ProtocolRouter, {
-    controlObjects: { getVerifiedObject: async () => null },
-    authorizeCatalogOperation,
-    verifyIssuerSignature: verifyControlEnvelopeIssuerSignatureV1,
-    onCatalogHeadAvailable: async () => {},
-    replayOverloadRetry,
-  });
-  transports.push(transport);
-  transport.start();
-  return transport;
+  return outboundTransport(transports, scriptedRouter(send), authorizeCatalogOperation, replayOverloadRetry);
 }
 
 describe('RFC-64 author catalog transport v1', () => {
+  it('awaits a second outbound policy decision after a valid announcement acknowledgement', async () => {
+    const announcement = await stageOpenCatalogHead(await openPersistence('author'));
+    const response = Promise.withResolvers<Uint8Array>();
+    const decision = Promise.withResolvers<null>();
+    const acknowledge = vi.fn(() => response.promise);
+    const authorize = vi.fn<OutboundPolicy>().mockImplementationOnce(OPEN_POLICY).mockImplementation(() => decision.promise);
+    const transport = outboundTransport(transports, scriptedRouter(acknowledge), authorize);
+    // The registry authorizer receives the projected access request, unlike the legacy hook.
+    const expected: Parameters<OutboundPolicy>[0] = {
+      operation: 'announce-outbound', remotePeerId: 'member', networkId: announcement.networkId,
+      contextGraphId: announcement.contextGraphId, policyDigest: announcement.policyDigest,
+    };
+    const pending = transport.announceCatalogHead('member', announcement);
+    const settled = vi.fn();
+    void pending.then(settled, settled);
+    try {
+      await vi.waitFor(() => expect(acknowledge).toHaveBeenCalledOnce());
+      expect(authorize.mock.calls).toEqual([[expected]]);
+      expect(settled).not.toHaveBeenCalled();
+      response.resolve(Uint8Array.of(1));
+      await vi.waitFor(() => expect(authorize).toHaveBeenCalledTimes(2));
+      expect(authorize.mock.calls).toEqual([[expected], [expected]]);
+      expect(settled).not.toHaveBeenCalled();
+    } finally {
+      response.resolve(Uint8Array.of(1));
+      decision.resolve(null);
+    }
+    await expect(pending).rejects.toMatchObject({ code: 'catalog-transport-policy-denied' });
+    expect(acknowledge).toHaveBeenCalledOnce();
+  });
+
+  it('stops a canceled announcement before outbound admission when a policy check settles late', async () => {
+    const node = await startNode();
+    const announcement = await stageOpenCatalogHead(await openPersistence('author'));
+    const admitted = vi.fn(async () => false);
+    const checking = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const router = new ProtocolRouter(node, { isPeerAccepted: admitted });
+    const transport = outboundTransport(transports, router, async () => {
+      checking.resolve();
+      await release.promise;
+      return OPEN_POLICY();
+    });
+    const controller = new AbortController();
+    const send = transport.announceCatalogHead(node.peerId, announcement, { signal: controller.signal });
+    const settled = vi.fn();
+    void send.then(settled, settled);
+    try {
+      await checking.promise;
+      controller.abort();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(settled).not.toHaveBeenCalled();
+      expect(admitted).not.toHaveBeenCalled();
+    } finally { release.resolve(); }
+    await expect(send).rejects.toMatchObject({ name: 'AbortError' });
+    expect(admitted).not.toHaveBeenCalled();
+    await expect(transport.announceCatalogHead(node.peerId, announcement)).rejects.toThrow('not admitted');
+    expect(admitted).toHaveBeenCalledOnce();
+  });
+
   it.each([
     { accessPolicy: 0 as const, publishPolicy: 0 as const },
     { accessPolicy: 0 as const, publishPolicy: 1 as const },
@@ -345,7 +392,6 @@ describe('RFC-64 author catalog transport v1', () => {
       'announce-inbound',
       'fetch-outbound',
       'fetch-outbound',
-      'fetch-outbound',
     ]);
     },
     30_000,
@@ -427,6 +473,79 @@ describe('RFC-64 author catalog transport v1', () => {
       kind: RFC64_PUBLIC_CATALOG_HEAD_REPLAY_COMPLETION_KIND_V2,
       heads: [],
     });
+  });
+
+  it('reports a changed replay snapshot without retrying by dialing a healthy peer', async () => {
+    const [providerNode, requesterNode] = await Promise.all([startNode(), startNode()]);
+    await connect(requesterNode, providerNode);
+    const replayRequested = vi.fn()
+      .mockImplementationOnce(() => ({
+        status: 'admitted',
+        completion: Promise.reject(new Rfc64CatalogReplaySnapshotChangedErrorV1('scoped', 'before replay snapshot')),
+      }))
+      .mockImplementation(() => ({
+        status: 'admitted', completion: Promise.resolve({ announced: 0, failed: 0, manifest: [] }),
+      }));
+    const options = {
+      controlObjects: { getVerifiedObject: async () => null },
+      authorizeCatalogOperation: OPEN_POLICY,
+      verifyIssuerSignature: verifyControlEnvelopeIssuerSignatureV1,
+      onCatalogHeadAvailable: async () => {},
+    };
+    const provider = new Rfc64PublicCatalogTransportV1(new ProtocolRouter(providerNode), {
+      ...options, onCatalogHeadReplayRequested: replayRequested,
+    });
+    const requester = new Rfc64PublicCatalogTransportV1(new ProtocolRouter(requesterNode), options);
+    transports.push(provider, requester);
+    provider.start(); requester.start();
+    const dial = vi.spyOn(requesterNode.libp2p, 'dialProtocol');
+    try {
+      const result = await requester.requestCatalogHeadReplay(providerNode.peerId, replayRequest(), { timeoutMs: 4_000 })
+        .then(completion => ({ completion }), error => ({ error }));
+      expect(dial).not.toHaveBeenCalled();
+      expect(replayRequested).toHaveBeenCalledOnce();
+      expect(result).toMatchObject({ error: {
+        code: 'catalog-transport-wire', message: expect.stringContaining('remote peer could not complete the catalog-head replay request'),
+      } });
+      // The work owner can retry from a fresh snapshot over the same connection.
+      await expect(requester.requestCatalogHeadReplay(providerNode.peerId, replayRequest(), { timeoutMs: 4_000 }))
+        .resolves.toMatchObject({ heads: [] });
+      expect(replayRequested).toHaveBeenCalledTimes(2);
+      expect(dial).not.toHaveBeenCalled();
+    } finally { dial.mockRestore(); }
+  }, 15_000);
+
+  it.each(['revoked', 'unexpected'] as const)('preserves %s failure handling after a rejected replay', async (kind) => {
+    let authorized = true;
+    const cause = kind === 'revoked'
+      ? new Rfc64CatalogReplaySnapshotChangedErrorV1('scoped', 'during replay')
+      : new Error('unexpected storage failure');
+    const handlers = new Map<string, Parameters<ProtocolRouter['register']>[1]>();
+    const provider = new Rfc64PublicCatalogTransportV1({
+      register: (id: string, handler: Parameters<ProtocolRouter['register']>[1]) => { handlers.set(id, handler); },
+      unregister: (id: string) => { handlers.delete(id); },
+      send: vi.fn(),
+    } as unknown as ProtocolRouter, {
+      controlObjects: { getVerifiedObject: async () => null },
+      authorizeCatalogOperation: async () => authorized ? { accessPolicy: 0, policyDigest: POLICY_DIGEST } : null,
+      verifyIssuerSignature: verifyControlEnvelopeIssuerSignatureV1,
+      onCatalogHeadAvailable: async () => {},
+      onCatalogHeadReplayRequested: () => ({ status: 'admitted', completion: Promise.resolve().then(() => {
+        if (kind === 'revoked') authorized = false;
+        throw cause;
+      }) }),
+    });
+    transports.push(provider); provider.start();
+    const send = vi.fn(async (_peer: string, id: string, data: Uint8Array) => {
+      const handler = handlers.get(id);
+      if (!handler) throw new Error(`missing handler ${id}`);
+      return handler(data, { toString: () => 'requester-peer', toBytes: () => new Uint8Array() });
+    });
+    const requester = requesterTransportForReplay(send, { maxAttempts: 1 });
+    const request = requester.requestCatalogHeadReplay('provider-peer', replayRequest());
+    if (kind === 'revoked') await expect(request).rejects.toMatchObject({ code: 'catalog-transport-policy-denied' });
+    else await expect(request).rejects.toBe(cause);
+    expect(send).toHaveBeenCalledOnce();
   });
 
   it('retries only overload and reports a typed error at the persistent bound', async () => {
@@ -514,8 +633,9 @@ describe('RFC-64 author catalog transport v1', () => {
       wait,
     });
 
-    await expect(requester.requestCatalogHeadReplay('provider-peer', replayRequest()))
-      .rejects.toMatchObject({ code: 'catalog-transport-policy-denied' });
+    const refusal = await requester.requestCatalogHeadReplay('provider-peer', replayRequest()).catch((error: unknown) => error);
+    expect(refusal).toBeInstanceOf(Rfc64PeerRefusedReplayErrorV1);
+    expect(refusal).toMatchObject({ code: 'catalog-transport-policy-denied' });
     expect(send).toHaveBeenCalledOnce();
     expect(wait).not.toHaveBeenCalled();
   });
@@ -532,8 +652,10 @@ describe('RFC-64 author catalog transport v1', () => {
       policyDigest: POLICY_DIGEST,
     }) : null);
 
-    await expect(requester.requestCatalogHeadReplay('provider-peer', replayRequest()))
-      .rejects.toMatchObject({ code: 'catalog-transport-policy-denied' });
+    // Our own policy said no here, not the peer.
+    const denial = await requester.requestCatalogHeadReplay('provider-peer', replayRequest()).catch((error: unknown) => error);
+    expect(denial).not.toBeInstanceOf(Rfc64PeerRefusedReplayErrorV1);
+    expect(denial).toMatchObject({ code: 'catalog-transport-policy-denied' });
     expect(send).toHaveBeenCalledOnce();
     expect(wait).toHaveBeenCalledOnce();
   });

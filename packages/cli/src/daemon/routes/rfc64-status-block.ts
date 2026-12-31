@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto';
 
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
+import { compareInOneLanguage } from '@origintrail-official/dkg-core';
 import {
   rfc64CatalogRolloutModeForContextGraphV1,
 } from '@origintrail-official/dkg-agent/rfc64/public-catalog-activation-config-v1';
@@ -12,7 +13,13 @@ import type {
   ResolvedRfc64CatalogActivationConfig,
   ResolvedRfc64PublicCatalogActivationConfig,
 } from '../../config.js';
-import { sanitizeRfc64CatalogShadowExecutionStatusV1 } from './rfc64-status-contract.js';
+import {
+  sanitizeRfc64AuthorCatalogCapacityV1,
+  sanitizeRfc64CatalogShadowExecutionStatusV1,
+  sanitizeRfc64FinalizedRowHealV1,
+  sanitizeRfc64FinalizedPrivatePlacementQueueV1,
+  sanitizeRfc64CatalogHeadDeliveryStatusV1,
+} from './rfc64-status-contract.js';
 
 /** Narrow read-only agent capability used by the public RFC-64 status facade. */
 export interface Rfc64StatusReaderV1 {
@@ -30,6 +37,50 @@ export interface Rfc64StatusReaderV1 {
     OmitThisParameter<DKGAgent['readRfc64CatalogOperationalStatusV1']>;
   readonly readRfc64CatalogShadowExecutionStatusV1?:
     OmitThisParameter<DKGAgent['readRfc64CatalogShadowExecutionStatusV1']>;
+  readonly readRfc64SwmCatalogProjectionSupervisorStatusV1?:
+    OmitThisParameter<DKGAgent['readRfc64SwmCatalogProjectionSupervisorStatusV1']>;
+  readonly readRfc64CatalogHeadDeliveryStatusV1?:
+    OmitThisParameter<DKGAgent['readRfc64CatalogHeadDeliveryStatusV1']>;
+}
+
+const NO_SUPERVISOR_AGGREGATES_V1 = Object.freeze({
+  finalizedPrivatePlacementQueue: null,
+  authorCatalogCapacity: null,
+  finalizedRowHeal: null,
+});
+
+/**
+ * GH#3081, GH#3134 — only three aggregates leave the supervisor status, each through its own
+ * allow-list: the finalized-private queue view, the author-catalog capacity counts and the sweep
+ * counts of finalized assets' inventory rows. The per-author repairs never do. The supervisor is
+ * read once. A provider that throws (for example before the supervisor is bound) reads as null for
+ * all of them rather than failing the route, and one aggregate in another shape, or missing, is
+ * null on its own.
+ */
+function readRfc64ProjectionSupervisorAggregatesV1(agent: Rfc64StatusReaderV1) {
+  try {
+    const supervisor = agent.readRfc64SwmCatalogProjectionSupervisorStatusV1?.();
+    return {
+      finalizedPrivatePlacementQueue:
+        sanitizeRfc64FinalizedPrivatePlacementQueueV1(supervisor?.finalizedPrivatePlacement),
+      authorCatalogCapacity: sanitizeRfc64AuthorCatalogCapacityV1(supervisor?.authorCatalogCapacity),
+      finalizedRowHeal: sanitizeRfc64FinalizedRowHealV1(supervisor?.finalizedRowHeal),
+    };
+  } catch {
+    return NO_SUPERVISOR_AGGREGATES_V1;
+  }
+}
+
+/**
+ * GH#3081 — catalog head delivery in counts since the node started. A provider that throws or
+ * answers in another shape reads as null rather than failing the route.
+ */
+function readRfc64CatalogHeadDeliveryV1(agent: Rfc64StatusReaderV1) {
+  try {
+    return sanitizeRfc64CatalogHeadDeliveryStatusV1(agent.readRfc64CatalogHeadDeliveryStatusV1?.());
+  } catch {
+    return null;
+  }
 }
 
 export interface Rfc64CatalogConfigurationEvidenceV1 {
@@ -71,7 +122,7 @@ export function buildRfc64CatalogConfigurationEvidenceV1(
     : false;
   const deprecatedDisabledOverride = execution.mode === 'compatibility-rollback';
   const modes = Object.entries(execution.rollout.contextGraphModes)
-    .sort(([left], [right]) => left.localeCompare(right));
+    .sort(([left], [right]) => compareInOneLanguage(left, right));
   const defaultMode = execution.rollout.defaultMode;
   const source = deprecatedDisabledOverride
     ? 'explicit-disabled'
@@ -164,12 +215,18 @@ export async function buildRfc64StatusBlocksV1(input: Readonly<{
   const contextGraphs = typeof agent.readRfc64CatalogOperationalStatusV1 === 'function'
     ? await agent.readRfc64CatalogOperationalStatusV1()
     : [];
+  const catalogHeadDelivery = catalogActivation.enabled
+    ? readRfc64CatalogHeadDeliveryV1(agent)
+    : null;
   const shadowExecution = catalogActivation.enabled
     && typeof agent.readRfc64CatalogShadowExecutionStatusV1 === 'function'
     ? sanitizeRfc64CatalogShadowExecutionStatusV1(
         agent.readRfc64CatalogShadowExecutionStatusV1(),
       )
     : null;
+  const { finalizedPrivatePlacementQueue, authorCatalogCapacity, finalizedRowHeal } = catalogActivation.enabled
+    ? readRfc64ProjectionSupervisorAggregatesV1(agent)
+    : NO_SUPERVISOR_AGGREGATES_V1;
   const selectedPublicContextGraphs = new Set(
     catalogActivation.selectedPublicContextGraphs,
   );
@@ -214,6 +271,9 @@ export async function buildRfc64StatusBlocksV1(input: Readonly<{
           accepted?.policyEnvelope.payload.accessPolicy === 1
           && accepted.policyEnvelope.payload.source.kind === 'finalized-chain',
         targetCount: targets.length,
+        // Targets whose last check ended with an error, also those that stay `applied`.
+        // Only the number: no provider and no error text.
+        failingTargetCount: targets.filter(({ lastError }) => lastError !== null).length,
         outcomeCounts,
         completionReasons,
       };
@@ -265,7 +325,11 @@ export async function buildRfc64StatusBlocksV1(input: Readonly<{
       responsibilities,
       authorityRpcCircuit,
       contextGraphs,
+      catalogHeadDelivery,
       shadowExecution,
+      finalizedPrivatePlacementQueue,
+      authorCatalogCapacity,
+      finalizedRowHeal,
       configuration,
       autoPublishEnabled: catalogActivation.autoPublish !== undefined,
       rollout,

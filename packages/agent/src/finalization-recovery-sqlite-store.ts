@@ -10,13 +10,13 @@ import {
   type FinalizationRecoveryReceiveResult,
   type FinalizationRecoverySettledPublisherUpgradeResult,
   type FinalizationRecoveryState,
+  type FinalizationRecoveryTransitionResult,
   type FinalizationRecoveryStore,
   type FinalizationRecoveryVerifyResult,
   planFinalizationRecoveryVerifiedEvidenceTransition,
   planFinalizationRecoveryAttempt,
 } from './finalization-recovery-store.js';
 import {
-  finalizationEnvelopeFromRow,
   finalizationEnvelopeSha256,
   finalizationRecoveryRowToEntry,
 } from './finalization-recovery-sqlite-codec.js';
@@ -25,19 +25,39 @@ import {
   openFinalizationRecoveryDatabase,
 } from './finalization-recovery-sqlite-schema.js';
 import {
+  admitByParkingStableFailuresWithinTransaction,
+  type FinalizationRecoveryDisplacement,
+} from './finalization-recovery-sqlite-displacement.js';
+import {
+  finalizationRecoveryCapacityHealth,
   hasFinalizationRecoveryCapacity,
   hasFinalizationRecoveryDeferredCapacity,
   pruneFinalizationRecoveryRowsWithinTransaction,
   readFinalizationRecoveryCapacity,
   readFinalizationRecoveryDeferredCapacity,
   resolveFinalizationRecoveryRetentionPolicy,
+  type FinalizationRecoveryRetentionOptions,
   type FinalizationRecoveryRetentionPolicy,
-  type SqliteFinalizationRecoveryStoreOptions,
 } from './finalization-recovery-sqlite-policy.js';
+import {
+  insertLiveFinalizationWithinTransaction,
+  insertPendingFinalizationWithinTransaction,
+  pendingRowToReceiveInput,
+  type PendingFinalizationRow,
+} from './finalization-recovery-sqlite-rows.js';
 
 export type {
-  SqliteFinalizationRecoveryStoreOptions,
-} from './finalization-recovery-sqlite-policy.js';
+  FinalizationRecoveryDisplacement,
+} from './finalization-recovery-sqlite-displacement.js';
+
+/** Observers the store calls after it commits a change; a throwing observer never undoes it. */
+export interface SqliteFinalizationRecoveryStoreObservers {
+  /** Called after a live entry has been parked to admit a new finalization. */
+  onDisplaced?: (displacement: FinalizationRecoveryDisplacement) => void;
+}
+
+export type SqliteFinalizationRecoveryStoreOptions =
+  FinalizationRecoveryRetentionOptions & SqliteFinalizationRecoveryStoreObservers;
 
 const DUE_FINALIZATION_SQL_PREDICATE = `
   (
@@ -65,45 +85,6 @@ function sameFinalizationRecoveryIdentity(
     && existing.targetContextGraphId === input.targetContextGraphId;
 }
 
-interface PendingFinalizationRow {
-  key: string;
-  chain_id: string;
-  context_graph_id: string;
-  source_peer_id: string | null;
-  trusted_publisher_peer_id: string | null;
-  ual: string;
-  tx_hash: string;
-  assertion_version: string;
-  merkle_root: string;
-  ka_id: string;
-  batch_id: string;
-  target_context_graph_id: string | null;
-  envelope_sha256: string;
-  raw_envelope: Uint8Array;
-  created_at: number;
-  updated_at: number;
-}
-
-function pendingRowToReceiveInput(row: PendingFinalizationRow): FinalizationRecoveryReceiveInput {
-  const { raw } = finalizationEnvelopeFromRow(row as unknown as Record<string, unknown>);
-  return {
-    key: row.key,
-    chainId: row.chain_id,
-    contextGraphId: row.context_graph_id,
-    ...(row.source_peer_id ? { sourcePeerId: row.source_peer_id } : {}),
-    ual: row.ual,
-    txHash: row.tx_hash,
-    assertionVersion: row.assertion_version,
-    merkleRoot: row.merkle_root,
-    kaId: row.ka_id,
-    batchId: row.batch_id,
-    ...(row.target_context_graph_id
-      ? { targetContextGraphId: row.target_context_graph_id }
-      : {}),
-    rawMessage: new Uint8Array(raw),
-  };
-}
-
 function samePendingFinalization(
   row: PendingFinalizationRow,
   input: FinalizationRecoveryReceiveInput,
@@ -128,6 +109,7 @@ export class SqliteFinalizationRecoveryStore implements FinalizationRecoveryStor
   #closePromise: Promise<void> | undefined;
   #mutationTail: Promise<void> = Promise.resolve();
   readonly #policy: FinalizationRecoveryRetentionPolicy;
+  readonly #onDisplaced: SqliteFinalizationRecoveryStoreObservers['onDisplaced'];
 
   private constructor(
     readonly databasePath: string,
@@ -135,6 +117,7 @@ export class SqliteFinalizationRecoveryStore implements FinalizationRecoveryStor
     options: SqliteFinalizationRecoveryStoreOptions,
   ) {
     this.#policy = resolveFinalizationRecoveryRetentionPolicy(options);
+    this.#onDisplaced = options.onDisplaced;
   }
 
   static async open(
@@ -161,72 +144,6 @@ export class SqliteFinalizationRecoveryStore implements FinalizationRecoveryStor
       'SELECT * FROM finalization_inbox_v1 WHERE key = ?',
     ).get(key);
     return row ? finalizationRecoveryRowToEntry(row) : undefined;
-  }
-
-  private insertLiveWithinTransaction(
-    input: FinalizationRecoveryReceiveInput,
-    digest: string,
-    createdAt: number,
-    updatedAt = createdAt,
-    trustedPublisherPeerId?: string,
-  ): void {
-    this.database.prepare(`
-      INSERT INTO finalization_inbox_v1 (
-        key, state, chain_id, context_graph_id, source_peer_id,
-        trusted_publisher_peer_id, ual, tx_hash,
-        assertion_version, merkle_root, ka_id, batch_id, target_context_graph_id,
-        envelope_sha256, raw_envelope, created_at, updated_at
-      ) VALUES (?, 'RECEIVED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      input.key,
-      input.chainId,
-      input.contextGraphId,
-      input.sourcePeerId ?? null,
-      trustedPublisherPeerId ?? null,
-      input.ual,
-      input.txHash.toLowerCase(),
-      input.assertionVersion,
-      input.merkleRoot.toLowerCase(),
-      input.kaId,
-      input.batchId,
-      input.targetContextGraphId ?? null,
-      digest,
-      Buffer.from(input.rawMessage),
-      createdAt,
-      updatedAt,
-    );
-  }
-
-  private insertPendingWithinTransaction(
-    input: FinalizationRecoveryReceiveInput,
-    digest: string,
-    now: number,
-  ): void {
-    this.database.prepare(`
-      INSERT INTO finalization_pending_v2 (
-        key, chain_id, context_graph_id, source_peer_id,
-        trusted_publisher_peer_id, ual, tx_hash,
-        assertion_version, merkle_root, ka_id, batch_id, target_context_graph_id,
-        envelope_sha256, raw_envelope, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      input.key,
-      input.chainId,
-      input.contextGraphId,
-      input.sourcePeerId ?? null,
-      null,
-      input.ual,
-      input.txHash.toLowerCase(),
-      input.assertionVersion,
-      input.merkleRoot.toLowerCase(),
-      input.kaId,
-      input.batchId,
-      input.targetContextGraphId ?? null,
-      digest,
-      Buffer.from(input.rawMessage),
-      now,
-      now,
-    );
   }
 
   receive(input: FinalizationRecoveryReceiveInput): Promise<FinalizationRecoveryReceiveResult> {
@@ -281,24 +198,52 @@ export class SqliteFinalizationRecoveryStore implements FinalizationRecoveryStor
         }
       }
       const now = this.#policy.now();
-      if (!hasFinalizationRecoveryCapacity(this.database, this.#policy, input)) {
-        if (!hasFinalizationRecoveryDeferredCapacity(this.database, this.#policy, input)) {
-          return { status: 'capacity' };
-        }
+      const times = { createdAt: now, updatedAt: now };
+      let displaced: FinalizationRecoveryDisplacement[] = [];
+      if (hasFinalizationRecoveryCapacity(this.database, this.#policy, input)) {
         this.transaction(() => {
-          this.insertPendingWithinTransaction(input, digest, now);
+          insertLiveFinalizationWithinTransaction(this.database, input, digest, times);
         });
-        return { status: 'pending' };
+      } else {
+        let admitted = false;
+        this.transaction(() => {
+          const parked = admitByParkingStableFailuresWithinTransaction(
+            this.database,
+            this.#policy,
+            input,
+            now,
+          );
+          if (!parked) return;
+          displaced = parked;
+          insertLiveFinalizationWithinTransaction(this.database, input, digest, times);
+          admitted = true;
+        });
+        if (!admitted) {
+          if (!hasFinalizationRecoveryDeferredCapacity(this.database, this.#policy, input)) {
+            return { status: 'capacity' };
+          }
+          this.transaction(() => {
+            insertPendingFinalizationWithinTransaction(this.database, input, digest, times);
+          });
+          return { status: 'pending' };
+        }
       }
-      this.transaction(() => {
-        this.insertLiveWithinTransaction(input, digest, now);
-      });
+      this.notifyDisplaced(displaced);
       const row = this.database.prepare(
         'SELECT * FROM finalization_inbox_v1 WHERE key = ?',
       ).get(input.key);
       if (!row) throw new Error('Finalization inbox insert returned no row');
       return { status: 'inserted', entry: finalizationRecoveryRowToEntry(row) };
     });
+  }
+
+  private notifyDisplaced(displaced: readonly FinalizationRecoveryDisplacement[]): void {
+    if (!this.#onDisplaced) return;
+    for (const displacement of displaced) {
+      try {
+        this.#onDisplaced(displacement);
+      } catch { /* an observer never fails admission */ }
+    }
   }
 
   promotePending(limit: number): Promise<number> {
@@ -309,7 +254,7 @@ export class SqliteFinalizationRecoveryStore implements FinalizationRecoveryStor
       let promoted = 0;
       this.transaction(() => {
         const now = this.#policy.now();
-        this.pruneWithinTransaction(now);
+        pruneFinalizationRecoveryRowsWithinTransaction(this.database, this.#policy, now);
         const rows = this.database.prepare(`
           SELECT * FROM finalization_pending_v2
           ORDER BY created_at ASC, key ASC
@@ -326,16 +271,18 @@ export class SqliteFinalizationRecoveryStore implements FinalizationRecoveryStor
             ).run(row.key);
             continue;
           }
+          // Parked entries, including ones parked to make room, only take
+          // free capacity: they never displace another entry. One parked to
+          // make room comes back with a fresh retry state (see
+          // parkLiveFinalizationWithinTransaction).
           if (!hasFinalizationRecoveryCapacity(this.database, this.#policy, input)) {
             continue;
           }
-          this.insertLiveWithinTransaction(
-            input,
-            row.envelope_sha256,
-            row.created_at,
-            now,
-            row.trusted_publisher_peer_id ?? undefined,
-          );
+          insertLiveFinalizationWithinTransaction(this.database, input, row.envelope_sha256, {
+            createdAt: row.created_at,
+            updatedAt: now,
+            trustedPublisherPeerId: row.trusted_publisher_peer_id ?? undefined,
+          });
           this.database.prepare(
             'DELETE FROM finalization_pending_v2 WHERE key = ?',
           ).run(row.key);
@@ -409,7 +356,7 @@ export class SqliteFinalizationRecoveryStore implements FinalizationRecoveryStor
       publisherPeerId.length === 0
       || publisherPeerId.trim() !== publisherPeerId
     ) return Promise.resolve({ status: 'conflict' });
-    return this.mutate(() => {
+    return this.mutate(() => this.transaction<FinalizationRecoverySettledPublisherUpgradeResult>(() => {
       if (this.#closed) return { status: 'closed' };
       const row = this.database.prepare(
         'SELECT * FROM finalization_inbox_v1 WHERE key = ?',
@@ -427,6 +374,7 @@ export class SqliteFinalizationRecoveryStore implements FinalizationRecoveryStor
       if (current.publisherUpgradePending) {
         return { status: 'existing', entry: current };
       }
+      const now = this.#policy.now();
       const result = this.database.prepare(`
         UPDATE finalization_inbox_v1
         SET trusted_publisher_peer_id = ?,
@@ -440,21 +388,18 @@ export class SqliteFinalizationRecoveryStore implements FinalizationRecoveryStor
           )
       `).run(
         publisherPeerId,
-        this.#policy.now(),
+        now,
         key,
         generation,
         publisherPeerId,
       );
       if (result.changes === 0) return { status: 'conflict' };
-      const updated = this.database.prepare(
-        'SELECT * FROM finalization_inbox_v1 WHERE key = ?',
-      ).get(key);
-      if (!updated) return { status: 'missing' };
       return {
         status: 'recorded',
-        entry: finalizationRecoveryRowToEntry(updated),
+        entry: { ...current, trustedPublisherPeerId: publisherPeerId,
+          publisherUpgradePending: true, updatedAt: now },
       };
-    });
+    }));
   }
 
   rearmSettledWithTrustedPublisher(
@@ -597,8 +542,8 @@ export class SqliteFinalizationRecoveryStore implements FinalizationRecoveryStor
       }
       const entry = finalizationRecoveryRowToEntry(updated);
       if (
-        entry.generation === fields.generation
-        && entry.verifiedEvidence
+        (entry.state === 'VERIFIED' || entry.state === 'SETTLED')
+        && entry.generation === fields.generation
         && VerifiedGraphScopedFinalizationEvidenceCodec.same(
           entry.verifiedEvidence,
           fields.verifiedEvidence,
@@ -639,7 +584,7 @@ export class SqliteFinalizationRecoveryStore implements FinalizationRecoveryStor
     });
   }
 
-  clearSettledRetry(key: string, generation: number): Promise<void> {
+  clearSettledRetry(key: string, generation: number, endPublisherUpgrade = false): Promise<void> {
     if (this.#closed || this.#closing) return Promise.resolve();
     return this.mutate(() => {
       if (this.#closed) return;
@@ -650,9 +595,10 @@ export class SqliteFinalizationRecoveryStore implements FinalizationRecoveryStor
             failure_streak = 0,
             next_attempt_at = NULL,
             last_error = NULL,
+            publisher_upgrade_pending = CASE WHEN ? = 1 THEN 0 ELSE publisher_upgrade_pending END,
             updated_at = ?
         WHERE key = ? AND generation = ? AND state = 'SETTLED'
-      `).run(this.#policy.now(), key, generation);
+      `).run(endPublisherUpgrade ? 1 : 0, this.#policy.now(), key, generation);
     });
   }
 
@@ -675,7 +621,7 @@ export class SqliteFinalizationRecoveryStore implements FinalizationRecoveryStor
           WHERE key = ? AND generation = ? AND state = 'SETTLED'
         `).run(lastError, now, key, generation);
         changed = result.changes > 0;
-        this.pruneWithinTransaction(now);
+        pruneFinalizationRecoveryRowsWithinTransaction(this.database, this.#policy, now);
       });
       return changed;
     });
@@ -744,31 +690,35 @@ export class SqliteFinalizationRecoveryStore implements FinalizationRecoveryStor
     generation: number,
     state: 'SETTLED' | 'SUPERSEDED' | 'REJECTED' | 'UNSUPPORTED',
     lastError?: string,
-  ): Promise<boolean> {
-    if (this.#closed || this.#closing) return Promise.resolve(false);
-    return this.mutate(() => {
-      if (this.#closed) return false;
-      let changed = false;
-      this.transaction(() => {
-        const now = this.#policy.now();
-        const result = this.database.prepare(`
-          UPDATE finalization_inbox_v1
-          SET state = ?,
-              publisher_upgrade_pending = 0,
-              attempt_count = CASE WHEN ? = 'SETTLED' THEN 0 ELSE attempt_count END,
-              failure_signature = NULL,
-              failure_streak = 0,
-              last_error = ?,
-              next_attempt_at = NULL,
-              updated_at = ?
-          WHERE key = ? AND generation = ?
-            AND state IN ('RECEIVED','VERIFIED','REORGED')
-        `).run(state, state, lastError ?? null, now, key, generation);
-        changed = result.changes > 0;
-        this.pruneWithinTransaction(now);
-      });
-      return changed;
-    });
+  ): Promise<FinalizationRecoveryTransitionResult> {
+    if (this.#closed || this.#closing) return Promise.resolve({ status: 'closed' });
+    return this.mutate(() => this.transaction<FinalizationRecoveryTransitionResult>(() => {
+      if (this.#closed) return { status: 'closed' };
+      if (state === 'SETTLED') {
+        const row = this.database.prepare('SELECT * FROM finalization_inbox_v1 WHERE key = ?').get(key);
+        if (!row) return { status: 'stale' };
+        const current = finalizationRecoveryRowToEntry(row);
+        if (current.generation !== generation) return { status: 'stale' };
+        if (current.state === 'RECEIVED' || current.state === 'REORGED') return { status: 'missing-evidence' };
+        if (current.state !== 'VERIFIED') return { status: 'stale' };
+      }
+      const now = this.#policy.now();
+      const result = this.database.prepare(`
+        UPDATE finalization_inbox_v1
+        SET state = ?,
+            publisher_upgrade_pending = 0,
+            attempt_count = CASE WHEN ? = 'SETTLED' THEN 0 ELSE attempt_count END,
+            failure_signature = NULL,
+            failure_streak = 0,
+            last_error = ?,
+            next_attempt_at = NULL,
+            updated_at = ?
+        WHERE key = ? AND generation = ?
+          AND state IN ('RECEIVED','VERIFIED','REORGED')
+      `).run(state, state, lastError ?? null, now, key, generation);
+      pruneFinalizationRecoveryRowsWithinTransaction(this.database, this.#policy, now);
+      return { status: result.changes > 0 ? 'changed' : 'stale' };
+    }));
   }
 
   recordAttempt(
@@ -866,8 +816,7 @@ export class SqliteFinalizationRecoveryStore implements FinalizationRecoveryStor
     return {
       available: true,
       closed: false,
-      ready: !capacity.capacityExhausted,
-      ...(capacity.capacityExhausted ? { degradedReason: 'capacity-exhausted' } : {}),
+      ...finalizationRecoveryCapacityHealth(capacity),
       stateCounts,
       livePayloadBytes: capacity.livePayloadBytes,
       dueEntries: Number(due.count),
@@ -913,14 +862,15 @@ export class SqliteFinalizationRecoveryStore implements FinalizationRecoveryStor
     return run;
   }
 
-  private transaction(operation: () => void): void {
+  private transaction<T>(operation: () => T): T {
     let open = false;
     try {
       this.database.exec('BEGIN IMMEDIATE');
       open = true;
-      operation();
+      const result = operation();
       this.database.exec('COMMIT');
       open = false;
+      return result;
     } catch (error) {
       if (open) {
         try { this.database.exec('ROLLBACK'); } catch { /* retain transaction failure */ }
@@ -932,17 +882,10 @@ export class SqliteFinalizationRecoveryStore implements FinalizationRecoveryStor
   private prune(): void {
     const now = this.#policy.now();
     this.transaction(() => {
-      this.pruneWithinTransaction(now);
+      pruneFinalizationRecoveryRowsWithinTransaction(this.database, this.#policy, now);
     });
   }
 
-  private pruneWithinTransaction(now: number): void {
-    pruneFinalizationRecoveryRowsWithinTransaction(
-      this.database,
-      this.#policy,
-      now,
-    );
-  }
 }
 
 export async function openSqliteFinalizationRecoveryStore(

@@ -2,6 +2,10 @@ import { createHash } from 'node:crypto';
 
 import { stableJson } from '../rfc64-persistence-lifecycle/evidence.js';
 import {
+  assertRuntimeProcessIdentityV1,
+  type RuntimeProcessIdentityV1,
+} from '../rfc64-runtime-process-evidence.mts';
+import {
   GATE2_ADAPTER_PROTOCOL_VERSION,
   GATE2_RAW_SCHEMA_VERSION,
   GATE2_REAL_DKG_AGENT_ADAPTER_ID,
@@ -11,7 +15,12 @@ import {
   type Gate2AuthoredInventory,
   type Gate2ReceivedInventory,
 } from './model.js';
-import { canonicalDocument, sha256Digest, type CanonicalValue } from './src/canonical.ts';
+import {
+  MAX_CANONICAL_DOCUMENT_BYTES,
+  canonicalDocument,
+  sha256Digest,
+  type CanonicalValue,
+} from './src/canonical.ts';
 import {
   GATE_EVALUATION,
   PRODUCT_BOUNDARY,
@@ -36,7 +45,6 @@ const PRODUCTION_REASON =
   + 'synchronization, authorization-negative, SIGKILL, same-head replay, and exact readback';
 const REPLACEMENT_CONTRACT =
   'real DKGAgent production APIs only; no fixture adapter or synthesized product evidence';
-const MAX_RAW_BYTES = 2 * 1024 * 1024;
 
 export interface Gate2VerifiedEvidence {
   readonly rawArtifactSha256: string;
@@ -74,7 +82,7 @@ export function verifyGate2ArtifactBytes(
   expectedRuntimeManifest: Gate2RuntimeManifestV1,
 ): Gate2VerifiedEvidence {
   matchString(expectedHead, COMMIT, 'expected repository HEAD');
-  if (rawBytes.byteLength < 1 || rawBytes.byteLength > MAX_RAW_BYTES) {
+  if (rawBytes.byteLength < 1 || rawBytes.byteLength > MAX_CANONICAL_DOCUMENT_BYTES) {
     fail('$', 'raw artifact size is outside the closed verifier bound');
   }
   let text: string;
@@ -155,7 +163,7 @@ function verifyArtifact(
   );
   exactJson(adapter.inspectedProductCommits, [expectedHead], '$.adapter.inspectedProductCommits');
 
-  const runtimeProvenanceDigest = verifyRuntimeProvenance(
+  const runtimeProvenance = verifyRuntimeProvenance(
     raw.runtimeProvenance,
     expectedRuntimeManifest,
   );
@@ -174,7 +182,11 @@ function verifyArtifact(
   exact(repository.trackedSourceCleanBeforeSpawn, true, '$.repository.cleanBefore');
   exact(repository.trackedSourceCleanAfterProcesses, true, '$.repository.cleanAfter');
 
-  const peers = verifyReadyPair(raw.ready, expectedRuntimeManifest.manifestDigest);
+  const peers = verifyReadyPair(
+    raw.ready,
+    expectedRuntimeManifest.manifestDigest,
+    runtimeProvenance.processIdentities,
+  );
   verifyProcessBoundary(raw.processBoundary);
   const policy = verifyPolicy(raw.policy);
   const inventories = verifyInventories(raw.inventory, policy);
@@ -219,14 +231,21 @@ function verifyArtifact(
     peers,
     positiveWire.semantic,
     expectedRuntimeManifest.manifestDigest,
+    runtimeProvenance.processIdentities.receiverAfterRestart,
   );
-  return runtimeProvenanceDigest;
+  return runtimeProvenance.provenanceDigest;
 }
 
 function verifyRuntimeProvenance(
   value: unknown,
   expectedRuntimeManifest: Gate2RuntimeManifestV1,
-): string {
+): {
+  provenanceDigest: string;
+  processIdentities: Readonly<Record<
+    'author' | 'receiverBeforeCrash' | 'receiverAfterRestart',
+    RuntimeProcessIdentityV1
+  >>;
+} {
   try {
     const raw = value as Gate2RuntimeProvenanceV1;
     exactJson(raw.sourceBuild, expectedRuntimeManifest, '$.runtimeProvenance.sourceBuild');
@@ -235,7 +254,14 @@ function verifyRuntimeProvenance(
       raw.processes as readonly Gate2RuntimeProcessEvidenceV1[],
     );
     exactJson(raw, rebuilt, '$.runtimeProvenance');
-    return digest(raw.provenanceDigest, '$.runtimeProvenance.provenanceDigest');
+    return {
+      provenanceDigest: digest(raw.provenanceDigest, '$.runtimeProvenance.provenanceDigest'),
+      processIdentities: Object.freeze({
+        author: rebuilt.processes[0]!.identity,
+        receiverBeforeCrash: rebuilt.processes[1]!.identity,
+        receiverAfterRestart: rebuilt.processes[2]!.identity,
+      }),
+    };
   } catch (cause) {
     if (cause instanceof Error && cause.message.startsWith('Gate 2 evidence verification failed')) {
       throw cause;
@@ -354,7 +380,16 @@ function verifyWireSynchronization(
   expectedApplied: unknown,
   peers: { author: string; receiver: string },
 ): { semantic: unknown; verifiedControlObjectCount: number } {
-  exact(negative.expectedFailureCode, 'catalog-native-receiver-authorization', `${path}.failureCode`);
+  // Scoped provider closures intentionally collapse an unauthorized or
+  // missing object into the indistinguishable not-found result. Preserve the
+  // stronger authorization code when the receiver reaches that check, while
+  // accepting the code that a head nobody has is recorded with.
+  if (
+    negative.expectedFailureCode !== 'catalog-native-receiver-authorization'
+    && negative.expectedFailureCode !== 'catalog-receiver-not-found'
+  ) {
+    fail(`${path}.failureCode`, 'must be the code of an unauthorized or of a missing catalog head');
+  }
   digest(negative.attemptedCatalogHeadDigest, `${path}.attemptedCatalogHeadDigest`);
   const author = address(negative.catalogAuthorAddress, `${path}.catalogAuthorAddress`);
   exact(author, inventories.authored.catalogScope.authorAddress, `${path}.catalogAuthorAddress`);
@@ -388,11 +423,15 @@ function verifyPositiveWireInventory(
   value: unknown,
   path: string,
   inventories: { authored: Gate2AuthoredInventory; received: Gate2ReceivedInventory },
-): { rows: readonly WireRow[]; verifiedControlObjectCount: number } {
+): {
+  rows: readonly WireRow[];
+  verifiedControlObjectCount: number;
+} {
   const wire = closedRecord(value, path, [
     'activatedTripleCount',
     'appliedHeadStatus',
     'catalogHeadDigest',
+    'finalizedSwmRetirementLifecycleReceipts',
     'inventoryDigest',
     'inventoryRowCount',
     'rows',
@@ -448,6 +487,15 @@ function verifyPositiveWireInventory(
   if (new Set(rows.map((row) => row.swmGraph)).size !== rows.length) {
     fail(`${path}.rows`, 'SWM graphs must be distinct per KA');
   }
+  // A receipt says that an asset moved from shared to verifiable memory. Only a
+  // private catalog with a policy from the chain does that. The catalog here is
+  // open, so its rows stay in shared memory and any receipt is wrong. The
+  // contents of receipts are checked in rfc64-cp2-private-swm-vm-recovery.
+  closedArray(
+    wire.finalizedSwmRetirementLifecycleReceipts,
+    `${path}.finalizedSwmRetirementLifecycleReceipts`,
+    0,
+  );
   return { rows: Object.freeze(rows), verifiedControlObjectCount };
 }
 
@@ -457,7 +505,11 @@ interface WireRow extends AssetRowV1 {
 
 const KA_PROJECTION_DIGEST_DOMAIN_V1 = 'dkg-ka-projection-v1\n';
 
-function verifySemanticState(value: unknown, path: string, rows: readonly WireRow[]): void {
+function verifySemanticState(
+  value: unknown,
+  path: string,
+  rows: readonly WireRow[],
+): void {
   const semantic = closedArray(value, path, 3);
   const projections = new Set<string>();
   semantic.forEach((entry, index) => {
@@ -496,6 +548,7 @@ function verifyRestart(
   peers: { author: string; receiver: string },
   semanticBefore: unknown,
   runtimeManifestDigest: string,
+  receiverAfterRestartIdentity: RuntimeProcessIdentityV1,
 ): void {
   const restart = closedRecord(value, '$.restartReplay', [
     'appliedReadBack',
@@ -527,6 +580,7 @@ function verifyRestart(
     '$.restartReplay.restartedReady',
     'receiver',
     runtimeManifestDigest,
+    receiverAfterRestartIdentity,
   );
   exact(restartedPeer, peers.receiver, '$.restartReplay.restartedReady.peerId');
   exactJson(restart.semanticPostRead, semanticBefore, '$.restartReplay.semanticPostRead');
@@ -544,14 +598,25 @@ function verifyRestart(
 function verifyReadyPair(
   value: unknown,
   runtimeManifestDigest: string,
+  processIdentities: Readonly<Record<
+    'author' | 'receiverBeforeCrash',
+    RuntimeProcessIdentityV1
+  >>,
 ): { author: string; receiver: string } {
   const ready = closedRecord(value, '$.ready', ['author', 'receiver']);
-  const author = verifyReadyEvent(ready.author, '$.ready.author', 'author', runtimeManifestDigest);
+  const author = verifyReadyEvent(
+    ready.author,
+    '$.ready.author',
+    'author',
+    runtimeManifestDigest,
+    processIdentities.author,
+  );
   const receiver = verifyReadyEvent(
     ready.receiver,
     '$.ready.receiver',
     'receiver',
     runtimeManifestDigest,
+    processIdentities.receiverBeforeCrash,
   );
   if (author === receiver) fail('$.ready', 'author and receiver peers must be distinct');
   return { author, receiver };
@@ -562,10 +627,12 @@ function verifyReadyEvent(
   path: string,
   role: 'author' | 'receiver',
   runtimeManifestDigest: string,
+  expectedProcessIdentity: RuntimeProcessIdentityV1,
 ): string {
   const ready = closedRecord(value, path, [
     'adapterId',
     'peerId',
+    'processIdentity',
     'protocolVersion',
     'role',
     'runtimeBuildManifestDigest',
@@ -576,6 +643,12 @@ function verifyReadyEvent(
   exact(ready.role, role, `${path}.role`);
   exact(ready.runtimeBuildManifestDigest, runtimeManifestDigest, `${path}.runtimeBuildManifestDigest`);
   exact(ready.startupRepair, null, `${path}.startupRepair`);
+  try {
+    assertRuntimeProcessIdentityV1(ready.processIdentity, `${path}.processIdentity`);
+  } catch (cause) {
+    fail(path, cause instanceof Error ? cause.message : String(cause));
+  }
+  exactJson(ready.processIdentity, expectedProcessIdentity, `${path}.processIdentity`);
   return boundedString(ready.peerId, `${path}.peerId`);
 }
 
@@ -636,6 +709,7 @@ function closedRecord(
   value: unknown,
   path: string,
   expectedKeys: readonly string[],
+  optionalKeys: readonly string[] = [],
 ): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     fail(path, 'must be a plain object');
@@ -644,8 +718,15 @@ function closedRecord(
   if (prototype !== Object.prototype && prototype !== null) fail(path, 'must be plain');
   const keys = Object.keys(value).sort();
   const expected = [...expectedKeys].sort();
-  if (stableJson(keys) !== stableJson(expected)) {
-    fail(path, `must contain exactly keys ${expected.join(', ')}`);
+  const optional = new Set(optionalKeys);
+  const required = expectedKeys.filter((key) => !optional.has(key));
+  const allowed = new Set([...expectedKeys, ...optionalKeys]);
+  if (
+    required.some((key) => !keys.includes(key))
+    || keys.some((key) => !allowed.has(key))
+  ) {
+    fail(path, `must contain exactly keys ${expected.join(', ')}`
+      + (optionalKeys.length === 0 ? '' : ` (optional: ${optionalKeys.join(', ')})`));
   }
   return value as Record<string, unknown>;
 }

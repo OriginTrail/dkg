@@ -13,7 +13,7 @@ export function buildNodeTools(ctx: DkgToolHost): OpenClawTool[] {
     {
       name: 'dkg_status',
       description:
-        'Show DKG node status: peer ID, connected peers, multiaddrs, and wallet addresses. ' +
+        'Show DKG node status: peer ID, connected peers, and multiaddrs. ' +
         'Call this to verify the daemon is running and to diagnose connectivity issues.',
       parameters: { type: 'object', properties: {}, required: [] },
       execute: async (_toolCallId, _params) => ctx.handleStatus(),
@@ -22,8 +22,8 @@ export function buildNodeTools(ctx: DkgToolHost): OpenClawTool[] {
       name: 'dkg_wallet_balances',
       description:
         'Check TRAC and ETH token balances for the node\'s operational wallets. ' +
-        'Use this before publishing to verify sufficient funds. Returns per-wallet balances, ' +
-        'chain ID, and RPC URL.',
+        'Use this before publishing to verify sufficient funds. Returns per-wallet balances ' +
+        'and the chain ID, with the wallet addresses for the node operator\'s token.',
       parameters: { type: 'object', properties: {}, required: [] },
       execute: async (_toolCallId, _params) => ctx.handleWalletBalances(),
     },

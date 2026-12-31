@@ -44,14 +44,73 @@ export interface DialOpts {
   signal?: AbortSignal;
 }
 
+export interface FindPeerOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  /** Set false to bypass the routing cache after exhausting known routes. */
+  useCache?: boolean;
+}
+
+export interface PeerDialHistory {
+  canRefresh(address: Address): boolean;
+  excludeFromRefresh(address: Address): void;
+  fresh(routes: readonly Address[]): Address[];
+}
+
+export class DialHistory implements PeerDialHistory {
+  // This is the set unavailable to a second walk, including relay slots
+  // which the original walk did not have the budget to try.
+  private readonly excluded = new Set<Address>();
+  constructor(private readonly key: (address: Address) => string = address => address) {}
+
+  excludeFromRefresh(address: Address): void { this.excluded.add(this.key(address)); }
+  canRefresh(address: Address): boolean {
+    const key = this.key(address);
+    return !!key && !this.excluded.has(key);
+  }
+  fresh(routes: readonly Address[]): Address[] {
+    const seen = new Set<Address>();
+    return routes.filter(address => {
+      const key = this.key(address);
+      if (seen.has(key) || !this.canRefresh(address)) return false;
+      seen.add(key);
+      return true;
+    });
+  }
+}
+
+/** The time one address gets when the caller names none. */
+export const DEFAULT_CANDIDATE_TIMEOUT_MS = 5_000;
+
 export interface PeerConnectOpts {
+  /** One mutable context per logical connection. Forward it unchanged so
+   * the transport can carry its own dial policy across a fresh lookup. */
+  dialContext?: PeerDialHistory;
+  /** A refresh may try only newly resolved routes, without transport fallbacks. */
+  fallback?: 'none' | 'relays' | 'all';
   /** One caller-owned deadline shared by resolution and every dial attempt. */
   signal?: AbortSignal;
   /** Per-candidate cap so one stale route cannot starve later candidates. */
   candidateTimeoutMs?: number;
   /** Optional diagnostic sink for the transport's candidate walk. */
   log?: (message: string) => void;
+  /** @deprecated Use fallback: 'relays' if recovery already tried the cached peer ID. */
+  skipIdentityFallback?: boolean;
+  /** Explicitly try resolved, terminal target-bound private direct routes. */
+  allowResolvedPrivateDirect?: boolean;
 }
+
+interface PeerRecoveryStageBase {
+  dialContext?: PeerDialHistory;
+  signal?: AbortSignal;
+  timeoutMs: number;
+  log?: (message: string) => void;
+}
+
+export type PeerRecoveryStageOpts = PeerRecoveryStageBase & (
+  | { kind: 'hint'; /** Caller-validated and peer-bound. */ address: Address }
+  | { kind: 'cached'; address?: never }
+);
 
 /**
  * Handler invoked for every inbound stream on a registered protocol.
@@ -131,7 +190,7 @@ export interface Network {
    */
   findPeer?(
     peerId: NodeIdentity,
-    opts?: { signal?: AbortSignal; timeoutMs?: number },
+    opts?: FindPeerOptions,
   ): Promise<Address[]>;
 
   /**
@@ -149,6 +208,8 @@ export interface Network {
  * and open protocol streams.
  */
 export interface PeerConnectionNetwork extends Network {
+  /** Transport-specific route equivalence and fallback reservations. */
+  createDialHistory?(peerId: NodeIdentity): PeerDialHistory;
   /**
    * Establish a connection using an ordered resolver result. Implementations
    * own address filtering, transport-specific relay setup, candidate timeout,
@@ -159,6 +220,11 @@ export interface PeerConnectionNetwork extends Network {
     resolvedAddresses: readonly Address[],
     opts?: PeerConnectOpts,
   ): Promise<void>;
+  /** Optional fast path for a verified hint or cached peer before resolution. */
+  tryConnectRecoveryStage?(
+    peerId: NodeIdentity,
+    stage: PeerRecoveryStageOpts,
+  ): Promise<boolean>;
 }
 
 /**

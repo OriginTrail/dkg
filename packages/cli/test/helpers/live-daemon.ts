@@ -26,6 +26,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { ethers } from 'ethers';
+import type { RpcRequestGovernorPolicyInput } from '@origintrail-official/dkg-chain';
 import { getSharedContext, HARDHAT_KEYS } from '../../../chain/test/evm-test-context.js';
 import { TEST_SNAPSHOT_STORAGE } from '../../../../scripts/testing/snapshot-storage.js';
 
@@ -33,6 +34,50 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const CLI_ENTRY = join(__dirname, '..', '..', 'dist', 'cli.js');
 
 export const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Request budget for a daemon whose chain is the suite's own loopback Hardhat
+ * node.
+ *
+ * The shipped default budget (10 rps, queue 256) exists to protect a SHARED,
+ * METERED public RPC. This harness points at a dedicated loopback Hardhat node
+ * with no such limit, so the default only makes the daemon throttle ITSELF.
+ * That matters because governor admission is awaited inside
+ * `request.getUrlFunc` (rpc-request-transport.ts), so queue wait is spent
+ * inside every RPC's own timeout window: a queued-but-healthy `eth_chainId`
+ * can burn its whole budget before it is ever dispatched. Same reasoning as
+ * status-route-rpc.test.ts.
+ *
+ * The default's start-up delay goes with it. A node holds its background
+ * requests for a random part of its first 30 s (`startupJitterMs`), so that
+ * nodes restarting together do not reach a shared endpoint at once. Against a
+ * node of its own that only makes a daemon's background chain work start at a
+ * different moment on every run, sometimes before a test's first requests and
+ * sometimes long after them.
+ */
+export const LIVE_DAEMON_RPC_REQUEST_BUDGET = Object.freeze({
+  maxRequestsPerSecond: 1_000,
+  burstRequests: 1_000,
+  startupJitterMs: 0,
+}) satisfies RpcRequestGovernorPolicyInput;
+
+/**
+ * The same address in another letter case, so a guard has to compare it
+ * case-insensitively. Returns upper case, or lower case when the EIP-55
+ * checksum already has every hex letter in upper case (about 1 in 4,000
+ * addresses). These are the two spellings EIP-55 accepts without a checksum;
+ * inverting each letter's case instead gives a bad checksum, which
+ * `ethers.isAddress` rejects. Throws for an address with no hex letters,
+ * which has no other spelling.
+ */
+export function caseVariantAddress(address: string): string {
+  const upperCase = `0x${address.slice(2).toUpperCase()}`;
+  const variant = upperCase === address ? address.toLowerCase() : upperCase;
+  if (variant === address) {
+    throw new Error(`${address} has no hex letters, so it has no other letter case`);
+  }
+  return variant;
+}
 
 export interface LiveDaemon {
   home: string;
@@ -61,26 +106,31 @@ export interface StartDaemonOpts {
   env?: Record<string, string | undefined>;
   /** Seed durable daemon state after config/wallet setup but before process start. */
   prepareHome?: (home: string) => Promise<void>;
+  /**
+   * An existing folder to use as the node's home instead of a new temporary one, for example on a file system of its
+   * own. One that already holds a config.json is a stopped node: it starts again as it is, and nothing is seeded. A
+   * start that fails leaves the folder there.
+   */
+  home?: string;
 }
 
-/** Boot a real edge daemon against the shared Hardhat node and wait for readiness. */
-export async function startLiveDaemon(opts: StartDaemonOpts = {}): Promise<LiveDaemon> {
-  if (!existsSync(CLI_ENTRY)) {
-    throw new Error(
-      `CLI not built at ${CLI_ENTRY}. Run "pnpm --filter @origintrail-official/dkg build" first.`,
-    );
-  }
-  const authEnabled = opts.authEnabled ?? true;
-  const home = await mkdtemp(join(tmpdir(), 'dkg-live-daemon-'));
-  // The daemon owns both ephemeral binds. Its private home supplies readiness
-  // evidence, so an unrelated HTTP listener cannot satisfy our startup check.
-  const apiPort = 0;
-  const listenPort = 0;
+/** Write the config and the wallets of a new node into `home`. */
+async function seedHome(
+  home: string,
+  opts: StartDaemonOpts,
+  { apiPort, listenPort }: { apiPort: number; listenPort: number },
+): Promise<void> {
   const defaultChain = Object.prototype.hasOwnProperty.call(opts.extraConfig ?? {}, 'chain')
     ? { type: 'mock' as const }
     : (() => {
         const { rpcUrl, hubAddress } = getSharedContext();
-        return { type: 'evm' as const, rpcUrl, hubAddress, chainId: 'evm:31337' };
+        return {
+          type: 'evm' as const,
+          rpcUrl,
+          hubAddress,
+          chainId: 'evm:31337',
+          rpcRequestBudget: LIVE_DAEMON_RPC_REQUEST_BUDGET,
+        };
       })();
 
   await writeFile(
@@ -92,7 +142,7 @@ export async function startLiveDaemon(opts: StartDaemonOpts = {}): Promise<LiveD
       apiHost: '127.0.0.1',
       nodeRole: 'edge',
       relay: 'none',
-      auth: { enabled: authEnabled },
+      auth: { enabled: opts.authEnabled ?? true },
       store: { backend: 'oxigraph-worker', options: { path: join(home, 'store.nq') } },
       chain: defaultChain,
       ...(opts.publisherEnabled ? { publisher: { enabled: true } } : {}),
@@ -119,6 +169,24 @@ export async function startLiveDaemon(opts: StartDaemonOpts = {}): Promise<LiveD
   }
 
   await opts.prepareHome?.(home);
+}
+
+/** Boot a real edge daemon against the shared Hardhat node and wait for readiness. */
+export async function startLiveDaemon(opts: StartDaemonOpts = {}): Promise<LiveDaemon> {
+  if (!existsSync(CLI_ENTRY)) {
+    throw new Error(
+      `CLI not built at ${CLI_ENTRY}. Run "pnpm --filter @origintrail-official/dkg build" first.`,
+    );
+  }
+  const authEnabled = opts.authEnabled ?? true;
+  const home = opts.home ?? await mkdtemp(join(tmpdir(), 'dkg-live-daemon-'));
+  // The daemon owns both ephemeral binds. Its private home supplies readiness
+  // evidence, so an unrelated HTTP listener cannot satisfy our startup check.
+  const apiPort = 0;
+  const listenPort = 0;
+  if (!existsSync(join(home, 'config.json'))) await seedHome(home, opts, { apiPort, listenPort });
+  // The port of a run before this one says nothing about the daemon started here.
+  await rm(join(home, 'api.port'), { force: true });
 
   const childEnv: Record<string, string | undefined> = {
     ...process.env,
@@ -177,7 +245,7 @@ export async function startLiveDaemon(opts: StartDaemonOpts = {}): Promise<LiveD
     return daemon;
   } catch (error) {
     await owner.stop();
-    await rm(home, { recursive: true, force: true });
+    if (!opts.home) await rm(home, { recursive: true, force: true });
     throw error;
   }
 }

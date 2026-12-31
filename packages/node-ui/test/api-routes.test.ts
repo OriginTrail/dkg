@@ -1,60 +1,9 @@
 import { describe, it, expect, afterEach, beforeAll, afterAll } from 'vitest';
-import { createServer, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative, resolve, sep, isAbsolute } from 'node:path';
-import { handleNodeUIRequest } from '../src/api.js';
+import { join } from 'node:path';
 import { DashboardDB } from '../src/db.js';
-
-/**
- * Boots a real Node `http.Server` whose request handler delegates to
- * `handleNodeUIRequest`. Tests then make real `fetch` calls into it — no
- * fake req/res objects, no mocks of node:http.
- *
- * The handler arguments after the request triple are configured per request
- * via the `configure` callback so each test can supply its own `memoryManager`,
- * `dataDir`, `corsOrigin`, etc.
- */
-function makeHarness() {
-  type HandlerArgs = Parameters<typeof handleNodeUIRequest>;
-  type Tail = [
-    HandlerArgs[3], // db
-    HandlerArgs[4], // staticRoot
-    HandlerArgs[5], HandlerArgs[6], HandlerArgs[7], HandlerArgs[8], HandlerArgs[9],
-    HandlerArgs[10]?, HandlerArgs[11]?, HandlerArgs[12]?,
-  ];
-  let nextArgs: Tail = [
-    {} as any, '.', undefined, undefined, undefined, undefined, undefined,
-  ] as Tail;
-
-  const server: Server = createServer((req, res) => {
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-    handleNodeUIRequest(req, res, url, ...nextArgs).then((handled) => {
-      if (!handled && !res.headersSent) {
-        res.statusCode = 404;
-        res.end('Not Found');
-      }
-    }).catch((err) => {
-      if (!res.headersSent) {
-        res.statusCode = 500;
-        res.end(String(err));
-      }
-    });
-  });
-
-  return {
-    server,
-    listen: (): Promise<number> => new Promise((resolve) => {
-      server.listen(0, '127.0.0.1', () => {
-        const addr = server.address() as AddressInfo;
-        resolve(addr.port);
-      });
-    }),
-    close: (): Promise<void> => new Promise((resolve) => server.close(() => resolve())),
-    setArgs: (tail: Tail) => { nextArgs = tail; },
-  };
-}
+import { makeHarness } from './node-ui-http-harness.js';
 
 let harness: ReturnType<typeof makeHarness>;
 let baseUrl: string;
@@ -68,6 +17,14 @@ beforeAll(async () => {
 afterAll(async () => {
   await harness.close();
 });
+
+/** Handler tail for a caller that holds node-level admin scope. */
+function nodeAdminArgs(db: unknown, staticDir = '.') {
+  return [
+    db, staticDir, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, true,
+  ] as any;
+}
 
 /** Stable test double that records calls; not a vi.fn so we can read from it directly. */
 function recorder<T>(impl: (...args: any[]) => T | Promise<T>) {
@@ -305,18 +262,15 @@ describe('handleNodeUIRequest Stage 5 memory/publication routes', () => {
 describe('handleNodeUIRequest /api/logs', () => {
   it('delegates to the DB-backed compatibility search surface', async () => {
     const calls: any[] = [];
-    harness.setArgs([
-      {
-        searchLogs: (opts: any) => {
-          calls.push(opts);
-          return {
-            total: 1,
-            logs: [{ ts: 1234, level: 'info', module: 'Publisher', message: 'publish completed' }],
-          };
-        },
-      } as any,
-      '.', undefined, undefined, undefined, undefined, undefined,
-    ] as any);
+    harness.setArgs(nodeAdminArgs({
+      searchLogs: (opts: any) => {
+        calls.push(opts);
+        return {
+          total: 1,
+          logs: [{ ts: 1234, level: 'info', module: 'Publisher', message: 'publish completed' }],
+        };
+      },
+    }));
 
     const res = await fetch(`${baseUrl}/api/logs?q=publish&level=info&module=Publisher&limit=5&offset=2`);
     expect(res.status).toBe(200);
@@ -351,9 +305,7 @@ describe('handleNodeUIRequest /api/node-log', () => {
     const lines = Array.from({ length: 20 }, (_, i) => `log line ${i + 1}`);
     writeFileSync(join(tmpDir, 'daemon.log'), lines.join('\n') + '\n');
 
-    harness.setArgs([
-      makeFakeDb(tmpDir), '.', undefined, undefined, undefined, undefined, undefined,
-    ] as any);
+    harness.setArgs(nodeAdminArgs(makeFakeDb(tmpDir)));
 
     const res = await fetch(`${baseUrl}/api/node-log?lines=5`);
     expect(res.status).toBe(200);
@@ -368,9 +320,7 @@ describe('handleNodeUIRequest /api/node-log', () => {
     const lines = Array.from({ length: 10 }, (_, i) => `line ${i}`);
     writeFileSync(join(tmpDir, 'daemon.log'), lines.join('\n') + '\n');
 
-    harness.setArgs([
-      makeFakeDb(tmpDir), '.', undefined, undefined, undefined, undefined, undefined,
-    ] as any);
+    harness.setArgs(nodeAdminArgs(makeFakeDb(tmpDir)));
 
     const res = await fetch(`${baseUrl}/api/node-log`);
     const body = await res.json();
@@ -382,9 +332,7 @@ describe('handleNodeUIRequest /api/node-log', () => {
     tmpDir = mkdtempSync(join(tmpdir(), 'dkg-log-test-'));
     writeFileSync(join(tmpDir, 'daemon.log'), 'single line\n');
 
-    harness.setArgs([
-      makeFakeDb(tmpDir), '.', undefined, undefined, undefined, undefined, undefined,
-    ] as any);
+    harness.setArgs(nodeAdminArgs(makeFakeDb(tmpDir)));
 
     const res = await fetch(`${baseUrl}/api/node-log?lines=-10`);
     expect(res.status).toBe(200);
@@ -397,9 +345,7 @@ describe('handleNodeUIRequest /api/node-log', () => {
     const lines = Array.from({ length: 100 }, (_, i) => `line ${i}`);
     writeFileSync(join(tmpDir, 'daemon.log'), lines.join('\n') + '\n');
 
-    harness.setArgs([
-      makeFakeDb(tmpDir), '.', undefined, undefined, undefined, undefined, undefined,
-    ] as any);
+    harness.setArgs(nodeAdminArgs(makeFakeDb(tmpDir)));
 
     const res = await fetch(`${baseUrl}/api/node-log?lines=99999`);
     expect(res.status).toBe(200);
@@ -417,9 +363,7 @@ describe('handleNodeUIRequest /api/node-log', () => {
     ].join('\n') + '\n';
     writeFileSync(join(tmpDir, 'daemon.log'), content);
 
-    harness.setArgs([
-      makeFakeDb(tmpDir), '.', undefined, undefined, undefined, undefined, undefined,
-    ] as any);
+    harness.setArgs(nodeAdminArgs(makeFakeDb(tmpDir)));
 
     const res = await fetch(`${baseUrl}/api/node-log?q=publish`);
     const body = await res.json();
@@ -430,9 +374,7 @@ describe('handleNodeUIRequest /api/node-log', () => {
   it('returns empty lines when daemon.log does not exist', async () => {
     tmpDir = mkdtempSync(join(tmpdir(), 'dkg-log-test-'));
 
-    harness.setArgs([
-      makeFakeDb(tmpDir), '.', undefined, undefined, undefined, undefined, undefined,
-    ] as any);
+    harness.setArgs(nodeAdminArgs(makeFakeDb(tmpDir)));
 
     const res = await fetch(`${baseUrl}/api/node-log`);
     expect(res.status).toBe(200);
@@ -442,122 +384,191 @@ describe('handleNodeUIRequest /api/node-log', () => {
   });
 });
 
-describe('serveStatic path traversal prevention', () => {
-  let staticDir: string;
+// --- Node-wide settings changes and log reads require node-admin scope ---
 
-  function fakeDb(dir: string) { return { dataDir: dir } as any; }
-
-  afterEach(() => {
-    if (staticDir) rmSync(staticDir, { recursive: true, force: true });
-  });
-
-  function setup(): void {
-    staticDir = mkdtempSync(join(tmpdir(), 'dkg-static-'));
-    writeFileSync(join(staticDir, 'index.html'), '<html></html>');
-    mkdirSync(join(staticDir, 'assets'), { recursive: true });
-    writeFileSync(join(staticDir, 'assets', 'app.js'), 'console.log("ok")');
+describe('handleNodeUIRequest node-admin scope', () => {
+  function scopedArgs(opts: {
+    admin?: boolean;
+    db?: unknown;
+    llm?: unknown;
+    telemetry?: unknown;
+  }) {
+    const tail: unknown[] = [
+      opts.db ?? {}, '.', undefined, undefined, undefined, undefined, opts.llm, opts.telemetry,
+      undefined, undefined, undefined,
+    ];
+    if (opts.admin !== undefined) tail.push(opts.admin);
+    return tail as any;
   }
 
-  it('URL normalization prevents ../ traversal at the HTTP layer', async () => {
-    setup();
-    harness.setArgs([
-      fakeDb(staticDir), staticDir, undefined, undefined, undefined, undefined, undefined,
-    ] as any);
+  function recordingDb() {
+    const calls: string[] = [];
+    let retentionDays = 7;
+    const db = {
+      dataDir: '/nonexistent-dkg-test-dir',
+      searchLogs: () => { calls.push('searchLogs'); return { total: 0, logs: [] }; },
+      getRetentionDays: () => retentionDays,
+      setRetentionDays: (days: number) => { calls.push(`setRetentionDays:${days}`); retentionDays = days; },
+      prune: async () => { calls.push('prune'); },
+    };
+    return { db, calls };
+  }
 
-    // Real HTTP normalizes /ui/../../etc/passwd → /etc/passwd before it
-    // reaches our handler, so the handler returns false (not its route)
-    // and our harness emits a 404. That matches the original test's
-    // assertion that `handled === false`.
-    const res = await fetch(`${baseUrl}/ui/../../etc/passwd`);
-    expect(res.status).toBe(404);
+  const telemetrySettings = (calls: string[]) => ({
+    getTelemetryEnabled: () => false,
+    setTelemetryEnabled: async (enabled: boolean) => { calls.push(`setTelemetryEnabled:${enabled}`); return { ok: true }; },
+  });
+  const llmSettings = (calls: string[]) => ({
+    getLlm: () => ({ apiKey: 'existing-key', model: 'm', baseURL: 'https://llm.example/v1' }),
+    setLlm: async () => { calls.push('setLlm'); },
   });
 
-  // The next two tests directly call handleNodeUIRequest with a hand-crafted
-  // URL whose pathname bypasses normalization (defense-in-depth check). Since
-  // we cannot send such a path through real HTTP without a custom client, we
-  // exercise the handler directly here while still avoiding any req/res mocks
-  // — we use a real http server, route the request through it, and let the
-  // handler swap in the malicious URL via a small request middleware.
-  it('rejects ../ traversal if URL bypasses normalization (defense-in-depth)', async () => {
-    setup();
-    const port = await new Promise<number>((resolve) => {
-      const s = createServer((req, res) => {
-        const rawUrl = { pathname: '/ui/../../etc/passwd', searchParams: new URLSearchParams() } as unknown as URL;
-        handleNodeUIRequest(
-          req, res, rawUrl, fakeDb(staticDir), staticDir,
-          undefined, undefined, undefined, undefined, undefined,
-        );
-      });
-      s.listen(0, '127.0.0.1', () => {
-        const a = s.address() as AddressInfo;
-        // Capture the server reference so we can close it after the request.
-        (s as any).__port = a.port;
-        resolve(a.port);
-      });
-      (globalThis as any).__lastTestServer = s;
+  const put = (path: string, body: unknown) => fetch(`${baseUrl}${path}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+
+  it.each([false, undefined])('rejects node log reads without node-admin scope (flag %s)', async (admin) => {
+    const { db, calls } = recordingDb();
+    harness.setArgs(scopedArgs({ admin, db }));
+
+    for (const path of ['/api/logs?q=x', '/api/node-log?lines=5']) {
+      const res = await fetch(`${baseUrl}${path}`);
+      expect(res.status, path).toBe(403);
+      expect((await res.json()).error).toMatch(/requires a node-level admin token/);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  describe('operation and query records', () => {
+    const RECORDS: Array<[string, string, string, number]> = [
+      ['GET', '/api/operations', 'getOperations', 200],
+      ['GET', '/api/operations?phases=1', 'getOperationsWithPhases', 200],
+      ['GET', '/api/operations/op-1', 'getOperation', 200],
+      ['GET', '/api/failed-operations', 'getFailedOperations', 200],
+      ['GET', '/api/error-hotspots', 'getErrorHotspots', 200],
+      ['GET', '/api/query-history', 'getQueryHistory', 200],
+      ['GET', '/api/saved-queries', 'getSavedQueries', 200],
+      ['POST', '/api/saved-queries', 'insertSavedQuery', 201],
+      ['PUT', '/api/saved-queries/1', 'updateSavedQuery', 200],
+      ['DELETE', '/api/saved-queries/1', 'deleteSavedQuery', 200],
+    ];
+
+    function recordsDb() {
+      const calls: string[] = [];
+      const db = Object.fromEntries(RECORDS.map(([, , name]) => [name, () => { calls.push(name); return { operation: {} }; }]));
+      return { db, calls };
+    }
+
+    const request = (method: string, path: string) => fetch(`${baseUrl}${path}`, {
+      method, ...(method === 'POST' || method === 'PUT' ? { body: '{"name":"n","sparql":"ASK {}"}' } : {}),
     });
 
-    const res = await fetch(`http://127.0.0.1:${port}/ui/x`);
-    expect(res.status).toBe(403);
-    const body = await res.text();
-    expect(body).toContain('Forbidden');
-    await new Promise<void>((r) => (globalThis as any).__lastTestServer.close(() => r()));
-  });
+    it.each(RECORDS)('%s %s is for node-admin scope', async (method, path, read, status) => {
+      const { db, calls } = recordsDb();
+      for (const admin of [false, undefined]) {
+        harness.setArgs(scopedArgs({ admin, db }));
+        const refused = await request(method, path);
+        expect(refused.status).toBe(403);
+        expect((await refused.json()).error).toMatch(/requires a node-level admin token/);
+      }
+      expect(calls).toEqual([]);
 
-  it('rejects deeply nested traversal if URL bypasses normalization', async () => {
-    setup();
-    const port = await new Promise<number>((resolve) => {
-      const s = createServer((req, res) => {
-        const rawUrl = { pathname: '/ui/assets/../../../etc/passwd', searchParams: new URLSearchParams() } as unknown as URL;
-        handleNodeUIRequest(
-          req, res, rawUrl, fakeDb(staticDir), staticDir,
-          undefined, undefined, undefined, undefined, undefined,
-        );
-      });
-      s.listen(0, '127.0.0.1', () => {
-        const a = s.address() as AddressInfo;
-        resolve(a.port);
-      });
-      (globalThis as any).__lastTestServer = s;
+      harness.setArgs(scopedArgs({ admin: true, db }));
+      expect((await request(method, path)).status).toBe(status);
+      expect(calls).toEqual([read]);
     });
-
-    const res = await fetch(`http://127.0.0.1:${port}/ui/x`);
-    expect(res.status).toBe(403);
-    const body = await res.text();
-    expect(body).toContain('Forbidden');
-    await new Promise<void>((r) => (globalThis as any).__lastTestServer.close(() => r()));
   });
 
-  it('serves valid /ui/index.html normally', async () => {
-    setup();
-    harness.setArgs([
-      fakeDb(staticDir), staticDir, undefined, undefined, undefined, undefined, undefined,
-    ] as any);
+  it('rejects node settings changes without node-admin scope and leaves them unchanged', async () => {
+    const { db, calls } = recordingDb();
+    harness.setArgs(scopedArgs({
+      admin: false,
+      db,
+      llm: llmSettings(calls),
+      telemetry: telemetrySettings(calls),
+    }));
 
-    const res = await fetch(`${baseUrl}/ui/index.html`);
+    const retention = await put('/api/settings/retention', { retentionDays: 30 });
+    const telemetry = await put('/api/settings/telemetry', { enabled: true });
+    const llm = await put('/api/settings/llm', { baseURL: 'https://other.example/v1' });
+
+    for (const res of [retention, telemetry, llm]) {
+      expect(res.status).toBe(403);
+      expect((await res.json()).error).toMatch(/agent-scoped tokens cannot change node settings/);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it('keeps settings reads open to any authenticated caller', async () => {
+    const { db } = recordingDb();
+    harness.setArgs(scopedArgs({ admin: false, db, telemetry: telemetrySettings([]) }));
+
+    const res = await fetch(`${baseUrl}/api/settings/retention`);
     expect(res.status).toBe(200);
-    const body = await res.text();
-    expect(body).toContain('<html>');
+    expect(await res.json()).toEqual({ retentionDays: 7 });
   });
 
-  it('allows filenames starting with .. that are not traversals', () => {
-    const base = '/srv/static';
-    const file = resolve(base, '..page.html');
-    const r = relative(base, file);
-    expect(r).toBe('..page.html');
-    expect(r === '..' || r.startsWith(`..${sep}`) || isAbsolute(r)).toBe(false);
+  it('replies to a retention change before the prune ends, and a failed prune is no unhandled rejection', async () => {
+    const { db, calls } = recordingDb();
+    let failPrune: (error: Error) => void = () => {};
+    db.prune = () => {
+      calls.push('prune');
+      return new Promise<void>((_resolve, reject) => { failPrune = reject; });
+    };
+    harness.setArgs(scopedArgs({ admin: true, db }));
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    let waited: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const reply = await Promise.race([
+        put('/api/settings/retention', { retentionDays: 30 }),
+        new Promise<'no reply while the prune runs'>((resolve) => {
+          waited = setTimeout(() => resolve('no reply while the prune runs'), 2_000);
+        }),
+      ]);
+      expect(reply).toBeInstanceOf(Response);
+      const res = reply as Response;
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ ok: true, retentionDays: 30 });
+      expect(calls).toEqual(['setRetentionDays:30', 'prune']);
+
+      failPrune(new Error('disk I/O error'));
+      // Node reports an unhandled rejection after the turn it happened in.
+      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+    } finally {
+      clearTimeout(waited);
+      failPrune(new Error('test ended'));
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 
-  it('serves valid /ui/ root normally', async () => {
-    setup();
-    harness.setArgs([
-      fakeDb(staticDir), staticDir, undefined, undefined, undefined, undefined, undefined,
-    ] as any);
+  it('serves node-admin callers as before', async () => {
+    const { db, calls } = recordingDb();
+    harness.setArgs(scopedArgs({
+      admin: true,
+      db,
+      llm: llmSettings(calls),
+      telemetry: telemetrySettings(calls),
+    }));
 
-    const res = await fetch(`${baseUrl}/ui/`);
-    expect(res.status).toBe(200);
-    const body = await res.text();
-    expect(body).toContain('<html>');
+    expect((await fetch(`${baseUrl}/api/logs`)).status).toBe(200);
+    expect((await fetch(`${baseUrl}/api/node-log`)).status).toBe(200);
+    expect((await put('/api/settings/retention', { retentionDays: 30 })).status).toBe(200);
+    expect((await put('/api/settings/retention', { retentionDays: 0 })).status).toBe(400);
+    expect((await put('/api/settings/telemetry', { enabled: true })).status).toBe(200);
+    expect((await put('/api/settings/llm', { model: 'next' })).status).toBe(200);
+    expect(calls).toEqual([
+      'searchLogs',
+      'setRetentionDays:30',
+      'prune',
+      'setTelemetryEnabled:true',
+      'setLlm',
+    ]);
   });
 });
 

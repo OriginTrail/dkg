@@ -59,6 +59,22 @@
  *              `config.json`, `node-ui.db` (dashboard state),
  *              `files/` (uploaded files), auto-update markers.
  *
+ * `node-ui.db` and the chain
+ * --------------------------
+ * `node-ui.db` is preserved WHOLE, and it holds chain-derived state: the
+ * folded Context Graph authority checkpoint and, from schema 38, the node's
+ * one chain log (`chain_index_cursor`, `chain_events`, `chain_index_coverage`).
+ * Those are not wiped here, so nothing in this hook stands between a redeploy
+ * and a node serving the old chain's answers.
+ *
+ * What does is the log's own lineage: the cursor pins the scope to the block
+ * hash observed at the deployment block, and the tick re-reads it on every pass
+ * that cannot verify its settled hash — which is exactly the shape a chain
+ * shorter than the cursor produces. A deterministic redeploy reproduces every
+ * address but not that hash, so the scope tombstones itself and every derived
+ * row goes with it (`chain-index-tick.ts:#verifyLineage`). Wiping the tables
+ * here would be a second line of defence; today there is only the first.
+ *
  * Per the runbook contract: keystore stays so the wallet identity is
  * constant across resets, and `ensureProfile` re-derives the on-chain
  * identityId on the new chain cleanly.
@@ -140,15 +156,15 @@ const SPARQL_DROP_ALL = 'DROP ALL';
 // reset (stale old-chain tx hashes in the journal would otherwise read as phantom
 // submissions on the new chain), so wipe the whole prefix in one disjunct.
 const PUBLISHER_GRAPH_PREFIX = 'urn:dkg:publisher:';
-// Scoped wipe also clears the OT-RFC-59 changelog graph so a chain reset is a
-// clean reseed (stale markers referencing now-deleted CG graphs must not
-// survive). `DROP ALL` (managed namespaces) already covers it. The changelog
-// graph is a reserved `urn:` graph outside the CG prefix, so it needs an
-// explicit disjunct here.
+// The agent's records of sent registrations and publishes go for the same reason, and so do its marks of listed peers and of what peers stated.
+// By name: every other `urn:dkg:local:*` graph is spared on purpose.
+const LOCAL_CHAIN_GRAPHS = '<urn:dkg:local:sent-registrations>, <urn:dkg:local:unconfirmed-publishes>, <urn:dkg:local:listed-owner-peers>, <urn:dkg:local:peer-stated-registrations>';
+// Also clears the OT-RFC-59 changelog graph, a reserved `urn:` graph outside the CG
+// prefix: stale markers referencing now-deleted CG graphs must not survive.
 const SPARQL_SCOPED_DELETE =
   'DELETE { GRAPH ?g { ?s ?p ?o } } ' +
   'WHERE { GRAPH ?g { ?s ?p ?o } ' +
-  `FILTER(strstarts(str(?g), "${V10_GRAPH_PREFIX}") || strstarts(str(?g), "${PUBLISHER_GRAPH_PREFIX}") || str(?g) = "${CHANGELOG_GRAPH}") }`;
+  `FILTER(strstarts(str(?g), "${V10_GRAPH_PREFIX}") || strstarts(str(?g), "${PUBLISHER_GRAPH_PREFIX}") || str(?g) = "${CHANGELOG_GRAPH}" || ?g IN (${LOCAL_CHAIN_GRAPHS})) }`;
 
 interface ChainResetWipeEffects {
   /** Files removed during the wipe (relative to dataDir). Empty when no wipe ran. */

@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
-  belongsInContextOracleSidebar,
+  belongsInPublicSidebar,
   belongsInMyProjectsSidebar,
   canonicalAgentDid,
-  classifyContextOracleEntry,
+  classifyPublicEntry,
+  isPassiveCatalogueGraph,
   computeSelectableProjects,
 } from '../src/ui/lib/contextGraphSidebar.js';
 import type { ContextGraph } from '../src/ui/stores/projects.js';
@@ -25,7 +26,7 @@ describe('contextGraphSidebar', () => {
       accessPolicy: 'public',
     } as ContextGraph;
     expect(belongsInMyProjectsSidebar(cg, id)).toBe(true);
-    expect(belongsInContextOracleSidebar(cg, id)).toBe(false);
+    expect(belongsInPublicSidebar(cg, id)).toBe(false);
   });
 
   it('not my: node subscribed only without agent role (public goes to oracle)', () => {
@@ -37,7 +38,7 @@ describe('contextGraphSidebar', () => {
       accessPolicy: 'public',
     } as ContextGraph;
     expect(belongsInMyProjectsSidebar(cg, id)).toBe(false);
-    expect(belongsInContextOracleSidebar(cg, id)).toBe(true);
+    expect(belongsInPublicSidebar(cg, id)).toBe(true);
   });
 
   it('oracle is strict: unknown accessPolicy never enters oracle', () => {
@@ -46,7 +47,7 @@ describe('contextGraphSidebar', () => {
       name: 'n',
       callerInvolved: false,
     } as ContextGraph;
-    expect(belongsInContextOracleSidebar(cg, id)).toBe(false);
+    expect(belongsInPublicSidebar(cg, id)).toBe(false);
   });
 
   it('my: curator wallet matches (legacy daemon without callerInvolved)', () => {
@@ -80,7 +81,7 @@ describe('contextGraphSidebar', () => {
       creator: 'did:dkg:agent:0x1000000000000000000000000000000000000000',
     } as ContextGraph;
     expect(belongsInMyProjectsSidebar(cg, id)).toBe(false);
-    expect(belongsInContextOracleSidebar(cg, id)).toBe(true);
+    expect(belongsInPublicSidebar(cg, id)).toBe(true);
   });
 
   it('oracle: public, not mine, synced (alone is enough)', () => {
@@ -91,7 +92,7 @@ describe('contextGraphSidebar', () => {
       callerInvolved: false,
       accessPolicy: 'public',
     } as ContextGraph;
-    expect(belongsInContextOracleSidebar(cg, id)).toBe(true);
+    expect(belongsInPublicSidebar(cg, id)).toBe(true);
   });
 
   it('oracle: discovered public graph is browseable before subscription or sync', () => {
@@ -102,21 +103,34 @@ describe('contextGraphSidebar', () => {
       accessPolicy: 'public',
       creator: 'did:dkg:agent:0x1000000000000000000000000000000000000000',
     } as ContextGraph;
-    expect(belongsInContextOracleSidebar(cg, id)).toBe(true);
-    expect(classifyContextOracleEntry(cg)).toBe('catalogue');
+    expect(belongsInPublicSidebar(cg, id)).toBe(true);
+    expect(classifyPublicEntry(cg)).toBe('catalogue');
   });
 
-  it('classifies an explicitly subscribed or synced Oracle entry as a project', () => {
-    expect(classifyContextOracleEntry({
+  it.each([false, undefined])('keeps historical sync passive with subscribed=%s', (subscribed) => {
+    const graph = {
+      id: 'previous', name: 'Previous', accessPolicy: 'public', subscribed,
+      synced: true, callerInvolved: false,
+    };
+    expect(belongsInMyProjectsSidebar(graph, null)).toBe(false);
+    expect(belongsInPublicSidebar(graph, null)).toBe(true);
+    expect(classifyPublicEntry(graph)).toBe('catalogue');
+    expect(isPassiveCatalogueGraph(graph)).toBe(true);
+    expect(isPassiveCatalogueGraph({ ...graph, callerInvolved: true })).toBe(false);
+    expect(isPassiveCatalogueGraph({ ...graph, subscribed: true })).toBe(false);
+  });
+
+  it('requires a current subscription for public project actions', () => {
+    expect(classifyPublicEntry({
       id: 'subscribed',
       name: 'Subscribed',
       subscribed: true,
     })).toBe('project');
-    expect(classifyContextOracleEntry({
+    expect(classifyPublicEntry({
       id: 'synced',
       name: 'Synced',
       synced: true,
-    })).toBe('project');
+    })).toBe('catalogue');
   });
 
   it('neither oracle: private unsolicited', () => {
@@ -127,7 +141,7 @@ describe('contextGraphSidebar', () => {
       accessPolicy: 'private',
       creator: 'did:dkg:agent:0x2000000000000000000000000000000000000000',
     } as ContextGraph;
-    expect(belongsInContextOracleSidebar(cg, id)).toBe(false);
+    expect(belongsInPublicSidebar(cg, id)).toBe(false);
   });
 });
 

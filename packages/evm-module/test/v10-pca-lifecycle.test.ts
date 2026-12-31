@@ -233,19 +233,17 @@ describe('@integration V10 PCA lifecycle (DKGPublishingConvictionNFT)', function
     expect(await NFT.agentToAccountId(agent.address)).to.equal(0n);
     expect((await NFT.getAccountInfo(accountId)).agentCount).to.equal(0n);
 
-    // ---- settle (10.0.8): the emission schedule is written at creation —
-    // lastSettledWindow doubles as the "schedule written" marker and already
-    // equals lockDurationEpochs; a pre-expiry settle is a pure no-op ----
+    // ---- settle (10.2.0): nothing is booked at creation; lastSettledWindow
+    // is the cursor of the closed windows booked so far, below the lock while
+    // the account is live; a permissionless settle books the closed ones ----
     const epochLength = await Chronos.epochLength();
-    const lockEpochs = (await NFT.accounts(accountId))[5];
-    expect((await NFT.getAccountInfo(accountId)).lastSettledWindow).to.equal(
-      lockEpochs,
-    );
+    expect((await NFT.getAccountInfo(accountId)).lastSettledWindow).to.equal(0n);
     await time.increase(Number(epochLength));
-    await NFT.connect(stranger).settle(accountId); // permissionless no-op
-    expect((await NFT.getAccountInfo(accountId)).lastSettledWindow).to.equal(
-      lockEpochs,
+    await expect(NFT.connect(stranger).settle(accountId)).to.emit(
+      LogicContract,
+      'EmissionScheduled',
     );
+    expect((await NFT.getAccountInfo(accountId)).lastSettledWindow).to.equal(1n);
 
     // ---- settle: post-expiry final sweep marks the account fully swept ----
     const acct = await NFT.accounts(accountId);
@@ -392,19 +390,19 @@ describe('@integration V10 PCA lifecycle (DKGPublishingConvictionNFT)', function
     });
 
     // Escrow (100) is drawn first; the 900 remainder flows through the PCA
-    // discount branch. 10.0.8: the escrow consume still funds the pool on
-    // THIS tx, but the PCA remainder only DRAWS THE BUDGET (windowSpent) —
-    // its staker-pool emission was scheduled at createAccount. So the pool
-    // events here total exactly the escrow gross (100), and the discounted
-    // remainder (720) is asserted on windowSpent below. (A consume-but-
-    // still-charge-full regression would draw 900 from the budget.)
+    // discount branch. 10.2.0: the escrow consume funds the pool on THIS tx,
+    // and so does the PCA remainder, booked at its discounted cost (720) as a
+    // wallet publish books its payment. So the pool events here total the
+    // escrow gross plus the discounted remainder, and the remainder is also
+    // asserted on windowSpent below. (A consume-but-still-charge-full
+    // regression would draw 900 from the budget.)
     const tx = await KAV10.connect(creator).publish(p);
     const receipt = await tx.wait();
     await expect(tx).to.emit(KAV10, 'RegistrationEscrowConsumed').withArgs(cgId, deposit);
 
     const remainder = tokenAmount - deposit; // 900
     const discountedRemainder = (remainder * (10_000n - EXPECTED_DISCOUNT_BPS)) / 10_000n; // 720
-    const expectedPool = deposit; // 10.0.8: escrow gross only — the PCA draw emits nothing here
+    const expectedPool = deposit + discountedRemainder; // escrow gross + the PCA draw, booked at use time
     const epochStorageAddr = (await EpochStorageContract.getAddress()).toLowerCase();
     let poolSum = 0n;
     for (const log of receipt!.logs) {
@@ -424,7 +422,7 @@ describe('@integration V10 PCA lifecycle (DKGPublishingConvictionNFT)', function
     expect(poolSum).to.equal(expectedPool);
 
     // The PCA discount branch drew exactly the discounted remainder from
-    // the paying account's first billing window (10.0.8 budget gate).
+    // the paying account's first billing window.
     const PCSx = await hre.ethers.getContract<PublishingConvictionStorage>(
       'PublishingConvictionStorage',
     );
@@ -997,36 +995,37 @@ describe('@integration V10 PCA lifecycle (DKGPublishingConvictionNFT)', function
     const receipt = await tx.wait();
     expect(receipt!.status).to.equal(1);
 
-    // 10.0.8: the conviction branch draws the DISCOUNTED cost from the
-    // window budget and emits NOTHING to the pool at publish time (the base
-    // commitment's emission was scheduled at createAccount). A direct-spend
-    // fallthrough would still emit the full amount on this tx — so ZERO pool
-    // events here + the discounted windowSpent below is the on-chain proof
-    // the discount branch (not direct spend) executed.
+    // 10.2.0: the conviction branch draws the DISCOUNTED cost from the
+    // window budget and books exactly that to the pool, over the KA's
+    // epochs, as a wallet publish would book its payment. A direct-spend
+    // fallthrough would book the full amount on this tx — so pool events
+    // summing to the discounted cost, plus the discounted windowSpent below,
+    // are the on-chain proof the discount branch (not direct spend) executed.
     const epochStorageAddr = (
       await EpochStorageContract.getAddress()
     ).toLowerCase();
     let activeSinkSum = 0n;
     for (const log of receipt!.logs) {
       if (log.address.toLowerCase() !== epochStorageAddr) continue;
+      let parsed: ReturnType<typeof EpochStorageContract.interface.parseLog>;
       try {
-        const parsed = EpochStorageContract.interface.parseLog({
+        parsed = EpochStorageContract.interface.parseLog({
           topics: [...log.topics],
           data: log.data,
         });
-        if (parsed?.name === 'TokensAddedToEpochRange') {
-          expect(BigInt(parsed.args.shardId)).to.equal(STAKER_SHARD_ID);
-          expect(BigInt(parsed.args.startEpoch)).to.be.gte(currentEpoch);
-          expect(BigInt(parsed.args.endEpoch)).to.be.lte(
-            currentEpoch + BigInt(epochs),
-          );
-          activeSinkSum += BigInt(parsed.args.tokenAmount);
-        }
       } catch {
-        // not the event we're after
+        continue; // Unrelated ABI; assertion failures must propagate.
+      }
+      if (parsed?.name === 'TokensAddedToEpochRange') {
+        expect(BigInt(parsed.args.shardId)).to.equal(STAKER_SHARD_ID);
+        expect(BigInt(parsed.args.startEpoch)).to.be.gte(currentEpoch);
+        expect(BigInt(parsed.args.endEpoch)).to.be.lte(
+          currentEpoch + BigInt(epochs),
+        );
+        activeSinkSum += BigInt(parsed.args.tokenAmount);
       }
     }
-    expect(activeSinkSum).to.equal(0n);
+    expect(activeSinkSum).to.equal(expectedDiscounted);
     const PCSy = await hre.ethers.getContract<PublishingConvictionStorage>(
       'PublishingConvictionStorage',
     );
@@ -1149,6 +1148,25 @@ describe('@integration V10 PCA lifecycle (DKGPublishingConvictionNFT)', function
       publishOperationId: `${label}-op`,
       ...overrides,
     });
+
+  for (const delta of [-1, 1]) {
+    it(`initial publish spends wallet TRAC when the lifetime differs from the PCA lock by ${delta} epoch`, async () => {
+      const setup = await setupRegisteredAgentPublish();
+      const epochs = setup.epochs + delta;
+      expect(epochs).to.be.greaterThan(0);
+      const tokenAmount = ethers.parseEther('1000');
+      const { creator } = setup;
+      await Token.mint(creator.address, tokenAmount);
+      await Token.connect(creator).approve(await KAV10.getAddress(), tokenAmount);
+      const before = await Token.balanceOf(creator.address);
+      const params = await buildBasePublishParams(setup, 'pca-explicit-lifetime', {
+        epochs,
+        tokenAmount,
+      });
+      await (await KAV10.connect(creator).publish(params)).wait();
+      expect(before - (await Token.balanceOf(creator.address))).to.equal(tokenAmount);
+    });
+  }
 
   it('greenfield: publish reverts InvalidKnowledgeAssetsAmount unless exactly one KA is minted per tx', async () => {
     const setup = await setupRegisteredAgentPublish();
@@ -2022,6 +2040,77 @@ describe('@integration V10 PCA lifecycle (DKGPublishingConvictionNFT)', function
   // overwrote (rather than appended) the merkle root, or reassigned
   // ownership would slip through. `newTokenAmount == current` keeps delta at
   // zero so the update charges nothing (no PCA / approval plumbing needed).
+
+  // A fresh V10 publish cannot create this state. Model an imported legacy
+  // zero-cost asset via the storage contract's authorized migration surface.
+  for (const finalEpoch of [false, true]) {
+    it(`update: legacy zero-cost metadata is free (final epoch: ${finalEpoch})`, async () => {
+      const setup = await setupRegisteredAgentPublish();
+      const p = await buildBasePublishParams(setup, `legacy-zero-${finalEpoch}`);
+      await KAV10.connect(setup.creator).publish(p);
+      const kaId = BigInt(p.reservedKaId);
+      await DKGKnowledgeAssets.setTokenAmount(kaId, 0n);
+      const currentEpoch = await Chronos.getCurrentEpoch();
+      if (finalEpoch) await DKGKnowledgeAssets.setEndEpoch(kaId, currentEpoch);
+      const args = {
+        chainId: DEFAULT_CHAIN_ID, kav10Address: await KAV10.getAddress(),
+        receivingNodes: setup.receivingNodes, publisherIdentityId: setup.publisherIdentityId,
+        receiverIdentityIds: setup.receiverIdentityIds, contextGraphId: setup.cgId,
+        id: kaId, preUpdateMerkleRootCount: 1n,
+        newMerkleRoot: ethers.keccak256(ethers.toUtf8Bytes('legacy-zero-updated')),
+        newByteSize: 1000n, newTokenAmount: 0n, mintKnowledgeAssetsAmount: 0n,
+        knowledgeAssetsToBurn: [], updateOperationId: 'legacy-zero-update', author: setup.creator,
+      };
+      if (finalEpoch) {
+        // The removed 1-wei clamp really would reject this otherwise free update.
+        const charged = await buildUpdateParams({ ...args, newTokenAmount: 1n });
+        await expect(KAV10.connect(setup.creator).update(charged))
+          .to.be.revertedWithCustomError(KAV10, 'NoRemainingLifetimeForDelta');
+        const growth = await buildUpdateParams({ ...args, newByteSize: 1001n });
+        await expect(KAV10.connect(setup.creator).update(growth))
+          .to.be.revertedWithCustomError(KAV10, 'NoRemainingLifetimeForDelta');
+      }
+      const walletBefore = await Token.balanceOf(setup.creator.address);
+      const pcaBefore = await NFT.getAccountInfo(setup.accountId);
+      await KAV10.connect(setup.creator).update(await buildUpdateParams(args));
+      expect(await DKGKnowledgeAssets.getTokenAmount(kaId)).to.equal(0n);
+      expect(await DKGKnowledgeAssets.getLatestMerkleRoot(kaId)).to.equal(args.newMerkleRoot);
+      expect(await Token.balanceOf(setup.creator.address)).to.equal(walletBefore);
+      expect(await NFT.getAccountInfo(setup.accountId)).to.deep.equal(pcaBefore);
+    });
+  }
+
+  it('update: a legacy zero-cost asset still pays the marginal byte-growth cost', async () => {
+    const setup = await setupRegisteredAgentPublish();
+    const p = await buildBasePublishParams(setup, 'legacy-zero-growth');
+    await KAV10.connect(setup.creator).publish(p);
+    const kaId = BigInt(p.reservedKaId);
+    await DKGKnowledgeAssets.setTokenAmount(kaId, 0n);
+    const ask = await hre.ethers.getContract('AskStorage');
+    await ask.setTotalActiveStake(1n);
+    await ask.setWeightedActiveAskSum(1024n);
+    const remaining = (await DKGKnowledgeAssets.getEndEpoch(kaId)) - (await Chronos.getCurrentEpoch());
+    const required = remaining; // 1024 * 1 byte of growth * remaining / 1024
+    expect(required).to.be.greaterThan(1n);
+    const args = {
+      chainId: DEFAULT_CHAIN_ID, kav10Address: await KAV10.getAddress(),
+      receivingNodes: setup.receivingNodes, publisherIdentityId: setup.publisherIdentityId,
+      receiverIdentityIds: setup.receiverIdentityIds, contextGraphId: setup.cgId,
+      id: kaId, preUpdateMerkleRootCount: 1n,
+      newMerkleRoot: ethers.keccak256(ethers.toUtf8Bytes('legacy-zero-grown')),
+      newByteSize: 1001n, mintKnowledgeAssetsAmount: 0n, knowledgeAssetsToBurn: [],
+      updateOperationId: 'legacy-zero-growth-update', author: setup.creator,
+    };
+    for (const underpaid of [0n, required - 1n]) {
+      const up = await buildUpdateParams({ ...args, newTokenAmount: underpaid });
+      await expect(KAV10.connect(setup.creator).update(up))
+        .to.be.revertedWithCustomError(KAV10, 'InvalidTokenAmount')
+        .withArgs(underpaid === 0n ? 1n : required, underpaid);
+    }
+    await KAV10.connect(setup.creator).update(await buildUpdateParams({ ...args, newTokenAmount: required }));
+    expect(await DKGKnowledgeAssets.getTokenAmount(kaId)).to.equal(required);
+    expect(await DKGKnowledgeAssets.getByteSize(kaId)).to.equal(1001n);
+  });
 
   it('update: metadata-only update keeps kaId + owner stable and appends to the merkle-root history', async () => {
     const setup = await setupRegisteredAgentPublish();

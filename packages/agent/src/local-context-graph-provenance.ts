@@ -3,9 +3,7 @@
 import type {
   ContextGraphMembershipRecord,
   ContextGraphMembershipSource,
-  ContextGraphMembershipStore,
   LocalContextGraphOriginRecord,
-  LocalContextGraphOriginPersistence,
   LocalContextGraphOriginSource,
 } from './dkg-agent-types.js';
 
@@ -37,27 +35,6 @@ export function isLocalContextGraphOriginSource(
 }
 
 /**
- * Normalize the optional graph-level journal into an all-or-nothing boundary.
- * A one-sided custom-store implementation must use the membership
- * compatibility path for both persistence and restoration.
- */
-export function normalizeLocalContextGraphOriginPersistence(
-  store: ContextGraphMembershipStore | undefined,
-): LocalContextGraphOriginPersistence | undefined {
-  if (
-    store === undefined
-    || typeof store.loadLocalOrigins !== 'function'
-    || typeof store.recordLocalOrigin !== 'function'
-  ) {
-    return undefined;
-  }
-  return {
-    loadLocalOrigins: store.loadLocalOrigins.bind(store),
-    recordLocalOrigin: store.recordLocalOrigin.bind(store),
-  };
-}
-
-/**
  * Process-local projection of the durable facts that prove a Context Graph
  * originated on this node.
  *
@@ -74,6 +51,11 @@ export class LocalContextGraphProvenance {
 
   hasLocalCreate(contextGraphId: string): boolean {
     return this.#createdContextGraphIds.has(contextGraphId);
+  }
+
+  /** The ids this node created. */
+  localCreates(): readonly string[] {
+    return [...this.#createdContextGraphIds];
   }
 
   /** Restore the independent, graph-keyed durable origin journal. */

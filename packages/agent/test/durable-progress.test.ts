@@ -3,13 +3,12 @@ import {
   classifyDurableProgress,
   createDurableSyncAccumulator,
   createFailedPeerDurableSyncResult,
-  createIncompleteDurableSyncResult,
+  createIncompleteDurableSyncResult, skippedDurableSync,
   durableSyncAccumulatorFromResult,
   finalizeDurableSyncCompletion,
   isDurableSyncComplete,
   markDurableTerminalBoundary,
   mergeDurableSyncAccumulatorInto,
-  mergeDurableSyncResults,
   normalizeDurableSyncResult,
   recordDurableSyncDiagnostics,
 } from '../src/sync/durable-progress.js';
@@ -131,6 +130,24 @@ describe('classifyDurableProgress', () => {
     expect(progress.madeReadinessProgress).toBe(true);
   });
 
+  it.each([0, 3])('recognizes held completion and reconnect progress with %s META inserts', insertedMetaTriples => {
+    const held = { insertedTriples: insertedMetaTriples, insertedDataTriples: 0, insertedMetaTriples,
+      resumedPhases: 1, completedPhases: 2, verifiedHeldAssets: 6 };
+    expect(classifyDurableProgress(held, { complete: true })).toMatchObject({
+      hasVerifiedHeldAssets: true, hasInsertedData: false, metadataOnly: false,
+      completedReadinessCleanly: true, madeReconnectProgress: true, cleanNonMetadataResponse: true,
+    });
+    expect(classifyDurableProgress({ ...held, insertedDataTriples: undefined }, { complete: true }).hasInsertedData).toBe(false);
+    expect(classifyDurableProgress({ ...held, verifiedHeldAssets: 0 }, { complete: true }).completedReadinessCleanly).toBe(false);
+    for (const failure of [{}, { timedOutPhases: 1 }, { failedPeers: 1 }, { failedPhases: 1 },
+      { deniedPhases: 1 }, { rejectedKcs: 1 }, { deferredBackpressure: 1 }]) {
+      const complete = Object.keys(failure).length > 0;
+      expect(classifyDurableProgress({ ...held, ...failure }, { complete })).toMatchObject({
+        completedReadinessCleanly: false, madeReconnectProgress: false, cleanNonMetadataResponse: false,
+      });
+    }
+  });
+
   it('does not classify an explicitly incomplete durable result as readiness complete', () => {
     const progress = classifyDurableProgress({
       insertedTriples: 40_000,
@@ -186,30 +203,6 @@ describe('isDurableSyncComplete', () => {
     ['missing metadata', { dataRejectedMissingMeta: 1 }],
   ])('centralizes %s as a non-complete durable result', (_label, failure) => {
     expect(isDurableSyncComplete({ completedPhases: 1, ...failure }, true)).toBe(false);
-  });
-});
-
-describe('mergeDurableSyncResults', () => {
-  it('retains counters across a deferred retry and the latest completion verdict', () => {
-    const deferred = createIncompleteDurableSyncResult();
-    deferred.insertedTriples = 2;
-    deferred.insertedDataTriples = 2;
-    deferred.completedPhases = 1;
-    deferred.deferredBackpressure = 1;
-
-    const completed = createIncompleteDurableSyncResult();
-    completed.complete = true;
-    completed.insertedTriples = 3;
-    completed.insertedDataTriples = 3;
-    completed.completedPhases = 1;
-
-    expect(mergeDurableSyncResults(deferred, completed)).toMatchObject({
-      insertedTriples: 5,
-      insertedDataTriples: 5,
-      completedPhases: 2,
-      deferredBackpressure: 1,
-      complete: true,
-    });
   });
 });
 
@@ -333,6 +326,10 @@ describe('durable result factories', () => {
     result.failedPhases = -1;
     result.backoffWorthyFailures = undefined;
 
+    const skipped = skippedDurableSync(true);
+    expect(durableSyncAccumulatorFromResult(skipped).diagnosticsSnapshot()).not.toHaveProperty('notAttempted');
+    expect(normalizeDurableSyncResult(skipped))
+      .toMatchObject({ complete: false, notAttempted: true, insertedDataTriples: 0 });
     expect(normalizeDurableSyncResult(result)).toMatchObject({
       complete: false,
       insertedTriples: 0,

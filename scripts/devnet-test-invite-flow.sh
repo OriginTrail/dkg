@@ -3,9 +3,9 @@
 # End-to-end test of the curated context-graph invite & acceptance flow.
 #
 # Drives 3 devnet nodes over HTTP:
-#   N1 (port 9201) — curator, creates a private (curated) CG
+#   N1 (port 9201) — curator, registers a private (curated) CG
 #   N2 (port 9202) — invitee, allowlisted after approval; should join successfully
-#   N3 (port 9203) — invitee, never allowlisted; should be cleanly denied
+#   N3 (port 9203) — outsider, never allowlisted; its subscription must be refused
 #
 # Focuses strictly on the invite/acceptance surface. Assumes the devnet
 # was started by `./scripts/devnet.sh start 5`.
@@ -15,6 +15,9 @@ set -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEVNET_DIR="$SCRIPT_DIR/../.devnet"
+source "$SCRIPT_DIR/devnet-subscription-helpers.sh"
+source "$SCRIPT_DIR/devnet-privacy-helpers.sh"
+source "$SCRIPT_DIR/devnet-sharing-helpers.sh"
 
 # Devnet daemon log paths — used by `assert_curator_log` to validate
 # server-side observability of the invite flow. Without these checks
@@ -120,72 +123,17 @@ for a in d.get('agents',[]):
   done
 }
 
-poll_catchup() {
-  local node="$1" cg_id="$2" expect="$3" timeout="${4:-90}"
-  local start=$(date +%s) status last_status=""
-  local encoded
-  encoded=$(python3 -c "import urllib.parse; print(urllib.parse.quote('$cg_id',safe=''))")
-  while :; do
-    local elapsed=$(( $(date +%s) - start ))
-    if [ "$elapsed" -ge "$timeout" ]; then
-      fail "catch-up polling timed out after ${timeout}s (last status: ${last_status:-none}, expected: $expect)"
-      return 1
-    fi
-    local resp
-    resp=$(api "$node" GET "/api/sync/catchup-status?contextGraphId=$encoded" 2>/dev/null)
-    status=$(echo "$resp" | jq_field status)
-    if [ -n "$status" ] && [ "$status" != "$last_status" ]; then
-      note "  t=${elapsed}s  status=$status"
-      last_status="$status"
-    fi
-    case "$status" in
-      done|denied|failed)
-        if [ "$status" = "$expect" ]; then
-          ok "catch-up status = $status (as expected)"
-          return 0
-        else
-          fail "catch-up status = $status (expected $expect)"
-          note "response: $resp"
-          return 1
-        fi
-        ;;
-    esac
-    sleep 1.5
-  done
-}
-
-# assert_log_recent <log-path> <since-iso> <expected-pattern> <human-label>
-# Greps for `expected-pattern` in `log-path`, restricted to lines that
-# look like they were written after `since-iso`. Uses awk because the
-# devnet logs interleave bracketed ISO timestamps with un-prefixed
-# multi-line stack traces; we want a "this matched while we were
-# watching" semantic, not "this was ever in the log".
-assert_log_recent() {
-  local log_path="$1" since_iso="$2" pattern="$3" label="$4"
-  if [ ! -f "$log_path" ]; then
-    fail "log file missing: $log_path (label=$label)"
-    return 1
-  fi
-  # Ignore lines older than `since_iso`. The grep is on the FILTERED
-  # window so a stale match from a previous test run can't satisfy us.
+# assert_logged <log-path> <mark> <expected-pattern> <human-label>
+# A line that the node wrote after the mark (see sharing_log_mark).
+assert_logged() {
   local hit
-  hit=$(awk -v since="$since_iso" '
-    # Match either bracketed ISO ([2026-01-…]) or whitespace-prefixed
-    # ISO (2026-01-… …) — both shapes show up in the devnet log mix.
-    match($0, /(\[)?20[0-9]{2}-[0-9]{2}-[0-9]{2}T?[ ][0-9:]{8}/) {
-      ts = substr($0, RSTART, RLENGTH); gsub(/[\[T]/, " ", ts); sub(/^ /, "", ts)
-      if (ts >= since) print
-    }
-  ' "$log_path" | grep -E "$pattern" | head -1)
-  if [ -n "$hit" ]; then
-    ok "log assertion ($label): matched"
-    note "  → $hit"
-    return 0
+  if ! hit=$(sharing_log_wait "$1" "$2" "$3"); then
+    note "last lines of $1:"
+    tail -n 8 "$1" | sed 's/^/    /'
+    fail "log assertion ($4) failed: no new line matches '$3'"
   fi
-  fail "log assertion ($label) failed: pattern '$pattern' not in $log_path since $since_iso"
-  note "  hint: tail of log:"
-  tail -n 8 "$log_path" | sed 's/^/    /'
-  return 1
+  ok "log assertion ($4): matched"
+  note "  → $hit"
 }
 
 list_has_cg() {
@@ -208,6 +156,38 @@ print(json.dumps(match[0] if match else None, indent=2))
 "
 }
 
+# Count an exact subject in a node's backing store, below /api/query's
+# read-authority gate. A denied scoped query returns empty without inspecting
+# storage, so it cannot prove that an outsider never received private data.
+store_subject_count() {
+  local node_num="$1" subject="$2" predicate="${3:-http://schema.org/name}" config="$DEVNET_DIR/node${1}/config.json"
+  local endpoint query out status body
+  endpoint=$(python3 - "$config" <<'PYENDPOINT'
+import json,sys
+c=json.load(open(sys.argv[1]))['store']
+backend=c['backend']; options=c.get('options',{})
+if backend=='oxigraph-server': print(f"http://127.0.0.1:{options.get('port',7878)}/query")
+elif backend=='blazegraph': print(options['url'])
+elif backend=='sparql-http': print(options['queryEndpoint'])
+else: sys.exit(f'unsupported devnet store backend: {backend}')
+PYENDPOINT
+) || return 1
+  query="SELECT (COUNT(*) AS ?n) WHERE { GRAPH ?g { <$subject> <$predicate> ?o . FILTER(STRSTARTS(STR(?g), \"did:dkg:context-graph:${CG_ID}/\")) } }"
+  out=$(curl -sS --max-time 30 -X POST -H 'Accept: application/sparql-results+json' \
+    --data-urlencode "query=$query" -w $'\n%{http_code}' "$endpoint") || return 1
+  status="${out##*$'\n'}"
+  [ "$status" = 200 ] || return 1
+  body="${out%$'\n'*}"
+  printf '%s' "$body" | python3 -c '
+import json,sys
+try:
+    n=int(json.load(sys.stdin)["results"]["bindings"][0]["n"]["value"])
+    assert n>=0
+    print(n)
+except Exception: sys.exit(1)
+'
+}
+
 ###############################################################################
 # Start
 ###############################################################################
@@ -223,15 +203,19 @@ print(json.dumps({
   'name': 'Invite flow test $CG_ID',
   'description': 'Curated CG for invite/acceptance test',
   'accessPolicy': 1,
+  'register': True,
   'allowedAgents': ['$N1_ADDR'],
 }))
 ")
 create_resp=$(api "$N1" POST /api/context-graph/create "$create_body")
 created=$(echo "$create_resp" | jq_field created)
-if [ "$created" = "$CG_ID" ]; then
+registered=$(echo "$create_resp" | jq_field registered)
+on_chain_id=$(echo "$create_resp" | jq_field onChainId)
+if [ "$created" = "$CG_ID" ] && [ "$registered" = True ] &&
+   [[ "$on_chain_id" =~ ^[1-9][0-9]*$ ]]; then
   ok "CG created on N1: $(echo "$create_resp" | jq_field uri)"
 else
-  fail "create failed: $create_resp"
+  fail "registered create failed or was partial: $create_resp"
   exit 1
 fi
 
@@ -290,7 +274,7 @@ else
   note "raw response: $curator_resp"
 fi
 
-hr "Step 2 — N1 publishes some durable data into the CG (so N2 has something to sync after approval)"
+hr "Step 2 — N1 stages local data before the invite"
 # Create an assertion and write two sample quads into it.
 ASSERTION_NAME="widget-info"
 create_assertion=$(api "$N1" POST /api/knowledge-assets \
@@ -326,11 +310,56 @@ else
   fail "failed to write quads: $write_resp"
 fi
 
-hr "Step 3 — N2 attempts to subscribe before being allowlisted (expect: denied)"
-subscribe_body="{\"contextGraphId\":\"$CG_ID\"}"
-sub_resp=$(api "$N2" POST /api/subscribe "$subscribe_body")
-note "subscribe response: $sub_resp"
-poll_catchup "$N2" "$CG_ID" denied 90 || { fail "N2 did not receive a 'denied' status"; }
+# Give durable catch-up a real historical VM asset. Publishing a KA removes
+# that KA's graph-scoped SWM copy, so use the separate widget assertion here
+# and create the historical SWM-only asset below after VM confirmation.
+widget_finalize_resp=$(api "$N1" POST "/api/knowledge-assets/${ASSERTION_NAME}/wm/finalize" \
+  "{\"contextGraphId\":\"$CG_ID\"}")
+[ -n "$(echo "$widget_finalize_resp" | jq_field merkleRoot)" ] ||
+  fail "historical VM assertion did not finalize: $widget_finalize_resp"
+widget_share_resp=$(api "$N1" POST "/api/knowledge-assets/${ASSERTION_NAME}/swm/share" \
+  "{\"contextGraphId\":\"$CG_ID\",\"entities\":\"all\"}")
+[ "$(echo "$widget_share_resp" | jq_field swmShared)" = True ] &&
+  [ "$(echo "$widget_share_resp" | jq_field publishReady)" = True ] ||
+  fail "historical VM assertion did not complete its full share: $widget_share_resp"
+pre_publish_resp=$(api "$N1" POST "/api/knowledge-assets/${ASSERTION_NAME}/vm/publish" \
+  "{\"contextGraphId\":\"$CG_ID\",\"options\":{\"epochs\":1}}")
+[ "$(echo "$pre_publish_resp" | jq_field status)" = confirmed ] ||
+  fail "pre-join VM publish did not confirm: $pre_publish_resp"
+pre_ka_id=$(echo "$pre_publish_resp" | jq_field kaId)
+[[ "$pre_ka_id" =~ ^[1-9][0-9]*$ ]] || fail "pre-join VM publish lacks a KA id: $pre_publish_resp"
+ok "curator confirmed the historical widget in VM before N2 joined"
+
+# A historical SWM asset must exist before the member joins. Live delivery of
+# a newly shared asset after subscription cannot prove catch-up worked.
+PRE_SUBJECT="urn:invite-flow:${CG_ID}:before"
+pre_share_body=$(CG="$CG_ID" SUBJECT="$PRE_SUBJECT" python3 - <<'PYBODY'
+import json,os
+print(json.dumps({
+  'contextGraphId':os.environ['CG'], 'name':'before-'+os.environ['CG'],
+  'quads':[{'subject':os.environ['SUBJECT'],
+            'predicate':'http://schema.org/name','object':'"Before approval"','graph':''}],
+  'finalize':True,'alsoShareSwm':True,
+}))
+PYBODY
+)
+pre_share_resp=$(api "$N1" POST /api/knowledge-assets "$pre_share_body")
+[ "$(echo "$pre_share_resp" | jq_field swmShared)" = True ] || fail "pre-join SWM share did not complete: $pre_share_resp"
+[ -n "$(echo "$pre_share_resp" | jq_field shareOperationId)" ] || fail "pre-join share lacks operation id: $pre_share_resp"
+pre_curator_count=$(store_subject_count 1 "$PRE_SUBJECT") || fail "cannot inspect curator's local SWM store"
+[ "$pre_curator_count" -ge 1 ] || fail "pre-join SWM subject was not stored on curator"
+ok "curator stored the historical SWM asset before N2 joined"
+
+hr "Step 3 — N2 attempts to subscribe before being allowlisted (expect: refused)"
+# Each refusal gets a single deadline across admissions and interrupted jobs.
+refusal_timeout_seconds=150
+devnet_expect_refusal "$N2" "$CG_ID" "$refusal_timeout_seconds" 5 ||
+  fail "N2 never received an explicit pre-approval refusal"
+ok "N2 was refused before approval"
+pre_widget_member_count=$(store_subject_count 2 "did:example:widget" \
+  "http://www.w3.org/2000/01/rdf-schema#label") || fail "cannot inspect N2's pre-approval VM store"
+[ "$pre_widget_member_count" -eq 0 ] || fail "N2 received the historical VM asset before approval"
+ok "N2 has no historical VM asset before approval"
 
 hr "Step 3b — verify N2's CG list does NOT contain a phantom entry"
 n2_sees=$(list_has_cg "$N2" "$CG_ID")
@@ -340,6 +369,9 @@ else
   fail "N2 has a phantom entry for '$CG_ID' (regression)"
   list_cg_state "$N2" "$CG_ID"
 fi
+pre_member_count=$(store_subject_count 2 "$PRE_SUBJECT") || fail "cannot inspect N2's local SWM store"
+[ "$pre_member_count" = 0 ] || fail "N2 stored private SWM before approval"
+ok "N2's backing store has no pre-join private SWM data"
 
 hr "Step 4 — N2 signs & forwards a join request to N1 (curator)"
 # PR #448 review: /sign-join is now sign-only — it returns the
@@ -363,10 +395,8 @@ print(json.dumps({
   'curatorPeerId': '$N1_PEER_ID',
 }))
 ")
-# Mark the moment of request submission so subsequent log assertions
-# only consider lines written from this point onward (avoids matching
-# stale entries from prior test runs that re-used the same fixture).
-JOIN_REQUEST_TS=$(date -u +'%Y-%m-%d %H:%M:%S')
+# Only lines that the curator writes from here on count for this request.
+N1_MARK=$(sharing_log_mark "$N1_LOG")
 submit_resp=$(api "$N2" POST "/api/context-graph/$ENC_CG/request-join" "$submit_body")
 note "request-join response: $submit_resp"
 delivered=$(echo "$submit_resp" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('delivered',''))")
@@ -385,30 +415,31 @@ fi
 # the inbound PROTOCOL_JOIN_REQUEST handler in `dkg-agent.ts` (added
 # in PR #448 round-6 along with the wallet-prefix curator fallback).
 hr "Step 4b — assert curator (N1) logged the inbound join request"
-sleep 1   # give the inbound handler a moment to flush
-assert_log_recent "$N1_LOG" "$JOIN_REQUEST_TS" \
+assert_logged "$N1_LOG" "$N1_MARK" \
   "PROTOCOL_JOIN_REQUEST from .* for \"$CG_ID\": accepted" \
-  "curator accepted inbound request" \
-  || fail "curator did not log accepting the join request — silent-NACK regression?"
-assert_log_recent "$N1_LOG" "$JOIN_REQUEST_TS" \
+  "curator accepted inbound request"
+assert_logged "$N1_LOG" "$N1_MARK" \
   "Stored pending join request from .* for \"$CG_ID\"" \
-  "curator persisted the request" \
-  || fail "curator accepted but did not persist — broken store path"
+  "curator persisted the request"
 
 hr "Step 5 — N1 lists pending join requests (expect: 1 for N2)"
-sleep 1  # allow P2P forward + store
-req_resp=$(api "$N1" GET "/api/context-graph/$(python3 -c "import urllib.parse; print(urllib.parse.quote('$CG_ID',safe=''))")/join-requests")
-note "join-requests response: $req_resp"
-found_n2=$(echo "$req_resp" | python3 -c "
+found_n2=no
+for attempt in $(seq 1 20); do
+  req_resp=$(api "$N1" GET "/api/context-graph/$ENC_CG/join-requests")
+  found_n2=$(echo "$req_resp" | python3 -c "
 import sys,json
 d=json.load(sys.stdin)
 reqs=d.get('requests',[])
-print('yes' if any(r.get('agentAddress','').lower()=='$N2_ADDR'.lower() for r in reqs) else 'no')
+print('yes' if any(r.get('agentAddress','').lower()=='$N2_ADDR'.lower() and r.get('status')=='pending' for r in reqs) else 'no')
 ")
+  [ "$found_n2" != yes ] || break
+  sleep 1
+done
+note "join-requests response: $req_resp"
 if [ "$found_n2" = "yes" ]; then
   ok "N1 sees N2's pending request"
 else
-  fail "N1 does not see N2's pending request"
+  fail "N1 does not list N2's pending request after 20 looks: $req_resp"
 fi
 
 hr "Step 6 — N1 approves N2"
@@ -420,72 +451,174 @@ else
   fail "approve-join failed: $approve_resp"
 fi
 
-hr "Step 7 — N2 re-subscribes (expect: done)"
-sleep 2  # allowlist write to settle + any SSE notification
-sub2_resp=$(api "$N2" POST /api/subscribe "$subscribe_body")
-note "subscribe response: $sub2_resp"
-# Post-approval catch-up does a full multi-peer fan-out (data + meta +
-# shared-memory) for every CG the node knows about, which in devnet
-# can take ~1–2 minutes under retries. We don't want this assertion to
-# race pre-existing SWM sync cost, so poll for 180s.
-poll_catchup "$N2" "$CG_ID" done 180 || fail "N2 did not complete catch-up after approval"
+hr "Step 7 — N2 subscribes after approval (retry bounded authority reads)"
+# The registered graph's chain roster is committed before approve-join returns,
+# but a just-started devnet may still have a cold finalized authority index.
+# Retry only the documented transient 503; a foreground job's zero delta
+# needs exact historical data in the member's backing store before it passes.
+catchup_resp=$(devnet_approved_catchup "$N2" "$CG_ID") ||
+  fail "N2 did not subscribe and finish the approved historical catch-up"
+ok "N2 subscribed to the registered graph"
+historical_synced=$(echo "$catchup_resp" | jq_field result.sharedMemorySynced)
+if ! [[ "$historical_synced" =~ ^[1-9][0-9]*$ ]]; then
+  # The on-connect lane can deliver SWM independently of this foreground
+  # job. Its zero delta is acceptable only after the exact pre-join
+  # subject appears below the API read-authority gate.
+  swm_background_count=0
+  for settle in $(seq 1 30); do
+    swm_background_count=$(store_subject_count 2 "$PRE_SUBJECT") ||
+      fail "cannot inspect N2's post-approval SWM store"
+    [ "$swm_background_count" -ge 1 ] && break
+    sleep 3
+  done
+  [ "$swm_background_count" -ge 1 ] ||
+    fail "catch-up completed without the historical SWM asset: $catchup_resp"
+  note "historical SWM arrived outside the foreground catch-up"
+fi
+durable_synced=$(echo "$catchup_resp" | jq_field result.dataSynced)
+if ! [[ "$durable_synced" =~ ^[1-9][0-9]*$ ]]; then
+  # A concurrent graph-level sync can deliver VM outside this foreground
+  # catch-up, leaving its own delta count at zero. The asset was
+  # absent before approval; require it in this run's backing-store graph.
+  # Chain reconciliation may commit it shortly after the foreground job
+  # completes, so give that independent path a bounded settling window.
+  widget_background_count=0
+  for settle in $(seq 1 30); do
+    widget_background_count=$(store_subject_count 2 "did:example:widget" \
+      "http://www.w3.org/2000/01/rdf-schema#label") ||
+      fail "cannot inspect N2's post-approval VM store"
+    [ "$widget_background_count" -ge 1 ] && break
+    sleep 3
+  done
+  [ "$widget_background_count" -ge 1 ] ||
+    fail "catch-up completed without the historical VM asset: $catchup_resp"
+  note "historical VM arrived through graph-level sync before the foreground catch-up"
+fi
+ok "N2 received historical VM and SWM after approval"
 
-hr "Step 7b — verify N2 now sees the CG legitimately"
-n2_state_after=$(list_cg_state "$N2" "$CG_ID")
-note "N2 project state: $n2_state_after"
-echo "$n2_state_after" | python3 -c "
-import sys,json
-d=json.loads(sys.stdin.read() or 'null')
-if d and d.get('subscribed') and d.get('synced'):
-    print('  OK subscribed=True synced=True name=' + str(d.get('name')))
-else:
-    print('  FAIL: expected subscribed+synced, got:', d)
-"
+widget_member_count=$(store_subject_count 2 "did:example:widget" \
+  "http://www.w3.org/2000/01/rdf-schema#label") || fail "cannot inspect N2's VM backing store"
+[ "$widget_member_count" -ge 1 ] || fail "N2 lacks the historical widget VM triple after catch-up"
+ok "N2's backing store holds the historical widget VM triple"
 
-hr "Step 7c — verify N2 received the CG's _meta graph from the curator"
-# The _meta graph carries the CG declaration + allowlist post-approval; sync
-# is expected to transfer it so the invitee can prove access locally.
-query_meta=$(CG="$CG_ID" python3 <<'PY'
-import json, os
-cg = os.environ["CG"]
-meta = f"did:dkg:context-graph:{cg}/_meta"
-print(json.dumps({
-  "contextGraphId": cg,
-  "sparql": f"SELECT (COUNT(*) AS ?n) WHERE {{ GRAPH <{meta}> {{ ?s ?p ?o }} }}",
-}))
-PY
-)
-meta_resp=$(api "$N2" POST /api/query "$query_meta")
-meta_count=$(echo "$meta_resp" | python3 -c "
-import sys,json
+subscription_synced=no
+for attempt in $(seq 1 15); do
+  subscription_state=$(api "$N2" GET /api/context-graph/subscriptions)
+  subscription_synced=$(SUBSCRIPTIONS="$subscription_state" CG="$CG_ID" python3 - <<'PYCHECK'
+import json,os
 try:
-    d=json.load(sys.stdin)
-    b=d.get('result',{}).get('bindings',[])
-    v=b[0].get('n','0') if b else '0'
-    import re
-    m=re.search(r'\d+', str(v))
-    print(m.group(0) if m else '0')
-except Exception as e:
-    print('0')
-")
-note "_meta triple count on N2: $meta_count"
-if [ "$meta_count" -gt "0" ] 2>/dev/null; then
-  ok "N2 holds $meta_count triples in the CG's _meta graph"
-else
-  fail "N2 has no _meta triples for $CG_ID"
-fi
+    rows=json.loads(os.environ['SUBSCRIPTIONS']).get('subscriptions',[])
+    print('yes' if any(r.get('contextGraphId')==os.environ['CG'] and r.get('synced') is True for r in rows) else 'no')
+except Exception: print('no')
+PYCHECK
+)
+  [ "$subscription_synced" = yes ] && break
+  sleep 2
+done
+[ "$subscription_synced" = yes ] || fail "N2's subscription stayed unsynced after catch-up: $subscription_state"
+ok "N2's subscription reports synced"
 
-hr "Step 8 — N3 (never allowlisted) tries the same CG (expect: denied + no phantom)"
-sub3_resp=$(api "$N3" POST /api/subscribe "$subscribe_body")
-note "N3 subscribe response: $sub3_resp"
-poll_catchup "$N3" "$CG_ID" denied 90 || fail "N3 did not receive a 'denied' status"
+pre_query_body=$(CG="$CG_ID" SUBJECT="$PRE_SUBJECT" python3 - <<'PYQUERY'
+import json,os
+print(json.dumps({'contextGraphId':os.environ['CG'],'graphSuffix':'_shared_memory',
+  'sparql':f'SELECT ?o WHERE {{ <{os.environ["SUBJECT"]}> <http://schema.org/name> ?o }}'}))
+PYQUERY
+)
+# N2 answers reads from a member list that it took off the chain up to six
+# seconds ago (chain.indexTickMs). Step 3 made it look right before the
+# approval, so for that long it can still refuse its own agent, with an empty
+# answer. Wait for that only: any other answer is final.
+for attempt in $(seq 1 15); do
+  pre_member_query=$(api "$N2" POST /api/query "$pre_query_body")
+  pre_member_state=$(QUERY="$pre_member_query" python3 - <<'PYCHECK'
+import json,os
+try:
+    values=[str(b.get('o','')) for b in json.loads(os.environ['QUERY'])['result']['bindings']]
+    print('exact' if values == ['"Before approval"'] else 'other' if values else 'empty')
+except Exception: print('other')
+PYCHECK
+)
+  [ "$pre_member_state" = empty ] || break
+  sleep 1
+done
+[ "$pre_member_state" = exact ] || fail "N2 missed historical SWM data after catch-up: $pre_member_query"
+[ "$attempt" -eq 1 ] || note "N2 refused its own agent's first $((attempt - 1)) read(s) after the approval"
+ok "N2 holds the exact historical SWM triple from catch-up"
+
+hr "Step 7b — N2 learns its curator and approved membership"
+participants_ok=no
+for attempt in $(seq 1 30); do
+  participants_resp=$(api "$N2" GET "/api/context-graph/$ENC_CG/participants")
+  if N1_AGENT="$N1_ADDR" N2_AGENT="$N2_ADDR" PARTICIPANTS="$participants_resp" python3 - <<'PYCHECK'
+import json,os,sys
+try:
+    want={os.environ['N1_AGENT'].lower(),os.environ['N2_AGENT'].lower()}
+    got={str(a).lower() for a in json.loads(os.environ['PARTICIPANTS']).get('allowedAgents',[])}
+    sys.exit(0 if want <= got else 1)
+except Exception: sys.exit(1)
+PYCHECK
+  then participants_ok=yes; break; fi
+  sleep 5
+done
+[ "$participants_ok" = yes ] || fail "N2 did not receive approved private membership: $participants_resp"
+ok "N2 knows its curator and approved agent"
+
+hr "Step 7c — curator shares a fresh KA; N2 must receive its exact SWM triple"
+STAMP=$(date +%s)
+SUBJECT="urn:invite-flow:${STAMP}"
+share_body=$(CG="$CG_ID" SUBJECT="$SUBJECT" STAMP="$STAMP" python3 - <<'PYBODY'
+import json,os
+print(json.dumps({
+  'contextGraphId':os.environ['CG'],
+  'name':'invite-flow-'+os.environ['STAMP'],
+  'quads':[{'subject':os.environ['SUBJECT'],
+            'predicate':'http://schema.org/name','object':'"Approved member data"','graph':''}],
+  'finalize':True,'alsoShareSwm':True,
+}))
+PYBODY
+)
+share_resp=$(api "$N1" POST /api/knowledge-assets "$share_body")
+[ "$(echo "$share_resp" | jq_field swmShared)" = True ] || fail "curator SWM share did not complete: $share_resp"
+[ -n "$(echo "$share_resp" | jq_field shareOperationId)" ] || fail "curator share lacks operation id: $share_resp"
+ok "curator shared one finalized KA into the private graph"
+
+query_body=$(CG="$CG_ID" SUBJECT="$SUBJECT" python3 - <<'PYQUERY'
+import json,os
+print(json.dumps({'contextGraphId':os.environ['CG'],'graphSuffix':'_shared_memory',
+  'sparql':f'SELECT ?o WHERE {{ <{os.environ["SUBJECT"]}> <http://schema.org/name> ?o }}'}))
+PYQUERY
+)
+member_has_exact=no
+for attempt in $(seq 1 30); do
+  member_query=$(api "$N2" POST /api/query "$query_body")
+  if QUERY="$member_query" python3 - <<'PYCHECK'
+import json,os,sys
+try:
+    values=[str(b.get('o','')) for b in json.loads(os.environ['QUERY']).get('result',{}).get('bindings',[])]
+    sys.exit(0 if values == ['"Approved member data"'] else 1)
+except Exception: sys.exit(1)
+PYCHECK
+  then member_has_exact=yes; break; fi
+  sleep 5
+done
+[ "$member_has_exact" = yes ] || fail "N2 did not receive exact private SWM triple: $member_query"
+ok "N2 holds the curator's exact private SWM triple"
+
+hr "Step 8 — N3 is refused and has no private SWM triple"
+devnet_expect_refusal "$N3" "$CG_ID" "$refusal_timeout_seconds" 5 ||
+  fail "N3 never received an explicit authorization refusal"
+ok "N3's subscription was refused by the private graph's agent gate"
+invite_outsider_privacy "$N3" "$TOKEN" "$SUBJECT" "$CG_ID"
+curator_live_count=$(store_subject_count 1 "$SUBJECT") || fail "cannot inspect curator's live SWM store"
+[ "$curator_live_count" -ge 1 ] || fail "curator's live SWM subject is absent from its backing store"
+outsider_before_count=$(store_subject_count 3 "$PRE_SUBJECT") || fail "cannot inspect N3's historical SWM store"
+outsider_live_count=$(store_subject_count 3 "$SUBJECT") || fail "cannot inspect N3's live SWM store"
+[ "$outsider_before_count" = 0 ] && [ "$outsider_live_count" = 0 ] ||
+  fail "N3 physically stored private SWM despite denial (historical=$outsider_before_count live=$outsider_live_count)"
+ok "N3's backing store has neither private SWM subject"
 n3_sees=$(list_has_cg "$N3" "$CG_ID")
-if [ "$n3_sees" = "no" ]; then
-  ok "N3's project list correctly omits the inaccessible CG"
-else
-  fail "N3 has a phantom entry for '$CG_ID'"
-  list_cg_state "$N3" "$CG_ID"
-fi
+[ "$n3_sees" = no ] || fail "N3 has a phantom graph entry after refusal: $(list_cg_state "$N3" "$CG_ID")"
+ok "N3 has no phantom graph entry"
 
 hr "Done."
-echo "CG id used: $CG_ID"
+echo "Registered CG id used: $CG_ID"

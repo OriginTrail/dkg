@@ -3,6 +3,9 @@ import {
   MemoryLayer,
   contextGraphLayerUri,
   contextGraphMetaUri,
+  encodeCanonicalCgSharedPublicRootProjectionV1,
+  readVerifiedCatalogSealBindingV1,
+  type AuthorCatalogScopeV1,
   type ContextGraphPolicyV1,
   type Digest32V1,
   type MemberRosterV1,
@@ -11,17 +14,30 @@ import type {
   StrictCurrentFinalizedEvmReadCallV1,
   StrictCurrentFinalizedEvmSnapshotScopeV1,
 } from '@origintrail-official/dkg-chain';
+import {
+  CurrentFinalizedEvmCallErrorV1,
+  FINALIZED_VM_CHAIN_SCAN_MAX_ROWS_V1,
+  FinalizedVmChainInventoryLimitErrorV1,
+} from '@origintrail-official/dkg-chain';
 import { ethers } from 'ethers';
 import {
+  GraphManager,
   OxigraphStore,
   readExactGraphPaged,
   type Quad,
 } from '@origintrail-official/dkg-storage';
-import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
+import {
+  computeFlatKCRootV10,
+  storeKnowledgeAssetOperationPublicQuads,
+  storeKnowledgeAssetWorkspaceHead,
+} from '@origintrail-official/dkg-publisher';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { AcceptedRfc64CatalogAccessSnapshotV1 } from '../src/rfc64/catalog-access-policy-v1.js';
+import { keepLaterShareThanListedV1 } from '../src/internal/later-share-than-listed.js';
+import { readVerifiedAuthorCatalogRowAuthorshipV1 } from '../src/rfc64/catalog-row-authorship.js';
 import {
+  FinalizedVmNotHeldErrorV1,
   FinalizedVmRuntimeErrorV1,
   createFinalizedVmRuntimeV1,
   type FinalizedVmMaterializationReceiptV1,
@@ -193,16 +209,63 @@ describe('RFC-64 finalized VM runtime', () => {
     expect(materialize).not.toHaveBeenCalled();
   });
 
-  it('reports known-incomplete when chain truth contains private author bytes not in the catalog', async () => {
+  it('reports known-incomplete when private author bytes are neither in the catalog nor held', async () => {
     const placement = await createRfc64FinalizedVmPlacementFixture({ kaNumber: 1n });
     const transport = snapshotTransport({ accessPolicy: 1, kaNumbers: [1n, 2n] });
     const materialize = vi.fn<FinalizedVmMaterializerV1>(async () => receipt());
-    const runtime = createFinalizedVmRuntimeV1(runtimeConfig(transport.snapshot, materialize));
+    const runtime = createFinalizedVmRuntimeV1({
+      ...runtimeConfig(transport.snapshot, materialize),
+      verifyExistingMaterialization: async ({ candidate, reason }) => {
+        expect({ kaId: candidate.kaId, reason }).toEqual({ kaId: rfc64VmPackKaId(2n), reason: 'no-row' });
+        throw new FinalizedVmNotHeldErrorV1('absent');
+      },
+    });
 
     await expect(runtime(privateRequest(placement))).rejects.toThrow(
       /known-incomplete: no-authorized-provider/u,
     );
     expect(materialize).not.toHaveBeenCalled();
+  });
+
+  it('refuses a graph with more assets on chain than one pinned scan reads, with the scanner\'s own typed error (GH#3134)', async () => {
+    const placement = await createRfc64FinalizedVmPlacementFixture({ kaNumber: 1n });
+    const transport = snapshotTransport({
+      accessPolicy: 1,
+      kaCount: BigInt(FINALIZED_VM_CHAIN_SCAN_MAX_ROWS_V1 + 1),
+    });
+    const materialize = vi.fn<FinalizedVmMaterializerV1>(async () => receipt());
+    const runtime = createFinalizedVmRuntimeV1(runtimeConfig(transport.snapshot, materialize));
+
+    const refusal = await runtime(privateRequest(placement)).then(
+      () => { throw new Error('the runtime was expected to refuse'); },
+      (error: unknown) => error,
+    );
+    // Not wrapped on the way up: the receiver classifies exactly this class.
+    expect(refusal).toBeInstanceOf(FinalizedVmChainInventoryLimitErrorV1);
+    expect(refusal).toMatchObject({ code: 'resource-limit' });
+    expect(materialize).not.toHaveBeenCalled();
+    expect(transport.isOpen()).toBe(false);
+  });
+
+  it('refuses with the same error when the scan leaves no read for the owner of an asset that another owner updated', async () => {
+    const placement = await createRfc64FinalizedVmPlacementFixture({ assertionVersion: '3' });
+    const transport = snapshotTransport({ accessPolicy: 1, attestedAuthor: RFC64_VM_PUBLISHER });
+    const ownerOf = ethers.id('ownerOf(uint256)').slice(0, 10);
+    const runtime = createFinalizedVmRuntimeV1(runtimeConfig(
+      (snapshotRequest, consume) => transport.snapshot(snapshotRequest, (session) => consume({
+        ...session,
+        read: async (calls) => {
+          if (calls.some(({ data }) => data.startsWith(ownerOf))) {
+            throw new CurrentFinalizedEvmCallErrorV1('resource-limit', 'scan budget');
+          }
+          return session.read(calls);
+        },
+      })),
+      async () => receipt(),
+    ));
+
+    await expect(runtime(privateRequest(placement))).rejects.toBeInstanceOf(FinalizedVmChainInventoryLimitErrorV1);
+    expect(transport.reads()).toBe(4);
   });
 
   it('atomically promotes the verified catalog projection into an exact VM graph', async () => {
@@ -341,6 +404,47 @@ describe('RFC-64 finalized VM runtime', () => {
       `ASK { GRAPH <did:dkg:context-graph:${RFC64_VM_CONTEXT_GRAPH_NAME}/_meta> { `
         + `<${rfc64VmUal(1n)}> <http://dkg.io/ontology/accessPolicy> "public" } }`,
     )).resolves.toEqual({ type: 'boolean', value: false });
+  });
+
+  it('takes the published content from the list where the node keeps a later share of the asset', async () => {
+    const store = new OxigraphStore();
+    const listed: Quad[] = ['"one"', '"2"^^<http://www.w3.org/2001/XMLSchema#integer>', '"10"^^<http://www.w3.org/2001/XMLSchema#integer>']
+      .map((object) => ({ subject: 'urn:rfc64:asset', predicate: 'urn:rfc64:value', object, graph: '' }));
+    const later: Quad[] = [{ ...listed[0]!, object: '"later"' }];
+    const assertionRoot = ethers.hexlify(computeFlatKCRootV10(listed, [])).toLowerCase() as Digest32V1;
+    const placement = await createRfc64FinalizedVmPlacementFixture({ assertionRoot, publicTripleCount: listed.length });
+    const graph = (layer: MemoryLayer) => contextGraphLayerUri(RFC64_VM_CONTEXT_GRAPH_NAME, layer, RFC64_VM_AUTHOR, 1);
+    const swmGraph = graph(MemoryLayer.SharedWorkingMemory);
+    const asset = { store, graphManager: new GraphManager(store), contextGraphId: RFC64_VM_CONTEXT_GRAPH_NAME,
+      kaUal: rfc64VmUal(1n), assertionVersion: '2', shareOperationId: 'later-share' };
+    await storeKnowledgeAssetOperationPublicQuads({ ...asset, quads: later, privateTripleCount: 0,
+      publisherPeerId: 'member', accessPolicy: 'ownerOnly', agentAddress: RFC64_VM_AUTHOR, timestamp: new Date() });
+    await storeKnowledgeAssetWorkspaceHead(asset);
+    const graphQuads = later.map((quad) => ({ ...quad, graph: swmGraph }));
+    await store.insert(graphQuads);
+
+    const { row } = readVerifiedAuthorCatalogRowAuthorshipV1(placement.authorship);
+    const held = { swmGraph, sealMetaGraph: '', sealSubject: '', graphQuads, sealQuads: [] };
+    const kept = new Map<typeof held, string>();
+    const scope = { networkId: RFC64_VM_NETWORK_ID, contextGraphId: RFC64_VM_CONTEXT_GRAPH_NAME, subGraphName: null };
+    await expect(keepLaterShareThanListedV1(store, scope as unknown as AuthorCatalogScopeV1, held, kept, {
+      row, sealBinding: readVerifiedCatalogSealBindingV1(placement.sealBinding), sealBindingCapability: placement.sealBinding,
+      projectionBytes: encodeCanonicalCgSharedPublicRootProjectionV1(listed), expectedEvidence: 'listed',
+    })).resolves.toMatchObject({ swmGraph, evidence: 'listed' });
+    expect([...kept.keys()]).toEqual([held]);
+
+    for (const status of ['materialized', 'existing']) {
+      const runtime = createFinalizedVmRuntimeV1(runtimeConfig(
+        snapshotTransport({ accessPolicy: 1, assertionRoot }).snapshot, createFinalizedVmStoreMaterializerV1({ store })));
+      const { receipts } = await runtime(privateRequest(placement));
+      expect(receipts).toMatchObject([{ status, vmGraphIri: graph(MemoryLayer.VerifiableMemory) }]);
+    }
+    const read = async (from: string, expectedQuadCount: number) => {
+      const quads = await readExactGraphPaged(store, from, { expectedQuadCount, outputGraph: '' });
+      return quads.map(({ object }) => object).sort();
+    };
+    expect(await read(graph(MemoryLayer.VerifiableMemory), 3)).toEqual(listed.map(({ object }) => object).sort());
+    expect(await read(swmGraph, 1)).toEqual(['"later"']);
   });
 
   it('restores exact non-empty predecessors when the second post-write snapshot fails', async () => {
@@ -846,7 +950,11 @@ function snapshotTransport(options: {
   readonly accessPolicy?: 0 | 1;
   readonly nameHash?: string;
   readonly assertionRoot?: string;
+  /** Who signed the latest version, when it is not the lane's author. */
+  readonly attestedAuthor?: string;
   readonly kaNumbers?: readonly bigint[];
+  /** The graph's asset count on chain, when it is not the number of `kaNumbers`. */
+  readonly kaCount?: bigint;
 } = {}) {
   const kaNumbers = options.kaNumbers ?? [1n];
   let open = false;
@@ -895,7 +1003,10 @@ function snapshotTransport(options: {
       case CG.getFunction('isContextGraphActive')!.selector:
         return CG.encodeFunctionResult('isContextGraphActive', [true]);
       case CG.getFunction('getContextGraphKaCount')!.selector:
-        return CG.encodeFunctionResult('getContextGraphKaCount', [BigInt(kaNumbers.length)]);
+        return CG.encodeFunctionResult(
+          'getContextGraphKaCount',
+          [options.kaCount ?? BigInt(kaNumbers.length)],
+        );
       case CG.getFunction('getContextGraphKaAt')!.selector: {
         const [, ordinal] = CG.decodeFunctionData('getContextGraphKaAt', call.data);
         const kaNumber = kaNumbers[Number(ordinal)];
@@ -913,7 +1024,7 @@ function snapshotTransport(options: {
           [options.assertionRoot ?? RFC64_VM_ASSERTION_ROOT],
         );
       case KA.getFunction('getLatestMerkleRootAuthor')!.selector:
-        return KA.encodeFunctionResult('getLatestMerkleRootAuthor', [RFC64_VM_AUTHOR]);
+        return KA.encodeFunctionResult('getLatestMerkleRootAuthor', [options.attestedAuthor ?? RFC64_VM_AUTHOR]);
       case KA.getFunction('getLatestMerkleRootPublisher')!.selector:
         return KA.encodeFunctionResult('getLatestMerkleRootPublisher', [RFC64_VM_PUBLISHER]);
       default:

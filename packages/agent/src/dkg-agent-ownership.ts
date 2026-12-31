@@ -228,15 +228,14 @@ import {
   type WorkspaceEncryptionKeyEntry,
 } from './agent-keystore.js';
 import { GossipPublishHandler } from './gossip-publish-handler.js';
-import { FinalizationHandler, KEEP_ROOT_COPY_PREDICATE } from './finalization-handler.js';
+import { FinalizationHandler } from './finalization-handler.js';
 import { reconcileContextGraph, RecentUalSet, type ChainReconcilerDeps, type OrdinalOutcome } from './chain-reconciler.js';
 import { createCursorState, type CursorState } from './reconcile-cursor.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
-// (durable, SQLite-backed) replaces it. We keep a minimal local
-// type alias so listPendingJoinApprovalRetries() retains its old
-// public shape while it stubs out to []. PR-12 rebuilds the operator
-// diagnostic surface on top of the substrate outbox and will return
-// real entries with substrate-shaped metadata.
+// (durable, SQLite-backed) replaces it. pending-join-approvals.ts reads
+// the approvals that still wait there, for listPendingJoinApprovalRetries(),
+// and exports the type of its entries. This local copy of that type is
+// not used.
 type JoinApprovalRetryEntry = {
   contextGraphId: string;
   agentAddress: string;
@@ -372,6 +371,7 @@ import {
   deserializeSwmSenderReceiveState,
   deserializePendingSenderKeyEntry,
 } from './dkg-agent-swm-state.js';
+import { mayDecideJoinRequest } from './requester-join-policy.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 
@@ -627,9 +627,9 @@ export class OwnershipMethods extends DKGAgentBase {
    * Authorise the sender of a join-approved/rejected notification for
    * `(contextGraphId, agentAddress)`. Tries two sources, in order:
    *
-   *   1. The invite-supplied curator persisted with this exact requester
-   *      generation. Persisting it before transport both closes the
-   *      immediate-decision race and survives requester restart.
+   *   1. The peers persisted with this exact requester generation
+   *      (`mayDecideJoinRequest`). Persisting them before transport both closes
+   *      the immediate-decision race and survives requester restart.
    *   2. `joinRequestAcceptedBy` — the legacy in-memory record of peers that
    *      accepted or durably queued this exact request generation.
    *   3. `senderIsContextGraphCurator` — meta-graph curator lookup with
@@ -647,7 +647,7 @@ export class OwnershipMethods extends DKGAgentBase {
     );
     if (
       requesterState?.requestGeneration === requestGeneration &&
-      requesterState.curatorPeerId === senderPeerId
+      mayDecideJoinRequest(requesterState, senderPeerId)
     ) {
       return true;
     }

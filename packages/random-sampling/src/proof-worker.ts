@@ -20,6 +20,7 @@ import {
   V10ProofRootMismatchError,
   V10ProofLeafCountMismatchError,
   V10ProofChunkOutOfRangeError,
+  workerThreadEnv,
   type V10ProofMaterial,
 } from '@origintrail-official/dkg-core';
 import type { ProofBuilder, ProofBuilderRequest } from './proof-builder.js';
@@ -101,7 +102,7 @@ export class WorkerThreadProofBuilder implements ProofBuilder {
 
   private ensureWorker(): Worker {
     if (this.worker) return this.worker;
-    const w = new Worker(this.entryPath);
+    const w = new Worker(this.entryPath, { env: workerThreadEnv() });
     w.on('message', (msg: WorkerResponse) => {
       const task = this.pending.get(msg.taskId);
       if (!task) return; // stale: already cancelled / errored out
@@ -123,6 +124,8 @@ export class WorkerThreadProofBuilder implements ProofBuilder {
       this.worker = null;
     });
     w.on('exit', (code) => {
+      // An error gives the place free at once, so the next worker may have it when this one ends.
+      if (this.worker !== w) return;
       if (code !== 0) {
         this.failAll(new WorkerCrashedError(code, `worker exited with code ${code}`));
       }

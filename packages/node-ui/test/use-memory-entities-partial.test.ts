@@ -10,6 +10,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 import { useMemoryEntities } from '../src/ui/hooks/useMemoryEntities.js';
 
+vi.mock('../src/ui/lib/nodeEventStream.js', () => import('./helpers/event-source-stream.js'));
+
 const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
 
 class MockEventSource {
@@ -23,7 +25,9 @@ class MockEventSource {
 }
 
 function triple(subject: string, graph: string) {
-  return { s: { value: subject }, p: { value: RDF_TYPE }, o: { value: 'http://schema.org/Thing' }, g: { value: graph } };
+  return { s: { value: subject }, p: { value: RDF_TYPE }, o: { value: 'http://schema.org/Thing' }, g: { value: graph },
+    __g: { value: graph }, __s: { value: `I:${subject}` }, __p: { value: RDF_TYPE },
+    __kind: { value: 'I' }, __o: { value: 'http://schema.org/Thing' }, __lang: { value: '' }, __datatype: { value: '' } };
 }
 
 function sparqlLimit(sparql: string): number {

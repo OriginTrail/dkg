@@ -16,7 +16,17 @@
  * of the window is reserved for non-core peers (the author is usually an
  * edge), and each group's window rotates across attempts for one scope so
  * successive retries cover every connected peer instead of re-asking the same
- * eight cores.
+ * eight cores. The peer that served a scope's seed leads every later window
+ * for that scope: the metadata bootstrap selects from the same windows, runs
+ * once per activation or subscribe, and would otherwise be handed the window
+ * after the one that reached the author. The replica fetch itself does not
+ * wait for a retry to move the rotation on: one window keeps only a few slots
+ * for non-core peers, in peer-id order, so an author that sorts after them is
+ * missed on every first attempt. It asks the next windows of the rotation
+ * before it reports a miss, bounded in peers and by the fan-out budget. For a
+ * subscribe that a local user waits for, it then finds the owner's node by the
+ * wallet in the graph's id, connects to it and asks it
+ * (`rfc64-seed-owner-search.ts`); no other caller dials.
  *
  * Provider side: serve the seed from the keyed store. The ontology system
  * graph is consulted only as a DEPRECATED backward-compat fallback for graphs
@@ -38,6 +48,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
 
+import { rememberBounded } from './bounded-map.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import {
@@ -47,6 +58,8 @@ import {
   rfc64UnregisteredAuthorityOwnerV1,
   type Rfc64UnregisteredAuthorityScopeV1,
 } from './rfc64/unregistered-authority-transport-v1.js';
+import type { OwnerSearchMiss } from './rfc64-seed-owner-search.js';
+import { searchSeed } from './rfc64-seed-search.js';
 // DEPRECATED carrier: the ontology predicate is imported only for the
 // backward-compat fallback below. New code must not depend on it.
 import { RFC64_UNREGISTERED_REPLICA_AUTHORITY_PREDICATE_V1 } from
@@ -75,6 +88,12 @@ const BASE64URL_LITERAL_V1 = /^"([A-Za-z0-9_-]+)"(?:\^\^<[^>]+>)?$/u;
  * reach it.
  */
 export const RFC64_UNREGISTERED_AUTHORITY_RESERVED_NON_CORE_PEERS_V1 = 2;
+/**
+ * How many distinct peers one replica fetch may ask across the windows it
+ * takes. An edge has fewer connections than this, so its first attempt asks
+ * every connected peer; a node with more keeps rotating across attempts.
+ */
+export const RFC64_UNREGISTERED_AUTHORITY_FETCH_MAX_PEERS_V1 = 4 * RFC64_UNREGISTERED_AUTHORITY_MAX_FANOUT_PEERS_V1;
 /** Hard bound on remembered per-scope attempt counters; the oldest is evicted first. */
 const MAX_PEER_WINDOW_SCOPES_V1 = 1_024;
 
@@ -85,6 +104,16 @@ export interface Rfc64UnregisteredAuthoritySeedPeerSelectionOptionsV1 {
    * group's window; without it the selection is the deterministic first window.
    */
   readonly contextGraphId?: string;
+  /**
+   * A smaller window than {@link RFC64_UNREGISTERED_AUTHORITY_MAX_FANOUT_PEERS_V1}
+   * for a caller that asks fewer peers per attempt (the sub-graph lookup of a
+   * write, a Core's fetch of a hosted graph's definition). The selection owns
+   * the rotation, so successive attempts still tile every connected peer: a
+   * caller that cut the full window down itself would rotate twice and could
+   * skip peers for good. At least one slot stays with non-core peers while any
+   * are connected (the reserved count, or half the window when that is less).
+   */
+  readonly maxPeers?: number;
 }
 
 /** Per-agent, per-scope count of peer-window selections (rotation state). */
@@ -130,6 +159,18 @@ function comparePeerIds(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+/** Per-agent, per-scope peer that last served the scope's seed to this node. */
+const rfc64SeedSourcePeersV1 = new WeakMap<DKGAgent, Map<string, string>>();
+
+function rememberSeedSourcePeer(agent: DKGAgent, contextGraphId: string, peerId: string): void {
+  let sources = rfc64SeedSourcePeersV1.get(agent);
+  if (sources === undefined) {
+    sources = new Map();
+    rfc64SeedSourcePeersV1.set(agent, sources);
+  }
+  rememberBounded(sources, contextGraphId, peerId, MAX_PEER_WINDOW_SCOPES_V1);
+}
+
 /** Per-agent serve-side compat state: single-flight, negative cache, one write-through per scope. */
 interface Rfc64CompatServeStateV1 {
   readonly inflight: Map<string, Promise<Uint8Array | null>>;
@@ -168,7 +209,8 @@ export type Rfc64UnregisteredAuthoritySeedFetchOutcomeV1 =
   | 'already-present'
   | 'no-connected-peers'
   | 'fetched'
-  | 'not-found';
+  | 'not-found'
+  | OwnerSearchMiss;
 
 export class Rfc64SeedFetchMethods extends DKGAgentBase {
   /**
@@ -201,9 +243,13 @@ export class Rfc64SeedFetchMethods extends DKGAgentBase {
    * dropped, capped at the fan-out bound, in this order:
    *  1. configured complete SWM providers for the scope (accepted-policy
    *     pins) that are connected right now;
-   *  2. core peers (they receive ontology durable sync and are the likeliest
+   *  2. the peer that served this scope's seed to this node, while it is
+   *     still connected: it holds the graph's authority, so it is the author
+   *     or a replica of the graph, and the rotation below would move on from
+   *     it;
+   *  3. core peers (they receive ontology durable sync and are the likeliest
    *     seed holders), deterministic order;
-   *  3. non-core peers, deterministic order.
+   *  4. non-core peers, deterministic order.
    * At least `RFC64_UNREGISTERED_AUTHORITY_RESERVED_NON_CORE_PEERS_V1` of the
    * remaining slots go to non-cores when any are connected; each group fills
    * from the other when short. With a scope, each group's window starts at an
@@ -231,12 +277,16 @@ export class Rfc64SeedFetchMethods extends DKGAgentBase {
     const admitted = new Set([...connected].filter(
       (peerId) => coordinator === undefined || !coordinator.isRejectedPeer(peerId),
     ));
-    const cap = RFC64_UNREGISTERED_AUTHORITY_MAX_FANOUT_PEERS_V1;
+    const cap = options.maxPeers === undefined
+      ? RFC64_UNREGISTERED_AUTHORITY_MAX_FANOUT_PEERS_V1
+      : Math.max(1, Math.min(RFC64_UNREGISTERED_AUTHORITY_MAX_FANOUT_PEERS_V1, Math.floor(options.maxPeers)));
+    const reservedNonCores = Math.min(RFC64_UNREGISTERED_AUTHORITY_RESERVED_NON_CORE_PEERS_V1, Math.max(1, Math.floor(cap / 2)));
     const { contextGraphId } = options;
 
+    const attempt = contextGraphId === undefined ? 0 : nextPeerWindowAttempt(this, contextGraphId);
     // 1. Provider hint: pins the accepted policy manifest names for this graph
     //    are the peers most likely to hold the complete graph (and its `_meta`).
-    const selected: string[] = [];
+    const hints: string[] = [];
     if (contextGraphId !== undefined) {
       // Absent on partially wired agents (mixin-prototype tests); a real agent
       // always constructs the runtime before start.
@@ -245,14 +295,25 @@ export class Rfc64SeedFetchMethods extends DKGAgentBase {
         | undefined;
       const pinned = runtime?.resolveConfiguredCompleteProviderPeerIds(contextGraphId) ?? [];
       for (const providerPeerId of pinned) {
-        if (selected.length >= cap) break;
-        if (admitted.has(providerPeerId) && !selected.includes(providerPeerId)) {
-          selected.push(providerPeerId);
-        }
+        if (admitted.has(providerPeerId) && !hints.includes(providerPeerId)) hints.push(providerPeerId);
       }
     }
-    const hinted = new Set(selected);
-    const isCore = (peerId: string) => this.knownCorePeerIds?.has(peerId) === true;
+    // 2. The peer that last served this scope's seed.
+    const seedSource = contextGraphId === undefined
+      ? undefined
+      : rfc64SeedSourcePeersV1.get(this)?.get(contextGraphId);
+    if (seedSource !== undefined && admitted.has(seedSource) && !hints.includes(seedSource)) {
+      hints.push(seedSource);
+    }
+    // Hints lead the window. When they would fill it while other peers are
+    // connected, they leave one slot and rotate among themselves, so no
+    // connected peer stays out of reach of every attempt (a small window of a
+    // graph with several pinned providers would otherwise never move).
+    const hinted = new Set(hints);
+    const othersConnected = [...admitted].some((peerId) => !hinted.has(peerId));
+    const hintTake = hints.length >= cap && othersConnected ? cap - 1 : Math.min(hints.length, cap);
+    const selected: string[] = rotatedPeerWindow(hints, hintTake, attempt);
+    const isCore = (peerId: string) => this.peerCapabilityRegistry?.supportsCore(peerId) === true;
     const cores: string[] = [];
     const nonCores: string[] = [];
     for (const peerId of admitted) {
@@ -262,18 +323,13 @@ export class Rfc64SeedFetchMethods extends DKGAgentBase {
     cores.sort(comparePeerIds);
     nonCores.sort(comparePeerIds);
 
-    // 2./3. Reserve non-core slots, then let each group backfill the other.
+    // 3./4. Reserve non-core slots, then let each group backfill the other.
     const remaining = cap - selected.length;
     let nonCoreTake = nonCores.length === 0
       ? 0
-      : Math.min(
-        nonCores.length,
-        RFC64_UNREGISTERED_AUTHORITY_RESERVED_NON_CORE_PEERS_V1,
-        remaining,
-      );
+      : Math.min(nonCores.length, reservedNonCores, remaining);
     const coreTake = Math.min(cores.length, remaining - nonCoreTake);
     nonCoreTake = Math.min(nonCores.length, remaining - coreTake);
-    const attempt = contextGraphId === undefined ? 0 : nextPeerWindowAttempt(this, contextGraphId);
     selected.push(
       ...rotatedPeerWindow(cores, coreTake, attempt),
       ...rotatedPeerWindow(nonCores, nonCoreTake, attempt),
@@ -287,11 +343,22 @@ export class Rfc64SeedFetchMethods extends DKGAgentBase {
    * before writing); acceptance stays inside reconcileRfc64CatalogAccessAuthorityV1.
    * Throws only on caller abort or a persistence failure; per-peer failures and
    * misses resolve to an outcome so callers can keep the initial denial.
+   *
+   * A window that serves no seed is not yet a miss: the next windows of the
+   * scope's rotation are asked, each peer once, until one serves the seed,
+   * every connected peer was asked, {@link RFC64_UNREGISTERED_AUTHORITY_FETCH_MAX_PEERS_V1}
+   * were asked, or the fan-out budget is spent (no window starts after it).
+   * The caller is a subscribe, and a miss refuses it.
+   *
+   * `connectToOwner`: ask the owner's node beside these peers, and find and
+   * connect to it when it is not among them ({@link searchSeed}). It dials,
+   * so only a call that a local user waits for may set it.
    */
   async fetchRfc64UnregisteredAuthoritySeedFromPeersV1(
     this: DKGAgent,
     contextGraphId: string,
     signal?: AbortSignal,
+    options: { readonly connectToOwner?: boolean } = {},
   ): Promise<Rfc64UnregisteredAuthoritySeedFetchOutcomeV1> {
     const service = this.rfc64PublicCatalogServiceV1;
     if (service === undefined) return 'service-dormant';
@@ -300,30 +367,44 @@ export class Rfc64SeedFetchMethods extends DKGAgentBase {
     if (await this.readRfc64UnregisteredAuthoritySeedV1({ ...scope, signal }) !== null) {
       return 'already-present';
     }
-    const peerIds = this.resolveRfc64UnregisteredAuthoritySeedPeersV1({
-      contextGraphId: scope.contextGraphId,
-    });
-    if (peerIds.length === 0) return 'no-connected-peers';
 
-    const fetched = await service.fetchUnregisteredAuthorityFromPeers({
-      networkId: scope.networkId,
+    const { outcome, askedPeers } = await searchSeed(this, {
       contextGraphId: scope.contextGraphId,
-      peerIds,
+      ownerAddress: options.connectToOwner === true
+        ? rfc64UnregisteredAuthorityOwnerV1(scope.contextGraphId) ?? undefined
+        : undefined,
+      maxPeers: RFC64_UNREGISTERED_AUTHORITY_FETCH_MAX_PEERS_V1,
+      fetch: (peerIds, { signal: searchSignal, once }) => service.fetchUnregisteredAuthorityFromPeers({
+        networkId: scope.networkId,
+        contextGraphId: scope.contextGraphId,
+        peerIds,
+        signal: searchSignal,
+        ...(once ? { singleAttempt: true } : {}),
+      }),
+      store: async (fetched) => {
+        await this.persistVerifiedRfc64UnregisteredAuthoritySeedV1({
+          networkId: scope.networkId,
+          contextGraphId: scope.contextGraphId,
+          canonicalEnvelopeBytes: fetched.seed.canonicalBytes,
+          signal,
+        });
+        rememberSeedSourcePeer(this, scope.contextGraphId, fetched.remotePeerId);
+        this.log.info(
+          createOperationContext('system'),
+          `RFC-64 unregistered authority seed for ${contextGraphId} obtained from peer `
+          + `${fetched.remotePeerId} (policy ${fetched.seed.policyDigest})`,
+        );
+      },
       signal,
     });
-    if (fetched === null) return 'not-found';
-    await this.persistVerifiedRfc64UnregisteredAuthoritySeedV1({
-      networkId: scope.networkId,
-      contextGraphId: scope.contextGraphId,
-      canonicalEnvelopeBytes: fetched.seed.canonicalBytes,
-      signal,
-    });
-    this.log.info(
-      createOperationContext('system'),
-      `RFC-64 unregistered authority seed for ${contextGraphId} obtained from peer `
-      + `${fetched.remotePeerId} (policy ${fetched.seed.policyDigest})`,
-    );
-    return 'fetched';
+    if (outcome !== 'fetched' && outcome !== 'no-connected-peers') {
+      this.log.debug(
+        createOperationContext('system'),
+        `RFC-64 unregistered authority seed for ${contextGraphId}: none of ${askedPeers} connected peer(s) served it`
+        + (outcome === 'not-found' ? '' : `, nor did a node of the graph's owner (${outcome})`),
+      );
+    }
+    return outcome;
   }
 
   /**

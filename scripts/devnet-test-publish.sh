@@ -144,7 +144,7 @@ KA_NAME="publish-smoke-$(date +%s)"
 
 # --- 3. Build RDF fixture -----------------------------------------------------
 
-TMP_DIR=$(mktemp -d -t v10-publish-smoke)
+TMP_DIR=$(mktemp -d -t v10-publish-smoke.XXXXXX)
 trap 'rm -rf "$TMP_DIR"' EXIT
 TMP_RDF="$TMP_DIR/fixture.nt"
 SUBJECT="urn:test:v10-smoke:$(date +%s)"

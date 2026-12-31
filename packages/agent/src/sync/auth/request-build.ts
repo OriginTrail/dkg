@@ -6,6 +6,8 @@ import {
 } from '../../dkg-agent-constants.js';
 import { requireExactAssetUals } from '../exact-assets.js';
 import { encodePipeSyncRequestTail } from './pipe-request-tail.js';
+import { EXACT_SYNC_GZIP_ENCODING, resolveExactSyncGzipProfile, resolveExactSyncPageGzip } from '../wire-compression.js';
+import type { SyncRequestSigner } from './request-signing.js';
 
 // 'catalog' (§7) — the public facet open-serve: served to ANYONE
 // without the allowlist gate, bounded to exactly the `_catalog` named graph.
@@ -13,10 +15,6 @@ import { encodePipeSyncRequestTail } from './pipe-request-tail.js';
 // narrows results, so old responders ignore it and new ones honor it.
 export type SyncPhase = 'data' | 'meta' | 'snapshot' | 'catalog';
 
-// NOTE: a structurally-identical `SyncRequestEnvelope` is also declared in
-// `dkg-agent-types.ts` (used by `parseSyncRequest`'s return type and the agent
-// modules). The two MUST be kept in lockstep — adding a field here without
-// mirroring it there silently drops it on the parse/responder path.
 export interface SyncRequestEnvelope {
   contextGraphId: string;
   offset: number;
@@ -26,6 +24,7 @@ export interface SyncRequestEnvelope {
   requesterPeerId?: string;
   requestId?: string;
   issuedAtMs?: number;
+  refusalV1?: boolean;
   syncSessionId?: string;
   requesterIdentityId?: string;
   requesterAgentAddress?: string;
@@ -45,6 +44,8 @@ export interface SyncRequestEnvelope {
    */
   pageMode?: typeof SYNC_BYTE_BUDGET_PAGE_MODE;
   pageRowsHint?: number;
+  /** Unsigned response field, including signed envelopes; old peers keep plain pages. */
+  responseEncoding?: typeof EXACT_SYNC_GZIP_ENCODING;
   /**
    * Phase C — optional, UNSIGNED delta-sync hint. When set, the responder
    * returns only Knowledge Assets whose KC `dkg:batchId` is strictly greater
@@ -99,6 +100,9 @@ interface BuildSyncRequestParams {
   authSelector?: string;
   sinceBatchId?: string;
   assetUals?: string[];
+  refusalV1?: boolean;
+  /** The caller reads compressed pages for several assets, too. Without it the request names no encoding for them. */
+  gzipForSeveral?: boolean;
   syncSessionId?: string;
   needsAuth: boolean;
   /**
@@ -112,7 +116,7 @@ interface BuildSyncRequestParams {
    */
   recovery?: boolean;
   /**
-   * Force the authenticated envelope to be signed by `claimedAgentPrivateKey`
+   * Force the authenticated envelope to be signed by `claimedAgentSigner`
    * even when the node also has an on-chain identity signer. Use this for
    * protocols whose responder authorizes the recovered signer as the claimed
    * agent itself, not as the node identity/op-key.
@@ -141,8 +145,13 @@ interface BuildSyncRequestParams {
    * envelope tampering can't steer the responder's delegation lookup.
    */
   claimedAgentAddress?: string;
-  /** Private key matching `claimedAgentAddress`, used as a fallback signer when no chain identity is available. */
-  claimedAgentPrivateKey?: string;
+  /**
+   * The signing capability of `claimedAgentAddress` (see
+   * `claimedAgentSyncRequestSigner`), used when no chain identity signs and
+   * whenever the agent's own signature is required. Its signature must recover
+   * to `claimedAgentAddress`.
+   */
+  claimedAgentSigner?: SyncRequestSigner;
 }
 
 export async function buildSyncRequestEnvelope(params: BuildSyncRequestParams): Promise<Uint8Array> {
@@ -167,7 +176,7 @@ export async function buildSyncRequestEnvelope(params: BuildSyncRequestParams): 
     getIdentityId,
     signMessage,
     claimedAgentAddress,
-    claimedAgentPrivateKey,
+    claimedAgentSigner,
   } = params;
 
   // R9: recovery serves plaintext member-to-member and is authorized by the
@@ -185,14 +194,19 @@ export async function buildSyncRequestEnvelope(params: BuildSyncRequestParams): 
     ? Math.max(1, Math.min(limit, SYNC_BYTE_BUDGET_MAX_ROWS))
     : SYNC_PAGE_SIZE;
   const assetUals = rawAssetUals === undefined ? undefined : requireExactAssetUals(rawAssetUals);
+  // Cold public recovery still uses an authenticated envelope. This hint is
+  // independent of needsAuth and is appended after the unchanged digest;
+  // responder authorization must succeed before any compression or export.
+  const responseEncoding = (params.gzipForSeveral ? resolveExactSyncPageGzip : resolveExactSyncGzipProfile)({
+    includeSharedMemory, phase, assetUals, responseEncoding: EXACT_SYNC_GZIP_ENCODING,
+  })?.responseEncoding;
   // Advertise byte-budget page mode for durable DATA and META (#1916/#1923).
   // Additive/rolling-upgrade safe both directions: an OLD responder ignores the
   // meta pageMode (its meta path is not byte-budget-gated → serves legacy meta),
   // and a NEW responder treats a request WITHOUT meta pageMode as non-negotiated
   // (plain meta serializer). The signed `limit` still rides the 500-row legacy
   // cap below, so digests stay wire-compatible.
-  const useByteBudgetPage = !includeSharedMemory
-    && (phase === 'data' || phase === 'meta')
+  const useByteBudgetPage = (phase === 'data' || phase === 'meta')
     && (
       requestedLimit > SYNC_PAGE_SIZE
       // Exact DATA must remain on the responder's bounded page-only path after
@@ -215,10 +229,11 @@ export async function buildSyncRequestEnvelope(params: BuildSyncRequestParams): 
           ? '|catalog'
           // Byte-budget tokens make the otherwise implicit DATA phase explicit,
           // so upgraded parsers have an unambiguous start for the keyed tail.
-          : useByteBudgetPage
+          : useByteBudgetPage || params.refusalV1
             ? '|data'
             : '';
     const tail = encodePipeSyncRequestTail({
+      responseEncoding, refusalV1: params.refusalV1,
       pageMode: useByteBudgetPage ? SYNC_BYTE_BUDGET_PAGE_MODE : undefined,
       pageRowsHint: useByteBudgetPage ? requestedLimit : undefined,
       syncSessionId,
@@ -272,12 +287,33 @@ export async function buildSyncRequestEnvelope(params: BuildSyncRequestParams): 
     request.authPurpose,
     request.authSelector,
   );
+  // The claimed agent's signature, which must recover to the claimed agent.
+  const signAsClaimedAgent = claimedAgentAddress && claimedAgentSigner
+    ? async (): Promise<string> => {
+      const signature = await claimedAgentSigner(digest);
+      if (ethers.verifyMessage(digest, signature).toLowerCase() !== claimedAgentAddress.toLowerCase()) {
+        throw new Error(
+          `Cannot build authenticated sync request for "${contextGraphId}": the signature does not recover to claimed agent ${claimedAgentAddress}`,
+        );
+      }
+      return signature;
+    }
+    : undefined;
+  const setClaimedAgentSignature = (signature: string): void => {
+    const sig = ethers.Signature.from(signature);
+    request.requesterIdentityId = '0';
+    // requesterAgentAddress was already set above (and bound into the digest).
+    request.requesterSignatureR = ethers.hexlify(sig.r);
+    request.requesterSignatureVS = ethers.hexlify(sig.yParityAndS);
+  };
 
   // Phase C: ride the envelope unsigned, after the digest (cannot influence
   // authorization; only narrows the responder's result set).
   if (syncSessionId) request.syncSessionId = syncSessionId;
   if (sinceBatchId) request.sinceBatchId = sinceBatchId;
   if (assetUals) request.assetUals = assetUals;
+  if (params.refusalV1) request.refusalV1 = true;
+  if (responseEncoding) request.responseEncoding = responseEncoding;
   if (useByteBudgetPage) {
     request.pageMode = SYNC_BYTE_BUDGET_PAGE_MODE;
     request.pageRowsHint = requestedLimit;
@@ -290,34 +326,24 @@ export async function buildSyncRequestEnvelope(params: BuildSyncRequestParams): 
   // responder matches against the members-only agent gate. So a recovery
   // request MUST be signed by the member agent's OWN key (edge path) — the node
   // identity op-key would recover to a non-member and be hard-denied. Force the
-  // edge path and require the agent key locally (the recovering node IS the
-  // member, so it holds the key).
+  // edge path and require the agent's signature (the recovering node IS the
+  // member, so it holds the key, or its external signer does).
   const mustSignWithClaimedAgent = Boolean(recovery || forceClaimedAgentSignature);
   const identityId = mustSignWithClaimedAgent ? 0n : await getIdentityId();
   if (mustSignWithClaimedAgent) {
-    if (!claimedAgentAddress || !claimedAgentPrivateKey) {
+    if (!signAsClaimedAgent) {
       const requestType = recovery ? 'member-recovery' : 'agent-signed';
       throw new Error(`Cannot build ${requestType} sync request for "${contextGraphId}": missing claimed agent signing key`);
     }
-    const wallet = new ethers.Wallet(claimedAgentPrivateKey);
-    const sig = ethers.Signature.from(await wallet.signMessage(digest));
-    request.requesterIdentityId = '0';
-    // requesterAgentAddress was already set above (and bound into the digest);
-    // the responder enforces recoveredAddress === member gate entry.
-    request.requesterSignatureR = ethers.hexlify(sig.r);
-    request.requesterSignatureVS = ethers.hexlify(sig.yParityAndS);
+    // The responder enforces recoveredAddress === member gate entry.
+    setClaimedAgentSignature(await signAsClaimedAgent());
   } else if (identityId > 0n && typeof signMessage === 'function') {
     const signature = await signMessage(digest);
     request.requesterIdentityId = identityId.toString();
     request.requesterSignatureR = ethers.hexlify(signature.r);
     request.requesterSignatureVS = ethers.hexlify(signature.vs);
-  } else if (claimedAgentAddress && claimedAgentPrivateKey) {
-    const wallet = new ethers.Wallet(claimedAgentPrivateKey);
-    const sig = ethers.Signature.from(await wallet.signMessage(digest));
-    request.requesterIdentityId = '0';
-    // requesterAgentAddress was already set above (and bound into the digest).
-    request.requesterSignatureR = ethers.hexlify(sig.r);
-    request.requesterSignatureVS = ethers.hexlify(sig.yParityAndS);
+  } else if (signAsClaimedAgent) {
+    setClaimedAgentSignature(await signAsClaimedAgent());
   }
 
   if (needsAuth && (!request.requesterSignatureR || !request.requesterSignatureVS)) {

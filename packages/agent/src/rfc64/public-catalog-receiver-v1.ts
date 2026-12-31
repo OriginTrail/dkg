@@ -1,3 +1,6 @@
+import type { Rfc64PublicCatalogReceiverReconcilerV1, Rfc64PublicCatalogReceiverReconcilerBaseV1, Rfc64PublicCatalogHeadSatisfactionCheckV1 } from './public-catalog-reconciler-contract-v1.js';
+import { normalizeRfc64PublicCatalogReceiverReconcilerV1 } from './public-catalog-reconciler-contract-v1.js';
+export { normalizeRfc64PublicCatalogReceiverReconcilerV1 } from './public-catalog-reconciler-contract-v1.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -19,6 +22,7 @@
 
 import { isFinalizedChainAdmissionContention } from '@origintrail-official/dkg-chain';
 
+import { outsideCatalogExchange, withCatalogExchange } from '../internal/catalog-exchange.js';
 import {
   Rfc64CatalogProviderFailureAggregateV1,
   type Rfc64CatalogProviderTerminalFailureV1,
@@ -38,6 +42,7 @@ import {
   type Rfc64ReceiverLifecycleTaskV1,
   type Rfc64ReceiverSchedulingClassV1,
 } from './public-catalog-receiver-task-lifecycle-v1.js';
+import type { Rfc64CatalogApplyPaceV1 } from '../internal/catalog-apply-pace.js';
 import type { Rfc64PublicCatalogHeadAnnouncementV1 } from './public-catalog-transport-v1.js';
 
 export type {
@@ -45,66 +50,7 @@ export type {
   Rfc64PublicCatalogReceiverCompletionV1,
 } from './public-catalog-reconciliation-outcome-v1.js';
 
-export type Rfc64PublicCatalogReconcileResultV1 = 'applied' | 'not-found' | 'staged-only';
-
-export type Rfc64PublicCatalogHeadSatisfactionCheckV1 = (
-  announcement: Rfc64PublicCatalogHeadAnnouncementV1,
-) => Promise<boolean>;
-
-interface Rfc64PublicCatalogReceiverReconcilerBaseV1 {
-  /**
-   * Fetch, verify, activate, exact-post-read, then durably commit applied state.
-   * The operation must be idempotent so a restart can repair the semantic-store
-   * / SQLite crash gap by replaying it.
-   */
-  reconcileHead(
-    remotePeerId: string,
-    announcement: Rfc64PublicCatalogHeadAnnouncementV1,
-    signal: AbortSignal,
-  ): Promise<Rfc64PublicCatalogReconcileResultV1>;
-}
-
-/** Current full semantic reconciliation supplied by the wired service. */
-export interface Rfc64PublicCatalogCurrentReceiverReconcilerV1
-  extends Rfc64PublicCatalogReceiverReconcilerBaseV1 {
-  /**
-   * True when this exact head is durable or a newer same-scope durable head
-   * strictly supersedes it. Equal-version conflicts are never deduplicated.
-   */
-  isHeadSatisfied: Rfc64PublicCatalogHeadSatisfactionCheckV1;
-}
-
-/** Constructor compatibility for implementations compiled against the V1 name. */
-export interface Rfc64PublicCatalogLegacyReceiverReconcilerV1
-  extends Rfc64PublicCatalogReceiverReconcilerBaseV1 {
-  /** @deprecated V1 compatibility name; use isHeadSatisfied in new code. */
-  isHeadApplied: Rfc64PublicCatalogHeadSatisfactionCheckV1;
-}
-
-/** Public V1 input accepts either the established or current method name. */
-export type Rfc64PublicCatalogReceiverReconcilerV1 =
-  | Rfc64PublicCatalogCurrentReceiverReconcilerV1
-  | Rfc64PublicCatalogLegacyReceiverReconcilerV1;
-
-/** Normalize the compatibility union once at the ownership boundary. */
-export function normalizeRfc64PublicCatalogReceiverReconcilerV1(
-  reconciler: Rfc64PublicCatalogReceiverReconcilerV1,
-): Rfc64PublicCatalogCurrentReceiverReconcilerV1 {
-  if ('isHeadSatisfied' in reconciler) return reconciler;
-  if ('isHeadApplied' in reconciler) {
-    return Object.freeze({
-      reconcileHead: (
-        remotePeerId: string,
-        announcement: Rfc64PublicCatalogHeadAnnouncementV1,
-        signal: AbortSignal,
-      ) =>
-        reconciler.reconcileHead(remotePeerId, announcement, signal),
-      isHeadSatisfied: (announcement: Rfc64PublicCatalogHeadAnnouncementV1) =>
-        reconciler.isHeadApplied(announcement),
-    });
-  }
-  throw new TypeError('RFC-64 receiver reconciler requires a head satisfaction check');
-}
+export type { Rfc64PublicCatalogReconcileResultV1, Rfc64PublicCatalogHeadSatisfactionCheckV1, Rfc64PublicCatalogCurrentReceiverReconcilerV1, Rfc64PublicCatalogLegacyReceiverReconcilerV1, Rfc64PublicCatalogReceiverReconcilerV1 } from './public-catalog-reconciler-contract-v1.js';
 
 export interface Rfc64PublicCatalogReceiverOptionsV1 {
   /** Max concurrent fetch/stage chains. Default 4. */
@@ -133,6 +79,8 @@ export interface Rfc64PublicCatalogReceiverOptionsV1 {
    * receiver does not hardcode another layer's error shapes.
    */
   readonly isDeferrableError?: (error: unknown) => boolean;
+  /** Owned by the receiver from here on. Without one, lists are applied back to back. */
+  readonly applyPace?: Rfc64CatalogApplyPaceV1;
   readonly onHeadApplied?: (
     announcement: Rfc64PublicCatalogHeadAnnouncementV1,
     remotePeerId: string,
@@ -252,6 +200,10 @@ export interface Rfc64PublicCatalogReceiverStatsV1 {
   readonly admissionDeferred: number;
   /** Accepted heads currently waiting on the chain lane: neither queued nor active. */
   readonly deferred: number;
+  /** Times the rest of a graph ended in turn and its waiting heads were let through. */
+  readonly restsEnded: number;
+  /** Heads that skipped their rest because somebody waited for the receiver to be idle. */
+  readonly restsEndedForWaiter: number;
   readonly inFlight: number;
   readonly queued: number;
   readonly providerAttempts: number;
@@ -318,6 +270,15 @@ interface ReceiverProviderV1 {
   hintRevision: bigint;
 }
 
+/**
+ * A parked idle wait. `isIdle` is the waiter's OWN scope — the whole node, or
+ * one context graph — so settlement never has to know which kind it is waking.
+ */
+interface ReceiverIdleWaiterV1 {
+  readonly isIdle: () => boolean;
+  readonly resolve: () => void;
+}
+
 type ReceiverTaskOutcomeV1 =
   | { readonly kind: 'defer-admission' }
   | { readonly kind: 'aborted' }
@@ -339,14 +300,25 @@ type ReceiverTaskOutcomeV1 =
     readonly error: unknown;
   };
 
+export const RFC64_RECEIVER_ADMISSION_DEFERRAL_MS_V1 = 500;
+export const RFC64_RECEIVER_MAX_ADMISSION_DEFERRALS_V1 = 240;
+/**
+ * The longest a task may legitimately sit in admission deferral while the
+ * process-wide finalized chain-read lane is held elsewhere. Anything that waits
+ * for this receiver to go idle must allow strictly MORE than this, or a single
+ * lawfully-deferring task defeats it every time.
+ */
+export const RFC64_RECEIVER_MAX_ADMISSION_DEFERRAL_WINDOW_MS_V1 =
+  RFC64_RECEIVER_ADMISSION_DEFERRAL_MS_V1 * RFC64_RECEIVER_MAX_ADMISSION_DEFERRALS_V1;
+
 const DEFAULTS = Object.freeze({
   maxConcurrent: 4,
   maxQueue: 1024,
   maxAttempts: 3,
   maxProvidersPerHead: 8,
   retryBackoffMs: 250,
-  admissionDeferralMs: 500,
-  maxAdmissionDeferrals: 240,
+  admissionDeferralMs: RFC64_RECEIVER_ADMISSION_DEFERRAL_MS_V1,
+  maxAdmissionDeferrals: RFC64_RECEIVER_MAX_ADMISSION_DEFERRALS_V1,
 });
 
 /**
@@ -424,14 +396,13 @@ export class Rfc64PublicCatalogReceiverV1 {
   readonly #onError?: Rfc64PublicCatalogReceiverOptionsV1['onError'];
 
   /** Every exact head and its queued/deferred/terminal task lifecycle. */
-  readonly #tasks = new Rfc64ReceiverTaskLifecycleV1<ReceiverTaskV1>(
-    (task, result) => this.#observeTaskSettlement(task, result),
-  );
+  readonly #tasks: Rfc64ReceiverTaskLifecycleV1<ReceiverTaskV1>;
+  readonly #applyPace: Rfc64CatalogApplyPaceV1 | undefined;
   /** Execution promises only; task state and scope ownership live in #tasks. */
   readonly #active = new Set<Promise<void>>();
   readonly #closing = new AbortController();
   #closed = false;
-  #idleWaiters: Array<() => void> = [];
+  #idleWaiters: ReceiverIdleWaiterV1[] = [];
 
   readonly #admissionDeferralMs: number;
   readonly #maxAdmissionDeferrals: number;
@@ -441,6 +412,8 @@ export class Rfc64PublicCatalogReceiverV1 {
 
   #scheduled = 0;
   #admissionDeferred = 0;
+  #restsEnded = 0;
+  #restsEndedForWaiter = 0;
   #dedupedInFlight = 0;
   #dedupedAlreadyApplied = 0;
   #applied = 0;
@@ -463,6 +436,15 @@ export class Rfc64PublicCatalogReceiverV1 {
     const normalizedReconciler = normalizeRfc64PublicCatalogReceiverReconcilerV1(reconciler);
     this.#reconciler = normalizedReconciler;
     this.#isHeadSatisfied = normalizedReconciler.isHeadSatisfied;
+    this.#applyPace = options.applyPace;
+    this.#tasks = new Rfc64ReceiverTaskLifecycleV1<ReceiverTaskV1>(
+      (task, result) => this.#observeTaskSettlement(task, result),
+      options.applyPace,
+    );
+    this.#applyPace?.onRestOver((contextGraphId) => {
+      if (this.#tasks.nextTurn(contextGraphId)) this.#restsEnded += 1;
+      this.#pump();
+    });
     this.#maxConcurrent = rfc64ReceiverPositiveIntV1(
       options.maxConcurrent,
       DEFAULTS.maxConcurrent,
@@ -512,6 +494,21 @@ export class Rfc64PublicCatalogReceiverV1 {
     remotePeerId: string,
   ): void {
     this.scheduleMany([{ announcement, remotePeerId }]);
+  }
+
+  /**
+   * True while this receiver admits work and holds no queued, deferred, or
+   * running ambient task for this exact head: scheduling it now could only
+   * start a new task, never add a provider or a fresh hint to existing work.
+   */
+  hasNoPendingTaskForHead(announcement: Rfc64PublicCatalogHeadAnnouncementV1): boolean {
+    return !this.#closed
+      && this.#tasks.pending(rfc64ReceiverHeadKeyV1(announcement)) === undefined;
+  }
+
+  /** Whether a background pull of this scope's current head has to wait for its graph's rest. */
+  holdsBackgroundPull(scope: Parameters<typeof rfc64ReceiverCatalogScopeKeyV1>[0]): boolean {
+    return this.#tasks.holdsBackgroundPull(rfc64ReceiverCatalogScopeKeyV1(scope));
   }
 
   /** Atomically retain all discovered providers before the first fetch starts. */
@@ -647,6 +644,8 @@ export class Rfc64PublicCatalogReceiverV1 {
       );
       this.#tasks.schedule(task);
     }
+    // A full queue drops the newest hint: resting heads never fill more than half of it.
+    if (this.#tasks.queuedCount * 2 > this.#maxQueue) this.#tasks.endRest();
     this.#pump();
   }
 
@@ -689,6 +688,7 @@ export class Rfc64PublicCatalogReceiverV1 {
       key,
       scopeKey: rfc64ReceiverCatalogScopeKeyV1(first.announcement),
       contextGraphId: first.announcement.contextGraphId,
+      authorAddress: first.announcement.authorAddress,
       catalogVersion: parseCatalogVersionV1(first.announcement.catalogVersion),
       schedulingPolicy: rfc64ReceiverSchedulingPolicyV1(schedulingClass),
       cancellation: new AbortController(),
@@ -728,6 +728,7 @@ export class Rfc64PublicCatalogReceiverV1 {
     }
     this.#scheduled += inputs.length;
     const first = inputs[0]!;
+    let evictedAmbient = false;
     if (
       schedulingClass === 'verified-current-head'
       && !this.#hasAdmissionCapacity()
@@ -741,7 +742,7 @@ export class Rfc64PublicCatalogReceiverV1 {
       const finalizeAmbient = this.#tasks.queuedCount >= this.#maxQueue
         ? this.#tasks.finalizeOneQueuedWhere.bind(this.#tasks)
         : this.#tasks.finalizeOneNonRunningWhere.bind(this.#tasks);
-      const evicted = finalizeAmbient(
+      evictedAmbient = finalizeAmbient(
         (task) => task.schedulingPolicy.schedulingClass === 'ambient',
         (task) => createRfc64PublicCatalogReceiverCompletionV1({
           outcome: 'dropped',
@@ -749,7 +750,7 @@ export class Rfc64PublicCatalogReceiverV1 {
         }),
         (waiter) => this.#safeNotify(waiter),
       );
-      if (evicted) this.#droppedQueueFull += 1;
+      if (evictedAmbient) this.#droppedQueueFull += 1;
     }
     if (!this.#hasAdmissionCapacity()) {
       this.#droppedQueueFull += 1;
@@ -766,6 +767,9 @@ export class Rfc64PublicCatalogReceiverV1 {
         outcome: 'dropped',
         providerAttempts: 0,
       }));
+      // Requeued deferrals can leave the queue over its bound, so one eviction
+      // does not always buy admission; the evicted graph may be idle regardless.
+      if (evictedAmbient) this.#settleIdleWaiters();
       return;
     }
     this.#safeNotify(() => this.#onAttemptStart?.(first.announcement));
@@ -790,16 +794,75 @@ export class Rfc64PublicCatalogReceiverV1 {
       });
     }
     this.#pump();
+    // The evicted ambient task can belong to ANY context graph and may have
+    // been that graph's last one. Settle only now that the admitted task is
+    // scheduled: evicting and admitting within one graph must not wake its
+    // waiter in the gap between the two.
+    if (evictedAmbient) this.#settleIdleWaiters();
   }
 
-  /** Resolve once no work is queued or in-flight. */
+  /** Resolve once no work is queued or in-flight; heads that come later and rest don't count. */
   whenIdle(): Promise<void> {
-    if (this.#isIdle()) return Promise.resolve();
-    return new Promise<void>((resolve) => this.#idleWaiters.push(resolve));
+    this.#endRestsForWaiter();
+    return this.#whenIdle(() => this.#tasks.isIdle);
+  }
+
+  /**
+   * Resolve once ONE context graph has no work queued, deferred, or in-flight,
+   * without waiting for other context graphs to drain theirs. Scoped is not
+   * unqueued: this graph's own tasks still take their turn in the shared FIFO
+   * queue and slot pool, so other graphs' work ahead of them delays this too.
+   */
+  whenIdleForContextGraph(
+    contextGraphId: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (signal?.aborted !== true) this.#endRestsForWaiter(contextGraphId);
+    return this.#whenIdle(
+      () => this.#tasks.isIdleForContextGraph(contextGraphId),
+      signal,
+    );
+  }
+
+  #endRestsForWaiter(contextGraphId?: string): void {
+    const ended = this.#tasks.endRestsForWaiter(contextGraphId);
+    this.#restsEndedForWaiter += ended;
+    if (ended > 0) this.#pump();
+  }
+
+  #whenIdle(isIdle: () => boolean, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    if (isIdle()) return Promise.resolve();
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let waiter!: ReceiverIdleWaiterV1;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        const index = this.#idleWaiters.indexOf(waiter);
+        if (index >= 0) this.#idleWaiters.splice(index, 1);
+        signal?.removeEventListener('abort', onAbort);
+        reject(signal?.reason ?? new DOMException(
+          'RFC-64 receiver idle wait aborted',
+          'AbortError',
+        ));
+      };
+      waiter = { isIdle, resolve: finish };
+      this.#idleWaiters.push(waiter);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) onAbort();
+    });
   }
 
   /** Fence queued, deferred, and active work for one no-longer-selected CG. */
   cancelContextGraph(contextGraphId: string): void {
+    this.#applyPace?.forget(contextGraphId);
     this.#tasks.cancelContextGraph(
       contextGraphId,
       new Error(`RFC-64 receiver selection inactive for ${contextGraphId}`),
@@ -809,7 +872,11 @@ export class Rfc64PublicCatalogReceiverV1 {
       }),
       (waiter) => this.#safeNotify(waiter),
     );
-    if (this.#isIdle()) this.#resolveIdle();
+    // Unconditional: this context graph's queued and deferred tasks are gone
+    // even when the node as a whole is still busy, and a scoped waiter for it
+    // must not outlive them. Running tasks are only aborted here; they leave
+    // through their run's `.finally`, which settles again.
+    this.#settleIdleWaiters();
   }
 
   /**
@@ -822,8 +889,24 @@ export class Rfc64PublicCatalogReceiverV1 {
       return;
     }
     this.#closed = true;
+    this.#applyPace?.close();
     this.#tasks.abortAll(new Error('RFC-64 public catalog receiver closing'));
     this.#tasks.clearDeferredTimers();
+    this.#finalizeNonRunningAsClosed();
+    this.#closing.abort(new Error('RFC-64 public catalog receiver closing'));
+    await Promise.allSettled([...this.#active]);
+    // A run whose `.then` had already deferred or requeued its task was still
+    // `running` when the fence above ran, so that pass skipped it; its timer is
+    // cleared and a closed receiver never pumps, so nothing else would finalize
+    // it. Sweep again now that every run has drained.
+    this.#finalizeNonRunningAsClosed();
+    // Only now has every task settled, so per-waiter evaluation releases all
+    // waiters, scoped or not. That matters: the graceful-close fence awaits
+    // this same wait, and a waiter left parked here would hang shutdown.
+    this.#settleIdleWaiters();
+  }
+
+  #finalizeNonRunningAsClosed(): void {
     this.#tasks.finalizeNonRunning(
       (task) => createRfc64PublicCatalogReceiverCompletionV1({
         outcome: 'closed',
@@ -831,9 +914,6 @@ export class Rfc64PublicCatalogReceiverV1 {
       }),
       (waiter) => this.#safeNotify(waiter),
     );
-    this.#closing.abort(new Error('RFC-64 public catalog receiver closing'));
-    await Promise.allSettled([...this.#active]);
-    this.#resolveIdle();
   }
 
   stats(): Rfc64PublicCatalogReceiverStatsV1 {
@@ -851,6 +931,8 @@ export class Rfc64PublicCatalogReceiverV1 {
       preemptedActive: this.#preemptedActive,
       admissionDeferred: this.#admissionDeferred,
       deferred: this.#tasks.deferredCount,
+      restsEnded: this.#restsEnded,
+      restsEndedForWaiter: this.#restsEndedForWaiter,
       inFlight: this.#tasks.activeCount,
       queued: this.#tasks.queuedCount,
       providerAttempts: this.#providerAttempts,
@@ -978,7 +1060,7 @@ export class Rfc64PublicCatalogReceiverV1 {
         this.#tasks.finishRunning(task);
         this.#active.delete(run);
         if (!this.#closed) this.#pump();
-        if (this.#isIdle()) this.#resolveIdle();
+        this.#settleIdleWaiters();
       });
       this.#active.add(run);
     }
@@ -1008,7 +1090,8 @@ export class Rfc64PublicCatalogReceiverV1 {
         providerAttempts: task.providerAttempts ?? 0,
         error: new Error('RFC-64 receiver gave up waiting for the finalized chain-read lane'),
       }));
-      if (this.#isIdle()) this.#resolveIdle();
+      // No settle here: this only runs from the run's `.then`, where the task
+      // is still active, and that run's `.finally` settles right after.
       return;
     }
     // Registered BEFORE the timer is armed: between these two statements the
@@ -1023,7 +1106,7 @@ export class Rfc64PublicCatalogReceiverV1 {
           outcome: 'closed',
           providerAttempts: task.providerAttempts ?? 0,
         }));
-        if (this.#isIdle()) this.#resolveIdle();
+        this.#settleIdleWaiters();
         return;
       }
       if (this.#tasks.requeue(task)) this.#pump();
@@ -1103,11 +1186,14 @@ export class Rfc64PublicCatalogReceiverV1 {
           recordProviderAttempt();
           return { kind: 'already-applied', announcement: provider.announcement };
         }
-        const result = await this.#reconciler.reconcileHead(
+        // Applying a list holds up the shares of its graph. So only the first list of an author since
+        // the start is fetched in one go; the ones after it leave the shares time between them.
+        const fetching = this.#tasks.hasSettled(task.scopeKey) ? outsideCatalogExchange : withCatalogExchange;
+        const result = await fetching(async () => this.#reconciler.reconcileHead(
           provider.peerId,
           provider.announcement,
           task.cancellation.signal,
-        );
+        ));
         if (task.cancellation.signal.aborted) return { kind: 'aborted' };
         recordProviderAttempt();
         if (result === 'not-found') {
@@ -1337,20 +1423,29 @@ export class Rfc64PublicCatalogReceiverV1 {
     ));
   }
 
-  #isIdle(): boolean {
-    return this.#tasks.isIdle;
-  }
-
   #hasAdmissionCapacity(): boolean {
     return this.#tasks.queuedCount < this.#maxQueue
       && this.#tasks.pendingCount < this.#maxQueue + this.#maxConcurrent;
   }
 
-  #resolveIdle(): void {
-    if (!this.#isIdle()) return;
-    const waiters = this.#idleWaiters;
+  /**
+   * Wake every waiter whose OWN scope has gone idle. Global waiters still wait
+   * for global idle; a waiter scoped to one context graph wakes as soon as that
+   * graph's work has drained, even while other graphs keep the node busy.
+   *
+   * Call sites run this unconditionally: a task leaving the lifecycle can idle
+   * ONE graph while the node stays busy, so "is the node idle?" is no longer a
+   * usable shortcut, and a site that skips it strands that graph's waiter
+   * until some unrelated run happens to finish.
+   */
+  #settleIdleWaiters(): void {
+    if (this.#idleWaiters.length === 0) return;
+    const parked = this.#idleWaiters;
     this.#idleWaiters = [];
-    for (const resolve of waiters) resolve();
+    for (const waiter of parked) {
+      if (waiter.isIdle()) waiter.resolve();
+      else this.#idleWaiters.push(waiter);
+    }
   }
 }
 

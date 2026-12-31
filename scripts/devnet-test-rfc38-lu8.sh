@@ -7,8 +7,9 @@
 #
 #   1. REQUEST VALIDATION — verify-batch without explicit quads is
 #      rejected because local graph reconstruction is not batch-scoped.
-#      The happy path then calls verify-batch with exact caller-supplied
-#      plaintext quads and must return ok=true.
+#      The happy path first reads the 5 published quads in the member's
+#      own verifiable memory, then calls verify-batch with them and must
+#      return ok=true for every published root.
 #
 #   2. ROOT-MISMATCH — Member calls verify-batch with a forged set of
 #      quads (adds an injected triple) but the real expectedRoot.
@@ -17,7 +18,11 @@
 #   3. REJECTION GOSSIP — On the failed verify, member calls
 #      POST /api/knowledge-assets/batch-rejections/report. The endpoint
 #      writes a structured BatchRejected record into SWM. We then query
-#      the local SWM via /api/query and confirm the record is present.
+#      the member's SWM via /api/query and confirm the record is present.
+#      This script can't show that the record reaches another node: it runs
+#      the member in the legacy receiver lane, and the other nodes, in the
+#      catalog lane, reject root-scope shares of that lane for a public CG.
+#      devnet-test-rfc38-e2e.sh reads a record on a node that didn't report it.
 #
 # Talks ONLY to the daemon HTTP API + Hardhat RPC.
 
@@ -27,11 +32,15 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=devnet-publish-helpers.sh
 source "$SCRIPT_DIR/devnet-publish-helpers.sh"
+# shellcheck source=devnet-curated-join-helpers.sh
+source "$SCRIPT_DIR/devnet-curated-join-helpers.sh"
+# shellcheck source=devnet-privacy-helpers.sh
+source "$SCRIPT_DIR/devnet-privacy-helpers.sh"
 DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 API_PORT_BASE=9201
 CURATOR_NODE=5
 MEMBER_NODE=6
-EVM_RPC="http://127.0.0.1:8545"
+EVM_RPC="http://127.0.0.1:${HARDHAT_PORT:-8545}"
 
 log()  { echo "[lu8-validate] $*"; }
 warn() { echo "[lu8-validate] WARN: $*" >&2; }
@@ -70,6 +79,51 @@ parse_json() {
     })
   "
 }
+
+# LU-8 exercises the legacy batch-verification/reporting surface. Its
+# publisher finalizes every test KA into VM, removing the source SWM copies;
+# the default RFC-64 catalog receiver has no selected SWM snapshots for those
+# assets and intentionally skips legacy VM sync. Give the member the legacy
+# receiver lane for this compatibility scenario, then restore its exact config.
+LU8_MEMBER_CONFIG_BACKUP=""
+restore_member_config() {
+  local status="$1"
+  trap - EXIT INT TERM
+  if [ -n "$LU8_MEMBER_CONFIG_BACKUP" ] && [ -f "$LU8_MEMBER_CONFIG_BACKUP" ]; then
+    if cp "$LU8_MEMBER_CONFIG_BACKUP" "$(node_dir "$MEMBER_NODE")/config.json" &&
+       "$SCRIPT_DIR/devnet.sh" restart-node "$MEMBER_NODE" >/dev/null 2>&1; then
+      rm -f "$LU8_MEMBER_CONFIG_BACKUP"
+    else
+      warn "member config restore failed; backup retained at $LU8_MEMBER_CONFIG_BACKUP"
+      status=1
+    fi
+  fi
+  exit "$status"
+}
+
+configure_legacy_member() {
+  local config
+  config="$(node_dir "$MEMBER_NODE")/config.json"
+  [ -f "$config" ] || fail "member config missing: $config"
+  LU8_MEMBER_CONFIG_BACKUP=$(mktemp "${TMPDIR:-/tmp}/rfc38-lu8-member-XXXXXX")
+  cp "$config" "$LU8_MEMBER_CONFIG_BACKUP"
+  trap 'restore_member_config $?' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  node -e '
+    const fs = require("fs");
+    const path = process.argv[1];
+    const config = JSON.parse(fs.readFileSync(path, "utf8"));
+    config.rfc64Catalog = { ...config.rfc64Catalog,
+      rollout: { ...config.rfc64Catalog?.rollout, killSwitch: true } };
+    fs.writeFileSync(path, JSON.stringify(config, null, 2));
+  ' "$config"
+  "$SCRIPT_DIR/devnet.sh" restart-node "$MEMBER_NODE" >/dev/null 2>&1 ||
+    fail "member did not restart in the legacy receiver lane"
+  log "✓ member uses the legacy receiver lane for LU-8"
+}
+
+configure_legacy_member
 
 CURATOR_AGENT=$(api_call "$CURATOR_NODE" GET /api/agent/identity | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).agentAddress))')
 CURATOR_PEER=$(api_call "$CURATOR_NODE" GET /api/agent/identity | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).peerId))')
@@ -129,8 +183,50 @@ MERKLE_ROOT=$(parse_json "$KC_RESP" '.merkleRoot')
 [ -n "$MERKLE_ROOT" ] || fail "could not resolve merkleRoot via /api/kc: $KC_RESP"
 log "✓ published txHash=$TX_HASH merkleRoot=$MERKLE_ROOT"
 
-# Pause for gossip + chain settling
-sleep 5
+# Since v10.0.7 an Edge does not activate a discovered public CG merely by
+# seeing its metadata. Install the curator's registered graph through the
+# replica subscription route; a foreign wallet-scoped create cannot do that.
+log "Member subscribes to the curator's registered public CG..."
+rfc38_subscribe "$MEMBER_NODE" "$PUB_CG"
+MEMBER_ACTIVE=false
+for _ in $(seq 1 30); do
+  MEMBER_ACTIVE=$(api_call "$MEMBER_NODE" GET /api/context-graph/subscriptions | \
+    CG_ID="$PUB_CG" node -e '
+      let body = "";
+      process.stdin.on("data", chunk => body += chunk);
+      process.stdin.on("end", () => {
+        try {
+          const row = JSON.parse(body).subscriptions?.find(entry => entry.contextGraphId === process.env.CG_ID);
+          console.log(row?.subscribed === true ? "true" : "false");
+        } catch { console.log("false"); }
+      });
+    ')
+  [ "$MEMBER_ACTIVE" = true ] && break
+  sleep 2
+done
+[ "$MEMBER_ACTIVE" = true ] || fail "member subscription is not locally active for $PUB_CG"
+log "✓ member has an active subscription to the curator's public CG"
+
+# Subscription establishes read interest, not membership. This scenario's
+# rejection report writes into the public CG, so admit the reporting member
+# through the real signed join flow before testing that write.
+devnet_connect_member_to_curator "$MEMBER_NODE" "$CURATOR_NODE" ||
+  fail "member could not connect to curator before signed join"
+JOIN_BODY=$(devnet_signed_curated_join_body "$MEMBER_NODE" "$CURATOR_PEER" "$PUB_CG" rfc38-lu8-member) ||
+  fail "member sign-join failed"
+JOIN_REQUEST=$(devnet_request_curated_join "$MEMBER_NODE" "$PUB_CG" "$JOIN_BODY") ||
+  fail "member request-join failed"
+[ "$(parse_json "$JOIN_REQUEST" '.status')" = pending ] || fail "member request-join failed: $JOIN_REQUEST"
+devnet_wait_curated_join_pending "$CURATOR_NODE" "$PUB_CG" "$MEMBER_AGENT" ||
+  fail "curator did not receive the member's join request within 120 s: $JOIN_REQUEST"
+JOIN_APPROVAL=$(devnet_approve_curated_join "$CURATOR_NODE" "$PUB_CG" "$MEMBER_AGENT") ||
+  fail "curator approve-join request failed"
+[ "$(parse_json "$JOIN_APPROVAL" '.status')" = approved ] || fail "curator approve-join failed: $JOIN_APPROVAL"
+log "✓ curator approved the reporting member's signed join"
+
+devnet_wait_curated_member_ready "$MEMBER_NODE" "$PUB_CG" "$MEMBER_AGENT" ||
+  fail "approved member did not become locally ready for $PUB_CG"
+log "✓ reporting member has the curator allowlist locally"
 
 # ===========================================================================
 # SCENARIO 1 — Request validation + happy path on the member side.
@@ -155,23 +251,20 @@ VERIFY_MISSING_QUADS=$(printf '%s\n' "$VERIFY_MISSING_QUADS_WITH_STATUS" | sed '
 log "verify-batch missing-quads response: $VERIFY_MISSING_QUADS"
 [ "$VERIFY_MISSING_QUADS_STATUS" = "400" ] || fail "verify-batch missing-quads status=$VERIFY_MISSING_QUADS_STATUS (expected 400): $VERIFY_MISSING_QUADS"
 MISSING_QUADS_ERROR=$(parse_json "$VERIFY_MISSING_QUADS" '.error')
-if printf '%s' "$MISSING_QUADS_ERROR" | grep -q 'requires explicit `quads`'; then
+if grep -q 'requires explicit `quads`' <<<"$MISSING_QUADS_ERROR"; then
   log "✓ Scenario 1: verify-batch rejects omitted quads with HTTP 400 before ambiguous reconstruction"
 else
   fail "verify-batch missing-quads response did not mention explicit quads requirement: $VERIFY_MISSING_QUADS"
 fi
 
-# Exercise the explicit-quads path (caller-supplied plaintext). This is the
-# path a member uses after catchup once they've decrypted ciphertext, and is
-# the only path that's batch-scoped for the verifier API.
-log "Calling verify-batch with explicit caller-supplied quads (member-side simulation)..."
-if devnet_verify_each_published_root "$MEMBER_NODE" "$PUB_CG" "$QUADS"; then
-  EXPLICIT_OK=true
-  log "✓ Scenario 1b: explicit-quads verify ok=true for all published roots (member can verify once it has the plaintext)"
-else
-  EXPLICIT_OK=false
-  warn "explicit-quads verify failed for one or more roots"
-fi
+# Exercise the explicit-quads path, the only one that's batch-scoped for the
+# verifier API. The member verifies what it holds: the verify call alone would
+# say nothing about the member, as it only hashes what the caller passes.
+RFC38_LAYER=verifiable-memory rfc38_wait_quads "$MEMBER_NODE" "$PUB_CG" "$QUADS" member
+log "Calling verify-batch with the quads the member holds..."
+devnet_verify_each_published_root "$MEMBER_NODE" "$PUB_CG" "$QUADS" \
+  || fail "explicit-quads verify failed for one or more roots"
+log "✓ Scenario 1b: explicit-quads verify ok=true for all published roots"
 
 # ===========================================================================
 # SCENARIO 2 — Root-mismatch detection.
@@ -222,29 +315,40 @@ REPORT_BODY=$(VERIFY_BAD="$VERIFY_BAD" PUB_CG="$PUB_CG" STAMP="$STAMP" node -e '
     verifyResult: vr
   }));
 ')
-REPORT_RESP=$(api_call "$MEMBER_NODE" POST /api/knowledge-assets/batch-rejections/report "$REPORT_BODY")
+REPORT_DIGEST=""
+# A successful subscribe response only queues catch-up. Under a transient
+# authority RPC circuit, that job can fail before the member receives its
+# local graph declaration. Reporting a rejection is a write and must wait
+# for that declaration; retry the failed catch-up rather than counting the
+# durable subscription row itself as readiness.
+for attempt in $(seq 1 36); do
+  REPORT_RESP=$(api_call "$MEMBER_NODE" POST /api/knowledge-assets/batch-rejections/report "$REPORT_BODY")
+  REPORT_DIGEST=$(parse_json "$REPORT_RESP" '.record?.digest')
+  [ -z "$REPORT_DIGEST" ] || break
+  REPORT_CODE=$(parse_json "$REPORT_RESP" '.code')
+  case "$REPORT_CODE" in
+    CONTEXT_GRAPH_NOT_FOUND|CONTEXT_GRAPH_NOT_WRITABLE|CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE) ;;
+    *) fail "rejection report failed: $REPORT_RESP" ;;
+  esac
+  CATCHUP_RESP=$(api_call "$MEMBER_NODE" GET "/api/sync/catchup-status?contextGraphId=$PUB_CG")
+  CATCHUP_STATUS=$(parse_json "$CATCHUP_RESP" '.status')
+  [ "$CATCHUP_STATUS" != denied ] || fail "member catch-up was denied: $CATCHUP_RESP"
+  if [ "$CATCHUP_STATUS" = failed ] || [ "$CATCHUP_STATUS" = unreachable ] || [ "$CATCHUP_STATUS" = deferred ]; then
+    RETRY_SUB=$(api_call_with_status "$MEMBER_NODE" POST /api/context-graph/subscribe "{\"contextGraphId\":\"$PUB_CG\",\"includeSharedMemory\":true}")
+    RETRY_STATUS=$(printf '%s\n' "$RETRY_SUB" | tail -n 1)
+    case "$RETRY_STATUS" in
+      200|429|503) ;;
+      *) fail "member catch-up retry failed (HTTP $RETRY_STATUS): $RETRY_SUB" ;;
+    esac
+  fi
+  log "member graph declaration pending (attempt $attempt/36; catch-up ${CATCHUP_STATUS:-unknown})"
+  sleep 10
+done
+[ -n "$REPORT_DIGEST" ] || fail "member graph declaration did not recover for rejection reporting: $REPORT_RESP"
 log "report response: $REPORT_RESP"
-REPORT_GOSSIPED=$(parse_json "$REPORT_RESP" '.gossiped')
-REPORT_DIGEST=$(parse_json "$REPORT_RESP" '.record.digest')
-[ -n "$REPORT_DIGEST" ] || fail "no digest in report response: $REPORT_RESP"
-log "✓ Rejection record minted: digest=$REPORT_DIGEST gossiped=$REPORT_GOSSIPED"
-
-sleep 2
-
-log "Querying member's local SWM for the rejection record..."
-QUERY_RESP=$(api_call "$MEMBER_NODE" POST /api/query "$(cat <<EOF
-{ "contextGraphId": "$PUB_CG",
-  "graphSuffix": "_shared_memory",
-  "sparql": "SELECT ?p ?o WHERE { <did:dkg:batch-rejection:$REPORT_DIGEST> ?p ?o }" }
-EOF
-)")
-log "rejection record query: $QUERY_RESP"
-BINDING_COUNT=$(printf '%s' "$QUERY_RESP" | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>{try{const j=JSON.parse(d);console.log((j?.result?.bindings||[]).length)}catch{console.log(0)}})')
-if [ "$BINDING_COUNT" -ge 4 ]; then
-  log "✓ Scenario 3: BatchRejection record present in SWM ($BINDING_COUNT triples)"
-else
-  warn "expected ≥4 triples for the rejection record; got $BINDING_COUNT"
-fi
+[ "$(parse_json "$REPORT_RESP" '.gossiped')" = true ] || fail "the rejection record was not written to shared memory: $REPORT_RESP"
+rfc38_wait_rejection_record "$MEMBER_NODE" "$PUB_CG" "$REPORT_DIGEST" "the reporting member"
+log "✓ Scenario 3: rejection record minted and shared: digest=$REPORT_DIGEST"
 
 log ""
 log "================================================================"
@@ -253,7 +357,7 @@ log "================================================================"
 log "  Public CG:    did:dkg:context-graph:$PUB_CG (onChainId=$ON_CHAIN_ID)"
 log "  Tx Hash:      $TX_HASH"
 log "  MerkleRoot:   $MERKLE_ROOT"
-log "  Verify ok:    $EXPLICIT_OK  (scenario 1b)"
+log "  Verify ok:    true for all roots, with the member's own data  (scenario 1b)"
 log "  Forged reason: $BAD_REASON  (scenario 2)"
 log "  Rejection digest: $REPORT_DIGEST  (scenario 3)"
 log "================================================================"

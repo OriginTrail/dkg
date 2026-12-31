@@ -83,8 +83,10 @@ describe('worker catch-up retry folding', () => {
     );
 
     expect(durableCalls).toBe(3);
+    expect(result.diagnostics?.attemptTotals?.durable.attempts).toBe(3);
+    expect(result.diagnostics?.durable.deferredBackpressure).toBe(0);
     // Two refusals happened, so two must be reported.
-    expect(result.diagnostics?.durable.deferredBackpressure).toBe(2);
+    expect(result.diagnostics?.attemptTotals?.durable.deferredBackpressure).toBe(2);
     // The job itself was not cut short: the latest attempt was admitted.
     expect(result.deferredBackpressure).toBe(0);
     expect(result.peersSucceeded).toBe(1);
@@ -128,8 +130,8 @@ describe('worker catch-up retry folding', () => {
     expect(result.deferredBackpressure).toBe(0);
     // The cumulative counters are still reported — they are the observability
     // the fold exists for; they just do not decide the peer's verdict.
-    expect(result.diagnostics?.sharedMemory.failedPhases).toBe(1);
-    expect(result.diagnostics?.sharedMemory.deferredBackpressure).toBe(1);
+    expect(result.diagnostics?.attemptTotals?.sharedMemory.failedPhases).toBe(1);
+    expect(result.diagnostics?.attemptTotals?.sharedMemory.deferredBackpressure).toBe(1);
   });
 
   it('classifies a retried public CG with the same classifier as an un-retried one', async () => {
@@ -183,6 +185,6 @@ describe('worker catch-up retry folding', () => {
     // clean — as it is when the very same response arrives without a retry.
     expect(result.peersSucceeded).toBe(1);
     expect(result.deferredBackpressure).toBe(0);
-    expect(result.diagnostics?.sharedMemory.failedPhases).toBe(1);
+    expect(result.diagnostics?.attemptTotals?.sharedMemory.failedPhases).toBe(1);
   });
 });

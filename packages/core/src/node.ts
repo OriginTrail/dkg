@@ -5,6 +5,7 @@ import {
   EDGE_NODE_MAX_CONNECTIONS,
   DEFAULT_RELAY_RESERVATION_COUNT,
   validateRelayReservationCount,
+  resolveRelayServer,
   validateRelayServerCapacity,
   deriveRelayCaps,
 } from './relay-capacity-policy.js';
@@ -35,10 +36,8 @@ import { bootstrap } from '@libp2p/bootstrap';
 import { kadDHT, type KadDHT } from '@libp2p/kad-dht';
 import { gossipsub, type GossipSub } from '@libp2p/gossipsub';
 import { mdns } from '@libp2p/mdns';
-import { identify } from '@libp2p/identify';
+import { identify, identifyPush } from '@libp2p/identify';
 import { ping, type Ping } from '@libp2p/ping';
-import { circuitRelayTransport } from '@libp2p/circuit-relay-v2';
-import { circuitRelayServer } from '@libp2p/circuit-relay-v2';
 import { dcutr } from '@libp2p/dcutr';
 import { autoNAT } from '@libp2p/autonat';
 import type { ConnectionGater } from '@libp2p/interface';
@@ -46,15 +45,22 @@ import { generateKeyPair, privateKeyFromRaw } from '@libp2p/crypto/keys';
 import { peerIdFromString, peerIdFromPrivateKey } from '@libp2p/peer-id';
 import { ed25519GetPublicKey } from './crypto/ed25519.js';
 import type { ConnectionTransport, DKGNodeConfig } from './types.js';
-import { DKG_GOSSIP_MAX_RPC_BYTES, dhtProtocolForNetwork } from './constants.js';
+import { DKG_GOSSIP_MAX_RPC_BYTES, dhtProtocolForNetwork, gossipMaxTopicBytesPerPeer } from './constants.js';
 import { POOLED_MESSAGE_PROTOCOL } from './message-stream-pool.js';
 import { RelayMetricsAdapter, RELAY_V2_STOP_CODEC } from './libp2p-metrics-adapter.js';
 import { readRelayReservations, readConnectionStreams } from './relay-internal-shapes.js';
+import { buildRelayServer } from './relay-reservation-timers.js';
+import { connectionsOutsideCallers } from './outside-callers.js';
+import { connectionMonitorOptions, connectionMonitorPingService } from './connection-monitor-policy.js';
 import { RelayFlapGuard, buildRelayFlapConnectionGater } from './relay-flap-guard.js';
 import { buildActiveRelayNetworkPolicy } from './relay-network-policy.js';
-import { parseCircuitRelayPeerIds, type RelayedConnectionGater } from './relay-path.js';
-import { isPublicLikeAddress } from './network/address-policy.js';
+import { buildRelayClientTransport } from './relay-client-transport.js';
+import { NetworkPeerDialPolicy, peerIdFromRelayAddress } from './network-peer-dial-policy.js';
+import { combineConnectionGaters, type SyncConnectionGater } from './connection-gater-combiner.js';
+import { parseCircuitRelayPeerIds } from './relay-path.js';
+import { isPublicLikeAddress, isPublicOrCircuitAddress } from './network/address-policy.js';
 import type { ConfiguredRelayTarget } from './network/relay-target.js';
+import { startPeerAddressRenewal } from './peer-address-renewal.js';
 
 export {
   isLocalOrInternalHostname,
@@ -323,7 +329,6 @@ export function buildKadDHTOptions(
     : { protocol };
 }
 
-
 interface RelayTarget {
   peerId: ReturnType<typeof peerIdFromString>;
   /**
@@ -337,14 +342,6 @@ interface RelayTarget {
   addrs: any[];
 }
 
-/**
- * Conservative classifier matching `isMultiaddrRemotelyDialable` in
- * `packages/node-ui/src/ui/components/Modals/ShareProjectModal.tsx`.
- * Returns true for addresses a remote peer could plausibly dial without
- * traversing a circuit relay (i.e. global IPv4 / IPv6 / DNS-based).
- * Circuit-relay addresses are checked separately by callers because the
- * "peer record is dialable" signal merges both classes.
- */
 /**
  * True when the node advertises at least one DIRECT (non-circuit) public
  * self-address — i.e. peers can dial it without a relay hop. Such a node does
@@ -368,6 +365,16 @@ export function nodeHasDirectPublicAddress(selfAddrs: readonly string[]): boolea
   );
 }
 
+/**
+ * libp2p `announceFilter` of `announcePublicAddressesOnly`: the node's own
+ * addresses that a peer on a public network can dial. libp2p applies it to
+ * `getMultiaddrs()`, the self peer record and identify (push included), so
+ * the circuits the relay watchdog reads stay in.
+ */
+export function announcePublicAddresses<T extends { toString(): string }>(addresses: T[]): T[] {
+  return addresses.filter((address) => isPublicOrCircuitAddress(address.toString()));
+}
+
 export class DKGNode {
   private node: Libp2p<DKGServices> | null = null;
   private readonly config: DKGNodeConfig;
@@ -375,6 +382,7 @@ export class DKGNode {
   private readonly relayedPeers = new Set<string>();
   private readonly relayFlapGuard = new RelayFlapGuard();
   private relayWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  private peerAddressRenewal: ReturnType<typeof startPeerAddressRenewal>;
   private relayTargets: RelayTarget[] = [];
   private relayWatchdogConsecutiveFailures = 0;
   /**
@@ -412,6 +420,13 @@ export class DKGNode {
    * the config.
    */
   private relayCapacity: number | null = null;
+  /**
+   * Transport-level network isolation for the running libp2p instance
+   * (other-network relays + identity-rejected peers). Null when the node has
+   * no `networkIdentity`, runs with `networkPeerIsolation: false`, or is not
+   * started.
+   */
+  private networkPeerDialPolicy: NetworkPeerDialPolicy | null = null;
   /**
    * AbortController whose signal is wired into long-await sites
    * (currently: `ProtocolRouter.readAll` via `stopSignal` below). PR-6:
@@ -486,8 +501,7 @@ export class DKGNode {
       peerDiscovery.push(mdns());
     }
 
-    const isCore = this.config.nodeRole === 'core';
-    const enableRelay = this.config.enableRelayServer ?? isCore;
+    const enableRelay = resolveRelayServer(this.config);
 
     // Relay-server capacity tuning. When relay is enabled, derive HOP/STOP
     // stream caps and the connectionManager.maxConnections ceiling from
@@ -746,43 +760,41 @@ export class DKGNode {
       activeNetworkRelayPeerIds,
       { log: (message) => console.warn(`[${new Date().toISOString()}] ${message}`) },
     );
-    const activeRelayDiscoveryFilter = activeRelayNetworkPolicy?.discoveryFilter;
+    // The relay-path policy above only gates `/p2p-circuit` paths. This one
+    // refuses DIRECT dials to peers known to belong to another DKG network
+    // (other bundled networks' relays, peers that failed the identity proof)
+    // and keeps their addresses out of the peer store, so kad-dht, circuit
+    // relay discovery and the reconnect queue cannot keep re-dialing them.
+    // `networkPeerIsolation: false` is the operator kill switch: the node then
+    // keeps exactly the pre-existing gater.
+    const networkPeerDialPolicy = activeNetworkRelayPeerIds && this.config.networkPeerIsolation !== false
+      ? new NetworkPeerDialPolicy({
+          selfPeerId: selfPeerIdEarly.toString(),
+          configuredRelayPeerIds: activeNetworkRelayPeerIds,
+          staticDialExemptionPeerIds: (this.config.staticDialExemptions ?? [])
+            .map(peerIdFromRelayAddress).filter((peerId): peerId is string => peerId !== undefined),
+          otherNetworkRelayPeerIds: (this.config.otherNetworkRelays ?? [])
+            .map((address) => peerIdFromRelayAddress(address))
+            .filter((peerId): peerId is string => peerId !== undefined),
+          log: (message) => console.log(`[${new Date().toISOString()}] ${message}`),
+          warn: (message) => console.warn(`[${new Date().toISOString()}] ${message}`),
+        })
+      : null;
 
     // TCP keepAlive helps prevent idle relay connections from being dropped by
     // middleboxes or remote timeouts (common cause of ECONNRESET).
     const transports: any[] = [
       tcp({ dialOpts: { keepAlive: true } }),
       webSockets(),
-      // STOP stream caps default to 300 in libp2p; on a Core Node holding
-      // 1024+ reservations that's a lower ceiling than maxReservations
-      // implies. Bump the transport-side caps to match the server-side
-      // capacity. Edge nodes keep the upstream defaults (passing
-      // undefined here is the same as omitting the field).
-      //
-      // reservationConcurrency controls how many reservations libp2p will
-      // attempt in parallel on different relays. Default upstream is 1,
-      // which serializes our N pending /p2p-circuit slots and effectively
-      // collapses multi-reservation back to single-reservation. Set to
-      // relayReservationCount so all N slots are attempted concurrently
-      // at startup. Only set on EDGE nodes with relayPeers — core /
-      // relay-server nodes don't multi-reserve through other relays.
-      circuitRelayTransport(
-        relayCaps
-          ? {
-              maxInboundStopStreams: relayCaps.maxInboundStopStreams,
-              maxOutboundStopStreams: relayCaps.maxOutboundStopStreams,
-              ...(activeRelayDiscoveryFilter ? { discoveryFilter: activeRelayDiscoveryFilter } : {}),
-              ...(isEdgeWithRelays
-                ? { reservationConcurrency: relayReservationCount }
-                : {}),
-            }
-          : isEdgeWithRelays
-            ? {
-                reservationConcurrency: relayReservationCount,
-                ...(activeRelayDiscoveryFilter ? { discoveryFilter: activeRelayDiscoveryFilter } : {}),
-              }
-            : undefined,
-      ),
+      // Stop-stream caps, parallel reservations (edges with relayPeers only)
+      // and the relay allowlist are applied in relay-client-transport.ts.
+      buildRelayClientTransport({
+        relayCaps,
+        reservationConcurrency: isEdgeWithRelays ? relayReservationCount : undefined,
+        networkPolicy: activeRelayNetworkPolicy,
+        log: (message) => console.log(`[${new Date().toISOString()}] ${message}`),
+        warn: (message) => console.warn(`[${new Date().toISOString()}] ${message}`),
+      }),
     ];
 
     // Nodes that already know their NAT status skip autoNAT probing:
@@ -800,8 +812,9 @@ export class DKGNode {
       !(usableRelayCandidates.length > 0 || enableRelay);
 
     const services: Record<string, any> = {
-      identify: identify(),
+      identify: identify(), identifyPush: identifyPush(),
       ping: ping(),
+      connectionsOutsideCallers: connectionsOutsideCallers(),
       dht: kadDHT(buildKadDHTOptions(
         this.config,
         dhtProtocolForNetwork(
@@ -815,9 +828,14 @@ export class DKGNode {
         floodPublish: true,
         maxInboundDataLength: DKG_GOSSIP_MAX_RPC_BYTES,
         maxOutboundBufferSize: DKG_GOSSIP_MAX_RPC_BYTES,
-        D: 4,
-        Dlo: 2,
-        Dhi: 8,
+        // Testnet Core peers subscribe to more topics than gossipsub's 1 MiB default keeps per peer.
+        maxTopicBytesPerPeer: gossipMaxTopicBytesPerPeer(this.config.networkIdentity?.networkConfigName),
+        D: 4, Dlo: 2, Dhi: 8,
+        // Keep mesh topics out of the peer store: each GRAFT would tag the peer with its topic for good,
+        // records would grow to thousands of tags that libp2p decodes and re-encodes on every peer-store
+        // access, and a reconnect's GRAFTs would block the event loop for seconds. Relays and warm cores
+        // keep their own keep-alive tags.
+        tagMeshPeers: false,
         // NOTE — RFC 07 §5.4 ships the constant `dkgGossipMsgId` for
         // cross-backend dedup, but it is intentionally NOT wired in
         // here yet. Codex review feedback on PR #501 (round 2) flagged
@@ -853,6 +871,7 @@ export class DKGNode {
         //     above so the wiring decision is reviewable in-place.
       }),
       dcutr: dcutr(),
+      livenessPing: connectionMonitorPingService(),
     };
 
     if (useAutoNAT) {
@@ -868,7 +887,7 @@ export class DKGNode {
       // bytes on a node that isn't relaying. The adapter is passed
       // into createLibp2p() below.
       this.relayMetrics = new RelayMetricsAdapter();
-      services.relay = circuitRelayServer({
+      services.relay = buildRelayServer({
         // Bumped from the libp2p default (no cap → unlimited but
         // bottlenecked by maxOutboundStopStreams=300) to the derived
         // capacity-scaled value so a Core Node can actually serve N
@@ -956,9 +975,8 @@ export class DKGNode {
     // `@libp2p/peer-store`; if upstream adds a third knob we want to
     // expose, the `buildPeerStoreOverrides` return type is the single
     // place to extend. Codex review of PR #698 caught the prior loose
-    // typing; round 2 then asked for a wiring test, which lives in
-    // `core/test/libp2p-tunables-wiring.test.ts` against the same
-    // helper.
+    // typing; its wiring test, against the same helper, lives in
+    // `core/test/libp2p-tunables-wiring.test.ts`.
     const peerStoreOverrides = buildPeerStoreOverrides(this.config);
 
     this.node = await createLibp2p<DKGServices>({
@@ -982,14 +1000,17 @@ export class DKGNode {
         listen: listenAddrs,
         ...(this.config.announceAddresses?.length
           ? { announce: this.config.announceAddresses }
-          : {}),
+          : this.config.announcePublicAddressesOnly ? { announceFilter: announcePublicAddresses } : {}),
       },
       transports: transports as any,
       connectionEncrypters: [noise()],
       streamMuxers: [yamux()],
       peerDiscovery,
       services,
-      connectionGater: this.createRelayConnectionGater(activeRelayNetworkPolicy?.connectionGater),
+      connectionGater: this.createConnectionGater(
+        activeRelayNetworkPolicy?.connectionGater,
+        networkPeerDialPolicy?.connectionGater,
+      ),
       connectionManager: {
         minConnections: 0,
         // Core Nodes scale this with relayServerCapacity (default
@@ -998,14 +1019,17 @@ export class DKGNode {
         // pressure and wider headroom adds nothing.
         maxConnections: relayCaps?.maxConnections ?? EDGE_NODE_MAX_CONNECTIONS,
       },
+      connectionMonitor: connectionMonitorOptions(),
       // Inject the byte-counting Metrics adapter only on Core Nodes
       // (relay enabled). On edge nodes libp2p uses its built-in
       // no-op metrics; the adapter is purely additive.
       ...(this.relayMetrics ? { metrics: () => this.relayMetrics! } : {}),
     } as any);
     this.stopAbortController = startStopAbortController;
+    this.networkPeerDialPolicy = networkPeerDialPolicy;
 
     this.setupConnectionObservability();
+    if (this.config.nodeRole === 'core') this.peerAddressRenewal = startPeerAddressRenewal(this.node, peerStoreOverrides?.maxAddressAge);
 
     // Connect to relay peers and tag them as keep-alive so libp2p's
     // connection manager maintains the connection and auto-redials.
@@ -1453,7 +1477,10 @@ export class DKGNode {
     }
   }
 
-  private createRelayConnectionGater(activeRelayGater?: RelayedConnectionGater): ConnectionGater {
+  private createConnectionGater(
+    activeRelayGater?: SyncConnectionGater,
+    networkPeerGater?: SyncConnectionGater,
+  ): ConnectionGater {
     const ts = () => new Date().toISOString();
     // The gater hooks live in a pure builder (relay-flap-guard.ts) so the wiring
     // is unit-tested (relay-flap-guard.test.ts) — a hook arg-shape or plumbing
@@ -1462,14 +1489,11 @@ export class DKGNode {
       this.relayFlapGuard,
       (message) => console.warn(`[${ts()}] ${message}`),
     );
-    return {
-      denyInboundRelayedConnection: (relay, remotePeer) =>
-        activeRelayGater?.denyInboundRelayedConnection(relay, remotePeer) ||
-        flapGater.denyInboundRelayedConnection(relay, remotePeer),
-      denyDialMultiaddr: (multiaddr) =>
-        activeRelayGater?.denyDialMultiaddr(multiaddr) ||
-        flapGater.denyDialMultiaddr(multiaddr),
-    } as ConnectionGater;
+    // Consulted in this order; the first denial wins. The network policies are
+    // absent without a network identity (or with the peer-isolation kill
+    // switch off), so such a node keeps exactly the flap guard's hooks and
+    // libp2p's defaults for the rest, including its store-every-address filter.
+    return combineConnectionGaters([activeRelayGater, networkPeerGater, flapGater]);
   }
 
   /**
@@ -1620,14 +1644,18 @@ export class DKGNode {
     this.relayMetrics = null;
     this.relayCapacity = null;
     this.relayReservationCountTarget = 1;
+    this.networkPeerDialPolicy = null;
     const node = this.node;
     try {
+      // A renewal that has begun puts back the addresses it took out.
+      await this.peerAddressRenewal?.close();
       await node.stop();
     } finally {
       if (this.node === node) {
         this.node = null;
       }
       this.stopAbortController = null;
+      this.peerAddressRenewal = undefined;
     }
   }
 
@@ -1663,6 +1691,25 @@ export class DKGNode {
       peerId: peerId.toString(),
       addresses: addrs.map((addr) => addr.toString()),
     }));
+  }
+
+  /**
+   * Refuse connections with a peer that failed the network-identity proof, in
+   * both directions, and stop storing its addresses, for `durationMs`: pass the
+   * admission quarantine just applied so the two windows cannot drift (default
+   * 5 min). Call this BEFORE closing the peer's connections: libp2p's reconnect
+   * queue reacts to the disconnect by redialing keep-alive-tagged peers.
+   * Returns false when transport isolation is inactive (not started, no
+   * `networkIdentity`, or `networkPeerIsolation: false`) or the id is this
+   * node's own or unparseable.
+   */
+  denyPeerAfterNetworkMismatch(peerId: string, durationMs?: number): boolean {
+    return this.networkPeerDialPolicy?.denyAfterNetworkMismatch(peerId, durationMs) ?? false;
+  }
+
+  /** Lift a mismatch dial denial once the peer proved it belongs to this network. */
+  clearPeerNetworkMismatchDenial(peerId: string): void {
+    this.networkPeerDialPolicy?.clearNetworkMismatchDenial(peerId);
   }
 
   /**

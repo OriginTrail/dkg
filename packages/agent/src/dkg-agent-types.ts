@@ -1,5 +1,11 @@
+import type { SwmSenderKeySkippedRun } from './internal/swm-sender-key-skipped-runs.js'; import type { SwmSenderKeyAppliedShares } from './internal/swm-sender-key-applied-shares.js';
+import type { SwmCatchupDiagnostics } from './sync/swm-catchup-rounds.js';
+import type { LocalFirstWriteProvenance } from './context-graph-write-provenance.js';
+import type { CoreChainCacheNetwork } from './core-chain-cache-config.js';
+import type { PreparedContentCacheConfig } from './sync/responder/prepared-content-cache.js';
+import type { ContextGraphJoinPolicyReservations } from './context-graph-join-policy-reservations.js';
+export type { ContextGraphJoinPolicyRateReservation } from './context-graph-join-policy-reservations.js';
 // SPDX-License-Identifier: Apache-2.0
-
 /**
  * Type and error-class surface for `DKGAgent` extracted from
  * `dkg-agent.ts` as part of a mechanical file-size reduction. Behaviour
@@ -15,7 +21,7 @@
  */
 
 import type { ethers } from 'ethers';
-import type { SharedMemorySyncDiagnostics } from './sync/shared-memory-diagnostics.js';
+import type { ChainAuthorityReadBudgets } from './chain-authority-read-budgets.js';
 export type {
   SharedMemorySyncDiagnostics,
   SharedMemorySyncResult,
@@ -50,7 +56,6 @@ import type {
   UnsignedMemberRosterEnvelopeV1,
 } from '@origintrail-official/dkg-core';
 import type {
-  PublisherAssertionPromoteOptions,
   PublicationPricingPolicy,
   PhaseCallback,
   SharedMemoryPublicSnapshotStorageConfig,
@@ -62,11 +67,15 @@ import type {
 import type {
   ApprovalPolicy,
   ChainAdapter,
+  ChainEventLogStore,
   ContextGraphAuthorityHistoryStore,
   ContextGraphAuthorityIndexStore,
   ContextGraphRegistryScanCursorStore,
+  EVMAdapterConfig,
+  ExternalAuthorSigners,
   RpcRequestAdmission,
 } from '@origintrail-official/dkg-chain';
+import type { AgentChainSignerSource, NodeHeldAuthorConfig } from './agent-chain-signer-source.js';
 import type { QueryAccessConfig } from '@origintrail-official/dkg-query';
 import type { SkillHandler } from './messaging.js';
 import type { CclFactResolutionMode } from './ccl-fact-resolution.js';
@@ -74,7 +83,6 @@ import type { SyncCheckpointStore, ChangelogCursorStore } from './sync/checkpoin
 import type { JsonLdContent } from './dkg-agent-utils.js';
 import type { SwmHostModeStoreLimits } from './swm/host-mode-store.js';
 import type { KaNumberAllocator } from './allocator.js';
-import type { SyncPhase } from './sync/auth/request-build.js';
 import type { ContextGraphDormancyProjection } from './context-graph-subscription-dormancy.js';
 import type {
   Rfc64CatalogActivationInputV1,
@@ -88,22 +96,14 @@ import type {
   SyncResponderSnapshotLimitsConfig,
 } from './sync/policy.js';
 import type { SyncReconcilerTiming } from './sync/reconciler-timing.js';
-import type { FinalizationRecoveryStore } from './finalization-recovery-store.js';
+import type { FinalizationRecoveryStoreFactory } from './finalization-recovery-store.js';
+import type { AuthorityIndexConfig } from './authority-index-config.js';
+import type { ContextGraphStorageDiscoveryStore } from './context-graph-storage-discovery.js';
 
 // ── File-local structural types ─────────────────────────────────────
 
-/** Public options for the agent assertion-promote facade. */
-export interface AssertionPromoteOptions extends Pick<
-  PublisherAssertionPromoteOptions,
-  'entities' | 'subGraphName' | 'accessPolicy' | 'allowedPeers'
-> {
-  agentAddress?: string;
-  authorAgentAddress?: string;
-  preSignedAuthorAttestation?: PreSignedAuthorAttestation;
-  awaitCuratorAck?: boolean;
-  curatorAckTimeoutMs?: number;
-  skipSeal?: boolean;
-}
+/** Public options distinguish ordinary promotion from immutable bound replay. */
+export type { AssertionPromoteOptions } from './internal/promote/assertion-promote-input.js';
 
 /**
  * Pre-signed AuthorAttestation payload supplied at finalize-time by
@@ -139,6 +139,10 @@ export type LocalSwmSenderKeySendState = {
   senderAgentAddress: string;
   epochId: string;
   membershipHash: string;
+  /** Exact transport-route snapshot seeded for this epoch. State saved before route-aware rotation has none and rotates once. */
+  recipientRouteHash?: string;
+  /** Set on an epoch whose `chainKey` is always the key of `nextMessageIndex`. State saved without it rotates once. */
+  chainKeyMatchesIndex?: true;
   chainKey: Uint8Array;
   nextMessageIndex: number;
   senderSigningSecretKey: Uint8Array;
@@ -157,6 +161,8 @@ export type LocalSwmSenderKeyReceiveState = {
   senderSigningPublicKey: Uint8Array;
   createdAtMs: number;
   skippedChainKeys: Map<number, Uint8Array>;
+  /** Unopened messages of long gaps, oldest first, and the shares applied. In memory only: a restart drops them. */
+  skippedRuns?: readonly SwmSenderKeySkippedRun[]; appliedShares?: SwmSenderKeyAppliedShares;
 };
 
 /**
@@ -166,10 +172,10 @@ export type LocalSwmSenderKeyReceiveState = {
  * connection:open or a subsequent publish that re-resolves the
  * recipient set).
  *
- * Keyed in-memory by lowercased `recipientAgentAddress`. The triple
- * `(senderAgentAddress, recipientKeyId, epochId)` dedupes within an
- * agent's queue; newer epochs supersede older ones for the same
- * `(senderAgentAddress, recipientAgentAddress)` pair.
+ * Keyed in-memory by lowercased `recipientAgentAddress`. The tuple
+ * `(senderAgentAddress, recipientKeyId, recipientPeerId, epochId)`
+ * dedupes within an agent's queue; newer epochs supersede older ones for
+ * the same sender, recipient, context-graph, and subgraph scope.
  */
 export type PendingSenderKeyEntry = {
   /** Lower-cased EIP-55 sender agent address. */
@@ -177,6 +183,13 @@ export type PendingSenderKeyEntry = {
   /** Lower-cased EIP-55 recipient agent address (matches the map key). */
   recipientAgentAddress: string;
   recipientKeyId: string;
+  /**
+   * Exact peer route that still owes a positive setup ACK. Absent only for
+   * legacy rows and packages queued before any peer route was advertised;
+   * those drain only after the current verified recipient projection binds
+   * this exact key to a peer.
+   */
+  recipientPeerId?: string;
   epochId: string;
   contextGraphId: string;
   subGraphName?: string;
@@ -197,53 +210,7 @@ export type ACKSignerResolution = {
   retryable: boolean;
 };
 
-export interface SyncRequestEnvelope {
-  contextGraphId: string;
-  offset: number;
-  limit: number;
-  includeSharedMemory: boolean;
-  phase?: SyncPhase;
-  snapshotRef?: string;
-  authPurpose?: string;
-  authSelector?: string;
-  /**
-   * Additive unsigned response-shaping capability. The authenticated legacy
-   * `limit` remains capped at 500; upgraded responders may honor this hint only
-   * under their own hard row/byte caps. Kept in lockstep with request-build.ts.
-   */
-  pageMode?: 'byte-budget-v1';
-  pageRowsHint?: number;
-  targetPeerId?: string;
-  requesterPeerId?: string;
-  requestId?: string;
-  issuedAtMs?: number;
-  syncSessionId?: string;
-  requesterIdentityId?: string;
-  requesterAgentAddress?: string;
-  requesterSignatureR?: string;
-  requesterSignatureVS?: string;
-  /**
-   * Phase C — optional, UNSIGNED delta-sync hint (decimal `uint256` string).
-   * When set, the responder returns only KAs whose KC `dkg:batchId` is
-   * strictly greater than this. Outside `computeSyncDigest` (narrowing-only,
-   * like `phase`/`snapshotRef`), so it's additive and backward-compatible.
-   */
-  sinceBatchId?: string;
-  /** Additive exact-KA response filter; present-but-invalid parses fail closed. */
-  assetUals?: string[];
-  /**
-   * R9 (SECURITY) — UNSIGNED member-recovery marker. When set, the responder
-   * authorizes via the strict members-only `isMemberRecoveryAuthorized`
-   * hard-deny gate (a FRESH `_meta` agent-gate read) and MUST NOT fall through
-   * to the weaker participant/peer fallback. Unsigned because it only ever
-   * ESCALATES strictness (an attacker setting it faces the harder gate;
-   * stripping it reverts to the normal path the member already passes), and the
-   * responder decides on the cryptographically RECOVERED signer — never on this
-   * flag or the (forgeable) `requesterAgentAddress` claim. Kept in lockstep with
-   * the duplicate `SyncRequestEnvelope` in `sync/auth/request-build.ts`.
-   */
-  recovery?: boolean;
-}
+export type { SyncRequestEnvelope } from './sync/auth/request-build.js';
 
 export type AssertionArtifactKind = 'source' | 'markdown' | 'original';
 
@@ -368,7 +335,7 @@ export interface PublishOpts {
   allowedPeers?: string[];
   /** Target sub-graph within the context graph (e.g. "code", "decisions"). */
   subGraphName?: string;
-  /** Optional on-chain publish lifetime override in epochs. */
+  /** Initial lifetime in epochs. A value shorter or longer than the PCA lock charges full TRAC to the signer. */
   publishEpochs?: number;
   /** Optional token-pricing basis for graph-scoped initial publications. */
   pricingPolicy?: PublicationPricingPolicy;
@@ -468,6 +435,8 @@ export interface PeerConnectionSnapshot {
    * limited connections not being reused by `dialProtocol`.
    */
   limited: boolean;
+  /** What is left on a relayed connection as libp2p reports it (bytes as a decimal string); null on a direct one. */
+  allowance: { bytes: string | null; seconds: number | null } | null;
   /** Active stream count (multiplexer-level). */
   streams: number;
   /** UNIX-ms when the connection was opened, or `null` if libp2p didn't expose it. */
@@ -492,6 +461,14 @@ export interface PeerConnectionSnapshot {
  * is broken; it must not itself break.
  */
 export interface PeerDiagnostics {
+  /** Active whole-graph refusals for this peer. Opt-in operator data. */
+  syncGraphHolds?: {
+    total: number;
+    entries: readonly {
+      contextGraphId: string; scope: string; reason: 'store-deadline' | 'too-large';
+      refusals: number; heldUntil: number;
+    }[];
+  };
   peerId: string;
   /** `true` when at least one open connection to this peer exists. */
   connected: boolean;
@@ -587,7 +564,7 @@ export interface PeerDiagnostics {
   health: PeerHealth | null;
   /** Protocols this peer's identify-handshake advertised. */
   protocols: string[];
-  /** Convenience flag — peer speaks `PROTOCOL_SYNC`. */
+  /** Convenience flag — peer speaks `PROTOCOL_SYNC` (legacy or pooled id). */
   syncCapable: boolean;
   /**
    * Raw sync catch-up health. Sync no longer lives on the messenger
@@ -773,6 +750,8 @@ export type ContextGraphSubInput = Omit<ContextGraphSub, 'syncMode'> & {
  */
 export interface ContextGraphDiscoveryMetadata {
   name?: string;
+  /** The address that registered the name on chain, when chain discovery found it. Never stored in the row. */
+  creator?: string;
   onChainId?: string;
   onChainHash?: string;
   participantAgents?: string[];
@@ -808,11 +787,24 @@ export interface ContextGraphSubscriptionRecord {
   syncScoped: boolean;
 }
 
+/**
+ * Exact durable identity carried from one freshly loaded subscription row into
+ * bootstrap authority resolution. It may shortcut or repair name-to-id
+ * discovery, but never substitutes for fresh policy or roster authority.
+ */
+export interface DurableContextGraphSubscriptionBinding {
+  contextGraphId: string;
+  onChainId?: string;
+  onChainHash?: string;
+}
+
+/** @deprecated Compatibility shape for retired negative-cache store adapters. */
 export interface VmReconcilePeerTopologyPeer {
   peerId: string;
   core: boolean;
 }
 
+/** @deprecated Compatibility shape; VM recovery no longer reads a miss cache. */
 export type VmReconcilePeerTopology =
   | { kind: 'unreadable' }
   | {
@@ -823,7 +815,7 @@ export type VmReconcilePeerTopology =
     peers: VmReconcilePeerTopologyPeer[];
   };
 
-/** Historical proof attached to a cached miss, separate from live topology. */
+/** @deprecated Historical shape for retired negative-cache store adapters. */
 export interface VmReconcilePeerTopologyEvidence {
   topology: VmReconcilePeerTopology;
   cleanMissPeerIds: string[];
@@ -834,10 +826,27 @@ export interface ContextGraphSubscriptionStore {
   load?(contextGraphId: string): Promise<ContextGraphSubscriptionRecord | null>;
   save(record: ContextGraphSubscriptionRecord): Promise<void>;
   delete(contextGraphId: string): Promise<void>;
+  /** @deprecated Compatibility only; VM recovery never calls this hook. */
   loadVmReconcileNegative?(cacheKey: string): Promise<VmReconcileNegativeRecord | null>;
+  /** @deprecated Compatibility only; VM recovery never calls this hook. */
   saveVmReconcileNegative?(record: VmReconcileNegativeRecord): Promise<void>;
+  /** @deprecated Compatibility only; VM recovery never calls this hook. */
   deleteVmReconcileNegative?(cacheKey: string): Promise<void>;
+  /** @deprecated Compatibility only; VM recovery never calls this hook. */
   deleteVmReconcileNegativesForContextGraph?(contextGraphId: string): Promise<void>;
+}
+
+/** @deprecated Retained for custom subscription stores; the runtime no longer consumes these records. */
+export interface VmReconcileNegativeRecord {
+  cacheKey: string;
+  localCgId: string;
+  failures: number;
+  nextRetryAt: number;
+  swmGen: string;
+  candidateNamespaces: Array<{ metaGraph: string; dataGraph: string }>;
+  peerTopologyKey: string;
+  peerTopology?: VmReconcilePeerTopology;
+  cleanMissPeerIds?: string[];
 }
 
 /**
@@ -872,52 +881,17 @@ export interface SelectedVmReconcileCursorRecord {
   watermark: number;
 }
 
-/** Restart-durable, generation-gated record of one authoritative no-match scan. */
-export interface VmReconcileNegativeRecord {
-  cacheKey: string;
-  localCgId: string;
-  failures: number;
-  nextRetryAt: number;
-  swmGen: string;
-  candidateNamespaces: Array<{ metaGraph: string; dataGraph: string }>;
-  /**
-   * Legacy serialized topology contract. Required during the v1-to-v2
-   * migration so existing custom stores can keep reading and persisting the
-   * field they were compiled against.
-   */
-  peerTopologyKey: string;
-  /** Typed topology used by v2-aware stores; absent when loading a legacy row. */
-  peerTopology?: VmReconcilePeerTopology;
-  /** V2 clean-miss evidence; absent legacy records conservatively imply none. */
-  cleanMissPeerIds?: string[];
+/** Fences for experimental transport reuse; never asset or absence authority. */
+export interface VmReconcilePublicCoreHolderCredit {
+  readonly deploymentId: string;
+  readonly lifecycleGeneration: number;
+  readonly bindingGeneration: number;
+  readonly selectedBindingGeneration: number | undefined;
+  readonly candidatePeerIds: readonly string[];
 }
 
 /** Process-local evidence for one chain-ordinal exact-recovery rotation. */
-export interface VmReconcileRotationRecord {
-  localCgId: string;
-  onChainCgId: string;
-  ordinal: number;
-  fingerprint: string;
-  phase: 'collecting' | 'backoff';
-  /** Retry suppression is distinct from authenticated clean-absence proof. */
-  backoffKind?: 'clean-absence' | 'incomplete-cycle';
-  candidatePeerIds: Set<string>;
-  /** Peers physically attempted during the current proof cycle. */
-  attemptedPeerIds: Set<string>;
-  cleanAbsentPeerIds: Set<string>;
-  /**
-   * A process-local curator lookup completed (or its bounded cached roster was
-   * reused). This is not cryptographic or network-wide completeness evidence;
-   * observed roster changes invalidate the cycle and backoff is time-bounded.
-   */
-  curatorRosterConfirmed: boolean;
-  /** Monotonic bound after which a partial clean-absence proof restarts. */
-  collectionDeadlineAt: number;
-  /** Cursor only; every physical attempt advances it, regardless of outcome. */
-  lastAttemptedPeerId?: string;
-  failures: number;
-  nextRetryAt: number;
-}
+export type { VmReconcileRotationRecord } from './vm-recovery-rotation-policy.js';
 
 export interface ContextGraphSubscriptionRehydrationStatus extends ContextGraphDormancyProjection {
   /** Whether persisted subscription activation was enabled for this boot. */
@@ -948,7 +922,7 @@ export type ContextGraphSubscriptionRehydrationInternalStatus = Omit<
   keyof ContextGraphDormancyProjection | 'dormant'
 >;
 
-export interface ContextGraphWritePreflightProbe {
+export interface ContextGraphWritePreflightProbe extends LocalFirstWriteProvenance {
   /**
    * Explicit, REQUIRED store-availability discriminant. `true` when every
    * store-backed read the probe issued answered, `false` when at least one
@@ -989,8 +963,8 @@ export interface ContextGraphWritePreflightProbe {
    * `storeErrorMessage`.
    */
   storeUnavailable?: boolean;
-  /** First store-read failure message, retained for 503 diagnostics. */
-  storeErrorMessage?: string;
+  storeErrorMessage?: string; // Existing 503 message; new attribution never copies it.
+  failureAttribution?: readonly import('./write-preflight-attribution.js').WritePreflightFailure[];
 }
 
 export type ContextGraphMemberPrincipalType = 'node' | 'agent' | 'identity';
@@ -1065,7 +1039,13 @@ export interface LocalContextGraphOriginPersistence {
   recordLocalOrigin(record: LocalContextGraphOriginRecord): Promise<void>;
 }
 
-export interface ContextGraphMembershipStore extends Partial<LocalContextGraphOriginPersistence> {
+export interface ContextGraphMembershipStore {
+  /**
+   * Optional graph-level origin journal. Presence statically guarantees the
+   * complete read/write capability; absence selects the legacy membership-row
+   * compatibility path.
+   */
+  localOrigins?: LocalContextGraphOriginPersistence;
   /**
    * Load persisted membership facts for restart recovery. Optional so custom
    * stores written before membership rehydration remain source-compatible.
@@ -1074,16 +1054,6 @@ export interface ContextGraphMembershipStore extends Partial<LocalContextGraphOr
     firstSeenAt?: number;
     updatedAt: number;
   }>>;
-  /**
-   * Load graph-level local-origin facts. Optional for source compatibility
-   * with custom stores predating the independent provenance journal.
-   */
-  loadLocalOrigins?(): Promise<LocalContextGraphOriginRecord[]>;
-  /**
-   * Insert a graph-level origin fact monotonically. Implementations must not
-   * replace an existing row for the same Context Graph id.
-   */
-  recordLocalOrigin?(record: LocalContextGraphOriginRecord): Promise<void>;
   upsert(record: ContextGraphMembershipRecord & { firstSeenAt?: number; updatedAt: number }): Promise<void>;
   delete(contextGraphId: string, principalType: ContextGraphMemberPrincipalType, principalId: string): Promise<void>;
 }
@@ -1121,79 +1091,19 @@ export interface ContextGraphJoinPolicyAuditEvent {
   details?: Record<string, unknown>;
 }
 
-export interface ContextGraphJoinPolicyRateReservation {
-  allowed: boolean;
-  contextGraphApprovalsLastHour: number;
-  nodeApprovalsLastHour: number;
-  reason?: 'context-graph-rate-limit' | 'node-rate-limit';
-}
 
 /**
  * Durable policy + audit adapter. Production backs this with node-ui.db.
  * The rate reservation must atomically count and, when allowed, append the
  * reservation row so concurrent admissions cannot overrun either ceiling.
  */
-export interface ContextGraphJoinPolicyStore {
+export interface ContextGraphJoinPolicyStore extends ContextGraphJoinPolicyReservations {
   load(contextGraphId: string): Promise<ContextGraphJoinPolicyRecord | null>;
   save(record: ContextGraphJoinPolicyRecord): Promise<void>;
   appendAudit(event: ContextGraphJoinPolicyAuditEvent): Promise<void>;
   /** Atomically persist a policy transition and its security audit event. */
-  saveWithAudit(
-    record: ContextGraphJoinPolicyRecord,
-    event: ContextGraphJoinPolicyAuditEvent,
-  ): Promise<void>;
-  getAutomaticApprovalUsage(
-    contextGraphId: string,
-    timestamp: number,
-  ): Promise<{
-    contextGraphApprovalsLastHour: number;
-    nodeApprovalsLastHour: number;
-  }>;
-  reserveAutomaticApproval(input: {
-    contextGraphId: string;
-    timestamp: number;
-    contextGraphLimit: number;
-    nodeLimit: number;
-    actor: string;
-    agentAddress: string;
-    requestDigest: string;
-    policyVersion: number;
-    /** Monotonic generation of the exact policy that authorized this request. */
-    policyEpoch: number;
-  }): Promise<ContextGraphJoinPolicyRateReservation>;
-  /**
-   * Durably mark the exact reservation before crossing the membership
-   * mutation boundary. This distinguishes an admission repair from an unused
-   * or abandoned rate-limit reservation after a daemon restart.
-   */
-  markAutomaticApprovalRepairPending(input: {
-    contextGraphId: string;
-    requestDigest: string;
-    policyEpoch: number;
-  }): Promise<boolean>;
-  /** Load an unfinished post-mutation repair without relying on delegation validity. */
-  getAutomaticApprovalRepair(
-    contextGraphId: string,
-    requestDigest: string,
-  ): Promise<{
-    policyEpoch: number;
-    actor: string;
-    agentAddress: string;
-  } | null>;
-  /**
-   * Idempotently record the durable admission authorized by the exact policy
-   * snapshot that reserved it. Returns false when no matching reservation
-   * exists; callers must never infer recency from wall-clock timestamps.
-   */
-  commitAutomaticApproval(input: {
-    contextGraphId: string;
-    timestamp: number;
-    actor: string;
-    agentAddress: string;
-    requestDigest: string;
-    policyEpoch: number;
-    details?: Record<string, unknown>;
-  }): Promise<boolean>;
+  saveWithAudit(record: ContextGraphJoinPolicyRecord, event: ContextGraphJoinPolicyAuditEvent): Promise<void>;
+
 }
 
 // ── Sync diagnostics ────────────────────────────────────────────────
@@ -1212,6 +1122,8 @@ export interface DurableSyncDiagnostics {
   metaOnlyResponses: number;
   /** Cryptographically verified V2 responses whose public graph is intentionally empty. */
   verifiedPrivateOnlyResponses: number;
+  /** Assets of a completed generation already stored here and current on chain; no DATA fetched for them. */
+  verifiedHeldAssets?: number;
   dataRejectedMissingMeta: number;
   rejectedKcs: number;
   failedPeers: number;
@@ -1222,22 +1134,14 @@ export interface DurableSyncDiagnostics {
 }
 
 export interface CatchupSyncDiagnostics {
+  /** Observation only. Includes earlier admission attempts, which cannot establish readiness. */
+  attemptTotals?: import('./sync/catchup-attempt-totals.js').CatchupAttemptTotals;
   noProtocolPeers: number;
-  durable: DurableSyncDiagnostics;
-  sharedMemory: SharedMemorySyncDiagnostics;
+  durable: DurableSyncDiagnostics & { deferredBackpressure: number };
+  sharedMemory: SwmCatchupDiagnostics;
 }
 
-export interface DurableSyncResult extends DurableSyncDiagnostics {
-  insertedTriples: number;
-  deniedPhases: number;
-  /**
-   * True only when every requested Context Graph reached a verified terminal
-   * state in this invocation. Committed prefixes remain observable through the
-   * counters while this stays false, so callers never have to infer whole-run
-   * completeness from per-phase progress.
-   */
-  complete: boolean;
-}
+export type { DurableSyncCounters, DurableSyncResult } from './sync/durable-sync-result.js';
 
 // ── DKGAgent configuration ──────────────────────────────────────────
 
@@ -1368,16 +1272,13 @@ export interface Rfc64CatalogBootstrapConfigV1 {
   readonly retryIntervalMs?: number;
 }
 
-/**
- * Creates the durable finalization inbox for one agent data directory.
- * The factory must return a fresh, open store. The agent owns the returned
- * store and closes it during normal startup rollback or shutdown.
- */
-export type FinalizationRecoveryStoreFactory = (
-  dataDir: string,
-) => Promise<FinalizationRecoveryStore>;
+export type { FinalizationRecoveryStoreFactory } from './finalization-recovery-store.js';
 
-export interface DKGAgentConfig {
+export interface DKGAgentConfig extends NodeHeldAuthorConfig, Pick<EVMAdapterConfig, 'buyerGrantsFile'> {
+  /** Lower RPC usage by using the DKG Core chain cache. */
+  DKG_Core_chain_cache?: boolean;
+  /** Trusted local deployment configuration; never taken from a peer response. */
+  coreChainCacheNetworks?: readonly CoreChainCacheNetwork[];
   name: string;
   /**
    * Construction seam for the durable finalization inbox. Embedders and tests
@@ -1463,6 +1364,28 @@ export interface DKGAgentConfig {
   bootstrapPeers?: string[];
   /** Multiaddrs of relay nodes for NAT traversal. */
   relayPeers?: string[];
+  /**
+   * The relay multiaddrs from the network file. An edge without
+   * `authorityIndex` seeds its authority index from these relays, each pinned
+   * by the PeerID in its multiaddr, and falls back to local history. Distinct
+   * from `relayPeers`, the connectivity set, which may carry operator relays
+   * the network never vouched for. Empty or absent keeps the edge on local
+   * history; the daemon passes none for `relay: "none"`.
+   */
+  networkRelays?: readonly string[];
+  /**
+   * Relay multiaddrs declared by the OTHER DKG networks bundled with this build
+   * (the daemon derives them from network/*.json). With a network identity the
+   * node refuses to dial these peers, store their addresses or accept their
+   * connections. `relayPeers` win over this static list only: a `relayPeers` entry
+   * that fails the network-identity proof is refused like any other peer (`DKGNodeConfig.otherNetworkRelays`).
+   */
+  otherNetworkRelays?: readonly string[];
+  /**
+   * Transport-level network peer isolation (`DKGNodeConfig.networkPeerIsolation`). Default true; false is
+   * the operator kill switch, leaving other networks' peers to network admission alone.
+   */
+  networkPeerIsolation?: boolean;
   /** Legacy ACK candidate allowlist. When set, unlisted connected peers are not dialed for ACKs. */
   ackCandidatePeerIds?: string[];
   /**
@@ -1479,6 +1402,8 @@ export interface DKGAgentConfig {
   preferredACKPeerIds?: string[];
   /** Multiaddrs to announce to the network (for VPS/cloud nodes with a public IP not on the interface). */
   announceAddresses?: string[];
+  /** Announce public and relay addresses only, and take only a peer's public addresses for a direct route. Default false. */
+  publicAddressesOnly?: boolean;
   skills?: Array<{
     skillType: string;
     pricePerCall?: number;
@@ -1487,6 +1412,8 @@ export interface DKGAgentConfig {
   }>;
   dataDir?: string;
   store?: TripleStore;
+  /** Write-preflight unresolved-write window in ms (default 120 s; 0 = strict). A policy, not a store guarantee: see `dkg-agent-write-preflight.ts`. */
+  writePreflightUnresolvedWriteWindowMs?: number;
   /** Triple store backend configuration (e.g. oxigraph-worker, blazegraph). If omitted, defaults to oxigraph-worker when dataDir is set. */
   storeConfig?: TripleStoreConfig;
   /** Out-of-line storage for large public SWM RDF literal object terms. Defaults on for local Oxigraph-backed dataDir stores. */
@@ -1495,6 +1422,8 @@ export interface DKGAgentConfig {
   sharedMemoryPublicSnapshotStorage?: SharedMemoryPublicSnapshotStorageConfig;
   /** Optional caller-owned snapshot store, used by the daemon to inject durable page indexing. */
   publicSnapshotStore?: WorkspacePublicSnapshotStore;
+  /** Construct after the RDF store exists; an explicit publicSnapshotStore takes precedence. */
+  publicSnapshotStoreFactory?: (store: TripleStore) => WorkspacePublicSnapshotStore | undefined;
   /**
    * Max automatic-retry budget stamped onto async VM-publish jobs admitted
    * through this agent's `publishAsync` (EPCIS / Kafka plugin paths). Mirrors
@@ -1505,8 +1434,26 @@ export interface DKGAgentConfig {
   importedArtifactByteStore?: ImportedArtifactByteStore;
   /** When false, peer-connect sync skips SWM catch-up and relies on gossip for new SWM writes. */
   syncSharedMemoryOnConnect?: boolean;
-  /** Emergency switch for the periodic sync reconciler. Env DKG_SYNC_RECONCILER_ENABLED wins. */
+  /**
+   * Emergency switch for the periodic peer-sync reconciler only. Env
+   * DKG_SYNC_RECONCILER_ENABLED wins. It does not affect chain-driven VM
+   * reconciliation, which has its own `vmReconcilerEnabled` switch.
+   */
   syncReconcilerEnabled?: boolean;
+  /**
+   * Switch for chain-driven VM reconciliation (core-hosted recording, the
+   * KA-registered nudge and the VM reconcile sweep). Env
+   * DKG_VM_RECONCILER_ENABLED wins; default on. A core with it off declines
+   * every StorageACK, because it could not promote the ACKed data to VM.
+   */
+  vmReconcilerEnabled?: boolean;
+  /**
+   * Opt-in switch: prepare the sizing metadata of the next public-graph recovery
+   * batch while the current exact batch transfers, and size candidates with
+   * bounded in-order reads. Advisory planning evidence only. Env
+   * DKG_VM_RECOVERY_PREFETCH_ENABLED wins; default off.
+   */
+  vmRecoveryPrefetchEnabled?: boolean;
   /** Period between automatic sync-reconciler passes. Default: 5 minutes. */
   syncReconcilerIntervalMs?: number;
   /** Age after which a peer is eligible for automatic sync retry. Default: 10 minutes. */
@@ -1525,6 +1472,16 @@ export interface DKGAgentConfig {
    * remains available. Env DKG_SYNC_SYSTEM_CONTEXT_GRAPHS_ON_CONNECT wins.
    */
   syncSystemContextGraphsOnConnect?: boolean;
+  /**
+   * Fetch the `agents` phonebook once, bounded and on demand, when a public
+   * wallet-scoped Context Graph needs its owner's profile to reach holders
+   * (subscribe, saved-subscription restore, or VM recovery with an empty
+   * curator tier), or a private one needs a member's key or its owner's peer.
+   * Default true; inert when `agents` already syncs on every
+   * connect (see `syncSystemContextGraphsOnConnect`). Env
+   * DKG_ON_DEMAND_AGENTS_PHONEBOOK wins.
+   */
+  onDemandAgentsPhonebook?: boolean;
   /** Emergency switch for durable/SWM sync execution. Env DKG_DURABLE_SYNC_ENABLED wins. */
   durableSyncEnabled?: boolean;
   /**
@@ -1540,6 +1497,8 @@ export interface DKGAgentConfig {
   syncAdmission?: SyncAdmissionConfig;
   /** Daemon-local retained responder snapshot row/estimated-byte policy. */
   syncResponderSnapshotLimits?: SyncResponderSnapshotLimitsConfig;
+  /** Persistent verified public assertion bytes. Default on for cores with dataDir; never cached authority. */
+  preparedContentCache?: PreparedContentCacheConfig;
   /**
    * Local requester/responder priority by Context Graph ID. Higher runs first.
    * System Context Graphs default to a deprioritized priority so they run
@@ -1577,15 +1536,10 @@ export interface DKGAgentConfig {
    * history API returns `events: []` gracefully.
    */
   metadataProvenanceEvents?: boolean;
-  /**
-   * Core Node relay-server capacity tuning. Forwarded straight into
-   * `DKGNodeConfig.relayServerCapacity` — sets the maximum number of
-   * simultaneous circuit-relay v2 reservations this node will hold.
-   * HOP/STOP stream caps and `connectionManager.maxConnections` are
-   * derived at a 1:2 ratio. Default 1024 when omitted on a Core Node;
-   * ignored on edge nodes (with a startup warning). Invalid values
-   * fall back to the default. See `packages/core/src/types.ts` for
-   * the full rationale + ulimit -n requirements.
+  /** Serve circuit relay v2 independently of role. Defaults on for Core and off for Edge. */
+  enableRelayServer?: boolean;
+  /** Maximum concurrent relay reservations. Defaults to 1024 when serving.
+   * Ignored when disabled. See packages/cli/README.md for resource sizing.
    */
   relayServerCapacity?: number;
   /**
@@ -1688,15 +1642,11 @@ export interface DKGAgentConfig {
    */
   publisherAddress?: string;
   /**
-   * EVM chain configuration. If omitted, publishing won't have on-chain finality.
-   * `adminPrivateKey` is the private key for the profile admin wallet used
-   * only for profile/key-management transactions. Nodes may omit it when they
-   * already have an on-chain identity and do not need profile creation/key-repair
-   * privileges; profile mutation paths will fail fast if admin authority is
-   * required but unavailable.
-   * `operationalKeys` are the private keys for operational wallets.
-   * The first key is the primary signer (identity, staking); all are used
-   * round-robin for publish TXs to avoid nonce collisions on parallel publishes.
+   * EVM chain configuration; without it publishing has no on-chain finality. `adminPrivateKey`:
+   * profile admin key, only for profile/key-management txs (optional; those paths fail fast without
+   * it). One source of operational wallets (`AgentChainSignerSource`): `operationalKeys` (first =
+   * primary signer; all pay publish txs round-robin), or `signers` (external only, not with a
+   * supplied `chainAdapter`), or neither. External author keys are `authorSigners`, beside it.
    */
   chainConfig?: {
     rpcUrl: string;
@@ -1709,7 +1659,6 @@ export interface DKGAgentConfig {
     /** Optional TRAC token contract override. When omitted, the adapter resolves Hub.Token. */
     tokenAddress?: string;
     adminPrivateKey?: string;
-    operationalKeys: string[];
     chainId?: string;
     /** Overall submitted-transaction receipt deadline (default 10 minutes). */
     receiptTimeoutMs?: number;
@@ -1718,6 +1667,31 @@ export interface DKGAgentConfig {
      * increase reorganization risk; 1 gives no successor-block buffer. Defaults to 1.
      */
     finalityConfirmations?: number;
+    /**
+     * `chain.indexTickMs`: how long one completed finalized Context Graph
+     * authority projection answers reads before it is refreshed. Cache service
+     * is always capped at the five-minute RFC-64 accepted-authority interval.
+     * Defaults to 6000.
+     */
+    indexTickMs?: number;
+    /** Enable bounded authority reads at read-only gates; defaults to false. */
+    boundedAuthorityReads?: boolean;
+    /**
+     * `chain.authorityReadTimeoutMs`: request-scoped deadline (ms) for one
+     * on-chain Context Graph authority read (liveness, policy, roster, or the
+     * finalized-index snapshot behind a query/share/SWM decision). A read that
+     * misses it fails closed for that request. Env
+     * `DKG_CHAIN_AUTHORITY_READ_TIMEOUT_MS` wins. Defaults to 2500.
+     */
+    authorityReadTimeoutMs?: number;
+    /**
+     * `chain.authorityColdResolutionTimeoutMs`: budget (ms) for the detached
+     * cold finalized-authority resolution that keeps running after a request
+     * deadline trips so its result reaches the chain reader's projection
+     * cache. Never below `authorityReadTimeoutMs`. Env
+     * `DKG_CHAIN_AUTHORITY_COLD_RESOLUTION_TIMEOUT_MS` wins. Defaults to 20000.
+     */
+    authorityColdResolutionTimeoutMs?: number;
     /** Optional operator cap for transaction fee-per-gas fields (wei). */
     maxFeePerGasWei?: bigint;
     /**
@@ -1737,12 +1711,14 @@ export interface DKGAgentConfig {
      */
     minPublisherNativeWei?: bigint;
     minPublisherTracWei?: bigint;
-  };
+  } & AgentChainSignerSource;
+  /** Author keys of an external signer, which never pay: agents registered by their addresses sign through it, with or without `chainConfig`. Its default author authors the node's own publishes only when its operational wallets sign externally too. */
+  authorSigners?: ExternalAuthorSigners;
   /** Cross-agent query access configuration. */
   queryAccess?: QueryAccessConfig;
   /** User-selected context graph IDs to sync automatically on peer connect. */
   syncContextGraphs?: string[];
-  /** TTL for shared memory data in milliseconds. Expired operations are periodically cleaned up. Default: 48 hours. Set to 0 to disable. */
+  /** TTL for shared memory data in milliseconds. Expired operations are periodically cleaned up. Default: 30 days (`DEFAULT_SWM_TTL_MS`). Set to 0 to disable. */
   sharedMemoryTtlMs?: number;
   /**
    * OT-RFC-38 LU-6 — settings for the core-side host-mode SWM store.
@@ -1754,7 +1730,7 @@ export interface DKGAgentConfig {
    *  - `unregistered`: TTL/byte-cap for CGs the core knows about but that aren't on-chain registered yet.
    *  - `registered`: TTL/byte-cap for on-chain registered CGs (typically larger).
    *  - `pruneIntervalMs`: how often the TTL/cap sweep runs.
-   *  - `reconcileIntervalMs`: how often the host-mode subscription reconciler ensures cores are subscribed to all known curated CGs.
+   *  - `reconcileIntervalMs`: how often the host-mode subscription reconciler sweeps known curated CGs. With `stripCiphertext` on (the default) it declines them, so no curated CG is hosted in host mode.
    *  - `reconcileBatchSize`: max known CGs reconciled per tick. Default 32.
    *  - `reconcileJitterRatio`: startup interval jitter ratio in [0, 1]. Default 0.15.
    */
@@ -1812,8 +1788,9 @@ export interface DKGAgentConfig {
   /**
    * Whether durable context-graph subscription rows become live subscriptions
    * during startup. Defaults to `true`. When `false`, startup still opens the
-   * same durable stores and leaves every row and RDF graph intact, but it does
-   * not restore those rows into gossip handlers or automatic sync scope.
+   * same durable stores and leaves every row and RDF graph intact. Canonical
+   * saved numeric identity is restored into inactive rows before discovery;
+   * subscription, hosting, readiness, gossip and automatic sync stay disabled.
    * Explicit subscriptions made after boot continue to work normally.
    */
   contextGraphSubscriptionRehydrationEnabled?: boolean;
@@ -1825,10 +1802,25 @@ export interface DKGAgentConfig {
   chainEventCursorStore?: ChainEventCursorPersistence;
   /** Durable ContextGraphNameRegistry discovery cursor store. Defaults to in-memory adapter state. */
   contextGraphRegistryScanCursorStore?: ContextGraphRegistryScanCursorStore;
+  /**
+   * Durable ContextGraphStorage enumeration checkpoint (cursor plus the chain
+   * facts below it), scoped to one chain deployment. Defaults to in-memory, in
+   * which case each process re-enumerates from id 1.
+   */
+  contextGraphStorageDiscoveryStore?: ContextGraphStorageDiscoveryStore;
   /** Process-owned local durable finalized Context Graph authority-history checkpoints. */
   localContextGraphAuthorityHistoryStore?: ContextGraphAuthorityHistoryStore;
   /** Process-owned durable contract-wide Context Graph authority index. */
   localContextGraphAuthorityIndexStore?: ContextGraphAuthorityIndexStore;
+  /**
+   * Durable backing for the node's ONE chain log. Giving it to the agent is
+   * what starts the single background tick: the agent's own chain adapter owns
+   * it, and every other adapter in the process reads the same log rather than
+   * opening a scanner of its own.
+   */
+  chainEventLogStore?: ChainEventLogStore;
+  /** Opt in to trusted core bootstrap and a bounded chain tail on edges. */
+  authorityIndex?: AuthorityIndexConfig;
   /**
    * Intentional cap on how many persisted context-graph subscriptions are
    * *activated* (gossip-subscribed + sync-tracked) when rehydrating at startup.
@@ -1840,6 +1832,18 @@ export interface DKGAgentConfig {
    * `DEFAULT_MAX_REHYDRATED_SUBSCRIPTIONS`. `0` disables the cap.
    */
   maxRehydratedContextGraphSubscriptions?: number;
+  /**
+   * How long (ms) startup rehydration may wait on the chain for persisted
+   * subscriptions' read authority before the agent finishes starting. Rows it
+   * has not resolved by then stay dormant as `authorityUnavailable`, and the
+   * background authority recovery resolves and activates them after start, so
+   * a large backlog of persisted rows no longer holds the node's start (and
+   * its API) for minutes. Rows with a durable join approval are always
+   * resolved during startup. Default
+   * `DEFAULT_REHYDRATION_STARTUP_AUTHORITY_BUDGET_MS` (10 s). `0` removes the
+   * budget: startup resolves every row, as before.
+   */
+  contextGraphSubscriptionRehydrationAuthorityBudgetMs?: number;
   /** Durable local cache for nodes/agents known to be members of a context graph. */
   contextGraphMembershipStore?: ContextGraphMembershipStore;
   /** Durable, fail-closed per-CG curator join policy and admission audit store. */
@@ -1891,9 +1895,9 @@ export interface DKGAgentACKTransportOptions {
 export type ResolvedDKGAgentConfig =
   Omit<
     DKGAgentConfig,
+    | 'DKG_Core_chain_cache' | 'coreChainCacheNetworks'
     | 'storageAckTiming'
-    | 'ackHandlerDeadlineMs'
-    | 'ackSendTimeoutMs'
+    | 'ackHandlerDeadlineMs' | 'ackSendTimeoutMs' | 'syncContextGraphs'
     | 'syncReconcilerIntervalMs'
     | 'syncStalenessThresholdMs'
     | 'syncBackoffBaseMs'
@@ -1907,14 +1911,20 @@ export type ResolvedDKGAgentConfig =
     | 'rfc64CatalogDeploymentProfile'
     | 'contextGraphSubscriptionRehydrationEnabled'
   > & {
+    readonly coreChainCacheNetworks: readonly CoreChainCacheNetwork[];
+    /** What the node syncs now. Only the agent's `configOwner` changes it. */
+    readonly syncContextGraphs?: readonly string[];
     contextGraphSubscriptionRehydrationEnabled: boolean;
     storageAckTiming: StorageAckTiming;
     syncReconcilerTiming: SyncReconcilerTiming;
+    /** Resolved once per boot from `chainConfig` and the environment overrides. */
+    chainAuthorityReadBudgets: ChainAuthorityReadBudgets;
     rfc64CatalogDeploymentProfile?: Readonly<CatalogSealDeploymentProfileV1>;
     rfc64CatalogBootstrap?: Readonly<Rfc64CatalogBootstrapConfigV1>;
+    /** Graphs the manual peer table of `rfc64Catalog.accessPolicyAuthority` covers. */
+    rfc64CatalogManualTrustRootContextGraphs?: readonly string[];
     /** Sole immutable restart-stable D17/D18 runtime authority for this boot. */
-    rfc64CatalogExecutionPlan: import('./rfc64/catalog-rollout-authority-v1.js')
-      .Rfc64CatalogExecutionPlanV1;
+    rfc64CatalogExecutionPlan: import('./rfc64/catalog-rollout-authority-v1.js').Rfc64CatalogExecutionPlanV1;
     rfc64CatalogAuthoringPolicy?: ResolvedRfc64CatalogAuthoringPolicyV1;
     rfc64PublicCatalogBootstrap?: Readonly<Rfc64PublicCatalogBootstrapConfigV1>;
   };

@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import {
+  contextGraphLayerUri,
+  MemoryLayer,
+  parseDeterministicKnowledgeAssetUal,
+} from '@origintrail-official/dkg-core';
+import { ethers } from 'ethers';
+
 import { stableJson } from '../../rfc64-persistence-lifecycle/evidence.ts';
 import {
   GATE2_ADAPTER_PROTOCOL_VERSION,
@@ -31,7 +38,11 @@ const PROJECTIONS = [
   '<https://example.org/fixture-3> <https://schema.org/name> "Three" .\n',
 ];
 const KA_PROJECTION_DIGEST_DOMAIN_V1 = 'dkg-ka-projection-v1\n';
+const FINALIZED_VM_POST_READ_DIGEST_DOMAIN_V1 = ethers.toUtf8Bytes(
+  'OT-RFC-64:finalized-vm-post-read:v1\0',
+);
 const RUNTIME_FILES = [
+  { path: 'packages/cli/dist/cli.js', byteLength: 5, sha256: `0x${'5'.repeat(64)}` },
   { path: 'packages/agent/dist/index.js', byteLength: 1, sha256: `0x${'1'.repeat(64)}` },
   { path: 'packages/chain/dist/index.js', byteLength: 2, sha256: `0x${'2'.repeat(64)}` },
   { path: 'packages/core/dist/index.js', byteLength: 3, sha256: `0x${'3'.repeat(64)}` },
@@ -40,9 +51,17 @@ const RUNTIME_FILES = [
 const RUNTIME_MANIFEST = buildGate2RuntimeManifestFromEntriesV1(SOURCE_COMMIT, RUNTIME_FILES);
 const EXECUTED_RUNTIME = buildGate2ExecutedRuntimeManifestV1(SOURCE_COMMIT, RUNTIME_FILES);
 const RUNTIME_PROVENANCE = buildGate2RuntimeProvenanceV1(RUNTIME_MANIFEST, [
-  { id: 'author', loaded: EXECUTED_RUNTIME },
-  { id: 'receiverBeforeCrash', loaded: EXECUTED_RUNTIME },
-  { id: 'receiverAfterRestart', loaded: EXECUTED_RUNTIME },
+  { id: 'author', identity: { hostIdentity: 'host-a', pid: 101 }, loaded: EXECUTED_RUNTIME },
+  {
+    id: 'receiverBeforeCrash',
+    identity: { hostIdentity: 'host-b', pid: 101 },
+    loaded: EXECUTED_RUNTIME,
+  },
+  {
+    id: 'receiverAfterRestart',
+    identity: { hostIdentity: 'host-c', pid: 102 },
+    loaded: EXECUTED_RUNTIME,
+  },
 ]);
 
 function sample(): any {
@@ -73,6 +92,7 @@ function sample(): any {
     ),
     appliedHeadStatus: 'applied',
     catalogHeadDigest: authored.catalogHeadDigest,
+    finalizedSwmRetirementLifecycleReceipts: [],
     inventoryDigest: received.declaredInventoryDigest,
     inventoryRowCount: 3,
     rows: wireRows,
@@ -86,9 +106,14 @@ function sample(): any {
       swmGraph: row.swmGraph,
     },
   }));
-  const ready = (role: 'author' | 'receiver', peerId: string) => ({
+  const ready = (
+    role: 'author' | 'receiver',
+    peerId: string,
+    processIdentity: { hostIdentity: string; pid: number },
+  ) => ({
     adapterId: GATE2_REAL_DKG_AGENT_ADAPTER_ID,
     peerId,
+    processIdentity,
     protocolVersion: GATE2_ADAPTER_PROTOCOL_VERSION,
     role,
     runtimeBuildManifestDigest: RUNTIME_MANIFEST.manifestDigest,
@@ -149,8 +174,8 @@ function sample(): any {
       },
     },
     ready: {
-      author: ready('author', AUTHOR_PEER),
-      receiver: ready('receiver', RECEIVER_PEER),
+      author: ready('author', AUTHOR_PEER, { hostIdentity: 'host-a', pid: 101 }),
+      receiver: ready('receiver', RECEIVER_PEER, { hostIdentity: 'host-b', pid: 101 }),
     },
     repository: {
       testedHeadCommit: SOURCE_COMMIT,
@@ -163,7 +188,11 @@ function sample(): any {
       processLocalSynchronization: null,
       reannouncementAcknowledgedByPeerId: RECEIVER_PEER,
       receiverStats: { applied: 0, dedupedAlreadyApplied: 1 },
-      restartedReady: ready('receiver', RECEIVER_PEER),
+      restartedReady: ready(
+        'receiver',
+        RECEIVER_PEER,
+        { hostIdentity: 'host-c', pid: 102 },
+      ),
       semanticPostRead: semantic,
       successorServedByPeerId: AUTHOR_PEER,
     },
@@ -200,6 +229,31 @@ function sample(): any {
       verifiedControlObjectCount: 4,
     },
   };
+}
+
+/** What a private catalog would record for each row that it moved to verifiable memory. */
+function privateCatalogReceipts(wire: any, contextGraphId: string): any[] {
+  return wire.rows.map((row: any, index: number) => {
+    const parsedUal = parseDeterministicKnowledgeAssetUal(row.kaUal);
+    return {
+      assertionVersion: '1',
+      contextGraphId,
+      kaUal: row.kaUal,
+      kind: 'rfc64-finalized-swm-retirement-lifecycle-receipt-v2',
+      swmReconciliationOutcome: 'retired',
+      vmGraphIri: contextGraphLayerUri(
+        contextGraphId,
+        MemoryLayer.VerifiableMemory,
+        parsedUal.agentAddress,
+        parsedUal.kaNumber,
+      ),
+      vmMaterializationStatus: 'materialized',
+      vmPostReadDigest: ethers.keccak256(ethers.concat([
+        FINALIZED_VM_POST_READ_DIGEST_DOMAIN_V1,
+        ethers.toUtf8Bytes(PROJECTIONS[index]!.slice(0, -1)),
+      ])).toLowerCase(),
+    };
+  });
 }
 
 function bytes(value: unknown): Buffer {
@@ -316,3 +370,66 @@ test('copied semantic projections cannot masquerade as three complete assets', (
     /projection/u,
   );
 });
+
+test('the forged head may be recorded as unauthorized or as missing, and as nothing else', () => {
+  const verifyWith = (code: unknown) => {
+    const raw = sample();
+    raw.authorizationNegative.expectedFailureCode = code;
+    return () => verifyGate2ArtifactBytes(bytes(raw), SOURCE_COMMIT, RUNTIME_MANIFEST);
+  };
+  assert.doesNotThrow(verifyWith('catalog-receiver-not-found'));
+  for (const code of [null, 'catalog-native-receiver-transfer']) {
+    assert.throws(verifyWith(code), /authorizationNegative\.failureCode/u);
+  }
+});
+
+for (const [label, mutate] of [
+  ['author ready', (raw: any) => {
+    raw.ready.author.processIdentity = { hostIdentity: 'other-author', pid: 901 };
+  }],
+  ['pre-crash receiver ready', (raw: any) => {
+    raw.ready.receiver.processIdentity = { hostIdentity: 'other-receiver', pid: 902 };
+  }],
+  ['restarted receiver ready', (raw: any) => {
+    raw.restartReplay.restartedReady.processIdentity = { hostIdentity: 'other-restart', pid: 903 };
+  }],
+] as const) {
+  test(`${label} is bound to its measured runtime provenance identity`, () => {
+    const raw = sample();
+    mutate(raw);
+    assert.throws(
+      () => verifyGate2ArtifactBytes(bytes(raw), SOURCE_COMMIT, RUNTIME_MANIFEST),
+      /processIdentity/u,
+    );
+  });
+}
+
+for (const [label, change, expected] of [
+  ['a missing list of', () => undefined, /must contain exactly keys/u],
+  ['no list of', () => null, /LifecycleReceipts: must be an Array of exactly 0 entries/u],
+  ['one complete receipt among the', (receipts: any[]) => receipts.slice(0, 1),
+    /LifecycleReceipts: must be an Array of exactly 0 entries/u],
+  ['a complete set of', (receipts: any[]) => receipts,
+    /LifecycleReceipts: must be an Array of exactly 0 entries/u],
+  ['a receipt with wrong contents among the', (receipts: any[]) => [
+    { ...receipts[0], vmPostReadDigest: `0x${'f'.repeat(64)}` },
+  ], /LifecycleReceipts: must be an Array of exactly 0 entries/u],
+  ['an empty entry among the', () => [null],
+    /LifecycleReceipts: must be an Array of exactly 0 entries/u],
+] as const) {
+  test(`${label} receipts of an open catalog, which stays in shared memory, is rejected`, () => {
+    const raw = sample();
+    const receipts = change(privateCatalogReceipts(
+      raw.authorizationNegative.positiveInventoryBefore,
+      raw.policy.contextGraphId,
+    ));
+    // The records before and after the forged attempt share one object, so both change alike.
+    const wire = raw.authorizationNegative.positiveInventoryBefore;
+    if (receipts === undefined) delete wire.finalizedSwmRetirementLifecycleReceipts;
+    else wire.finalizedSwmRetirementLifecycleReceipts = receipts;
+    assert.throws(
+      () => verifyGate2ArtifactBytes(bytes(raw), SOURCE_COMMIT, RUNTIME_MANIFEST),
+      expected,
+    );
+  });
+}

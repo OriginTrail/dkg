@@ -3,16 +3,16 @@
  *
  * Spins up a relay + 3 agent nodes locally, then runs through the
  * complete lifecycle: bootstrap → discover → create contextGraph → publish
- * KAs → replicate via GossipSub → query from every node → chat via relay.
+ * KAs → replicate via GossipSub → query from every node → chat.
  *
- * GossipSub propagation uses direct TCP connections (how it works in
- * real deployments after DCUtR hole-punching). The relay is used for
- * encrypted chat to validate the circuit-relay path separately.
+ * GossipSub propagation and chat use direct TCP connections (how it works in
+ * real deployments after DCUtR hole-punching). Chat over a relayed link is in
+ * `e2e-agents.test.ts`.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { makeTestKaNumberAllocator } from "./_helpers/ka-allocator.js";
 import { DKGAgent as RealDKGAgent } from '../src/index.js';
-import { DKGNode } from '@origintrail-official/dkg-core';
+import { DKGNode, contextGraphPublishTopic } from '@origintrail-official/dkg-core';
 import { createEVMAdapter, getSharedContext, createProvider, takeSnapshot, revertSnapshot, HARDHAT_KEYS } from '../../chain/test/evm-test-context.js';
 import { mintTokens } from '../../chain/test/hardhat-harness.js';
 import { ethers } from 'ethers';
@@ -27,7 +27,11 @@ const DKGAgent = {
   },
 };
 
-function sleep(ms: number) { return new Promise(r => setTimeout(r, ms)); }
+/** The names the node returns in a contextGraph, sorted: of one entity, or of all. */
+async function namesIn(node: DKGAgent, contextGraphId: string, subject = '?s'): Promise<string[]> {
+  const result = await node.query(`SELECT ?name WHERE { ${subject} <http://schema.org/name> ?name }`, contextGraphId);
+  return result.bindings.map((row) => String(row['name'])).sort();
+}
 
 let _fileSnapshot: string;
 beforeAll(async () => {
@@ -123,7 +127,9 @@ describe('Network E2E (3 nodes + relay)', () => {
     await nodeB.start();
     await nodeC.start();
 
-    await sleep(1000);
+    await expect.poll(() => relay.libp2p.getPeers().map(String), {
+      timeout: 10_000, message: 'the peers of the relay',
+    }).toEqual(expect.arrayContaining([nodeA.peerId, nodeB.peerId, nodeC.peerId]));
 
     expect(nodeA.peerId).toBeDefined();
     expect(nodeB.peerId).toBeDefined();
@@ -141,42 +147,28 @@ describe('Network E2E (3 nodes + relay)', () => {
     await nodeB.connectTo(addrA);
     await nodeC.connectTo(addrA);
     await nodeC.connectTo(addrB);
-    await sleep(500);
-
-    const peersA = nodeA.node.libp2p.getPeers();
-    expect(peersA.length).toBeGreaterThanOrEqual(2);
+    await expect.poll(() => nodeA.node.libp2p.getPeers().map(String), {
+      timeout: 5_000, message: 'the peers of node A',
+    }).toEqual(expect.arrayContaining([nodeB.peerId, nodeC.peerId]));
   }, 10000);
 
   // ── Step 3: Publish profiles & discover ───────────────────────────
 
   it('nodes publish profiles and discover each other', async () => {
-    await nodeA.publishProfile();
-    await nodeB.publishProfile();
-    await nodeC.publishProfile();
-    await sleep(2000);
-
-    // Re-broadcast to ensure full propagation
-    await nodeA.publishProfile();
-    await nodeB.publishProfile();
-    await nodeC.publishProfile();
-    await sleep(2000);
-
-    const agentsOnA = await nodeA.findAgents();
-    const agentsOnB = await nodeB.findAgents();
-    const agentsOnC = await nodeC.findAgents();
-
-    const namesOnA = agentsOnA.map(a => a.name).sort();
-    expect(namesOnA).toContain('NodeA');
-    expect(namesOnA).toContain('NodeB');
-    expect(namesOnA).toContain('NodeC');
-    expect(agentsOnB.length).toBeGreaterThanOrEqual(3);
-    expect(agentsOnC.length).toBeGreaterThanOrEqual(3);
+    // A profile is broadcast once, and a node whose gossip mesh is not up yet
+    // misses it: broadcast again until every node has found all three.
+    const all = [nodeA, nodeB, nodeC];
+    await expect.poll(async () => {
+      for (const node of all) await node.publishProfile();
+      return Promise.all(all.map(async (node) => (await node.findAgents()).map((agent) => agent.name).sort()));
+    }, { timeout: 30_000, interval: 2_000, message: 'the agents that A, B and C find' })
+      .toEqual(all.map(() => ['NodeA', 'NodeB', 'NodeC']));
 
     // NodeA's ImageAnalysis skill should be discoverable from B
     const skills = await nodeB.findSkills({ skillType: 'ImageAnalysis' });
     expect(skills.length).toBeGreaterThanOrEqual(1);
     expect(skills[0].agentName).toBe('NodeA');
-  }, 20000);
+  }, 40_000);
 
   // ── Step 4: System contextGraphs present from genesis ──────────────────
 
@@ -215,15 +207,22 @@ describe('Network E2E (3 nodes + relay)', () => {
     expect(memes.isSystem).toBe(false);
     expect(memes.creator).toContain(nodeA.peerId);
 
-    // Wait for GossipSub propagation of the ontology broadcast
-    await sleep(2000);
-
-    // B and C should have received the contextGraph definition via ontology GossipSub
-    // and can also subscribe to the memes topic
-    nodeB.subscribeToContextGraph('memes');
-    nodeC.subscribeToContextGraph('memes');
-    await sleep(500);
-  }, 15000);
+    // B and C receive the contextGraph definition via ontology GossipSub
+    // and can then subscribe to the memes topic
+    for (const [label, node] of [['B', nodeB], ['C', nodeC]] as const) {
+      await expect.poll(() => node.contextGraphExists('memes'), {
+        timeout: 10_000, message: `node ${label} knows the contextGraph`,
+      }).toBe(true);
+      node.subscribeToContextGraph('memes');
+    }
+    // Every node publishes later, so each has to know the other two as subscribers.
+    const all = [nodeA, nodeB, nodeC];
+    for (const node of all) {
+      await expect.poll(() => node.gossip.getSubscribers(contextGraphPublishTopic('memes')), {
+        timeout: 10_000, message: 'the subscribers a node sees',
+      }).toEqual(expect.arrayContaining(all.filter((other) => other !== node).map((other) => other.peerId)));
+    }
+  }, 45_000);
 
   // ── Step 6: Reject publishing to non-existent contextGraph ─────────────
 
@@ -248,44 +247,23 @@ describe('Network E2E (3 nodes + relay)', () => {
     expect(resultA.kaManifest.length).toBe(1);
     expect(resultA.kaManifest[0].rootEntity).toBe('did:dkg:entity:pepe-001');
 
-    // Wait for GossipSub propagation
-    await sleep(2000);
-
-    // NodeA should have its own triples
-    const qrA = await nodeA.query(
-      'SELECT ?name WHERE { <did:dkg:entity:pepe-001> <http://schema.org/name> ?name }',
-      'memes',
-    );
-    expect(qrA.bindings.length).toBe(1);
-    expect(qrA.bindings[0]['name']).toBe('"Rare Pepe #1"');
-
-    // NodeB should have A's triples via GossipSub
-    const qrB = await nodeB.query(
-      'SELECT ?name WHERE { <did:dkg:entity:pepe-001> <http://schema.org/name> ?name }',
-      'memes',
-    );
-    expect(qrB.bindings.length).toBe(1);
-    expect(qrB.bindings[0]['name']).toBe('"Rare Pepe #1"');
-
-    // NodeC should also have them
-    const qrC = await nodeC.query(
-      'SELECT ?name WHERE { <did:dkg:entity:pepe-001> <http://schema.org/name> ?name }',
-      'memes',
-    );
-    expect(qrC.bindings.length).toBe(1);
+    // NodeA has its own triples, NodeB and NodeC get them via GossipSub
+    for (const [label, node] of [['A', nodeA], ['B', nodeB], ['C', nodeC]] as const) {
+      await expect.poll(() => namesIn(node, 'memes', '<did:dkg:entity:pepe-001>'), {
+        timeout: 10_000, message: `what node ${label} holds of A's publish`,
+      }).toEqual(['"Rare Pepe #1"']);
+    }
 
     // Assert broadcast PublishRequest used the chain adapter's chainId
     const metaGraph = 'did:dkg:context-graph:memes/_meta';
-    const ualResult = await nodeB.store.query(
-      `SELECT ?ual WHERE { GRAPH <${metaGraph}> { ?ual <http://dkg.io/ontology/status> ?status } }`,
-    );
-    expect(ualResult.type).toBe('bindings');
-    if (ualResult.type === 'bindings') {
-      expect(ualResult.bindings.length).toBeGreaterThan(0);
-      const ual = String(ualResult.bindings[0]['ual'] ?? '');
-      expect(ual.startsWith('did:dkg:evm:31337/')).toBe(true);
-    }
-  }, 15000);
+    await expect.poll(async () => {
+      const result = await nodeB.store.query(
+        `SELECT DISTINCT ?ual WHERE { GRAPH <${metaGraph}> { ?ual <http://dkg.io/ontology/status> ?status } }`,
+      );
+      return result.type === 'bindings' ? result.bindings.map((row) => String(row['ual'])) : result.type;
+    }, { timeout: 5_000, message: 'the assets in node B\'s metadata' })
+      .toEqual([expect.stringMatching(/^did:dkg:evm:31337\//)]);
+  }, 45_000);
 
   // ── Step 8: Multi-publisher replication ────────────────────────────
 
@@ -304,18 +282,13 @@ describe('Network E2E (3 nodes + relay)', () => {
     ]);
     expect(resultC.kaId).toBeDefined();
 
-    await sleep(3000);
-
     // Every node should have all 3 entities
     for (const [label, node] of [['A', nodeA], ['B', nodeB], ['C', nodeC]] as const) {
-      const result = await node.query(
-        'SELECT ?s ?name WHERE { ?s <http://schema.org/name> ?name }',
-        'memes',
-      );
-      const names = result.bindings.map((r: Record<string, string>) => r['name']);
-      expect(names.length).toBeGreaterThanOrEqual(3);
+      await expect.poll(() => namesIn(node, 'memes'), {
+        timeout: 15_000, message: `the names node ${label} holds`,
+      }).toEqual(['"Classic Wojak"', '"Doge"', '"Rare Pepe #1"']);
     }
-  }, 20000);
+  }, 60_000);
 
   // ── Step 9: SPARQL queries on replicated data ─────────────────────
 
@@ -327,7 +300,8 @@ describe('Network E2E (3 nodes + relay)', () => {
       }`,
       'memes',
     );
-    expect(countResult.bindings.length).toBe(1);
+    // One of the three entities has that type. (A COUNT always returns one row.)
+    expect(countResult.bindings.map((row) => String(row['count']).match(/^"?(\d+)/)?.[1])).toEqual(['1']);
 
     // FILTER query from a different node
     const filterResult = await nodeB.query(
@@ -353,9 +327,9 @@ describe('Network E2E (3 nodes + relay)', () => {
     expect(detailResult.bindings[0]['desc']).toBe('"Much knowledge. Very DKG. Wow."');
   }, 10000);
 
-  // ── Step 10: Chat via relay ───────────────────────────────────────
+  // ── Step 10: Chat ─────────────────────────────────────────────────
 
-  it('nodes exchange encrypted messages through the relay', async () => {
+  it('nodes exchange encrypted messages', async () => {
     const receivedOnA: string[] = [];
     const receivedOnB: string[] = [];
     const receivedOnC: string[] = [];

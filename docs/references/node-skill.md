@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: reference
+description: "Find the Node Skill, the instructions that tell an AI agent how to work with a DKG node, and learn how to load the version yours serves."
 ---
 
 # Node Skill
@@ -19,4 +20,6 @@ The daemon also serves the skill at:
 GET /.well-known/skill.md
 ```
 
-Use the skill for exact tool names, HTTP routes, payload details, and agent execution rules. Use the docs corpus for system context, concepts, navigation, and task-level explanation.
+Use the running node's skill for its operational context and HTTP contract; discover the runtime's tool schemas for exact names and parameter spelling. The skill is a maintained template rendered with node state, not a generated API schema. Use the docs corpus for system context, concepts, navigation, and task-level explanation.
+
+Begin with [agent procedures](../agent-context/context-pack.md) for setup, ingestion, querying, collaboration, and explicit publication completion checks.

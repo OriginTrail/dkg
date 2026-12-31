@@ -7,12 +7,12 @@
 #   • Publish 50 triples (25 root entities × 2 facts each) on a
 #     curated CG from the edge curator (node 5).
 #   • Pre-create the CG on the member (node 6) so the sender-key
-#     handshake completes; let SWM gossip settle.
-#   • Member queries its own SPARQL view of the CG to confirm the
-#     decrypted triples landed.
-#   • Member calls /api/shared-memory/verify-batch with all 50
-#     decrypted quads + the on-chain merkleRoot → must return
-#     ok=true, leafCount=50.
+#     handshake completes.
+#   • Before the publish, the member reads all 50 triples in its own
+#     shared memory.
+#   • Member calls /api/shared-memory/verify-batch with those 50
+#     quads, one call per published root + its on-chain merkleRoot →
+#     each must return ok=true.
 #   • Member mints attestations for 3 different leaves picked from
 #     the batch; outsider verifies each. All 3 must verify.
 #
@@ -31,6 +31,10 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=devnet-publish-helpers.sh
 source "$SCRIPT_DIR/devnet-publish-helpers.sh"
+# shellcheck source=devnet-privacy-helpers.sh
+source "$SCRIPT_DIR/devnet-privacy-helpers.sh"
+# shellcheck source=devnet-curated-join-helpers.sh
+source "$SCRIPT_DIR/devnet-curated-join-helpers.sh"
 DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 HARDHAT_PORT="${HARDHAT_PORT:-8545}"
 API_PORT_BASE=9201
@@ -81,6 +85,8 @@ log "Curator: $CURATOR_AGENT"
 log "Member:  $MEMBER_AGENT"
 log "CG:      $CG_ID  (target: $TRIPLE_COUNT triples)"
 
+rfc38_connect_member "$MEMBER_NODE" "$CURATOR_NODE"
+
 # ===========================================================================
 act "1. Pre-create CG on both curator and member"
 # ===========================================================================
@@ -123,6 +129,8 @@ WRITE_RESP=$(devnet_create_shared_ka "$CURATOR_NODE" "$QUADS_PAYLOAD")
 WRITTEN=$(parse_json "$WRITE_RESP" '.triplesWritten')
 [ "$WRITTEN" = "$TRIPLE_COUNT" ] || fail "expected $TRIPLE_COUNT triples written, got '$WRITTEN' — $WRITE_RESP"
 log "✓ $WRITTEN triples written to SWM"
+# Before the publish: it empties the shared memory.
+rfc38_wait_quads "$MEMBER_NODE" "$CG_ID" "$QUADS_PAYLOAD" member
 
 # ===========================================================================
 act "3. Publish all $TRIPLE_COUNT triples to VM"
@@ -201,7 +209,7 @@ log "================================================================"
 log "  RFC-38 SCALE test: PASS"
 log "================================================================"
 log "  Curated CG:    $CG_ID  (onChainId=$ON_CHAIN_ID)"
-log "  Triples:       $TRIPLE_COUNT"
+log "  Triples:       $TRIPLE_COUNT, all read by the member before the publish"
 log "  KAs minted:    $EXPECTED_MINTED"
 log "  KCs published: $PUBLISH_COUNT"
 log "  TX:            $TX"

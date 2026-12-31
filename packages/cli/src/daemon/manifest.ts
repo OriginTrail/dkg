@@ -8,11 +8,10 @@
 import { dirname, resolve, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import {
-  existsSync, readFileSync, openSync, closeSync, unlinkSync,
-  writeFileSync as fsWriteFileSync,
+  existsSync, readFileSync, openSync, closeSync, statSync, unlinkSync, writeFileSync as fsWriteFileSync,
 } from 'node:fs';
 import {
-  appendFile, chmod, copyFile, mkdir, readFile, readdir, rename, rm, stat, unlink, writeFile,
+  appendFile, chmod, copyFile, mkdir, readFile, readdir, rename, rm, rmdir, stat, unlink, writeFile,
 } from 'node:fs/promises';
 import { execSync, exec, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -32,6 +31,7 @@ import {
   type AutoUpdateConfig,
 } from '../config.js';
 import { resolveDaemonNodeCommand } from '../daemon-entrypoint.js';
+import type { NodeRuntimeProbe } from '../node-runtime-preflight.js';
 import {
   expectedBundledMarkItDownBuildMetadata,
   readCliPackageVersion,
@@ -538,7 +538,7 @@ export const _autoUpdateIo = {
   readdir: readdir as (...args: any[]) => Promise<any[]>,
   writeFile,
   mkdir,
-  rm,
+  rm, rmdir,
   chmod,
   copyFile,
   stat,
@@ -550,11 +550,13 @@ export const _autoUpdateIo = {
   closeSync: closeSync as (...args: any[]) => void,
   writeFileSync: fsWriteFileSync as (...args: any[]) => void,
   unlinkSync: unlinkSync as (...args: any[]) => void,
+  statSync: statSync as (...args: any[]) => any,
   exec: execAsync as (...args: any[]) => Promise<any>,
   execFile: execFileAsync as (...args: any[]) => Promise<any>,
   execSync: execSync as (...args: any[]) => any,
   // Dependency reference only; daemon command policy lives in daemon-entrypoint.ts.
   resolveDaemonNodeCommand,
+  runtime: process as NodeRuntimeProbe,
   dkgDir,
   releasesDir,
   activeSlot: activeSlot as () => Promise<'a' | 'b'>,
@@ -625,6 +627,32 @@ export function getCurrentCommitShort(): string {
       return "";
     }
   }
+}
+
+let cachedCurrentCommitFull: string | null | undefined;
+
+/** Full checkout identity for monorepo/devnet status when no build-info exists. */
+export function getCurrentCommitFull(): string | null {
+  if (cachedCurrentCommitFull !== undefined) return cachedCurrentCommitFull;
+  try {
+    const packageDir = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+    const gitRoot = execSync('git rev-parse --show-toplevel', {
+      encoding: 'utf-8', stdio: 'pipe', cwd: packageDir,
+    }).trim();
+    // A dependency inside somebody else's Git checkout must not report the
+    // consumer's commit as this package's build identity.
+    if (resolve(gitRoot, 'packages/cli') !== packageDir) throw new Error('not a DKG source checkout');
+    const commit = execSync('git rev-parse HEAD', {
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      cwd: packageDir,
+    }).trim();
+    return (cachedCurrentCommitFull = /^[0-9a-f]{40}$/i.test(commit) ? commit : null);
+  } catch { /* Not running from the DKG source checkout. */ }
+  try {
+    const commit = readFileSync(join(dkgDir(), '.current-commit'), 'utf-8').trim();
+    return (cachedCurrentCommitFull = /^[0-9a-f]{40}$/i.test(commit) ? commit : null);
+  } catch { return (cachedCurrentCommitFull = null); }
 }
 
 /**

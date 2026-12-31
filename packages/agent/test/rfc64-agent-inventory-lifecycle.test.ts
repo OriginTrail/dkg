@@ -1,4 +1,5 @@
 import { PeerSyncSession } from '../src/sync/peer-sync-session.js';
+import { GossipSession } from '../src/gossip-session.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,12 +12,15 @@ import {
   type SignedControlEnvelopeV1,
   type UnsignedControlEnvelopeV1,
 } from '@origintrail-official/dkg-core';
-import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
+import { MockChainAdapter, verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
+import { OxigraphStore, StoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { DKGAgent } from '../src/dkg-agent.js';
+import { StorageACKRegistrationRuntime } from '../src/p2p/storage-ack-registration-runtime.js';
 import { ContextGraphMembershipPersistScheduler } from '../src/context-graph-membership-persist-scheduler.js';
+import { ContextGraphSubscriptionPersistScheduler } from '../src/context-graph-subscription-persist-scheduler.js';
 import { FinalizationRuntime } from '../src/finalization-runtime.js';
 import {
   INVENTORY_V1_RELATIVE_PATH,
@@ -52,11 +56,16 @@ function temporaryDataDirectory(): string {
 
 function syntheticAgent(dataDirectory?: string): any {
   const agent = Object.create(DKGAgent.prototype) as any;
+  // Production always owns an adapter, including no-chain deployments.
+  agent.chain = new MockChainAdapter();
   agent.peerSyncSession = PeerSyncSession.stopped();
+  agent.gossipSession = new GossipSession();
+  agent.storageACKRegistrationRuntime = new StorageACKRegistrationRuntime();
   agent.lastSyncDisconnectedAt = new Map();
   Object.assign(agent, {
-    config: dataDirectory === undefined ? {} : { dataDir: dataDirectory },
+    config: { coreChainCacheNetworks: [], ...(dataDirectory === undefined ? {} : { dataDir: dataDirectory }) },
     contextGraphMembershipPersistence: new ContextGraphMembershipPersistScheduler(),
+    contextGraphSubscriptionPersistence: new ContextGraphSubscriptionPersistScheduler(),
     finalizationRuntime: new FinalizationRuntime(),
     rfc64BackgroundWorkDispatcherV1: new Rfc64BackgroundWorkDispatcherV1(),
     rfc64PersistenceV1: undefined,
@@ -359,8 +368,15 @@ describe('DKGAgent RFC-64 inventory lifecycle', () => {
       expect(() => (operation as (...arguments_: unknown[]) => unknown)())
         .toThrow('RFC-64 persistence owner is closed');
     }
-    for (const operation of Object.values(persistence.swmAuthorInventory)) {
+    // Paged private inventories are one capability next to the flat operations.
+    const { pagedInventory, ...swmOperations } = persistence.swmAuthorInventory;
+    expect(pagedInventory).toBeDefined();
+    for (const operation of [...Object.values(swmOperations), ...Object.values(pagedInventory ?? {})]) {
       expect(() => (operation as (...arguments_: unknown[]) => unknown)())
+        .toThrow('RFC-64 persistence owner is closed');
+    }
+    for (const key of ['readFailure', 'writeFailure'] as const) {
+      expect(() => (persistence.finalizedPrivatePlacementRepairs[key] as (...args: unknown[]) => unknown)())
         .toThrow('RFC-64 persistence owner is closed');
     }
     await expect(openInventoryV1(dataDirectory))
@@ -398,6 +414,88 @@ describe('DKGAgent RFC-64 inventory lifecycle', () => {
     await expect(agent.start()).rejects.toBe(failure);
     expect(nodeStart).not.toHaveBeenCalled();
     expect(agent.started).toBe(false);
+  });
+
+  describe('while the store is slow', () => {
+    /** An agent whose store does not answer the start's read of the legacy markers for the first `timeouts` times. */
+    function agentWithSlowStore(timeouts: number) {
+      const warn = vi.fn();
+      const store = new OxigraphStore();
+      const query = store.query.bind(store);
+      let reads = 0;
+      vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+        if (options?.source !== 'agent.rfc64.legacySwmBoundary.readLate' || ++reads > timeouts) {
+          return query(sparql, options);
+        }
+        // Like a store over HTTP, it ends the read at its own limit or with the caller's signal.
+        await new Promise<void>((resolve, reject) => {
+          setTimeout(resolve, 30_000);
+          options.signal?.addEventListener('abort', () => reject(options.signal!.reason), { once: true });
+        });
+        throw new StoreOperationTimeoutError({ backend: 'blazegraph', operation: 'query', timeoutMs: 30_000 });
+      });
+      const nodeStart = vi.fn(async () => { throw new Error('the network would start now'); });
+      const agent = syntheticAgent(temporaryDataDirectory());
+      agent.config.rfc64CatalogExecutionPlan = { killSwitchActive: true };
+      Object.assign(agent, {
+        started: false,
+        coreHostRecordingGeneration: 0,
+        store,
+        prepareFinalizationRecoveryStore: vi.fn(async () => {}),
+        node: { start: nodeStart },
+        log: { info: vi.fn(), warn },
+      });
+      return { agent, nodeStart, warnings: () => warn.mock.calls.map(([, message]) => message), reads: () => reads };
+    }
+
+    /** Lets the start run to its end, with real file access and without waiting for the clock. */
+    async function settle(start: Promise<unknown>): Promise<unknown> {
+      let outcome: { value: unknown } | undefined;
+      void start.then((value) => { outcome = { value }; }, (error) => { outcome = { value: error }; });
+      while (outcome === undefined) {
+        if (vi.getTimerCount() > 0) await vi.advanceTimersToNextTimerAsync();
+        await new Promise((resolve) => { setImmediate(resolve); });
+      }
+      return outcome.value;
+    }
+
+    afterEach(() => { vi.useRealTimers(); });
+
+    it('goes on to the network once the store answers', async () => {
+      const { agent, nodeStart, warnings, reads } = agentWithSlowStore(2);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+
+      expect(await settle(agent.start())).toMatchObject({ message: 'the network would start now' });
+      expect(nodeStart).toHaveBeenCalledOnce();
+      expect(reads()).toBe(3);
+      expect(warnings()).toEqual([
+        'Node start: the store (blazegraph) did not answer within 30 s when asked for the legacy shared-memory markers; asking again in 2 s (attempt 2)',
+        'Node start: the store (blazegraph) did not answer within 30 s when asked for the legacy shared-memory markers; asking again in 4 s (attempt 3)',
+      ]);
+    });
+
+    it.each([
+      ['in the middle of a read', 0],
+      ['between two reads', 1],
+    ])('ends at once, with its persistence closed, when it is asked to stop %s', async (_label, warned) => {
+      const { agent, nodeStart, warnings, reads } = agentWithSlowStore(Number.POSITIVE_INFINITY);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+      const stop = new AbortController();
+      const start = agent.start({ signal: stop.signal });
+      const outcome = start.catch((error: unknown) => error);
+      while (reads() < 1) await new Promise((resolve) => { setImmediate(resolve); });
+      if (warned > 0) await vi.advanceTimersByTimeAsync(30_500);
+      expect(warnings()).toHaveLength(warned);
+      const stoppedAt = performance.now();
+
+      stop.abort(new DOMException('asked to stop', 'AbortError'));
+
+      expect(await outcome).toMatchObject({ name: 'AbortError', message: 'asked to stop' });
+      expect(performance.now()).toBe(stoppedAt);
+      expect(reads()).toBe(1);
+      expect(nodeStart).not.toHaveBeenCalled();
+      expect(agent.rfc64PersistenceV1).toBeUndefined();
+    });
   });
 
   it.runIf(process.platform !== 'win32')(

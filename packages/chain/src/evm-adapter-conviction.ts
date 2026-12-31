@@ -23,10 +23,11 @@ import type {
 } from './chain-adapter.js';
 import type { PublisherConvictionPlanReader } from './publisher-plan.js';
 import { PcaUnavailableError } from './pca-errors.js';
-import { enrichEvmError, getPcaLogicInterface } from './evm-adapter-errors.js';
+import { enrichEvmError, errorCode, getPcaLogicInterface } from './evm-adapter-errors.js';
 import type { PcaMutationInvalidation } from './pca-read-cache.js';
 import { withRpcRequestTimeout } from './rpc-request-transport.js';
 import { RPC_READ_STALL_TIMEOUT_MS } from './evm-adapter-constants.js';
+import { isRetryableRpcError } from './evm-adapter-rpc.js';
 
 export interface RawShardingTableNode extends ArrayLike<unknown> {
   nodeId?: unknown;
@@ -53,22 +54,22 @@ export class ConvictionMethods extends EVMChainAdapterBase implements Conviction
     return this.requestBrowserWalletRpc(method, params);
   }
 
-  protected publisherConvictionPlanReader(): PublisherConvictionPlanReader {
+  protected override publisherConvictionPlanReader(): PublisherConvictionPlanReader {
     return {
       getAccountId: (publisherAddress) => withRpcRequestTimeout(
         RPC_READ_STALL_TIMEOUT_MS,
         'pca publish-plan account lookup',
-        () => this.getConvictionAgentAccountId(publisherAddress),
+        () => this.getConvictionAgentAccountId(publisherAddress, { strict: true }),
       ),
       getLockDurationEpochs: (accountId) => withRpcRequestTimeout(
         RPC_READ_STALL_TIMEOUT_MS,
         'pca publish-plan lock lookup',
-        () => this.getConvictionAccountLockDurationEpochs(accountId),
+        () => this.getConvictionAccountLockDurationEpochs(accountId, { strict: true }),
       ),
       canCover: (accountId, baseCost) => withRpcRequestTimeout(
         RPC_READ_STALL_TIMEOUT_MS,
         'pca publish-plan coverage probe',
-        () => this.convictionAccountCanCover(accountId, baseCost),
+        () => this.convictionAccountCanCover(accountId, baseCost, { strict: true }),
       ),
     };
   }
@@ -77,29 +78,31 @@ export class ConvictionMethods extends EVMChainAdapterBase implements Conviction
     address: string,
     requiredCostWei: bigint,
     publishEpochs?: number,
+    strictRead = false,
   ): Promise<boolean> {
     if (!this.contracts.dkgPublishingConvictionNFT) return false;
     try {
       const accountId = await withRpcRequestTimeout(
         RPC_READ_STALL_TIMEOUT_MS,
         'pca agent account lookup',
-        () => this.getConvictionAgentAccountId(address),
+        () => this.getConvictionAgentAccountId(address, { strict: strictRead }),
       );
       if (accountId <= 0n) return false;
       if (publishEpochs !== undefined) {
         const lockEpochs = await withRpcRequestTimeout(
           RPC_READ_STALL_TIMEOUT_MS,
           'pca account lock-duration probe',
-          () => this.getConvictionAccountLockDurationEpochs(accountId),
+          () => this.getConvictionAccountLockDurationEpochs(accountId, { strict: strictRead }),
         );
         if (lockEpochs !== publishEpochs) return false;
       }
       return await withRpcRequestTimeout(
         RPC_READ_STALL_TIMEOUT_MS,
         'pca account coverage probe',
-        () => this.convictionAccountCanCover(accountId, requiredCostWei > 0n ? requiredCostWei : 1n),
+        () => this.convictionAccountCanCover(accountId, requiredCostWei > 0n ? requiredCostWei : 1n, { strict: strictRead }),
       );
-    } catch {
+    } catch (error) {
+      if (strictRead && (isRetryableRpcError(error) || errorCode(error) === 'CALL_EXCEPTION')) throw error;
       return false;
     }
   }
@@ -146,27 +149,26 @@ export class ConvictionMethods extends EVMChainAdapterBase implements Conviction
       return 0n;
     }
     if (!ethers.isAddress(agent)) return 0n;
-    const strict = !!opts?.strict;
-    return this.pcaReadCache.getAgentAccountId(agent, strict, async (normalized) => {
-      try {
+    try {
+      return await this.pcaReadCache.getAgentAccountId(agent, async (normalized) => {
         const id: bigint = await this.readContract(
           convictionNft, 'pcaNFT.agentToAccountId', 'agentToAccountId', normalized,
         );
         return BigInt(id);
-      } catch (err: any) {
-        // `agentToAccountId` is a plain mapping getter — it returns 0 (NOT a
-        // revert) for an unregistered address, so a CALL_EXCEPTION here is a real
-        // read failure, never a normal "unregistered". The selector fail-safe
-        // masks it as 0n (publish at full price, safe); the discovery path
-        // (strict) rethrows so a transient blip stays inconclusive instead of
-        // flipping a covered wallet to a confirmed "registered nowhere".
-        if (err?.code === 'CALL_EXCEPTION' && !strict) return 0n;
-        throw err;
-      }
-    });
+      });
+    } catch (err: any) {
+      // Interpret the shared read failure at the caller boundary, never in
+      // the cache. A mapping getter returns 0 for an unregistered address;
+      // CALL_EXCEPTION means unknown, even when a soft caller returns 0.
+      if (err?.code === 'CALL_EXCEPTION' && !opts?.strict) return 0n;
+      throw err;
+    }
   }
 
-  async getConvictionAccountLockDurationEpochs(accountId: bigint): Promise<number> {
+  async getConvictionAccountLockDurationEpochs(
+    accountId: bigint,
+    opts?: { strict?: boolean },
+  ): Promise<number> {
     await this.init();
     if (!this.contracts.dkgPublishingConvictionNFT) return 0;
     if (accountId <= 0n) return 0;
@@ -187,7 +189,7 @@ export class ConvictionMethods extends EVMChainAdapterBase implements Conviction
       const lock = tuple[5];
       return Number(lock);
     } catch (err: any) {
-      if (err?.code === 'CALL_EXCEPTION') return 0;
+      if (err?.code === 'CALL_EXCEPTION' && !opts?.strict) return 0;
       throw err;
     }
   }
@@ -216,17 +218,21 @@ export class ConvictionMethods extends EVMChainAdapterBase implements Conviction
    * gating on real coverage of the pending cost closes that.
    *
    * Returns `false` when the NFT is not deployed, the id is non-positive,
-   * the account is missing, or the chain call reverts — callers treat the
-   * unknown case as "cannot fund", which fails safe to "do not coerce".
+   * or the account cannot cover the cost. Soft callers also treat a revert as
+   * false; strict publisher funding checks propagate failed reads as unknown.
    * `baseCost <= 0` is treated as trivially coverable.
    */
-  async convictionAccountCanCover(accountId: bigint, baseCost: bigint): Promise<boolean> {
+  async convictionAccountCanCover(
+    accountId: bigint,
+    baseCost: bigint,
+    opts?: { strict?: boolean },
+  ): Promise<boolean> {
     await this.init();
     if (!this.contracts.dkgPublishingConvictionNFT) return false;
     if (accountId <= 0n) return false;
     if (baseCost <= 0n) return true;
     try {
-      const info = await this.getPublishingConvictionAccountInfo(accountId);
+      const info = await this.getPublishingConvictionAccountInfo(accountId, { strict: opts?.strict });
       if (!info) return false;
 
       // Expiry is TIMESTAMP-based on-chain: `coverPublishingCost` reverts
@@ -251,19 +257,14 @@ export class ConvictionMethods extends EVMChainAdapterBase implements Conviction
       let discountedCost = (baseCost * (BPS_DENOMINATOR - discountBps)) / BPS_DENOMINATOR;
       if (discountedCost === 0n && baseCost > 0n) discountedCost = 1n;
 
-      if (!this.contracts.chronos) {
-        this.contracts.chronos = await this.resolveContract('Chronos');
-      }
-      const currentEpoch: bigint = BigInt(await this.readContract(
-        this.contracts.chronos, 'chronos.getCurrentEpoch', 'getCurrentEpoch',
-      ));
+      const currentEpoch = await this.getCurrentEpoch();
       const remaining: bigint = await this.readContract(
         this.contracts.dkgPublishingConvictionNFT, 'pcaNFT.getRemainingAllowance',
         'getRemainingAllowance', accountId, currentEpoch,
       );
       return BigInt(remaining) >= discountedCost;
     } catch (err: any) {
-      if (err?.code === 'CALL_EXCEPTION') return false;
+      if (err?.code === 'CALL_EXCEPTION' && !opts?.strict) return false;
       throw err;
     }
   }
@@ -391,15 +392,15 @@ export class ConvictionMethods extends EVMChainAdapterBase implements Conviction
 
   async getPublishingConvictionAccountInfo(
     accountId: bigint,
-    opts?: { extended?: boolean },
+    opts?: { extended?: boolean; strict?: boolean },
   ): Promise<V10PublishingConvictionAccountInfo | null> {
     await this.init();
     // Undeployed NFT → capability error (503). null is reserved below
     // for a genuine account-missing revert so the route can disambiguate.
     const convictionNft = this.contracts.dkgPublishingConvictionNFT;
     if (!convictionNft) throw new PcaUnavailableError();
-    return this.pcaReadCache.getAccountInfo(accountId, !!opts?.extended, async () => {
-      try {
+    try {
+      return await this.pcaReadCache.getAccountInfo(accountId, !!opts?.extended, async () => {
         const t = await this.readContract(
           convictionNft, 'pcaNFT.getAccountInfo', 'getAccountInfo', accountId,
         );
@@ -432,12 +433,7 @@ export class ConvictionMethods extends EVMChainAdapterBase implements Conviction
             );
             info.primaryNode = BigInt(acct[9]);
             info.lastPrimaryNodeChangeEpoch = Number(acct[10]);
-            if (!this.contracts.chronos) {
-              this.contracts.chronos = await this.resolveContract('Chronos');
-            }
-            const currentEpoch: bigint = BigInt(await this.readContract(
-              this.contracts.chronos, 'chronos.getCurrentEpoch', 'getCurrentEpoch',
-            ));
+            const currentEpoch = await this.getCurrentEpoch();
             info.currentEpoch = Number(currentEpoch);
             info.remainingAllowance = BigInt(await this.readContract(
               convictionNft, 'pcaNFT.getRemainingAllowance',
@@ -446,13 +442,11 @@ export class ConvictionMethods extends EVMChainAdapterBase implements Conviction
           } catch { /* extended enrichment is best-effort; leave fields undefined */ }
         }
         return info;
-      } catch (err: any) {
-        if (err?.code === 'CALL_EXCEPTION') {
-          return null;
-        }
-        throw err;
-      }
-    });
+      });
+    } catch (err: any) {
+      if (err?.code === 'CALL_EXCEPTION' && !opts?.strict) return null;
+      throw err;
+    }
   }
 
   async topUpPublishingConvictionAccount(accountId: bigint, amount: bigint): Promise<TxResult> {

@@ -15,6 +15,7 @@
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { ethers } from 'ethers';
+import { withRpcRequestContext } from '../src/rpc-request-transport.js';
 import { EVMChainAdapter, type EVMAdapterConfig } from '../src/evm-adapter.js';
 // Import the production TTL const directly (it is exported from the adapter base,
 // same idiom as decodeConvictionCostCovered / CG_REGISTRY_*), so the TTL-backstop
@@ -90,6 +91,50 @@ describe('resolveContract address memo (#1583)', () => {
         .resolves.toBe(ADDR_BY_NAME.IdentityStorage);
     }
     expect(hubReads(rc)).toBe(1);
+  });
+
+  it('lets a cancelled joiner leave a shared Hub read while other callers and the memo finish', async () => {
+    const a = makeAdapter();
+    const owner = new AbortController();
+    const joiner = new AbortController();
+    let release!: (address: string) => void;
+    const pending = new Promise<string>(done => { release = done; });
+    const read = recorder(async () => pending);
+    a.readContract = read;
+    const first = withRpcRequestContext({ signal: owner.signal }, () => a.resolveContract('IdentityStorage'));
+    await new Promise(resolve => setImmediate(resolve));
+    let joinedOutcome: unknown;
+    const joined = withRpcRequestContext({ signal: joiner.signal }, () => a.resolveContract('IdentityStorage'));
+    void joined.then(value => { joinedOutcome = value; }, error => { joinedOutcome = error; });
+    const survivor = a.resolveContract('IdentityStorage');
+    const reason = new Error('joining request cancelled');
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      expect(hubReads(read)).toBe(1);
+      joiner.abort(reason);
+      await new Promise(resolve => setImmediate(resolve));
+      expect(joinedOutcome).toBe(reason);
+      expect(owner.signal.aborted).toBe(false);
+      release(ADDR_BY_NAME.IdentityStorage);
+      const handles = await Promise.all([first, survivor, a.resolveContract('IdentityStorage')]);
+      for (const handle of handles) expect((await handle.getAddress()).toLowerCase()).toBe(ADDR_BY_NAME.IdentityStorage.toLowerCase());
+      expect(hubReads(read)).toBe(1);
+    } finally {
+      release(ADDR_BY_NAME.IdentityStorage);
+      await Promise.allSettled([first, joined, survivor]);
+      a.destroy();
+    }
+  });
+
+  it.each([false, true])('refuses an already-cancelled caller before reading the Hub or a cached address (cached: %s)', async cached => {
+    const a = makeAdapter();
+    const read = spyByName(a);
+    try {
+      if (cached) await a.resolveContract('IdentityStorage');
+      const reason = new Error('caller already stopped');
+      await expect(withRpcRequestContext({ signal: AbortSignal.abort(reason) }, () => a.resolveContract('IdentityStorage'))).rejects.toBe(reason);
+      expect(hubReads(read)).toBe(cached ? 1 : 0);
+    } finally { a.destroy(); }
   });
 
   it('distinct contract names are keyed independently — one Hub read each', async () => {

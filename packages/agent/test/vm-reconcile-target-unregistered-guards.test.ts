@@ -1,3 +1,4 @@
+import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
 /**
  * Fail-closed guards that stop an accepted RFC-64 *unregistered* authority from
  * silently degrading into legacy current-state chain resolution, plus the
@@ -46,9 +47,8 @@ function createFetchHost(chain: Record<string, unknown>) {
     vmReconcileRuntimeReady: true,
     graphScopedStoreClosed: false,
     vmReconcileRotationClosed: false,
-    vmReconcileLifecycleGeneration: 1,
-    vmReconcileLifecycleController: new AbortController(),
-    vmReconcilePhysicalRuns: new Set<Promise<unknown>>(),
+    workLifetime: new AgentWorkLifetime(),
+
     subscribedContextGraphs: new Map([[CONTEXT_GRAPH, {
       subscribed: true,
       onChainId: ON_CHAIN_ID,
@@ -89,6 +89,10 @@ function createTargetFixture(options: {
     roster: null,
   }));
   Reflect.set(agent, 'rfc64PublicCatalogOwnerV1', {
+    // Keep the harness-owned governor; only the policy service is scenario state.
+    authorityReads: (agent as unknown as {
+      rfc64PublicCatalogOwnerV1: { authorityReads: unknown };
+    }).rfc64PublicCatalogOwnerV1.authorityReads,
     service: { acceptedPolicySnapshot },
   });
   Object.assign(agent.config as Record<string, unknown>, {

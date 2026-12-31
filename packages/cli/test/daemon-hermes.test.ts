@@ -1,7 +1,16 @@
 import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import {
+  Agent,
+  errors as undiciErrors,
+  fetch as undiciFetch,
+  getGlobalDispatcher,
+  setGlobalDispatcher,
+} from 'undici';
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import type { DkgConfig } from '../src/config.js';
 import {
@@ -17,6 +26,12 @@ import {
   resolveHermesApiServerKey,
 } from '../src/daemon/hermes.js';
 import {
+  assertHermesChannelResponseTimeoutConfig,
+  MAX_HERMES_CHANNEL_RESPONSE_TIMEOUT_MS,
+  resolveHermesChannelResponseTimeoutMs,
+} from '../src/daemon/hermes-response-timeout.js';
+import { localAgentChannelDispatcherTimeoutMs } from '../src/daemon/local-agent-channel-fetch.js';
+import {
   connectLocalAgentIntegrationFromUi,
   getLocalAgentIntegration,
   mergeLocalAgentIntegrationConfig,
@@ -25,6 +40,7 @@ import {
 } from '../src/daemon/local-agents.js';
 import { handleHermesRoutes } from '../src/daemon/routes/hermes.js';
 import { handleLocalAgentsRoutes } from '../src/daemon/routes/local-agents.js';
+import { requestAuthentication } from './_helpers/request-authentication.js';
 
 const disconnectHermesProfileMock = vi.hoisted(() => vi.fn());
 const resolveHermesProfileMock = vi.hoisted(() => vi.fn(() => ({
@@ -69,8 +85,8 @@ function makeJsonResponse() {
     res.statusCode = status;
     res.headers = headers;
   };
-  res.write = (chunk: string | Buffer) => {
-    res.body += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : chunk;
+  res.write = (chunk: string | Uint8Array) => {
+    res.body += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
     return true;
   };
   res.end = (chunk?: string | Buffer) => {
@@ -158,6 +174,7 @@ function makeHermesRouteContext(
       bridgeAuthToken: 'bridge-token',
       extractionStatus: new Map(),
       path,
+      authentication: requestAuthentication({ kind: 'nodeOperator' }),
       requestAgentAddress: '0x0000000000000000000000000000000000000001',
     } as any,
     res,
@@ -1141,6 +1158,7 @@ describe('Hermes local-agent registry lifecycle', () => {
         res,
         config,
         path: '/api/local-agent-integrations/hermes',
+        authentication: requestAuthentication({ kind: 'nodeOperator' }),
       } as any);
     } finally {
       if (previousDkgHome === undefined) delete process.env.DKG_HOME;
@@ -1190,6 +1208,7 @@ describe('Hermes local-agent registry lifecycle', () => {
         res,
         config,
         path: '/api/local-agent-integrations/hermes',
+        authentication: requestAuthentication({ kind: 'nodeOperator' }),
       } as any);
     } finally {
       if (previousDkgHome === undefined) delete process.env.DKG_HOME;
@@ -1234,6 +1253,7 @@ describe('Hermes local-agent registry lifecycle', () => {
         res,
         config,
         path: '/api/local-agent-integrations/hermes',
+        authentication: requestAuthentication({ kind: 'nodeOperator' }),
       } as any);
     } finally {
       if (previousDkgHome === undefined) delete process.env.DKG_HOME;
@@ -1371,7 +1391,7 @@ describe('Hermes local-agent registry lifecycle', () => {
     await new Promise((r) => setImmediate(r));
   });
 
-  it('H-AC-43: UI Connect notice copy is the verbatim cycle-1-finalized wording', async () => {
+  it('H-AC-43: UI Connect notice says that setup started and promises no outcome', async () => {
     const config = makeConfig();
     const runHermesSetupStub = vi.fn(async () => ({
       ok: true,
@@ -1395,7 +1415,7 @@ describe('Hermes local-agent registry lifecycle', () => {
     );
 
     expect(result.notice).toBe(
-      'Hermes setup started. This chat tab will come online automatically once Hermes finishes setting up.',
+      "Hermes setup started. This panel tells you when Hermes is ready, or why it isn't.",
     );
   });
 
@@ -1576,6 +1596,37 @@ describe('Hermes local-agent registry lifecycle', () => {
   });
 });
 
+describe('Hermes channel response deadline config', () => {
+  it('preserves the 15-minute default', () => {
+    expect(resolveHermesChannelResponseTimeoutMs(undefined)).toBe(900_000);
+    expect(HERMES_CHANNEL_RESPONSE_TIMEOUT_MS).toBe(900_000);
+  });
+
+  it('accepts a positive bounded override', () => {
+    expect(resolveHermesChannelResponseTimeoutMs(120_000)).toBe(120_000);
+    expect(resolveHermesChannelResponseTimeoutMs(MAX_HERMES_CHANNEL_RESPONSE_TIMEOUT_MS))
+      .toBe(MAX_HERMES_CHANNEL_RESPONSE_TIMEOUT_MS);
+  });
+
+  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, MAX_HERMES_CHANNEL_RESPONSE_TIMEOUT_MS + 1, '90000', null])(
+    'rejects invalid value %j',
+    (value) => {
+      expect(() => resolveHermesChannelResponseTimeoutMs(value))
+        .toThrow('localAgentIntegrations.hermes.responseTimeoutMs must be a positive integer');
+    },
+  );
+
+  it('rejects an invalid persisted config before a forward can start', () => {
+    expect(() => assertHermesChannelResponseTimeoutConfig({
+      localAgentIntegrations: { hermes: { responseTimeoutMs: 0 } },
+    })).toThrow('localAgentIntegrations.hermes.responseTimeoutMs must be a positive integer');
+  });
+
+  it('keeps the dispatcher timers later than the explicit deadline', () => {
+    expect(localAgentChannelDispatcherTimeoutMs(120_000)).toBe(180_000);
+  });
+});
+
 describe('Hermes daemon routes', () => {
   it('fails closed for chat send when Hermes local-agent chat is not enabled', async () => {
     const { ctx, res } = makeHermesRouteContext({
@@ -1629,6 +1680,134 @@ describe('Hermes daemon routes', () => {
       correlationId: 'corr-timeout',
       timeoutMs: HERMES_CHANNEL_RESPONSE_TIMEOUT_MS,
     });
+  });
+
+  it('applies the configured deadline to Hermes chat send without replaying the turn', async () => {
+    const urls: string[] = [];
+    let sendSignal: AbortSignal | undefined;
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const requestUrl = String(url);
+      urls.push(requestUrl);
+      if (requestUrl.endsWith('/health')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (requestUrl.endsWith('/send')) {
+        sendSignal = init?.signal ?? undefined;
+        return await new Promise<Response>((_resolve, reject) => {
+          const rejectTimeout = () => {
+            const err = new Error('The operation was aborted due to timeout');
+            (err as any).name = 'TimeoutError';
+            reject(err);
+          };
+          if (!init?.signal) return rejectTimeout();
+          if (init.signal.aborted) return rejectTimeout();
+          init.signal.addEventListener('abort', rejectTimeout, { once: true });
+        });
+      }
+      return new Response('unexpected target', { status: 418 });
+    }));
+    const { ctx, res } = makeHermesRouteContext({
+      text: 'long task',
+      correlationId: 'corr-configured-timeout',
+    }, {
+      hasChatTurn: vi.fn(async () => false),
+      storeChatExchange: vi.fn(async () => {}),
+    }, {
+      localAgentIntegrations: {
+        hermes: {
+          enabled: true,
+          responseTimeoutMs: 50,
+          transport: {
+            kind: 'hermes-channel',
+            bridgeUrl: 'http://127.0.0.1:9444',
+            gatewayUrl: 'https://hermes.example.com',
+          },
+        },
+      },
+    }, '/api/hermes-channel/send');
+
+    await handleHermesRoutes(ctx);
+
+    expect(res.statusCode).toBe(504);
+    expect(JSON.parse(res.body)).toMatchObject({
+      code: 'HERMES_BRIDGE_RESPONSE_TIMEOUT',
+      source: 'hermes-channel',
+      target: 'bridge',
+      correlationId: 'corr-configured-timeout',
+      timeoutMs: 50,
+    });
+    expect(sendSignal).toBeInstanceOf(AbortSignal);
+    expect(sendSignal?.aborted).toBe(true);
+    expect(urls).toEqual([
+      'http://127.0.0.1:9444/health',
+      'http://127.0.0.1:9444/send',
+    ]);
+  });
+
+  it('does not let healthy keepalives extend the configured Hermes stream deadline', async () => {
+    const bridge = createServer((req, res) => {
+      req.resume();
+      if (req.url === '/health') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.url === '/stream') {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(': keepalive\n\n');
+        const keepalive = setInterval(() => {
+          if (!res.writableEnded) res.write(': keepalive\n\n');
+        }, 20);
+        res.on('close', () => clearInterval(keepalive));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => bridge.listen(0, '127.0.0.1', resolve));
+    const bridgeUrl = `http://127.0.0.1:${(bridge.address() as AddressInfo).port}`;
+    vi.stubGlobal('fetch', undiciFetch);
+    try {
+      const { ctx, res } = makeHermesRouteContext({
+        text: 'long stream',
+        correlationId: 'corr-keepalive-deadline',
+      }, {
+        hasChatTurn: vi.fn(async () => false),
+        storeChatExchange: vi.fn(async () => {}),
+      }, {
+        localAgentIntegrations: {
+          hermes: {
+            enabled: true,
+            responseTimeoutMs: 500,
+            transport: { kind: 'hermes-channel', bridgeUrl },
+          },
+        },
+      }, '/api/hermes-channel/stream');
+
+      await handleHermesRoutes(ctx);
+
+      expect(res.statusCode).toBe(200);
+      expect(res.writableEnded).toBe(true);
+      // The keepalives reached the downstream stream, but did not extend the deadline.
+      expect(res.body).toContain(': keepalive');
+      const frames = res.body
+        .split('\n\n')
+        .filter((frame: string) => frame.startsWith('data: '))
+        .map((frame: string) => JSON.parse(frame.slice('data: '.length)));
+      expect(frames).toEqual([
+        expect.objectContaining({
+          type: 'error',
+          code: 'HERMES_BRIDGE_RESPONSE_TIMEOUT',
+          source: 'hermes-channel',
+          target: 'bridge',
+          correlationId: 'corr-keepalive-deadline',
+          timeoutMs: 500,
+        }),
+      ]);
+    } finally {
+      bridge.closeAllConnections();
+      await new Promise((resolve) => bridge.close(resolve));
+    }
   });
 
   it('keeps Hermes health reads from mutating stale runtime state', async () => {
@@ -3014,6 +3193,176 @@ describe('Hermes daemon routes', () => {
       'http://127.0.0.1:9444/health',
       'http://127.0.0.1:9444/stream',
     ]);
+  });
+
+  it("does not replay Hermes chat send when undici's header timer ends the bridge forward", async () => {
+    const urls: string[] = [];
+    let sendInit: RequestInit | undefined;
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const requestUrl = String(url);
+      urls.push(requestUrl);
+      if (requestUrl === 'http://127.0.0.1:9444/health') {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (requestUrl === 'http://127.0.0.1:9444/send') {
+        sendInit = init;
+        // What Node's fetch throws when undici's headersTimeout fires before the bridge answers.
+        throw new TypeError('fetch failed', { cause: new undiciErrors.HeadersTimeoutError() });
+      }
+      return new Response(JSON.stringify({ text: 'gateway reply', correlationId: 'corr-1' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }));
+    const { ctx, res } = makeHermesRouteContext({
+      text: 'hello',
+      correlationId: 'corr-1',
+    }, {
+      hasChatTurn: vi.fn(async () => false),
+      storeChatExchange: vi.fn(async () => {}),
+    }, {
+      localAgentIntegrations: {
+        hermes: {
+          enabled: true,
+          transport: {
+            kind: 'hermes-channel',
+            bridgeUrl: 'http://127.0.0.1:9444',
+            gatewayUrl: 'https://hermes.example.com',
+          },
+        },
+      },
+    }, '/api/hermes-channel/send');
+
+    await handleHermesRoutes(ctx);
+
+    expect(res.statusCode).toBe(504);
+    expect(JSON.parse(res.body)).toMatchObject({
+      error: 'Hermes bridge response timeout',
+      code: 'HERMES_BRIDGE_RESPONSE_TIMEOUT',
+      source: 'hermes-channel',
+      target: 'bridge',
+      correlationId: 'corr-1',
+      timeoutMs: HERMES_CHANNEL_RESPONSE_TIMEOUT_MS,
+    });
+    expect(urls).toEqual([
+      'http://127.0.0.1:9444/health',
+      'http://127.0.0.1:9444/send',
+    ]);
+    // The forward brings its own dispatcher instead of inheriting the default 300 s timers.
+    expect((sendInit as { dispatcher?: unknown } | undefined)?.dispatcher).toBeInstanceOf(Agent);
+    expect(sendInit?.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("ends a Hermes stream with the structured timeout when undici's body timer fires", async () => {
+    let streamInit: RequestInit | undefined;
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).endsWith('/health')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      streamInit = init;
+      let sentDelta = false;
+      return new Response(new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (!sentDelta) {
+            sentDelta = true;
+            controller.enqueue(new TextEncoder().encode(
+              `data: ${JSON.stringify({ type: 'delta', text: 'working' })}\n\n`,
+            ));
+            return;
+          }
+          // What reading the body throws when undici's bodyTimeout fires mid-turn.
+          controller.error(new TypeError('terminated', { cause: new undiciErrors.BodyTimeoutError() }));
+        },
+      }), {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    }));
+    const { ctx, res } = makeHermesRouteContext({
+      text: 'hello',
+      correlationId: 'corr-1',
+    }, {
+      hasChatTurn: vi.fn(async () => false),
+      storeChatExchange: vi.fn(async () => {}),
+    }, {}, '/api/hermes-channel/stream');
+
+    await handleHermesRoutes(ctx);
+
+    expect(res.statusCode).toBe(200);
+    expect(res.writableEnded).toBe(true);
+    const frames = res.body
+      .split('\n\n')
+      .filter(Boolean)
+      .map((frame: string) => JSON.parse(frame.replace(/^data: /, '')));
+    expect(frames).toEqual([
+      { type: 'delta', text: 'working' },
+      expect.objectContaining({
+        type: 'error',
+        code: 'HERMES_BRIDGE_RESPONSE_TIMEOUT',
+        source: 'hermes-channel',
+        target: 'bridge',
+        correlationId: 'corr-1',
+        timeoutMs: HERMES_CHANNEL_RESPONSE_TIMEOUT_MS,
+      }),
+    ]);
+    expect((streamInit as { dispatcher?: unknown } | undefined)?.dispatcher).toBeInstanceOf(Agent);
+  });
+
+  it('keeps Hermes chat send waiting past the default fetch dispatcher timers', async () => {
+    const bridge = createServer((req, res) => {
+      req.resume();
+      if (req.url === '/health') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      // Like the real bridges, answer a non-streaming turn only when the agent finishes.
+      const reply = setTimeout(() => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ text: 'slow reply', correlationId: 'corr-slow' }));
+      }, 1_000);
+      res.on('close', () => clearTimeout(reply));
+    });
+    await new Promise<void>((resolve) => bridge.listen(0, '127.0.0.1', resolve));
+    const bridgeUrl = `http://127.0.0.1:${(bridge.address() as AddressInfo).port}`;
+    // Stand-in for undici's 300 s defaults: a default dispatcher that gives up
+    // after 250 ms. undici's own fetch stands in for Node's: it resolves the
+    // dispatcher the same way (init.dispatcher, else the global default) and
+    // always sees the default that setGlobalDispatcher installs.
+    const defaultDispatcher = getGlobalDispatcher();
+    const impatientDispatcher = new Agent({ headersTimeout: 250, bodyTimeout: 250 });
+    setGlobalDispatcher(impatientDispatcher);
+    vi.stubGlobal('fetch', undiciFetch);
+    try {
+      // A plain fetch on the default dispatcher gives up on the slow reply.
+      await expect(undiciFetch(`${bridgeUrl}/send`, { method: 'POST', body: '{}' }))
+        .rejects.toMatchObject({ cause: { code: 'UND_ERR_HEADERS_TIMEOUT' } });
+
+      const { ctx, res } = makeHermesRouteContext({
+        text: 'hello',
+        correlationId: 'corr-slow',
+      }, {
+        hasChatTurn: vi.fn(async () => false),
+        storeChatExchange: vi.fn(async () => {}),
+      }, {
+        localAgentIntegrations: {
+          hermes: {
+            enabled: true,
+            transport: { kind: 'hermes-channel', bridgeUrl },
+          },
+        },
+      }, '/api/hermes-channel/send');
+
+      await handleHermesRoutes(ctx);
+
+      expect(res.statusCode).toBe(200);
+      expect(JSON.parse(res.body)).toMatchObject({ text: 'slow reply', correlationId: 'corr-slow' });
+    } finally {
+      setGlobalDispatcher(defaultDispatcher);
+      await impatientDispatcher.destroy();
+      bridge.closeAllConnections();
+      await new Promise((resolve) => bridge.close(resolve));
+    }
   });
 
   it('accepts authenticated persist-turn even when UI chat is not enabled', async () => {

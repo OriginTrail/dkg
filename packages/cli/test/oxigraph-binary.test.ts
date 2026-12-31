@@ -20,13 +20,16 @@
  * parameterization (like passing `platform: 'linux'`), not a behaviour
  * double — everything downstream of detection runs for real.
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, onTestFinished } from 'vitest';
 import { createHash } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import { mkdtemp, readFile, rm, stat, writeFile, chmod, access } from 'node:fs/promises';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  isPinnedOxigraphFile,
+  oxigraphBinaryLocations,
   resolveOxigraphBinary,
   resolveOxigraphAsset,
   OXIGRAPH_ASSETS,
@@ -169,14 +172,101 @@ describe('resolveOxigraphBinary (real server + real filesystem)', () => {
 
   it('throws on a REAL HTTP 404', async () => {
     const cacheDir = await freshCache();
+    const before = hits;
     try {
       await expect(
         resolveOxigraphBinary({ cacheDir, asset: assetFor('/missing', 'oxi-real-bin'), log: () => {} }),
       ).rejects.toThrow(/HTTP 404/);
+      expect(hits - before, 'a missing file is not asked for again').toBe(1);
     } finally {
       await rm(cacheDir, { recursive: true, force: true });
     }
   });
+});
+
+describe('a download that fails for the moment (a real server of its own for each case)', () => {
+  type Trouble = 'busy' | 'busy, with a page that never ends' | 'limited' | 'breaks off' | 'no answer';
+
+  /** A server that does this to its first requests, and then sends the file. */
+  async function serverWith(...trouble: Trouble[]) {
+    const requests: { atMs: number; openPages: number }[] = [];
+    const signals = new Set<unknown>();
+    const lines: string[] = [];
+    let openPages = 0;
+    const own = createServer((_req, res) => {
+      const now = trouble[requests.length];
+      requests.push({ atMs: performance.now(), openPages });
+      if (now === 'breaks off') {
+        res.writeHead(200, { 'Content-Length': String(bytes.length) });
+        res.write(Buffer.from(bytes.slice(0, 3)), () => res.destroy());
+      } else if (now === 'busy, with a page that never ends') {
+        openPages += 1;
+        res.on('close', () => { openPages -= 1; });
+        res.writeHead(502);
+        res.write('<html>');
+      } else if (now === undefined) {
+        res.end(Buffer.from(bytes));
+      } else if (now !== 'no answer') {
+        res.writeHead(now === 'busy' ? 502 : 429);
+        res.end();
+      }
+    });
+    await new Promise<void>((resolve) => { own.listen(0, '127.0.0.1', resolve); });
+    onTestFinished(async () => {
+      own.closeAllConnections();
+      await new Promise((resolve) => { own.close(resolve); });
+    });
+    const cacheDir = await freshCache();
+    onTestFinished(() => rm(cacheDir, { recursive: true, force: true }));
+    const url = `http://127.0.0.1:${(own.address() as AddressInfo).port}/`;
+    return {
+      requests, signals, lines,
+      download: async (more: { retryPausesMs?: number[]; timeoutMs?: number } = {}) => {
+        const binary = await resolveOxigraphBinary({
+          cacheDir, asset: { ...assetFor('/ok', 'oxi-real-bin'), url }, log: (line) => { lines.push(line); },
+          io: { fetch: (from, init) => { signals.add(init?.signal); return fetch(from, init); } },
+          ...more,
+        });
+        return new Uint8Array(await readFile(binary.path));
+      },
+    };
+  }
+
+  it.each<{ trouble: Trouble[] }>([
+    { trouble: ['busy', 'breaks off'] }, { trouble: ['limited'] },
+  ])('is asked for again: $trouble', async ({ trouble }) => {
+    const { requests, lines, download } = await serverWith(...trouble);
+    expect(await download({ retryPausesMs: [5, 10] })).toEqual(bytes);
+    expect(requests).toHaveLength(trouble.length + 1);
+    expect(lines.filter((line) => line.includes('trying again'))).toHaveLength(trouble.length);
+  });
+
+  it('is given up after three tries: by default it is asked for again after one and after five seconds', async () => {
+    const { requests, lines, download } = await serverWith('busy', 'busy', 'busy');
+    await expect(download()).rejects.toThrow(/HTTP 502/);
+    expect(requests).toHaveLength(3);
+    // A timer may fire a moment early.
+    expect(requests[1]!.atMs - requests[0]!.atMs).toBeGreaterThan(950);
+    expect(requests[2]!.atMs - requests[1]!.atMs).toBeGreaterThan(4_950);
+    expect(lines.flatMap((line) => /trying again in (.*)…/u.exec(line)?.[1] ?? [])).toEqual(['1 s', '5 s']);
+  }, 30_000);
+
+  it('leaves no page of a failed answer open when it is asked for again', async () => {
+    const page = 'busy, with a page that never ends';
+    const { requests, download } = await serverWith(page, page, page);
+    await expect(download({ retryPausesMs: [200, 200] })).rejects.toThrow(/HTTP 502/);
+    expect(requests.map(({ openPages }) => openPages)).toEqual([0, 0, 0]);
+  });
+
+  // All tries share one timeout. Without it the pause would take a minute, and the request would never end.
+  it.each<[string, Trouble, RegExp]>([
+    ['a pause', 'busy', /HTTP 502/], ['a later try', 'no answer', /timeout/iu],
+  ])('ends with the timeout during %s', async (_when, second, failure) => {
+    const { requests, signals, download } = await serverWith('busy', second);
+    await expect(download({ retryPausesMs: [5, 60_000], timeoutMs: 1_000 })).rejects.toThrow(failure);
+    expect(requests).toHaveLength(2);
+    expect(signals.size, 'one timeout for all tries').toBe(1);
+  }, 20_000);
 });
 
 describe('PATH fallback (real directories, real executables)', () => {
@@ -255,6 +345,52 @@ describe('PATH fallback (real directories, real executables)', () => {
     } finally {
       process.env.PATH = prevPath;
       await rm(cacheDir, { recursive: true, force: true });
+    }
+  });
+
+  it('reports the binaries this node runs Oxigraph from: the selected one, the oxigraph on PATH, and the cache for pinned releases', async () => {
+    const cacheDir = await freshCache();
+    const emptyDir = await mkdtemp(join(tmpdir(), 'oxi-path-empty-'));
+    try {
+      const bundled = { path: join(cacheDir, 'oxigraph-v0.5.8'), source: 'bundled' as const, version: '0.5.8' };
+      const system = { path: join(pathDirB, 'oxigraph'), source: 'system' as const, version: '0.6.0' };
+      const opts = { cacheDir, platform: 'linux' as const };
+      // The executable oxigraph on PATH, not the non-executable decoy before it.
+      process.env.PATH = `${pathDirA}:${pathDirB}`;
+      await expect(oxigraphBinaryLocations(bundled, opts)).resolves.toEqual({
+        exact: [bundled.path, join(pathDirB, 'oxigraph')],
+        cacheDir,
+      });
+      // A PATH binary resolution selected needs no second lookup.
+      process.env.PATH = emptyDir;
+      await expect(oxigraphBinaryLocations(system, opts)).resolves.toEqual({ exact: [system.path], cacheDir });
+      // No oxigraph on PATH: the selected binary only.
+      await expect(oxigraphBinaryLocations(bundled, opts)).resolves.toEqual({ exact: [bundled.path], cacheDir });
+    } finally {
+      process.env.PATH = prevPath;
+      await rm(cacheDir, { recursive: true, force: true });
+      await rm(emptyDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['oxigraph-v0.5.8', true],
+    ['oxigraph-v0.5.7', true],
+    ['oxigraph-v10.12.3.exe', true],
+    ['oxigraph', false],
+    ['oxigraph-server', false],
+    ['oxigraph-backup', false],
+    ['oxigraph-v0.5.8.partial', false],
+    ['oxigraph-v0.5', false],
+    ['my-oxigraph-v0.5.8', false],
+  ] as const)('takes only a pinned release name for a managed-cache Oxigraph: %s -> %s', (fileName, pinned) => {
+    expect(isPinnedOxigraphFile(fileName)).toBe(pinned);
+  });
+
+  it('names every cached download so the reclaim takes it for a pinned release', () => {
+    for (const key of Object.keys(OXIGRAPH_ASSETS)) {
+      const [platform, arch] = key.split('-') as [NodeJS.Platform, string];
+      expect(isPinnedOxigraphFile(resolveOxigraphAsset(platform, arch).fileName), key).toBe(true);
     }
   });
 

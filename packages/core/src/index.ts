@@ -1,7 +1,13 @@
 export * from './types.js';
+export { gzipBounded, gunzipBounded, BoundedGzipLimitError, BoundedGzipCapacityError, type BoundedGzipOptions } from './bounded-gzip.js';
+export { workerThreadEnv } from './worker-thread-env.js';
 export * from './constants.js';
+export * from './storage-ack-protocols.js';
 export * from './context-graph-storage-uri.js';
+export * from './context-graph-name-owner.js';
 export * from './context-graph-snapshot-uri.js';
+export * from './context-graph-on-chain-binding.js';
+export * from './context-graph-metadata-placement.js';
 export * from './agent-identity.js';
 export * from './agents-list-wire.js';
 export * from './assertion-scoped-graphs.js';
@@ -9,19 +15,27 @@ export * from './protocol-limits.js';
 export * from './context-graph-join-policy.js';
 export * from './catalog.js';
 export { parseDotenvValue } from './dotenv.js';
+export { restoreBackupSync, writeCopyLikeSync } from './file-copy-access.js';
 export * from './memory-model.js';
+export * from './read-graph-names.js';
+export * from './memory-view-selection.js';
+export * from './working-memory-identity.js';
 export * from './ka-content-scope.js';
 export * from './rfc64-shared-projection-address-v1.js';
 export * from './graph-knowledge-asset-metadata.js';
 export * from './trust.js';
 export * from './sparql-operation.js';
 export * from './code-point-order.js';
+export { compareInOneLanguage } from './text-order.js';
 export { BoundedLruCache } from './bounded-lru-cache.js';
 export * from './coalescing-recurring-task.js';
+export * from './look-again.js';
+export { applyMixins } from './apply-mixins.js';
 export * from './query-result.js';
 export * from './publisher-extension.js';
 export * from './imported-artifact-bytes.js';
 export * from './imported-artifact-metadata.js';
+export * from './imported-file-records.js';
 export * from './sync-control-object.js';
 export * from './sync-checkpoint-state.js';
 export * from './cg-policy-objects.js';
@@ -95,6 +109,7 @@ export {
 export * from './typed-rdf-store-row-v1.js';
 export * from './event-bus.js';
 export * from './backpressure-observability.js';
+export { GENERAL_PRESSURE_POOL } from './backpressure-pools.js';
 export {
   Logger,
   createOperationContext,
@@ -124,11 +139,13 @@ export {
   type KaLifecycleStage,
 } from './ka-lifecycle-logger.js';
 export { createLogRedactor, redactLogEntry, redactMessage, DEFAULT_SENSITIVE_KEYS, REDACTED } from './log-redaction.js';
+export { createBoundedKeyedLimiter, type BoundedKeyedLimiterOptions } from './bounded-denial-logger.js';
 export type { LogRedactor } from './log-redaction.js';
 export {
   getTracer, withSpan, linkedSpan, currentTraceIds, activeSpanContext,
   getMetrics, rebuildMetrics, type WithSpanOpts, type DkgMetrics,
 } from './telemetry-api.js';
+export { recordViewSemanticsDelta } from './view-semantics-delta-metric.js';
 export * from './crypto/index.js';
 export * from './proto/index.js';
 export {
@@ -141,6 +158,7 @@ export {
   RELAY_RESERVATION_TTL_MS,
   EDGE_NODE_MAX_CONNECTIONS,
   deriveRelayCaps,
+  resolveRelayServer,
   validateRelayServerCapacity,
   type RelayCapacityValidation,
   type DerivedRelayCaps,
@@ -169,6 +187,16 @@ export {
   isPublicLikeAddress,
   isLocalOrInternalHostname,
 } from './node.js';
+export {
+  isIpLoopbackAddress,
+  isLocalhostAddress,
+  isLocalhostHostname,
+  isLoopbackAddress,
+  isUnspecifiedAddress,
+} from './network/address-policy.js';
+// Transport-level network isolation. `peerIdFromRelayAddress` is shared with
+// the CLI, which derives other-network relay ids from bundled network configs.
+export { peerIdFromRelayAddress } from './network-peer-dial-policy.js';
 // NOTE: `isFinitePositiveInteger`, `buildPeerStoreOverrides`, and
 // `buildKadDHTOptions` are intentionally NOT re-exported. They are
 // implementation details of `DKGNode.start()`; the wiring test in
@@ -217,6 +245,8 @@ export {
   ProtocolRouter,
   QuietRetryableHandlerError,
   type AdmissionCheckOptions,
+  type DuplexStreamOptions,
+  type DuplexStreamRequest,
   type ProtocolRegistrationOptions,
   type ProtocolRouterOptions,
   type SendOptions,
@@ -225,6 +255,26 @@ export {
   isRecoverableSendError,
   isProtocolUnsupportedError,
 } from './protocol-router.js';
+// Explicit experimental capability only; importing Core installs no handler.
+export {
+  EXPERIMENTAL_EXACT_BATCH_STREAM_PROTOCOL,
+  EXPERIMENTAL_EXACT_BATCH_STREAM_WINDOW_SIZE,
+  exchangeExperimentalExactBatch,
+  registerExperimentalExactBatchResponder,
+  ExperimentalExactBatchUnsupportedError,
+  ExactBatchResponderRefusal,
+  type ExactBatchTransportSession,
+  type ExactBatchTransportOptions,
+  type ExactBatchTransportEvent,
+  type ExactBatchResponderAuthorization,
+} from './experimental-exact-batch-stream.js';
+export {
+  EXACT_BATCH_STREAM_PROTOCOL, EXACT_BATCH_STREAM_WINDOW_SIZE, EXACT_BATCH_FRAME_KIND,
+  EXACT_BATCH_BATCH_INDEX, EXACT_BATCH_FRAME_HEADER_BYTES, EXACT_BATCH_MAX_FRAME_BYTES,
+  EXACT_BATCH_MAX_REQUEST_BYTES, EXACT_BATCH_MAX_ASSETS, EXACT_BATCH_MAX_CHUNKS_PER_ASSET,
+  EXACT_BATCH_REFUSALS, encodeExactBatchFrame, decodeExactBatchFrames, validateExactBatchFrame,
+  type ExactBatchFrame, type ExactBatchFrameKind, type ExactBatchRefusal,
+} from './experimental-exact-batch-wire.js';
 export {
   MessageStreamPool,
   POOLED_MESSAGE_PROTOCOL,
@@ -275,6 +325,7 @@ export {
   type RetryOptions,
 } from './retry.js';
 export { resolveWithinAbort } from './abort-boundary.js';
+export { isTransportTimeoutError, startRequestAbortLifecycle, type RequestAbortLifecycle } from './request-abort-lifecycle.js';
 export {
   RetryQueue,
   type RetryEntry,
@@ -362,7 +413,26 @@ export {
   sparqlString,
   sparqlInt,
   assertSafeRdfTerm,
+  UnsafeSparqlValueError,
 } from './sparql-safe.js';
+export { memorySearchWords, memoryRowRanker, compareMemoryRanks, unseenMemoryWords, addUnseenMemoryRows, MEMORY_SEARCH_CANDIDATES, MEMORY_SEARCH_SECOND_ROWS, type MemoryRowRank } from './memory-search-words.js';
+export {
+  formatIriPrefix,
+  formatSparqlTerm,
+  isSparqlTermValidationError,
+  SPARQL_TERM_VALIDATION_ERROR_CODE,
+  SparqlTermValidationError,
+  unwrapIri,
+  type SparqlTermContext,
+  type SparqlTermKind,
+  type SparqlTermPosition,
+} from './sparql-terms.js';
+export {
+  classifySparqlTermIri,
+  inspectWritableSparqlTerm,
+  type InspectedWritableSparqlTerm,
+  type SparqlTermIriFailure,
+} from './writable-sparql-term.js';
 export {
   JAVA_WRITE_UTF_MAX_BYTES,
   DKG_RDF_LITERAL_SAFE_MUTF8_BYTES,
@@ -384,6 +454,8 @@ export {
   SwmGossipPayloadTooLargeError,
   toErrorMessage,
   hasErrorCode,
+  PCA_FUNDING_UNKNOWN_CODE,
+  PCA_FUNDING_UNKNOWN_MESSAGE,
   NO_FUNDED_PUBLISHER_WALLET_CODE,
   NO_FUNDED_PUBLISHER_WALLET_MESSAGE_PREFIX,
   PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE,
@@ -391,6 +463,24 @@ export {
   AMBIGUOUS_ASSERTION_AUTHOR_CODE,
   ASSERTION_AUTHOR_NOT_RESIDENT_CODE,
   PUBLISH_AUTHOR_SELECTION_CONFLICT_CODE,
+  CG_NOT_REGISTERED_CODE,
+  PUBLISH_NOT_FULL_SHARE_CODE,
+  KA_VM_RECOVERY_INCONSISTENT_CODE,
+
+  ASYNC_PUBLISH_FOREIGN_AUTHOR_CODE,
+  RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE,
+  SWM_INVENTORY_HANDOFF_PENDING_CODE,
+  isRfc64LegacySwmBoundaryRetirementInProgressError,
+  QUERY_ACCESS_DENIED_CODE,
+  QUERY_ACCESS_DENIED_MESSAGE,
+  QueryAccessDeniedError,
+  isQueryAccessDeniedError,
+  UNSCOPED_QUERY_INVALIDATED_CODE,
+  UNSCOPED_QUERY_INVALIDATED_MESSAGE,
+  UNSCOPED_QUERY_DENIED_CODE,
+  UNSCOPED_QUERY_DENIED_MESSAGE,
+  UNSCOPED_QUERY_UNCHECKED_MESSAGE,
+  UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH_CODE,
   messageIndicatesNoFundedPublisherWallet,
   messageIndicatesPublishAuthorNotCustodial,
   formatPublishAuthorNotCustodialMessage,
@@ -405,10 +495,13 @@ export {
   readDaemonPid,
   isProcessAlive,
   readDkgApiPort,
+  readDkgApiPortSync,
   loadAuthTokenSync,
   loadAuthToken,
   toEip55Checksum,
 } from './dkg-home.js';
+export { isThisComputer } from './this-computer.js';
+export * from './node-key-store.js';
 export {
   type Quad as ExtractionQuad,
   type ExtractionInput,
@@ -425,6 +518,7 @@ export {
   buildAssertionPublishReceiptQuads,
   parseAssertionSealQuads,
   parseGraphScopedAssertionSealCandidate,
+  parseGraphScopedAssertionSealStructure,
   type GraphScopedAssertionSealCandidate,
   type AssertionSealBuildArgs,
   type AssertionSeal,
@@ -474,5 +568,23 @@ export {
 } from './node-timer.js';
 export * from './query-catalog-parameters.js';
 export * from './query-catalog.js';
-
 export { checkFdLimit, type FdLimitLogLevel } from './fd-limit.js';
+export { canonicalizeJson, type CanonicalJsonValue } from './canonical-json.js';
+
+export * from './bulk-graph-wire.js';
+export * from './bulk-graph-transport.js';
+
+export { ProtocolReadLimitError, type InboundReadGrant, type InboundReadGrants } from './bounded-stream-read.js';
+
+export * from './async-admission-usage.js';
+export * from './sync-progress-usage.js';
+export * from './async-admission-diagnostic-context.js';
+export * from './write-answer-deadline.js';
+
+// Exact store readback form; unlike the hash canonicalizer, rejects precision loss.
+export { canonicalizeAuthorSealStoreXsdDateTimeValue as canonicalizeExactStoreDateTime } from './xsd-date-time.js';
+export { canonicalContextGraphAgentDid, contextGraphBelongsToAgent, type ContextGraphMembership } from './context-graph-membership.js';
+
+export { observeSafely } from './observe-safely.js';
+
+export { recordStoreInternalLimit, STORE_GRAPH_CATALOG_LIMIT_NAME, QUERY_CATALOG_LIMIT_NAME } from './query-internal-limit-metric.js';

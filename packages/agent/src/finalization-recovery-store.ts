@@ -14,9 +14,8 @@ export type FinalizationRecoveryState =
   | 'REJECTED'
   | 'UNSUPPORTED';
 
-export interface FinalizationRecoveryEntry {
+interface FinalizationRecoveryEntryFields {
   key: string;
-  state: FinalizationRecoveryState;
   chainId: string;
   contextGraphId: string;
   sourcePeerId?: string;
@@ -31,7 +30,6 @@ export interface FinalizationRecoveryEntry {
   targetContextGraphId?: string;
   envelopeSha256: string;
   rawMessage: Uint8Array;
-  verifiedEvidence?: VerifiedGraphScopedFinalizationEvidence;
   generation: number;
   attemptCount: number;
   failureSignature?: string;
@@ -41,6 +39,38 @@ export interface FinalizationRecoveryEntry {
   createdAt: number;
   updatedAt: number;
 }
+
+/** Entries that have not acquired chain-verified finalization evidence. */
+export type UnverifiedFinalizationRecoveryEntry = FinalizationRecoveryEntryFields & {
+  state: 'RECEIVED' | 'REORGED';
+  verifiedEvidence?: never;
+};
+
+/** Entries whose state is evidence-bearing by construction. */
+export type VerifiedFinalizationRecoveryEntry = FinalizationRecoveryEntryFields & {
+  state: 'VERIFIED' | 'SETTLED';
+  verifiedEvidence: VerifiedGraphScopedFinalizationEvidence;
+};
+
+/**
+ * Terminal rows retain optional evidence for bounded diagnostics and audit.
+ *
+ * UNSUPPORTED belongs here, not with the evidence-free states: `transition()`
+ * admits it from RECEIVED, VERIFIED and REORGED and clears only
+ * `publisher_upgrade_pending`, so a VERIFIED row downgraded by
+ * `markUnsupported()` keeps the evidence it had acquired. Classifying it as
+ * evidence-free made every later read of such a row throw — including the
+ * open-time sweep, which made the whole inbox unopenable.
+ */
+export type HistoricalFinalizationRecoveryEntry = FinalizationRecoveryEntryFields & {
+  state: 'SUPERSEDED' | 'REJECTED' | 'UNSUPPORTED';
+  verifiedEvidence?: VerifiedGraphScopedFinalizationEvidence;
+};
+
+export type FinalizationRecoveryEntry =
+  | UnverifiedFinalizationRecoveryEntry
+  | VerifiedFinalizationRecoveryEntry
+  | HistoricalFinalizationRecoveryEntry;
 
 export interface FinalizationRecoveryReceiveInput {
   key: string;
@@ -66,8 +96,8 @@ export type FinalizationRecoveryReceiveResult =
   | { status: 'closed' };
 
 export type FinalizationRecoveryVerifyResult =
-  | { status: 'verified'; entry: FinalizationRecoveryEntry }
-  | { status: 'existing'; entry: FinalizationRecoveryEntry }
+  | { status: 'verified'; entry: VerifiedFinalizationRecoveryEntry }
+  | { status: 'existing'; entry: VerifiedFinalizationRecoveryEntry }
   | { status: 'conflict' }
   | { status: 'missing' }
   | { status: 'closed' };
@@ -96,7 +126,7 @@ export interface FinalizationRecoveryVerifiedEvidenceUpdate {
 
 export type FinalizationRecoveryVerifiedEvidenceTransitionPlan =
   | { status: 'update'; fields: FinalizationRecoveryVerifiedEvidenceUpdate }
-  | { status: 'existing'; entry: FinalizationRecoveryEntry }
+  | { status: 'existing'; entry: VerifiedFinalizationRecoveryEntry }
   | { status: 'conflict' };
 
 /**
@@ -111,7 +141,8 @@ export function planFinalizationRecoveryVerifiedEvidenceTransition(
 ): FinalizationRecoveryVerifiedEvidenceTransitionPlan {
   const { evidence } = commit;
   if (current.generation !== generation) return { status: 'conflict' };
-  if (current.verifiedEvidence) {
+  if (current.state === 'VERIFIED' || current.state === 'SETTLED') {
+    if (!current.verifiedEvidence) return { status: 'conflict' };
     return VerifiedGraphScopedFinalizationEvidenceCodec.same(
       current.verifiedEvidence,
       evidence,
@@ -119,6 +150,7 @@ export function planFinalizationRecoveryVerifiedEvidenceTransition(
       ? { status: 'existing', entry: current }
       : { status: 'conflict' };
   }
+  if (current.verifiedEvidence) return { status: 'conflict' };
   if (
     (current.state !== 'RECEIVED' && current.state !== 'REORGED')
     || (
@@ -157,7 +189,7 @@ export function planFinalizationRecoveryVerifiedEvidenceTransition(
 }
 
 export type FinalizationRecoverySettledPublisherUpgradeResult =
-  | { status: 'recorded' | 'existing'; entry: FinalizationRecoveryEntry }
+  | { status: 'recorded' | 'existing'; entry: VerifiedFinalizationRecoveryEntry }
   | { status: 'conflict' | 'missing' | 'closed' };
 
 export type FinalizationRecoveryFailureCode =
@@ -174,12 +206,35 @@ export type FinalizationRecoveryFailureCode =
   | 'background-no-match'
   | 'background-replay-failed'
   | 'settled-upgrade-deferred'
-  | 'settled-reorg-deferred';
+  | 'settled-reorg-deferred'
+  | 'settled-receipt-missing';
+
+/** Consecutive identical failures after which a failure counts as stable. */
+export const FINALIZATION_RECOVERY_STABLE_FAILURE_THRESHOLD = 3;
+
+/**
+ * Failures that clear on their own: a store scheduler that stays busy frees
+ * up once the background work in front of it drains. They retry on the
+ * ordinary bounded backoff and never count toward a stable-failure streak, so
+ * they cannot trigger the stable-failure retry delay or the streak-based
+ * rejection of a live entry.
+ */
+export const FINALIZATION_RECOVERY_TRANSIENT_FAILURE_CODES: ReadonlySet<FinalizationRecoveryFailureCode> =
+  new Set(['store-scheduler-busy']);
 
 export type FinalizationRecoveryAttemptPolicy =
   | {
       mode: 'ordinary';
       retryDelayMs?: number;
+    }
+  | {
+      /**
+       * A failure that clears on its own. It neither extends nor resets
+       * another code's stable-failure streak.
+       */
+      mode: 'transient';
+      retryDelayMs: number;
+      failureCode: FinalizationRecoveryFailureCode;
     }
   | {
       mode: 'stable-failure';
@@ -210,6 +265,20 @@ export function planFinalizationRecoveryAttempt(
   policy: FinalizationRecoveryAttemptPolicy,
   now: number,
 ): FinalizationRecoveryAttemptUpdate {
+  if (policy.mode === 'transient') {
+    // Older releases counted this code as a stable failure. That streak is no
+    // evidence of a stable failure, so it is dropped here.
+    const legacyStreak = current.failureSignature === policy.failureCode;
+    return {
+      attemptCount: current.attemptCount + 1,
+      lastError: lastError ?? null,
+      failureSignature: legacyStreak ? null : current.failureSignature ?? null,
+      failureStreak: legacyStreak ? 0 : current.failureStreak,
+      // This attempt ran, so a later due time left by an earlier stable
+      // failure (an entry woken early by chain reconciliation) is obsolete.
+      nextAttemptAt: now + Math.max(0, policy.retryDelayMs),
+    };
+  }
   const failureSignature = policy.mode === 'stable-failure'
     ? policy.failureCode
     : undefined;
@@ -250,9 +319,19 @@ export function planFinalizationRecoveryAttempt(
 export interface FinalizationRecoveryHealth {
   available: boolean;
   closed: boolean;
+  /**
+   * Whether the inbox can take new finalizations. A node-wide limit makes it
+   * false; a full source or graph quota alone does not (see `fullQuotas`).
+   */
   ready?: boolean;
   canonicalReceiptCapability?: 'supported' | 'unsupported' | 'not-configured' | 'unknown';
   degradedReason?: string;
+  /**
+   * How many source peers and Context Graphs are at their own live quota. A
+   * new finalization of theirs waits in the deferred spool; every other source
+   * and graph is still admitted, so a full quota alone keeps `ready`.
+   */
+  fullQuotas?: { sourcePeers: number; contextGraphs: number };
   stateCounts: Partial<Record<FinalizationRecoveryState, number>>;
   livePayloadBytes: number;
   dueEntries: number;
@@ -262,6 +341,9 @@ export interface FinalizationRecoveryHealth {
   oldestPendingAgeMs?: number;
   oldestDeferredAgeMs?: number;
 }
+
+export type FinalizationRecoveryTransitionResult =
+  | { status: 'changed' } | { status: 'stale' } | { status: 'closed' } | { status: 'missing-evidence' };
 
 export interface FinalizationRecoveryStore {
   readonly closed: boolean;
@@ -300,7 +382,8 @@ export interface FinalizationRecoveryStore {
     commit: FinalizationRecoveryVerifiedEvidenceCommit,
   ): Promise<FinalizationRecoveryVerifyResult>;
   markReorged(key: string, generation: number, lastError: string): Promise<boolean>;
-  clearSettledRetry(key: string, generation: number): Promise<void>;
+  /** Ends the retry of a settled entry; with `endPublisherUpgrade` also a pending publisher upgrade. */
+  clearSettledRetry(key: string, generation: number, endPublisherUpgrade?: boolean): Promise<void>;
   rejectSettled(key: string, generation: number, lastError: string): Promise<boolean>;
   isAttemptDue(entry: FinalizationRecoveryEntry): boolean;
   /**
@@ -323,7 +406,7 @@ export interface FinalizationRecoveryStore {
       'SETTLED' | 'SUPERSEDED' | 'REJECTED' | 'UNSUPPORTED'
     >,
     lastError?: string,
-  ): Promise<boolean>;
+  ): Promise<FinalizationRecoveryTransitionResult>;
   recordAttempt(
     key: string,
     generation: number,
@@ -333,3 +416,12 @@ export interface FinalizationRecoveryStore {
   health(): Promise<FinalizationRecoveryHealth>;
   close(): Promise<void>;
 }
+
+/**
+ * Creates the durable finalization inbox for one agent data directory.
+ * The factory must return a fresh, open store. The agent owns the returned
+ * store and closes it during normal startup rollback or shutdown.
+ */
+export type FinalizationRecoveryStoreFactory = (
+  dataDir: string,
+) => Promise<FinalizationRecoveryStore>;

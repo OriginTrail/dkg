@@ -29,6 +29,23 @@ export async function mapWithConcurrency<T, R>(
 }
 
 /**
+ * {@link mapWithConcurrency} for callbacks whose work must not outlive the
+ * call. The first rejection stops further callbacks from starting, the ones
+ * already running are awaited, and only then does the call reject with that
+ * first error. Results preserve input order.
+ */
+export async function mapWithConcurrencyDrained<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const workerCount = !Number.isInteger(limit) || limit <= 0
+    ? items.length : Math.min(limit, items.length);
+  return mapWithConcurrencyAbortAndDrain(items, workerCount, (item, index) => fn(item, index));
+}
+
+/**
  * Bounded concurrent `every`. The first false result or rejection settles the
  * predicate immediately, aborts active siblings and prevents queued callbacks
  * from starting. Work already in flight is observed so a non-cooperative
@@ -128,3 +145,46 @@ export async function mapWithConcurrencySettled<T, R>(
     }
   });
 }
+
+/** Failed repairs retain ownership of admitted reads until physical retirement. */
+export async function mapWithConcurrencyAbortAndDrain<T, R>(
+  rows: readonly T[],
+  concurrency: number,
+  resolve: (row: T, index: number, signal: AbortSignal) => Promise<R>,
+  externalSignal?: AbortSignal,
+): Promise<R[]> {
+  if (!Number.isSafeInteger(concurrency) || concurrency < 1) throw new RangeError('concurrency must be a positive safe integer');
+  externalSignal?.throwIfAborted();
+  const controller = new AbortController();
+  const results: R[] = [];
+  let next = 0;
+  let failed = false;
+  let failure: unknown;
+  const stop = (error: unknown) => {
+    if (failed) return;
+    failed = true;
+    failure = error;
+    controller.abort(error);
+  };
+  const onAbort = () => stop(externalSignal!.reason);
+  externalSignal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    await Promise.all(Array.from({
+      length: Math.min(rows.length, concurrency),
+    }, async () => {
+      while (!failed && next < rows.length) {
+        const index = next++;
+        try {
+          results[index] = await resolve(rows[index]!, index, controller.signal);
+        } catch (error) {
+          stop(error);
+        }
+      }
+    }));
+  } finally {
+    externalSignal?.removeEventListener('abort', onAbort);
+  }
+  if (failed) throw failure;
+  return results;
+}
+

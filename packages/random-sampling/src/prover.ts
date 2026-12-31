@@ -1,3 +1,4 @@
+import { withChallengePeriod, type ChallengeOutcome } from './prover-challenge-error.js';
 /**
  * Random Sampling prover orchestrator.
  *
@@ -10,7 +11,8 @@
  *
  * The orchestrator is intentionally small: every step is a single
  * adapter call, and the WAL records each transition for operator
- * diagnostics plus future crash-recovery replay.
+ * diagnostics plus future crash-recovery replay. Recording is
+ * best-effort: a failed WAL write never stops a proof.
  */
 
 import {
@@ -18,12 +20,12 @@ import {
   MerkleRootMismatchError,
   NoEligibleContextGraphError,
   NoEligibleKnowledgeCollectionError,
+  RpcEndpointBehindError,
   type ChainAdapter,
   type NodeChallenge,
 } from '@origintrail-official/dkg-chain';
 import {
-  keccak256,
-  structuredKARootV10,
+  hexToBytes,
   tripleContentV10,
   V10ProofChunkOutOfRangeError,
   V10ProofLeafCountMismatchError,
@@ -31,7 +33,6 @@ import {
 } from '@origintrail-official/dkg-core';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import {
-  extractV10KCFromStore,
   KCDataMissingError,
   KCNotFoundError,
   KCRootEntitiesNotFoundError,
@@ -40,42 +41,25 @@ import {
   extractCatalogLeavesFromStore,
   CatalogLeavesMissingError,
 } from './catalog-extractor.js';
+import {
+  LocalChallengeMaterialReader,
+  uint8ArrayEquals,
+  type PublicChallengeInput,
+} from './local-challenge-material.js';
 import type { ProofBuilder, ProofBuilderRequest } from './proof-builder.js';
 import { InProcessProofBuilder } from './proof-builder.js';
 import {
   makeWalEntry,
+  periodKeyEquals,
   type PeriodKey,
   type ProverWal,
 } from './wal.js';
 import { InMemoryProverWal } from './wal.js';
+import { SolvedPeriodSkip } from './solved-period-skip.js';
 
-/**
- * Outcome reported by `tick()`. The orchestrator's caller (the
- * agent's epoch loop) uses these to drive observability + retry
- * cadence — never to decide "should I tick again", because the next
- * tick is governed by chain state, not the previous outcome.
- */
-export type TickOutcome =
-  /** Reserved. Currently unreachable — see `tickImpl` for why we no
-   *  longer trust view-side `isValid: false`. Kept in the union so
-   *  downstream consumers (`prover-loop`, `random-sampling-bind`)
-   *  can pattern-match on it without breakage if a stricter
-   *  period-closed gate is reintroduced (e.g. duration == 0). */
-  | { kind: 'period-closed' }
-  | { kind: 'no-challenge'; reason: 'no-eligible-cg' | 'no-eligible-kc' }
-  | { kind: 'already-solved' }
-  | { kind: 'cg-not-found'; kaId: bigint }
-  | { kind: 'kc-not-synced'; kaId: bigint; cgId: bigint }
-  | {
-      kind: 'data-corrupted';
-      kaId: bigint;
-      cgId: bigint;
-      reason: 'root-mismatch' | 'leaf-count-mismatch' | 'meta-graph-bug';
-    }
-  | { kind: 'submit-stale' }
-  | { kind: 'submitted'; txHash: string; kaId: bigint; cgId: bigint; chunkId: bigint }
-  | { kind: 'error'; error: Error };
-
+import type { TickOutcome, ChallengePeriod } from './prover-outcome.js';
+export type { TickOutcome, ChallengePeriod } from './prover-outcome.js';
+export type { TickFailureKind } from './prover-health.js';
 export interface RandomSamplingProverDeps {
   chain: ChainAdapter;
   store: TripleStore;
@@ -218,6 +202,10 @@ export class RandomSamplingProver {
   private inflight: Promise<TickOutcome> | null = null;
   private readonly repairOperations = new Set<RandomSamplingRepairOperation>();
   private readonly dataCorruptionCooldown = new Map<bigint, number>();
+  private readonly solvedPeriodSkip: SolvedPeriodSkip;
+  /** The last period with a logged WAL failure: ticks repeat every few seconds, one warning per period is enough. */
+  private walFailureLoggedFor?: PeriodKey;
+  private readonly localMaterial: LocalChallengeMaterialReader;
 
   /**
    * Proof material pinned for the active proof period. The prover already pins
@@ -247,7 +235,9 @@ export class RandomSamplingProver {
     this.builder = deps.builder ?? new InProcessProofBuilder();
     this.wal = deps.wal ?? new InMemoryProverWal();
     this.log = deps.log ?? noopLog;
+    this.localMaterial = new LocalChallengeMaterialReader(this.store, this.chain, this.log);
     this.repairMissingKnowledgeAsset = deps.repairMissingKnowledgeAsset;
+    this.solvedPeriodSkip = new SolvedPeriodSkip(deps.chain);
   }
 
   /** Single-flight tick. Concurrent callers await the same result. */
@@ -293,51 +283,24 @@ export class RandomSamplingProver {
   }
 
   /**
-   * Detect "the cached challenge's proof period has already elapsed in
-   * wall-clock terms, even though no on-chain tx has advanced the
-   * `activeProofPeriodStartBlock` storage cursor yet". Returns true
-   * when we should force a `createChallenge` to make the chain rotate.
-   *
-   * Applies to BOTH solved-and-stale (poll-after-success while period
-   * actually rotated) AND unsolved-and-stale (testnet 2026-05-01: an
-   * RS-contract Hub rotation left every node holding an unsolvable
-   * challenge from a long-expired period; with no tx ever calling
-   * submitProof / createChallenge the cursor froze, so
-   * `existingIsCurrent` stayed truthy forever and the prover never
-   * tried to rotate. Wall-clock comparison breaks the deadlock.)
-   *
-   * Codex round 2 on PR #369 — the on-chain
-   * `updateAndGetActiveProofPeriodStartBlock()` rolls forward using
-   * the CURRENT epoch's
-   * `RandomSampling.getActiveProofingPeriodDurationInBlocks()`, NOT
-   * whatever duration was baked into a cached `NodeChallenge` at
-   * creation time. If governance shortens the proofing duration
-   * mid-flight, the cached duration overstates expiry and the same
-   * `kc-not-synced` deadlock reappears at the rollover. So when the
-   * adapter exposes the live duration on `ProofPeriodStatus`
-   * (modern EVM/mock adapters), prefer it; fall back to
-   * `existing.proofingPeriodDurationInBlocks` only for legacy adapters
-   * that don't yet populate the field.
-   *
-   * Robust to chain adapters that don't expose `getBlockNumber` (mock
-   * / test): falls back to "not stale" so the existing short-circuit
-   * behaviour is preserved.
+   * Record one step of a proof period in the WAL. Nothing reads the WAL back to
+   * decide a proof, so a write that fails (for example on a full disk) is logged
+   * and the tick goes on: by then the challenge transaction may already be paid.
    */
-  private async isCachedChallengeStale(
-    existing: NodeChallenge,
-    liveDurationInBlocks?: bigint,
-  ): Promise<boolean> {
-    if (!this.chain.getBlockNumber) return false;
-    const duration = liveDurationInBlocks ?? existing.proofingPeriodDurationInBlocks;
-    if (duration <= 0n) return false;
-    let currentBlock: number;
+  private async recordTransition(...step: Parameters<typeof makeWalEntry>): Promise<void> {
+    const [period, status] = step;
     try {
-      currentBlock = await this.chain.getBlockNumber();
-    } catch {
-      return false;
+      await this.wal.append(makeWalEntry(...step));
+    } catch (err) {
+      if (this.walFailureLoggedFor && periodKeyEquals(this.walFailureLoggedFor, period)) return;
+      this.walFailureLoggedFor = period;
+      this.log.warn('rs.wal.append-failed', {
+        status,
+        epoch: period.epoch.toString(),
+        periodStart: period.periodStartBlock.toString(),
+        err: (err instanceof Error ? err.message : String(err)).slice(0, 200),
+      });
     }
-    const periodEndBlock = existing.activeProofPeriodStartBlock + duration;
-    return BigInt(currentBlock) >= periodEndBlock;
   }
 
   /** Reuse the proof material already verified for this exact challenge, if any. */
@@ -391,47 +354,10 @@ export class RandomSamplingProver {
     return remaining;
   }
 
-  private async extractPublicKnowledgeAssetWithRepair(input: {
-    kaId: bigint;
-    cgId: bigint;
-    expectedRoot: Uint8Array;
-    expectedLeafCount: bigint;
-    periodStartBlock: bigint;
-  }): Promise<RandomSamplingRepairMaterial> {
-    const extractLocal = async (): Promise<RandomSamplingRepairMaterial> => {
-      const extracted = await extractV10KCFromStore(this.store, input.cgId, input.kaId);
-      return {
-        contents: extracted.triples.map((triple) => tripleContentV10(
-          triple.subject,
-          triple.predicate,
-          triple.object,
-        )),
-        privateRoots: extracted.privateRoots,
-      };
-    };
-    type LocalOutcome =
-      | { kind: 'ready'; material: RandomSamplingRepairMaterial }
-      | { kind: 'challenge-mismatch'; material: RandomSamplingRepairMaterial }
-      | { kind: 'missing'; error: KCNotFoundError | KCDataMissingError };
-    const readLocalOutcome = async (): Promise<LocalOutcome> => {
-      try {
-        const material = await extractLocal();
-        return repairMaterialMatchesChallenge(
-          material,
-          input.expectedRoot,
-          input.expectedLeafCount,
-        )
-          ? { kind: 'ready', material }
-          : { kind: 'challenge-mismatch', material };
-      } catch (error) {
-        if (!(error instanceof KCNotFoundError) && !(error instanceof KCDataMissingError)) {
-          throw error;
-        }
-        return { kind: 'missing', error };
-      }
-    };
-
-    const local = await readLocalOutcome();
+  private async extractPublicKnowledgeAssetWithRepair(
+    input: PublicChallengeInput,
+  ): Promise<RandomSamplingRepairMaterial> {
+    const local = await this.localMaterial.read(input);
     if (local.kind === 'ready') return local.material;
     if (!this.repairMissingKnowledgeAsset) {
       if (local.kind === 'missing') throw local.error;
@@ -497,29 +423,54 @@ export class RandomSamplingProver {
       );
     }
 
-    // Read the period status + existing challenge in parallel. We
-    // *don't* short-circuit on `!status.isValid`: that view-side
-    // check stalls single-tenant deployments indefinitely because no
-    // external tx ever triggers `updateAndGetActiveProofPeriodStartBlock`.
-    // The on-chain `createChallenge` auto-rotates the period inside
-    // `_generateChallenge`, so we always proceed and let the chain
-    // (a) decide what the current period actually is and (b) reject
-    // submissions for stale periods via `ChallengeNoLongerActive`.
-    const [status, existing] = await Promise.all([
-      this.chain.getActiveProofPeriodStatus(),
-      this.chain.getNodeChallenge(this.identityId),
-    ]);
+    // The collaborator owns the complete guarded sequence: reuse check, pair
+    // and epoch capture, these live reads, head staleness, and observation.
+    const solvedPeriodRead = await this.solvedPeriodSkip.read(async () => {
+      // Read the period status + existing challenge in parallel. We
+      // *don't* short-circuit on `!status.isValid`: that view-side
+      // check stalls single-tenant deployments indefinitely because no
+      // external tx ever triggers `updateAndGetActiveProofPeriodStartBlock`.
+      // The on-chain `createChallenge` auto-rotates the period inside
+      // `_generateChallenge`, so we always proceed and let the chain
+      // (a) decide what the current period actually is and (b) reject
+      // submissions for stale periods via `ChallengeNoLongerActive`.
+      const [status, existing] = await Promise.all([
+        this.chain.getActiveProofPeriodStatus!(),
+        this.chain.getNodeChallenge!(this.identityId),
+      ]);
 
-    // Existing is "current" iff its period-start block matches the
-    // status read. If status was stale, existing's period block
-    // matches the same stale snapshot and we still try to use it —
-    // the chain rejects on submit if the boundary actually crossed.
-    // If status is fresh but existing is from a previous period
-    // (rotation happened), we discard existing and force a rotation
-    // by calling `createChallenge` below.
-    const existingIsCurrent =
-      existing !== null
-      && existing.activeProofPeriodStartBlock === status.activeProofPeriodStartBlock;
+      // Existing is "current" iff its period-start block matches the status
+      // read. A stale status and matching challenge are still checked against
+      // the live head by the collaborator before either is reused.
+      const existingIsCurrent = existing !== null
+        && existing.activeProofPeriodStartBlock === status.activeProofPeriodStartBlock;
+      return {
+        value: { status },
+        ...(existingIsCurrent
+          ? {
+              currentChallenge: {
+                challenge: existing,
+                durationInBlocks: status.proofingPeriodDurationInBlocks,
+              },
+            }
+          : {}),
+      };
+    });
+    if (solvedPeriodRead.kind === 'reused') {
+      this.log.info('rs.tick.already-solved', {
+        epoch: solvedPeriodRead.record.challengePeriodEpoch.toString(),
+        periodStart: solvedPeriodRead.record.periodStartBlock.toString(),
+      });
+      return {
+        kind: 'already-solved',
+        period: {
+          epoch: solvedPeriodRead.record.challengePeriodEpoch,
+          periodStartBlock: solvedPeriodRead.record.periodStartBlock,
+        },
+      };
+    }
+    const { status } = solvedPeriodRead.value;
+    const currentExisting = solvedPeriodRead.currentChallenge?.challenge ?? null;
 
     // Codex review on PR #357 flagged: short-circuiting on `existingIsCurrent && solved`
     // strands the node when the read-only `getActiveProofPeriodStatus` view is
@@ -535,64 +486,62 @@ export class RandomSamplingProver {
     // hasn't rotated yet (RandomSampling.sol L191-200). So a naive
     // always-call would burn a tick + emit confusing reverts on every
     // post-solve poll inside the same period.
-    if (existingIsCurrent && existing.solved) {
-      const isStale = await this.isCachedChallengeStale(
-        existing,
-        status.proofingPeriodDurationInBlocks,
-      );
-      if (!isStale) {
+    if (currentExisting?.solved === true) {
+      if (solvedPeriodRead.currentChallenge?.stale !== true) {
         this.log.info('rs.tick.already-solved', {
-          epoch: existing.epoch.toString(),
-          periodStart: existing.activeProofPeriodStartBlock.toString(),
+          epoch: currentExisting.epoch.toString(),
+          periodStart: currentExisting.activeProofPeriodStartBlock.toString(),
         });
-        return { kind: 'already-solved' };
+        return {
+          kind: 'already-solved',
+          period: {
+            epoch: currentExisting.epoch,
+            periodStartBlock: currentExisting.activeProofPeriodStartBlock,
+          },
+        };
       }
       // Fall through to createChallenge — period actually rotated on-chain
       // even though the status view hasn't caught up. The chain's
       // updateAndGetActiveProofPeriodStartBlock advances the storage slot
       // inside createChallenge and we get a fresh challenge.
       this.log.info('rs.tick.forcing-rotation', {
-        cachedPeriodStart: existing.activeProofPeriodStartBlock.toString(),
+        cachedPeriodStart: currentExisting.activeProofPeriodStartBlock.toString(),
         statusPeriodStart: status.activeProofPeriodStartBlock.toString(),
         reason: 'solved-stale',
       });
     }
 
-    const periodKey: PeriodKey = {
-      epoch: 0n, // filled in once we have a challenge (epoch is on the challenge)
-      periodStartBlock: status.activeProofPeriodStartBlock,
-      identityId: this.identityId,
-    };
-
     let challenge: NodeChallenge;
-    let cgId: bigint;
+    let suppliedContextGraphId: bigint | undefined;
+    let observedDurationInBlocks: bigint | undefined;
     // Same wall-clock stale check as the solved branch above. Without
     // it, an unsolved challenge whose period has expired (but whose
     // on-chain cursor never advanced because no submit/create tx
     // landed) would be reused forever and starve every subsequent
     // rotation. This is exactly what bricked Base Sepolia testnet
     // after the 2026-05-01 RS-contract Hub rotation.
-    const unsolvedStale = existingIsCurrent
-      && !existing.solved
-      && (await this.isCachedChallengeStale(
-        existing,
-        status.proofingPeriodDurationInBlocks,
-      ));
+    const unsolvedStale = currentExisting !== null
+      && !currentExisting.solved
+      && solvedPeriodRead.currentChallenge?.stale === true;
     if (unsolvedStale) {
       this.log.info('rs.tick.forcing-rotation', {
-        cachedPeriodStart: existing.activeProofPeriodStartBlock.toString(),
+        cachedPeriodStart: currentExisting!.activeProofPeriodStartBlock.toString(),
         statusPeriodStart: status.activeProofPeriodStartBlock.toString(),
         reason: 'unsolved-stale',
       });
     }
-    if (existingIsCurrent && !existing.solved && !unsolvedStale) {
-      challenge = existing;
-      cgId = await this.chain.getKAContextGraphId(challenge.knowledgeAssetId);
+    if (currentExisting !== null && !currentExisting.solved && !unsolvedStale) {
+      challenge = currentExisting;
+      observedDurationInBlocks = status.proofingPeriodDurationInBlocks;
     } else {
       try {
         const created = await this.chain.createChallenge();
         challenge = created.challenge;
-        cgId = created.contextGraphId;
+        // A challenge created by this transaction pins the then-effective
+        // duration. Unlike an older challenge, it cannot carry a duration from
+        // a previous epoch's schedule.
+        observedDurationInBlocks = challenge.proofingPeriodDurationInBlocks;
+        suppliedContextGraphId = created.contextGraphId;
       } catch (err) {
         if (err instanceof NoEligibleContextGraphError) {
           this.log.info('rs.tick.no-eligible-cg', {});
@@ -602,31 +551,46 @@ export class RandomSamplingProver {
           this.log.info('rs.tick.no-eligible-kc', {});
           return { kind: 'no-challenge', reason: 'no-eligible-kc' };
         }
+        if (err instanceof RpcEndpointBehindError) {
+          // The new challenge is stored; a later tick reads it.
+          this.log.warn('rs.tick.rpc-endpoint-behind', { err: err.message });
+          return { kind: 'no-challenge', reason: 'rpc-endpoint-behind' };
+        }
         throw err;
       }
     }
 
-    periodKey.epoch = challenge.epoch;
-    periodKey.periodStartBlock = challenge.activeProofPeriodStartBlock;
+    return withChallengePeriod(challenge, period => this.processChallenge({
+      challenge, suppliedContextGraphId, observedDurationInBlocks,
+      observationBindingId: solvedPeriodRead.observationBindingId, period,
+    }));
+  }
+
+  /** Process one acquired challenge, including existing-challenge CG resolution, inside its period boundary. */
+  private async processChallenge({ challenge, suppliedContextGraphId, observedDurationInBlocks, observationBindingId, period }: {
+    challenge: NodeChallenge;
+    suppliedContextGraphId?: bigint;
+    observedDurationInBlocks?: bigint;
+    observationBindingId?: string;
+    period: ChallengePeriod;
+  }): Promise<ChallengeOutcome> {
+    const cgId = suppliedContextGraphId ?? await this.chain.getKAContextGraphId!(challenge.knowledgeAssetId);
+    const periodKey: PeriodKey = { ...period, identityId: this.identityId };
     const kaId = challenge.knowledgeAssetId;
     const chunkId = challenge.chunkId;
 
-    await this.wal.append(
-      makeWalEntry(periodKey, 'challenge', {
-        kaId: kaId.toString(),
-        cgId: cgId.toString(),
-        chunkId: chunkId.toString(),
-      }),
-    );
+    await this.recordTransition(periodKey, 'challenge', {
+      kaId: kaId.toString(),
+      cgId: cgId.toString(),
+      chunkId: chunkId.toString(),
+    });
 
     if (cgId === 0n) {
       this.log.warn('rs.tick.cg-not-found', { kaId: kaId.toString() });
-      await this.wal.append(
-        makeWalEntry(periodKey, 'failed', {
-          kaId: kaId.toString(),
-          error: { code: 'cg-not-found', message: 'getKAContextGraphId returned 0' },
-        }),
-      );
+      await this.recordTransition(periodKey, 'failed', {
+        kaId: kaId.toString(),
+        error: { code: 'cg-not-found', message: 'getKAContextGraphId returned 0' },
+      });
       return { kind: 'cg-not-found', kaId };
     }
 
@@ -639,17 +603,15 @@ export class RandomSamplingProver {
         err: 'DataCorruptionCooldown',
         cooldownTicksRemaining,
       });
-      await this.wal.append(
-        makeWalEntry(periodKey, 'failed', {
-          kaId: kaId.toString(),
-          cgId: cgId.toString(),
-          chunkId: chunkId.toString(),
-          error: {
-            code: 'DataCorruptionCooldown',
-            message: `retry suppressed for ${cooldownTicksRemaining} tick(s) after data-corrupted outcome`,
-          },
-        }),
-      );
+      await this.recordTransition(periodKey, 'failed', {
+        kaId: kaId.toString(),
+        cgId: cgId.toString(),
+        chunkId: chunkId.toString(),
+        error: {
+          code: 'DataCorruptionCooldown',
+          message: `retry suppressed for ${cooldownTicksRemaining} tick(s) after data-corrupted outcome`,
+        },
+      });
       return { kind: 'kc-not-synced', kaId, cgId };
     }
 
@@ -682,6 +644,7 @@ export class RandomSamplingProver {
         const catalogTriples = await extractCatalogLeavesFromStore({
           store: this.store,
           contextGraphId: cgId,
+          expectedRoot,
         });
         // catalog is a plain public tree (no private sibling).
         contents = catalogTriples.map((t) => tripleContentV10(t.subject, t.predicate, t.object));
@@ -694,14 +657,12 @@ export class RandomSamplingProver {
             periodStart: periodKey.periodStartBlock.toString(),
             err: err.name,
           });
-          await this.wal.append(
-            makeWalEntry(periodKey, 'failed', {
-              kaId: kaId.toString(),
-              cgId: cgId.toString(),
-              chunkId: chunkId.toString(),
-              error: { code: err.name, message: err.message.slice(0, 200) },
-            }),
-          );
+          await this.recordTransition(periodKey, 'failed', {
+            kaId: kaId.toString(),
+            cgId: cgId.toString(),
+            chunkId: chunkId.toString(),
+            error: { code: err.name, message: err.message.slice(0, 200) },
+          });
           return { kind: 'kc-not-synced', kaId, cgId };
         }
         throw err;
@@ -727,17 +688,15 @@ export class RandomSamplingProver {
             periodStart: periodKey.periodStartBlock.toString(),
             err: (err as Error).name,
           });
-          await this.wal.append(
-            makeWalEntry(periodKey, 'failed', {
-              kaId: kaId.toString(),
-              cgId: cgId.toString(),
-              chunkId: chunkId.toString(),
-              error: {
-                code: (err as Error).name,
-                message: (err as Error).message.slice(0, 200),
-              },
-            }),
-          );
+          await this.recordTransition(periodKey, 'failed', {
+            kaId: kaId.toString(),
+            cgId: cgId.toString(),
+            chunkId: chunkId.toString(),
+            error: {
+              code: (err as Error).name,
+              message: (err as Error).message.slice(0, 200),
+            },
+          });
           return { kind: 'kc-not-synced', kaId, cgId };
         }
         if (err instanceof KCRootEntitiesNotFoundError) {
@@ -746,14 +705,12 @@ export class RandomSamplingProver {
             cgId: cgId.toString(),
             ual: err.ual,
           });
-          await this.wal.append(
-            makeWalEntry(periodKey, 'failed', {
-              kaId: kaId.toString(),
-              cgId: cgId.toString(),
-              chunkId: chunkId.toString(),
-              error: { code: 'KCRootEntitiesNotFoundError', message: err.message.slice(0, 200) },
-            }),
-          );
+          await this.recordTransition(periodKey, 'failed', {
+            kaId: kaId.toString(),
+            cgId: cgId.toString(),
+            chunkId: chunkId.toString(),
+            error: { code: 'KCRootEntitiesNotFoundError', message: err.message.slice(0, 200) },
+          });
           this.markDataCorrupted(kaId);
           return { kind: 'data-corrupted', kaId, cgId, reason: 'meta-graph-bug' };
         }
@@ -761,13 +718,11 @@ export class RandomSamplingProver {
       }
     }
 
-    await this.wal.append(
-      makeWalEntry(periodKey, 'extracted', {
-        kaId: kaId.toString(),
-        cgId: cgId.toString(),
-        chunkId: chunkId.toString(),
-      }),
-    );
+    await this.recordTransition(periodKey, 'extracted', {
+      kaId: kaId.toString(),
+      cgId: cgId.toString(),
+      chunkId: chunkId.toString(),
+    });
 
     const expected = { merkleRoot: expectedRoot, merkleLeafCount: expectedLeafCount };
     const req: ProofBuilderRequest =
@@ -812,14 +767,12 @@ export class RandomSamplingProver {
           extractedLeafCount: contents.length,
           chainExpectedLeafCount: Number(expectedLeafCount),
         });
-        await this.wal.append(
-          makeWalEntry(periodKey, 'failed', {
-            kaId: kaId.toString(),
-            cgId: cgId.toString(),
-            chunkId: chunkId.toString(),
-            error: { code: (err as Error).name, message: (err as Error).message.slice(0, 200) },
-          }),
-        );
+        await this.recordTransition(periodKey, 'failed', {
+          kaId: kaId.toString(),
+          cgId: cgId.toString(),
+          chunkId: chunkId.toString(),
+          error: { code: (err as Error).name, message: (err as Error).message.slice(0, 200) },
+        });
         this.markDataCorrupted(kaId);
         return { kind: 'data-corrupted', kaId, cgId, reason };
       }
@@ -828,17 +781,15 @@ export class RandomSamplingProver {
     // submit retry) reuses it rather than re-extracting stale content.
     this.pinProofMaterial(periodKey, kaId, chunkId, expectedRoot, material);
 
-    await this.wal.append(
-      makeWalEntry(periodKey, 'built', {
-        kaId: kaId.toString(),
-        cgId: cgId.toString(),
-        chunkId: chunkId.toString(),
-      }),
-    );
+    await this.recordTransition(periodKey, 'built', {
+      kaId: kaId.toString(),
+      cgId: cgId.toString(),
+      chunkId: chunkId.toString(),
+    });
 
     let txResult;
     try {
-      txResult = await this.chain.submitProof(material.content, material.proof);
+      txResult = await this.chain.submitProof!(material.content, material.proof);
     } catch (err) {
       if (err instanceof ChallengeNoLongerActiveError) {
         this.pinnedProofMaterial = undefined;
@@ -847,14 +798,12 @@ export class RandomSamplingProver {
           cgId: cgId.toString(),
           periodStart: periodKey.periodStartBlock.toString(),
         });
-        await this.wal.append(
-          makeWalEntry(periodKey, 'failed', {
-            kaId: kaId.toString(),
-            cgId: cgId.toString(),
-            chunkId: chunkId.toString(),
-            error: { code: 'ChallengeNoLongerActive', message: err.message.slice(0, 200) },
-          }),
-        );
+        await this.recordTransition(periodKey, 'failed', {
+          kaId: kaId.toString(),
+          cgId: cgId.toString(),
+          chunkId: chunkId.toString(),
+          error: { code: 'ChallengeNoLongerActive', message: err.message.slice(0, 200) },
+        });
         return { kind: 'submit-stale' };
       }
       if (err instanceof MerkleRootMismatchError) {
@@ -863,6 +812,27 @@ export class RandomSamplingProver {
         // later live-content mismatch must not resubmit proof bytes the chain
         // already proved invalid.
         this.pinnedProofMaterial = undefined;
+        // The error carries the root of the challenge the contract holds. If
+        // it is not the root of the one we answered, the endpoint returned an
+        // old challenge and nothing is wrong with the asset: keep it off the
+        // skip list, the next tick reads the challenge again. An old challenge
+        // for another chunk of the same asset has the same root, so it still
+        // counts as a mismatch below.
+        if (!uint8ArrayEquals(hexToBytes(err.expectedMerkleRoot), challenge.challengeRoot)) {
+          this.log.warn('rs.tick.rpc-endpoint-behind', {
+            kaId: kaId.toString(),
+            cgId: cgId.toString(),
+            periodStart: periodKey.periodStartBlock.toString(),
+            err: 'the contract holds another challenge than the one the RPC endpoint returned',
+          });
+          await this.recordTransition(periodKey, 'failed', {
+            kaId: kaId.toString(),
+            cgId: cgId.toString(),
+            chunkId: chunkId.toString(),
+            error: { code: 'RpcEndpointBehind', message: err.message.slice(0, 200) },
+          });
+          return { kind: 'submit-stale' };
+        }
         // The chain says the root we built does not match the on-chain
         // commitment. We already verified it locally, so this is
         // either (a) a race against an UPDATE that flipped the root,
@@ -872,28 +842,29 @@ export class RandomSamplingProver {
           cgId: cgId.toString(),
           periodStart: periodKey.periodStartBlock.toString(),
         });
-        await this.wal.append(
-          makeWalEntry(periodKey, 'failed', {
-            kaId: kaId.toString(),
-            cgId: cgId.toString(),
-            chunkId: chunkId.toString(),
-            error: { code: 'MerkleRootMismatch', message: err.message.slice(0, 200) },
-          }),
-        );
+        await this.recordTransition(periodKey, 'failed', {
+          kaId: kaId.toString(),
+          cgId: cgId.toString(),
+          chunkId: chunkId.toString(),
+          error: { code: 'MerkleRootMismatch', message: err.message.slice(0, 200) },
+        });
         this.markDataCorrupted(kaId);
         return { kind: 'data-corrupted', kaId, cgId, reason: 'root-mismatch' };
       }
       throw err;
     }
 
-    await this.wal.append(
-      makeWalEntry(periodKey, 'submitted', {
-        kaId: kaId.toString(),
-        cgId: cgId.toString(),
-        chunkId: chunkId.toString(),
-        txHash: txResult.hash,
-      }),
-    );
+    await this.recordTransition(periodKey, 'submitted', {
+      kaId: kaId.toString(),
+      cgId: cgId.toString(),
+      chunkId: chunkId.toString(),
+      txHash: txResult.hash,
+    });
+    await this.solvedPeriodSkip.observeSubmittedProof({
+      observationBindingId: observationBindingId,
+      challenge,
+      durationInBlocks: observedDurationInBlocks,
+    });
     this.log.info('rs.tick.submitted', {
       kaId: kaId.toString(),
       cgId: cgId.toString(),
@@ -910,25 +881,4 @@ function mapBuilderError(err: unknown): 'root-mismatch' | 'leaf-count-mismatch' 
   if (err instanceof V10ProofLeafCountMismatchError) return 'leaf-count-mismatch';
   if (err instanceof V10ProofChunkOutOfRangeError) return 'leaf-count-mismatch';
   return null;
-}
-
-function uint8ArrayEquals(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
-function repairMaterialMatchesChallenge(
-  material: RandomSamplingRepairMaterial,
-  expectedRoot: Uint8Array,
-  expectedLeafCount: bigint,
-): boolean {
-  const computed = structuredKARootV10(
-    material.contents.map((content) => keccak256(content)),
-    material.privateRoots,
-  );
-  return BigInt(computed.leafCount) === expectedLeafCount
-    && uint8ArrayEquals(computed.root, expectedRoot);
 }

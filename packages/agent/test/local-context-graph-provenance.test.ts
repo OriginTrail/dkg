@@ -180,6 +180,7 @@ describe('LocalContextGraphProvenance durable restoration', () => {
       },
       localContextGraphProvenance: provenance,
       log: { warn: vi.fn() },
+      withholdOpenPrivateRegistrations: vi.fn(async () => undefined),
       rehydrateContextGraphSubscriptions: rehydrateSubscriptions,
     };
 
@@ -193,69 +194,6 @@ describe('LocalContextGraphProvenance durable restoration', () => {
       expect.objectContaining({ contextGraphId: 'startup-local' }),
     ]));
   });
-
-  it.each(['loadLocalOrigins', 'recordLocalOrigin'] as const)(
-    'uses membership compatibility for writes and restart when only %s is implemented',
-    async (implementedMethod) => {
-      const membershipRows: DurableMembershipRow[] = [];
-      const loadLocalOrigins = vi.fn(async () => [] as LocalContextGraphOriginRecord[]);
-      const recordLocalOrigin = vi.fn(async (_record: LocalContextGraphOriginRecord) => undefined);
-      const store: ContextGraphMembershipStore = {
-        ...(implementedMethod === 'loadLocalOrigins'
-          ? { loadLocalOrigins }
-          : { recordLocalOrigin }),
-        loadAll: async () => membershipRows.map((record) => ({ ...record })),
-        upsert: async (record) => {
-          membershipRows.push({ ...record });
-        },
-        delete: async () => undefined,
-      };
-      const writerProvenance = new LocalContextGraphProvenance();
-      const upsertContextGraphMember = vi.fn(async (record: ContextGraphMembershipRecord) => {
-        await store.upsert({ ...record, updatedAt: 1 });
-      });
-      const writer = {
-        config: { contextGraphMembershipStore: store },
-        peerId: 'writer-peer',
-        localContextGraphProvenance: writerProvenance,
-        enqueueContextGraphMembershipPersistWrite: vi.fn(
-          async (_key: string, write: () => Promise<void>) => write(),
-        ),
-        upsertContextGraphMember,
-        log: { warn: vi.fn() },
-      };
-
-      await (LifecycleSyncMethods.prototype as any)
-        .persistLocalContextGraphOrigin.call(writer, 'one-sided-origin', 'local-create');
-
-      expect(upsertContextGraphMember).toHaveBeenCalledWith(
-        expect.objectContaining({
-          contextGraphId: 'one-sided-origin',
-          principalId: 'did:dkg:local-origin:writer-peer',
-          role: 'local-origin',
-          source: 'local-create',
-        }),
-        { strict: true },
-      );
-      expect(loadLocalOrigins).not.toHaveBeenCalled();
-      expect(recordLocalOrigin).not.toHaveBeenCalled();
-
-      const restoredProvenance = new LocalContextGraphProvenance();
-      const reader = {
-        config: { contextGraphMembershipStore: store },
-        localContextGraphProvenance: restoredProvenance,
-        log: { warn: vi.fn() },
-        rehydrateContextGraphSubscriptions: vi.fn(async () => undefined),
-      };
-
-      await (LifecycleSyncMethods.prototype as any)
-        .rehydrateContextGraphsFromDurableState.call(reader);
-
-      expect(restoredProvenance.hasLocalCreate('one-sided-origin')).toBe(true);
-      expect(loadLocalOrigins).not.toHaveBeenCalled();
-      expect(recordLocalOrigin).not.toHaveBeenCalled();
-    },
-  );
 
   it('prefers graph-level origin after the matching membership source is overwritten', async () => {
     const records = [row('stable-origin', {
@@ -271,8 +209,7 @@ describe('LocalContextGraphProvenance durable restoration', () => {
     });
     const store: ContextGraphMembershipStore = {
       loadAll: async () => records,
-      loadLocalOrigins,
-      recordLocalOrigin,
+      localOrigins: { loadLocalOrigins, recordLocalOrigin },
       upsert: async () => undefined,
       delete: async () => undefined,
     };
@@ -297,6 +234,7 @@ describe('LocalContextGraphProvenance durable restoration', () => {
       },
       localContextGraphProvenance: provenance,
       log: { warn: vi.fn() },
+      withholdOpenPrivateRegistrations: vi.fn(async () => undefined),
       rehydrateContextGraphSubscriptions: vi.fn(async () => undefined),
     };
 
@@ -333,6 +271,7 @@ describe('LocalContextGraphProvenance durable restoration', () => {
       config: { contextGraphMembershipStore: store },
       localContextGraphProvenance: provenance,
       log: { warn },
+      withholdOpenPrivateRegistrations: vi.fn(async () => undefined),
       rehydrateContextGraphSubscriptions: rehydrateSubscriptions,
     };
 

@@ -10,10 +10,12 @@ import {
   validateSubGraphName,
   MemoryLayer,
   hashTripleV10,
+  keccak256Hex,
   TRUST_LEVEL_PREDICATE,
   LEGACY_TRUST_LEVEL_PREDICATE,
 } from '@origintrail-official/dkg-core';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
+import { readRootStatements, type RootReadMode } from './root-read.js';
 
 const DKG = 'http://dkg.io/ontology/';
 const XSD = 'http://www.w3.org/2001/XMLSchema#';
@@ -166,9 +168,9 @@ export class KCDataMissingError extends Error {
  * 3. List KAs: `?ka dkg:partOf <ual>`. For each KA, read `dkg:rootEntity`
  *    (one per KA) and `dkg:privateMerkleRoot` (zero-or-one, hex literal).
  *
- * 4. CONSTRUCT public triples from `dataGraph` filtered by each root +
- *    its `<root>/.well-known/genid/` skolemized blank-node descendants.
- *    Same SPARQL shape the publisher used to assemble the SWM payload.
+ * 4. CONSTRUCT public triples from `dataGraph` for each root + its
+ *    `<root>/.well-known/genid/` skolemized blank-node descendants, collected
+ *    as `rootRead` says (see {@link RootReadMode}).
  *
  * 5. Compute V10 leaves: `triples.map(hashTripleV10)` + `privateRoots`.
  *    `V10MerkleTree` (used by `buildV10ProofMaterial`) sorts +
@@ -202,13 +204,19 @@ export async function extractV10KCFromStore(
   cgId: bigint,
   kaId: bigint,
   subGraphNameHint?: string,
+  resolveCommittedNameHash?: () => Promise<string | null>,
+  rootRead: RootReadMode = 'full',
 ): Promise<KCExtractionResult> {
   const cgIdStr = cgId.toString();
   // Map cgId (numeric) → local CG name via the ontology graph. The
   // publisher's V10 path writes `<NAME>/context/<cgId>/_meta`, so
   // without the name lookup we'd query the wrong URI and report
   // KCNotFound for every KC the agent has actually synced.
-  const cgName = await resolveContextGraphNameFromOnChainId(store, cgIdStr);
+  const cgName = await resolveContextGraphNameFromOnChainId(
+    store,
+    cgIdStr,
+    resolveCommittedNameHash,
+  );
   if (cgName === null) {
     throw new KCNotFoundError(cgId, kaId);
   }
@@ -323,18 +331,8 @@ export async function extractV10KCFromStore(
   //    subject filter and POST_PUBLISH_PREDICATES_TO_SKIP exclusion (the VM
   //    layer carries self-attested trust stamps) apply to every source.
   const readRoot = async (graph: string, root: string): Promise<KCTriple[]> => {
-    const genidPrefix = `${root}/.well-known/genid/`;
-    const result = await store.query(
-      `CONSTRUCT { ?s ?p ?o } WHERE {
-         GRAPH <${graph}> {
-           ?s ?p ?o .
-           FILTER(?s = <${root}> || STRSTARTS(STR(?s), "${escapeSparqlString(genidPrefix)}"))
-         }
-       }`,
-    );
-    if (result.type !== 'quads') return [];
     const out: KCTriple[] = [];
-    for (const q of result.quads) {
+    for (const q of await readRootStatements(store, graph, root, rootRead)) {
       if (POST_PUBLISH_PREDICATES_TO_SKIP.has(q.predicate)) continue;
       out.push({ subject: q.subject, predicate: q.predicate, object: q.object, graph });
     }
@@ -713,18 +711,42 @@ async function resolveSubGraphNameFromMeta(
 async function resolveContextGraphNameFromOnChainId(
   store: TripleStore,
   cgIdStr: string,
+  resolveCommittedNameHash?: () => Promise<string | null>,
 ): Promise<string | null> {
   const result = await store.query(
-    `SELECT ?cgUri WHERE {
+    `SELECT DISTINCT ?cgUri WHERE {
        GRAPH <${ONTOLOGY_GRAPH}> {
          ?cgUri <${CONTEXT_GRAPH_ON_CHAIN_ID}> "${cgIdStr}" .
        }
-     } LIMIT 1`,
+     } LIMIT 2`,
   );
   if (result.type !== 'bindings' || result.bindings.length === 0) {
     return null;
   }
-  const cgUri = stripQuotes(result.bindings[0]['cgUri'] ?? '');
+  let cgUri = stripQuotes(result.bindings[0]['cgUri'] ?? '');
+  if (result.bindings.length > 1) {
+    // A migrated store can contain several historical names for one numeric
+    // slot. Never let result order select the graph used for a proof.
+    const committedNameHash = await resolveCommittedNameHash?.();
+    if (!committedNameHash || !/^0x[0-9a-fA-F]{64}$/.test(committedNameHash)) {
+      return null;
+    }
+    const candidates = await store.query(
+      `SELECT DISTINCT ?cgUri WHERE {
+         GRAPH <${ONTOLOGY_GRAPH}> {
+           ?cgUri <${CONTEXT_GRAPH_ON_CHAIN_ID}> "${cgIdStr}" .
+         }
+       } LIMIT 257`,
+    );
+    if (candidates.type !== 'bindings' || candidates.bindings.length > 256) return null;
+    const matching = candidates.bindings
+      .map((row) => stripQuotes(row['cgUri'] ?? ''))
+      .filter((uri) => uri.startsWith(CG_URI_PREFIX) && uri.length > CG_URI_PREFIX.length)
+      .filter((uri) => keccak256Hex(new TextEncoder().encode(uri.slice(CG_URI_PREFIX.length)))
+        .toLowerCase() === committedNameHash.toLowerCase());
+    if (matching.length !== 1) return null;
+    cgUri = matching[0]!;
+  }
   if (!cgUri.startsWith(CG_URI_PREFIX)) return null;
   const name = cgUri.slice(CG_URI_PREFIX.length);
   if (!name) return null;
@@ -782,19 +804,6 @@ function parseHexBytes(hex: string): Uint8Array {
     out[i] = byte;
   }
   return out;
-}
-
-/**
- * Escape a string for use inside a SPARQL `"..."` literal. Same set as
- * `metadata.ts:lit`, mirrored here so the random-sampling package does
- * not depend on the publisher.
- */
-function escapeSparqlString(val: string): string {
-  return val
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
-    .replace(/\n/g, '\\n')
-    .replace(/\r/g, '\\r');
 }
 
 /**

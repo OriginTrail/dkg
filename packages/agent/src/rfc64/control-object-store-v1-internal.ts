@@ -15,6 +15,7 @@ import {
   readVerifiedControlEnvelopeIssuerSignatureV1,
   type VerifiedControlEnvelopeIssuerSignatureV1,
 } from '@origintrail-official/dkg-chain';
+import { deepFreezePlain, parseStoredControlObjectContentV1, type StoredControlObjectContentV1 } from './control-object-content-v1.js';
 import {
   Rfc64DurableFileErrorV1,
   assertRfc64ExistingDirectoryV1,
@@ -136,6 +137,7 @@ export type Rfc64ControlObjectOperationsV1 = Pick<
   | 'stageVerifiedObjects'
   | 'getVerifiedObject'
   | 'getVerifiedObjectByDigest'
+  | 'getContentByDigest'
 >;
 
 export interface Rfc64ControlObjectStoreV1 {
@@ -160,6 +162,8 @@ export interface Rfc64ControlObjectStoreV1 {
   getVerifiedObjectByDigest(
     input: GetVerifiedControlObjectByDigestInputV1,
   ): Promise<StoredVerifiedControlObjectV1 | null>;
+  /** What an object says that a verified one names by its digest. Checks the digest, and not the signature again. */
+  getContentByDigest(objectDigest: Digest32V1): Promise<StoredControlObjectContentV1 | null>;
   /** Reject new operations, then settle every admitted read/write. */
   close(): Promise<void>;
 }
@@ -306,6 +310,19 @@ class FileRfc64ControlObjectStoreV1 implements Rfc64ControlObjectStoreV1 {
     return this.trackOperation(operation);
   }
 
+  getContentByDigest(objectDigestInput: Digest32V1): Promise<StoredControlObjectContentV1 | null> {
+    this.requireOpen();
+    const objectDigest = snapshotDigest(objectDigestInput, 'objectDigest');
+    return this.trackOperation(this.readUnsignedBytes(objectDigest).then(bytes => bytes && (parseStoredControlObjectContentV1(bytes, objectDigest)
+      ?? fail('control-store-corrupt', 'stored control object is not canonical for its exact keys'))));
+  }
+
+  private readUnsignedBytes(objectDigest: Digest32V1): Promise<Uint8Array | null> {
+    return mapDurableFileErrors(async () => this.#durableFiles.readOptionalBoundedBytes({
+      relativePath: this.objectRelativePath(objectDigest), maxBytes: MAX_CONTROL_OBJECT_BYTES, label: 'control object',
+    }));
+  }
+
   private async readVerifiedObject(
     objectDigest: Digest32V1,
     signatureVariantDigest: Digest32V1,
@@ -313,18 +330,12 @@ class FileRfc64ControlObjectStoreV1 implements Rfc64ControlObjectStoreV1 {
       envelope: SignedControlEnvelopeV1,
     ) => Promise<VerifiedControlEnvelopeIssuerSignatureV1>,
   ): Promise<StoredVerifiedControlObjectV1 | null> {
-      const objectPath = this.objectRelativePath(objectDigest);
       const signaturePath = this.signatureRelativePath(
         objectDigest,
         signatureVariantDigest,
       );
       const [unsignedBytes, variantBytes] = await settleAllOrThrowV1([
-        mapDurableFileErrors(async () =>
-          this.#durableFiles.readOptionalBoundedBytes({
-            relativePath: objectPath,
-            maxBytes: MAX_CONTROL_OBJECT_BYTES,
-            label: 'control object',
-          })),
+        this.readUnsignedBytes(objectDigest),
         mapDurableFileErrors(async () =>
           this.#durableFiles.readOptionalBoundedBytes({
             relativePath: signaturePath,
@@ -876,18 +887,6 @@ function snapshotDigest(value: string, label: string): Digest32V1 {
     fail('control-store-input', `${label} is not a canonical digest`, cause);
   }
   return value as Digest32V1;
-}
-
-function deepFreezePlain<T>(value: T): T {
-  if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) {
-    for (const item of value) deepFreezePlain(item);
-    return Object.freeze(value);
-  }
-  for (const key of Object.keys(value)) {
-    deepFreezePlain((value as Record<string, unknown>)[key]);
-  }
-  return Object.freeze(value);
 }
 
 function fail(
