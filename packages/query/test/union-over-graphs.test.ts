@@ -12,6 +12,8 @@ if (process.env.DKG_REQUIRE_BLAZEGRAPH === '1' && !endpoint) throw new Error('Bl
 
 const ID = `union-${randomUUID()}`;
 const MIRROR = `${ID}-mirror`;
+/** Its published and its shared part hold the same blank node. */
+const NODES = `${ID}-nodes`;
 /** Its root graph holds nothing. */
 const ROOTLESS = `${ID}-rootless`;
 const AGENT = '0x1111111111111111111111111111111111111111';
@@ -54,6 +56,7 @@ const data: Quad[] = [
   // One statement in the root graph and in the asset's own graph.
   ...[uri(MIRROR), `${uri(MIRROR)}/_verifiable_memory/a/1`].map(graph => quad('urn:both', NAME, '"both"', graph)),
   quad('urn:rootless', NAME, '"rootless"', `${uri(ROOTLESS)}/_verifiable_memory/a/1`),
+  ...['_verifiable_memory', '_shared_memory'].map(layer => quad(`urn:node:${layer}`, NEXT, '_:stored', `${uri(NODES)}/${layer}/a/1`)),
 ];
 
 const ROUTES: readonly { name: string; graphs: readonly string[]; options: QueryOptions }[] = [
@@ -398,6 +401,17 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await select(`SELECT ?s WHERE { GRAPH <${nothing}> {} ${row} }`, options)).toEqual([]);
     // To Oxigraph, a graph that the query's own dataset lists is there.
     if (kind !== 'Blazegraph query text') expect(await select(`ASK { GRAPH <${nothing}> {} }`, options)).toEqual([{ result: 'false' }]);
+  });
+
+  it('keeps a stored blank node the same in both parts, beside a new one for each match', async () => {
+    const options = { ...TOGETHER.options, contextGraphId: NODES };
+    const found = await select(`SELECT ?s ?o WHERE { ?s <${NEXT}> ?o }`, options);
+    expect(found).toHaveLength(2);
+    const [stored, ...others] = new Set(found.map(row => row.o));
+    expect(others).toEqual([]);
+    const { quads: made = [] } = await query(`CONSTRUCT { _:item <${NEXT}> ?o } WHERE { ?s <${NEXT}> ?o }`, options);
+    expect(made.map(({ object }) => object)).toEqual([stored, stored]);
+    expect(new Set([stored, ...made.map(({ subject }) => subject)]).size).toBe(3);
   });
 
   it('sends a count without a context graph as it stands', async () => {

@@ -78,8 +78,8 @@ export function countRowsWithoutBindings(scope: PreparedSparqlQuery): PreparedSp
  * `?g`, as it does in every scoped read. With a fixed name it gives a row for every statement of the graph, or an
  * error. So the block asks for any triple there, which takes as long as reading these graphs. The list stays: it is
  * what limits the names. A caller's own list may come after the block. Then the block names those graphs itself, so
- * that what stands between the two knows them. A block with a fixed name in an ASK's own group is right as it is, and
- * faster.
+ * that what stands between the two knows them, or it stays as it is when it can't. A block with a fixed name in an
+ * ASK's own group is right as it is, and faster.
  */
 export function readEmptyGraphBlocks(scope: PreparedSparqlQuery): PreparedSparqlQuery {
   const { tokens } = scope.prepared;
@@ -94,8 +94,10 @@ export function readEmptyGraphBlocks(scope: PreparedSparqlQuery): PreparedSparql
     const exists = kind === 'iri' && inExists(keywordTokenIndex);
     if (exists && scope.operation !== 'ASK') return [];
     const block = `GRAPH ${name} { ${triple} }`;
+    const names = kind === 'variable' ? laterList(scope, targetTokenIndex, braceDepth) : '';
+    if (names === null) return [];
     return [{ start: tokens[keywordTokenIndex].start, end: tokens[targetTokenIndex + 2].end,
-      text: exists ? block : `${kind === 'variable' ? laterList(scope, targetTokenIndex, braceDepth) : ''}FILTER EXISTS { ${block} }` }];
+      text: exists ? block : `${names}FILTER EXISTS { ${block} }` }];
   }));
 }
 
@@ -111,9 +113,10 @@ function addressOf(name: SparqlLexicalToken, prefixes: ReadonlyMap<string, strin
 
 /**
  * A list with the graphs, each once, that the caller's own list gives this variable further on. The two are in one
- * group: a scoped read refuses a GRAPH variable anywhere but in the query's own group.
+ * group: a scoped read refuses a GRAPH variable anywhere but in the query's own group. Null when one of the names isn't
+ * written plainly.
  */
-function laterList({ prepared: { tokens }, structure: { braces }, prefixes }: PreparedSparqlQuery, variable: number, depth: number): string {
+function laterList({ prepared: { tokens }, structure: { braces }, prefixes }: PreparedSparqlQuery, variable: number, depth: number): string | null {
   const nameAt = (index: number) => {
     const token = tokens[index];
     return token?.kind === 'variable' ? token.logicalValue.slice(1) : null;
@@ -124,7 +127,7 @@ function laterList({ prepared: { tokens }, structure: { braces }, prefixes }: Pr
   const graphs = new Set<string>();
   for (const name of tokens.slice(list + 3, braces.matchingTokenIndexes[list + 2])) {
     const address = addressOf(name, prefixes);
-    if (address === null || !isSafeIri(address)) return '';
+    if (address === null || !isSafeIri(address)) return null;
     graphs.add(`<${address}>`);
   }
   return `VALUES ${tokens[variable].raw} { ${[...graphs].join(' ')} } `;
