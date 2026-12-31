@@ -18,7 +18,7 @@
   },
   "red": {
     "file": "test-policy/incidents/evidence/GH-3475/red.json",
-    "sha256": "18eea2e61edbac81c7f80926cfcf7d94134a27c63039c3ca42247ec11d47cdc1"
+    "sha256": "f770c59e1c4bdbdfd3afda4024eaeed08448ae7e57ef8aee718ff4b1c929670c"
   },
   "green": {
     "file": "test-policy/incidents/evidence/GH-3475/green.json",
