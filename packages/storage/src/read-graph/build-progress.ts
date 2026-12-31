@@ -88,7 +88,7 @@ const STATE_GRAPH_FILTER = 'FILTER(STRSTARTS(STR(?stateGraph), "did:dkg:context-
 const ROWS_PER_REQUEST = 128;
 
 /** How far a build got. */
-export interface ReadGraphBuildProgress {
+interface CopyPosition {
   /** The generation of the row the copies were made under. */
   readonly generation: number;
   /** The membership they were made under, as {@link readGraphMembershipFingerprint} gives it. */
@@ -99,11 +99,16 @@ export interface ReadGraphBuildProgress {
   readonly after?: string;
   /** The member graphs after those copied that a copy read to its end, while the count that ends that copy is due. */
   readonly counting?: readonly string[];
-  /**
-   * As read back: the data directories whose journals held every dirty mark the recording process could not store.
-   * A writer passes them apart.
-   */
-  readonly journals?: readonly string[];
+}
+
+/** A live cursor has no authority to name the journals for a new write. */
+export interface ReadGraphBuildProgress extends CopyPosition {
+  readonly journals?: never;
+}
+
+/** Only a decoded record supplies evidence for the prior generation. */
+export interface StoredReadGraphBuildProgress extends CopyPosition {
+  readonly journals: readonly string[];
 }
 
 /** How a build's record and the counts that end its copies from a streamed read (`./member-window-copy.ts`) meet. */
@@ -142,7 +147,7 @@ export function mayResumeReadGraphBuild(row: ReadGraphStateRow, versions: ReadGr
  * `started`'s generation.
  */
 export function resumableReadGraphBuildProgress(
-  recorded: ReadGraphBuildProgress | undefined,
+  recorded: StoredReadGraphBuildProgress | undefined,
   stored: ReadGraphStateRow | undefined,
   started: ReadGraphStateRow,
   membership: GraphNameTest,
@@ -150,7 +155,9 @@ export function resumableReadGraphBuildProgress(
 ): ReadGraphBuildProgress | undefined {
   if (recorded === undefined || stored === undefined || !mayResumeReadGraphBuild(stored, versions)) return undefined;
   if (recorded.generation !== stored.generation || started.state !== 'rebuilding' || started.generation !== stored.generation + 2) return undefined;
-  return recorded.membership === readGraphMembershipFingerprint(membership) ? { ...recorded, generation: started.generation } : undefined;
+  if (recorded.membership !== readGraphMembershipFingerprint(membership)) return undefined;
+  const { journals: _previous, ...cursor } = recorded;
+  return { ...cursor, generation: started.generation };
 }
 
 /**
@@ -162,7 +169,7 @@ export function resumableReadGraphBuildProgress(
  */
 export function readGraphRebuildFrom(
   stored: ReadGraphStateRow,
-  recorded: ReadGraphBuildProgress | undefined,
+  recorded: StoredReadGraphBuildProgress | undefined,
   membership: GraphNameTest,
   versions: ReadGraphVersions,
   journals: readonly string[],
@@ -219,8 +226,8 @@ export function readGraphBuildProgressRecordsQuery(): string {
  */
 export function parseReadGraphBuildProgress(
   bindings: readonly Readonly<Record<string, string | undefined>>[],
-): Map<string, ReadGraphBuildProgress | undefined> {
-  const found = new Map<string, Array<ReadGraphBuildProgress | undefined>>();
+): Map<string, StoredReadGraphBuildProgress | undefined> {
+  const found = new Map<string, Array<StoredReadGraphBuildProgress | undefined>>();
   for (const { stateGraph, readGraph, progress } of bindings) {
     if (readGraph === undefined || progress === undefined || parseReadGraphIri(readGraph) === undefined) continue;
     const placed = stateGraph === undefined || stateGraph === stateGraphOf(readGraph);
@@ -234,7 +241,7 @@ export async function readStoredReadGraphBuildProgress(
   store: TripleStore,
   readGraph: string,
   options: QueryOptions = {},
-): Promise<ReadGraphBuildProgress | undefined> {
+): Promise<StoredReadGraphBuildProgress | undefined> {
   const result = await store.query(readGraphBuildProgressQuery(readGraph), options);
   if (result.type !== 'bindings') throw new Error('A read-graph progress read expected bindings');
   return parseReadGraphBuildProgress(result.bindings).get(readGraph);
@@ -270,7 +277,7 @@ export async function resumeReadGraphBuildsAtStart(
   const operations: string[] = [];
   for (const row of rows) {
     const recorded = records.get(row.readGraph);
-    if (recorded?.generation !== row.generation || recorded.journals?.includes(journals.own) !== true) continue;
+    if (recorded?.generation !== row.generation || !recorded.journals.includes(journals.own)) continue;
     const marked = nextReadGraphState(row, { kind: 'mark-dirty' });
     const rebuild = readGraphRebuildFrom(row, recorded, await membershipOf(parseReadGraphIri(row.readGraph)!), versions, journals.all, marked);
     if (rebuild.kept === undefined) continue;
@@ -294,7 +301,7 @@ function encodeProgress(progress: ReadGraphBuildProgress, journals: readonly str
     ...(counting.length === 0 ? [] : [counting.join(COUNT_DUE_SEPARATOR)]), ...(after === undefined ? [] : [after])].join(' ');
 }
 
-function decodeProgress(term: string): ReadGraphBuildProgress | undefined {
+function decodeProgress(term: string): StoredReadGraphBuildProgress | undefined {
   let text = term;
   if (term.startsWith('"')) {
     const literal = parseRdfLiteralTerm(term, { combineSurrogatePairs: true });

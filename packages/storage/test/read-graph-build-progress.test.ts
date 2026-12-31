@@ -13,6 +13,7 @@ import {
   readGraphBuildProgressRecordsQuery,
   readGraphBuildProgressUpdate,
   readGraphMembershipFingerprint,
+  readGraphRebuildFrom,
   readStoredReadGraphBuildProgress,
   resumableReadGraphBuildProgress,
   resumeReadGraphBuildsAtStart,
@@ -356,9 +357,15 @@ describe('which read-graph build may go on', () => {
 
   it('goes on from a record made under the stored row, into the rebuild two generations on, under the same membership', () => {
     const membership = readGraphMembership(keys[0]!, registry, { addressesOf: () => [], ownerOf: () => undefined });
-    const recorded: ReadGraphBuildProgress = { generation: 7, membership: readGraphMembershipFingerprint(membership), constants: 2, after: 'urn:g:1' };
+    const cursor: ReadGraphBuildProgress = { generation: 7, membership: readGraphMembershipFingerprint(membership), constants: 2, after: 'urn:g:1' };
+    const recorded = { ...cursor, journals: [JOURNAL_A] };
     const started = row(readGraphs.wholeVm, 'rebuilding', 9);
-    expect(resumableReadGraphBuildProgress(recorded, building, started, membership, versions)).toEqual({ ...recorded, generation: 9 });
+    const { kept, carry } = readGraphRebuildFrom(building, recorded, membership, versions, [JOURNAL_B]);
+    expect(kept).toStrictEqual({ ...cursor, generation: 9 });
+    expect(carry.join(' ')).toContain(JOURNAL_B);
+    expect(carry.join(' ')).not.toContain(JOURNAL_A);
+    expect(recorded.journals).toEqual([JOURNAL_A]);
+    expect(resumableReadGraphBuildProgress(recorded, building, started, membership, versions)).toEqual({ ...cursor, generation: 9 });
     expect(resumableReadGraphBuildProgress(undefined, building, started, membership, versions)).toBeUndefined();
     expect(resumableReadGraphBuildProgress(recorded, undefined, started, membership, versions)).toBeUndefined();
     expect(resumableReadGraphBuildProgress(recorded, { ...building, state: 'dirty' }, started, membership, versions)).toBeUndefined();
