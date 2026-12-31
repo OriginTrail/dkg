@@ -25,8 +25,13 @@
 //       sub-graph the asset was shared into; its assets live in graphs below it.
 //       Exit 0 present, 1 absent or partial (ask again), 4 present with another value.
 
-import { parseRdfLiteralTerm, parseSparqlTsvLiteralTerm } from '../../../packages/rdf-utils/dist/index.js';
+import { tsImport } from 'tsx/esm/api';
 import { startedDirectly } from '../started-directly.mjs';
+
+// Keep this standalone devnet checker runnable before the workspace build.
+const { parseRdfLiteralTerm, parseSparqlTsvLiteralTerm } = await tsImport(
+  '../../../packages/rdf-utils/src/index.ts', import.meta.url,
+);
 
 const XSD = 'http://www.w3.org/2001/XMLSchema#';
 const BS = String.fromCharCode(92);

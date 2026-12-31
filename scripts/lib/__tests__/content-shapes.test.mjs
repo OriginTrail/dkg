@@ -184,6 +184,7 @@ function runWorkflow(failure) {
   return spawnSync('bash', ['-c', `
     set -eu
     STAMP=1 AUTH=test ARRIVAL_SECS=10 JOB_SECS=10 MISSED_FIRST=""
+    exec 3>&2
     . "$WORKFLOW"
     ok() { echo "unexpected success"; exit 1; }
     bad() { echo "$*"; }
@@ -201,6 +202,7 @@ function runWorkflow(failure) {
       esac
     }
     devnet_query_api_settling() {
+      echo "observed $1" >&3
       if [[ "$1" = *:2 ]]; then echo "$CHANGED"; else echo "$RIGHT"; fi
     }
     shapes() { node "$CLI" "$@"; }
@@ -215,6 +217,7 @@ function runWorkflow(failure) {
 
 test('reports a changed receiver value without retrying it as missing', () => {
   const result = runWorkflow(false);
+  assert.deepEqual(result.stderr.match(/observed [^\n]+/g), ['observed http://127.0.0.1:1', 'observed http://127.0.0.1:2']);
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /Another value on node2: .*changed/);
   assert.doesNotMatch(result.stdout, /NOT in shared memory/);
@@ -222,6 +225,7 @@ test('reports a changed receiver value without retrying it as missing', () => {
 
 test('reports a failed share job before observing the receiving nodes', () => {
   const result = runWorkflow(true);
+  assert.doesNotMatch(result.stderr, /observed /);
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /share job ended 'failed'.*rejected/);
   assert.doesNotMatch(result.stdout, /Another value|NOT in shared memory/);
