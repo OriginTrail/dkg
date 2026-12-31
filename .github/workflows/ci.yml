@@ -2020,7 +2020,8 @@ jobs:
           fi
           node scripts/ci/merge-coverage.mjs ci-test-results
       - name: Upload verified coverage
-        if: always()
+        # Failed checks have a diagnostic summary, never a verified report.
+        if: success()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: verified-package-coverage
