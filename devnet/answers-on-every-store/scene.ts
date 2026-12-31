@@ -10,7 +10,7 @@ import {
   addEmbeddedNode, ask, brief, canRetry, request, storesOfDevnet, until,
   type Answer, type Ask, type StoreKind, type TemporaryNode,
 } from './nodes.js';
-import { EVERY_TITLE, makeData, rightRows, statementsOf, type Question, type Route, type Task } from './questions.js';
+import { EVERY_TITLE, SHARED_VIEW, makeData, rightRows, statementsOf, type Question, type Route, type Task } from './questions.js';
 
 export const MINUTE = 60_000;
 export interface Held { published: Task[]; shared: Task[] }
@@ -175,9 +175,40 @@ export class Scene {
     await this.publish(task);
   }
 
+  // ── Reading a file, on any node ──
+
+  /** Imports a Markdown file into a local graph of this node, shares it there, and looks for its sections. */
+  async readsMarkdown(node: DevnetNode): Promise<void> {
+    const graph = `markdown-${this.run}-${node.num}`;
+    done(await request(node, 'POST', '/api/context-graph/create', { id: graph, name: graph, accessPolicy: 0, publishPolicy: 1, register: false }), 'make a local graph');
+    const form = new FormData();
+    form.set('contextGraphId', graph);
+    form.set('file', new Blob([DOCUMENT], { type: 'text/markdown' }), 'notes.md');
+    done(await request(node, 'POST', '/api/knowledge-assets/notes/wm/import-file', form), `node${node.num} imports the file`);
+    await steadily(`node${node.num} shares the file`, () => request(node, 'POST', '/api/knowledge-assets/notes/swm/share', { contextGraphId: graph }, 90_000));
+    await until(`node${node.num} shows the sections of the file`, MINUTE, async () => (await ask(node, {
+      name: 'the sections', contextGraphId: graph, sparql: SECTIONS, options: SHARED_VIEW.options, right: SECTIONS_OF_DOCUMENT,
+    })).problem);
+  }
+
   private onAsset(task: Task, verb: string, body: object = {}): Promise<Answer> {
     return request(this.writer, 'POST', `/api/knowledge-assets/${assetName(task)}/${verb}`, { contextGraphId: this.graph, ...body }, 3 * MINUTE);
   }
 }
 
 const assetName = (task: Task): string => task.id.split(':').at(-1)!;
+
+const DOCUMENT = `# Trip notes
+
+## First steps
+
+### What to pack (2)
+
+## Caf\u00E9s and trains
+`;
+const SECTIONS = 'SELECT ?in ?section WHERE { ?a <http://dkg.io/ontology/hasSection> ?b ; <http://schema.org/name> ?in . ?b <http://schema.org/name> ?section }';
+const SECTIONS_OF_DOCUMENT = [
+  { in: 'Trip notes', section: 'First steps' },
+  { in: 'First steps', section: 'What to pack (2)' },
+  { in: 'Trip notes', section: 'Caf\u00E9s and trains' },
+];
