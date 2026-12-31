@@ -154,13 +154,14 @@ export function isCanonicalMulticall3Code(code: unknown): boolean {
 /** The read options a batch can honour: cancellation only. */
 function hasDefaultReadPolicy(opts: ReadOpts | undefined): boolean {
   if (opts === undefined) return true;
-  return opts.policy === undefined
-    && opts.isRetryable === undefined
-    && opts.rpcUsageConsumer === undefined
-    && opts.skipPreferred === undefined
-    && opts.isEmptyResult === undefined
-    && opts.endpointSetRetry === undefined
-    && opts.deadlineMs === undefined;
+  // A new request option must opt out by default. Preserve inherited
+  // or non-enumerable policies as well as ordinary option objects.
+  for (let current: object | null = opts; current && current !== Object.prototype; current = Object.getPrototypeOf(current)) {
+    for (const key of Reflect.ownKeys(current)) {
+      if (key !== 'signal' && Reflect.get(opts, key) !== undefined) return false;
+    }
+  }
+  return true;
 }
 
 export interface BackgroundContractReadBatchingDeps {

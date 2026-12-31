@@ -93,8 +93,9 @@ export const DEFAULT_CONTRACT_READ_BATCH_STALL_MS = 5_000;
 export const DEFAULT_CONTRACT_READ_BATCH_MAX_IN_FLIGHT = 4;
 
 interface PendingRead {
-  readonly read: BatchableContractRead<unknown>;
-  readonly resolve: (value: unknown) => void;
+  readonly read: Pick<BatchableContractRead<unknown>, 'target' | 'callData' | 'label'>;
+  readonly accept: (data: string) => boolean;
+  readonly direct: () => void;
   readonly reject: (error: unknown) => void;
   readonly detach: () => void;
   settled: boolean;
@@ -169,8 +170,26 @@ export class ContractReadBatcher {
         return () => signal.removeEventListener('abort', onAbort);
       });
       const pending: PendingRead = {
-        read: read as BatchableContractRead<unknown>,
-        resolve: resolve as (value: unknown) => void,
+        read,
+        accept: (data) => {
+          let value: T;
+          try { value = read.decode(data); }
+          catch { return false; } // The direct read reproduces the caller's decode failure.
+          this.#settle(pending, () => {
+            resolve(value);
+            try { read.onBatched?.(); } catch { /* observation only */ }
+          });
+          return true;
+        },
+        direct: () => {
+          let answer: Promise<T>;
+          try { answer = Promise.resolve(read.direct()); }
+          catch (error) { answer = Promise.reject(error); }
+          answer.then(
+            value => this.#settle(pending, () => resolve(value)),
+            error => this.#settle(pending, () => reject(error)),
+          );
+        },
         reject,
         detach: () => { for (const remove of listeners) remove(); },
         settled: false,
@@ -309,28 +328,8 @@ export class ContractReadBatcher {
     for (const { pending, callIndex } of batch.entries) {
       if (pending.settled) continue;
       const result = results[callIndex]!;
-      let value: unknown;
-      let decoded = false;
-      if (result.success) {
-        try {
-          value = pending.read.decode(result.returnData);
-          decoded = true;
-        } catch {
-          // The direct read reproduces the decode failure as its callers know it.
-        }
-      }
-      if (!decoded) {
-        if (this.#answerDirectly(pending)) directReads += 1;
-        continue;
-      }
-      this.#settle(pending, () => {
-        pending.resolve(value);
-        try {
-          pending.read.onBatched?.();
-        } catch {
-          /* an observer cannot change the read's outcome */
-        }
-      });
+      if (result.success && pending.accept(result.returnData)) continue;
+      if (this.#answerDirectly(pending)) directReads += 1;
     }
     this.#observe({ outcome: 'served', calls: batch.calls.length, readsByLabel, directReads });
   }
@@ -338,16 +337,7 @@ export class ContractReadBatcher {
   /** Hand one read to its direct path. False when its caller has already gone. */
   #answerDirectly(pending: PendingRead): boolean {
     if (pending.settled) return false;
-    let direct: Promise<unknown>;
-    try {
-      direct = Promise.resolve(pending.read.direct());
-    } catch (error) {
-      direct = Promise.reject(error);
-    }
-    direct.then(
-      (value) => this.#settle(pending, () => pending.resolve(value)),
-      (error) => this.#settle(pending, () => pending.reject(error)),
-    );
+    pending.direct();
     return true;
   }
 
