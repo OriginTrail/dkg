@@ -1,3 +1,4 @@
+import { EvmLogRangeUnavailableError } from '../src/evm-log-range.js';
 import { ethers } from 'ethers';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -10,6 +11,7 @@ import {
   deferred,
   fixture,
   historicalFixture,
+  unnamedCreations,
   NAME_HASH,
   OTHER_HASH,
 } from './context-graph-name-hash-reverse-resolution.fixtures.js';
@@ -388,6 +390,136 @@ describe('a registry above the fast cap without Multicall3', () => {
       mine: () => { atAnchor = latestId; },
     };
   }
+
+  const refused = new EvmLogRangeUnavailableError('no configured RPC could serve the log range', { kind: 'depth' }, {
+    cause: new EvmLogRangeUnavailableError('historical logs unavailable', { kind: 'depth' }),
+  });
+
+  it.each(['serves', 'refuses'] as const)('checks the backup before any slot when it %s history', async backup => {
+    const { adapter, resolveContractDeployBlock, provider, slotReads, queryEventLogsPage, parseLog } = longRegistry(100n, 2);
+    parseLog.mockImplementation(({ data }) => ({
+      name: 'ContextGraphCreated', args: { contextGraphId: BigInt(data), nameHash: name(BigInt(data)) },
+    }));
+    queryEventLogsPage.mockRestore();
+    const calls: number[] = [];
+    const endpoints = [0, 1].map(index => ({
+      ...provider,
+      queryFilter: async (_filter: unknown, from: number) => {
+        if (calls.length < 2) expect(slotReads).toEqual([]);
+        calls.push(index);
+        if (index === 1 && backup === 'serves') {
+          return from === 100 ? [...unnamedCreations(100n, [100n]), { topics: [], data: '100' }] : [];
+        }
+        throw new Error('historical logs are not available on this node');
+      },
+    }));
+    adapter.validatedRpcEndpoint = (provider: unknown) => ({ providerForRequest: async () => provider });
+    adapter.contracts.contextGraphStorage.connect = (provider: unknown) => provider;
+    const scanProviders = endpoints.map(provider => ({ provider, backendHead: 103 }));
+    resolveContractDeployBlock.mockResolvedValue({ fromBlock: 100, head: 103, scanProviders });
+    await expect(lookUp(adapter, [100n])).resolves.toEqual(new Map([[name(100n), 100n]]));
+    expect(calls.slice(0, 2)).toEqual([0, 1]);
+    if (backup === 'serves') expect(new Set(slotReads)).toEqual(new Set([100n]));
+    else expect(new Set(slotReads).size).toBe(100);
+  });
+
+  it('stops on lost slot quorum after the anchored log page refuses history', async () => {
+    const { adapter, queryEventLogsPage, slotReads } = longRegistry(100n, 2);
+    const primary = adapter.providers[0];
+    const other = { ...primary };
+    adapter.providers = [primary, other];
+    adapter.rpcUrls.push('http://127.0.0.1:59997');
+    const connected = adapter.rebindContract();
+    const missing = vi.fn(async () => {
+      throw Object.assign(new Error('slot timed out'), { code: 'RPC_TIMEOUT' });
+    });
+    adapter.rebindContract = vi.fn((_contract: unknown, provider: unknown) =>
+      provider === other ? { ...connected, getNameHash: missing } : connected);
+    queryEventLogsPage.mockRejectedValueOnce(refused);
+    await expect(lookUp(adapter, [100n])).rejects.toThrow(/insufficient covering RPC quorum.*1 of 2/i);
+    expect(queryEventLogsPage).toHaveBeenCalledOnce();
+    expect(missing).toHaveBeenCalled();
+    expect(slotReads.length).toBeGreaterThan(0);
+    expect(slotReads.length).toBeLessThan(100);
+    expect(missing.mock.calls.length).toBeLessThan(100);
+  });
+
+  it('uses current slots if the shorter log scan runs out of history', async () => {
+    const { adapter, queryEventLogsPage, slotReads } = longRegistry(100n, 2);
+    queryEventLogsPage.mockRejectedValueOnce(refused);
+    await expect(lookUp(adapter, [100n, 101n])).resolves.toEqual(new Map([[name(100n), 100n], [name(101n), null]]));
+    expect(new Set(slotReads).size).toBe(100);
+    expect(queryEventLogsPage).toHaveBeenCalledOnce();
+  });
+
+  it('discards a partial page when the next page refuses history and reads all slots', async () => {
+    const { adapter, queryEventLogsPage, slotReads, parseLog } = longRegistry(100n, 3);
+    // The partial scan binds graph 1 to an obsolete name, absent from all current slots.
+    parseLog.mockReturnValueOnce({
+      name: 'ContextGraphCreated', args: { contextGraphId: 1n, nameHash: name(101n) },
+    });
+    const readPage = queryEventLogsPage.getMockImplementation()!;
+    queryEventLogsPage.mockImplementationOnce(async (...args: unknown[]) => ({
+      ...await readPage(...args), logs: [{ topics: [], data: '1' }],
+    })).mockRejectedValueOnce(refused);
+    await expect(lookUp(adapter, [1n, 100n, 101n])).resolves.toEqual(
+      new Map([[name(1n), 1n], [name(100n), 100n], [name(101n), null]]),
+    );
+    expect(parseLog).toHaveBeenCalledOnce();
+    expect(queryEventLogsPage).toHaveBeenCalledTimes(2);
+    expect(new Set(slotReads).size).toBe(100);
+  });
+
+  it('does not convert a background scan to foreground-sized work', async () => {
+    const { adapter, queryEventLogsPage, slotReads } = longRegistry(100n, 2);
+    queryEventLogsPage.mockRejectedValueOnce(refused);
+    await expect(withRpcRequestContext({ requestClass: 'background' }, () => lookUp(adapter, [100n]))).rejects.toBe(refused);
+    expect(slotReads).toEqual([]);
+  });
+
+  it('does not switch to slots for a wrapped log page span refusal', async () => {
+    const { adapter, queryEventLogsPage, slotReads } = longRegistry(100n, 2);
+    const span = new Error('log page too wide', {
+      cause: new EvmLogRangeUnavailableError('reduce page size', { kind: 'span', maxBlocks: 1 }),
+    });
+    queryEventLogsPage.mockRejectedValueOnce(span);
+    await expect(lookUp(adapter, [100n])).rejects.toBe(span);
+    expect(slotReads).toEqual([]);
+  });
+
+  it('checks the canonical anchor before switching to slots after a depth refusal', async () => {
+    const { adapter, queryEventLogsPage, slotReads, setHeadHash } = longRegistry(100n, 2);
+    queryEventLogsPage.mockImplementationOnce(async () => {
+      setHeadHash(`0x${'44'.repeat(32)}`);
+      throw refused;
+    });
+    await expect(lookUp(adapter, [101n])).rejects.toMatchObject({
+      code: 'CONTEXT_GRAPH_NAME_HASH_OVERTAKEN',
+      message: expect.stringMatching(/canonical chain anchor changed during historical scan/i),
+    });
+    expect(slotReads).toEqual([]);
+  });
+
+  it('rechecks the registry before switching to slots after a depth refusal', async () => {
+    const { adapter, queryEventLogsPage, slotReads, register } = longRegistry(100n, 2);
+    queryEventLogsPage.mockImplementationOnce(async () => {
+      register();
+      throw refused;
+    });
+    await expect(lookUp(adapter, [101n])).rejects.toThrow('registry high-water changed from 100 to 101');
+    expect(slotReads).toEqual([]);
+  });
+
+  it('does not fall back on invalid data or after cancellation', async () => {
+    const { adapter, queryEventLogsPage, slotReads } = longRegistry(100n, 2);
+    const invalid = new Error('invalid ContextGraphCreated log');
+    queryEventLogsPage.mockRejectedValueOnce(invalid);
+    await expect(lookUp(adapter, [100n])).rejects.toBe(invalid);
+    const controller = new AbortController();
+    queryEventLogsPage.mockImplementationOnce(async () => { controller.abort(); throw refused; });
+    await expect(lookUp(adapter, [100n], controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(slotReads).toEqual([]);
+  });
 
   it('reads the names one by one where that takes fewer requests than the log pages', async () => {
     const { adapter, queryEventLogsPage, slotReads, register, mine } = longRegistry(100n, 101);

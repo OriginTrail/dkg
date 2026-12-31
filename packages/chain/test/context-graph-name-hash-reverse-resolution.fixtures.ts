@@ -179,11 +179,10 @@ export function fixture(
   const resolveContractDeployBlock = vi.fn(async () => {
     throw new Error('historical deploy lookup must not run on the fast path');
   });
-  const queryEventLogsPage = vi.fn(async () => {
+  const queryEventLogsPage = vi.spyOn(adapter, 'queryEventLogsPage').mockImplementation(async () => {
     throw new Error('historical log query must not run on the fast path');
   });
   adapter.resolveContractDeployBlock = resolveContractDeployBlock;
-  adapter.queryEventLogsPage = queryEventLogsPage;
   const { resolver, fence } = resolverInternals(adapter);
 
   return {
