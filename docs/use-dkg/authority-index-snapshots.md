@@ -48,7 +48,7 @@ Since 10.0.18 an edge needs no configuration to use snapshots:
 - **Explicit override:** an `authorityIndex` block in the edge's `config.json`
   wins over the default and pins the cores the edge trusts. Its keys are `mode`
   (must be `core-snapshot`), `trustedCorePeers` (one to eight multiaddrs with
-  distinct pinned PeerIDs), `maxTailBlocks` (`200` to `10000`, default `2000`),
+  distinct pinned PeerIDs), `maxTailBlocks` (`200` to `10000`, default `10000`),
   and `cacheEpoch` (nonnegative integer, default `0`). The startup log reports
   the mode, trusted-core count, and tail budget. The rest of this page
   describes the explicit block.
@@ -98,7 +98,7 @@ with the actual reachable addresses and PeerIDs of your trusted cores:
       "/dns4/core-a.example.com/tcp/9090/p2p/<CORE_A_PEER_ID>",
       "/dns4/core-b.example.com/tcp/9090/p2p/<CORE_B_PEER_ID>"
     ],
-    "maxTailBlocks": 2000
+    "maxTailBlocks": 10000
   }
 }
 ```
@@ -116,7 +116,9 @@ bootstrap peers, discovered cores, and entries in a bundled network config are
 never added to it. Without the block, the edge uses the network-relay default
 described in [Authority index bootstrap](#authority-index-bootstrap).
 
-`maxTailBlocks` defaults to `2000` and must be an integer from `200` to `10000`.
+`maxTailBlocks` defaults to `10000` and must be an integer from `200` to `10000`.
+It counts blocks, so the time it covers depends on the chain: 10,000 blocks are
+about 33 minutes on Base and 14 hours on Gnosis.
 The minimum leaves room beyond the 50-block durable reorg holdback for refresh
 age and RPC head differences. Prefer the default for operational headroom; even
 the minimum can become insufficient when a core or RPC falls behind.

@@ -63,7 +63,6 @@ describe('contextGraphSubscriptionSyncPremisesEqual', () => {
 
   it.each<[string, Partial<ContextGraphSub>]>([
     ['the subscription', { subscribed: false }],
-    ['core hosting', { coreHosted: true }],
     ['the lifetime', { syncMode: 'on-demand' }],
     ['the on-chain id', { onChainId: '8' }],
     ['the name commitment', { onChainHash: '0xdef' }],
@@ -73,6 +72,15 @@ describe('contextGraphSubscriptionSyncPremisesEqual', () => {
   ])('does not hold when a stored-again row changed %s', (_what, change) => {
     const captured = row({ onChainId: '7', onChainHash: '0xabc', metaSynced: true });
     expect(contextGraphSubscriptionSyncPremisesEqual(captured, { ...captured, ...change })).toBe(false);
+  });
+
+  it('holds when a Core starts to host a graph it subscribes to, and not when hosting ends or stands alone', () => {
+    const member = row({ onChainId: '7', onChainHash: '0xabc', metaSynced: true });
+    const hosted = { ...member, coreHosted: true };
+    expect(contextGraphSubscriptionSyncPremisesEqual(member, hosted)).toBe(true);
+    expect(contextGraphSubscriptionSyncPremisesEqual(hosted, member)).toBe(false);
+    expect(contextGraphSubscriptionSyncPremisesEqual(member, { ...hosted, onChainId: '8' })).toBe(false);
+    expect(contextGraphSubscriptionSyncPremisesEqual({ ...member, subscribed: false }, { ...hosted, subscribed: false })).toBe(false);
   });
 
   it('does not hold for a row that appeared or went away', () => {
@@ -295,7 +303,7 @@ describe('a subscription write that changes nothing', () => {
     const contextGraphId = 'in-place-then-write';
     const first = agent.subscribeToContextGraph(contextGraphId, { syncMode: 'always-on' });
 
-    // What recording a hosted graph does: it edits the live row and stores it.
+    // The ordinary setter cannot detect an edit made through the live reference.
     first.coreHosted = true;
     const written = agent.setContextGraphSubscription(contextGraphId, first, { persist: false });
 

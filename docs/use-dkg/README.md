@@ -35,6 +35,7 @@ Use these routes when you want a node running, an agent connected, memory operat
 | Find where a node is slow: store and queue pressure | [Monitor Store and Queue Pressure](backpressure-observability.md) |
 | Act on the graph catalog warning and size its limit | [Graph Catalog Limit](graph-catalog-limit.md) |
 | Manually subscribe a host-mode node | [Host-Mode Manual Subscribe](host-mode-manual-subscribe.md) |
+| Update public and private triples of an asset together | [Mixed Updates](mixed-updates.md) |
 | Update or roll back | [Updates and Rollback](updates-and-rollback.md) |
 | Migrate a git checkout to npm auto-update | [Migrate to npm](migrate-to-npm.md) |
 | Diagnose common failures | [Troubleshooting](troubleshooting.md) |

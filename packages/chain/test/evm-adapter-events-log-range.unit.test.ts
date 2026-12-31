@@ -10,6 +10,7 @@
  * depth, and the lane retried the same page forever.
  */
 
+import { readFileSync } from 'node:fs';
 import { ethers } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -66,7 +67,7 @@ const LOGS: readonly FakeRpcLog[] = [
 
 type RpcSet = ReturnType<typeof baseDefaultRpcSet>;
 
-/** The default set in its configured order: the primary, then the two backups. */
+/** The former default set in its configured order: the primary, then the two backups. */
 const inOrder = (set: RpcSet): FakeLogRpc[] => [set.primary, set.publicnode, set.drpc];
 
 /**
@@ -111,7 +112,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('listenForEvents on the default Base RPC set', () => {
+describe('listenForEvents on the former default Base RPC set', () => {
   it('serves a 9,000-block page through the primary\'s 2,000-block cap, then starts later pages at the cap', async () => {
     vi.spyOn(console, 'log').mockImplementation(() => {});
     const set = baseDefaultRpcSet({ head: () => HEAD, logs: () => LOGS });
@@ -160,6 +161,7 @@ describe('listenForEvents on the default Base RPC set', () => {
       'is beyond the history, archive or plan limit at base.drpc.org: '
         + 'ranges over 10000 blocks are not supported on free plan',
     );
+    expect((err as Error).message).toContain('add one with the full log history to rpcUrls');
     // A depth refusal costs ONE request per backup: never a split storm.
     expect(set.publicnode.logRanges()).toEqual([[from, from + 8_999]]);
     expect(set.drpc.logRanges()).toEqual([[from, from + 8_999]]);
@@ -247,6 +249,32 @@ describe('listenForEvents on the default Base RPC set', () => {
     })) events.push(event);
     expect(ids(events)).toEqual(['34']);
     expect(set.primary.logRanges()).toEqual([[HEAD - 1_000, HEAD]]);
+  });
+});
+
+describe('listenForEvents on the default Base RPC set', () => {
+  it('reads old blocks from the last backup in pages of its cap when the primary fails', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const set = baseDefaultRpcSet({
+      head: () => HEAD,
+      logs: () => LOGS,
+      primaryRefuse: () => ({ networkError: 'fetch failed' }),
+    });
+    const endpoints = [set.primary, set.publicnode, set.tenderly];
+    const shipped = JSON.parse(
+      readFileSync(new URL('../../../network/mainnet-base.json', import.meta.url), 'utf8'),
+    ) as { chain: { rpcUrl: string; rpcUrls: string[] } };
+    expect(endpoints.map(({ url }) => url)).toEqual([shipped.chain.rpcUrl, ...shipped.chain.rpcUrls]);
+    const adapter = makeAdapter(endpoints);
+    const from = HEAD - 20_000 + 1;
+    const to = from + 17_999;
+
+    const events = await collect(adapter, from, to);
+
+    expect(ids(events)).toEqual(['30', '31', '32', '33']);
+    expect(set.primary.logRanges()).toEqual([[from, to]]);
+    expect(set.publicnode.logRanges()).toEqual([[from, to]]);
+    expect(set.tenderly.logRanges()).toEqual([[from, to], [from, from + 9_999], [from + 10_000, to]]);
   });
 });
 

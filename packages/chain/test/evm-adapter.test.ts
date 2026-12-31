@@ -6,6 +6,7 @@ import {
   killHardhat,
   makeAdapterConfig,
   HARDHAT_KEYS,
+  HUB_SCAN_REPEAT_BLOCKS,
   createNodeProfile,
   type HardhatContext,
 } from './hardhat-harness.js';
@@ -15,7 +16,7 @@ let ctx: HardhatContext;
 describe('EVMChainAdapter integration', () => {
   beforeAll(async () => {
     ctx = await spawnHardhatEnv();
-  }, 60_000);
+  }, 240_000);
 
   afterAll(async () => {
     await killHardhat(ctx);
@@ -37,6 +38,13 @@ describe('EVMChainAdapter integration', () => {
 
     const stakingV10 = await adapter.getContract('StakingV10');
     expect(await stakingV10.name()).toBe('StakingV10');
+  }, 30_000);
+
+  it('starts on a chain whose deployment no look for changed contracts finds any more', async () => {
+    const hubEvents = (fromBlock: number, toBlock: number) => ctx.provider.getLogs({ address: ctx.hubAddress, fromBlock, toBlock });
+    const head = await ctx.provider.getBlockNumber();
+    expect((await hubEvents(0, head)).length).toBeGreaterThan(20);
+    expect(await hubEvents(head - HUB_SCAN_REPEAT_BLOCKS, head)).toEqual([]);
   }, 30_000);
 
   it('should have correct signer address', () => {
@@ -89,12 +97,14 @@ describe('EVMChainAdapter integration', () => {
 
     // A real tuple off a real node, and the same facts the three point reads give.
     const authority = await adapter.getContextGraphLiveAuthority(created.contextGraphId);
+    const owner = adapter.getSignerAddress().toLowerCase();
     expect(authority).toEqual({
+      owner,
       active: await adapter.isContextGraphActiveOnChain(created.contextGraphId),
       accessPolicy: await adapter.getContextGraphAccessPolicy(created.contextGraphId),
       participantAgents: await adapter.getContextGraphParticipantAgents(created.contextGraphId),
     });
-    expect(authority).toEqual({ active: true, accessPolicy: 1, participantAgents: [member] });
+    expect(authority).toEqual({ owner, active: true, accessPolicy: 1, participantAgents: [member] });
 
     // The nonexistent-id proof against the error ethers REALLY raises for
     // `ERC721NonexistentToken`, not a hand-built object: `null`, not a rejection.

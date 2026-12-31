@@ -180,7 +180,7 @@ sequenceDiagram
     participant RIdem as Receiver Idem
     participant RApp as Receiver App
 
-    Note over Relay: Sees Noise/TLS-encrypted frames only;<br/>ReliableEnvelope opaque to relay
+    Note over Relay: Sees Noise/TLS-encrypted frames only#59;<br/>ReliableEnvelope opaque to relay
 
     SApp->>SMS: sendReliable(receiverPid, "/dkg/10.0.1/X", payload)
     SMS->>SMS: messageId = uuid()
@@ -251,7 +251,7 @@ sequenceDiagram
     and Inbound from receiver (rc.8 #536 + #537)
         RLib->>R3: receiver opens connection to sender via R3
         R3->>SLib: inbound circuit connection arrives
-        Note over SLib: rc.8 PR #536 enriches peerStore with reverse path;<br/>rc.8 PR #537 fast-path reuses existing conn for outbound stream
+        Note over SLib: rc.8 PR #536 enriches peerStore with reverse path#59;<br/>rc.8 PR #537 fast-path reuses existing conn for outbound stream
     end
 
     Note over SLib,SMS: Connection event triggers opportunistic flush
@@ -311,7 +311,7 @@ sequenceDiagram
     RApp-->>RMS: responseBytes
     RMS->>RIdem: record(... 'in', responseBytes)
 
-    Note over R3,RLib: If a slower path arrived later (parallelPaths > 2):<br/>idempotency returns cached; RApp NOT called again
+    Note over R3,RLib: If a slower path arrived later (parallelPaths > 2):<br/>idempotency returns cached#59; RApp NOT called again
 
     R2-->>SLib: response (winner)
     SLib->>SLib: abort loser streams as redundant
@@ -408,7 +408,7 @@ in [`messenger-add-protocol.md`](./messenger-add-protocol.md).
 | `/dkg/10.0.1/swm-sender-key`   | PR-8        | 1             | Synchronous: SWM-key send treats `queued` as a hard failure (epoch setup blocks).                      |
 | `/dkg/10.0.1/private-access`   | PR-8        | 1             | Synchronous: `AccessClient.requestAccess` surfaces `queued` as a rejected request via `AccessSendSurface`. |
 | `/dkg/10.0.1/query-remote`     | PR-9        | 1             | Synchronous; `sendQueryReliable()` retries up to 2× on `RESPONSE_GONE` with a fresh `messageId` (SPARQL is app-layer idempotent). |
-| `/dkg/10.0.1/join-request`     | PR-10       | 1             | Synchronous; `JoinApprovalRetryQueue` deleted. Substrate outbox now drives retries on the same 30s tick + on-connect flush — and SQLite-backed so they survive daemon restart. Operator diagnostic `GET /api/context-graphs/pending-redeliveries` returns `[]` until a substrate-backed view ships. |
+| `/dkg/10.0.1/join-request`     | PR-10       | 1             | Synchronous; `JoinApprovalRetryQueue` deleted. Substrate outbox now drives retries on the same 30s tick + on-connect flush — and SQLite-backed so they survive daemon restart. Operator diagnostic `GET /api/context-graphs/pending-redeliveries` lists the approvals that still wait in the outbox, for the owner of the graph. |
 | `/dkg/10.0.1/storage-ack`      | PR-11       | **1**         | App-level quorum (`ACKCollector`) untouched; transport `sendP2P → messenger.sendReliable`. `parallelPaths=1` (transport-side; app already fans out to N core peers — `parallelPaths>1` would 9x the wire load for no SLO win). Substrate `queued` returns surface as a per-peer throw, picked up by `ACKCollector`'s `MAX_RETRIES=3` loop. |
 | `/dkg/10.0.1/verify-proposal`  | PR-11       | **1**         | Same shape + same rationale as `/storage-ack` — app-level quorum (`VerifyCollector`) untouched; only the transport swaps. `parallelPaths=1` for the same amplification reason. `/dkg/10.0.0/verify-approval` stays bare (not a substrate caller). |
 

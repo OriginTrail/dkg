@@ -1,3 +1,5 @@
+import { admittedPlacement } from './support/admitted-placement.js';
+import { Rfc64CatalogRuntimeV1 } from '../src/rfc64/catalog-runtime-v1.js';
 import { pinnedPrivatePlacementAuthorityV1 } from './support/finalized-placement-decision-fixture.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createOperationContext, type ContextGraphIdV1, type EvmAddressV1 } from '@origintrail-official/dkg-core';
@@ -24,9 +26,9 @@ function repair(id: string, contextGraphId = graph): Rfc64FinalizedPrivatePlacem
 }
 function fixture(rows: readonly Rfc64FinalizedPrivatePlacementRepairV1[], listing?: Promise<void>) {
   let pending = rows;
-  let active = true;
+  const inactive = new Set<string>();
   let refuseWrites = false;
-  let refuseAuthority = false;
+  const unavailable = new Set<string>();
   const records = new Map<string, PrivatePlacementFailureStateV1 | null>();
   const attempt = vi.fn(async (row: Rfc64FinalizedPrivatePlacementRepairV1) => {
     pending = pending.filter(item => item !== row);
@@ -35,23 +37,25 @@ function fixture(rows: readonly Rfc64FinalizedPrivatePlacementRepairV1[], listin
     if (refuseWrites && entries.some(entry => entry.repair.contextGraphId === graph)) throw new Error('reset storage unavailable');
     for (const entry of entries) records.set(entry.repair.assertionCoordinate, entry.state);
   });
-  const list = vi.fn(async () => { await listing; return pending; });
+  const list = vi.fn(async (_signal: AbortSignal) => { await listing; return pending; });
   const syncList = vi.fn(() => pending);
+  const reconcile = vi.fn(async () => null);
   const owner = new Rfc64SwmCatalogProjectionOwnerV1({
     resolvePartition: () => ({ retryIntervalMs: 0, track2Policies: [], track2Targets: [], recoveryProviderPeerIds: [] }),
-    listDurableInventoryScopes: () => [], listLocalAuthorAddresses: () => [], acceptsPublicRootLane: () => true,
-    readFinalizedPlacementAuthority: contextGraphId => pinnedPrivatePlacementAuthorityV1(repair('authority', contextGraphId as ContextGraphIdV1), contextGraphId === graph ? active : true, refuseAuthority && contextGraphId === graph ? new CatalogRepairConditionErrorV1('policy_conflict', 'authority unavailable') : undefined),
-    readRepairObservation: () => ({ kind: 'inactive' }), listFinalizedPrivateRepairs: syncList,
+    listDurableInventoryScopes: () => [], listLocalAuthorAddresses: () => [], acceptsPublicRootLane: id => !inactive.has(id),
+    readFinalizedPlacementAuthority: contextGraphId => pinnedPrivatePlacementAuthorityV1(repair('authority', contextGraphId as ContextGraphIdV1), !inactive.has(contextGraphId), unavailable.has(contextGraphId) ? new CatalogRepairConditionErrorV1('policy_conflict', 'authority unavailable') : undefined),
+    readRepairObservation: id => inactive.has(id) ? { kind: 'inactive' }
+      : { kind: 'active', revision: { scopeIdentity: id, headRevision: 'same' } }, listFinalizedPrivateRepairs: syncList,
     listFinalizedPrivateRepairsAsync: list,
     readPrivateFailure: row => records.get(row.assertionCoordinate) ?? null, writePrivateFailures: write,
-    repairFinalizedPrivatePlacement: attempt, reconcile: async () => null, warn: vi.fn(),
+    repairFinalizedPrivatePlacement: admittedPlacement(attempt), reconcile, warn: vi.fn(),
   });
   owners.push(owner);
-  return { owner, records, attempt, write, list, syncList,
-    setActive: (value: boolean) => { active = value; },
+  return { owner, records, attempt, write, list, syncList, reconcile,
+    setActive: (value: boolean, id = graph) => { if (value) inactive.delete(id); else inactive.add(id); },
     setRows: (value: readonly Rfc64FinalizedPrivatePlacementRepairV1[]) => { pending = value; },
     failWrites: (value: boolean) => { refuseWrites = value; },
-    failAuthority: (value: boolean) => { refuseAuthority = value; },
+    failAuthority: (value: boolean, id = graph) => { if (value) unavailable.add(id); else unavailable.delete(id); },
     pass: async () => { owner.start(ctx); await owner.whenIdle(); },
   };
 }
@@ -295,6 +299,141 @@ it.each([false, true])('preserves a lane transition during initial listing (acti
 });
 
 
+it('keeps private admission fenced through lazy public initialization and overlapping closes', async () => {
+  const row = repair('late');
+  const f = fixture([row]);
+  f.owner.closeAdmission();
+  expect(f.owner.request({ contextGraphId: graph, authorAddress: author, ctx })).toBe(true);
+  const observer = { cooldownSkipped: vi.fn(), released: vi.fn() };
+  const request = f.owner.requestFinalizedPrivate({ repair: row, ctx, observer });
+  expect(request.accepted).toBe(false);
+  await request.whenAttempted;
+  expect(observer.released).toHaveBeenCalledOnce();
+  const close = f.owner.close();
+  expect(f.owner.close()).toBe(close);
+  expect(() => f.owner.start(ctx)).toThrow(/projection is closing/);
+  expect(f.owner.close()).toBe(close);
+  await close;
+  expect(f.list).not.toHaveBeenCalled();
+  await f.pass();
+  expect(f.attempt).toHaveBeenCalledOnce();
+});
+
+it.each([false, true])('flushes parked siblings across an aborted listing (store rejects: %s)', async rejects => {
+  const rows = [repair('first'), repair('second')];
+  const held = deferred();
+  const other = repair('unrelated', 'other-graph' as ContextGraphIdV1);
+  const f = fixture([...rows, other], held.promise);
+  f.records.set(other.assertionCoordinate, parked);
+  const cancelled = vi.fn();
+  if (rejects) f.list.mockImplementationOnce(signal => new Promise((_, reject) => {
+    signal.addEventListener('abort', () => {
+      cancelled();
+      reject(signal.reason);
+    }, { once: true });
+  }));
+  for (const row of rows) f.records.set(row.assertionCoordinate, parked);
+  f.owner.start(ctx);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.list).toHaveBeenCalledOnce();
+  f.owner.closeAdmission();
+  f.setActive(false); f.owner.observeLaneAvailability(graph);
+  f.setActive(true); f.owner.observeLaneAvailability(graph);
+  const close = f.owner.close();
+  expect(() => f.owner.start(ctx)).toThrow(/projection is closing/);
+  expect(f.owner.close()).toBe(close);
+  held.resolve();
+  await close;
+  expect(cancelled).toHaveBeenCalledTimes(rejects ? 1 : 0);
+  expect(f.write).toHaveBeenCalledOnce();
+  expect(f.attempt).not.toHaveBeenCalled();
+  for (const row of rows) expect(f.records.get(row.assertionCoordinate)).toMatchObject({ parked: false });
+  await f.pass();
+  expect(f.write.mock.calls[0]![0].map(entry => entry.repair)).toEqual(rows);
+  expect(f.attempt.mock.calls.map(([row]) => row)).toEqual(rows);
+  expect(f.records.get(other.assertionCoordinate)).toEqual(parked);
+});
+
+it('commits readable resets at close and retries the other graph on restart', async () => {
+  const other = 'other-reset' as ContextGraphIdV1;
+  const rows = [repair('first'), repair('second', other)];
+  const listing = deferred();
+  const f = fixture(rows, listing.promise);
+  for (const row of rows) f.records.set(row.assertionCoordinate, parked);
+  f.owner.start(ctx);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.list).toHaveBeenCalledOnce();
+  f.owner.closeAdmission();
+  for (const id of [graph, other]) {
+    f.setActive(false, id); f.owner.observeLaneAvailability(id);
+    f.setActive(true, id); f.owner.observeLaneAvailability(id);
+  }
+  f.failAuthority(true, other);
+  const closing = f.owner.close();
+  listing.resolve();
+  await closing;
+  expect(f.write.mock.calls.map(([batch]) => batch.map(item => item.repair.contextGraphId))).toEqual([[graph]]);
+  expect(f.records.get('first')?.parked).toBe(false);
+  expect(f.records.get('second')?.parked).toBe(true);
+  f.failAuthority(false, other);
+  await f.pass();
+  expect(f.write.mock.calls.map(([batch]) => batch.map(item => item.repair.contextGraphId))).toEqual([[graph], [other]]);
+  expect(f.records.get('second')?.parked).toBe(false);
+  expect(f.attempt).toHaveBeenCalledTimes(2);
+});
+
+it.each(['detached', 'failed write'] as const)('retries an interrupted reset after full catalog restart (%s)', async mode => {
+  const rows = [repair('first'), repair('second')];
+  const listing = deferred();
+  const publicDrain = deferred();
+  const f = fixture(rows, listing.promise);
+  for (const row of rows) f.records.set(row.assertionCoordinate, parked);
+  const persistenceClosed = vi.fn(async () => {});
+  const runtime = new Rfc64CatalogRuntimeV1({
+    workloads: [f.owner],
+    publicCatalog: {
+      start() { f.failAuthority(false); }, whenIdle: async () => {}, closeReceiverAdmission: async () => {},
+      close: async () => { f.failAuthority(mode === 'detached'); await publicDrain.promise; },
+    },
+    inventoryObservers: { open() {}, close: async () => {} },
+    mutationPersistence: { open() {}, close: persistenceClosed },
+  });
+  runtime.start(ctx);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.list).toHaveBeenCalledOnce();
+  const stopping = runtime.close();
+  f.setActive(false); f.owner.observeLaneAvailability(graph);
+  f.setActive(true); f.owner.observeLaneAvailability(graph);
+  f.failWrites(mode === 'failed write');
+  listing.resolve();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.syncList).toHaveBeenCalledTimes(mode === 'detached' ? 0 : 1);
+  expect(persistenceClosed).not.toHaveBeenCalled();
+  expect(f.write).toHaveBeenCalledTimes(mode === 'failed write' ? 1 : 0);
+  publicDrain.resolve();
+  if (mode === 'failed write') await expect(stopping).rejects.toThrow(/reset deferred/);
+  else await stopping;
+  expect(persistenceClosed).toHaveBeenCalledOnce();
+  expect(f.attempt).not.toHaveBeenCalled();
+  for (const row of rows) expect(f.records.get(row.assertionCoordinate)?.parked).toBe(true);
+  const writesBeforeRestart = f.write.mock.calls.length;
+  const place = f.attempt.getMockImplementation()!;
+  const beforePlacement: unknown[] = [];
+  f.attempt.mockImplementation(async row => {
+    beforePlacement.push(rows.map(item => f.records.get(item.assertionCoordinate)));
+    await place(row);
+  });
+  f.failWrites(false);
+  runtime.start(ctx);
+  await runtime.whenIdle();
+  const retried = f.write.mock.calls.slice(writesBeforeRestart);
+  expect(retried.map(([batch]) => batch.map(item => item.repair))).toEqual([rows]);
+  const cleared = expect.objectContaining({ parked: false, consecutiveFailures: 0 });
+  expect(beforePlacement).toEqual([[cleared, cleared], [cleared, cleared]]);
+  expect(f.attempt).toHaveBeenCalledTimes(2);
+  await runtime.close();
+});
+
 it('retains the observed transition across a failed listing and failed durable reset', async () => {
   const row = repair('unread-at-start'); const held = deferred();
   const f = fixture([row]); f.records.set(row.assertionCoordinate, parked);
@@ -363,4 +502,100 @@ it.each([false, true])('retains observations for a late arrival omitted by the s
     expect(f.attempt).toHaveBeenCalledTimes(1);
     expect(f.records.get(row.assertionCoordinate)).toMatchObject({ parked: false, consecutiveFailures: 0 });
   } finally { held.resolve(); }
+});
+
+it.each(['standalone', 'observer'])('discards a superseded failure during %s shutdown', async mode => {
+  const row = repair('admitted');
+  const f = fixture([row]);
+  const attempt = deferred(), observers = deferred();
+  f.records.set(row.assertionCoordinate, { ...parked, consecutiveFailures: 2, sameKindFailures: 2,
+    parked: false, nextAttemptAtMs: Date.now() });
+  f.attempt.mockImplementationOnce(async () => {
+    await attempt.promise;
+    throw new CatalogRepairConditionErrorV1('signer_mismatch', 'obsolete signer');
+  });
+  const noop = async () => {};
+  const runtime = new Rfc64CatalogRuntimeV1({
+    workloads: [f.owner], publicCatalog: { start() {}, close: noop, whenIdle: noop, closeReceiverAdmission: noop },
+    inventoryObservers: { open() {}, close: () => observers.promise },
+    mutationPersistence: { open() {}, close: noop },
+  });
+  const owner = mode === 'standalone' ? f.owner : runtime;
+  owner.start(ctx);
+  await vi.advanceTimersByTimeAsync(0);
+  const stopping = owner.close();
+  try {
+    expect(f.attempt).toHaveBeenCalledOnce();
+    f.setActive(false); f.owner.observeLaneAvailability(graph);
+    f.setActive(true); f.owner.observeLaneAvailability(graph);
+    expect(f.owner.requestFinalizedPrivate({ ctx, repair: row }).accepted).toBe(false);
+    const reset = f.records.get(row.assertionCoordinate);
+    expect(reset).toMatchObject({ consecutiveFailures: 0, sameKindFailures: 0, parked: false, nextAttemptAtMs: null });
+    attempt.resolve();
+    await f.owner.whenIdle();
+    expect(f.records.get(row.assertionCoordinate)).toEqual(reset);
+  } finally {
+    attempt.resolve(); observers.resolve(); await stopping;
+  }
+  await f.pass();
+  expect(f.attempt).toHaveBeenCalledTimes(2);
+});
+
+it('refreshes a failed public repair during observer drain without reopening private admission', async () => {
+  const f = fixture([]);
+  const drain = deferred();
+  const noop = async () => {};
+  const runtime = new Rfc64CatalogRuntimeV1({
+    workloads: [f.owner], publicCatalog: { start() {}, close: noop, whenIdle: noop, closeReceiverAdmission: noop },
+    inventoryObservers: { open() {}, close: () => drain.promise },
+    mutationPersistence: { open() {}, close: noop },
+  });
+  runtime.start(ctx);
+  f.reconcile.mockRejectedValueOnce(new Error('transient'));
+  f.owner.request({ contextGraphId: graph, authorAddress: author, ctx });
+  await f.owner.whenIdle();
+  expect(f.reconcile).toHaveBeenCalledOnce();
+  const stopping = runtime.close();
+  try {
+    const listings = f.list.mock.calls.length;
+    f.setActive(false); f.owner.observeLaneAvailability(graph);
+    f.setActive(true); f.owner.refresh(ctx);
+    await f.owner.whenIdle();
+    expect(f.reconcile).toHaveBeenCalledTimes(2);
+    expect(f.list).toHaveBeenCalledTimes(listings);
+    expect(f.owner.requestFinalizedPrivate({ ctx, repair: repair('late') }).accepted).toBe(false);
+  } finally { drain.resolve(); await stopping; }
+});
+
+it('bounds a restored listing retry and leaves the overdue marker eligible on refresh', async () => {
+  const f = fixture([repair('due')]);
+  f.records.set('due', { ...parked, kind: 'unknown', parked: false, nextAttemptAtMs: Date.now() + 500 });
+  await f.pass();
+  const unavailable = new Error('queue unavailable');
+  f.list.mockRejectedValueOnce(unavailable).mockRejectedValueOnce(unavailable);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(f.list).toHaveBeenCalledTimes(3);
+  expect(f.attempt).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
+  f.owner.refresh(ctx); await f.owner.whenIdle();
+  expect(f.attempt).toHaveBeenCalledOnce();
+});
+
+it('keeps a second graph’s restored wake when the earlier graph cannot reset', async () => {
+  const later = repair('later', 'separate' as ContextGraphIdV1);
+  const f = fixture([repair('blocked'), later]);
+  f.records.set('blocked', { ...parked, kind: 'unknown', parked: false, nextAttemptAtMs: Date.now() + 500 });
+  f.records.set('later', { ...parked, kind: 'unknown', parked: false, nextAttemptAtMs: Date.now() + 900 });
+  await f.pass();
+  f.failWrites(true);
+  f.setActive(false); f.owner.observeLaneAvailability(graph);
+  f.setActive(true); f.owner.observeLaneAvailability(graph);
+  f.list.mockRejectedValueOnce(new Error('temporary queue failure'));
+  await vi.advanceTimersByTimeAsync(899);
+  expect(f.list).toHaveBeenCalledTimes(2);
+  expect(f.attempt).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  await f.owner.whenIdle();
+  expect(f.attempt.mock.calls.map(([row]) => row)).toEqual([later]);
+  f.failWrites(false);
 });

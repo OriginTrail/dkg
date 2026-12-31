@@ -37,6 +37,7 @@ import {
   runPublisherPagingScenario,
   runPublisherWakeScenario,
   runPublisherWorkload,
+  runUnfinishedSharesScenario,
   type PublisherStack,
 } from './_helpers/publisher-queue-scenarios.js';
 
@@ -46,6 +47,8 @@ const CONTROL_SOURCES = PUBLISHER_TAGGING_ROWS.filter((row) => row.lane === 'con
 
 /** The one source only the fallback path of the job-record writer makes. */
 const FALLBACK_ONLY_SOURCE = 'publisher.asyncLift.writeJobRequest';
+/** The one source only a store that can check what a write replaces has: the read after such a write. */
+const ATOMIC_ONLY_SOURCE = 'publisher.asyncLift.verifyJob';
 /** The sources of the bounded page and COUNT reads (P9a). The scripted workload is the AC2 base and has none; their scenario is below. */
 const BOUNDED_READ_SOURCES = ['publisher.asyncLift.listPage', 'publisher.asyncLift.stats', 'publisher.asyncLift.hasIncludedJobs'];
 /**
@@ -55,7 +58,9 @@ const BOUNDED_READ_SOURCES = ['publisher.asyncLift.listPage', 'publisher.asyncLi
 const RETENTION_ONLY_SOURCES = ['scan', 'siblings', 'verify', 'walletLocks'].map((name) => `publisher.asyncLift.retention.${name}`);
 // The startup probe runs in the worker wake scenario below.
 const STARTUP_PROBE = 'publisher.asyncLift.hasIncludedJobs';
-const PAGE_ONLY_SOURCES = [STARTUP_PROBE, 'publisher.asyncLift.listPage', ...RETENTION_ONLY_SOURCES];
+/** The read of the shares that queued publishes still need. It has a scenario of its own below. */
+const UNFINISHED_SHARES = 'publisher.asyncLift.unfinishedShares';
+const PAGE_ONLY_SOURCES = [STARTUP_PROBE, 'publisher.asyncLift.listPage', UNFINISHED_SHARES, ...RETENTION_ONLY_SOURCES];
 
 const synthetic = (over: Partial<RecordedStoreCall>): RecordedStoreCall => ({
   index: 0,
@@ -157,7 +162,8 @@ describe.each(STACKS)('publisher queue boundary oracle: %s stack', (stack) => {
     expect(audit.violations).toEqual([]);
     expect(audit.queueCalls).toBeGreaterThan(100);
     const driven = ALL_SOURCES.filter((source) => !PAGE_ONLY_SOURCES.includes(source));
-    const expected = stack === 'atomic' ? driven.filter((source) => source !== FALLBACK_ONLY_SOURCE) : driven;
+    const otherStack = stack === 'atomic' ? FALLBACK_ONLY_SOURCE : ATOMIC_ONLY_SOURCE;
+    const expected = driven.filter((source) => source !== otherStack);
     expect([...audit.sourcesSeen].sort()).toEqual([...expected].sort());
   });
 
@@ -167,7 +173,7 @@ describe.each(STACKS)('publisher queue boundary oracle: %s stack', (stack) => {
     const methods = new Set(writeJob.map((call) => call.method));
     expect(writeJob.length).toBeGreaterThan(10);
     if (stack === 'atomic') {
-      expect([...methods]).toEqual(['replaceSubjectAndInsert']);
+      expect([...methods].sort()).toEqual(['replaceSubjectAndInsert', 'update']);
       expect(run.calls.some((call) => call.source === FALLBACK_ONLY_SOURCE)).toBe(false);
       expect(run.calls.filter((call) => call.source === 'publisher.asyncLift.walletLock.write').map((call) => call.method))
         .toContain('replaceSubject');
@@ -260,6 +266,23 @@ describe.each(STACKS)('publisher queue boundary oracle: bounded page reads (P9a)
     const admission = run.calls.filter((call) => call.source === 'publisher.asyncLift.findActiveVmPublish');
     expect(admission.length).toBe(3);
     for (const call of admission) expect(selectStoreScheduler(externalStorePriorityScheduler, call.options)).toBe(on.publisher);
+  });
+});
+
+describe.each(STACKS)('publisher queue boundary oracle: the shares that queued publishes still need, %s stack', (stack) => {
+  it.each([undefined, 'background'] as const)('names the queued and the open one, not the settled one, in the lane of the caller (ambient %s)', async (ambient) => {
+    const run = await runUnfinishedSharesScenario(stack, { ambient });
+    expect(run.all).toEqual(['share-open', 'share-queued']);
+    expect(run.among).toEqual(['share-open']);
+    for (const pathOn of [true, false]) expect(auditPublisherCalls(run.calls, { pathOn }).violations).toEqual([]);
+    const reads = run.calls.filter((call) => call.source === UNFINISHED_SHARES);
+    expect(reads).toHaveLength(2);
+    for (const call of reads) {
+      expect(call.graphs).toEqual(['job']);
+      expect(call.options).toEqual({ source: UNFINISHED_SHARES });
+      expect(resolveLane(call, true)).toBe(ambient ?? 'normal');
+      expect(resolveLane(call, false)).toBe(ambient ?? 'normal');
+    }
   });
 });
 

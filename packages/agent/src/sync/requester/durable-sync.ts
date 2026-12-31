@@ -53,7 +53,7 @@ import {
 } from './verified-asset-preparation.js';
 import type { DurableSyncBudget } from './durable-sync-budget.js';
 import { prepareDurableHoldingsPhase, type PreparedDurableDataStrategy } from './durable-holdings-phase.js';
-import { type DurableDataStrategy } from './durable-data-holdings.js';
+import type { DurableDataStrategy, FullRoundContinuation } from './durable-data-holdings.js';
 import {
   normalizeDurableSyncContext,
   type LegacyDurableSyncContext, type NormalizedDurableSyncContext,
@@ -75,7 +75,6 @@ import {
   type ExactAssetCommitment,
   type UalOnlyExactAssetSelection,
 } from '../exact-assets.js';
-
 export {
   createContextGraphSyncDeadline,
   createDurableMetaPhaseFetchDeadline,
@@ -168,7 +167,7 @@ export interface DurableSyncFetchRequest {
    */
   readonly forceFreshSession?: boolean;
   /** Soft, progress-only page boundary supplied by a recovery owner. */
-  readonly shouldStopAfterPage?: (progress: SyncPageProgress) => boolean;
+  readonly shouldStopAfterPage?: (progress: SyncPageProgress) => boolean | 'complete';
   readonly returnAcceptedPrefixOnRetryableTransportFailure?: boolean;
   readonly requesterScope?: SyncCheckpointScope;
   /** Proof bytes own an invocation-local page/session store with terminal cleanup. */
@@ -183,6 +182,8 @@ export type DurableSyncPhaseRequest = Pick<DurableSyncFetchRequest,
 
 export interface DurableSyncStoreInsertRequest {
   readonly quads: Quad[];
+  /** The peer that served the quads. */
+  readonly fromPeerId?: string;
   /** Whole-operation cancellation only; plain inserts have no auth deadline. */
   readonly signal?: AbortSignal;
 }
@@ -238,6 +239,8 @@ export interface DurableSyncCommonPorts {
   /** Whole-operation cancellation propagated by bounded foreground callers. */
   signal?: AbortSignal;
   contentProofs?: HeldAssetContentSource;
+  /** Verified rows without those that another kept context graph owns; `records` is the page's metadata. */
+  ownRows?: (contextGraphId: string, rows: Quad[], records: readonly Quad[]) => Quad[];
   stopOnBackoffWorthyFailure?: boolean;
   processDurableBatchInWorker: (
     dataQuads: Quad[],
@@ -375,7 +378,7 @@ interface DurableGraphExecutionResult extends Omit<DurableSyncExecutionResult, '
   /** Unfinalized physical counters and terminal boundaries fold without losing evidence. */
   readonly progress: DurableSyncAccumulator;
   readonly dataStrategy?: DurableDataStrategy<unknown, {
-    readonly graphScoped: boolean; readonly continuation: 'full-graph' | 'reconsider-holdings' }>;
+    readonly graphScoped: boolean; readonly continuation: FullRoundContinuation }>;
   readonly resumeRejection?: DurableResumeRejection;
   readonly continueFanout: boolean;
 }
@@ -431,7 +434,7 @@ export async function runGraphOwnedDurableSyncDetailed(
     : strategy.kind === 'full' ? (strategy.graphScoped
       ? { strategy: 'full', continuation: strategy.continuation } : { strategy: 'legacy' })
     : strategy.kind === 'held' ? { strategy: 'held' }
-    : { strategy: 'exact-missing', batches: strategy.batches };
+    : { strategy: 'exact-missing', batches: strategy.batches, unchecked: strategy.unchecked };
   return { result: finishDurableSync(sharedContext, graph.progress),
     decision: graph.resumeRejection === undefined ? decision
       : { ...decision, resumeRejection: graph.resumeRejection } };
@@ -551,7 +554,7 @@ async function executeDurableGraph(
   let responderAnswered = false;
   const notePhaseReturned = (phase: SyncPageResult) => {
     if (exactPhaseAnswered(phase)) responderAnswered = true;
-    if (responderAnswered && phase.timedOut) exactExchangeInterruption ??= 'phase-timed-out';
+    if (responderAnswered && (phase.timedOut || phase.planChanged)) exactExchangeInterruption ??= 'phase-timed-out';
   };
 
   const recordPhaseOutcome = (

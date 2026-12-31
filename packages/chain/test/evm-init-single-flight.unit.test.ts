@@ -663,6 +663,342 @@ describe('adapter initialization is shared by the callers that need it', () => {
     expect(reads(name)).toBe(2);
   });
 
+  describe('the lifecycle contract\'s address', () => {
+    const NAME = 'KnowledgeAssetsLifecycle';
+    afterEach(() => { vi.useRealTimers(); });
+
+    /** An initialized adapter that has read RETIRED as the contract's address. */
+    async function bound() {
+      const hub = hubFixture();
+      hub.register(NAME, RETIRED);
+      await expect(hub.adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(RETIRED);
+      expect(hub.reads(NAME)).toBe(1);
+      return hub;
+    }
+
+    /** From now on the Hub's endpoint answers every read with `answer`. */
+    function endpoint(adapter: any, answer: () => Promise<never>) {
+      const read = vi.mocked(adapter.readContract);
+      const working = read.getMockImplementation()!;
+      read.mockImplementation(answer);
+      return { recover: () => read.mockImplementation(working) };
+    }
+
+    it.each([
+      ['fails', () => Promise.reject(new Error('endpoint is down'))],
+      ['never answers', () => new Promise<never>(() => {})],
+    ])('stands after another contract\'s rotation while the endpoint %s', async (_label, answer) => {
+      const { adapter, reads } = await bound();
+      endpoint(adapter, answer);
+      adapter.applyHubRotationEventName('ParametersStorage');
+      expect(adapter.initialized).toBe(false);
+
+      await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(RETIRED);
+      expect(reads(NAME)).toBe(1);
+    });
+
+    it('is refused after its own rotation until the Hub answers with the new one', async () => {
+      const { adapter, register, reads } = await bound();
+      register(NAME, CURRENT);
+      const down = endpoint(adapter, () => Promise.reject(new Error('endpoint is down')));
+      adapter.applyHubRotationEventName(NAME);
+      await expect(adapter.getKnowledgeAssetsLifecycleAddress()).rejects.toThrow('endpoint is down');
+      // Another rotation does not bring the old one back.
+      adapter.applyHubRotationEventName('ParametersStorage');
+      await expect(adapter.getKnowledgeAssetsLifecycleAddress()).rejects.toThrow('endpoint is down');
+
+      down.recover();
+      await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(CURRENT);
+      const readsAfterRecovery = reads(NAME);
+      await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(CURRENT);
+      expect(reads(NAME)).toBe(readsAfterRecovery);
+    });
+
+    it('is the new one once it was read, although the initialization that read it failed later', async () => {
+      const { adapter, register } = await bound();
+      register(NAME, CURRENT);
+      adapter.applyHubRotationEventName(NAME);
+      const read = vi.mocked(adapter.readContract);
+      const working = read.getMockImplementation()!;
+      read.mockImplementation(async (...args: unknown[]) => {
+        if (args[3] === 'Chronos') throw new Error('endpoint is down');
+        return working(...args as Parameters<typeof working>);
+      });
+
+      await expect(adapter.init()).rejects.toThrow('endpoint is down');
+      await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(CURRENT);
+    });
+
+    /** What the Hub's endpoint answers for this one name, until `answer` is cleared. */
+    function forThisName(adapter: any) {
+      const read = vi.mocked(adapter.readContract);
+      const working = read.getMockImplementation()!;
+      const name: { answer?: () => Promise<unknown>; reads: number } = { reads: 0 };
+      read.mockImplementation(async (...args: unknown[]) => {
+        if (args[3] === NAME) name.reads += 1;
+        return args[3] === NAME && name.answer
+          ? name.answer()
+          : working(...args as Parameters<typeof working>);
+      });
+      return name;
+    }
+    const missing = () => Promise.reject(new Error('ContractDoesNotExist'));
+    /** Both clocks and the timers: the interval after a miss runs on the monotonic one. */
+    const holdClock = () => {
+      vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] });
+    };
+    const later = (ms: number) => { vi.advanceTimersByTime(ms); };
+
+    it('is asked for again after an endpoint that was behind did not know the contract', async () => {
+      holdClock();
+      const { adapter } = await bound();
+      const name = forThisName(adapter);
+      // Removed and set again at the same address; the endpoint has seen only the removal.
+      name.answer = missing;
+      adapter.applyHubRotationEventName(NAME);
+      await expect(adapter.getKnowledgeAssetsLifecycleAddress()).rejects.toThrow('not deployed');
+      expect(adapter.initialized).toBe(true);
+
+      name.answer = undefined;
+      const refused = name.reads;
+      await expect(adapter.getKnowledgeAssetsLifecycleAddress()).rejects.toThrow('not deployed');
+      expect(name.reads).toBe(refused);
+
+      // The interval ends although the system clock was set back meanwhile.
+      vi.setSystemTime(Date.now() - 60 * 60_000);
+      later(5_000);
+      await expect(Promise.all(Array.from({ length: 3 }, () => adapter.getKnowledgeAssetsLifecycleAddress())))
+        .resolves.toEqual([RETIRED, RETIRED, RETIRED]);
+      expect(name.reads).toBe(refused + 1);
+      await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(RETIRED);
+      expect(name.reads).toBe(refused + 1);
+    });
+
+    it('is asked for again after one zero answer to the initialization that follows a bulk drop', async () => {
+      const { adapter } = await bound();
+      const name = forThisName(adapter);
+      name.answer = async () => { name.answer = undefined; return `0x${'0'.repeat(40)}`; };
+      adapter.invalidateAllBoundContracts();
+      // The write that dropped the bindings initializes again itself.
+      await adapter.init();
+      expect(adapter.contracts.knowledgeAssetsLifecycle).toBeUndefined();
+
+      await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(RETIRED);
+      expect(name.reads).toBe(2);
+    });
+
+    it('is refused while the Hub has no such contract, with one read per interval', async () => {
+      holdClock();
+      const { adapter } = await bound();
+      const name = forThisName(adapter);
+      name.answer = missing;
+      adapter.applyHubRotationEventName(NAME);
+      await expect(adapter.getKnowledgeAssetsLifecycleAddress()).rejects.toThrow('not deployed');
+      const first = name.reads;
+      for (let interval = 1; interval <= 3; interval += 1) {
+        later(5_000);
+        for (let request = 0; request < 4; request += 1) {
+          await expect(adapter.getKnowledgeAssetsLifecycleAddress()).rejects.toThrow('not deployed');
+        }
+        expect(name.reads).toBe(first + interval);
+      }
+    });
+
+    it('does not count a failed read as an answer: the next request asks again', async () => {
+      holdClock();
+      const { adapter } = await bound();
+      const name = forThisName(adapter);
+      name.answer = missing;
+      adapter.applyHubRotationEventName(NAME);
+      await expect(adapter.getKnowledgeAssetsLifecycleAddress()).rejects.toThrow('not deployed');
+
+      later(5_000);
+      name.answer = () => Promise.reject(new Error('endpoint is down'));
+      await expect(adapter.getKnowledgeAssetsLifecycleAddress()).rejects.toThrow('endpoint is down');
+      name.answer = undefined;
+      await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(RETIRED);
+    });
+
+    it.each([
+      ['the old address', async () => RETIRED],
+      ['no contract', missing],
+    ])('is not taken from a second read that the Hub outran and that answers %s', async (_label, outrun) => {
+      const { adapter, register } = await bound();
+      const name = forThisName(adapter);
+      name.answer = missing;
+      adapter.applyHubRotationEventName(NAME);
+      // The initialization misses it; the read after that is held.
+      let answer!: () => void;
+      const asked = new Promise<void>((reached) => {
+        name.answer = () => {
+          name.answer = () => new Promise((done) => {
+            answer = () => done(outrun());
+            name.answer = undefined;
+            reached();
+          });
+          return missing();
+        };
+      });
+      const reading = adapter.getKnowledgeAssetsLifecycleAddress();
+      await asked;
+      register(NAME, CURRENT);
+      adapter.applyHubRotationEventName(NAME);
+      answer();
+      await expect(reading).resolves.toBe(CURRENT);
+    });
+
+    describe('after its own rotation', () => {
+      /** The Hub replaced the contract, and the endpoint that was asked is behind. */
+      async function boundToTheOldOne() {
+        holdClock();
+        const { adapter, register } = await bound();
+        const name = forThisName(adapter);
+        adapter.applyHubRotationEventName(NAME);
+        await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(RETIRED);
+        register(NAME, CURRENT);
+        name.reads = 0;
+        return { adapter, name };
+      }
+
+      const A_DAY = 24 * 60 * 60_000;
+
+      it('is read until two answers in a row agree, in case the endpoint was behind', async () => {
+        const { adapter, name } = await boundToTheOldOne();
+        await vi.advanceTimersByTimeAsync(35_000);
+        expect(name.reads).toBe(1);
+        await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(CURRENT);
+
+        await vi.advanceTimersByTimeAsync(A_DAY);
+        expect(name.reads).toBe(2);
+        await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(CURRENT);
+      });
+
+      it('is read once more and then left alone when that read agrees', async () => {
+        const { adapter, name } = await boundToTheOldOne();
+        name.answer = async () => RETIRED;
+        await vi.advanceTimersByTimeAsync(A_DAY);
+        expect(name.reads).toBe(1);
+        await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(RETIRED);
+      });
+
+      it('is read after the last initialization, not answered from what that one remembered', async () => {
+        const { adapter, name } = await boundToTheOldOne();
+        name.answer = async () => RETIRED;
+        await vi.advanceTimersByTimeAsync(10_000);
+        adapter.applyHubRotationEventName('ParametersStorage');
+        await adapter.init();
+
+        name.answer = undefined;
+        name.reads = 0;
+        await vi.advanceTimersByTimeAsync(35_000);
+        await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(CURRENT);
+        await vi.advanceTimersByTimeAsync(A_DAY);
+        expect(name.reads).toBe(2);
+      });
+
+      describe('that was read as the new one', () => {
+        async function boundToTheNewOne() {
+          holdClock();
+          const { adapter, register } = await bound();
+          register(NAME, CURRENT);
+          adapter.applyHubRotationEventName(NAME);
+          await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(CURRENT);
+          return { adapter, name: forThisName(adapter) };
+        }
+
+        /** The endpoint that was behind brought the old address back, and has caught up. */
+        async function expectCorrected({ adapter, name }: Awaited<ReturnType<typeof boundToTheNewOne>>) {
+          await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(RETIRED);
+          name.answer = undefined;
+          name.reads = 0;
+          await vi.advanceTimersByTimeAsync(35_000);
+          await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(CURRENT);
+          // The read that corrected it, and one that agreed.
+          await vi.advanceTimersByTimeAsync(A_DAY);
+          expect(name.reads).toBe(2);
+          await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(CURRENT);
+        }
+
+        it('is corrected when an endpoint that is behind answers the second read', async () => {
+          const hub = await boundToTheNewOne();
+          hub.name.answer = async () => RETIRED;
+          await vi.advanceTimersByTimeAsync(35_000);
+          await expectCorrected(hub);
+        });
+
+        it('is corrected when an endpoint that is behind answers a later initialization', async () => {
+          const hub = await boundToTheNewOne();
+          await vi.advanceTimersByTimeAsync(A_DAY);
+          hub.name.answer = async () => RETIRED;
+          hub.adapter.applyHubRotationEventName('ParametersStorage');
+          await hub.adapter.init();
+          await expectCorrected(hub);
+        });
+      });
+
+      it('is refused once that read finds no contract, and is read again only for a caller', async () => {
+        const { adapter, name } = await boundToTheOldOne();
+        name.answer = missing;
+        await vi.advanceTimersByTimeAsync(35_000);
+        await expect(adapter.getKnowledgeAssetsLifecycleAddress()).rejects.toThrow('not deployed');
+        name.reads = 0;
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(name.reads).toBe(0);
+
+        name.answer = undefined;
+        await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(CURRENT);
+      });
+
+      it('stands while that read fails, and is read again', async () => {
+        const { adapter, name } = await boundToTheOldOne();
+        name.answer = () => Promise.reject(new Error('endpoint is down'));
+        await vi.advanceTimersByTimeAsync(35_000);
+        expect(name.reads).toBe(1);
+        await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(RETIRED);
+
+        name.answer = undefined;
+        await vi.advanceTimersByTimeAsync(35_000);
+        await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(CURRENT);
+      });
+
+      it('is not read again for a destroyed adapter', async () => {
+        const { adapter, name } = await boundToTheOldOne();
+        adapter.destroy();
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(name.reads).toBe(0);
+      });
+
+      it('is not read again after another contract\'s rotation', async () => {
+        holdClock();
+        const { adapter } = await bound();
+        const name = forThisName(adapter);
+        adapter.applyHubRotationEventName('ParametersStorage');
+        await adapter.init();
+        name.reads = 0;
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(name.reads).toBe(0);
+      });
+    });
+
+    it('is not remembered as the old one by a caller that was reading it when the Hub replaced it', async () => {
+      const { adapter, register } = await bound();
+      // Only the bound handle is left to read the address from.
+      adapter.invalidatePublishPreflightCache();
+      const handle = adapter.contracts.knowledgeAssetsLifecycle;
+      let release!: () => void;
+      const held = new Promise<void>((done) => { release = done; });
+      vi.spyOn(handle, 'getAddress').mockImplementation(async () => { await held; return RETIRED; });
+      const reading = adapter.getKnowledgeAssetsLifecycleAddress();
+      await settled();
+
+      register(NAME, CURRENT);
+      adapter.applyHubRotationEventName(NAME);
+      release();
+      await expect(reading).resolves.toBe(CURRENT);
+      await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(CURRENT);
+    });
+  });
+
   it('ends the run and starts nothing when the adapter is destroyed while a binding is read', async () => {
     const { adapter, runs, starts, holdNext } = fixture();
     // The last binding read before the adapter-owned work is started.

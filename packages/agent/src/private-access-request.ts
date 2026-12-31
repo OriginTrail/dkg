@@ -4,7 +4,13 @@ import {
   startRequestAbortLifecycle,
   type Ed25519Keypair,
 } from '@origintrail-official/dkg-core';
-import { RequestOwnedAccessClient, accessError, type RequestOwnedAccessSendSurface } from '@origintrail-official/dkg-publisher';
+import {
+  RequestOwnedAccessClient,
+  accessError,
+  listPrivateContentOpenToAll,
+  type PrivateContentOpenToAllPage,
+  type RequestOwnedAccessSendSurface,
+} from '@origintrail-official/dkg-publisher';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import type { DKGAgent } from './dkg-agent.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
@@ -85,5 +91,13 @@ export class PrivateAccessMethods extends DKGAgentBase {
   async requestPrivateAccess(this: DKGAgent, input: PrivateAccessRequest, options: { signal?: AbortSignal } = {}) {
     if (!this.started) throw accessError('ACCESS_UNAVAILABLE', 'Node is not started');
     return requestOwnedPrivateAccess(this, input, options);
+  }
+
+  /** One page of the assets whose private part this node gives to every peer that asks for it. Reads only. */
+  async listPrivateContentOpenToAll(
+    this: DKGAgent,
+    page: { pageSize: number; cursor?: string; signal?: AbortSignal },
+  ): Promise<PrivateContentOpenToAllPage> {
+    return listPrivateContentOpenToAll({ store: this.store, eventBus: this.eventBus, chainId: this.chain.chainId, ...page });
   }
 }

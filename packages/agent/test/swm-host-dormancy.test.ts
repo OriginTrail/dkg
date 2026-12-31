@@ -45,7 +45,7 @@ const directories: string[] = [];
 // 10 s default hook limit, so teardown gets its own limit.
 afterEach(async () => {
   for (const agent of agents.splice(0)) { await agent.stop(); await agent.store.close(); }
-  for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true });
+  for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true, maxRetries: 5 });
   vi.restoreAllMocks();
 }, 60_000);
 async function fixture(options: { capped?: boolean; host?: boolean; marker?: boolean; nativeStart?: boolean; skipPlan?: boolean; private?: boolean; sameHashSecond?: boolean; secondPublic?: boolean; wire?: boolean; markerOnly?: boolean } = {}) {

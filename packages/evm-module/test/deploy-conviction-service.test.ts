@@ -111,6 +111,14 @@ async function failureOf(fn: () => Promise<unknown>): Promise<Error | undefined>
   return undefined;
 }
 
+/**
+ * A base spend a ServiceSpendingStorage recorded, as its BaseServiceSpendRecorded event: its block, and its amounts by
+ * epoch. `undecoded` serves it as a log the ABI does not decode.
+ */
+type Spend = { block: number; firstEpoch: number; epochSpends: bigint[]; undecoded?: boolean };
+/** What a run reads of the ServiceSpendingStorage at SPENDING (`buildsHre`'s `chain`). */
+type Chain = { latest: number; spends?: Spend[]; cap?: bigint; span?: number };
+
 /** Run `fn` with STATE_RESET_VARIABLE set to `value`, or unset where undefined, and restore it after. */
 async function withStateReset<T>(value: string | undefined, fn: () => Promise<T>): Promise<T> {
   const before = process.env[STATE_RESET_VARIABLE];
@@ -198,13 +206,22 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
   const STAKING_KPI = '0x1000000000000000000000000000000000000011';
   const SPENDING = '0x1000000000000000000000000000000000000012';
   const PARAMETERS = '0x1000000000000000000000000000000000000013';
-  // The block a recorded ServiceSpendingStorage was deployed in, and that block's time.
+  // The block a recorded ServiceSpendingStorage was deployed in, and the latest block.
   const SPENDING_BLOCK = 71_799_706;
-  const DEPLOYED_AT = 1_797_281_810;
-  // The epochs a run reads for spends with `chain` at its usual values: from 660, the one SPENDING_BLOCK falls in,
-  // to 702, the current epoch 689 plus one plus the lock of 12.
-  const SCANNED = Array.from({ length: 43 }, (_, i) => 660 + i);
-  const CHAIN = { block: SPENDING_BLOCK, deployedIn: 660, epoch: 689, lock: 12 };
+  const LATEST_BLOCK = 71_823_000;
+  // The pages a run reads the spend history in with `chain` at its usual values, from the block the storage was
+  // deployed in to the latest: 10,000 blocks, then twice as many, up to the latest.
+  const PAGES = [
+    [71_799_706, 71_809_705],
+    [71_809_706, 71_823_000],
+  ];
+  const CHAIN: Chain = { latest: LATEST_BLOCK };
+  /** A base spend the storage recorded at `block`: its BaseServiceSpendRecorded event. */
+  const spend = (block: number, firstEpoch: number, ...epochSpends: bigint[]): Spend => ({
+    block,
+    firstEpoch,
+    epochSpends,
+  });
   const addressOf: Record<string, string> = {
     PublishingConviction: PUBLISHING_CONVICTION,
     ServiceSubscriptions: SS,
@@ -245,7 +262,7 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
   /**
    * A run on `network` that reuses the recorded contracts of `reused`, at those
    * versions, and deploys the rest from this checkout's builds, read from the
-   * real build info: PublishingConviction 10.5.0, ServiceSubscriptions 1.5.0,
+   * real build info: PublishingConviction 10.5.0, ServiceSubscriptions 1.6.0,
    * StakingV10 and StakingKPI 10.2.0, ServiceSpendingStorage 1.1.0 and
    * ParametersStorage 10.1.0.
    * The Hub names each reused contract at its recorded address, and nothing
@@ -254,12 +271,14 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
    * the deployments file as they are, `deployed: false` among them, which the
    * run does not reuse. `chain` is what a run reads to tell whether the
    * `ServiceSpendingStorage` at `SPENDING` holds base spends: the Hub names
-   * Chronos and the `ParametersStorage` at `PARAMETERS`, which sets `lock`;
-   * the current epoch is `epoch`; the block `block` falls in epoch
-   * `deployedIn`; the storage holds `spends`, by epoch, and its effective cap
-   * is `cap` (0 where not given). `scanned` lists the epochs read. A test may
-   * change `chain` between two checks of one run. `newContracts` are the
-   * contracts the run's Hub transaction registers, for step 998's check.
+   * the `ParametersStorage` at `PARAMETERS`; the latest block is `latest`; the
+   * storage recorded `spends`, each a BaseServiceSpendRecorded event at its
+   * block, and its effective cap is `cap` (0 where not given); a log query
+   * that spans more than `span` blocks is refused, as a provider refuses it.
+   * `pages` lists the block ranges of the log queries served, `refused` those
+   * refused. A test may change `chain` between two checks of one run.
+   * `newContracts` are the contracts the run's Hub transaction registers, for
+   * step 998's check.
    */
   const buildsHre = (
     reused: Record<string, string>,
@@ -271,23 +290,17 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       records?: Record<string, { evmAddress?: string; deployed: boolean; deploymentBlock?: number }>;
       // The version of each contract the Hub names (`hubNames`) that the run does not reuse.
       live?: Record<string, string>;
-      chain?: {
-        block: number;
-        deployedIn: number;
-        epoch: number;
-        lock: number;
-        spends?: Record<number, bigint>;
-        cap?: bigint;
-      };
+      chain?: Chain;
       newContracts?: { name: string; addr: string }[];
     } = {},
   ) => {
     const read: string[] = [];
     const hubReads: string[] = [];
-    const scanned: number[] = [];
+    const pages: number[][] = [];
+    const refused: number[][] = [];
     const { chain } = opts;
     const hubNames: Record<string, string | undefined> = {
-      ...(chain ? { Chronos: CHRONOS, ParametersStorage: PARAMETERS } : {}),
+      ...(chain ? { ParametersStorage: PARAMETERS } : {}),
       ...Object.fromEntries(Object.keys(reused).map((name) => [name, addressOf[name]])),
       ...opts.hubNames,
     };
@@ -318,20 +331,23 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
           const live = opts.live?.[name];
           if (name in reused && address === addressOf[name]) contract.version = async () => reused[name];
           else if (live !== undefined && address === hubNames[name]) contract.version = async () => live;
-          if (chain && name === 'Chronos' && address === CHRONOS) {
-            contract.getCurrentEpoch = async () => BigInt(chain.epoch);
-            contract.epochAtTimestamp = async (timestamp: number) => {
-              if (timestamp !== DEPLOYED_AT) throw new Error(`unexpected epochAtTimestamp(${timestamp})`);
-              return BigInt(chain.deployedIn);
-            };
-          }
-          if (chain && name === 'ParametersStorage' && address === hubNames.ParametersStorage) {
-            contract.publishingConvictionEpochs = async () => BigInt(chain.lock);
-          }
           if (chain && name === 'ServiceSpendingStorage' && address === SPENDING) {
-            contract.epochServiceSpend = async (epoch: number) => {
-              scanned.push(epoch);
-              return chain.spends?.[epoch] ?? 0n;
+            const recorded = { event: 'BaseServiceSpendRecorded' };
+            contract.filters = { BaseServiceSpendRecorded: () => recorded };
+            contract.queryFilter = async (filter: unknown, from: number, to: number) => {
+              if (filter !== recorded) throw new Error('unexpected log filter');
+              if (chain.span !== undefined && to - from + 1 > chain.span) {
+                refused.push([from, to]);
+                throw new Error(`block range ${from}-${to} exceeds the limit of ${chain.span} blocks`);
+              }
+              pages.push([from, to]);
+              return (chain.spends ?? [])
+                .filter((s) => s.block >= from && s.block <= to)
+                .map((s) =>
+                  s.undecoded
+                    ? { blockNumber: s.block }
+                    : { blockNumber: s.block, args: { firstEpoch: BigInt(s.firstEpoch), epochSpends: s.epochSpends } },
+                );
             };
             contract.effectiveBaseServiceCap = async () => chain.cap ?? 0n;
           }
@@ -339,21 +355,25 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
           return contract;
         },
         provider: {
-          getBlock: async (block: number) => (chain && block === chain.block ? { timestamp: DEPLOYED_AT } : null),
+          getBlockNumber: async () => {
+            if (!chain) throw new Error('unexpected getBlockNumber');
+            return chain.latest;
+          },
         },
       },
       helpers: {
         isDeployed: (name: string) => contracts[name]?.deployed === true,
         contractDeployments: { contracts },
         newContracts: opts.newContracts ?? [],
+        spendCheckpoints: new Map<string, number>(),
       },
     };
-    return { hre, read, hubReads, scanned };
+    return { hre, read, hubReads, pages, refused };
   };
 
-  it("reads this checkout's builds from the build info: PublishingConviction 10.5.0, ServiceSubscriptions 1.5.0, StakingV10 and StakingKPI 10.2.0", async () => {
+  it("reads this checkout's builds from the build info: PublishingConviction 10.5.0, ServiceSubscriptions 1.6.0, StakingV10 and StakingKPI 10.2.0", async () => {
     expect(await checkoutVersion(hardhat, 'PublishingConviction')).to.equal('10.5.0');
-    expect(await checkoutVersion(hardhat, 'ServiceSubscriptions')).to.equal('1.5.0');
+    expect(await checkoutVersion(hardhat, 'ServiceSubscriptions')).to.equal('1.6.0');
     expect(await checkoutVersion(hardhat, 'StakingV10')).to.equal('10.2.0');
     expect(await checkoutVersion(hardhat, 'StakingKPI')).to.equal('10.2.0');
     expect(await checkoutVersion(hardhat, 'ServiceSpendingStorage')).to.equal('1.1.0');
@@ -370,7 +390,7 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       'QueryInferenceStorage 1.1.0',
       'QueryInferenceSettlement 1.1.0',
       'ServiceSubscriptionsStorage 1.3.0',
-      'ServiceSubscriptions 1.5.0',
+      'ServiceSubscriptions 1.6.0',
       'ServiceSubscriptionsWallet 1.1.0',
       'ServiceSpendingStorage 1.1.0',
     ]) {
@@ -540,7 +560,10 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
         'Before 1.1.0 it keeps its own base-service cap per window, which it enforces, so ' +
         "ParametersStorage's cap, the one the deploy sets, would not apply on this network. ";
       // It holds base spends, which a new one would lose: it needs a migration.
-      const holding = buildsHre(kept, { records, chain: { ...CHAIN, spends: { 661: 7n, 700: 1n } } });
+      const holding = buildsHre(kept, {
+        records,
+        chain: { ...CHAIN, spends: [spend(71_800_000, 661, 7n), spend(71_820_000, 700, 1n)] },
+      });
       const error = await failureOf(() => checkBuilds(holding.hre as never));
       expect(error?.message, label).to.contain(
         keeps +
@@ -551,21 +574,21 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
         /Moving them to a new one needs a migration that keeps them, which this deploy does not do, so this network cannot take ParametersStorage 10\.1\.0 until one does\.$/,
       );
       expect(error?.message, label).to.not.match(/deployed to false|redeploys it/);
-      // It holds none, read from the epoch it was deployed in to the last a spend can reach: a new one loses nothing.
+      // It holds none, read from the block it was deployed in to the latest: a new one loses nothing.
       const empty = buildsHre(kept, { records, chain: CHAIN });
       expect((await failureOf(() => checkBuilds(empty.hre as never)))?.message, label).to.equal(
         keeps +
-          'It holds no base spends (read from epoch 660 to 702). Replacing it takes a migration that keeps its ' +
+          'It holds no base spends (read from block 71799706 to 71823000). Replacing it takes a migration that keeps its ' +
           'state, which this deploy does not do. On a network that is not a mainnet one a run may start its state ' +
           'over instead, with contracts.ServiceSpendingStorage.deployed set to false in ' +
           'deployments/base_sepolia_v10_contracts.json and DKG_MARKETPLACE_STATE_RESET=base_sepolia_v10: it ' +
           `registers a new, empty one in its place, which discards what it holds (${heldBy(['ServiceSpendingStorage'])}).`,
       );
-      expect(empty.scanned, label).to.deep.equal(SCANNED);
+      expect(empty.pages, label).to.deep.equal(PAGES);
       // On a mainnet network only a migration replaces it.
       const mainnet = buildsHre(kept, { network: 'base_mainnet', environment: 'mainnet', records, chain: CHAIN });
       expect((await failureOf(() => checkBuilds(mainnet.hre as never)))?.message, label).to.match(
-        /It holds no base spends \(read from epoch 660 to 702\)\. Replacing it takes a migration that keeps its state, which this deploy does not do, so this network cannot take ParametersStorage 10\.1\.0 until one does\.$/,
+        /It holds no base spends \(read from block 71799706 to 71823000\)\. Replacing it takes a migration that keeps its state, which this deploy does not do, so this network cannot take ParametersStorage 10\.1\.0 until one does\.$/,
       );
       // At 1.1.0 it reads the cap from ParametersStorage, and the run goes through.
       const current = buildsHre({ ...params, ServiceSpendingStorage: '1.1.0', PublishingConviction: '10.5.0' });
@@ -598,7 +621,7 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
     PublishingConviction: [PUBLISHING_CONVICTION, '10.4.0'],
   };
   const canaryHre = (
-    chain: { block: number; deployedIn: number; epoch: number; lock: number; spends?: Record<number, bigint>; cap?: bigint },
+    chain: Chain,
     opts: { network?: string; environment?: string; newContracts?: { name: string; addr: string }[] } = {},
   ) =>
     buildsHre(
@@ -627,7 +650,8 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
   it("lets testnet-canary's records through, every marketplace contract but StakingV10 and StakingKPI set to redeploy, only where DKG_MARKETPLACE_STATE_RESET names the network, the ServiceSpendingStorage the Hub names holds no base spends and its cap is 0", async () => {
     const opening = canaryOpening('base_sepolia_v10');
     // The variable unset: refused, with what each storage holds, the migration that would keep it, and how to start
-    // them over or keep them. The cap is read first, then the storage for spends, from the epoch it was deployed in.
+    // them over or keep them. The cap is read first, then the storage's spend history, from the block it was
+    // deployed in to the latest, in pages of 10,000 blocks.
     const unset = canaryHre({ ...CHAIN });
     expect((await failureOf(() => checkBuilds(unset.hre as never)))?.message).to.equal(
       opening +
@@ -637,15 +661,8 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
         'keep them, record each in deployments/base_sepolia_v10_contracts.json at the address the Hub names, ' +
         'deployed true, and run the deploy again.',
     );
-    expect(unset.scanned).to.deep.equal(SCANNED);
-    expect(unset.read).to.deep.equal([
-      'StakingV10',
-      'StakingKPI',
-      'ServiceSpendingStorage',
-      'Chronos',
-      'ParametersStorage',
-      'ServiceSpendingStorage',
-    ]);
+    expect(unset.pages).to.deep.equal(PAGES);
+    expect(unset.read).to.deep.equal(['StakingV10', 'StakingKPI', 'ServiceSpendingStorage', 'ServiceSpendingStorage']);
     // Naming another network, or empty: refused the same way.
     for (const value of ['base_mainnet', '']) {
       const other = await withStateReset(value, () => failureOf(() => checkBuilds(canaryHre({ ...CHAIN }).hre as never)));
@@ -660,7 +677,7 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       `[DKG_MARKETPLACE_STATE_RESET] ${opening}DKG_MARKETPLACE_STATE_RESET names base_sepolia_v10, so the run goes ` +
         "on. Keep the ServiceSpendingStorage's cap at 0 until the Hub transaction is mined.",
     ]);
-    expect(allowed.scanned).to.deep.equal(SCANNED);
+    expect(allowed.pages).to.deep.equal(PAGES);
     // A cap above 0: refused, whatever the variable says, until the Hub owner sets it to 0.
     for (const value of ['base_sepolia_v10', undefined]) {
       const capped = await withStateReset(value, () =>
@@ -675,13 +692,18 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
           'again.',
       );
     }
-    // Base spends, in any epoch read, the first and the last included: refused whatever the variable says, before the
-    // cap, and it never says to redeploy it.
-    for (const epoch of [660, 689, 702]) {
+    // Base spends, recorded in any block read, the first and the last included, in any epoch: refused whatever the
+    // variable says, before the cap, and it never says to redeploy it.
+    for (const [recorded, epoch] of [
+      [spend(SPENDING_BLOCK, 660, 1n), 660],
+      [spend(71_811_111, 689, 5n * 10n ** 18n), 689],
+      // Dust of an account locked for 22 epochs: a spend of fewer wei than that lands in the last of its 23 epochs
+      // alone, 712, past the current epoch plus one plus the lock of 12 today, 702.
+      [spend(LATEST_BLOCK, 690, ...Array.from({ length: 22 }, () => 0n), 1n), 712],
+    ] as const) {
       for (const value of ['base_sepolia_v10', undefined]) {
-        const spends = { [epoch]: epoch === 689 ? 5n * 10n ** 18n : 1n };
         const holding = await withStateReset(value, () =>
-          failureOf(() => checkBuilds(canaryHre({ ...CHAIN, spends, cap: 1n }).hre as never)),
+          failureOf(() => checkBuilds(canaryHre({ ...CHAIN, spends: [recorded], cap: 1n }).hre as never)),
         );
         expect(holding?.message, `${epoch} ${value}`).to.equal(
           opening +
@@ -704,7 +726,7 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
           `deploy does not do. To keep them, record each in deployments/${network}_contracts.json at the address ` +
           'the Hub names, deployed true, and run the deploy again.',
       );
-      expect(mainnet.scanned, network).to.deep.equal([]);
+      expect(mainnet.pages, network).to.deep.equal([]);
       expect(mainnet.read, network).to.deep.equal(['StakingV10', 'StakingKPI']);
     }
   });
@@ -729,35 +751,50 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       `contracts.ServiceSpendingStorage at ${SPENDING}, the address the Hub names, where deployed true keeps each. ` +
       'Then run the deploy again.';
     /** Step 000 of a run, where it passes, then step 998's check after `between` changed the chain. */
-    const run = async (between: (chain: typeof CHAIN & { spends?: Record<number, bigint>; cap?: bigint }) => void) => {
-      const chain: typeof CHAIN & { spends?: Record<number, bigint>; cap?: bigint } = { ...CHAIN };
+    const run = async (between: (chain: Chain) => void) => {
+      const chain: Chain = { ...CHAIN };
       const built = canaryHre(chain, { newContracts });
       return withStateReset('base_sepolia_v10', async () => {
         expect(await failureOf(() => checkBuilds(built.hre as never))).to.equal(undefined);
-        built.scanned.length = 0;
+        built.pages.length = 0;
         between(chain);
         let lines: string[] = [];
         const error = await failureOf(async () => {
           lines = await captured(() => requireStateResetsBeforeHub(built.hre as never));
         });
-        return { error, lines, scanned: [...built.scanned] };
+        return { error, lines, pages: [...built.pages] };
       });
     };
-    // Nothing changed: through, and it says what the transaction starts over. It reads the storage from the epoch 000
-    // saw as current, 689, where a spend recorded since would land, to the last one a spend can reach now.
+    // Nothing changed: through, and it says what the transaction starts over. It reads the spend history on from the
+    // block after the last one 000 read, where a spend recorded since would be, to the latest.
     const same = await run((chain) => {
-      chain.epoch = 690;
+      chain.latest = LATEST_BLOCK + 50;
     });
     expect(same.error).to.equal(undefined);
     expect(same.lines).to.deep.equal([
       `[DKG_MARKETPLACE_STATE_RESET] ${opening}DKG_MARKETPLACE_STATE_RESET names base_sepolia_v10, so the Hub ` +
         "transaction goes on. Keep the ServiceSpendingStorage's cap at 0 until the Hub transaction is mined.",
     ]);
-    expect(same.scanned).to.deep.equal(Array.from({ length: 15 }, (_, i) => 689 + i));
-    // A spend before that epoch was there when 000 read it, so it is not read again.
-    expect((await run((chain) => (chain.spends = { 688: 1n }))).error).to.equal(undefined);
-    // A spend recorded since 000 read it: refused, and it says how to go on.
-    const spent = await run((chain) => (chain.spends = { 689: 2n }));
+    expect(same.pages).to.deep.equal([[LATEST_BLOCK + 1, LATEST_BLOCK + 50]]);
+    // A block 000 read is not read again.
+    const reread = await run((chain) => {
+      chain.latest = LATEST_BLOCK + 50;
+      chain.spends = [spend(LATEST_BLOCK, 688, 1n)];
+    });
+    expect(reread.error).to.equal(undefined);
+    // A spend recorded since 000 read the history: refused, and it says how to go on.
+    const spent = await run((chain) => {
+      chain.latest = LATEST_BLOCK + 50;
+      chain.spends = [spend(LATEST_BLOCK + 1, 689, 2n)];
+    });
+    // Dust recorded since, of an account locked for 30 epochs, in the last of them alone: refused all the same.
+    const dust = await run((chain) => {
+      chain.latest = LATEST_BLOCK + 50;
+      chain.spends = [spend(LATEST_BLOCK + 7, 691, ...Array.from({ length: 30 }, () => 0n), 1n)];
+    });
+    expect(dust.error?.message).to.contain(
+      'The ServiceSpendingStorage holds base spends, in epoch 721, recorded since step 000 of this run read it.',
+    );
     expect(spent.error?.message).to.equal(
       opening +
         'The ServiceSpendingStorage holds base spends, in epoch 689, recorded since step 000 of this run read it. A ' +
@@ -806,6 +843,82 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       );
       expect(mainnet.read, network).to.deep.equal([]);
     }
+  });
+
+  it('reads the spend history in pages a provider serves: each page served doubles the next, a page refused is halved and read again, down to one block, and none spans more after, a spend in any page is found, and a log it cannot decode is refused', async () => {
+    const records = { ServiceSpendingStorage: { evmAddress: SPENDING, deployed: true, deploymentBlock: SPENDING_BLOCK } };
+    const kept = { ServiceSpendingStorage: '1.0.0', PublishingConviction: '10.5.0' };
+    // A provider that serves at most 3,000 blocks a query: 10,000 and 5,000 are refused, then it reads 2,500 a page,
+    // never more.
+    const narrow = buildsHre(kept, {
+      records,
+      chain: { ...CHAIN, span: 3_000, spends: [spend(LATEST_BLOCK - 1, 700, 4n)] },
+    });
+    expect((await failureOf(() => checkBuilds(narrow.hre as never)))?.message).to.contain(
+      'It holds base spends, in epoch 700. A ServiceSpendingStorage is never replaced while it holds base spends',
+    );
+    expect(narrow.refused).to.deep.equal([
+      [SPENDING_BLOCK, SPENDING_BLOCK + 9_999],
+      [SPENDING_BLOCK, SPENDING_BLOCK + 4_999],
+    ]);
+    expect(narrow.pages).to.have.length(10);
+    expect(narrow.pages[0]).to.deep.equal([SPENDING_BLOCK, SPENDING_BLOCK + 2_499]);
+    expect(narrow.pages[9]).to.deep.equal([71_822_206, LATEST_BLOCK]);
+    for (let i = 1; i < narrow.pages.length; i++) expect(narrow.pages[i][0]).to.equal(narrow.pages[i - 1][1] + 1);
+    // A provider that serves any span: each page twice the last, up to 1,000,000 blocks.
+    const wide = buildsHre(kept, { records, chain: { latest: SPENDING_BLOCK + 2_000_000 } });
+    await failureOf(() => checkBuilds(wide.hre as never));
+    expect(wide.pages.map(([from, to]) => to - from + 1)).to.deep.equal([
+      10_000, 20_000, 40_000, 80_000, 160_000, 320_000, 640_000, 730_001,
+    ]);
+    // With no spend, every block read once, and it says which.
+    const empty = buildsHre(kept, { records, chain: { ...CHAIN, span: 3_000 } });
+    expect((await failureOf(() => checkBuilds(empty.hre as never)))?.message).to.contain(
+      `It holds no base spends (read from block ${SPENDING_BLOCK} to ${LATEST_BLOCK}).`,
+    );
+    const blocks = empty.pages.reduce((sum, [from, to]) => sum + (to - from + 1), 0);
+    expect(blocks).to.equal(LATEST_BLOCK - SPENDING_BLOCK + 1);
+    // A provider that serves no query at all: refused, with its answer, after it refused a page of one block.
+    const none = buildsHre(kept, { records, chain: { ...CHAIN, span: 0 } });
+    expect((await failureOf(() => checkBuilds(none.hre as never)))?.message).to.equal(
+      `This run cannot read the spend history of ServiceSpendingStorage ${SPENDING} on base_sepolia_v10 ` +
+        `(BaseServiceSpendRecorded at block ${SPENDING_BLOCK}): block range ${SPENDING_BLOCK}-${SPENDING_BLOCK} ` +
+        'exceeds the limit of 0 blocks. It reads that history to tell whether the storage holds base spends, which ' +
+        'a new one would lose. Run the deploy again with a provider that serves these logs.',
+    );
+    expect(none.refused[none.refused.length - 1]).to.deep.equal([SPENDING_BLOCK, SPENDING_BLOCK]);
+    expect(none.pages).to.deep.equal([]);
+    // A log the ABI does not decode: refused, never skipped, as it may be a spend.
+    const undecoded = buildsHre(kept, {
+      records,
+      chain: { ...CHAIN, spends: [{ ...spend(71_800_123, 700, 1n), undecoded: true }] },
+    });
+    expect((await failureOf(() => checkBuilds(undecoded.hre as never)))?.message).to.equal(
+      `This run cannot decode the BaseServiceSpendRecorded log at block 71800123 of ServiceSpendingStorage ${SPENDING} ` +
+        'on base_sepolia_v10. It reads every spend that storage recorded to tell whether it holds base spends, which a ' +
+        'new one would lose.',
+    );
+  });
+
+  it("reads the spend history from the Hub's deployment block where the storage's record has none, as only the PublishingConviction the Hub names records a spend, and from block 0 where neither has one", async () => {
+    const kept = { ServiceSpendingStorage: '1.0.0', PublishingConviction: '10.5.0' };
+    const HUB_BLOCK = 71_000_000;
+    const fromHub = buildsHre(kept, {
+      records: { Hub: { evmAddress: HUB, deployed: true, deploymentBlock: HUB_BLOCK } },
+      chain: CHAIN,
+    });
+    expect((await failureOf(() => checkBuilds(fromHub.hre as never)))?.message).to.contain(
+      `It holds no base spends (read from block ${HUB_BLOCK} to ${LATEST_BLOCK}).`,
+    );
+    expect(fromHub.pages[0]).to.deep.equal([HUB_BLOCK, HUB_BLOCK + 9_999]);
+    const fromGenesis = buildsHre(kept, { chain: { latest: 25_000, spends: [spend(12_345, 3, 1n, 2n)] } });
+    expect((await failureOf(() => checkBuilds(fromGenesis.hre as never)))?.message).to.contain(
+      'It holds base spends, in 2 epochs, from 3 to 4.',
+    );
+    expect(fromGenesis.pages).to.deep.equal([
+      [0, 9_999],
+      [10_000, 25_000],
+    ]);
   });
 
   it("step 998's check lets the fresh path through, reading only whether the Hub names each storage the transaction registers, and reads nothing on NeuroWeb mainnet or a development network", async () => {
@@ -995,10 +1108,10 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
 
   it('refuses a run that would leave ServiceSubscriptions 1.3.0 or later beside PublishingConviction 10.2.0 or 10.0.8, and names the redeploy flag', async () => {
     for (const version of ['10.2.0', '10.2.5', '10.0.8', '10.0.7']) {
-      // ServiceSubscriptions 1.5.0 from this checkout, beside a reused PublishingConviction.
+      // ServiceSubscriptions 1.6.0 from this checkout, beside a reused PublishingConviction.
       const error = await failureOf(() => checkBuilds(buildsHre({ PublishingConviction: version }).hre as never));
-      expect(error?.message, version).to.contain('ServiceSubscriptions 1.5.0 needs PublishingConviction 10.5.0 or later on base_sepolia_v10');
-      expect(error?.message).to.contain(`ServiceSubscriptions 1.5.0 (this checkout's build) beside PublishingConviction ${version} (the deployed ${PUBLISHING_CONVICTION})`);
+      expect(error?.message, version).to.contain('ServiceSubscriptions 1.6.0 needs PublishingConviction 10.5.0 or later on base_sepolia_v10');
+      expect(error?.message).to.contain(`ServiceSubscriptions 1.6.0 (this checkout's build) beside PublishingConviction ${version} (the deployed ${PUBLISHING_CONVICTION})`);
       expect(error?.message).to.match(/every funding of its services would revert/);
       expect(error?.message).to.contain('contracts.PublishingConviction.deployed to false in deployments/base_sepolia_v10_contracts.json');
       expect(error?.message).to.match(/same Hub transaction/);
@@ -1019,8 +1132,8 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
   it('refuses a run that would leave ServiceSubscriptions 1.4.0 or later beside PublishingConviction 10.3.x, whose budget view would revert, and names the redeploy flag', async () => {
     for (const version of ['10.3.0', '10.3.4']) {
       const error = await failureOf(() => checkBuilds(buildsHre({ PublishingConviction: version }).hre as never));
-      expect(error?.message, version).to.contain('ServiceSubscriptions 1.5.0 needs PublishingConviction 10.5.0 or later on base_sepolia_v10');
-      expect(error?.message).to.contain(`ServiceSubscriptions 1.5.0 (this checkout's build) beside PublishingConviction ${version} (the deployed ${PUBLISHING_CONVICTION})`);
+      expect(error?.message, version).to.contain('ServiceSubscriptions 1.6.0 needs PublishingConviction 10.5.0 or later on base_sepolia_v10');
+      expect(error?.message).to.contain(`ServiceSubscriptions 1.6.0 (this checkout's build) beside PublishingConviction ${version} (the deployed ${PUBLISHING_CONVICTION})`);
       expect(error?.message).to.contain(
         'Its currentWindowAllowance would read serviceBaseRemaining, which that build lacks, so it would revert for every account.',
       );
@@ -1041,8 +1154,8 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
   it('refuses a run that would leave ServiceSubscriptions 1.5.0 or later beside PublishingConviction 10.4.x, which refuses every account funding while a treasury is set, and names the redeploy flag', async () => {
     for (const version of ['10.4.0', '10.4.2']) {
       const error = await failureOf(() => checkBuilds(buildsHre({ PublishingConviction: version }).hre as never));
-      expect(error?.message, version).to.contain('ServiceSubscriptions 1.5.0 needs PublishingConviction 10.5.0 or later on base_sepolia_v10');
-      expect(error?.message).to.contain(`ServiceSubscriptions 1.5.0 (this checkout's build) beside PublishingConviction ${version} (the deployed ${PUBLISHING_CONVICTION})`);
+      expect(error?.message, version).to.contain('ServiceSubscriptions 1.6.0 needs PublishingConviction 10.5.0 or later on base_sepolia_v10');
+      expect(error?.message).to.contain(`ServiceSubscriptions 1.6.0 (this checkout's build) beside PublishingConviction ${version} (the deployed ${PUBLISHING_CONVICTION})`);
       expect(error?.message).to.contain(
         'While a treasury is set every account funding would revert.',
       );
@@ -1272,12 +1385,12 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
     // Recorded with deployed false, so a run would deploy a new one in its place, whether the Hub names it or not:
     // refused while it holds base spends, which a new one would lose, whatever DKG_MARKETPLACE_STATE_RESET says.
     for (const named of [SPENDING, undefined]) {
-      const { hre, scanned } = buildsHre(
+      const { hre, pages } = buildsHre(
         {},
         {
           hubNames: { ServiceSpendingStorage: named },
           records: { ServiceSpendingStorage: { evmAddress: SPENDING, deployed: false, deploymentBlock: SPENDING_BLOCK } },
-          chain: { ...CHAIN, spends: { 690: 3n } },
+          chain: { ...CHAIN, spends: [spend(71_810_000, 690, 3n)] },
         },
       );
       const error = await withStateReset('base_sepolia_v10', () => failureOf(() => checkBuilds(hre as never)));
@@ -1311,7 +1424,7 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
         /contracts\.ServiceSpendingStorage\.deployed back to true, so this run reuses it, and run the deploy again\.$/,
       );
       expect(error?.message).to.not.match(/deployed to false|redeploys it/);
-      expect(scanned, String(named)).to.deep.equal(SCANNED);
+      expect(pages, String(named)).to.deep.equal(PAGES);
     }
     // Recorded with deployed false while the Hub names another: refused as above, reading no spends of either.
     const another = buildsHre(
@@ -1325,7 +1438,7 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
     expect((await failureOf(() => checkBuilds(another.hre as never)))?.message).to.contain(
       `${file} records ServiceSpendingStorage at ${SPENDING}, but the Hub ${HUB} names ${OTHER}. `,
     );
-    expect(another.scanned).to.deep.equal([]);
+    expect(another.pages).to.deep.equal([]);
     // An entry at the zero address with deployed false records none: the run deploys the network's first.
     const zero = buildsHre({}, { records: { ServiceSpendingStorage: { evmAddress: ethers.ZeroAddress, deployed: false } } });
     expect(await failureOf(() => checkBuilds(zero.hre as never))).to.equal(undefined);
@@ -1566,7 +1679,7 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       expect(stale?.message).to.contain(`deployments/${network}_contracts.json records StakingKPI as deployed at ${STAKING_KPI}`);
 
       const pair = await failureOf(() => checkBuilds(buildsHre({ PublishingConviction: '10.2.0' }, at).hre as never));
-      expect(pair?.message).to.contain(`ServiceSubscriptions 1.5.0 needs PublishingConviction 10.5.0 or later on ${network}`);
+      expect(pair?.message).to.contain(`ServiceSubscriptions 1.6.0 needs PublishingConviction 10.5.0 or later on ${network}`);
       expect(pair?.message).to.contain(`contracts.PublishingConviction.deployed to false in deployments/${network}_contracts.json`);
 
       const publishing = await failureOf(() => checkBuilds(buildsHre({ PublishingConviction: '10.1.0' }, at).hre as never));
@@ -1778,16 +1891,16 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       staking: { version: '10.0.4', deployed: false },
     },
     {
-      // This checkout's ServiceSubscriptions 1.5.0 beside a kept 10.2.0, or a kept 10.3.0.
-      over: 'PublishingConviction 10.2.0 beside ServiceSubscriptions 1.5.0',
-      refused: /ServiceSubscriptions 1\.5\.0 needs PublishingConviction 10\.5\.0 or later/,
+      // This checkout's ServiceSubscriptions 1.6.0 beside a kept 10.2.0, or a kept 10.3.0.
+      over: 'PublishingConviction 10.2.0 beside ServiceSubscriptions 1.6.0',
+      refused: /ServiceSubscriptions 1\.6\.0 needs PublishingConviction 10\.5\.0 or later/,
       flag: 'PublishingConviction',
       publishing: { version: '10.2.0', deployed: true },
       staking: { version: '10.0.4', deployed: false },
     },
     {
-      over: 'PublishingConviction 10.3.0 beside ServiceSubscriptions 1.5.0',
-      refused: /ServiceSubscriptions 1\.5\.0 needs PublishingConviction 10\.5\.0 or later/,
+      over: 'PublishingConviction 10.3.0 beside ServiceSubscriptions 1.6.0',
+      refused: /ServiceSubscriptions 1\.6\.0 needs PublishingConviction 10\.5\.0 or later/,
       flag: 'PublishingConviction',
       publishing: { version: '10.3.0', deployed: true },
       staking: { version: '10.0.4', deployed: false },

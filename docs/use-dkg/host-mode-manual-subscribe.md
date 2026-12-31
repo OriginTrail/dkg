@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: runbook
+description: "Operator runbook for asking a DKG Core Node to host a Context Graph's shared memory by hand: what the call does, its limits and its checks."
 ---
 
 # Host-Mode Manual Subscribe
@@ -14,7 +15,7 @@ doc_type: runbook
 ## TL;DR
 
 * **Non-member Cores do not host curated context graphs.** With the default configuration (`swmHostMode.stripCiphertext` unset or `true`), a Core that is not a member keeps no private SWM ciphertext for a curated (`accessPolicy = 1`) context graph and serves none back ("hosting follows access", OT-RFC-49 WS-A). Every automatic hosting path declines curated graphs, and this manual endpoint refuses them.
-* **Late joiners recover from members.** A member that missed SWM writes catches up from the curator or another member with `POST /api/shared-memory/catchup`. Non-member Cores cannot fill that gap: if no authorized member is reachable, the member waits until one is.
+* **Late joiners recover from members.** A member that missed SWM writes catches up from the curator with `POST /api/shared-memory/catchup`, or from another member that the call names: that one brings the [shares that carry their author's signature](#recover-from-another-member). Non-member Cores cannot fill that gap: if no authorized member is reachable, the member waits until one is.
 * **Plan redundancy around members.** Copies of a curated graph's SWM exist only on the curator and its members. Non-member Cores keep only public data for the graph, such as the `_catalog` they verified when they acknowledged its publishes, which is what random sampling proves. A Core can still be one of those members by joining the graph like any other member node (SCENARIO B of `scripts/devnet-test-rfc38-late-joiner.sh` uses one).
 * **The manual endpoint is now public-only.** With the strip on, it only wires a host-mode handler for a graph this node can prove is public on-chain (`accessPolicy = 0`). Public graphs already have plaintext SWM distribution, so they do not need an opaque host.
 
@@ -55,11 +56,22 @@ curl -X POST \
   http://127.0.0.1:9200/api/shared-memory/catchup
 ```
 
-* Without `peerId`, the daemon chooses peers itself; for a curated graph it prefers the curator's peers when it can resolve them. To recover from a specific member instead, for example while the curator is offline, add `"peerId": "<member peer id>"`.
+* Without `peerId`, the daemon chooses peers itself; for a curated graph it asks only the curator's peers when it can resolve them. To [recover from another member](#recover-from-another-member) instead, for example while the curator is offline, add `"peerId": "<member peer id>"`.
 * Only the curator and other members hold the data, and their sync responder checks the signed request against the graph's allowlist (`authorizePrivateSyncRequest`) before serving it. An outsider gets a denial, and a non-member Core returns nothing for a curated graph.
 * `totalInsertedTriples` in the response reports how many triples were applied.
 
 If catch-up inserts nothing, check that the curator or at least one other member is online and connected, and that the requesting agent is on the graph's allowlist. Subscribing a Core in host mode will not help. `scripts/devnet-test-rfc38-late-joiner.sh` exercises these cases: SCENARIO A (from the curator), B (from another member while the curator is offline), C (an outsider gets nothing from the Cores), and D (a reconnecting member stays behind while the curator is offline and catches up once it returns).
+
+### Recover from another member
+
+Only the curator's node can vouch for everything in a curated graph. A member's node passes on the shares that their authors have signed for, the owner's as well as other members', and your node checks each signature itself. Name the member's peer in `peerId`; your node takes such a peer when its own phonebook lists it for an agent on the graph's allowlist.
+
+* **What a member brings.** The same as the share itself when it was sent: its public part, the hash of its private part, and the access settings that the author signed. The private part stays with the publisher; ask there for it, as always.
+* **What it doesn't bring.** Shares that are here already, expired or replaced by a later version or a published one, and shares of agents that are not on the allowlist.
+* **Shares that were cleared here.** A share that was cleared on your node comes back when you name a member's node that still has it. That is so on the curator's own node, too.
+* **Many shares.** One call reads the member's records for two minutes at most, and takes shares for ten. What it has taken stays. When it stops before the last share, `hint` says how many were not looked at; a call within ten minutes goes on from there, and a later one starts again and passes over what is here.
+* **When the answer comes first.** The HTTP answer waits 110 seconds for a peer, or as long as `perPeerBudgetMs` says (in milliseconds, 300000 at most). After that, `swmError` says "timed out" and there is no `hint`, but your node goes on taking shares in the background until its ten minutes are over. Ask again with the same `peerId`: while the node is still at it, the new call joins that run and answers with its counts.
+* **Shares without a signature.** When some of the member's shares carry no proof of their author, `hint` in the response says how many. The curator can bring them once it is back. That is so for shares made with version 10.2.8 or an earlier one, and for shares that a member received while its node ran such a version. It is also so for shares of contract wallets, and of agents whose [external signer](external-signer.md#json-rpc-methods) refuses the author's statement or doesn't answer within a second: such a share goes out without waiting any longer, and the node asks that signer for no proof for the next ten minutes.
 
 ## Calling the manual endpoint
 

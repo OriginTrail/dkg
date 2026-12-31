@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ethers } from 'ethers';
-export interface UpdateReceiptFacts {
+interface Emitter {
   readonly kaId: bigint;
   readonly merkleRoot: Uint8Array;
   readonly authorAddress?: string;
   readonly knowledgeAssetsContract: string;
 }
-export interface V10UpdateReceiptFacts extends UpdateReceiptFacts { readonly authorAddress: string }
+export interface V10UpdateReceiptFacts extends Emitter { readonly version: 10; readonly authorAddress: string }
+export type UpdateReceiptFacts = V10UpdateReceiptFacts | (Emitter & { readonly version: 9 });
 
 type ReceiptLog = Pick<ethers.Log, 'address' | 'topics' | 'data'>;
 function parseStorageLog(log: ReceiptLog, storage: ethers.Contract, address: string): ethers.LogDescription | null {
@@ -17,7 +18,7 @@ function parseStorageLog(log: ReceiptLog, storage: ethers.Contract, address: str
 export function decodeV9UpdateReceiptLog(log: ReceiptLog, storage: ethers.Contract, address: string): UpdateReceiptFacts | null {
   const event = parseStorageLog(log, storage, address);
   if (event?.name !== 'KnowledgeBatchUpdated') return null;
-  try { return { kaId: BigInt(event.args.batchId), merkleRoot: ethers.getBytes(event.args.newMerkleRoot), knowledgeAssetsContract: address }; }
+  try { return { version: 9, kaId: BigInt(event.args.batchId), merkleRoot: ethers.getBytes(event.args.newMerkleRoot), knowledgeAssetsContract: address }; }
   catch { return null; }
 }
 export function decodeV10UpdateReceiptLog(log: ReceiptLog, storage: ethers.Contract, address: string): V10UpdateReceiptFacts | null {
@@ -26,6 +27,6 @@ export function decodeV10UpdateReceiptLog(log: ReceiptLog, storage: ethers.Contr
   try {
     const authorAddress = String(event.args.author);
     if (!ethers.isAddress(authorAddress)) return null;
-    return { kaId: BigInt(event.args.id), merkleRoot: ethers.getBytes(event.args.merkleRoot), authorAddress, knowledgeAssetsContract: address };
+    return { version: 10, kaId: BigInt(event.args.id), merkleRoot: ethers.getBytes(event.args.merkleRoot), authorAddress, knowledgeAssetsContract: address };
   } catch { return null; }
 }

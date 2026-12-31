@@ -405,16 +405,17 @@ async function pollUntilFinalized(
   d: Daemon,
   basePath: string,
   captureID: string,
-  // The real Hardhat publication normally crosses its confirmation boundary
-  // just after 60 seconds. Leave enough headroom for a busy hosted runner
-  // while staying below Vitest's 120-second per-test limit.
+  // The real Hardhat publication normally takes just over 60 seconds. Leave
+  // headroom for a busy runner, below Vitest's 120-second per-test limit.
   timeoutMs = 90_000,
 ): Promise<{ state: string; ual: string | null; error: string | null }> {
   const deadline = Date.now() + timeoutMs;
   let last: any = null;
   while (Date.now() < deadline) {
-    const res = await authed(d, 'GET', `${basePath}/register/${encodeURIComponent(captureID)}`);
-    if (res.status === 200) {
+    // A daemon that was busy may drop an idle connection: ask again, and keep the error for the message.
+    const res = await authed(d, 'GET', `${basePath}/register/${encodeURIComponent(captureID)}`)
+      .catch((error: Error) => { last = `${error}: ${error.cause}`; return null; });
+    if (res?.status === 200) {
       last = await res.json();
       if (last.state === 'finalized' || last.state === 'completed' || last.state === 'failed') {
         return { state: last.state, ual: last.ual ?? null, error: last.error ?? null };
@@ -474,12 +475,11 @@ describe('kafka-plugin fixture setup', () => {
 describe('pollUntilFinalized', () => {
   it('treats completed publisher jobs as successful terminal states', async () => {
     const ual = 'did:dkg:31337:0xabc/1/0';
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(
-      JSON.stringify({ state: 'completed', ual }),
-      { status: 200 },
-    ));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ state: 'completed', ual }), { status: 200 }));
+    fetchSpy.mockRejectedValueOnce(new TypeError('fetch failed')); // a dropped connection ends no poll
     try {
-      await expect(pollUntilFinalized({ apiPort: 1, token: 'test-token' } as Daemon, '/api/kafka/streams', 'capture', 10))
+      await expect(pollUntilFinalized({ apiPort: 1, token: 'test-token' } as Daemon, '/api/kafka/streams', 'capture', 5_000))
         .resolves.toEqual({ state: 'completed', ual, error: null });
     } finally {
       fetchSpy.mockRestore();

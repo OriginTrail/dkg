@@ -20,6 +20,12 @@
  * author's coordinate in the graph's `_meta`, which is where VM publish looks
  * for them. A coordinate keeps the asset it was first bound to: its seal is
  * replaced only by a seal of the same asset at the same or a newer version.
+ *
+ * The root scope of a catalog-owned graph takes no gossiped shares. There the
+ * author signs the catalog row that binds the asset to the graph and the name,
+ * and the receiver writes the seal next to the content. The agent of the
+ * graph's curator checks and keeps that seal here, with the same two functions,
+ * when it publishes the asset.
  */
 
 import {
@@ -52,7 +58,6 @@ import {
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { withKeyedLocks } from './keyed-lock.js';
-import { computeFlatKCRootV10 } from './merkle.js';
 import { KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from './metadata.js';
 
 /**
@@ -129,7 +134,24 @@ export interface VerifiedSharedMemoryAuthorSeal {
 export type SharedMemoryAuthorSealVerdict =
   | { readonly kind: 'absent' }
   | { readonly kind: 'verified'; readonly verified: VerifiedSharedMemoryAuthorSeal }
-  | { readonly kind: 'rejected'; readonly reason: string };
+  | {
+      readonly kind: 'rejected';
+      readonly reason: string;
+      /**
+       * Set when only the signature is open: the seal fits the share, and no key
+       * recovers to its author. A contract-wallet author's seal looks like this.
+       */
+      readonly contractSeal?: { readonly digest: string; readonly signature: string };
+    };
+
+/** The address `signature` recovers to; a contract's signature may recover to none. */
+function recoveredSigner(digest: string, signature: ethers.Signature): string | undefined {
+  try {
+    return ethers.recoverAddress(digest, signature);
+  } catch {
+    return undefined;
+  }
+}
 
 function hexOrNull(bytes: Uint8Array | undefined): string | null {
   return bytes && bytes.length > 0 ? ethers.hexlify(bytes).toLowerCase() : null;
@@ -185,12 +207,14 @@ export function verifySharedMemoryAuthorSeal(
     const digest = ethers.TypedDataEncoder.hash(typedData.domain, typedData.types, typedData.message);
     // ECDSA recovery proves an EOA author. A contract-wallet author's
     // signature can only be checked on chain, so such a seal is not kept here.
-    const recovered = ethers.recoverAddress(
-      digest,
-      ethers.Signature.from({ r: payload.authorAttestationR, yParityAndS: payload.authorAttestationVS }),
-    );
-    if (recovered.toLowerCase() !== payload.authorAddress) {
-      throw new Error(`the signature recovers ${recovered}, not the author ${payload.authorAddress}`);
+    const signature = ethers.Signature.from({ r: payload.authorAttestationR, yParityAndS: payload.authorAttestationVS });
+    const recovered = recoveredSigner(digest, signature);
+    if (recovered?.toLowerCase() !== payload.authorAddress) {
+      return {
+        kind: 'rejected',
+        reason: `the signature recovers ${recovered ?? 'no address'}, not the author ${payload.authorAddress}`,
+        contractSeal: { digest, signature: signature.serialized },
+      };
     }
 
     return {
@@ -251,10 +275,29 @@ function integerLiteralValue(term: string): bigint | undefined {
  * is not bound again, so its VM pointer and its seal stay one asset. A
  * replacement clears both address spellings, so one coordinate never holds
  * two seals; other rows on these subjects, such as this node's own publish
- * receipt and VM pointer, are left alone. Callers serialize calls per
- * coordinate.
+ * receipt and VM pointer, are left alone.
+ *
+ * Calls for one coordinate of a store run one after another, whoever makes
+ * them: the share handler, which holds the asset's shared-memory lock, or a
+ * publish, which holds the asset's lifecycle lock. This lock is separate from
+ * those, and nothing waits for another lock while holding it, so it adds no
+ * order that could block the two on each other.
  */
-export async function keepSharedMemoryAuthorSeal(
+export function keepSharedMemoryAuthorSeal(
+  store: TripleStore,
+  kept: VerifiedSharedMemoryAuthorSeal,
+): Promise<SharedMemoryAuthorSealKeepOutcome> {
+  let locks = COORDINATE_LOCKS.get(store);
+  if (locks === undefined) COORDINATE_LOCKS.set(store, locks = new Map());
+  const coordinate = JSON.stringify([
+    kept.contextGraphId, kept.subGraphName ?? '', kept.seal.authorAddress.toLowerCase(), kept.assertionName,
+  ]);
+  return withKeyedLocks(locks, [coordinate], () => replaceKeptSeal(store, kept));
+}
+
+const COORDINATE_LOCKS = new WeakMap<TripleStore, Map<string, Promise<void>>>();
+
+async function replaceKeptSeal(
   store: TripleStore,
   kept: VerifiedSharedMemoryAuthorSeal,
 ): Promise<SharedMemoryAuthorSealKeepOutcome> {
@@ -323,20 +366,27 @@ export async function keepSharedMemoryAuthorSeal(
 export interface SharedMemoryShareDelivery {
   readonly envelope?: GossipEnvelopeMsg;
   readonly signedPayload: Uint8Array;
+  /** The envelope's signer, when it was recovered for this graph before. */
+  readonly signer?: string;
+}
+
+/** The EIP-191 digest of `message`, as ethers.hashMessage, which turns the whole message into hex and back first. */
+export function signedMessageDigest(message: Uint8Array): string {
+  return ethers.keccak256(Buffer.concat([ethers.toUtf8Bytes(`${ethers.MessagePrefix}${message.length}`), message]));
 }
 
 /**
- * Whether `author` signed this delivery of a share into `contextGraphId`. The
- * envelope signature covers the graph id and the whole share message, the
+ * The agent that signed this delivery of a share into `contextGraphId`, or
+ * undefined when the envelope does not prove the agent it names. The envelope signature covers the graph id and the whole share message, the
  * assertion name included. No freshness window applies: an aged envelope (a
  * retried or replayed share) proves the same authorship, and the share's own
  * version checks ran before.
  */
-export function sharedMemoryShareSignedBy(
+export function sharedMemoryShareSigner(
   delivery: SharedMemoryShareDelivery,
   contextGraphId: string,
-  author: string,
-): boolean {
+): string | undefined {
+  if (delivery.signer !== undefined) return delivery.signer;
   const { envelope } = delivery;
   if (
     !envelope?.signature?.length
@@ -344,18 +394,25 @@ export function sharedMemoryShareSignedBy(
     || envelope.type !== GOSSIP_TYPE_WORKSPACE_PUBLISH
     || envelope.contextGraphId !== contextGraphId
   ) {
-    return false;
+    return undefined;
   }
   try {
-    const recovered = ethers.verifyMessage(
-      computeGossipSigningPayload(envelope.type, envelope.contextGraphId, envelope.timestamp, delivery.signedPayload),
-      ethers.hexlify(envelope.signature),
-    );
-    return knowledgeAssetAgentAddressesEqual(recovered, author)
-      && knowledgeAssetAgentAddressesEqual(envelope.agentAddress, author);
+    const message = computeGossipSigningPayload(envelope.type, envelope.contextGraphId, envelope.timestamp, delivery.signedPayload);
+    const recovered = ethers.recoverAddress(signedMessageDigest(message), ethers.hexlify(envelope.signature));
+    return knowledgeAssetAgentAddressesEqual(recovered, envelope.agentAddress) ? recovered : undefined;
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+/** Whether `author` signed this delivery of a share into `contextGraphId`. */
+export function sharedMemoryShareSignedBy(
+  delivery: SharedMemoryShareDelivery,
+  contextGraphId: string,
+  author: string,
+): boolean {
+  const signer = sharedMemoryShareSigner(delivery, contextGraphId);
+  return signer !== undefined && knowledgeAssetAgentAddressesEqual(signer, author);
 }
 
 /** The fields of a stored share that its author seal is judged against. */
@@ -379,8 +436,6 @@ export interface StoredSharedMemoryShare {
  * either way.
  */
 export class SharedMemoryAuthorSealKeeper {
-  private readonly coordinateLocks = new Map<string, Promise<void>>();
-
   constructor(
     private readonly store: TripleStore,
     private readonly log: Logger,
@@ -391,12 +446,12 @@ export class SharedMemoryAuthorSealKeeper {
     } = {},
   ) {}
 
-  /** Keep the seal `share` carries, judged against `storedQuads`, the public content stored for it. */
+  /** Keep the seal `share` carries, judged against `merkleRoot`, the content root of what is stored for it. */
   async keep(
     ctx: OperationContext,
     share: StoredSharedMemoryShare,
     scope: Pick<GraphKnowledgeAssetScope, 'ual' | 'assertionVersion' | 'agentAddress'>,
-    storedQuads: readonly Quad[],
+    merkleRoot: () => Uint8Array,
     delivery: SharedMemoryShareDelivery,
   ): Promise<void> {
     if (!share.authorSeal?.length && !share.assertionName) return;
@@ -416,10 +471,7 @@ export class SharedMemoryAuthorSealKeeper {
       publicTripleCount: share.publicTripleCount ?? 0,
       privateTripleCount: share.privateTripleCount ?? 0,
       ...(privateMerkleRoot ? { privateMerkleRoot } : {}),
-      merkleRoot: computeFlatKCRootV10(
-        storedQuads.map((quad) => ({ ...quad, graph: '' })),
-        privateMerkleRoot ? [privateMerkleRoot] : [],
-      ),
+      merkleRoot: merkleRoot(),
     });
     if (verdict.kind !== 'verified') {
       if (verdict.kind === 'rejected') {
@@ -428,17 +480,7 @@ export class SharedMemoryAuthorSealKeeper {
       return;
     }
     const { verified } = verdict;
-    const coordinate = [
-      verified.contextGraphId,
-      verified.subGraphName ?? '',
-      verified.seal.authorAddress.toLowerCase(),
-      verified.assertionName,
-    ].join('\u0000');
-    const outcome = await withKeyedLocks(
-      this.coordinateLocks,
-      [coordinate],
-      () => keepSharedMemoryAuthorSeal(this.store, verified),
-    );
+    const outcome = await keepSharedMemoryAuthorSeal(this.store, verified);
     if (outcome.kind === 'refused') {
       this.log.warn(ctx, `SWM author seal for ${scope.ual} not kept: ${outcome.reason}`);
       return;

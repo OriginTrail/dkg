@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { ethers } from 'ethers';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import { generateEd25519Keypair, GRAPH_KA_CONTENT_SCOPE_VERSION, PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE, formatPublishAuthorNotCustodialMessage } from '@origintrail-official/dkg-core';
+import { RpcEndpointsExhaustedError } from '@origintrail-official/dkg-chain';
 import { createTripleStore } from '@origintrail-official/dkg-storage';
 import { daemonState } from '../src/daemon/state.js';
 import { addPublisherWallet } from '../src/publisher-wallets.js';
@@ -14,6 +15,15 @@ import { createKnowledgeAssetVmPublishHandler } from '../src/daemon/lifecycle.js
 import { classifyPromoteError } from '../src/daemon/worker/async-promote-worker.js';
 import { attachCommittedShare, inventoryHandoffPendingFailure } from '../../agent/dist/internal/promote/inventory-recovery-failure.js';
 import { createKnowledgeAssetRouteHarness, CG_ID, ASSERTION_NAME, ROOTLESS_AUTHOR, seedRootlessPublicSnapshot, AMBIGUOUS_AUTHORS, throwAmbiguousAuthor } from './_helpers/knowledge-asset-route.js';
+
+const SELECTED_AUTHOR = '0x00000000000000000000000000000000000000b2';
+/** What `update()` raises before it sends anything when the chain names another owner. */
+const notCurrentOwner = () => Object.assign(
+  new Error(`precomputedUpdateAttestation author ${SELECTED_AUTHOR} is not the current owner 0x00000000000000000000000000000000000000d4 of Knowledge Asset 7.`),
+  { code: 'KA_UPDATE_AUTHOR_NOT_OWNER' });
+/** And when no endpoint answers that question. */
+const ownerNotRead = () => new RpcEndpointsExhaustedError(
+  'DKGKnowledgeAssets.ownerOf failed on all configured RPC endpoints: 429 Too Many Requests', { rpcUrls: [] });
 
 describe('knowledge asset author-errors', () => {
   const harness = createKnowledgeAssetRouteHarness();
@@ -61,6 +71,24 @@ describe('knowledge asset author-errors', () => {
     expect(repeat.status).toBe(503);
     expect(repeat.body).toMatchObject({ code: 'SHARE_OWNER_CONFLICT', recoveryState: 'pending', recoveryJobId: jobId });
     expect(repeat.body).not.toHaveProperty('catalogHandoff');
+  });
+
+  it('one-shot create: names a publish that Shared Memory still held back as retryable', async () => {
+    const code = 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS';
+    await startWith({
+      create: async () => 'did:dkg:assertion:held-back', write: async () => {},
+      finalize: async () => ({ merkleRoot: new Uint8Array(32), authorAddress: ROOTLESS_AUTHOR }),
+      promote: async () => ({ promotedCount: 1, sealed: true, publishReady: true, shareOperationId: 'shared' }),
+    }, { publishFromFinalizedAssertion: async () => {
+      throw Object.assign(new Error('retirement is in progress'), { code });
+    } });
+    const response = await fetch(`${harness.baseUrl}/api/knowledge-assets`, { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ contextGraphId: CG_ID, name: ASSERTION_NAME, finalize: true, alsoShareSwm: true,
+        alsoPublishVm: true, quads: [{ subject: 'urn:s', predicate: 'urn:p', object: '"v"' }] }) });
+    expect(response.status).toBe(207);
+    expect((await response.json()).errors).toEqual([{ phase: 'vm-publish', code, retryable: true,
+      error: expect.stringContaining('Send the same publish again') }]);
   });
 
   it('wm/finalize: uses the token-canonical storage lane and author when body author differs only by case', async () => {
@@ -314,13 +342,55 @@ describe('knowledge asset author-errors', () => {
     expect(res.body.candidates).toEqual(AMBIGUOUS_AUTHORS);
   });
 
+  it('vm/publish: a former owner of the asset gets a 403 with the code', async () => {
+    await startWith({}, { publishFromFinalizedAssertion: async () => { throw notCurrentOwner(); } });
+    const res = await post('vm/publish', { contextGraphId: CG_ID });
+    expect({ status: res.status, body: res.body })
+      .toEqual({ status: 403, body: { code: 'KA_UPDATE_AUTHOR_NOT_OWNER', error: notCurrentOwner().message } });
+  });
+
+  it('create and publish in one call: a former owner of the asset gets the code with the message', async () => {
+    await startWith({
+      history: async () => null, create: async () => 'urn:assertion', write: async () => {},
+      finalize: async () => ({ merkleRoot: new Uint8Array(32), authorAddress: SELECTED_AUTHOR }),
+      promote: async () => ({ promotedCount: 1, sealed: true, publishReady: true, shareOperationId: 'share-1' }),
+    }, { publishFromFinalizedAssertion: async () => { throw notCurrentOwner(); } });
+    const res = await postRoot({
+      contextGraphId: CG_ID, name: ASSERTION_NAME, alsoShareSwm: true, alsoPublishVm: true,
+      quads: [{ subject: 'urn:s', predicate: 'urn:p', object: '"o"', graph: '' }],
+    });
+    expect({ status: res.status, errors: res.body.errors }).toEqual({ status: 207,
+      errors: [{ phase: 'vm-publish', code: 'KA_UPDATE_AUTHOR_NOT_OWNER', error: notCurrentOwner().message }] });
+  });
+
+  it.each([
+    ['the owner publishes', async () => ({ status: 'confirmed', onChainResult: { txHash: '0xtx' } }), { status: 200, code: undefined }],
+    ['the chain does not say who the owner is', async () => { throw ownerNotRead(); }, { status: 503, code: 'RPC_ENDPOINTS_EXHAUSTED' }],
+  ])('vm/publish: no refusal when %s', async (_when, publishFromFinalizedAssertion, expected) => {
+    await startWith({}, { publishFromFinalizedAssertion });
+    const res = await post('vm/publish', { contextGraphId: CG_ID });
+    expect({ status: res.status, code: res.body.code }).toEqual(expected);
+  });
+
   // GH#1786 — the PRODUCTION handler boundary for the post-202 contract. The
   // publisher-level test in async-lift-broadcast-durability.test.ts injects its own
   // `execute` stub, so a regression inside `createKnowledgeAssetVmPublishHandler`
   // (dropping or re-wrapping the structured code on the rethrow path) would leave that
   // test green while the real worker mis-classified the failure as retryable. This drives
   // the REAL handler: only `publishQueuedKnowledgeAssetVmPublish` is faked.
-  it('queued vm/publish-async records a non-custodial author as terminal authority_forbidden, never retried', async () => {
+  it.each([
+    // Exactly what the agent raises when the claiming wallet is neither custodial for
+    // the selected author nor the publisher EOA — coded, message from the shared core
+    // formatter plus this surface's remediation.
+    ['a non-custodial author', () => Object.assign(
+      new Error(
+        `${formatPublishAuthorNotCustodialMessage(SELECTED_AUTHOR)} Use the /api/update `
+          + `route with a pre-signed UpdateAuthorAttestation instead.`,
+      ),
+      { code: PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE },
+    )],
+    ['a former owner of the asset', () => notCurrentOwner()],
+  ])('queued vm/publish-async records %s as terminal authority_forbidden, never retried', async (_who, refusal) => {
     const dataDir = await mkdtemp(join(tmpdir(), 'dkg-ka-vm-not-custodial-'));
     const wallet = ethers.Wallet.createRandom();
     const store = await createTripleStore({ backend: 'oxigraph' });
@@ -333,7 +403,6 @@ describe('knowledge asset author-errors', () => {
       object: '"Not Custodial Rootless"',
     });
 
-    const SELECTED_AUTHOR = '0x00000000000000000000000000000000000000b2';
     const intent = {
       contextGraphId: CG_ID,
       name: ASSERTION_NAME,
@@ -374,16 +443,7 @@ describe('knowledge asset author-errors', () => {
       },
       async publishQueuedKnowledgeAssetVmPublish() {
         publishAttempts += 1;
-        // Exactly what the agent raises when the claiming wallet is neither custodial for
-        // the selected author nor the publisher EOA — coded, message from the shared core
-        // formatter plus this surface's remediation.
-        throw Object.assign(
-          new Error(
-            `${formatPublishAuthorNotCustodialMessage(SELECTED_AUTHOR)} Use the /api/update `
-              + `route with a pre-signed UpdateAuthorAttestation instead.`,
-          ),
-          { code: PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE },
-        );
+        throw refusal();
       },
     };
 

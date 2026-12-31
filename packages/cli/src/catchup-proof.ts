@@ -2,6 +2,7 @@
 export {
   addCatchupPlaneEvidence,
   catchupPeerPlaneEvidence,
+  attemptedCatchupPlane, catchupPeerVerdict, classifyCatchupPlane, type CatchupPeerPlane,
   catchupPlaneCompletedWithoutFailure,
   catchupPlaneProvenByAuthorityHostedEmpty,
   catchupPlaneProvenByData,
@@ -9,6 +10,7 @@ export {
   catchupPlaneProvenBySelectedScope,
   catchupPlaneProvenByUnanimousEmpty,
   catchupPlaneReady,
+  catchupRoundBrokeOffAnswer,
   catchupUnanimousEmptyPersistable,
   type CatchupPhaseProgress,
   type CatchupPlaneCompletionEvidence,

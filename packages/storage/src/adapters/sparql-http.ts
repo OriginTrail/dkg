@@ -227,7 +227,7 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
   readonly graphEnumerationVisibility = storeGraphEnumerationVisibility;
   readonly queryCancellation = 'interruptible' as const;
   get atomicSparqlModify(): true | undefined { return this.supportsConsistency('atomic-update') ? true : undefined; }
-  get readGraphCapabilities() { return sparqlHttpReadGraphCapabilities(this.supportsConsistency('atomic-update')); }
+  readonly readGraphCapabilities: ReturnType<typeof sparqlHttpReadGraphCapabilities>;
   /**
    * RFC-64 stream capability installed only for a storage-created managed
    * Oxigraph runtime configuration, never for an arbitrary SPARQL URL.
@@ -279,9 +279,7 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
     this.updateEndpoint = (options.updateEndpoint ?? options.queryEndpoint).replace(/\/$/, '');
     this.timeout = options.timeout ?? DEFAULT_SPARQL_HTTP_TIMEOUT_MS;
     this.managedByDkg = options.managedByDkg === true;
-    this.managedOxigraph = isManagedOxigraphRuntimeConstructionAuthorityV1(
-      constructionAuthority,
-    );
+    this.managedOxigraph = isManagedOxigraphRuntimeConstructionAuthorityV1(constructionAuthority);
     const managedRuntimeHooks = getManagedOxigraphRuntimeHooksV1(constructionAuthority);
     const managedRecovery = this.managedOxigraph
       ? snapshotManagedRecoveryCapability(options.managedRecovery)
@@ -311,6 +309,7 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
     this.consistencyProfile = this.managedOxigraph
       ? 'atomic-readback'
       : resolveConsistencyProfile(options);
+    this.readGraphCapabilities = sparqlHttpReadGraphCapabilities(this.supportsConsistency('atomic-update'), managedRuntimeHooks?.settlesEarlierProcessUpdates);
     this.scheduler = options.scheduler ?? externalStorePriorityScheduler;
     this.now = options.now ?? monotonicNow;
     this.slowQueryThresholdMs = normalizeNonNegativeNumber(

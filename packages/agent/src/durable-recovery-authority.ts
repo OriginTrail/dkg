@@ -1,3 +1,4 @@
+import { withExchangeChainViews, type ExchangeChainViews } from './sync/requester/exchange-chain-views.js';
 import type { AuthenticateHeldAsset } from './sync/requester/held-assets-contracts.js';
 import type { ChainAdapter } from '@origintrail-official/dkg-chain';
 import type { RegisteredContextGraphAuthority } from './registered-context-graph-authority.js';
@@ -18,6 +19,11 @@ export interface DurableRecoveryAuthority {
   isRegisteredPublic(contextGraphId: string, signal?: AbortSignal): boolean | Promise<boolean>;
   authenticate(asset: VerifiedGraphScopedAsset, deadline: number, signal?: AbortSignal):
     AuthenticatedGraphScopedAsset | Promise<AuthenticatedGraphScopedAsset>;
+  /**
+   * Run the exchange that asked a peer for `assetUals`: until it ends, `authenticate`
+   * reads their chain views together. `owner` is the node that hears of new versions.
+   */
+  readonly sharingChainViews?: <T>(owner: object, assetUals: readonly string[], exchange: () => Promise<T>) => Promise<T>;
   /** Authenticate a proven local copy. An authenticated mismatch is a typed result; unavailable evidence rejects. */
   readonly authenticateHeld?: AuthenticateHeldAsset;
 }
@@ -50,6 +56,8 @@ export interface RecoveryAuthorityDependencies {
   verifyContextGraphBinding(id: string, onChainId: string, signal?: AbortSignal): Promise<boolean>;
   resolveAuthority(id: string, signal?: AbortSignal): Promise<RegisteredContextGraphAuthority>;
   warn(message: string): void;
+  /** A peer sent another version of the asset than the chain's latest, whose root is `latestRoot`. */
+  noteLatestRoot?(contextGraphId: string, ual: string, latestRoot: string): void;
 }
 
 /** Construct an exchange-owned policy without exposing lifecycle internals on DKGAgent. */
@@ -58,13 +66,19 @@ export function createRecoveryAuthority(
 ): DurableRecoveryAuthority {
   const evidence = input.registeredPublicEvidence;
   const verifyContextGraphBinding = memoizeRecoveryBindingProof(dependencies.verifyContextGraphBinding);
+  let sharedViews: ExchangeChainViews | undefined;
   return {
+    sharingChainViews: (owner, assetUals, exchange) => withExchangeChainViews(owner, dependencies.chain, assetUals, async views => {
+      sharedViews = views;
+      try { return await exchange(); } finally { sharedViews = undefined; }
+    }),
     admitVerifiedPage() { /* Ordinary exchanges preserve verified legacy compatibility. */ },
     coalescing: evidence ? 'owner-only' : 'allowed',
     isRegisteredPublic: async (id, signal) => evidence?.usableFor(id, signal) === true
       || (await dependencies.resolveAuthority(id, signal)).kind === 'public',
     authenticate: (asset, deadline, signal) => authenticateDurableGraphScopedAsset({
-      chain: dependencies.chain, asset, verifyContextGraphBinding, deadline, signal,
+      chain: dependencies.chain, asset, verifyContextGraphBinding, sharedViews, deadline, signal,
+      onOtherRoot: latestRoot => dependencies.noteLatestRoot?.(asset.contextGraphId, asset.ual, latestRoot),
       onRetry: (error, attempt, maxAttempts) => dependencies.warn(
         `Retrying graph-scoped durable authentication for ${asset.ual} `
         + `after transient chain verification failure (${attempt}/${maxAttempts}): `

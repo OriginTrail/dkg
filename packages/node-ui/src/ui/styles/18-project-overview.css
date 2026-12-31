@@ -165,6 +165,8 @@
 .v10-po-join-addr { font-size: var(--fs-micro); font-family: var(--font-mono); color: var(--text-tertiary); }
 .v10-po-join-actions { display: flex; gap: var(--space-6); flex-shrink: 0; }
 .v10-po-join-btn:disabled { opacity: var(--opacity-disabled); }
+/* The node's reason can hold a long id. */
+.v10-po-join .ds-note { overflow-wrap: anywhere; }
 .v10-po-pipeline {
   display: flex;
   flex-direction: column;

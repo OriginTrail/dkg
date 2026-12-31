@@ -62,7 +62,7 @@
 
 import { BoundedRepeatLifecycle, createUnrefRepeatTimers } from '../bounded-repeat-lifecycle.js';
 import { classifyDurableProgress, type ContextGraphReadAuthorityDecision } from '@origintrail-official/dkg-agent';
-import { selectedSharedMemoryLaneActive } from '../catchup-selected-lane.js';
+import { selectedCatchupState } from '../shared-memory-catchup-admission.js';
 import { classifyNameHashOnlyCatchup } from '../context-graph-readiness.js';
 import type { ContextGraphCatchupProgressSource } from './context-graph-catchup-progress.js';
 import {
@@ -120,6 +120,7 @@ export function cancelContextGraphReadinessRepeats(): void {
  */
 export const readinessRepeatProgress: ContextGraphCatchupProgressSource = Object.freeze({
   catchingUp: (contextGraphId: string) => daemonState.backgroundCatchups.catchingUp(contextGraphId),
+  admittedPublic: (contextGraphId: string) => daemonState.backgroundCatchups.admittedPublic(contextGraphId),
   hurry: (contextGraphId: string) => daemonState.backgroundCatchups.hurry(contextGraphId),
 });
 
@@ -162,6 +163,7 @@ function stalledWithoutProgress(job: CatchupJob): boolean {
 
 /** The repeats that follow one subscribe call's job for one graph. */
 class ReadinessRepeatSequence {
+  readonly admittedPublic: boolean;
   readonly #caller: ContextGraphReadinessRepeatCaller;
   /** The runner that ran the first job: a daemon that has replaced it is not the one this belongs to. */
   readonly #runner = daemonState.catchupRunner;
@@ -175,6 +177,7 @@ class ReadinessRepeatSequence {
 
   constructor(caller: ContextGraphReadinessRepeatCaller, owner: ContextGraphCatchupCoordinator) {
     this.#caller = caller;
+    this.admittedPublic = admitsRepeat(caller.admissionAuthority);
     this.#schedule = new BoundedRepeatLifecycle(CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS, readinessRepeatTimers, () => {
       owner.forget(caller.contextGraphId, this);
     });
@@ -201,7 +204,7 @@ class ReadinessRepeatSequence {
   /** The last attempt found the graph's selected lane not active, and it is active now. */
   #laneNowActive(): boolean {
     return this.#laneFoundInactive
-      && selectedSharedMemoryLaneActive(this.#caller.agent, this.#caller.contextGraphId);
+      && selectedCatchupState(this.#caller.agent, this.#caller.contextGraphId) === 'selected';
   }
 
   /**

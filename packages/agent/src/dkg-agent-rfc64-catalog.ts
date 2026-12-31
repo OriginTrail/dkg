@@ -1,6 +1,13 @@
+import { describeSeedRequestFailure } from './rfc64-seed-search.js';
+import { ResponsibilityBatchTiming } from './internal/responsibility-batch-timing.js';
+import { captureCatalogSelection } from './internal/catalog-selection-transition.js';
 import type { Rfc64CatalogSelectionV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
 export type { Rfc64CatalogSelectionV1, Rfc64CatalogConnectionReplayStatusV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
 import { selectCatalogReplayGraphsV1, resolveCatalogReplayRolesV1, type CatalogReplayRolesV1 } from './rfc64/catalog-replay-selection-v1.js';
+import { forgetRefusingPeer, forgetReplayRefusals, noteReplayAnswer } from './internal/refused-replay-peers.js';
+import { scheduleAcceptedCatalogRecovery } from './internal/accepted-catalog-recovery.js';
+import { asksAboutList, duringAuthorityLook, isAuthorityLookRunning, lookAgainWhileListsDiffer, startLooksAfresh } from './internal/authority-looks.js';
+import { beginMemberListWatch, forgetMemberList, memberListFacts, watchMemberLists } from './internal/member-list-watch.js';
 import { createCatalogReplayTransportV1, type CatalogReplayTransportV1 } from './rfc64/catalog-replay-transport-v1.js';
 import { Rfc64CatalogReplayRunReporterV1 } from './rfc64/catalog-replay-run-reporter-v1.js';
 // SPDX-License-Identifier: Apache-2.0
@@ -24,30 +31,11 @@ import { waitForRfc64ScheduledResponsibilityDelayV1 } from './rfc64/abort-v1.js'
  * Gate-1 boundary: staging a fetched head is the terminal step. Nothing here
  * admits candidate rows or activates KA / SWM / VM state.
  */
-
-// SPDX-License-Identifier: Apache-2.0
-/**
- * RFC-64 Gate 1 public author-catalog wiring, extracted as a DKGAgent mixin
- * holder. Methods take `this: DKGAgent` so cross-mixin calls resolve against
- * the composed class.
- *
- * Responsibilities:
- *   - construct + start {@link Rfc64PublicCatalogServiceV1} on the production
- *     router during `start()` (dormant when no `dataDir` opened the RFC-64
- *     persistence), and drain + close it during `stop()`;
- *   - expose the author path (sign + durably stage the direct-author issuer
- *     delegation, produce + durably stage + best-effort announce its bound
- *     genesis head) and the accepted-open-policy seed used by both sides;
- *   - expose read-only observability for tests / evidence.
- *
- * Gate-1 boundary: staging a fetched head is the terminal step. Nothing here
- * admits candidate rows or activates KA / SWM / VM state.
- */
 import { type Rfc64CatalogTargetLeaseV1, Rfc64CatalogTargetTrackerV1, rfc64CatalogTargetExactIdentityKeyV1 } from './rfc64/catalog-operational-targets-v1.js';
 import { evaluateRfc64CatalogCompletionV1 } from './rfc64/catalog-completion-evidence-v1.js';
 export { RFC64_CATALOG_TARGET_MAX_ENTRIES_V1, RFC64_CATALOG_TARGET_MAX_CONTEXT_OVERFLOWS_V1, type Rfc64CatalogTargetLeaseV1, Rfc64CatalogTargetTrackerV1, rfc64CatalogTargetExactIdentityKeyV1, projectRfc64OperationalRowCountsV1 } from './rfc64/catalog-operational-targets-v1.js';
 import { SYSTEM_CONTEXT_GRAPHS, DKGEvent, ZERO_DIGEST32_V1, MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1, contextGraphDataGraphUri, contextGraphMetaGraphUri, assertContextGraphIdV1, assertNetworkIdV1, assertSignedAuthorCatalogBucketEnvelopeV1, assertSignedAuthorCatalogDirectoryNodeEnvelopeV1, assertSignedAuthorCatalogHeadEnvelopeV1, assertSignedAuthorCatalogIssuerDelegationEnvelopeV1, computeAuthorCatalogScopeDigestV1, computeControlSignatureVariantDigestHex, createOperationContext, deriveAuthorCatalogScopeFromHeadV1, type AssertionCoordinateV1, type ByteLengthV1, type CanonicalGraphScopedAuthorSealV1, type CatalogSealDeploymentProfileV1, type OperationContext, type ContextGraphIdV1, type Digest32V1, type EvmAddressV1, type KaIdV1, type NetworkIdV1, type SubGraphNameV1, type TimestampMsV1, type DecimalU64V1, type AuthorCatalogScopeV1, type CountV1, type SignedAuthorCatalogBucketEnvelopeV1, type SignedAuthorCatalogDirectoryNodeEnvelopeV1, type SignedAuthorCatalogHeadEnvelopeV1 } from '@origintrail-official/dkg-core';
-import { assertContextGraphAuthorityIndexId, verifyControlEnvelopeIssuerSignatureV1, withRpcRequestContext, type ContextGraphAuthorityIndexId, type ContextGraphAuthorityIndexRevisionReader, type ContextGraphAuthoritySnapshot, type ContextGraphAuthorityReader, type ContextGraphAuthorityReaderCapability } from '@origintrail-official/dkg-chain';
+import { assertContextGraphAuthorityIndexId, verifyControlEnvelopeIssuerSignatureV1, withRpcRequestContext, type ContextGraphAuthorityIndexId, type ContextGraphAuthorityIndexRevisionReader, type ContextGraphAuthorityReadOptions, type ContextGraphAuthoritySnapshot, type ContextGraphAuthorityReader, type ContextGraphAuthorityReaderCapability } from '@origintrail-official/dkg-chain';
 import { ethers } from 'ethers';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import { resolveChainFinalityConfirmationsV1 } from './chain-finality-confirmations-v1.js';
@@ -67,7 +55,7 @@ import type { Rfc64AuthorCatalogEip191SignerV1 } from './rfc64/author-catalog-pr
 import type { Rfc64CatalogShadowExecutionStatusV1 } from './rfc64/catalog-shadow-observability-v1.js';
 import { RFC64_CATALOG_AUTHORITY_REFRESH_POLICY_V1, snapshotRfc64CatalogDeploymentProfileV1 } from './rfc64/catalog-authority-config-v1.js';
 import type { AcceptedOpenCatalogPolicyV1 } from './rfc64/open-catalog-policy-v1.js';
-import { rfc64CatalogLookupFailedAsV1 } from './rfc64/catalog-policy-decision-probe-v1.js';
+import { noteRfc64CatalogPolicyUndecidedV1, rfc64CatalogLookupFailedAsV1 } from './rfc64/catalog-policy-decision-probe-v1.js';
 import { resolveRfc64CatalogAuthorizationRosterV1, type AcceptRfc64CatalogAccessSnapshotInputV1, type AcceptedRfc64CatalogAccessSnapshotV1, type Rfc64CatalogAccessPolicyRegistryOptionsV1, type Rfc64CatalogLocalAuthorizationScopeV1 } from './rfc64/catalog-access-policy-v1.js';
 import { scopeRfc64CatalogAccessAuthorityV1 } from './rfc64/manual-catalog-authority-scope-v1.js';
 import type { Rfc64PublicCatalogCurrentReceiverReconcilerV1 } from './rfc64/public-catalog-receiver-v1.js';
@@ -92,6 +80,9 @@ import { createRfc64CatalogNativeScopedReadProviderV1 } from './rfc64/catalog-na
 import { projectRfc64CatalogReceiverAuthorityV1, resolveRfc64CatalogResponsibilityAuthorityV1, type Rfc64CatalogAuthorityPolicyV1, type Rfc64CatalogExecutionPlanV1, } from './rfc64/public-catalog-activation-config-v1.js';
 import { Rfc64CatalogResponsibilityRegistryV1, projectRfc64CatalogRuntimeSelectionV1, type Rfc64CatalogResponsibilitySelectionV1, } from './rfc64/catalog-responsibility-registry-v1.js';
 import { Rfc64CatalogResponsibilityRosterV1 } from './internal/rfc64-catalog-responsibility-roster-v1.js';
+import { awaitsRfc64FirstFollowDecisionV1, isRfc64ResponsibilityScheduledV1, recordRfc64FollowDecisionV1 } from './internal/rfc64-first-follow-decision-v1.js';
+import { carryOverOwnerLists } from './internal/owner-list-carry-over.js';
+import { ListsBesideOpenPublishV1 } from './internal/lists-beside-open-publish.js';
 import { projectRfc64CatalogTransportStateV1, rfc64CatalogResponsibilityOwnsAuthorityWorkloadV1, type Rfc64CatalogRolloutModeV1 } from './rfc64/catalog-rollout-authority-v1.js';
 import { isRfc64AuthorityRpcCircuitOpenErrorV1, type Rfc64AuthorityReadCoordinatorSnapshotV1, type Rfc64AuthorityReadRunOptionsV1 } from './rfc64/authority-rpc-circuit-breaker-v1.js';
 import { composeRfc64FinalizedCatalogAuthorityV1, composeRfc64RegisteredRosterVersionV1, composeRfc64UnregisteredCatalogAuthorityV1, parseRfc64AuthoritySnapshotV1, type Rfc64ReleaseNativeAuthoritySnapshotV1 } from './rfc64/release-native-catalog-authority-v1.js';
@@ -114,6 +105,7 @@ export interface Rfc64CatalogAuthorSignerV1 {
 export type Rfc64OpenCatalogAuthorSignerV1 = Rfc64CatalogAuthorSignerV1;
 
 import { RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1, RFC64_PRIVATE_ROSTER_VERSION_RADIX_V1, readPrivateRosterGeneration } from './private-roster-version.js';
+import { signedPeerWalletsOf } from './private-graph-member-proof.js';
 
 export interface AcceptOpenContextGraphPolicyInputV1 {
   readonly networkId: NetworkIdV1;
@@ -391,6 +383,7 @@ interface Rfc64ScheduledResponsibilityStateV1 {
     string,
     Readonly<Rfc64ScheduledFinalizedAbsenceRetryV1>
   >;
+  readonly timing: ResponsibilityBatchTiming;
   activityRevision: number;
   producerHolds: number;
 }
@@ -406,6 +399,7 @@ function rfc64ScheduledResponsibilityStateForV1(
       activeTargets: new Set(),
       retryTimers: new Set(),
       finalizedAbsenceRetries: new Map(),
+      timing: new ResponsibilityBatchTiming(),
       activityRevision: 0,
       producerHolds: 0,
     };
@@ -422,23 +416,6 @@ const RFC64_SCHEDULED_RESPONSIBILITY_QUIET_MS_V1 = 25;
 const RFC64_SCHEDULED_RESPONSIBILITY_MAX_COALESCE_MS_V1 = 1_000;
 const RFC64_SCHEDULED_RESPONSIBILITY_RETRY_MS_V1 = 30_000;
 const RFC64_SCHEDULED_FINALIZED_ABSENCE_RETRY_DELAYS_MS_V1 = Object.freeze([
-  30_000,
-  60_000,
-  120_000,
-  240_000,
-]);
-const RFC64_AUTHORITY_CATALOG_RECOVERY_RETRY_DELAYS_MS_V1 = Object.freeze([
-  250,
-  1_000,
-  4_000,
-]);
-/**
- * A join-approved replica can accept its policy before its providers have the
- * roster that names it. Only that replica keeps asking for this long.
- */
-const RFC64_JOIN_DERIVED_CATALOG_RECOVERY_RETRY_DELAYS_MS_V1 = Object.freeze([
-  ...RFC64_AUTHORITY_CATALOG_RECOVERY_RETRY_DELAYS_MS_V1,
-  15_000,
   30_000,
   60_000,
   120_000,
@@ -706,6 +683,8 @@ function rfc64CatalogAuthorityGenerationChangedV1(
     && (
       previous.policyDigest !== accepted.policyDigest
       || previous.roster?.version !== accepted.roster?.version
+      // The members can also change at the same version; the registry keeps them in canonical order.
+      || JSON.stringify(previous.roster?.members) !== JSON.stringify(accepted.roster?.members)
     );
 }
 
@@ -745,6 +724,15 @@ function isCurrentRfc64CatalogResponsibilityRevisionV1(
   revision: number,
 ): boolean {
   return rfc64CatalogResponsibilityRevisionsV1.get(agent)?.get(contextGraphId) === revision;
+}
+
+export function finalizeRfc64AuthorityAcceptanceV1(agent: DKGAgent, id: string,
+  accepted: 'snapshot' | 'open' | (Rfc64CatalogAuthorityProgressV1 & { state: 'accepted' })): void {
+  if (typeof accepted === 'string') {
+    markRfc64DirectAcceptedCompatibilityV1(agent, id);
+    if (accepted === 'snapshot') noteRfc64AcceptedAuthorityOriginV1(agent, id, 'authenticated');
+  } else setRfc64CatalogAuthorityProgressV1(agent, id, accepted);
+  agent.notifyRfc64PrivatePlacementPolicyReadyV1(id);
 }
 
 function setRfc64CatalogAuthorityProgressV1(
@@ -910,11 +898,13 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
             contextGraphId: contextGraphId as ContextGraphIdV1,
             ...(signal === undefined ? {} : { signal }),
           });
+          noteReplayAnswer(this, contextGraphId, remotePeerId, true);
           return Object.freeze({
             status: 'completed' as const,
             targets: completion.heads,
           });
         } catch (error) {
+          noteReplayAnswer(this, contextGraphId, remotePeerId, this.isRfc64JoinDerivedAcceptedAuthorityV1(contextGraphId), error);
           if (
             error instanceof Rfc64PublicCatalogTransportErrorV1
             && error.code === 'catalog-transport-policy-denied'
@@ -1435,6 +1425,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
   async resolveRfc64VerifiedPrivateRosterV1(
     this: DKGAgent,
     contextGraphId: string,
+    options: Pick<ContextGraphAuthorityReadOptions, 'freshness'> = {},
   ): Promise<readonly EvmAddressV1[] | null> {
     // The creator's explicit local-first registration marker already proves
     // this graph has no chain roster. Reading the general member-recovery
@@ -1474,7 +1465,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
         // store awaits. The general recovery helper would ask the accepted
         // catalog policy to authorize the roster needed to authorize that
         // same catalog transport, leaving cold approved replicas stuck.
-        const before = await this.readRfc64RegisteredAuthoritySnapshotV1(contextGraphId)
+        const before = await this.readRfc64RegisteredAuthoritySnapshotV1(contextGraphId, undefined, options)
           .catch(() => undefined);
         if (before === undefined) return null;
         if (before === null) {
@@ -1482,7 +1473,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
             .catch(() => null);
           const own = await this.getOwnCgMetaFacts(contextGraphId)
             .catch(() => null);
-          const after = await this.readRfc64RegisteredAuthoritySnapshotV1(contextGraphId)
+          const after = await this.readRfc64RegisteredAuthoritySnapshotV1(contextGraphId, undefined, options)
             .catch(() => undefined);
           if (
             merged === null
@@ -1560,30 +1551,35 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     this: DKGAgent,
     contextGraphId: string,
     authorizationScope?: Readonly<Rfc64CatalogLocalAuthorizationScopeV1>,
+    options: Pick<ContextGraphAuthorityReadOptions, 'freshness'> = {},
   ): Promise<EvmAddressV1 | null> {
     // Transport authorization already owns an accepted-current, immutable
-    // policy/roster generation. Reuse its exact member set inside this one
-    // authorization attempt instead of performing another live chain roster
+    // policy/roster generation. Reuse its exact member set within a transfer
+    // or exchange that has asked the chain, instead of another live roster
     // read. Non-transport callers omit the scope and retain the live path.
     const roster = await resolveRfc64CatalogAuthorizationRosterV1(
       contextGraphId as ContextGraphIdV1,
       authorizationScope,
-      () => this.resolveRfc64VerifiedPrivateRosterV1(contextGraphId),
+      () => this.resolveRfc64VerifiedPrivateRosterV1(contextGraphId, options),
     );
-    if (roster === null) return null;
+    const agents = roster === null ? [] : this.findRfc64CatalogLocalAgentsV1(contextGraphId, roster);
+    return agents.length === 1 ? agents[0]! : null;
+  }
+
+  /** The agents of this node on this member list: the one that stands for it, or all when that isn't clear. */
+  findRfc64CatalogLocalAgentsV1(this: DKGAgent, contextGraphId: string, roster: readonly string[]): readonly EvmAddressV1[] {
     const rosterSet = new Set<EvmAddressV1>();
     for (const address of roster) {
-      if (!ethers.isAddress(address) || address === ethers.ZeroAddress) return null;
+      if (!ethers.isAddress(address) || address === ethers.ZeroAddress) return [];
       rosterSet.add(address.toLowerCase() as EvmAddressV1);
     }
-    if (rosterSet.size === 0) return null;
     const configured = this.config.rfc64CatalogAccessPolicyAuthority
       ?.localAgentAddress
       ?.toLowerCase();
     if (configured !== undefined) {
       return ethers.isAddress(configured) && rosterSet.has(configured as EvmAddressV1)
-        ? configured as EvmAddressV1
-        : null;
+        ? [configured as EvmAddressV1]
+        : [];
     }
 
     const registeredAgents = new Set<EvmAddressV1>();
@@ -1613,10 +1609,9 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       approvedAgent !== undefined
       && registeredAgents.has(approvedAgent as EvmAddressV1)
       && rosterSet.has(approvedAgent as EvmAddressV1)
-    ) return approvedAgent as EvmAddressV1;
+    ) return [approvedAgent as EvmAddressV1];
 
-    const matching = [...nodeAgents].filter((address) => rosterSet.has(address));
-    return matching.length === 1 ? matching[0]! : null;
+    return [...nodeAgents].filter((address) => rosterSet.has(address));
   }
 
   /** Canonical coordinated boundary for one registered authority snapshot. */
@@ -1624,7 +1619,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     this: DKGAgent,
     contextGraphId: string,
     signal?: AbortSignal,
-    runOptions: Rfc64AuthorityReadRunOptionsV1 = {},
+    runOptions: Rfc64AuthorityReadRunOptionsV1 & Pick<ContextGraphAuthorityReadOptions, 'freshness'> = {},
   ) {
     if (await this.isLocalFirstUnregisteredContextGraph(contextGraphId)) return null;
     return this.rfc64AuthorityReadCoordinatorV1.run(
@@ -1633,7 +1628,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
         try {
           const target = await this.resolveFinalizedContextGraphAuthorityTargetV1(
             contextGraphId,
-            evidence.agentResolverReadOptions(readSignal),
+            { ...evidence.agentResolverReadOptions(readSignal), freshness: runOptions.freshness },
           );
           readSignal.throwIfAborted();
           if (target === null) return null;
@@ -1668,21 +1663,23 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
    * per-message catalog admission hook — leave it off: refused, they defer
    * without reaching a provider, and admitting one probe per inbound message
    * for the length of an outage is the stampede the circuit exists to prevent.
+   *
+   * That hook asks with `freshness: 'bounded'`: "not registered" may then come from the node's own
+   * index of the chain, within its age limit. For a join decision it always comes from the chain.
    */
   async readRfc64CurrentCuratorAuthorityBindingV1(
     this: DKGAgent,
     contextGraphId: string,
-    options: { admitWhileOpen?: boolean } = {},
+    options: { admitWhileOpen?: boolean } & Pick<ContextGraphAuthorityReadOptions, 'freshness'> = {},
   ): Promise<Readonly<{
     agentAddress: EvmAddressV1;
     authorityEra: DecimalU64V1;
   }> | null> {
-    const registeredAuthority = await this.readRfc64RegisteredAuthoritySnapshotV1(
-      contextGraphId,
-      undefined,
-      options.admitWhileOpen === true ? { admitWhileOpen: true } : {},
-    );
-    if (registeredAuthority !== null) {
+    const registeredAuthority = await this.readRfc64RegisteredAuthoritySnapshotV1(contextGraphId, undefined,
+      options.admitWhileOpen === true ? { admitWhileOpen: true } : { freshness: options.freshness });
+    if (registeredAuthority !== null && !await this.isAnothersRegistration(
+      contextGraphId, registeredAuthority.expectedOnChainId, registeredAuthority.snapshot.owner,
+    )) {
       const { expectedNameHash, snapshot } = registeredAuthority;
       if (!snapshot.active || snapshot.nameHash !== expectedNameHash) return null;
       return Object.freeze({
@@ -1709,8 +1706,9 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     return scopeRfc64CatalogAccessAuthorityV1({
       manual: this.config.rfc64CatalogAccessPolicyAuthority,
       manualContextGraphs: this.config.rfc64CatalogManualTrustRootContextGraphs,
+      // Asked for every catalog message, so this one may answer from the node's own chain index.
       resolveLocalAgentAddress: (contextGraphId, scope) =>
-        this.resolveRfc64CatalogLocalAgentAddressV1(contextGraphId, scope),
+        this.resolveRfc64CatalogLocalAgentAddressV1(contextGraphId, scope, { freshness: 'bounded' }),
       resolveRemoteAgentAddress: (peerId, contextGraphId) =>
         this.resolveRfc64CatalogRemoteAgentAddressV1(peerId, contextGraphId),
     });
@@ -1718,17 +1716,17 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
 
   /**
    * Resolve a catalog peer from authenticated, Context-Graph-scoped state.
-   * A peer may advertise a generic agent profile after a private transfer has
-   * already begun. That profile need not be the agent approved for this graph.
-   * Prefer the verified delegatee or curator binding, so late profile gossip
-   * cannot change the identity used for catalog authorization mid-transfer.
+   * An agent profile is the peer's own statement and never counts here. The
+   * agent's signed delegation, the approving curator's binding, or the wallet
+   * that signed this peer's sync requests for the graph names the agent.
    */
   async resolveRfc64CatalogRemoteAgentAddressV1(
     this: DKGAgent,
     remotePeerId: string,
     contextGraphId: ContextGraphIdV1,
   ): Promise<EvmAddressV1 | null> {
-    if (await this.hasConfirmedMetaState(contextGraphId).catch(rfc64CatalogLookupFailedAsV1(false))) {
+    const confirmed = await this.hasConfirmedMetaState(contextGraphId).catch(rfc64CatalogLookupFailedAsV1(false));
+    if (confirmed) {
       const delegatedAgents = new Set<EvmAddressV1>();
       const delegateePeers = await this.getContextGraphAllowedDelegateePeers(contextGraphId)
         .catch(rfc64CatalogLookupFailedAsV1(new Map<string, string[]>()));
@@ -1757,7 +1755,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           && requesterState.curatorAuthorityEra !== undefined
         ) {
           const current = await this.readRfc64CurrentCuratorAuthorityBindingV1(
-            contextGraphId,
+            contextGraphId, { freshness: 'bounded' },
           ).catch(rfc64CatalogLookupFailedAsV1(null));
           if (
             current?.agentAddress === requesterState.curatorAgentAddress
@@ -1767,12 +1765,10 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       }
     }
 
-    const discovered = (await this.findAgentByPeerId(remotePeerId))
-      ?.agentAddress
-      ?.toLowerCase();
-    return discovered !== undefined && /^0x[0-9a-f]{40}$/u.test(discovered)
-      ? discovered as EvmAddressV1
-      : null;
+    const signedWallet = signedPeerWalletsOf(this).walletOf(contextGraphId, remotePeerId);
+    // Without confirmed metadata a member that hasn't signed looks like someone who isn't a member: no answer yet.
+    if (signedWallet === undefined && !confirmed) noteRfc64CatalogPolicyUndecidedV1();
+    return (signedWallet ?? null) as EvmAddressV1 | null;
   }
 
   /** Read the newest curator-authored roster generation held in authenticated metadata. */
@@ -2092,29 +2088,21 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     contextGraphId: string,
     reason: Parameters<Rfc64CatalogResponsibilityRegistryV1['setResponsibility']>[1],
   ): Rfc64CatalogResponsibilitySelectionV1 {
-    const registry = rfc64CatalogResponsibilityRegistryForV1(
-      this,
-      this.config.rfc64CatalogExecutionPlan,
-    );
+    const registry = rfc64CatalogResponsibilityRegistryForV1(this, this.config.rfc64CatalogExecutionPlan);
+    const publishSelection = captureCatalogSelection(this, this.config, contextGraphId,
+      { kind: 'responsibility', removing: reason === null });
     const transition = registry.setResponsibility(contextGraphId, reason);
-    if (
-      transition.changed
-      && rfc64CatalogResponsibilityOwnsAuthorityWorkloadV1(
-        this.config.rfc64CatalogExecutionPlan,
-        contextGraphId,
-      )
-    ) {
-      this.handleRfc64CatalogReceiverSelectionTransitionV1(
-        contextGraphId,
-        {
-          kind: 'responsibility',
-          previousReceiverActive:
-            transition.previous.active && transition.previous.mode !== 'legacy',
-          nextReceiverActive:
-            transition.next.active && transition.next.mode !== 'legacy',
-        },
-      );
+    if (!transition.next.active) forgetReplayRefusals(this, contextGraphId);
+    if (!this.subscribedContextGraphs.has(contextGraphId)) forgetMemberList(this, contextGraphId);
+    else if (transition.next.responsibilityReason === 'private-membership') {
+      const unwatchedBefore = transition.previous.responsibilityReason !== 'private-membership';
+      beginMemberListWatch(this, contextGraphId, unwatchedBefore, !this.isRfc64CatalogAuthorityUnsettledV1(contextGraphId));
+      // The index and the contract still named different members when this node stopped following the graph.
+      if (unwatchedBefore && startLooksAfresh(this, contextGraphId)) {
+        this.rfc64PublicCatalogOwnerV1.requestAuthorityRefresh(contextGraphId);
+      }
     }
+    publishSelection?.(transition);
     // Authority acceptance has its own wake; responsibility only wakes on activation.
     if (transition.changed && transition.next.active && transition.next.mode !== 'legacy') {
       this.requestRfc64OwedShareInventoryDrainV1();
@@ -2241,6 +2229,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
         && await roster.read(() => this.hasRfc64VerifiedPrivateMembershipV1(contextGraphId)));
       if (decision.keep !== undefined) return decision.keep;
       const next = commit(decision.reason);
+      recordRfc64FollowDecisionV1(this, contextGraphId, subscription);
       if (
         finalizedAuthorityEvidence?.snapshot !== null
         && finalizedAuthorityEvidence?.snapshot !== undefined
@@ -2370,9 +2359,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     const targets = state.targets;
     // Retry nudges do not invalidate evidence already being read. Real lifecycle
     // changes use the default path and still advance the revision immediately.
-    const retry = state.finalizedAbsenceRetries.get(contextGraphId);
-    if (options.coalesceExisting && (targets.has(contextGraphId)
-      || state.activeTargets.has(contextGraphId) || (retry && state.retryTimers.has(retry.key)))) return true;
+    if (options.coalesceExisting && isRfc64ResponsibilityScheduledV1(state, contextGraphId)) return true;
     const revision = nextRfc64CatalogResponsibilityRevisionV1(this, contextGraphId);
     const subscription = this.subscribedContextGraphs.get(contextGraphId);
     const pendingWireIdentity = subscription !== undefined
@@ -2407,6 +2394,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       return true;
     }
     targets.set(contextGraphId, revision);
+    state.timing.queued();
     state.activityRevision += 1;
     if (state.producerHolds > 0) return true;
     const scheduled = this.rfc64BackgroundWorkDispatcherV1.scheduleKeyed(
@@ -2556,6 +2544,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
   ): Promise<void> {
     const state = rfc64ScheduledResponsibilityStateForV1(this);
     const pending = state.targets;
+    state.timing.queued();
     const coalesceDeadline = Date.now()
       + RFC64_SCHEDULED_RESPONSIBILITY_MAX_COALESCE_MS_V1;
     let observedActivityRevision = state.activityRevision;
@@ -2585,6 +2574,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     }
     if (targets.length === 0) return;
     for (const [id] of targets) state.activeTargets.add(id);
+    const timing = state.timing.take(targets.length, this.log);
     try {
 
       // Apply terminal/local-only lifecycle state before starting shared index
@@ -2645,10 +2635,10 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
 
       let requests: ReadonlyMap<string, Rfc64CatalogAuthorityRefreshRequestV1>;
       try {
-        requests = await this.createRfc64CatalogAuthorityRefreshRequestsV1(
+        requests = await timing.chain(this.createRfc64CatalogAuthorityRefreshRequestsV1(
           Object.freeze(authorityTargets.map(([contextGraphId]) => contextGraphId)),
           ownerSignal,
-        );
+        ));
         ownerSignal.throwIfAborted();
         for (const [contextGraphId] of authorityTargets) {
           if (!requests.has(contextGraphId)) {
@@ -2662,6 +2652,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           pending.clear();
           throw ownerSignal.reason ?? error;
         }
+        timing.end();
         try {
           await waitForRfc64ScheduledResponsibilityDelayV1(
             ownerSignal,
@@ -2733,6 +2724,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
                 error instanceof Error ? error.message : String(error)
               }`,
             );
+            timing.end();
             try {
               await waitForRfc64ScheduledResponsibilityDelayV1(
                 ownerSignal,
@@ -2770,7 +2762,10 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           );
         }
       }
-    } finally { for (const [id] of targets) state.activeTargets.delete(id); }
+    } finally {
+      timing.end();
+      for (const [id] of targets) state.activeTargets.delete(id);
+    }
   }
 
   /** Test/operator fence for asynchronous access-policy responsibility reads. */
@@ -2796,29 +2791,33 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     signal?: AbortSignal,
     authorityRequest: Rfc64CatalogAuthorityRefreshRequestV1 = Object.freeze({ kind: 'auto' }),
   ): Promise<Rfc64ReleaseNativeAuthoritySnapshotV1 | null> {
-    for (let retry = 0; ; retry += 1) {
-      const outcome = await this.composeRfc64CatalogAccessAuthorityV1(
-        contextGraphId,
-        signal,
-        authorityRequest,
-      );
-      if (!(outcome instanceof Rfc64AuthorityFactsMovedV1)) return outcome;
-      const retryDelayMs = RFC64_AUTHORITY_FACTS_MOVED_RETRY_DELAYS_MS_V1[retry];
-      if (retryDelayMs === undefined) {
-        this.log.warn(
-          createOperationContext('system'),
-          `RFC-64 authority refresh for "${contextGraphId}" was discarded ${retry + 1} times because local authority facts kept changing; the next refresh pass retries it`,
-        );
-        return null;
+    return duringAuthorityLook(this, contextGraphId, async () => {
+      for (let retry = 0; ; retry += 1) {
+        const outcome = await this.composeRfc64CatalogAccessAuthorityV1(contextGraphId, signal, authorityRequest);
+        if (!(outcome instanceof Rfc64AuthorityFactsMovedV1)) return outcome;
+        const retryDelayMs = RFC64_AUTHORITY_FACTS_MOVED_RETRY_DELAYS_MS_V1[retry];
+        if (retryDelayMs === undefined) {
+          this.log.warn(
+            createOperationContext('system'),
+            `RFC-64 authority refresh for "${contextGraphId}" was discarded ${retry + 1} times because local authority facts kept changing; the next refresh pass retries it`,
+          );
+          return null;
+        }
+        await waitForRfc64AuthorityFactsMovedRetryV1(retryDelayMs, signal);
+        // A composition that started during the wait owns the outcome now.
+        if (!isCurrentRfc64CatalogAuthorityRevisionV1(
+          this,
+          contextGraphId,
+          outcome.authorityRevision,
+        )) return null;
       }
-      await waitForRfc64AuthorityFactsMovedRetryV1(retryDelayMs, signal);
-      // A composition that started during the wait owns the outcome now.
-      if (!isCurrentRfc64CatalogAuthorityRevisionV1(
-        this,
-        contextGraphId,
-        outcome.authorityRevision,
-      )) return null;
-    }
+    });
+  }
+
+  /** Whether the graph has no accepted authority, and nobody is looking at it. */
+  isRfc64CatalogAuthorityUnsettledV1(this: DKGAgent, contextGraphId: string): boolean {
+    return rfc64CatalogAuthorityProgressV1.get(this)?.get(contextGraphId)?.state !== 'accepted'
+      && !isAuthorityLookRunning(this, contextGraphId);
   }
 
   /** One composition; see {@link reconcileRfc64CatalogAccessAuthorityV1}. */
@@ -3044,8 +3043,9 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       // refuse to accept a composed snapshot if owner, policy, revocation, or
       // membership facts changed in the meantime.
       let metadataAuthorityRevision: string | null = null;
+      let memberListsDiffer = false;
       if (registeredAuthorityRead !== null) {
-        const { expectedNameHash, snapshot } = registeredAuthorityRead;
+        const { expectedNameHash, expectedOnChainId, snapshot } = registeredAuthorityRead;
         if (signal?.aborted) throw signal.reason;
         if (!snapshot.active || snapshot.nameHash !== expectedNameHash) {
           throw new Rfc64CatalogAuthorityResolutionErrorV1(
@@ -3058,7 +3058,8 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           metadataAuthorityRevision = this.contextGraphMetaProjection
             .readContextGraphAuthorityFactsRevision(contextGraphId);
           const localRoster = await this.resolveRfc64VerifiedPrivateRosterV1(contextGraphId);
-          if (localRoster === null) {
+          const chainRoster = await this.confirmPrivateRegistrationRoster(contextGraphId, expectedOnChainId, [...snapshot.participantAgents]);
+          if (localRoster === null || chainRoster.kind !== 'private') {
             // TRANSIENT, and typed so it is classified as such. `null` here
             // means the authenticated roster is not resolvable *yet* — not
             // that membership was revoked to empty, which arrives as a
@@ -3081,12 +3082,15 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
             (await this.getCgMeta(contextGraphId)).revokedAgents
               .map((address) => address.toLowerCase()),
           );
+          const indexed = new Set<string>(chainRoster.participantAgents.filter((address) => !revokedAgents.has(address)));
+          const current = localRoster.filter((address) => !revokedAgents.has(address));
+          memberListsDiffer = current.length !== indexed.size || current.some((address) => !indexed.has(address));
           const localRosterVersion = await this.readRfc64PrivateRosterVersionV1(contextGraphId);
           authoritativeSnapshot = Object.freeze({
             ...snapshot,
             participantAgents: Object.freeze([
               ...new Set([
-                ...snapshot.participantAgents,
+                ...snapshot.participantAgents.filter((agent) => chainRoster.participantAgents.includes(agent)),
                 ...localRoster,
               ].filter((address) => !revokedAgents.has(address))),
             ].sort()),
@@ -3303,11 +3307,8 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
         policyDigest: authority.policyDigest,
         roster: authority.roster,
       });
-      noteRfc64AcceptedAuthorityOriginV1(
-        this,
-        contextGraphId,
-        approvedPrivateReplicaAuthority === null ? 'authenticated' : 'join-approval',
-      );
+      noteRfc64AcceptedAuthorityOriginV1(this, contextGraphId,
+        approvedPrivateReplicaAuthority === null ? 'authenticated' : 'join-approval');
       const authorityGenerationChanged = rfc64CatalogAuthorityGenerationChangedV1(
         previousAuthority,
         acceptedAuthority,
@@ -3316,7 +3317,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
         service.deactivateReceiverContextGraph(contextGraphId);
         this.clearRfc64CatalogOperationalTargetsV1(contextGraphId);
       }
-      setRfc64CatalogAuthorityProgressV1(this, contextGraphId, {
+      finalizeRfc64AuthorityAcceptanceV1(this, contextGraphId, {
         state: 'accepted',
         retainsAcceptedAuthorityDuringRefresh: false,
         source: authority.source,
@@ -3325,6 +3326,16 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
         reason: null,
         updatedAtMs: Date.now(),
       });
+      lookAgainWhileListsDiffer(this, contextGraphId, memberListsDiffer,
+        () => this.rfc64PublicCatalogOwnerV1.requestAuthorityRefresh(contextGraphId));
+      // When no agent of this node is on the list any more, decide anew whether to follow the graph.
+      const members = acceptedAuthority.roster?.members.map(({ agentAddress }) => agentAddress) ?? null;
+      if (authority.source === 'finalized-chain' && members !== null
+        && this.findRfc64CatalogLocalAgentsV1(contextGraphId, members).length === 0
+        && this.readRfc64CatalogResponsibilityV1(contextGraphId).responsibilityReason === 'private-membership'
+        && asksAboutList(this, contextGraphId, authorityGenerationChanged)) {
+        this.scheduleRfc64CatalogResponsibilityReconciliationV1(contextGraphId);
+      }
       // Restart can restore all applied heads without a receiver completion.
       // Fresh accepted authority must also wake the live readiness verifier.
       if (approvedPrivateReplicaAuthority !== null) {
@@ -3414,55 +3425,14 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       retryIncompletePrivate?: boolean;
     }> = {},
   ): void {
-    const awaitsProviderAuthorization = options.awaitsProviderAuthorization === true;
-    const retryDelays = awaitsProviderAuthorization
-      ? RFC64_JOIN_DERIVED_CATALOG_RECOVERY_RETRY_DELAYS_MS_V1
-      : RFC64_AUTHORITY_CATALOG_RECOVERY_RETRY_DELAYS_MS_V1;
-    const workKey = `authority-catalog-recovery\0${contextGraphId}\0${policyDigest}`;
-    this.rfc64BackgroundWorkDispatcherV1.scheduleKeyed(workKey, async (signal) => {
-      for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
-        try {
-          await this.promoteRfc64OwnerSignedSwmInventoriesV1(contextGraphId, signal);
-          signal.throwIfAborted();
-          const replay = await this.requestRfc64CatalogHeadReplaysFromConnectedPeersV1(
-            contextGraphId,
-            signal,
-          );
-          // A private join may accept its owner-signed policy before both
-          // peers have the current member roster. A peer may answer replay
-          // while the subsequent native fetch is still denied. The replay
-          // runtime's settled parity, not an answered request alone, is the
-          // evidence that the promised catalog rows were applied, so that
-          // replica keeps this bounded demand alive until the parity is clean.
-          if (!awaitsProviderAuthorization && !options.retryIncompletePrivate) return;
-          const progress = this.rfc64CatalogReplayRecoveryRuntimeV1().status(
-            contextGraphId,
-            policyDigest,
-          );
-          const incomplete = progress?.failed === true || progress?.unverified === true;
-          // A private graph can finish receiving every row while its replay
-          // drain times out or an authorized peer is temporarily unavailable.
-          // Its first accepted-authority pass must not leave that unverified
-          // witness standing until another authority revision happens. Retry
-          // only this observed incomplete state, under the existing short
-          // budget. Ordinary public and already-clean graphs still do one
-          // pass; the longer join-derived budget remains join-only.
-          if (!awaitsProviderAuthorization) {
-            if (!options.retryIncompletePrivate || !incomplete) return;
-          } else if (replay.requested > 0 && !incomplete) {
-            return;
-          }
-        } catch (error) {
-          if (signal.aborted) throw signal.reason ?? error;
-          const retryDelayMs = retryDelays[attempt];
-          if (retryDelayMs === undefined) throw error;
-          await waitForRfc64ScheduledResponsibilityDelayV1(signal, retryDelayMs);
-          continue;
-        }
-        const retryDelayMs = retryDelays[attempt];
-        if (retryDelayMs === undefined) return;
-        await waitForRfc64ScheduledResponsibilityDelayV1(signal, retryDelayMs);
-      }
+    scheduleAcceptedCatalogRecovery(this, contextGraphId, policyDigest, options, {
+      schedule: (workKey, work) => { this.rfc64BackgroundWorkDispatcherV1.scheduleKeyed(workKey, work); },
+      request: async (signal, round) => {
+        await carryOverOwnerLists(this, { contextGraphId, ...round, signal, log: this.log });
+        signal.throwIfAborted();
+        return this.requestRfc64CatalogHeadReplaysFromConnectedPeersV1(contextGraphId, signal);
+      },
+      status: () => this.rfc64CatalogReplayRecoveryRuntimeV1().status(contextGraphId, policyDigest),
     });
   }
 
@@ -3512,7 +3482,9 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     const transport = projectRfc64CatalogTransportStateV1(receiver);
     if (transport === 'legacy') return 'legacy';
     if (transport === 'catalog-blocked') {
-      const awaitingAuthority = receiver.reconciliationLane !== 'disabled' || receiver.suspensionReason === 'authority-refresh';
+      const awaitingAuthority = receiver.reconciliationLane !== 'disabled' || receiver.suspensionReason === 'authority-refresh'
+        || awaitsRfc64FirstFollowDecisionV1(this, contextGraphId, this.subscribedContextGraphs.get(contextGraphId),
+          rfc64ScheduledResponsibilityStateForV1(this));
       return awaitingAuthority ? 'pending' : 'denied';
     }
 
@@ -3860,11 +3832,36 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
   /** Connection lifetime owns the last-close boundary; cooldown state is retained. */
   noteRfc64CatalogReplayPeerDisconnectedV1(this: DKGAgent, peerId: string): void {
     rfc64CatalogReplayConnectionRuntimesV1.get(this)?.disconnected(peerId);
+    forgetRefusingPeer(this, peerId);
   }
 
   /** Start the complete agent-owned RFC-64 catalog runtime. */
   startRfc64CatalogRuntimeV1(this: DKGAgent, ctx: OperationContext): void {
     this.rfc64CatalogRuntimeV1.start(ctx);
+    this.contextGraphMetaProjection.onFactsWritten = watchMemberLists(this, {
+      watches: (contextGraphId) => {
+        const row = this.subscribedContextGraphs.get(contextGraphId);
+        return row !== undefined && (rfc64CatalogResponsibilityRegistryForV1(this, this.config.rfc64CatalogExecutionPlan)
+          .read(contextGraphId).responsibilityReason === 'private-membership'
+          || (row.onChainId === undefined && (this.localApprovedAgentByCG.has(contextGraphId)
+            || this.readAcceptedRfc64CatalogAccessPolicyV1(contextGraphId) === 'private')));
+      },
+      schedule: (workKey, work) => { this.rfc64BackgroundWorkDispatcherV1.scheduleKeyed(workKey, work); },
+      readFacts: async (contextGraphId, signal) => {
+        const approvedAgent = this.localApprovedAgentByCG.get(contextGraphId);
+        return memberListFacts(
+          await this.getCgMeta(contextGraphId, { signal }),
+          await readPrivateRosterGeneration(this.store, contextGraphId),
+          approvedAgent && await this.readRequesterJoinRequestState(contextGraphId, approvedAgent, { signal }),
+        );
+      },
+      refresh: (contextGraphId) => {
+        // For a graph on chain the refresh loop goes by the chain's index, which shows no change here.
+        if (this.subscribedContextGraphs.get(contextGraphId)?.onChainId !== undefined) {
+          this.rfc64PublicCatalogOwnerV1.requestAuthorityRefresh(contextGraphId);
+        } else this.scheduleRfc64CatalogResponsibilityReconciliationV1(contextGraphId);
+      },
+    });
   }
 
   /**
@@ -3939,6 +3936,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       unregisteredAuthority: {
         readSeedEnvelopeBytes: (scope, signal) =>
           this.readRfc64UnregisteredAuthoritySeedForServingV1(scope, signal),
+        onPeerFailed: (failure) => this.log.debug(createOperationContext('system'), describeSeedRequestFailure(failure)),
       },
       onAccelerationFailed: (event) => {
         const scopeKey = [
@@ -4008,9 +4006,8 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           return token;
         },
         onReconciliationAttemptSuccess: (announcement, token) => {
-          // A retained failed/not-found verified target may later converge
-          // through the ambient lane. Exact retirement must not depend on the
-          // optional attempt-observer bookkeeping still being present.
+          // A retained failed/not-found verified target may later converge through the ambient lane.
+          // Exact retirement must not depend on the optional attempt-observer bookkeeping still being present.
           retireRfc64CatalogTargetAnnouncementV1(this, announcement);
           this.eventBus.emit(DKGEvent.CATALOG_READINESS_CHECK_REQUESTED, {
             contextGraphId: announcement.contextGraphId,
@@ -4069,6 +4066,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           );
         },
         onHeadApplied: (announcement, remotePeerId) => {
+          this.log.info(ctx, `RFC-64 catalog head applied cg=${announcement.contextGraphId} version=${announcement.catalogVersion} from=${remotePeerId.slice(-8)}`);
           const authorAddress = announcement.authorAddress.toLowerCase();
           if (!this.listLocalAgents().some(
             ({ agentAddress }) => agentAddress.toLowerCase() === authorAddress,
@@ -4197,7 +4195,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       service.deactivateReceiverContextGraph(input.contextGraphId);
       this.clearRfc64CatalogOperationalTargetsV1(input.contextGraphId);
     }
-    markRfc64DirectAcceptedCompatibilityV1(this, input.contextGraphId);
+    finalizeRfc64AuthorityAcceptanceV1(this, input.contextGraphId, 'open');
     return accepted;
   }
 
@@ -4220,8 +4218,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       service.deactivateReceiverContextGraph(input.policy.contextGraphId);
       this.clearRfc64CatalogOperationalTargetsV1(input.policy.contextGraphId);
     }
-    markRfc64DirectAcceptedCompatibilityV1(this, input.policy.contextGraphId);
-    noteRfc64AcceptedAuthorityOriginV1(this, input.policy.contextGraphId, 'authenticated');
+    finalizeRfc64AuthorityAcceptanceV1(this, input.policy.contextGraphId, 'snapshot');
     return accepted;
   }
 
@@ -4266,7 +4263,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       issuedAt: params.policyIssuedAt,
       effectiveAt: params.policyEffectiveAt,
     });
-    markRfc64DirectAcceptedCompatibilityV1(this, params.contextGraphId);
+    finalizeRfc64AuthorityAcceptanceV1(this, params.contextGraphId, 'open');
     const scope: AuthorCatalogScopeV1 = {
       networkId: params.networkId,
       contextGraphId: params.contextGraphId,
@@ -5074,10 +5071,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
             retirement.contextGraphId,
             {
               kind: 'named-lifecycle',
-              identity: {
-                agentAddress: retirement.agentAddress,
-                kaNumber: retirement.kaNumber,
-              },
+              identity: { agentAddress: retirement.agentAddress, kaNumber: retirement.kaNumber },
             },
             retirement.subGraphName,
             ctx,
@@ -5085,6 +5079,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           ).then(() => {}),
           logInfo: (ctx, message) => this.log.info(ctx, message),
         });
+        const openPublishes = new ListsBesideOpenPublishV1((contextGraphId, kaUal) => this.isAnyPublishOpen(contextGraphId, kaUal));
         const nativeReceiver = new Rfc64PublicCatalogNativeReceiverV1<
           Rfc64CatalogAppliedHeadEvidenceV1
         >({
@@ -5093,11 +5088,14 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           controlObjects: persistence.controlObjects,
           inventory: persistence.inventory,
           kaBundles: persistence.kaBundles,
+          listedArrivals: persistence.listedArrivals,
           store: this.store,
+          writeLocks: this.writeLocks,
+          openPublishes,
           verifyIssuerSignature: clients.verifyIssuerSignature,
           beforeAppliedHeadCommit,
-          acquireLegacySwmBoundaryLease: (scope, request) =>
-            acquireRfc64LegacySwmBoundaryReceiverLeaseV1(this, scope, request),
+          acquireLegacySwmBoundaryLease: (scope, request) => clients.duringReceiverLease(scope, () =>
+            acquireRfc64LegacySwmBoundaryReceiverLeaseV1(this, scope, request)),
           transportTimeoutMs: clients.transportTimeoutMs,
         });
         readNativeResourceStats = () => nativeReceiver.resourceStats();
@@ -5110,14 +5108,11 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
             trustedCatalogScope,
             deployment,
             signal,
-          ) => {
-            const evidence = await nativeReceiver.synchronizeBoundedPublicRootCatalog(
-              remotePeerId,
-              announcement,
-              trustedCatalogScope,
-              deployment,
-              signal,
-            );
+            // Tells the dashboard. The list's own regular pass keeps the graph complete, so this asks for no extra pulls.
+          ) => openPublishes.tellingOfChanges(announcement.catalogHeadObjectDigest, () => this.eventBus.emit(DKGEvent.MEMORY_GRAPH_CHANGED, {
+            contextGraphId: trustedCatalogScope.contextGraphId, layers: ['swm'], activity: false,
+          }), async () => {
+            const evidence = await nativeReceiver.synchronizeBoundedPublicRootCatalog(remotePeerId, announcement, trustedCatalogScope, deployment, signal);
             const current = snapshotRfc64CatalogSynchronizationEvidenceV1(evidence);
             const previous = this.rfc64PublicCatalogSynchronizationEvidenceV1.get(
               evidence.catalogHeadDigest,
@@ -5130,7 +5125,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
               observed,
             );
             return evidence;
-          };
+          });
         const nativeReceiverClient: Rfc64BoundedPublicRootCatalogNativeReceiverClientV1 =
           Object.freeze({
             synchronizeBoundedPublicRootCatalog,
@@ -5176,7 +5171,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           resolveDeployment,
           // Only late-marker cleanup can be rate-limited. Private lifecycle proof must still complete.
           resolveAppliedHeadReplay: announcement => {
-            if (requiresPrivatePrecommit(announcement)) return { kind: 'required' };
+            if (requiresPrivatePrecommit(announcement) || openPublishes.isIncomplete(announcement.catalogHeadObjectDigest)) return { kind: 'required' };
             if (readRfc64LegacySwmBoundaryCountV1(this, announcement.contextGraphId) > 0) {
               return { kind: 'cleanup', revision: String(readRfc64LegacySwmBoundaryRevisionV1(this, announcement.contextGraphId)) };
             }

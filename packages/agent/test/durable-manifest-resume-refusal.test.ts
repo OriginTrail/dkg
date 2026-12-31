@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SYNC_PAGE_SIZE } from '../src/dkg-agent-constants.js';
 import { type DurableMetaContinuation } from '../src/sync/requester/durable-sync.js';
-import { asset, ordered, makeScenario, primeResumeRefusal } from './_helpers/durable-manifest-continuation.js';
+import { formatSyncNotServable } from '../src/sync/not-servable.js';
+import { getSyncCheckpointKey } from '../src/sync/checkpoint/state.js';
+import { asset, createTwoRoundHarness, ordered, makeScenario, primeResumeRefusal } from './_helpers/durable-manifest-continuation.js';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -80,5 +82,27 @@ describe('durable DATA resume refusal', () => {
       ? [0, current.reduce((rows, entry) => rows + entry.payload.length, 0)] : [0]);
     expect(harness.dataRequests[0]?.syncSessionId).not.toBe(rejectedSession);
     expect(restarted.complete).toBe(true);
+  });
+
+  it.each(['intact', 'changed', 'ends with the page'] as const)('verifies the rows before a refused page like any others (first asset: %s)', async (kind) => {
+    // A graph is known to be whole once a row of the next one has arrived, or the peer has said that no more rows follow.
+    const rows = kind === 'ends with the page' ? SYNC_PAGE_SIZE : SYNC_PAGE_SIZE - 1;
+    const { contextGraphId, remotePeerId, x } = makeScenario('refused-page', (cg) => ({
+      x: ordered([asset(cg, 1, { tripleCount: rows }), asset(cg, 3)]), y: [],
+    }));
+    const harness = createTwoRoundHarness(contextGraphId, remotePeerId);
+    const page = x.flatMap(entry => entry.payload).slice(0, SYNC_PAGE_SIZE);
+    const result = await harness.run({
+      meta: x.flatMap(entry => entry.meta),
+      dataPage: offset => offset > 0 ? new Error(formatSyncNotServable('store-deadline', 60_000))
+        : kind === 'changed' ? [{ ...page[0]!, object: '"changed on the way"' }, ...page.slice(1)] : page,
+    });
+    expect(harness.dataRequests.map(({ offset }) => offset)).toEqual([0, SYNC_PAGE_SIZE]);
+    expect(result.complete).toBe(false);
+    expect(result.backoffWorthyFailures ?? 0).toBe(0);
+    expect(result.rejectedKcs).toBe(kind === 'changed' ? 1 : 0);
+    expect(harness.storedAssetUals).toEqual(kind === 'intact' ? [x[0]!.ual] : []);
+    expect(harness.checkpointStore.get(getSyncCheckpointKey(remotePeerId, contextGraphId, false, 'data'))?.offset ?? 0)
+      .toBe(kind === 'intact' ? rows : 0);
   });
 });

@@ -15,18 +15,10 @@
     "--outputFile=<report>"
   ],
   "exitCode": 0,
-  "rawReportSha256": "0c90f89ef3bf7dffc17230378436127278365c87a94792f75fbee28dd6890caa",
-  "assertions": [
-    {
-      "ancestorTitles": [
-        "an agent answering a peer's replay request it cannot serve now"
-      ],
-      "fullName": "an agent answering a peer's replay request it cannot serve now GH-3502: a change before the first replay after an empty owner restart triggers the real notice receiver",
-      "status": "passed",
-      "title": "GH-3502: a change before the first replay after an empty owner restart triggers the real notice receiver",
-      "duration": 1639.177291,
-      "failureMessages": [],
-      "meta": {}
-    }
-  ]
+  "rawReportSha256": "e4fb8c768d4bb0ba3da726a2a4677bb87be32879e2b50c641a96ea7187a003a7",
+  "retainedReport": {
+    "file": "test-policy/incidents/evidence/GH-3502/green-report.json",
+    "sha256": "413e9972eb0492d559ac9e09a6d9bc6c2acb149f15949a8fbee5fa919d1bbd28",
+    "normalization": "checkout paths replaced with <checkout>; JSON formatted"
+  }
 }

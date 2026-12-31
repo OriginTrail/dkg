@@ -63,6 +63,28 @@ describe('VM recovery provider policy — adversarial transitions', () => {
     expect(policy.selectNextCandidate([peerId], 3)).toBeUndefined();
   });
 
+  it('keeps the holder of a private graph while it delivers and spends it at the first miss', () => {
+    const policy = new VmRecoveryProviderPolicy(() => true);
+    for (let turn = 0; turn < 5; turn += 1) {
+      expect(policy.selectNextCandidate(['holder', 'other'], 3)).toBe('holder');
+      policy.finishAttempt(policy.beginAttempt('holder')!, 'found', dispositions([`ual-${turn}`, 'found']));
+    }
+    policy.finishAttempt(policy.beginAttempt('holder')!, 'clean-absent', dispositions(['ual-5', 'clean-absent']));
+    expect(policy.beginAttempt('holder')).toBeUndefined();
+    expect(policy.selectNextCandidate(['holder', 'other'], 3)).toBe('other');
+  });
+
+  it('goes back to one reuse when the graph turns out to be public during the pass', () => {
+    let privateGraph = true;
+    const policy = new VmRecoveryProviderPolicy(() => privateGraph);
+    for (let turn = 0; turn < 3; turn += 1) {
+      policy.finishAttempt(policy.beginAttempt('holder')!, 'found', dispositions([`ual-${turn}`, 'found']));
+    }
+    privateGraph = false;
+    policy.finishAttempt(policy.beginAttempt('holder')!, 'found', dispositions(['ual-3', 'found']));
+    expect(policy.selectNextCandidate(['holder', 'other'], 3)).toBe('other');
+  });
+
   it('spends proven-holder affinity once and cannot re-arm it in the same slice', () => {
     const peerId = '12D3KooWOneReusePerSlice';
     const policy = new VmRecoveryProviderPolicy();

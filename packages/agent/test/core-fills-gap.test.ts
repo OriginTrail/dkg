@@ -61,7 +61,7 @@ import {
   contextGraphWorkspaceMetaGraphUri,
   createGraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
-import { type TripleStore } from '@origintrail-official/dkg-storage';
+import { OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
 import type {
   ReplicationEvent,
   ContextGraphSubscriptionRecord,
@@ -76,11 +76,14 @@ import {
   type PendingOrdinalRecoveryResult,
 } from '../src/chain-reconciler.js';
 import { packKnowledgeAssetIdFromIdentity } from '../src/ka-identity.js';
+import { CONFIRMATION_AGE_MS } from '../src/reconcile-cursor.js';
 import {
   graphHoldsTriple,
+  knowledgeAssetSharedMemoryGraph,
   knowledgeAssetVerifiedMemoryGraph,
   stageKnowledgeAssetInSharedMemory,
 } from './_helpers/staged-knowledge-asset.js';
+import { storeKnowledgeAssetThroughSync } from './_helpers/synced-knowledge-asset.js';
 import type { ContextGraphReconcileResult } from '../src/vm-reconcile-service.js';
 import { VmRecoveryProviderPolicy } from '../src/vm-recovery-provider-policy.js';
 
@@ -384,6 +387,27 @@ describe('Phase D — recordCoreHostedPublicCg', () => {
 
     expect(getContextGraphAccessPolicy.calls.at(-1)).toEqual([45n]);
     expect(internals.subscribedContextGraphs.get('45')?.coreHosted).toBe(true);
+  });
+
+  it('closes namespace verification before a durable recording can begin policy work', async () => {
+    const agent = await boot();
+    const host = agent as any;
+    const generation = host.coreHostRecordingGeneration;
+    const name = 'closing-during-name-read';
+    const pending = Promise.withResolvers<string>();
+    const started = Promise.withResolvers<void>();
+    host.chain.getContextGraphNameHash = async () => { started.resolve(); return pending.promise; };
+    const policy = recorder(async () => 0);
+    agent.chain.getContextGraphAccessPolicy = policy;
+    const recording = host.recordCoreHostedPublicCg('47', name, { namespaceVerified: true, durable: true });
+    await started.promise;
+    host.coreHostRecordingsClosed = true;
+    pending.resolve(ethers.keccak256(ethers.toUtf8Bytes(name)));
+    await expect(recording).resolves.toBe('closed');
+    expect(host.coreHostRecordingGeneration).toBe(generation);
+    expect(policy.calls).toHaveLength(0);
+    expect(agent.subscribedContextGraphs.has(name)).toBe(false);
+    expect(saved.some(row => row.id === name)).toBe(false);
   });
 
   it('lets in-flight core-host recordings finish while shutdown is draining', async () => {
@@ -828,9 +852,9 @@ describe('Phase D — recordCoreHostedPublicCg', () => {
     // stop the loser from re-persisting and re-triggering the reconcile.
     const internals = await boot();
     internals.chain.getContextGraphAccessPolicy = async () => 0;
-    const origSet = (internals as any).setContextGraphSubscription.bind(internals);
-    const setContextGraphSubscription = recorder((...a: unknown[]) => origSet(...a));
-    (internals as any).setContextGraphSubscription = setContextGraphSubscription;
+    const origSet = (internals as any).commitContextGraphSubscription.bind(internals);
+    const commitContextGraphSubscription = recorder((...a: unknown[]) => origSet(...a));
+    (internals as any).commitContextGraphSubscription = commitContextGraphSubscription;
 
     await Promise.all([
       internals.recordCoreHostedPublicCg('12', 'raced-first-ack'),
@@ -838,7 +862,11 @@ describe('Phase D — recordCoreHostedPublicCg', () => {
     ]);
 
     expect(internals.subscribedContextGraphs.get('raced-first-ack')?.coreHosted).toBe(true);
-    expect(setContextGraphSubscription.calls).toHaveLength(1);
+    expect(commitContextGraphSubscription.calls).toHaveLength(1);
+    await (internals as any).enqueueContextGraphSubscriptionPersistWrite('raced-first-ack', async () => undefined);
+    expect(saved.filter(row => row.id === 'raced-first-ack')).toEqual([
+      expect.objectContaining({ onChainId: '12', coreHosted: true, subscribed: false }),
+    ]);
   });
 
   it('keys the host row under the ACK copy namespace even when another local row maps the graph', async () => {
@@ -1065,6 +1093,8 @@ describe('Phase D — recordCoreHostedPublicCg', () => {
       object: '"5"',
       graph: contextGraphDataGraphUri(SYSTEM_CONTEXT_GRAPHS.ONTOLOGY),
     }]);
+    // The number of its own registration, which is what lets it bind.
+    internals.contextGraphBindingState.release(localCgId);
     internals.subscribedContextGraphs.set(localCgId, {
       subscribed: true, onChainId: '5', lastReconciledOrdinal: 4,
     });
@@ -1136,7 +1166,7 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
     }));
 
     await expect(internals.reconcileChainOrdinal('66', onChainCgId, 0, undefined))
-      .resolves.toEqual({ status: 'already', blockNumber: 0 });
+      .resolves.toEqual({ status: 'already', blockNumber: 0, kaId: expect.any(BigInt) });
 
     expect(reconcile.calls).toHaveLength(1);
     expect(reconcile.calls[0]?.[0]).toMatchObject({
@@ -1320,15 +1350,15 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
     }));
 
     await expect(internals.reconcileChainOrdinal(localCgId, onChainCgId, 0, 100))
-      .resolves.toEqual({ status: 'already', blockNumber: 100 });
+      .resolves.toEqual({ status: 'already', blockNumber: 100, kaId: expect.any(BigInt) });
     await expect(internals.reconcileChainOrdinal(localCgId, onChainCgId, 0, 100))
-      .resolves.toEqual({ status: 'already', blockNumber: 100 });
+      .resolves.toEqual({ status: 'already', blockNumber: 100, kaId: expect.any(BigInt) });
 
     finalizedBlock = 101;
     blockHash = `0x${'11'.repeat(32)}`;
     latestRoot = rootB;
     await expect(internals.reconcileChainOrdinal(localCgId, onChainCgId, 0, 101))
-      .resolves.toEqual({ status: 'already', blockNumber: 101 });
+      .resolves.toEqual({ status: 'already', blockNumber: 101, kaId: expect.any(BigInt) });
 
     expect(readSnapshot.calls).toHaveLength(2);
     expect(snapshotIsCurrent.calls).toHaveLength(1);
@@ -1337,14 +1367,18 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
     expect(reconcile.calls).toHaveLength(2);
     expect(reconcile.calls[0]?.[0]).toMatchObject({
       versionBlock: 100,
+      minFinalizedBlock: 100,
       merkleRoot: new Uint8Array(32).fill(0xaa),
       publisherAddress: publisher,
     });
     expect(reconcile.calls[1]?.[0]).toMatchObject({
       versionBlock: 101,
+      minFinalizedBlock: 101,
       merkleRoot: new Uint8Array(32).fill(0xbb),
       publisherAddress: publisher,
     });
+    await internals.reconcileChainOrdinal(localCgId, onChainCgId, 0, undefined);
+    expect(reconcile.calls[2]?.[0]).not.toHaveProperty('minFinalizedBlock');
   });
 
   it('falls back to live materialization when finalized-slot evidence loses currentness', async () => {
@@ -1388,10 +1422,10 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
     await internals.reconcileChainOrdinal(localCgId, onChainCgId, 0, 100);
     publisher = '0x3333333333333333333333333333333333333333';
     await expect(internals.reconcileChainOrdinal(localCgId, onChainCgId, 0, 100))
-      .resolves.toEqual({ status: 'already', blockNumber: 100 });
+      .resolves.toEqual({ status: 'already', blockNumber: 100, kaId: expect.any(BigInt) });
     validatorThrows = true;
     await expect(internals.reconcileChainOrdinal(localCgId, onChainCgId, 0, 100))
-      .resolves.toEqual({ status: 'already', blockNumber: 100 });
+      .resolves.toEqual({ status: 'already', blockNumber: 100, kaId: expect.any(BigInt) });
 
     expect(snapshotIsCurrent.calls).toHaveLength(2);
     expect(getLatestMerkleRoot.calls).toHaveLength(3);
@@ -1474,9 +1508,9 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
     }));
 
     await expect(internals.reconcileChainOrdinal(localCgId, onChainCgId, 0, 100))
-      .resolves.toEqual({ status: 'already', blockNumber: 100 });
+      .resolves.toEqual({ status: 'already', blockNumber: 100, kaId: expect.any(BigInt) });
     await expect(internals.reconcileChainOrdinal(localCgId, onChainCgId, 0, 100))
-      .resolves.toEqual({ status: 'already', blockNumber: 100 });
+      .resolves.toEqual({ status: 'already', blockNumber: 100, kaId: expect.any(BigInt) });
 
     expect(readSnapshot.calls).toHaveLength(2);
     expect(getLatestMerkleRoot.calls).toHaveLength(2);
@@ -1496,7 +1530,7 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
     }));
 
     await expect(internals.reconcileChainOrdinal('67', onChainCgId, 0, undefined))
-      .resolves.toEqual({ status: 'already', blockNumber: 0 });
+      .resolves.toEqual({ status: 'already', blockNumber: 0, kaId: expect.any(BigInt) });
 
     const storageAddress = await internals.chain.getDKGKnowledgeAssetsAddress();
     expect(reconcile.calls).toHaveLength(1);
@@ -1645,7 +1679,7 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
       const reads = countRootReads(chain);
 
       await expect(internals.reconcileChainOrdinal(localCgId, contextGraphId, 0, 100))
-        .resolves.toEqual({ status: 'reconciled', blockNumber: 100 });
+        .resolves.toEqual({ status: 'reconciled', blockNumber: 100, kaId: expect.any(BigInt) });
       const rootReads = reads.getLatestMerkleRoot.calls.length;
       const publisherReads = reads.getLatestMerkleRootPublisher.calls.length;
       expect(rootReads).toBeGreaterThan(0);
@@ -1665,7 +1699,7 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
       const slotKey = (internals as any).vmReconcileRotationPolicy.slotKey(target);
       (internals as any).vmReconcileRotationPolicy.prepare(target, ['12D3KooWSettledPeer']);
       await expect(internals.reconcileChainOrdinal(localCgId, contextGraphId, 0, 101))
-        .resolves.toEqual({ status: 'already', blockNumber: 101 });
+        .resolves.toEqual({ status: 'already', blockNumber: 101, kaId: expect.any(BigInt) });
       expect(reads.getLatestMerkleRoot.calls).toHaveLength(rootReads);
       expect(reads.getLatestMerkleRootPublisher.calls).toHaveLength(publisherReads);
       expect((internals as any).vmReconcileRotationPolicy.inspection.has(slotKey)).toBe(false);
@@ -1674,6 +1708,102 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
         ordinal: 0,
         detail: 'local-vm',
       }));
+    });
+
+    it('settles a KA whose next version is staged but not published, and does not visit it again after a restart', async () => {
+      const chain = new MockChainAdapter();
+      // The mock reports no head and no confirmations, and dates its view at the
+      // version's own block. A version is current only in a view that is recent
+      // enough: here the block that is final at the head.
+      let headBlock = 100;
+      const readView = chain.readKnowledgeAssetVersionSnapshot.bind(chain);
+      Object.assign(chain, {
+        getBlockNumber: async () => headBlock,
+        getFinalityConfirmations: () => 3,
+        readKnowledgeAssetVersionSnapshot: async (kaId: bigint) => {
+          const view = await readView(kaId);
+          return view && { ...view, blockNumber: headBlock - 2 };
+        },
+      });
+      const store = new OxigraphStore();
+      const savedRows = new Map<string, ContextGraphSubscriptionRecord>();
+      const askedPeers = vi.fn(async () => { throw new Error('a settled KA was asked for'); });
+      /** An agent with nothing but what the stores and the chain hold. */
+      const boot = async () => {
+        agent = await DKGAgent.create({
+          name: 'VmReconcileStagedDraft',
+          chainAdapter: chain,
+          store,
+          contextGraphSubscriptionStore: {
+            loadAll: async () => [...savedRows.values()].map((row) => ({ ...row })),
+            save: async (record) => { savedRows.set(record.id, { ...record }); },
+            delete: async (id) => { savedRows.delete(id); },
+          },
+        });
+        stubNode(agent);
+        const internals = agent as unknown as AgentInternals;
+        internals.recoverVmReconcileBatch = askedPeers;
+        return { internals, visited: vi.spyOn(internals, 'reconcileChainOrdinal') };
+      };
+
+      const { contextGraphId } = await chain.createOnChainContextGraph({ accessPolicy: 0, publishPolicy: 1 });
+      const localCgId = contextGraphId.toString();
+      const contextGraph = contextGraphDataGraphUri(localCgId);
+      await store.insert([{
+        subject: contextGraph, predicate: DKG_ONTOLOGY.RDF_TYPE, object: DKG_ONTOLOGY.DKG_CONTEXT_GRAPH, graph: `${contextGraph}/_meta`,
+      }]);
+      for (const kaNumber of [1n, 2n]) {
+        const entity = `urn:fact:published-${kaNumber}`;
+        registerKnowledgeAsset(chain, contextGraphId, kaNumber, entity, 'Published');
+        await storeKnowledgeAssetThroughSync({
+          store, contextGraphId: localCgId, scope: stagedKnowledgeAssetScope(chain, kaNumber), triples: [nameTriple(entity, 'Published')],
+        });
+      }
+      const published = stagedKnowledgeAssetScope(chain, 1n);
+      await stageKnowledgeAssetInSharedMemory({
+        store,
+        contextGraphId: localCgId,
+        scope: createGraphKnowledgeAssetScope(published.ual, '2'),
+        triples: [nameTriple('urn:fact:draft', 'Draft')],
+        shareOperationId: 'staged-share-1-draft',
+      });
+
+      const first = await boot();
+      first.internals.subscribedContextGraphs.set(localCgId, {
+        subscribed: false, coreHosted: true, onChainId: localCgId, lastReconciledOrdinal: 0,
+      });
+      await expect(first.internals.runVmReconcileForCg(localCgId, 'manual'))
+        .resolves.toMatchObject({ unresolvedOrdinals: 0 });
+      expect(first.visited.mock.calls.map(([, , ordinal]) => ordinal)).toEqual([0, 1]);
+      // The watermark follows once the settled ordinals are past the reorg depth
+      // and as old as it asks for.
+      headBlock += 100;
+      await expect(first.internals.runVmReconcileForCg(localCgId, 'manual'))
+        .resolves.toMatchObject({ watermarkAfter: 0, unresolvedOrdinals: 0 });
+      const realNow = performance.now.bind(performance);
+      const later = vi.spyOn(performance, 'now').mockImplementation(() => realNow() + CONFIRMATION_AGE_MS);
+      await expect(first.internals.runVmReconcileForCg(localCgId, 'manual'))
+        .resolves.toMatchObject({ watermarkAfter: 2, unresolvedOrdinals: 0 });
+      later.mockRestore();
+      expect(first.visited).toHaveBeenCalledTimes(2);
+      expect(savedRows.get(localCgId)).toMatchObject({ coreHosted: true, lastReconciledOrdinal: 2 });
+
+      await agent!.stop();
+      const restarted = await boot();
+      expect(restarted.internals.subscribedContextGraphs.has(localCgId)).toBe(false);
+      await agent!.rehydrateContextGraphSubscriptions(null);
+      expect(restarted.internals.subscribedContextGraphs.get(localCgId))
+        .not.toBe(first.internals.subscribedContextGraphs.get(localCgId));
+      await expect(restarted.internals.runVmReconcileForCg(localCgId, 'manual'))
+        .resolves.toMatchObject({ watermarkBefore: 2, watermarkAfter: 2, headOrdinal: 2, unresolvedOrdinals: 0 });
+      expect(restarted.visited).not.toHaveBeenCalled();
+
+      expect(askedPeers).not.toHaveBeenCalled();
+      await expect(graphHoldsTriple(
+        store,
+        knowledgeAssetSharedMemoryGraph(localCgId, published),
+        nameTriple('urn:fact:draft', 'Draft'),
+      )).resolves.toBe(true);
     });
 
     it('answers from local state for a KA held nowhere locally even when its graph has historical workspace operations', async () => {
@@ -1721,7 +1851,7 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
     await stageKnowledgeAssetSharedMemory(internals.store, internals.chain, localCgId, 1n, entity, value);
 
     await expect(internals.reconcileChainOrdinal(localCgId, contextGraphId, 0, undefined))
-      .resolves.toEqual({ status: 'reconciled', blockNumber: 0 });
+      .resolves.toEqual({ status: 'reconciled', blockNumber: 0, kaId: expect.any(BigInt) });
     expect(fetch.calls).toHaveLength(0);
     await expect(graphHoldsTriple(
       internals.store,
@@ -2019,7 +2149,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
 
     const liveTriggered: string[] = [];
     const scheduling = new VmReconcileSchedulingRuntime(async () => ({}), () => undefined);
-    vi.spyOn(scheduling, 'triggerLive').mockImplementation(
+    vi.spyOn(scheduling, 'continueLive').mockImplementation(
       (contextGraphId: string) => { liveTriggered.push(contextGraphId); },
     );
     internals.vmReconcileScheduling = scheduling;

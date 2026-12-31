@@ -1,5 +1,7 @@
 /** A repeat owns its timer and running admission; the coordinator owns its lifetime. */
 export interface CatchupReadinessSequence {
+  /** The subscribe call's admission read the graph as a public one. */
+  readonly admittedPublic?: boolean;
   cancel(): void;
   expedite(): void;
 }
@@ -27,6 +29,7 @@ export class ContextGraphCatchupCoordinator {
   }
 
   catchingUp(contextGraphId: string): boolean { return this.#sequences.has(contextGraphId); }
+  admittedPublic(contextGraphId: string): boolean { return this.#sequences.get(contextGraphId)?.admittedPublic === true; }
   hurry(contextGraphId: string): void { this.#sequences.get(contextGraphId)?.expedite(); }
 
   cancelReadinessRepeats(): void {

@@ -468,6 +468,7 @@ describe('healStrandedScopedKCs — through the production store decorator stack
         'agent.swm.rsHeal.version.checkScoped',
         'agent.swm.rsHeal.roots',
         'agent.swm.rsHeal.rootPresent',
+        'agent.swm.rsHeal.parts',
       ]));
   });
 

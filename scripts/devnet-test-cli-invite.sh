@@ -31,11 +31,9 @@ HOME3="$DEVNET_DIR/node3"
 
 PASS=0
 FAIL=0
-WARN=0
 
 pass() { PASS=$((PASS+1)); echo "  ✓ $1"; }
 fail() { FAIL=$((FAIL+1)); echo "  ✗ $1" >&2; }
-warn() { WARN=$((WARN+1)); echo "  ⚠ $1"; }
 h()    { echo ""; echo "═══ $1 ═══"; }
 
 api() {
@@ -159,10 +157,53 @@ else
 fi
 
 echo ""
+echo "1f2. Node 2, a member, can't approve Node 3 in Node 1's project"
+# A member's node takes writes for the project only once it holds a synced
+# copy, so the curator shares something first. Before that the node answers
+# "not locally synced", which says nothing about who may approve.
+CLI_ENC=$(python3 -c "import urllib.parse; print(urllib.parse.quote('$CG_ID', safe=''))")
+SHARE_API=$(api $PORT1 POST /api/knowledge-assets -d "{\"contextGraphId\":\"$CG_ID\",\"name\":\"for-members\",\"finalize\":true,\"alsoShareSwm\":true,\"quads\":[{\"subject\":\"urn:$SLUG\",\"predicate\":\"http://schema.org/name\",\"object\":\"\\\"For members\\\"\",\"graph\":\"\"}]}")
+if ! echo "$SHARE_API" | grep -q '"swmShared":true'; then fail "Curator could not share: $SHARE_API"; fi
+JOIN3_OUT=$(cli_node $PORT3 context-graph request-join "$CG_ID" "$PEER1" || true)
+members() {
+  api $PORT1 GET "/api/context-graph/$CLI_ENC/participants" |
+    python3 -c "import sys,json; print(' '.join(sorted(a.lower() for a in json.load(sys.stdin).get('allowedAgents',[]))))"
+}
+node3_pending() {
+  local requests
+  requests=$(cli_node $PORT1 context-graph join-requests "$CG_ID" || true)
+  echo "$requests" | grep -qi "\[pending\] $ADDR3"
+}
+for i in $(seq 1 20); do ! node3_pending || break; sleep 1; done
+if node3_pending; then
+  pass "Node 3's join request is pending at the curator"
+else
+  fail "Node 3's join request never reached the curator: $JOIN3_OUT"
+fi
+MEMBERS_BEFORE=$(members)
+for i in $(seq 1 30); do
+  NON_CURATOR=$(cli_node $PORT2 context-graph approve-join "$CG_ID" --agent "$ADDR3" || true)
+  if ! echo "$NON_CURATOR" | grep -q "not locally synced\|not writable yet"; then break; fi
+  sleep 2
+done
+echo "$NON_CURATOR"
+if echo "$NON_CURATOR" | grep -q "Only the context graph curator can manage join requests"; then
+  pass "Node 2's approval is refused: only the curator can approve"
+else
+  fail "Node 2's approval was not refused as a non-curator's, last answer: $NON_CURATOR"
+fi
+MEMBERS_AFTER=$(members)
+if echo "$MEMBERS_AFTER" | grep -qi "$ADDR2" && [ "$MEMBERS_AFTER" = "$MEMBERS_BEFORE" ] && node3_pending; then
+  pass "The member list is unchanged and Node 3's request still pending"
+else
+  fail "Node 2's refused approval changed something: members before: $MEMBERS_BEFORE, after: $MEMBERS_AFTER"
+fi
+
+echo ""
 echo "1g. Node 1: Add Node 3 directly (pre-invite)"
 ADD_OUT=$(cli_node $PORT1 context-graph add-agent "$CG_ID" --agent "$ADDR3")
 echo "$ADD_OUT"
-if echo "$ADD_OUT" | grep -qi "added\|Agent"; then
+if echo "$ADD_OUT" | grep -q "Agent added to allowlist"; then
   pass "Node 3 added to allowlist"
 else
   fail "Add agent failed: $ADD_OUT"
@@ -185,7 +226,7 @@ echo ""
 echo "1i. Node 1: Remove Node 3"
 REMOVE_OUT=$(cli_node $PORT1 context-graph remove-agent "$CG_ID" --agent "$ADDR3")
 echo "$REMOVE_OUT"
-if echo "$REMOVE_OUT" | grep -qi "removed\|Agent"; then
+if echo "$REMOVE_OUT" | grep -q "Agent removed from allowlist"; then
   pass "Node 3 removed from allowlist"
 else
   fail "Remove failed: $REMOVE_OUT"
@@ -195,10 +236,12 @@ echo ""
 echo "1j. Verify Node 3 removed"
 AGENTS_POST_REMOVE=$(cli_node $PORT1 context-graph agents "$CG_ID")
 echo "$AGENTS_POST_REMOVE"
-if echo "$AGENTS_POST_REMOVE" | grep -qi "^  $ADDR3"; then
+if echo "$AGENTS_POST_REMOVE" | grep -qi "$ADDR3"; then
   fail "Node 3 still in allowlist after removal"
+elif echo "$AGENTS_POST_REMOVE" | grep -qi "$ADDR2"; then
+  pass "Node 3 no longer in allowlist, Node 2 still is"
 else
-  pass "Node 3 no longer in allowlist"
+  fail "The allowlist can't be read after the removal: $AGENTS_POST_REMOVE"
 fi
 
 # ──────────────────────────────────────────────────────────
@@ -247,7 +290,7 @@ GOT_API_REQUEST=0
 for i in $(seq 1 5); do
   sleep 3
   REQUESTS_API=$(api $PORT1 GET "/api/context-graph/$ENC_ID/join-requests")
-  if echo "$REQUESTS_API" | grep -qi "$ADDR3\|pending"; then
+  if echo "$REQUESTS_API" | grep -qi "$ADDR3"; then
     GOT_API_REQUEST=1
     break
   fi
@@ -294,7 +337,6 @@ fi
 
 echo ""
 echo "3b. API: List participants on the CLI-created project"
-CLI_ENC=$(python3 -c "import urllib.parse; print(urllib.parse.quote('$CG_ID', safe=''))")
 API_READ_CLI=$(api $PORT1 GET "/api/context-graph/$CLI_ENC/participants")
 echo "$API_READ_CLI" | python3 -m json.tool 2>/dev/null || echo "$API_READ_CLI"
 if echo "$API_READ_CLI" | grep -qi "$ADDR2"; then
@@ -311,7 +353,7 @@ UI_PROJ=$(echo "$LIST_OUT" | grep -c "$UI_SLUG" || true)
 if [ "$CLI_PROJ" -ge 1 ] && [ "$UI_PROJ" -ge 1 ]; then
   pass "Both projects visible in list"
 else
-  warn "Missing projects in list: cli=$CLI_PROJ ui=$UI_PROJ"
+  fail "Missing projects in list: cli=$CLI_PROJ ui=$UI_PROJ"
 fi
 
 # ──────────────────────────────────────────────────────────
@@ -328,17 +370,7 @@ else
 fi
 
 echo ""
-echo "4b. Non-curator cannot approve (Node 2 tries to approve on Node 1's project)"
-NON_CURATOR=$(cli_node $PORT2 context-graph approve-join "$CG_ID" --agent "$ADDR3" 2>&1 || true)
-echo "$NON_CURATOR"
-if echo "$NON_CURATOR" | grep -qi "error\|creator\|not curator\|not found\|pending"; then
-  pass "Non-curator approval rejected"
-else
-  warn "Non-curator check unclear: $NON_CURATOR"
-fi
-
-echo ""
-echo "4c. Deprecated invite command shows warning"
+echo "4b. Deprecated invite command shows warning"
 INVITE_OUT=$(cli_node $PORT1 context-graph invite "$CG_ID" --peer "12D3KooWFake" 2>&1 || true)
 echo "$INVITE_OUT"
 if echo "$INVITE_OUT" | grep -qi "deprecated"; then
@@ -351,11 +383,10 @@ fi
 h "RESULTS"
 # ──────────────────────────────────────────────────────────
 
-TOTAL=$((PASS+FAIL+WARN))
+TOTAL=$((PASS+FAIL))
 echo ""
 echo "  Passed:   $PASS / $TOTAL"
 echo "  Failed:   $FAIL"
-echo "  Warnings: $WARN"
 echo ""
 if [ "$FAIL" -gt 0 ]; then
   echo "SOME TESTS FAILED"

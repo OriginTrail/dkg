@@ -70,13 +70,15 @@ export interface TelemetrySettingsCallbacks {
   setTelemetryEnabled: (enabled: boolean) => Promise<{ ok: boolean; error?: string }>;
 }
 
+const OPERATOR_RECORDS = /^\/api\/(operations|failed-operations|error-hotspots|query-history|saved-queries)(\/|$)/;
+
 /**
  * Handles all /api/metrics, /api/operations, /api/node-log, /api/query-history,
  * /api/saved-queries, and /ui routes. Returns true if the request was handled.
  *
  * `authToken` is embedded in the served dashboard shell as-is; the caller
- * decides whether this request may receive it. Node-wide settings changes and
- * node log reads require `callerCanAdministerNode`, which defaults to false.
+ * decides whether this request may receive it. Node-wide settings changes, node log reads
+ * and operation and query records require `callerCanAdministerNode`, which defaults to false.
  */
 export async function handleNodeUIRequest(
   req: IncomingMessage,
@@ -139,7 +141,7 @@ export async function handleNodeUIRequest(
 
   // --- Relay observability ---
   //
-  // Live relay-server stats. Always 404 on edge nodes (no relay).
+  // Live relay-server stats. Always 404 on nodes that don't serve relay.
   // Per-reservee detail is included here but NOT in the periodic
   // snapshot table — the array is unbounded with reservation count
   // and not useful for time-series graphing.
@@ -147,11 +149,8 @@ export async function handleNodeUIRequest(
     if (!relayStatsProvider) {
       return json(res, 404, {
         error: 'relay-stats-not-available',
-        // nodeRole: "core" alone is sufficient — `DKGNode.start()`
-        // defaults `enableRelayServer` to true when role is core.
-        // `enableRelayServer: true` is only required to override the
-        // default on a non-core node, which is unusual.
-        message: 'This node is not running a relay server (set nodeRole: "core" in config.json).',
+        // Core serves by default, but `enableRelayServer` overrides either role.
+        message: 'This node is not running a relay server (set "enableRelayServer": true in config.json and restart to serve).',
       });
     }
     const stats = relayStatsProvider();
@@ -220,8 +219,9 @@ export async function handleNodeUIRequest(
     return json(res, 200, { events: db.getReplicationEventsForCg(cg, limit) });
   }
 
-  // --- Error hotspots ---
+  // --- Operation and query records: they hold the work of every caller ---
 
+  if (OPERATOR_RECORDS.test(path) && !callerCanAdministerNode) return nodeAdminRequired(res, `${req.method} ${path}`, 'use the operation and query records');
   if (req.method === 'GET' && path === '/api/error-hotspots') {
     const periodMs = parseInt(url.searchParams.get('periodMs') ?? String(7 * 86_400_000), 10);
     const hotspots = db.getErrorHotspots(periodMs);

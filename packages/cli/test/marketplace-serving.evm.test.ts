@@ -87,10 +87,11 @@ import { requestAuthentication } from './_helpers/request-authentication.js';
 
 // A node asks again, on its reconcile sweep, for a Knowledge Asset it failed to fetch. When a fetch breaks
 // off (a page that times out on a busy runner) and the node cannot resolve the graph's curator, as the
-// buyer here cannot, the asset is not asked for again until its collection window ends: ten minutes by
-// default, far past this file's waits. So this file's nodes sweep every 5 s with a 20 s window, and that
-// retry lands inside the waits. Set before the agent package loads, which reads them once; `beforeAll`
-// checks that it did.
+// buyer here cannot, the asset is asked for again only after a pause: about a minute by default, then
+// three times as long after each round, which is past most of this file's waits. So this file's nodes sweep
+// every 5 s and set the ordinary maximum to 20 s. The pauses are then about 5, 15 and 40 s (the longest is
+// twice that maximum), and the retries land inside the waits. Set before the agent package loads, which
+// reads them once; `beforeAll` checks that it did.
 const reconcileTimers = vi.hoisted(() => {
   const timers = { DKG_VM_RECONCILE_INTERVAL_MS: '5000', DKG_VM_RECONCILE_BACKOFF_MAX_MS: '20000' };
   const before = Object.fromEntries(Object.keys(timers).map((name) => [name, process.env[name]]));
@@ -496,6 +497,7 @@ describe('serving between two nodes on Hardhat', () => {
     expect(reconciled).toMatchObject({ status: 200, body: { epoch, final: false } });
     expect(reconciled.body.rows).toEqual([{
       subscriptionId: subscriptionIdOf(new Wallet(HARDHAT_KEYS.EXTRA2).address, epoch), budgetIndex: 0, serviceId: A, seller: Number(sellerIdentity),
+      sellerName: 'CoreNode1', // Profile registered by the Hardhat harness for CORE_OP.
       held: { count: 0, value: '0', valueTrac: '0.0' },
       landed: { count: 1, matched: 1, value: String(15n * PRICE), valueTrac: ethers.formatEther(15n * PRICE), counted: String(15n * PRICE), countedTrac: ethers.formatEther(15n * PRICE), txs: [expect.stringMatching(/^0x[0-9a-f]{64}$/)] },
     }]);

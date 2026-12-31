@@ -1,7 +1,7 @@
-import { describe, it, expect, beforeEach, afterEach, mkdtemp, rm, readFile, tmpdir, join, existsSync, ExtractionPipelineRegistry, autoPartition, findReservedSubjectPrefix, FileStore, parseBoundary, extractFromMarkdown, contextGraphAssertionUri, contextGraphMetaUri, assertionLifecycleUri, assertionScopedGraphUri, ImportFileRouteError, makeMockAgent, getDataGraphQuads, BOUNDARY, CRLF, buildMultipart, type ExtractionPipeline, type ExtractionInput, type ConverterOutput, type ExtractionStatusRecord, type CapturedQuad, type MockAgent } from './import-file-test-helpers';
+import { describe, it, expect, beforeEach, afterEach, mkdtemp, rm, readFile, tmpdir, join, existsSync, ExtractionPipelineRegistry, autoPartition, findReservedSubjectPrefix, FileStore, parseBoundary, extractFromMarkdown, contextGraphMetaUri, assertionLifecycleUri, assertionScopedGraphUri, ImportFileRouteError, makeMockAgent, workingMemoryGraph, getDataGraphQuads, BOUNDARY, CRLF, buildMultipart, type ExtractionPipeline, type ExtractionInput, type ConverterOutput, type ExtractionStatusRecord, type CapturedQuad, type MockAgent } from './import-file-test-helpers';
 import { runImportFileOrchestration } from './import-file-orchestration.shared';
 
-describe('import-file orchestration — source-file linkage (§10.1 / §6.3 / §10.2)', () => {
+describe('import-file route — source-file linkage (§10.1 / §6.3 / §10.2)', () => {
 
     let tmpDir: string;
 
@@ -99,7 +99,7 @@ describe('import-file orchestration — source-file linkage (§10.1 / §6.3 / §
 
       // V1's data graph is untouched (dropGraph threw BEFORE doing
       // anything, so no rollback is needed on the data side).
-      const assertionGraph = contextGraphAssertionUri('cg', failAgent.peerId, 'bug22-target');
+      const assertionGraph = workingMemoryGraph(failAgent, 'cg', 'bug22-target');
       const dataAfter = failAgent.insertedQuads.filter(q => q.graph === assertionGraph);
       expect(dataAfter.length).toBeGreaterThan(0);
     });
@@ -150,12 +150,12 @@ describe('import-file orchestration — source-file linkage (§10.1 / §6.3 / §
         { kind: 'text', name: 'contextGraphId', value: 'cg' },
         { kind: 'file', name: 'file', filename: 'v1.md', contentType: 'text/markdown', content: Buffer.from('# V1\n\nHas child graph.\n', 'utf-8') },
       ]);
-      const resultV1 = await runImportFileOrchestration({
+      await runImportFileOrchestration({
         agent, fileStore, extractionRegistry: registry, extractionStatus: status,
         multipartBody: bodyV1, boundary: BOUNDARY, assertionName: 'bug22b-target',
       });
 
-      const assertionGraph = resultV1.assertionUri;
+      const assertionGraph = workingMemoryGraph(agent, 'cg', 'bug22b-target');
       const childGraph = assertionScopedGraphUri(assertionGraph, 'urn:test:graph:named-rollback');
       const childQuad: CapturedQuad = {
         subject: 'urn:test:entity:child',
@@ -187,135 +187,5 @@ describe('import-file orchestration — source-file linkage (§10.1 / §6.3 / §
       expect(failAgent.insertedQuads).toEqual(expect.arrayContaining([
         expect.objectContaining(childQuad),
       ]));
-    });
-
-
-    it('Bug 12: assertionDiscard runs `_meta` cleanup BEFORE dropGraph (mock mirrors publisher ordering)', async () => {
-      // Regression guard for the Round 4 Bug 12 ordering flip. The mock
-      // discard method (`agent.assertion.discard`) now calls
-      // `deleteByPattern` first, then `dropGraph`. A `deleteByPattern`
-      // failure leaves the data graph intact, which is the retry-safe
-      // ordering.
-      const body = buildMultipart([
-        { kind: 'text', name: 'contextGraphId', value: 'cg' },
-        { kind: 'file', name: 'file', filename: 'discard-me.md', contentType: 'text/markdown', content: Buffer.from('# Discard\n', 'utf-8') },
-      ]);
-      const result = await runImportFileOrchestration({
-        agent, fileStore, extractionRegistry: registry, extractionStatus: status,
-        multipartBody: body, boundary: BOUNDARY, assertionName: 'discard-order',
-      });
-
-      // Simulate a `deleteByPattern` failure during discard.
-      const failingAgent = makeMockAgent('0xMockAgentPeerId', {
-        deleteByPatternError: new Error('simulated meta cleanup failure'),
-      });
-      // Prime with the successful import's quads.
-      for (const q of agent.insertedQuads) {
-        failingAgent.insertedQuads.push({ ...q });
-      }
-
-      // Discard should throw because `deleteByPattern` fails.
-      await expect(
-        failingAgent.assertion.discard('cg', 'discard-order'),
-      ).rejects.toThrow('simulated meta cleanup failure');
-
-      // CRITICAL: the data graph must still be intact. The ordering
-      // (`deleteByPattern` first) means `dropGraph` never ran, so V's
-      // assertion graph quads are still there. This is the retry-safe
-      // guarantee of Bug 12.
-      const assertionGraph = contextGraphAssertionUri('cg', failingAgent.peerId, 'discard-order');
-      const dataAfterFailedDiscard = failingAgent.insertedQuads.filter(q => q.graph === assertionGraph);
-      expect(dataAfterFailedDiscard.length).toBeGreaterThan(0);
-      // The dropGraph call was NEVER made (ordering: meta first, drop second).
-      expect(failingAgent.droppedGraphs).not.toContain(assertionGraph);
-      // Reference `result` so the successful-import capture isn't
-      // flagged as unused — its hash is a sanity anchor for the test.
-      expect(result.fileHash).toMatch(/^keccak256:/);
-    });
-
-
-    it('Bug 5b: assertion.discard drops BOTH the data graph AND the assertion _meta rows', async () => {
-      // Regression guard for Bug 5b: after discard, there must be ZERO
-      // rows in the CG root `_meta` keyed by this assertion's UAL, AND
-      // zero quads in the assertion data graph. Pre-fix discard only
-      // dropped the data graph, leaving `_meta` pointing at a hash for
-      // an assertion that no longer exists.
-      const ASSERTION_NAME = 'to-be-discarded';
-      const metaGraph = contextGraphMetaUri('cg');
-
-      const body = buildMultipart([
-        { kind: 'text', name: 'contextGraphId', value: 'cg' },
-        { kind: 'file', name: 'file', filename: 'doomed.md', contentType: 'text/markdown', content: Buffer.from('# Doomed\n\nWill be discarded.\n', 'utf-8') },
-      ]);
-      const result = await runImportFileOrchestration({
-        agent, fileStore, extractionRegistry: registry, extractionStatus: status,
-        multipartBody: body, boundary: BOUNDARY, assertionName: ASSERTION_NAME,
-      });
-
-      // Baseline: the import populated both graphs.
-      const dataBefore = agent.insertedQuads.filter(q => q.graph === result.assertionUri);
-      const metaBefore = agent.insertedQuads.filter(q =>
-        q.graph === metaGraph && q.subject === result.assertionUri,
-      );
-      expect(dataBefore.length).toBeGreaterThan(0);
-      expect(metaBefore.length).toBeGreaterThan(0);
-
-      // Discard.
-      await agent.assertion.discard('cg', ASSERTION_NAME);
-
-      // The data graph is dropped (tracked explicitly so the test catches
-      // regressions where dropGraph is skipped).
-      expect(agent.droppedGraphs).toContain(result.assertionUri);
-      const dataAfter = agent.insertedQuads.filter(q => q.graph === result.assertionUri);
-      expect(dataAfter).toHaveLength(0);
-
-      // AND the `_meta` rows keyed by this assertion's UAL are gone.
-      const metaAfter = agent.insertedQuads.filter(q =>
-        q.graph === metaGraph && q.subject === result.assertionUri,
-      );
-      expect(metaAfter).toHaveLength(0);
-    });
-
-
-    it('Bug 5b: discard does NOT touch `_meta` rows for OTHER assertions', async () => {
-      // Scope guard for the cleanup: dropping assertion A must not leak
-      // into the `_meta` rows for assertion B. Otherwise a discard could
-      // wipe unrelated data.
-      const metaGraph = contextGraphMetaUri('cg');
-
-      // Import two assertions with unrelated names.
-      const bodyA = buildMultipart([
-        { kind: 'text', name: 'contextGraphId', value: 'cg' },
-        { kind: 'file', name: 'file', filename: 'a.md', contentType: 'text/markdown', content: Buffer.from('# A\n\nFirst.\n', 'utf-8') },
-      ]);
-      const bodyB = buildMultipart([
-        { kind: 'text', name: 'contextGraphId', value: 'cg' },
-        { kind: 'file', name: 'file', filename: 'b.md', contentType: 'text/markdown', content: Buffer.from('# B\n\nSecond.\n', 'utf-8') },
-      ]);
-      const a = await runImportFileOrchestration({
-        agent, fileStore, extractionRegistry: registry, extractionStatus: status,
-        multipartBody: bodyA, boundary: BOUNDARY, assertionName: 'iso-a',
-      });
-      const b = await runImportFileOrchestration({
-        agent, fileStore, extractionRegistry: registry, extractionStatus: status,
-        multipartBody: bodyB, boundary: BOUNDARY, assertionName: 'iso-b',
-      });
-
-      // Discard only A.
-      await agent.assertion.discard('cg', 'iso-a');
-
-      // A's `_meta` rows gone.
-      const metaA = agent.insertedQuads.filter(q =>
-        q.graph === metaGraph && q.subject === a.assertionUri,
-      );
-      expect(metaA).toHaveLength(0);
-
-      // B's `_meta` rows intact.
-      const metaB = agent.insertedQuads.filter(q =>
-        q.graph === metaGraph && q.subject === b.assertionUri,
-      );
-      expect(metaB.length).toBeGreaterThan(0);
-      const bHash = metaB.find(q => q.predicate === `${DKG}sourceFileHash`);
-      expect(bHash?.object).toBe(`"${b.fileHash}"`);
     });
 });

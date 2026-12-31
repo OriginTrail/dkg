@@ -13,7 +13,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { DkgClient } from '../client.js';
 import type { DkgConfig } from '../config.js';
-import { MISSING_TOKEN_HELP } from '../auth-diagnostics.js';
+import { MISSING_TOKEN_HELP, heldBackTokenHelp } from '../auth-diagnostics.js';
 
 type ToolResult = {
   content: Array<{ type: 'text'; text: string }>;
@@ -25,6 +25,16 @@ const errResult = (text: string): ToolResult => ({
   content: [{ type: 'text', text }],
   isError: true,
 });
+
+/** The scheme and host of an RPC endpoint; its path and query stay out of the conversation. */
+function endpointHost(rpcUrl: string | null | undefined): string | null {
+  if (!rpcUrl || !URL.canParse(rpcUrl)) return null;
+  const { protocol, host } = new URL(rpcUrl);
+  return `${protocol}//${host}`;
+}
+
+/** An error's text without the RPC endpoints in it. */
+const withoutEndpoints = (text: string): string => text.replace(/https?:\/\/[^\s,)'"]+/gi, '[rpc]');
 
 const formatError = (e: unknown): string =>
   e instanceof Error ? e.message : String(e);
@@ -40,8 +50,8 @@ export function registerHealthTools(
     {
       title: 'DKG Node Status',
       description:
-        'Show DKG node status: peer ID, connected peers, multiaddrs, ' +
-        'and wallet addresses. Call this to verify the daemon is ' +
+        'Show DKG node status: peer ID, connected peers and ' +
+        'multiaddrs. Call this to verify the daemon is ' +
         'running and to diagnose connectivity issues.',
       inputSchema: {},
     },
@@ -51,7 +61,7 @@ export function registerHealthTools(
         // Render a compact JSON block — the daemon's status payload
         // shape is stable and readable as JSON; no need to flatten
         // into prose here.
-        return ok(`DKG node status:\n\n\`\`\`json\n${JSON.stringify({ ...status, mcpAuth: config.token ? { state: 'token-configured', verified: false } : { state: 'missing-token', guidance: MISSING_TOKEN_HELP } }, null, 2)}\n\`\`\``);
+        return ok(`DKG node status:\n\n\`\`\`json\n${JSON.stringify({ ...status, mcpAuth: config.token ? { state: 'token-configured', verified: false } : { state: 'missing-token', guidance: heldBackTokenHelp(config) ?? MISSING_TOKEN_HELP } }, null, 2)}\n\`\`\``);
       } catch (e) {
         return errResult(`Failed to fetch node status: ${formatError(e)}`);
       }
@@ -111,22 +121,25 @@ export function registerHealthTools(
       description:
         'Check TRAC and ETH token balances for the node\'s operational ' +
         'wallets. Use before publishing to verify sufficient funds. ' +
-        'Returns per-wallet balances, chain id, and RPC URL.',
+        'Returns the balances of each wallet, the chain id and the host of the RPC endpoint ' +
+        'if the node names it. With the node operator\'s ' +
+        'token each wallet is named by its address, otherwise by a number.',
       inputSchema: {},
     },
     async (): Promise<ToolResult> => {
       try {
         const result = await client.getWalletBalances();
         if (result.error) {
-          return errResult(`Wallet balance probe failed: ${result.error}`);
+          return errResult(`Wallet balance probe failed: ${withoutEndpoints(result.error)}`);
         }
+        // The node names the address to top up to its operator; for an agent's token it is null.
         const lines = result.balances.map(
-          (b) => `- **${b.address}** — ${b.eth} ETH · ${b.trac} ${b.symbol || 'TRAC'}`,
+          (b, index) => `- **${b.address ?? `Wallet ${index + 1}`}** — ${b.eth} ETH · ${b.trac} ${b.symbol || 'TRAC'}`,
         );
-        const chain =
-          result.chainId !== null
-            ? `\n\nChain: ${result.chainId}` + (result.rpcUrl ? ` · RPC: ${result.rpcUrl}` : '')
-            : '';
+        const endpoint = endpointHost(result.rpcUrl);
+        const chain = result.chainId !== null
+          ? `\n\nChain: ${result.chainId}${endpoint ? ` · RPC: ${endpoint}` : ''}`
+          : '';
         const body = lines.length
           ? lines.join('\n')
           : '_(no operational wallets found)_';

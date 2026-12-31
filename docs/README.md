@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: concept
+description: "Learn how the OriginTrail Decentralized Knowledge Graph gives people and AI agents shared, verifiable knowledge, and choose where to start."
 ---
 
 # OriginTrail DKG: a neuro-symbolic AI network
@@ -18,6 +19,8 @@ Your **node + agent** is how you participate. The node connects you to the DKG n
 | Start with your goal | Next step |
 | --- | --- |
 | I want my agent to remember and use knowledge | [Quickstart](getting-started/quickstart.md) |
+| I want to run a Program on my graph | [Graph Computer developer preview](build/graph-computer.md) |
+| I want to buy or sell services such as AI model inference | [Check the Marketplace on your node](use-dkg/marketplace.md) |
 | I am giving this task to an agent | [Agent context pack](agent-context/context-pack.md) |
 | I am integrating an existing system | [API reference](references/api.md) and [packages](references/packages.md) |
 | I want to understand the architecture | [Node + agent and neuro-symbolic AI](how-dkg-works/node-and-agent.md) |
@@ -37,7 +40,7 @@ The DKG's neuro-symbolic direction builds on that foundation with **graph reason
 
 The network makes this more powerful: contributions from different participants can become inputs to new analyses, and useful results can be shared back for others to inspect and build on. The ambition is a network where knowledge and the ability to use it grow together.
 
-Start today with the graph queries, agent connections, and sharing/publication workflows in these guides. Integrated graph reasoning and GNN services are part of the evolving [neuro-symbolic roadmap](how-dkg-works/roadmap-and-convergence.md#reasoning-and-learning-over-shared-knowledge); the [availability reference](references/availability.md) records the current implementation and validation status.
+Try the [Graph Computer example](build/graph-computer.md) to approve and run a specific Program, or [check the Marketplace on your node](use-dkg/marketplace.md). Integrated graph reasoning and GNN services are part of the evolving [neuro-symbolic roadmap](how-dkg-works/roadmap-and-convergence.md#reasoning-and-learning-over-shared-knowledge). Check the [availability reference](references/availability.md) for what you can use today and how it was tested.
 
 ## Three memory layers, one knowledge lifecycle
 
@@ -71,4 +74,4 @@ Most builders start with an **Edge Node**, their connection to the DKG for agent
 - Connect an existing application to shared knowledge through authenticated node APIs.
 - Publish useful results with a provenance record that other participants can check.
 
-Start with the [quickstart](getting-started/quickstart.md). Consult the [roadmap](how-dkg-works/roadmap-and-convergence.md) for proposals and the [DKG v10 bounty](active-now/dkg-v10-bounty.md) for the current program.
+Start with the [quickstart](getting-started/quickstart.md). Consult the [roadmap](how-dkg-works/roadmap-and-convergence.md) for proposals.

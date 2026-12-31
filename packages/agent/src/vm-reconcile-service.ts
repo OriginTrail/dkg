@@ -8,7 +8,11 @@
  * route-consumed error taxonomy constructed by the DKGAgent service layer.
  */
 
-export type VmReconcileTriggerSource = 'live' | 'periodic';
+/**
+ * What an automatic pass runs for: news of the graph or work that goes on (`live`), the graph's turn in the sweep
+ * (`periodic`), or missing assets that are new on chain and due (`new-asset`). The last kind fetches nothing older.
+ */
+export type VmReconcileTriggerSource = 'live' | 'periodic' | 'new-asset';
 export type VmReconcileSource = VmReconcileTriggerSource | 'manual';
 export type ContextGraphReconcileStatus = 'current' | 'progress' | 'pending' | 'watermark-ahead';
 

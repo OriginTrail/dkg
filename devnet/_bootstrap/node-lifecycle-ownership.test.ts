@@ -370,7 +370,7 @@ describe('only a daemon of this checkout is ever signalled', () => {
 describe('one validated devnet shutdown plan', () => {
   it('uses the selected inspector for identity checks, unknown polling, escalation and PID cleanup', async () => {
     const pid = 42424243;
-    const identity = { pid, ppid: 1, start: 'test-start', command: `${root}/packages/cli/dist/cli.js daemon-worker` };
+    const identity = { pid, ppid: 1, start: 'test-start', argv: null, command: `${root}/packages/cli/dist/cli.js daemon-worker` };
     writeFileSync(pidFile(4, 'daemon.pid'), String(pid));
     let terminated = false, killed = false, unknownSeen = false;
     const inspect = vi.fn<SyncProcessInspector>(observed => {

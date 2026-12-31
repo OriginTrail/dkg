@@ -16,11 +16,9 @@
  * INV-3 WAL-once + ordering, INV-4 broadcast idempotency, INV-5
  * reverted-receipt-no-resubmit + non-retryable-no-failover.
  *
- * STAGED (describe.skip → un-skip when ChainEngineer's S2 set-retry lands inside
- * sendSignedTransactionAndWait): INV-1/2/3 across the set-retry MULTI-PASS, INV-6
- * nonce/lock under set-retry. STAGED for S3 breaker: INV-8. The set-retry-multi
- * assertions (buildSignedTx==1 / onBroadcast==1 regardless of pass count) are the
- * headline regressions — they have teeth only once the set-retry exists.
+ * And across the passes of the set-retry inside sendSignedTransactionAndWait:
+ * INV-1/2/3 (buildSignedTx==1 / onBroadcast==1 regardless of pass count) and INV-6
+ * nonce/lock.
  */
 import { describe, it, expect, vi } from 'vitest';
 import { ethers } from 'ethers';
@@ -333,14 +331,5 @@ describe('write-path tx-safety invariants — set-retry MULTI-PASS (S2)', () => 
     } finally {
       vi.useRealTimers();
     }
-  });
-});
-
-describe.skip('write-path tx-safety invariants — circuit breaker (S3, un-skip when breaker lands)', () => {
-  it('INV-8: with all hosts cooling-down, a WRITE still broadcasts to ≥1 endpoint (no zero-attempt exhaustion)', async () => {
-    // TODO(S3): mark every host cooling-down in the process-wide breaker, then a
-    // write must still attempt ≥1 broadcast (eligible-set never empties to a
-    // zero-attempt RPC_ENDPOINTS_EXHAUSTED).
-    expect(true).toBe(true);
   });
 });

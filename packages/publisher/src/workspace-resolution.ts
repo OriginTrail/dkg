@@ -26,10 +26,11 @@ import {
   generateShareMetadata,
   toHex,
 } from './metadata.js';
-import {
-  computePrivateRootV10 as computePrivateRoot,
-} from './merkle.js';
-import { workspacePublicQuadsDigest, type WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
+import { computePrivateRootV10 as computePrivateRoot } from './merkle.js';
+import { shareAuthorProofRow, type ShareAuthorProof } from './share-author-record.js';
+import { shareStatementRows } from './share-author-statement.js';
+import { WorkspaceSnapshotIntegrityError } from './workspace-snapshot-error.js';
+import { publicQuadsUnderDigest, workspacePublicQuadsDigest, type WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
 import {
   publisherWorkspaceOperationSemanticsKey,
   selectEquivalentWorkspaceOperation,
@@ -909,13 +910,15 @@ type StoreKnowledgeAssetOperationPublicQuadsParams = {
   shareOperationId: string;
   kaUal: string;
   assertionVersion: string | number | bigint;
-  quads: readonly Quad[];
+  quads: readonly Quad[]; /** The form its digest takes. */ digestAs?: string;
   privateMerkleRoot?: Uint8Array;
   privateTripleCount?: number;
   publisherPeerId?: string;
   accessPolicy?: 'public' | 'ownerOnly' | 'allowList';
   allowedPeers?: readonly string[];
-  agentAddress?: string;
+  agentAddress?: string; claimedAgentAddress?: string;
+  authorStatement?: Uint8Array;
+  authorProof?: ShareAuthorProof;
   subGraphName?: string;
   timestamp?: Date;
   publicSnapshotStore?: WorkspacePublicSnapshotStore;
@@ -935,10 +938,10 @@ export const storeKnowledgeAssetOperationPublicQuads = snapshotOperation<StoreKn
   const publisherPeerId = params.publisherPeerId?.trim() || 'unknown';
   const timestamp = params.timestamp ?? new Date();
   const normalizedQuads = params.quads.map((quad) => ({ ...quad, graph: '' }));
-  const digest = workspacePublicQuadsDigest(normalizedQuads);
+  const { digest, quads: rowsOfDigest } = publicQuadsUnderDigest(normalizedQuads, params.digestAs);
   let snapshotGraph: string | undefined;
   if (params.publicSnapshotStore) {
-    await params.publicSnapshotStore.putSnapshot({ digest, quads: normalizedQuads });
+    await params.publicSnapshotStore.putSnapshot({ digest, quads: rowsOfDigest });
   } else {
     snapshotGraph = workspaceKnowledgeAssetOperationSnapshotGraph(
       params.contextGraphId,
@@ -967,25 +970,19 @@ export const storeKnowledgeAssetOperationPublicQuads = snapshotOperation<StoreKn
       publisherPeerId,
       accessPolicy: params.accessPolicy,
       allowedPeers: params.allowedPeers,
-      agentAddress: params.agentAddress?.trim() || undefined,
+      agentAddress: params.agentAddress?.trim() || undefined, claimedAgentAddress: params.claimedAgentAddress,
       timestamp,
       subGraphName,
     },
     workspaceMetaGraph,
   );
-  metadata.push({
-    subject: operationSubject,
-    predicate: `${DKG}publicQuadsDigest`,
-    object: lit(digest),
-    graph: workspaceMetaGraph,
-  });
+  metadata.push(
+    { subject: operationSubject, predicate: `${DKG}publicQuadsDigest`, object: lit(digest), graph: workspaceMetaGraph },
+    ...shareStatementRows(params.contextGraphId, params.shareOperationId, params.authorStatement, workspaceMetaGraph, normalizedQuads),
+    ...(params.authorProof ? [shareAuthorProofRow(params.contextGraphId, params.shareOperationId, params.authorProof, workspaceMetaGraph)] : []),
+  );
   if (snapshotGraph) {
-    metadata.push({
-      subject: operationSubject,
-      predicate: `${DKG}publicSnapshotGraph`,
-      object: snapshotGraph,
-      graph: workspaceMetaGraph,
-    });
+    metadata.push({ subject: operationSubject, predicate: `${DKG}publicSnapshotGraph`, object: snapshotGraph, graph: workspaceMetaGraph });
   }
   await params.store.insert(metadata);
 });
@@ -1044,7 +1041,7 @@ export async function resolveKnowledgeAssetOperationPublicQuads(params: {
       );
     }
     if (existence.value) {
-      throw new Error(
+      throw new WorkspaceSnapshotIntegrityError(
         `Immutable graph-scoped public snapshot metadata is corrupt for ` +
         `share operation ${params.shareOperationId}`,
       );
@@ -1060,14 +1057,14 @@ export async function resolveKnowledgeAssetOperationPublicQuads(params: {
   const actualUal = stripLiteral(row?.['kaUal'])?.trim() ?? '';
   const actualVersion = stripLiteral(row?.['assertionVersion'])?.trim() ?? '';
   if (scopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION) {
-    throw new Error(`Share operation ${params.shareOperationId} is not graph-scoped v2`);
+    throw new WorkspaceSnapshotIntegrityError(`Share operation ${params.shareOperationId} is not graph-scoped v2`);
   }
   const actualScope = createGraphKnowledgeAssetScope(actualUal, actualVersion);
   if (
     actualScope.ual !== expectedScope.ual ||
     actualScope.assertionVersion !== expectedScope.assertionVersion
   ) {
-    throw new Error(
+    throw new WorkspaceSnapshotIntegrityError(
       `Graph-scoped public snapshot identity mismatch for share operation ${params.shareOperationId}`,
     );
   }
@@ -1083,7 +1080,7 @@ export async function resolveKnowledgeAssetOperationPublicQuads(params: {
     || !Number.isSafeInteger(expectedCount)
     || expectedCount < 0
   ) {
-    throw new Error(
+    throw new WorkspaceSnapshotIntegrityError(
       `Immutable graph-scoped public snapshot is missing or corrupt for ` +
       `share operation ${params.shareOperationId}`,
     );
@@ -1102,7 +1099,7 @@ export async function resolveKnowledgeAssetOperationPublicQuads(params: {
     }
   } else if (snapshotGraph) {
     if (!isSafeIri(snapshotGraph)) {
-      throw new Error(
+      throw new WorkspaceSnapshotIntegrityError(
         `Immutable graph-scoped public snapshot metadata is corrupt for ` +
         `share operation ${params.shareOperationId}: unsafe snapshot graph`,
       );
@@ -1128,9 +1125,9 @@ export async function resolveKnowledgeAssetOperationPublicQuads(params: {
   }
   if (
     quads.length !== expectedCount ||
-    workspacePublicQuadsDigest(quads) !== expectedDigest
+    workspacePublicQuadsDigest(quads, expectedDigest) !== expectedDigest
   ) {
-    throw new Error(
+    throw new WorkspaceSnapshotIntegrityError(
       `Immutable graph-scoped public snapshot is missing or corrupt for ` +
       `share operation ${params.shareOperationId}`,
     );
@@ -1517,7 +1514,7 @@ async function resolveCompactWorkspaceOperationPublicQuads(params: {
       missingRoots.push(root);
       continue;
     }
-    const snapshotDigest = workspacePublicQuadsDigest(snapshotQuads);
+    const snapshotDigest = workspacePublicQuadsDigest(snapshotQuads, expectedDigest);
     if (snapshotDigest !== expectedDigest || snapshotQuads.length !== expectedCount) {
       staleRoots.push(root);
       continue;

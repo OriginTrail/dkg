@@ -4,6 +4,7 @@ import {
   createOperationContext,
   ed25519Sign,
   QuietRetryableHandlerError,
+  syncProgressUsage,
 } from '@origintrail-official/dkg-core';
 import {
   NetworkAdmissionCoordinator,
@@ -112,6 +113,7 @@ function buildCoordinator(input: {
   onPeerRejected?: (peerId: string, quarantineMs: number) => void;
   onPeerVerified?: (peerId: string) => void;
   log?: NetworkAdmissionCoordinatorOptions['log'];
+  getConnections?: NetworkAdmissionCoordinatorOptions['getConnections'];
 }) {
   const admission = new NetworkAdmissionService({
     networkId: input.identity?.networkId,
@@ -133,11 +135,11 @@ function buildCoordinator(input: {
     selfPeerId: SELF_PEER_ID,
     sign: async () => new Uint8Array(),
     sendIdentityProbe: input.sendIdentityProbe,
-    getConnections: () => [{
+    getConnections: input.getConnections ?? (() => [{
       remotePeer: { toString: () => REMOTE_PEER_ID },
       close,
       abort,
-    }],
+    }]),
     deletePeerFromPeerStore,
     cleanupRejectedPeerState,
     ...(input.onPeerRejected !== undefined ? { onPeerRejected: input.onPeerRejected } : {}),
@@ -263,6 +265,7 @@ describe('NetworkAdmissionCoordinator', () => {
       });
       const probe = () => expect(coordinator.ensureAdmitted(REMOTE_PEER_ID, createOperationContext('connect')))
         .rejects.toBeInstanceOf(NetworkAdmissionProbeError);
+      syncProgressUsage.reset();
       await probe();
       now += 500;
       await probe();
@@ -276,6 +279,8 @@ describe('NetworkAdmissionCoordinator', () => {
       expect(sendIdentityProbe).toHaveBeenCalledTimes(4);
       expect(log.warn).toHaveBeenCalledTimes(3);
       expect(log.warn.mock.calls[2][1]).toContain('suppressed=1');
+      // The `sync_progress` line counts the probe whose warning was suppressed too.
+      expect(syncProgressUsage.take()).toMatchObject({ probeFailures: 4, probeFailedPeers: 1 });
     } finally {
       clock.mockRestore();
     }
@@ -367,6 +372,53 @@ describe('NetworkAdmissionCoordinator', () => {
     const disabled = buildCoordinator({ sendIdentityProbe, now: () => now });
     disabled.admission.rememberRetryableProbeFailure(REMOTE_PEER_ID, 'stream reset', 'transient');
     expect(disabled.coordinator.isProbeBackedOff(REMOTE_PEER_ID)).toBe(false);
+  });
+
+  it('ends a pause when a peer that no probe had reached connects, and once only while its connection comes and goes', async () => {
+    let now = 1_000;
+    let connected = false;
+    let reachable = false;
+    const sendIdentityProbe = vi.fn(async (_peerId: string, data: Uint8Array): Promise<Uint8Array> => {
+      if (!connected) throw new Error('failed to connect via relay with status NO_RESERVATION');
+      if (!reachable) {
+        connected = false;
+        throw new Error('stream reset');
+      }
+      const response = await signNetworkIdentityResponse({
+        request: JSON.parse(new TextDecoder().decode(data)), identity, responderPeerId: REMOTE_PEER_ID,
+        sign: (payload) => ed25519Sign(payload, REMOTE_PRIVATE_KEY_SEED),
+      });
+      return new TextEncoder().encode(JSON.stringify(response));
+    });
+    const { coordinator } = buildCoordinator({
+      identity, sendIdentityProbe, now: () => now,
+      getConnections: () => (connected ? [{ remotePeer: { toString: () => REMOTE_PEER_ID }, close: async () => undefined }] : []),
+    });
+    const ctx = createOperationContext('connect');
+    const attempt = () => coordinator.ensureAdmitted(REMOTE_PEER_ID, ctx).catch((error: unknown) => error);
+
+    expect(await attempt()).toBeInstanceOf(NetworkAdmissionProbeError);
+    now += 1_000;
+    expect(await attempt()).toBeInstanceOf(NetworkAdmissionProbeBackoffError);
+    expect(sendIdentityProbe).toHaveBeenCalledTimes(1);
+
+    // It connects, and drops the connection before it answers. Ten more times: no new probe.
+    for (let flap = 0; flap < 10; flap += 1) {
+      connected = true;
+      expect(coordinator.isProbeBackedOff(REMOTE_PEER_ID)).toBe(flap > 0);
+      expect(await attempt()).toBeInstanceOf(NetworkAdmissionProbeError);
+      connected = false;
+      now += 1_000;
+    }
+    expect(sendIdentityProbe).toHaveBeenCalledTimes(2);
+
+    // Out of reach again after that pause, and then it comes back for good.
+    now += 60_000;
+    expect(await attempt()).not.toBeInstanceOf(NetworkAdmissionProbeBackoffError);
+    connected = true;
+    reachable = true;
+    expect(await attempt()).toBe(true);
+    expect(sendIdentityProbe).toHaveBeenCalledTimes(4);
   });
 
   it('preflight retries after a short lease and admits before automatic backoff expires', async () => {
@@ -995,6 +1047,25 @@ describe('NetworkAdmissionCoordinator', () => {
     expect(fixture.cleanupRejectedPeerState).toHaveBeenCalledWith(REMOTE_PEER_ID);
     expect(fixture.close).toHaveBeenCalledTimes(1);
     expect(fixture.deletePeerFromPeerStore).toHaveBeenCalledWith(REMOTE_PEER_ID);
+  });
+
+  it('counts a peer whose identity proof is rejected as one failed probe, however many callers waited for it', async () => {
+    const sendIdentityProbe = vi.fn(async () => new TextEncoder().encode(JSON.stringify({
+      version: 1, peerId: REMOTE_PEER_ID, networkId: 'network-b', genesisId: identity.genesisId,
+      proofKind: 'ed25519-peer-id', signature: 'invalid-signature',
+    })));
+    const fixture = buildCoordinator({ identity, sendIdentityProbe });
+    const admit = () => fixture.coordinator.ensureAdmitted(REMOTE_PEER_ID, createOperationContext('connect'));
+    syncProgressUsage.reset();
+
+    await expect(Promise.all([admit(), admit()])).resolves.toEqual([false, false]);
+    expect(sendIdentityProbe).toHaveBeenCalledTimes(1);
+    expect(syncProgressUsage.take()).toMatchObject({ probeFailures: 1, probeFailedPeers: 1 });
+
+    // Within the cooldown nothing is probed, so nothing is counted.
+    await expect(admit()).resolves.toBe(false);
+    expect(sendIdentityProbe).toHaveBeenCalledTimes(1);
+    expect(syncProgressUsage.take()).toMatchObject({ probeFailures: 0, probeFailedPeers: 0 });
   });
 
   it('re-probes a quarantined peer once the quarantine cooldown elapses', async () => {

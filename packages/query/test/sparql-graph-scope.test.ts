@@ -101,7 +101,7 @@ describe('prepared SPARQL graph scope', () => {
       ['urn:g1', 'urn:g2'],
       'values-union',
     );
-    expect(nestedUnion).toMatchObject({ kind: 'unsupported', reason: 'nested-union' });
+    expect(nestedUnion).toMatchObject({ kind: 'ready', routedGraphs: ['urn:g1', 'urn:g2'] });
 
     const collisionScope = graphScope(
       'SELECT ?__dkgViewGraph ?s WHERE { ?s <urn:p> ?o }',

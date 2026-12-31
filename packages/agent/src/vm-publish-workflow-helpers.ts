@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { type AssertionEvent, PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE, formatPublishAuthorNotCustodialMessage } from '@origintrail-official/dkg-core';
+import { type AssertionEvent, PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE, PUBLISH_NOT_FULL_SHARE_CODE, formatPublishAuthorNotCustodialMessage } from '@origintrail-official/dkg-core';
 import { type Quad } from '@origintrail-official/dkg-storage';
 import { generatedPrivateCatalogTripleKeys, type PublishOptions, type KnowledgeAssetVmPublishRequest } from '@origintrail-official/dkg-publisher';
 
@@ -18,12 +18,25 @@ export function updateAttestationNotCustodialError(authorAddress: string): Error
   );
 }
 
+/** The refusal of a publish, queued or not, of an asset that has no complete share in shared memory. */
+export function notFullShareError(contextGraphId: string, name: string): Error {
+  return Object.assign(
+    new Error(
+      `Cannot publish "${name}" in context graph "${contextGraphId}": it is not a complete full share ` +
+        `resident in Shared Memory. It may be a partial or an unsealed share, or one that has been published ` +
+        `already or has expired. Seal and share the full asset (entities:"all") before publishing.`,
+    ),
+    { code: PUBLISH_NOT_FULL_SHARE_CODE },
+  );
+}
+
 export function versionGapError(kaUal: string, sealVersion: bigint | string | number, requiredVersion: bigint): Error {
   const sealed = BigInt(sealVersion);
   const recovery = sealed > requiredVersion
     ? 'Re-open the draft with wm/pull-from (layer "swm" keeps the shared content), then finalize and share it again.'
     : 'The published version has moved on since this draft was finalized: re-base it with wm/pull-from '
-      + '(layer "vm"), re-apply your edits, then finalize and share it again.';
+      + '(layer "vm") and re-apply your edits, or re-open the shared content with layer "swm" to replace the '
+      + 'published version with it. Then finalize and share it again.';
   return Object.assign(
     new Error(
       `Cannot publish the update of ${kaUal}: this finalized version is numbered ${sealed}, but the next `

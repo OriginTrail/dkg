@@ -1,3 +1,4 @@
+import type { SwmSenderKeySkippedRun } from './internal/swm-sender-key-skipped-runs.js'; import type { SwmSenderKeyAppliedShares } from './internal/swm-sender-key-applied-shares.js';
 import type { SwmCatchupDiagnostics } from './sync/swm-catchup-rounds.js';
 import type { LocalFirstWriteProvenance } from './context-graph-write-provenance.js';
 import type { CoreChainCacheNetwork } from './core-chain-cache-config.js';
@@ -70,6 +71,7 @@ import type {
   ContextGraphAuthorityHistoryStore,
   ContextGraphAuthorityIndexStore,
   ContextGraphRegistryScanCursorStore,
+  EVMAdapterConfig,
   ExternalAuthorSigners,
   RpcRequestAdmission,
 } from '@origintrail-official/dkg-chain';
@@ -81,7 +83,6 @@ import type { SyncCheckpointStore, ChangelogCursorStore } from './sync/checkpoin
 import type { JsonLdContent } from './dkg-agent-utils.js';
 import type { SwmHostModeStoreLimits } from './swm/host-mode-store.js';
 import type { KaNumberAllocator } from './allocator.js';
-import type { SyncPhase } from './sync/auth/request-build.js';
 import type { ContextGraphDormancyProjection } from './context-graph-subscription-dormancy.js';
 import type {
   Rfc64CatalogActivationInputV1,
@@ -160,6 +161,8 @@ export type LocalSwmSenderKeyReceiveState = {
   senderSigningPublicKey: Uint8Array;
   createdAtMs: number;
   skippedChainKeys: Map<number, Uint8Array>;
+  /** Unopened messages of long gaps, oldest first, and the shares applied. In memory only: a restart drops them. */
+  skippedRuns?: readonly SwmSenderKeySkippedRun[]; appliedShares?: SwmSenderKeyAppliedShares;
 };
 
 /**
@@ -207,54 +210,7 @@ export type ACKSignerResolution = {
   retryable: boolean;
 };
 
-export interface SyncRequestEnvelope {
-  responseEncoding?: 'gzip-nquads-v1';
-  contextGraphId: string;
-  offset: number;
-  limit: number;
-  includeSharedMemory: boolean;
-  phase?: SyncPhase;
-  snapshotRef?: string;
-  authPurpose?: string;
-  authSelector?: string;
-  /**
-   * Additive unsigned response-shaping capability. The authenticated legacy
-   * `limit` remains capped at 500; upgraded responders may honor this hint only
-   * under their own hard row/byte caps. Kept in lockstep with request-build.ts.
-   */
-  pageMode?: 'byte-budget-v1';
-  pageRowsHint?: number;
-  targetPeerId?: string;
-  requesterPeerId?: string;
-  requestId?: string;
-  issuedAtMs?: number;
-  syncSessionId?: string;
-  requesterIdentityId?: string;
-  requesterAgentAddress?: string;
-  requesterSignatureR?: string;
-  requesterSignatureVS?: string;
-  /**
-   * Phase C — optional, UNSIGNED delta-sync hint (decimal `uint256` string).
-   * When set, the responder returns only KAs whose KC `dkg:batchId` is
-   * strictly greater than this. Outside `computeSyncDigest` (narrowing-only,
-   * like `phase`/`snapshotRef`), so it's additive and backward-compatible.
-   */
-  sinceBatchId?: string;
-  /** Additive exact-KA response filter; present-but-invalid parses fail closed. */
-  assetUals?: string[];
-  /**
-   * R9 (SECURITY) — UNSIGNED member-recovery marker. When set, the responder
-   * authorizes via the strict members-only `isMemberRecoveryAuthorized`
-   * hard-deny gate (a FRESH `_meta` agent-gate read) and MUST NOT fall through
-   * to the weaker participant/peer fallback. Unsigned because it only ever
-   * ESCALATES strictness (an attacker setting it faces the harder gate;
-   * stripping it reverts to the normal path the member already passes), and the
-   * responder decides on the cryptographically RECOVERED signer — never on this
-   * flag or the (forgeable) `requesterAgentAddress` claim. Kept in lockstep with
-   * the duplicate `SyncRequestEnvelope` in `sync/auth/request-build.ts`.
-   */
-  recovery?: boolean;
-}
+export type { SyncRequestEnvelope } from './sync/auth/request-build.js';
 
 export type AssertionArtifactKind = 'source' | 'markdown' | 'original';
 
@@ -379,7 +335,7 @@ export interface PublishOpts {
   allowedPeers?: string[];
   /** Target sub-graph within the context graph (e.g. "code", "decisions"). */
   subGraphName?: string;
-  /** Optional on-chain publish lifetime override in epochs. */
+  /** Initial lifetime in epochs. A value shorter or longer than the PCA lock charges full TRAC to the signer. */
   publishEpochs?: number;
   /** Optional token-pricing basis for graph-scoped initial publications. */
   pricingPolicy?: PublicationPricingPolicy;
@@ -794,6 +750,8 @@ export type ContextGraphSubInput = Omit<ContextGraphSub, 'syncMode'> & {
  */
 export interface ContextGraphDiscoveryMetadata {
   name?: string;
+  /** The address that registered the name on chain, when chain discovery found it. Never stored in the row. */
+  creator?: string;
   onChainId?: string;
   onChainHash?: string;
   participantAgents?: string[];
@@ -1181,15 +1139,7 @@ export interface CatchupSyncDiagnostics {
   sharedMemory: SwmCatchupDiagnostics;
 }
 
-export interface DurableSyncResult extends DurableSyncDiagnostics {
-  insertedTriples: number;
-  deniedPhases: number;
-  /**
-   * True only when every requested Context Graph reached a verified terminal state.
-   * Committed-prefix counters remain observable even when the whole run is incomplete.
-   */
-  complete: boolean;
-}
+export type { DurableSyncCounters, DurableSyncResult } from './sync/durable-sync-result.js';
 
 // ── DKGAgent configuration ──────────────────────────────────────────
 
@@ -1322,7 +1272,7 @@ export interface Rfc64CatalogBootstrapConfigV1 {
 
 export type { FinalizationRecoveryStoreFactory } from './finalization-recovery-store.js';
 
-export interface DKGAgentConfig extends NodeHeldAuthorConfig {
+export interface DKGAgentConfig extends NodeHeldAuthorConfig, Pick<EVMAdapterConfig, 'buyerGrantsFile'> {
   /** Lower RPC usage by using the DKG Core chain cache. */
   DKG_Core_chain_cache?: boolean;
   /** Trusted local deployment configuration; never taken from a peer response. */
@@ -1524,7 +1474,8 @@ export interface DKGAgentConfig extends NodeHeldAuthorConfig {
    * Fetch the `agents` phonebook once, bounded and on demand, when a public
    * wallet-scoped Context Graph needs its owner's profile to reach holders
    * (subscribe, saved-subscription restore, or VM recovery with an empty
-   * curator tier). Default true; inert when `agents` already syncs on every
+   * curator tier), or a private one needs a member's key or its owner's peer.
+   * Default true; inert when `agents` already syncs on every
    * connect (see `syncSystemContextGraphsOnConnect`). Env
    * DKG_ON_DEMAND_AGENTS_PHONEBOOK wins.
    */
@@ -1583,15 +1534,10 @@ export interface DKGAgentConfig extends NodeHeldAuthorConfig {
    * history API returns `events: []` gracefully.
    */
   metadataProvenanceEvents?: boolean;
-  /**
-   * Core Node relay-server capacity tuning. Forwarded straight into
-   * `DKGNodeConfig.relayServerCapacity` — sets the maximum number of
-   * simultaneous circuit-relay v2 reservations this node will hold.
-   * HOP/STOP stream caps and `connectionManager.maxConnections` are
-   * derived at a 1:2 ratio. Default 1024 when omitted on a Core Node;
-   * ignored on edge nodes (with a startup warning). Invalid values
-   * fall back to the default. See `packages/core/src/types.ts` for
-   * the full rationale + ulimit -n requirements.
+  /** Serve circuit relay v2 independently of role. Defaults on for Core and off for Edge. */
+  enableRelayServer?: boolean;
+  /** Maximum concurrent relay reservations. Defaults to 1024 when serving.
+   * Ignored when disabled. See packages/cli/README.md for resource sizing.
    */
   relayServerCapacity?: number;
   /**
@@ -1949,8 +1895,7 @@ export type ResolvedDKGAgentConfig =
     DKGAgentConfig,
     | 'DKG_Core_chain_cache' | 'coreChainCacheNetworks'
     | 'storageAckTiming'
-    | 'ackHandlerDeadlineMs'
-    | 'ackSendTimeoutMs'
+    | 'ackHandlerDeadlineMs' | 'ackSendTimeoutMs' | 'syncContextGraphs'
     | 'syncReconcilerIntervalMs'
     | 'syncStalenessThresholdMs'
     | 'syncBackoffBaseMs'
@@ -1965,6 +1910,8 @@ export type ResolvedDKGAgentConfig =
     | 'contextGraphSubscriptionRehydrationEnabled'
   > & {
     readonly coreChainCacheNetworks: readonly CoreChainCacheNetwork[];
+    /** What the node syncs now. Only the agent's `configOwner` changes it. */
+    readonly syncContextGraphs?: readonly string[];
     contextGraphSubscriptionRehydrationEnabled: boolean;
     storageAckTiming: StorageAckTiming;
     syncReconcilerTiming: SyncReconcilerTiming;

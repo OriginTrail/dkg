@@ -24,7 +24,9 @@ describe('query catalog codec', () => {
     expect(queryCatalogBindingValue('<urn:dkg:query:test>')).toBe('urn:dkg:query:test');
 
     const unterminated = '"' + '\\"'.repeat(50_000);
+    const startedAt = performance.now();
     expect(queryCatalogBindingValue(unterminated)).toBe(unterminated);
+    expect(performance.now() - startedAt).toBeLessThan(1_000);
   });
 
   it('decodes RDFJS bindings once and preserves execution metadata', () => {

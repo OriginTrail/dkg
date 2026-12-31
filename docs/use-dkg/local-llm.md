@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Run a local model with llama.cpp or Ollama, connect it to the DKG tools over MCP, and check that it can read from and write to your node."
 ---
 
 # Run a Local LLM with DKG

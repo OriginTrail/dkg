@@ -88,7 +88,7 @@ describe('marketplace top-ups', () => {
     expect(byTestId(c, 'mkt-topup-confirm')).toBeNull();
 
     await click(byTestId(c, 'mkt-topup-retry'));
-    await waitForText(c, 'llama-3.1-8b-instruct topped up · tx 0xc2c2…c2c2');
+    await waitForText(c, 'llama-3.1-8b-instruct topped up (tx 0xc2c2…c2c2');
     const sent = topUps(node.requests);
     expect(sent).toHaveLength(2);
     expect(keyOf(sent[0])).toMatch(UUID_V4);
@@ -114,7 +114,7 @@ describe('marketplace top-ups', () => {
     await click(byTestId(c, 'mkt-topup-retry'));
     expect((byTestId(c, 'mkt-topup-retry') as HTMLButtonElement).disabled).toBe(true);
     node.land();
-    await waitForText(c, 'llama-3.1-8b-instruct topped up · tx');
+    await waitForText(c, 'llama-3.1-8b-instruct topped up (tx');
     const sent = topUps(node.requests);
     expect(sent).toHaveLength(2);
     expect(sent[1].body).toEqual(sent[0].body);
@@ -154,7 +154,7 @@ describe('marketplace top-ups', () => {
       await waitForText(c, 'it shows the top-up');
       expect(byTestId(c, `mkt-topup-waiting-${serviceId}`)).toBeNull();
       await click(byTestId(c, 'mkt-topup-retry'));
-      await waitForText(c, 'topped up · tx');
+      await waitForText(c, 'topped up (tx');
       expect(new Set(topUps(node.requests).map(keyOf)).size).toBe(1);
       expect(node.landings).toBe(1);
       expect(sessionStorage.length).toBe(0);
@@ -179,7 +179,7 @@ describe('marketplace top-ups', () => {
     await click(byTestId(c, 'mkt-topup-check'));
     await waitForText(c, 'The budget holds 1 TRAC, up from 0.5');
     await click(byTestId(c, 'mkt-topup-retry'));
-    await waitForText(c, 'llama-3.1-8b-instruct topped up · tx');
+    await waitForText(c, 'llama-3.1-8b-instruct topped up (tx');
     expect(topUps(node.requests).map(keyOf)).toEqual([keyOf(topUps(node.requests)[0]), keyOf(topUps(node.requests)[0])]);
     expect(node.landings).toBe(1);
   });
@@ -197,7 +197,7 @@ describe('marketplace top-ups', () => {
     const sentAt = node.requests.indexOf(topUps(node.requests)[0]);
     expect(node.requests.slice(sentAt + 1).some((r) => r.url.endsWith('/top-up/preview'))).toBe(false);
     await click(byTestId(c, 'mkt-topup-retry'));
-    await waitForText(c, 'llama-3.1-8b-instruct topped up · tx');
+    await waitForText(c, 'llama-3.1-8b-instruct topped up (tx');
     const sent = topUps(node.requests);
     expect(sent).toHaveLength(2);
     expect(sent[1].body).toEqual(sent[0].body);
@@ -217,7 +217,7 @@ describe('marketplace top-ups', () => {
     expect(byTestId(c, 'mkt-topup-unsure')?.querySelector('[data-code="UnreadableAnswer"]')).toBeTruthy();
     expect(sessionStorage.length).toBe(1);
     await click(byTestId(c, 'mkt-topup-retry'));
-    await waitForText(c, 'llama-3.1-8b-instruct topped up · tx 0xc2c2…c2c2');
+    await waitForText(c, 'llama-3.1-8b-instruct topped up (tx 0xc2c2…c2c2');
     const sent = topUps(node.requests);
     expect(sent).toHaveLength(2);
     expect(keyOf(sent[0])).toMatch(UUID_V4);
@@ -250,7 +250,7 @@ describe('marketplace top-ups', () => {
       expect(topUps(node.requests)).toHaveLength(0);
       expect(sessionStorage.length).toBe(1);
       await click(byTestId(c, 'mkt-topup-retry'));
-      await waitForText(c, 'llama-3.1-8b-instruct topped up · tx');
+      await waitForText(c, 'llama-3.1-8b-instruct topped up (tx');
       const sent = topUps(node.requests);
       expect(sent).toHaveLength(1);
       expect(keyOf(sent[0])).toMatch(UUID_V4);
@@ -345,7 +345,7 @@ describe('marketplace top-ups', () => {
     expect((byTestId(second, 'mkt-topup-confirm') as HTMLButtonElement).disabled).toBe(true);
     node.holdReads = false;
     node.release();
-    await waitForText(first, 'llama-3.1-8b-instruct topped up · tx');
+    await waitForText(first, 'llama-3.1-8b-instruct topped up (tx');
     // Answered, the top-up is over: the second form is back to its own draft, which would be a new top-up.
     await waitUntil(() => byTestId(second, 'mkt-topup')?.getAttribute('data-phase') === 'compose', 'the second form to compose again');
     expect((byTestId(second, 'mkt-topup-amount') as HTMLInputElement).value).toBe('0.7');
@@ -382,7 +382,7 @@ describe('marketplace top-ups', () => {
       node.refuseCaller = null;
       node.land();
       await click(byTestId(c, 'mkt-topup-retry'));
-      await waitForText(c, 'llama-3.1-8b-instruct topped up · tx');
+      await waitForText(c, 'llama-3.1-8b-instruct topped up (tx');
       expect(new Set(topUps(node.requests).map(keyOf)).size).toBe(1);
       expect(node.landings).toBe(1);
     });
@@ -411,7 +411,7 @@ describe('marketplace top-ups', () => {
       node.refuseCaller = null;
       await node.land();
       await click(byTestId(c, 'mkt-topup-retry'));
-      await waitForText(c, 'llama-3.1-8b-instruct topped up · tx');
+      await waitForText(c, 'llama-3.1-8b-instruct topped up (tx');
       expect(new Set(topUps(node.requests).map(keyOf)).size).toBe(1);
       expect(node.landings).toBe(1);
     });
@@ -438,7 +438,7 @@ describe('marketplace top-ups', () => {
       await flush(300);
       await waitForText(c, 'Costs 0.5 TRAC from the buyer wallet for epoch 664');
       await click(byTestId(c, 'mkt-topup-confirm'));
-      await waitForText(c, 'llama-3.1-8b-instruct topped up · tx');
+      await waitForText(c, 'llama-3.1-8b-instruct topped up (tx');
       const keys = topUps(node.requests).map(keyOf);
       expect(keys).toHaveLength(3);
       expect(keys[1]).toBe(keys[0]);
@@ -456,7 +456,7 @@ describe('marketplace top-ups', () => {
     await waitForText(c, 'it does not show the top-up');
     await node.land();
     await click(byTestId(c, 'mkt-topup-retry'));
-    await waitForText(c, 'llama-3.1-8b-instruct topped up · the budget shows it');
+    await waitForText(c, 'llama-3.1-8b-instruct topped up: the budget shows it');
     expect(byTestId(c, 'mkt-topup-sent')?.textContent).not.toContain('tx');
     expect(node.landings).toBe(1);
     expect(sessionStorage.length).toBe(0);
@@ -477,7 +477,7 @@ describe('marketplace top-ups', () => {
       expect(byTestId(c, 'mkt-topup-confirm')).toBeNull();
       node.land();
       await click(byTestId(c, 'mkt-topup-retry'));
-      await waitForText(c, 'llama-3.1-8b-instruct topped up · tx');
+      await waitForText(c, 'llama-3.1-8b-instruct topped up (tx');
       expect(node.landings).toBe(1);
       // Answered, it is gone from the page: a form for the same budget opens on a new top-up.
       const world = fixtureWorld();

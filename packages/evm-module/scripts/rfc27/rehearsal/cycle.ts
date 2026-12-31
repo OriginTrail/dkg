@@ -337,7 +337,7 @@ export async function phaseCycle(ctx: Ctx): Promise<void> {
   const wPos = await c.css.getPosition(w.tokenId);
   const rawBefore = wPos.raw;
   // The score a position staying to the end of A + 1 holds in it, from views:
-  // what `_claim` integrates for an epoch after the position's boost expired.
+  // what `_claim` integrates for the epoch, at the position's boost.
   const stayed = await positionScore(c, w.tokenId, w.node, A + 1n, rawBefore);
   // Real nodes keep proving after a withdrawal. The counterfactual, in a
   // reverted snapshot: the node's next proof with the position still staked.

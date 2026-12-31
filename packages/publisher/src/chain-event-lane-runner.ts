@@ -1,5 +1,6 @@
 import { ChainEventCursorSnapshot, type ChainEventCursorPolicy } from './chain-event-cursor-state.js';
-import { ChainEventScanReplayJournal } from './chain-event-scan-replay-journal.js';
+import { SharedChainEventScans } from './chain-event-shared-scan.js';
+import { ChainEventLaneReplay, type RetainedReplayPolicy } from './chain-event-replay-session.js';
 import {
   type ChainAdapter,
   type ChainEvent,
@@ -12,6 +13,7 @@ import {
   type CursorPersistence,
   type LaneCursorStore,
 } from './chain-event-lane-cursor-store.js';
+import { ChainEventLaneCatchUp } from './chain-event-lane-catch-up.js';
 import {
   ChainEventLaneScanFailures,
   STORE_BUSY_SCANS_BEFORE_ERROR,
@@ -28,13 +30,21 @@ export type ChainEventPollerLane =
   | 'profileEvents';
 
 interface ChainEventPollerLaneState {
+  readonly catchUp: ChainEventLaneCatchUp;
   cursor: ChainEventCursorSnapshot;
   nextRunAtMs?: number;
+  /** When the lane may look into the local log again, ahead of `nextRunAtMs`. Unset after a failure. */
+  nextLogTurnAtMs?: number;
   failureBackoffMs?: number;
 }
 
 const FAILURE_BACKOFF_INITIAL_MS = 60_000;
 const FAILURE_BACKOFF_MAX_MS = 5 * 60_000;
+/**
+ * Page of a leased lane. The local log serves it without a request, but all its
+ * events run in one turn of the event loop, and a page can hold thousands.
+ */
+const LEASED_PAGE_BLOCKS = 2_000;
 
 interface ChainEventPollerLaneSchedule {
   name: ChainEventPollerLane;
@@ -43,23 +53,31 @@ interface ChainEventPollerLaneSchedule {
   cursorPolicy(): ChainEventCursorPolicy;
   cadenceMs: number;
   /**
+   * How often the lane looks into the local log between two turns at `cadenceMs`. Such a turn sends no request: it
+   * ends before it starts unless the log lends its horizon, reaches the head it last saw and holds every block to scan.
+   */
+  logCadenceMs?: number;
+  /**
    * Highest block this lane may persist as scanned, when its dispatched events
    * left work that is not settled yet. The lane keeps scanning past it in
    * memory; a restart replays from it, so that work is found again. Undefined
    * leaves the persisted cursor at the scanned block.
    */
   persistCeiling?(): number | undefined;
-  /** Revisit this many scanned blocks so replacement-fork logs are delivered. */
-  replayLookbackBlocks?: number;
 }
 
 export type ChainEventPollerLaneSpec = ChainEventPollerLaneSchedule & (
-  | { dispatch(event: ChainEvent, ctx: OperationContext, signal?: AbortSignal): Promise<void>; prepare?: never }
-  | { dispatch?: never; prepare(event: ChainEvent): {
-    readonly event: ChainEvent;
-    readonly replayKey: string;
-    dispatch(ctx: OperationContext, signal?: AbortSignal): Promise<void>;
-  } }
+  | { dispatch(event: ChainEvent, ctx: OperationContext, signal?: AbortSignal): Promise<void>;
+      replay?: { lookbackBlocks: number; identity(event: ChainEvent): string; retention?: never } }
+  | { dispatch?: never; replay: {
+      lookbackBlocks: number;
+      retention?: RetainedReplayPolicy;
+      prepare(event: ChainEvent): {
+        readonly blockNumber: number;
+        readonly replayKey: string;
+        dispatch(ctx: OperationContext, signal?: AbortSignal): Promise<void | false>;
+      };
+    } }
 );
 
 interface ChainEventPollerLaneRuntime {
@@ -113,7 +131,7 @@ export class ChainEventLaneRunner {
   private readonly cursorStore?: LaneCursorStore;
   private readonly laneState = new Map<ChainEventPollerLane, ChainEventPollerLaneState>();
   private readonly restoredLanes = new Set<ChainEventPollerLane>();
-  private readonly replayedEvents = new Map<ChainEventPollerLane, Map<number, Set<string>>>();
+  private readonly replayedEvents = new Map<ChainEventPollerLane, ChainEventLaneReplay>();
   private readonly scanFailures = new ChainEventLaneScanFailures();
 
   constructor(config: ChainEventLaneRunnerConfig) {
@@ -134,18 +152,19 @@ export class ChainEventLaneRunner {
     return this.scanFailures.storeBusyScans(lane);
   }
 
-  async poll(signal?: AbortSignal): Promise<void> {
+  /** Reads one page per due lane. True while one of them has more to read at once. */
+  async poll(signal?: AbortSignal): Promise<boolean> {
     signal?.throwIfAborted();
     const ctx = createOperationContext('publish');
     const activeLanes = this.activeLaneSpecs();
-    if (activeLanes.length === 0) return;
+    if (activeLanes.length === 0) return false;
 
     await this.restoreLaneCursors(activeLanes, ctx);
     signal?.throwIfAborted();
 
     const now = this.clock();
-    const dueLanes = activeLanes.filter((lane) => this.laneDue(lane, now));
-    if (dueLanes.length === 0) return;
+    const dueLanes = activeLanes.filter((lane) => this.laneDue(lane, now) || now >= (lane.state.nextLogTurnAtMs ?? Infinity));
+    if (dueLanes.length === 0) return false;
 
     let liveHeadRead: Promise<number | undefined> | undefined;
     const readLiveHead = (): Promise<number | undefined> => {
@@ -154,6 +173,9 @@ export class ChainEventLaneRunner {
     };
 
     const scanResults: ChainEventPollerLaneScanResult[] = [];
+    const scans = new SharedChainEventScans(filter => this.chain.listenForEvents(filter),
+      dueLanes.map(lane => ({ eventTypes: lane.eventTypes, cadenceMs: lane.spec.cadenceMs })),
+      () => this.chain.getEventScanSourceId?.());
     // A legacy aggregate cursor refuses two leased results in one poll (see
     // persistAggregateScanResults) and replays them both, so every later poll would
     // repeat the same ranges. There, only one lane per poll scans under a
@@ -161,14 +183,19 @@ export class ChainEventLaneRunner {
     let leasedThisPoll = false;
     for (const lane of dueLanes) {
       signal?.throwIfAborted();
+      const isLogTurn = !this.laneDue(lane, now);
       const boundary = await this.eventScanBoundary(
         lane,
-        readLiveHead,
+        isLogTurn ? async () => undefined : readLiveHead,
         signal,
         this.cursorStore?.kind !== 'legacy' || !leasedThisPoll,
       );
+      if (isLogTurn && !this.logHoldsNextPage(lane, boundary.lease)) {
+        this.deferLogTurn(lane, now);
+        continue;
+      }
       if (boundary.lease !== undefined) leasedThisPoll = true;
-      const result = await this.scanLane(lane, boundary, now, ctx, signal);
+      const result = await this.scanLane(lane, boundary, now, ctx, scans, signal);
       if (this.cursorStore?.kind === 'lane') {
         // Independent cursors settle under their own lease before a later
         // lane's scan or validation can outlast this index revision.
@@ -182,6 +209,10 @@ export class ChainEventLaneRunner {
     const currentResults = await this.revalidateScanResults(scanResults, now, ctx, signal);
     await this.persistAggregateScanResults(currentResults, activeLanes, now, ctx, signal);
     for (const result of currentResults) await this.reportCaughtUp(result, now, ctx, signal);
+    // Without a chain head there is no telling whether a lane is behind, so it
+    // keeps to its cadence. A failed lane waits out its backoff either way.
+    return this.chain.getBlockNumber !== undefined
+      && dueLanes.some((lane) => lane.state.nextRunAtMs === undefined);
   }
 
   private async reportCaughtUp(result: ChainEventPollerLaneScanResult, now: number, ctx: OperationContext, signal?: AbortSignal): Promise<void> {
@@ -224,6 +255,12 @@ export class ChainEventLaneRunner {
           && Number.isSafeInteger(lease.throughBlockNumber)
           && lease.throughBlockNumber >= 0
         ) {
+          // A scan from below the log's first block is read from an endpoint. It can outlast the
+          // lease, which then also takes back the position a new lane has just been given.
+          if (this.firstBlockToScan(lane, this.pageBlocks(true)) < (lease.coveredFromBlock ?? 0)) {
+            const liveHead = await readLiveHead();
+            if (liveHead !== undefined) return { head: liveHead };
+          }
           if (lane.state.cursor.lastBlock <= lease.throughBlockNumber) {
             return { head: lease.throughBlockNumber, lease };
           }
@@ -243,6 +280,38 @@ export class ChainEventLaneRunner {
     return { head: liveHead };
   }
 
+  /** Whether a turn between two regular ones can be served from the local log alone. */
+  private logHoldsNextPage(lane: ChainEventPollerLaneRuntime, lease: EventScanHorizonLease | undefined): boolean {
+    return lease !== undefined
+      && (lease.blocksBehindHead ?? 0) <= 0
+      && lane.state.cursor.lastBlock <= lease.throughBlockNumber
+      && this.firstBlockToScan(lane, this.pageBlocks(true)) >= (lease.coveredFromBlock ?? 0);
+  }
+
+  /** The next look into the local log. The regular turn stays where it is. */
+  private deferLogTurn(lane: ChainEventPollerLaneRuntime, now: number): void {
+    lane.state.nextLogTurnAtMs = lane.spec.logCadenceMs === undefined ? undefined : now + lane.spec.logCadenceMs;
+  }
+
+  private pageBlocks(leased: boolean): number {
+    return leased ? Math.min(this.maxRange, LEASED_PAGE_BLOCKS) : this.maxRange;
+  }
+
+  /** The block after a lane's cursor, or an earlier one that its replay policy reads again. */
+  private firstBlockToScan(lane: ChainEventPollerLaneRuntime, pageBlocks: number, seeded = false): number {
+    const { lastBlock } = lane.state.cursor;
+    return this.replayFor(lane)?.firstBlock(lastBlock, seeded, pageBlocks) ?? Math.max(1, lastBlock + 1);
+  }
+
+  private replayFor({ spec }: ChainEventPollerLaneRuntime): ChainEventLaneReplay | undefined {
+    let playback = this.replayedEvents.get(spec.name);
+    if (!playback && spec.replay) {
+      playback = new ChainEventLaneReplay(spec.replay);
+      this.replayedEvents.set(spec.name, playback);
+    }
+    return playback;
+  }
+
   private activeLaneSpecs(): ChainEventPollerLaneRuntime[] {
     return this.lanes.flatMap((spec) => {
       if (!spec.enabled()) return [];
@@ -260,7 +329,7 @@ export class ChainEventLaneRunner {
   private stateFor(lane: ChainEventPollerLane): ChainEventPollerLaneState {
     let state = this.laneState.get(lane);
     if (!state) {
-      state = { cursor: new ChainEventCursorSnapshot() };
+      state = { cursor: new ChainEventCursorSnapshot(), catchUp: new ChainEventLaneCatchUp() };
       this.laneState.set(lane, state);
     }
     return state;
@@ -390,10 +459,13 @@ export class ChainEventLaneRunner {
 
   /** The scanned block, held at the lane's persist ceiling when it has one. */
   private persistableCursor(lane: ChainEventPollerLaneRuntime, scannedBlock: number): number {
-    const ceiling = lane.spec.persistCeiling?.();
-    return ceiling === undefined || !Number.isSafeInteger(ceiling)
-      ? scannedBlock
-      : Math.max(0, Math.min(scannedBlock, ceiling));
+    const external = lane.spec.persistCeiling?.();
+    const oldest = lane.spec.replay?.retention?.oldestRetainedBlock();
+    return Math.max(0, Math.min(
+      scannedBlock,
+      external !== undefined && Number.isSafeInteger(external) ? external : Infinity,
+      oldest === undefined ? Infinity : oldest - 1,
+    ));
   }
 
   private async scanLane(
@@ -401,6 +473,7 @@ export class ChainEventLaneRunner {
     boundary: ChainEventLaneBoundary,
     now: number,
     ctx: OperationContext,
+    scans: SharedChainEventScans,
     signal?: AbortSignal,
   ): Promise<ChainEventPollerLaneScanResult> {
     const state = lane.state;
@@ -437,15 +510,18 @@ export class ChainEventLaneRunner {
     // cursor is past it (see eventScanBoundary).
     const reset = head != null && lease === undefined && await this.resetCursorPastHead(lane, head, ctx, signal);
 
-    const lookback = lane.spec.replayLookbackBlocks ?? 0;
+    const playback = this.replayFor(lane);
+    // A partial scan can retain callbacks even if its cursor never advanced.
+    if (head !== undefined && lease === undefined) playback?.resetPastHead(head);
     // A lagging lease cannot certify the range already passed in memory.
     // Wait for its horizon instead of persisting that old cursor under it.
-    const fromBlock = justSeeded || (head !== undefined && head < state.cursor.lastBlock)
+    const pageBlocks = this.pageBlocks(lease !== undefined);
+    const fromBlock = head !== undefined && head < state.cursor.lastBlock
       ? state.cursor.lastBlock + 1
-      : Math.max(1, state.cursor.lastBlock + 1 - lookback);
+      : this.firstBlockToScan(lane, pageBlocks, justSeeded);
     const upperBound = head != null
-      ? Math.min(fromBlock + this.maxRange - 1, head)
-      : fromBlock + this.maxRange - 1;
+      ? Math.min(fromBlock + pageBlocks - 1, head)
+      : fromBlock + pageBlocks - 1;
 
     if (fromBlock > upperBound) {
       this.applyLaneSchedule(lane, { kind: 'noWork', now });
@@ -461,37 +537,34 @@ export class ChainEventLaneRunner {
     const caughtUp = head != null && upperBound >= head;
     let advanced = false;
     let leaseExpired = false;
-    const replay = lookback > 0 ? new ChainEventScanReplayJournal(
-      this.replayedEvents.get(lane.spec.name) ?? new Map<number, Set<string>>(), fromBlock,
-    ) : undefined;
+    const replay = playback?.beginScan(fromBlock, upperBound);
 
     try {
-      for await (const incoming of this.chain.listenForEvents(filter)) {
+      const events = lease === undefined ? scans.read(filter, lane.spec.cadenceMs) : this.chain.listenForEvents(filter);
+      for await (const incoming of events) {
         signal?.throwIfAborted();
         const spec = lane.spec;
-        let event = incoming;
+        let block = incoming.blockNumber;
         let identity: string | undefined;
-        let dispatch: () => Promise<void>;
-        if (spec.prepare !== undefined) {
-          const prepared = spec.prepare(incoming);
-          event = prepared.event;
-          identity = lookback > 0 ? prepared.replayKey : undefined;
+        let dispatch: () => Promise<void | false>;
+        if (spec.dispatch === undefined) {
+          const prepared = spec.replay.prepare(incoming);
+          block = prepared.blockNumber;
+          identity = prepared.replayKey;
           dispatch = () => prepared.dispatch(ctx, signal);
         } else {
           const handle = spec.dispatch;
-          identity = lookback > 0 ? this.replayIdentity(incoming) : undefined;
+          identity = spec.replay?.identity(incoming);
           dispatch = () => handle.call(spec, incoming, ctx, signal);
         }
-        // An exact replay dispatches nothing, so it needs no lease check; the
-        // check before the cursor advance still covers the whole range.
-        if (identity !== undefined && replay?.observe({ block: event.blockNumber, identity }) === false) continue;
+        if (identity !== undefined && replay && !replay.needsDispatch(block, identity)) continue;
         if (lease !== undefined && !await this.eventScanLeaseHolds(lease)) {
           leaseExpired = true;
           throw new Error('event scan horizon lease expired before event dispatch');
         }
         signal?.throwIfAborted();
-        await dispatch();
-        if (identity !== undefined) replay?.recordDelivery(event.blockNumber, identity);
+        if (identity !== undefined && replay) await replay.dispatch(block, identity, dispatch);
+        else await dispatch();
         signal?.throwIfAborted();
         if (lease !== undefined && !await this.eventScanLeaseHolds(lease)) {
           leaseExpired = true;
@@ -500,7 +573,7 @@ export class ChainEventLaneRunner {
         signal?.throwIfAborted();
       }
       // Even a lease that expires now observed the range's empty tail.
-      replay?.observe({ throughBlock: upperBound });
+      replay?.endOfRange();
 
       signal?.throwIfAborted();
       if (lease !== undefined && !await this.eventScanLeaseHolds(lease)) {
@@ -508,13 +581,26 @@ export class ChainEventLaneRunner {
         throw new Error('event scan horizon lease expired before cursor advance');
       }
       signal?.throwIfAborted();
-      state.cursor = state.cursor.withBlock(Math.max(state.cursor.lastBlock, upperBound));
-      if (replay !== undefined) this.replayedEvents.set(lane.spec.name, replay.finish({
-        retainFromBlock: Math.max(1, state.cursor.lastBlock + 1 - lookback),
-      }));
+      const completion = replay?.validated(state.cursor.lastBlock);
+      state.cursor = state.cursor.withBlock(completion?.cursor ?? Math.max(state.cursor.lastBlock, upperBound));
+      if (completion?.kind === 'retry') {
+        this.scanFailures.failed(lane.spec.name, fromBlock, false);
+        this.log.error(ctx, `Poll lane ${lane.spec.name} failed: Event replay admission refused`);
+        this.applyLaneSchedule(lane, { kind: 'failure', now });
+        return { lane, blockNumber: state.cursor.lastBlock, advanced: reset };
+      }
       advanced = true;
       this.scanFailures.succeeded(lane.spec.name);
       this.applyLaneSchedule(lane, { kind: 'success', now, caughtUp });
+      // A leased lane reads what the local log gained since its last turn, so
+      // only at the end of its lease does its position tell its speed.
+      if (lease === undefined || caughtUp) {
+        const blocksBehind = lease === undefined
+          ? (head ?? upperBound) - state.cursor.lastBlock
+          : lease.blocksBehindHead ?? 0;
+        const news = state.catchUp.afterPage(blocksBehind, this.clock());
+        if (news !== undefined) this.log.info(ctx, `Poll lane ${lane.spec.name} ${news}`);
+      }
     } catch (err) {
       if (signal?.aborted) signal.throwIfAborted();
       if (leaseExpired) {
@@ -524,7 +610,7 @@ export class ChainEventLaneRunner {
       // The cursor stays put; only the replay memory learns what was delivered.
       // A lease lasts one chain index revision, so a range whose dispatches
       // outlast it would otherwise be dispatched again from its start forever.
-      if (replay !== undefined) this.replayedEvents.set(lane.spec.name, replay.finish());
+      replay?.interrupted();
       const newDispatches = replay?.newDispatches ?? 0;
       if (leaseExpired && newDispatches > 0) {
         this.log.warn(
@@ -533,6 +619,9 @@ export class ChainEventLaneRunner {
             + 'scanning the range again next poll without repeating them',
         );
         this.applyLaneSchedule(lane, { kind: 'retry', now });
+      } else if (leaseExpired && !this.laneDue(lane, now)) {
+        // The log moved on during a turn between two regular ones: nothing was read, and nothing has failed.
+        this.deferLogTurn(lane, now);
       } else {
         // A busy store that refused background work is expected under load and
         // heals by itself; only a range it keeps holding up is an error.
@@ -559,18 +648,6 @@ export class ChainEventLaneRunner {
     };
   }
 
-  private replayIdentity(event: ChainEvent): string {
-    const data = event.data;
-    return [
-      event.type,
-      event.blockNumber,
-      data.blockHash,
-      data.logIndex,
-      data.txHash,
-      data.batchId,
-      data.merkleRoot,
-    ].map((part) => String(part ?? '')).join('\0');
-  }
 
 
   /**
@@ -652,7 +729,8 @@ export class ChainEventLaneRunner {
   ): ChainEventPollerLaneScanResult {
     this.restoreLaneState(result.lane.state, stateBefore);
     this.replayedEvents.delete(result.lane.spec.name);
-    this.applyLaneSchedule(result.lane, { kind: 'failure', now });
+    if (this.laneDue(result.lane, now)) this.applyLaneSchedule(result.lane, { kind: 'failure', now });
+    else this.deferLogTurn(result.lane, now);
     this.log.warn(
       ctx,
       `Poll lane ${result.lane.spec.name} lease expired before ${phase}; range will replay`,
@@ -678,11 +756,14 @@ export class ChainEventLaneRunner {
   ): void {
     state.cursor = previous.cursor;
     state.nextRunAtMs = previous.nextRunAtMs;
+    state.nextLogTurnAtMs = previous.nextLogTurnAtMs;
     state.failureBackoffMs = previous.failureBackoffMs;
   }
 
   private applyLaneSchedule(lane: ChainEventPollerLaneRuntime, outcome: ChainEventLaneScheduleOutcome): void {
     const state = lane.state;
+    if (outcome.kind === 'failure') state.nextLogTurnAtMs = undefined;
+    else this.deferLogTurn(lane, outcome.now);
     if (outcome.kind === 'noWork' || outcome.kind === 'retry') {
       state.nextRunAtMs = outcome.now + lane.spec.cadenceMs;
       return;

@@ -1,3 +1,4 @@
+import type { ExchangeChainViews } from './sync/requester/exchange-chain-views.js';
 import type { GraphScopedChainEvidence } from './sync/requester/graph-scoped-chain-views.js';
 import type { GraphScopedDescriptor } from './sync/durable-integrity.js';
 import { createAbortError as asSyncFetchAbortError } from './bounded-operation.js';
@@ -139,11 +140,13 @@ export async function authenticateDurableGraphScopedAsset(params: {
   chain: ChainAdapter;
   asset: VerifiedGraphScopedAsset;
   verifyContextGraphBinding: VerifyContextGraphBinding;
+  sharedViews?: ExchangeChainViews;
   deadline: number;
   signal?: AbortSignal;
   onRetry: (error: unknown, attempt: number, maxAttempts: number) => void;
+  onOtherRoot?: (latestRoot: string) => void;
 }) {
-  const { chain, asset, verifyContextGraphBinding, deadline, signal, onRetry } = params;
+  const { chain, asset, verifyContextGraphBinding, sharedViews, deadline, signal, onRetry, onOtherRoot } = params;
   const receivedAt = new Date();
   const deadlineError = createRpcTimeoutError(
     `Graph-scoped durable authentication for ${asset.ual} exceeded its context-graph deadline`,
@@ -184,7 +187,7 @@ export async function authenticateDurableGraphScopedAsset(params: {
               asset,
               verifyContextGraphBinding,
               receivedAt,
-              { signal: attemptController.signal },
+              { signal: attemptController.signal, sharedViews, onOtherRoot },
             ),
             attemptController.signal,
           );

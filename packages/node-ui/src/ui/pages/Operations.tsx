@@ -13,6 +13,7 @@ import {
   Legend,
   ReferenceLine,
 } from 'recharts';
+import { OPERATOR_ONLY_MESSAGE } from '../http.js';
 import { useViewFetch, useFetch, formatBytes, formatTime, formatDuration, shortId } from '../hooks.js';
 import { opTone, opChartColor } from '../op-type-colors.js';
 import { Badge, StatusGlyph } from '../components/ds/Badge.js';
@@ -168,6 +169,8 @@ function PeriodSelect({ value, onChange }: { value: string; onChange: (v: string
   );
 }
 
+const operatorOnly = <EmptyState compact inline title={OPERATOR_ONLY_MESSAGE} />;
+
 const readReplicationSummary = new ViewRequest(fetchReplicationSummary);
 const readReplicationPerCg = new ViewRequest(fetchReplicationPerCg);
 const readReplicationCursors = new ViewRequest(fetchReplicationCursors);
@@ -224,11 +227,12 @@ function ReplicationTab() {
   const periodMs = periodToMs(period);
 
   const { data: summary, refreshing: summaryRefreshing } = useViewFetch(readReplicationSummary, [periodMs], 5_000);
-  const { data: perCgData, refreshing: perCgDataRefreshing } = useViewFetch(readReplicationPerCg, [periodMs], 5_000);
+  const { data: perCgData, forbidden, refreshing: perCgDataRefreshing } = useViewFetch(readReplicationPerCg, [periodMs], 5_000);
   const { data: cursorsData, refreshing: cursorsDataRefreshing } = useViewFetch(readReplicationCursors, [], 5_000);
   const { data: timelineData, refreshing: timelineDataRefreshing } = useViewFetch(readTimeline, [periodMs, selectedCg], 5_000);
   const { data: eventsData, refreshing: eventsDataRefreshing } = useViewFetch(readEvents, [selectedCg], 5_000);
 
+  if (forbidden) return operatorOnly;
   const perCg: ReplicationPerCgRow[] = perCgData?.rows ?? [];
   const cursors = cursorsData?.cursors ?? [];
   const buckets = (timelineData?.buckets ?? []).map((b) => ({ ...b, t: formatTime(b.bucket) }));
@@ -389,7 +393,7 @@ export function HealthTab() {
   const [expandedOp, setExpandedOp] = useState<string | null>(null);
   const periodMs = periodToMs(period);
 
-  const { data, refreshing: dataRefreshing } = useViewFetch(readErrorHotspots, [periodMs], 15_000);
+  const { data, forbidden, refreshing: dataRefreshing } = useViewFetch(readErrorHotspots, [periodMs], 15_000);
   const hotspots = data?.hotspots ?? [];
 
   const expandedHotspot = expandedPhase ? hotspots.find(row => `${row.operation_name}-${row.phase}` === expandedPhase) : null;
@@ -397,6 +401,8 @@ export function HealthTab() {
     readFailures, [expandedHotspot?.operation_name, expandedHotspot?.phase, periodMs, search],
     10_000, { enabled: !!expandedHotspot });
   const failedOps = failedData?.operations ?? [];
+
+  if (forbidden) return operatorOnly;
 
   return (
     <div>
@@ -921,7 +927,7 @@ function OperationsTab() {
 
   useEffect(() => { setPage(0); }, [nameFilter, statusFilter, opIdFilter]);
 
-  const { data, refreshing: dataRefreshing } = useViewFetch(readOperations, [nameFilter, statusFilter, opIdFilter, page], 5_000);
+  const { data, forbidden, refreshing: dataRefreshing } = useViewFetch(readOperations, [nameFilter, statusFilter, opIdFilter, page], 5_000);
   const { data: detail } = useFetch(
     () => selectedOp ? fetchOperation(selectedOp) : Promise.resolve(null),
     [selectedOp],
@@ -932,6 +938,8 @@ function OperationsTab() {
   const operations = data?.operations ?? [];
   const total = data?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+
+  if (forbidden) return operatorOnly;
 
   return (
     <div>
@@ -1280,7 +1288,7 @@ function LogsTab() {
     return () => clearTimeout(t);
   }, [search]);
 
-  const { data, loading, refresh } = useFetch(
+  const { data, forbidden, loading, refresh } = useFetch(
     () => fetchNodeLog({ lines: lineCount, q: debouncedSearch || undefined }),
     [lineCount, debouncedSearch],
     refreshInterval,
@@ -1309,6 +1317,7 @@ function LogsTab() {
     setAutoScroll(atBottom);
   }, []);
 
+  if (forbidden) return operatorOnly;
 
   const highlightSearch = (line: string) => {
     if (!debouncedSearch) return line;

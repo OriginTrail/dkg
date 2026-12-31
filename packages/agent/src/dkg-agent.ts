@@ -1,10 +1,14 @@
 import { defaultEmbeddedStoreConfig } from '@origintrail-official/dkg-storage';
+import { followDiscoveredContextGraph, isHeldBack, needsFollowCheck, recordRegistrationOnceFree } from './context-graph-auto-follow.js';
+import { givesWayToOuter, resolveForeignSubGraphOwner } from './context-graph-names.js';
+import { keptContextGraphIdsInside } from './sync/owned-graphs.js';
 import { releaseSyncScheduler } from './sync/backpressure.js';
 import { sharedMemoryAuthorityRecheckOf } from './gossip-session.js';
+import { announceOnChainChange, sendHeldAnnouncements } from './announce-on-chain-change.js';
 import type { PublicFinalizeOptions, PublicFinalizeResult, WithFinalizeGuard, WithFinalizeOutcome } from './assertion-finalize-types.js';
 import { queryAssertionHistory } from './assertion-history-query.js';
 import { PublicSnapshotSessionMethods } from './public-snapshot-session.js';
-import type { AssertionPullFromOptions, AssertionPullFromResult, StorageAckCopyCleanupWriter } from '@origintrail-official/dkg-publisher';
+import type { AssertionPullFromOptions, AssertionPullFromResult, ReopenEmptyResult, StorageAckCopyCleanupWriter } from '@origintrail-official/dkg-publisher';
 import { StorageACKAdmission } from './storage-ack-admission.js';
 import { runStorageACKOperation } from './storage-ack-diagnostics.js';
 import { requireStorageACKContextGraphId } from './internal/storage-ack-context-graph.js';
@@ -19,6 +23,7 @@ import { readShareInventorySizeV1, type ShareInventorySizeFilterV1 } from './rfc
 import type { StorageAckLedgerTimestampWriter } from './internal/storage-ack-ledger-timestamp-writer.js';
 
 import { createACKSendP2P } from './internal/storage-ack-owned-request.js';
+import { recoverAfterFence } from './internal/recovery-after-fence.js';
 import { resolvePrivateSwmRecoveryBudgetMs } from './sync/requester/private-swm-recovery-budget.js';
 import { PrivateAccessMethods } from './private-access-request.js';
 import { randomUUID } from 'node:crypto';
@@ -125,14 +130,13 @@ import {
 import { GraphManager, PrivateContentStore, createTripleStore, startReadGraphs, type TripleStore, type TripleStoreConfig, type Quad, type LargeLiteralStorageConfig } from '@origintrail-official/dkg-storage';
 import { canonicalRootlessLifecycleGraph } from './rootless-lifecycle-graph.js';
 import {
-  normalizeContextGraphDiscoveryScan,
-  legacyChainListScanOptions,
+  normalizeContextGraphDiscoveryScan, legacyChainListScanOptions,
   type DiscoverContextGraphsFromChainOptions,
   type NormalizedContextGraphDiscoveryScan,
 } from './context-graph-discovery-options.js';
 export type { DiscoverContextGraphsFromChainOptions } from './context-graph-discovery-options.js';
 import {
-  awaitRfc64LegacySwmPromoteAdmissionV1, endRfc64LegacySwmBoundaryAdmissionWaitsV1, prepareRfc64LateLegacySwmBoundaryV1,
+  awaitRfc64LegacySwmPromoteAdmissionV1, awaitRfc64LegacySwmPublishAdmissionV1, endRfc64LegacySwmBoundaryAdmissionWaitsV1, prepareRfc64LateLegacySwmBoundaryV1,
 } from './rfc64/legacy-swm-boundary-v1.js';
 import { enrichEvmError, buildKnowledgeAssetUal, isContextGraphChainScanPartialError, withRpcRequestContext, type ChainAdapter, type ChainEventLogBinding, type ContextGraphOnChain, type CreateContextGraphParams, type CreateOnChainContextGraphParams, type CreateOnChainContextGraphResult, type TxResult, type V10PublishingConvictionAccountInfo } from '@origintrail-official/dkg-chain';
 import {
@@ -152,7 +156,7 @@ import {
   parseWorkspacePublicSnapshotNQuads,
   type AsyncPromoteQueue, type AsyncPromoteQueueConfig,
   type PromoteRetentionOwner, type PromoteJobRetirer, type PromoteTerminalJobClearer, type PromoteShareReconciler, type TerminalJobClearOutcome,
-  type PromoteJob, type PromoteListFilter,
+  type PromoteJob, type PromoteJobCaller, type PromoteListFilter,
   wrapAsRpcPreconditionIfApplicable,
   resolveStorageAckTiming,
   type PublishOptions, type PublishResult, type PhaseCallback, type KAMetadata, type CASCondition,
@@ -167,7 +171,7 @@ import {
   type WorkspaceAgentRecipient,
   type WorkspaceAgentRecipientResolution,
   type WorkspaceAgentRecipientResolverInput,
-  type WorkspaceSenderKeyEncryptInput, type DurableRootPromotionIdentity,
+  type WorkspaceSenderKeyEncryptInput, type DurableRootMaterializationIdentity, type DurableRootPromotionIdentity,
   type SharedMemoryPublicSnapshotStorageConfig, type WorkspacePublicSnapshotStore,
   DEFAULT_REQUIRED_ACKS, assertionLifecycleAuthorCandidates,
 } from '@origintrail-official/dkg-publisher';
@@ -182,6 +186,8 @@ import {
 import { DKGAgentWallet, type AgentWallet } from './agent-wallet.js';
 import { constructConfiguredChainAdapter } from './configured-chain-adapter.js';
 import { signsThroughExternalSigner } from './external-author-signing.js';
+import { releaseExpiredShare, withExpiredShareReleased, type NamedShare } from './expired-share-release.js';
+import { hasOpenPublish } from './late-publish-record.js';
 import { translateLegacySwmRetirementFence } from './internal/promote/assertion-promote-precommit.js';
 import { isCanonicalAuthoritativeContextGraphId } from './context-graph-binding-state.js';
 
@@ -308,11 +314,10 @@ import {
 } from './context-graph-metadata-relocation.js';
 import { ContextGraphDiscoveryPageApplier } from './context-graph-discovery-page-applier.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
-// (durable, SQLite-backed) replaces it. We keep a minimal local
-// type alias so listPendingJoinApprovalRetries() retains its old
-// public shape while it stubs out to []. PR-12 rebuilds the operator
-// diagnostic surface on top of the substrate outbox and will return
-// real entries with substrate-shaped metadata.
+// (durable, SQLite-backed) replaces it. pending-join-approvals.ts reads
+// the approvals that still wait there, for listPendingJoinApprovalRetries(),
+// and exports the type of its entries. This local copy of that type is
+// not used.
 type JoinApprovalRetryEntry = {
   contextGraphId: string;
   agentAddress: string;
@@ -477,6 +482,7 @@ import type { StoreContentFence } from './internal/store-content-fence.js';
 import { createAgentStoreComposition } from './internal/agent-store-composition.js';
 import type { PublishedNamedKaVmLifecycleWriter } from './named-ka-vm-lifecycle.js';
 import { createProjectionMutationObserver } from './internal/projection-mutation-observer.js';
+import { withStoredAssets } from './vm-recovery-missing-assets.js';
 import { catalogPlacementTimingV1 } from './internal/catalog-placement-timing.js';
 import { mapWithConcurrency } from './map-with-concurrency.js';
 import { VmReconcileShutdownTimeoutError } from './vm-reconcile-service.js';
@@ -566,8 +572,11 @@ import { MarketplaceAgentMethods } from './dkg-agent-marketplace.js';
 import { SwmChangeNoticeMethods } from './dkg-agent-swm-change-notice.js';
 import { WritePreflightGeneration, WritePreflightIdentityMethods, attachWritePreflightGeneration, withWritePreflightGeneration } from './dkg-agent-write-preflight.js';
 import { NodeHeldAuthorMethods, assertNodeHeldAuthorConfig } from './dkg-agent-node-held-author.js';
+import { ProvenShareMethods } from './dkg-agent-proven-shares.js';
 import { ContextGraphMethods } from './dkg-agent-context-graph.js';
 import { ContextGraphNameResolutionMethods } from './dkg-agent-cg-name-resolution.js';
+import { ListedMemberJoinMethods } from './dkg-agent-listed-member-join.js';
+import { RequesterJoinIntentMethods } from './dkg-agent-requester-join-intent.js';
 import { ContextGraphOnChainIdMethods } from './dkg-agent-cg-on-chain-id.js';
 import { ImportedArtifactMethods } from './imported-artifact.js';
 // Public surface re-exported so external consumers that import directly
@@ -865,7 +874,9 @@ export class DKGAgent extends DKGAgentBase {
       privateRecoveryBudgetMs: resolvePrivateSwmRecoveryBudgetMs(),
       store: this.store,
       writeLocks: this.writeLocks,
+      isPublishOpen: (contextGraphId, kaUal) => this.isAnyPublishOpen(contextGraphId, kaUal),
       listSubGraphs: (contextGraphId) => this.listSubGraphs(contextGraphId),
+      keptIdsInside: (contextGraphId) => keptContextGraphIdsInside(this, contextGraphId),
       createContextGraphSyncDeadline: remainingContextGraphs => createContextGraphSyncDeadline({ remainingContextGraphs }),
       fetchSyncPages: (
         ctx,
@@ -909,6 +920,11 @@ export class DKGAgent extends DKGAgentBase {
           input.assertionVersion,
         );
       },
+      onRootWriteFenced: (peerId, write) => recoverAfterFence(this, {
+        background: this.rfc64BackgroundWorkDispatcherV1,
+        isSubscribed: (contextGraphId) => this.subscribedContextGraphs.get(contextGraphId)?.subscribed === true,
+        info: (message) => this.log.info(createOperationContext('sync'), message),
+      }, peerId, write),
       recordDrops: (drops, seam) => this.oversizeTombstoneLog.record(drops, seam),
       invalidateListContextGraphsCache: () => this.invalidateListContextGraphsCache(),
       recoveryMutation: createSwmRecoveryMutationRuntimeV1({
@@ -1040,9 +1056,7 @@ export class DKGAgent extends DKGAgentBase {
           // policy snapshots on its first asynchronous pass. Re-enter the
           // idempotent projection boundary after acceptance so restart repair
           // sees the now-authorized lanes and durable author inventories.
-          this.startRfc64SwmCatalogProjectionSupervisorV1(
-            createOperationContext('system'),
-          );
+          projectionOwner.refresh(createOperationContext('system'));
         },
         connectToPeerId: (peerId, options) => this.connectToPeerId(peerId, options),
         queueRecoveryPlan: (plan, onError, delayMs) => this.queueRfc64CatalogRecoveryPlanV1(plan, onError, delayMs),
@@ -1082,8 +1096,8 @@ export class DKGAgent extends DKGAgentBase {
           if (this.rfc64PersistenceV1 === undefined) throw new CatalogRepairConditionErrorV1('persistence_unavailable', 'Private placement failure persistence is unavailable');
           this.rfc64PersistenceV1.finalizedPrivatePlacementRepairs.writeFailures(entries);
         },
-        repairFinalizedPrivatePlacement: async (repair, placement) => {
-          await this.repairObservedRfc64FinalizedPrivateCatalogPlacementV1(repair, placement); },
+        repairFinalizedPrivatePlacement: (repair, placement) =>
+          this.repairObservedRfc64FinalizedPrivateCatalogPlacementV1(repair, placement),
         reconcile: (params) => this.reconcileRfc64PublicCatalogFromSwmInventoryV1(params),
         readAppliedCatalogHead: (scope, author) => this.rfc64PersistenceV1?.inventory.readAppliedCatalogHeadV1(scope, author),
         warn: (ctx, message) => this.log.warn(ctx, message),
@@ -1140,6 +1154,7 @@ export class DKGAgent extends DKGAgentBase {
             : 'committed'
         ))
       ),
+      isUnsettled: (contextGraphId) => this.isRfc64CatalogAuthorityUnsettledV1(contextGraphId),
       onRefreshFailure: (contextGraphId, error) => {
         this.log.warn(
           createOperationContext('system'),
@@ -1171,7 +1186,8 @@ export class DKGAgent extends DKGAgentBase {
         close: () => this.closeRfc64PublicCatalogMutationPersistenceV1(),
       },
       publicCatalog: this.rfc64PublicCatalogOwnerV1,
-      workloads: [bootstrapOwner, projectionOwner, this.createRfc64OwedShareInventoryOwnerV1(resolveCatalogPartition), this.createReadGraphWorkloadV1()],
+      workloads: [bootstrapOwner, projectionOwner,
+        this.createRfc64OwedShareInventoryOwnerV1(resolveCatalogPartition), this.createReadGraphWorkloadV1()],
     });
   }
 
@@ -1488,7 +1504,7 @@ export class DKGAgent extends DKGAgentBase {
       networkPeerIsolation: config.networkPeerIsolation,
       enableMdns: !config.bootstrapPeers?.length && !config.relayPeers?.length,
       privateKey: keypair.secretKey,
-      nodeRole,
+      nodeRole, enableRelayServer: config.enableRelayServer,
       relayServerCapacity: config.relayServerCapacity,
       relayReservationCount: config.relayReservationCount,
       nodeVersion: config.nodeVersion,
@@ -1516,9 +1532,8 @@ export class DKGAgent extends DKGAgentBase {
     );
     const writePreflightGeneration = new WritePreflightGeneration({ unresolvedWindowMs: config.writePreflightUnresolvedWriteWindowMs });
     const { store: agentStore, publishedLifecycleWriter, ledgerTimestampWriter, heldContent, storageAckCopyCleanupWriter } = createAgentStoreComposition(
-      store, () => agentRef?.invalidateListContextGraphsCache(),
-      withWritePreflightGeneration(createProjectionMutationObserver(() => agentRef?.contextGraphMetaProjection), writePreflightGeneration),
-    );
+      store, () => agentRef?.invalidateListContextGraphsCache(), withStoredAssets(withWritePreflightGeneration(
+        createProjectionMutationObserver(() => agentRef?.contextGraphMetaProjection), writePreflightGeneration), (mutation) => agentRef?.vmReconcileRotationPolicy.noteStored(mutation)));
 
     const publicSnapshotStore = config.publicSnapshotStore ?? (config.publicSnapshotStoreFactory
       ? config.publicSnapshotStoreFactory(agentStore)
@@ -1536,7 +1551,7 @@ export class DKGAgent extends DKGAgentBase {
       // is then; without one, the publisher never lets a paying wallet author. With local wallets the
       // node's own wallet authors what it publishes without a selected agent, like its default agent.
       authorSigner: signsThroughExternalSigner(chain) ? config.authorSigners?.defaultAuthor : undefined,
-      publisherAddress: config.publisherAddress,
+      publisherAddress: config.publisherAddress, publisherAddressResolverSuggests: true, // the resolver proposes one of the node's own wallets
       publisherAddressResolver: config.publisherAddress || useLegacyAdapterOperationalKeyFallback
         ? undefined
         : (contextGraphId?: bigint) => inferAdapterPublisherAddress(chain, contextGraphId),
@@ -1550,6 +1565,8 @@ export class DKGAgent extends DKGAgentBase {
       // A member writes into a sub-graph the graph's owner registered (#3293).
       resolveUnregisteredSubGraph: async (contextGraphId, subGraphName) =>
         await agentRef?.resolveSubGraphRegistration(contextGraphId, subGraphName) ?? { registered: false },
+      isForeignSubGraph: async (contextGraphId, subGraphName) =>
+        agentRef !== undefined && await resolveForeignSubGraphOwner(agentRef, contextGraphId, subGraphName) !== undefined,
       retainPreparedSwmObservation: async identity => {
         if (resolvedConfig.dataDir === undefined) return;
         if (!agentRef) throw new Error('Local share observation owner is unavailable');
@@ -1583,7 +1600,7 @@ export class DKGAgent extends DKGAgentBase {
           await awaitRfc64LegacySwmPromoteAdmissionV1(agentRef, input.contextGraphId, input.kaUal);
         },
       }),
-      resolveDurableRootMaterializationAtomicCompanion: (input) => {
+      resolveDurableRootMaterializationAtomicCompanion: Object.assign((input: Readonly<DurableRootMaterializationIdentity>) => {
         if (resolvedConfig.dataDir === undefined) return;
         if (agentRef === undefined) {
           throw new Error('RFC-64 legacy SWM write-ahead owner is unavailable');
@@ -1595,7 +1612,13 @@ export class DKGAgent extends DKGAgentBase {
           input.shareOperationId,
           input.assertionVersion,
         );
-      },
+      }, {
+        // The staging of a publish waits too, for as long as a request or a queue slot can.
+        awaitAdmission: async (input: Readonly<{ contextGraphId: string; kaUal: string; limitMs?: number }>) => {
+          if (resolvedConfig.dataDir === undefined || agentRef === undefined) return;
+          await awaitRfc64LegacySwmPublishAdmissionV1(agentRef, input.contextGraphId, input.kaUal, input.limitMs);
+        },
+      }),
     });
 
     try {
@@ -1916,6 +1939,8 @@ export class DKGAgent extends DKGAgentBase {
        * until host-mode custody is independent (#1611).
        */
       allowCoreCompatibilityActivation?: boolean;
+      /** The id gave way to the graph around it, and its name was found free for this registration. */
+      nameChecked?: boolean;
     } = {},
   ): ContextGraphSub {
     const existing = this.subscribedContextGraphs.get(contextGraphId);
@@ -1935,10 +1960,20 @@ export class DKGAgent extends DKGAgentBase {
       );
       return existing;
     }
+    if (authoritativeOnChainId !== undefined && options.nameChecked !== true
+      && (existing?.subscribed || existing?.coreHosted) && givesWayToOuter(this, contextGraphId)) {
+      recordRegistrationOnceFree(this, contextGraphId, authoritativeOnChainId, () => {
+        this.recordDiscoveredContextGraph(contextGraphId, metadata, { trackSyncScope: options.trackSyncScope, nameChecked: true });
+      });
+      return existing;
+    }
     const next = projectDiscoveredContextGraphSubscription(
       existing, metadata, this.contextGraphSubscriptionDormancyById.get(contextGraphId),
     );
     if (next === existing) return existing;
+    const followsByItself = (this.config.nodeRole ?? 'edge') === 'core' && options.allowCoreCompatibilityActivation !== false;
+    const needsCheck = followsByItself && (!existing || isHeldBack(this, contextGraphId, existing))
+      && needsFollowCheck(this, contextGraphId);
 
     const invalidExplicitOnChainId = metadata.onChainId !== undefined
       && authoritativeOnChainId === undefined;
@@ -1957,18 +1992,18 @@ export class DKGAgent extends DKGAgentBase {
     // Only an admitted member/host's enrichment belongs in durable state.
     const persistEnrichment = options.persist !== false
       && (existing?.subscribed === true || existing?.coreHosted === true);
-    this.setContextGraphSubscription(contextGraphId, next, { persist: persistEnrichment });
+    // An id that must be checked first does not take over the hosting of its name-hash row either.
+    this.setContextGraphSubscription(contextGraphId, next, { persist: persistEnrichment, deferWireAdoption: needsCheck || undefined });
 
-    if (
-      !existing
-      && (this.config.nodeRole ?? 'edge') === 'core'
-      && options.allowCoreCompatibilityActivation !== false
-    ) {
-      this.subscribeToContextGraph(contextGraphId, {
-        trackSyncScope: options.trackSyncScope,
-        persist: options.persist,
-        syncMode: 'always-on',
-      });
+    if (followsByItself && (!existing || needsCheck)) {
+      followDiscoveredContextGraph(this, contextGraphId, metadata, needsCheck, ({ persist }) => {
+        this.subscribeToContextGraph(contextGraphId, {
+          activity: false,
+          trackSyncScope: options.trackSyncScope,
+          persist,
+          syncMode: 'always-on',
+        });
+      }, { persist: options.persist });
     }
 
     return this.subscribedContextGraphs.get(contextGraphId) ?? next;
@@ -2618,10 +2653,11 @@ export class DKGAgent extends DKGAgentBase {
     await this.chainPoller?.waitForCurrentPoll();
   }
 
-  /** End admission waits synchronously before the daemon drains HTTP or SDK stop drains work. */
+  /** End admission waits and peer-event sync before the daemon drains HTTP or SDK stop drains work. */
   beginShutdown(): void {
     endRfc64LegacySwmBoundaryAdmissionWaitsV1(this);
     this.rfc64BackgroundWorkDispatcherV1.close();
+    this.peerSyncSession.close();
   }
   /** @deprecated Call the lifecycle boundary beginShutdown(). */
   endLegacySwmShareAdmissionWaits(): void { this.beginShutdown(); }
@@ -2629,12 +2665,17 @@ export class DKGAgent extends DKGAgentBase {
   async stop(): Promise<void> {
     if (!this.started) return;
     sharedMemoryAuthorityRecheckOf(this.gossipSession).close();
+    // Held announcements go out now; the drain of the detached sends below waits for them.
+    const announced = sendHeldAnnouncements(this.gossipSession.live()?.manager);
+    if (announced) {
+      this.inFlightSubstrateFanOuts.add(announced);
+      void announced.finally(() => { this.inFlightSubstrateFanOuts.delete(announced); });
+    }
     this.graphScopedStoreClosed = true;
     this.beginShutdown();
     // Fence ACK routes, retries, and self sends before shutdown awaits.
     const storageACKDrain = this.storageACKRegistrationRuntime.closeAndDrain();
     void storageACKDrain.catch(() => {});
-    this.peerSyncSession.close();
     // No change notice, forwarded catalog head, notice pull or owed share send starts after this.
     this.stopSwmChangeNoticesV1();
     this.stopOwedPublicSharesV1();
@@ -2793,6 +2834,7 @@ export class DKGAgent extends DKGAgentBase {
       this.vmPromotionAuditInFlight,
       this.vmPromotionUpdateInFlight,
       ...(this.storageAckPriorVersionFlights?.values() ?? []),
+      ...(this.storageAckPriorVersionFetches?.values() ?? []),
     ].filter((work): work is Promise<unknown> => work != null);
     if (vmPromotionWork.length > 0) {
       let auditDrainTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2923,6 +2965,7 @@ export class DKGAgent extends DKGAgentBase {
       // the agent recorded about the session's gossip wiring is now stale
       // (restart contract on DKGAgentBase). Subscription intent is untouched.
       this.retireGossipSession();
+      this.updateHandler?.endWaits();
       this.finalizationRuntime.markStopped();
       // Node stop aborts active transport first; now drain the peer-serial
       // owners and release every retained selected-SWM prefix/checkpoint before
@@ -3632,12 +3675,10 @@ export class DKGAgent extends DKGAgentBase {
 
     const topic = contextGraphPublishTopic(contextGraphId);
     this.log.info(ctx, `Broadcasting to topic ${topic}`);
-    try {
-      return await this.gossip.publish(topic, msg);
-    } catch {
-      this.log.warn(ctx, `No peers subscribed to ${topic} yet`);
-      return [];
-    }
+    return announceOnChainChange(this, {
+      topic, encode: () => msg, asset: result.ual, onChain,
+      failed: () => this.log.warn(ctx, `No peers subscribed to ${topic} yet`),
+    });
   }
 
   // ── Working Memory Assertion Operations (spec §6) ───────────────────
@@ -3685,6 +3726,10 @@ export class DKGAgent extends DKGAgentBase {
         : undefined;
       return { author, allocateKaNumber };
     };
+    const namedShare = (contextGraphId: string, name: string, author: string, subGraphName?: string): NamedShare => ({
+      publisher: agent.publisher, hasOpenPublish: kaUal => hasOpenPublish(agent, kaUal), config: agent.config, contextGraphId, name, agentAddress: author, subGraphName,
+      finishConfirmedPublish: () => agent.finishConfirmedPublish(contextGraphId, name, { agentAddress: author, subGraphName }),
+    });
     function finalize(contextGraphId: string, name: string, opts: PublicFinalizeOptions & WithFinalizeGuard):
       Promise<PublicFinalizeResult & WithFinalizeOutcome>;
     function finalize(contextGraphId: string, name: string, opts?: PublicFinalizeOptions): Promise<PublicFinalizeResult>;
@@ -3717,10 +3762,24 @@ export class DKGAgent extends DKGAgentBase {
           opts?.agentAddress,
           opts?.reservedKaId,
         );
-        return agent.publisher.assertionCreate(contextGraphId, name, author, opts?.subGraphName, {
-          allocateKaNumber, expectedKaNumber,
-          onDisposition: opts?.onDisposition,
-        });
+        return withExpiredShareReleased(namedShare(contextGraphId, name, author, opts?.subGraphName),
+          () => agent.publisher.assertionCreate(contextGraphId, name, author, opts?.subGraphName, {
+            allocateKaNumber, expectedKaNumber,
+            onDisposition: opts?.onDisposition,
+          }));
+      },
+
+      /**
+       * Free the name of a share that is no longer in shared memory because its
+       * time was up, or because its version was published without the name.
+       * `create`, `discard` and `pullFrom` the published version do this
+       * themselves; a caller that decides by the state of `history` calls it for
+       * a name that is `promoted`. Returns whether the record has changed: the
+       * name is free, or the share turned out to be published. With `onlyTell`:
+       * whether the name could be freed.
+       */
+      async releaseExpiredShare(contextGraphId: string, name: string, opts?: { subGraphName?: string; agentAddress?: string; onlyTell?: boolean }): Promise<boolean> {
+        return releaseExpiredShare({ ...namedShare(contextGraphId, name, opts?.agentAddress ?? agentAddress, opts?.subGraphName), onlyTell: opts?.onlyTell });
       },
 
       async migrateLegacyRootScopedWorkingMemory(
@@ -3800,17 +3859,30 @@ export class DKGAgent extends DKGAgentBase {
         opts?: AssertionPullFromOptions & { agentAddress?: string },
       ): Promise<AssertionPullFromResult> {
         const pullAgentAddress = opts?.agentAddress ?? agentAddress;
-        return agent.publisher.assertionPullFrom(contextGraphId, name, pullAgentAddress, sourceLayer, {
+        const pull = () => agent.publisher.assertionPullFrom(contextGraphId, name, pullAgentAddress, sourceLayer, {
           ...(opts?.subGraphName !== undefined ? { subGraphName: opts.subGraphName } : {}),
           ...(opts?.recoverExact !== undefined ? { recoverExact: opts.recoverExact } : {}),
           ...(opts?.onConflict !== undefined ? { onConflict: opts.onConflict } : {}),
         });
+        // An expired share is given up only for a published version to go back to. Without one the call fails, and must leave what is left alone.
+        const share = namedShare(contextGraphId, name, pullAgentAddress, opts?.subGraphName);
+        return withExpiredShareReleased({ ...share, keepPrivateOnly: true, onlyTell: true },
+          sourceLayer === 'swm' ? pull : () => withExpiredShareReleased({ ...share, onlyIfPublished: true }, pull), async () => {
+            throw Object.assign(
+              new Error(`The share of "${name}" in context graph "${contextGraphId}" is no longer in shared memory: it has expired, or the asset was published since. Its name can be used again.`),
+              { code: 'PULL_FROM_EMPTY_SOURCE' },
+            );
+          });
       },
+      /** Reopen a published KA as an empty draft, to replace its whole content. The published copy is not read. */
+      reopenEmpty: (contextGraphId: string, name: string): Promise<ReopenEmptyResult> => agent.publisher.assertionReopenEmpty(contextGraphId, name, agentAddress),
       ...durableAssertionShareMethods(agent, agentAddress,
         message => agent.log.warn(createOperationContext('share'), message)),
       async discard(contextGraphId: string, name: string, opts?: { subGraphName?: string; agentAddress?: string }): Promise<void> {
         const discardAgentAddress = opts?.agentAddress ?? agentAddress;
-        return agent.publisher.assertionDiscard(contextGraphId, name, discardAgentAddress, opts?.subGraphName);
+        // Freeing the name of an expired share is all that is left of discarding it.
+        return withExpiredShareReleased(namedShare(contextGraphId, name, discardAgentAddress, opts?.subGraphName),
+          () => agent.publisher.assertionDiscard(contextGraphId, name, discardAgentAddress, opts?.subGraphName), async () => {});
       },
 
       /**
@@ -3885,7 +3957,7 @@ export class DKGAgent extends DKGAgentBase {
                 OPTIONAL { <${candidateLifecycleUri}> <${DKG_NS}publishedUal> ?publishedUal }
                 OPTIONAL { <${candidateLifecycleUri}> <${DKG_NS}contentScopeVersion> ?contentScopeVersion }
               }
-            } LIMIT 1`,
+            } ORDER BY ?state ?memoryLayer ?assertionGraph LIMIT 1`, // While a name is freed, "promoted" stands before "published".
             { source: 'agent.history.lifecycleState', ...(opts?.signal ? { signal: opts.signal } : {}) },
           );
           if (entityResult.type === 'bindings' && entityResult.bindings.length > 0) {
@@ -4161,16 +4233,16 @@ export class DKGAgent extends DKGAgentBase {
       async listPromoteAsyncJobs(filter?: PromoteListFilter): Promise<PromoteJob[]> {
         return agent.promoteQueue.list(filter);
       },
-      async cancelPromoteAsync(jobId: string): Promise<void> {
-        return agent.promoteQueue.cancel(jobId);
+      async cancelPromoteAsync(jobId: string, caller?: PromoteJobCaller): Promise<void> {
+        return agent.promoteQueue.cancel(jobId, caller);
       },
-      async recoverPromoteAsync(jobId: string): Promise<void> {
-        return agent.promoteQueue.recover(jobId);
+      async recoverPromoteAsync(jobId: string, caller?: PromoteJobCaller): Promise<void> {
+        return agent.promoteQueue.recover(jobId, caller);
       },
       // #1837 — atomic by-jobId terminal clear (record removal). Distinct from
       // cancelPromoteAsync (queued abort, retains the row).
-      async clearPromoteAsync(jobId: string): Promise<TerminalJobClearOutcome> {
-        return agent.promoteQueue.clearTerminalJob(jobId);
+      async clearPromoteAsync(jobId: string, caller?: PromoteJobCaller): Promise<TerminalJobClearOutcome> {
+        return agent.promoteQueue.clearTerminalJob(jobId, caller);
       },
     };
   }
@@ -4213,5 +4285,5 @@ export class DKGAgent extends DKGAgentBase {
   }
 }
 
-export interface DKGAgent extends PrivateAccessMethods, PublicSnapshotMethods, PublicSnapshotSessionMethods, PublicCheckpointMethods, ImportedArtifactMethods, ContextGraphMethods, ContextGraphNameResolutionMethods, ContextGraphOnChainIdMethods, ContextGraphChainObservationMethods, SwmHostModeMethods, VmReconcileSchedulingMethods, VmPromotionMethods, PublishMethods, VmPublishIntentMethods, FinalizedVmPublishMethods, QueuedVmPublishMethods, LifecycleSyncMethods, SubscriptionRecoveryMethods, WorkspaceCryptoMethods, SwmSenderKeyReceiveMethods, AgentRegistryMethods, QueryMethods, ContextGraphPartitionQueryMethods, SwmSubstrateMethods, JoinRequestMethods, ContextGraphRegistryMethods, EndorseVerifyMethods, CclPolicyMethods, ContextGraphResolveMethods, OwnershipMethods, Rfc64CatalogMethods, Rfc64CatalogSyncMethods, Rfc64CatalogUpsertMethods, RegisteredPrivateEmptyVmMethods, Rfc64SwmCatalogProjectionMethods, Rfc64SwmCatalogProjectionSupervisorMethods, Rfc64CatalogAutoPublishMethods, Rfc64OwedShareInventoryMethods, Rfc64SwmRecoveryRuntimeMethods, Rfc64CatalogBootstrapMethods, Rfc64SeedStoreMethods, Rfc64SeedFetchMethods, Rfc64MetaBootstrapMethods, AgentsPhonebookMethods, SwmChangeNoticeMethods, WritePreflightIdentityMethods, NodeHeldAuthorMethods, MarketplaceAgentMethods {}
-applyMixins(DKGAgent, [PrivateAccessMethods, PublicSnapshotMethods, PublicSnapshotSessionMethods, PublicCheckpointMethods,ImportedArtifactMethods, ContextGraphMethods, ContextGraphNameResolutionMethods, ContextGraphOnChainIdMethods, ContextGraphChainObservationMethods, SwmHostModeMethods, VmReconcileSchedulingMethods, VmPromotionMethods, PublishMethods, VmPublishIntentMethods, FinalizedVmPublishMethods, QueuedVmPublishMethods, LifecycleSyncMethods, SubscriptionRecoveryMethods, WorkspaceCryptoMethods, SwmSenderKeyReceiveMethods, AgentRegistryMethods, QueryMethods, ContextGraphPartitionQueryMethods, SwmSubstrateMethods, JoinRequestMethods, ContextGraphRegistryMethods, EndorseVerifyMethods, CclPolicyMethods, ContextGraphResolveMethods, OwnershipMethods, Rfc64CatalogMethods, Rfc64CatalogSyncMethods, Rfc64CatalogUpsertMethods, RegisteredPrivateEmptyVmMethods, Rfc64SwmCatalogProjectionMethods, Rfc64SwmCatalogProjectionSupervisorMethods, Rfc64CatalogAutoPublishMethods, Rfc64OwedShareInventoryMethods, Rfc64SwmRecoveryRuntimeMethods, Rfc64CatalogBootstrapMethods, Rfc64SeedStoreMethods, Rfc64SeedFetchMethods, Rfc64MetaBootstrapMethods, AgentsPhonebookMethods, SwmChangeNoticeMethods, WritePreflightIdentityMethods, NodeHeldAuthorMethods, MarketplaceAgentMethods]);
+export interface DKGAgent extends PrivateAccessMethods, PublicSnapshotMethods, PublicSnapshotSessionMethods, PublicCheckpointMethods, ImportedArtifactMethods, ContextGraphMethods, ContextGraphNameResolutionMethods, ListedMemberJoinMethods, RequesterJoinIntentMethods, ContextGraphOnChainIdMethods, ContextGraphChainObservationMethods, SwmHostModeMethods, VmReconcileSchedulingMethods, VmPromotionMethods, PublishMethods, VmPublishIntentMethods, FinalizedVmPublishMethods, QueuedVmPublishMethods, LifecycleSyncMethods, SubscriptionRecoveryMethods, WorkspaceCryptoMethods, SwmSenderKeyReceiveMethods, AgentRegistryMethods, QueryMethods, ContextGraphPartitionQueryMethods, SwmSubstrateMethods, JoinRequestMethods, ContextGraphRegistryMethods, EndorseVerifyMethods, CclPolicyMethods, ContextGraphResolveMethods, OwnershipMethods, Rfc64CatalogMethods, Rfc64CatalogSyncMethods, Rfc64CatalogUpsertMethods, RegisteredPrivateEmptyVmMethods, Rfc64SwmCatalogProjectionMethods, Rfc64SwmCatalogProjectionSupervisorMethods, Rfc64CatalogAutoPublishMethods, Rfc64OwedShareInventoryMethods, Rfc64SwmRecoveryRuntimeMethods, Rfc64CatalogBootstrapMethods, Rfc64SeedStoreMethods, Rfc64SeedFetchMethods, Rfc64MetaBootstrapMethods, AgentsPhonebookMethods, SwmChangeNoticeMethods, WritePreflightIdentityMethods, NodeHeldAuthorMethods, ProvenShareMethods, MarketplaceAgentMethods {}
+applyMixins(DKGAgent, [PrivateAccessMethods, PublicSnapshotMethods, PublicSnapshotSessionMethods, PublicCheckpointMethods,ImportedArtifactMethods, ContextGraphMethods, ContextGraphNameResolutionMethods, ListedMemberJoinMethods, RequesterJoinIntentMethods, ContextGraphOnChainIdMethods, ContextGraphChainObservationMethods, SwmHostModeMethods, VmReconcileSchedulingMethods, VmPromotionMethods, PublishMethods, VmPublishIntentMethods, FinalizedVmPublishMethods, QueuedVmPublishMethods, LifecycleSyncMethods, SubscriptionRecoveryMethods, WorkspaceCryptoMethods, SwmSenderKeyReceiveMethods, AgentRegistryMethods, QueryMethods, ContextGraphPartitionQueryMethods, SwmSubstrateMethods, JoinRequestMethods, ContextGraphRegistryMethods, EndorseVerifyMethods, CclPolicyMethods, ContextGraphResolveMethods, OwnershipMethods, Rfc64CatalogMethods, Rfc64CatalogSyncMethods, Rfc64CatalogUpsertMethods, RegisteredPrivateEmptyVmMethods, Rfc64SwmCatalogProjectionMethods, Rfc64SwmCatalogProjectionSupervisorMethods, Rfc64CatalogAutoPublishMethods, Rfc64OwedShareInventoryMethods, Rfc64SwmRecoveryRuntimeMethods, Rfc64CatalogBootstrapMethods, Rfc64SeedStoreMethods, Rfc64SeedFetchMethods, Rfc64MetaBootstrapMethods, AgentsPhonebookMethods, SwmChangeNoticeMethods, WritePreflightIdentityMethods, NodeHeldAuthorMethods, ProvenShareMethods, MarketplaceAgentMethods]);

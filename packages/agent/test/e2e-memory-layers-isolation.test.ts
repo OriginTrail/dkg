@@ -6,7 +6,7 @@ import {
   contextGraphLayerUri,
   MemoryLayer,
 } from '@origintrail-official/dkg-core';
-import { createAgent, CG_ID, ENTITY_BASE, sleep } from './_helpers/memory-layers.js';
+import { createAgent, CG_ID, ENTITY_BASE, expectSharedNames, sleep } from './_helpers/memory-layers.js';
 
 describe('Memory layer isolation (single agent)', () => {
   it('resolveByKaId recovers a non-default lifecycle author from the KA record', async () => {
@@ -161,6 +161,10 @@ describe('Memory layer isolation (single agent)', () => {
       { subject: `${ENTITY_BASE}:pub`, predicate: 'http://schema.org/name', object: '"Published"', graph: '' },
     ];
     await agent.publish(CG_ID, quads);
+    // Something that is only shared, so that the read of shared memory below has something to find.
+    await agent.share(CG_ID, [
+      { subject: `${ENTITY_BASE}:only-shared`, predicate: 'http://schema.org/name', object: '"Only shared"', graph: '' },
+    ], { localOnly: true });
 
     // Visible in data graph
     const data = await agent.query(
@@ -168,5 +172,9 @@ describe('Memory layer isolation (single agent)', () => {
       CG_ID,
     );
     expect(data.bindings.length).toBe(1);
+
+    // Not in SWM
+    await expectSharedNames(agent, `${ENTITY_BASE}:only-shared`, 1);
+    await expectSharedNames(agent, `${ENTITY_BASE}:pub`, 0);
   }, 15_000);
 });

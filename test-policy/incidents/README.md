@@ -88,11 +88,8 @@ The reusable Windows gate scopes concurrency to the caller run and attempt.
 The parent CI workflow still cancels superseded branch/PR runs, while ordinary
 CI can no longer cancel an independent nightly's Windows evidence.
 
-GH-3475 was refreshed against `748cd02901` after the shared catch-up aggregation
-refactor. The recorded guard mutation fails the named behavioral assertion and
-the restored source passes it on Node 22.23.1 / pnpm 10.28.1. Both reports and
-their hashes are retained with the receipt.
-
-After integrating current testnet-canary (`9001ba949e`), GH-3475 was rerun
-serially against the combined lifecycle. The mutation fails and the restored
-source passes; the current receipt binds the combined source and fresh reports.
+The receipt of GH-3475 names the commit and the tool versions of its last run and
+keeps both reports with their hashes: the guard mutation fails the named
+assertion, and the restored source passes it. The receipt binds the source of
+`packages/agent/src/dkg-agent-lifecycle.ts`, so the run is repeated whenever that
+file changes.

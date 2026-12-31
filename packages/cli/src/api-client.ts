@@ -19,7 +19,7 @@ import type {
   LiftJobRetryProjection,
   PersistedLiftJob,
 } from '@origintrail-official/dkg-publisher';
-import { isSafeJobId, SAFE_JOB_ID_ERROR } from '@origintrail-official/dkg-publisher';
+import { isSafeJobId, SAFE_JOB_ID_ERROR, type PrivateContentOpenToAllPage } from '@origintrail-official/dkg-publisher';
 import { DkgHomeFiles, isProcessRunning } from './config.js';
 import type { ContextGraphListOnChainView } from './context-graph-list-format.js';
 import type { ContextGraphJoinResult } from './context-graph-join-result.js';
@@ -52,7 +52,7 @@ import {
   resolveDaemonRequestDeadlines,
   type DaemonRequestDeadlines,
 } from '@origintrail-official/dkg-core/daemon-request-deadlines';
-import type { PublicQueryResult, ViewQuerySemantics } from '@origintrail-official/dkg-core';
+import type { PublicQueryResult, QueryDenial, ViewQuerySemantics } from '@origintrail-official/dkg-core';
 export type { KnowledgeAssetFinalizedPublishOptions } from './finalized-publish-options.js';
 export type { KnowledgeAssetWritableQuad } from './knowledge-asset-write-contract.js';
 /**
@@ -463,7 +463,7 @@ export class ApiClient {
       if (!pid || !isProcessRunning(pid)) {
         throw new Error(daemonNotRunningMessage(selectedHome));
       }
-      throw new Error('Cannot read API port. Set DKG_API_PORT or restart: dkg stop && dkg start');
+      throw new Error('Cannot read API port: the node may still be starting. Try again in a moment, set DKG_API_PORT, or restart it: dkg stop && dkg start');
     }
 
     const homeToken = await loadApiClientToken(homeFiles);
@@ -715,6 +715,11 @@ export class ApiClient {
 
   async knowledgeAssetRecoverShareJob(...args: Parameters<KnowledgeAssetClient['knowledgeAssetRecoverShareJob']>): ReturnType<KnowledgeAssetClient['knowledgeAssetRecoverShareJob']> {
     return this.knowledgeAssets.knowledgeAssetRecoverShareJob(...args);
+  }
+
+  /** One page of the assets whose private part every node may read. */
+  async openPrivateContent(cursor?: string): Promise<PrivateContentOpenToAllPage> {
+    return this.get(`/api/access/open-private${cursor === undefined ? '' : `?cursor=${encodeURIComponent(cursor)}`}`);
   }
 
   async knowledgeAssetClearShareJob(...args: Parameters<KnowledgeAssetClient['knowledgeAssetClearShareJob']>): ReturnType<KnowledgeAssetClient['knowledgeAssetClearShareJob']> {
@@ -1120,7 +1125,7 @@ export class ApiClient {
     sparql: string,
     contextGraphId?: string,
     opts?: QueryOptions,
-  ): Promise<{ result: QueryResult; semantics?: ViewQuerySemantics }> {
+  ): Promise<{ result: QueryResult; semantics?: ViewQuerySemantics; denied?: QueryDenial }> {
     return this.post('/api/query', {
       sparql,
       contextGraphId,
@@ -1407,6 +1412,8 @@ export class ApiClient {
     /** Present only when caller passed `register: true`. */
     registered?: boolean;
     onChainId?: string;
+    /** Nothing was sent: the same owner had registered it before. */
+    alreadyOnChain?: true;
     /** Present when `register: true` was requested but the register leg failed. */
     registerError?: string;
     hint?: string;
@@ -1442,6 +1449,8 @@ export class ApiClient {
   }): Promise<{
     registered: string;
     onChainId: string;
+    /** Nothing was sent: the same owner had registered it before. */
+    alreadyOnChain?: true;
     hint?: string;
   }> {
     return this.post('/api/context-graph/register', {
@@ -1551,9 +1560,12 @@ export class ApiClient {
     contextGraphId: string;
     requests: Array<{
       agentAddress: string;
+      /** The requester's own name for itself. */
+      name?: string;
+      signature: string;
+      /** When the requester signed, in milliseconds; 0 when the node could not read it. */
+      timestamp: number;
       status: string;
-      timestamp?: string;
-      agentName?: string;
     }>;
   }> {
     return this.get(`/api/context-graph/${encodeURIComponent(contextGraphId)}/join-requests`);

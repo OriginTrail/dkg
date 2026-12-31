@@ -196,6 +196,21 @@ describe('exact sync accumulation limits', () => {
     expect(checkpointStore.get(result.checkpointKey)?.responderSessionId).toBeTruthy();
   });
 
+  it('fails on a refusal of a later data page, also when the graph is called closed-beta', async () => {
+    let sends = 0;
+    await expect(fetchSyncPages(fetchParams({
+      contextGraphId: 'closed-beta',
+      assetUals: undefined,
+      maxAcceptedBytes: undefined,
+      parseAndFilter: async () => ({
+        quads: [{ subject: 'urn:s', predicate: 'urn:p', object: '"o"', graph: 'urn:data' }],
+        totalQuads: 1,
+      }),
+      send: async () => encoder.encode((sends += 1) === 1 ? 'valid-page' : 'denied'),
+    }))).rejects.toMatchObject({ syncDenied: true });
+    expect(sends).toBe(2);
+  });
+
   it('retains selected metadata when a tagged transport deadline has AbortError shape', async () => {
     const requesterScope = 'selected-swm-meta:tagged-abort-deadline' as const;
     const checkpointStore = new MemorySyncCheckpointStore();

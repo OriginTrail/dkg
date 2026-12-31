@@ -428,7 +428,7 @@ const MARKETPLACE_ROWS: { page: MarketplacePage; label: string; icon: React.Reac
   { page: 'overview', label: 'Overview', icon: <LayoutGrid size={14} aria-hidden="true" /> },
   { page: 'browse', label: 'Browse', icon: <Store size={14} aria-hidden="true" /> },
   { page: 'plans', label: 'Plans', icon: <ClipboardList size={14} aria-hidden="true" /> },
-  { page: 'access', label: 'Access', icon: <KeyRound size={14} aria-hidden="true" /> },
+  { page: 'access', label: 'API keys', icon: <KeyRound size={14} aria-hidden="true" /> },
   { page: 'operate', label: 'Operate', icon: <Activity size={14} aria-hidden="true" /> },
 ];
 

@@ -6,15 +6,20 @@ import { validateVmPublishDeployment } from '../src/vm-publish-workflow.js';
 import { QueuedVmPublishMethods } from '../src/vm-publish-queued.js';
 import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
-import { createOperationContext, GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, assertionLifecycleUri, buildAssertionSealQuads, createGraphKnowledgeAssetScope,
-  contextGraphAssertionUri, contextGraphLayerUri, contextGraphMetaUri, type AssertionSeal } from '@origintrail-official/dkg-core';
+import { createOperationContext, GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, assertionLifecycleUri, buildAssertionSealQuads, buildAuthorAttestationTypedData, createGraphKnowledgeAssetScope,
+  contextGraphAssertionUri, contextGraphLayerUri, contextGraphMetaUri, knowledgeAssetLayerGraphUri, type AssertionSeal } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
-import { VM_CURRENT_ASSERTION_PRED, computeFlatKCRootV10, computePrivateRootV10, type KnowledgeAssetVmPublishRequest,
+import { MockChainAdapter } from '@origintrail-official/dkg-chain';
+import { TripleStoreAsyncLiftPublisher, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED, computeFlatKCRootV10, computePrivateRootV10, generateGraphKnowledgeAssetMetadata, type KnowledgeAssetVmPublishRequest,
   type PublishOptions, type PublishResult } from '@origintrail-official/dkg-publisher';
 import type { DKGAgent } from '../src/dkg-agent.js';
 import { resolveCuratedV2CatalogCapability, PublishMethods } from '../src/dkg-agent-publish.js';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
+import type { AssertionFinalizeResult } from '../src/assertion-finalize-types.js';
 import { confirmedPublicationCatalogConfigV1 } from './support/confirmed-publication-harness.js';
+import { createPromotionAgentForTest } from './_helpers/promotion-agent.js';
+import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
+import { answerWithShareOfQueuedPublish, stageShareOfQueuedPublish } from './_helpers/staged-knowledge-asset.js';
 
 const author = `0x${'11'.repeat(20)}`;
 const kaId = (BigInt(author) << 96n) | 7n;
@@ -31,6 +36,20 @@ const seal: AssertionSeal = {
   contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION, kaUal: ual, assertionVersion: 2,
   publicTripleCount: 1, privateTripleCount: 0,
 };
+function createPublishHost(store: OxigraphStore, address: string, overrides: {
+  publisher?: Record<string, unknown>; [key: string]: unknown;
+}): DKGAgent {
+  const { publisher, ...methods } = overrides;
+  return Object.setPrototypeOf({
+    store, chain: {}, peerId: 'peer', defaultAgentAddress: address, localAgents: new Map(), writeLocks: new Map(),
+    config: confirmedPublicationCatalogConfigV1(false), log: { warn: vi.fn(), info: vi.fn() },
+    publisher: { hasSwmShareComplete: async () => true, ...publisher },
+    resolveFinalizedAssertionPublishAuthor: async () => address,
+    _loadSelectedSWMQuads: async () => quads,
+    ...methods,
+  }, PublishMethods.prototype) as unknown as DKGAgent;
+}
+
 const queued: KnowledgeAssetVmPublishRequest = {
   contextGraphId, name, agentAddress: author, shareOperationId: 'share', roots: [],
   contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION, kaUal: ual, assertionVersion: '2',
@@ -67,13 +86,17 @@ describe('shared named KA VM publication', () => {
     const moved = await import('../src/vm-publish-workflow-helpers.js');
     expect(resolveCuratedV2CatalogCapability).toBe(moved.resolveCuratedV2CatalogCapability);
   });
-  it.each(['direct', 'queued', 'direct-cleanup-failure'] as const)('%s update stamps the same lifecycle, provenance and exact cleanup', async mode => {
+  it.each(['direct', 'queued', 'direct-cleanup', 'direct-cleanup-failure'] as const)('%s update stamps the same lifecycle, provenance and exact cleanup', async mode => {
     const store = new OxigraphStore();
     const lifecycle = assertionLifecycleUri(contextGraphId, author, name);
     const assertion = contextGraphAssertionUri(contextGraphId, author, name);
     const meta = contextGraphMetaUri(contextGraphId);
     const clear = vi.fn(async () => true); const marker = vi.fn(async () => {});
-    const remainingClear = vi.fn(async () => { throw new Error('remaining cleanup unavailable'); });
+    const clearAfter = mode === 'direct-cleanup' || mode === 'direct-cleanup-failure';
+    const remainingClear = vi.fn(async (..._args: unknown[]) => {
+      if (mode === 'direct-cleanup-failure') throw new Error('remaining cleanup unavailable');
+    });
+    const warn = vi.fn();
     const attestation = { expectedMerkleRoot: root, authorAddress: author,
       signature: { r: seal.authorAttestationR, vs: seal.authorAttestationVS }, schemeVersion: 1 };
     const result: PublishResult = { kaId, ual, merkleRoot: root, kaManifest: [], status: 'confirmed',
@@ -81,35 +104,36 @@ describe('shared named KA VM publication', () => {
         startKAId: kaId, endKAId: kaId, publisherAddress: author } };
     const update = vi.fn(async () => result);
     const buildAttestation = vi.fn(async () => attestation);
-    const host = Object.setPrototypeOf({
-      store, chain: {}, peerId: 'peer', defaultAgentAddress: author,
-      config: confirmedPublicationCatalogConfigV1(false),
-      log: { warn: vi.fn(), info: vi.fn() }, gossip: { publish: vi.fn(async () => {}) },
-      publisher: { hasSwmShareComplete: async () => true, clearPublishedKnowledgeAssetSwm: clear,
+    const host = createPublishHost(store, author, {
+      log: { warn, info: vi.fn() }, gossip: { publish: vi.fn(async () => {}) },
+      publisher: { clearPublishedKnowledgeAssetSwm: clear,
         clearSwmShareComplete: marker, clearRemainingSharedMemory: remainingClear },
-      resolveFinalizedAssertionPublishAuthor: async () => author,
-      _loadSelectedSWMQuads: async () => quads,
       _buildPrecomputedUpdateAttestationForSeal: buildAttestation,
       update, retireLegacySwmAfterVerifiedVmTwin: async () => {},
       observeRfc64ConfirmedVmV1: async () => {},
       publishedNamedKaVmLifecycleWriter: (input: Parameters<typeof applyPublishedNamedKaVmLifecycle>[1]) =>
         applyPublishedNamedKaVmLifecycle(store, input),
-    }, PublishMethods.prototype) as unknown as DKGAgent;
+    });
     try {
       await store.insert([
         ...buildAssertionSealQuads({ ...seal, assertionUri: assertion, metaGraph: meta }),
         { subject: lifecycle, predicate: VM_CURRENT_ASSERTION_PRED, object: `"${prior}"`, graph: meta },
       ]);
+      if (mode === 'queued') await stageShareOfQueuedPublish(store, queued, quads);
       const output = mode === 'queued'
         ? QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, queued, { contextGraphId, quads } as PublishOptions)
         : FinalizedVmPublishMethods.prototype.publishFromFinalizedAssertion.call(host, contextGraphId, name,
-          { clearSharedMemoryAfter: mode === 'direct-cleanup-failure' });
+          { clearSharedMemoryAfter: clearAfter });
+      const published = await output;
+      expect(published.status).toBe('confirmed');
+      expect(remainingClear).toHaveBeenCalledTimes(clearAfter ? 1 : 0);
+      // The caller asked for this clear, so the answer says when it failed. The warning has the operation ID of the clear.
       if (mode === 'direct-cleanup-failure') {
-        await expect(output).rejects.toThrow('remaining cleanup unavailable');
-        expect(remainingClear).toHaveBeenCalledOnce();
+        expect(published).toMatchObject({ sharedMemoryClearError: 'remaining cleanup unavailable' });
+        expect(warn.mock.calls).toEqual([[remainingClear.mock.calls[0]![2],
+          `Failed to clear remaining SWM after confirmed publish of <${lifecycle}>: remaining cleanup unavailable`]]);
       } else {
-        expect((await output).status).toBe('confirmed');
-        expect(remainingClear).not.toHaveBeenCalled();
+        expect(published).not.toHaveProperty('sharedMemoryClearError');
       }
       expect(update.mock.contexts).toEqual([host]);
       expect(buildAttestation.mock.contexts).toEqual([host]);
@@ -118,7 +142,7 @@ describe('shared named KA VM publication', () => {
       }));
       expect(clear).toHaveBeenCalledExactlyOnceWith(contextGraphId, {
         kind: 'named-lifecycle', identity: { agentAddress: author, kaNumber: 7n },
-      }, undefined, expect.any(Object), ual, '2');
+      }, undefined, expect.any(Object), ual, '2', { publicQuads: quads, privateMerkleRoot: undefined });
       const expectedVm = contextGraphLayerUri(contextGraphId, MemoryLayer.VerifiableMemory, author, 7n);
       expect(await store.query(`ASK { GRAPH <${meta}> {
         <${lifecycle}> <${VM_CURRENT_ASSERTION_PRED}> "${ethers.hexlify(root).slice(2)}" ;
@@ -132,7 +156,7 @@ describe('shared named KA VM publication', () => {
   });
 });
 
-describe.each(['direct', 'queued'] as const)('%s verifies both parts of the seal before update', mode => {
+function withPrivatePayload() {
   const secret = [{ ...quads[0]!, predicate: 'urn:secret', object: '"private"' }];
   const privateRoot = computePrivateRootV10(secret)!;
   const combined = computeFlatKCRootV10(quads, [privateRoot]);
@@ -142,6 +166,124 @@ describe.each(['direct', 'queued'] as const)('%s verifies both parts of the seal
     ...queued, sealMerkleRoot: hex, seal: { ...queued.seal, merkleRoot: hex },
     privateTripleCount: 1, privateMerkleRoot: ethers.hexlify(privateRoot) as `0x${string}`,
   };
+  return { secret, privateRoot, sealed, request };
+}
+
+describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', mode => {
+  async function transfer(scenario: 'owner' | 'other' | 'mint' | 'stamp' | 'reservation') {
+    const { secret, sealed, request } = withPrivatePayload();
+    const store = new OxigraphStore();
+    const signer = ethers.Wallet.createRandom();
+    const address = signer.address;
+    const chain = {
+      chainId: 'evm:31337', getEvmChainId: async () => 31337n, getKnowledgeAssetsLifecycleAddress: async () => author,
+      getKnowledgeAssetOwner: vi.fn(async () => scenario === 'other' ? author : address),
+    } as unknown as DKGAgent['chain'];
+    // Both routes enter PublishMethods.update. Observe staging and stop
+    // just before the publisher would submit the verified version.
+    const accepted = new Error('authorized before broadcast');
+    const submit = vi.fn().mockRejectedValue(accepted);
+    const stage = vi.fn(async () => ({}));
+    const privateStore = new PrivateContentStore(store, new GraphManager(store));
+    const scope = createGraphKnowledgeAssetScope(ual, '2');
+    const privateWrite = vi.spyOn(PrivateContentStore.prototype, 'replaceKnowledgeAssetPrivateTriples');
+    const host = createPublishHost(store, address, {
+      chain,
+      node: { peerId: { toString: () => 'peer' } },
+      getContextGraphOnChainId: async () => null, createV10UpdateACKProvider: () => undefined,
+      _resolveInlineEncryption: async () => ({}),
+      log: { warn: vi.fn(), info: vi.fn(), debug: vi.fn(), error: vi.fn() },
+      publisher: { stageKnowledgeAssetSharedWorkingMemoryV1: stage,
+        updateKnowledgeAssetFromStagedSharedWorkingMemoryV1: submit },
+      _resolveUpdateAttestationSigner: async () => ({ kind: 'author', signer }),
+    });
+    try {
+      const metaGraph = contextGraphMetaUri(contextGraphId);
+      const current = scenario === 'mint' ? undefined : prior;
+      const reservedKaId = scenario === 'reservation' ? kaId + 1n : kaId;
+      const kaNumber = scenario === 'stamp' ? '8' : '7';
+      const integer = (value: number | bigint) => `"${value}"^^<http://www.w3.org/2001/XMLSchema#integer>`;
+      if (current) {
+        const graph = knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, 1));
+        const rows = Object.entries({
+          contentScopeVersion: integer(GRAPH_KA_CONTENT_SCOPE_VERSION), kaUal: ual, assertionVersion: integer(1),
+          batchId: integer(kaId), status: '"confirmed"', contextGraph: 'did:dkg:context-graph:' + contextGraphId, assertionGraph: graph,
+        }).map(([key, object]) => ({ subject: ual, predicate: 'http://dkg.io/ontology/' + key, object, graph: metaGraph }));
+        await store.insert([...rows, { ...quads[0]!, object: '"old"', graph }]);
+      }
+      await store.insert([
+        ...buildAssertionSealQuads({ ...sealed, authorAddress: address, reservedKaId,
+          assertionUri: contextGraphAssertionUri(contextGraphId, address, name), metaGraph }),
+        { subject: assertionLifecycleUri(contextGraphId, address, name),
+          predicate: KA_ID_PRED, object: `"${kaNumber}"`, graph: metaGraph },
+        ...(current ? [{ subject: assertionLifecycleUri(contextGraphId, address, name),
+          predicate: VM_CURRENT_ASSERTION_PRED, object: `"${current}"`, graph: metaGraph }] : []),
+      ]);
+      if (mode === 'queued') await stageShareOfQueuedPublish(store, request, quads);
+      await privateStore.replaceKnowledgeAssetPrivateTriples(contextGraphId, scope, secret);
+      privateWrite.mockClear();
+      const publish = () => mode === 'direct'
+        ? FinalizedVmPublishMethods.prototype.publishFromFinalizedAssertion.call(host, contextGraphId, name)
+        : QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, {
+          ...request, agentAddress: address, kaNumber, vmCurrentAssertion: current,
+          seal: { ...request.seal, reservedKaId: String(reservedKaId), authorAddress: address as `0x${string}` },
+        }, {
+          contextGraphId, quads: quads.map(q => ({ ...q, graph: 'urn:swm' })),
+          privateQuads: secret.map(q => ({ ...q, graph: 'urn:private' })),
+        } as PublishOptions);
+      return { publish, accepted, submit, stage, privateWrite, owner: chain.getKnowledgeAssetOwner,
+        read: () => privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope), secret,
+        close: async () => { privateWrite.mockRestore(); await store.close(); } };
+    } catch (error) {
+      privateWrite.mockRestore();
+      await store.close();
+      throw error;
+    }
+  }
+
+  it('publishes with the new owner and preserves the sealed private part', async () => {
+    const f = await transfer('owner');
+    try {
+      await expect(f.publish()).rejects.toBe(f.accepted);
+      expect(f.owner).toHaveBeenCalledExactlyOnceWith(kaId);
+      expect(f.submit).toHaveBeenCalledExactlyOnceWith(kaId, expect.objectContaining({ kaUal: ual }));
+      // Queued retries reuse the durable shared operation without rewriting it.
+      expect(f.privateWrite).toHaveBeenCalledTimes(mode === 'direct' ? 1 : 0);
+      expect(await f.read()).toEqual(f.secret);
+    } finally { await f.close(); }
+  });
+
+  it.each([
+    ['mint', /does not match UAL author/],
+    ['stamp', /kaId number 8 does not match (graph-scoped )?UAL number 7/],
+    ['reservation', `reservedKaId ${kaId + 1n} does not match UAL-derived kaId ${kaId}`],
+  ] as const)('rejects %s before owner lookup', async (scenario, reason) => {
+    const f = await transfer(scenario);
+    try {
+      await expect(f.publish()).rejects.toThrow(reason);
+      expect(f.owner).not.toHaveBeenCalled();
+      expect(f.stage).not.toHaveBeenCalled();
+      expect(f.privateWrite).not.toHaveBeenCalled();
+      expect(f.submit).not.toHaveBeenCalled();
+      expect(await f.read()).toEqual(f.secret);
+    } finally { await f.close(); }
+  });
+
+  it('rejects the wrong owner before any staging or private write', async () => {
+    const f = await transfer('other');
+    try {
+      await expect(f.publish()).rejects.toMatchObject({ code: 'KA_UPDATE_AUTHOR_NOT_OWNER' });
+      expect(f.owner).toHaveBeenCalledExactlyOnceWith(kaId);
+      expect(f.stage).not.toHaveBeenCalled();
+      expect(f.privateWrite).not.toHaveBeenCalled();
+      expect(f.submit).not.toHaveBeenCalled();
+      expect(await f.read()).toEqual(f.secret);
+    } finally { await f.close(); }
+  });
+});
+
+describe.each(['direct', 'queued'] as const)('%s verifies both parts of the seal before update', mode => {
+  const { secret, privateRoot, sealed, request } = withPrivatePayload();
 
   it.each(['valid', 'public', 'private', 'missing private'] as const)('handles %s content', async scenario => {
     const store = new OxigraphStore();
@@ -150,14 +292,10 @@ describe.each(['direct', 'queued'] as const)('%s verifies both parts of the seal
       : scenario === 'private' ? [{ ...secret[0]!, object: '"changed"' }] : secret;
     const update = vi.fn().mockRejectedValue(new Error('reached update'));
     const attest = vi.fn();
-    const host = Object.setPrototypeOf({
-      store, chain: {}, peerId: 'peer', defaultAgentAddress: author,
-      config: confirmedPublicationCatalogConfigV1(false), log: { warn: vi.fn(), info: vi.fn() },
-      publisher: { hasSwmShareComplete: async () => true },
-      resolveFinalizedAssertionPublishAuthor: async () => author,
+    const host = createPublishHost(store, author, {
       _loadSelectedSWMQuads: async () => publicPart,
       _buildPrecomputedUpdateAttestationForSeal: attest, update,
-    }, PublishMethods.prototype) as unknown as DKGAgent;
+    });
     try {
       const metaGraph = contextGraphMetaUri(contextGraphId);
       await store.insert([
@@ -170,6 +308,7 @@ describe.each(['direct', 'queued'] as const)('%s verifies both parts of the seal
           contextGraphId, createGraphKnowledgeAssetScope(ual, '2'), privatePart,
         );
       }
+      if (mode === 'queued') await stageShareOfQueuedPublish(store, request, quads);
       const output = mode === 'direct'
         ? FinalizedVmPublishMethods.prototype.publishFromFinalizedAssertion.call(host, contextGraphId, name)
         : QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, request, {
@@ -200,7 +339,7 @@ describe('sealed publication deployment binding', () => {
     const store = new OxigraphStore();
     const update = vi.fn(); const publishFromSharedMemory = vi.fn();
     const host = Object.setPrototypeOf({
-      store, config: confirmedPublicationCatalogConfigV1(false),
+      store, localAgents: new Map(), writeLocks: new Map(), config: confirmedPublicationCatalogConfigV1(false),
       resolveFinalizedAssertionPublishAuthor: async () => author,
       publisher: { publishFromSharedMemory, hasSwmShareComplete: async () => true }, update,
       chain: { getEvmChainId: async () => mismatch === 'chain' ? 100n : 31337n,
@@ -225,9 +364,224 @@ describe('sealed publication deployment binding', () => {
   });
 });
 
+/** A node's chain, as its agent and its publisher both see it. */
+class DeploymentChain extends MockChainAdapter {
+  constructor(readonly evmChainId: bigint, readonly kav10Address: string) { super(`mock:${evmChainId}`); }
+  override async getEvmChainId() { return this.evmChainId; }
+  override async getKnowledgeAssetsLifecycleAddress() { return this.kav10Address; }
+}
+
+// The refusals tell the author what to do. These do it with the real share, pull-from and finalize, up to the
+// publication itself.
+describe('the way on from a seal for another chain or deployment', () => {
+  const wallet = new ethers.Wallet(`0x${'42'.repeat(32)}`);
+  const otherChain = { target: new DeploymentChain(100n, author), refusal: 'seal binds chainId=31337',
+    advice: 'Check which chain this node is configured for, or create a new asset to publish on this chain.' };
+  const otherDeployment = { target: new DeploymentChain(31337n, `0x${'22'.repeat(20)}`), refusal: `seal binds KAv10=${author}`,
+    advice: 'First check which deployment (Hub) this node is configured for. If it moved on purpose, create a new asset. '
+      + 'If only the contract was replaced, the author can replace the seal: share any newer edits, re-open the shared copy with '
+      + 'wm/pull-from (layer "swm"), then finalize, share and publish. Finalizing alone keeps this seal.' };
+  // The contract differs as well: the advice is still the one for another chain.
+  const otherChainAndContract = { ...otherChain, target: new DeploymentChain(100n, `0x${'22'.repeat(20)}`) };
+  const literals = (part: Quad[]) => [...new Set(part.filter(quad => quad.object.startsWith('"')).map(quad => quad.object.slice(1, -1)))].sort();
+
+  async function startNode(store: OxigraphStore, chain: DeploymentChain, kaNumberAllocator = makeTestKaNumberAllocator()) {
+    const { agent } = await createPromotionAgentForTest(store, { agentAddress: wallet.address, peerId: 'peer', chain });
+    Object.assign(agent, { kaNumberAllocator, writeLocks: new Map(), reconciledKaAuthors: new Set(), localAgents: new Map(),
+      resolveFinalizedAssertionPublishAuthor: async () => wallet.address,
+      publishFromSharedMemory: vi.fn().mockRejectedValue(new Error('reached publication')) });
+    return {
+      agent,
+      create: (asset = name) => agent.assertion.create(contextGraphId, asset),
+      write: (label: string, asset = name) => agent.assertion.write(contextGraphId, asset, {
+        public: { '@id': 'urn:asset', 'urn:label': label, 'urn:part': { 'urn:label': 'blank' } },
+        private: { '@id': 'urn:asset', 'urn:secret': `${label} secret` } }),
+      finalize: (asset = name): Promise<AssertionFinalizeResult> => agent.assertion.finalize(contextGraphId, asset, {
+        authorAgentAddress: wallet.address,
+        authorSignTypedData: async (typed: ReturnType<typeof buildAuthorAttestationTypedData>) => {
+          const signature = ethers.Signature.from(await wallet.signTypedData(typed.domain, typed.types, typed.message));
+          return { r: ethers.getBytes(signature.r), vs: ethers.getBytes(signature.yParityAndS) };
+        },
+      }),
+      share: (asset = name) => agent.assertion.promote(contextGraphId, asset),
+      reopen: (layer = 'swm') => agent.assertion.pullFrom(contextGraphId, name, layer),
+      publish: (asset = name) => (agent as DKGAgent).publishFromFinalizedAssertion(contextGraphId, asset),
+      draft: async () => ({ public: literals(await agent.assertion.query(contextGraphId, name)),
+        private: literals(await agent.assertion.queryPrivate(contextGraphId, name)) }),
+      /** The seal that reached the publication is one that the author signed for this node's chain and contract. */
+      expectPublishedSealFor: ({ evmChainId: chainId, kav10Address }: DeploymentChain) => {
+        const { precomputedAttestation: attestation, reservedKaId } = agent.publishFromSharedMemory.mock.calls[0]![2];
+        const typed = buildAuthorAttestationTypedData({ chainId, kav10Address, merkleRoot: attestation.expectedMerkleRoot,
+          authorAddress: wallet.address, reservedKaId, schemeVersion: attestation.schemeVersion });
+        expect(ethers.verifyTypedData(typed.domain, typed.types, typed.message, ethers.Signature.from({
+          r: ethers.hexlify(attestation.signature.r), yParityAndS: ethers.hexlify(attestation.signature.vs),
+        }))).toBe(wallet.address);
+      },
+    };
+  }
+
+  /** An asset sealed for one deployment, on a node that has since moved to `target`. `original` is its latest seal. */
+  async function staleSeal(target: DeploymentChain,
+    state: 'never shared' | 'shared' | 'edited since its share' | 'published' | 'published, with a newer version shared') {
+    const store = new OxigraphStore();
+    const allocator = makeTestKaNumberAllocator();
+    const before = await startNode(store, new DeploymentChain(31337n, author), allocator);
+    await before.create();
+    await before.write('first');
+    let original = await before.finalize();
+    if (state !== 'never shared') await before.share();
+    if (state === 'edited since its share') {
+      await before.reopen();
+      await before.write('second');
+      original = await before.finalize();
+    }
+    if (state.startsWith('published')) {
+      // The confirmed mint, without its chain: it records the published copy and uses up the shared one.
+      before.agent.publishFromSharedMemory = async (...[, , options]: Parameters<DKGAgent['publishFromSharedMemory']>) => {
+        const { kaUal: ual, assertionVersion, reservedKaId } = original;
+        const assertionGraph = knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, assertionVersion));
+        const content: Quad[] = await before.agent._loadSelectedSWMQuads(contextGraphId, 'all', undefined, options!.sharedMemoryScope);
+        await store.insert([...content.map(quad => ({ ...quad, graph: assertionGraph })), ...generateGraphKnowledgeAssetMetadata(
+          { ...original, ual, contextGraphId, assertionGraph, publisherPeerId: 'peer', accessPolicy: 'public', timestamp: new Date(0) },
+          { status: 'confirmed', confirmation: { kind: 'finalized-materialization',
+            provenance: { batchId: reservedKaId, materializedVersion: { blockNumber: 1, txIndex: 0 } } } })]);
+        await before.agent.publisher.clearPublishedKnowledgeAssetSwm(contextGraphId, options!.sharedMemoryScope!, undefined,
+          createOperationContext('publishFromSWM'), ual, assertionVersion);
+        return { kaId: reservedKaId, ual, status: 'confirmed', kaManifest: [] };
+      };
+      before.agent.publishedNamedKaVmLifecycleWriter = (input: Parameters<typeof applyPublishedNamedKaVmLifecycle>[1]) =>
+        applyPublishedNamedKaVmLifecycle(store, input);
+      before.agent.observeRfc64ConfirmedVmV1 = async () => {};
+      await before.publish();
+    }
+    if (state === 'published, with a newer version shared') {
+      await before.reopen('vm');
+      await before.write('second');
+      original = await before.finalize();
+      await before.share();
+    }
+    return { store, original, ...await startNode(store, target, allocator) };
+  }
+
+  /** The same content, number and version, sealed for this node's contract. */
+  function expectSameAsset(resealed: AssertionFinalizeResult, original: AssertionFinalizeResult, { kav10Address }: DeploymentChain) {
+    expect(original).toMatchObject({ privateMerkleRoot: expect.any(Uint8Array), reservedKaId: expect.any(BigInt), kav10Address: author });
+    expect(resealed).toEqual({ ...original, kav10Address, eip712Digest: expect.any(String) });
+  }
+
+  it.each(['never shared', 'shared', 'edited since its share'] as const)('replaces a seal for another deployment and keeps all content: %s', async state => {
+    const { target, refusal, advice } = otherDeployment;
+    const { store, original, finalize, share, reopen, publish, draft, expectPublishedSealFor } = await staleSeal(target, state);
+    try {
+      if (state === 'never shared') await expect(publish()).rejects.toMatchObject({ code: 'PUBLISH_NOT_FULL_SHARE' });
+      if (state !== 'shared') await share();
+      const refused = await publish().catch((error: Error) => error);
+      expect(refused).toMatchObject({ code: 'PUBLISH_INTENT_STALE', message: expect.stringContaining(refusal) });
+      expect(refused).toMatchObject({ message: expect.stringContaining(advice) });
+
+      await reopen();
+      const labels = state === 'edited since its share' ? ['first', 'second'] : ['first'];
+      expect(await draft()).toEqual({ public: ['blank', ...labels], private: labels.map(label => `${label} secret`) });
+      expectSameAsset(await finalize(), original, target);
+      await share();
+      await expect(publish()).rejects.toThrow('reached publication');
+      expectPublishedSealFor(target);
+    } finally { await store.close(); }
+  });
+
+  it('replaces the seal of a newer version of a published asset and updates the same asset', async () => {
+    const { refusal, advice } = otherDeployment;
+    // The contract was replaced and the assets stayed, so the chain still knows this one.
+    const target = Object.assign(new DeploymentChain(31337n, `0x${'22'.repeat(20)}`), { getKnowledgeAssetOwner: async () => wallet.address });
+    const { store, agent, original, finalize, share, reopen, publish } = await staleSeal(target, 'published, with a newer version shared');
+    agent.localAgents.set(wallet.address, { mode: 'custodial', privateKey: wallet.privateKey });
+    Object.assign(agent, { getContextGraphOnChainId: async () => null, _resolveInlineEncryption: async () => ({}) });
+    const update = vi.spyOn(agent.publisher, 'updateKnowledgeAssetFromStagedSharedWorkingMemoryV1').mockRejectedValue(new Error('reached update'));
+    try {
+      const refused = await publish().catch((error: Error) => error);
+      expect(refused).toMatchObject({ code: 'PUBLISH_INTENT_STALE', message: expect.stringContaining(refusal) });
+      expect(refused).toMatchObject({ message: expect.stringContaining(advice) });
+
+      await reopen();
+      expect(original.assertionVersion).toBe('2');
+      expectSameAsset(await finalize(), original, target);
+      await share();
+      // `update()` has checked the new signature, the owner and the version by then.
+      await expect(publish()).rejects.toThrow('reached update');
+      expect(update.mock.calls[0]).toMatchObject([original.reservedKaId, { kaUal: original.kaUal, assertionVersion: '2' }]);
+      expect(agent.publishFromSharedMemory).not.toHaveBeenCalled();
+    } finally { await store.close(); }
+  });
+
+  it.each([otherChain, otherDeployment])('finalizing again keeps the old seal: $refusal', async ({ target, refusal }) => {
+    const { store, agent, finalize, share, publish } = await staleSeal(target, 'never shared');
+    try {
+      await expect(finalize()).resolves.toMatchObject({ chainId: 31337n, kav10Address: author });
+      await share();
+      await expect(finalize()).rejects.toThrow('assertionFinalize');
+      await expect(publish()).rejects.toThrow(refusal);
+      expect(agent.publishFromSharedMemory).not.toHaveBeenCalled();
+    } finally { await store.close(); }
+  });
+
+  it.each([
+    ['another chain', otherChain], ['another chain and contract', otherChainAndContract],
+  ])('sends the author of an asset for %s to a new asset', async (_case, { target, refusal, advice }) => {
+    const { store, create, write, finalize, share, publish, expectPublishedSealFor } = await staleSeal(target, 'shared');
+    try {
+      const refused = await publish().catch((error: Error) => error);
+      expect(refused).toMatchObject({ code: 'PUBLISH_INTENT_STALE', message: expect.stringContaining(refusal) });
+      expect(refused).toMatchObject({ message: expect.stringContaining(advice) });
+      expect(refused).toMatchObject({ message: expect.not.stringContaining('wm/pull-from') });
+
+      await create('new');
+      await write('first', 'new');
+      expect(await finalize('new')).toMatchObject({ kaUal: `did:dkg:mock:100/${wallet.address.toLowerCase()}/1` });
+      await share('new');
+      await expect(publish('new')).rejects.toThrow('reached publication');
+      expectPublishedSealFor(target);
+    } finally { await store.close(); }
+  });
+
+  it('does not send the author of a published asset to a shared copy that is used up', async () => {
+    const { store, agent, reopen, publish } = await staleSeal(otherDeployment.target, 'published');
+    try {
+      await expect(reopen()).rejects.toThrow('swm-memory=0');
+      await expect(publish()).rejects.toMatchObject({ code: 'PUBLISH_NOT_FULL_SHARE', message: expect.not.stringContaining('wm/pull-from') });
+      const refused = await publish().catch((error: Error) => error) as Error;
+      expect(refused.message).toContain('one that has been published already or has expired');
+      await expect(agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name), 'a queued publish says the same')
+        .rejects.toMatchObject({ code: 'PUBLISH_NOT_FULL_SHARE', message: refused.message });
+      expect(agent.publishFromSharedMemory).not.toHaveBeenCalled();
+    } finally { await store.close(); }
+  });
+
+  it.each([
+    ['another chain', otherChain], ['another chain and contract', otherChainAndContract], ['another contract', otherDeployment],
+  ])('a queued publish of an asset for %s records the refusal and the advice in its job', async (_case, { target, refusal, advice }) => {
+    const { store, agent } = await staleSeal(target, 'shared');
+    const send = vi.spyOn(agent.publisher, 'publish');
+    const queue = new TripleStoreAsyncLiftPublisher(store, { knowledgeAssetVmPublishHandler: {
+      preflight: ({ request }) => agent.preflightQueuedKnowledgeAssetVmPublishExecution(request),
+      execute: ({ request, publishOptions }) => agent.publishQueuedKnowledgeAssetVmPublish(request, publishOptions),
+    } });
+    try {
+      const jobId = await queue.enqueueKnowledgeAssetVmPublish(await agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name));
+      await queue.processNext('wallet');
+      const job = await queue.getStatus(jobId);
+      expect(job).toMatchObject({ status: 'failed', failure: { code: 'publish_intent_stale', failedFromState: 'validated', retryable: false } });
+      expect(job!.failure!.message).toContain(refusal);
+      expect(job!.failure!.message).toContain(advice);
+      expect(job).not.toHaveProperty('broadcast');
+      expect(send).not.toHaveBeenCalled();
+    } finally { await store.close(); }
+  });
+});
+
 describe('queued publication rejects stale work before transaction execution', () => {
   function host(history: unknown, shared = true): DKGAgent {
-    return Object.setPrototypeOf({ config: confirmedPublicationCatalogConfigV1(false), chain: {},
+    return Object.setPrototypeOf({ config: confirmedPublicationCatalogConfigV1(false), chain: {}, writeLocks: new Map(),
+      store: { query: async () => ({ type: 'bindings', bindings: [] }) },
       assertion: { history: vi.fn(async () => history) },
       publisher: { hasSwmShareComplete: vi.fn(async () => shared), publish: vi.fn() },
     }, PublishMethods.prototype) as DKGAgent;
@@ -255,6 +609,7 @@ describe('queued publication rejects stale work before transaction execution', (
     { request: { ...queued, publicTripleCount: 2 }, content: quads, reason: 'triple-count mismatch' },
   ])('refuses malformed queued execution: $reason', async ({ request, content, reason }) => {
     const agent = host({});
+    answerWithShareOfQueuedPublish(agent, queued, quads);
     await expect(QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(agent,
       request as KnowledgeAssetVmPublishRequest, { contextGraphId, quads: content } as PublishOptions))
       .rejects.toThrow(reason);

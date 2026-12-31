@@ -70,7 +70,7 @@ export type {
   ScopedNotificationsResult,
   NotificationScopeContext,
 } from './notifications-scope.js';
-export type { LlmSettingsCallbacks, TelemetrySettingsCallbacks } from './api.js';
+export type { LlmSettingsCallbacks, TelemetrySettingsCallbacks, RelayStatsProvider } from './api.js';
 export { LogPushWorker } from './gelf-push-worker.js';
 export type { LogPushWorkerOptions } from './gelf-push-worker.js';
 export { OtlpLogWorker } from './otlp-log-worker.js';

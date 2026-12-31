@@ -38,13 +38,13 @@ function toneOf(s: SellerService): Tone {
   const st = stateOf(s);
   if (st === 'saved') return 'pending';
   if (st === 'not-listed' || s.backend.state === 'down') return 'danger';
-  if (st === 'paused' || st === 'withdrawn') return 'pending';
+  if (st === 'paused' || st === 'withdrawn' || s.listing?.problem) return 'pending';
   return 'success';
 }
 
 const KIND_KEY: Record<SellerService['kind'], CopyKey> = { model: 'services.kind.model', 'catalog-query': 'services.kind.query', 'graph-operation': 'services.kind.program' };
 const PROBLEM_KEY: Record<string, CopyKey> = {
-  'no-trac': 'services.problem.no-trac', 'not-core-node': 'services.problem.not-core-node', 'not-admitted': 'services.problem.not-admitted',
+  'no-trac': 'services.problem.no-trac', 'no-gas': 'services.problem.no-gas', 'not-core-node': 'services.problem.not-core-node', 'not-admitted': 'services.problem.not-admitted',
   'no-ack-quorum': 'services.problem.no-ack-quorum', 'graph-not-registered': 'services.problem.graph-not-registered',
   'catalog-pending': 'services.problem.catalog-pending', expired: 'services.problem.expired', error: 'services.problem.error',
 };
@@ -133,8 +133,9 @@ export function ServicesPanel({ status, addOpen, setAddOpen }: { status: Marketp
   const reasonOf = (s: SellerService): React.ReactNode => {
     const st = stateOf(s);
     if (st === 'saved') return <span data-copy="services.saved.body">{copy('services.saved.body', { n: next })}</span>;
-    if (st === 'not-listed') {
-      const key = s.listing?.problem ? PROBLEM_KEY[s.listing.problem] ?? 'services.problem.error' : 'services.problem.none';
+    // A listed offer can have a problem, too: an update or an extension that can't go out.
+    if (st === 'not-listed' || (st === 'listed' && s.listing?.problem)) {
+      const key = st === 'listed' && s.listing?.problem === 'error' ? 'services.problem.listed' : s.listing?.problem ? PROBLEM_KEY[s.listing.problem] ?? 'services.problem.error' : 'services.problem.none';
       return <span data-copy={key}>{copy(key)}{s.listing?.retryAt ? ` ${copy('services.retry', { t: fmtTime(s.listing.retryAt) })}` : ''}</span>;
     }
     if (st === 'withdrawn') return <span data-copy="services.withdrawn">{copy('services.withdrawn')}</span>;
@@ -189,7 +190,7 @@ export function ServicesPanel({ status, addOpen, setAddOpen }: { status: Marketp
                 below={row.below}>
                 <span className="mkt-muted mkt-xs" data-copy="_data">{describe(s)}{s.backend.state === 'down' && s.backend.lastAnsweredAt ? `, ${copy('services.lastanswered', { t: fmtTime(s.backend.lastAnsweredAt) })}` : ''}</span>
                 <span className="mkt-figure mkt-sec" data-testid={`mkt-svc-price-${s.serviceId}`} data-copy="_data">{priceLine(s, next)}</span>
-                {s.listing?.message && st === 'not-listed' ? <span className="mkt-muted mkt-xs" data-copy="_data">{s.listing.message}</span> : null}
+                {s.listing?.message && (st === 'not-listed' || st === 'listed') ? <span className="mkt-muted mkt-xs" data-copy="_data">{s.listing.message}</span> : null}
                 {s.pendingSettings ? <span className="mkt-muted mkt-xs" data-testid={`mkt-svc-pending-${s.serviceId}`} data-copy="services.pending.line">{copy('services.pending.line')}</span> : null}
               </ItemRow>
               {err?.id === s.serviceId ? <ErrorCard err={err.err} /> : null}

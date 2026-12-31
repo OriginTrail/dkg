@@ -41,6 +41,7 @@ import { deriveBlockExplorerUrl, jsonResponse, respondIfChainRpcTransportError, 
 import { withNetworkMarketplaceContextGraph } from '../marketplace-network-default.js';
 import { runningMarketplaceBlock, withPendingLanding, withPendingService } from '../marketplace-saved-config.js';
 import type { RequestContext } from './context.js';
+import { marketplaceWalletView } from './marketplace-addresses-view.js';
 
 const PREFIX = '/api/marketplace';
 
@@ -155,7 +156,7 @@ async function publisherAddresses(): Promise<string[]> {
   }
 }
 
-const readiness: SellerRead = async (ctx) => readinessView({
+const readiness: SellerRead = async (ctx) => marketplaceWalletView(ctx.actor.authentication, await readinessView({
   chain: chainOf(ctx),
   role: ctx.config.nodeRole === 'core' ? 'core' : 'edge',
   wallets: ctx.opWallets.wallets.map((w) => w.address),
@@ -164,7 +165,7 @@ const readiness: SellerRead = async (ctx) => readinessView({
   calls: ctx.marketplaceSeller ? 0 : configuredCalls(ctx),
   graph: await graphOf(ctx),
   peerId: ctx.agent.peerId,
-});
+}));
 
 /** The chain's explorer, for a batch's transaction: the node config's, or the one its chain id has; `null` for none. */
 export function explorerOf(ctx: RequestContext): string | null {

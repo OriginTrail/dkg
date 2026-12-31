@@ -21,12 +21,14 @@ import { parseSparqlJsonSelectResponse, SparqlJsonResultsShapeError } from './sp
  * Decode a SPARQL JSON SELECT body as a stream of rows, handed to `consume` in
  * batches of at most `batchSize`. The body is read no further until `consume`
  * settles, so a consumer that takes its time holds the answer back instead of
- * letting it pile up in memory. Returns the number of rows.
+ * letting it pile up in memory. A body of more than `maxBytes` fails once that
+ * much is read. Returns the number of rows.
  */
 export async function streamSparqlJsonSelectRows(
   response: Response,
   batchSize: number,
   consume: (rows: Array<Record<string, string>>) => Promise<void>,
+  maxBytes?: number,
 ): Promise<number> {
   if (!Number.isSafeInteger(batchSize) || batchSize < 1) throw new RangeError(`Invalid batch size: ${batchSize}`);
   const scanner = new SparqlJsonSelectScanner();
@@ -38,7 +40,7 @@ export async function streamSparqlJsonSelectRows(
       await consume(batch);
     }
   };
-  await consumeStoreResponseBodyChunks(response, undefined, async (chunk) => {
+  await consumeStoreResponseBodyChunks(response, maxBytes, async (chunk) => {
     scanner.feed(decodeUtf8(decoder, chunk));
     await handOut(false);
   });

@@ -89,6 +89,19 @@ def test_failed_scoped_search_cannot_use_unscoped_cache(provider_factory, offlin
     assert "error" in tool(provider, "memory_search", {"query": "tea leaves", "sub_graph_name": "code"})
 
 
+def test_refused_scoped_search_gives_the_reason_of_the_node(provider_factory):
+    provider = provider_factory({"context_graph": "team"})
+    provider_factory.get.return_value = {"agentAddress": "0x" + "1" * 40}
+    provider_factory.post.side_effect = lambda path, payload: {
+        "success": False,
+        "error": "no read access to this graph" if payload["contextGraphId"] == "team" else "the store is busy",
+    }
+    response = tool(provider, "memory_search", {"query": "tea leaves", "sub_graph_name": "code"})
+    assert response["error"] == (
+        "All memory query layers failed; project subgraph recall is unavailable. "
+        "project-wm: no read access to this graph")
+
+
 def test_assertion_selector_requires_working_memory(provider_factory):
     provider = provider_factory()
     provider_factory.post.reset_mock()

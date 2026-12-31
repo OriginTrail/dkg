@@ -1,4 +1,4 @@
-import { normalizeContextGraphNameHashBatch } from './context-graph-name-hash-resolver.js';
+import { ContextGraphNameHashAmbiguousError, normalizeContextGraphNameHashBatch } from './context-graph-name-hash-resolver.js';
 import { verifyMockACKIdentity } from './mock-ack-identity.js';
 import type {
   ChainAdapter,
@@ -43,36 +43,30 @@ import type {
   VerifyACKIdentityResult,
   KnowledgeAssetUpdateContext,
   ContextGraphAuthoritySnapshot,
-  ContextGraphFinalizedCreation,
+  ContextGraphFinalizedCreation, ContextGraphLiveAuthority,
 } from './chain-adapter.js';
+import type { KnowledgeAssetExtensionOptions } from './marketplace.js';
 import type { RandomSamplingReadContextReader } from './random-sampling-read-context.js';
-import type { ContextGraphLiveAuthority } from './chain-adapter.js';
 import type { RandomSamplingAvailability } from './random-sampling-availability.js';
 import { emptyRpcUsageWindow, type RpcUsageWindow } from './rpc-usage.js';
 import { NoEligibleContextGraphError, NoEligibleKnowledgeCollectionError, MerkleRootMismatchError, ChallengeNoLongerActiveError } from './chain-adapter.js';
 import { ethers } from 'ethers';
 import { MockMarketplaceMethods } from './mock-adapter-marketplace.js';
 import { ChainWriteAheadHookError } from './write-ahead-hook-error.js';
-import {
-  isNonexistentContextGraphStorageRevert,
-  readContextGraphStorageRangeV1,
-} from './evm-context-graph-storage-enumeration.js';
+import { isNonexistentContextGraphStorageRevert, readContextGraphStorageRangeV1 } from './evm-context-graph-storage-enumeration.js';
 
 export const MOCK_DEFAULT_SIGNER = '0x' + '1'.repeat(40);
 /** Fixed ContextGraphStorage address the mock reports for its enumeration. */
 export const MOCK_CONTEXT_GRAPH_STORAGE_ADDRESS = '0x' + 'c6'.repeat(20);
-
 export interface MockChainAdapterOptions {
   /** Seed the first CG allocation for fixtures that model an existing registry. */
   initialContextGraphId?: bigint;
 }
-
 interface MockBatch {
   merkleRoot: Uint8Array;
   kaCount: number;
   publisherAddress: string;
 }
-
 /**
  * GH#2270 — the states a transaction can be in that the mock's publish event
  * log cannot express on its own.
@@ -82,7 +76,6 @@ interface MockBatch {
  * - `mined`    mined and successful, but carrying no publish event.
  */
 type MockTransactionState = 'pending' | 'reverted' | 'mined';
-
 interface MockKnowledgeCollection {
   /**
    * r21 (🔴 3816664744) — the block this collection's CURRENT version was written at. The
@@ -1774,8 +1767,8 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
   /**
    * OT-RFC-38 / #884: chain-backed liveness oracle parity for the mock.
    * Mirrors `ContextGraphStorage.isContextGraphActive(uint256)` — a CG is
-   * "active" on the mock chain iff it was minted via `createContextGraph`
-   * (i.e. is present in the in-memory registry). Unknown ids return `false`,
+   * "active" on the mock chain iff it was minted via `createContextGraph` and
+   * its registry entry is still marked active. Unknown ids return `false`,
    * matching the EVM adapter's behaviour for unregistered slots. This is the
    * proof callers require before trusting {@link getContextGraphAccessPolicy}
    * (which is permissively default-`0` for unknown ids).
@@ -1784,7 +1777,7 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
     contextGraphId: bigint,
     _options: ChainReadOptions = {},
   ): Promise<boolean> {
-    return this.contextGraphs.has(contextGraphId);
+    return this.contextGraphs.get(contextGraphId)?.active === true;
   }
 
   /**
@@ -1837,20 +1830,20 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
     // Never `null`: the mock has no "minted but burned" state, and a graph the
     // mock does not know is exactly what a stubbed liveness probe describes.
     // Same call arity as the point-read wiring this replaces: options only when
-    // a signal is present. Note the agent now always supplies one on this path
-    // (the read is shared in flight, so a timed-out caller must be able to
-    // leave it), so a spy should pin the id rather than the whole call.
+    // a signal is present. The agent always supplies one on this path (a
+    // timed-out caller must be able to leave the shared read), so spy on the id.
+    const owner = this.contextGraphs.get(contextGraphId)?.manager.toLowerCase();
     const readOptions = options.signal === undefined ? undefined : { signal: options.signal };
     const live = await (readOptions === undefined
       ? this.isContextGraphActiveOnChain(contextGraphId)
       : this.isContextGraphActiveOnChain(contextGraphId, readOptions));
-    if (!live) return { active: false, accessPolicy: 0, participantAgents: [] };
+    if (!live) return { owner, active: false, accessPolicy: 0, participantAgents: [] };
     const accessPolicy = await (readOptions === undefined
       ? this.getContextGraphAccessPolicy(contextGraphId)
       : this.getContextGraphAccessPolicy(contextGraphId, readOptions));
-    if (accessPolicy !== 1) return { active: true, accessPolicy, participantAgents: [] };
+    if (accessPolicy !== 1) return { owner, active: true, accessPolicy, participantAgents: [] };
     const participantAgents = await this.getContextGraphParticipantAgents(contextGraphId);
-    return { active: true, accessPolicy, participantAgents };
+    return { owner, active: true, accessPolicy, participantAgents };
   }
 
   /** Offline-development mirror of the finalized RFC-64 authority snapshot. */
@@ -2083,9 +2076,9 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
       .map(([id]) => id);
     if (matches.length === 0) return null;
     if (matches.length !== 1) {
-      throw new Error(
+      throw new ContextGraphNameHashAmbiguousError(
         `resolveContextGraphIdByNameHash: ambiguous ${normalized}; ` +
-        `getNameHash commits it to ${matches.length} numeric ids`,
+        `getNameHash commits it to ${matches.length} numeric ids`, matches,
       );
     }
     return matches[0];
@@ -2103,7 +2096,7 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
       const name = graph.nameHash?.toLowerCase();
       if (!name || name === ethers.ZeroHash || !bindings.has(name)) continue;
       if (bindings.get(name) !== null) {
-        throw new Error(`resolveContextGraphIdsByNameHashes: ambiguous ${name}`);
+        throw new ContextGraphNameHashAmbiguousError(`resolveContextGraphIdsByNameHashes: ambiguous ${name}`, [...this.contextGraphs].filter(([, cg]) => cg.nameHash?.toLowerCase() === name).map(([cgId]) => cgId));
       }
       bindings.set(name, id);
     }
@@ -2117,6 +2110,11 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
     // never to send a real transaction, so any stable address works. Picked
     // to be visually distinct from `0x0...0` so log-diffing is easier.
     return '0x000000000000000000000000000000000000c10a';
+  }
+
+  // The mock has one immutable deployment for its whole history.
+  async getDKGKnowledgeAssetsAddressAtBlock(_blockNumber: number): Promise<string> {
+    return this.getDKGKnowledgeAssetsAddress();
   }
 
   async getDKGKnowledgeAssetsAddress(): Promise<string> {
@@ -2690,12 +2688,14 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
   }
 
   /** Charged as the contract charges an extension, at an ask of 1 wei per KiB and epoch; refused once the asset expired. */
-  async extendKnowledgeAssetLifetime(kaId: bigint, epochs: number) {
+  async extendKnowledgeAssetLifetime(kaId: bigint, epochs: number, opts?: KnowledgeAssetExtensionOptions) {
     const context = this.collectionOf(kaId).updateContext;
     if (this.rsEpoch > context.endEpoch) throw new Error(`Mock: Knowledge Asset ${kaId} expired at epoch ${context.endEpoch}`);
     const tokenAmount = (context.byteSize * BigInt(epochs)) / 1024n || 1n;
+    const paid = { ...this.txResult(true), tokenAmount, epoch: Number(this.rsEpoch) };
+    await this.recordExtension(kaId, context.endEpoch, paid, opts);
     Object.assign(context, { endEpoch: context.endEpoch + BigInt(epochs), tokenAmount: context.tokenAmount + tokenAmount });
-    return { ...this.txResult(true), tokenAmount, endEpoch: Number(context.endEpoch), epoch: Number(this.rsEpoch) };
+    return { ...paid, endEpoch: Number(context.endEpoch) };
   }
 
   async getMerkleLeafCount(kaId: bigint): Promise<number> {

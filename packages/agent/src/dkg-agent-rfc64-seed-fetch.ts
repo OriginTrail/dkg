@@ -23,7 +23,10 @@
  * wait for a retry to move the rotation on: one window keeps only a few slots
  * for non-core peers, in peer-id order, so an author that sorts after them is
  * missed on every first attempt. It asks the next windows of the rotation
- * before it reports a miss, bounded in peers and by the fan-out budget.
+ * before it reports a miss, bounded in peers and by the fan-out budget. For a
+ * subscribe that a local user waits for, it then finds the owner's node by the
+ * wallet in the graph's id, connects to it and asks it
+ * (`rfc64-seed-owner-search.ts`); no other caller dials.
  *
  * Provider side: serve the seed from the keyed store. The ontology system
  * graph is consulted only as a DEPRECATED backward-compat fallback for graphs
@@ -49,13 +52,14 @@ import { rememberBounded } from './bounded-map.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import {
-  RFC64_UNREGISTERED_AUTHORITY_FANOUT_TIMEOUT_MS_V1,
   RFC64_UNREGISTERED_AUTHORITY_MAX_FANOUT_PEERS_V1,
   RFC64_UNREGISTERED_AUTHORITY_SEED_MAX_BYTES_V1,
   authenticateRfc64UnregisteredAuthorityEnvelopeV1,
   rfc64UnregisteredAuthorityOwnerV1,
   type Rfc64UnregisteredAuthorityScopeV1,
 } from './rfc64/unregistered-authority-transport-v1.js';
+import type { OwnerSearchMiss } from './rfc64-seed-owner-search.js';
+import { searchSeed } from './rfc64-seed-search.js';
 // DEPRECATED carrier: the ontology predicate is imported only for the
 // backward-compat fallback below. New code must not depend on it.
 import { RFC64_UNREGISTERED_REPLICA_AUTHORITY_PREDICATE_V1 } from
@@ -205,7 +209,8 @@ export type Rfc64UnregisteredAuthoritySeedFetchOutcomeV1 =
   | 'already-present'
   | 'no-connected-peers'
   | 'fetched'
-  | 'not-found';
+  | 'not-found'
+  | OwnerSearchMiss;
 
 export class Rfc64SeedFetchMethods extends DKGAgentBase {
   /**
@@ -344,11 +349,16 @@ export class Rfc64SeedFetchMethods extends DKGAgentBase {
    * every connected peer was asked, {@link RFC64_UNREGISTERED_AUTHORITY_FETCH_MAX_PEERS_V1}
    * were asked, or the fan-out budget is spent (no window starts after it).
    * The caller is a subscribe, and a miss refuses it.
+   *
+   * `connectToOwner`: ask the owner's node beside these peers, and find and
+   * connect to it when it is not among them ({@link searchSeed}). It dials,
+   * so only a call that a local user waits for may set it.
    */
   async fetchRfc64UnregisteredAuthoritySeedFromPeersV1(
     this: DKGAgent,
     contextGraphId: string,
     signal?: AbortSignal,
+    options: { readonly connectToOwner?: boolean } = {},
   ): Promise<Rfc64UnregisteredAuthoritySeedFetchOutcomeV1> {
     const service = this.rfc64PublicCatalogServiceV1;
     if (service === undefined) return 'service-dormant';
@@ -358,23 +368,20 @@ export class Rfc64SeedFetchMethods extends DKGAgentBase {
       return 'already-present';
     }
 
-    const asked = new Set<string>();
-    const startedAtMs = Date.now();
-    while (asked.size < RFC64_UNREGISTERED_AUTHORITY_FETCH_MAX_PEERS_V1) {
-      const peerIds = this.resolveRfc64UnregisteredAuthoritySeedPeersV1({
-        contextGraphId: scope.contextGraphId,
-      }).filter((peerId) => !asked.has(peerId))
-        .slice(0, RFC64_UNREGISTERED_AUTHORITY_FETCH_MAX_PEERS_V1 - asked.size);
-      if (peerIds.length === 0) break;
-      for (const peerId of peerIds) asked.add(peerId);
-
-      const fetched = await service.fetchUnregisteredAuthorityFromPeers({
+    const { outcome, askedPeers } = await searchSeed(this, {
+      contextGraphId: scope.contextGraphId,
+      ownerAddress: options.connectToOwner === true
+        ? rfc64UnregisteredAuthorityOwnerV1(scope.contextGraphId) ?? undefined
+        : undefined,
+      maxPeers: RFC64_UNREGISTERED_AUTHORITY_FETCH_MAX_PEERS_V1,
+      fetch: (peerIds, { signal: searchSignal, once }) => service.fetchUnregisteredAuthorityFromPeers({
         networkId: scope.networkId,
         contextGraphId: scope.contextGraphId,
         peerIds,
-        signal,
-      });
-      if (fetched !== null) {
+        signal: searchSignal,
+        ...(once ? { singleAttempt: true } : {}),
+      }),
+      store: async (fetched) => {
         await this.persistVerifiedRfc64UnregisteredAuthoritySeedV1({
           networkId: scope.networkId,
           contextGraphId: scope.contextGraphId,
@@ -387,16 +394,17 @@ export class Rfc64SeedFetchMethods extends DKGAgentBase {
           `RFC-64 unregistered authority seed for ${contextGraphId} obtained from peer `
           + `${fetched.remotePeerId} (policy ${fetched.seed.policyDigest})`,
         );
-        return 'fetched';
-      }
-      if (Date.now() - startedAtMs >= RFC64_UNREGISTERED_AUTHORITY_FANOUT_TIMEOUT_MS_V1) break;
+      },
+      signal,
+    });
+    if (outcome !== 'fetched' && outcome !== 'no-connected-peers') {
+      this.log.debug(
+        createOperationContext('system'),
+        `RFC-64 unregistered authority seed for ${contextGraphId}: none of ${askedPeers} connected peer(s) served it`
+        + (outcome === 'not-found' ? '' : `, nor did a node of the graph's owner (${outcome})`),
+      );
     }
-    if (asked.size === 0) return 'no-connected-peers';
-    this.log.debug(
-      createOperationContext('system'),
-      `RFC-64 unregistered authority seed for ${contextGraphId}: none of ${asked.size} connected peer(s) served it`,
-    );
-    return 'not-found';
+    return outcome;
   }
 
   /**

@@ -472,6 +472,26 @@ function trackOverlap(store: DurableChatTurnStoreDouble) {
 }
 
 describe('persistDurableChatTurn per-(sessionId, turnId) serialization', () => {
+  it('allows another store to finish the same turn while a duplicate waits for its own write', async () => {
+    const a = makeDurableChatTurnStore();
+    const b = makeDurableChatTurnStore();
+    const key = freshKey();
+    const held = holdNext(a, 'storeChatExchange');
+    const first = persist(a, turnPayload(key));
+    await held.started;
+    const duplicate = persist(a, turnPayload(key));
+    try {
+      expect((await persist(b, turnPayload(key))).kind).toBe('created');
+      expect(a.getChatTurnPersistenceState).toHaveBeenCalledTimes(1);
+      expect(b.storeChatExchange).toHaveBeenCalledTimes(1);
+    } finally {
+      held.release();
+    }
+    expect((await first).kind).toBe('created');
+    expect((await duplicate).kind).toBe('duplicate');
+    expect(a.storeChatExchange).toHaveBeenCalledTimes(1);
+  }, 3000);
+
   it('runs concurrent reports for one turn one at a time: one created, the rest duplicates', async () => {
     const store = makeDurableChatTurnStore();
     const key = freshKey();

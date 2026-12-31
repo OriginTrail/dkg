@@ -80,6 +80,7 @@ function privateGraphMeta(members: readonly string[]) {
     curators: [],
     creators: [],
     revokedAgents: [],
+    ownRegistration: { accessPolicy: 'private', curators: [] },
   };
 }
 

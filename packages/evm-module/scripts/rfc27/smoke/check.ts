@@ -4,7 +4,7 @@
 
 import { ethers } from 'ethers';
 
-import { MINIMUM_VERSIONS, NEW_CONTRACTS, atLeastVersion, serviceSpendingWorks, servicePairWorks } from '../contracts';
+import { MINIMUM_VERSIONS, NEW_CONTRACTS, atLeastVersion, serviceSpendingWorks, servicePairCheck } from '../contracts';
 import { requireParameter } from '../parameters';
 import { fmt, iso, span } from '../report';
 import { MIN_EPOCH_LEFT, NOTHING_YET, Progress, needsOf, plannedAmounts, requestPlan, planValue } from './config';
@@ -38,10 +38,11 @@ export async function checkDeployment(ctx: PoolCtx, current: bigint): Promise<{ 
     versions[n] = await stack.versionAt(await stack.addr(n));
     report.check(`${n} is ${want} or later`, atLeastVersion(versions[n], want), versions[n]);
   }
+  const pair = servicePairCheck(versions.ServiceSubscriptions, versions.PublishingConviction);
   report.check(
     'ServiceSubscriptions 1.4.0 or later is beside PublishingConviction 10.4.0 or later (1.5.0 or later beside 10.5.0 or later), and an older one beside an older one',
-    servicePairWorks(versions.ServiceSubscriptions, versions.PublishingConviction),
-    `${versions.ServiceSubscriptions} beside ${versions.PublishingConviction}`,
+    pair.ok,
+    pair.detail,
   );
   const spendingInHub = await stack.holds('ServiceSpendingStorage');
   report.check(

@@ -72,6 +72,11 @@ export function stripLiteral(s: string): string {
   return body === undefined ? s : unescapeLiteralContent(body);
 }
 
+/** The value of an IRI or a literal, without its brackets or quotes. */
+export function stripTerm(value: string): string {
+  return stripLiteral(strip(value));
+}
+
 export function unescapeLiteralContent(value: string): string {
   return value
     .replace(/\\n/g, '\n')

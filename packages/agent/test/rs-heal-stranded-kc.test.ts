@@ -54,6 +54,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import { extractV10KCFromStore } from '@origintrail-official/dkg-random-sampling';
 import { writeMaterializedVersion, readMaterializedVersion } from '@origintrail-official/dkg-publisher';
+import { VmReconcileLiveCounts } from '../src/internal/vm-reconcile-pass-head.js';
 import { DKGAgent } from '../src/dkg-agent.js';
 import { SwmHostModeMethods } from '../src/dkg-agent-swm-host.js';
 import { DKGAgentBase } from '../src/dkg-agent-base.js';
@@ -118,6 +119,8 @@ function makeAgentLike(store: OxigraphStore): unknown {
     // This synthetic bound-graph fixture has no local-create provenance.
     localContextGraphProvenance: { hasLocalCreate: () => false },
     rsHealCursorByCg: new Map<string, string>(),
+    // No event reported a new asset, so no pass for one follows.
+    vmReconcileRotationPolicy: { newAssets: { isDue: () => false } },
     log: { info: () => undefined, warn: () => undefined, error: () => undefined },
   });
 }
@@ -573,6 +576,7 @@ describe('healStrandedScopedKCs — content-binding gate', () => {
     agentLike.workLifetime = new AgentWorkLifetime();
     const recordSweepOutcome = vi.fn();
     agentLike.vmReconcileScheduling = {
+      liveCounts: new VmReconcileLiveCounts(),
       recordSweepOutcome,
       dispatch: async <T>(_key: string, source: string): Promise<T> => {
         priorities.push(source === 'periodic' ? 'background' : 'foreground');

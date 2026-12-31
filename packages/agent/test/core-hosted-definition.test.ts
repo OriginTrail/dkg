@@ -210,6 +210,8 @@ function nodeSurface(store: OxigraphStore, peerId: string, peers: Peers, connect
     store,
     log,
     peerId,
+    // The owner's wallet is on another node.
+    hasLocalAgent: () => false,
     writeLocks,
     syncCheckpoints,
     fetchSyncPages,
@@ -331,7 +333,14 @@ function memberNode(peers: Peers, options: MemberOptions = {}) {
     refreshMetaSyncedFlags: vi.fn(async () => undefined),
     // The chain attests nothing in this fake: a member without a serving peer holds no definition.
     resolveActivePublicContextGraphChainProof: vi.fn(async () => ({ state: 'unknown', reason: 'unprovable' })),
-    discovery: {},
+    // Its registry and the phonebook list no node of the owner's wallet.
+    discovery: { findCurrentAgentPeerIds: async () => [] },
+    ensureAgentsInOnDemandPhonebook: async () => new Set<string>(),
+    // A dial to an owner it is not connected to succeeds.
+    graphOwnerConnectionPortsV1: () => ({
+      isConnected: () => false, connect: async () => true, mayConnect: () => true, failedRecently: () => false,
+      inConnectOrder: (peerIds: readonly string[]) => peerIds, connectFailed: () => undefined, connectSucceeded: () => undefined,
+    }),
     resolveSubGraphRegistration: ContextGraphRegistryMethods.prototype.resolveSubGraphRegistration,
   };
   const agent = Object.defineProperties(
@@ -769,19 +778,20 @@ describe('a Core keeps the owner\'s definition of a hosted registered public gra
     await expect(ensureCoreHostedDefinition(core.agent, contextGraphId, 'recorded')).resolves.toBe('fetched');
     await owner.store.insert(subGraphRegistration(REPORTS));
     const serve = core.fetchSyncPages.getMockImplementation()!;
+    let answer!: () => void;
+    const answered = new Promise<void>((resolve) => { answer = resolve; });
     core.fetchSyncPages.mockImplementation(async (...args) => {
-      await new Promise((resolve) => setTimeout(resolve, 120));
+      await answered;
       return serve(...args);
     });
     const now = Date.now();
     vi.spyOn(Date, 'now').mockReturnValue(now + CORE_HOSTED_DEFINITION_SERVE_COOLDOWN_MS + 1);
 
-    // The request stops waiting at its budget; the fetch, started, goes on.
-    const startedAt = performance.now();
+    // The request stops waiting at its budget, long before the owner answers; the fetch, started, goes on.
     await refreshCoreHostedDefinitionBeforeServing(core.agent, contextGraphId, undefined, 30);
-    expect(performance.now() - startedAt).toBeLessThan(110);
-    expect(core.fetchSyncPages).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(core.fetchSyncPages).toHaveBeenCalledTimes(2));
     await expect(hasSubGraphRegistration(core.store, contextGraphId, REPORTS)).resolves.toBe(false);
+    answer();
     await pendingCoreHostedDefinitionRefresh(core.agent, contextGraphId);
     await expect(hasSubGraphRegistration(core.store, contextGraphId, REPORTS)).resolves.toBe(true);
   });

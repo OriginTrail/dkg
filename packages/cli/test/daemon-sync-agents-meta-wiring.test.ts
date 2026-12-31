@@ -143,7 +143,7 @@ describe('runDaemonInner wires sync and authority index options into DKGAgent.cr
     '[info] [authority-index] mode=local-history trustedCoreCount=0 maxTailBlocks=unbounded cacheEpoch=0';
   const skippedDefaultPrefix = '[info] [authority-index] network-relay default skipped: ';
 
-  it.each([undefined, 200, 10_000])(
+  it.each([undefined, 200, 2_000])(
     'forwards explicit edge snapshot trust with bounded tail %j', async maxTailBlocks => {
       mocks.loadOpWallets.mockResolvedValue({ adminWallet: undefined, wallets: [operationalWallet] });
       const createArg = await captureCreateArg({
@@ -153,12 +153,12 @@ describe('runDaemonInner wires sync and authority index options into DKGAgent.cr
       expect(createArg.authorityIndex).toEqual({
         mode: 'core-snapshot',
         trustedCorePeers: [trustedCorePeer],
-        maxTailBlocks: maxTailBlocks ?? 2_000,
+        maxTailBlocks: maxTailBlocks ?? 10_000,
         cacheEpoch: 0,
       });
       const logs = await readFile(join(tempHome!, 'daemon.log'), 'utf8');
       expect(logs).toContain(
-        `[info] [authority-index] mode=core-snapshot trustedCoreCount=1 maxTailBlocks=${maxTailBlocks ?? 2_000} cacheEpoch=0`,
+        `[info] [authority-index] mode=core-snapshot trustedCoreCount=1 maxTailBlocks=${maxTailBlocks ?? 10_000} cacheEpoch=0`,
       );
     },
   );
@@ -171,7 +171,7 @@ describe('runDaemonInner wires sync and authority index options into DKGAgent.cr
     });
     expect(createArg.authorityIndex.cacheEpoch).toBe(3);
     const logs = await readFile(join(tempHome!, 'daemon.log'), 'utf8');
-    expect(logs).toContain('mode=core-snapshot trustedCoreCount=1 maxTailBlocks=2000 cacheEpoch=3');
+    expect(logs).toContain('mode=core-snapshot trustedCoreCount=1 maxTailBlocks=10000 cacheEpoch=3');
     expect(logs).not.toContain('source=network-relays');
   });
 
@@ -214,9 +214,29 @@ describe('runDaemonInner wires sync and authority index options into DKGAgent.cr
     const logs = await readFile(join(tempHome!, 'daemon.log'), 'utf8');
     expect(logs).toContain(
       '[info] [authority-index] mode=core-snapshot trustedCoreCount=1 source=network-relays '
-      + 'fallback=local-history maxTailBlocks=2000 cacheEpoch=0',
+      + 'fallback=local-history maxTailBlocks=10000 cacheEpoch=0',
     );
     expect(logs).not.toContain(skippedDefaultPrefix);
+  });
+
+  it('does not ask the network file relays for an index of another chain, such as a local one', async () => {
+    mocks.loadNetworkConfig.mockResolvedValue({
+      networkName: 'DKG V10 Base Testnet',
+      genesisId: 'base-testnet',
+      genesisVersion: 1,
+      relays: [networkFileRelay],
+      chain: { type: 'evm', rpcUrl: 'https://sepolia.base.org', hubAddress: '0xC056e67Da4F51377Ad1B01f50F655fFdcCD809F6', chainId: 'base:84532' },
+    });
+    mocks.loadOpWallets.mockResolvedValue({ adminWallet: undefined, wallets: [operationalWallet] });
+    const createArg = await captureCreateArg({
+      nodeRole: 'edge',
+      chain: { type: 'evm', rpcUrl: 'http://127.0.0.1:8545', hubAddress: '0x5FbDB2315678afecb367f032d93F642f64180aa3', chainId: 'evm:31337' },
+    });
+    expect(createArg.networkRelays).toEqual([]);
+    const logs = await readFile(join(tempHome!, 'daemon.log'), 'utf8');
+    expect(logs).toContain('the relays of the network file are not asked for an index: this node is on chain evm:31337, they are on base:84532');
+    expect(logs).toContain(`${skippedDefaultPrefix}no network relay is available to seed from; using local history`);
+    expect(logs).not.toContain('source=network-relays');
   });
 
   describe('public and relay addresses only', () => {

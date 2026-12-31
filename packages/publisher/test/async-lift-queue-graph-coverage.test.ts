@@ -25,7 +25,7 @@ import {
   auditPublisherCalls,
   type RecordedStoreCall,
 } from './_helpers/queue-boundary-oracle.js';
-import { runPublisherPagingScenario, runPublisherRetentionScenario, runPublisherWorkload, type PublisherStack } from './_helpers/publisher-queue-scenarios.js';
+import { runPublisherPagingScenario, runPublisherRetentionScenario, runPublisherWorkload, runUnfinishedSharesScenario, type PublisherStack } from './_helpers/publisher-queue-scenarios.js';
 
 const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
 const PACKAGES = join(REPO_ROOT, 'packages');
@@ -48,7 +48,7 @@ const STORE_METHODS = new Set([
 ]);
 const STORE_HELPERS = new Set([
   'deleteByPatternWithoutCount', 'tryReplaceSubjectAtomically', 'tryReplaceSubjectAndInsertAtomically',
-  'replaceSubjectAtomicallyOrFallback',
+  'replaceSubjectAtomicallyOrFallback', 'tryUpdateWithTouchedGraphs',
 ]);
 
 interface FileFacts {
@@ -198,9 +198,9 @@ const QUEUE_FILES: Readonly<Record<string, QueueFile>> = {
   },
   'packages/publisher/src/job-record-atomic-write.ts': {
     role: 'sites',
-    labels: [L('writeJob'), L('writeJobRequest')].sort(),
-    storeCalls: ['tryReplaceSubjectAndInsertAtomically', 'insert', 'replaceSubjectAtomicallyOrFallback'].sort(),
-    note: 'one options object serves the atomic write and the fallback\'s delete and insert',
+    labels: [L('writeJob'), L('writeJobRequest'), L('verifyJob')].sort(),
+    storeCalls: ['tryReplaceSubjectAndInsertAtomically', 'insert', 'replaceSubjectAtomicallyOrFallback', 'tryUpdateWithTouchedGraphs', 'query'].sort(),
+    note: 'one options object serves the atomic write, the update that names the record it replaces, and the fallback\'s delete and insert',
   },
   'packages/publisher/src/async-lift-wallet-persistence.ts': {
     role: 'sites',
@@ -226,6 +226,19 @@ const QUEUE_FILES: Readonly<Record<string, QueueFile>> = {
     labels: [],
     storeCalls: ['createGraph', 'deleteByPatternWithoutCount', 'deleteByPatternWithoutCount', 'insert'].sort(),
     note: 'offline migration; absent from the package index and from every runtime path (asserted below)',
+  },
+  'packages/publisher/src/queued-publish-jobs.ts': {
+    role: 'sites',
+    labels: [],
+    storeCalls: [],
+    note: 'reads the publish jobs of one asset through the selectors, under the label and in the lane of the caller',
+  },
+  'packages/publisher/src/unfinished-publishes.ts': {
+    role: 'sites',
+    labels: [L('unfinishedShares')],
+    storeCalls: ['query'],
+    note: 'the shares that queued publishes still need, in the lane of the caller. The two patterns it gives out become part of the questions of the clean-up '
+      + 'of shared memory, under the labels there',
   },
   'packages/cli/src/daemon/chain-reset-wipe.ts': {
     role: 'wipe',
@@ -314,7 +327,7 @@ describe('publisher queue graph references (observed)', () => {
       // The paging scenario is separate from the workload the AC2 lane trace compares with the base SHA, which has no page read.
       for (const run of [
         await runPublisherWorkload(stack), await runPublisherPagingScenario(stack),
-        await runPublisherRetentionScenario(stack, { mode: 'delete' }),
+        await runPublisherRetentionScenario(stack, { mode: 'delete' }), await runUnfinishedSharesScenario(stack),
       ]) {
         expect(auditPublisherCalls(run.calls, { pathOn: true }).violations).toEqual([]);
         calls.push(...run.calls);
@@ -329,10 +342,12 @@ describe('publisher queue graph references (observed)', () => {
     expect(QUEUE_FILES['packages/publisher/src/async-lift-publisher-impl.ts']!.storeCalls.filter((m) => m === 'createGraph')).toHaveLength(3);
   });
 
-  it('observes the fallback-only site only on the stack without the atomic capabilities', async () => {
+  it('observes the site that only one stack has on that stack alone', async () => {
     const atomic = await runPublisherWorkload('atomic');
     const fallback = await runPublisherWorkload('fallback');
     expect(atomic.calls.some((call) => call.source === L('writeJobRequest'))).toBe(false);
     expect(fallback.calls.some((call) => call.source === L('writeJobRequest'))).toBe(true);
+    expect(atomic.calls.some((call) => call.source === L('verifyJob'))).toBe(true);
+    expect(fallback.calls.some((call) => call.source === L('verifyJob'))).toBe(false);
   });
 });

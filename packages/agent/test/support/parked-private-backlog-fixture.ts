@@ -4,6 +4,7 @@
  * proportions 3,406 V1 to 128 V2. V2 seals are well formed but unsigned:
  * nothing on the supervisor's path checks an author signature.
  */
+import { admittedPlacement } from './admitted-placement.js';
 import { vi } from 'vitest';
 import {
   MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1,
@@ -98,6 +99,8 @@ export function parkedBacklogNodeV1(markers: Marker[], options: { full?: readonl
   const failures = new Map<string, PrivatePlacementFailureStateV1>();
   const state = {
     markers, era: '1', active: true, unavailable: undefined as Error | undefined,
+    /** The public inventory scopes a node holds durably; none unless a test adds them. */
+    publicScopes: [] as { contextGraphId: ContextGraphIdV1; authorAddress: EvmAddressV1 }[],
     attempts: [] as Marker[], listings: 0,
     /** Called at each applied-head read, which a pass makes once a full scope. */
     onHeadRead: undefined as (() => void) | undefined,
@@ -106,6 +109,8 @@ export function parkedBacklogNodeV1(markers: Marker[], options: { full?: readonl
     ? catalogScopeDigestV1(repair.contextGraphId, repair.inventoryScope.era)
     : catalogScopeDigestV1(repair.contextGraphId, state.era));
   const calls = {
+    list: vi.fn(async () => state.markers),
+    reconcile: vi.fn(async (): Promise<null> => null),
     authority: vi.fn((contextGraphId: string): FinalizedPlacementAuthorityV1 => {
       if (state.unavailable !== undefined) return { status: 'unavailable', error: state.unavailable };
       if (!state.active) return { status: 'inactive' };
@@ -128,17 +133,17 @@ export function parkedBacklogNodeV1(markers: Marker[], options: { full?: readonl
   };
   const owner = new Rfc64SwmCatalogProjectionOwnerV1({
     resolvePartition: () => ({ retryIntervalMs: 0, track2Policies: [], track2Targets: [], recoveryProviderPeerIds: [] }) as never,
-    listDurableInventoryScopes: () => [],
+    listDurableInventoryScopes: () => state.publicScopes,
     listLocalAuthorAddresses: () => [],
     acceptsPublicRootLane: () => true,
     readFinalizedPlacementAuthority: calls.authority,
-    readRepairObservation: () => ({ kind: 'inactive' }),
+    readRepairObservation: () => ({ kind: 'unavailable' }),
     listFinalizedPrivateRepairs: () => state.markers,
-    listFinalizedPrivateRepairsAsync: async () => { state.listings += 1; return state.markers; },
+    listFinalizedPrivateRepairsAsync: async () => { state.listings += 1; return calls.list(); },
     readPrivateFailure: calls.failureReads,
     writePrivateFailures: calls.failureWrites,
-    repairFinalizedPrivatePlacement: calls.place,
-    reconcile: async () => null,
+    repairFinalizedPrivatePlacement: admittedPlacement(calls.place),
+    reconcile: calls.reconcile,
     readAppliedCatalogHead: calls.head as never,
     warn: () => {},
   });

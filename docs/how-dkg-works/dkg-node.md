@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: concept
+description: "Learn what a DKG node does for your agents and applications, from storing knowledge and controlling access to sharing and publishing it."
 ---
 
 # DKG Node

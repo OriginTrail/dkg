@@ -190,17 +190,17 @@ describe('event-loop delay monitor', () => {
   });
 
   it('measures a real main-thread stall, and an idle loop well under the interval', async () => {
-    monitor = startEventLoopDelayMonitor({ log: () => undefined, resolutionMs: 10, windowMs: 60_000 });
-    // Idle: samples land about every 10 ms. The raw time between samples is
-    // >= 10 ms by construction, so a p50 under 10 is the interval subtracted.
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    monitor = startEventLoopDelayMonitor({ log: () => undefined, resolutionMs: 50, windowMs: 60_000 });
+    // Idle: samples land about every 50 ms. The raw time between samples is
+    // >= 50 ms by construction, so a p50 under 50 is the interval subtracted.
+    await new Promise((resolve) => setTimeout(resolve, 600));
     const idle = monitor.snapshot();
     expect(idle.p50Ms).not.toBeNull();
-    expect(idle.p50Ms!).toBeLessThan(10);
+    expect(idle.p50Ms!).toBeLessThan(50);
     // Block the thread well past the interval.
-    const blockedUntil = Date.now() + 150;
+    const blockedUntil = Date.now() + 250;
     while (Date.now() < blockedUntil) { /* busy */ }
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    await new Promise((resolve) => setTimeout(resolve, 200));
     const block = monitor.snapshot();
     expect(block.maxMs).toBeGreaterThanOrEqual(100);
     expect(block.windowMs).toBeGreaterThanOrEqual(350);

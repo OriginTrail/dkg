@@ -13,7 +13,7 @@ import { trustColors, LAYER_CONFIG, entityAuthorUri, entityMeta, useCanonicalTri
 import { EmptyState } from '../../../components/ContextGraphPrimitives.js';
 import { isUserFacingSubGraph, ROOT_SLUG_SENTINEL } from '../../../lib/subGraphs.js';
 import { applyHeaviestSubjectsCap, RdfGraph, LayerGraphPanel } from './graph.js';
-import { EntityList, DocumentsList } from './entities.js';
+import { EntityList, DocumentsList, unreadNotice } from './entities.js';
 import { useGraphPalette } from '../../../hooks/useGraphPalette.js';
 import { subGraphMiniGraphOptions } from './subgraph-mini-graph.js';
 import { Check, Play, ArrowUpRight } from 'lucide-react';
@@ -892,12 +892,12 @@ export function SubGraphTimeline({
   items,
   color,
   onSelectEntity,
-  scrollKey,
+  scrollKey, unread,
 }: {
   items: Array<{ entity: MemoryEntity; date: Date }>;
   color: string;
   onSelectEntity: (uri: string) => void;
-  scrollKey?: string;
+  scrollKey?: string; unread?: React.ReactElement;
 }) {
   const profile = useProjectProfileContext();
   const agents = useAgentsContext();
@@ -913,7 +913,7 @@ export function SubGraphTimeline({
   }, [items]);
 
   if (items.length === 0) {
-    return (
+    return unread ?? (
       <div className="v10-subgraph-timeline-empty" data-cg-scroll-key={scrollKey}>
         <EmptyState
           compact
@@ -1494,6 +1494,7 @@ export function SubGraphDetailView({
     clearQuery();
   };
 
+  const unread = unreadNotice(rawMemory, enabledLayers);
   return (
     <div
       className="v10-layer-detail v10-subgraph-detail"
@@ -1708,13 +1709,12 @@ export function SubGraphDetailView({
         {selectedTab === 'items' && (
           <div className="v10-layer-expand-body entities-tab" data-cg-scroll-key={`subgraph:${slug}:items`}>
             <EntityList
-              entities={sortedEntities}
+              entities={sortedEntities} unread={unread}
               emptyIcon={icon}
               onSelectEntity={onSelectEntity}
               externallySorted
               sortLabel={sortLabel}
               timestampPredicate={timelinePredicate}
-
               headerExtra={
                 <label className="v10-entity-list-sort">
                   <span className="v10-entity-list-sort-label">Sort</span>
@@ -1753,7 +1753,7 @@ export function SubGraphDetailView({
                 cell (`title` when `singleLayer === 'swm'`) is
                 hover-only insurance and stays. */}
             <LayerGraphPanel
-              layer={singleLayer ?? 'wm'}
+              layer={singleLayer ?? 'wm'} unread={unread}
               triples={graphPanelTriples}
               onNodeClick={onNodeClick}
               contextGraphId={contextGraphId}
@@ -1770,7 +1770,7 @@ export function SubGraphDetailView({
         {selectedTab === 'timeline' && timelinePredicate && (
           <div className="v10-layer-expand-body full-width">
             <SubGraphTimeline
-              items={timelineItems}
+              items={timelineItems} unread={unread}
               color={color}
               onSelectEntity={onSelectEntity}
               scrollKey={`subgraph:${slug}:timeline`}
@@ -1781,7 +1781,7 @@ export function SubGraphDetailView({
         {selectedTab === 'docs' && (
           <div className="v10-layer-expand-body full-width">
             <DocumentsList
-              entities={filteredEntities}
+              entities={filteredEntities} unread={unread}
               contextGraphId={contextGraphId}
               scrollKey={`subgraph:${slug}:docs`}
             />

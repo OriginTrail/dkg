@@ -51,6 +51,8 @@ describe('BlazegraphStore write requests with read-graph operations', () => {
     expect(store.readGraphCapabilities.serialUpdates).toBe(true);
     // A build copies a large member graph from one streamed read: Blazegraph keeps no position in a graph that holds.
     expect(store.readGraphCapabilities.memberPages).toBe('stream');
+    // Read-graph batches aim at one second: a batch of one member graph takes Blazegraph over a quarter of 200 ms.
+    expect(store.readGraphCapabilities.batchTargetMs).toBe(1_000);
   });
 });
 

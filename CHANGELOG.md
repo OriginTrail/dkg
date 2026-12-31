@@ -4,39 +4,2006 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+## [10.2.9] - 2026-12-31
+
+Larger marketplace calls, fixes and improvements after 10.2.8. Nothing changes on
+chain, so a node on 10.2.8 is updated and restarted without further steps.
+
+### Added
+
+- Marketplace calls can be larger than 512 KiB: up to 5 MiB and 4,096 messages, to
+  a seller that names its model's context in `contextTokens`. Your node picks such
+  a seller and asks it for room before it signs the call.
+  `GET /api/marketplace/v1/models` shows the largest body per model, and a call
+  above it answers `413` `request_too_large` with that size. Both nodes need
+  10.2.9. A large call sets aside much more of the budget until it is answered, and
+  one that gets no answer keeps that amount until the epoch ends: read
+  "Large calls" in `docs/use-dkg/marketplace-buying.md` first. (#4564)
+- The daemon logs one `sync_progress` line every five minutes while sync has
+  something to report: how many graphs still recover, what was stored and what
+  held it up. Two lines in a row usually show whether a node is catching up or
+  stuck. (#4463, #2063)
+
+### Changed
+
+- Gnosis mainnet nodes use `mainnet-gnosis-marketplace` as their Marketplace
+  Context Graph, as Base mainnet nodes use `mainnet-base-marketplace`. A node
+  that turns the marketplace on needs no `contextGraphId` in its settings; a
+  node that names its own graph keeps it. (#4601)
+- When a marketplace seller refuses a call, or its model fails, your next call to
+  that seller takes over the amount set aside for it. Before, every refused call
+  kept its amount until the epoch ended.
+- A marketplace call with more tokens than the model takes answers `413`
+  `request_too_large` with the model's context length, so a client knows that it
+  has to shorten the conversation. Such calls don't count against the seller.
+  (#4564)
+- Large assets, of more than about 16,000 triples, are published, stored and
+  fetched in seconds on nodes with an Oxigraph server. (#4588)
+- A node answers within seconds for a context graph with many shares. Before, the
+  answer could take so long that the asking node gave up. (#4586)
+- Members of a private context graph receive many newly published assets sooner:
+  after the first one, up to ten travel together, with far fewer requests to the
+  owner's node.
+- A new member of a private context graph gets its first assets sooner. The node
+  no longer reads the member list again for every page of a download, and it looks
+  at a private graph in which nothing changes every 15 minutes, as documented.
+  (#4578)
+- Updates to an asset reach other nodes sooner: a node now notices them in its
+  own chain log within seconds instead of once a minute, at no extra chain
+  requests. An asset that is updated all the time is still refreshed about once
+  a minute. (#4567)
+- Subscribing to a public context graph that is not registered on chain is
+  faster: the node asks the owner's node beside its other peers and starts the
+  graph's shared-memory sync at once. (#4570)
+- While the store is overloaded or the chain endpoints do not answer, the node
+  waits longer between its tries to write the local records of a publish that is
+  already confirmed on chain (from 5 seconds up to 2 minutes). It tries again
+  within seconds when new content or another publish of the same asset waits for
+  it, and within about 35 seconds for a client that reads the job by its id.
+- Sharing stays fast on a node that is short of disk space, however many shares
+  it holds. (#4568)
+- A share or publish in a private context graph that waits because members have
+  no node on the graph's list of nodes now answers `409`
+  `CONTEXT_GRAPH_NODE_LIST_INCOMPLETE`. The text names those members and says how
+  the owner adds their nodes. (#4566)
+- The marketplace gateway now answers `413` `request_too_large`, naming the size
+  limit, when a call's body is too large.
+- When an asset is shared again before it is published, every node keeps the later
+  share, in whichever order the two arrive. (#2964)
+- A catch-up from a member's node that you name brings the shares that their
+  authors have signed, also while the graph's owner is offline.
+- Once an asset is published, its shared memory stays clear: a late share or a
+  sync from another node no longer brings the published version, or an older one,
+  back. A change that you share next appears as before.
+- Each node now applies its own time limit for shared memory also to shares that
+  reached it only through their author's signed list, counted from their arrival,
+  and later lists do not bring them back. (#4504)
+- A node reports a context graph as complete as soon as it has everything on its
+  authors' signed lists, also when a share arrives after the list that brought it.
+  A graph that already shows as incomplete for this reason clears with its
+  author's next share. (#3128)
+- A share that another node can't take at that moment, for example because it is
+  applying an author's list, arrives there within seconds. The sender tries again
+  after about 5, 15 and 30 seconds, and every try reaches the other node. Before,
+  only the first two did, and the share could take about five minutes.
+
+### Fixed
+
+- A node now receives another node's profile, assets and shared-memory metadata
+  even while they are being written to, and a private share looks for every
+  member's key at up to three Cores and says whose key is missing. (#4572)
+- A former owner who publishes the next version of an asset by name now gets
+  `403 KA_UPDATE_AUTHOR_NOT_OWNER`, and a queued publish ends at once instead of
+  being tried again. The guide says how the new owner updates the asset.
+- A node finds a peer again after the peer's address has changed: when every known
+  address fails, it asks the network once more for a current one. (#4594, #4514)
+- A newly published asset whose share a node already holds is fetched from another
+  node at once when the chain can't confirm it in that moment. Before, the asset
+  waited for the next pass, up to a minute.
+- On a node with several wallets, a publish now goes out from another wallet when
+  the one that the node chose can't pay the gas. If none can, the answer lists the
+  wallets and the gas needed, and an unlisted marketplace offer says whether gas
+  or TRAC is missing. (#4584)
+- Shares with letters such as é or č, or with an emoji, now reach every member and
+  are recognised there, whichever store each node uses, and one share that a store
+  can't take no longer holds back the others. (#4585)
+- An asset with many values of one property arrives in one go: a page that ended
+  between two of them could leave rows out or send them twice, and the transfer
+  then started again. (#4587)
+- A sync of a whole context graph goes on after the last row it sent. With long
+  values, a row could be left out when the graph changed at the same moment.
+- A queued publish that couldn't note its transaction in time, because the node's
+  database was slow, is now tried again by the node itself. Nothing had been sent,
+  but the job used to wait for an operator. (#4583)
+- New content of an asset can be queued for publishing while its share is still
+  being sent to other nodes, and after a restart during that time. (#4353)
+- The publish queue finishes an interrupted publish without waiting for the
+  catalog to sign the same asset. (#4306)
+- Shares into a private context graph go on working after the node's database was
+  slow for a while. Before, one update that ran out of time could make the node
+  refuse or retry later shares and publishes until it was restarted. (#4306)
+- Shares go through sooner in a private context graph that several members share
+  into at the same time: a node applies the members' long asset lists one by one
+  now and leaves time for the waiting shares in between. An asset that a node has
+  missed and gets only through such a list can arrive up to a minute later.
+- A node that couldn't take a peer's shares because it was just applying the
+  graph's list asks again as soon as it is done, instead of minutes later.
+- A node with many private publications stays responsive while it works through
+  them: it reads their list in small steps, and other requests run in between.
+  (#4599)
+- On a node with Blazegraph, `dkg status` now also tells when the database still
+  answers a simple question but can't read a graph any more. (#4597)
+- When an asset is updated soon after its publish, a node now checks the first
+  publish until it is confirmed and is done with it. Before, it could go on asking
+  the chain about it every five seconds, about 2,000 requests an hour, also after
+  a restart. (#4600)
+- Published content stays in place while a chain endpoint is slow to answer: a node
+  takes it back only when the transaction is missing five times in a row. Looks
+  without an answer no longer count. (#4600)
+- A node that keeps publishing into a graph hands over all the assets that
+  another node asks it for in one request. Before, any other write could end
+  such a transfer after two or three assets, and the rest came with the next
+  round. (#4562)
+- A node no longer warns of a failed transfer each time it has told another node
+  that it does not have an asset. (#4563)
+- A share is no longer refused when an older Blazegraph server leaves out a
+  value that it has, which can happen right after the server's start. The node
+  looks again first. (#4565)
+- A node's first start no longer fails when the download of its Oxigraph server
+  meets a busy server or a broken connection. The node asks up to three times.
+  (#4571)
+- A node with an external signer no longer loses a signing request because the
+  signer closes an idle connection at that very moment. (#4573)
+- Error messages name a chain endpoint as `[rpc]` in place of its whole address,
+  also when the address holds quotes or brackets.
+- When a node fetches several assets and the other node doesn't have one of them,
+  it keeps what has arrived in full and goes on with the others at once.
+- An asset keeps its shared copy while its publish is open: neither a later share,
+  nor a sync, nor another publish with `clearAfter` takes it away before the
+  result is known. When a publish clears no shares for that reason, its answer
+  names the asset it waits for.
+- The clean-up of expired shares keeps each share that a publish still needs, and
+  a context graph that fails no longer ends the round for the others.
+- Nodes on computers that are set to different languages accept each other's
+  shares: the checksum of a share no longer depends on the system's language.
+  (#2929)
+- When another node publishes an asset that you shared, your node also updates
+  its record if the chain endpoint or the store fails meanwhile: it looks again,
+  and the asset's name can be used again at once. Before, the name could be
+  refused until the share expired. (#4560)
+
+## [10.2.8] - 2026-12-29
+
+Fixes and improvements after 10.2.7. Nothing changes on chain, so a node
+updates from 10.2.7 by restarting. If you use OpenClaw, restart it after the
+update. If you use the Hermes plugin, run `dkg hermes setup` once after the
+update.
+
+### Changed
+
+- A context graph you subscribe to gets its published assets much sooner. While
+  you wait for them, the node reads the chain with requests that would
+  otherwise go unused, asks for all assets of a download together, and its
+  first pass goes on when the graph's name is confirmed on chain. The request
+  limits stay the same.
+- A share into a private context graph that isn't registered on chain answers
+  much sooner, above all on a chain that makes several blocks a second. The
+  node still asks the chain every time whether the graph has been registered
+  meanwhile, now in two requests at the same time instead of several one after
+  the other. It also makes fewer chain requests in the background.
+- When a transaction isn't confirmed at the first look, the node looks again
+  after a quarter, a half and one second instead of two, on chains with fast
+  blocks. Nodes whose chain endpoints are a little behind now take over new
+  assets and public updates within about three seconds.
+- Each stored graph name now belongs to exactly one context graph, and every
+  read, write and signature follows that graph's policy. A context graph can
+  have an id inside another one's, such as `library/drafts` beside `library`,
+  as long as `library` has no sub-graph `drafts`. An agent with a token of its
+  own creates graphs under its own wallet address, or with an id that has no
+  address. The node operator can still prepare a private graph under another
+  wallet's address.
+- Memory search finds a stored fact by its name, also when the name stands
+  next to punctuation, as in a question that ends with `?`, and after earlier
+  questions worded like the new one. Matches are ranked by how rare their
+  words are, and each memory layer offers up to 200 of them. This covers
+  `memory_search` and the automatic recall in OpenClaw, `dkg_memory_search` in
+  the MCP server and `memory_search` in Hermes. A search can take longer on a
+  large store.
+- Every daemon route now states who may call it: node counters, replication
+  records and subscriptions answer the node operator, agents clear the publish
+  jobs they enqueued, and marketplace answers name the node's wallets to its
+  operator. A plugin lists the routes that agents may use in `routes`; without
+  it, the plugin answers the operator only.
+- Nodes on the embedded store stay usable with a million rows: large stores are
+  saved graph by graph and answer questions meanwhile, and a save with nothing
+  new is skipped. The log and `dkg status` say when a node uses this
+  store.
+- Shared-memory shares are recorded under the author that their signature or
+  seal proves. Names without a proof are shown as not proven, and an author can
+  continue an asset from any of their nodes.
+- Core nodes with a slow store rarely download graphs again that they already
+  hold: an unfinished check goes on where it stopped, and only missing or
+  changed assets are fetched. Copying older assets to where proofs read them
+  needs far less work from the store.
+
+### Fixed
+
+- A new asset reaches the nodes that follow its graph sooner, also when the
+  other nodes don't have it yet at the first question. For its first ten
+  minutes a node asks for it again after about 10, 20, 40, 80 and 160 seconds,
+  on its own timer. It no longer waits for the graph's next event, or for the
+  one-minute pause after a download that brought nothing. (#4559)
+- A new member of a private context graph asks the owner's node for new assets
+  from the start. Before, it could ask nodes that don't have them for up to
+  40 seconds after joining.
+- Publishing a new asset into a private context graph that is registered on
+  chain no longer holds up the node. For each such publish the node read
+  through its whole log of chain events; now it reads the events of that one
+  graph. With a large log it could answer nothing for seconds. (#4553)
+- A private context graph takes its number on chain from a registration that
+  its owner made or that the owner's node names, and its members go on sharing
+  meanwhile, also while that node is offline.
+- The private part of a shared draft can be requested before the draft is
+  published, also when the id of its context graph has a slash, as in
+  `0x…/name`. Before, the node refused every such request, even from a peer on
+  the allow list. `GET /api/access/open-private` also takes every `nextCursor`
+  it has given as `cursor`; before, it refused some. (#4557)
+- One damaged share no longer holds back the other shares of its author in
+  public graphs: they are listed and reach other nodes, and the log names the
+  share and what to do. Shares that together exceed 64 MiB in one graph wait
+  their turn and are listed by themselves once there is room.
+- Drafts and imported files are read by the agent that made them, and by the
+  readers of a context graph once they are shared or published. The node
+  operator reads all of them.
+- A queued publish no longer ends as failed when another transaction of the
+  same wallet, such as a storage proof, takes the number (nonce) that the TRAC
+  approval before the publish was about to use. The node tries the same job
+  again by itself. A job whose publish may have gone out stays held, as
+  before. (#4555)
+- The access settings of a share are the ones that its last call names, also
+  after an interrupted share or an update in between. A finalized draft keeps
+  its private part when the same asset is changed with `POST /api/update`:
+  share it afterwards, and it becomes the version after the update. While a
+  share job of that draft is unfinished, `POST /api/update` answers `503` and
+  can be repeated.
+- When another member's node, such as the curator's, publishes an asset that
+  you shared, your node now marks it as published, also when it learns of it
+  only from the chain. If you have reopened, discarded or shared the asset
+  again meanwhile, your content stays, and your next version is numbered after
+  the published one. Before, it could be numbered as the first version again.
+  (#4560)
+- A node answers sync, snapshot, artifact and remote query requests for a
+  context graph with that graph's own content. When it keeps two context graphs
+  whose ids share a prefix, each syncs and lists only its own, and the sync
+  completes.
+- In a registered context graph, nodes take over publishes only in the current
+  format, and updates only in the graph that the chain has for the
+  asset.
+- The chat hooks of the MCP package also run when the path in an assistant's
+  settings goes through a link, such as a linked checkout. (#4551)
+
+## [10.2.7] - 2026-12-28
+
+Fixes and improvements after 10.2.6. Nothing changes on chain, so a node updates
+from 10.2.6 by restarting. If you use OpenClaw, restart it after the update.
+
+### Added
+
+- The answer to a publish that a conviction account paid for now says which
+  wallet signed, which account paid and which node its allocation goes to.
+  `dkg ka publish` prints the same. (#4262)
+- The dashboard shows new shared data that arrives through an author's signed
+  list without a reload. (#4135)
+
+### Changed
+
+- When an agent listed in `auth.operatorAgentAddresses` chats with OpenClaw
+  through the node, OpenClaw uses that agent's own memory and chat history.
+  Chat turns that any agent stores with its own token are kept in, and read
+  from, that agent's memory; older turns stay in the default agent's. Chats
+  with the node's own token work as before. (#4261)
+- Apps can tell a refused subscribe and a missing catch-up job by a stable
+  `code` instead of the wording. (#4342)
+- A held publish job says when the wallet it needs is no longer among the
+  node's publisher wallets, and recovery asks only endpoints that are on the
+  job's chain. (#4340)
+- The answer of a catch-up no longer counts a peer for work that this node
+  skipped, and says when sync is switched off on the node or when a graph's
+  catalog looks after its published data. (#4329)
+- A member of a private context graph that isn't registered on chain no longer
+  asks the other nodes for their asset lists every second while nothing
+  changes. It asks until it has them all, and after that only every five
+  minutes. (#4539)
+- A node no longer rewrites the assets of an author's list that it already
+  holds unchanged, and reads each asset in one query instead of sorted pages.
+  Large lists hold up other lists and shares for much less time. (#4545)
+- A node with shares waiting asks its store less often, and a damaged share
+  record is reported and ends with its lease. (#4336)
+- Checking whether a shared copy is already stored asks the store once instead
+  of twice, so catching up on graphs with many held copies is lighter on the
+  store. (#4280)
+- A node without a local chain log reads new publishes once per poll instead
+  of twice. (#4163)
+- Slow handling of an asset update no longer makes the node read the same
+  chain events again and again. (#4133)
+- In the dashboard's Shared Working Memory graph, only the roots an agent
+  shared have that agent's colour; things that are merely referred to stay
+  neutral. (#4273)
+- For a node on another computer, a workspace's `.dkg/config.yaml` uses only a
+  token of its own: `node.token`, or a token file in the same `.dkg` folder. A
+  link to a file elsewhere doesn't count. The MCP server and its hooks leave
+  any other token file out, name it and say what to do: set `DKG_TOKEN` to that
+  node's own token, or save the token in the folder and name that file in
+  `node.tokenFile`. `dkg-mcp join` records only a file that the workspace can
+  use, and otherwise one named after the node's address, such as
+  `.dkg/http-node.example-9200.token` instead of `.dkg/remote-node.token`, so
+  each node has its own. A node on this computer works as before. (#4521)
+
+### Fixed
+
+- New content of an asset can be shared while an earlier version is being
+  published or updated: it gets the number after it, on every node, with its
+  own private part. If the result takes longer than 20 seconds, the node says
+  so, changes nothing, and the same call works a little later. (#4545)
+- The next version of an asset can be published right after the one before it
+  is confirmed. Before, publishing could fail with `storage_ack_insufficient`
+  for a few minutes, because Cores did not have the version before yet; they
+  now get it from the node that publishes. (#4545)
+- An update sent with `POST /api/update` that is mined after the node stopped
+  waiting for it is now recorded with its content, also after a restart.
+  Sending the same update again returns the first transaction or its result
+  instead of paying for a second one. (#4545)
+- When the transaction that registers a context graph is lost, registering
+  again, or the next publish, now sends the same transaction again. If another
+  transaction has used its nonce, the node registers the graph anew once that
+  block is final. If you register again with other policies than the first
+  time, or the member list has changed since, the old transaction is not sent
+  again, and the answer says how to go on. Until the graph is registered, its
+  members can't be changed; the node says to register it again first. (#4538)
+- A registration that is sent again no longer holds up the wallet's other
+  transactions while an earlier one is missing, and the node accepts the
+  answer 'AlreadyKnown' from an endpoint that already has a transaction.
+  (#4538)
+- A seller's node sends each extension of an offer's lifetime once and counts
+  it in the earnings, also when the chain's answer is lost. Operate shows when
+  an extension can't go out, and new prices and withdrawals don't wait for it.
+  (#4534)
+- A service you add to a plan during an epoch is paid for once by the plan,
+  also when the chain's answer is lost or the node restarts. The node says
+  while the outcome isn't known, and tries again after a payment that reverted
+  or that the wallet had no gas for. (#4535)
+- OpenClaw 2026.5.2 and newer: agents can use all 40 DKG tools. To leave one
+  out, name it in `tools.deny` in OpenClaw's config. There is no more warning
+  about the `dkg-ui` channel at every OpenClaw start. (#4540)
+- OpenClaw agents get memories that fit the message you have just written,
+  from the first message of a chat on. (#4545)
+- OpenClaw chats from the dashboard are stored once, in the memory of the
+  agent they belong to, also when OpenClaw gives the adapter access to
+  conversations. (#4545)
+- Subscribing to a public context graph that isn't registered on chain now
+  finds and connects to the owner's node by itself. If that doesn't work, the
+  answer says why and what to do, and OpenClaw and Hermes wait long enough to
+  show it. (#4533)
+- An author with more than 1,024 shares in a context graph no longer gets
+  stuck: expired shares leave the full list, listed shares stay and still get
+  their updates, and waiting shares follow in turn, the longest waiting first,
+  as rows become free. The same goes for a list that is full by its size. In a
+  private graph registered on chain a full list stays full; the log now says
+  what to do. (#4541)
+- When you move a graph from the shared-memory list back to the older way of
+  sharing, your node keeps the copies it signed for a publish that is still
+  under way. (#4532)
+- A publish into a missing sub-graph answers 400 and changes to assets of the
+  old kind 409, EPCIS capture says whether to send again, and create, share,
+  memory search and type lookups no longer report a wrong state or leave out
+  the reason. (#4536)
+- After a chain read that ran out of time, a node goes on answering the
+  requests of the core node it had asked for help. Before, requests that
+  needed a chain read failed until that core connected anew. (#4545)
+- A catch-up goes on when several peers don't answer: the next peer is asked
+  as soon as one of the four places is free, and further passes wait for a
+  free place instead of being skipped. The job can take longer then, but
+  brings in what was missing. (#4325)
+- Graphs a node has just been let into start to catch up after 6 seconds at
+  the latest, and after a minute at the latest while more graphs keep
+  arriving. (#4334)
+- When a peer cannot serve the next page of a graph, the node keeps what it
+  already received, leaves that peer alone for this graph for a while, and
+  goes on from the same place later. (#4324)
+- A node reads a graph's metadata from a peer in one session at a time, so a
+  member list refresh, a sub-graph lookup and a running catch-up of the same
+  graph no longer break off each other's transfer. (#4240)
+- A catch-up that starts while a graph moves to the signed shared-memory list
+  asks again which way applies before it uses the older one. (#4341)
+- A published private asset that still has to go on its author's signed list
+  is placed after a restart or a policy change without waiting for other
+  activity, and stopping the node no longer cuts this off. (#4339)
+- A Core that starts hosting a graph keeps its earlier subscription,
+  membership and progress until the hosted graph is saved. (#4337)
+- Relay nodes keep a reservation exactly as long as it is valid, from the
+  first reservation after a start. (#4129)
+- A node on its own chain or Hub, such as a local network, no longer asks the
+  relays of a public network for an index they don't have. (#2800)
+- A member who was removed from a private context graph and is invited again
+  is a member on every node of the graph again, and stays one after a refresh
+  or a restart. The curator's node now states when it removed a member and
+  when it took one back, and the later of the two counts. If somebody who was
+  invited again before this update is still left out on some nodes, update the
+  curator's nodes, then remove and invite that member once more. (#4523)
+- A member that a curator added by wallet address to a private context graph
+  on the chain now receives the graph after subscribing, without a join
+  request by hand. Its node finds the curator's node, which proves itself with
+  a signature by the wallet in the graph's ID, and joins by itself. Before,
+  the subscription succeeded and nothing arrived. Both nodes need this
+  version. For a graph that changed owner, or whose ID names no wallet, use
+  `request-join` as before. (#4508)
+- A chat message that arrives while a node is still starting is now kept.
+  Before, it showed up only in the log, and its sender counted it as
+  delivered. (#4525)
+- The notifications also tell of a join request, an approval or a refusal
+  that waited for a node while it was off. It arrives while the node is still
+  starting, and before, nothing was noted then. (#4525)
+- A curator can add an agent to a private graph by wallet address when its node
+  has never met that agent. An Edge has no list of all agents, so it refused
+  such an address with `PRIVATE_RECIPIENT_NOT_READY`. Now it first looks the
+  agent's profile up in a Core's list, which can take half a minute. It does the
+  same before it approves a join request that came without the agent's key. The
+  join requests of other agents don't wait for the look-up, and the OpenClaw and
+  Hermes adapters wait long enough for it. (#4525)
+- The first download of a graph with more than a few large assets goes on
+  without breaks. Before, it could stand still for up to a minute at a time:
+  when the graph's subscription changed while the node worked out its next
+  request or waited for its turn, and before the last assets. (#4549)
+- When the owner of a private context graph comes back online after a member,
+  the member gets what was shared and published in the meantime sooner. A
+  failed attempt to reach the owner no longer holds back the connection that
+  the owner opens a few seconds later, and an owner whose node was still
+  starting when the member asked is asked again as soon as it can answer.
+  (#4545)
+- An Edge that joins a private graph now reads what the graph's owner shared
+  before it joined. Such a share comes only with a pull from the owner, and an
+  Edge often skipped that pull. A node now pulls from the peer that approved
+  its join request, for as long as that approval and its membership hold.
+  Without such a peer, for example for a member who was on the list from the
+  start, the node looks for the owner's node and connects to it, in the
+  background at most once a minute per graph. A catch-up that somebody asked
+  for looks at once and waits for that, up to a minute. The owner's node needs
+  this version for the search; if it runs an older one, name its peer ID once
+  in `POST /api/shared-memory/catchup`. When no peer could be asked for a
+  private graph's shared memory, the answer of that call now gives the reason,
+  in `swmError` of the peers or in `hint`. (#4525)
+- A share into a private context graph that isn't registered on the chain also
+  reaches members who were approved after the sharing node had joined. The
+  node now asks the graph's owner for the member list before it shares, with a
+  pause of at least three seconds between two requests, and a share waits at
+  most 1.5 seconds for the answer. A new member whose encryption key the node
+  doesn't have yet is added once the key is there. The pause grows to a minute
+  while no answer is taken, to five minutes where the owner answers slowly and
+  to half an hour where its answers take longer than five seconds, and a newly
+  approved member can miss the shares of that time until its next sync.
+  Before, such a member got these shares minutes later. (#4525)
+- A node that asked for a new asset before the only peer it knows had it asks
+  again after about a minute. In the first hour, the next pauses are three times
+  as long each, up to twenty minutes. After that they grow with the time the
+  asset has been missing, up to six hours. Before, the node waited ten minutes
+  after every question as long as it did not know the graph's curator. (#4525)
+- A peer that refuses the pull of one private graph is no longer paused for its
+  other graphs. A refusal counted like a broken connection, which holds back
+  every sync with that peer for 5 to 60 minutes. For clients that read the
+  state of a catch-up job: when a peer refuses only the shared-memory pull of
+  a private graph and no peer delivered anything usable, the job now ends as
+  `denied`. Before, it ended as `failed`, `unreachable` or `deferred`. (#4525)
+- The curator of a registered public context graph can publish an asset that a
+  member shared into the root of the graph. The curator's node now also uses
+  the author's seal that arrived with the signed catalog, after it has checked
+  the signature and the content. Before, the publish answered
+  `409 ASSERTION_AUTHOR_NOT_RESIDENT`. A newer version that the member shares
+  while the publish waits for the chain stays in shared memory. (#1780)
+- The new owner of an asset can update it with `POST /api/update`. Before, the
+  node refused every signature but the first author's, also after the asset had
+  changed hands. The UAL stays the same, and only the address that owns the
+  asset on the chain can update it. The first update by a new owner doesn't take
+  over the former owner's access settings. The route has no field for them, so
+  the defaults apply: `ownerOnly` when the new version has a private part, else
+  `public`, with the node's own peer as the publisher. The same goes for the
+  next share of an author who got the asset back from another owner. Updating
+  an asset of another author by its name or through the publish queue is still
+  refused. The answers:
+  - 403 `KA_UPDATE_AUTHOR_NOT_OWNER`, as before, when the signer doesn't own the
+    asset;
+  - 404 `KA_UPDATE_ASSET_NOT_FOUND`, new, when the asset isn't on the chain;
+  - 422, as before, when the signature is missing or doesn't fit, now with the
+    code `KA_UPDATE_ATTESTATION_INVALID`;
+  - 200 with `status: "failed"` when the chain refuses the update, for example
+    because the asset is transferred while the update is on its way. (#4525)
+- On nodes that are configured to apply the catalogs of a private context graph,
+  an author's catalog advances when the author also has published assets in a
+  sub-graph, or when an asset in it has been updated by a new owner. Before,
+  these nodes refused every later version of that catalog. They now need to hold
+  the published version of those assets, which they get through sync. Catalogs
+  of the sub-graphs themselves are still not supported in a private graph.
+  (#4525)
+- A Core that was off when an asset was published into a private context
+  graph, or that joined the network later, can now prove that asset. Cores
+  prove such a graph by its public catalog, which reached them only with the
+  request to confirm the publish. A Core whose last proof lacked the catalog,
+  or had one that does not match the chain, now asks other Cores for it,
+  usually within a minute. It keeps an answer only if the root computed from
+  it is the one on the chain. When nobody can answer, it waits longer before
+  each new try, up to an hour. A Core also proves the assets of a private
+  graph that was published under both its name and its number: it holds a
+  catalog for each and now uses the one that matches. (#4505)
+- A share that fails because the node lacks room on its disk now says so. The
+  text beside `SHARE_ADMISSION_UNCERTAIN`, `PROMOTE_ADMISSION_UNAVAILABLE`,
+  `PROMOTE_POST_COMMIT_FAILURE`, `PROMOTE_RETRYABLE_FAILURE` and
+  `KA_PROMOTE_RECOVERY_REQUIRED` ends with the reason: the disk is full, or it
+  has less free space than the node keeps in reserve. With the last three codes
+  the answer also carries a `causeCode`, `DISK_FULL` or
+  `SNAPSHOT_STORAGE_CAPACITY`, and so do `lastError` of the share job and the
+  node's log. Before, only the fixed text of the code was there. Codes and
+  statuses stay the same. (#4525)
+- When the node can't save a new time limit for shared memory
+  (`PUT /api/settings/shared-memory-ttl`), it now goes on with the old one.
+  Before, it answered with an error but used the new limit until the next
+  start. (#4525)
+- When a contract address changes, a node with a single RPC endpoint no longer
+  pauses its chain reads for a minute. It cancelled a read of its own then,
+  took that for a failure of the endpoint, and answered with 503 meanwhile. The
+  read now starts over with the new address. (#4525)
+- `GET /api/diagnostics/rpc-usage` names four chain reads that it used to count
+  as `other`: `chronos.startTime`, `chronos.epochLength`,
+  `authorityProjection.absentNameHead` and
+  `authorityProjection.absentNameAnchor`. The list of labels is version 8, with
+  `kas.getMerkleRootAuthorByIndex` and
+  `cgStorage.getContextGraph:cgAuth.listedJoin` as new ones. A client that
+  checks the exact list needs the new one. (#4525)
+- A page of 1,000 EPCIS events, the largest size, links to the next page.
+  Before, the answer looked complete after the first 1,000 events. (#4525)
+- A proof that starts right after the worker that calculates proofs has crashed
+  no longer fails with it. Before, the late end of the old worker cancelled the
+  new proof, and the new worker was never stopped. (#4525)
+- A node that was off no longer shows an old version of an asset beside the
+  published one after it comes back. The shares it missed can arrive after the
+  published state. One that a later published version has overtaken is no longer
+  stored. (#4525)
+- An invited agent no longer has to wait for an approval by hand because the
+  owner's node couldn't read the private context graph's member list from the
+  chain when the join request arrived. The owner sees the request as pending at
+  once and can reject it. The agent's node sends it again by itself for up to a
+  day, and the first repeat that finds the list readable lets the agent in,
+  unless the owner has rejected the request. Until then, open enrollment admits
+  nobody and can't be turned on, and the join policy is shown without a member
+  count. (#4525)
+- A publish or an update that the chain refuses no longer holds up the author's
+  later shares into the same context graph. The shared copy went on naming the
+  refused publish instead of the share, the author's signed list could not be
+  written any more, and no other node got what the author shared afterwards. A
+  node that is stuck like this writes the list again once it runs this version,
+  for a private context graph once the asset is shared again. (#4525)
+- In a private context graph, an update of a published asset no longer holds up
+  what its author shares afterwards. The author's signed list still named the
+  version before the update. The author's node has no copy of that one any more
+  and could not write the list again, and members refused the whole list. A
+  member now takes it once it holds the update, which it gets from the chain.
+  (#4525)
+- An update through `POST /api/update` no longer leaves its content in shared
+  memory. The copy stayed there beside the published asset until it expired, on
+  the updating node and on every node that copied it from there. (#4525)
+- When an asset was shared under its name and then updated through
+  `POST /api/update` or published by another node, its name can be used again.
+  The node took the share for unfinished and refused every change under the name
+  with `KA_PROMOTE_RECOVERY_REQUIRED`. Creating the asset again now starts the
+  next version, also where this has already happened. (#4525)
+- A member takes an author's list again when an asset's shared copy expired
+  before the member held the published version. (#4525)
+- A share that expires no longer takes the shared copy away from an update of
+  the same version, or from a Core that has confirmed it for a publish that is
+  still under way. (#4525)
+- When you register a public context graph on chain, your shares from before
+  move to the graph's new list, also when one of them was edited, published or
+  removed before that, or has expired. Before, this failed in such a case, and
+  nodes that already followed the graph no longer got what you shared after the
+  registration. If a share is only partly on your node, the log names it, and
+  the node tries again at least every 10 minutes. (#4525)
+- After you subscribe a node to a registered context graph, it now fetches the
+  assets already published there as soon as its first catch-up is over. Before,
+  they came only when the node's periodic round reached the graph: up to a
+  minute later, or several on a node with many graphs. The same goes for the
+  marketplace's catalog after you turn buying or selling on. (#4537)
+
+## [10.2.6] - 2026-12-26
+
+Fixes and smaller improvements after 10.2.5. Nothing changes on chain or in
+the stored formats, so a node updates from 10.2.5 by restarting. If you use
+the Hermes plugin, run `dkg hermes setup` once after the update.
+
+### Added
+
+- `localAgentIntegrations.hermes.responseTimeoutMs` sets how long the node
+  waits for an answer from Hermes, in milliseconds and up to 24 hours, so long
+  chats no longer have to be cut. The default stays 15 minutes. (#3891)
+- When a publish isn't covered by your conviction account, the node's log now
+  says so, and why if it can tell. (#1499)
+- `dkg ka list-open-private` lists the Knowledge Assets on a node whose
+  private part every node may read, so that their owner can check them. A node
+  operator gets the same list in pages from `GET /api/access/open-private`.
+  Both only read. (#4522)
+- Two small additions to API answers: creating an asset that the node also
+  seals answers with `sealed` and `publishReady` beside the status, and
+  subscribing to a context graph has `includeSharedMemory` beside
+  `includeWorkspace`, with the same value. (#4524)
+
+### Changed
+
+- Chat with the operator's own OpenClaw, Hermes and Prime Agent through the
+  node now needs the node token, as chat with the built-in local model already
+  does. An agent's own token gets a `403` that says so.
+- Joining a project now sets up your workspace with the files that come with
+  the installed package, and only the node's operator can start this setup
+  through the node. The summary lists every command that is added and the
+  Cursor hooks that are removed. It also works in folders with an apostrophe
+  or a backslash in their name, and running it again keeps your own settings.
+- Nodes look for new context graphs in their own index of the chain instead of
+  asking the RPC endpoint for the chain head and the new events every 12
+  seconds. A new graph now shows up after 10 to 12 seconds on average, at most
+  about 25; before, it was 6, at most 12. A node whose index is more than 15
+  seconds old, or whose Hub registers a `ContextGraphNameRegistry`, asks the
+  endpoint as before. On a node's first start, the scans for new and changed
+  assets no longer skip blocks when the index moves on meanwhile. (#4475)
+- The sweep for missing assets takes a graph's asset count, the newest block
+  and whether the node may still read the graph from the node's own index of
+  the chain. Before, every pass asked the RPC endpoint, several times a minute
+  for a graph with assets that no peer delivers. The endpoint is still asked
+  when the index can't tell, and for the count at the graph's first pass after
+  an hour. (#4466, #4473)
+- When a sync checks the assets a node already holds against the chain, eight
+  assets now share one request. For 64 assets that is 8 requests in a local
+  test instead of 128 to 192. In the RPC usage log they count as
+  `multicall3.aggregate3`. A chain without Multicall3 is read as before, and
+  `DKG_DISABLE_RPC_READ_BATCHING=1` turns all request sharing off. (#4472)
+- A node remembers the size of an asset it is missing until that asset is
+  updated, for a day at most. Before, it kept asking the chain, day after day
+  when no peer could deliver the asset. (#4445)
+- Nodes that hold many Knowledge Assets send fewer requests to their store.
+  The repair step for proofs looks only at assets of the older layout, so a
+  graph with only newer assets costs one request per pass. (#4430)
+- Nodes recognise published assets they already hold, also when their store
+  spells a value in its own way. For assets that none of their peers has had
+  for an hour, a node asks about four questions a minute in all, besides those
+  to a peer that has just had one of them; before, it could be more than a
+  thousand an hour. New assets go first. An author who comes back is soon
+  asked for their own assets, and when a peer gets many of the missing ones,
+  the others follow quickly. That leaves more room for new assets and queries.
+  (#4494, #4500)
+- A node now stores the statements of a Knowledge Asset it publishes once
+  instead of twice, which saves space and a write per publish. After you
+  update an asset, the `verifiable-memory` view on the node that published it
+  shows only the new values, also when several assets describe the same
+  subject. For assets that were updated before this release, the node clears
+  the leftover copies in the background and keeps every statement that another
+  asset's copy still needs. Copies it can't clear are named in the log, up to
+  five per context graph. The second copy of an asset that was never updated
+  stays. (#4431, #4491)
+- While no wallet can pay, a queued publish waits for a top-up for as long as
+  its shared content is there, 30 days by default, and uses up none of its
+  tries. After a refusal it shows `failed` until `timestamps.nextRetryAt`,
+  then `accepted` while no wallet can pay. Before, it was given up after ten
+  tries and had to be submitted again. After a top-up all waiting jobs go out,
+  old ones too, so drop those you no longer want: `dkg publisher cancel <id>`
+  for an `accepted` job, `dkg publisher clear-job <id>` for a `failed` one. A
+  job that is too expensive for every wallet still ends, once other jobs are
+  being paid for. A refused job goes to the back of the queue, so a cheaper
+  one gets the next attempt, and a wallet that the chain keeps refusing tries
+  less and less often, up to every ten minutes. Jobs that an earlier version
+  already gave up have to be submitted once more. (#4452)
+- Each node now keeps its own record of who may read the private part of an
+  asset version: the policy named in the SDK or for an EPCIS capture, else
+  that of the version before if it had private content, else the default for
+  private content, which is the owner only. Publishing a share keeps the
+  policy of the share. Assets published with an earlier release keep their
+  access, except a few whose settings that release did not store, for example
+  when a queued publish was recorded after a restart. The private part of
+  those, and of drafts shared with an earlier release, can be requested by
+  others once the owner shares or publishes the asset again. Code that calls
+  `DKGPublisher.update` itself names the owner (`publisherPeerId`) when an
+  update adds the first private content. (#4512)
+- Importing a file under the name of a finalized, shared or published
+  Knowledge Asset now answers 409 and leaves the asset as it is. To import a
+  new version, reopen the shared or published asset with `wm/pull-from` first;
+  a finalized draft that was never shared can be discarded. Before, the import
+  removed the asset's seal, the signature data that sharing and publishing
+  need. A published asset that lost its seal this way takes imports again
+  after `POST /api/knowledge-assets` with its name; for one that was only
+  shared, import the file under another name. (#4524)
+- The OpenClaw and Hermes adapters use a local node's token only for that
+  node: at any address of this computer (`localhost`, `0.0.0.0` or one of its
+  own IP addresses), or at the `apiHost` and port in the node's `config.json`.
+  Any other host name counts as another computer, also one that leads back to
+  this one from a container or from WSL2. For a node on another computer, save
+  its token as `auth.token` in a folder of its own. In the OpenClaw adapter's
+  config, set `daemonUrl` and, next to it, `dkgHome` to that folder; with
+  `DKG_DAEMON_URL`, `dkgHome` is not used. Hermes needs `dkg hermes setup`
+  once after the update; for a node on another computer, set `DKG_AUTH_TOKEN`,
+  or, after the setup, `dkg_home` to that folder next to `daemon_url` in
+  `$HERMES_HOME/dkg.json` (the setup rewrites that file). (#4438, #4467)
+- A change of a private graph's member list no longer turns the graph's
+  catalog off on nodes that hear of it from another member first: a node takes
+  the list and its version together from the curator. Of each member, the
+  newest 16 signed permissions for its nodes are read. Please update the nodes
+  of all members, not only the curator's. (#4513)
+- `/api/status`, `/api/info` and log telemetry report auto-update as the
+  updater runs it. A node that updates by the network default is shown as on.
+  A source checkout, and a node that only checks for new versions, are shown
+  as off. (#4444)
+- A full sync queue is reported as `saturated` even while the slots reserved
+  for shared memory and metadata have room. `GET
+  /api/diagnostics/backpressure` now lists each pool with its own counts and
+  limits in `pools`, and four new `dkg.backpressure.pool_*` metrics export
+  them. (#4448)
+- A queued publish of a named asset no longer ends as `finalized` with its
+  local records missing. The job stays `broadcast` or `included` until the
+  node has repaired them, and no second transaction is sent. While it waits,
+  publishing another version of that asset is refused with a 409. If the
+  repair can never succeed, end the job with `dkg publisher clear-job <id>
+  --allow-pending-transaction`; the daemon log gives the reason. Jobs that
+  were already closed this way are not repaired. (#4457)
+- Backups that the OpenClaw, Hermes and Prime Agent setup makes of the agent's
+  config keep the owner, group and mode of the original. Older backups are not
+  changed: run `chmod 600` on `openclaw.json.bak.*`, `config.yaml.bak.*` and
+  `settings.json.bak.*` files that hold a token. (#4454)
+- `dkg peer info <peer-id>` shows the peer you ask for. `GET /api/peer-info`
+  now answers 400 with the code `INVALID_PEER_ID` when `peerId` is not a full
+  peer ID; before, it answered 200 with an empty snapshot. (#4450)
+- Discarding a name that has no draft answers `404 KA_NOT_FOUND`, and an asset
+  of an older version `409 LEGACY_KA_READ_ONLY`. Before, both answered 500.
+  (#4524)
+
+### Fixed
+
+- Queries with a `UNION` at the top level of `WHERE` now read every asset of
+  the context graph. Before, such a query without a `view` read only the
+  context graph's own graph and left out the other assets without saying so.
+  With a `view`, `DISTINCT`, `ORDER BY`, `LIMIT`, `GROUP BY` and counts were
+  refused; they now work over the whole answer. (#4480)
+- Counts and groups over published and shared data together
+  (`includeSharedMemory`) now cover both as one set, also with a `UNION`.
+  (#4468, #4480)
+- Registering a context graph now looks its name up on chain first. If the
+  same owner registered it already, for example from another node, the node
+  uses that registration, answers with `alreadyOnChain: true` and pays no
+  second deposit. Two nodes that register it within the same few seconds can
+  still both pay, and a name whose registrations are all retired is
+  registered, and paid for, anew. If the chain gives no answer, nothing is
+  sent and you can try again. A name that can't be used from this node is
+  refused with the reason and what to do, and the graph stays as it was. `POST
+  /api/context-graph/register` answers `503` in the first case and `403
+  CONTEXT_GRAPH_NAME_TAKEN` in the second. (#4436)
+- A context graph that only its list of agents, peers or participants makes
+  private is now always registered as private, also when the node knew no
+  curator for it. The node stores that, so the graph stays private there when
+  the list becomes empty. (#4436)
+- A first publish whose transaction is mined after the node stopped waiting
+  for it is now recorded as published, also after a restart. Publishing again
+  before that returns the original transaction once it is confirmed. While it
+  is still pending, the answer is a `504` with its hash, and no second one is
+  sent for up to 15 minutes. After a refusal for missing funds you can publish
+  again right after a top-up. (#4453)
+- When the node's primary wallet can't pay for registering a context graph,
+  funded publisher wallets go on with other jobs. The waiting job says which
+  wallet to top up. First publishes into a new context graph that arrive
+  together, or while it is being registered, share one registration, and all
+  of them go through. (#4481)
+- A queued publish now waits for a top-up in three more cases: when only the
+  TRAC for registering its context graph is missing (the message says so),
+  when the node's primary wallet can't pay for that registration while other
+  wallets keep paying for other jobs, and when a wallet is empty or nearly
+  empty and the RPC endpoint refuses to estimate the gas, whatever words it
+  uses. The error states the wallet's balance and the transaction's cost.
+  (#4490)
+- Shares into a sub-graph now reach a member behind a relay right away, also
+  after a large sync over the same connection. Before, they could take a
+  minute or more, and several minutes to reach the graph's owner. (#4489)
+- Members of a public context graph can write into a sub-graph right after its
+  owner created it, even before any other node holds it. The node finds the
+  owner through the wallet in the graph's id, without holding up other writes
+  into the graph. While the owner hasn't answered yet, the write is refused
+  with `503 SUB_GRAPH_LOOKUP_UNAVAILABLE`, which asks you to send it again,
+  not to create the sub-graph. (#4492, #4524)
+- You can write into somebody else's new public context graph right after
+  subscribing, also when its name has no owner's address in it. Before, the
+  node refused the write until the creator had added something. (#4487)
+- A write into a public context graph you have just subscribed to waits for
+  the graph's definition or asks you to try again, instead of reporting an
+  unknown graph. Graphs you subscribed to earlier get a missing definition
+  when the node starts. (#4495)
+- The first write of a member into a new, still empty private context graph
+  waits up to 20 seconds for the node to confirm the graph, and starts that
+  check itself. If it takes longer, the answer is `503` with `retryable:
+  true`, instead of a `400` that asks to subscribe again. A write that waits
+  for its graph and then for a sub-graph is answered within about 25 seconds
+  in all. (#4507)
+- Publishing a new version of an asset now waits up to 30 seconds while the
+  node applies other changes to the same graph, and gives way to a newer share
+  of the asset. If it can't go ahead, the answer says whether you can send it
+  again: `503` with `retryable: true`, or `409 PUBLISH_INTENT_STALE` when
+  sending the same `POST /api/update` again would replace that newer share.
+  Before, it was a 500 at once. (#4501)
+- Members of a private context graph receive assets that are published in
+  quick succession sooner, also when they use a public RPC endpoint with a
+  request limit. (#4516)
+- A node that gets a "busy" answer for a missing asset now asks the next free
+  Core right away, so new assets no longer wait behind one busy Core. When all
+  Cores are busy at once, an asset can arrive a little later than before.
+  (#4511)
+- When a share expires, by default after 30 days, the name of its asset can be
+  used again, with the same asset number. Before, every later create, write,
+  discard and `wm/pull-from` of that name failed with `409
+  KA_PROMOTE_RECOVERY_REQUIRED`, for good. Using the name again gives up the
+  old share for good, also its private content on the author's node, which
+  can't be shared again after that. If a version is published, the name goes
+  back to it. A `wm/pull-from` that finds nothing to give back changes nothing
+  and answers `409 PULL_FROM_EMPTY_SOURCE`. This also frees names that were
+  taken before the update. A node also keeps its own records of its own assets
+  when it syncs with another member; before, a member that still had the old
+  record could hand it back. (#4510)
+- An author's new shares now reach the other members of a context graph right
+  away, also after one of the author's earlier shares there has expired
+  without being published, or holds private content only. Two cases are left.
+  An expired share keeps the later ones back while a publish of it hasn't
+  ended. In a registered private graph, a published asset that holds private
+  content only still keeps them back. (#4524)
+- An asset can be queried right after you published it, also when the node's
+  periodic look at the chain recorded it first. Before, every query for such
+  an asset could fail with `ambiguous publisherPeerId metadata`. (#4509)
+- A node that holds a published Knowledge Asset only as a share from an older
+  version now stores the published copy from it, checks it against the chain
+  and then removes the share. It can then serve and prove the asset. A share
+  that says more than the published copy stays. (#4469)
+- A Core whose RPC endpoint is a little behind no longer takes a good asset
+  for damaged and skips it. It reads its new challenge again for a few
+  seconds, and logs the warning `rs.tick.rpc-endpoint-behind` if the endpoint
+  stays behind. (#4434)
+- After a redeploy of the `KnowledgeAssetsLifecycle` contract, a Core signs
+  storage acknowledgements for the new contract without a restart. (#4459)
+- A node whose store is slow for a moment goes on starting. It asks again for
+  up to 75 seconds, for each of two reads, instead of ending at the first
+  timeout. A node also no longer writes its ownership tag to an external store
+  when it couldn't read who owns that store. (#4455)
+- After a start, a query to the shared memory of a saved public context graph
+  that isn't active yet answers with a 503 instead of no rows. Its text says
+  that shared memory is still loading, and that published data can be read
+  meanwhile. (#4433)
+- After a start, a node asks again within seconds when it had to put off the
+  check of which context graph an asset belongs to, instead of waiting for the
+  periodic sweep. (#4326)
+- A node now finds and fetches a published asset even if its RPC endpoint left
+  out the event that announced it. (#4483)
+- Before a node counts an asset as settled, it now waits at least ten seconds
+  (five blocks are one second on Base) and asks the chain once more which
+  asset is at that position, so a short reorganisation of the chain no longer
+  leaves an asset out. (#4493)
+- With [read graphs](docs/use-dkg/read-graphs.md) on, a large build on the
+  Oxigraph server that `dkg init` sets up goes on after a crash or a killed
+  process instead of starting over. A graceful stop in the middle of a copy
+  still starts it over. (#4293)
+- A full disk or a crash while the node's `config.json` is being saved no
+  longer leaves it empty or cut off: it is written to a new file that then
+  replaces the old one. A `config.json` that can't be replaced, for example
+  one that is mounted on its own into a container, is still written in place.
+  (#4435)
+- Listing context graphs no longer waits for a slow store to say whether your
+  join approval is still being completed. The list answers in time, and the
+  next one reads that state again. (#4432)
+- In private graphs, a share that reaches a member a second time is now
+  answered as done. The log no longer shows an error for it, and the sender
+  stops sending it again. (#4456)
+- When a node short of disk space deletes old public shared-memory snapshots,
+  it now also deletes their page index rows from its SQLite database. Rows
+  left by earlier versions are cleared in the background. (#4441)
+- The `agents` graph no longer collects a new registration time for every
+  profile heartbeat. A node keeps one time per agent, the earliest usable one
+  it has seen, and removes the extra ones it stored. How current an agent is
+  still comes from `dkg:lastSeen`. (#4449)
+- A peer seen recently is no longer left out because another profile of the
+  same wallet holds an older date for it. (#4461)
+- The log event `async_promote_attempt_failed` now names the cause of a share
+  that failed after it was committed to shared memory. Its field
+  `swmCommitObserved` was always `false`; it is now `true`, `false` or, when
+  that isn't known, `null`. (#4447)
+- On a node set up from source, `dkg update` now says so first and lists the
+  commands that bring it to the newest version. (#4428)
+- Line breaks and escape sequences in names, messages and refusals from other
+  nodes no longer add rows to what the `dkg` commands print, or lines to
+  `daemon.log`. `dkg context-graph join-requests` now shows the name and the
+  time of each request. `--json` output and API answers are unchanged. (#4451)
+- The dashboard's Share dialog says that a context graph is open to anyone
+  only when it is public. It shows when its lists are loading or why they
+  didn't load, and why an agent can't be removed or a join request can't be
+  answered. (#4446)
+- The dashboard's live updates now send the API token in the `Authorization`
+  header instead of in the address. (#4464)
+- When a question no longer fits the local model's context, the model can ask
+  you for an identifier it lost. The `catalogSlug` filter of saved queries
+  accepts the slug as a read returns it. (#3239)
+- The MCP server and the OpenClaw adapter now ask again when the node says it
+  is briefly busy, and otherwise report the node's reason. Writes are never
+  repeated on their own; the error says when to try again. (#4458)
+- Memory searches through the MCP server, OpenClaw and Hermes now name the
+  parts of memory they couldn't read, so missing hits aren't taken for an
+  empty memory. While shared memory is still loading after a start, the MCP
+  tools for entities, activity and agents show the published data and say so.
+  (#4458, #4467)
+- While shared memory is still loading, a memory search doesn't wait for it
+  and answers with the rest at once. An empty entity lookup through the MCP
+  server says which part of memory was read. Hermes says it is offline only
+  when the node doesn't answer at all. (#4497, #4498)
+- Chat capture now shares a turn only once it knows that the session isn't
+  private. It also reads your own drafts for that, so a private flag in any of
+  them keeps the session private. A turn waits when either read fails and is
+  shared after a later turn. A session that is private by default stays
+  private. `autoShare: false` stops sharing both at the top level and under
+  `capture`, whatever the other place says. (#4496)
+- Hermes agents now see why the node refused a read or a file import: the
+  node's message, its code, the HTTP status and when to try again.
+  `dkg_status` no longer says `connected` when the node has stopped
+  (`offline`) or refuses the request (`refused`). (#4443)
+- Sellers can update and renew a published marketplace offer under the same
+  name, also when the node's own copy of it no longer matches its seal. A node
+  that stops while it publishes or renews an offer renews it on the same asset
+  the next time. A first offer whose transaction is mined late is recorded as
+  published, and its next renewal updates it. (#4460, #4478, #4482)
+- A node that buys on the marketplace remembers which accounts it may pay
+  from, so after a restart the funding page is complete within seconds instead
+  of about half a minute on Base. (#4380)
+- Events in an EPCIS query answer now carry their `eventID`, so you can ask
+  for one again with the `eventID` filter. An event that was stored without an
+  ID of its own is listed without one. (#4462)
+- Publishing into a context graph whose name has several registrations on
+  chain uses the one that is still active, if it is yours. Otherwise the error
+  says why and what to do. When an endpoint does not return every
+  registration, the node sends nothing and asks you to try again, so the
+  deposit isn't paid twice. (#4524)
+- An update of a published asset with `vm/publish`, or a renewal of a
+  marketplace offer, that the chain confirms late is now recorded by the node
+  itself, also when the published copy came from another node. While the first
+  transaction is open, a repeat sends no second one for up to 15 minutes.
+  `POST /api/update` does neither: look its transaction up on chain before you
+  send the update again. An asset is no longer recorded with the private part
+  of another update, and a publish that a newer version has replaced no longer
+  holds back the next one. (#4482, #4517)
+- Two `vm/publish` requests for the same asset at the same time now send one
+  transaction, and both get its result, also for a new version of the asset. A
+  second request with other options, such as another number of epochs, is
+  asked to try again after the first. A queued publish and a direct publish of
+  the same asset wait for each other: a direct one answers `503
+  KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS` or `503 LIFT_JOB_PENDING_CHAIN_PROOF`
+  while the other is under way, and a queued one waits up to about half an
+  hour. If the second code stays, or comes with `retryable: false`, look the
+  job's transaction up on chain; if it was dropped, end the job with `dkg
+  publisher clear-job <id> --allow-pending-transaction`. (#4524)
+- A queued publish is tried again by itself, with its usual ten tries, while
+  the registration of its context graph has no result yet. When a job ends
+  because its share has expired, it now says so and what to do next. A newer
+  share of an asset can be queued once an older publish job has spent its
+  tries. (#4524)
+- Updating an asset no longer fails with `409 PUBLISH_INTENT_STALE` when,
+  while the update waited, the node had only removed the earlier version's
+  shared copy. (#4524)
+- On Oxigraph, a page of EPCIS events now loads in a fraction of the time in
+  context graphs with thousands of assets, and removing expired shares no
+  longer takes longer the more shares a context graph holds. (#4524)
+- Nodes that take shares from the authors' signed lists, which is the default,
+  now keep a copy they confirmed until the published asset is in place, so a
+  public asset stays available when its author goes offline right after
+  publishing. Updates sent right after a publish are confirmed in seconds as
+  well. (#4520)
+- When a load-balanced RPC endpoint is a moment behind, the node now waits up
+  to about 10 seconds for it before it prepares the next write from the same
+  wallet, so publishing several times in a row works more often. Two publishes
+  at the same time no longer count on the same TRAC allowance, which could
+  make the second one revert. A transaction whose answer was lost is looked up
+  before its outcome is reported. (#4519)
+- When the name of an expired share has been used again, the new share stays,
+  also when another node still offers the old one. A member that still holds
+  the old one takes the new one with a later sync. An author's node learns
+  when the graph's curator has published the asset it shared, and a node that
+  gets its records back after losing its store completes them, even when the
+  first sync was cut short. (#4524)
+- A join request that was refused at once or could not be sent no longer keeps
+  a public context graph from getting its definition. (#4524)
+- A `DESCRIBE` query gives every statement once, also when several assets hold
+  it or several branches of a `UNION` match it. So does a `CONSTRUCT` in the
+  embedded store for statements with a blank node. (#4524)
+- A curator sees which approved members haven't received their approval yet:
+  `GET /api/context-graphs/pending-redeliveries` lists them, and `POST
+  /api/context-graph/{id}/redeliver-approval` sends one again. Before, the
+  list was always empty. (#4524)
+- When the dashboard can't read a memory layer, it says so and offers to read
+  it again. Before, the layer looked empty. A join request you have answered
+  disappears from every place at once, and the discount shown belongs to the
+  last publish. (#4502)
+- The dashboard now also lists the first publish of an asset that went through
+  the node's publish queue, with its transaction. New versions published that
+  way are not listed yet. The panel at the bottom says when it can't load
+  instead of looking empty. (#4524)
+- Sharing several assets at once from the dashboard no longer stops at the
+  first one that is refused. It says what was shared, what is still running
+  and what failed. (#4524)
+- The MCP server, the OpenClaw and Hermes adapters, the `dkg ka` commands and
+  the dashboard say what has been done when an operation completes only in
+  part: an asset whose share is still running is reported as created, and a
+  publish whose catalog entry is pending as published. OpenClaw and Hermes
+  stop a publish when the context graph's name belongs to somebody else.
+  (#4524)
+- Discarding an imported draft also removes the record of its file, and a file
+  that is stored without extraction replaces the draft before it. Before,
+  parts of the old draft stayed. (#4524)
+- `GET /api/messages?peer=` with a name the node doesn't know returns no
+  messages. Before, it returned those of all peers. (#4524)
+- A starter ontology can be installed in a context graph again after it was
+  shared. When the shared one can't be reopened, the dashboard says why.
+  (#4524)
+- On a full disk, a node no longer gives out an asset number it couldn't save.
+  Before, it could give out the same number again later, and creating that
+  asset was refused with `409 KA_SLOT_ALREADY_CLAIMED`. (#4524)
+- The node logs which shares it takes from an author's signed list, and
+  bounded queries that end without a result. It no longer warns that a peer
+  missed a share when that peer takes the share from that list, and it removes
+  temporary config files that an interrupted save left behind. (#4524)
+
+### Documentation
+
+- The guides say how long shared memory is kept and how to change that.
+  (#4439)
+
+## [10.2.5] - 2026-12-25
+
+Fixes and smaller improvements after 10.2.4. Nothing changes on chain or in
+the stored formats, so a node updates from 10.2.4 by restarting.
+
+### Added
+
+- A write, discard or `wm/pull-from` that is refused with
+  `409 KA_PROMOTE_RECOVERY_REQUIRED` now says which check refused it. The
+  error, the log event and the response carry `recoveryReason`, one of twelve
+  fixed values. What is refused, the code and the retry fields stay the same.
+  (#4386)
+- The MCP server `@origintrail-official/dkg-mcp` can be listed in the official
+  MCP Registry as `io.github.OriginTrail/dkg`. A workflow checks the listing
+  and publishes it after a release. (#4344)
+
+### Changed
+
+- A peer counts as a member of a private context graph when it holds the
+  member's signature or is on the curator's member list. Nodes that kept a
+  member list from before their start ask the curator for it once. If you
+  curate a private context graph that isn't registered on chain, check its
+  member list once after the update.
+- `GET /api/epcis/events` reads the fields of only the events on the
+  requested page. Before, every matching event in the context graph was read,
+  sorted and then cut. A page of 100 from 20,000 events took 4.5 seconds in a
+  local test and now takes 0.4. Rows, order and page tokens stay the same.
+  (#4404)
+- Listing the publish jobs of one context graph no longer reads the jobs of
+  all others. With 20,000 jobs in 50 graphs a listing went from 3.7 seconds
+  to 0.07 in a local test. (#4395)
+- Text with many line breaks or quotes takes up to seven times less memory
+  while a node holds it, for example during a sync. (#4400)
+- The MCP server sends a token that is kept in a file (`auth.token`,
+  `node.token` or `node.tokenFile`) only to this computer or to the address
+  named with it. For a node on another computer, set `DKG_API` and that node's
+  own `DKG_TOKEN`. The startup line and the hint after a 401 name a token file
+  that was left out. (#4422)
+
+### Fixed
+
+- Removing shares that are past the shared-memory time limit, 30 days by
+  default, no longer keeps the store busy. A node now asks the store where the
+  data of an expired share is and deletes only there. Before, it tried every
+  entity of the share in every shared-memory graph of the context graph, up to
+  millions of requests for one share, and a large node never got through them.
+  One run, every 15 minutes, removes up to 1,000 expired shares, and the log
+  says when more are waiting. A node that was behind works its old shares off
+  after the update, about half a day for 50,000 of them. What a newer share
+  also holds stays. So does a share made with 10.0.6 or earlier that lies in
+  the graph of its asset, because nothing on the node tells whether that asset
+  was published. (#4420, #4429)
+- A node whose store has no fast listing of its named graphs, such as
+  Blazegraph, no longer reads that whole list several times in a row while
+  it writes. The node keeps the list itself and checks it against the store
+  from time to time, but any write that finished during a check made it
+  start over. It now adds the graphs such writes created to the list it has
+  just read, removes those they emptied, and starts over only after a write
+  whose graphs it does not know or whose effect it could not read. Writes to
+  one graph at the same time no longer make the node read the whole list
+  either, unless they keep emptying that graph. (#4405)
+- A published asset whose next version is sealed and staged, but not
+  published yet, no longer keeps the VM reconcile of its context graph from
+  finishing. The node compared only the staged version with the chain, took
+  the asset for missing and kept asking its peers for it. After each
+  restart it also checked all later assets of the graph again. Now the
+  confirmed copy settles the asset if the node holds exactly the version that
+  the chain records, and the lookup that queries use resolves to it. The size
+  limits of a query do not matter here. A copy with access settings that the
+  node has no matching record of still waits until sync has written it again.
+  The staged version stays as it is. (#4382)
+- A Core collects the proof of an older asset in a large context graph in a
+  fraction of a second. It now reads the asset by name. Before, the store
+  went through the whole graph, which could take longer than its limit of 30
+  seconds and cost the node that proof. (#4419)
+- On Blazegraph, a write to a member graph of a read graph no longer reads
+  a whole graph that many assets share only to see whether it is empty: a
+  root graph, a shared-memory bucket, the data graph of an on-chain
+  context graph ID or a verified graph. The check ran before and after
+  each such write and read every triple, while every other write waited:
+  more than 20 seconds in total for a graph of ten million triples in a
+  local test. It now stops at the first triple, for up to 16 such graphs of
+  each read graph that the write changes. A write to several member graphs
+  still reads those of a single asset whole for this check, and a delete by
+  subject prefix still takes longer the larger its graph is. (#4383)
+- `dkg stop` now also stops a node that is still starting. Before, it failed
+  with "Cannot read API port" and the node came up a moment later. On
+  Windows a stopped node no longer comes back by itself. When a node doesn't
+  stop in time, the command says so and exits with 1. `dkg update` and
+  `dkg rollback` stop the node the same way. (#4397)
+- A member of a private context graph that missed more than 64 direct shares
+  of one sender, for example while it was offline, opens the next ones again.
+  Before, it refused every later share of that sender until the graph's keys
+  changed, and got the data only later, through sync. The receiving node now
+  moves forward by up to 10,000 messages, after checking the sender's
+  signature. Only the receiving node needs the update. (#4388)
+- When a Core takes a share only on a second try, the sharing node now counts
+  that and goes on sending it new shares of the graph. Before, a node with
+  one connected Core could log `reached no peer` for up to ten minutes, and
+  readers of that Core saw the new shares only after that. (#4390)
+- On a node with the `blazegraph` backend, two more kinds of query return the
+  right rows: an `EXISTS` inside an `EXISTS` that uses a variable from the
+  outermost level, and a `BIND` inside an `EXISTS` that reads an outer
+  variable. Before, rows were missing or too many, without an error. A query
+  that needs more than the node can declare safely runs as it was written.
+  (#4401, #4411)
+- A query that names no context graph now says why it returned nothing. If
+  the caller may not read one of the graphs on the node, the empty result
+  carries `denied` with the code `UNSCOPED_QUERY_DENIED`. If a graph can't be
+  checked right now, the answer is a 503 that can be retried. On a store that
+  can't serve such a query it is a 400. Each message says what to do: name a
+  context graph. The command line and the agent tools show it. (#4393, #4410)
+- When a curator's node refuses a join request, the error now gives the
+  reason, for example that it doesn't know the graph. Before, it said that no
+  curator could be reached. (#4396)
+- After a restart, a node goes on waiting for an OpenClaw that was still
+  connecting, and the panel then shows it as ready or gives the reason.
+  Before, the panel stayed at "connecting" for good. (#4408)
+- A Core keeps the addresses of a connected peer for as long as the peer is
+  connected. Before, it forgot them after an hour and could no longer tell
+  other nodes where to find that peer. (#4398)
+- On a busy node, a healthy RPC endpoint is no longer counted as failing when
+  the request only waited too long in the node's own queue. (#4402)
+- With `randomSampling.walPath` set, a Core goes on sending proofs when that
+  file can't be written, for example on a full disk. Before, it paid for the
+  challenge of every proof period and then sent no proof. The node logs the
+  failed write once per period. (#4303)
+- A shared-memory download from another node stops as soon as it holds more
+  rows than that node declared. Before, the node went on collecting until the
+  round ran out of time, and then threw it all away. (#4394)
+- A node that is shutting down starts no new sync with a peer, so it stops
+  cleanly instead of being ended after a timeout. (#4387)
+- The Programs page shows Programs as off until they are switched on. Before,
+  a node where nobody had switched them on listed every tool and refused only
+  at the approval. (#4385)
+- The provenance trail of an entity shows when it was created and promoted,
+  and by which agent, from the node's own records. Before, these steps had no
+  time and could name the wrong agent. (#4389)
+- Two error messages no longer point the wrong way. A refused shared-memory
+  catch-up gives the other node's own reason instead of
+  `cgId mismatch in host response`. A publish with a seal for a contract that
+  has been replaced says how to replace the seal. (#4391)
+- Cores no longer log two warnings about a dropped share each time the node of
+  a graph's owner introduces itself. (#4392)
+- `dkg index` applies an exclusion to a linked contract folder in either
+  spelling, the link's path or the real one, and warns about contracts that
+  are left out behind a linked folder. (#4399)
+- `GET /api/epcis/events` and `dkg epcis query` also list events that were
+  captured with 10.0.7 or later, with the address of their asset. Before, they
+  found only older ones. Captures without a public part are not listed yet.
+  (#4413)
+- After a restart, a shared-memory query of a public context graph answers
+  with a 503 that can be retried until the node has loaded the graph again.
+  Before, every node but the creator's answered with an empty result, which
+  looked like no data. On the creator's node, the list of sub-graphs keeps its
+  verified counts in that time instead of showing zero. (#4415)
+- The first publish into a new context graph goes through while an RPC
+  endpoint is down, as long as more than half of the configured endpoints
+  answer. Before, all of them had to. With fewer answers it is a 503 with the
+  code `RPC_ENDPOINT_MAJORITY_UNAVAILABLE`, and a publish job tries again
+  later. (#4414)
+
+### Documentation
+
+- The install guides say what to do when `dkg` isn't found after the install.
+  (#4406)
+- The README and the guides are shorter and match this release. New pages
+  show how to check the marketplace on your node without paying and how to
+  run a first Graph Computer Program. (#4299)
+- The demos now live in `examples/demo/` and the reports of earlier test
+  runs in `docs/reports/runs/`. Run the demos from their new folder. (#4300)
+
+## [10.2.4] - 2026-12-24
+
+10.2.4 improves publishing and catching up, most of all on Base, where a
+new block now comes every 0.2 seconds. A first publish into a new context
+graph goes through without a registration before it. A node that was
+offline gets to the latest versions several times faster, and on Base it
+can also catch up after more than a month. A publish that is confirmed on
+chain stays confirmed when the store is busy right after it. The
+marketplace keeps better track of a budget, and members of a private
+context graph reconnect to its curator after a restart. The node UI opens
+context graphs at once, shows the answers of more OpenClaw agents, and
+says what to do when OpenClaw or a document import does not work.
+
+### Fixed
+
+- On chains with more than 64 registered context graphs, such as Base since
+  early December, the first publish into a new graph failed: to look up the
+  graph's name, the node searched more old event logs than it allows itself.
+  It now reads all names in one request per RPC endpoint, for up to 10,000
+  graphs. (#4374)
+- A node on Base that was off for more than about a month could not catch
+  up, and a new node never finished its local chain index, because the
+  default RPC endpoints do not serve logs that old. The defaults now have
+  `https://base.gateway.tenderly.co` in place of `https://base.drpc.org`.
+  Nodes that had saved the old default list use the new one automatically; a
+  list of your own stays as it is. If your endpoints do not go back far
+  enough, the log says which setting to change. (#4375)
+- Two limits now fit Base's short block times: a scan no longer fails
+  because an endpoint is a block behind, and an edge node asks for a new
+  authority snapshot after 10,000 blocks instead of 2,000. (#4375)
+- A node that was off for a while catches up with the chain about five
+  times faster. It paused after every page of blocks it read, and since
+  Base makes a block every 0.2 seconds, each day off took it 20 minutes or
+  more. The log now says how far behind the node is and when it has caught
+  up; until then, updated assets can show their old version. A single failed
+  request no longer slows it to half that pace for the rest of the way: it
+  asks for fewer blocks at once only after two failures in a row.
+  (#4363, #4378)
+- A synchronous VM publish that is confirmed on chain stays confirmed when
+  the node then fails to clear shared memory, for example because the
+  store is busy. That covers the asset's own copy and, if the request asks
+  for it with `clearAfter`, the rest of shared memory. Before, the caller
+  got an error, peers could miss the finalization message, and a retry
+  could fail with `KaIdAlreadyMinted`. Now the node logs a warning, and if
+  the clear that `clearAfter` asks for fails, the answer says so in a new
+  field, `sharedMemoryClearError`. (#4361)
+- After a synchronous VM publish is confirmed, the node now tries for up
+  to 15 seconds to mark the asset as published if the store is busy.
+  Before, one refusal left the asset's record at `promoted` for good, and
+  the node refused every later change to that asset. Other changes to the
+  same asset wait until the record is written. (#4362)
+- Marketplace calls are no longer refused while their budget has room for
+  them. For each call the node adds up what the budget has used on chain
+  and what the node's own calls may still cost. A call whose receipt had
+  landed left the second number only when the node looked again, every five
+  minutes, and until then it counted twice. So right after a seller landed
+  its receipts, a buyer could get HTTP 402 `soft_ceiling`, with the advice
+  to top up, while half of the budget was left. The node now looks which
+  calls landed before it refuses one, and the refusal says what is really
+  left. If the chain does not answer at that moment, the node sends nothing
+  and replies with HTTP 503 `gateway_busy` and a `Retry-After` header. (#4358)
+- The marketplace's funding page no longer fails when the node can't read
+  which accounts pay for it. It shows the wallets' balances and the accounts
+  it knows, and says that the list isn't complete. (#4381)
+- After a restart, an approved member of a private context graph connects
+  to the graph's curator again. The node kept the curator's address from
+  the approval but did not dial it, so a member with no other path to the
+  curator silently stopped getting the graph's shared memory. The node now
+  dials its curators in the background while it starts, and tries every
+  address its graphs have saved for them. A curator without a saved
+  address is looked up by its peer id. A curator that is down just then,
+  for example because both nodes update at the same time, is tried again
+  after 1, 2, 5, 10 and 20 minutes, and every 20 minutes from then on,
+  until the two are connected. (#4228)
+- While a snapshot of one graph runs, a due retry of a failed refresh in
+  another graph no longer waits for a busy refresh worker to finish. The
+  paused graph was counted as if it used the free worker. (#4365)
+- When a later check of an applied catalog fails, for example because its
+  provider can't be reached for a moment, its status stays `applied`, with
+  the head and counts of the last check that worked, and `lastError` says
+  why. It used to change to `failed` and lose them until the next check
+  that worked. For private catalogs, each `rfc64Catalog.privateRecovery`
+  entry in `/api/status` now has `failingTargetCount`, the number of
+  catalogs whose last check ended with an error. (#4366)
+- On a node with the `blazegraph` backend, a filter inside `EXISTS` or
+  `NOT EXISTS` can now compare with a variable from outside it when a query
+  spans several assets. Blazegraph ignored that comparison: a query for the
+  messages that belong to only one session, for example, also returned
+  those that belong to several, and gave no error. The node now declares
+  the compared variables in the query it sends. Queries to other stores are
+  unchanged. A Blazegraph configured as `sparql-http` does not get the fix,
+  because the node cannot tell which store answers there. Four rarer kinds
+  of query stay wrong on Blazegraph; #4369 has a way around each. (#3958)
+- The node UI opens a context graph that is in the sidebar's list at once.
+  Before, the page could stay on "Loading context graph…" until the node had
+  answered with the whole list again, which takes long on a busy node. The
+  page now uses the sidebar's list and refreshes it in the background. A
+  graph without a project profile opens too, with a line that points to its
+  memory layers. (#4286)
+- The chat in the node UI now shows the answers of OpenClaw agents that
+  run on OpenClaw's default runtime for OpenAI models. Since version
+  2026.5.2, OpenClaw keeps an agent's final text private on that runtime
+  unless the channel asks for it, and the DKG channel did not ask. So the
+  chat could say "OpenClaw did not return a text reply" although the agent
+  had answered. If you have set `messages.visibleReplies` in OpenClaw, the
+  chat follows that setting, as before. (#4359)
+- When OpenClaw does not answer after you connect it, the chat panel in the
+  node UI now says why and what to do. The node waits up to 150 seconds and
+  then records the reason, but the panel kept saying that OpenClaw was
+  finishing setup and that the chat would go live by itself. It now shows
+  OpenClaw as offline, with the reason. A Refresh that comes before
+  OpenClaw is up no longer removes the chat tab. (#4368)
+- When someone imports a PDF, Word, PowerPoint or Excel file on a node
+  without a document converter, the API and the node UI now say so. The
+  node stores such a file but takes no text from it. Before, the API
+  suggested sending the file as `text/markdown`, and the import dialog said
+  that support was coming soon. Both now say how to add a converter:
+  install `markitdown` with its pdf, docx, pptx and xlsx extras on the
+  node's PATH, restart the node and import the file again. The CLI README,
+  the node skill and the MCP README no longer promise these imports on
+  every node. (#4367)
+- `dkg index` again indexes a folder whose own `package.json` holds more
+  than `type` and `sideEffects`, such as `imports`, or `private` next to
+  `type`. 10.2.3 left such a folder out without saying so, even when it was
+  a package's whole `src/`. A nested `package.json` now makes its folder a
+  project of its own only if it has a `name`; without one, the folder
+  belongs to the package around it. It still stays out if the file says
+  nothing but `"private": true`, or if `pnpm-workspace.yaml` excludes the
+  folder, which now also counts when the file holds only `type` or
+  `sideEffects`. Neither applies to a package's own `src/` or `contracts/`.
+  The command also names the folders with source files that it leaves out
+  because of their `package.json`, unless a selector excludes them. (#4356)
+
+## [10.2.3] - 2026-12-23
+
+10.2.3 keeps read graphs on Blazegraph in service while the store is
+busy. A node no longer rebuilds correct read graphs when it cannot read
+a context graph's list of sub-graphs and child context graphs: it pauses
+them and puts them back within seconds. Builds go on when a request
+expires in the store's queue, keep what they copied through store
+failures, keep their read of a large member graph while slow writes hold
+up its copy, and no longer copy such a graph again because the count
+that ends its copy timed out. Full checks retry an interrupted probe on
+its own. An asynchronous VM publish no longer waits without a limit
+behind a slow publisher operation. A node that could not fetch an
+updated asset tries again after a minute, also when it follows many
+graphs. The node UI serves its scripts and styles without slowing down
+on an unusual `Accept-Encoding` header, `dkg index` handles a repository
+without a pnpm workspace, and the standalone MCP server starts when
+`npx` or a global install launches it.
+
+### Added
+
+- `server.json`, `glama.json` and a manual workflow,
+  `publish-mcp-registry.yml`, that list the DKG MCP server
+  (`@origintrail-official/dkg-mcp`) in the MCP Registry and in MCP
+  server directories that read it. The workflow publishes a released
+  version once it is on npm. (#4344)
+
+### Changed
+
+- `dkg index` now indexes a repository without `pnpm-workspace.yaml` as
+  one package, named by its root `package.json`. It reads that source tree
+  once per language and skips dependency and generated folders. Root and
+  document IDs now sit under a namespace for the checkout:
+  `--repository-id <id>` sets one that stays the same across checkouts,
+  and `--legacy-root-ids` keeps the IDs earlier versions published.
+  `dkg context-graph create` and `add-agent` accept both `--agent` and
+  `--allowed-agent`, and a share that cannot reach a member of a curated
+  graph now suggests checking that the allowlist names DKG agent addresses,
+  not wallet addresses. (#4282)
+- Installing an MCP integration from the registry now suggests config
+  files only for the clients an integration lists, if it lists any. For
+  an integration that lists only `dkg-node`, the CLI explains that the
+  node does not run the server itself, says how to add it to Cursor or
+  Claude Desktop by hand, and leaves the node's auth token out of the
+  example. (#4259)
+
+### Fixed
+
+- A busy store no longer makes the node rebuild read graphs that are
+  correct. After a write that may change which sub-graphs and child context
+  graphs a context graph has, as a publish may, the node reads that list
+  again. When the read failed, for example because it waited too long in
+  the store's queue, the node marked all the context graph's read graphs
+  dirty and rebuilt them from empty, a build in progress included, and it
+  reported the write as failed although the write had run. Now those read
+  graphs only pause. The node keeps them up to date, reads the list again
+  within seconds, and puts them back in service as they are; it rebuilds
+  only those whose member graphs did change. They pause too after such a
+  write that the store did not answer, until it can no longer change the
+  list: before, they could be served without a sub-graph that the store
+  registered late. The daemon log says which read graphs paused, came back
+  or were marked dirty, and why, on lines that start with `[read-graph]`. (#4308)
+- On Blazegraph, a read-graph build no longer copies a large member graph
+  again because the count that ends its copy timed out. The build records
+  that the count is due before it counts, and a later build starts with
+  the count; it copies the graph again only if the count falls short. The
+  count gets 280 seconds or the configured store timeout, whichever
+  is longer. HTTP timeouts still apply. Writes can continue during
+  the count. A node that goes back to an earlier version while a count
+  is due starts that build over. (#4307)
+- On Blazegraph, a read-graph build no longer loses its read of a large
+  member graph while slow writes make its copy wait. Each lost read
+  started the graph's copy over, so under steady writes a graph of a few
+  million triples could fail to copy. The read now takes another 1,000
+  rows every second while the copy waits, so Blazegraph no longer closes
+  it after 30 idle seconds. It reads at most 180,000 rows ahead of the
+  copy, and stops once they take 128 MiB, or the 1,000-row batch that
+  reaches it: about three minutes of waiting for typical rows, less for
+  wide literals. That room comes back only as the copy takes rows, so a
+  copy that stays slower than the read over many windows still runs out
+  of it, after about five minutes with a window taken every two minutes.
+  Blazegraph then closes the read. The copy still copies the whole
+  windows it had read, then reads the graph again as before, leaving out
+  what it already copied. (#4347)
+- A read-graph build now sends a copy or drop batch again when the batch
+  waited too long in the node's store queue and was never sent. Before, one
+  such wait ended the build, and the next one read a large member graph
+  again from its start. Its other steps are taken again the same way, and
+  writes to its member graphs go on between two tries. (#4309)
+- A read-graph build can now retry its check for remaining triples when
+  the store queue times out before sending the query. A brief queue delay
+  previously sent the whole build into backoff. (#4309)
+- A read-graph build no longer loses what it copied when the store fails
+  as the build publishes the read graph, or as a later build takes over its
+  progress. Before, two such failures in a row made the next build empty
+  the read graph and start over. (#4309)
+- Full read-graph checks retry an interrupted member probe separately
+  and recheck any earlier probes invalidated by a write before comparing
+  totals. When a write invalidates the final count, the checker stops
+  issuing queries for that attempt and starts the count over within
+  the existing retry budget. (#4312)
+- A read-graph build or removal sizes each batch by the time its own work
+  takes, no longer counting its wait for the read graph while writes to
+  the read graph's member graphs go first. On a node with steady writes,
+  that wait alone kept its batches small. (#4296)
+- On nodes with a dedicated publisher storage queue, an asynchronous VM
+  publish request no longer waits without a limit for the publisher's
+  lock. While a slow operation held the lock, requests could wait past
+  the caller's own timeout and still create jobs afterwards. A request
+  now waits for the lock at most as long as the store queue's wait
+  limit, 10 seconds by default. If it does not get the lock in that
+  time, the node creates no job for it and replies with HTTP 503,
+  `jobCreated: false` and `Retry-After: 1`, so the caller can send it
+  again. A request that has acquired the lock continues normally. (#4348)
+- A node that could not fetch an updated asset tries again when its log
+  says it will, after 60 seconds at first. The retry used to wait for the
+  node's next turn on that context graph, which takes minutes on a node
+  that follows many graphs. A refresh held back for 30 seconds, because the
+  new version is already staged, starts on time as well. (#4354)
+- Serving the node UI's scripts and styles no longer slows down on an
+  `Accept-Encoding` header with a long run of spaces inside an item: the
+  node now reads each item's weight from the text after its first
+  semicolon. It picks the same encoding as before. (#4301)
+- The standalone `dkg-mcp` server now starts when npm launches it
+  through its bin link, as `npx` and global installs do on Linux and
+  macOS. Before, it exited at once without starting. `dkg mcp serve`
+  was not affected. (#4344)
+
+## [10.2.2] - 2026-12-18
+
+> **Corrections since the release.** Read the [marketplace contract checks](docs/release-notes/v10-2-2.md)
+> before changing contracts. The guides now also say
+> [how much a crash of the embedded store can lose](docs/use-dkg/storage-sparql-http.md#embedded-snapshot-timing) (#3960),
+> [which `stream` values a chat call takes](docs/use-dkg/marketplace-buying.md#streaming-chat-clients),
+> [what `syncGraphHolds` lists](docs/references/api.md#peer-diagnostics) and
+> [what a sampled read-graph check covers](docs/use-dkg/read-graphs.md#2-wait-for-ready-then-run-the-full-check).
+
+10.2.2 opens the marketplace to every node UI user and makes read graphs
+on Blazegraph faster and steadier. Sellers can list a new service from
+the running epoch and serve OpenAI models through the Responses API, chat
+calls can ask for a streamed answer, and marketplace answers name each
+seller's node. Read-graph builds copy about 13 times faster on
+Blazegraph, copy large graphs in bounded pieces and go on where they
+stopped, and Blazegraph containers get a bounded heap: new ones from
+`dkg init`, older ones through `dkg store blazegraph-heap`. A newly
+subscribed public context graph becomes writable sooner when a peer
+stalls, and a node that serves syncing peers uses less CPU. A node now
+follows `enableRelayServer` on either role and keeps its default agent's
+token and keys after a store reset.
+
 ### Added
 
 - Marketplace sellers can set `backend.api` to `responses` for an OpenAI
   service and choose `reasoningEffortWithTools` for tool calls. Buyers
   keep the same API. Reported output usage includes reasoning tokens.
-  Existing services continue to use Chat Completions. (#4248)
+  Existing services continue to use Chat Completions. A Responses service
+  needs at least 16 output tokens per call and refuses smaller requests
+  before they reach the backend. (#4248, #4256)
+- Marketplace chat calls (`POST /api/marketplace/v1/chat/completions` and
+  `POST /api/marketplace/agent/chat`) now accept `"stream": true`, which
+  they refused with 400 before. The node waits for the paid answer, then
+  sends it as server-sent events: a `chat.completion.chunk` with the whole
+  text or the tool calls (each with `index`), one with `finish_reason`,
+  one with `usage` and `marketplace`, then `[DONE]`. Charges are
+  unchanged, refusals keep their status and JSON body, and a `stream` that
+  is not a boolean is refused with 400. (#4227)
+- Marketplace answers now carry a seller's node name beside its numeric
+  id: `sellerName` on offers in the catalog, service and seller answers,
+  on `activity` calls and on `reconciliation` rows, and `name` on seller
+  storefronts and on `GET /api/marketplace/seller`. The name comes from
+  the seller's on-chain profile, without control characters and cut to
+  100 characters, or is `null`. It is display text only: two sellers can
+  share a name, and routing and accounting keep using the id. RPC usage
+  diagnostics now list `profileStorage.getName` (version 7). (#4274)
+- `GET /api/status` now shows a node admin the node's pending Verifiable
+  Memory refreshes in `vmRefreshPressure`: for up to 32 context graphs,
+  `graphHash` (the first 16 hex digits of the SHA-256 of the graph id),
+  `held`, `retrying`, `oldestAgeMs` and `nextRetry` with `at`, `failures`
+  and `reason` (`timeout`, `failed`, `chain-behind`, `version-unavailable`
+  or `no-current-copy`), and `omittedGraphs` for the rest. Other callers
+  do not get it. (#4239)
+- `GET /api/peer-info?peerId=...` now shows a node admin, in
+  `syncGraphHolds`, the context graphs the node holds back from that peer
+  after it could not serve a whole-graph sync: `total`, and up to 64
+  `entries`, soonest release first, each with `contextGraphId`, `scope`,
+  `reason` (`store-deadline` or `too-large`), `refusals` and `heldUntil`
+  (epoch milliseconds). Other callers do not get it. (#4241)
+- A context graph now accepts any number of Program approvals made through
+  the API. Before, the 257th was refused with
+  `PROGRAM_CONFIGURATION_LIMIT`, and running a Program checked the same
+  cap. Routes, approvals in `config.json` and single runs keep their
+  limits. With `page=true`, `GET /api/programs/bindings` and the
+  graph-computer SDK's `programs.listApprovalsPage` return enabled
+  approvals a page at a time as `{ items, nextCursor }`: 50 by default, up
+  to 256 with `limit`, with optional `cursor`, `search` and
+  `excludeProgramPrefix`. (#4051)
+- `GET /api/sub-graph/list` on the node's chat context graph now gives a
+  node operator a `rootMemory` link to the node's chat sessions. Chat
+  turns are kept outside sub-graphs, so an empty `subGraphs` list could
+  look like lost chat history. The API reference shows how to list chat
+  sessions and read one. The link holds no session ids or content.
+  (#4276)
 
 ### Changed
 
 - The node UI shows its Marketplace section to every user. Opening the UI
-  once with `?marketplace` in its address is no longer needed.
+  once with `?marketplace` in its address is no longer needed. (#4245)
+- The node UI opens every marketplace page in one NS Marketplace tab. The
+  address decides the page, so links to a page, Back and Forward work, and
+  the tab reopens on its page after a reload; a workspace saved with the
+  old per-page tabs moves to the one tab once. Headings use the full name,
+  NeuroSymbolic Marketplace, the text says what each action does and why,
+  Operate's Landing view is now called Settlement, and the node UI no
+  longer separates values with middle dots. (#4147)
+- The node UI's Marketplace section now calls its key page and keys "API
+  keys" instead of "Access" and "access keys", and its top-up
+  confirmations are reworded. The page keeps its address. (#4278)
 - Base mainnet nodes use `mainnet-base-marketplace` as their Marketplace
   Context Graph, as testnet nodes use `testnet-marketplace`. A node that
-  turns the marketplace on needs no `contextGraphId` in its settings; a node
-  that names its own graph keeps it.
+  turns the marketplace on needs no `contextGraphId` in its settings; a
+  node that names its own graph keeps it. (#4245)
+- `dkg marketplace add-service` and
+  `POST /api/marketplace/seller/offerings` now list a new service from the
+  running epoch when no `fromEpoch` is given, and accept the running epoch
+  or a later one. Before, only a later epoch was accepted, so a new
+  service could wait up to a whole epoch (about 30 days on mainnet) before
+  anyone could buy it. The node still starts serving a service after a
+  restart, and a price change of a listed service still takes effect from
+  the next epoch. (#4253)
+- `ServiceSubscriptions` 1.6.0 first checks whether consent to a buyer
+  grant was signed with the party's own key, and only then asks an address
+  with code for an ERC-1271 answer. An account that delegates to code
+  under EIP-7702 has code, so 1.5.0 accepted its consent only through that
+  code; 1.6.0 also accepts its own signature. A contract wallet consents
+  through ERC-1271 as before. The ABI is unchanged, and like 1.5.0 it
+  needs `PublishingConviction` 10.5.0 or later. It takes effect on a
+  network once it is deployed there. (#4267)
+- A node that serves context graph snapshots to syncing peers now uses
+  less CPU for it and answers its other queries sooner. On the embedded
+  Oxigraph store, a snapshot read takes 16 graphs a batch instead of 32,
+  and answers from the Oxigraph server that `dkg init` sets up decode
+  faster. In a local test with 1,000 public graphs on the embedded store,
+  a node served 27% more rows a second, each snapshot took 27% less CPU,
+  and the 99th percentile of short queries run at the same time fell from
+  43 ms to 7 ms. (#4264, #4265, #4266)
+- A catch-up job's `result.diagnostics.sharedMemory` now has the same
+  counters whether or not the job ran a shared-memory round. A job
+  without one now also lists `localYieldFailedPhases`, `insertedTriples`,
+  `backoffWorthyFailures`, `metadataContinuationYields`,
+  `resolvedSnapshotPlaneIncomplete`, `resolvedMetadataContinuationYields`,
+  `alreadyHeldAssets`, `catalogDeferredAssets` and
+  `supersededUnprovenAssets`, all 0. Job statuses and verdicts are
+  unchanged. (#4111)
+- An app that runs several agents in one process must now give the same
+  sync admission limits to all agents that run at the same time. If an
+  agent's limits differ, its `start()` fails with
+  `Incompatible process-wide sync admission policy`; stop the other agents
+  and let their sync work finish first. Before, the agents shared one
+  queue that reported the limits resolved last, while each request was
+  checked against its own. A node started with `dkg start` runs one agent
+  at a time and is not affected. (#4224)
+- `POST /api/knowledge-assets/{name}/vm/publish-async` and
+  `dkg ka publish-async` now refuse an update whose author none of the
+  node's publisher wallets can sign for with 409
+  `PUBLISH_AUTHOR_NOT_CUSTODIAL`, before a job is created. Before, the
+  node answered 202 and the job then failed with `authority_forbidden`.
+  If a wallet may be able to sign, or the check cannot tell, the update is
+  accepted as before, and its job can still fail that way. (#4218)
+- `dkg ka publish`, `dkg ka publish-async` and
+  `dkg publisher publish-async` now print a warning on stderr whenever
+  `--publish-epochs` is given. A Publishing Conviction Account pays for an
+  initial publish only when its lifetime equals the account's lock
+  exactly; a shorter or longer lifetime is charged to the signing wallet
+  at the full, undiscounted price. The request and the output are
+  unchanged. The option's help and the PCA guide now explain this. (#4277)
+- When a publish from shared memory is confirmed, the node now clears the
+  published root entities from shared memory in batches of up to 64 roots
+  per graph, where it made several store requests for each root. Clearing
+  1,000 roots takes 32 store updates. The publish still answers only once
+  the cleanup is done. (#4202)
+- When a share reads back its claim on an asset and finds something other
+  than its own claim, the error now says what it found:
+  `Promote claim readback conflicting`, `corrupt` or `inconclusive`, with
+  what it read for the operation id and intent, and the node logs that
+  line. Before, the error said that a different promote operation had
+  already claimed the assertion, also when the readback found no claim at
+  all. Error codes are unchanged. (#4226)
+- A node on the default embedded store (`oxigraph-worker`) saves its store
+  file less often under steady writes. A background save now waits four
+  times as long as the last save took, 50 ms to 5 s, instead of 50 ms; in
+  a local test with 100,000 quads and 50 write bursts it saved once
+  instead of six times, with 394 ms of CPU instead of 1,780 ms. A normal
+  stop still saves everything, but a crash or power loss can now lose
+  writes not yet saved, such as Working Memory edits, from up to about 5 s
+  plus one save, where it was about 50 ms. `store.options.flushDelayMs`
+  still sets a fixed delay instead. (#3960)
+- A read-graph build that fails now says where, at the end of its
+  warning: the step, the batch (its member graphs, the triples counted
+  for it, which window of a large member graph, which send of the
+  batch), how long the failed request ran and waited in the node's store
+  queue, and the failures the build went on from before it. On
+  Blazegraph it also names the update's `queryId` and whether its cancel
+  was answered. Only the warning changes; builds do not. (#4290)
+- On Blazegraph, a query that the node runs across several graphs, and in
+  which it counts a match held by more than one graph once, now applies
+  the query's FILTERs before removing those duplicates when they use only
+  deterministic SPARQL functions. Before, Blazegraph kept every match for
+  that step, even the ones a selective FILTER then dropped. Answers are
+  unchanged. Oxigraph, and FILTERs with `RAND`, `NOW`, `UUID`, `BNODE`,
+  casts or other functions, keep the earlier order. (#4118)
+- The node UI now sends its scripts and styles gzip-compressed to browsers
+  that accept it, so they download faster. The Network and Operations
+  views keep the data they last showed for up to a minute; when a user
+  comes back to a view, it shows that data at once and marks it as
+  refreshing while it loads it again. The kept data stays in the browser
+  tab, and is dropped when the UI's token changes or the node refuses a
+  read. (#4255)
+- The `node-ui.db` cleanup now finds expired operation phases and finished
+  chat persistence jobs through two new indexes, instead of reading those
+  tables 1,000 rows at a time. The first start after the update builds the
+  indexes before the daemon serves: on a 2.2 GB test database with a
+  million rows in each table that took about 5 seconds. Each new row in
+  those tables costs one more index write. (#4223)
+- A node now follows `enableRelayServer` in `config.json` on either role:
+  `false` runs a Core without a relay server, and `true` lets an Edge
+  serve relay. Until now the daemon ignored the setting and decided by
+  role. Without the setting, or with `null`, a Core serves and an Edge
+  does not; any other value that is not a boolean logs a warning and keeps
+  that default. `false` with `relayCapable: true` stops the node at start.
+  A Core with relay off uses the Edge connection limit and holds relay
+  reservations through other nodes. `GET /api/relay/stats` and the relay
+  figures in `/api/status` follow the setting, and `relay.isCore` still
+  gives the role. (#4268, #4294)
+- A node now refuses to start when `agent-keystore.json` cannot be read,
+  is empty, is not valid JSON or has an entry it does not recognise, and
+  names the file and what to do. Before, it read such a file as empty and
+  could overwrite it. Except on Windows, the file must be a regular file
+  owned by the user the node runs as, and the node sets its mode to 0600.
+  With an empty store, the node also refuses to start when the keystore
+  has agents but none for its first operational wallet. (#3991)
+- A node writes far fewer log lines for queries and for peers it cannot
+  identify. A query no longer logs a line when it starts, completed
+  queries are logged at most once a minute with the time taken and how
+  many were left out, and query log lines no longer include SPARQL text.
+  A peer whose network identity probe keeps failing the same way gets one
+  warning a minute, and at most 120 such warnings are logged a minute; in
+  a ten-minute local test one such peer logged 20 warnings instead of
+  1,200. (#4203)
 
 ### Fixed
 
+- A running node now follows a replacement of the marketplace contracts in
+  the Hub without a restart. Before, its seller, router and gateway kept
+  signing for the contract they read at start: restarted nodes and nodes
+  still running then refused each other's offers and requests, and a
+  seller that had not restarted could not land its receipts
+  (`BadSignature`). A seller now signs and publishes its offers again at
+  its next periodic check, and logs how many receipts it holds for the
+  old contract and their value, since they may no longer settle. (#4254)
+- A marketplace seller now reads a buyer's subscription again when
+  settlement disagrees with it: after a fault in a settlement receipt or
+  group, or a reverted settlement batch, it drops the session key, budgets
+  and pending read it kept for that subscription. Before, it kept a
+  subscription it had read for the whole epoch, so when a chain
+  reorganization funded the same subscription again with another session
+  key or budget, it went on with the old ones. Calls caught in the change
+  are refused as `Unavailable` and can be retried. (#4230)
+- A newly subscribed public context graph becomes writable sooner when a
+  peer stalls. Once the answers so far prove the graph's shared memory,
+  the catch-up job no longer waits for a stalled peer: one that is not the
+  graph's authority, has sent no rows and has left a request unanswered
+  for 10 s. That peer finishes in the background. Before, writes could
+  answer `503 CONTEXT_GRAPH_NOT_WRITABLE` for up to 120 s while the job
+  waited. `DKG_CATCHUP_STRAGGLER_GRACE_MS` sets the grace; `off` waits for
+  every peer as before. (#4234)
+- A member node no longer loses a private shared-memory write that it
+  could not apply at once, for example while its store was busy. It used
+  up the message's Sender Key position before applying the write, so a
+  later delivery of the same message was refused as a replay. It now
+  keeps that key for a retry, among the 64 keys it already keeps, until
+  the write is applied or refused for good. A message that fails
+  authentication no longer changes the node's key state, and a sender's
+  messages are applied one at a time. (#3993)
+- On a context graph with older shared-memory assets still waiting to be
+  retired, a node now treats an announced catalog version that it has
+  already applied as done, so work waiting for the graph's catalog goes
+  on. Before, it kept fetching that version again and replaying it, up to
+  12 times over about 15 minutes, and each new announcement of it, on
+  every connect, replayed it again. A replay that succeeded is now not
+  repeated for a minute unless the assets waiting to be retired change.
+  (#4138)
+- A node that serves sync requests while other sync sessions hold most of
+  its snapshot memory budget now bounds a new snapshot by the room that is
+  left before it reads it. Before, it read, mapped and sorted the whole
+  snapshot and only then refused it, and did that work again on each
+  immediate retry. Shared-memory snapshots filtered by expiry are also
+  read more cheaply: in a local Oxigraph test, a cold read that took over
+  21 seconds now completes, with the rest of its test, in 2.7 seconds.
+  (#4212)
+- A node now sweeps a context graph less often while its Verifiable Memory
+  reconcile pass makes no progress there. When a timed pass checks the
+  graph's whole gap, resolves nothing, and finds the same chain head and
+  watermark as the pass before, the next timed sweeps skip the graph for
+  2 minutes, then 4, then at most 5. Before, every sweep, once a minute by
+  default, checked it again and spent store time on it. A pass started by
+  a chain event or by an operator, a new binding or any progress brings
+  the graph back at once. (#4229)
+- A Verifiable Memory refresh, which brings a held copy up to date after
+  an update, now gives each of its chain reads (the asset's latest root
+  and the version it pins) at most 20 seconds and cancels a read that runs
+  over. Before, only the 10-minute limit on the whole attempt applied, so
+  a chain read that never answered held a refresh slot for 10 minutes. A
+  refresh whose read times out gives its slot back and is retried as
+  usual. (#4235)
+- A node keeps the context graph authority it has indexed from the chain
+  when the Hub changes a contract address. Before, the change cleared the
+  node's cached contract deployment blocks, and the search that followed
+  could restart the authority index from a later block and drop earlier
+  history. On development chains the nodes then logged that each
+  registered context graph `has no finalized indexed authority` until they
+  restarted, and shares into those graphs were not recorded in the
+  author's catalog. (#3959)
+- Refreshing a context graph's curator settings now replaces the access
+  definition and its agent delegations in one store update. Before, the
+  node wrote new delegations first and the definition last, so a refresh
+  whose new definition it then refused left the new delegations in place
+  under the old definition. A refresh also rewrote the agent revocations
+  recorded on the node, and could undo one recorded meanwhile; they now
+  stay in place. (#3966)
+- A node that bootstraps a public context graph from a Core's checkpoint
+  no longer fails a valid checkpoint because other compression work holds
+  the node's shared compression budget at that moment. Verification now
+  waits for room, checking every 25 ms, until the job is cancelled,
+  another verification lane fails or the job's deadline passes. Other
+  compression errors still fail the checkpoint. (#3651)
+- A share into a private context graph no longer fails for good when the
+  writer's own node cannot read the graph's agent gate in time, for
+  example while a chain read times out. Setting up the share's Sender Key
+  epoch then failed with a fatal error on the first attempt. The share now
+  fails as retryable (`PROMOTE_RETRYABLE_FAILURE`) and the share queue
+  tries again with a new epoch, as it already did when a member's node
+  gave that answer. A publication in the same case is now reported as
+  retryable (`authority_unavailable`). (#4211)
+- An async share (`share-async`) or other share made outside the
+  synchronous share route now gets its catalog inventory entry even if the
+  node restarts right after it. A restart could lose the note that the
+  share's signed inventory row was still owed. A node with a data
+  directory now keeps a marker from before such a share commits, and
+  refuses the share with `KA_SHARE_INVENTORY_SIGNER_UNAVAILABLE` if it
+  cannot sign as the author. Earlier versions cannot finish these markers:
+  let this version finish them before you downgrade. (#3957)
+- A node now keeps a public share whose only recipients are connected
+  Cores, and sends it again for up to 30 minutes, when none of them
+  confirms it: the send failed, timed out or was still queued, or a Core
+  refused it for now. It logs that the share was `not confirmed by any
+  connected Core it went to`. Before, it kept such a share only when every
+  Core refused it, and otherwise relied on the share's delivery tracking,
+  which stops after five minutes. (#4029)
+- A share whose catalog handoff has to wait no longer holds up its request
+  or the node's shutdown for long. The check the request runs to reopen
+  the graph's catalog lane now runs at background priority and gives up
+  after 5 seconds, leaving the share's recovery job to retry as before.
+  The node's catalog responsibility work also stops as soon as shutdown
+  begins, before the node drains its HTTP requests. (#4157)
+- A one-shot create (`POST /api/knowledge-assets` with `alsoShareSwm`)
+  whose share step fails now says in its 207 answer whether the share can
+  be retried. The `swm-share` entry in `errors` carries the failure's
+  `code` and `retryable`, for example `PROMOTE_RETRYABLE_FAILURE` and
+  `retryable: true` when a share prerequisite was briefly unavailable;
+  before, it carried only the message. Retry such a share with the same
+  asset name. (#4125)
+- `vm/publish` with `clearAfter`, which clears the remaining shared memory
+  after a confirmed publish, now marks the asset as published before it
+  clears. Before, the clear ran first, and if it failed after the
+  transaction was confirmed, the asset's record was left without its
+  published state and Verifiable Memory pointer. The clear's error is
+  still returned. (#4137)
+- A Knowledge Asset update that the node acknowledges itself now builds
+  that acknowledgement from the token amount, context graph, contract
+  address and root count it resolved for the transaction. Before, it read
+  them again, so a change between the two reads could make the
+  acknowledgement disagree with the transaction. When the Hub's contracts
+  change while an update is prepared, checked again just before signing,
+  the update now stops with `Hub bindings changed while preparing the
+  update. Resolve the update again.` (#4244)
+- A node no longer reuses a cached check of a publisher snapshot file that
+  was changed in place without changing its size. On some file systems,
+  WSL among them, such a write can leave the file's identity and
+  timestamps unchanged, so the node could accept changed bytes on the
+  strength of an earlier check, or keep refusing a file after it was
+  repaired. It now compares a hash of the file's bytes before it reuses a
+  result; in a local test a cached check of a 2.5 MB file took about
+  2 ms. (#4214)
+- The publish pick-up figures now end a publisher wallet's busy time when
+  its lease expires. A job could become ready after a wallet's lease ran
+  out but before the node next read or swept that wallet's lock. Such a
+  job was counted as waiting for a busy wallet: it was left out of
+  `lift_pickup_free_*` in the async usage log line, and the
+  `dkg.async_lift.pickup_ms` metric could label it `worker_free=false`.
+  How wallets are claimed is unchanged. (#3961)
 - A Blazegraph container that `dkg init` creates now has a bounded heap
   and restarts when Blazegraph runs out of it. Before, an out-of-memory
   error could leave Blazegraph running without answering, and Docker never
   restarted it. The heap is 40% of the memory Docker reports, kept within
-  2–8 GiB; `DKG_BLAZEGRAPH_HEAP_MB` sets it in MiB instead. Containers
-  created before this change keep the settings they were created with.
+  2–8 GiB; `DKG_BLAZEGRAPH_HEAP_MB` sets it in MiB instead, and a value
+  that is not a whole number stops `dkg init`. Containers created before
+  this change keep the settings they were created with. (#4209)
 - `dkg store blazegraph-heap` moves a Blazegraph container that `dkg init`
   created before this release onto the bounded heap. Without `--apply` it
   only shows what it would do. With `--apply`, and the node stopped, it
-  creates the container again on its journal volume with the same settings
-  and networks plus the heap options, checks the new Java options and that
-  the store holds as many statements as before, and puts the old container
-  back if a check fails. It does not change a container that keeps its
-  journal inside itself (created before 10.0.13), and says how to back that
-  journal up.
+  creates the container again on its journal volume with the same
+  settings and networks plus the heap options, checks the new Java options
+  and that the store holds as many statements as before, and puts the old
+  container back if a check fails. The old container's Docker logs go with
+  it, so save them first. It does not change a container that keeps its
+  journal inside itself (created before 10.0.13), and says how to back
+  that journal up. (#4213)
+- A read-graph build now copies at most 50,000 triples per store update.
+  A batch of member graphs is halved until it fits, and a larger member
+  graph is copied in parts; on Blazegraph the parts come from one streamed
+  read of the graph. Before, one large member graph went to Blazegraph in
+  one update that it held whole in its heap: in a local test a
+  1,000,000-triple graph failed to build on a 256 MB heap, and now builds
+  in about a minute. On a SPARQL HTTP store, the Oxigraph server
+  `dkg init` sets up among them, a large graph still goes whole. (#4210)
+- A read-graph build on Blazegraph or the embedded Oxigraph store now
+  fails, and is retried with backoff, when a member graph holds more than
+  50,000 triples with a blank-node subject and the same predicate, or with
+  a blank-node object under the same subject and predicate: those cannot
+  be copied in parts. Merged queries of that scope then answer not ready;
+  per-asset queries are not affected. Only working-memory assertions
+  written as they are keep blank nodes. (#4210)
+- On Blazegraph, a SPARQL update that the node gives up on, at its
+  deadline or when its job stops, is now cancelled at the store. The node
+  waits up to 5 s for the cancel before it sends its next request. Before,
+  Blazegraph went on with the update and committed it, and later updates,
+  a retry of the same copy among them, queued behind it. A cancelled
+  update's outcome stays unknown, since the cancel can arrive after the
+  commit. (#4210)
+- A read-graph build or removal on Blazegraph sizes its batches to take
+  up to about one second each instead of 200 ms. At 200 ms its copies
+  shrank to one member graph and its drops to 500 triples, and stayed
+  there: a batch grows only when it takes under a quarter of its target,
+  and one member graph's count and copy take Blazegraph longer than that.
+  In a local test with 1,500 member graphs, a build now copies about
+  570,000 triples a minute instead of 44,000 and empties about 138,000
+  instead of 79,000. Blazegraph runs one update at a time, so while the
+  job runs any write to the store, not only one to a member graph, can
+  wait for about one batch. (#4289)
+- A read-graph build or rebuild that fails now goes on where it stopped.
+  It keeps the member graphs it had copied and copies only the rest,
+  instead of emptying the read graph and copying them all again. Until the
+  build is complete the read graph is not served, and it ends equal to its
+  member graphs, with the writes and removals made while the build was
+  stopped. The build records how far it got at most every 10 seconds. A
+  large member graph, copied in parts, counts once all of it is copied: a
+  build that stops inside one copies that graph again. A build that a
+  restart of the node interrupts goes on too, on Blazegraph and on the
+  embedded Oxigraph store, when the node starts again with the same data
+  directory. On the Oxigraph server that `dkg init` sets up, and on other
+  SPARQL-over-HTTP stores, it still starts over after a restart. A copy or
+  drop batch that times out at the store is sent again, with fewer graphs
+  or triples, and a part of a large member graph, or the count that ends
+  its copy, as it was, up to four times in all before the job fails. On a
+  SPARQL endpoint that may still apply a request after its deadline, only
+  a batch it never received is sent again, and a build whose copy it may
+  still apply starts over. So does a build the node marked out of date
+  while the store refused the mark, after a restart too. (#4196)
+- On Blazegraph, `dkg store read-graphs check` and the sampled check the
+  node runs in the background now count joins, which Blazegraph streams,
+  instead of anti-joins that held a whole member graph in its heap. With a
+  1,000,000-triple member graph, the full check ran a 256 MB heap out of
+  memory and now takes about 9 s; on a 1 GB heap it takes 7.9 s instead
+  of 26.7 s, and the sampled check 2.2 s instead of 17.2 s. The sampled
+  check now probes at most 50,000 triples of a subject; the full check
+  still counts all. Verdicts, logs and alerts are unchanged. (#4220)
+- A node short of disk space no longer deletes shared-memory snapshots
+  that its metadata still refers to. The pressure cleanup removed old
+  snapshot files by age alone, so a later read could find one gone and had
+  to fetch it from a peer, or failed when no peer held a copy. The cleanup
+  now checks a file's references before it removes it, at most 32 files
+  per pass, and keeps referenced ones. When they keep it from freeing
+  enough space, new snapshot writes are refused with
+  `SNAPSHOT_STORAGE_CAPACITY` instead. (#3982)
+- The node UI no longer treats a public context graph as one of the user's
+  projects only because the node once synced it. A graph the user has
+  unsubscribed from, or one a Core only hosts, now shows as a
+  Browse/Subscribe row, and opening it no longer makes it the target of
+  chat and attachments. (#4271)
+- A node that starts with an empty store, for example after a store reset,
+  now restores its default agent from `agent-keystore.json` with the token
+  and encryption keys saved there. Before, it registered the default agent
+  again with a new token and new keys, replacing the saved ones.
+  Registering an agent, and rotating or revoking its credentials, now
+  saves the keystore first and fails if that save fails; changes that
+  reached the keystore but not the store are written to the store at the
+  next start. (#3991)
+- A node with a relay list no longer walks the DHT for a relay while one
+  of its relay slots is free. Such a walk could not find a usable relay,
+  since the node reconnects its listed relays itself, but it ran for as
+  long as the slot stayed free, for example while the node's only
+  configured relay was away. The node still dials its listed relays at
+  start and through its reconnect watchdog, and its other DHT use is
+  unchanged. After a long outage the watchdog, whose interval grows to
+  five minutes, may be the first to reach a relay. (#4237)
+- `dkg_query` in the MCP server and the OpenClaw and Hermes adapters now
+  takes a sub-graph with any memory view (`subGraphName` in MCP,
+  `sub_graph_name` in OpenClaw and Hermes); Hermes refused it with a view
+  before. It also takes an exact assertion or verified graph. Memory
+  search can be limited to a sub-graph of a project and answers an error
+  when every layer fails, instead of an empty result. A node query for one
+  verified graph of a sub-graph now reads that sub-graph's graph, not the
+  root graph's. (#4158)
+- Building the node from source no longer fails on a slow machine where
+  the catch-up worker takes more than 10 seconds to load; automatic
+  updates of a git-based install run the same build. The build checks the
+  packaged worker: it now allows 30 seconds for loading the worker and
+  keeps 10 seconds each for starting it and for its first request. When
+  the check fails, it names the step that ran out of time. (#4225)
+- The import manifest helper that the `dkg-importer` skill describes
+  (`scripts/lib/manifest.mjs`) works with current nodes again. It shared
+  the manifest with a list of root entities, which nodes refuse with
+  `400 KA_ATOMIC_SHARE_REQUIRED`, so every `createImportManifest` and
+  `markPartitionStatus` call failed. The manifest is now a few small
+  Knowledge Assets, each shared once, and each status change is a new
+  asset; `markPartitionStatuses` records a batch in one. Manifests written
+  by the old helper are not read. (#3611)
+
+### Tests and tooling
+
+- The Base Sepolia deployment record lists the marketplace contracts
+  deployed on testnet. (#4205, #4232)
+- The marketplace deploy reads past base spends from
+  `BaseServiceSpendRecorded` events, and its rehearsal on a local fork of
+  Base or Gnosis mainnet now lands with its checks. (#4267)
+- An advisory six-node devnet runs every night. (#4221)
+- The devnet marketplace suite follows the running-epoch listing rule.
+  (#4295)
+- The disabled-test gate also checks Playwright suppressions and brace
+  exclusions. (#4000)
+- The RDF term helpers of the TypeScript packages and the Hermes plugin
+  are generated from one policy file and checked for freshness. (#4169)
+- The memory-layer lifecycle tests run as 11 focused suites. (#4217)
+- The Node 26 CI lane runs the full http-utils refusal suite. (#4061)
 
 ## [10.2.1] - 2026-12-14
 
@@ -7482,6 +9449,7 @@ Storage layout: no changes — KAV10's added `ReentrancyGuard` storage slot land
 - **T6: skip post-publish `dkg:trustLevel` stamps in KA leaf extraction** (`packages/random-sampling/src/kc-extractor.ts`, `packages/random-sampling/test/kc-extractor.test.ts`): the daemon stamps `dkg:trustLevel` (and the legacy `legacy:trustLevel`) onto KCs after publish to mark verification status. The off-chain prover's leaf extractor was hashing these post-publish triples into the proof leaves while the on-chain anchor was set at publish time and never saw them — causing leaf-count mismatch and `V10ProofLeafCountMismatchError` on every public-CG proof attempt. The extractor now filters both predicates via a `POST_PUBLISH_PREDICATES_TO_SKIP` set. Regression test pinned.
 - **T8: devnet publish + cli-invite scripts hardened** (`scripts/devnet-test-publish.sh`, `scripts/devnet-test-cli-invite.sh`, `scripts/_devnet-full-sweep.sh`): `devnet-test-publish.sh` rewritten to use the daemon's `dkg context-graph create` + `dkg context-graph register` CLI (was: hand-rolled HTTP calls with stale request shape). `devnet-test-cli-invite.sh` swapped hardcoded addresses for dynamic discovery, case-insensitive grep on member-status replies, timestamp-suffixed CG slugs for idempotency, corrected the API flow to `sign-join` then `request-join`, and raised polling timeouts. New `_devnet-full-sweep.sh` harness composes the whole suite and is the single command operators should run pre-release to verify a devnet cluster.
 - **prover: expanded `rs.tick.data-corrupted` diagnostics** (`packages/random-sampling/src/prover.ts`): on leaf-count mismatch the log now carries `expectedLeafCount`, `actualLeafCount`, `merkleRoot`, `ciphertextRoot`, and the offending KA id — enough signal to triage the next regression without re-running the sweep with `DEBUG=*`.
+
 ## [10.0.0-rc.9] - 2026-05-17
 
 **Universal Messenger substrate**: every short peer-to-peer DKG protocol (chat, skill request, query-remote, swm-sender-key, private-access, join-request, storage-ack, verify-proposal) now routes through a single reliability layer with at-least-once delivery, receiver-side dedup keyed by `messageId`, sender-side response cache (256 KiB inline; mark-only beyond), SQLite-persisted retry outbox surviving daemon restart, opportunistic flush on `connection:open`, DHT-walk-on-stall recovery, and per-protocol latency observability via `/api/slo`. Architecture in [`docs/messenger.md`](./docs/messenger.md); operator surfaces in [`docs/messenger-operator.md`](./docs/messenger-operator.md); migration recipe in [`docs/messenger-add-protocol.md`](./docs/messenger-add-protocol.md).

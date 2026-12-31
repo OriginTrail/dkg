@@ -252,12 +252,13 @@ describe('catalog placement wait attribution', () => {
     // The supervisor runs the observed repair, passing its admitted attempt's recorder.
     const repair = (agent as any).repairObservedRfc64FinalizedPrivateCatalogPlacementV1.bind(agent);
     vi.spyOn(agent as any, 'repairObservedRfc64FinalizedPrivateCatalogPlacementV1').mockImplementation(
-      async (candidate: any, placement: unknown) => {
+      (candidate: any, placement: unknown) => {
         if (candidate.kaUal !== blocker.kaUal) return repair(candidate, placement);
         enterBlocker();
-        await blockerGate;
-        await repairs().delete(candidate);
-        return 'repaired';
+        return { kind: 'admitted', completion: blockerGate.then(async () => {
+          await repairs().delete(candidate);
+          return 'repaired' as const;
+        }) };
       },
     );
 
@@ -312,6 +313,7 @@ describe('catalog placement wait attribution', () => {
     const finalize = vi.fn(async (_input: unknown, _ctx: unknown) => {});
     (agent as any)._finalizeRecoveredQueuedKnowledgeAssetVmPublish = finalize;
     (agent as any).namedKaRecoveryPendingLog = new NamedKaRecoveryPendingLog();
+    Object.assign(agent, { publisher: {}, defaultAgentAddress: `0x${'11'.repeat(20)}` });
     await agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish({
       job: { jobId: 'job-recovered' },
       request: { contextGraphId: 'recovered-cg', name: 'recovered' },
@@ -324,7 +326,7 @@ describe('catalog placement wait attribution', () => {
 
   it('runs a repair called outside the supervisor against the inert recorder', async () => {
     const agentLike = Object.create(DKGAgent.prototype) as DKGAgent;
-    const observed = vi.fn(async () => 'already-complete' as const);
+    const observed = vi.fn(() => ({ kind: 'admitted', completion: Promise.resolve('already-complete') }));
     Reflect.set(agentLike, 'repairObservedRfc64FinalizedPrivateCatalogPlacementV1', observed);
     const marker = Object.freeze({ kaUal: 'did:dkg:otp:20430/0x1/1' }) as unknown as
       Rfc64FinalizedPrivatePlacementRepairV1;

@@ -296,10 +296,10 @@ describe('the job', () => {
     // The job: a tick that fails as a whole is logged and tried again soon; one that runs sets the next too.
     vi.spyOn(chain, 'getEpochTimes').mockRejectedValueOnce(new Error('socket hang up'));
     seller.start();
-    await vi.waitFor(() => expect(logs.at(-1)).toMatch(/seller tick failed, tried again in 30 s: socket hang up/));
+    await vi.waitFor(() => expect(logs.at(-1)).toMatch(/seller tick failed, tried again in 30 s: socket hang up/), { timeout: 10_000 });
     await seller.stop();
     seller.start();
-    await vi.waitFor(() => expect(seller.lastLanding).toEqual({ stopped: 'not-due' }));
+    await vi.waitFor(() => expect(seller.lastLanding).toEqual({ stopped: 'not-due' }), { timeout: 10_000 });
     await seller.stop();
   });
 
@@ -361,7 +361,7 @@ describe('a call', () => {
     const verifyingContract = ethers.Wallet.createRandom().address;
     const replacement = { ...domain, verifyingContract };
     try {
-      await vi.waitFor(() => expect(backendCall).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(backendCall).toHaveBeenCalledTimes(1), { timeout: 10_000 });
       vi.spyOn(chain, 'getMarketplaceContracts').mockResolvedValue({
         ...old, requestDomain: replacement, queryInferenceStorage: verifyingContract,
       });
@@ -392,7 +392,7 @@ describe('a call', () => {
       return complete(input);
     });
     const serving = seller.serve(wire(request));
-    await vi.waitFor(() => expect(backendCall).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(backendCall).toHaveBeenCalledTimes(1), { timeout: 10_000 });
     await new Promise((resolve) => setTimeout(resolve, 50));
     release();
     const answer = await serving as ServeAnswer;

@@ -17,7 +17,7 @@ describe('run registry failure finalization', () => {
     const terminal = registry.finish(admitted.run);
     expect(events.map(event => event.type)).toEqual(['status', 'error', 'done']);
     expect(events[1]).toEqual({ type: 'error', runId: 'failed-run', message: error instanceof Error ? error.message : error });
-    expect(terminal).toMatchObject({ completed: 0, errors: 1, byOp: {} });
+    expect(terminal).toEqual(expect.objectContaining({ completed: 0, errors: 1, byOp: {} }));
     expect(client.end).toHaveBeenCalledOnce();
     const frozen = structuredClone(terminal);
     const successor = registry.admit('successor', 1);

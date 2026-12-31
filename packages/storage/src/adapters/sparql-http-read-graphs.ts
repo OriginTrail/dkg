@@ -22,6 +22,18 @@ export type { ReadGraphCapableAdapter } from '../read-graph/adapter-contract.js'
  * oxigraph-server runs update requests side by side, each on its own snapshot,
  * so `serialUpdates` is false: a request whose response was lost may still be
  * running when the next one starts.
+ *
+ * The Oxigraph server the daemon started for this process (`startManagedOxigraph`
+ * says so in the managed runtime's hooks; a configuration cannot) also declares
+ * `settlesEarlierProcessUpdates`. The store's LOCK lets one server at
+ * a time open it, and a daemon start never adopts or reuses a server that is
+ * already running (`startManagedOxigraph` in the CLI). A start stops an earlier
+ * server the orphan reclaim recognises; one the reclaim leaves running (an
+ * unrecorded holder whose parent is alive, or any holder while the owner record
+ * cannot be read) keeps the LOCK, and the new start fails on it. So the server
+ * this process sends to opened the store after the earlier one had stopped,
+ * and an update the earlier process sent has committed or ended before this
+ * process's first request.
  */
 const METHODS: readonly ReadGraphPlannedMethod[] = Object.freeze([
   'insert', 'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'deleteBySubjectPrefix', 'dropGraph', 'replaceAssetGroup',
@@ -30,9 +42,13 @@ const METHODS: readonly ReadGraphPlannedMethod[] = Object.freeze([
 const ATOMIC_UPDATES: ReadGraphAdapterCapabilities = Object.freeze({ methods: METHODS, serialUpdates: false });
 const BEST_EFFORT: ReadGraphAdapterCapabilities = Object.freeze({ methods: Object.freeze([]), serialUpdates: false });
 
-/** The capabilities of a SparqlHttpStore whose endpoint does, or does not, run a multi-operation update as one transaction. */
-export function sparqlHttpReadGraphCapabilities(atomicUpdates: boolean): ReadGraphAdapterCapabilities {
-  return atomicUpdates ? ATOMIC_UPDATES : BEST_EFFORT;
+/**
+ * The capabilities of a SparqlHttpStore whose endpoint does, or does not, run a multi-operation update as one
+ * transaction. `settlesEarlierProcessUpdates` is the daemon's word that it started the server for this process.
+ */
+export function sparqlHttpReadGraphCapabilities(atomicUpdates: boolean, settlesEarlierProcessUpdates = false): ReadGraphAdapterCapabilities {
+  if (!atomicUpdates) return BEST_EFFORT;
+  return settlesEarlierProcessUpdates ? Object.freeze({ ...ATOMIC_UPDATES, settlesEarlierProcessUpdates }) : ATOMIC_UPDATES;
 }
 
 /**

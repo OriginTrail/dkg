@@ -39,12 +39,13 @@ vi.mock('../src/ui/api.js', async (importOriginal) => {
 // so tests can drive a fake `join_request` event without standing
 // up an EventSource.
 const nodeEventsMock = vi.hoisted(() => {
-  const handlers = new Set<(event: { type: string; data: Record<string, unknown> }) => void>();
+  const handlers = new Set<(event: { type: string; data: Record<string, unknown>; from?: string }) => void>();
   return {
+    announce: vi.fn(),
     useNodeEvents: (handler: (event: { type: string; data: Record<string, unknown> }) => void) => {
       handlers.add(handler);
     },
-    emit(event: { type: string; data: Record<string, unknown> }) {
+    emit(event: { type: string; data: Record<string, unknown>; from?: string }) {
       handlers.forEach(h => h(event));
     },
     reset() { handlers.clear(); },
@@ -52,6 +53,7 @@ const nodeEventsMock = vi.hoisted(() => {
 });
 vi.mock('../src/ui/hooks/useNodeEvents.js', () => ({
   useNodeEvents: nodeEventsMock.useNodeEvents,
+  announceJoinDecision: nodeEventsMock.announce,
 }));
 
 import {
@@ -113,10 +115,21 @@ describe('Context Graph IA and Overview', () => {
         const cg = { id: 'public-readable', name: 'Readable graph', callerInvolved: false, ...state };
         expect(belongsInMyProjectsSidebar(cg, null)).toBe(false);
         expect(belongsInPublicSidebar(cg, null)).toBe(true);
-        expect(classifyPublicEntry(cg)).toBe(state.subscribed || state.synced ? 'project' : 'catalogue');
+        expect(classifyPublicEntry(cg)).toBe(state.subscribed ? 'project' : 'catalogue');
       }
     } finally { await act(async () => root.unmount()); }
   });
+
+  it.each([[true, 'No project profile found. Select a memory layer below'], [false, null]])(
+    'with noProfile %j, the card says %j', async (noProfile, expected) => {
+      const { container, root } = await render(React.createElement(ProjectOverviewCard, {
+        cg: { id: 'raw', name: 'Raw graph' }, memory: baseMemory, participants: [], noProfile,
+      }));
+      const note = container.querySelector('.v10-po [role="status"]')?.textContent ?? null;
+      if (expected) expect(note).toContain(expected);
+      else expect(note).toBeNull();
+      await act(async () => root.unmount());
+    });
 
   beforeEach(() => {
     document.body.innerHTML = '';
@@ -718,6 +731,35 @@ describe('Context Graph IA and Overview', () => {
     await act(async () => root.unmount());
   });
 
+  it.each([
+    ['Approve', 'join_approved', apiMock.approveJoinRequest],
+    ['Reject join request', 'join_rejected', apiMock.rejectJoinRequest],
+  ] as const)('PendingJoinRequestsSection announces its own "%s" once it went through, and not a failed one', async (name, type, call) => {
+    apiMock.listJoinRequests.mockResolvedValue({ requests: [{ agentAddress: '0x1111111111111111111111111111111111111111', name: 'Joiner', status: 'pending' }] });
+    nodeEventsMock.announce.mockClear();
+    const { container, root } = await render(
+      React.createElement(PendingJoinRequestsSection, { contextGraphId: 'cg-join', curatorStatus: 'curator' as const }),
+    );
+    const press = () => act(async () => {
+      [...container.querySelectorAll('button')]
+        .find(button => (button.getAttribute('aria-label') ?? button.textContent ?? '').trim() === name)!.click();
+    });
+
+    call.mockRejectedValueOnce(new Error('unreachable'));
+    await press();
+    expect(nodeEventsMock.announce).not.toHaveBeenCalled();
+    await press();
+    expect(nodeEventsMock.announce.mock.calls).toEqual([[type, 'cg-join', 'overview']]);
+
+    const reads = apiMock.listJoinRequests.mock.calls.length;
+    await act(async () => { nodeEventsMock.emit({ type, data: { contextGraphId: 'cg-join' }, from: 'overview' }); });
+    expect(apiMock.listJoinRequests, 'its own answer is not read again').toHaveBeenCalledTimes(reads);
+    await act(async () => { nodeEventsMock.emit({ type, data: { contextGraphId: 'cg-join' }, from: 'bell' }); });
+    expect(apiMock.listJoinRequests).toHaveBeenCalledTimes(reads + 1);
+
+    await act(async () => root.unmount());
+  });
+
   it('PendingJoinRequestsSection tags itself with data-section="join-requests" when curatorStatus is "curator"', async () => {
     const { container, root } = await render(
       React.createElement(PendingJoinRequestsSection, {
@@ -856,6 +898,67 @@ describe('Context Graph IA and Overview', () => {
       nodeEventsMock.emit({ type: 'join_rejected', data: { contextGraphId: 'cg-join' } });
     });
     expect(apiMock.listJoinRequests).toHaveBeenCalledTimes(3);
+
+    await act(async () => root.unmount());
+  });
+
+  it.each([
+    ['Approve', 'approve', apiMock.approveJoinRequest],
+    ['Reject join request', 'reject', apiMock.rejectJoinRequest],
+  ] as const)('PendingJoinRequestsSection keeps the request when "%s" is refused and says why', async (name, verb, call) => {
+    const bob = '0xabc1230000000000000000000000000000000123';
+    apiMock.listJoinRequests.mockResolvedValue({ requests: [{ agentAddress: bob, status: 'pending', name: 'Pending Bob' }] } as any);
+    const onParticipantsChanged = vi.fn();
+    const { container, root } = await render(
+      React.createElement(PendingJoinRequestsSection, {
+        contextGraphId: 'cg-join',
+        curatorStatus: 'curator' as const,
+        onParticipantsChanged,
+      }),
+    );
+    const click = async () => {
+      const button = [...container.querySelectorAll('button')]
+        .find(node => (node.getAttribute('aria-label') ?? node.textContent?.trim()) === name);
+      await act(async () => { button!.click(); });
+    };
+    const alerts = () => [...container.querySelectorAll('[role="alert"]')].map(node => node.textContent);
+    expect(alerts()).toEqual([]);
+
+    call.mockRejectedValueOnce(new apiMock.HttpError(400, 'Pending join request generation does not match its signed delegation'));
+    await click();
+    expect(alerts()).toEqual([`Couldn’t ${verb} 0xabc1…0123: pending join request generation does not match its signed delegation.`]);
+    expect(container.textContent).toContain('Pending Bob');
+
+    // The node's own text for someone who isn't the curator holds full agent ids.
+    call.mockRejectedValueOnce(new apiMock.HttpError(400, 'Only the context graph curator can manage join requests for "cg-join". '
+      + `Owner=did:dkg:agent:0xdef, caller=did:dkg:agent:${bob}.`));
+    await click();
+    expect(alerts()).toEqual([`Only the curator can ${verb} join requests.`]);
+    expect(container.textContent).toContain('Pending Bob');
+    expect(onParticipantsChanged).not.toHaveBeenCalled();
+
+    // The reason stays when an event reads the list again without the request.
+    apiMock.listJoinRequests.mockResolvedValueOnce({ requests: [] });
+    await act(async () => { nodeEventsMock.emit({ type: 'join_request', data: { contextGraphId: 'cg-join' } }); });
+    expect(container.textContent).toContain('No pending join requests.');
+    expect(alerts()).toHaveLength(1);
+    await act(async () => { nodeEventsMock.emit({ type: 'join_request', data: { contextGraphId: 'cg-join' } }); });
+
+    call.mockResolvedValueOnce({ ok: true });
+    await click();
+    expect(alerts()).toEqual([]);
+    expect(container.textContent).toContain('No pending join requests.');
+    expect(onParticipantsChanged).toHaveBeenCalledTimes(1);
+
+    // Handled elsewhere: the list is read again, and that is no error.
+    await act(async () => { nodeEventsMock.emit({ type: 'join_request', data: { contextGraphId: 'cg-join' } }); });
+    call.mockRejectedValueOnce(new apiMock.HttpError(400, `No pending join request found from ${bob}`));
+    apiMock.listJoinRequests.mockResolvedValueOnce({ requests: [] });
+    await click();
+    expect(alerts()).toEqual([]);
+    expect(container.querySelector('[role="status"]')?.textContent).toBe('The request from 0xabc1…0123 was already handled.');
+    expect(container.textContent).toContain('No pending join requests.');
+    expect(onParticipantsChanged).toHaveBeenCalledTimes(2);
 
     await act(async () => root.unmount());
   });

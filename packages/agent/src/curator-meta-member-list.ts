@@ -22,13 +22,14 @@ import {
 } from '@origintrail-official/dkg-core';
 import { PreparedSubjectProjection, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { stripLiteral } from './dkg-agent-utils.js';
+import { FORMER_MEMBER_PREDICATES } from './member-readmission.js';
 
 /** The root `_meta` predicates of a graph's member list. */
 export const MEMBER_LIST_ROOT_PREDICATES: readonly string[] = Object.freeze([
   DKG_ONTOLOGY.DKG_ALLOWED_AGENT,
   DKG_ONTOLOGY.DKG_PARTICIPANT_AGENT,
   DKG_ONTOLOGY.DKG_ALLOWED_PEER,
-  DKG_ONTOLOGY.DKG_REVOKED_AGENT,
+  ...FORMER_MEMBER_PREDICATES,
 ]);
 
 /**
@@ -93,7 +94,7 @@ export async function hasLocalMemberList(
   metaGraph: string,
   contextGraphUri: string,
 ): Promise<boolean> {
-  const kept = MEMBER_LIST_ROOT_PREDICATES.filter((predicate) => predicate !== DKG_ONTOLOGY.DKG_REVOKED_AGENT);
+  const kept = MEMBER_LIST_ROOT_PREDICATES.filter((predicate) => !FORMER_MEMBER_PREDICATES.has(predicate));
   const result = await store.query(`
     ASK WHERE {
       GRAPH <${assertSafeIri(metaGraph)}> {
@@ -120,7 +121,7 @@ export function prepareCuratorMetaReplacement(
   return new PreparedSubjectProjection(keepLocalMembers
     ? { graph, root, keepPredicates: MEMBER_LIST_ROOT_PREDICATES }
     : {
-      graph, root, keepPredicates: [DKG_ONTOLOGY.DKG_REVOKED_AGENT],
+      graph, root, keepPredicates: [...FORMER_MEMBER_PREDICATES],
       related: { subjectPrefix: memberDelegationPrefix(contextGraphId), anchors: DELEGATION_SUBJECT_PREDICATES },
     }, snapshot);
 }

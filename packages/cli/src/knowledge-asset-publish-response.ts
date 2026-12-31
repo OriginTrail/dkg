@@ -39,6 +39,7 @@ export type ConfirmedCatalogObligationPendingResponseV1 = ConfirmedCatalogObliga
 export type KnowledgeAssetPublishResponse = OrdinaryKnowledgeAssetPublishResponse | ConfirmedCatalogObligationPendingResponseV1;
 
 export interface OrdinaryKnowledgeAssetPublishResponse {
+  publishAttribution?: import('@origintrail-official/dkg-chain').PublishAttribution;
   readonly catalogObligationPending?: false;
   readonly code?: string;
   kaId?: string;
@@ -50,6 +51,8 @@ export interface OrdinaryKnowledgeAssetPublishResponse {
   error?: string;
   errors?: KnowledgeAssetLifecycleError[];
   contextGraphError?: unknown;
+  /** Present when the clear of shared memory asked for with `clearAfter` failed, or was held back because another publish of the graph is open. The publish itself is confirmed. */
+  sharedMemoryClearError?: string;
   [key: string]: unknown;
 }
 
@@ -67,4 +70,5 @@ export type FinalizedAssertionPublishResponse = ConfirmedCatalogObligationPendin
     blockNumber?: number;
     storageAckPeerIds?: string[];
     contextGraphError?: string;
+    sharedMemoryClearError?: string;
   };

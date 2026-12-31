@@ -83,6 +83,27 @@ describe('parseQueryParams', () => {
     expect(params.outputEPC).toBe('urn:out');
   });
 
+  it.each([
+    ['epc', 'MATCH_epc'],
+    ['anyEPC', 'MATCH_anyEPC'],
+    ['parentID', 'MATCH_parentID'],
+    ['inputEPC', 'MATCH_inputEPC'],
+    ['outputEPC', 'MATCH_outputEPC'],
+    ['bizStep', 'EQ_bizStep'],
+    ['bizLocation', 'EQ_bizLocation'],
+    ['action', 'EQ_action'],
+    ['disposition', 'EQ_disposition'],
+    ['readPoint', 'EQ_readPoint'],
+    ['configurationId', 'EQ_configurationId'],
+    ['shipmentId', 'EQ_shipmentId'],
+    ['from', 'GE_eventTime'],
+    ['to', 'LT_eventTime'],
+  ])('the filter %s means the same as its standard name %s', (name, standardName) => {
+    const filter = { finalized: true, [name]: 'urn:value' };
+    expect(parseQueryParams(new URLSearchParams({ [name]: 'urn:value' }))).toEqual(filter);
+    expect(parseQueryParams(new URLSearchParams({ [standardName]: 'urn:value' }))).toEqual(filter);
+  });
+
   it('standard name takes precedence when both standard and alias are provided', () => {
     const sp = new URLSearchParams('MATCH_epc=urn:standard&epc=urn:alias');
     const params = parseQueryParams(sp);

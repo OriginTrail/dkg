@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Choose where a DKG node keeps its graph data: the default Oxigraph server, Blazegraph, an embedded store or your own SPARQL endpoint."
 ---
 
 # Storage Backends
@@ -13,9 +14,34 @@ A DKG node keeps its knowledge in a triple store. The store you choose decides h
 
 New installs use a **daemon-managed local Oxigraph server** (`store.backend: "oxigraph-server"`). `dkg init`, `dkg openclaw/hermes/mcp setup` and the wizard default all write this block. The daemon fetches the pinned `oxigraph` binary on first boot and runs it on loopback. It gives concurrent reads (MVCC) and incremental RocksDB persistence.
 
-A config with **no** `store` block falls back to the embedded, in-process **`oxigraph-worker`**. It is a single-writer store that rewrites its N-Quads dump under `dataDir` on every flush. It suits development and small nodes.
+A config with **no** `store` block falls back to the embedded, in-process **`oxigraph-worker`**. It is a single-writer store that rewrites its N-Quads dump under `dataDir` on every flush. It suits development and small nodes. Up to 750,000 rows, the store answers nothing while a save reads all rows: about a second, but longer in the first save after a start. With 750,000 rows that first save took 9 seconds on a fairly busy computer, 13 to 25 seconds under heavy load, and up to 87 seconds with a heap of 1 GB (31 to 205 seconds in 10.2.7 and earlier). With more rows, questions wait only while one graph is read, and writes wait until the save has read the whole store: about four seconds with a million rows on a busy computer.
+
+A node on the embedded store says so in its log at the start and in `dkg status`. That is no reason to change `store.backend`:
+
+- The new store starts empty. The node does not move your data, and it refuses to start on the new store until you set `DKG_ACCEPT_STORE_RESET=1`.
+- The node remembers how far it has read the chain, and a change of the store does not reset that. So it does not fetch older published assets again by itself.
+- Drafts, and anything else only your node holds, stay behind in `store.nq`. Large texts lie beside it in `literal-blobs`. Keep both, best as a copy outside `dataDir`: when a release changes the network's chain marker, the node renames `store.nq` to `store.nq.pre-wipe-…` and keeps only the newest three of these files.
 
 The async share and publish queues can also get store slots of their own, called the store control path. It is on for Blazegraph and managed Oxigraph stores on hosts with more than 2 CPUs. It is off for other backends, including `sparql-http`, and on hosts with 2 CPUs or fewer. The embedded store never uses it. To change it, see [Async Queue Operations](async-queue-operations.md#store-control-path).
+
+### Embedded snapshot timing
+
+The daemon's `oxigraph-worker` uses an adaptive delay. It ignores
+`store.options.flushDelayMs`. Only callers that construct the embedded
+store directly can set `flushDelayMs`.
+
+When both saves succeed, a write just after snapshot capture waits for
+that save to finish, the delay and the next save before it is durable.
+If each save takes three seconds and the delay is five seconds, a crash
+can lose about
+eleven seconds of writes. Longer saves can extend this window. The
+managed Oxigraph server persists data incrementally through RocksDB.
+
+A failed background save leaves pending writes in memory. There is no
+automatic retry timer after failure. On an idle store the loss window
+can keep growing even after disk space is restored. Check the flush
+error, correct its cause and confirm a successful save. The next write
+schedules a retry or an explicit flush can retry immediately.
 
 ## External SPARQL store: `sparql-http`
 
@@ -177,6 +203,13 @@ When you pick the `blazegraph` backend in `dkg init` and leave the URL blank, th
 A new container's Java VM gets a bounded heap and `-XX:+ExitOnOutOfMemoryError`. If Blazegraph runs out of heap, the VM exits, the container stops, and its restart policy starts it again on the same journal, instead of leaving Blazegraph running without answering. The heap is 40% of the memory Docker reports (`docker info`: the host's memory on Linux, the virtual machine's under Docker Desktop), kept within 2–8 GiB. To choose it yourself, set `DKG_BLAZEGRAPH_HEAP_MB` to a whole number of MiB, such as `4096`, before `dkg init` creates the container; any other value stops provisioning with an error. The heap is set when the container is created: a container created before 10.2.2 keeps the Java VM's default heap until it is recreated, as described in [Move an existing container onto the bounded heap](#move-an-existing-container-onto-the-bounded-heap).
 
 A reused legacy container is never recreated automatically, because doing so could discard its journal. If its volume or log policy does not match the current configuration, the CLI prints explicit backup/migration and unbounded-log warnings instead.
+
+With the `blazegraph` backend, `dkg status` and `GET /api/status?probeStore=true`
+read one entry from the named store identity graph. This catches a stalled index
+even when a basic `ASK` still works. An empty answer counts as reachable. If the
+read is still pending after five seconds, status reports `no-answer`. Concurrent
+checks share the pending read. The probe writes nothing and never restarts the
+container.
 
 #### Move an existing container onto the bounded heap
 

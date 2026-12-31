@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { MockChainAdapter } from '@origintrail-official/dkg-chain';
+import { MockChainAdapter, type ChainEvent, type EventFilter } from '@origintrail-official/dkg-chain';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DKGAgent } from '../../src/dkg-agent.js';
 
@@ -9,6 +9,12 @@ const dataDir = process.argv[2]!;
 const noChain = process.argv[3] === 'none';
 class BackfillChain extends MockChainAdapter {
   async getBlockNumber() { return 20_000_000; }
+  // Over 2,000 pages, and the poller reads them without a pause. Each one takes
+  // time, as a real one does, so the backfill is still running at the stop below.
+  override async *listenForEvents(filter: EventFilter): AsyncIterable<ChainEvent> {
+    await new Promise(resolve => setTimeout(resolve, 5));
+    yield* super.listenForEvents(filter);
+  }
 }
 // Two normal startups consume the same protected journal. No process.exit,
 // unref, or private timer cleanup: leaked background work prevents natural exit.

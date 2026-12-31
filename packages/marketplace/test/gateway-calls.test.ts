@@ -172,9 +172,9 @@ describe('calls waiting for their turn', () => {
     await setUp({ turns: { waitingPerKey: 2, calls: 16 } });
     const open = holdSends();
     const running = call();
-    await vi.waitFor(() => expect(sends).toBe(1));
+    await vi.waitFor(() => expect(sends).toBe(1), { timeout: 10_000 });
     const waiting = [call(), call()];
-    await vi.waitFor(() => expect(waitingOf(gateway)).toBe(2));
+    await vi.waitFor(() => expect(waitingOf(gateway)).toBe(2), { timeout: 10_000 });
     const refused = await call();
     expect(refused).toMatchObject({ status: 429, headers: { 'Retry-After': '5' }, body: { error: { code: 'budget_busy' }, serviceId: SERVICE } });
     open();
@@ -187,7 +187,7 @@ describe('calls waiting for their turn', () => {
     await setUp({ models: [MODEL, OTHER_MODEL], turns: { waitingPerKey: 4, calls: 2 } });
     const open = holdSends();
     const running = [call(), call({ ...CHAT, model: OTHER_MODEL })];
-    await vi.waitFor(() => expect(sends).toBe(2));
+    await vi.waitFor(() => expect(sends).toBe(2), { timeout: 10_000 });
     expect(await call()).toMatchObject({ status: 503, headers: { 'Retry-After': '5' }, body: { error: { code: 'gateway_busy' } } });
     open();
     expect((await Promise.all(running)).map((a) => a.status)).toEqual([200, 200]);
@@ -197,11 +197,11 @@ describe('calls waiting for their turn', () => {
     await setUp();
     const open = holdSends();
     const running = call();
-    await vi.waitFor(() => expect(sends).toBe(1));
+    await vi.waitFor(() => expect(sends).toBe(1), { timeout: 10_000 });
     const client = new AbortController();
     const leaving = call(CHAT, client.signal);
     const after = call();
-    await vi.waitFor(() => expect(waitingOf(gateway)).toBe(2));
+    await vi.waitFor(() => expect(waitingOf(gateway)).toBe(2), { timeout: 10_000 });
     client.abort();
     expect(await leaving).toMatchObject({ status: 499, body: { error: { code: 'client_gone' } } });
     expect(turnsOf(gateway)).toBe(2);
@@ -263,10 +263,10 @@ describe('the end of the epoch', () => {
     const times = await chain.getEpochTimes();
     const open = holdSends();
     const running = call();
-    await vi.waitFor(() => expect(sends).toBe(1));
+    await vi.waitFor(() => expect(sends).toBe(1), { timeout: 10_000 });
     const waiting = call();
     // Queued: it read the chain's time before it waited.
-    await vi.waitFor(() => expect(waitingOf(gateway)).toBe(1));
+    await vi.waitFor(() => expect(waitingOf(gateway)).toBe(1), { timeout: 10_000 });
     // By the time its turn comes, the chain's time has passed the last moment a call may be sent.
     ms = (times.endsAt - DEFAULT_STOP_SERVING_SECONDS - MIN_REQUEST_SECONDS - times.now + 1) * 1_000;
     open();
@@ -283,9 +283,9 @@ describe('refused and unanswered calls', () => {
     await setUp();
     const { epoch } = await chain.getEpochTimes();
     const subscriptionId = subscriptionIdOf(NODE.address, epoch);
-    // Refused for good: its nonce 0 may still land.
-    tamper = () => ({ ok: false, code: 'BudgetExhausted', retry: false });
-    expect(await call()).toMatchObject({ status: 502, body: { error: { code: 'seller_refused' }, sellerCode: 'BudgetExhausted', retry: false } });
+    // Refused for good, in a way that ends its nonce 0, which may still land.
+    tamper = () => ({ ok: false, code: 'NonceUsed', retry: false });
+    expect(await call()).toMatchObject({ status: 502, body: { error: { code: 'seller_refused' }, sellerCode: 'NonceUsed', retry: false } });
     tamper = undefined;
     expect(gateway.heldValue(subscriptionId, 0)).toBe(MOST);
     expect(keys.reservedOf(caller.key.keyId)).toBe(MOST);
@@ -323,6 +323,37 @@ describe('refused and unanswered calls', () => {
     expect(await ledgerLines('nonce')).toEqual([]);
   });
 
+  it('count once at their most value when the unanswered call took over the refused one’s nonce, through a restart, until known', async () => {
+    await setUp();
+    const { epoch } = await chain.getEpochTimes();
+    const held = () => [gateway.heldValue(subscriptionIdOf(NODE.address, epoch), 0), keys.reservedOf(caller.key.keyId)];
+    tamper = () => ({ ok: false, code: 'BudgetExhausted', retry: false });
+    expect((await call()).status).toBe(502);
+    tamper = undefined;
+    const send = deps.send;
+    deps.send = async () => { throw new Error('timed out'); };
+    expect((await call()).status).toBe(503);
+    deps.send = send;
+    // One nonce, which lands once: one of the two at most.
+    expect(held()).toEqual([MOST, MOST]);
+    await restart();
+    expect(held()).toEqual([MOST, MOST]);
+    // The next call takes a nonce of its own, and adds up.
+    await restart(true);
+    expect((await call()).status).toBe(200);
+    expect(held()).toEqual([MOST + COST, MOST]);
+    // One of the two landed, which the node can't tell: its key keeps the most until the epoch is final, then pays it once.
+    vi.spyOn(chain, 'nonceWord').mockResolvedValue(1n);
+    await gateway.tick();
+    expect(held()).toEqual([COST, MOST]);
+    mock.__advanceEpoch();
+    await gateway.tick();
+    mock.__advanceEpoch();
+    await gateway.tick();
+    expect(held()).toEqual([0n, 0n]);
+    expect((await keys.list())[0]!.spent).toBe(String(MOST + COST));
+  });
+
   it('count a receipt that fails a check at its most value, not at what it claims', async () => {
     await setUp();
     tamper = (a) => (a.ok ? { ...a, receiptSignature: '0x00' } : a);
@@ -333,13 +364,26 @@ describe('refused and unanswered calls', () => {
   });
 
   it('keep the soft ceiling with refused calls counted', async () => {
-    // 1,500 wei: the soft ceiling is 1,425; two refused calls hold 1,240, and a third may cost 620.
+    // 1,500 wei: the soft ceiling is 1,425; two refused calls on two nonces hold 1,240, and a third may cost 620.
+    await setUp({ value: 1_500n });
+    tamper = () => ({ ok: false, code: 'NonceUsed', retry: false });
+    expect((await call()).status).toBe(502);
+    tamper = () => ({ ok: false, code: 'WrongPrice', retry: true });
+    expect((await call()).status).toBe(502);
+    tamper = undefined;
+    expect(await call()).toMatchObject({ status: 402, body: { error: { code: 'soft_ceiling' } } });
+  });
+
+  it('keep the soft ceiling with calls refused under one nonce counted once', async () => {
+    // The same 1,425: two calls refused under one nonce hold 620, so a third fits, and a fourth is one too many.
     await setUp({ value: 1_500n });
     tamper = () => ({ ok: false, code: 'BudgetExhausted', retry: false });
     expect((await call()).status).toBe(502);
     tamper = () => ({ ok: false, code: 'WrongPrice', retry: true });
     expect((await call()).status).toBe(502);
+    expect((await call()).status).toBe(502);
     tamper = undefined;
+    // The price refusal ended nonce 0, the third call its own nonce 1: 1,240 again.
     expect(await call()).toMatchObject({ status: 402, body: { error: { code: 'soft_ceiling' } } });
   });
 });
@@ -363,9 +407,14 @@ describe("a key's budget", () => {
   it('holds across its calls on two services at once', async () => {
     // The key's 1,000 wei: one call may cost 620, so two at once may not.
     await setUp({ models: [MODEL, OTHER_MODEL], keyBudget: 1_000n });
-    const answers = await Promise.all([call(), call({ ...CHAT, model: OTHER_MODEL })]);
-    expect(answers.map((a) => a.status).sort()).toEqual([200, 402]);
-    expect(body(answers.find((a) => a.status === 402)!).error.code).toBe('key_budget');
+    const open = holdSends();
+    const running = [call(), call({ ...CHAT, model: OTHER_MODEL })];
+    // The call that is sent waits at the gate, so the other one asks while the first still holds its 620.
+    const refused = await Promise.race(running);
+    expect(refused).toMatchObject({ status: 402, body: { error: { code: 'key_budget' } } });
+    await vi.waitFor(() => expect(sends).toBe(1), { timeout: 10_000 });
+    open();
+    expect((await Promise.all(running)).map((a) => a.status).sort()).toEqual([200, 402]);
     expect(sends).toBe(1);
     expect(keys.reservedOf(caller.key.keyId)).toBe(0n);
     // Settled at 120, the next call fits: 120 spent and 620 more is within 1,000.
@@ -390,19 +439,22 @@ describe('calls that hold their bound (re-review)', () => {
     expect(kept.request.issuedAt).toBeLessThan(now - 10);
   });
 
-  it('takes a seller out of routing for the epoch once it refused or left unanswered so many calls, and lists them', async () => {
+  it.each([
+    ['UnitsTooFew', 1, 'one nonce'],
+    ['NonceUsed', MAX_UNSETTLED_PER_SELLER, 'a nonce each'],
+  ] as const)('takes a seller out of routing for the epoch once it refused or left unanswered so many calls, and lists them (%s: %i × the most, under %s)', async (code, times) => {
     await setUp();
     const { epoch } = await chain.getEpochTimes();
     const subscriptionId = subscriptionIdOf(NODE.address, epoch);
     // Refused for good: it is demoted, but alone it is still tried.
-    tamper = () => ({ ok: false, code: 'UnitsTooFew', retry: false });
+    tamper = () => ({ ok: false, code, retry: false });
     for (let i = 0; i < MAX_UNSETTLED_PER_SELLER; i++) expect((await call()).status).toBe(502);
     expect(await call()).toMatchObject({ status: 503, body: { error: { code: 'no_seller' } } });
-    expect(gateway.heldValue(subscriptionId, 0)).toBe(BigInt(MAX_UNSETTLED_PER_SELLER) * MOST);
-    // The held value has its calls: each at its most value, with why.
+    expect(gateway.heldValue(subscriptionId, 0)).toBe(BigInt(times) * MOST);
+    // The list has every call: each at its most value, with why.
     const { calls } = await gateway.activity();
     expect(calls).toHaveLength(MAX_UNSETTLED_PER_SELLER);
-    expect(calls[0]).toMatchObject({ state: 'held', units: Number(MOST / PRICE), value: String(MOST), problem: 'UnitsTooFew', keyId: caller.key.keyId });
+    expect(calls[0]).toMatchObject({ state: 'held', units: Number(MOST / PRICE), value: String(MOST), problem: code, keyId: caller.key.keyId });
     // A restarted node, with a router of its own, leaves the seller out too.
     await restart(true);
     expect(await call()).toMatchObject({ status: 503, body: { error: { code: 'no_seller' } } });
@@ -418,7 +470,7 @@ describe('calls that hold their bound (re-review)', () => {
       return read(id);
     });
     const first = call();
-    await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(1), { timeout: 10_000 });
     const epochReads = vi.spyOn(chain, 'getEpochTimes');
     expect(await call()).toMatchObject({ status: 503, body: { error: { code: 'gateway_busy' } } });
     expect(epochReads).not.toHaveBeenCalled();

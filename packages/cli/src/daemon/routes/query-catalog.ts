@@ -181,6 +181,7 @@ export async function handleQueryCatalogRoutes(ctx: RequestContext): Promise<boo
         source: lifecycle.source,
         callerAgentAddress,
         catalogSlug: parsed.catalogSlug,
+        sharedMemoryOptional: true,
       });
     } catch (err: any) {
       if (isApiQueryCallerDisconnected(err) || lifecycle.signal.aborted) {

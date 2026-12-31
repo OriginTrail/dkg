@@ -441,6 +441,46 @@ describe('handleNodeUIRequest node-admin scope', () => {
     expect(calls).toEqual([]);
   });
 
+  describe('operation and query records', () => {
+    const RECORDS: Array<[string, string, string, number]> = [
+      ['GET', '/api/operations', 'getOperations', 200],
+      ['GET', '/api/operations?phases=1', 'getOperationsWithPhases', 200],
+      ['GET', '/api/operations/op-1', 'getOperation', 200],
+      ['GET', '/api/failed-operations', 'getFailedOperations', 200],
+      ['GET', '/api/error-hotspots', 'getErrorHotspots', 200],
+      ['GET', '/api/query-history', 'getQueryHistory', 200],
+      ['GET', '/api/saved-queries', 'getSavedQueries', 200],
+      ['POST', '/api/saved-queries', 'insertSavedQuery', 201],
+      ['PUT', '/api/saved-queries/1', 'updateSavedQuery', 200],
+      ['DELETE', '/api/saved-queries/1', 'deleteSavedQuery', 200],
+    ];
+
+    function recordsDb() {
+      const calls: string[] = [];
+      const db = Object.fromEntries(RECORDS.map(([, , name]) => [name, () => { calls.push(name); return { operation: {} }; }]));
+      return { db, calls };
+    }
+
+    const request = (method: string, path: string) => fetch(`${baseUrl}${path}`, {
+      method, ...(method === 'POST' || method === 'PUT' ? { body: '{"name":"n","sparql":"ASK {}"}' } : {}),
+    });
+
+    it.each(RECORDS)('%s %s is for node-admin scope', async (method, path, read, status) => {
+      const { db, calls } = recordsDb();
+      for (const admin of [false, undefined]) {
+        harness.setArgs(scopedArgs({ admin, db }));
+        const refused = await request(method, path);
+        expect(refused.status).toBe(403);
+        expect((await refused.json()).error).toMatch(/requires a node-level admin token/);
+      }
+      expect(calls).toEqual([]);
+
+      harness.setArgs(scopedArgs({ admin: true, db }));
+      expect((await request(method, path)).status).toBe(status);
+      expect(calls).toEqual([read]);
+    });
+  });
+
   it('rejects node settings changes without node-admin scope and leaves them unchanged', async () => {
     const { db, calls } = recordingDb();
     harness.setArgs(scopedArgs({

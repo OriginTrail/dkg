@@ -234,4 +234,15 @@ describe('marketplace Treasury', () => {
       { method: 'POST', url: '/api/marketplace/accounts/18/service-spending', body: { enabled: false } },
     ]);
   });
+
+  it('shows the balances and no address where the node leaves the addresses out', async () => {
+    recordNode();
+    const funding = fundingWith([{ ...owned, grant: { ...grant, buyer: null as never }, buyerWallets: [], publisherWallets: [] }]);
+    const c = await render(React.createElement(Treasury, { funding: { ...funding, buyerWallet: { ...funding.buyerWallet, address: null } }, onChanged: () => undefined }));
+    expect(byTestId(c, 'mkt-buyer-wallet')?.textContent).toContain(funding.buyerWallet.ethEther);
+    expect(byTestId(c, 'mkt-buyer-wallet-copy')).toBeNull();
+    expect(row(c, '7').textContent).not.toContain('0x');
+    const withAddress = await render(React.createElement(Treasury, { funding, onChanged: () => undefined }));
+    expect(byTestId(withAddress, 'mkt-buyer-wallet-copy')).not.toBeNull();
+  });
 });

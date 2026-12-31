@@ -5,6 +5,7 @@ import {
   createResolveCurrentWorkspaceGossipPayload,
   DKGPublisher,
   getPromoteFailureDisposition,
+  type ShareStatementTerms,
 } from '@origintrail-official/dkg-publisher';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import {
@@ -86,6 +87,8 @@ describe('DKGAgent assertion promote boundary', () => {
       agent.getContextGraphOnChainPolicy = vi.fn(async () => ({ accessPolicy: chainPolicy }));
       agent.readLocalAccessPolicyEnum = vi.fn(async () => localPolicy);
       agent.afterDurableSwmPromotionV1 = vi.fn(async () => undefined);
+      const statement = new Uint8Array(64);
+      agent.signShareStatement = vi.fn(async () => statement);
       const assertionPromote = vi.fn(async (..._args: Parameters<DKGPublisher['assertionPromote']>) => ({
         promotedCount: 1, promotedAllRoots: true, shareOperationId: 'share-operation-1',
       }));
@@ -112,7 +115,10 @@ describe('DKGAgent assertion promote boundary', () => {
           confirmBeforeCommit: expect.any(Function),
           resolveWorkspaceRecipients: expect.any(Function),
           encryptWorkspacePayload: expect.any(Function),
-          ...(expectedPolicy === undefined ? {} : { accessPolicy: expectedPolicy }),
+          signShareStatement: expect.any(Function),
+          ...(expectedPolicy === undefined ? {} : {
+            accessPolicy: expectedPolicy, accessPolicyNamed: options.accessPolicy !== undefined,
+          }),
           ...(options.allowedPeers === undefined ? {} : { allowedPeers: ['peer-a'] }),
         },
       );
@@ -120,6 +126,10 @@ describe('DKGAgent assertion promote boundary', () => {
       await expect(assertionPromote.mock.calls[0]?.[3]?.confirmBeforeCommit?.(payload.message, payload))
         .resolves.toEqual({ applied: true });
       expect(confirmer).toHaveBeenCalledExactlyOnceWith(payload.message, payload);
+      expect(agent.signShareStatement).not.toHaveBeenCalled();
+      const terms = { shareOperationId: 'share-operation-1' } as ShareStatementTerms;
+      await expect(assertionPromote.mock.calls[0]?.[3]?.signShareStatement?.(terms)).resolves.toBe(statement);
+      expect(agent.signShareStatement).toHaveBeenCalledExactlyOnceWith(terms);
       if (options.allowedPeers !== undefined) {
         expect(assertionPromote.mock.calls[0]?.[3]?.allowedPeers).not.toBe(options.allowedPeers);
       }

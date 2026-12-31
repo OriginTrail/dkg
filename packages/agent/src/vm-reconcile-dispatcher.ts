@@ -13,6 +13,7 @@ import {
 import { VmReconcileLocalRpcRefusalWindow } from './internal/vm-reconcile-local-rpc-refusal.js';
 import type { VmReconcileSweepAdmission } from './internal/vm-reconcile-sweep-admission.js';
 import { VmReconcileSweepPlanner } from './internal/vm-reconcile-sweep.js';
+import { VmReconcileLiveCounts } from './internal/vm-reconcile-pass-head.js';
 import {
   ContextGraphNameAbsentError,
   VmReconcileQueueClosedError,
@@ -77,10 +78,10 @@ export interface VmReconcileSchedulingOptions extends VmReconcileDispatcherOptio
   absentTargetBackoff?: VmReconcileAbsentTargetBackoffOptions;
 }
 
-function vmReconcileSourceRank(source: VmReconcileSource): number {
-  if (source === 'manual') return 2;
-  if (source === 'live') return 1;
-  return 0;
+/** What a queued pass runs for once another request joins it. One for a new asset then takes the older ones too. */
+function joinedVmReconcileSource(queued: VmReconcileSource, joining: VmReconcileSource): VmReconcileSource {
+  if (queued === joining) return queued;
+  return queued === 'manual' || joining === 'manual' ? 'manual' : 'live';
 }
 
 /**
@@ -144,8 +145,7 @@ export class VmReconcileDispatcher<T> {
 
   /** Enqueue a low-latency chain-event nudge; suppressed until a sweep after failure. */
   triggerLive(key: string): void {
-    if (this.states.get(key)?.hold === 'live-blocked') return;
-    void this.dispatch(key, 'live').catch(() => undefined);
+    void this.tryDispatchLive(key);
   }
 
   /**
@@ -153,9 +153,9 @@ export class VmReconcileDispatcher<T> {
    * `triggerLive` drops without a trace: the nudge is held after a failed
    * pass, or the bounded queue has no room for it.
    */
-  protected tryDispatchLive(key: string): Promise<T> | undefined {
+  protected tryDispatchLive(key: string, source: 'live' | 'new-asset' = 'live'): Promise<T> | undefined {
     if (this.states.get(key)?.hold === 'live-blocked') return undefined;
-    const outcome = this.admit(key, 'live');
+    const outcome = this.admit(key, source);
     if (!('completion' in outcome)) return undefined;
     void outcome.completion.catch(() => undefined);
     return outcome.completion;
@@ -423,9 +423,7 @@ export class VmReconcileDispatcher<T> {
   private mergeWork(work: VmReconcileDispatchWork<T>, source: VmReconcileSource): void {
     work.automatic ||= source !== 'manual';
     work.periodicRequested ||= source === 'periodic';
-    if (vmReconcileSourceRank(source) > vmReconcileSourceRank(work.source)) {
-      work.source = source;
-    }
+    work.source = joinedVmReconcileSource(work.source, source);
   }
 
   private takeNext(): VmReconcileDispatchWork<T> | undefined {
@@ -504,7 +502,7 @@ export class VmReconcileDispatcher<T> {
           if (
             trailing
             && state.hold === 'live-blocked'
-            && trailing.source === 'live'
+            && trailing.source !== 'manual'
             && !trailing.periodicRequested
           ) {
             // A failing live pass must not immediately retry itself. Preserve
@@ -546,9 +544,9 @@ class VmReconcileRuntimeDispatcher<T> extends VmReconcileDispatcher<T> {
     }));
   }
 
-  /** The runtime's nudge for a graph that waited for sync admission. */
-  nudgeLive(key: string): Promise<T> | undefined {
-    return this.tryDispatchLive(key);
+  /** The runtime's nudge for a caller that must know whether it was taken. */
+  nudgeLive(key: string, source?: 'live' | 'new-asset'): Promise<T> | undefined {
+    return this.tryDispatchLive(key, source);
   }
 }
 
@@ -562,6 +560,8 @@ export type { LocalAdmissionWaitOptions };
  * the agent boundary.
  */
 export class VmReconcileSchedulingRuntime<T> {
+  /** Lets passes that nothing new set off take a graph's asset count from the chain index. */
+  readonly liveCounts = new VmReconcileLiveCounts();
   private readonly dispatcher: VmReconcileRuntimeDispatcher<T>;
   private readonly planner: VmReconcileSweepPlanner;
   private readonly sweepAdmission: VmReconcileSweepAdmission<T>;
@@ -578,7 +578,7 @@ export class VmReconcileSchedulingRuntime<T> {
     let sweepAdmission!: VmReconcileSweepAdmission<T>;
     this.dispatcher = new VmReconcileRuntimeDispatcher(
       async (key, source) => {
-        if (source !== 'periodic') this.deferredSweeps.clear(key);
+        if (source !== 'periodic' && source !== 'new-asset') this.deferredSweeps.clear(key);
         const pass = this.localAdmissionWait.passStarted(key);
         let succeeded = false;
         try {
@@ -625,7 +625,23 @@ export class VmReconcileSchedulingRuntime<T> {
     this.sweepAdmission = sweepAdmission;
   }
 
-  triggerLive(key: string): void { this.dispatcher.triggerLive(key); }
+  /**
+   * Ask for a live pass because there may be news of the graph. True when the
+   * nudge queued or joined one; false when the graph waits for the sweep after
+   * a failed pass, or the queue is full or closed.
+   */
+  triggerLive(key: string): boolean {
+    this.liveCounts.expire(key);
+    return this.continueLive(key);
+  }
+
+  /**
+   * The same for a graph whose own pass has more to do, or a new asset that is due again (#4550): that is no news.
+   */
+  continueLive(key: string, source?: 'live' | 'new-asset'): boolean {
+    return this.dispatcher.nudgeLive(key, source) !== undefined;
+  }
+
   /**
    * Local sync pressure earns a bounded retry, rather than peer backoff: the
    * graph waits in arrival order and is nudged once the node's sync admission

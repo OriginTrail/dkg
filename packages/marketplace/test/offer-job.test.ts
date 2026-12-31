@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
-import { MockChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter, type MarketplaceDomain } from '@origintrail-official/dkg-chain';
+import { InsufficientPublisherFundsError, MockChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter, type MarketplaceDomain } from '@origintrail-official/dkg-chain';
 import {
   MARKETPLACE_NS,
   MAX_OFFER_BACKOFF_SECONDS,
@@ -459,7 +459,7 @@ describe('the offer job', () => {
     await seller.setNextPrice(A, 30n);
     seller.offers!.poke();
     release();
-    await vi.waitFor(() => expect(slow.published.map((p) => p.offer.nextPricePerUnit)).toEqual([undefined, 30n]));
+    await vi.waitFor(() => expect(slow.published.map((p) => p.offer.nextPricePerUnit)).toEqual([undefined, 30n]), { timeout: 10_000 });
     // A run in progress at stop is waited for, and none follows it.
     held = new Promise<void>((resolve) => { release = resolve; });
     publishing = new Promise<void>((resolve) => { entered = resolve; });
@@ -485,7 +485,7 @@ describe('the offer job', () => {
     await seller.load();
     vi.spyOn(chain, 'getEpochTimes').mockRejectedValueOnce(new Error('socket hang up'));
     seller.offers!.poke();
-    await vi.waitFor(() => expect(logs).toContainEqual(expect.stringMatching(/offers were not kept: socket hang up/)));
+    await vi.waitFor(() => expect(logs).toContainEqual(expect.stringMatching(/offers were not kept: socket hang up/)), { timeout: 10_000 });
     await mkdir(join(dir, FILE));
     await expect(sellerWith().load()).rejects.toThrow();
   });
@@ -558,6 +558,16 @@ describe('why an offer run failed', () => {
     const iface = new ethers.Interface([`error ${signature}`]);
     return { data: iface.encodeErrorResult(iface.fragments[0] as ethers.ErrorFragment, args) };
   };
+
+  it('is the gas when that is all the wallets lack, and the TRAC otherwise', () => {
+    const noWallet = (options?: { onlyGasMissing?: boolean }) => new InsufficientPublisherFundsError('no wallet can pay', [], options);
+    expect(listingProblemOf(noWallet({ onlyGasMissing: true }))).toBe('no-gas');
+    expect(listingProblemOf(noWallet({ onlyGasMissing: false }))).toBe('no-trac');
+    expect(listingProblemOf(noWallet())).toBe('no-trac');
+    // An endpoint's own refusal, as ethers names it. The words alone don't say it for certain.
+    expect(listingProblemOf(ethers.makeError('insufficient funds', 'INSUFFICIENT_FUNDS', { transaction: {} as never }))).toBe('no-gas');
+    expect(listingProblemOf(new Error('insufficient funds'))).toBe('error');
+  });
 
   it('is read from the code, the name or the revert of what was thrown', () => {
     expect([

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { ethers } from 'ethers';
 import { DKGQueryEngine } from '@origintrail-official/dkg-query';
 import { startOxigraphSparqlEndpoint } from '../../storage/test/helpers/oxigraph-sparql-endpoint.js';
 import {
@@ -29,6 +30,7 @@ import {
   type SyncPageFetchOptions,
 } from '../src/sync/requester/page-fetch.js';
 import { getSyncCheckpointKey, MemorySyncCheckpointStore } from '../src/sync/checkpoint/state.js';
+import { signedDelegationQuads, TEST_DEPLOYMENT } from './_helpers/signed-delegation.js';
 
 const CURATOR_PEER_ID = '12D3KooWSmU3owJvB9sFw8uApDgKrv2VBMecsGGvgAc4Gq6hB57M';
 
@@ -1475,8 +1477,8 @@ describe('refreshMetaFromCurator', () => {
     rejectedAgent,
   }) => {
     const contextGraphId = `private/partial-curator-replacement-${failure}`;
-    const staleAgent = '0x0000000000000000000000000000000000000011';
-    const freshAgent = '0x0000000000000000000000000000000000000022';
+    const [staleWallet, freshWallet] = [ethers.Wallet.createRandom(), ethers.Wallet.createRandom()];
+    const [staleAgent, freshAgent] = [staleWallet.address.toLowerCase(), freshWallet.address.toLowerCase()];
     const stalePeer = '12D3KooWStaleDelegationPeer';
     const freshPeer = '12D3KooWFreshDelegationPeer';
     const nowMs = Date.now();
@@ -1491,6 +1493,7 @@ describe('refreshMetaFromCurator', () => {
           '0x00000000000000000000000000000000000000a1',
           nowMs,
         ),
+        ...await signedDelegationQuads(contextGraphId, staleWallet, { peerId: stalePeer }),
       ]);
       const freshSnapshot: Quad[] = [
         ...authoritativePrivateMetaQuads(contextGraphId),
@@ -1501,10 +1504,12 @@ describe('refreshMetaFromCurator', () => {
           '0x00000000000000000000000000000000000000a2',
           nowMs,
         ),
+        ...await signedDelegationQuads(contextGraphId, freshWallet, { peerId: freshPeer }),
       ];
       const projection = new ContextGraphMetaProjection(store);
       const readAllowedPeers = () => WorkspaceCryptoMethods.prototype
         .getContextGraphAllowedDelegateePeers.call({
+          chain: { deploymentId: TEST_DEPLOYMENT },
           getCgMeta: (id: string, options?: { signal?: AbortSignal }) => projection.get(
             id,
             options?.signal === undefined ? {} : { signal: options.signal },

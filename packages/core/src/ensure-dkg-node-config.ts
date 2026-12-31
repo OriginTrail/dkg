@@ -31,8 +31,11 @@
  * user-visible output is unchanged from pre-extraction.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import {
+  accessSync, chmodSync, chownSync, closeSync, constants, existsSync, fsyncSync, mkdirSync, openSync, readFileSync,
+  readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync,
+} from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import yaml from 'js-yaml';
 import { resolveDkgConfigHome } from './dkg-home.js';
@@ -87,6 +90,109 @@ function log(msg: string): void {
 
 function dkgDir(): string {
   return resolveDkgConfigHome({ startDir: __dirname });
+}
+
+/** The file a write to `path` lands in: where its links lead, also when the last of them points at no file yet. */
+function writtenFile(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch (err) {
+    if ((err as { code?: unknown }).code !== 'ENOENT') throw err;
+  }
+  let to: string;
+  try {
+    to = readlinkSync(path);
+  } catch {
+    return path;
+  }
+  return writtenFile(resolve(realpathSync(dirname(path)), to));
+}
+
+/**
+ * Whether a rename was refused because the file cannot be replaced though it can still be written: it is mounted on its
+ * own, into a container say (EBUSY, EXDEV), or, on Windows, another program holds it open (EPERM, EACCES).
+ */
+function replaceRefused(err: unknown): boolean {
+  const code = (err as { code?: unknown }).code;
+  return code === 'EBUSY' || code === 'EXDEV' || (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES'));
+}
+
+/**
+ * Whether the file beside the config could not be made because its folder takes no new file, though the config in it
+ * may still be written: a link into a folder of root's, say, or a read-only mount around a writable file.
+ */
+function creationRefused(err: unknown): boolean {
+  const code = (err as { code?: unknown }).code;
+  return code === 'EACCES' || code === 'EPERM' || code === 'EROFS';
+}
+
+/**
+ * Replace the config file at `path` with `data`: written and flushed to a file beside it, which is then renamed over
+ * it, so a full disk or a process that ends halfway does not leave the config cut off. A save that fails leaves the old
+ * file, removes the one it made beside it and says which file it could not save; a file of that name that was there
+ * before is not touched. A link stays one. A file that may not be written, one made read-only say, is refused. A
+ * replaced file keeps its owner, group and permissions; the file beside it is its owner's alone until it has them.
+ *
+ * A file that is there is written in place where a new one cannot take its place, so that whatever could be set up
+ * before still can: when its folder takes no new file (`creationRefused`), when the rename is refused
+ * (`replaceRefused`), and when the new file may not be given the old one's owner and group, so that the config stays
+ * theirs. A write in place that stops halfway does leave the file cut off.
+ */
+function replaceConfigFileSync(path: string, data: string): void {
+  const target = writtenFile(path);
+  const held = statSync(target, { throwIfNoEntry: false });
+  const part = `${target}.tmp.${process.pid}.${Date.now().toString(36)}`;
+  // Set while the file beside the config is one this save made: no other file is ever removed.
+  let ours = false;
+  const removeOurs = () => {
+    if (!ours) return;
+    ours = false;
+    try {
+      unlinkSync(part);
+    } catch { /* a file left beside the config is harmless */ }
+  };
+  try {
+    // A rename would replace a file its owner made read-only, so ask first whether it may be written.
+    if (held) accessSync(target, constants.W_OK);
+    let file: number | undefined;
+    try {
+      file = openSync(part, 'wx', held ? 0o600 : 0o666);
+    } catch (err) {
+      if (!held || !creationRefused(err)) throw err;
+    }
+    if (file !== undefined) {
+      ours = true;
+      try {
+        writeFileSync(file, data);
+        fsyncSync(file);
+      } finally {
+        closeSync(file);
+      }
+      let given = true;
+      if (held) {
+        try {
+          chownSync(part, held.uid, held.gid);
+        } catch {
+          given = false;
+        }
+        if (given) chmodSync(part, held.mode & 0o777);
+      }
+      if (given) {
+        try {
+          renameSync(part, target);
+          return;
+        } catch (err) {
+          if (!held || !replaceRefused(err)) throw err;
+        }
+      }
+      removeOurs();
+    }
+    writeFileSync(target, data, { flush: true });
+  } catch (err) {
+    removeOurs();
+    if (err instanceof Error) err.message = `Could not save ${target}: ${err.message}`;
+    throw err;
+  }
 }
 
 /**
@@ -206,14 +312,11 @@ export function ensureDkgNodeConfig(opts: EnsureDkgNodeConfigOptions): void {
 
   // Persist only the `enabled` flag mirrored from the network default.
   // `repo`/`branch`/`checkIntervalMinutes`/etc. are intentionally omitted
-  // (see big comment above on the resolver contract), but the `enabled`
-  // flag has to stay because several consumers — `/api/status`,
-  // `/api/info`, the telemetry log pusher in `lifecycle.ts`, and
-  // `resolveAutoUpdateEnabled` itself — read `config.autoUpdate?.enabled`
-  // directly without falling back to `network.autoUpdate.enabled`.
-  // Dropping the whole block would make those report auto-update as
-  // disabled on fresh testnet installs even though the updater is in fact
-  // running.
+  // (see big comment above on the resolver contract). The daemon would do
+  // without the flag: its updater falls back to `network.autoUpdate.enabled`,
+  // and `/api/status`, `/api/info` and the telemetry report what the updater
+  // decided at start. `dkg doctor` still reads the flag from this file alone,
+  // and takes a missing one as enabled.
   if (!existing.autoUpdate && network.autoUpdate?.enabled !== undefined) {
     config.autoUpdate = { enabled: network.autoUpdate.enabled };
   }
@@ -230,6 +333,6 @@ export function ensureDkgNodeConfig(opts: EnsureDkgNodeConfigOptions): void {
     config.store = { backend: 'oxigraph-server' };
   }
 
-  writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n');
+  replaceConfigFileSync(configPath, JSON.stringify(config, null, 2) + '\n');
   log(`Wrote ${configPath} (${network.networkName}, ${config.nodeRole}, port ${config.apiPort})`);
 }

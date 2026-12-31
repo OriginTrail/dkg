@@ -15,6 +15,7 @@ import { NoEligibleContextGraphError, NoEligibleKnowledgeCollectionError, Challe
 import type { NodeChallenge, CreateChallengeResult, TxResult, ProofPeriodStatus } from './chain-adapter.js';
 import { enrichEvmError } from './evm-adapter-errors.js';
 import { withTimeout } from './evm-adapter-rpc.js';
+import { readCreatedChallenge, RpcEndpointBehindError, type CreatedChallengeId } from './created-challenge-read.js';
 import type { EVMChainAdapter } from './evm-adapter.js';
 import { RandomSamplingContractsUnavailableError, type RandomSamplingAvailability } from './random-sampling-availability.js';
 import { HubContractNotFoundError } from './hub-contract-not-found-error.js';
@@ -216,12 +217,13 @@ export class RandomSamplingMethods extends EVMChainAdapterBase {
       }
 
       // Decode `ChallengeGenerated(identityId, contextGraphId, kaId, chunkId, epoch, startBlock)`
-      // from the receipt. cgId is indexed (topic[2]); the rest are in data
-      // but we only need cgId here — the proof builder reads kaId/chunkId
-      // off the Challenge struct fetched below, so everything stays
-      // consistent if the storage layout shifts.
+      // from the receipt. The proof builder reads kaId/chunkId off the
+      // Challenge struct fetched below, so everything stays consistent if the
+      // storage layout shifts; the event's values tell that struct from the
+      // one before it.
       let contextGraphId = 0n;
       let challengeIdentityId: bigint | undefined;
+      let created: CreatedChallengeId | undefined;
       const rsIface = rs.interface;
       for (const log of receipt.logs) {
         try {
@@ -229,11 +231,17 @@ export class RandomSamplingMethods extends EVMChainAdapterBase {
           if (parsed?.name === 'ChallengeGenerated') {
             challengeIdentityId = BigInt(parsed.args.identityId ?? parsed.args[0]);
             contextGraphId = BigInt(parsed.args.contextGraphId);
+            created = {
+              knowledgeAssetId: BigInt(parsed.args.knowledgeAssetId),
+              chunkId: BigInt(parsed.args.chunkId),
+              epoch: BigInt(parsed.args.epoch),
+              activeProofPeriodStartBlock: BigInt(parsed.args.activeProofPeriodStartBlock),
+            };
             break;
           }
         } catch { /* not this contract */ }
       }
-      if (contextGraphId === 0n || challengeIdentityId == null) {
+      if (contextGraphId === 0n || challengeIdentityId == null || created === undefined) {
         // The picker only emits the event when it actually lands on a CG,
         // so a missing event is a bug — fail loud rather than fall back
         // to "lookup by KC" which V10 doesn't support natively.
@@ -243,15 +251,18 @@ export class RandomSamplingMethods extends EVMChainAdapterBase {
         );
       }
 
-      const challengeRaw = await this.readContract(
-        rss, 'rss.getNodeChallenge', 'getNodeChallenge', challengeIdentityId,
+      const challenge = await readCreatedChallenge(
+        created,
+        (isStale) => this.readContractWithOptions(
+          rss, 'rss.getNodeChallenge', 'getNodeChallenge', [challengeIdentityId], { isEmptyResult: isStale },
+        ),
+        (raw) => this.toNodeChallenge(raw),
       );
-      const challenge = this.toNodeChallenge(challengeRaw);
       if (!challenge) {
-        throw new Error(
-          `createChallenge succeeded but RandomSamplingStorage.getNodeChallenge(${challengeIdentityId}) ` +
-          'returned an empty struct. This indicates a state inconsistency between ' +
-          'RandomSampling and RandomSamplingStorage.',
+        throw new RpcEndpointBehindError(
+          `createChallenge was mined in block ${receipt.blockNumber}, but ` +
+          `RandomSamplingStorage.getNodeChallenge(${challengeIdentityId}) does not return the new challenge yet: ` +
+          'the RPC endpoint is behind. The next attempt reads the challenge again.',
         );
       }
 

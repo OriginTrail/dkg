@@ -126,7 +126,7 @@ async function callShapeOf(
     serviceClass: SERVICE_CLASS_QUERY,
     maxUnits: 1n,
     needs: { call: true },
-    body: { inputs },
+    json: JSON.stringify({ inputs }),
     read: callResponseFromWire,
     commitmentOf(result) {
       // An output not of its kind's shape, with anything else in it, or past what any offer may state, commits to

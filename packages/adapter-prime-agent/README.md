@@ -88,7 +88,7 @@ Two details that are not incidental:
 | Path | Owner | Note |
 | --- | --- | --- |
 | `~/.prime/agent/settings.json` | **Prime Agent** | we add exactly one entry to `extensions` |
-| `~/.prime/agent/settings.json.bak.<unix-ms>` | adapter | verbatim pre-change backup |
+| `~/.prime/agent/settings.json.bak.<unix-ms>` | adapter | verbatim pre-change backup, with the permissions of `settings.json` |
 | `~/.prime/agent/.dkg-adapter-prime-agent/setup-state.json` | adapter | state + `priorSettings` snapshot |
 | `~/.prime/agent/.dkg-adapter-prime-agent/dkg.json` | adapter | daemon URL, policy, and bridge token; mode `0600` |
 | `~/.prime/agent/.dkg-adapter-prime-agent/sessions/` | adapter | per-session bridge discovery |

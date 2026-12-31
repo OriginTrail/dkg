@@ -250,7 +250,7 @@ export const WORKSPACE_RULES = Object.freeze({
     lanes: [],
     evmScopes: EVM_SCOPES,
   },
-  demo: {
+  'examples/demo': {
     lanes: ['kosava_supporting'],
     evmScopes: [],
   },
@@ -289,7 +289,7 @@ export const WORKSPACE_OWNING_LANES = Object.freeze({
   'packages/kafka-source': ['kosava_supporting'],
   'packages/marketplace': ['kosava_supporting'],
   'packages/evm-module': ['contracts'],
-  demo: ['kosava_supporting'],
+  'examples/demo': ['kosava_supporting'],
 });
 
 export const WORKSPACE_OWNING_EVM_SCOPES = Object.freeze({
@@ -327,12 +327,12 @@ const IDENTITY_WALLET_EVM_PATTERNS = [
   /^packages\/node-ui\/src\/rdf-literal\.ts$/,
   /^packages\/node-ui\/src\/ui\/web3\//,
   /^packages\/node-ui\/src\/ui\/pages\/identity-wallets\//,
-  /^packages\/node-ui\/src\/ui\/(?:api|agent-identity-api|assertion-identity|assertions-page|query-bindings|query-api|query-transport|http|identity-wallet-api|knowledge-asset-publish|pca-api)\.ts$/,
+  /^packages\/node-ui\/src\/ui\/(?:api|agent-identity-api|assertion-identity|assertions-page|query-bindings|query-api|query-transport|http|identity-wallet-api|knowledge-asset-publish|pca-api|share-still-running)\.ts$/,
   /^packages\/node-ui\/src\/ui\/(?:lib\/(?:nativeGasSymbol|apiToken|randomUUID|read-cache|nodeStatusPolicy)|stores\/wallet)\.ts$/,
   /^packages\/node-ui\/integration\/identity-wallet-actions-v10\.test\.ts$/,
   // The daemon route the suite drives and the CLI modules it loads.
   /^packages\/cli\/src\/daemon\/routes\/(?:identity-wallets|restricted-browser-wallet-rpc|marketplace-gateway-paths)\.ts$/,
-  /^packages\/cli\/src\/(?:daemon\/http-utils|daemon\/knowledge-asset-path|daemon\/async-admission-trace|daemon\/async-admission-trace-diagnostics|daemon\/share-connection-timing|daemon\/share-gc-timing|daemon\/reconcile-unavailable|daemon\/write-context-graph-preflight|daemon\/write-preflight-coalescing|daemon\/write-preflight-diagnostics|daemon\/write-preflight-attribution|daemon\/read-authority-diagnostics|daemon\/warning-gate|daemon\/store-internal-limit|daemon\/context-graph-write-readiness|daemon\/context-graph-catchup-progress|context-graph-identifiers|auth|signed-http-response-guard|agent-http-(?:auth|signing)|boolean-env-override|config|config-file-source|config-saves|daemon\/public-checkpoint-config|entity-search\/types|graph-catalog-config|oxigraph-memory-limits|read-graphs-config|retention-config|runtime-assets)\.ts$/,
+  /^packages\/cli\/src\/(?:daemon\/http-utils|daemon\/knowledge-asset-path|daemon\/async-admission-trace|daemon\/async-admission-trace-diagnostics|daemon\/share-connection-timing|daemon\/share-gc-timing|daemon\/reconcile-unavailable|daemon\/write-context-graph-preflight|daemon\/write-preflight-coalescing|daemon\/write-preflight-diagnostics|daemon\/write-preflight-attribution|daemon\/read-authority-diagnostics|daemon\/warning-gate|daemon\/store-internal-limit|daemon\/context-graph-write-readiness|daemon\/context-graph-catchup-progress|context-graph-identifiers|auth|signed-http-response-guard|agent-http-(?:auth|signing)|boolean-env-override|config|config-file-source|config-saves|daemon\/hermes-response-timeout|daemon\/public-checkpoint-config|entity-search\/types|graph-catalog-config|oxigraph-memory-limits|read-graphs-config|retention-config|runtime-assets)\.ts$/,
 ];
 
 // File-level triggers: lanes or EVM scopes that specific paths select on top
@@ -455,16 +455,28 @@ export const PATH_TRIGGERS = Object.freeze([
     evmScopes: [],
     reason: 'the CLI admission usage-log tests assert the usage-line field reference',
   },
-  // Files other packages load by relative path, outside their declared
-  // dependencies.
+  {
+    patterns: [/^docs\/use-dkg\/backpressure-observability\.md$/],
+    lanes: ['bura_cli'],
+    evmScopes: [],
+    reason: 'the CLI sync progress-log tests assert the fields that the operator guide describes',
+  },
   {
     patterns: [/^packages\/chain\/abi\/DKGPublishingConvictionNFT\.json$/],
     lanes: ['kosava_node_ui'],
     evmScopes: [],
     reason: 'the PCA wallet tests compare primary-node failures with the deployed contract ABI',
   },
+  // Files other packages load by relative path, outside their declared
+  // dependencies.
   {
-    patterns: [/^packages\/publisher\/src\/(?:metadata|metadata-iri|graph-metadata-reader|graph-metadata-envelope|graph-knowledge-asset-controls|materialization-assertion-version|assertion-lifecycle-events|entity-share-metadata|graph-knowledge-asset-metadata|workspace-metadata-subjects)\.ts$/],
+    patterns: [/^packages\/chain\/test\/fixtures\/multicall3-runtime-code\.txt$/],
+    lanes: ['kosava_node_ui_e2e'],
+    evmScopes: [],
+    reason: 'the devnet of the browser suite puts this contract on its chain',
+  },
+  {
+    patterns: [/^packages\/publisher\/src\/(?:metadata|metadata-iri|graph-metadata-reader|graph-metadata-envelope|graph-knowledge-asset-controls|materialization-assertion-version|root-scoped-metadata|assertion-lifecycle-events|entity-share-metadata|share-author-record|graph-knowledge-asset-metadata|workspace-metadata-subjects|subject-atomic-write)\.ts$/],
     lanes: ['kosava_node_ui'],
     evmScopes: [],
     reason: 'the UI reserved-UAL regression loads the publisher metadata writer and its helpers',
@@ -488,13 +500,13 @@ export const PATH_TRIGGERS = Object.freeze([
     reason: 'the agent memory-layer tests import the CLI markdown extractor',
   },
   {
-    patterns: [/^packages\/cli\/src\/publisher-chain-proof\.ts$/],
+    patterns: [/^packages\/cli\/src\/publisher-(?:chain-proof|wallet-resources|wallet-index)\.ts$/],
     lanes: ['tornado_agent'],
     evmScopes: [],
     reason: 'the agent memory-layer tests load the CLI confirmed-publication proof helper',
   },
   {
-    patterns: [/^packages\/cli\/src\/(?:auth|agent-http-(?:auth|signing)|boolean-env-override|config|config-file-source|daemon\/public-checkpoint-config|daemon\/routes\/marketplace-gateway-paths|entity-search\/types|graph-catalog-config|oxigraph-memory-limits|read-graphs-config|retention-config|runtime-assets)\.ts$/],
+    patterns: [/^packages\/cli\/src\/(?:auth|agent-http-(?:auth|signing)|boolean-env-override|config|config-file-source|daemon\/hermes-response-timeout|daemon\/public-checkpoint-config|daemon\/routes\/marketplace-gateway-paths|entity-search\/types|graph-catalog-config|oxigraph-memory-limits|read-graphs-config|retention-config|runtime-assets)\.ts$/],
     // The EPCIS lanes are Blazegraph and supporting; the CLI rule already
     // selects Blazegraph.
     lanes: ['kosava_supporting'],
@@ -511,7 +523,7 @@ export const PATH_TRIGGERS = Object.freeze([
     // packages/chain/test/context-graph-authority-rpc-site-census.unit.test.ts
     // reads these sources and asserts their authority RPC call sites.
     patterns: [
-      /^packages\/agent\/src\/dkg-agent-(?:cg-registry|context-graph|join|lifecycle|query)\.ts$/,
+      /^packages\/agent\/src\/dkg-agent-(?:cg-registry|context-graph|join|lifecycle|listed-member-join|query)\.ts$/,
       /^packages\/agent\/src\/remote-query-handler\.ts$/,
       /^packages\/publisher\/src\/workspace-handler\.ts$/,
       /^packages\/cli\/src\/daemon\/routes\/(?:memory|query-catalog)\.ts$/,
@@ -566,9 +578,7 @@ export const BUILD_ONLY_SCRIPTS = Object.freeze([
     files: [
       '_devnet-full-sweep.sh',
       'dkg-claude.sh',
-      'epcis-smoke-test.sh',
       'libp2p-soak-test.sh',
-      'publisher-smoke-test.sh',
       'seed-demo.sh',
       'swm-soak-orchestrate.sh',
       'swm-soak-test.sh',

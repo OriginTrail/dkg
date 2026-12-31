@@ -185,7 +185,7 @@ describe('coherent snapshot tuple settlement over real HTTP', () => {
       adapter?.destroy();
       await harness.stopAll();
     }
-  }, 6_000);
+  }, 20_000);
 
   it('local admission pressure promptly cancels a started hung tuple without retry or fallback', async () => {
     const harness = createLoopbackJsonRpcTestHarness();

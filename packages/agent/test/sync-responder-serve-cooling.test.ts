@@ -7,7 +7,7 @@ import {
 } from '@origintrail-official/dkg-storage';
 import { formatSyncNotServable, readSyncNotServable } from '../src/sync/not-servable.js';
 import {
-  createSyncResponderCooling,
+  createSyncResponderCooling, SyncCoolingFailure,
   syncNotServableReasonOf,
   SYNC_RESPONDER_COOLING_BASE_MS,
   SYNC_RESPONDER_COOLING_MAX_MS,
@@ -44,13 +44,15 @@ const META: SyncResponderRequestShape = {
   stage: 'start',
 };
 
-class TestBusyError extends Error {}
+function coolingDetails(error: unknown) {
+  expect(error).toBeInstanceOf(SyncCoolingFailure);
+  return (error as SyncCoolingFailure).refusal;
+}
 
 function cooling(start = 1_000_000) {
   let now = start;
   const warnings: string[] = [];
   const ledger = createSyncResponderCooling({
-    busyError: (message) => new TestBusyError(message),
     logWarn: (message) => warnings.push(message),
     now: () => now,
   });
@@ -124,7 +126,7 @@ describe('sync responder cooling', () => {
     const failure = storeDeadline();
     const work = vi.fn(async () => { throw failure; });
 
-    await expect(ledger.run(META, work)).rejects.toBe(failure);
+    await expect(ledger.run(META, work)).rejects.toHaveProperty('cause', failure);
     expect(work).toHaveBeenCalledTimes(1);
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain('"cooling-graph"');
@@ -133,8 +135,8 @@ describe('sync responder cooling', () => {
 
     advance(60_000);
     const refusal = await ledger.run(META, work).catch((error: unknown) => error);
-    expect(refusal).toBeInstanceOf(TestBusyError);
-    expect(readSyncNotServable(refusal)).toEqual({
+    expect(refusal).toHaveProperty('kind', 'cooling');
+    expect(coolingDetails(refusal)).toEqual({
       reason: 'store-deadline',
       retryAfterMs: SYNC_RESPONDER_COOLING_BASE_MS - 60_000,
     });
@@ -148,10 +150,10 @@ describe('sync responder cooling', () => {
     const work = vi.fn(async () => { throw storeDeadline(); });
     const periods: number[] = [];
     for (let failure = 1; failure <= 5; failure += 1) {
-      await expect(ledger.run(META, work)).rejects.toBeInstanceOf(StoreOperationTimeoutError);
+      await expect(ledger.run(META, work)).rejects.toHaveProperty('cause', expect.any(StoreOperationTimeoutError));
       expect(work).toHaveBeenCalledTimes(failure);
       const refusal = await ledger.run(META, work).catch((error: unknown) => error);
-      periods.push(readSyncNotServable(refusal)!.retryAfterMs!);
+      periods.push(coolingDetails(refusal)!.retryAfterMs!);
       advance(periods[periods.length - 1]!);
     }
     expect(periods).toEqual([
@@ -173,7 +175,7 @@ describe('sync responder cooling', () => {
     // The next failure starts from the base period again.
     await expect(ledger.run(META, async () => { throw storeDeadline(); })).rejects.toThrow();
     const refusal = await ledger.run(META, async () => 'unreached').catch((error: unknown) => error);
-    expect(readSyncNotServable(refusal)!.retryAfterMs).toBe(SYNC_RESPONDER_COOLING_BASE_MS);
+    expect(coolingDetails(refusal)!.retryAfterMs).toBe(SYNC_RESPONDER_COOLING_BASE_MS);
   });
 
   it('keeps cooling when a request that was already running is served after the failure', async () => {
@@ -187,7 +189,7 @@ describe('sync responder cooling', () => {
     await expect(running).resolves.toBe('rows');
     expect(ledger.coolingCount()).toBe(1);
     const work = vi.fn(async () => 'unreached');
-    await expect(ledger.run(META, work)).rejects.toBeInstanceOf(TestBusyError);
+    await expect(ledger.run(META, work)).rejects.toHaveProperty('kind', 'cooling');
     expect(work).not.toHaveBeenCalled();
   });
 
@@ -203,7 +205,7 @@ describe('sync responder cooling', () => {
     report(storeDeadline());
     expect(ledger.coolingCount()).toBe(1);
     expect(warnings).toHaveLength(1);
-    await expect(ledger.run(META, async () => 'unreached')).rejects.toBeInstanceOf(TestBusyError);
+    await expect(ledger.run(META, async () => 'unreached')).rejects.toHaveProperty('kind', 'cooling');
   });
 
   it('counts one failure once when it reaches the request and its reporter', async () => {
@@ -212,10 +214,10 @@ describe('sync responder cooling', () => {
     await expect(ledger.run(META, async (reportFailure) => {
       reportFailure(failure);
       throw failure;
-    })).rejects.toBe(failure);
+    })).rejects.toHaveProperty('cause', failure);
     expect(warnings).toHaveLength(1);
     const refusal = await ledger.run(META, async () => 'unreached').catch((error: unknown) => error);
-    expect(readSyncNotServable(refusal)!.retryAfterMs).toBe(SYNC_RESPONDER_COOLING_BASE_MS);
+    expect(coolingDetails(refusal)!.retryAfterMs).toBe(SYNC_RESPONDER_COOLING_BASE_MS);
   });
 
   it('counts requests that overlapped one failure once', async () => {
@@ -226,11 +228,11 @@ describe('sync responder cooling', () => {
     const first = ledger.run(META, work).catch((error: unknown) => error);
     const second = ledger.run(META, work).catch((error: unknown) => error);
     failBoth();
-    expect(await first).toBeInstanceOf(StoreOperationTimeoutError);
-    expect(await second).toBeInstanceOf(StoreOperationTimeoutError);
+    expect(await first).toHaveProperty('cause', expect.any(StoreOperationTimeoutError));
+    expect(await second).toHaveProperty('cause', expect.any(StoreOperationTimeoutError));
     expect(warnings).toHaveLength(1);
     const refusal = await ledger.run(META, work).catch((error: unknown) => error);
-    expect(readSyncNotServable(refusal)!.retryAfterMs).toBe(SYNC_RESPONDER_COOLING_BASE_MS);
+    expect(coolingDetails(refusal)!.retryAfterMs).toBe(SYNC_RESPONDER_COOLING_BASE_MS);
   });
 
   it('keeps shapes apart: another phase, graph, plane or asset selection is still run', async () => {
@@ -249,7 +251,7 @@ describe('sync responder cooling', () => {
       .rejects.toThrow();
     await expect(ledger.run({ ...META, selection: 'exact:def' }, async () => 'served')).resolves.toBe('served');
     await expect(ledger.run({ ...META, selection: 'exact:abc' }, async () => 'unreached'))
-      .rejects.toBeInstanceOf(TestBusyError);
+      .rejects.toHaveProperty('kind', 'cooling');
   });
 
   it('keeps the sessions being served apart from a start that cannot be served, and the reverse', async () => {
@@ -259,10 +261,10 @@ describe('sync responder cooling', () => {
     // Later pages of sessions that already hold their state are still read.
     await expect(ledger.run(next, async () => 'page')).resolves.toBe('page');
     // Serving them says nothing about a start: it stays refused.
-    await expect(ledger.run(META, async () => 'unreached')).rejects.toBeInstanceOf(TestBusyError);
+    await expect(ledger.run(META, async () => 'unreached')).rejects.toHaveProperty('kind', 'cooling');
     // A later page that runs into the deadline cools later pages only.
     await expect(ledger.run(next, async () => { throw storeDeadline(); })).rejects.toThrow();
-    await expect(ledger.run(next, async () => 'unreached')).rejects.toBeInstanceOf(TestBusyError);
+    await expect(ledger.run(next, async () => 'unreached')).rejects.toHaveProperty('kind', 'cooling');
     expect(ledger.coolingCount()).toBe(2);
   });
 
@@ -272,9 +274,9 @@ describe('sync responder cooling', () => {
       key: 'k', reason: 'snapshot_rows', rows: 3_000_000, bytesEstimate: 0, limit: 2_000_000,
     });
     const work = vi.fn(async () => { throw tooLarge; });
-    await expect(ledger.run(META, work)).rejects.toBe(tooLarge);
+    await expect(ledger.run(META, work)).rejects.toHaveProperty('cause', tooLarge);
     const refusal = await ledger.run(META, work).catch((error: unknown) => error);
-    expect(readSyncNotServable(refusal)).toMatchObject({ reason: 'too-large' });
+    expect(coolingDetails(refusal)).toMatchObject({ reason: 'too-large' });
     expect(work).toHaveBeenCalledTimes(1);
     expect(warnings[0]).toContain('too-large');
   });
@@ -297,7 +299,7 @@ describe('sync responder cooling', () => {
     await expect(ledger.run({ ...META, phase: 'data' }, async () => { throw storeDeadline(); })).rejects.toThrow();
     await expect(ledger.run(META, async () => { throw storeDeadline(); })).rejects.toThrow();
     const refusal = await ledger.run(META, async () => 'unreached').catch((error: unknown) => error);
-    expect(readSyncNotServable(refusal)!.retryAfterMs).toBe(SYNC_RESPONDER_COOLING_BASE_MS);
+    expect(coolingDetails(refusal)!.retryAfterMs).toBe(SYNC_RESPONDER_COOLING_BASE_MS);
   });
 });
 
@@ -313,7 +315,7 @@ describe('sync responder cooling memory', () => {
     // The first shape was forgotten, so it is run again; the latest is refused.
     await expect(ledger.run({ ...META, contextGraphId: 'graph-0' }, async () => 'served')).resolves.toBe('served');
     await expect(ledger.run({ ...META, contextGraphId: 'graph-256' }, async () => 'unreached'))
-      .rejects.toBeInstanceOf(TestBusyError);
+      .rejects.toHaveProperty('kind', 'cooling');
   });
 });
 
@@ -400,8 +402,20 @@ describe('sync handler with cooling', () => {
       limit,
       syncSessionId,
     }, remotePeerId);
-    return { cgId, metaGraph, store, state, authorized, meta };
+    return { cgId, metaGraph, store, state, authorized, meta, cap };
   }
+
+  it('returns a bounded refusal only to requesters that opt in', async () => {
+    const { cgId, store, cap, meta, state } = await fixture();
+    const read = () => cap.invoke({ contextGraphId: cgId, phase: 'meta', offset: 0, limit: 100,
+      includeSharedMemory: false, syncSessionId: 'new', refusalV1: true });
+    try {
+      expect(await read()).toMatch(/^__DKG_SYNC_REFUSAL_V1__store-deadline:\d+$/);
+      expect(await read()).toMatch(/^__DKG_SYNC_REFUSAL_V1__store-deadline:\d+$/);
+      await expect(meta(cgId, 'legacy')).rejects.toMatchObject({ name: 'QuietRetryableHandlerError' });
+      expect(state.metaReads).toBe(1);
+    } finally { await store.close(); }
+  });
 
   it('runs a request that hit the store deadline once, then answers without touching the store', async () => {
     const { cgId, store, state, meta } = await fixture();

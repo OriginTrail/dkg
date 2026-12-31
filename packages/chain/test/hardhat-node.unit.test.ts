@@ -5,7 +5,7 @@ import { expect, it } from 'vitest';
 import type { TestProject } from 'vitest/node';
 import { hardhatTestEnvironment } from '../../../scripts/lib/hardhat-test-env.mjs';
 import setup from './hardhat-global-setup.js';
-import { EVM_MODULE_DIR, waitForNode } from './hardhat-harness.js';
+import { EVM_MODULE_DIR, compileContracts, waitForNode } from './hardhat-harness.js';
 
 it('real concurrent setups use distinct RPCs, isolated deployment manifests and owned teardown', async () => {
   const contender = createServer();
@@ -15,6 +15,7 @@ it('real concurrent setups use distinct RPCs, isolated deployment manifests and 
   const environments = [hardhatTestEnvironment(), hardhatTestEnvironment()];
   const stops: Array<() => Promise<void>> = [];
   try {
+    await compileContracts();
     // Runs real deployContracts, hardhat.node.config and Helpers in both children.
     // deployContracts rejects a missing/mismatched manifest in its unique dir.
     const results = await Promise.allSettled(environments.map(async (env) => {
@@ -32,6 +33,14 @@ it('real concurrent setups use distinct RPCs, isolated deployment manifests and 
     expect(a.context.hubAddress).toMatch(/^0x[0-9a-fA-F]{40}$/);
     expect(b.context.hubAddress).toMatch(/^0x[0-9a-fA-F]{40}$/);
     expect(existsSync(manifest) ? readFileSync(manifest) : undefined).toEqual(before);
+    // The node keeps idle connections: with a limit, a deploy that is busy for longer fails on a closed one.
+    const answer = await fetch(a.context.rpcUrl, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] }),
+    });
+    expect(await answer.json()).toMatchObject({ result: '0x7a69' });
+    expect(answer.headers.get('connection')).toBe('keep-alive');
+    expect(answer.headers.get('keep-alive'), 'idle limit the node announces').toBeNull();
     await a.stop();
     expect(await waitForNode(a.context.rpcUrl, 500)).toBe(false);
     expect(existsSync(a.env.DKG_HARDHAT_CONTEXT_FILE)).toBe(false);
@@ -42,4 +51,6 @@ it('real concurrent setups use distinct RPCs, isolated deployment manifests and 
     for (const stop of stops) await stop();
     await new Promise<void>((resolve) => contender.close(() => resolve()));
   }
-}, 120_000);
+  // Longer than compiling the contracts and the harness's own 120 s for a node to start, so that its message, which has
+  // the node's output, is seen.
+}, 360_000);
