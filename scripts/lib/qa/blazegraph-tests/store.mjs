@@ -20,7 +20,9 @@ export function storeInPlaceOfOxigraph({ BlazegraphStore, renderBlazegraphNamesp
   return OxigraphStore;
 }
 
-/** The store in a worker is the same one here. */
-export function registerInPlaceOfWorker(OxigraphStore, registerTripleStoreAdapter) {
-  registerTripleStoreAdapter('oxigraph-worker', async (options) => new OxigraphStore(options?.path, { readOnly: options?.readOnly === true }));
+/** The store in a worker is the same one here, also for a test that makes it with `new`. */
+export function workerInPlaceOfOxigraph(OxigraphStore, registerTripleStoreAdapter) {
+  class OxigraphWorkerStore extends OxigraphStore {}
+  registerTripleStoreAdapter('oxigraph-worker', async (options) => new OxigraphWorkerStore(options?.path, { readOnly: options?.readOnly === true }));
+  return OxigraphWorkerStore;
 }

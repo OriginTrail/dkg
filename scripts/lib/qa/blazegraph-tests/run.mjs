@@ -35,8 +35,6 @@ export async function runFiles({ files, known, server, root, work, minutes, keep
   mkdirSync(work, { recursive: true });
   const began = Date.now();
   const end = began + minutes * 60_000;
-  const use = resolve(work, 'use.jsonl');
-  rmSync(use, { force: true });
   /** What the code under test makes a namespace with. */
   const namespace = execFileSync(process.execPath, ['packages/cli/blazegraph-image-metadata.cjs', '--namespace-xml', 'NAME'], { cwd: root, encoding: 'utf8' });
   let runs = 0;
@@ -45,9 +43,10 @@ export async function runFiles({ files, known, server, root, work, minutes, keep
   /** One Vitest process, in a group of its own, so that its time limit also ends the test processes. */
   const vitest = (name, config, own, { store = 'blazegraph', workers = 2, control = false, limit }) => new Promise((done) => {
     const cwd = join(root, 'packages', name);
-    const report = resolve(work, `${runs += 1}.json`);
+    runs += 1;
+    const [report, use] = [resolve(work, `${runs}.json`), resolve(work, `${runs}.use`)];
     // An earlier run may have used the same folder.
-    rmSync(report, { force: true });
+    for (const file of [report, use]) rmSync(file, { force: true });
     const output = createWriteStream(resolve(work, `${runs}.log`));
     const entry = join(dirname(createRequire(join(cwd, 'package.json')).resolve('vitest/package.json')), 'vitest.mjs');
     const child = spawn(process.execPath, [entry, 'run', ...own.map(insidePackage), '--config', CONFIG], {
@@ -65,28 +64,26 @@ export async function runFiles({ files, known, server, root, work, minutes, keep
     child.on('close', () => {
       clearTimeout(timer);
       output.end();
-      done({ late, results: existsSync(report) ? JSON.parse(readFileSync(report, 'utf8')) : {} });
+      const used = existsSync(use) ? readFileSync(use, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
+      done({ late, used, results: existsSync(report) ? JSON.parse(readFileSync(report, 'utf8')) : {} });
     });
   });
   const records = Object.fromEntries(files.map(({ file }) => [file, {}]));
-  const keepAll = () => {
-    for (const line of existsSync(use) ? readFileSync(use, 'utf8').split('\n').filter(Boolean) : []) {
-      const { file, namespaces, makeMs } = JSON.parse(line);
-      const record = records[file.replace(`${root}/`, '')];
-      if (record) Object.assign(record, { namespaces: Math.max(record.namespaces ?? 0, namespaces), makeMs });
-    }
-    keep({ control: true, minutes: Math.round((Date.now() - began) / 6_000) / 10, files: records });
-  };
   /** One try of these files. What it shows goes into `slot` of their records and is kept before anything else starts. */
   const tryFiles = async (slot, own, options = {}) => {
     const limit = Math.max(1, Math.min(minutesFor(own), Math.ceil((end - Date.now()) / 60_000) + 10));
     const [{ file, config }] = own;
-    const { late, results } = await vitest(packageOf(file), config, own.map((one) => one.file), { workers: own.length > 1 ? 2 : 1, limit, ...options });
+    const { late, used, results } = await vitest(packageOf(file), config, own.map((one) => one.file), { workers: own.length > 1 ? 2 : 1, limit, ...options });
     const found = new Map(own.map(({ file: one }) => [one, results[join(root, one)]]).filter(([, one]) => one).map(([one, result]) => [one, readTry(result)]).filter(([, one]) => one));
     note(`${packageOf(file)}: ${own.length === 1 ? insidePackage(file) : `${own.length} files`}${options.store ? ` on ${options.store}` : ''}, `
       + `${[...found.values()].reduce((sum, { red }) => sum + Object.keys(red).length, 0)} red${late ? `, stopped after ${limit} minutes` : ''}${found.size < own.length ? `, ${own.length - found.size} without a result` : ''}`);
     for (const [file, result] of found) records[file][slot] = result;
-    keepAll();
+    // Also from a process that left no report. The most that one try opened counts.
+    for (const { file, namespaces, makeMs } of used) {
+      const record = records[file.replace(`${root}/`, '')];
+      if (record) Object.assign(record, { namespaces: Math.max(record.namespaces ?? 0, namespaces), makeMs });
+    }
+    keep({ control: true, minutes: Math.round((Date.now() - began) / 6_000) / 10, files: records });
   };
 
   const behaves = async (store) => {

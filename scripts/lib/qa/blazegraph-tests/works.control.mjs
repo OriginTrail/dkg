@@ -4,7 +4,7 @@
  * from here into the results. Then both run with the built-in store, with which a new failure is compared, and there all
  * cases have to pass. `run.mjs` starts no test file otherwise (`controlBehaves` in `results.mjs`).
  */
-import { createTripleStore, OxigraphStore, sparqlEngineOf } from '@origintrail-official/dkg-storage';
+import { createTripleStore, OxigraphStore, OxigraphWorkerStore, sparqlEngineOf } from '@origintrail-official/dkg-storage';
 import { expect, it, vi } from 'vitest';
 
 const STORE = process.env.BLAZEGRAPH_TESTS_STORE;
@@ -18,11 +18,12 @@ const named = async (store, asked) => {
 };
 
 it('opens the store that was asked for, each one with a content of its own', async () => {
-  const stores = [new OxigraphStore(), await createTripleStore({ backend: 'oxigraph' }), await createTripleStore({ backend: 'oxigraph-worker' })];
+  const stores = [new OxigraphStore(), await createTripleStore({ backend: 'oxigraph' }), new OxigraphWorkerStore(),
+    await createTripleStore({ backend: 'oxigraph-worker' })];
   try {
-    expect(stores.map(sparqlEngineOf)).toEqual([STORE, STORE, STORE]);
+    expect(stores.map(sparqlEngineOf)).toEqual([STORE, STORE, STORE, STORE]);
     await stores[0].insert([quad(graphs[0])]);
-    expect(await Promise.all(stores.map((store) => store.countQuads()))).toEqual([1, 0, 0]);
+    expect(await Promise.all(stores.map((store) => store.countQuads()))).toEqual([1, 0, 0, 0]);
   } finally { await Promise.all(stores.map((store) => store.close())); }
 });
 
