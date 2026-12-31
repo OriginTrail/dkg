@@ -257,6 +257,19 @@ test('the workflow command exits nonzero with a missing shard even when all jobs
   assert.match(red.stdout, /Hardhat 1\/4 \| FAILED OR MISSING/);
 });
 
+test('a run-level network failure blocks a green matrix without hiding its passing suites', t => {
+  const { reports, needs, table, saveTable } = completeEvidence(t, commit);
+  const check = () => rehearsalSummary({ commit, head: commit, attempt: 2, needs, reports, now: 160 });
+  assert.equal(check().passed, true);
+  for (const change of [{ passed: false }, { networkResult: 'failure' }]) {
+    saveTable({ ...table, ...change });
+    const result = check();
+    assert.equal(result.passed, false);
+    assert.match(result.summary, /Network jobs [|] FAILED OR MISSING/);
+    for (const id of suites) assert.ok(result.summary.includes('| ' + id + ' | PASS |'));
+  }
+});
+
 test('a failed network job keeps the passing suite results visible without accepting stale evidence', t => {
   const { cli, needs, table } = cliFixture(t);
   needs.network.result = 'failure';
