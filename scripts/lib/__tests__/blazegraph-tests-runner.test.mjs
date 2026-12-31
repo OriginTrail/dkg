@@ -75,10 +75,12 @@ test('a new failure gets a second try alone and then one on Oxigraph, and nothin
 });
 
 test('a file that ends its test process costs the others in its batch nothing', async (t) => {
-  const { calls, run } = checkout(t, { 'good on blazegraph': [{ x: '' }] });
+  const { calls, run } = checkout(t, { 'good on blazegraph': [{ x: '', namespaces: 4 }, { x: '', namespaces: 1 }] });
   const { files } = await run(['good', 'ends']);
   assert.deepEqual(calls(), [...CONTROLS, 'good + ends on blazegraph', 'good on blazegraph', 'ends on blazegraph']);
   assert.deepEqual([files['packages/query/good'].first.cases, files['packages/query/ends'].first], [1, undefined]);
+  // The process that both shared left no report, but it noted what it had opened.
+  assert.equal(files['packages/query/good'].namespaces, 4);
 });
 
 test('what a try shows is kept before the next one starts', async (t) => {

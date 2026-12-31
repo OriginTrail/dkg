@@ -20,7 +20,17 @@ export function storeInPlaceOfOxigraph({ BlazegraphStore, renderBlazegraphNamesp
   return OxigraphStore;
 }
 
-/** The store in a worker is the same one here. */
-export function registerInPlaceOfWorker(OxigraphStore, registerTripleStoreAdapter) {
-  registerTripleStoreAdapter('oxigraph-worker', async (options) => new OxigraphStore(options?.path, { readOnly: options?.readOnly === true }));
+/** The store in a worker is the same one here, also for a test that makes it with `new`. */
+export function workerInPlaceOfOxigraph(OxigraphStore, registerTripleStoreAdapter) {
+  class OxigraphWorkerStore extends OxigraphStore {
+    /** Refuses every call after that, as the real one does: some tests take a closed one for a store that fails. */
+    async close() {
+      await super.close();
+      for (const name of Object.getOwnPropertyNames(OxigraphStore.prototype)) {
+        if (!['constructor', 'close'].includes(name)) this[name] = async () => { throw new Error(`oxigraph-worker: cannot run "${name}" — the store is closed.`); };
+      }
+    }
+  }
+  registerTripleStoreAdapter('oxigraph-worker', async (options) => new OxigraphWorkerStore(options?.path, { readOnly: options?.readOnly === true }));
+  return OxigraphWorkerStore;
 }

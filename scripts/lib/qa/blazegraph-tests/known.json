@@ -10,7 +10,7 @@
   "built-in": "Uses a part that only the built-in store has: its file, its worker, its write counter, its class or its names for blank nodes.",
   "open": "Nobody has looked at it yet."
  },
- "withStore": 1236,
+ "withStore": 1239,
  "skip": {
   "packages/storage/test/oxigraph-*.test.ts": "Tests of the built-in store itself.",
   "packages/storage/test/graph-write-gen.test.ts": "Tests the built-in store's write counter.",
@@ -82,6 +82,11 @@
    "requests": {
     "recovery of a held graph on a slow store > ends a brief check in time, names what is left and reads that next (one that another kept context graph owns)": "TypeError: Cannot read properties of undefined (reading 'con",
     "recovery of a held graph on a slow store > ends a brief check in time, names what is left and reads that next (only own assets)": "TypeError: Cannot read properties of undefined (reading 'con"
+   }
+  },
+  "packages/agent/test/durable-recovery-stored-prefix.test.ts": {
+   "built-in": {
+    "finishes bounded recovery after one worker replacement with an in-flight write": "TypeError: read is not a function"
    }
   },
   "packages/agent/test/exact-batch-stream-binding.test.ts": {
@@ -240,11 +245,6 @@
     "unscoped queries while RFC-64 private authority is pending (#2564) > rejects a stale scalar miss after a fresh bulk binding with policy 1": "expected Error: Unscoped query requires a store wi… { code:"
    }
   },
-  "packages/agent/test/read-graph-partition-comparison.test.ts": {
-   "built-in": {
-    "an agent opened on a store that holds read graphs > marks them dirty and leaves them out of unscoped queries, whoever opens it": "This test reads a file of the built-in store"
-   }
-  },
   "packages/agent/test/recipient-key-route-fence.property.test.ts": {
    "clock": {
     "peer gate revision is sound over random wrapper operations (GH#3067) > moves whenever an operation changes the allowlist the projection builds": "Test timed out in #ms.",
@@ -342,7 +342,8 @@
   "packages/agent/test/swm-snapshot-materializer.test.ts": {
    "built-in": {
     "createSharedMemorySnapshotMaterializer against a real OxigraphStore > isGraphAssetMaterialized > evicts the oldest entries when the bounded memo reaches its limit": "expected # to be # // Object.is equality",
-    "createSharedMemorySnapshotMaterializer against a real OxigraphStore > isGraphAssetMaterialized > fails open when the write-revision capability throws": "The property \"getWriteRevision\" is not defined on the object"
+    "createSharedMemorySnapshotMaterializer against a real OxigraphStore > isGraphAssetMaterialized > fails open when the write-revision capability throws": "The property \"getWriteRevision\" is not defined on the object",
+    "createSharedMemorySnapshotMaterializer against a real OxigraphStore > isGraphAssetMaterialized > meets the data-loss error of a crashed in-memory worker store instead of a memoized answer": "TypeError: Cannot read properties of undefined (reading 'ter"
    }
   },
   "packages/agent/test/sync-exact-data-session.test.ts": {
@@ -475,7 +476,8 @@
   "packages/cli/test/durable-share-snapshot-writes.test.ts": {
    "built-in": {
     "durable share on a persisted embedded store > finishes the share exactly once from what a crash after any of its store writes leaves on disk": "promise rejected \"Error: ENOENT: no such file or directory,…",
-    "durable share on a persisted embedded store > still waits for disk on every commit marker of an unbound job": "expected { outcome: 'failed_terminal', …(#) } to match objec"
+    "durable share on a persisted embedded store > still waits for disk on every commit marker of an unbound job": "expected { outcome: 'failed_terminal', …(#) } to match objec",
+    "durable share on a persisted embedded store > times 2 shares on a worker store of 2000 unrelated quads": "This test reads a file of the built-in store"
    }
   },
   "packages/cli/test/marketplace-serving.evm.test.ts": {
@@ -733,6 +735,7 @@
    "built-in": {
     "DKGQueryEngine > coalesces bounded discovery and charges no request for its registry answer": "expected [ …(#) ] to have a length of # but got #",
     "DKGQueryEngine > does not retain a discovery crossed by a local generation change": "expected { …(#) } to deeply equal { …(#) }",
+    "DKGQueryEngine > invalidates scoped authorization discovery when a persistent worker restores older state": "ENOENT: no such file or directory, open '/tmp/query-worker-r",
     "DKGQueryEngine > keeps caller cancellation out of shared graph-discovery flights": "Test timed out in #ms.",
     "DKGQueryEngine > memoizes same-CG partition discovery across concurrent count scans": "expected [ Array(#) ] to have a length of # but got #",
     "DKGQueryEngine > reuses completed partition discovery until the context-graph write generation changes": "expected [ Array(#) ] to have a length of # but got #",
@@ -787,7 +790,10 @@
    "fault": {
     "scoped reads on an Oxigraph store (embedded) > leaves graphs the store does not hold out of patterns that need no triple": "expected [ { result: 'true' } ] to deeply equal [ { result:",
     "scoped reads on an Oxigraph store (embedded) > preserves native graph bindings for subqueries and caller assignments": "expected [ { …(#) }, { …(#) }, { …(#) }, …(#) ] to deeply eq",
-    "scoped reads on an Oxigraph store (embedded) > preserves native unbound graph variables around subqueries and VALUES": "expected [ …(#) ] to deeply equal [ 'undefined urn:s:#', …(#"
+    "scoped reads on an Oxigraph store (embedded) > preserves native unbound graph variables around subqueries and VALUES": "expected [ …(#) ] to deeply equal [ 'undefined urn:s:#', …(#",
+    "scoped reads on an Oxigraph store (worker) > leaves graphs the store does not hold out of patterns that need no triple": "expected [ { result: 'true' } ] to deeply equal [ { result:",
+    "scoped reads on an Oxigraph store (worker) > preserves native graph bindings for subqueries and caller assignments": "expected [ { …(#) }, { …(#) }, { …(#) }, …(#) ] to deeply eq",
+    "scoped reads on an Oxigraph store (worker) > preserves native unbound graph variables around subqueries and VALUES": "expected [ …(#) ] to deeply equal [ 'undefined urn:s:#', …(#"
    },
    "answers": {
     "outer default-graph expressions (null) > keeps authorized projection, HAVING and ORDER BY matches and excludes unlisted flags": "the given combination of arguments (undefined and string) is",
@@ -798,14 +804,20 @@
     "scoped reads on an Oxigraph store (embedded) > preserves direct subquery syntax on confirmed-empty views and legacy routes": "expected [ { s: 'urn:must-not-materialize' } ] to deeply equ",
     "scoped reads on an Oxigraph store (embedded) > preserves solutions outside missing GRAPH operands in an empty dataset": "expected [ …(#) ] to have a length of # but got #",
     "scoped reads on an Oxigraph store (managed server) > answers as a store that holds only the view's graphs: an assignment beside a nested GRAPH, a volatile OPTIONAL binding": "SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { GRAPH ?g { ?s ?p ?",
-    "scoped reads on an Oxigraph store (worker) > answers as a store that holds only the view's graphs: an assignment beside a nested GRAPH, a volatile OPTIONAL binding": "SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { GRAPH ?g { ?s ?p ?"
+    "scoped reads on an Oxigraph store (worker) > answers a constant graph assignment on a view with more graphs than the branches allow": "expected [ …(#) ] to deeply equal [ …(#) ]",
+    "scoped reads on an Oxigraph store (worker) > answers as a store that holds only the view's graphs: an assignment beside a nested GRAPH, a volatile OPTIONAL binding": "SELECT ?g ?x WHERE { GRAPH ?g { VALUES ?x { # # } OPTIONAL {",
+    "scoped reads on an Oxigraph store (worker) > binds the graph only by the assignments that reach its block, and keeps the graph binding for other reads": "expected [] to deeply equal [ Array(#) ]",
+    "scoped reads on an Oxigraph store (worker) > preserves direct subquery syntax on confirmed-empty views and legacy routes": "expected [ { s: 'urn:must-not-materialize' } ] to deeply equ",
+    "scoped reads on an Oxigraph store (worker) > preserves solutions outside missing GRAPH operands in an empty dataset": "expected [ …(#) ] to have a length of # but got #"
    },
    "requests": {
     "scoped reads on an Oxigraph store (embedded) > checks fixed graph presence once per read and sees a newly written root on the next read": "expected [] to have a length of # but got +#",
+    "scoped reads on an Oxigraph store (worker) > checks fixed graph presence once per read and sees a newly written root on the next read": "expected [] to have a length of # but got +#",
     "what reaches an Oxigraph store through the engine > sends a flat read and a path read with their dataset and no graph list": "expected 'SELECT ?s FROM <did:dkg:context-graph…' not to con"
    },
    "built-in": {
-    "scoped reads on an Oxigraph store (embedded) > is a store the query engine reads as Oxigraph": "expected 'blazegraph' to be 'oxigraph' // Object.is equality"
+    "scoped reads on an Oxigraph store (embedded) > is a store the query engine reads as Oxigraph": "expected 'blazegraph' to be 'oxigraph' // Object.is equality",
+    "scoped reads on an Oxigraph store (worker) > is a store the query engine reads as Oxigraph": "expected 'blazegraph' to be 'oxigraph' // Object.is equality"
    }
   },
   "packages/query/test/sparql-graph-scope.test.ts": {
@@ -934,7 +946,8 @@
     "dropping read-graph partitions > drops a read graph emptied by DELETE, which the store keeps registered": "expected [ …(#) ] to include 'did:dkg:context-graph:partitio"
    },
    "scope": {
-    "unscoped reads on embedded Oxigraph > leaves hidden graphs out of the dataset when asked with an empty withheld list": "QueryDatasetUnrestrictedError: BlazegraphStore cannot withho"
+    "unscoped reads on embedded Oxigraph > leaves hidden graphs out of the dataset when asked with an empty withheld list": "QueryDatasetUnrestrictedError: BlazegraphStore cannot withho",
+    "unscoped reads on embedded Oxigraph > leaves them out across the worker boundary too": "QueryDatasetUnrestrictedError: BlazegraphStore cannot withho"
    }
   },
   "packages/storage/test/read-graph-snapshot-import.test.ts": {
@@ -947,14 +960,16 @@
     "read-graph statements (oxigraph) > copies a member graph in windows of its reads, by keys, blank nodes included, and counts what the read graph holds of it": "expected true to be false // Object.is equality"
    }
   },
-  "packages/storage/test/replace-subject-and-insert-capability.test.ts": {
-   "built-in": {
-    "replaceSubjectAndInsert capability and decorators > uses the complete factory stack, externalizes both groups and preserves graph/changelog membership": "expected [ 'ChangelogStore', …(#) ] to deeply equal [ 'Chang"
-   }
-  },
   "packages/storage/test/rfc64-author-commit-cas.test.ts": {
    "built-in": {
     "RFC-64 certified author commit CAS v1 > bumps affected write generations only for a committed CAS": "TypeError: store.getWriteGen is not a function"
+   }
+  },
+  "packages/storage/test/rfc64-semantic-read-gateway.test.ts": {
+   "built-in": {
+    "SyncSemanticStoreV1 > includes an Oxigraph worker respawn wait in the read deadline and never dispatches later": "The property \"postToWorker\" is not defined on the object.",
+    "SyncSemanticStoreV1 > reports the configured worker timeout after a respawn consumes part of the deadline": "The property \"postToWorker\" is not defined on the object.",
+    "SyncSemanticStoreV1 > times out a pending worker respawn with typed metadata and never dispatches": "The property \"postToWorker\" is not defined on the object."
    }
   },
   "packages/storage/test/sparql-engine-capability.test.ts": {
@@ -986,11 +1001,19 @@
   },
   "packages/storage/test/withheld-graph-dataset.test.ts": {
    "answers": {
+    "Oxigraph worker query with withheld graphs > keeps a readable named graph that a delete emptied": "expected false to be true // Object.is equality",
+    "Oxigraph worker query with withheld graphs > runs over the default graph and the named graphs outside the withheld roots": "expected [ '\"default\"', '\"meta\"', …(#) ] to deeply equal [ '",
     "embedded Oxigraph query with withheld graphs > keeps a readable named graph that a delete emptied": "expected false to be true // Object.is equality",
     "embedded Oxigraph query with withheld graphs > runs over the default graph and the named graphs outside the withheld roots": "expected [ '\"default\"', '\"meta\"', …(#) ] to deeply equal [ '"
    },
    "scope": {
+    "Oxigraph worker query with withheld graphs > refuses an empty root": "expected [Function] to throw error including 'non-empty' but",
     "embedded Oxigraph query with withheld graphs > refuses an empty root": "expected [Function] to throw error including 'non-empty' but"
+   }
+  },
+  "packages/storage/test/worker-error-protocol.test.ts": {
+   "built-in": {
+    "worker error protocol > routes an unknown worker method through the structured error envelope": "TypeError: internals.postToWorker is not a function"
    }
   }
  }
