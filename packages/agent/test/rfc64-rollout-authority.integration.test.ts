@@ -33,6 +33,7 @@ import {
 import {
   GraphManager,
   OxigraphStore,
+  sparqlEngineOf,
   type Quad,
   type TripleStore,
 } from '@origintrail-official/dkg-storage';
@@ -338,10 +339,10 @@ describe('RFC-64 rollout authority integration', () => {
     try {
       runtime.start(createOperationContext('system'));
       await runtime.whenIdle();
-      // The scheduled responsibility batching settles before the refresh owner starts, so startup mostly needs only
-      // the owner's initial revision read. With a store that takes longer to answer it can be one more.
+      // The scheduled responsibility batching settles before the refresh owner starts, so startup needs only the
+      // owner's initial revision read. Beside a store that answers over HTTP it can be one more.
       const reads = readRevisions.mock.calls.length;
-      expect(reads === 1 || reads === 2).toBe(true);
+      expect(sparqlEngineOf(edge.store) === 'blazegraph' ? [1, 2] : [1]).toContain(reads);
       expect(readRevisions).toHaveBeenCalledWith(['9'], {
         onContextGraphAuthorityProjectionServed: expect.any(Function),
         signal: expect.any(AbortSignal),
