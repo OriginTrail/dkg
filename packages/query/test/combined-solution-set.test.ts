@@ -15,6 +15,7 @@ const EVEN = `${ID}-even`;
 const HIDDEN = `${ID}-hidden`;
 const BUSY = `${ID}-busy`;
 const PAGE_VALUES = `${ID}-page-values`;
+const CORRELATED = `${ID}-correlated`;
 const PROJECTED = `${ID}-projected`;
 const uri = (id: string) => `did:dkg:context-graph:${id}`;
 const VM = `${uri(ID)}/_verifiable_memory/a/1`;
@@ -64,6 +65,10 @@ const data: Quad[] = [
   quad('urn:both', VIA, '"published"', uri(PROJECTED)),
   quad('urn:both', VIA, '"shared"', `${uri(PROJECTED)}/_shared_memory/a/1`),
   quad('urn:both', NOTE, '"sibling"', `${uri(PROJECTED)}/_shared_memory/a/1`),
+  quad('urn:a', VIA, '"published"', uri(CORRELATED)),
+  quad('urn:a', VIA, '"shared"', `${uri(CORRELATED)}/_shared_memory/a/1`),
+  quad('urn:b', VIA, '"shared"', `${uri(CORRELATED)}/_shared_memory/a/1`),
+  quad('urn:a', NOTE, '"sibling"', `${uri(CORRELATED)}/_shared_memory/a/1`),
   // More published than shared.
   ...Array.from({ length: 12 }, (_, n) => quad(`urn:busy:${n}`, NAME, '"published"', uri(BUSY))),
   quad('urn:busy:shared', NAME, '"shared"', `${uri(BUSY)}/_shared_memory/a/1`),
@@ -231,6 +236,19 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await rows(query, { contextGraphId: PROJECTED })).toEqual([{
       s: 'urn:both', side: layer, hit: layer === 'shared' ? 'yes' : 'no', miss: layer === 'shared' ? 'no' : 'yes',
     }]);
+  });
+
+  it('correlates projected EXISTS with the subject inside a single graph', async () => {
+    const text = `SELECT ?s ?hit ?miss ?side WHERE {
+      { SELECT ?s (IF(EXISTS { ?s <${NOTE}> ?note }, "yes", "no") AS ?hit)
+          (IF(NOT EXISTS { ?s <${NOTE}> ?other }, "yes", "no") AS ?miss)
+        WHERE { ?s <${VIA}> "shared" } ORDER BY ?s LIMIT 2 }
+      ?s <${VIA}> ?side
+    } ORDER BY ?s`;
+    expect(await rows(text, { contextGraphId: CORRELATED })).toEqual([
+      { s: 'urn:a', side: 'shared', hit: 'yes', miss: 'no' },
+      { s: 'urn:b', side: 'shared', hit: 'no', miss: 'yes' },
+    ]);
   });
 
   it.each(['a', 'b'])('joins trailing VALUES before testing projected EXISTS for %s', async subject => {

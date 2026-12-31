@@ -157,5 +157,6 @@ it('escapes generated Blazegraph blank nodes without aliasing valid labels or re
     bindings: [{ id: '_:z' + generated }, { id: '_:zz' + generated }, { id: '_:z' + generated }, { id: '_:ordinary' }],
   });
   expect(() => decodeSparqlJsonQueryResult(response, 'select')).toThrow(/blank-node/);
+  expect(() => decodeSparqlJsonQueryResult(select('-bnode-func-e5391d52'), 'select', 'blazegraph')).toThrow(/blank-node/);
   expect(() => decodeSparqlJsonQueryResult(select(generated + '.'), 'select', 'blazegraph')).toThrow(/blank-node/);
 });
