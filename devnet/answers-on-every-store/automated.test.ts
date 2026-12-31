@@ -60,6 +60,10 @@ describe('answers on every kind of store', () => {
     expect(wrong).toEqual([]);
   });
 
+  it.each(scene.present.map((store) => [store.name, store] as const))('%s: a Markdown file is imported and shared with all its sections', async (_name, store) => {
+    await Promise.all(scene.nodesOf(store).map((node) => scene.readsMarkdown(node)));
+  }, 5 * MINUTE);
+
   /** From the first answer on: the right rows, or a 503 that says "try again". */
   async function staysRight(node: DevnetNode, takeDown: (node: DevnetNode) => Promise<void>): Promise<void> {
     expect(ready, 'the data arrived in an earlier step').toBe(true);
