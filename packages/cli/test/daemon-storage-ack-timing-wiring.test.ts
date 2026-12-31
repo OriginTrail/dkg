@@ -555,7 +555,7 @@ describe('runDaemonInner StorageACK timing wiring', () => {
       storageAckHandlerDeadlineMs: 55_000, storageAck: { handlerDeadlineMs: 30_000 },
     });
     expect(arg.storageAckTiming).toMatchObject({ handlerDeadlineMs, sendTimeoutMs });
-    expect(resolveStorageAckTiming({ ...arg.storageAckTiming }, 'ack', { environmentDeadline: '65000' }))
+    expect(resolveStorageAckTiming({ ...arg.storageAckTiming }, 'ack', { environmentDeadline: '80000' }))
       .toMatchObject({ handlerDeadlineMs, sendTimeoutMs, maxConcurrentCollections: 1 });
   });
 
