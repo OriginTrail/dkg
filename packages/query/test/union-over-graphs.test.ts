@@ -285,6 +285,72 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
   });
 });
 
+/** Short forms whose text a scoped read has to change before the store can answer them. */
+describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])('short forms over several graphs (%s)', (kind) => {
+  const query = (sparql: string, options: QueryOptions) => new DKGQueryEngine(kind === 'Blazegraph query text' ? asBlazegraph(store) : store)
+    .query(sparql, { contextGraphId: ID, ...options });
+  const select = async (sparql: string, options: QueryOptions) => (await query(sparql, options)).bindings;
+  const triples = async (sparql: string, options: QueryOptions) =>
+    ((await query(sparql, options)).quads ?? []).map(({ subject, predicate, object }) => `${subject} ${predicate} ${object}`).sort();
+  /** A statement that one graph holds, without a variable. */
+  const statementOf = (graph: string) => data.filter(q => q.graph === graph && q.predicate === KIND).map(q => `<${q.subject}> <${KIND}> <${q.object}>`)[0]!;
+
+  describe.each([...ROUTES, TOGETHER])('$name', ({ graphs, options }) => {
+    const statement = statementOf(graphs.at(-1)!);
+    const elsewhere = statementOf(OUTSIDE[0]);
+
+    it('builds the short CONSTRUCT from every graph', async () => {
+      const names = (await graphByGraph(graphs, `?s <${NAME}> ?o`)).map(row => `${row.s} ${NAME} ${row.o}`).sort();
+      expect(names).toHaveLength(2 * graphs.length);
+      expect(await triples(`CONSTRUCT WHERE { ?s <${NAME}> ?o }`, options)).toEqual(names);
+      expect(await triples(`CONSTRUCT WHERE { ?s <${NAME}> ?o . # every name\n }`, options)).toEqual(names);
+      expect(await triples(`PREFIX p: <urn:p:> construct where { ?s p:name ?o } ORDER BY ?o LIMIT 1`, { ...options, includeSharedMemory: undefined })).toHaveLength(1);
+      expect(await triples(`CONSTRUCT WHERE { ${statement} }`, options)).toEqual([statement.replace(/[<>]/g, '')]);
+      expect(await triples(`CONSTRUCT WHERE { ${elsewhere} }`, options)).toEqual([]);
+    });
+
+    const [NAMED, UNNAMED] = ['_:item', '[]'].map(node => `{ ${node} <${NAME}> ?name ; <${NEXT}> ?next }`);
+    it.each([
+      ['a CONSTRUCT', `CONSTRUCT ${NAMED} WHERE { ?s <${NAME}> ?name ; <${NEXT}> ?next }`],
+      ['a short CONSTRUCT', `CONSTRUCT WHERE ${NAMED}`], ['a short CONSTRUCT with []', `CONSTRUCT WHERE ${UNNAMED}`],
+    ])('makes a node of its own for each match of %s', async (_what, sparql) => {
+      const built = new Map<string, string[]>();
+      for (const triple of await triples(sparql, options)) {
+        const [subject, ...rest] = triple.split(' ');
+        expect(subject).toMatch(/^_:/);
+        built.set(subject!, [...(built.get(subject!) ?? []), rest.join(' ')]);
+      }
+      const items = await graphByGraph(graphs, `?s <${NAME}> ?name ; <${NEXT}> ?next`);
+      expect(items).toHaveLength(graphs.length);
+      expect([...built.values()].map(String).sort()).toEqual(items.map(row => `${NAME} ${row.name},${NEXT} ${row.next}`).sort());
+    });
+
+    it('counts a match that binds no variable', async () => {
+      const count = async (pattern: string, counted = 'COUNT(*)') => (await select(`SELECT (${counted} AS ?n) WHERE { ${pattern} }`, options)).map(row => value(row.n));
+      expect(await count(statement)).toEqual(['1']);
+      expect(await count(`${statement} OPTIONAL { ?x <${SECRET}> ?y }`)).toEqual(['1']);
+      expect(await count(`${statement} FILTER(1 = 1)`, 'COUNT(*) + 1')).toEqual(['2']);
+      expect(await count(elsewhere)).toEqual(['0']);
+      expect(await count(`${statement} FILTER(1 = 2)`)).toEqual(['0']);
+    });
+
+    it('names the graphs that hold something', async () => {
+      // Without a view, a caller's own GRAPH may also read the metadata graph.
+      const inScope = (rows: readonly Row[]) => rows.map(row => row.g!).filter(graph => options.view || graph !== OUTSIDE[2]);
+      const found = await select('SELECT ?g WHERE { GRAPH ?g {} }', options);
+      expect(inScope(found).sort()).toEqual([...graphs].sort());
+      expect(found.every(row => Object.keys(row).join() === 'g')).toBe(true);
+      expect(await select('SELECT * WHERE { GRAPH ?g { } }', options)).toHaveLength(found.length);
+      expect(inScope(await select(`SELECT ?g ?s WHERE { GRAPH ?g {} . GRAPH ?g { ?s <${KIND}> ?o } }`, options)).sort()).toEqual([...graphs].sort());
+      expect(await select('SELECT ?g WHERE { GRAPH ?g {} FILTER(?g = <urn:nothing>) }', options)).toEqual([]);
+      const first = `GRAPH <${graphs[0]}>`;
+      expect(await select(`SELECT * WHERE { ${first} {} }`, options)).toEqual([{}]);
+      expect(await select(`SELECT ?s WHERE { ${first} {} ${first} { ?s <${KIND}> ?o } }`, options)).toHaveLength(1);
+      expect(await select(`ASK { ${first} {} }`, options)).toEqual([{ result: 'true' }]);
+    });
+  });
+});
+
 describe.each(endpoint ? ['Blazegraph', 'no engine named'] : ['Oxigraph', 'Blazegraph query text', 'no engine named'])('arithmetic and repeated groups beside a count (%s)', (kind) => {
   const ITEMS = `?s <${SIZE}> ?o OPTIONAL { ?s <${KIND}> ?k }`;
   const BRANCHES = `{ ?s <${SIZE}> ?o } UNION { ?s <${KIND}> ?o }`;

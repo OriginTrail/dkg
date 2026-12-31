@@ -6,6 +6,7 @@ import { hasDefaultGraphRead } from './sparql-default-graph-pattern.js';
 import { isRepeatedPathOperator } from './sparql-graph-dataset.js';
 import { transitionGraphScope } from './sparql-query-transition.js';
 import { createVariableAllocator } from './sparql-rewrite-names.js';
+import { isShortConstruct, writeOutConstructTemplate } from './sparql-short-construct.js';
 import { defaultGraphEdits, UnrewrittenPatternError, type SourceEdit } from './unscoped-default-graph-rewrite.js';
 
 const CONTEXT_GRAPH_PREFIX = 'did:dkg:context-graph:';
@@ -79,7 +80,7 @@ export function hideReadGraphPartitions(
     return transitionGraphScope(scope, applyEdits(scope.source, graphFilterEdits(scope)));
   }
   const query = scope.operation === 'DESCRIBE' ? transitionGraphScope(scope, describeAsConstruct(scope))
-    : isShortConstruct(scope) ? transitionGraphScope(scope, shortConstructAsLong(scope)) : scope;
+    : isShortConstruct(scope) ? shortConstructAsLong(scope) : scope;
   let edits: SourceEdit[];
   try {
     edits = [...graphFilterEdits(query), ...defaultGraphEdits(query, readGraphPartitionExclusionFilter)];
@@ -209,22 +210,14 @@ function describeAsConstruct(scope: PreparedSparqlQuery): string {
   return `${prologue}CONSTRUCT { ${template.join(' ')} } WHERE { ${body} { ${branches.join(' UNION ')} } }`;
 }
 
-/** `CONSTRUCT WHERE { … }`: its template is its pattern, which can hold triples only. */
-function isShortConstruct(scope: PreparedSparqlQuery): boolean {
-  const operation = scope.prepared.prologue.endTokenIndex;
-  return scope.operation === 'CONSTRUCT' && isSparqlKeyword(scope.prepared.tokens, operation + 1, 'WHERE');
-}
-
 /** The same query with its template written out, so that its pattern can take filters. */
-function shortConstructAsLong(scope: PreparedSparqlQuery): string {
+function shortConstructAsLong(scope: PreparedSparqlQuery): PreparedSparqlQuery {
   const { tokens } = scope.prepared;
   const where = scope.where;
   if (!where) throw new UnscopedReadGraphQueryError('This CONSTRUCT');
-  const template = scope.source.slice(tokens[where.openingTokenIndex]!.end, tokens[where.closingTokenIndex]!.start).trim();
   if (tokens.slice(where.openingTokenIndex, where.closingTokenIndex).some(token => token.kind === 'symbol'
     && (token.logicalValue === '_' || token.logicalValue === '['))) {
     throw new UnscopedReadGraphQueryError('A short CONSTRUCT with a blank node');
   }
-  const operation = scope.prepared.prologue.endTokenIndex;
-  return `${scope.source.slice(0, tokens[operation]!.end)} { ${template} } ${scope.source.slice(tokens[operation + 1]!.start)}`;
+  return writeOutConstructTemplate(scope);
 }

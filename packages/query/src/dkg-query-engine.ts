@@ -81,7 +81,9 @@ import {
 import { injectMinTrustFilter } from './sparql-min-trust.js';
 import { ExplicitGraphMembershipCheck, explicitGraphTargets, laneOverNamedGraphs,
   type ExplicitGraphMembershipCounts } from './explicit-graph-membership.js';
+import { countRowsWithoutBindings, renameMadeBlankNodes } from './sparql-blazegraph-forms.js';
 import { prepareCallerGraphAssignments, boundByGraphDataset } from './sparql-graph-dataset.js';
+import { writeOutConstructTemplate } from './sparql-short-construct.js';
 import { CallerSparqlRejectedError } from './caller-sparql-error.js';
 import { ScopedContentGraphDiscoveryMemo, type ScopedContentGraphDiscoverySnapshot } from './scoped-content-graph-discovery-memo.js';
 import {
@@ -217,21 +219,23 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       throw new Error('withheldGraphRoots applies only to queries without a contextGraphId');
     }
     if (plan.kind !== 'view') assertNoMergedSemanticsWithoutView(options);
+    const callerScope = this.sparqlEngine === 'blazegraph' ? countRowsWithoutBindings(initialGraphScope) : initialGraphScope;
     switch (plan.kind) {
-      case 'scoped': return this.queryScoped(initialGraphScope, options, plan, this.requireReadDatasets(reads));
-      case 'view': return this.queryView(initialGraphScope, plan.options, this.requireReadDatasets(reads), reads.catalog);
+      // The scoped rewrites put GRAPH blocks and subselects around the pattern, which a short CONSTRUCT cannot hold.
+      case 'scoped': return this.queryScoped(writeOutConstructTemplate(callerScope), options, plan, this.requireReadDatasets(reads));
+      case 'view': return this.queryView(writeOutConstructTemplate(callerScope), plan.options, this.requireReadDatasets(reads), reads.catalog);
       case 'unscoped': {
         const policy = unscopedDatasetPolicy(this.store, options?.withheldGraphRoots);
-        if (policy.kind === 'withheld') assertWithheldGraphQuery(initialGraphScope);
+        if (policy.kind === 'withheld') assertWithheldGraphQuery(callerScope);
         if (policy.kind === 'rewrite') {
-          const scope = hideReadGraphPartitions(initialGraphScope, policy);
+          const scope = hideReadGraphPartitions(callerScope, policy);
           return this.execWithExclusions(scope, reads, options?.excludeGraphPrefixes);
         }
         const scopeRequired = () => new ScopedQueryViolationError(
           'this store cannot answer that query without a context graph now; give the query a context graph');
-        if (policy.kind === 'visible' && initialGraphScope.hasDatasetClause) throw scopeRequired();
+        if (policy.kind === 'visible' && callerScope.hasDatasetClause) throw scopeRequired();
         const lane = policy.kind === 'ordinary' ? reads : reads.withWithheldGraphRoots(policy.roots);
-        return this.execWithExclusions(initialGraphScope, lane, options?.excludeGraphPrefixes).catch((error: unknown) => {
+        return this.execWithExclusions(callerScope, lane, options?.excludeGraphPrefixes).catch((error: unknown) => {
           if (policy.kind === 'visible' && isQueryDatasetUnrestrictedError(error)) throw scopeRequired();
           throw error;
         });
@@ -310,7 +314,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       const sharedScope = await resolve(route.sharedMemory);
       const dataResult = await this.execCallerQuery(dataScope, reads);
       const smResult = await this.execCallerQuery(sharedScope, reads);
-      return mergeSharedMemoryAndDataResults(dataResult, smResult);
+      return mergeSharedMemoryAndDataResults(dataResult, this.sparqlEngine === 'blazegraph' ? renameMadeBlankNodes(smResult) : smResult);
     }
     return this.execWithExclusions(await resolve(route.target), reads, plan.excludedGraphPrefixes);
   }
