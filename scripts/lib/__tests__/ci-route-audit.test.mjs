@@ -131,6 +131,15 @@ test('protected replay reports only lost checks, including non-source files and 
   assert.equal(routeReport({ status: 'pass', details: fixed }, pin).warning, undefined);
 });
 
+test('a pin that skips demo scripts loses the supporting lane and build', async () => {
+  const result = await replay(snapshot, endpoint => {
+    const file = 'scripts/lib/ci-delta.mjs';
+    if (endpoint === `contents/${file}?ref=${pin}`) return blob(file, plannerFixture({ [demo]: {} }));
+    return fixture(endpoint, { paths: [demo] });
+  });
+  assert.deepEqual(result.omissions, [{ file: demo, missing: ['kosava_supporting', 'build'] }]);
+});
+
 test('identical planners import the routing rules from their own revisions', async () => {
   const planner = `
     import { needsBuild } from './ci-routing.mjs';
@@ -349,15 +358,27 @@ test('the inspector reports missing controllers as drift and fails on incomplete
   assert.match(unavailable.checks.routes.error, /503/);
   assert.ok(!unavailable.requested.some((endpoint) => endpoint.startsWith('git/trees/')));
   assertReads(unavailable.requested);
-  const missing = await audit(t, (request) => {
-    if (request === `contents/scripts/lib/ci-routing.mjs?ref=${pin}`) throw new GitHubApiError(request, 404);
-    return fixture(request);
+  for (const file of CONTROLLER_POLICY_FILES) for (const ref of [pin, commit]) {
+    const missing = await audit(t, request => {
+      if (request === `contents/${file}?ref=${ref}`) throw new GitHubApiError(request, 404);
+      return fixture(request, { stale: false });
+    });
+    assert.equal(missing.status, 1);
+    assertReads(missing.requested);
+    assert.equal(missing.checks.freshness.status, 'fail');
+    assert.deepEqual(missing.checks.freshness.details.driftedFiles, [file]);
+    assert.equal(missing.checks.routes.status, 'error');
+    assert.ok(missing.checks.routes.error.includes(file + ' missing (404) at ' + ref));
+    assert.ok(!missing.requested.some(endpoint => endpoint.startsWith('git/trees/')));
+    assert.match(missing.summary, /Incomplete/);
+    assert.doesNotMatch(missing.summary, /0 paths would miss checks/);
+  }
+  const invalidEntry = await audit(t, request => {
+    const value = fixture(request, { stale: false });
+    return request === `contents/scripts/ci/plan-ci.mjs?ref=${commit}` ? { ...value, sha: '' } : value;
   });
-  assert.equal(missing.status, 1);
-  assertReads(missing.requested);
-  assert.equal(missing.checks.freshness.status, 'fail');
-  assert.ok(missing.checks.freshness.details.driftedFiles.includes('scripts/lib/ci-routing.mjs'));
-  assert.match(missing.checks.routes.error, /404/);
+  assert.equal(invalidEntry.status, 1);
+  assert.match(invalidEntry.checks.routes.error, /invalid blob SHA/);
   for (const [endpoint, override, message] of [
     [`contents/scripts/lib/ci-routing.mjs?ref=${commit}`, { sha: pin }, /invalid Git blob/],
     [`git/trees/${tree}?recursive=1`, { truncated: true }, /incomplete/],

@@ -358,6 +358,16 @@ export async function runCiPolicyInspector(argv, { token = process.env.GH_TOKEN,
         if (snapshot.checks.freshness.status === 'error') {
           throw new Error(`incomplete controller evidence: ${snapshot.checks.freshness.error}`);
         }
+        // Content drift can be replayed. A missing entry point or gate leaves
+        // the controller incomplete, even if both planner modules exist.
+        for (const { path, pinnedSha, currentSha } of snapshot.checks.freshness.details.files) {
+          if (pinnedSha === null || currentSha === null) {
+            throw new Error(`incomplete controller evidence: ${path} missing (404) at ${pinnedSha === null ? snapshot.controller.pin : replay.revision}`);
+          }
+          if (![pinnedSha, currentSha].every(value => /^[0-9a-f]{40}$/.test(value))) {
+            throw new Error(`incomplete controller evidence: invalid blob SHA for ${path}`);
+          }
+        }
         const details = await replay.inspect();
         snapshot.checks.routes = checkResult(details.omissions.length ? 'fail' : 'pass', details);
       } catch (error) {
