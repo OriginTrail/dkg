@@ -1640,12 +1640,13 @@ export class SwmSubstrateMethods extends DKGAgentBase {
    *     substrate outbox owns retry for these.
    */
   async swmSubstrateTopUp(this: DKGAgent, {
-    shareOperationId, cgId, payload, missingPeers,
+    shareOperationId, cgId, payload, missingPeers, sooner,
   }: {
     shareOperationId: string;
     cgId: string;
     payload: Uint8Array;
     missingPeers: readonly string[];
+    sooner?: true;
   }): Promise<void> {
     const ctx = createOperationContext('share', shareOperationId);
     const noteDeclinedForNow = this.swmAckQuorum?.declinedForNowNoter(shareOperationId);
@@ -1778,7 +1779,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         this.log.warn(ctx, `SWM top-up to ${peerId} failed: ${reason}`);
       }
     }));
-    if (rearmCount > 0) {
+    if (rearmCount > 0 && !sooner) {
       this.log.info(
         ctx,
         `SWM top-up saw ${rearmCount} non-terminal outcome(s) — re-arming watchdog`,

@@ -126,4 +126,37 @@ describe('a share that its receiver declines for now', () => {
     expect(arrivals.member!.at(-1)).toBeLessThanOrEqual(DECLINED_SHARE_NEW_IDS_MS / 1_000 + 35);
     expect(quorum.stats()).toMatchObject({ completed: 0, pending: 1 });
   });
+
+  it('is stored within seconds when the receiver applies a list for a few seconds', async () => {
+    const { arrivals, quorum, share, pass } = network(['member'], (_name, second) => (second < 3 ? FANOUT_RESPONSE_RETRYABLE : TAKEN));
+    await share();
+    await pass(10);
+    expect(arrivals.member).toEqual([0, 5]);
+    expect(quorum.stats()).toMatchObject({ completed: 1, pending: 0 });
+  });
+
+  it('is tried twice sooner, then at the usual pace, while a list takes long', async () => {
+    const { arrivals, quorum, share, pass } = network(['member'], (_name, second) => (second < 100 ? FANOUT_RESPONSE_RETRYABLE : TAKEN));
+    await share();
+    await pass(300);
+    // Sooner after 5 and 15 s; the usual tries at 30, 60, 90 and 120 s are where they would be without them.
+    expect(arrivals.member).toEqual([0, 5, 15, 30, 60, 90, 120]);
+    expect(quorum.stats()).toMatchObject({ completed: 1, watchdogFired: 4, pending: 0 });
+  });
+
+  it('is sent sooner only to the receiver that declined it, and to nobody once all have it', async () => {
+    const { arrivals, share, pass, wire } = network(['busy', 'silent', 'calm'], (name, second) => (name === 'busy' && second < 3 ? FANOUT_RESPONSE_RETRYABLE : TAKEN));
+    const sends: string[] = [];
+    wire.send = async (receiver, deliver) => {
+      sends.push(receiver);
+      if (receiver === 'silent') throw new Error('The operation timed out');
+      return deliver();
+    };
+    await share();
+    expect([...sends].sort()).toEqual(['busy', 'calm', 'silent']);
+    sends.length = 0;
+    await pass(25);
+    expect(sends).toEqual(['busy']);
+    expect(arrivals).toEqual({ busy: [0, 5], silent: [], calm: [0] });
+  });
 });

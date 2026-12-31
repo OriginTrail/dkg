@@ -97,6 +97,8 @@ export type SubstrateTopUp = (input: {
   cgId: string;
   payload: Uint8Array;
   missingPeers: readonly string[];
+  /** Only the peers that declined the share for now and are due. The watchdog keeps its own time: don't re-arm it. */
+  sooner?: true;
 }) => void | Promise<void>;
 
 /** Optional observability hooks. All callbacks are best-effort and must not throw. */
@@ -448,14 +450,20 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
     reportEnded(record, missingPeers);
   }
 
+  /**
+   * Once the quorum is reached only the pending direct members are sent to
+   * again: the other members a quorum leaves out are left to gossip, as before.
+   */
+  function peersToSendAgain(record: TrackedRecord): string[] {
+    return ackPctOf(record) >= record.quorumThreshold
+      ? pendingDirectMembers(record)
+      : [...record.expectedMembers].filter((peer) => !record.acked.has(peer));
+  }
+
   function fireWatchdog(record: TrackedRecord): void {
     record.watchdogFired = true;
     watchdogFiredCount += 1;
-    // Once the quorum is reached only the pending direct members are sent to
-    // again: the other members a quorum leaves out are left to gossip, as before.
-    const missingPeers: string[] = ackPctOf(record) >= record.quorumThreshold
-      ? pendingDirectMembers(record)
-      : [...record.expectedMembers].filter((peer) => !record.acked.has(peer));
+    const missingPeers = peersToSendAgain(record);
     safeInvoke(() => observers.onWatchdogFired?.({
       shareOperationId: record.shareOperationId,
       cgId: record.cgId,
@@ -464,12 +472,16 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
       missingPeers,
       enumerationSource: record.enumerationSource,
     }));
+    topUp(record, { missingPeers });
+  }
+
+  function topUp(record: TrackedRecord, to: { missingPeers: readonly string[]; sooner?: true }): void {
     safeInvoke(() => {
       const r = deps.substrateTopUp({
         shareOperationId: record.shareOperationId,
         cgId: record.cgId,
         payload: record.payload,
-        missingPeers,
+        ...to,
       });
       if (r && typeof (r as Promise<void>).catch === 'function') {
         (r as Promise<void>).catch(() => { /* swallowed; caller logs */ });
@@ -550,10 +562,13 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
         // deadline above still uses `startedAtMs` so re-arming
         // does not extend total lifetime.
         const watchdogAge = t - record.watchdogArmedAtMs;
+        const due = record.tries.takeDue(peersToSendAgain(record), t);
         if (!record.watchdogFired && watchdogAge >= record.watchdogMs) {
           if (!isSettled(record)) {
             fireWatchdog(record);
           }
+        } else if (due.length > 0) {
+          topUp(record, { missingPeers: due, sooner: true });
         }
       }
     },
