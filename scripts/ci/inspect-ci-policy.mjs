@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { inspectCiRoutes, routeReport } from './inspect-ci-routes.mjs';
+import { inspectCiRoutes, protectedTip, routeReport } from './inspect-ci-routes.mjs';
 import {
   CONTROLLER_POLICY_FILES,
   isProtectedHistoryComparison,
@@ -154,6 +154,7 @@ export async function inspectCiPolicyProtections({
 
 export async function inspectCiPolicyFreshness({
   inspection,
+  revision,
   token,
   requestJson = githubRequest,
 }) {
@@ -187,7 +188,7 @@ export async function inspectCiPolicyFreshness({
         }
         return contents.sha;
       };
-      const [pinnedSha, currentSha] = await Promise.all([blobSha(pin), blobSha(freshnessBranch)]);
+      const [pinnedSha, currentSha] = await Promise.all([blobSha(pin), blobSha(revision ?? freshnessBranch)]);
       return {
         path: filePath,
         pinnedSha,
@@ -200,7 +201,7 @@ export async function inspectCiPolicyFreshness({
       .map((file) => file.path);
     snapshot.checks.freshness = checkResult(
       driftedFiles.length === 0 ? 'pass' : 'fail',
-      { branch: freshnessBranch, driftedFiles, files: controllerFiles },
+      { branch: freshnessBranch, revision, driftedFiles, files: controllerFiles },
     );
   } catch (error) {
     snapshot.checks.freshness = checkResult('error', null, error.message);
@@ -333,15 +334,27 @@ export async function runCiPolicyInspector(argv, { token = process.env.GH_TOKEN,
     } else {
       snapshot = await inspectCiPolicyProtections({ workflows, token, requestJson });
     }
-    snapshot = await inspectCiPolicyFreshness({ inspection: snapshot, token, requestJson });
-    if (options.routes) {
+    if (!options.routes) {
+      snapshot = await inspectCiPolicyFreshness({ inspection: snapshot, token, requestJson });
+    } else {
       try {
-        const details = await inspectCiRoutes(snapshot, (endpoint) => (
-          (requestJson ?? githubRequest)(`repos/${snapshot.policy.repository}/${endpoint}`, token)
-        ));
+        if (snapshot.checks.provenance.status !== 'pass') throw new Error('unverified controller pin');
+        // Freeze the branch response for this run. Share controller bytes by
+        // path and revision, including rejected reads such as a 404 at the pin.
+        const responses = new Map();
+        const request = async (endpoint) => (requestJson ?? githubRequest)(endpoint, token);
+        const load = (endpoint) => {
+          if (!responses.has(endpoint)) responses.set(endpoint, request(endpoint));
+          return responses.get(endpoint);
+        };
+        const get = (endpoint) => load(`repos/${snapshot.policy.repository}/${endpoint}`);
+        const head = await protectedTip(snapshot.controller.freshnessBranch, get);
+        snapshot = await inspectCiPolicyFreshness({ inspection: snapshot, revision: head.commit, requestJson: load });
+        const details = await inspectCiRoutes(snapshot, get);
         snapshot.checks.routes = checkResult(details.omissions.length ? 'fail' : 'pass', details);
       } catch (error) {
         snapshot.checks.routes = checkResult('error', null, error.message);
+        if (snapshot.checks.freshness.status === 'not-run') snapshot.checks.freshness = checkResult('error', null, error.message);
       }
     }
     writeSnapshot(options.output, snapshot);

@@ -5,11 +5,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isProtectedHistoryComparison } from './trusted-controller-pins.mjs';
 import { TESTNET_CANARY_ROLLOUT_POLICY as policy } from './validate-delta-rollout-ruleset.mjs';
 
 const sha = /^[0-9a-f]{40}$/;
 
-async function protectedTip(branch, get) {
+export async function protectedTip(branch, get) {
   if (!policy.controllerBranches.includes(branch)) throw new Error('unexpected controller branch');
   const tip = await get(`branches/${branch}`);
   if (tip?.name !== branch || tip.protected !== true || !sha.test(tip.commit?.sha)
@@ -19,7 +20,8 @@ async function protectedTip(branch, get) {
   return { commit: tip.commit.sha, tree: tip.commit.commit.tree.sha };
 }
 
-async function planner(directory, ref, get) {
+async function stagePlanner(directory, ref, get) {
+  if (!sha.test(ref)) throw new Error('controller requires an immutable revision');
   fs.mkdirSync(directory);
   for (const file of ['ci-delta.mjs', 'ci-routing.mjs']) {
     const name = `scripts/lib/${file}`;
@@ -35,7 +37,7 @@ async function planner(directory, ref, get) {
     }
     fs.writeFileSync(path.join(directory, file), bytes);
   }
-  return import(pathToFileURL(path.join(directory, 'ci-delta.mjs')).href);
+  return pathToFileURL(path.join(directory, 'ci-delta.mjs')).href;
 }
 
 function selection(controller, file) {
@@ -61,12 +63,14 @@ export async function inspectCiRoutes(snapshot, get) {
   if (!sha.test(pin) || provenance.status !== 'pass') throw new Error('unverified controller pin');
   const branch = policy.controllerFreshnessBranch;
   const head = await protectedTip(branch, get);
+  const revision = snapshot.checks.freshness?.details?.revision;
+  if (revision && head.commit !== revision) throw new Error('freshness and replay revisions differ');
   const source = provenance.details.protectedHistory;
   const history = source === branch ? head : await protectedTip(source, get);
-  // Validate ancestry against an immutable, confirmed protected tip before
-  // downloading either module. An untrusted pin must never reach import().
+  // Freshness may have fetched the bytes to inspect their IDs. Verify
+  // ancestry and both planners before importing anything from those bytes.
   const compare = await get(`compare/${pin}...${history.commit}?per_page=1`);
-  if (compare?.merge_base_commit?.sha !== pin || !['ahead', 'identical'].includes(compare.status)) {
+  if (compare?.merge_base_commit?.sha !== pin || !isProtectedHistoryComparison(compare?.status)) {
     throw new Error(`cannot verify ${pin} on protected ${source} history`);
   }
   const listing = await get(`git/trees/${head.tree}?recursive=1`);
@@ -83,8 +87,9 @@ export async function inspectCiRoutes(snapshot, get) {
 
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'dkg-policy-'));
   try {
-    const active = await planner(path.join(directory, 'pin'), pin, get);
-    const current = pin === head.commit ? active : await planner(path.join(directory, 'protected'), head.commit, get);
+    const pinnedUrl = await stagePlanner(path.join(directory, 'pin'), pin, get);
+    const currentUrl = pin === head.commit ? pinnedUrl : await stagePlanner(path.join(directory, 'protected'), head.commit, get);
+    const [active, current] = await Promise.all([import(pinnedUrl), import(currentUrl)]);
     const omissions = [];
     for (const file of files) {
       const selected = new Set(selection(active, file));
@@ -105,7 +110,12 @@ export function routeReport(routes, pinned) {
   const { tested, revision, omissions } = routes.details;
   const lines = [title, '', `Compared \`${pinned}\` with \`${revision}\` across ${tested} tracked paths. ${omissions.length} paths would miss checks.`];
   if (!omissions.length) return { lines };
-  const action = 'Use ci:full for affected PRs. Review the protected changes and rotate all four pins together.';
+  const separate = omissions.some(({ missing }) => missing.includes('contracts') || missing.includes('abi-freshness'));
+  const action = [
+    'Use ci:full for Node/EVM checks only.',
+    ...(separate ? ['Run full CI manually on the affected commit for Solidity coverage and ABI freshness, or wait for the corrected pin.'] : []),
+    'Review the protected changes and rotate all four pins together.',
+  ].join(' ');
   lines.push('', action, '', '| Changed file | Missing checks |', '|---|---|');
   const cell = (text) => text.replace(/[|`\r\n<>]/g, '_').slice(0, 300);
   for (const { file, missing } of omissions.slice(0, 100)) {

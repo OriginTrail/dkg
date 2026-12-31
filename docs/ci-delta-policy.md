@@ -130,9 +130,8 @@ on planted workflows, runs and install hooks, sharing `load-closure.mjs`),
 - CI controller changes use a two-phase rollout. The controller implementation
   lands first while every workflow remains pinned to an immutable SHA already
   present on protected `main` or `testnet-canary` history. Only a follow-up PR
-  may rotate that pin to the landed controller. During this rollout, ABI
-  freshness runs unconditionally, so candidate code cannot suppress it by
-  choosing its own planner.
+  may rotate that pin to the landed controller. The pinned planner also
+  selects ABI freshness independently of the `ci:full` label.
 
   Before any follow-up rotates the pin, fetch protected `testnet-canary` and
   require this command to exit zero for the proposed immutable SHA:
@@ -170,15 +169,19 @@ on planted workflows, runs and install hooks, sharing `load-closure.mjs`),
   execution and cannot attest to its own policy. The read-only token may
   also hide ruleset bypass actors, which the report flags separately.
 - The inspector's `--routes` option checks the workflow pin against the
-  protected `testnet-canary` tip. It verifies protected ancestry and
-  downloads the planner modules by immutable revision. It simulates one PR
+  protected `testnet-canary` tip. Freshness and replay use the same resolved
+  commit and controller files. Replay verifies protected ancestry and both
+  planners' Git blob IDs before loading them. It simulates one PR
   modification per tracked path, including docs and fixtures, with no
   labels or manifest contents. The summary names the missing lanes, EVM
   scopes, build and ABI checks for up to 100 paths. The `ci-policy` artifact
   keeps the full list for 14 days. This probes single edits only. Multi-file
   changes and manifest field changes still need the routing tests.
-- If routes are missing, use `ci:full` on affected PRs while reviewing a
-  follow-up rotation. Check the protected push report again after it lands.
+- Use `ci:full` to recover missing Node/EVM checks on affected PRs. The
+  label leaves Solidity and ABI selection unchanged. If `contracts` or
+  `abi-freshness` is missing, dispatch full CI on the affected commit for
+  Solidity coverage and ABI freshness, or wait for the corrected pin.
+  Review the follow-up rotation and check the protected push report again.
   Missing provenance, an incomplete tree or unusable planner data fails
   the audit step and marks the report incomplete. Never treat incomplete
   results as zero omissions. Neither the report nor the weekly tooling
