@@ -54,7 +54,9 @@ Missing dates, retries and partial runs interrupt comparisons. This is a signal 
 diagnosis. A skipped suite, missing result, unexercised case, unexpected store, wrong
 commit or incomplete attempt cannot count as a clean pass. For one-graph promotion a
 missing overlap on the deciding check emits `NOT RUN`. The suite remains red and
-the table records the unexercised check in `notRun`.
+the table records the unexercised check in `notRun`. Older reports lack
+`tracksPromotionOverlap`. A numeric failure there stays red, but cannot establish
+a recovery, repeat failure or change in stability for this suite.
 
 The dispatcher's blocking wait still determines the nightly verdict. A second job with
 read-only permissions runs even when that wait fails. The `network-review` artifact

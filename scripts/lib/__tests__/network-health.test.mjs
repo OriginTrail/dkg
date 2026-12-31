@@ -28,13 +28,13 @@ const runAt = (offset, parent) => ({
   event: parent ? 'schedule' : 'workflow_dispatch', head_branch: parent ? 'main' : 'testnet-canary',
   status: 'completed', conclusion: 'success', created_at: `2026-12-${31 - offset}T02:28:${parent ? '01' : '03'}Z`,
 });
-function full(list = manifest, selection = 'night') {
+function full(list = manifest, selection = 'night', revision = commit) {
   const suites = suitesFromManifest(list);
   const jobs = planJobs(suites, { selection });
   return summarizeRun(jobs, jobs.map(job => ({
-    name: job.name, commit, attempt: 1, version: '10.2.7', problem: null, stores: job.network === 'none' ? 'no devnet' : stores,
+    name: job.name, commit: revision, attempt: 1, version: '10.2.7', problem: null, stores: job.network === 'none' ? 'no devnet' : stores,
     suites: job.suites.map(id => ({ id, result: 'PASS', seconds: 60 })),
-  })), commit, 'success', suites);
+  })), revision, 'success', suites);
 }
 const row = (table, id = FIXES[0]) => table.rows.find(r => r.id === id);
 const fail = entry => Object.assign(entry, { result: 'FAIL:1', passed: false });
@@ -63,13 +63,14 @@ function fixtures(days = 7) {
   return { source, parents, children, tables, receipts, report: () => scheduledReview(dispatch, source) };
 }
 
-test('Dec 30–31 replay includes all three advisory failures, known issues, recoveries and the tested commit', () => {
+test('Dec 30–31 replay includes all three advisory failures, known issues, overlap uncertainty and the tested commit', () => {
   // Use the old 98-entry inventory. #4622 added two more and dropped the two known-fault notes.
   const historical = structuredClone(manifest);
   for (let n = 0; n < 92; n++) historical.networkExtras.push({ id: 'other-' + n, minutes: 1 });
   for (const [i, id] of FIXES.entries()) historical.networkExtras.find(s => s.id === id).known = { what: 'fault', issue: i ? null : 4504 };
   const nights = [52886449805, 52663033520].map((id, i) => {
     const table = full(historical);
+    delete table.tracksPromotionOverlap;
     for (const suite of FIXES) fail(row(table, suite));
     if (i === 1) fail(row(table, 'one-graph-promotion'));
     return observation({ run: { ...runAt(i, false), id, conclusion: i ? 'success' : 'failure' }, manifest: historical, scripts, table });
@@ -82,7 +83,9 @@ test('Dec 30–31 replay includes all three advisory failures, known issues, rec
   assert.match(markdown(report), /96\/98 passed/);
   assert.ok(markdown(report).includes(commit));
   assert.match(markdown(report), /52663033520\) \/ 1/);
-  assert.equal(row(report.current, 'one-graph-promotion').trend, 'recovered');
+  assert.equal(row(nights[1], 'one-graph-promotion').state, 'fail');
+  assert.match(markdown(green), /failure \(overlap unknown\)/);
+  assert.equal(row(report.current, 'one-graph-promotion').trend, 'pass (previous overlap unknown)');
   for (const id of FIXES) {
     assert.equal(row(report.current, id).trend, 'repeated failure');
     assert.equal(row(report.current, id).known, true);
@@ -211,6 +214,33 @@ test('a missing promotion overlap differs from an ordinary assertion failure on 
   assert.equal(row(report.current, id).state, 'unexercised');
   assert.equal(report.verdict, 'INVESTIGATE');
   assert.deepEqual(report.proposal, []);
+});
+
+test('only a measured promotion failure can demonstrate a recovery', () => {
+  const f = fixtures(2);
+  const id = 'one-graph-promotion';
+  fail(row(f.tables[1], id));
+  const compare = () => candidate(commit, 200, 201, f.source);
+  assert.equal(row(compare().current, id).trend, 'recovered');
+  delete f.tables[1].tracksPromotionOverlap;
+  assert.equal(row(compare().current, id).trend, 'pass (previous overlap unknown)');
+  fail(row(f.tables[0], id));
+  assert.equal(row(compare().current, id).trend, 'failure (previous overlap unknown)');
+});
+
+test('a suite added six nights ago cannot borrow a seventh pass from an older manifest', () => {
+  const f = fixtures();
+  const older = 'b'.repeat(40);
+  const id = 'one-graph-promotion';
+  const previous = { ...manifest, networkExtras: manifest.networkExtras.filter(s => s.id !== id) };
+  f.children[6].head_sha = older;
+  f.tables[6] = full(previous, 'night', older);
+  f.source.definitions = sha => ({ manifest: sha === older ? previous : manifest, scripts });
+  const report = f.report();
+  assert.equal(report.previous[5].complete, true);
+  assert.equal(row(report.current, id).streak, 6);
+  assert.ok(!report.proposal.some(job => job.affectedSuites.includes(id)));
+  assert.ok(report.proposal.some(job => job.id === FIXES[0]));
 });
 
 test('seven scheduled first passes produce a reviewable job proposal, six do not', () => {
@@ -452,9 +482,12 @@ esac
   fail(row(f.tables[0]));
   const item = table(0);
   assert.equal(direct().status, 1);
+  writeFileSync(env.GITHUB_STEP_SUMMARY, '');
   const night = run('nightly');
   assert.equal(night.status, 0, night.stderr);
-  assert.match(readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8'), /INVESTIGATE/);
+  const summary = readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8');
+  assert.match(summary, /Network review — INVESTIGATE/);
+  assert.ok(summary.includes('`answers-expired-shares` | new failure'));
   assert.deepEqual(saved('nightly-child.json'), { parent: 100, child: 200, attempt: 1 });
   assert.deepEqual(saved('network-proposal.json'), { commit, jobs: [] });
   assert.equal(saved('network-review.json').current.id, 200);

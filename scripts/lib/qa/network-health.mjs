@@ -58,7 +58,10 @@ export function observation({ run, manifest, scripts, table, link }) {
     const [row, duplicate] = byId.get(id) ?? [];
     const suite = suites.find(s => s.id === id);
     const state = duplicate ? 'unstable' : coversFix(suite, scripts) ? status(row, job, commit, attempt) : 'invalid';
-    return { id, job: job.name, advisory: job.advisory, state, known: Boolean(suite.known || row?.known) };
+    // A legacy exit is still red. Only this suite's pass/fail comparison is inconclusive.
+    const overlapUnknown = id === 'one-graph-promotion' && table.tracksPromotionOverlap !== true
+      && state === 'fail' && Boolean(decodeResult(row.result).exit);
+    return { id, job: job.name, advisory: job.advisory, state, overlapUnknown, known: Boolean(suite.known || row?.known) };
   }));
   const complete = byId.size === ids.length && table.rows.length === ids.length && rows.every(row => executed(row.state));
   const comparable = complete && attempt === 1 && (!link || link.attempt === 1);
@@ -112,7 +115,7 @@ export function review(observations) {
   const count = scheduled ? consecutive(nights) : 0;
   const rows = current.rows.map(row => {
     const prior = nights.map(n => n.rows.find(other => row.id === other.id));
-    const states = prior.map((r, i) => nights[i].comparable && !nights[i].error ? r?.state : undefined);
+    const states = prior.map((r, i) => nights[i].comparable && !nights[i].error && !r?.overlapUnknown ? r?.state : undefined);
     const changes = states.filter((state, i) => executed(state) && executed(states[i + 1]) && state !== states[i + 1]);
     let streak = 0;
     for (const item of prior.slice(0, count)) {
@@ -120,7 +123,10 @@ export function review(observations) {
       streak++;
     }
     const unstable = changes.length >= 2 || row.state === 'unstable';
-    return { ...row, trend: states[0] ? trend(states) : row.state, streak, unstable };
+    let label = states[0] ? trend(states) : row.state;
+    if (row.overlapUnknown) label = 'failure (overlap unknown)';
+    else if (states[0] && prior[1]?.overlapUnknown) label += ' (previous overlap unknown)';
+    return { ...row, trend: label, streak, unstable };
   });
   // Setting required on one entry makes its entire matrix job required, including suites marked "after".
   const proposal = [];

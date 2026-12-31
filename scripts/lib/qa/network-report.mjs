@@ -88,7 +88,9 @@ export function summarizeRun(jobs, results, commit, networkResult, suites = [], 
   const deciding = rows.filter((row) => !row.advisory);
   const onlyAdvisoryCancelled = networkResult === 'cancelled' && rows.some((row) => row.advisory && !row.passed)
     && deciding.every((row) => row.attempt === attempt);
-  return { commit, networkResult, passed: (networkResult === 'success' || onlyAdvisoryCancelled) && deciding.length > 0 && deciding.every((row) => row.passed), rows };
+  // Older tables could not distinguish a missed promotion overlap from an assertion failure.
+  return { commit, networkResult, tracksPromotionOverlap: true,
+    passed: (networkResult === 'success' || onlyAdvisoryCancelled) && deciding.length > 0 && deciding.every((row) => row.passed), rows };
 }
 
 // Only a suite that ran and failed can have met its known fault. One that left no result, or had the wrong network, did not.
