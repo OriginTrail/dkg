@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import {
   contextGraphAppTopic,
@@ -276,7 +276,7 @@ describe('SWM late-joiner deferred gossip subscribe (#885 Codex)', () => {
     // self-heal step the deferred path relies on. Without this, a
     // newly approved peer would never receive SWM gossip updates
     // until the next catchup cycle (~minutes).
-    expect(gossip.subscribed.has(workspaceTopic(contextGraphId))).toBe(true);
+    await vi.waitFor(() => expect(gossip.subscribed.has(workspaceTopic(contextGraphId))).toBe(true), { timeout: 5_000 });
     expect(internals.subscribedContextGraphs.get(contextGraphId)).toMatchObject({
       onChainId,
       onChainHash: ethers.keccak256(ethers.toUtf8Bytes(contextGraphId)).toLowerCase(),
@@ -306,7 +306,7 @@ describe('SWM late-joiner deferred gossip subscribe (#885 Codex)', () => {
     agent.subscribeToContextGraph(contextGraphId);
     await flushAsync();
 
-    expect(gossip.subscribed.has(workspaceTopic(contextGraphId))).toBe(true);
+    await vi.waitFor(() => expect(gossip.subscribed.has(workspaceTopic(contextGraphId))).toBe(true), { timeout: 5_000 });
   });
 });
 

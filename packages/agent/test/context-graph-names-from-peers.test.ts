@@ -19,6 +19,7 @@ import {
 import { syncContextGraphIdRefusal } from '../src/sync/auth/sync-context-graph-id.js';
 import { encodeRootlessWorkspaceRequest, rootlessSharedMemoryGraphFromWire } from '../../publisher/test/_helpers/rootless-workspace.js';
 import { CG, createGraphFinalizationFixture, legacyFinalizationChain } from './_helpers/graph-finalization-fixture.js';
+import { openStoreCalls, storeIsQuiet } from './_helpers/open-store-calls.js';
 
 const NETWORK = 'otp:20430' as NetworkIdV1;
 const WALLET = new ethers.Wallet(`0x${'71'.repeat(32)}`);
@@ -38,6 +39,7 @@ interface Internals {
 }
 
 let agent: DKGAgent | undefined;
+let open = () => 0;
 afterEach(async () => {
   vi.restoreAllMocks();
   if (agent) {
@@ -48,8 +50,10 @@ afterEach(async () => {
 });
 
 async function start(nodeRole: 'core' | 'edge', saved: ContextGraphSubscriptionRecord[] = []): Promise<DKGAgent> {
+  const store = new OxigraphStore();
+  open = openStoreCalls(store);
   const created = await DKGAgent.create({
-    name: 'NamesFromPeers', nodeRole, chainAdapter: new MockChainAdapter(), store: new OxigraphStore(),
+    name: 'NamesFromPeers', nodeRole, chainAdapter: new MockChainAdapter(), store,
     contextGraphSubscriptionStore: { loadAll: async () => saved, save: async () => undefined, delete: async () => undefined },
   });
   agent = created;
@@ -83,8 +87,8 @@ const authority = (node: DKGAgent, answer: { owner?: string; accessPolicy?: numb
 };
 /** Why a peer that asks to synchronize this id is refused before anything is read. */
 const syncRefusal = (node: DKGAgent, id: string) => syncContextGraphIdRefusal(id, (kept) => node.keepsContextGraphLocally(kept));
-/** Lets the check of a discovered id finish; it reads only the in-memory store. */
-const settle = () => new Promise<void>((resolve) => { setTimeout(resolve, 50); });
+/** Lets the check of a discovered id finish: it asks the store several times. */
+const settle = () => storeIsQuiet(open);
 
 async function discover(node: DKGAgent, id: string, metadata: ContextGraphDiscoveryMetadata = {}): Promise<boolean> {
   node.recordDiscoveredContextGraph(id, { name: id, ...metadata });

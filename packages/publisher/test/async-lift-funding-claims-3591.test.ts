@@ -724,7 +724,9 @@ describe('a registration refused for funds before the publication', () => {
       await settle();
       f.clock.now += 60_000;
     }
-    return { jobId, others: await Promise.all(others.map((other) => publisher.getStatus(other))) };
+    const jobs: Awaited<ReturnType<typeof publisher.getStatus>>[] = [];
+    for (const other of others) jobs.push(await publisher.getStatus(other));
+    return { jobId, others: jobs };
   }
 
   it.each([

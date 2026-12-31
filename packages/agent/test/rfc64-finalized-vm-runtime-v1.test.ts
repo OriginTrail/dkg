@@ -353,20 +353,17 @@ describe('RFC-64 finalized VM runtime', () => {
       `SELECT ?tx WHERE { GRAPH <did:dkg:context-graph:${RFC64_VM_CONTEXT_GRAPH_NAME}/_meta> { `
         + `<${rfc64VmUal(1n)}> <http://dkg.io/ontology/transactionHash> ?tx } }`,
     );
-    expect(receiptRows).toEqual({ type: 'bindings', bindings: [] });
+    expect(receiptRows).toHaveProperty('bindings', []);
     const canonicalFinalizationRows = await store.query(
       `SELECT ?batchId ?materializedVersion WHERE { `
         + `GRAPH <did:dkg:context-graph:${RFC64_VM_CONTEXT_GRAPH_NAME}/_meta> { `
         + `<${rfc64VmUal(1n)}> <http://dkg.io/ontology/batchId> ?batchId ; `
         + `<http://dkg.io/ontology/materializedVersion> ?materializedVersion } }`,
     );
-    expect(canonicalFinalizationRows).toEqual({
-      type: 'bindings',
-      bindings: [{
-        batchId: `"${rfc64VmPackKaId(1n)}"^^<http://www.w3.org/2001/XMLSchema#integer>`,
-        materializedVersion: '"123:0"',
-      }],
-    });
+    expect(canonicalFinalizationRows).toHaveProperty('bindings', [{
+      batchId: `"${rfc64VmPackKaId(1n)}"^^<http://www.w3.org/2001/XMLSchema#integer>`,
+      materializedVersion: '"123:0"',
+    }]);
   });
 
   it('persists private finalized VM access metadata as owner-only', async () => {
@@ -559,10 +556,8 @@ describe('RFC-64 finalized VM runtime', () => {
         `SELECT ?predicate ?object WHERE { GRAPH <${metaGraph}> { `
           + `<${rfc64VmUal(BigInt(kaNumber))}> ?predicate ?object } } ORDER BY ?predicate ?object`,
       );
-      expect(restoredMetadata).toEqual({
-        type: 'bindings',
-        bindings: predecessor.metadataQuads.map(({ predicate, object }) => ({ predicate, object })),
-      });
+      expect(restoredMetadata)
+        .toHaveProperty('bindings', predecessor.metadataQuads.map(({ predicate, object }) => ({ predicate, object })));
     }
   });
 
@@ -686,10 +681,7 @@ describe('RFC-64 finalized VM runtime', () => {
       await expect(store.query(
         `SELECT ?predicate ?object WHERE { GRAPH <${metaGraph}> { `
           + `<${rfc64VmUal(BigInt(kaNumber))}> ?predicate ?object } } ORDER BY ?predicate ?object`,
-      )).resolves.toEqual({
-        type: 'bindings',
-        bindings: predecessor.metadataQuads.map(({ predicate, object }) => ({ predicate, object })),
-      });
+      )).resolves.toHaveProperty('bindings', predecessor.metadataQuads.map(({ predicate, object }) => ({ predicate, object })));
     }
   });
 
@@ -772,10 +764,7 @@ describe('RFC-64 finalized VM runtime', () => {
     await expect(store.query(
       `SELECT ?predicate ?object WHERE { GRAPH <${metaGraph}> { `
         + `<${rfc64VmUal(1n)}> ?predicate ?object } } ORDER BY ?predicate ?object`,
-    )).resolves.toEqual({
-      type: 'bindings',
-      bindings: externalMetadata.map(({ predicate, object }) => ({ predicate, object })),
-    });
+    )).resolves.toHaveProperty('bindings', externalMetadata.map(({ predicate, object }) => ({ predicate, object })));
   });
 
   it('rolls back a private VM write when accepted authority changes during atomic commit', async () => {

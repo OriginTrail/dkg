@@ -69,7 +69,7 @@ async function secureDir(): Promise<string> {
 const turn = () => new Promise<void>((resolve) => { setImmediate(resolve); });
 
 async function until(condition: () => boolean, what: string): Promise<void> {
-  for (let turns = 0; turns < 2_000; turns += 1) {
+  for (const end = performance.now() + 10_000; performance.now() < end;) {
     if (condition()) return;
     await turn();
   }

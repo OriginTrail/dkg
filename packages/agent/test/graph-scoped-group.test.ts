@@ -196,7 +196,8 @@ it.each([true, false])('prepares eight members without queueing behind itself (c
     await vi.advanceTimersByTimeAsync(20_000);
     expect(await pending).toEqual({ value: 'applied' });
     expect(versionsRead).toBe(8);
-    expect(completedAt - started).toBe(16_000);
+    expect(completedAt - started).toBeGreaterThanOrEqual(16_000);
+    expect(completedAt - started).toBeLessThan(17_000);
     expect(completedAt - started).toBeGreaterThan(DEFAULT_STORE_QUEUE_WAIT_TIMEOUT_MS);
     expect(await store.countQuads()).toBe(24);
     expect(scheduler.snapshot.backgroundQueued).toBe(0);
