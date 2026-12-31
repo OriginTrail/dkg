@@ -570,6 +570,42 @@ describe('GH#2940 store-scheduler rejection vs transaction-submission timeout: c
       }
     });
 
+    it('keeps the confirmation-time snapshot when the hook finishes during handoff', async () => {
+      const confirmed = confirmedPublishResult();
+      const execution = Promise.withResolvers<typeof confirmed>();
+      const pending = Promise.withResolvers<undefined>();
+      let write: Promise<void> | undefined;
+      const order: string[] = [];
+      const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => {
+        // Only a hook already settled at warning time can win this race.
+        void write!.then(() => { order.push('settled'); });
+        queueMicrotask(() => order.push('checkpoint'));
+      });
+      try {
+        const result = await executePublishWithWriteAhead({
+          recordBeforeSend: () => {
+            // Let the hook subscribe to pending first. The two resolutions
+            // then queue its promise adoption and the execution snapshot.
+            queueMicrotask(() => queueMicrotask(() => {
+              pending.resolve(undefined);
+              execution.resolve(confirmed);
+            }));
+            return pending.promise;
+          },
+          execute: before => {
+            write = before({ txHash: confirmed.onChainResult.txHash });
+            return execution.promise;
+          },
+        });
+        await write;
+        expect(result).toMatchObject({ kind: 'succeeded', value: confirmed });
+        expect(warn).toHaveBeenCalledOnce();
+        expect(order).toEqual(['settled', 'checkpoint']);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
     it('only warns on confirmed transactions with a hash and no durable record', async () => {
       const warn = vi.spyOn(Logger.prototype, 'warn');
       try {
