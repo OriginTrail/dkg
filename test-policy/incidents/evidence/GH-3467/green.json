@@ -15,7 +15,7 @@
     "--outputFile=<report>"
   ],
   "exitCode": 0,
-  "rawReportSha256": "02fbc282f491cda582e565628bc96d5861fd80aa97fce7f1f86ff8797fe61425",
+  "rawReportSha256": "5a8208c99c807bdbea113870100ae1ca90a4fb5ce5d669de69487cf6a9dfed0d",
   "assertions": [
     {
       "ancestorTitles": [
@@ -24,7 +24,7 @@
       "fullName": "Rfc64SeedFetchMethods replica peer selection reserves window slots for non-core peers so a lone edge author is asked in the first window",
       "status": "passed",
       "title": "reserves window slots for non-core peers so a lone edge author is asked in the first window",
-      "duration": 3.3093339999995806,
+      "duration": 3.1787079999994603,
       "failureMessages": [],
       "meta": {},
       "tags": []
