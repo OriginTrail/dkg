@@ -16,9 +16,9 @@ export const kindOf = (reason) => reason.replace(/^(?:(?:Assertion)?Error: )+/, 
   .replace(/\b0x[0-9a-f]+\b|\b[0-9a-f]{8,}\b|(?<!failed \(\d*)\d+(?:\.\d+)?/gi, '#').slice(0, 60).trim() || 'no text';
 
 /**
- * One try of one file, from what `report.mjs` wrote: how many cases ran, and what is red with its reason. `asked`: names
- * whose state is noted under `others` when they aren't red: passed or skipped. A name that isn't there has none. Nothing
- * when the test process ended before the cases did.
+ * One try of one file, from what `report.mjs` wrote: how many cases ran, and what is red with its reason. `others` holds
+ * the skipped cases, and of the names in `asked` also those that passed. A name that isn't there has no state. Nothing when
+ * the test process ended before the cases did.
  */
 export function readTry({ state: ended, cases, errors, groups, strays, seconds }, asked = []) {
   if (['queued', 'pending'].includes(ended) || cases.some(({ state }) => state === 'pending')) return undefined;
@@ -34,13 +34,13 @@ export function readTry({ state: ended, cases, errors, groups, strays, seconds }
   }
   for (const { name, errors: own } of groups) red[`${name}${GROUP}`] = reasonOf(own[0]);
   if (errors.length) red[WHOLE_FILE] = reasonOf(errors[0]);
-  const others = {};
+  const others = Object.fromEntries([...states].filter(([, state]) => state === 'skipped'));
   for (const name of asked) {
     // A group or a file has passed when one of its cases got to run.
     const own = [...states].filter(([one]) => name === one || name === WHOLE_FILE || isIn(name, one)).map(([, state]) => state);
     if (!(name in red) && own.length) others[name] = own.some((state) => state !== 'skipped') ? 'passed' : 'skipped';
   }
-  return { cases: cases.filter(({ state }) => state !== 'skipped').length, red, seconds, ...(asked.length ? { others } : {}),
+  return { cases: cases.filter(({ state }) => state !== 'skipped').length, red, seconds, ...(Object.keys(others).length ? { others } : {}),
     ...(strays.length ? { strays: [...new Set(strays.map(reasonOf))].slice(0, 5) } : {}) };
 }
 
@@ -75,7 +75,7 @@ export function needsAnotherTry(first, known, file) {
 /** Whether a case is red in this try, or did not get to run because its file or group failed before it. */
 const isRed = ({ red }, name) => name in red || WHOLE_FILE in red || Object.keys(red).some((one) => isIn(one, name));
 /** Whether it ran in this try and passed. A case that was skipped, or that isn't there under its name, shows nothing. */
-const hasPassed = (one, name) => !isRed(one, name) && one.others?.[name] === 'passed';
+const hasPassed = (one, name) => one.others?.[name] === 'passed';
 
 /**
  * Judges one file. A red case counts as new when it isn't on the list with that reason, is red in the second try as well,
@@ -94,11 +94,11 @@ export function judge(file, { first, second, oxigraph }, known) {
     if (usual !== undefined) {
       found.known.push({ name, why: entry.why, reason: usual });
       if (other !== undefined) found.once.push({ name, reason: other, listed: entry.kinds[0] });
-    } else if (name in first.red ? second && hasPassed(second, name) : !isRed(first, name)) found.once.push({ name, reason: other });
+    } else if (name in first.red ? second && hasPassed(second, name) : !isRed(first, name) && first.others?.[name] !== 'skipped') found.once.push({ name, reason: other });
     else if (oxigraph && name in oxigraph.red) found.everywhere.push({ name, reason: other });
     else {
       const ran = (one) => one && (name in one.red || hasPassed(one, name));
-      const without = [...(ran(second) ? [] : ['a second try']), ...(ran(oxigraph) ? [] : ['a try on Oxigraph'])].join(' and ');
+      const without = [...(ran(first) && ran(second) ? [] : ['a second try']), ...(ran(oxigraph) ? [] : ['a try on Oxigraph'])].join(' and ');
       found.fresh.push({ name, reason: reasons.at(-1), ...(entry ? { listed: entry.kinds[0] } : {}), ...(without ? { without } : {}) });
     }
   }

@@ -198,15 +198,15 @@ test('the control has to see its one failure, and that Blazegraph found nothing 
 test('one try is read from what the reporter noted', () => {
   const one = (name, state, message) => ({ name, state, message });
   const report = { state: 'failed', seconds: 2.5, cases: [one('a', 'passed'), one('b', 'failed', 'Error: no\n at x'), one('b', 'failed', 'Error: also'), one('c', 'skipped')], errors: [], groups: [], strays: [] };
-  assert.deepEqual(readTry(report), { cases: 3, red: { b: 'Error: no', 'b (2)': 'Error: also' }, seconds: 2.5 });
+  assert.deepEqual(readTry(report), { cases: 3, red: { b: 'Error: no', 'b (2)': 'Error: also' }, seconds: 2.5, others: { c: 'skipped' } });
   assert.deepEqual(readTry({ ...report, cases: [], errors: ['Error: cannot load'] }).red, { [WHOLE_FILE]: 'Error: cannot load' });
-  assert.deepEqual(readTry({ ...report, cases: [one('g > a', 'skipped')], groups: [{ name: 'g', errors: ['Error: no server'] }] }), { cases: 0, red: { [`g${GROUP}`]: 'Error: no server' }, seconds: 2.5 });
+  assert.deepEqual(readTry({ ...report, cases: [one('g > a', 'skipped')], groups: [{ name: 'g', errors: ['Error: no server'] }] }), { cases: 0, red: { [`g${GROUP}`]: 'Error: no server' }, seconds: 2.5, others: { 'g > a': 'skipped' } });
   assert.deepEqual(readTry({ ...report, strays: ['Error: late 1', 'Error: late 1'] }).strays, ['Error: late 1']);
-  // The state of others is noted when somebody asks. A name that isn't there has none.
+  // Skipped cases are always noted, and those that passed when somebody asks. A name that isn't there has no state.
   assert.deepEqual(readTry(report, ['a', 'b', 'c', 'gone', WHOLE_FILE]).others, { a: 'passed', c: 'skipped', [WHOLE_FILE]: 'passed' });
   // A group has passed when one of its cases got to run, also when that one failed.
-  const group = (...cases) => readTry({ ...report, cases }, [`g${GROUP}`]).others;
-  assert.deepEqual([group(one('g > a', 'failed', 'no')), group(one('g > a', 'skipped')), group(one('g 2 > a', 'passed'))], [{ [`g${GROUP}`]: 'passed' }, { [`g${GROUP}`]: 'skipped' }, {}]);
+  const group = (...cases) => readTry({ ...report, cases }, [`g${GROUP}`]).others?.[`g${GROUP}`];
+  assert.deepEqual([group(one('g > a', 'failed', 'no')), group(one('g > a', 'skipped')), group(one('g 2 > a', 'passed'))], ['passed', 'skipped', undefined]);
   // The process ended before its cases did: that is no result, however many of them were green.
   assert.equal(readTry({ ...report, cases: [one('a', 'passed'), one('b', 'pending')] }), undefined);
   assert.equal(readTry({ ...report, state: 'queued', cases: [] }), undefined);
@@ -235,9 +235,14 @@ test('a red case is new when it is not on the list for that reason, stays red, a
   for (const other of [skipped, tried()]) {
     assert.deepEqual([names({ first: tried({ a: 'one' }), second: other }), without({ first: tried({ a: 'one' }), second: other, oxigraph: other })], [['a'], ['a second try and a try on Oxigraph']]);
   }
+  // It was skipped first, so that try doesn't say that it is green.
+  const unseen = { first: { ...tried({ b: 'two' }), others: { a: 'skipped' } }, second: tried({ a: 'one' }, ['b']) };
+  assert.deepEqual([names(unseen), without(unseen)], [['a'], ['a second try and a try on Oxigraph']]);
+  // It passed, and only the clean-up of its group failed after it.
+  assert.deepEqual(names({ first: tried({ 'g > a': 'no', [`g${GROUP}`]: 'late' }), second: tried({ [`g${GROUP}`]: 'late' }, ['g > a']) }), [`g${GROUP}`]);
   // Its group failed first, so it is red now for the first time that it runs. The group itself has recovered.
   const late = judge(A, { first: tried({ [`g${GROUP}`]: 'no' }), second: tried({ 'g > a': 'one' }, [`g${GROUP}`]), oxigraph: tried({}, ['g > a']) }, list());
-  assert.deepEqual([late.fresh, late.once], [[{ name: 'g > a', reason: 'one' }], [{ name: `g${GROUP}`, reason: 'no' }]]);
+  assert.deepEqual([late.fresh, late.once], [[{ name: 'g > a', reason: 'one', without: 'a second try' }], [{ name: `g${GROUP}`, reason: 'no' }]]);
   // A case that is only red in the second try is on the page, too.
   assert.deepEqual(judge(A, { first: tried({ a: 'one' }), second: tried({ b: 'two' }, ['a']) }, list()).once, [{ name: 'a', reason: 'one' }, { name: 'b', reason: 'two' }]);
   // On Oxigraph the case itself has to fail. When its file or its group did not get that far, nothing is compared.
