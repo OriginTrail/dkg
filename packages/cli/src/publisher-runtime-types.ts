@@ -26,6 +26,11 @@ export interface PublisherRuntime {
   readonly canSettleHeldJob: (walletId: string, operationKind: 'create' | 'update' | undefined) => boolean;
 }
 
+/** Daemon-owned runtimes always provide per-operation recovery diagnostics. */
+export interface RunningPublisherRuntime extends PublisherRuntime {
+  readonly assessHeldJob: import('@origintrail-official/dkg-publisher').RecoveryProbe;
+}
+
 export interface PublisherRuntimeWallet {
   readonly address: string;
   readonly identityId: bigint;

@@ -51,6 +51,7 @@ import {
   type PrivateSwmSnapshotWalkLease,
 } from './private-swm-snapshot-walk-registry.js';
 import { SnapshotImportRound } from './snapshot-import-round.js';
+import { tellingOfFence } from '../../internal/recovery-after-fence.js';
 import { SyncedSubGraphRegistration } from './synced-sub-graph-registration.js';
 
 type RecoverContextGraphSwmOptions = Parameters<typeof recoverContextGraphSwm>[0];
@@ -61,9 +62,13 @@ export interface SwmTargetExecutorPortsV1 {
   /** Mutations own their projection invalidation at the supplied store boundary. */
   readonly store: TripleStore;
   readonly writeLocks: Map<string, Promise<void>>;
+  /** Whether a publish of the asset runs on this node, or has sent a transaction whose result is not known. */
+  readonly isPublishOpen: NonNullable<SharedMemorySnapshotMaterializer['isPublishOpen']>;
   readonly listSubGraphs: (
     contextGraphId: string,
   ) => Promise<Array<{ name: string; uri?: string }>>;
+  /** The kept ids inside a context graph's id, from memory: their names are no sub-graphs of it. */
+  readonly keptIdsInside?: (contextGraphId: string) => readonly string[];
   readonly createContextGraphSyncDeadline: (remainingContextGraphs: number) => number;
   readonly fetchSyncPages: SharedMemorySyncContext['fetchSyncPages'];
   readonly processSharedMemoryBatch: SharedMemorySyncContext['processSharedMemoryBatch'];
@@ -72,6 +77,8 @@ export interface SwmTargetExecutorPortsV1 {
   readonly ordinaryRootSnapshotApplyAllowed?: (contextGraphId: string) => boolean;
   readonly resolveRootSnapshotAtomicCompanion?:
     SharedMemorySyncContext['resolveRootSnapshotAtomicCompanion'];
+  /** A fence of this node refused a root write of a recovery or an ordinary round with this peer. What it returns runs when that round has ended. */
+  readonly onRootWriteFenced?: (peerId: string, write: Readonly<{ contextGraphId: string; kaUal: string }>) => () => void;
   readonly recordDrops: OversizeGuardHooks['recordDrops'];
   readonly invalidateListContextGraphsCache: () => void;
   readonly recoveryMutation: SwmRecoveryMutationRuntimeV1;
@@ -169,11 +176,14 @@ export class SwmTargetExecutorV1 {
     this.#privateRecoveryBudgetMs = normalizePrivateSwmRecoveryBudgetMs(
       ports.privateRecoveryBudgetMs,
     );
-    this.#snapshotMaterializer = createSharedMemorySnapshotMaterializer({
-      store: ports.store,
-      writeLocks: ports.writeLocks,
-      invalidateListContextGraphsCache: ports.invalidateListContextGraphsCache,
-    });
+    this.#snapshotMaterializer = {
+      ...createSharedMemorySnapshotMaterializer({
+        store: ports.store,
+        writeLocks: ports.writeLocks,
+        invalidateListContextGraphsCache: ports.invalidateListContextGraphsCache,
+      }),
+      isPublishOpen: ports.isPublishOpen,
+    };
     this.#recoveryMutation = ports.recoveryMutation;
     this.#syncedSubGraphs = new SyncedSubGraphRegistration({
       store: ports.store,
@@ -182,11 +192,13 @@ export class SwmTargetExecutorV1 {
         const { registered, excluded } = await this.#getSubGraphAdmission(contextGraphId);
         return [...registered, ...excluded];
       },
-      isKnownChildContextGraph: (contextGraphId, subGraphName) => isKnownContextGraphUri(
-        ports.store,
-        `${contextGraphDataGraphUri(contextGraphId)}/${subGraphName}`,
-      ),
+      isKnownChildContextGraph: (contextGraphId, subGraphName) => this.#isChildContextGraph(contextGraphId, subGraphName),
     });
+  }
+
+  #rootCompanion(peerId: string): ReturnType<typeof tellingOfFence> {
+    const { resolveRootSnapshotAtomicCompanion, onRootWriteFenced } = this.#ports;
+    return tellingOfFence(resolveRootSnapshotAtomicCompanion, onRootWriteFenced && ((write) => onRootWriteFenced(peerId, write)));
   }
 
   async recoverPrivateTarget(
@@ -196,6 +208,7 @@ export class SwmTargetExecutorV1 {
     const ctx = createOperationContext('sync');
     const admission = () => this.#getSubGraphAdmission(target.contextGraphId);
     let snapshotLease: PrivateSwmSnapshotWalkLease | undefined;
+    const companion = this.#rootCompanion(target.remotePeerId);
     const snapshots = new SnapshotImportRound(this.#ports.store, target.contextGraphId);
     const options: Omit<RecoverContextGraphSwmOptions, 'deadline' | 'workAdmission'> = {
       ctx,
@@ -224,7 +237,7 @@ export class SwmTargetExecutorV1 {
       writeLocks: this.#ports.writeLocks,
       publicSnapshotStore: this.#ports.publicSnapshotStore,
       snapshotMaterializer: snapshots.materializer(this.#snapshotMaterializer),
-      resolveRootAtomicCompanion: this.#ports.resolveRootSnapshotAtomicCompanion,
+      resolveRootAtomicCompanion: companion.resolve,
       store: snapshots.recoveryStore(this.#recoveryMutation.store),
       replaceMetaForRoots: (roots, metaGraphs) => this.#recoveryMutation
         .replaceMetaForRoots(
@@ -259,7 +272,7 @@ export class SwmTargetExecutorV1 {
       onRetry: target.onRetry,
       snapshotProgressRetention: () => snapshotLease?.kind ?? 'detached',
       recover: (_round, workAdmission, deadline) => recoverContextGraphSwm({ ...options, deadline, workAdmission }),
-    }), () => this.#ports.requestReadGraphBuild?.());
+    }), () => this.#ports.requestReadGraphBuild?.()).finally(companion.roundEnded);
     if (result.completed) snapshotLease?.release();
     return result;
   }
@@ -298,6 +311,7 @@ export class SwmTargetExecutorV1 {
       });
       await this.#registerSyncedSubGraphs(target, quads);
     }) : Promise.resolve();
+    const companion = this.#rootCompanion(target.remotePeerId);
     return snapshots.run(() => runSharedMemorySync({
       mode,
       freshSnapshot: target.freshSnapshot,
@@ -320,23 +334,22 @@ export class SwmTargetExecutorV1 {
       getExcludedSubGraphNames: async (contextGraphId) => (
         await this.#getSubGraphAdmission(contextGraphId)
       ).excluded,
-      isOwnContextGraph: (contextGraphId, name) => isKnownContextGraphUri(
-        this.#ports.store,
-        `${contextGraphDataGraphUri(contextGraphId)}/${name}`,
-      ),
+      isOwnContextGraph: (contextGraphId, name) => this.#isChildContextGraph(contextGraphId, name),
       includeRootScope: target.includeRootScope,
       stopOnBackoffWorthyFailure: target.stopOnBackoffWorthyFailure,
       ensureContextGraph: this.#recoveryMutation.ensureContextGraph,
       snapshotMaterializer: snapshots.materializer(this.#snapshotMaterializer),
       ordinaryRootSnapshotApplyAllowed: this.#ports.ordinaryRootSnapshotApplyAllowed,
-      resolveRootSnapshotAtomicCompanion:
-        this.#ports.resolveRootSnapshotAtomicCompanion,
+      // A selected recovery has its own continuation and lease.
+      resolveRootSnapshotAtomicCompanion: mode.kind === 'ordinary'
+        ? companion.resolve : this.#ports.resolveRootSnapshotAtomicCompanion,
       reconcileFinalizedTwin: (contextGraphId, descriptor) => (
         this.#retireFinalizedTwinAfterWrite(target, contextGraphId, descriptor)
       ),
       heldAsRetiredFinalizedTwin: (contextGraphId, descriptor) => (
         this.#heldAsRetiredFinalizedTwin(target, contextGraphId, descriptor)
       ),
+      registerHeldSubGraph: (descriptor) => this.#registerSyncedSubGraphs(target, descriptor.metadataQuads),
       storeInsert,
       publicSnapshotStore: this.#ports.publicSnapshotStore,
       deleteCheckpoint: this.#ports.deletePublicCheckpoint,
@@ -345,7 +358,7 @@ export class SwmTargetExecutorV1 {
       logInfo: this.#ports.logInfo,
       logWarn: this.#ports.logWarn,
       logDebug: this.#ports.logDebug,
-    }), () => this.#ports.requestReadGraphBuild?.());
+    }), () => this.#ports.requestReadGraphBuild?.()).finally(companion.roundEnded);
   }
 
 
@@ -493,6 +506,13 @@ export class SwmTargetExecutorV1 {
     }
   }
 
+  /** Whether `<contextGraphId>/<name>` is a context graph of its own here: kept, or declared in the store. */
+  async #isChildContextGraph(contextGraphId: string, name: string): Promise<boolean> {
+    const childId = `${contextGraphId}/${name}`;
+    return this.#ports.keptIdsInside?.(contextGraphId).includes(childId) === true
+      || await isKnownContextGraphUri(this.#ports.store, contextGraphDataGraphUri(childId));
+  }
+
   async #getSubGraphAdmission(
     contextGraphId: string,
   ): Promise<{ registered: string[]; excluded: string[] }> {
@@ -502,6 +522,7 @@ export class SwmTargetExecutorV1 {
         this.#ports.store,
         contextGraphId,
         this.#ports.listSubGraphs(contextGraphId),
+        this.#ports.keptIdsInside?.(contextGraphId) ?? [],
       );
       this.#subGraphAdmission.set(contextGraphId, current);
     }
@@ -537,12 +558,15 @@ async function getSharedMemorySubGraphAdmission(
   store: TripleStore,
   contextGraphId: string,
   subGraphsPromise: Promise<Array<{ name: string; uri?: string }>>,
+  keptIdsInside: readonly string[],
 ): Promise<{ registered: string[]; excluded: string[] }> {
   const registered: string[] = [];
-  const excluded: string[] = [];
+  // A kept id one name further is no sub-graph, listed here or not.
+  const excluded = keptIdsInside.map(id => id.slice(contextGraphId.length + 1)).filter(name => !name.includes('/'));
+  const keptNames = new Set(excluded);
   for (const subGraph of await subGraphsPromise) {
     const childContextGraphUri = `${contextGraphDataGraphUri(contextGraphId)}/${subGraph.name}`;
-    if (subGraph.uri && subGraph.uri !== childContextGraphUri) continue;
+    if (keptNames.has(subGraph.name) || (subGraph.uri && subGraph.uri !== childContextGraphUri)) continue;
     if (await isKnownContextGraphUri(store, childContextGraphUri)) {
       excluded.push(subGraph.name);
     } else {

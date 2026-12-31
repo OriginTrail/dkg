@@ -1,6 +1,7 @@
 import type { Logger, OperationContext } from '@origintrail-official/dkg-core';
 import type { Libp2pConnection, PeerSyncConnection } from '../p2p/peer-connection.js';
 import { NetworkAdmissionProbeError } from '../p2p/network-admission-coordinator.js';
+import { noteRelayedConnectionGrant } from '../swm/relayed-connection-allowance.js';
 import type { PeerSyncSession } from './peer-sync-session.js';
 
 export interface PeerConnectionSyncPorts {
@@ -60,6 +61,8 @@ export async function syncOpenedPeerConnection(
   signal.throwIfAborted();
   const remotePeer = connection.remotePeer.toString();
   if (remotePeer === ports.localPeerId) return;
+  // The allowance counts down from here: share delivery goes by what the relay granted.
+  noteRelayedConnectionGrant(connection.limits);
   if (ports.isRedundantConnection(connection)) {
     await enrichPeerStore(context, connection, remotePeer);
     return;

@@ -115,23 +115,21 @@ describe('CodeBlock', () => {
     await act(async () => {
       root.render(React.createElement(FreshCodeBlock, { code: 'const x = 1;', lang: 'ts' }));
     });
-    // Flush the loadHighlighter promise chain + the setHtml-triggered
-    // re-render. Two ticks: one for the dynamic import + createHighlighter
-    // resolution, one for React to commit the state update.
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-
-    const rendered = container.querySelector('.v10-md-pre-rendered') as HTMLElement | null;
-    expect(rendered, '.v10-md-pre-rendered should replace the fallback once shiki resolves').toBeTruthy();
+    // The component imports the highlighter dynamically, so no fixed number of
+    // ticks covers it: wait for the committed result.
+    const rendered = await vi.waitFor(async () => {
+      await act(async () => {});
+      const slot = container.querySelector<HTMLElement>('.v10-md-pre-rendered');
+      expect(slot, `.v10-md-pre-rendered should replace the fallback once shiki resolves; got ${container.innerHTML}`).toBeTruthy();
+      return slot!;
+    }, { timeout: 4_000 });
     expect(container.querySelector('.v10-md-pre-fallback')).toBeNull();
     // The mocked highlighter output is what got dangerouslySetInnerHTML-ed.
     // Confirms `code`, `lang`, and the theme key (dark default) all
     // flowed through normalizeLang → useEffect → codeToHtml correctly.
-    expect(rendered!.innerHTML).toContain('SHIKI:const x = 1;');
-    expect(rendered!.innerHTML).toContain('data-lang="ts"');
-    expect(rendered!.innerHTML).toContain('shiki-github-dark');
+    expect(rendered.innerHTML).toContain('SHIKI:const x = 1;');
+    expect(rendered.innerHTML).toContain('data-lang="ts"');
+    expect(rendered.innerHTML).toContain('shiki-github-dark');
 
     await act(async () => { root.unmount(); });
     container.remove();

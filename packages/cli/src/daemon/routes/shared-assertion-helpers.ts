@@ -21,6 +21,7 @@ import {
   isDkgContentHash,
   resolveImportedArtifactMetadata,
   assertRdfLiteralMutf8Safe,
+  type ImportedArtifactMetadataSource,
 } from '@origintrail-official/dkg-core';
 import {
   SAFE_JOB_ID_PATTERN,
@@ -35,6 +36,7 @@ import {
 } from '../http-utils.js';
 import { getExtractionStatusRecord } from '../../extraction-status.js';
 import type { RequestContext } from './context.js';
+import { fileReaderOf, isSharedImport } from './imported-file-access.js';
 
 const DKG_ONTOLOGY = 'http://dkg.io/ontology/';
 const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
@@ -505,12 +507,15 @@ export async function resolveImportedArtifact(
     relaxOnPublicOpenCg?: boolean;
     /**
      * Read routes also allow private/curated CG participants to read imported
-     * artifact metadata. Writes intentionally do not set this.
+     * artifact metadata, once the importing agent has shared or published it.
+     * Writes intentionally do not set this.
      */
     relaxOnAuthorizedReadCg?: boolean;
   },
   opts?: {
     allowSharedMemoryFallback?: boolean;
+    /** Told whether the result comes from the import record of the node or from shared content. */
+    onMetadataSource?: (source: ImportedArtifactMetadataSource) => void;
   },
 ): Promise<ImportedArtifactResolution> {
   const rawContextGraphId = typeof raw.contextGraphId === 'string' ? raw.contextGraphId.trim() : '';
@@ -646,7 +651,10 @@ export async function resolveImportedArtifact(
     throw new ImportArtifactRouteError(400, 'Invalid fileHash');
   }
 
-  const extractionRecord = getExtractionStatusRecord(ctx.extractionStatus, assertionUri);
+  // An agent that reads the import of another agent sees what was shared or
+  // published of it; for all else the answer is that of a missing import.
+  const sharedOnly = ownerGuardRelaxed && fileReaderOf(ctx) !== undefined;
+  const extractionRecord = sharedOnly ? undefined : getExtractionStatusRecord(ctx.extractionStatus, assertionUri);
   if (extractionRecord && extractionRecord.status !== 'completed') {
     throw new ImportArtifactRouteError(
       409,
@@ -663,6 +671,7 @@ export async function resolveImportedArtifact(
       ...(requestedFileHash ? { requestedFileHash } : {}),
       allowSharedMemoryFallback: ownerGuardRelaxed || (opts?.allowSharedMemoryFallback && !parsedAssertion.legacy),
       fallbackDetectedContentType: extractionRecord?.detectedContentType,
+      ...(sharedOnly ? { acceptDurable: ({ sourceFileHash }) => isSharedImport(ctx, assertionUri, sourceFileHash) } : {}),
       query: (sparql: string) => ctx.agent.store.query(sparql) as Promise<{ type?: string; bindings?: Array<Record<string, unknown>> }>,
     });
   } catch (err) {
@@ -676,6 +685,8 @@ export async function resolveImportedArtifact(
     }
     throw err;
   }
+
+  opts?.onMetadataSource?.(metadata.source);
 
   // Codex review on #872 — when the owner guard is relaxed for a
   // public + open CG, replicated `_meta` may have a `markdownHash`

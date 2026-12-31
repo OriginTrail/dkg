@@ -2708,6 +2708,46 @@ describe('graph-scoped finalization recovery admission', () => {
     }
   });
 
+  it('starts the count of missing receipts anew when a repeated message finds the receipt again', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'dkg-finalization-settled-live-found-'));
+    let store: Awaited<ReturnType<typeof openSqliteFinalizationRecoveryStore>> | undefined;
+    try {
+      let now = 1_000;
+      let missing = false;
+      store = await openSqliteFinalizationRecoveryStore(directory, { now: () => now });
+      const recovery = new FinalizationRecovery(
+        store,
+        recoveryChain({
+          resolveCanonicalFinalizationReceipt: async () => missing
+            ? { status: 'not-found' as const }
+            : { status: 'confirmed' as const, receipt: confirmedReceipt() },
+        }),
+        { info: () => {}, warn: () => {} },
+        recoveryMaterializer(),
+      );
+      const liveInput = {
+        rawMessage: encodeFinalizationMessage(message()),
+        contextGraphId: CONTEXT_GRAPH,
+        sourcePeerId: '12D3KooWPublisher',
+        candidate: parsedMessage(),
+      };
+      await recovery.processLive(liveInput);
+      missing = true;
+      await recovery.processLive(liveInput);
+      const [deferred] = await store.list();
+      expect(deferred).toMatchObject({ state: 'SETTLED', attemptCount: 1 });
+
+      now = deferred.nextAttemptAt!;
+      missing = false;
+      await recovery.processLive(liveInput);
+
+      expect(await store.list()).toMatchObject([{ state: 'SETTLED', attemptCount: 0 }]);
+    } finally {
+      await store?.close().catch(() => {});
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it('makes unsupported adapter capability explicit without fabricating ordering', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'dkg-finalization-recovery-unsupported-'));
     try {

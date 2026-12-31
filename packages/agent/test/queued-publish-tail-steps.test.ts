@@ -23,6 +23,7 @@ import type { DKGAgent } from '../src/dkg-agent.js';
 import { PublishMethods } from '../src/dkg-agent-publish.js';
 import { confirmedPublicationCatalogConfigV1 } from './support/confirmed-publication-harness.js';
 import type { PublishedNamedKaVmLifecycleInput } from '../src/named-ka-vm-lifecycle.js';
+import { answerWithShareOfQueuedPublish } from './_helpers/staged-knowledge-asset.js';
 
 const AUTHOR = `0x${'11'.repeat(20)}` as const;
 const KAV10 = `0x${'44'.repeat(20)}` as const;
@@ -126,11 +127,13 @@ function harness(options: {
       query: async () => ({ type: 'bindings', bindings: [] }),
       insert: call('stampProvenance()'),
     },
+    writeLocks: new Map(),
     gossip: { publish: call('gossip()') },
     getContextGraphOnChainId: async () => {
       calls.push('readGraphId()');
       return '1';
     },
+    contextGraphBindingState: { isWithheld: () => false },
     _resolveInlineEncryption: async () => ({}),
     _buildPrecomputedUpdateAttestationForSeal: async () => ({}),
     update: async (...passed: unknown[]) => {
@@ -157,9 +160,10 @@ function harness(options: {
     v10ACKProvider: async () => [],
   } as unknown as PublishOptions;
   const onPostConfirmationStep = options.observer ?? ((step: LiftJobTailStep) => { calls.push(`ended:${step}`); });
-  const execute = (queued: KnowledgeAssetVmPublishRequest = request()) => (
-    QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, queued, publishOptions, { onPostConfirmationStep })
-  );
+  const execute = (queued: KnowledgeAssetVmPublishRequest = request()) => {
+    answerWithShareOfQueuedPublish(host, queued, QUADS);
+    return QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, queued, publishOptions, { onPostConfirmationStep });
+  };
   return { calls, passedOn, execute, host };
 }
 
@@ -199,7 +203,7 @@ describe('the steps a queued executor reports after the confirmation', () => {
     expect((await execute(queued)).localFinalizationComplete).toBe(true);
     expect(clear).toHaveBeenCalledWith(queued.contextGraphId, {
       kind: 'named-lifecycle', identity: { agentAddress: AUTHOR, kaNumber: KA_NUMBER },
-    }, 'documents', expect.any(Object), UAL, '1');
+    }, 'documents', expect.any(Object), UAL, '1', { publicQuads: QUADS, privateMerkleRoot: undefined });
     expect(marker).toHaveBeenCalledWith(queued.contextGraphId, queued.name, effectiveAuthor, 'documents');
     const assertionUri = contextGraphAssertionUri(queued.contextGraphId, effectiveAuthor, queued.name, queued.subGraphName);
     expect(writtenQuads.some(quad => quad.subject === assertionUri)).toBe(true);
@@ -420,6 +424,19 @@ describe('the steps a queued executor reports after the confirmation', () => {
     ]);
   });
 
+  it.each(OPERATIONS)('ends the tail of a queued $kind at once when the receipt was found early, and announces it a second later', async ({ overrides }) => {
+    const confirmed = publishResult();
+    const foundAtMs = Date.now();
+    const { calls, execute } = harness({ publish: async () => ({
+      ...confirmed, onChainResult: { ...confirmed.onChainResult!, receiptFoundEarlyAtMs: foundAtMs },
+    }) });
+    expect((await execute(request(overrides))).localFinalizationComplete).toBe(true);
+    expect(calls).not.toContain('gossip()');
+    expect(calls).toContain('ended:catalogObserver');
+    await vi.waitFor(() => expect(calls.at(-1)).toBe('gossip()'), { timeout: 3_000 });
+    expect(Date.now() - foundAtMs).toBeGreaterThanOrEqual(995);
+  });
+
   it('runs the same tail to the same result when the observer throws or is absent', async () => {
     const reported = harness();
     const expected = await reported.execute();
@@ -430,6 +447,7 @@ describe('the steps a queued executor reports after the confirmation', () => {
     expect(throwing.calls).toEqual(tail);
 
     const silent = harness();
+    answerWithShareOfQueuedPublish(silent.host, request(), QUADS);
     const withoutObserver = QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(
       silent.host, request(), { contextGraphId: 'tail-steps', quads: QUADS, v10ACKProvider: async () => [] } as unknown as PublishOptions,
     );

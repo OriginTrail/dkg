@@ -62,7 +62,10 @@ describe('bounded query response capability discovery', () => {
       expect(query).toHaveBeenCalledTimes(3);
       expect(query.mock.calls.map(([, options]) => options?.maxResponseBytes))
         .toEqual([1024, 8 * 1024 * 1024, 64 * 1024]);
-      for (const [, options] of query.mock.calls) expect(options).toMatchObject(queryOptions);
+      for (const [, options] of query.mock.calls) {
+        expect(options).toMatchObject({ source: queryOptions.source, priority: queryOptions.priority });
+        expect(options?.signal).toBe(signal);
+      }
     }
   });
 

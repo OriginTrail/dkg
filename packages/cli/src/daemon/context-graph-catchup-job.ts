@@ -18,6 +18,7 @@ import { classifyAndCommitContextGraphCatchup } from '../context-graph-catchup-r
 import {
   beginWalkCatchupJob, recordTerminalOnce, releaseCatchupJob, recordSyntheticCatchupJob,
 } from './catchup-telemetry.js';
+import { activateCatchupLane } from './context-graph-catchup-lane-activation.js';
 import { daemonState, DEBUG_SYNC_TRACE } from './state.js';
 import type { CatchupJob, CatchupTracker } from './types.js';
 
@@ -40,6 +41,16 @@ export interface StartedContextGraphCatchupJob {
   readonly settled: Promise<void>;
 }
 
+/** What the admission proved of a graph that is registered on chain and public; the graph's definition can be taken from the chain then. */
+export function registeredPublicProof(
+  authority: AllowedContextGraphSubscriptionAuthority,
+  contextGraphId: string,
+): { contextGraphId: string; onChainId: string } | undefined {
+  return authority.source === 'registered-chain' && authority.reason === 'chain-public' && authority.onChainId !== undefined
+    ? { contextGraphId, onChainId: authority.onChainId.toString(10) }
+    : undefined;
+}
+
 /**
  * Mint one catch-up job and start it detached. Synchronous up to the mint, so
  * a caller that checked `daemonState.catchupAcceptingJobs` without awaiting
@@ -52,11 +63,6 @@ export function startContextGraphCatchupJob(
   const store = input.store;
   const shouldSyncSharedMemory = input.includeSharedMemory;
   const readAuthority = input.admissionAuthority;
-  const registeredPublicProofFor = (verifiedContextGraphId: string) => readAuthority.source === 'registered-chain'
-    && readAuthority.reason === 'chain-public'
-    && readAuthority.onChainId !== undefined
-    ? { contextGraphId: verifiedContextGraphId, onChainId: readAuthority.onChainId.toString(10) }
-    : undefined;
 
   const jobId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const job: CatchupJob = {
@@ -93,6 +99,7 @@ export function startContextGraphCatchupJob(
   const settled = runWalkCatchupJob(job, async () => {
     if (DEBUG_SYNC_TRACE) console.log(`[catchup] job=${jobId} contextGraph=${jobContextGraphId} started`);
     let targetContextGraphId = jobContextGraphId;
+    if (shouldSyncSharedMemory) activateCatchupLane(agent, targetContextGraphId);
     // The first subscribe may activate the catalog receiver before its
     // finalized public policy is accepted. That transition's one-shot
     // metadata pull then declines, while subsequent catch-up retries skip
@@ -104,7 +111,7 @@ export function startContextGraphCatchupJob(
       return agent.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(
         id,
         undefined,
-        registeredPublicProofFor(id),
+        registeredPublicProof(readAuthority, id),
       ).catch(() => undefined);
     };
     let metadataPull = await pullMetadata(targetContextGraphId);
@@ -120,6 +127,7 @@ export function startContextGraphCatchupJob(
       targetContextGraphId = resolvedContextGraphId;
       job.resolvedContextGraphId = resolvedContextGraphId;
       catchupTracker.latestByContextGraph.set(resolvedContextGraphId, jobId);
+      if (shouldSyncSharedMemory) activateCatchupLane(agent, targetContextGraphId);
       metadataPull = await pullMetadata(targetContextGraphId);
       result = await daemonState.catchupRunner!.run({
         contextGraphId: targetContextGraphId,

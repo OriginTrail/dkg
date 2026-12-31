@@ -15,13 +15,13 @@ describe('graph-keyed SWM materialization memo', () => {
   it('keeps only the latest admitted version of one graph', () => {
     const cache = memo();
     cache.admit(version, stable, stable);
-    expect(cache.has(version)).toBe(true);
+    expect(cache.has(version, stable)).toBe(true);
     const next = { ...version, publicQuadsDigest: 'second' };
     cache.admit(next, stable, stable);
-    expect(cache.has(version)).toBe(false);
-    expect(cache.has(next)).toBe(true);
+    expect(cache.has(version, stable)).toBe(false);
+    expect(cache.has(next, stable)).toBe(true);
     cache.invalidate(version.assertionGraph);
-    expect(cache.has(next)).toBe(false);
+    expect(cache.has(next, stable)).toBe(false);
   });
 
   it('requires a matching stable revision around validation and a nonempty projection', () => {
@@ -32,10 +32,10 @@ describe('graph-keyed SWM materialization memo', () => {
       [{ ...stable, stable: false }, stable], [stable, { ...stable, stable: false }],
     ] as const) {
       cache.admit(version, before, after);
-      expect(cache.has(version)).toBe(false);
+      expect(cache.has(version, stable)).toBe(false);
     }
     cache.admit({ ...version, publicQuadsCount: 0 }, stable, stable);
-    expect(cache.has({ ...version, publicQuadsCount: 0 })).toBe(false);
+    expect(cache.has({ ...version, publicQuadsCount: 0 }, stable)).toBe(false);
   });
 
   it('expires successful validation after thirty seconds', () => {
@@ -43,8 +43,8 @@ describe('graph-keyed SWM materialization memo', () => {
     const cache = memo();
     cache.admit(version, stable, stable);
     vi.advanceTimersByTime(29_999);
-    expect(cache.has(version)).toBe(true);
+    expect(cache.has(version, stable)).toBe(true);
     vi.advanceTimersByTime(1);
-    expect(cache.has(version)).toBe(false);
+    expect(cache.has(version, stable)).toBe(false);
   });
 });

@@ -2,10 +2,12 @@ import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
 /**
  * A VM reconcile pass works on the graph's subscription row as it was when
  * the pass resolved its target, and checks at every step that the row is
- * still the graph's current one. Catch-up and sync rounds store that row
- * again with their result while a pass runs. The pass then stops at its next
- * check, with the error a pass also ends on at shutdown. A write that changes
- * nothing (a client repeating its subscribe) keeps the row, and the pass.
+ * still the graph's current one. When something the pass depends on changes
+ * while it runs (the graph's members here), it stops at its next check, with
+ * the error a pass also ends on at shutdown. A write that changes nothing (a
+ * client repeating its subscribe) keeps the row, and the pass; one that only
+ * adds the graph's name, its readiness or the confirmation of the on-chain id
+ * the pass already works with keeps the pass as well.
  *
  * On a running node that is not a failed pass: the graph is asked again
  * shortly, on the row as it is now, instead of losing its live nudges until
@@ -16,6 +18,7 @@ import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
  * Only the chain adapter's reads are scripted.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ethers } from 'ethers';
 import type { ChainAdapter, ContextGraphLiveAuthority } from '@origintrail-official/dkg-chain';
 import { VM_RECONCILE_LOCAL_RPC_REFUSAL_WINDOW_MS } from '../src/internal/vm-reconcile-local-rpc-refusal.js';
 import {
@@ -52,6 +55,14 @@ interface HostSeams {
   healStrandedScopedKCs: () => Promise<undefined>;
   workLifetime: AgentWorkLifetime;
   log: Record<'info' | 'debug' | 'warn', (context: unknown, message: string) => void>;
+  bindSubscriptionReverseNameHashOnChainId(
+    contextGraphId: string, row: Record<string, unknown>, onChainId: string, nameHash: string,
+  ): void;
+  resolveCurrentNameHashContextGraphBinding: () => Promise<Record<string, string>>;
+  stageOnChainContextGraphBindingFromNameHash(nameHash: string, onChainId: string): unknown;
+  resolveVmReconcileTarget(contextGraphId: string): Promise<unknown>;
+  checkVmReconcileBinding(contextGraphId: string, target: unknown, lifecycleGeneration: number): Promise<boolean>;
+  persistVmReconcileWatermark(contextGraphId: string, watermark: number, target: unknown): Promise<void>;
   ensureVmReconcileScheduling(): VmReconcileSchedulingRuntime<ContextGraphReconcileResult>;
 }
 
@@ -130,22 +141,17 @@ async function subscribedHost() {
       // Nothing about the graph changed, and its row is the same object.
       expect(seams.subscribedContextGraphs.get(localCgId)).toBe(before);
     },
-    /**
-     * What catch-up or a sync round does when it ends: it stores the graph's
-     * row again with its readiness result. The graph's binding is the same,
-     * and its row is another object.
-     */
-    storeReadinessResult(): void {
+    /** The graph's row is stored again with `changed`: another object, the same binding. */
+    store(changed: Record<string, unknown>): void {
       const before = seams.subscribedContextGraphs.get(localCgId)!;
-      seams.setContextGraphSubscription(
-        localCgId,
-        { ...before, sharedMemorySynced: before.sharedMemorySynced !== true },
-        { persist: false },
-      );
+      seams.setContextGraphSubscription(localCgId, { ...before, ...changed }, { persist: false });
       expect(seams.subscribedContextGraphs.get(localCgId)).not.toBe(before);
-      expect(seams.subscribedContextGraphs.get(localCgId)).toMatchObject({
-        subscribed: before.subscribed, onChainId: before.onChainId,
-      });
+      expect(seams.subscribedContextGraphs.get(localCgId)).toMatchObject({ ...before, ...changed });
+    },
+    /** Another member was added to the graph: a pass that runs does not go on with that. */
+    storeNewMembers(): void {
+      const members = (seams.subscribedContextGraphs.get(localCgId)!.participantAgents ?? []) as string[];
+      this.store({ participantAgents: [...members, `0x${String(members.length + 1).padStart(40, '0')}`] });
     },
     async close() {
       await runtime.close();
@@ -190,6 +196,79 @@ describe('VM reconcile pass overtaken by a store of its graph\'s row', () => {
     }
   });
 
+  it('is not overtaken by what is stored about a graph while the node joins it', async () => {
+    const host = await subscribedHost();
+    const { runtime, count, seams, logged } = host;
+    useFakeClock();
+    try {
+      host.holdNextCountRead();
+      const pass = runtime.dispatch(localCgId, 'live').then(() => undefined, (error: unknown) => error);
+      await host.passIsRunning(1);
+
+      // The scan of the local store found the graph's name, its metadata was
+      // confirmed, and a catch-up ended.
+      host.store({ name: 'Joined graph', sharedMemorySynced: false, metaSynced: false });
+      host.store({ metaSynced: true, pendingMeta: false });
+      host.store({ synced: true, sharedMemorySynced: true });
+
+      host.answer();
+      expect(await pass).toBeUndefined();
+      await runtime.waitForIdle();
+      expect(logged.info()).toEqual([]);
+      expect(logged.warn()).toEqual([]);
+      expect(seams.subscribedContextGraphs.get(localCgId)).toMatchObject({ name: 'Joined graph', synced: true });
+
+      // It got through, so there is nothing to ask again.
+      await vi.advanceTimersByTimeAsync(10 * RETRY_MS);
+      await runtime.waitForIdle();
+      expect(count).toHaveBeenCalledTimes(1);
+    } finally {
+      host.answer();
+      await host.close();
+    }
+  });
+
+  it('is not overtaken when the scan of the chain confirms the id that the pass found by the name', async () => {
+    const host = await subscribedHost();
+    const { runtime, count, seams, logged } = host;
+    const nameHash = ethers.keccak256(ethers.toUtf8Bytes(localCgId));
+    seams.subscribedContextGraphs.delete(localCgId);
+    seams.setContextGraphSubscription(localCgId, { subscribed: true, synced: false, syncMode: 'always-on' }, { persist: false });
+    seams.bindSubscriptionReverseNameHashOnChainId(localCgId, seams.subscribedContextGraphs.get(localCgId)!, '1', nameHash);
+    seams.resolveCurrentNameHashContextGraphBinding = async () => (
+      { provenance: 'reverse-name-hash', onChainId: '1', nameHash }
+    );
+    useFakeClock();
+    try {
+      const target = await seams.resolveVmReconcileTarget(localCgId);
+      host.holdNextCountRead();
+      const pass = runtime.dispatch(localCgId, 'live').then(() => undefined, (error: unknown) => error);
+      await host.passIsRunning(1);
+
+      // What a pass did so far stays in this process while only the name says which graph it is.
+      await seams.persistVmReconcileWatermark(localCgId, 4, target);
+      expect(seams.subscribedContextGraphs.get(localCgId)!.lastReconciledOrdinal).toBeUndefined();
+
+      seams.stageOnChainContextGraphBindingFromNameHash(nameHash, '1');
+      expect(seams.subscribedContextGraphs.get(localCgId)).toMatchObject({ onChainId: '1', onChainHash: nameHash });
+      expect(await seams.checkVmReconcileBinding(localCgId, target, seams.workLifetime.generation)).toBe(true);
+
+      host.answer();
+      expect(await pass).toBeUndefined();
+      await runtime.waitForIdle();
+      expect(logged.info()).toEqual([]);
+      expect(logged.warn()).toEqual([]);
+      expect(count).toHaveBeenCalledTimes(1);
+
+      // Now that the id is confirmed, its progress is saved with the row.
+      await seams.persistVmReconcileWatermark(localCgId, 5, target);
+      expect(seams.subscribedContextGraphs.get(localCgId)!.lastReconciledOrdinal).toBe(5);
+    } finally {
+      host.answer();
+      await host.close();
+    }
+  });
+
   it('starts the next pass after one delay and not at the sweep, on the row as it is now', async () => {
     const host = await subscribedHost();
     const { runtime, count, logged } = host;
@@ -200,9 +279,9 @@ describe('VM reconcile pass overtaken by a store of its graph\'s row', () => {
       const pass = runtime.dispatch(localCgId, 'live').then(() => undefined, (error: unknown) => error);
       await host.passIsRunning(1);
 
-      // A catch-up of the graph ends while the pass runs and stores its
-      // result, and another chain event for the graph arrives.
-      host.storeReadinessResult();
+      // The graph gets another member while the pass runs, and another chain
+      // event for the graph arrives.
+      host.storeNewMembers();
       runtime.triggerLive(localCgId);
 
       host.answer();
@@ -260,7 +339,7 @@ describe('VM reconcile pass overtaken by a store of its graph\'s row', () => {
       runtime.triggerLive(localCgId);
       for (let overtaken = 1; overtaken <= 3; overtaken++) {
         await host.passIsRunning(overtaken);
-        host.storeReadinessResult();
+        host.storeNewMembers();
         host.answer();
         if (overtaken < 3) host.holdNextCountRead();
         await runtime.waitForIdle();
@@ -293,7 +372,7 @@ describe('VM reconcile pass overtaken by a store of its graph\'s row', () => {
       host.holdNextCountRead();
       runtime.triggerPeriodic(localCgId);
       await host.passIsRunning(1);
-      host.storeReadinessResult();
+      host.storeNewMembers();
       host.answer();
       await runtime.waitForIdle();
       expect(logged.info()).toEqual([overtakenLine(localCgId)]);
@@ -316,7 +395,7 @@ describe('VM reconcile pass overtaken by a store of its graph\'s row', () => {
       host.holdNextCountRead();
       const request = runtime.triggerManual(localCgId).then(() => undefined, (error: unknown) => error);
       await host.passIsRunning(1);
-      host.storeReadinessResult();
+      host.storeNewMembers();
       host.answer();
       const failure = await request;
       expect(failure).toBeInstanceOf(VmReconcileQueueClosedError);
@@ -379,6 +458,77 @@ describe('VM reconcile pass overtaken by a store of its graph\'s row', () => {
       host.answer();
       await host.close();
     }
+  });
+});
+
+describe('a pass overtaken while it fetches missing assets', () => {
+  it('leaves no pause for the next one when it was sizing a further batch for the peer that has just served', async () => {
+    const h = await createVmRecoveryHostHarness({
+      name: 'VmOvertakenBatch', localCgId, peers: [CORE], targetCount: 8,
+      targetForOrdinal: (ordinal) => ({
+        localCgId, onChainCgId: '1', ordinal, reason: 'no-swm' as const,
+        kaId: String(ordinal), merkleRoot: `root-${ordinal}`,
+        ual: `did:dkg:base:84532/0x0000000000000000000000000000000000000001/${ordinal}`,
+      }),
+      onFetch: (_peerId, requested, recovered) => {
+        for (const { ordinal } of requested) recovered.add(ordinal);
+        return 'found';
+      },
+    });
+    try {
+      let current = true;
+      const readSize = h.chainAdapter.getKnowledgeAssetUpdateContext.bind(h.chainAdapter);
+      h.chainAdapter.getKnowledgeAssetUpdateContext = async (...args) => {
+        if (h.fetched.length === 1) current = false;
+        return readSize(...args);
+      };
+
+      await h.internals.recoverVmReconcileBatch(localCgId, h.contextGraphId, h.targets, 100, () => current);
+
+      // It stopped after the first asset. The pass that is asked again shortly
+      // goes on with the others then, not a sweep later.
+      expect(current).toBe(false);
+      expect(h.fetched.map(({ uals }) => uals.length)).toEqual([1]);
+      expect(h.internals.shouldRunVmReconcileActiveFetch(localCgId)).toBe(true);
+    } finally {
+      await h.agent.stop().catch(() => undefined);
+    }
+  });
+});
+
+describe('an exchange that stopped on a change of the graph\'s row while its pass goes on', () => {
+  const exchange = async (changed: Record<string, unknown>) => {
+    const h = await createVmRecoveryHostHarness({
+      name: 'VmInterruptedExchange', localCgId, peers: [CORE], targetCount: 1,
+      targetForOrdinal: (ordinal) => ({
+        localCgId, onChainCgId: '1', ordinal, reason: 'no-swm' as const,
+        kaId: String(ordinal), merkleRoot: `root-${ordinal}`,
+        ual: `did:dkg:base:84532/0x0000000000000000000000000000000000000001/${ordinal}`,
+      }),
+      onFetch: () => {
+        seams.setContextGraphSubscription(localCgId, { ...seams.subscribedContextGraphs.get(localCgId), ...changed }, { persist: false });
+        return 'incomplete';
+      },
+    });
+    const seams = h.agent as unknown as HostSeams;
+    seams.subscribedContextGraphs.set(localCgId, {
+      subscribed: true, synced: false, syncMode: 'always-on', onChainId: '1', metaSynced: false,
+    });
+    const run = await h.internals.recoverVmReconcileBatch(localCgId, h.contextGraphId, h.targets, 100, () => true)
+      .then((result) => ({ result }), (error: unknown) => ({ error }));
+    const asksAgain = h.internals.shouldRunVmReconcileActiveFetch(localCgId);
+    await h.agent.stop().catch(() => undefined);
+    return { ...run, asksAgain, fetched: h.fetched.length };
+  };
+
+  it('is asked again shortly and does not count against the peer', async () => {
+    const outcome = await exchange({ metaSynced: true });
+    expect(outcome).toMatchObject({ error: expect.any(VmReconcileQueueClosedError), asksAgain: true, fetched: 1 });
+  });
+
+  it('settles as before when the change was none that a store depends on', async () => {
+    const outcome = await exchange({ name: 'Joined graph', sharedMemorySynced: true });
+    expect(outcome).toMatchObject({ result: { attemptedOrdinals: [0] }, asksAgain: false, fetched: 1 });
   });
 });
 

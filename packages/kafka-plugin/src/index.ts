@@ -23,19 +23,28 @@ export interface KafkaPluginOptions<TParsed = Record<string, unknown>> {
 
 const DEFAULT_BASE_PATH = '/api/kafka/streams';
 
+/** What agents may call: the job of a registration belongs to its caller, and the reads ask for the caller's graph access. */
+const routesUnder = (base: string): RoutePlugin['routes'] => [
+  { methods: 'POST', path: `${base}/register`, access: 'owner' },
+  { methods: 'GET', path: `${base}/register/:captureId`, access: 'token' },
+  { methods: 'GET', path: base, access: 'graphRead' },
+  { methods: 'GET', path: `${base}/*`, access: 'graphRead' },
+];
+
 export function createKafkaPlugin<TParsed = Record<string, unknown>>(
   opts: KafkaPluginOptions<TParsed> = {},
 ): RoutePlugin {
   if (opts.extension) {
     validateExtensionAgainstCore(opts.extension, coreSchema);
   }
+  const basePath = opts.basePath ?? DEFAULT_BASE_PATH;
   const handle = createHandler({
-    basePath: opts.basePath ?? DEFAULT_BASE_PATH,
+    basePath,
     contextGraphId: opts.contextGraphId,
     publishOptions: opts.publishOptions,
     extension: opts.extension as KafkaPluginExtension<Record<string, unknown>> | undefined,
   });
-  return { name: 'kafka-plugin', handle };
+  return { name: 'kafka-plugin', routes: routesUnder(basePath.replace(/\/$/, '')), handle };
 }
 
 const defaultPlugin: RoutePlugin = createKafkaPlugin();

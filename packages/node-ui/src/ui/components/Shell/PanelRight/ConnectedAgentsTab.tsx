@@ -463,6 +463,8 @@ export function ConnectedAgentsTab(props: {
                   ? selected.detail
                   : showingStoredSessions
                   ? `${selected.name} has saved sessions on this node. Open one from Sessions or reconnect from the + tab to resume live chat here.`
+                  : selected.error
+                  ? `The node can't reach ${selected.name}: ${selected.error.replace(/\.$/, '')}. Restart ${selected.name}, then choose Refresh in this tab's menu.`
                   : `${selected.name} is temporarily unavailable. Refresh after it recovers to resume chatting here.`}
               </div>
             )}
@@ -556,7 +558,7 @@ export function ConnectedAgentsTab(props: {
                     }
                   : {
                       title: `${selected.name} is offline.`,
-                      hint: 'Conversation history stays here while the bridge reconnects.',
+                      hint: `Conversation history stays here until ${selected.name} is back.`,
                     };
                 return (
                   <div className="v10-agent-empty-state">

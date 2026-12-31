@@ -92,6 +92,14 @@ export interface LiftJobPageQueryParams {
   readonly limit: number;
 }
 
+/** Step 1 of the module comment, for the page and for `list()`: `?job` has a publish request that names this graph. */
+export function contextGraphJobConditions(contextGraphId: string): string[] {
+  return [
+    `?job <${CONTROL_HAS_REQUEST}> ?request . ?request <${CONTROL_CONTEXT_GRAPH_ID}> ${literal(contextGraphId)} .`,
+    `FILTER NOT EXISTS { ?request <${CONTROL_SWM_ID}> ?swmId }`,
+  ];
+}
+
 /**
  * The page query. An inner SELECT finds the keys of the page (filter, order, `LIMIT limit + 1`); the payloads are
  * joined on only for those rows. Keyset: no `OFFSET`, so a deep page costs the same as the first. The scan is
@@ -107,10 +115,7 @@ export function buildLiftJobPageQuery(graphUri: string, params: LiftJobPageQuery
   const { status, contextGraphId, after, limit } = params;
   const conditions: string[] = [`FILTER (STRSTARTS(STR(?job), ${literal(SUBJECT_PREFIX)}))`];
   if (contextGraphId !== undefined) {
-    conditions.push(
-      `?job <${CONTROL_HAS_REQUEST}> ?request . ?request <${CONTROL_CONTEXT_GRAPH_ID}> ${literal(contextGraphId)} .`,
-      `FILTER NOT EXISTS { ?request <${CONTROL_SWM_ID}> ?swmId }`,
-    );
+    conditions.push(...contextGraphJobConditions(contextGraphId));
   }
   if (after !== undefined) {
     conditions.push(

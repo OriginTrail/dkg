@@ -4,6 +4,8 @@ import React, { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 
+vi.mock('../src/ui/lib/nodeEventStream.js', () => import('./helpers/event-source-stream.js'));
+
 // Mock the api surface JoinProjectModal pulls in so the modal renders
 // without a live daemon. Most calls are happy-path stubs; the test
 // only asserts a11y wiring on the open dialog.

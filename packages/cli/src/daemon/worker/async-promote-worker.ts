@@ -12,8 +12,8 @@ import {
   StoreSchedulerBusyError,
 } from '@origintrail-official/dkg-storage';
 import {
-  PromoteJobLeaseError, PromoteAdmissionUncertainError, jobFailureText,
-  type AsyncPromoteQueue,
+  PromoteJobLeaseError, PromoteAdmissionUncertainError, jobFailureText, storageShortageCode,
+  type AsyncPromoteQueue, type PromoteInspectionObserver,
   type PromoteAttemptError,
   type PromoteJob,
   type PromoteRequest, type PromoteExecutionAuthority,
@@ -342,6 +342,7 @@ export async function runPromoteJob<T extends { promotedCount: number; shareEvid
     throwIfShutdownInterrupted();
     const classified = classifyPromoteError(err, { boundRecovery: job.request.recoveryBinding !== undefined });
     const message = formatPromoteMessage(err);
+    const causeCode = storageShortageCode(err);
     logPromoteAttemptFailure({ job, err, message, classified, promoteStarted, log });
     // Persist the producer-owned diagnostic code (closed set) so the
     // post-commit recovery sweep can key on it without parsing prose.
@@ -354,6 +355,7 @@ export async function runPromoteJob<T extends { promotedCount: number; shareEvid
       ...('noEffectProof' in classified ? {noEffectProof: classified.noEffectProof} : {}),
       // Which authority prerequisite a retryable attempt waited for, shown by the job view.
       ...promoteAttemptAuthorityReason(err, classified),
+      ...(causeCode === undefined ? {} : { causeCode }),
     };
     try {
       const bookkeepingDeadlineAt = now() + Math.max(0, bookkeepingRetryBudgetMs);
@@ -501,6 +503,10 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
   const postCommitRecoveryIntervalMs = Math.max(0, config.postCommitRecoveryIntervalMs ?? 30_000);
   const now = config.now ?? (() => Date.now());
   const log = normalizePromoteWorkerLogger(config.log);
+  // The tracker isolates sink failures and retries undelivered alerts on the next scan.
+  const inspectionSink = config.log ?? defaultPromoteWorkerLogger;
+  const inspect: PromoteInspectionObserver = (record, source) =>
+    inspectionSink(`${source}: manual inspection required ${JSON.stringify(record)}`);
   const workerIdPrefix = config.workerIdPrefix ?? `daemon-${process.pid}`;
   const slots: WorkerSlot[] = Array.from({ length: concurrency }, (_, i) => ({
     workerId: `${workerIdPrefix}-slot-${i}`,
@@ -554,7 +560,7 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
     const run = (async () => {
       if (shuttingDown) return;
       try {
-        const events = await config.agent.promoteQueue.recoverPostCommitFailures();
+        const events = await config.agent.promoteQueue.recoverPostCommitFailures(inspect);
         for (const event of events) {
           if (event.action === 'requeued') counters.postCommitRequeued += 1;
           else counters.postCommitExhausted += 1;
@@ -604,7 +610,7 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
     if (!claimFailureBackoff.isDue()) return false;
     let claimed: PromoteJob | null;
     try {
-      claimed = await asyncAdmissionUsage.timeShareClaim(() => config.agent.promoteQueue.claimNext(slot.workerId));
+      claimed = await asyncAdmissionUsage.timeShareClaim(() => config.agent.promoteQueue.claimNext(slot.workerId, inspect));
       claimFailureBackoff.reset();
       clearClaimRetryTimer();
     } catch (err: unknown) {
@@ -771,12 +777,10 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
       claimFailureBackoff.reset();
       let recovering = true;
       try {
-        const summary = await config.agent.promoteQueue.recoverOnStartup();
+        const summary = await config.agent.promoteQueue.recoverOnStartup(inspect);
         recovering = false;
         if (summary.reclaimed > 0 || summary.abandoned > 0) {
-          log(
-            `recoverOnStartup: reclaimed=${summary.reclaimed} abandoned=${summary.abandoned}`,
-          );
+          log(`recoverOnStartup: reclaimed=${summary.reclaimed} abandoned=${summary.abandoned}`);
         }
         await runPostCommitRecoverySweep('startup');
         if (shuttingDown) {

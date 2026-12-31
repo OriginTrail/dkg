@@ -191,15 +191,15 @@ describe('DKGAgent.getPeerDiagnostics', () => {
     const agent = makeAgentLike({ rawConnections: [] });
     const holds = syncPeerGraphHoldsFor(agent);
     const read = () => DKGAgent.prototype.getPeerDiagnostics.call(agent, PEER_A, { includeSyncGraphHolds: true });
-    holds.refused(PEER_B, 'unrelated', 'data', { reason: 'too-large' });
-    const active = holds.refused(PEER_A, 'cg', 'meta', { reason: 'store-deadline' })!;
+    holds.refused({ peerId: PEER_B, contextGraphId: 'unrelated', phase: 'data', selection: 'full', stage: 'start' }, { reason: 'too-large' });
+    const active = holds.refused({ peerId: PEER_A, contextGraphId: 'cg', phase: 'meta', selection: 'full', stage: 'walk' }, { reason: 'store-deadline' })!;
     expect(await callDiagnostics(agent, PEER_A)).not.toHaveProperty('syncGraphHolds');
     expect((await read()).syncGraphHolds).toEqual({ total: 1, entries: [{
       contextGraphId: 'cg', scope: 'meta', reason: 'store-deadline', refusals: 1, heldUntil: active.heldUntil,
     }] });
-    holds.served(PEER_A, 'cg', 'meta');
+    holds.begin({ peerId: PEER_A, contextGraphId: 'cg', phase: 'meta', selection: 'full', stage: 'walk' }).served();
     expect((await read()).syncGraphHolds).toEqual({ total: 0, entries: [] });
-    for (let n = 0; n < 70; n++) holds.refused(PEER_A, String(n), 'data', { reason: 'too-large' });
+    for (let n = 0; n < 70; n++) holds.refused({ peerId: PEER_A, contextGraphId: String(n), phase: 'data', selection: 'full', stage: 'start' }, { reason: 'too-large' });
     const result = await read();
     expect(result.syncGraphHolds?.total).toBe(70);
     expect(result.syncGraphHolds?.entries).toHaveLength(64);

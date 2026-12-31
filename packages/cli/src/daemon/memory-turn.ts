@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash } from 'node:crypto';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
+import { contextGraphAssertionUri, contextGraphMetaUri } from '@origintrail-official/dkg-core';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import type { extractFromMarkdown } from '../extraction/index.js';
 
@@ -28,6 +29,9 @@ export function buildMemoryTurnIdentity(input: {
 
   return { assertionName, turnUri };
 }
+
+/** The part of a turn's text that is kept in its content. */
+export const MEMORY_TURN_BODY_CHARS = 2000;
 
 /** Build content only; the lifecycle writer chooses the tenant's WM graph. */
 export function memoryTurnToQuads(input: {
@@ -68,7 +72,7 @@ export function memoryTurnToQuads(input: {
   });
   // Persist the markdown body so the UI can display turn content
   // without fetching the source file separately
-  const truncatedBody = markdown.length > 2000 ? markdown.slice(0, 2000) + '...' : markdown;
+  const truncatedBody = markdown.length > MEMORY_TURN_BODY_CHARS ? markdown.slice(0, MEMORY_TURN_BODY_CHARS) + '...' : markdown;
   quads.push({
     subject: turnUri,
     predicate: 'http://schema.org/description',
@@ -120,6 +124,7 @@ export function memoryTurnToQuads(input: {
 export async function writeMemoryTurnAssertion(
   assertion: Pick<DKGAgent['assertion'], 'create' | 'write'>,
   input: { contextGraphId: string; assertionName: string; quads: Quad[]; subGraphName?: string; agentAddress?: string },
+  file?: { store: Pick<DKGAgent['store'], 'insert'>; hash: string; agentAddress: string },
 ): Promise<string> {
   const { contextGraphId, assertionName, quads, subGraphName, agentAddress } = input;
   const assertionWriteOptions = {
@@ -137,5 +142,12 @@ export async function writeMemoryTurnAssertion(
       quads,
       Object.keys(assertionWriteOptions).length > 0 ? assertionWriteOptions : undefined,
     );
+  // The record of whose file it is. A turn is not a completed import, so it has no source hash.
+  if (file) await file.store.insert([{
+    subject: contextGraphAssertionUri(contextGraphId, agentAddress ?? file.agentAddress, assertionName, subGraphName),
+    predicate: 'http://dkg.io/ontology/mdIntermediateHash',
+    object: JSON.stringify(file.hash),
+    graph: contextGraphMetaUri(contextGraphId),
+  }]);
   return targetGraph;
 }

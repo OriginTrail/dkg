@@ -113,7 +113,7 @@ describe('bound replay after a confirmed VM update', () => {
   });
 
   it.each(['public', 'private'] as const)('keeps a completed legacy SWM marker across a one-shot %s payload read failure', async read => {
-    const { store, publisher, finalized, opts } = await publishedBoundShare();
+    const { store, publisher, finalized, opts } = await publishedBoundShare(read === 'private');
     try {
       const meta = contextGraphMetaUri(CG), lifecycle = assertionLifecycleUri(CG, AGENT, NAME);
       await store.deleteByPattern({ graph: meta, subject: lifecycle, predicate: MEMORY_LAYER });

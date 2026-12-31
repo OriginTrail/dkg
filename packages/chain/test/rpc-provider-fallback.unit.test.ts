@@ -227,9 +227,9 @@ describe('readFirstProviderWithTransientRetry', () => {
       (provider, effectiveSignal) => {
         attempts.push(provider);
         attemptSignal = effectiveSignal;
-        expect(captureObservedRpcRequest()).toMatchObject({
-          signal: effectiveSignal, requestClass: 'background', admissionPriority: 'authority',
-        });
+        const context = captureObservedRpcRequest();
+        expect(context.signal).toBe(effectiveSignal);
+        expect(context).toMatchObject({ requestClass: 'background', admissionPriority: 'authority' });
         started.resolve();
         return new Promise<never>(() => {});
       },
@@ -392,7 +392,8 @@ describe('readFirstProviderWithTransientRetry', () => {
         attempts.push(provider);
         const context = captureObservedRpcRequest();
         contexts.push(context);
-        expect(context).toMatchObject({ signal, requestClass: 'background', admissionPriority: 'authority', onProgress });
+        expect(context.signal).toBe(signal);
+        expect(context).toMatchObject({ requestClass: 'background', admissionPriority: 'authority', onProgress });
         expect(context.responseStallPolicy?.timeoutMs).toBe(4_000);
         expect(context.responseStallPolicy?.onTimeout).toBeTypeOf('function');
         expect(signal?.aborted).toBe(false);

@@ -129,6 +129,15 @@ export interface LiftJobFailurePolicy {
    * persisted validated state and the publisher's never-dispatched evidence are both required.
    * The funding error code alone never establishes that no publication was sent.
    *
+   * So does a transaction refused because another one of the wallet has its nonce (#4552, ethers'
+   * `NONCE_EXPIRED` and `REPLACEMENT_UNDERPRICED`): with both proofs it was the approval or the
+   * registration before the publication, and the failure is recorded as `workspace_unavailable`.
+   * Without them the same refusal keeps its broadcast class and never retries by itself.
+   *
+   * And so does a write-ahead hook that failed (`ChainWriteAheadHookError`), whatever the store
+   * answered: the adapter awaits it before the send. If the record is still stored, or a write may
+   * still land over the record of a next attempt, the job keeps its broadcast class.
+   *
    * EXCLUDED, and why — `rpc_unavailable`/`nonce_conflict`/`wallet_unavailable` are allowed
    * from 'broadcast' with no pre-send producer guarantee, and `rpc_unavailable` is additionally
    * the broadcast-phase CATCH-ALL, so a transaction that landed and merely failed to record
@@ -202,7 +211,8 @@ export type BuiltInLiftJobFailurePolicy = LiftJobFailurePolicy & {
 export const LIFT_JOB_FAILURE_POLICIES: Record<LiftJobFailureCode, BuiltInLiftJobFailurePolicy> = {
   // autoRetry: pre-send by allowed-states (enforced), transient by cause (a
   // corrupt/unreadable SWM head that sync repair heals, or — GH#2940 — a typed store-scheduler
-  // rejection that provably preceded the publish transaction) — see the field doc.
+  // rejection that provably preceded the publish transaction, or a failed write-ahead) — see the
+  // field doc.
   workspace_unavailable: { code: 'workspace_unavailable', phase: 'validation', mode: 'retryable', retryable: true, resolution: 'reset_to_accepted', provenIneffective: false, autoRetry: true },
   workspace_slice_not_found: { code: 'workspace_slice_not_found', phase: 'validation', mode: 'terminal', retryable: false, resolution: 'fail_job', provenIneffective: false, autoRetry: false },
   publish_intent_stale: { code: 'publish_intent_stale', phase: 'validation', mode: 'terminal', retryable: false, resolution: 'fail_job', provenIneffective: false, autoRetry: false },

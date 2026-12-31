@@ -11,12 +11,14 @@ export function cloneMetaRecord(record: ContextGraphMetaRecord): ContextGraphMet
     participantAgents: [...record.participantAgents],
     participantIdentityIds: [...record.participantIdentityIds],
     revokedAgents: [...record.revokedAgents],
+    ownRegistration: { ...record.ownRegistration, curators: [...record.ownRegistration.curators] },
     delegations: record.delegations.map((delegation) => ({
       ...delegation,
       agents: [...delegation.agents],
       allowedPeers: [...delegation.allowedPeers],
       allowedKeys: [...delegation.allowedKeys],
       expiresAtValues: [...delegation.expiresAtValues],
+      signed: [...delegation.signed],
     })),
     subGraphs: record.subGraphs.map((subGraph) => ({ ...subGraph })),
   };

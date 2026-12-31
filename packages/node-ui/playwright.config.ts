@@ -64,7 +64,8 @@ export default defineConfig({
   // again from specs/devnet/. The rest are kept runnable on demand —
   //   pnpm --filter @origintrail-official/dkg-node-ui test:e2e:devnet-local
   // sets PW_DEVNET_LOCAL=1 to lift the ignore and scopes the run to that dir.
-  // Default runs (and CI's bare `test:e2e`) never pick them up.
+  // Default runs and the checks of a pull request never pick them up; the
+  // nightly sets PW_DEVNET_LOCAL=1 for its seven shards, so it runs them all.
   testIgnore: process.env.PW_DEVNET_LOCAL === '1' ? [] : ['**/devnet-local/**'],
   // Every spec drives the SAME shared real node. Read-only specs parallelise
   // safely; specs that mutate node state guard themselves with

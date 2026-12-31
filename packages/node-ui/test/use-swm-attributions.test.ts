@@ -3,6 +3,7 @@
 import React, { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
+import { SwmAttributionLegend } from '../src/ui/views/project/components/graph.js';
 import {
   buildAttributionsQuery,
   useSwmAttributions,
@@ -243,5 +244,51 @@ describe('useSwmAttributions — legend and node colours agree (GH#1128)', () =>
       expect(latest!.nodeColors[uri]).toBe(colorFor.get(list[0]!.agent));
     }
     expect(Object.keys(latest!.nodeColors).length).toBeGreaterThan(0);
+  });
+});
+
+describe('useSwmAttributions: authors without a proof', () => {
+  const row = (op: string, root: string, agent: string, claimed?: string) => ({
+    op: { value: op }, root: { value: root }, agent: { value: agent }, ...(claimed ? { claimed: { value: claimed } } : {}),
+    publishedAt: { value: '2026-05-22T10:00:00Z' }, g: { value: 'did:dkg:context-graph:cg-1/_shared_memory_meta' },
+  });
+  const KNOWN = `did:dkg:agent:0x${'1'.repeat(40)}`;
+  const CLAIMED = `did:dkg:agent:0x${'2'.repeat(40)}`;
+
+  it('asks for both forms of the name', () => {
+    expect(buildAttributionsQuery()).toContain('prov:wasAttributedTo ?agent');
+    expect(buildAttributionsQuery()).toContain('dkg:claimedAuthor ?agent');
+  });
+
+  it('shows the name, marked, and counts a share with both forms once', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true, status: 200,
+      json: async () => ({ result: { bindings: [
+        row('urn:op:1', 'urn:e:1', KNOWN), row('urn:op:1', 'urn:e:1', KNOWN, 'true'), row('urn:op:2', 'urn:e:2', CLAIMED, 'true'),
+      ] } }),
+    })) as any;
+    try {
+      let latest: SwmAttributionsResult | null = null;
+      function Probe() {
+        latest = useSwmAttributions('cg-1');
+        return React.createElement(SwmAttributionLegend, { palette: latest.palette, conflicts: 0 });
+      }
+      await act(async () => { root.render(React.createElement(Probe)); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+
+      expect(latest!.events.map(({ agent, claimed }) => [agent, claimed]).sort()).toEqual([[KNOWN, undefined], [CLAIMED, true]]);
+      expect(latest!.palette.map(({ agent, claimedCount }) => [agent, claimedCount]).sort()).toEqual([[KNOWN, 0], [CLAIMED, 1]]);
+      const rows = [...container.querySelectorAll('.v10-swm-legend-row')].map((el) => [el.getAttribute('title'), el.textContent]);
+      expect(rows.find(([title]) => title === CLAIMED)![1]).toContain('Not proven');
+      expect(rows.find(([title]) => title === KNOWN)![1]).not.toContain('Not proven');
+    } finally {
+      await act(async () => { root.unmount(); });
+      container.remove();
+      globalThis.fetch = originalFetch;
+    }
   });
 });

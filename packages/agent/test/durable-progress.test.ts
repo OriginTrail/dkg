@@ -3,7 +3,7 @@ import {
   classifyDurableProgress,
   createDurableSyncAccumulator,
   createFailedPeerDurableSyncResult,
-  createIncompleteDurableSyncResult,
+  createIncompleteDurableSyncResult, skippedDurableSync,
   durableSyncAccumulatorFromResult,
   finalizeDurableSyncCompletion,
   isDurableSyncComplete,
@@ -326,6 +326,10 @@ describe('durable result factories', () => {
     result.failedPhases = -1;
     result.backoffWorthyFailures = undefined;
 
+    const skipped = skippedDurableSync(true);
+    expect(durableSyncAccumulatorFromResult(skipped).diagnosticsSnapshot()).not.toHaveProperty('notAttempted');
+    expect(normalizeDurableSyncResult(skipped))
+      .toMatchObject({ complete: false, notAttempted: true, insertedDataTriples: 0 });
     expect(normalizeDurableSyncResult(result)).toMatchObject({
       complete: false,
       insertedTriples: 0,

@@ -40,19 +40,41 @@ export interface ResolveImportedArtifactMetadataParams {
   requestedFileHash?: string;
   allowSharedMemoryFallback?: boolean;
   fallbackDetectedContentType?: string;
+  /**
+   * Whether the reader may see the import record of the node. A record that is
+   * not accepted, or not complete, counts as absent.
+   */
+  acceptDurable?: (metadata: ImportedArtifactMetadata) => Promise<boolean>;
   query: (sparql: string) => Promise<{ type?: string; bindings?: Array<Record<string, unknown>> }>;
 }
 
 export async function resolveImportedArtifactMetadata(
   params: ResolveImportedArtifactMetadataParams,
 ): Promise<ImportedArtifactMetadata> {
-  const durable = await resolveDurableImportedArtifactMetadata(params);
+  const durable = await resolveAcceptedDurableMetadata(params);
   if (durable) return durable;
   if (params.allowSharedMemoryFallback) {
     const swm = await resolveSharedMemoryImportedArtifactMetadata(params);
     if (swm) return swm;
   }
   throw new ImportedArtifactMetadataError('not_found', 'No completed import metadata found for assertionUri');
+}
+
+async function resolveAcceptedDurableMetadata(
+  params: ResolveImportedArtifactMetadataParams,
+): Promise<ImportedArtifactMetadata | undefined> {
+  const { acceptDurable, requestedFileHash, ...rest } = params;
+  if (!acceptDurable) return resolveDurableImportedArtifactMetadata(params);
+  let durable: ImportedArtifactMetadata | undefined;
+  try {
+    durable = await resolveDurableImportedArtifactMetadata(rest);
+  } catch (err) {
+    if (err instanceof ImportedArtifactMetadataError) return undefined;
+    throw err;
+  }
+  if (!durable || !await acceptDurable(durable)) return undefined;
+  validateSourceHash(durable.sourceFileHash, requestedFileHash);
+  return durable;
 }
 
 function bindingCellValue(cell: unknown): string {

@@ -3,8 +3,9 @@
 // The selected SWM lane of a catch-up job: whether it may run for a graph, and
 // the bounded wait of a job whose graph is about to get its RFC-64 authority.
 
-import { createOperationContext } from '@origintrail-official/dkg-core';
-import type { SelectedSharedMemorySyncResult } from '@origintrail-official/dkg-agent';
+import type { CatchupLegacySharedMemoryFallback } from './catchup-runner.js';
+import type { DKGAgent, SyncAdmissionSource, SelectedSharedMemorySyncResult } from '@origintrail-official/dkg-agent';
+import { tryDispatchLegacyCatchup, selectedCatchupState, type SharedMemoryCatchupAuthority } from './shared-memory-catchup-admission.js';
 
 /**
  * How long the shared-memory calls of one catch-up job wait, together, for the
@@ -21,38 +22,6 @@ export const SELECTED_LANE_ACTIVATION_WAIT_MS = 10_000;
 const SELECTED_LANE_ACTIVATION_POLL_MS = 50;
 
 /**
- * The selected SWM lane's own admission rule: its recovery lease is current
- * only while the graph's RFC-64 recovery authority is active on the
- * `selected-public` lane (`Rfc64SwmRecoveryRuntimeV1.acquireTargetLease`).
- * An agent without the resolver leaves the decision to the lease itself.
- */
-export function selectedSharedMemoryLaneActive(agent: any, contextGraphId: string): boolean {
-  if (typeof agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1 !== 'function') return true;
-  const authority = agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1(contextGraphId);
-  return authority?.active === true && authority.lane === 'selected-public';
-}
-
-/**
- * The node has accepted a public policy for the graph, and the selection that
- * activates its lane is not committed yet. A graph without such a policy (one
- * the node is no member of, say) has nothing on its way to wait for.
- */
-function selectedSharedMemoryLanePending(agent: any, contextGraphId: string): boolean {
-  if (typeof agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1 !== 'function') return false;
-  const authority = agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1(contextGraphId);
-  return authority?.lane === 'selected-public' && authority.active !== true;
-}
-
-/** Delegate ordinary SWM admission to the agent's complete lane decision. */
-export async function legacySharedMemoryLaneAllowed(
-  agent: any,
-  contextGraphId: string,
-): Promise<boolean> {
-  return typeof agent.canUseLegacySharedMemorySyncForContextGraphV1 === 'function'
-    && await agent.canUseLegacySharedMemorySyncForContextGraphV1(contextGraphId) === true;
-}
-
-/**
  * The wait of catch-up jobs for the selected lane of their graph.
  *
  * `begin` opens a window when a job is prepared. Every shared-memory call of
@@ -64,17 +33,23 @@ export async function legacySharedMemoryLaneAllowed(
 export class SelectedLaneActivationWait {
   readonly #deadlines = new Map<string, number>();
 
-  readonly #waits = new Map<string, Promise<boolean>>();
-
-  #closed = false;
+  readonly #waits = new Map<string, { result: Promise<boolean>; stop: () => void }>();
 
   constructor(
+    private readonly signal: AbortSignal,
     private readonly waitMs: number = SELECTED_LANE_ACTIVATION_WAIT_MS,
     private readonly pollMs: number = SELECTED_LANE_ACTIVATION_POLL_MS,
-  ) {}
+    private readonly logActivation?: (message: string) => void,
+  ) {
+    signal.addEventListener('abort', () => {
+      for (const wait of this.#waits.values()) wait.stop();
+      this.#deadlines.clear();
+    }, { once: true });
+  }
 
   /** A job for this graph starts: its calls may wait from now for `waitMs`. */
   begin(contextGraphId: string): void {
+    if (this.signal.aborted) return;
     const now = Date.now();
     for (const [known, deadline] of this.#deadlines) {
       if (deadline <= now) this.#deadlines.delete(known);
@@ -82,60 +57,132 @@ export class SelectedLaneActivationWait {
     this.#deadlines.set(contextGraphId, now + this.waitMs);
   }
 
-  /**
-   * Resolves `true` as soon as the lane is active, and `false` once the job's
-   * window has passed or the graph has no accepted public policy (any more).
-   */
-  untilActive(agent: any, contextGraphId: string): Promise<boolean> {
-    if (selectedSharedMemoryLaneActive(agent, contextGraphId)) return Promise.resolve(true);
-    if (!selectedSharedMemoryLanePending(agent, contextGraphId)) {
-      return Promise.resolve(false);
-    }
+  /** Share an activation observation. Each caller must recheck its own lease before dispatch. */
+  async waitForActivation(agent: SharedMemoryCatchupAuthority, contextGraphId: string): Promise<boolean> {
+    if (this.signal.aborted) return false;
+    const state = selectedCatchupState(agent, contextGraphId);
+    if (state === 'selected') return true;
+    if (state !== 'pending' || (this.#deadlines.get(contextGraphId) ?? 0) <= Date.now()) return false;
     let wait = this.#waits.get(contextGraphId);
     if (wait === undefined) {
-      wait = this.#poll(agent, contextGraphId)
-        .finally(() => { this.#waits.delete(contextGraphId); });
+      wait = this.#poll(agent, contextGraphId);
       this.#waits.set(contextGraphId, wait);
+      const release = () => { this.#waits.delete(contextGraphId); };
+      void wait.result.then(release, release);
     }
-    return wait;
+    return await wait.result && !this.signal.aborted;
   }
 
-  /** The runner is closing: waiting calls end now. */
-  close(): void {
-    this.#closed = true;
-    this.#deadlines.clear();
-  }
-
-  async #poll(agent: any, contextGraphId: string): Promise<boolean> {
+  #poll(agent: SharedMemoryCatchupAuthority, contextGraphId: string) {
     const startedAt = Date.now();
-    let waited = false;
-    for (;;) {
-      const active = selectedSharedMemoryLaneActive(agent, contextGraphId);
-      const remainingMs = (this.#deadlines.get(contextGraphId) ?? 0) - Date.now();
-      if (
-        active
-        || this.#closed
-        || remainingMs <= 0
-        || !selectedSharedMemoryLanePending(agent, contextGraphId)
-      ) {
-        // One line a job that waited, at info: it says why a subscribe took
-        // longer, or that its graph still has no authority to sync under.
-        if (waited) {
-          agent.log?.info?.(
-            createOperationContext('sync'),
+    let timer: ReturnType<typeof setTimeout>;
+    let stop!: () => void;
+    let settled = false;
+    const result = new Promise<boolean>((resolve, reject) => {
+      const finish = (active: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          this.logActivation?.(
             `Catch-up for "${contextGraphId}": the selected SWM lane `
             + `${active ? 'became active' : 'is still not active'} after `
             + `${Date.now() - startedAt} ms`,
           );
-        }
-        return active;
-      }
-      waited = true;
-      await new Promise<void>((resolve) => {
-        setTimeout(resolve, Math.min(this.pollMs, remainingMs)).unref?.();
-      });
-    }
+          resolve(active);
+        } catch (error) { reject(error); }
+      };
+      stop = () => finish(false);
+      const schedule = () => {
+        const remaining = (this.#deadlines.get(contextGraphId) ?? 0) - Date.now();
+        timer = setTimeout(() => {
+          try {
+            const state = selectedCatchupState(agent, contextGraphId);
+            if (state === 'pending' && !this.signal.aborted && Date.now() < (this.#deadlines.get(contextGraphId) ?? 0)) {
+              schedule();
+            } else finish(state === 'selected');
+          } catch (error) {
+            settled = true;
+            reject(error);
+          }
+        }, Math.min(this.pollMs, Math.max(0, remaining)));
+        timer.unref?.();
+      };
+      schedule();
+    });
+    return { result, stop };
   }
+}
+
+/** `Rfc64SwmRecoveryTargetRevokedErrorV1`, thrown by a selected lane whose lease is not current. */
+function isRfc64SwmRecoveryLeaseRefusal(error: unknown): boolean {
+  return typeof error === 'object'
+    && error !== null
+    && (error as { code?: unknown }).code === 'RFC64_SWM_RECOVERY_TARGET_REVOKED';
+}
+
+interface SelectedCatchupDispatch {
+  agent: DKGAgent;
+  peerId: string;
+  graph: string;
+  admission: { priority?: number; source: SyncAdmissionSource };
+  signal: AbortSignal;
+  activation: SelectedLaneActivationWait;
+  coverage: SelectedLaneCoverage;
+}
+
+type DispatchResult = SelectedSharedMemorySyncResult | CatchupLegacySharedMemoryFallback
+  | { kind: 'lease-refused' } | { kind: 'inactive' };
+
+export async function dispatchSelectedCatchup(
+  { agent, peerId, graph, admission, activation, coverage, signal }: SelectedCatchupDispatch,
+): Promise<DispatchResult> {
+  const inactive = { kind: 'inactive' } as const;
+  const refused = { kind: 'lease-refused' } as const;
+  let selectedRefused = false;
+  let next: 'check-permission' | 'await-activation' = 'check-permission';
+  let checksLeft = 2;
+  let waited = false;
+  // One selected attempt, two permission checks and a single activation
+  // window. A preempted grant is never reused after authority withdraws.
+  while (!signal.aborted) {
+    if (selectedCatchupState(agent, graph) === 'selected') {
+      if (signal.aborted) return inactive;
+      if (selectedRefused) return refused;
+      // Starting selected work consumes any outstanding activation request.
+      // A revoked lease can only fall back through a new permission check.
+      next = 'check-permission';
+      try {
+        const result = await agent.syncSelectedSharedMemoryFromPeerDetailed(peerId, [graph], {
+          ...admission, selectedSwmPriority: true,
+          requestedScope: { kind: 'selected-public', targets: [{ contextGraphId: graph, lane: 'selected-public' }] },
+          coveredElsewhere: id => coverage.covered(id),
+        });
+        coverage.note(graph, result);
+        return result;
+      } catch (error) {
+        if (!isRfc64SwmRecoveryLeaseRefusal(error)) throw error;
+        selectedRefused = true;
+        continue;
+      }
+    }
+    if (next === 'await-activation') {
+      if (waited || !await activation.waitForActivation(agent, graph)) return inactive;
+      waited = true;
+      next = 'check-permission';
+      continue;
+    }
+    if (!checksLeft) return selectedRefused ? refused : inactive;
+    checksLeft--;
+    const check = await tryDispatchLegacyCatchup(agent, graph,
+      () => agent.syncSharedMemoryFromPeerDetailed(peerId, [graph], admission), () => signal.aborted);
+    if (check.kind === 'dispatched') return { kind: 'legacy-shared-memory-fallback', shared: check.value };
+    if (signal.aborted) return inactive;
+    if (check.kind === 'preempted' && checksLeft > 0) continue;
+    if (selectedRefused) return refused;
+    next = 'await-activation';
+  }
+  return inactive;
 }
 
 /** What one selected call of a job says about the graph it asked for. */

@@ -13,7 +13,7 @@ import { LayerGlyph, StatusGlyph } from '../../../components/ds/Badge.js';
 import { LAYER_CONFIG, VM_TRIPLE_STAT, SOURCE_CONTENT_TYPE, MARKDOWN_FORM, SOURCE_FILE, DKG_SIZE, entityAuthorUri, entityMeta, layerNoun, useLayerTriples, entityTimestamp, formatRelativeTime, type LayerContentTab } from '../helpers.js';
 import { EmptyState, StatStrip, toneForLayer } from '../../../components/ContextGraphPrimitives.js';
 import { LayerGraphPanel } from './graph.js';
-import { LayerWidgetStrip } from './layer-widgets.js';
+import { LayerReadState, LayerWidgetStrip, unreadState, type ReadMemory } from './layer-widgets.js';
 import { AssertionsList } from './assertions.js';
 import { Badge, LayerBadge } from '../../../components/ds/Badge.js';
 import { kindColorForType } from '../../../entity-kind-colors.js';
@@ -50,6 +50,22 @@ type EntityListScope =
   | { layerKey: 'wm' | 'swm' | 'vm'; emptyIcon?: never }
   | { layerKey?: undefined; emptyIcon: ReactNode };
 
+/** The notice for a tab with nothing to show, when one of `levels` was not read. */
+export function unreadNotice(memory: ReadMemory, levels: ReadonlySet<TrustLevel>): React.ReactElement | undefined {
+  for (const state of ['loading', 'unavailable'] as const) {
+    const layer = (['wm', 'swm', 'vm'] as const)
+      .find(key => levels.has(LAYER_CONFIG[key].trustLevel) && unreadState(memory, key) === state);
+    if (layer) {
+      return (
+        <div className="v10-docs-placeholder v10-layer-empty-shell v10-layer-empty-fill">
+          <LayerReadState layer={layer} state={state} memory={memory} />
+        </div>
+      );
+    }
+  }
+  return undefined;
+}
+
 export function EntityList({
   entities,
   layerKey,
@@ -60,6 +76,7 @@ export function EntityList({
   sortLabel,
   headerExtra,
   timestampPredicate,
+  unread,
 }: EntityListScope & {
   entities: MemoryEntity[];
   onSelectEntity: (uri: string) => void;
@@ -76,6 +93,8 @@ export function EntityList({
    *  as a relative timestamp on each entity card. Pass `binding.timelinePredicate`
    *  for sub-graphs that have one. */
   timestampPredicate?: string;
+  /** Shown instead of the empty state when the entities were not read. */
+  unread?: React.ReactElement;
 }) {
   const profile = useProjectProfileContext();
   const agents = useAgentsContext();
@@ -94,7 +113,7 @@ export function EntityList({
   }, [entities, externallySorted]);
 
   if (entities.length === 0) {
-    return (
+    return unread ?? (
       <div className="v10-entity-list empty">
         <EmptyState
           compact
@@ -216,16 +235,17 @@ export function LayerContent({
     () => entities.filter(entity => !isQueryCatalogConfigurationEntity(entity)).length,
     [entities],
   );
-  const vmLayerStatus = memory.layerStatus?.vm ?? (memory.loading ? 'loading' : memory.error ? 'error' : 'ok');
-  const isInitialVerifiableMemoryLoad = layer === 'vm' && vmLayerStatus === 'loading' && entities.length === 0;
-  const isVerifiableMemoryUnavailable = layer === 'vm' && vmLayerStatus === 'error' && entities.length === 0;
-  const isEmptyVerifiableMemory = layer === 'vm' && vmLayerStatus === 'ok' && entities.length === 0;
+  // A layer that shows nothing while it is read, or after a read that failed, is not known to be empty.
+  const unread = entities.length > 0 ? undefined : unreadState(memory, layer);
+  const isEmptyVerifiableMemory = layer === 'vm' && !unread && entities.length === 0;
   const entityCount = memory.counts[layer];
 
   const handleTab = (tab: LayerContentTab) => (e: React.MouseEvent) => {
     e.stopPropagation();
     onTabChange(tab);
   };
+
+  const notice = unread && unreadNotice(memory, new Set([LAYER_CONFIG[layer].trustLevel]));
 
   return (
     <>
@@ -262,36 +282,18 @@ export function LayerContent({
 
       {activeTab === 'items' && (
         <div className="v10-layer-expand-body entities-tab" data-cg-scroll-key={`layer:${layer}:items`}>
-          {layer === 'vm' && !isInitialVerifiableMemoryLoad && !isVerifiableMemoryUnavailable && (
+          {layer === 'vm' && !unread && (
             <VerifiableMemoryHeroBanner
               entities={entities}
               vmTriples={layerTriples}
               contextGraphId={contextGraphId}
             />
           )}
-          {isInitialVerifiableMemoryLoad ? (
-            <div className="v10-layer-widgets-strip empty">
-              <EmptyState
-                busy
-                compact
-                tone="vm"
-                title="Loading Verifiable Memory…"
-                description="Knowledge Assets are being read from the verified layer."
-              />
-            </div>
-          ) : isVerifiableMemoryUnavailable ? (
-            <div className="v10-layer-widgets-strip empty">
-              <EmptyState
-                compact
-                tone="vm"
-                icon={<LayerGlyph layer="vm" />}
-                title="Verifiable Memory status unavailable."
-                description="This node could not read the verified layer right now."
-              />
-            </div>
-          ) : !isEmptyVerifiableMemory && (
+          {!isEmptyVerifiableMemory && (
             <>
               <LayerWidgetStrip
+                // Its promote/publish result belongs to this layer of this graph.
+                key={`${contextGraphId}:${layer}`}
                 layer={layer}
                 entities={entities}
                 entityCount={entityCount}
@@ -299,12 +301,16 @@ export function LayerContent({
                 tripleCount={tripleCount}
                 contextGraphId={contextGraphId}
                 onComplete={memory.refresh}
+                readState={unread}
+                memory={memory}
               />
-              <EntityList
-                entities={entities}
-                layerKey={layer}
-                onSelectEntity={onSelectEntity}
-              />
+              {!unread && (
+                <EntityList
+                  entities={entities}
+                  layerKey={layer}
+                  onSelectEntity={onSelectEntity}
+                />
+              )}
             </>
           )}
           {footer}
@@ -327,6 +333,7 @@ export function LayerContent({
         <div className="v10-layer-expand-body full-width" data-cg-scroll-key={`layer:${layer}:graph`}>
           <LayerGraphPanel
             layer={layer}
+            unread={notice}
             triples={layerTriples}
             onNodeClick={onNodeClick}
             contextGraphId={contextGraphId}
@@ -339,6 +346,7 @@ export function LayerContent({
       {activeTab === 'docs' && (
         <div className="v10-layer-expand-body full-width">
           <DocumentsList
+            unread={notice}
             entities={entities}
             contextGraphId={contextGraphId}
             scrollKey={`layer:${layer}:docs`}
@@ -506,10 +514,13 @@ export function DocumentsList({
   entities,
   contextGraphId,
   scrollKey,
+  unread,
 }: {
   entities: MemoryEntity[];
   contextGraphId?: string;
   scrollKey?: string;
+  /** Shown instead of the empty state when the documents were not read. */
+  unread?: React.ReactElement;
 }) {
 
   const docs = useMemo(() => {
@@ -543,7 +554,7 @@ export function DocumentsList({
   };
 
   if (docs.length === 0) {
-    return (
+    return unread ?? (
       <div className="v10-docs-placeholder v10-layer-empty-shell v10-layer-empty-fill" data-cg-scroll-key={scrollKey}>
         <EmptyState
           compact

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-
 /**
  * `RpcFailoverClient` — the pure per-endpoint RPC transport mechanism extracted
  * from `EVMChainAdapterBase`. It owns the read-failover loop, the contract
@@ -44,10 +43,11 @@
  * telemetry have one owner.
  */
 
-
 import { type RpcReadDescriptor, createRpcReadDescriptor, type RpcReadDescriptorInput, type ReadOpts } from './rpc-read-descriptor.js';
 export { type RpcReadDescriptor, createRpcReadDescriptor, rpcReadDescriptor, type RpcReadDescriptorInput, type ReadOpts } from './rpc-read-descriptor.js';
 import { bufferedGasLimit, wantsGasLimitBuffer, type GasLimitBufferOptions } from './gas-limit-buffer.js';
+import { WalletCountBehindError, type NonceWait } from './sent-nonces.js';
+import { endpointsHoldTransaction, isNonceTooLowError } from './transaction-lookup.js';
 import { JsonRpcProvider, Contract, ethers } from 'ethers';
 import type { EvmSigner } from './evm-signer.js';
 import { withSpan, getMetrics } from '@origintrail-official/dkg-core';
@@ -72,7 +72,7 @@ import {
 } from './rpc-failover-log.js';
 import { EndpointStickiness, type ReadStickinessIntent } from './endpoint-stickiness.js';
 import { EndpointReadRefusals } from './endpoint-read-refusals.js';
-import { resolveCapMs, type ReadPolicy } from './rpc-read-timeout-policy.js';
+import { localWaitUsedUpAttempt, resolveCapMs, type ReadPolicy } from './rpc-read-timeout-policy.js';
 import { runRpcProviderPass } from './rpc-provider-pass.js';
 export { resolveCapMs, type ReadPolicy } from './rpc-read-timeout-policy.js';
 import {
@@ -83,9 +83,10 @@ import {
 } from './chain-rpc-transport-error.js';
 import { withRpcUsageConsumer } from './rpc-usage.js';
 import {
-  waitForActiveRpcRequest,
+  activeRpcRequestContext, waitForActiveRpcRequest,
   withRpcRequestContext,
   withRpcRequestTimeout,
+  type RpcRequestWindow,
 } from './rpc-request-transport.js';
 import {
   RPC_BROADCAST_ATTEMPT_TIMEOUT_MS,
@@ -94,7 +95,7 @@ import {
   STICKY_PREFERRED_TTL_MS,
 } from './evm-adapter-constants.js';
 
-import type { RpcEndpoint } from './validated-rpc-endpoint.js';
+import { SealedEndpointMismatch, type RpcEndpoint } from './validated-rpc-endpoint.js';
 export { type RpcEndpoint } from './validated-rpc-endpoint.js';
 
 /** Optional absolute deadline and low-cardinality label for one receipt pass. */
@@ -113,6 +114,7 @@ export interface ReceiptLookupOptions {
  * simply not mined yet even if another endpoint had a transient failure.
  */
 interface ProviderPassOptions<T> {
+  snapshotIdentity?: ReadOpts['snapshotIdentity'];
   isRetryable: (err: unknown) => boolean;
   intent: ReadStickinessIntent;
   attemptTimeoutMs: (providerCount: number) => number | undefined;
@@ -330,6 +332,7 @@ export class RpcFailoverClient {
         attemptTimeoutMs: providerCount => resolveCapMs(policy, providerCount),
         ...(opts?.deadlineMs === undefined ? {} : { deadlineMs: opts.deadlineMs }),
         isEmptyResult: opts?.isEmptyResult as ((value: T) => boolean) | undefined,
+        snapshotIdentity: opts?.snapshotIdentity,
         onServed: endpoint => noteRpcServed(label, endpoint.rpcUrl, {
           mode: 'read',
           key: this.servedReadBucketKey(policy, skipPreferred),
@@ -447,29 +450,28 @@ export class RpcFailoverClient {
     signer: EvmSigner,
     label: string,
     opts?: GasLimitBufferOptions,
+    nonceWait?: NonceWait, // passes over endpoints that are behind this wallet's own transactions
   ): Promise<PreparedTransaction> {
     const canonical = this.getEndpoints();
-    // 'nonceWrite': the state machine starts a fresh-nonce populate on a backend
-    // ONLY if a prior populate proved it (else canonical primary-first = the
-    // authoritative nonce source) — the nonce-staleness guard.
+    // 'nonceWrite', the nonce-staleness guard: a populate starts on a backend ONLY if a
+    // prior write proved it, else primary-first (the authoritative nonce source).
     const attempts = this.stickiness.attempts(canonical, 'nonceWrite');
     let lastRetryable: unknown;
     for (let i = 0; i < attempts.length; i += 1) {
       const attempt = attempts[i];
       const endpoint = attempt.endpoint;
       try {
-        const provider = await this.providerForAttempt(
-          endpoint,
-          RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS,
-          `${label} chainId validation via RPC #${i + 1}`,
-        );
+        const provider = await this.providerForAttempt(endpoint, nonceWait?.limit(RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS)
+          ?? RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS, `${label} chainId validation via RPC #${i + 1}`);
         const rpcSigner = this.rebindSigner(signer, provider);
+        const nonce = await nonceWait?.readNonce(rpcSigner, `${label} nonce via RPC #${i + 1}`, RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS);
         const connected = this.rebindContract(contract, rpcSigner) as any;
         const populated = await withRpcRequestTimeout<ethers.TransactionRequest>(
           RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS,
           `${label} transaction population via RPC #${i + 1}`,
           () => connected[method].populateTransaction(...args) as Promise<ethers.TransactionRequest>,
         );
+        if (nonce !== undefined) populated.nonce = nonce;
         if (wantsGasLimitBuffer(opts) && populated.gasLimit == null) {
           try {
             const est = (await withRpcRequestTimeout<bigint>(
@@ -523,14 +525,13 @@ export class RpcFailoverClient {
           `${label} signer population via RPC #${i + 1}`,
           () => this.prepareForSigning(rpcSigner, populated),
         );
-        // Prepared (nonce read) on this endpoint → 'nonceWrite' marks it WRITE-proven
-        // (nonce-safe) so it's preferred for the read-your-write ops that follow (the
-        // caller's broadcast + receipt + confirming re-reads) AND for subsequent populates.
+        // Prepared (nonce read) on this endpoint → 'nonceWrite' marks it WRITE-proven, so it's preferred for the
+        // caller's broadcast, receipt and confirming re-reads AND for subsequent populates.
         attempt.recordSuccess();
         noteRpcServed(`${label} preparation`, endpoint.rpcUrl, { mode: 'read', key: this.servedWriteKey('tx-preparation') });
         return { transaction, signer: rpcSigner };
       } catch (err) {
-        if (!isRpcEndpointFailoverEligible(err)) throw err;
+        if (!(err instanceof WalletCountBehindError) && !isRpcEndpointFailoverEligible(err)) throw err;
         lastRetryable = err;
         attempt.recordFailure(); // de-prefer a failed backend
         if (i < attempts.length - 1) {
@@ -538,14 +539,12 @@ export class RpcFailoverClient {
         }
       }
     }
+    if (lastRetryable instanceof WalletCountBehindError) throw lastRetryable;
     if (lastRetryable) noteRpcExhaustion(`${label} preparation`, canonical.map((e) => e.rpcUrl));
-    // Single provider → carry the code on a new error with the provider's own
-    // text (no second endpoint to name, so the message reads cleaner). Multiple
-    // providers → a host list plus that text. EITHER WAY the text passes through
-    // `hostOnlyRpcText`: ethers embeds the request URL in an HTTP-level error and
-    // a configured rpcUrl may carry an API key, while this message reaches HTTP
-    // clients (e.g. the create+publish 207 tail), logs and the publisher's
-    // persisted failure records. The original error stays reachable as `cause`.
+    // Single provider → the provider's own text; multiple → a host list plus that text. EITHER WAY it passes
+    // through `hostOnlyRpcText`: ethers embeds the request URL in an HTTP-level error and a configured rpcUrl may
+    // carry an API key, while this message reaches HTTP clients (e.g. the create+publish 207 tail), logs and the
+    // publisher's persisted failure records. The original error stays reachable as `cause`.
     const message = canonical.length <= 1
       ? hostOnlyRpcText(errorMessage(lastRetryable))
       : `${label} transaction preparation failed on all configured RPC endpoints ` +
@@ -596,7 +595,9 @@ export class RpcFailoverClient {
    * #3591 — callers re-run a job on a refusal for funds, because it proves the transaction never
    * took effect. An endpoint can accept a transaction and lose its answer while the next one, which
    * may lag behind it, still refuses the same bytes. So a refusal surfaces only when no earlier
-   * attempt may have been accepted; otherwise the loop goes on and the outcome stays unknown.
+   * attempt may have been accepted; otherwise the loop goes on and the outcome stays unknown. A nonce
+   * refused as used may be this transaction's own, even at the first answer, because a gateway may
+   * have sent it to several servers: it counts as sent if an endpoint holds it.
    */
   async broadcast(signedTx: string, txHash: string, label: string): Promise<void> {
     const chainId = this.chainId();
@@ -633,7 +634,9 @@ export class RpcFailoverClient {
               noteRpcServed(`${label} broadcast`, endpoint.rpcUrl, { mode: 'write' });
               return;
             } catch (err) {
-              if (isKnownTransactionError(err)) {
+              const nonceUsed = isNonceTooLowError(err);
+              const held = nonceUsed && await endpointsHoldTransaction(this, txHash);
+              if (isKnownTransactionError(err) || held) {
                 // Already-known / already-mined tx is success for our purposes.
                 span.setAttribute('dkg.tx_hash', txHash);
                 span.addEvent('broadcast.already_known', { attempt: i + 1 });
@@ -645,11 +648,8 @@ export class RpcFailoverClient {
               if (classifyRpcRetryDisposition(err) === 'retry-later') {
                 this.recordRpcOutcome('eth_sendRawTransaction', this.rpcOutcome(err), { retryable: true });
                 if (errorCode(err) === 'RPC_REQUEST_GOVERNOR_QUEUE_FULL') {
-                  // A signed write is already in progress at this boundary. The
-                  // current raw attempt did not start, but an earlier endpoint
-                  // may have accepted the same transaction before its response
-                  // failed. Preserve the hash and an indeterminate operation
-                  // outcome at the HTTP boundary.
+                  // This attempt did not start, but an earlier endpoint may have accepted the
+                  // same transaction. Keep the hash and an open outcome at the HTTP boundary.
                   throw new ChainRpcTransportError(
                     'RPC_REQUEST_GOVERNOR_QUEUE_FULL',
                     hostOnlyRpcText(errorMessage(err)),
@@ -658,13 +658,15 @@ export class RpcFailoverClient {
                 }
                 throw err;
               }
-              const refusedAfterPossibleAcceptance = mayHaveBeenAccepted && isInsufficientFundsError(err);
+              if (held === undefined) mayHaveBeenAccepted = true;
+              const refusedAfterPossibleAcceptance = mayHaveBeenAccepted && (nonceUsed || isInsufficientFundsError(err));
               if (!refusedAfterPossibleAcceptance && !isRpcEndpointFailoverEligible(err)) {
                 this.recordRpcOutcome('eth_sendRawTransaction', this.rpcOutcome(err), { retryable: false });
                 throw err;
               }
               if (refusedAfterPossibleAcceptance) {
-                noteRefusalAfterPossibleAcceptance(`${label} broadcast`, txHash);
+                noteRefusalAfterPossibleAcceptance(`${label} broadcast`, txHash, nonceUsed);
+                lastRetryable ??= new Error('no endpoint answered whether it has the transaction');
               } else {
                 mayHaveBeenAccepted ||= sendStarted && broadcastAttemptMayHaveBeenAccepted(err);
                 lastRetryable = err;
@@ -797,20 +799,17 @@ export class RpcFailoverClient {
     // binding its endpoint + outcome recorders. Same members, possibly reordered —
     // so the cap/exhaustion contract stays canonical while only the try-order changes.
     const canonical = this.getEndpoints();
-    // A read that an endpoint has refused by policy starts at the others; the
-    // refusing endpoint stays in the pass, last. Stickiness owns the full plan
-    // using refusal memory before binding each outcome recorder. A
-    // tip-sensitive read keeps the configured order, as it does under
-    // stickiness, and so does every read when ordering is switched off.
-    const attempts = this.stickiness.readAttempts(canonical, options.intent, {
+    const { signal, expectedChainId } = activeRpcRequestContext();
+    const attempts = this.stickiness.readAttempts(canonical, expectedChainId !== undefined ? 'transparentRead' : options.intent, {
       label, memory: this.readRefusals,
     });
     const configuredAttemptTimeoutMs = options.attemptTimeoutMs(canonical.length);
     let allEndpointsThrottled = true;
     let retryAfterMs: number | undefined;
+    // Attempts that timed out because their requests waited in this node's own admission queue.
+    const timedOutOnLocalWait = new Set<(typeof attempts)[number]>();
     const result = await runRpcProviderPass(attempts, (attempt, index) => {
-      // Prepare an immutable budget before observers, then attach it to this
-      // attempt's runner so validation and request share the same deadline.
+      // Validation and the request share one immutable attempt deadline.
       const attemptStartedAt = Date.now();
       const deadlineRemainingMs = options.deadlineMs === undefined
         ? undefined
@@ -826,19 +825,34 @@ export class RpcFailoverClient {
         : attemptStartedAt + attemptBudgetMs;
       return async () => {
         const endpoint = attempt.endpoint;
+        let localWaitMs = 0;
+        const onStageEnd = (stage: RpcRequestWindow) => {
+          localWaitMs += stage.localWaitMs;
+          if (stage.expired && attemptBudgetMs !== undefined && localWaitUsedUpAttempt(localWaitMs, attemptBudgetMs)) {
+            timedOutOnLocalWait.add(attempt);
+          }
+        };
         const provider = await this.runProviderAttemptStage(
-          () => { attempt.recordStart(); return endpoint.providerForRequest(); },
+          () => { attempt.recordStart(); return endpoint.providerForRequest(options.snapshotIdentity); },
           attemptDeadlineMs,
           `${label} chainId validation via RPC #${index + 1}`,
+          onStageEnd,
         );
         return this.runProviderAttemptStage(
           () => { attempt.recordStart(); return fn(provider); },
           attemptDeadlineMs,
           `${label} via RPC #${index + 1}`,
+          onStageEnd,
         );
       };
     }, {
-      isRetryable: error => options.isRetryable(error),
+      isExcluded: error => {
+        signal?.throwIfAborted();
+        return error instanceof SealedEndpointMismatch;
+      },
+      isRetryable: error => {
+        return options.isRetryable(error);
+      },
       onAttempt: (_attempt, index) => options.onAttempt?.(index + 1),
       isEmptyResult: (value) => {
         const empty = options.isEmptyResult?.(value) ?? false;
@@ -857,6 +871,10 @@ export class RpcFailoverClient {
           const hint = errorRetryAfterMs(error);
           if (hint !== undefined) retryAfterMs = Math.max(retryAfterMs ?? 0, hint);
         }
+        if (timedOutOnLocalWait.has(attempt)) {
+          attempt.recordInconclusive(); // #2949: this node was busy, the endpoint did not fail
+          return;
+        }
         attempt.recordFailure(error); // de-prefer a failed backend; remember a refusal
         const canTryNext = options.deadlineMs === undefined || Date.now() < options.deadlineMs;
         if (index < attempts.length - 1 && canTryNext) {
@@ -865,12 +883,11 @@ export class RpcFailoverClient {
       },
     });
     if (result.status === 'served') return result.value;
-    const lastRetryable = result.lastError;
     const sawEmpty = result.empty !== null;
-    // Ordinary nullable reads require an all-empty pass, so any real transport
-    // error still exhausts. Receipt polls opt into `any-empty`: one endpoint's
-    // real null response is enough to report "not mined yet" despite a transient
-    // peer failure, matching their long-standing saw-non-error contract.
+    // An excluded endpoint contributes no answer. Never accept an all-mismatch pass.
+    const lastRetryable = result.lastError;
+    if (!sawEmpty && lastRetryable === undefined && result.excluded) throw result.excluded.error;
+    // A receipt poll permits one empty response even with an eligible transport failure.
     if (lastRetryable && !(sawEmpty && options.emptyResultPolicy === 'any-empty')) {
       // Single provider → carry the typed code but keep the original message
       // (there is no second endpoint, so the raw message reads cleaner and any
@@ -917,13 +934,15 @@ export class RpcFailoverClient {
     stage: () => Promise<T>,
     attemptDeadlineMs: number | undefined,
     label: string,
+    onEnd: (stage: RpcRequestWindow) => void,
   ): Promise<T> {
     if (attemptDeadlineMs === undefined) return stage();
     const remainingMs = attemptDeadlineMs - Date.now();
     if (remainingMs <= 0) {
+      onEnd({ expired: true, localWaitMs: 0 });
       throw createRpcTimeoutError(`${label} exceeded its endpoint-attempt deadline`);
     }
-    return withRpcRequestTimeout(remainingMs, label, stage);
+    return withRpcRequestTimeout(remainingMs, label, stage, onEnd);
   }
 
   /**

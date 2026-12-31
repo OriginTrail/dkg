@@ -12,10 +12,13 @@ export type NamedKaLifecycleRecoveryFacts = Pick<KnowledgeAssetVmPublishRequest,
 /** Only called after canonical transaction proof and exact VM materialization.
  * A descriptor's required state can be absent after an interrupted replacement;
  * the retained identity, version and VM root must independently prove its owner.
+ * With `allowState` it can also be there: `published` when only other fields are
+ * missing, and `promoted`, alone or beside it, when the replacement stopped
+ * before the old state was removed.
  */
 export async function incompleteNamedKaLifecycleOwner(
   store: TripleStore, request: NamedKaLifecycleRecoveryFacts, lifecycleOwner: string,
-  options: { allowPublishedState?: boolean } = {},
+  options: { allowState?: boolean } = {},
 ): Promise<string> {
   const refuse = (reason: string, cause?: unknown): never => {
     throw Object.assign(new Error(`Cannot repair published descriptor for "${request.name}": ${reason}`, { cause }), {
@@ -33,8 +36,9 @@ export async function incompleteNamedKaLifecycleOwner(
   if (candidates.length !== 1) return refuse('missing or ambiguous lifecycle identity; retain the original job evidence');
   const candidate = candidates[0]!;
   const { one, literal } = lifecycleFields(candidate.record.bindings, refuse);
-  const state = literal('state');
-  if (state !== undefined && !(options.allowPublishedState && state === 'published')) {
+  const states = candidate.record.bindings.filter(({ p }) => p === DKG + 'state')
+    .map((row) => lifecycleFields([row], refuse).literal('state'));
+  if (states.some((state) => !(options.allowState && (state === 'published' || state === 'promoted')))) {
     return refuse('state exists but the descriptor could not be resolved');
   }
   const published = literal('publishedUal');

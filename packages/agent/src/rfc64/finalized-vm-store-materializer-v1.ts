@@ -4,6 +4,7 @@ import {
   assertSafeIri,
   contextGraphLayerUri,
   contextGraphMetaUri,
+  encodeCanonicalCgSharedPublicRootProjectionV1,
   parseDeterministicKnowledgeAssetUal,
   readVerifiedCatalogSealBindingV1,
   type DecimalU64V1,
@@ -25,16 +26,21 @@ import {
 import { ethers } from 'ethers';
 
 import { resolveConfirmedGraphScopedVm } from '../confirmed-graph-scoped-vm-resolver.js';
+import { listedContentOfKeptRowV1 } from '../internal/later-share-than-listed.js';
 import {
   materializeVerifiedGraphScopedAsset,
   type VerifiedGraphScopedAsset,
 } from '../sync/requester/graph-scoped-materialization.js';
-import type {
-  FinalizedVmExistingMaterializationVerifierV1,
-  FinalizedVmMaterializationReceiptV1,
-  FinalizedVmMaterializerV1,
-  FinalizedVmTransactionalMaterializerV1,
+import type { FinalizedVmHeldCopyMemoryV1, FinalizedVmHeldCopyV1 } from './finalized-vm-held-copy-memory-v1.js';
+import {
+  FinalizedVmNotHeldErrorV1,
+  type FinalizedVmExistingMaterializationVerificationRequestV1,
+  type FinalizedVmExistingMaterializationVerifierV1,
+  type FinalizedVmMaterializationReceiptV1,
+  type FinalizedVmMaterializerV1,
+  type FinalizedVmTransactionalMaterializerV1,
 } from './finalized-vm-runtime-v1.js';
+import { readBackHoldsProjectionV1 } from './projection-store-read-back-v1.js';
 
 const POST_READ_DIGEST_DOMAIN_V1 = ethers.toUtf8Bytes(
   'OT-RFC-64:finalized-vm-post-read:v1\0',
@@ -50,40 +56,81 @@ export interface FinalizedVmStoreMaterializerOptionsV1 {
 
 /**
  * Prove that a catalog-independent, chain-finalized VM assertion already
- * exists durably. This is required when the catalog carries a newer SWM row
- * and therefore cannot supply the older bytes finalized on chain.
+ * exists durably. This is required when the catalog lane cannot supply the
+ * bytes finalized on chain: its row is newer, or it has none for the asset.
  */
 export function createFinalizedVmStoreExistingMaterializationVerifierV1(
-  options: FinalizedVmStoreMaterializerOptionsV1,
+  options: FinalizedVmStoreMaterializerOptionsV1 & {
+    /** Versions proved before; without it each check reads the whole asset. */
+    readonly heldCopies?: FinalizedVmHeldCopyMemoryV1;
+  },
 ): FinalizedVmExistingMaterializationVerifierV1 {
-  const { store, isCurrent } = options;
-  return Object.freeze(async (request): Promise<void> => {
-    request.signal.throwIfAborted();
+  const { store, isCurrent, heldCopies } = options;
+  const assertCurrent = (signal: AbortSignal): void => {
+    signal.throwIfAborted();
     if (isCurrent?.() === false) {
       throw new Error('finalized VM accepted policy or roster is no longer current');
     }
+  };
+  const verify = async (request: FinalizedVmExistingMaterializationVerificationRequestV1): Promise<void> => {
+    assertCurrent(request.signal);
+    const copy = requestedCopy(request);
+    const { contextGraphId, ual, kaId, assertionVersion, assertionRoot, subGraphName, anySubGraph } = copy;
     const resolution = await resolveConfirmedGraphScopedVm(store, {
-      contextGraphId: request.catalogLane.contextGraphId,
-      ual: request.candidate.ual,
-      assertionVersion: BigInt(request.candidate.assertionVersion),
-      merkleRoot: ethers.getBytes(request.candidate.assertionRoot),
-      kaId: BigInt(request.candidate.kaId),
-      batchId: BigInt(request.candidate.kaId),
-      ...(request.catalogLane.subGraphName === null
-        ? {}
-        : { subGraphName: request.catalogLane.subGraphName }),
+      contextGraphId,
+      ual,
+      assertionVersion: BigInt(assertionVersion),
+      merkleRoot: ethers.getBytes(assertionRoot),
+      kaId: BigInt(kaId),
+      batchId: BigInt(kaId),
+      anySubGraph,
+      ...(subGraphName === undefined ? {} : { subGraphName }),
+      // Whatever a catalog row may bring can also be held already.
+      readLimits: {
+        maxQuadCount: DEFAULT_CG_SHARED_PROJECTION_VERIFICATION_LIMITS_V1.maxPublicTriples,
+        maxNQuadsBytes: DEFAULT_CG_SHARED_PROJECTION_VERIFICATION_LIMITS_V1.maxProjectionBytes,
+      },
     });
-    request.signal.throwIfAborted();
-    if (isCurrent?.() === false) {
-      throw new Error('finalized VM accepted policy or roster is no longer current');
-    }
+    // Kept even when this attempt ends here: the next one need not read it again.
+    if (resolution.status === 'verified') heldCopies?.remember(copy, resolution.envelope);
+    assertCurrent(request.signal);
     if (resolution.status !== 'verified') {
-      throw new Error(
-        `exact finalized VM ${request.candidate.ual} version `
-          + `${request.candidate.assertionVersion} is ${resolution.status}`,
+      throw new FinalizedVmNotHeldErrorV1(
+        `exact finalized VM ${ual} version ${assertionVersion} is ${resolution.status}`,
       );
     }
-  });
+  };
+  if (heldCopies === undefined) return Object.freeze(verify);
+  return Object.freeze(Object.assign(verify, {
+    provedBefore: async (
+      requests: readonly FinalizedVmExistingMaterializationVerificationRequestV1[],
+      signal: AbortSignal,
+    ) => {
+      assertCurrent(signal);
+      const copies = requests.map((request) => ({ ...requestedCopy(request), request }));
+      const held = await heldCopies.stillHeld(store, copies, signal);
+      assertCurrent(signal);
+      return new Set([...held].map(({ request }) => request));
+    },
+  }));
+}
+
+/**
+ * An asset without a row in the lane may be in any sub-graph: its own confirmed
+ * record says in which. Version, root and content are proved all the same.
+ */
+function requestedCopy(
+  { catalogLane, candidate, reason }: FinalizedVmExistingMaterializationVerificationRequestV1,
+): FinalizedVmHeldCopyV1 {
+  return {
+    contextGraphId: catalogLane.contextGraphId,
+    ual: candidate.ual,
+    kaId: candidate.kaId,
+    assertionVersion: candidate.assertionVersion,
+    assertionRoot: candidate.assertionRoot,
+    subGraphName: catalogLane.subGraphName ?? undefined,
+    anySubGraph: reason === 'no-row',
+  };
 }
 
 interface FinalizedVmStoreStateV1 {
@@ -151,7 +198,7 @@ export function createFinalizedVmStoreMaterializerV1(
       identity.kaNumber,
       subGraphName,
     );
-    const graphlessProjection = await readExactGraphPaged(store, swmGraph, {
+    const graphlessProjection = listedContentOfKeptRowV1(request.placement.sealBinding) ?? await readExactGraphPaged(store, swmGraph, {
       expectedQuadCount: publicTripleCount,
       maxQuadCount: publicTripleCount,
       maxNQuadsBytes:
@@ -283,7 +330,7 @@ export function createFinalizedVmStoreMaterializerV1(
         queryOptions: { source: 'rfc64-finalized-vm-post-read' },
       });
       assertProjectionRoot(postRead, privateMerkleRoot, request.candidate.assertionRoot);
-      if (quadsToNQuads(postRead) !== quadsToNQuads(graphlessProjection)) {
+      if (!sameTriples(postRead, graphlessProjection)) {
         throw new Error('finalized VM post-read differs from the verified catalog projection');
       }
       if (
@@ -442,6 +489,11 @@ function storeStateIdentityV1(
   return ethers.keccak256(ethers.toUtf8Bytes(lines.join('\n'))).toLowerCase();
 }
 
+/** The store may return triples in another order, and a term in its own spelling, than a list has them. */
+function sameTriples(stored: readonly Quad[], expected: readonly Quad[]): boolean {
+  return readBackHoldsProjectionV1(encodeCanonicalCgSharedPublicRootProjectionV1(expected), stored);
+}
+
 async function hasExactFinalizedMaterialization(
   store: TripleStore,
   asset: VerifiedGraphScopedAsset,
@@ -460,7 +512,7 @@ async function hasExactFinalizedMaterialization(
   } catch {
     return false;
   }
-  if (quadsToNQuads(currentProjection) !== quadsToNQuads(graphlessProjection)) {
+  if (!sameTriples(currentProjection, graphlessProjection)) {
     return false;
   }
   const result = await store.query(`

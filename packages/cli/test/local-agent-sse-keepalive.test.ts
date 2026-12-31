@@ -14,6 +14,7 @@ import {
 import { handleHermesRoutes } from '../src/daemon/routes/hermes.js';
 import { handleOpenclawRoutes } from '../src/daemon/routes/openclaw.js';
 import { daemonState } from '../src/daemon/state.js';
+import { requestAuthentication } from './_helpers/request-authentication.js';
 
 /**
  * Issue #3886: a tool-heavy local-agent turn can go minutes without a
@@ -166,6 +167,7 @@ function makeRouteContext(fields: { req: unknown; res: unknown; config: DkgConfi
     },
     bridgeAuthToken: 'bridge-token',
     extractionStatus: new Map(),
+    authentication: requestAuthentication({ kind: 'nodeOperator' }),
     requestAgentAddress: '0x0000000000000000000000000000000000000001',
   } as any;
 }

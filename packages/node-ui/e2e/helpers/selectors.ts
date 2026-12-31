@@ -262,12 +262,8 @@ export const sel = {
     shutdownBtn: '.settings-stack .card button',
   },
 
-  // Publisher Conviction (PCA) tab — GREENFIELD (P0). These are the e2e
-  // selector CONTRACT for the new node-UI surface (plan §2.3 file targets +
-  // PCA-NODE-UI-UX-PROPOSAL screens S1–S7/S2b). data-testid is used for every
-  // e2e-critical anchor so specs don't bind to volatile design-system classes;
-  // QA owns this map, Frontend adds the matching attributes. Until the tab
-  // lands, the spec (publishing-conviction.spec.ts) is `test.fixme`.
+  // Publisher Conviction (PCA) tab. data-testid is used for every e2e-critical
+  // anchor so specs don't bind to volatile design-system classes.
   conviction: {
     // Header launch button → openTab({ id:'conviction', ... }) (Header.tsx).
     // Uses a data-testid (not title): the title is the proposal §3.1 benefit-cue
@@ -304,13 +300,10 @@ export const sel = {
     approveModal: '[data-testid="pca-approve-modal"]',      // ApproveWalletsModal
     approveAddressInput: '[data-testid="pca-approve-address"]',
     approveSubmit: '[data-testid="pca-approve-submit"]',
-    // S5 eligibility (predictive in P0; confirmed B8 in P2). The chip renders
-    // ONLY in a project's SWM/VM layer view (publish CTA) AND only when ≥1 PCA
-    // is tracked → reachable at the capstone/CI-devnet, not a fresh core.
-    publishEligibility: '[data-testid="pca-publish-eligibility"]',  // chip wrapper on the SWM→VM publish CTA (layer-widgets)
-    eligibilityVerdict: '[data-testid="pca-eligibility-verdict"]', // EligibilityVerdictBanner (role=alert on amber/danger)
-    eligibilityChip: '[data-testid="pca-eligibility-chip"]',       // condensed chip label
-    discountBadge: '[data-testid="pca-discount-badge"]',           // DiscountAppliedBadge (B8; degrade-to-hidden)
+    // S5 eligibility: only in the publish box of a graph's Shared Working Memory layer, and
+    // only when at least one PCA is tracked.
+    publishEligibility: '[data-testid="pca-publish-eligibility"]',  // chip wrapper (layer-widgets)
+    eligibilityChip: '[data-testid="pca-eligibility-chip"]',        // the chip; data-verdict says which state
     // S6 edge onboarding
     getSponsoredPanel: '[data-testid="pca-get-sponsored"]',        // GetSponsoredPanel / SponsorshipHandshake
     // Predictive bell (NotificationsPane "Publisher Conviction" section)

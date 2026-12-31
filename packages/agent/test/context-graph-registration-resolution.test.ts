@@ -265,6 +265,7 @@ describe('Context Graph registration resolution deadlines', () => {
     fixture.agent.subscribedContextGraphs.clear();
     fixture.agent.wireIdToLocalCgId.clear();
     const participant = '0x1000000000000000000000000000000000000001';
+    vi.spyOn(fixture.agent, 'getCgMeta').mockResolvedValue({ ownRegistration: { curators: [] } } as unknown as Awaited<ReturnType<DKGAgent['getCgMeta']>>);
     const readLiveAuthority = vi.spyOn(
       fixture.agent,
       'resolveLiveOnChainAccessPolicyState',

@@ -472,7 +472,7 @@ describe('runtime-accepted RFC-64 private query authorization', () => {
       fixture.agent as never,
       sparql,
       { callerAgentAddress: OUTSIDER },
-    )).resolves.toEqual(expected);
+    )).resolves.toEqual({ ...expected, denied: { code: 'UNSCOPED_QUERY_DENIED', message: expect.any(String) } });
     expect(fixture.queryEngine.query).not.toHaveBeenCalled();
     expect(fixture.isPrivateContextGraph).not.toHaveBeenCalled();
   });

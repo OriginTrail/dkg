@@ -64,7 +64,7 @@ describe('@integration The development deploy of the subscription contracts', ()
     expect(await Params.version()).to.equal('10.1.0');
     expect(await QIS.version()).to.equal('1.1.0');
     expect(await SSS.version()).to.equal('1.3.0');
-    expect(await SS.version()).to.equal('1.5.0');
+    expect(await SS.version()).to.equal('1.6.0');
     expect(await PC.version()).to.equal('10.5.0');
     expect(await StakingV10.version()).to.equal('10.2.0');
     expect(await KPI.version()).to.equal('10.2.0');

@@ -7,6 +7,8 @@ import * as recoveryGraph from '../src/durable-recovery-graph.js';
 import * as recoveryExecution from '../src/durable-recovery-execution.js';
 import * as recoveryAuthority from '../src/durable-recovery-authority.js';
 import * as exactRecovery from '../src/exact-recovery-execution.js';
+import * as ownedRound from '../src/durable-recovery-owned-round.js';
+import type { GraphOwnedDurableRecoveryRequest } from '../src/durable-recovery-owned-round.js';
 import { fixtureRoot } from './verified-asset-root-fixture.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
@@ -32,7 +34,7 @@ vi.mock('../src/sync/requester/graph-scoped-materialization.js', async (importOr
   >();
   return {
     ...actual,
-    materializeVerifiedGraphScopedAsset: vi.fn(async () => 'applied' as const),
+    recoverVerifiedGraphScopedAsset: vi.fn(async () => ({ outcome: 'applied' as const, contentAdded: false })),
   };
 });
 
@@ -96,10 +98,13 @@ vi.mock('../src/sync/requester/finalized-swm-twin-reconciliation.js', async (imp
 });
 
 import { PROTOCOL_SYNC_CHANGELOG, createOperationContext, GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
-import { resolveSyncGlobalBackpressure, withGlobalSyncBackpressure } from '../src/sync/backpressure.js';
+import { resolveSyncGlobalBackpressure, SyncBackpressureBusyError, withGlobalSyncBackpressure } from '../src/sync/backpressure.js';
+import { runRecoveryRequest } from '../src/sync/durable-recovery-action.js';
+import { FOREGROUND_CATCHUP_SYNC_PRIORITY } from '../src/sync/catchup-policy.js';
 import { createDurableSyncAccumulator } from '../src/sync/durable-progress.js';
 import { exactAssetFetchSessionPolicy } from '../src/sync/requester/exact-durable-fetch.js';
 import { createUalOnlyExactAssetSelection } from '../src/sync/exact-assets.js';
+import { DurableSyncAdmissionBoundary } from '../src/sync/requester/admission-boundary.js';
 import { DKGAgent } from '../src/dkg-agent.js';
 import {
   durableSyncRequestPageSize,
@@ -114,7 +119,7 @@ import {
   type DurableSyncGraphScopedStoreRequest,
 } from '../src/sync/requester/durable-sync.js';
 import {
-  materializeVerifiedGraphScopedAsset,
+  recoverVerifiedGraphScopedAsset,
   type VerifiedGraphScopedAsset,
 } from '../src/sync/requester/graph-scoped-materialization.js';
 import { runSharedMemorySync } from '../src/sync/requester/shared-memory-sync.js';
@@ -136,7 +141,7 @@ const ctx = { kind: 'sync', id: 'lifecycle-binding-test', startedAt: 0 } as Oper
 
 const mockedRunDurableSync = vi.mocked(runDurableSync);
 const mockedRunDurableSyncDetailed = vi.mocked(runDurableSyncDetailed);
-const mockedMaterialize = vi.mocked(materializeVerifiedGraphScopedAsset);
+const mockedMaterialize = vi.mocked(recoverVerifiedGraphScopedAsset);
 const mockedRunSharedMemorySync = vi.mocked(runSharedMemorySync);
 const mockedRecoverContextGraphSwm = vi.mocked(recoverContextGraphSwm);
 const mockedReconcileFinalizedSwmTwin = vi.mocked(reconcileFinalizedSwmTwinFromCommitment);
@@ -231,6 +236,7 @@ async function captureGraphScopedStore(
     persistContextGraphSyncStateStrict: vi.fn(),
     processDurableBatchInWorker: async () => ({}),
     insertSyncedQuadsAndInvalidateListCache: async () => {},
+    onVersionConfirmed: () => {},
     syncCheckpoints: new Map(),
     oversizeTombstoneLog: { record: () => {} },
     invalidateListContextGraphsCache: vi.fn(),
@@ -295,8 +301,32 @@ describe('durable sync lifecycle chain binding', () => {
     vi.unstubAllEnvs();
   });
 
-  it.each(['ordinary-first', 'callback-first', 'two-callbacks'] as const)(
-    'admits concurrent same-selection owners independently: %s', async (mode) => {
+  /** Who hears that an operation's work has started, and how often they did: a caller of the sync method, or inside the agent the owner of a boundary. */
+  const listener = (kind: 'nobody' | 'a callback' | 'a boundary') => {
+    const heard = vi.fn();
+    const admission = new DurableSyncAdmissionBoundary(heard);
+    const run = (agentLike: any, peerId: string) => {
+      const selection = createUalOnlyExactAssetSelection([ual]);
+      if (kind !== 'a boundary') {
+        return LifecycleSyncMethods.prototype.runLegacyDurableSyncDetailed.call(
+          agentLike, ctx, peerId, [contextGraphId], undefined, undefined, undefined,
+          { exactAssetSelection: selection, onWorkStarted: kind === 'a callback' ? heard : undefined },
+        );
+      }
+      const host = (DKGAgentBase as any).createDurableRecoveryCapabilities(agentLike);
+      return recoveryExecution.runDurableRecovery({ host, authority: host.resolveOrdinaryAuthority(ctx, {}), ctx, remotePeerId: peerId,
+        contextGraphIds: [contextGraphId], admission, options: { exactAssetFetchPolicy: exactAssetFetchSessionPolicy(selection) } });
+    };
+    return { run, heard, admission };
+  };
+
+  it.each([
+    ['nobody', 'nobody', 1],
+    ['nobody', 'a callback', 2], ['a callback', 'nobody', 2], ['a callback', 'a callback', 2], ['nobody', 'a boundary', 2], ['a boundary', 'nobody', 2],
+  ] as const)(
+    'runs concurrent requests of the same selection, one that reports to %s, then one that reports to %s, as %i transfers', async (...row) => {
+      const kinds = [row[0], row[1]] as const;
+      const transfers = row[2];
       const agentLike: any = {
         store: {  },
         config: {}, node: {},
@@ -308,28 +338,24 @@ describe('durable sync lifecycle chain binding', () => {
       let release!: () => void;
       const firstStarted = new Promise<void>(resolve => { entered = resolve; });
       const held = new Promise<void>(resolve => { release = resolve; });
-      const firstCallback = vi.fn();
-      const secondCallback = vi.fn();
+      const [one, other] = kinds.map(listener) as [ReturnType<typeof listener>, ReturnType<typeof listener>];
       mockedRunDurableSyncDetailed.mockImplementationOnce(async () => {
         entered();
         await held;
         return { result: {} as Awaited<ReturnType<typeof runDurableSync>>, exactFetchDisposition: 'incomplete' };
       });
-      const run = (onWorkStarted?: () => void) => LifecycleSyncMethods.prototype.runLegacyDurableSyncDetailed.call(
-        agentLike, ctx, 'peer-admission-owner', [contextGraphId], undefined, undefined, undefined,
-        { exactAssetSelection: { kind: 'ual-only', assetUals: [ual] }, onWorkStarted },
-      );
-      const first = run(mode === 'ordinary-first' ? undefined : firstCallback);
+      const first = one.run(agentLike, 'peer-admission-owner');
       try {
         await firstStarted;
-        const second = run(mode === 'callback-first' ? undefined : secondCallback);
-        expect(secondCallback).not.toHaveBeenCalled();
+        const second = other.run(agentLike, 'peer-admission-owner');
+        await new Promise(resolve => setImmediate(resolve)); // The second has joined the first by now, if it does.
+        expect(other.heard).not.toHaveBeenCalled();
+        expect(mockedRunDurableSyncDetailed).toHaveBeenCalledOnce();
         release();
         const results = await Promise.all([first, second]);
         expect(results.map(result => result.admission)).toEqual(['work-started', 'work-started']);
-        expect(mockedRunDurableSyncDetailed).toHaveBeenCalledTimes(2);
-        expect(firstCallback).toHaveBeenCalledTimes(mode === 'ordinary-first' ? 0 : 1);
-        expect(secondCallback).toHaveBeenCalledTimes(mode === 'callback-first' ? 0 : 1);
+        expect(mockedRunDurableSyncDetailed).toHaveBeenCalledTimes(transfers);
+        expect([one, other].map(({ heard }) => heard.mock.calls.length)).toEqual(kinds.map((kind) => (kind === 'nobody' ? 0 : 1)));
       } finally { release(); await first; }
     },
   );
@@ -369,7 +395,7 @@ describe('durable sync lifecycle chain binding', () => {
     },
   );
 
-  it('returns typed durable admission deferral without invoking work callbacks', async () => {
+  it.each(['a callback', 'a boundary'] as const)('returns typed durable admission deferral without telling %s of any work', async (kind) => {
     const config = { syncGlobalMaxInflight: 1, syncGlobalQueueLimit: 0 };
     const agentLike: any = {
       store: {  },
@@ -386,16 +412,14 @@ describe('durable sync lifecycle chain binding', () => {
       policy: resolveSyncGlobalBackpressure(config), ctx: createOperationContext('sync'),
       label: 'durable:admission-owner-blocker', lane: 'durable', source: 'sync-on-connect',
     }, async () => { entered(); await held; });
-    const onWorkStarted = vi.fn();
+    const { run, heard, admission } = listener(kind);
     try {
       await started;
-      const result = await LifecycleSyncMethods.prototype.runLegacyDurableSyncDetailed.call(
-        agentLike, ctx, 'peer-admission-refused', [contextGraphId], undefined, undefined, undefined,
-        { exactAssetSelection: { kind: 'ual-only', assetUals: [ual] }, onWorkStarted },
-      );
+      const result = await run(agentLike, 'peer-admission-refused');
       expect(result).toMatchObject({ admission: 'local-admission-deferred',
         result: { deferredBackpressure: 1, complete: false } });
-      expect(onWorkStarted).not.toHaveBeenCalled();
+      expect(heard).not.toHaveBeenCalled();
+      if (kind === 'a boundary') expect(admission.snapshot()).toBe('local-admission-deferred');
       expect(mockedRunDurableSyncDetailed).not.toHaveBeenCalled();
     } finally { release(); await blocker; }
   });
@@ -575,6 +599,7 @@ describe('durable sync lifecycle chain binding', () => {
     await storeInsert!({ quads: [], signal: controller.signal });
 
     expect(insertSyncedQuadsAndInvalidateListCache).toHaveBeenCalledWith([], {
+      fromPeerId: 'peer-store-signal',
       priority: 'background',
       source: 'agent.durableSync.storeInsert',
       signal: controller.signal,
@@ -606,7 +631,8 @@ describe('durable sync lifecycle chain binding', () => {
         );
       }
       const forwarded = entry === 'durable' ? execute.mock.calls.at(-1)![0].options : graphExecute.mock.calls.at(-1)![0].options;
-      expect(forwarded).toMatchObject({ signal, exactAssetFetchPolicy: expected });
+      expect(forwarded.signal).toBe(signal);
+      expect(forwarded).toMatchObject({ exactAssetFetchPolicy: expected });
       expect(forwarded).not.toHaveProperty('exactAssetSelection');
       expect(forwarded).not.toHaveProperty('forceFreshExactSession');
       expect(forwarded).not.toHaveProperty('registeredPublicEvidence');
@@ -634,7 +660,8 @@ describe('durable sync lifecycle chain binding', () => {
     expect(execute.mock.calls[0][0].authority).toBe(ordinaryAuthority);
     expect(execute.mock.calls[1][0].authority).toBe(snapshotAuthority);
     for (const call of execute.mock.calls) {
-      expect(call[0].options).toMatchObject({ signal, source: 'vm-recovery', priority: 1_000 });
+      expect(call[0].options.signal).toBe(signal);
+      expect(call[0].options).toMatchObject({ source: 'vm-recovery', priority: 1_000 });
       expect(call[0].options).not.toHaveProperty('registeredPublicEvidence');
     }
     expect(reenterPublic).not.toHaveBeenCalled();
@@ -656,9 +683,16 @@ describe('durable sync lifecycle chain binding', () => {
         { exactRecoveryTransportMode, signal, onWorkStarted, isCurrent },
       );
       expect(runDurableSyncWithAuthority.mock.calls[0]?.[0].options).toMatchObject({
-        exactRecoveryTransportMode, signal, onWorkStarted, isCurrent,
+        exactRecoveryTransportMode, isCurrent,
         exactAssetFetchPolicy: { kind: 'durable-materialization', selection: { kind: 'ual-only', assetUals: [ual] }, forceFreshSession: false, allowDurableCheckpoints: true },
       });
+      // Inside the agent only the boundary made of the caller's callback goes on.
+      const { admission, options } = runDurableSyncWithAuthority.mock.calls[0]![0];
+      expect(options.signal).toBe(signal);
+      expect(options).not.toHaveProperty('onWorkStarted');
+      expect(onWorkStarted).not.toHaveBeenCalled();
+      admission!.startWork();
+      expect(onWorkStarted).toHaveBeenCalledOnce();
     },
   );
 
@@ -690,8 +724,8 @@ describe('durable sync lifecycle chain binding', () => {
       // the whole point of the label. Without this line, deleting it from the
       // call site keeps every test green and only the Grafana attribution rots.
       source: 'vm-recovery',
-      signal: controller.signal,
     });
+    expect(runDurableSyncWithAuthority.mock.calls[0]?.[0].options.signal).toBe(controller.signal);
     expect(runDurableSyncWithAuthority.mock.calls[0]?.[0].options).not.toHaveProperty('totalTimeoutMs');
     expect(detailed).toEqual({ result: physicalResult, disposition: 'clean-absent' });
   });
@@ -1193,9 +1227,7 @@ describe('durable sync lifecycle chain binding', () => {
     );
     expect(runChangelogLane).toHaveBeenCalledTimes(2);
     expect(runLegacyDurableSync).toHaveBeenCalledTimes(3);
-    expect(runLegacyDurableSync.mock.calls.at(-1)?.[6]).toMatchObject({
-      signal: controller.signal,
-    });
+    expect(runLegacyDurableSync.mock.calls.at(-1)?.[6].signal).toBe(controller.signal);
   });
 
   it('filters catalog-authoritative CGs before direct durable requester admission', async () => {
@@ -1653,17 +1685,24 @@ describe('durable sync lifecycle chain binding', () => {
         } satisfies FinalizedSwmTwinRetirement);
         return 'retired';
       });
-      const retireLegacySwmAfterVerifiedVmTwin = vi.fn(async () => {});
+      let endRetirement!: () => void;
+      const retireLegacySwmAfterVerifiedVmTwin = vi.fn(() => new Promise<void>(resolve => { endRetirement = resolve; }));
       const warnings = vi.fn();
+      const onVersionConfirmed = vi.fn();
       const storeGraphScopedAsset = await captureGraphScopedStore(chain, warnings, {
         onAgentLike: (value) => {
-          value.retireLegacySwmAfterVerifiedVmTwin = retireLegacySwmAfterVerifiedVmTwin;
+          Object.assign(value, { retireLegacySwmAfterVerifiedVmTwin, onVersionConfirmed });
         },
       });
 
-      await expect(storeGraphScopedAsset(
-        graphScopedStoreRequest(graphScopedAsset(root), Date.now() + 60_000),
-      )).resolves.toBe('applied');
+      const stored = storeGraphScopedAsset(graphScopedStoreRequest(graphScopedAsset(root), Date.now() + 60_000));
+      await vi.waitFor(() => expect(retireLegacySwmAfterVerifiedVmTwin).toHaveBeenCalled());
+      await new Promise(resolve => setImmediate(resolve));
+      // The author's record may follow only once the shared copy is gone.
+      expect(onVersionConfirmed).not.toHaveBeenCalled();
+      endRetirement();
+      await expect(stored).resolves.toBe('applied');
+      expect(onVersionConfirmed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ contextGraphId, ual }));
 
       // A root marker must never be retired on the evidence of a subgraph twin.
       expect(retireLegacySwmAfterVerifiedVmTwin).toHaveBeenCalledExactlyOnceWith({
@@ -2264,14 +2303,17 @@ describe('durable sync lifecycle chain binding', () => {
     return { pending, agentLike };
   }
 
-  it('stores a durable asset whose subscription row was stored again with the same binding during authentication', async () => {
-    const captured = { subscribed: true, syncMode: 'always-on', synced: false, onChainId: '14', metaSynced: true };
+  it.each([
     // What a repeated subscribe or a catch-up readiness result stores: the
     // same admission and binding, other readiness bookkeeping.
-    const storedAgain = { ...captured, sharedMemorySynced: false, lastReconciledOrdinal: 3 };
+    ['with other bookkeeping', { sharedMemorySynced: false, lastReconciledOrdinal: 3 }],
+    ['with a first hosting added', { coreHosted: true }],
+  ])('stores a durable asset whose row was stored again %s and the same binding during authentication', async (_what, change) => {
+    const captured = { subscribed: true, syncMode: 'always-on', synced: false, onChainId: '14', metaSynced: true };
+    const storedAgain = { ...captured, ...change };
     mockedMaterialize.mockImplementationOnce(async request => {
       expect(request.isCurrent?.()).toBe(true);
-      return 'applied';
+      return { outcome: 'applied', contentAdded: false };
     });
     const { pending, agentLike } = await storeWithRowChangeDuringAuthentication(
       captured,
@@ -2308,7 +2350,6 @@ describe('durable sync lifecycle chain binding', () => {
 
   it.each([
     ['is no longer subscribed', (row: Record<string, unknown>) => ({ ...row, subscribed: false })],
-    ['became core-hosted', (row: Record<string, unknown>) => ({ ...row, coreHosted: true })],
     ['changed its lifetime', (row: Record<string, unknown>) => ({ ...row, syncMode: 'on-demand' })],
     ['is bound to another name commitment', (row: Record<string, unknown>) => ({ ...row, onChainHash: `0x${'ab'.repeat(32)}` })],
     ['lost its metadata proof', (row: Record<string, unknown>) => ({ ...row, metaSynced: false })],
@@ -2504,42 +2545,115 @@ describe('durable sync lifecycle chain binding', () => {
   });
 });
 
-describe('agent composition of the owner exact request', () => {
+describe('agent composition of the owner requests', () => {
   afterEach(() => vi.restoreAllMocks());
-  async function request(disposition: 'found' | 'incomplete', complete: boolean, admission = 'work-started') {
-    let execute!: NonNullable<DurableRecoveryRunnerDependencies['executeExactSlice']>;
+  /** The requests that the agent gives its runner. */
+  async function dependenciesOf(agentLike: any): Promise<DurableRecoveryRunnerDependencies> {
+    let given!: DurableRecoveryRunnerDependencies;
     vi.spyOn(DurableRecoveryRunner.prototype, 'run').mockImplementation(async ({ dependencies }) => {
-      execute = dependencies.executeExactSlice!;
+      given = dependencies;
       return { outcome: 'terminal', result: createIncompleteDurableSyncResult(), peerResults: [], slices: 0, safeOffset: 0 };
     });
-    const node = { stopSignal: new AbortController().signal };
-    const exact = vi.fn(async () => ({ disposition, admission, result: { ...createIncompleteDurableSyncResult(), complete } }));
-    const agentLike: any = { node, syncExactKnowledgeAssetsFromPeerDetailed: exact };
-    await LifecycleSyncMethods.prototype.syncDurableRecoveryContextGraph.call(agentLike, contextGraphId);
-    return { execute, exact, node };
+    await LifecycleSyncMethods.prototype.syncDurableRecoveryContextGraph.call(
+      Object.assign(agentLike, {
+        durableRecovery: new DurableRecoveryRunner(), runGraphOwnedRound: LifecycleSyncMethods.prototype.runGraphOwnedRound,
+      }), contextGraphId);
+    return given;
   }
-  it('forwards the current shutdown signal and timeout on each call', async () => {
-    const h = await request('found', true);
-    expect(await h.execute('peer', ['ual-1'])).toEqual({ selection: 'complete', admission: 'work-started',
-      diagnostics: expect.not.objectContaining({ complete: expect.anything() }) });
-    expect(h.exact).toHaveBeenLastCalledWith('peer', contextGraphId, ['ual-1'],
-      { signal: h.node.stopSignal, totalTimeoutMs: DURABLE_RECOVERY_HARD_TIMEOUT_MS });
-    h.node.stopSignal = new AbortController().signal;
-    await h.execute('peer', ['ual-2']);
-    expect(h.exact).toHaveBeenLastCalledWith('peer', contextGraphId, ['ual-2'],
-      { signal: h.node.stopSignal, totalTimeoutMs: DURABLE_RECOVERY_HARD_TIMEOUT_MS });
+  /** Both requests as the runner makes them. What the recovery layer gets for each is seen by `round` and `exact`. */
+  async function requests(exactResult: { disposition: 'found' | 'incomplete'; complete: boolean } = { disposition: 'found', complete: true }) {
+    const { disposition, complete } = exactResult;
+    const node = { stopSignal: undefined as AbortSignal | undefined };
+    const round = vi.spyOn(ownedRound, 'runGraphOwnedDurableRecovery')
+      .mockImplementation(async () => ({ result: createIncompleteDurableSyncResult(), decision: { strategy: 'legacy' } }));
+    const exact = vi.spyOn(exactRecovery, 'runExactRecovery')
+      .mockImplementation(async () => ({ disposition, admission: 'work-started', result: { ...createIncompleteDurableSyncResult(), complete } }));
+    const { executeSlice, executeExactSlice } = await dependenciesOf({ node, store: {}, config: { durableSyncEnabled: true } });
+    return { executeSlice, executeExactSlice: executeExactSlice!, round, exact, node, admission: new DurableSyncAdmissionBoundary() };
+  }
+  /** What every request is bound to: the graph, the agent's capabilities and an authority of its own. */
+  const bound = { host: expect.objectContaining({ owner: expect.anything() }), authority: expect.anything(),
+    ctx: expect.objectContaining({ operationName: 'sync' }), remotePeerId: 'peer', contextGraphId };
+  it('makes each round with its own input, admission boundary, capabilities and authority, and the current shutdown signal', async () => {
+    const h = await requests();
+    for (const requesterScope of ['durable-recovery-meta:first', 'durable-recovery-meta:second']) {
+      const recovery = { meta: { requesterScope }, holdings: {} } as unknown as GraphOwnedDurableRecoveryRequest['recovery'];
+      const admission = new DurableSyncAdmissionBoundary();
+      h.node.stopSignal = new AbortController().signal;
+      expect(await h.executeSlice('peer', recovery, admission)).toMatchObject({ decision: { strategy: 'legacy' } });
+      expect(h.round).toHaveBeenLastCalledWith({ ...bound, recovery, admission, options: {
+        stopOnBackoffWorthyFailure: true, totalTimeoutMs: DURABLE_RECOVERY_HARD_TIMEOUT_MS, settlementSliceTimeoutMs: 120_000,
+        signal: h.node.stopSignal, priority: FOREGROUND_CATCHUP_SYNC_PRIORITY, source: 'vm-recovery',
+      } });
+      const given = h.round.mock.lastCall![0];
+      expect(given.recovery).toBe(recovery);
+      expect(given.admission).toBe(admission);
+      expect(given.options!.signal).toBe(h.node.stopSignal);
+    }
+    const [first, second] = h.round.mock.calls.map(([request]) => request);
+    expect(second!.host).not.toBe(first!.host);
+    expect(second!.authority).not.toBe(first!.authority);
+  });
+  it('makes each exact request with its own assets, admission boundary, capabilities and authority, and the current shutdown signal', async () => {
+    const h = await requests();
+    for (const assetUals of [[ual], [ual.replace('/1', '/2')]]) {
+      const admission = new DurableSyncAdmissionBoundary();
+      h.node.stopSignal = new AbortController().signal;
+      expect(await h.executeExactSlice('peer', assetUals, admission)).toEqual({ selection: 'complete',
+        diagnostics: expect.not.objectContaining({ complete: expect.anything() }) });
+      expect(h.exact).toHaveBeenLastCalledWith({ ...bound, admission,
+        policy: exactAssetFetchSessionPolicy(createUalOnlyExactAssetSelection(assetUals)),
+        options: { signal: h.node.stopSignal, totalTimeoutMs: DURABLE_RECOVERY_HARD_TIMEOUT_MS } });
+      const given = h.exact.mock.lastCall![0];
+      expect(given.policy.selection).toMatchObject({ kind: 'ual-only', assetUals });
+      expect(given.admission).toBe(admission);
+      expect(given.options.signal).toBe(h.node.stopSignal);
+    }
+    const [first, second] = h.exact.mock.calls.map(([request]) => request);
+    expect(second!.host).not.toBe(first!.host);
+    expect(second!.authority).not.toBe(first!.authority);
   });
   it.each([['incomplete', true], ['found', false]] as const)('does not complete %s / stored=%s', async (disposition, complete) => {
-    const h = await request(disposition, complete);
-    expect((await h.execute('peer', ['ual-1'])).selection).toBe('incomplete');
-  });
-  it('hands the runner the admission of the exact request, a local deferral included', async () => {
-    const h = await request('incomplete', false, 'local-admission-deferred');
-    expect(await h.execute('peer', ['ual-1'])).toMatchObject({ selection: 'incomplete', admission: 'local-admission-deferred' });
+    const h = await requests({ disposition, complete });
+    expect((await h.executeExactSlice('peer', [ual], h.admission)).selection).toBe('incomplete');
   });
   it('preserves a failed exact request', async () => {
-    const h = await request('found', true);
+    const h = await requests();
     h.exact.mockRejectedValueOnce(new Error('transport failed'));
-    await expect(h.execute('peer', ['ual-1'])).rejects.toThrow('transport failed');
+    await expect(h.executeExactSlice('peer', [ual], h.admission)).rejects.toThrow('transport failed');
+  });
+
+  /** What the node's admission does with a request: it fails, runs the work, or has no free slot. */
+  const slots = {
+    failing: async () => { throw new Error('local failure'); },
+    free: async (...[, , , , work, options]: Parameters<LifecycleSyncMethods['runContextGraphSyncWithBackpressure']>) => {
+      options?.onWorkStarted?.();
+      return work();
+    },
+    taken: async () => { throw new SyncBackpressureBusyError('busy'); },
+  };
+  it.each([
+    { request: 'round', slot: 'failing', admission: 'not-started', runs: 0, failure: 'local failure' },
+    { request: 'round', slot: 'free', admission: 'work-started', runs: 1, failure: 'peer reset' },
+    { request: 'round', slot: 'taken', admission: 'local-admission-deferred', runs: 0, failure: undefined },
+    { request: 'exact', slot: 'failing', admission: 'not-started', runs: 0, failure: 'local failure' },
+    { request: 'exact', slot: 'free', admission: 'work-started', runs: 1, failure: 'peer reset' },
+    { request: 'exact', slot: 'taken', admission: 'local-admission-deferred', runs: 0, failure: undefined },
+  ] as const)('tells the runner of a $request request at a $slot slot: $admission, also when it throws', async (expected) => {
+    const work = async () => { throw new Error('peer reset'); };
+    const runs = expected.request === 'round' ? vi.spyOn(recoveryGraph, 'runAdmittedGraphOwnedDurableGraph').mockImplementation(work)
+      : vi.spyOn(recoveryGraph, 'runAdmittedDurableGraph').mockImplementation(work);
+    const { executeSlice, executeExactSlice } = await dependenciesOf({
+      store: {}, config: {}, node: {}, log: { info: () => {}, warn: () => {}, debug: () => {} },
+      runContextGraphSyncWithBackpressure: slots[expected.slot],
+      canUseLegacyDurableSyncForContextGraphV1: async () => true,
+    });
+    const { admission, result: { failure } } = await runRecoveryRequest<{ failure?: string }>(async (boundary) => {
+      if (expected.request === 'exact') await executeExactSlice!('peer', [ual], boundary);
+      else await executeSlice('peer', { meta: { requesterScope: 'durable-recovery-meta:composition' }, holdings: {} }, boundary);
+      return {};
+    }, (error) => ({ failure: (error as Error).message }));
+    expect({ admission, failure, runs: runs.mock.calls.length })
+      .toEqual({ admission: expected.admission, failure: expected.failure, runs: expected.runs });
   });
 });

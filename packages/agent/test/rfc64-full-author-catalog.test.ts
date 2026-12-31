@@ -39,6 +39,7 @@ import {
 
 import type { DKGAgent } from '../src/index.js';
 import { AuthorCatalogFullErrorV1 } from '../src/internal/author-catalog-capacity.js';
+import { FULL_CATALOG_HELP_V1 } from '../src/internal/full-catalog-parking.js';
 import { rfc64CatalogMutationMemoryV1 } from '../src/internal/catalog-mutation-memory.js';
 import type { Rfc64FinalizedPrivatePlacementRepairV1 } from
   '../src/rfc64/finalized-private-placement-repair-store-v1.js';
@@ -356,6 +357,7 @@ describe('a full author catalog', () => {
       rows: CAP,
       rowCap: CAP,
       parkedPlacements: 0,
+      help: FULL_CATALOG_HELP_V1,
     }]);
     expect(author.lines('catalog_repair_failed')).toEqual([]);
     expect(author.footprint()).toEqual(before);
@@ -406,6 +408,7 @@ describe('a full author catalog', () => {
       rows: CAP,
       rowCap: CAP,
       parkedPlacements: 1,
+      help: FULL_CATALOG_HELP_V1,
     }]);
     expect(author.lines('catalog_private_repair_failed')).toEqual([]);
 

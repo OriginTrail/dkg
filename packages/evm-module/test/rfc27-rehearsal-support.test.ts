@@ -9,11 +9,13 @@ import { PoolModel, scheduleModel } from './helpers/emission-model';
 import { ParametersConfig, contractParameters } from '../utils/helpers';
 import { Fork } from '../scripts/rfc27/fork';
 import { expectedParameterIn, requireParameter } from '../scripts/rfc27/parameters';
-import { capturedFactorHolds, groupFault, grossOf, poolsFromMoney, receiptFault, stakeFactorFrom } from '../scripts/rfc27/reads';
+import { capturedFactorHolds, groupFault, grossOf, poolsFromMoney, receiptFault, scoreIncrement, stakeFactorFrom } from '../scripts/rfc27/reads';
+import type { Boost } from '../scripts/rfc27/reads';
 import { Report, Redactor } from '../scripts/rfc27/report';
 import { TX_GAS_CAP, TxOverGasCap, TxReverted, TxRunner, gasLimitFor } from '../scripts/rfc27/tx';
-import { MINIMUM_VERSIONS, atLeastVersion, serviceSpendingWorks, servicePairWorks } from '../scripts/rfc27/contracts';
+import { MINIMUM_VERSIONS, Stack, atLeastVersion, serviceSpendingWorks, servicePairWorks } from '../scripts/rfc27/contracts';
 import { Ctx, send, succeeds } from '../scripts/rfc27/rehearsal/context';
+import { heldSettings } from '../scripts/rfc27/rehearsal/hub';
 import { StoredAccount, bookedBy1020, checkClaims, checkSettleMany, checkSettledAccounts } from '../scripts/rfc27/rehearsal/existing';
 import { checkLateBooking } from '../scripts/rfc27/rehearsal/late-booking';
 import { claimAll } from '../scripts/rfc27/rehearsal/operations';
@@ -463,6 +465,42 @@ describe('@unit the OT-RFC-27 rehearsal support', () => {
     });
   });
 
+  describe("a position's score in an epoch, as StakingV10 integrates it", () => {
+    const TRAC = 10n ** 18n;
+    const RAW = 1_000n * TRAC;
+    // A tier-12 lock at 6x, which expires in epoch 30 at second 9_000.
+    const LOCKED: Boost = { multiplier18: 6n * TRAC, expiryTimestamp: 9_000n, expiryEpoch: 30n };
+    const TIER_0: Boost = { multiplier18: TRAC, expiryTimestamp: 0n, expiryEpoch: 0n };
+    const span = (epoch: bigint, last: bigint, cur: bigint, beforeExpiry = 0n) => ({ epoch, last, cur, beforeExpiry });
+
+    it('earns at raw × multiplier before the epoch the lock expires in, and at raw after it and at tier 0', () => {
+      const before = scoreIncrement(span(29n, 2n * TRAC, 5n * TRAC), RAW, LOCKED);
+      expect(before).to.equal(18_000n * TRAC);
+      expect(before).to.equal(6n * scoreIncrement(span(29n, 2n * TRAC, 5n * TRAC), RAW, TIER_0));
+      expect(scoreIncrement(span(31n, 2n * TRAC, 5n * TRAC), RAW, LOCKED)).to.equal(3_000n * TRAC);
+      expect(scoreIncrement(span(29n, 0n, 1n), 3n, TIER_0)).to.equal(0n);
+    });
+
+    it('splits the epoch the lock expires in at the second before it: boosted up to there, raw after', () => {
+      // 1 of score per stake boosted, then 2 at raw.
+      expect(scoreIncrement(span(30n, 2n * TRAC, 5n * TRAC, 3n * TRAC), RAW, LOCKED)).to.equal(6_000n * TRAC + 2_000n * TRAC);
+      // Each part floored on its own, as the contract does: 5 wei at 1.5x is 7 boosted, and 7 × ½ and 5 × ½ floor
+      // to 3 and 2, where together they would make 6.
+      expect(scoreIncrement(span(30n, 0n, TRAC, TRAC / 2n), 5n, { ...LOCKED, multiplier18: (3n * TRAC) / 2n })).to.equal(3n + 2n);
+      // Settled after the expiry second already: all of it at raw.
+      expect(scoreIncrement(span(30n, 3n * TRAC, 5n * TRAC, 3n * TRAC), RAW, LOCKED)).to.equal(2_000n * TRAC);
+      // A lock at 1x has nothing to split.
+      expect(scoreIncrement(span(30n, 2n * TRAC, 5n * TRAC, 3n * TRAC), RAW, { ...LOCKED, multiplier18: TRAC })).to.equal(3_000n * TRAC);
+    });
+
+    it('earns nothing where the score per stake has not moved since the position last settled', () => {
+      for (const epoch of [29n, 30n, 31n]) {
+        expect(scoreIncrement(span(epoch, 5n * TRAC, 5n * TRAC, 5n * TRAC), RAW, LOCKED)).to.equal(0n);
+        expect(scoreIncrement(span(epoch, 6n * TRAC, 5n * TRAC, 5n * TRAC), RAW, LOCKED)).to.equal(0n);
+      }
+    });
+  });
+
   describe('the stake factor a batch should capture, worked out without the batch', () => {
     const MAX = 10_000_000n * 10n ** 18n;
     const QUARTER = stakeFactorFrom({ live: MAX / 4n, snapshotSet: false, snapshot: 0n, maximumStake: MAX });
@@ -799,6 +837,43 @@ describe('@unit the OT-RFC-27 rehearsal support', () => {
       expect(await succeeds(ctx, FROM, TO, '0x')).to.equal(false);
       expect(lines).to.have.length(1);
       expect(lines[0]).to.contain('reverts: EmissionAlreadyScheduled(2)');
+    });
+  });
+
+  describe('the settings the hub phase reads after the Hub transaction', () => {
+    it('are those of the ParametersStorage the Hub holds then, not of the one the context resolved before the transaction replaced it', async () => {
+      const hub = await (await hre.ethers.getContractFactory('Hub')).deploy();
+      const Parameters = await hre.ethers.getContractFactory('ParametersStorage');
+      const old = await Parameters.deploy(await hub.getAddress(), 0);
+      await hub.setContractAddress('ParametersStorage', await old.getAddress());
+      const stack = await Stack.at(hre, await hub.getAddress());
+      // What createContext resolves before the Hub transaction (ctx.base.params).
+      const resolved = await stack.held('ParametersStorage');
+
+      // The Hub transaction of a deploy that redeployed ParametersStorage registers the new one, with other settings.
+      const redeployed = await Parameters.deploy(await hub.getAddress(), 0);
+      await redeployed.setMaxItemsPerBatch(128);
+      await redeployed.setMaxGroupsPerBatch(16);
+      await redeployed.setLambdaBps(4_000);
+      await redeployed.setMaxBudgetsPerSubscription(8);
+      await redeployed.setSubscriptionLeadEpochs(2);
+      await hub.setContractAddress('ParametersStorage', await redeployed.getAddress());
+
+      expect(await heldSettings(stack)).to.deep.equal({
+        maxItemsPerBatch: 128n,
+        maxGroupsPerBatch: 16n,
+        lambdaBps: 4_000n,
+        maxBudgetsPerSubscription: 8n,
+        subscriptionLeadEpochs: 2n,
+      });
+      // The one resolved before still answers its own settings, which the hub phase compared until it read the
+      // Hub's again: every check of the settings would have read the replaced storage.
+      expect(await resolved.getAddress()).to.equal(await old.getAddress());
+      expect([await resolved.maxItemsPerBatch(), await resolved.lambdaBps(), await resolved.subscriptionLeadEpochs()]).to.deep.equal([
+        256n,
+        5_000n,
+        1n,
+      ]);
     });
   });
 });

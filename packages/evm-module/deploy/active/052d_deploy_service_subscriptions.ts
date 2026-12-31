@@ -38,7 +38,7 @@ import {
  * registered by then. Fundings from either start at the activation epoch of
  * `QueryInferenceStorage`.
  *
- * This `ServiceSubscriptions` (1.5.0) needs `PublishingConviction` 10.5.0 or
+ * This `ServiceSubscriptions` (1.6.0) needs `PublishingConviction` 10.5.0 or
  * later, whose `coverServiceCost` books nothing to the staker pool, serves an
  * account scheduled in full and runs while a treasury is set, and whose
  * `serviceBaseRemaining` its `currentWindowAllowance` reads (10.4.0). 000

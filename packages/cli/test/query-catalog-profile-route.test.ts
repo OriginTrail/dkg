@@ -7,7 +7,9 @@ import {
   queryCatalogProfileUri,
 } from '@origintrail-official/dkg-core/query-catalog';
 import { StoreSchedulerBusyError, type Quad } from '@origintrail-official/dkg-storage';
+import { DKGAgent } from '@origintrail-official/dkg-agent';
 import { handleMemoryRoutes } from '../src/daemon/routes/memory.js';
+import { readContextGraphQueryCatalogBindings } from '../src/daemon/query-catalog-service.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
 
@@ -42,6 +44,7 @@ interface FakeCatalogAgentOptions {
   layerBindings?: Partial<Record<string, Array<Record<string, unknown>>>>;
   legacyBindings?: Array<Record<string, unknown>>;
   layerError?: Error;
+  viewErrors?: Partial<Record<string, Error>>;
   legacyError?: Error;
 }
 
@@ -50,7 +53,8 @@ function fakeCatalogAgent(options: FakeCatalogAgentOptions = {}) {
   const assertions = new Map<string, Quad[]>();
   const assertionGraphs = new Map<string, string>();
   const query = vi.fn(async (_sparql: string, queryOptions?: Record<string, unknown>) => {
-    if (options.layerError) throw options.layerError;
+    const viewError = options.viewErrors?.[String(queryOptions?.view)] ?? options.layerError;
+    if (viewError) throw viewError;
     return {
       bindings: options.layerBindings?.[String(queryOptions?.view)] ?? [],
     };
@@ -530,6 +534,26 @@ describe('/api/profile/query-catalog/write', () => {
     });
   });
 
+  it('writes a catalog again whose share has expired', async () => {
+    const agent = fakeCatalogAgent();
+    const first = writeContext(agent);
+    await handleMemoryRoutes(first.context);
+    const { assertionName } = JSON.parse(first.response.body);
+    let state = 'promoted';
+    agent.assertion.history.mockImplementation(async () => ({
+      state, status: 'draft', assertionGraph: agent._test.assertionGraphs.get(assertionName),
+    }));
+    const releaseExpiredShare = vi.fn(async () => { state = 'discarded'; return true; });
+    Object.assign(agent.assertion, { releaseExpiredShare });
+
+    const again = writeContext(agent);
+    await handleMemoryRoutes(again.context);
+
+    expect(releaseExpiredShare).toHaveBeenCalledWith(CONTEXT_GRAPH_ID, assertionName, { subGraphName: 'meta' });
+    expect(agent.assertion.create).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(again.response.body)).toMatchObject({ triplesWritten: catalogWrite().quads.length, alreadyExists: false });
+  });
+
   it('makes an exact retry idempotent and repairs a partial append', async () => {
     const agent = fakeCatalogAgent();
     const first = writeContext(agent);
@@ -743,5 +767,69 @@ describe('/api/profile/query-catalog/write', () => {
       code: 'QUERY_CATALOG_WRITE_CONFLICT',
     });
     expect(agent.assertion.create).not.toHaveBeenCalled();
+  });
+});
+
+describe('the saved-query catalog while shared memory is not ready', () => {
+  const notReady = Object.assign(new Error('not ready yet'),
+    { code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true });
+  const layerBindings = {
+    'working-memory': [{ q: 'urn:in-working-memory' }],
+    'verifiable-memory': [{ q: 'urn:in-verifiable-memory' }],
+  };
+
+  const listed = { sharedMemoryOptional: true };
+
+  it('lists the saved queries of the other layers', async () => {
+    const agent = fakeCatalogAgent({ layerBindings, viewErrors: { 'shared-working-memory': notReady } });
+    const rows = await readContextGraphQueryCatalogBindings(agent as never, CONTEXT_GRAPH_ID, listed);
+    expect(rows.map(row => row.q)).toEqual(['urn:in-working-memory', 'urn:in-verifiable-memory']);
+    const { context, response } = readContext(agent);
+    await handleMemoryRoutes(context);
+    expect(response.statusCode, response.body).toBe(200);
+  });
+
+  it('still fails a reader that would take a missing query for a withdrawn one', async () => {
+    const agent = fakeCatalogAgent({ layerBindings, viewErrors: { 'shared-working-memory': notReady } });
+    await expect(readContextGraphQueryCatalogBindings(agent as never, CONTEXT_GRAPH_ID)).rejects.toBe(notReady);
+  });
+
+  it.each([
+    ['another error in shared memory', 'shared-working-memory', new Error('store broke')],
+    ['the same answer for working memory', 'working-memory', notReady],
+    ['the same answer for verifiable memory', 'verifiable-memory', notReady],
+  ])('still fails on %s', async (_case, view, error) => {
+    const agent = fakeCatalogAgent({ layerBindings, viewErrors: { [view]: error } });
+    await expect(readContextGraphQueryCatalogBindings(agent as never, CONTEXT_GRAPH_ID, listed)).rejects.toBe(error);
+  });
+
+  it('refuses a write, which needs shared memory to find a clash', async () => {
+    const agent = fakeCatalogAgent({ viewErrors: { 'shared-working-memory': notReady } });
+    const { context, response } = writeContext(agent);
+    await handleMemoryRoutes(context).catch(() => {});
+    expect(response.statusCode).not.toBe(200);
+    expect(agent.assertion.create).not.toHaveBeenCalled();
+  });
+
+  it('loads on the node that created the graph while its catalog authority is pending', async () => {
+    const agent = Object.create(DKGAgent.prototype) as DKGAgent;
+    Object.assign(agent, {
+      config: {}, log: { info() {}, warn() {}, debug() {}, error() {} },
+      store: { query: async () => ({ type: 'bindings', bindings: [] }) },
+      subscribedContextGraphs: new Map(), localApprovedAgentByCG: new Map(), localAgents: new Map(),
+      localContextGraphProvenance: { hasLocalCreate: (id: string) => id === CONTEXT_GRAPH_ID },
+      queryEngine: { query: async (_sparql: string, options: { view: string }) => ({ bindings: [{ q: options.view }] }) },
+      resolveContextGraphReadAuthority: async () => ({
+        outcome: 'allowed', grantScope: 'public', source: 'registered-chain', reason: 'chain-public',
+      }),
+      resolveSharedMemoryReadAdmission: async () => ({ outcome: 'pending', source: 'catalog-authority' }),
+    });
+    Object.defineProperty(agent, 'peerId', { value: 'creator', configurable: true });
+
+    await expect(agent.query('SELECT ?s WHERE { ?s ?p ?o }', { contextGraphId: CONTEXT_GRAPH_ID,
+      view: 'shared-working-memory' })).rejects.toMatchObject({ code: notReady.code, retryable: true });
+    const rows = await readContextGraphQueryCatalogBindings(agent, CONTEXT_GRAPH_ID,
+      { ...listed, includeLegacyDirectGraph: false });
+    expect(rows.map(row => row.q)).toEqual(['working-memory', 'verifiable-memory']);
   });
 });

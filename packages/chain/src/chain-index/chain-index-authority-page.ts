@@ -134,10 +134,20 @@ export function createChainIndexAuthorityPageSource(
           'log-uncovered',
         );
       }
+      signal.throwIfAborted();
+      // The range is the contract's whole history, so this must be the per-graph
+      // shape the store has an index for: address, topic0 and topic1. Without
+      // topic0 it walks every row in the range, and also returns each Knowledge
+      // Asset registration of the graph, which the decoder below then drops. The
+      // set is that decoder's own, so the answer is the same. An empty one means
+      // nothing here can be decoded, and the store would read it as no filter.
+      const topic0 = registry.topic0For('context-graph-authority', contractAddress);
+      if (topic0.length === 0) return Object.freeze([]);
       const rows = await store.readEvents(scope, {
         fromBlockNumber,
         throughBlockNumber,
         addresses: [contractAddress],
+        topic0,
         topic1: [`0x${contextGraphId.toString(16).padStart(64, '0')}`],
       });
       signal.throwIfAborted();

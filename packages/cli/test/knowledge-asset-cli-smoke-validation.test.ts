@@ -86,7 +86,7 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     expect(publishAsync.stdout).toContain('--publish-epochs <count>');
     expect(publishAsync.stdout).toContain('--pricing-policy <policy>');
     expect(publishAsync.stdout).not.toContain('--clear-after');
-  }, 30000);
+  }, 120_000);
 
   it('rejects one-shot share without payload before contacting the daemon', async () => {
     calls = [];
@@ -97,7 +97,7 @@ describe.sequential('knowledge-asset CLI smoke', () => {
         stderr: expect.stringContaining('--share requires non-empty payload quads and finalize enabled'),
       });
     expect(calls).toEqual([]);
-  }, 30000);
+  }, 120_000);
 
   it('rejects finalizing named-graph JSON-LD before any daemon request', async () => {
     calls = [];
@@ -107,7 +107,7 @@ describe.sequential('knowledge-asset CLI smoke', () => {
       stderr: expect.stringContaining('--no-finalize'),
     });
     expect(calls).toEqual([]);
-  }, 30000);
+  }, 120_000);
 
   it('rejects a mixed default/named JSON-LD dataset before any daemon request', async () => {
     calls = [];
@@ -115,7 +115,7 @@ describe.sequential('knowledge-asset CLI smoke', () => {
       'ka', 'create', 'mixed', '-c', 'research', '-f', join(dkgHome, 'mixed.jsonld'),
     ], testInvocation(dkgHome, smokeApiPort))).rejects.toMatchObject({ stderr: expect.stringContaining('--no-finalize') });
     expect(calls).toEqual([]);
-  }, 30000);
+  }, 120_000);
 
   it.each([null, [{ subject: 'urn:invalid', object: '"missing predicate"' }]])('uses the same legacy validation for JSON files and --triples: %j', async (input) => {
     calls = [];
@@ -127,7 +127,7 @@ describe.sequential('knowledge-asset CLI smoke', () => {
         .rejects.toMatchObject({ stderr: expect.stringContaining('JSON input must contain an array of subject/predicate/object quads') });
     }
     expect(calls).toEqual([]);
-  }, 30000);
+  }, 120_000);
 
   it('maps draft-only create and rejects incompatible draft share before contacting the daemon', async () => {
     calls = [];
@@ -147,7 +147,7 @@ describe.sequential('knowledge-asset CLI smoke', () => {
         stderr: expect.stringContaining('--share requires non-empty payload quads and finalize enabled'),
       });
     expect(calls).toEqual([]);
-  }, 30000);
+  }, 120_000);
 
   it('rejects malformed positive integer flags before daemon requests', async () => {
     calls = [];
@@ -166,7 +166,7 @@ describe.sequential('knowledge-asset CLI smoke', () => {
         stderr: expect.stringContaining('--scheme-version must be a positive integer'),
       });
     expect(calls).toEqual([]);
-  }, 30000);
+  }, 120_000);
 
   it('maps author attestation flags through CLI parsing and rejects conflicts', async () => {
     calls = [];

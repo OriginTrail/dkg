@@ -121,3 +121,66 @@ sharing_excluded_swm() {
   count=$(sharing_api_observe "$port" 'SELECT ?s WHERE { ?s ?p ?o }' s rows "{\"contextGraphId\":\"$context\",\"view\":\"shared-working-memory\"}") || devnet_observation_abort
   check "Node 3 still has 0 SWM entities" "$count" "0"
 }
+
+# What the subscribe route answers this node: "refused" (403 that names the
+# missing invitation), "unavailable" (the documented retryable authority 503),
+# "subscribed", or the status and body of any other answer.
+sharing_subscribe_answer() {
+  local port="$1" context="$2"
+  curl -sS --max-time 60 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $AUTH" -H 'Content-Type: application/json' \
+    -d "{\"contextGraphId\":\"$context\"}" "http://127.0.0.1:$port/api/context-graph/subscribe" | node -e '
+    const text = require("fs").readFileSync(0, "utf8"), cut = text.lastIndexOf("\n");
+    const status = text.slice(cut + 1), body = text.slice(0, cut);
+    let answer = {}; try { answer = JSON.parse(body) ?? {}; } catch {}
+    console.log(status === "403" && /not authorized to read|no agent authorized to read/.test(answer.error ?? "") ? "refused"
+      : status === "503" && answer.code === "CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE" && answer.retryable === true ? "unavailable"
+      : status === "200" && answer.subscribed === process.argv[1] ? "subscribed" : `HTTP ${status} ${body.slice(0, 200)}`);' "$context"
+}
+
+# 1 when the node lists a subscription to the context graph, else 0.
+sharing_subscriptions() {
+  curl -sS --max-time 30 -H "Authorization: Bearer $AUTH" "http://127.0.0.1:$1/api/context-graph/subscriptions" | node -e '
+    const { subscriptions } = JSON.parse(require("fs").readFileSync(0, "utf8"));
+    console.log(subscriptions.filter((row) => row.contextGraphId === process.argv[1]).length);' "$2"
+}
+
+# A node that isn't a member asks to subscribe: label, owner port, its port,
+# context graph, registered|unregistered, prefix of the seeded subjects.
+# The chain settles who is a member of a registered graph, so the answer must
+# become the 403. An unregistered graph has no record that an outsider's node
+# could check: there the node may keep answering the authority 503, which
+# gives no subscription either. In both cases nothing may stay behind.
+sharing_subscribe_refused() {
+  local label="$1" owner="$2" port="$3" context="$4" kind="$5" subjects="$6" answer="" i
+  for i in $(seq 1 30); do
+    answer=$(sharing_subscribe_answer "$port" "$context")
+    [ "$kind:$answer" = registered:unavailable ] || break
+    sleep "${SHARING_SUBSCRIBE_INTERVAL:-5}"
+  done
+  case "$kind:$answer" in
+    *:refused) ok "$label is refused: its agent has no invitation" ;;
+    unregistered:unavailable) ok "$label gets no subscription: its node can't confirm a membership" ;;
+    *) fail "$label asked to subscribe without an invitation, last answer: $answer" ;;
+  esac
+  check "$label has no subscription" "$(sharing_subscriptions "$port" "$context")" "0"
+  sharing_storage_absence "$label stores none of the graph's data" "$owner" "$port" \
+    "SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } FILTER(STRSTARTS(STR(?s), \"$subjects\")) }" s
+}
+
+# How many lines a node's log has now. Taken before a step, it separates the
+# lines of that step from all earlier ones without comparing clock times.
+sharing_log_mark() { wc -l < "$1" | tr -d ' '; }
+
+# Print the first line after <mark> that matches: log file, mark, pattern.
+# Waits SHARING_LOG_WAIT seconds (default 20); status 1 when none came. A log
+# with fewer lines than the mark was started anew and is read from its top.
+sharing_log_wait() {
+  local file="$1" mark="$2" pattern="$3" hit i
+  for i in $(seq 1 "${SHARING_LOG_WAIT:-20}"); do
+    [ "$(sharing_log_mark "$file")" -ge "$mark" ] || mark=0
+    hit=$(tail -n "+$((mark + 1))" "$file" | grep -E "$pattern" | sed -n 1p) || true
+    if [ -n "$hit" ]; then printf '%s\n' "$hit"; return 0; fi
+    sleep 1
+  done
+  return 1
+}

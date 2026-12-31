@@ -111,8 +111,12 @@ describe('what selling needs', () => {
     expect(answer.body).toMatchObject({
       role: 'core', selling: false, services: 1, shardingTable: true, proved: true, stakingUrl: null,
       graph: { id: 'network-marketplace', admitted: false },
-      operational: { wallets: [{ address: SIGNER.address, ethEther: '100.0' }] },
+      operational: { wallets: [{ address: null, ethEther: '100.0' }] },
+      addressesRedacted: true,
     });
+    const forOperator = await api('GET', '/api/marketplace/seller/readiness');
+    expect(forOperator.body.operational.wallets).toMatchObject([{ address: SIGNER.address, ethEther: '100.0' }]);
+    expect(forOperator.body).not.toHaveProperty('addressesRedacted');
     // A subscription is no admission: the node subscribes to the graphs its config names whatever they admit.
     subscribed.set('network-marketplace', { subscribed: true });
     admission = 'denied';

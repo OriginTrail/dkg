@@ -21,8 +21,8 @@ import { appendFileSync } from 'node:fs';
  * the reserve whose slot the admission holds (`shared-memory`,
  * `control-plane`). `limit`, `queueLimit` and `partitioned` are the general
  * pool's effective policy (the `global inflight=…/limit, queued=…/queueLimit`
- * of the log line): the diagnostics report one pool grown by the reserved
- * slots, so a reader that must know the general pool takes it from here.
+ * of the log line): the diagnostics count each pool but name no
+ * admission, so a reader that must know which one held a slot takes it from here.
  *
  * A line that cannot be written is skipped: the trace never stands in the way
  * of sync. So a reader takes an admission to hold its slot from its start to

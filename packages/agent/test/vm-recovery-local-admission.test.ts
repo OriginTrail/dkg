@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createOperationContext } from '@origintrail-official/dkg-core';
+import { PROTOCOL_STORAGE_ACK, createOperationContext } from '@origintrail-official/dkg-core';
 import {
   getSyncBackpressureBusyError,
   getSyncBackpressureSnapshot,
@@ -22,9 +22,9 @@ function emptyResult(overrides: Record<string, number | boolean> = {}) {
   };
 }
 
-async function harness(targetCount = 3) {
+async function harness(targetCount = 3, footprintForOrdinal?: () => { byteSize: bigint; merkleLeafCount: bigint }) {
   return createVmRecoveryHostHarness({
-    name: 'VmLocalAdmission', localCgId, peers: [preferred, fallback], targetCount,
+    name: 'VmLocalAdmission', localCgId, peers: [preferred, fallback], targetCount, footprintForOrdinal,
     targetForOrdinal: (ordinal) => ({
       localCgId, onChainCgId: '1', ordinal, reason: 'no-swm' as const,
       kaId: String(ordinal), merkleRoot: `root-${ordinal}`,
@@ -43,8 +43,16 @@ afterEach(() => { vi.useRealTimers(); });
  * A host whose reconcile pass is production code down to the exact-fetch wire,
  * and whose wire asks the real one-slot, queue-zero sync admission.
  */
-async function reconcilingHost(options: { targetCount: number; maxOrdinalsPerPass: number }) {
-  const h = await harness(options.targetCount);
+async function reconcilingHost(options: {
+  targetCount: number; maxOrdinalsPerPass: number; recentOrdinalsPerPass?: number;
+  /** One request takes seven of these assets, and the preferred peer is a Core. */
+  largeAssets?: boolean;
+}) {
+  const h = await harness(options.targetCount, options.largeAssets
+    ? () => ({ byteSize: 64_000n, merkleLeafCount: 550n }) : undefined);
+  if (options.largeAssets) {
+    h.internals.peerCapabilityRegistry.observe(preferred, { source: 'identify-snapshot', protocols: [PROTOCOL_STORAGE_ACK] });
+  }
   // The one cast exposes only private host seams. Planning, rotation,
   // reconciliation, the dispatcher, and global admission remain production.
   const internals = h.agent as any;
@@ -70,6 +78,7 @@ async function reconcilingHost(options: { targetCount: number; maxOrdinalsPerPas
     persistWatermark: deps.persistWatermark,
     confirmationDepth: 0,
     maxOrdinalsPerPass: options.maxOrdinalsPerPass,
+    recentOrdinalsPerPass: options.recentOrdinalsPerPass,
     log: () => undefined,
   });
 
@@ -95,22 +104,42 @@ async function reconcilingHost(options: { targetCount: number; maxOrdinalsPerPas
   return { h, internals, cursor, persist, wirePeers };
 }
 
+/** The agents phonebook holds the node's only sync slot until it is released. */
+async function phonebookInSlot() {
+  let free!: () => void;
+  let start!: () => void;
+  const started = new Promise<void>((resolve) => { start = resolve; });
+  const held = new Promise<void>((resolve) => { free = resolve; });
+  const phonebook = withGlobalSyncBackpressure({
+    policy: resolveSyncGlobalBackpressure({ syncGlobalMaxInflight: 1, syncGlobalQueueLimit: 0 }),
+    ctx: createOperationContext('sync'), label: 'durable:agents-phonebook',
+    lane: 'durable', source: 'sync-on-connect',
+  }, async () => { start(); await held; });
+  await started;
+  return { release: async () => { free(); await phonebook; } };
+}
+
+/** The graph's stored subscription. As in production, a pass works on it as it was when the pass started. */
+function storedSubscription(internals: any) {
+  let stored = {};
+  let followed = true;
+  const resolveTarget = internals.resolveVmReconcileTarget;
+  internals.isVmReconcileTargetSelected = (contextGraphId: string) => followed && contextGraphId === localCgId;
+  internals.resolveVmReconcileTarget = async () => ({ ...await resolveTarget(), sub: stored });
+  internals.isVmReconcileTargetCurrent = (_cg: string, target: { sub: object }) => target.sub === stored;
+  return {
+    storeAgain: () => { stored = {}; },
+    unfollow: () => { stored = {}; followed = false; },
+  };
+}
+
 describe('VM recovery under node-local admission pressure', () => {
   it('yields a real queue-zero phonebook lease, then retries the same Core without false progress', async () => {
     const { h, internals, cursor, persist, wirePeers } = await reconcilingHost({
       targetCount: 3, maxOrdinalsPerPass: 10,
     });
 
-    let releasePhonebook!: () => void;
-    let phonebookStarted!: () => void;
-    const started = new Promise<void>((resolve) => { phonebookStarted = resolve; });
-    const held = new Promise<void>((resolve) => { releasePhonebook = resolve; });
-    const phonebook = withGlobalSyncBackpressure({
-      policy: resolveSyncGlobalBackpressure({ syncGlobalMaxInflight: 1, syncGlobalQueueLimit: 0 }),
-      ctx: createOperationContext('sync'), label: 'durable:agents-phonebook',
-      lane: 'durable', source: 'sync-on-connect',
-    }, async () => { phonebookStarted(); await held; });
-    await started;
+    const phonebook = await phonebookInSlot();
     const onFailure = vi.fn();
     const runtime = new VmReconcileSchedulingRuntime(
       (key, source) => internals.executeVmReconcileForCg(key, source), onFailure,
@@ -135,8 +164,7 @@ describe('VM recovery under node-local admission pressure', () => {
       expect(internals.vmReconcileFetchCooldowns.has(localCgId)).toBe(false);
       await vi.advanceTimersByTimeAsync(2_499);
       expect(wirePeers).toEqual([]);
-      releasePhonebook();
-      await phonebook;
+      await phonebook.release();
       await vi.advanceTimersByTimeAsync(1);
       await runtime.waitForIdle();
       expect(wirePeers).toEqual([preferred, preferred]);
@@ -145,8 +173,7 @@ describe('VM recovery under node-local admission pressure', () => {
       expect(getSyncBackpressureSnapshot().inflight).toBe(0);
       expect(onFailure).not.toHaveBeenCalled();
     } finally {
-      releasePhonebook();
-      await phonebook;
+      await phonebook.release();
       await runtime.close();
       vi.useRealTimers();
       await h.agent.stop();
@@ -173,7 +200,7 @@ describe('VM recovery under node-local admission pressure', () => {
     );
     internals.vmReconcileScheduling = runtime;
     const yielded = vi.spyOn(runtime, 'yieldLocalAdmissionTurn');
-    const continued = vi.spyOn(runtime, 'triggerLive');
+    const continued = vi.spyOn(runtime, 'continueLive');
     vi.useFakeTimers();
     try {
       // Another graph was refused earlier and is waiting for the node's sync admission.
@@ -193,10 +220,148 @@ describe('VM recovery under node-local admission pressure', () => {
       expect(passes).toEqual([localCgId, 'waiting-graph', localCgId, localCgId]);
       // The second slice asked to yield, found nobody waiting, and continued.
       expect(yielded.mock.results.map((result) => result.value)).toEqual([true, false]);
-      expect(continued.mock.calls).toEqual([[localCgId]]);
+      expect(continued.mock.calls).toEqual([[localCgId, 'live']]);
       expect(watermarks.at(-1)).toBe(6);
       expect(getSyncBackpressureSnapshot().inflight).toBe(0);
     } finally {
+      await runtime.close();
+      vi.useRealTimers();
+      await h.agent.stop();
+    }
+  });
+
+  it('fetches a whole graph without waiting for the periodic sweep', async () => {
+    // A pass chooses ten assets, fetches seven or eight of the newest from one
+    // Core and yields. The executor says that it left some of the ten, and the
+    // cursor remembers those: 1 and 2 of the first pass, 3 to 5 of the second.
+    const { h, internals, cursor } = await reconcilingHost({
+      targetCount: 24, maxOrdinalsPerPass: 10, recentOrdinalsPerPass: 7, largeAssets: true,
+    });
+    const gotten: number[] = [];
+    const runtime = new VmReconcileSchedulingRuntime(
+      async (key, source) => {
+        const result = await internals.executeVmReconcileForCg(key, source);
+        gotten.push(h.recovered.size);
+        return result;
+      },
+      vi.fn(),
+    );
+    internals.vmReconcileScheduling = runtime;
+    vi.useFakeTimers();
+    try {
+      await runtime.dispatch(localCgId, 'live');
+      await runtime.waitForIdle();
+      expect(gotten).toEqual([8, 15, 19, 24]);
+      expect(cursor.watermark).toBe(24);
+    } finally {
+      await runtime.close();
+      vi.useRealTimers();
+      await h.agent.stop();
+    }
+  });
+
+  it('goes back for the assets of a pass that failed as soon as it has got others', async () => {
+    const { h, internals } = await reconcilingHost({ targetCount: 15, maxOrdinalsPerPass: 10 });
+    const look = h.internals.reconcileChainOrdinal;
+    let refuse = true;
+    const looked: number[][] = [];
+    h.internals.reconcileChainOrdinal = async (...args) => {
+      looked.at(-1)!.push(args[2]);
+      if (args[2] === 4 && refuse) throw new Error('chain read refused');
+      return look(...args);
+    };
+    const pass = async () => {
+      looked.push([]);
+      return (await internals.executeVmReconcileForCg(localCgId, 'live')).result;
+    };
+    try {
+      await expect(pass()).rejects.toThrow('chain read refused');
+      refuse = false;
+      expect(await pass()).toMatchObject({ pending: 5, shouldContinueImmediately: true });
+      expect(await pass()).toMatchObject({ pending: 0, shouldContinueImmediately: false });
+      // The scan went on where that pass had to stop, and only then came back for its assets.
+      expect(looked.map((ordinals) => [...new Set(ordinals)])).toEqual([
+        [0, 1, 2, 3, 4], [5, 6, 7, 8, 9, 10, 11, 12, 13, 14], [0, 1, 2, 3, 4],
+      ]);
+    } finally {
+      await h.agent.stop();
+    }
+  });
+
+  it('keeps its next turn when its subscription is stored again while it waits', async () => {
+    // The end of a graph's first catch-up stores its subscription with the
+    // result, and a slice of its download has often just given its turn away.
+    const { h, internals, cursor } = await reconcilingHost({ targetCount: 4, maxOrdinalsPerPass: 2 });
+    const subscription = storedSubscription(internals);
+    const passes: string[] = [];
+    let whileItWaits = subscription.storeAgain;
+    const runtime = new VmReconcileSchedulingRuntime(
+      async (key, source) => {
+        passes.push(key);
+        if (key === localCgId) return internals.executeVmReconcileForCg(key, source);
+        whileItWaits();
+        return undefined;
+      },
+      vi.fn(),
+    );
+    internals.vmReconcileScheduling = runtime;
+    vi.useFakeTimers();
+    try {
+      const waitingGraph = () => runtime.retryLocalAdmission('waiting-graph', { isCurrent: () => true, canAdmit: () => true });
+      waitingGraph();
+      await runtime.dispatch(localCgId, 'live');
+      await runtime.waitForIdle();
+      expect(passes).toEqual([localCgId, 'waiting-graph', localCgId]);
+      expect(cursor.watermark).toBe(4);
+
+      // A graph that is no longer followed gives its place up.
+      passes.length = 0;
+      Object.assign(cursor, { watermark: 0, scanOrdinal: 0 });
+      cursor.ahead.clear();
+      h.recovered.clear();
+      whileItWaits = subscription.unfollow;
+      waitingGraph();
+      await runtime.dispatch(localCgId, 'live');
+      await runtime.waitForIdle();
+      expect(passes).toEqual([localCgId, 'waiting-graph']);
+    } finally {
+      await runtime.close();
+      vi.useRealTimers();
+      await h.agent.stop();
+    }
+  });
+
+  it.each([
+    ['fetches when the slot is free again although its subscription was stored again', 'storeAgain', 3],
+    ['gives up when it is no longer followed', 'unfollow', 0],
+  ] as const)('a graph that was refused the slot %s', async (_name, change, watermark) => {
+    const { h, internals, cursor, wirePeers } = await reconcilingHost({ targetCount: 3, maxOrdinalsPerPass: 10 });
+    const subscription = storedSubscription(internals);
+    const phonebook = await phonebookInSlot();
+    const passes: string[] = [];
+    const runtime = new VmReconcileSchedulingRuntime(
+      async (key, source) => {
+        passes.push(key);
+        return internals.executeVmReconcileForCg(key, source);
+      },
+      vi.fn(),
+    );
+    internals.vmReconcileScheduling = runtime;
+    vi.useFakeTimers();
+    try {
+      await runtime.dispatch(localCgId, 'live');
+      await runtime.waitForIdle();
+      expect(wirePeers).toEqual([]);
+
+      subscription[change]();
+      await phonebook.release();
+      // No sweep runs here: only its own place in the line can bring it back.
+      await vi.advanceTimersByTimeAsync(10_000);
+      await runtime.waitForIdle();
+      expect(passes).toHaveLength(change === 'storeAgain' ? 2 : 1);
+      expect(cursor.watermark).toBe(watermark);
+    } finally {
+      await phonebook.release();
       await runtime.close();
       vi.useRealTimers();
       await h.agent.stop();

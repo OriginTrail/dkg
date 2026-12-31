@@ -11,6 +11,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter } from 'react-router-dom';
 
+vi.mock('../src/ui/lib/nodeEventStream.js', () => import('./helpers/event-source-stream.js'));
+
 const fetchCurrentAgentMock = vi.fn();
 const fetchLocalAgentIntegrationsMock = vi.fn();
 const apiFetchContextGraphsMock = vi.fn();
@@ -283,7 +285,7 @@ describe('PanelLeft — sidebar cleanup + collapsible sections', () => {
     const items = container.querySelector('.v10-sidebar-marketplace-items');
     expect(items?.textContent).toContain('Browse');
     expect(items?.textContent).toContain('Plans');
-    expect(items?.textContent).toContain('Access');
+    expect(items?.textContent).toContain('API keys');
     expect(items?.textContent).toContain('Operate');
     expect(items?.querySelector('.lucide-store')).toBeTruthy();
     expect(items?.querySelector('.lucide-clipboard-list')).toBeTruthy();

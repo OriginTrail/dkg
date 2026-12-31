@@ -96,7 +96,8 @@ export const KEY_GONE = new Set(['missing_key', 'unknown_key', 'revoked_key', 'e
 /**
  * The gateway's refusals given before it calls a seller: the caller's key,
  * rate and services, the request, the epoch, the subscription and its budget,
- * a seller to route to, the session key and the key's budget. Nothing was
+ * a seller to route to, the session key and the key's budget; and a call too
+ * long for the model, which its backend refused unserved. Nothing was
  * charged for these. Any other failure of a call that went out (no answer, an
  * answer that cannot be read, a seller that did not answer or refused, a
  * receipt that failed its check, a failure the node does not explain) leaves

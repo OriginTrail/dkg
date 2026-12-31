@@ -53,6 +53,13 @@ export interface ResolveFinalizedAssertionAuthorParams {
    * changes the caller identity used for CG registration / curator stamping.
    */
   selectedAuthorAgentAddress?: string;
+  /**
+   * Authors whose seal for this name is kept elsewhere: a catalog share brings it
+   * into the graph's catalog metadata. Asked only when `_meta` does not already
+   * hold the selected author's or the caller's own seal. With an address it answers
+   * for that author alone, which takes no scan of the catalog metadata.
+   */
+  otherAuthors?: (only?: string) => Promise<readonly string[]>;
 }
 
 /**
@@ -86,6 +93,7 @@ export async function resolveFinalizedAssertionAuthor(
     subGraphName,
     callerAgentAddress,
     selectedAuthorAgentAddress,
+    otherAuthors,
   }: ResolveFinalizedAssertionAuthorParams,
 ): Promise<string | undefined> {
   if (!validateAssertionName(name).valid) return undefined;
@@ -150,11 +158,16 @@ export async function resolveFinalizedAssertionAuthor(
   // silent-drop this option exists to prevent. Only `undefined` is absent, matching the
   // HTTP boundary, which 400s every other malformed value. Anything present that names no
   // resident candidate fails closed below.
+  // 1. Without a selection, prefer the caller's own KA (preserves today's self-publish exactly).
+  const wanted = selectedAuthorAgentAddress !== undefined ? selectedAuthorAgentAddress : callerAgentAddress || undefined;
+  const resident = wanted === undefined
+    ? undefined : candidates.find((a) => knowledgeAssetAgentAddressesEqual(a, wanted));
+  if (resident) return resident;
+  const found = wanted === undefined ? undefined : (await otherAuthors?.(wanted))?.[0];
+  if (found) return found;
+  // Whoever else has this name makes it ambiguous, or is named in the refusal below.
+  candidates.push(...(await otherAuthors?.() ?? []));
   if (selectedAuthorAgentAddress !== undefined) {
-    const selected = candidates.find(
-      (a) => knowledgeAssetAgentAddressesEqual(a, selectedAuthorAgentAddress),
-    );
-    if (selected) return selected;
     throw Object.assign(
       new Error(
         `Cannot publish "${name}" in context graph "${contextGraphId}": selected author ` +
@@ -167,11 +180,6 @@ export async function resolveFinalizedAssertionAuthor(
     );
   }
   if (candidates.length === 0) return undefined;
-  // 1. Prefer the caller's own KA (preserves today's self-publish exactly).
-  if (callerAgentAddress) {
-    const own = candidates.find((a) => knowledgeAssetAgentAddressesEqual(a, callerAgentAddress));
-    if (own) return own;
-  }
   const distinct = distinctAuthors(candidates);
   if (distinct.length === 1) return distinct[0];
   throw Object.assign(

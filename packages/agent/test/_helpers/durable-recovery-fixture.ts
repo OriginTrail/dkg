@@ -13,7 +13,7 @@ import type { ContextGraphSub } from '../../src/dkg-agent-types.js';
 import { SYNC_PAGE_SIZE } from '../../src/dkg-agent-constants.js';
 import type { MemorySyncCheckpointStore } from '../../src/sync/checkpoint/state.js';
 import type { DurableSyncContext } from '../../src/sync/requester/durable-sync.js';
-import { authenticateVerifiedGraphScopedAsset, materializeVerifiedGraphScopedAsset } from '../../src/sync/requester/graph-scoped-materialization.js';
+import { authenticateVerifiedGraphScopedAsset, materializeVerifiedGraphScopedAsset, recoverVerifiedGraphScopedAsset } from '../../src/sync/requester/graph-scoped-materialization.js';
 import { deleteSyncPageCheckpoint, fetchSyncPages } from '../../src/sync/requester/page-fetch.js';
 import { processDurableBatchForWire } from '../../src/sync-verify-worker-impl.js';
 import type { DurableBatchVerificationMode } from '../../src/sync-verify-worker.js';
@@ -38,11 +38,11 @@ export interface AssetFixture {
   readonly rootHex: string;
 }
 
-export function asset(kaNumber: number, version = '1', privateOnly = false): AssetFixture {
+export function asset(kaNumber: number, version = '1', privateOnly = false, rows = 4 + kaNumber): AssetFixture {
   const ual = `did:dkg:hardhat:31337/0x00000000000000000000000000000000000000ef/${kaNumber}`;
   const graph = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, version));
   const privateRoot = privateOnly ? new Uint8Array(32).fill(0x66) : undefined;
-  const payload = Array.from({ length: privateOnly ? 0 : 4 + kaNumber }, (_, index): Quad => ({
+  const payload = Array.from({ length: privateOnly ? 0 : rows }, (_, index): Quad => ({
     subject: `urn:held-restart:${kaNumber}:${index}`,
     predicate: 'urn:held-restart:value',
     object: `"v${version}-${index}"`,
@@ -154,6 +154,8 @@ export interface RecoveryFixtureOptions {
     readonly afterAssetStore?: () => Promise<void>;
   };
   readonly noChain?: boolean;
+  /** Leave a copy that is already exact as it is, as recovery does in the node. */
+  readonly keepHeldCopy?: boolean;
 }
 
 /** Shared physical store, peer transport and materialization ports; no recovery executor. */
@@ -179,7 +181,7 @@ export function createRecoveryFixture(serving: RecoveryPeers, options: RecoveryF
     bindingGeneration: () => options.lifecycle?.bindingGeneration?.() ?? 0, isBindingGenerationCurrent: (_id, captured) => captured === (options.lifecycle?.bindingGeneration?.() ?? 0),
     track: () => {}, verifyBinding: async () => true,
     persistSubscription: async () => { throw new Error('already bound'); },
-    bindSubscription: () => { throw new Error('already bound'); }, recordDrops: () => {}, reconcile: async () => {},
+    bindSubscription: () => { throw new Error('already bound'); }, recordDrops: () => {}, reconcile: async () => {}, assetStored: () => {},
   }).forOperation({ ctx, contextGraphId: CG, authority: {
     coalescing: 'owner-only', admitVerifiedPage() {}, isRegisteredPublic: () => true,
     authenticate: () => { throw new Error('materialization supplied below'); },
@@ -238,7 +240,8 @@ export function createRecoveryFixture(serving: RecoveryPeers, options: RecoveryF
           confirmation: { kind: 'finalized-materialization' },
         },
       );
-      const result = await materializeVerifiedGraphScopedAsset({ store, asset: { ...verified, metadataQuads } });
+      const request = { store, asset: { ...verified, metadataQuads } };
+      const result = options.keepHeldCopy ? (await recoverVerifiedGraphScopedAsset(request)).outcome : await materializeVerifiedGraphScopedAsset(request);
       await options.mutations?.afterAssetStore?.();
       return result;
     },

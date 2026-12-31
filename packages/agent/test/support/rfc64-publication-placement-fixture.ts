@@ -46,6 +46,7 @@ import {
   TripleStoreAsyncLiftPublisher,
   generateAssertionCreatedMetadata,
   generateAssertionPromotedMetadata,
+  generateGraphKnowledgeAssetMetadata, materializedVersionQuad,
   type AsyncKnowledgeAssetVmPublishRecoveryEvidence,
   type AsyncLiftPublisherConfig,
   type KnowledgeAssetVmPublishRequest,
@@ -266,7 +267,7 @@ interface PlacementAgentInternalsV1 {
   repairObservedRfc64FinalizedPrivateCatalogPlacementV1(
     repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>,
     placement: CatalogPlacementAttemptV1,
-  ): Promise<'repaired' | 'already-complete'>;
+  ): import('../../src/internal/confirmed-placement-repair.js').PlacementAdmission;
   publishRfc64FinalizedPrivateCatalogPlacementV1(
     repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>,
     placement: CatalogPlacementAttemptV1,
@@ -694,6 +695,8 @@ export interface PublicationPathV1 {
 export function createPublicationPathV1(
   fixture: PlacementAgentV1,
   config: Partial<AsyncLiftPublisherConfig> = {},
+  /** The VM content is here, stamped with this block; the transaction is mined in block 77. */
+  seededVersionBlock?: number,
 ): PublicationPathV1 {
   const { agent, clock } = fixture;
   let ids = 0;
@@ -706,10 +709,13 @@ export function createPublicationPathV1(
   const path: Pick<PublicationPathV1, 'materialization'> = { materialization: 'promoted' };
   vi.spyOn(agent, 'getContextGraphOnChainId').mockResolvedValue('1');
   // Recovery asks the agent's own finalization handler whether the VM content is there; only that
-  // answer is staged.
-  vi.spyOn(agent.getOrCreateFinalizationHandler(), 'handleChainReconciledKC').mockImplementation(async () => {
-    fixture.record(`vm-materialization:${path.materialization}`);
-    return path.materialization;
+  // answer is staged, unless the VM content is seeded with a version stamp: then the handler itself looks.
+  const handler = agent.getOrCreateFinalizationHandler();
+  const reconcile = handler.handleChainReconciledKC.bind(handler);
+  vi.spyOn(handler, 'handleChainReconciledKC').mockImplementation(async (input, ctx) => {
+    const outcome = seededVersionBlock === undefined ? path.materialization : await reconcile(input, ctx);
+    fixture.record(`vm-materialization:${outcome}`);
+    return outcome;
   });
 
   const publisher = new TripleStoreAsyncLiftPublisher(agent.store, {
@@ -740,6 +746,26 @@ export function createPublicationPathV1(
         // The last thing the agent's queued executor does once the publisher reports `confirmed`,
         // with the seal it rebuilds from the queued request.
         const seal = assertionSealFromQueuedKnowledgeAssetVmPublishRequest(request);
+        if (seededVersionBlock !== undefined) {
+          // The executor materialized VM before catalog placement started.
+          const ual = request.kaUal!;
+          const scope = createGraphKnowledgeAssetScope(ual, request.assertionVersion!);
+          const graph = knowledgeAssetLayerGraphUri(CONTEXT_GRAPH_ID, MemoryLayer.VerifiableMemory, scope);
+          await agent.store.insert([
+            ...PROJECTION_QUADS.map(q => ({ ...q, graph })),
+            ...generateGraphKnowledgeAssetMetadata({
+              contextGraphId: CONTEXT_GRAPH_ID, ual, assertionVersion: scope.assertionVersion, merkleRoot: seal.merkleRoot,
+              assertionGraph: graph, publicTripleCount: Number(seal.publicTripleCount), privateTripleCount: 0,
+              publisherPeerId: agent.peerId, timestamp: new Date(), authorAddress: request.seal.authorAddress,
+              accessPolicy: request.accessPolicy ?? 'ownerOnly', allowedPeers: [...(request.allowedPeers ?? [])],
+            }, { status: 'confirmed', confirmation: { kind: 'transaction', provenance: {
+              batchId: BigInt(request.seal.reservedKaId!), txHash: asset.txHash, blockNumber: 77,
+              blockTimestamp: 1, chainId: 'mock', publisherAddress: AUTHOR,
+            } } }),
+            materializedVersionQuad(contextGraphMetaUri(CONTEXT_GRAPH_ID), ual, { blockNumber: seededVersionBlock, txIndex: 4 }),
+          ]);
+          vi.spyOn(handler as any, 'verifyChainCgBinding').mockResolvedValue(true);
+        }
         try {
           await afterConfirmedGraphScopedVmPublishV1(agent, {
             status: 'confirmed',

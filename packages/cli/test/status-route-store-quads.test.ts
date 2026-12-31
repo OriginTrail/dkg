@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiClient } from '../src/api-client.js';
 import { registerLifecycleCommands } from '../src/commands/lifecycle.js';
 import * as manifest from '../src/daemon/manifest.js';
+import { STORE_IDENTITY_READ } from '../src/daemon/store-health-check.js';
 import { handleStatusRoutes } from '../src/daemon/routes/status.js';
 import { invalidateExternalStoreQuadsCache } from '../src/daemon/store-quads-cache.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
@@ -964,6 +965,34 @@ describe('/api/status store reachability check', () => {
     return await response.json() as StatusBody;
   }
 
+  const blazegraph = { backend: 'blazegraph', options: { url: 'http://127.0.0.1:9/bigdata/sparql' } } as const;
+  const namedGraphProbe = `${STORE_IDENTITY_READ} LIMIT 1`;
+
+  it.each(['empty', 'failed'] as const)('checks a named graph on Blazegraph when a bare ASK works (%s)', async response => {
+    const queries: string[] = [];
+    const { server, baseUrl } = await startStatusServer(async (sparql) => {
+      queries.push(sparql);
+      if (isAsk(sparql)) return ASK_TRUE;
+      if (response === 'failed') throw new Error('store request failed');
+      return { type: 'bindings', bindings: [] };
+    }, blazegraph);
+    try {
+      await fetch(`${baseUrl}/api/status`).then(result => result.json());
+      expect(queries).toEqual([]);
+      const reading = await fetchProbed(baseUrl);
+      expect(reading).toMatchObject({
+        storeReachability: { empty: 'reachable', failed: 'unreachable' }[response],
+        storeQuadsStatus: 'not-requested',
+      });
+      expect(queries).toEqual([namedGraphProbe]);
+      // Independently pin the named graph and identity pattern as well as
+      // checking that the route and startup share one query.
+      expect(queries[0]).toMatch(/GRAPH\s+<urn:dkg:store-meta>\s*\{\s*<urn:dkg:store-tag>\s+<urn:dkg:storeTaggedFor>\s+\?name\s*\}\s*\}\s*LIMIT\s+1\s*$/i);
+    } finally {
+      await closeServer(server);
+    }
+  });
+
   it.each([
     ['an external SPARQL store', SPARQL_HTTP_STORE],
     ['a managed oxigraph-server', MANAGED_OXIGRAPH_STORE],
@@ -1007,16 +1036,28 @@ describe('/api/status store reachability check', () => {
     }
   });
 
-  it('replies no-answer within its five-second bound for a store that never answers', async () => {
-    const { server, baseUrl } = await startStatusServer(() => new Promise<unknown>(() => {}));
+  it.each([
+    ['ordinary SPARQL', SPARQL_HTTP_STORE, 'ASK { ?s ?p ?o }'],
+    ['Blazegraph', blazegraph, namedGraphProbe],
+  ] as const)('replies no-answer within five seconds when %s stalls', async (_label, store, expected) => {
+    const held = deferred<unknown>();
+    const queries: string[] = [];
+    const { server, baseUrl } = await startStatusServer(async sparql => {
+      queries.push(sparql);
+      if (store === blazegraph && isAsk(sparql)) return ASK_TRUE;
+      return held.promise;
+    }, store);
     const startedAt = performance.now();
-
     try {
-      expect((await fetchProbed(baseUrl)).storeReachability).toBe('no-answer');
+      expect(await fetchProbed(baseUrl)).toMatchObject({
+        storeReachability: 'no-answer', storeQuadsStatus: 'not-requested',
+      });
       const waitedMs = performance.now() - startedAt;
       expect(waitedMs).toBeGreaterThanOrEqual(4_900);
       expect(waitedMs).toBeLessThan(15_000);
+      expect(queries).toEqual([expected]);
     } finally {
+      held.resolve(store === blazegraph ? { type: 'bindings', bindings: [] } : ASK_TRUE);
       await closeServer(server);
     }
   }, 30_000);

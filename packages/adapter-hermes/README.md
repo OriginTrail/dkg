@@ -151,7 +151,7 @@ with ownership metadata and leaves a non-managed file untouched.
 | Key | Default | Purpose |
 | --- | --- | --- |
 | `daemon_url` | `http://127.0.0.1:9200` | DKG daemon HTTP URL. Env `DKG_DAEMON_URL` overrides at runtime. |
-| `dkg_home` | resolved from the target daemon | DKG config home used to read `auth.token`; supports monorepo `.dkg-dev` and packaged `.dkg` installs. |
+| `dkg_home` | resolved from the target daemon | DKG config home used to read `auth.token`; supports monorepo `.dkg-dev` and packaged `.dkg` installs. Setup leaves it out for an address that this home's token is not for (see below). |
 | `bridge.gatewayUrl` | `http://127.0.0.1:8642` | Hermes OpenAI-compatible API server base used by Node UI chat. |
 | `bridge.url` | unset | Optional custom loopback `/health`, `/send`, `/stream` bridge. |
 | `bridge.healthUrl` | derived | Optional health check URL tied to the configured transport base. |
@@ -164,6 +164,17 @@ with ownership metadata and leaves a non-managed file untouched.
 
 Environment token override order is `DKG_API_TOKEN`, `DKG_AUTH_TOKEN`, the
 setup-resolved `dkg_home`, `DKG_HOME`, then `~/.dkg`.
+
+The `auth.token` of a node home is used for a daemon on this computer
+(`localhost`, `127.x.x.x`, `[::1]`, `0.0.0.0`, `[::]`, or an IP address that this
+computer has; host names are not looked up), or at the `apiHost` and port that
+the home's `config.json` names. For a daemon at any other address, set
+`DKG_AUTH_TOKEN` to that node's token. Or save that token as `auth.token` in a
+folder of its own, run `dkg hermes setup`, and then set `dkg_home` to the folder,
+next to `daemon_url` in `$HERMES_HOME/dkg.json`. Setup rewrites that file and
+leaves out a `dkg_home` you set for another address. A folder with a
+`config.json` or `config.yaml` counts as a node's home, so its token goes only
+where that home allows.
 
 ## Hermes Memory Provider
 
@@ -180,7 +191,8 @@ When replacing a non-DKG provider, setup performs writes in this order:
    `priorMemoryProvider = { provider, configBackupPath, capturedAt }` recording
    the intent to swap. This write happens **before** any destructive change.
 2. `<hermesHome>/config.yaml.bak.<unix-ts-ms>` is written as a sibling of
-   `config.yaml`, holding the pre-replacement bytes verbatim.
+   `config.yaml`, holding the pre-replacement bytes verbatim and with the same
+   file permissions.
 3. `<hermesHome>/config.yaml` is rewritten with the managed
    `# BEGIN/END DKG ADAPTER HERMES MANAGED` block selecting `memory.provider:
    dkg`.
@@ -195,8 +207,11 @@ never overwritten by re-runs or interrupted re-attempts.
 Restore is invoked by `dkg hermes disconnect --restore-provider`,
 `dkg hermes uninstall` (unconditional), and the Node UI Disconnect button
 (unconditional). It tries surgical line-rewrite of `memory.provider` first
-(preserving unrelated `config.yaml` edits), then falls back to atomic rename
-of the captured backup file. Restore failure does not roll back disconnect —
+(preserving unrelated `config.yaml` edits), then falls back to writing the
+captured backup into `config.yaml`, which keeps its owner, group and mode; the
+backup is removed after that. If the backup is private and `config.yaml` has
+become readable for its group or for everyone since, that access is removed. If `config.yaml` is gone or can't be written, the
+backup is renamed to it. Restore failure does not roll back disconnect —
 the integration stays disconnected and the restore error surfaces as a
 warning on the Node UI row.
 
@@ -235,6 +250,8 @@ client, and payload contracts that call into them.
 | `POST /api/hermes-channel/send` | Forward a non-streaming Node UI message to Hermes. |
 | `POST /api/hermes-channel/stream` | Forward a streaming Node UI message and proxy SSE frames back to the UI. |
 | `POST /api/hermes-channel/persist-turn` | Persist a completed Hermes turn through DKG chat memory with duplicate-turn protection. |
+
+`send` and `stream` need the node token; an agent's own token gets `403`.
 
 The daemon forwards Node UI chat to Hermes' OpenAI-compatible API server at
 `http://127.0.0.1:8642` by default. Since Hermes v0.15.0 that API server
@@ -327,6 +344,9 @@ daemon runs on Windows, use a daemon URL reachable from WSL:
 ```bash
 dkg hermes setup --profile research --daemon-url http://<windows-host-ip>:9200
 ```
+
+The daemon is then at another address than WSL2's own, so set `DKG_AUTH_TOKEN` to
+the Windows node's token (see [Adapter Config](#adapter-config)).
 
 ### Uninstall and reconnect
 
@@ -426,4 +446,4 @@ Apache-2.0
 
 `dkg_query` supports a sub-graph together with any memory view. Use `sub_graph_name` in Hermes/OpenClaw or `subGraphName` in MCP. Exact assertion selectors require the working-memory view; exact verified-graph selectors target verifiable-memory; the legacy no-view selector remains supported. Omitting the WM owner keeps the daemon identity default, and explicit owners remain subject to daemon authorization.
 
-Memory search accepts the same sub-graph option only with a project distinct from `agent-context`. It scopes the three project layers while leaving the three agent-context layers unchanged. Names must be non-empty, non-reserved flat names. A failed scoped search never falls back to an unscoped cache.
+Memory search accepts the same sub-graph option only with a project distinct from `agent-context`. It scopes the three project layers while leaving the three agent-context layers unchanged. Names must be non-empty, non-reserved flat names. A failed scoped search never falls back to an unscoped cache. When a layer can't be read, the answer lists it in `not_searched` and says in `note` that hits may be missing. If no layer can be read, the hits come from the local cache (layer `local-cache`); `offline: true` then means that the node could not be reached.

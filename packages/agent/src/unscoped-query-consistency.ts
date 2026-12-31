@@ -3,12 +3,14 @@
 import {
   UNSCOPED_QUERY_INVALIDATED_CODE,
   UNSCOPED_QUERY_INVALIDATED_MESSAGE,
+  UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH_CODE,
 } from '@origintrail-official/dkg-core';
 import { asGraphWriteRevisionSource } from '@origintrail-official/dkg-storage';
 
-const unsupported = () => new Error(
+/** The store never gains that coverage, so the error is not retryable: naming a context graph is the way out. */
+const unsupported = () => Object.assign(new Error(
   'Unscoped query requires a store with all-writer consistency coverage; specify contextGraphId to scope the query',
-);
+), { code: UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH_CODE });
 
 /**
  * A local write or a read-authority change landed inside the interval an

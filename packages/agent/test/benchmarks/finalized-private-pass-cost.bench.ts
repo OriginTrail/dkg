@@ -25,6 +25,7 @@
  * The authority reader is synthetic and cheap, so on a node a read per marker costs more than here.
  * PRIVATE_PLACEMENT_PASS_BENCH_OUT names a JSON file for the samples.
  */
+import { admittedPlacement } from '../support/admitted-placement.js';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -112,10 +113,10 @@ function supervisor(store: Rfc64FinalizedPrivatePlacementRepairStoreV1, calls: C
     listFinalizedPrivateRepairsAsync: (signal) => store.listAsync(signal),
     readPrivateFailure: (repair) => { calls.failureReads += 1; return store.readFailure(repair); },
     writePrivateFailures: (entries) => { calls.failureWrites += 1; store.writeFailures(entries); },
-    repairFinalizedPrivatePlacement: async () => {
+    repairFinalizedPrivatePlacement: admittedPlacement(async () => {
       calls.attempts += 1;
       throw new AuthorCatalogFullErrorV1(HELD, 1);
-    },
+    }),
     reconcile: async () => null,
     readAppliedCatalogHead: () => {
       calls.heads += 1;

@@ -274,6 +274,11 @@ export interface BasePublicationOptions {
   accessPolicy?: 'public' | 'ownerOnly' | 'allowList';
   /** Allowed peer IDs when accessPolicy is allowList. */
   allowedPeers?: string[];
+  /**
+   * For a graph-scoped version that was shared before: who may read its private part stays as the share recorded it.
+   * `accessPolicy` and `allowedPeers` then only describe the asset in its metadata.
+   */
+  keepPrivateAccess?: boolean;
   manifest?: KAManifestEntry[];
   operationCtx?: OperationContext;
   /**
@@ -426,7 +431,9 @@ export interface BasePublicationOptions {
   /**
    * On-chain publish lifetime in epochs. Omitted ordinary publishes use
    * {@link DEFAULT_PUBLISH_EPOCHS}; PCA-funded publishes with no explicit
-   * override are coerced to the PCA lockDurationEpochs for discount parity.
+   * override can use the PCA lockDurationEpochs. Explicit values are preserved.
+   * Initial PCA payment requires an exact match, an active account, registration
+   * and sufficient coverage. Any mismatch charges the signing wallet full TRAC.
    */
   publishEpochs?: number;
   /**

@@ -52,6 +52,11 @@
 #   DEVNET_SNAPSHOT_GC_INTERVAL_MS
 #                 How often the snapshot collector runs (only written when set;
 #                 the node default is 5 minutes).
+#   DEVNET_MULTICALL3=0
+#                 Start without Multicall3 on the chain. By default it is there, as
+#                 on the chains of our networks, and nodes send their chain reads
+#                 in bundles through it. A devnet that runs with the contract has to
+#                 be stopped first.
 #   DEVNET_RPC_BUDGET=shipped
 #                 Keep each node's shipped chain RPC request budget. By default
 #                 (`local`) nodes get a budget sized for the one local chain
@@ -81,6 +86,9 @@ UI_LOGFILE="$DEVNET_DIR/node-ui.log"
 # stay on the same config -- a split would compile with one solc but execute on
 # another hardfork -- so the path is defined ONCE here and reused by both.
 HARDHAT_CONFIG="hardhat.devnet.config.ts"
+# The PID of the Hardhat node this run of the script has started. It stays empty
+# when the chain was already running: other processes may be using that one.
+HARDHAT_STARTED_PID=""
 NUM_OP_WALLETS=3
 # Hardhat block interval (ms). Without interval mining, Hardhat only mines
 # when a tx arrives → block.number / block.timestamp freeze the moment the
@@ -103,6 +111,7 @@ DEVNET_SNAPSHOT_GC_HARD_RESERVE_BYTES="${DEVNET_SNAPSHOT_GC_HARD_RESERVE_BYTES:-
 DEVNET_SNAPSHOT_GC_TRIGGER_FREE_BYTES="${DEVNET_SNAPSHOT_GC_TRIGGER_FREE_BYTES:-536870912}"
 DEVNET_SNAPSHOT_GC_TARGET_FREE_BYTES="${DEVNET_SNAPSHOT_GC_TARGET_FREE_BYTES:-1073741824}"
 DEVNET_RPC_BUDGET="${DEVNET_RPC_BUDGET:-local}"
+DEVNET_MULTICALL3="${DEVNET_MULTICALL3:-1}"
 BLAZEGRAPH_PORT="${DEVNET_BLAZEGRAPH_PORT:-9999}"
 BLAZEGRAPH_CONTAINER="${DEVNET_DOCKER_NAME_PREFIX}-blazegraph"
 BLAZEGRAPH_LOG_MAX_SIZE="200m"
@@ -174,19 +183,34 @@ ensure_built() {
   fi
 }
 
+# Whether a process is the chain that this script started for this DEVNET_DIR:
+# its command line, its working directory and the log it writes to. A second
+# devnet of the same checkout writes to another log, and its chain isn't ours.
+# `ps -ww`: without it the end of a long command line is cut off under COLUMNS.
+is_devnet_hardhat() {
+  local pid="$1" cmdline files evm_dir log_dir
+  command -v lsof >/dev/null 2>&1 || return 1
+  cmdline=$(ps -ww -p "$pid" -o command= 2>/dev/null || true)
+  case "$cmdline" in
+    *hardhat/internal/cli/bootstrap*" node --port $HARDHAT_PORT --no-deploy --config $HARDHAT_CONFIG") ;;
+    *) return 1 ;;
+  esac
+  evm_dir=$(cd "$REPO_ROOT/packages/evm-module" 2>/dev/null && pwd -P) || return 1
+  log_dir=$(cd "$DEVNET_DIR/hardhat" 2>/dev/null && pwd -P) || return 1
+  files=$(lsof -a -p "$pid" -d cwd,1 -Fn 2>/dev/null | sed -n 's/^n//p' || true)
+  case $'\n'"$files"$'\n' in *$'\n'"$evm_dir"$'\n'*) ;; *) return 1 ;; esac
+  case $'\n'"$files"$'\n' in *$'\n'"$log_dir/node.log"$'\n'*) ;; *) return 1 ;; esac
+}
+
 find_hardhat_pid_by_port() {
   command -v lsof >/dev/null 2>&1 || return 1
 
-  local raw_pids pid cmdline
+  local raw_pids pid
   raw_pids=$(lsof -nP -iTCP:"$HARDHAT_PORT" -sTCP:LISTEN -t 2>/dev/null | sort -u || true)
   for pid in $raw_pids; do
-    cmdline=$(ps -p "$pid" -o command= 2>/dev/null || true)
-    case "$cmdline" in
-      *"$REPO_ROOT"*hardhat*"node --port $HARDHAT_PORT"*)
-        echo "$pid"
-        return 0
-        ;;
-    esac
+    is_devnet_hardhat "$pid" || continue
+    echo "$pid"
+    return 0
   done
   return 1
 }
@@ -197,7 +221,9 @@ refresh_hardhat_pidfile() {
 
   if [ -f "$pidfile" ]; then
     pid=$(cat "$pidfile" 2>/dev/null || true)
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    # The number may belong to another process by now. Without lsof nobody can tell.
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null &&
+        { ! command -v lsof >/dev/null 2>&1 || is_devnet_hardhat "$pid"; }; then
       echo "$pid"
       return 0
     fi
@@ -215,25 +241,90 @@ refresh_hardhat_pidfile() {
   return 1
 }
 
+hardhat_artifact_key() {
+  local key
+  key=$(node "$REPO_ROOT/scripts/lib/devnet-hardhat-artifacts.mjs" "$REPO_ROOT/packages/evm-module" "$HARDHAT_CONFIG") || return 1
+  [ -n "$key" ] || return 1
+  echo "$key"
+}
+
+# A process that has ended but that nobody has waited for yet still has its PID.
+process_ended() {
+  ! kill -0 "$1" 2>/dev/null && return 0
+  case "$(ps -p "$1" -o stat= 2>/dev/null || true)" in Z*) return 0 ;; esac
+  return 1
+}
+
+# Never use a stale pidfile as permission to signal another process.
+stop_owned_hardhat() {
+  local pid="$1" remaining="${2:-150}"
+  if ! [[ "$pid" =~ ^[1-9][0-9]*$ ]] || ! is_devnet_hardhat "$pid"; then
+    log "ERROR: PID $pid can't be identified as the chain of $DEVNET_DIR. Not stopping it; check it with lsof."
+    return 1
+  fi
+  kill -TERM "$pid" || return 1
+  while [ "$remaining" -gt 0 ]; do
+    if process_ended "$pid" && hardhat_port_free; then
+      rm -f "$DEVNET_DIR/hardhat.pid"
+      return 0
+    fi
+    remaining=$((remaining - 1))
+    sleep 0.1
+  done
+  log "ERROR: Hardhat PID $pid or port $HARDHAT_PORT still active. Deployment files retained."
+  return 1
+}
+
+hardhat_port_free() {
+  if lsof -nP -iTCP:"$HARDHAT_PORT" -sTCP:LISTEN -t >/dev/null 2>&1; then return 1; fi
+  node -e '
+    const server = require("node:net").createServer();
+    server.once("error", () => process.exit(1));
+    server.listen(Number(process.argv[1]), "127.0.0.1", () => server.close());
+  ' "$HARDHAT_PORT"
+}
+
+# Tie the deployment to its process and generated addresses too. An old
+# empty marker cannot establish which contracts are running.
+hardhat_deployment_key() {
+  node -e '
+    const fs = require("node:fs");
+    const hash = require("node:crypto").createHash("sha256");
+    hash.update(JSON.stringify(process.argv.slice(1, 4)));
+    for (const file of process.argv.slice(4)) hash.update(fs.readFileSync(file));
+    console.log(hash.digest("hex"));
+  ' "$DEVNET_ARTIFACT_KEY" "$1" "$HARDHAT_PORT" "$DEVNET_DIR/hardhat/hub_address" \
+    "$REPO_ROOT/packages/evm-module/deployments/localhost_contracts.json"
+}
+
+# From here until the marker is written the chain has no finished deployment,
+# and a second start would take it for a stale one and replace it.
+claim_hardhat_start() {
+  local claim="$DEVNET_DIR/hardhat/starting.pid" other
+  mkdir -p "$DEVNET_DIR/hardhat"
+  if ! (set -C; echo "$$" > "$claim") 2>/dev/null; then
+    other=$(cat "$claim" 2>/dev/null || true)
+    if [ -n "$other" ] && [ "$other" != "$$" ] && kill -0 "$other" 2>/dev/null; then
+      log "ERROR: another start (PID $other) is deploying to $DEVNET_DIR. Wait for it, or remove $claim."
+      return 1
+    fi
+    echo "$$" > "$claim"
+  fi
+}
+
+release_hardhat_start() {
+  rm -f "$DEVNET_DIR/hardhat/starting.pid"
+}
+
 start_hardhat() {
   local pidfile="$DEVNET_DIR/hardhat.pid"
-  local existing_pid
-
-  existing_pid=$(refresh_hardhat_pidfile || true)
-  if [ -n "$existing_pid" ]; then
-    log "Hardhat node already running (PID $existing_pid)"
-    return 0
+  if ! command -v lsof >/dev/null 2>&1; then
+    log "ERROR: Install lsof to verify Hardhat listener ownership before starting the devnet."
+    return 1
   fi
-
-  log "Starting Hardhat node on port $HARDHAT_PORT..."
+  local existing_pid marker="$DEVNET_DIR/hardhat/deployed"
   mkdir -p "$DEVNET_DIR/hardhat"
-
   cd "$REPO_ROOT/packages/evm-module"
-
-  # Remove stale deployment artifacts + marker so the fresh chain starts clean
-  rm -f "$REPO_ROOT/packages/evm-module/deployments/hardhat_contracts.json"
-  rm -f "$REPO_ROOT/packages/evm-module/deployments/localhost_contracts.json"
-  rm -f "$DEVNET_DIR/hardhat/deployed"
 
   # Focused smoke check for the devnet config itself: compile with it DIRECTLY
   # before booting anything. A typo in the config, a base-config shape drift
@@ -247,6 +338,27 @@ start_hardhat() {
     tail -20 "$DEVNET_DIR/hardhat/compile.log" >&2
     exit 1
   fi
+
+  DEVNET_ARTIFACT_KEY=$(hardhat_artifact_key) || return 1
+  existing_pid=$(refresh_hardhat_pidfile || true)
+  if [ -n "$existing_pid" ]; then
+    if [ -s "$marker" ] &&
+        [ -s "$DEVNET_DIR/hardhat/hub_address" ] && [ -s deployments/localhost_contracts.json ] &&
+        [ "$(cat "$marker")" = "$(hardhat_deployment_key "$existing_pid")" ] &&
+        [ "$(find_hardhat_pid_by_port || true)" = "$existing_pid" ]; then
+      log "Hardhat node already running (PID $existing_pid), deployed artifacts unchanged"
+      return 0
+    fi
+    log "Hardhat deployment is stale or unverified. Restarting the local chain."
+    stop_owned_hardhat "$existing_pid" || return 1
+  fi
+  if ! hardhat_port_free; then
+    log "ERROR: port $HARDHAT_PORT is in use by a process that is not the chain of $DEVNET_DIR. Stop it, or set HARDHAT_PORT."
+    return 1
+  fi
+  log "Starting Hardhat node on port $HARDHAT_PORT..."
+  rm -f deployments/hardhat_contracts.json deployments/localhost_contracts.json
+  rm -f "$marker" "$DEVNET_DIR/hardhat/hub_address"
 
   # --config "$HARDHAT_CONFIG" (defined up top): devnet-only solc 0.8.24 + cancun.
   # The full rationale lives in packages/evm-module/hardhat.devnet.config.ts.
@@ -286,6 +398,7 @@ start_hardhat() {
       process.stdout.write(String(child.pid) + "\n");
     ')
   echo "$hh_pid" > "$pidfile"
+  HARDHAT_STARTED_PID="$hh_pid"
   log "Hardhat node started (PID $hh_pid)"
 
   # Wait for it to be ready
@@ -294,6 +407,10 @@ start_hardhat() {
          -X POST -H "Content-Type: application/json" \
          -d '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}' \
          > /dev/null 2>&1; then
+      if [ "$(find_hardhat_pid_by_port || true)" != "$hh_pid" ]; then
+        log "ERROR: cannot verify the new Hardhat listener on port $HARDHAT_PORT"
+        return 1
+      fi
       log "Hardhat node ready"
       enable_hardhat_interval_mining
       return 0
@@ -329,6 +446,57 @@ enable_hardhat_interval_mining() {
   fi
 }
 
+# The deploy command and nothing else, so that a caller can test how it ended
+# without switching `set -e` off for any other step.
+run_hardhat_deploy() {
+  RPC_LOCALHOST="http://127.0.0.1:$HARDHAT_PORT" \
+    npx hardhat deploy --network localhost --config "$HARDHAT_CONFIG" \
+    > "$DEVNET_DIR/hardhat/deploy.log" 2>&1
+}
+
+show_failed_deploy() {
+  log "ERROR: Contract deployment failed. Last lines of $DEVNET_DIR/hardhat/deploy.log:"
+  tail -30 "$DEVNET_DIR/hardhat/deploy.log" >&2
+}
+
+# Stops the node of HARDHAT_STARTED_PID and waits until the process has ended
+# and nothing accepts a connection on the port (curl's exit code 7).
+stop_started_hardhat() {
+  local i answer
+  kill "$HARDHAT_STARTED_PID" 2>/dev/null || true
+  for i in $(seq 1 30); do
+    answer=0
+    curl -s -m 1 -o /dev/null "http://127.0.0.1:$HARDHAT_PORT" || answer=$?
+    if [ "$answer" -eq 7 ] && ! kill -0 "$HARDHAT_STARTED_PID" 2>/dev/null; then
+      rm -f "$DEVNET_DIR/hardhat.pid"
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+# A failed deployment leaves some contracts on the chain, and another one there
+# would put them all at other addresses. So it is tried once more only when this
+# run has started the chain, and on a new chain.
+deploy_again_on_new_chain() {
+  show_failed_deploy
+  [ -n "$HARDHAT_STARTED_PID" ] || exit 1
+  log "Stopping the Hardhat node started just now (PID $HARDHAT_STARTED_PID) to deploy once more on a new one..."
+  if ! stop_started_hardhat; then
+    log "ERROR: Hardhat port $HARDHAT_PORT is still in use. Not deploying again."
+    exit 1
+  fi
+  mv "$DEVNET_DIR/hardhat/deploy.log" "$DEVNET_DIR/hardhat/deploy-1.log"
+  mv "$DEVNET_DIR/hardhat/node.log" "$DEVNET_DIR/hardhat/node-1.log"
+  log "Starting the chain again. The logs of the first attempt are deploy-1.log and node-1.log in $DEVNET_DIR/hardhat"
+  start_hardhat
+  if ! run_hardhat_deploy; then
+    show_failed_deploy
+    exit 1
+  fi
+}
+
 deploy_contracts() {
   local marker="$DEVNET_DIR/hardhat/deployed"
 
@@ -339,9 +507,9 @@ deploy_contracts() {
 
   log "Deploying contracts to local Hardhat node..."
   cd "$REPO_ROOT/packages/evm-module"
-  RPC_LOCALHOST="http://127.0.0.1:$HARDHAT_PORT" \
-    npx hardhat deploy --network localhost --config "$HARDHAT_CONFIG" \
-    > "$DEVNET_DIR/hardhat/deploy.log" 2>&1
+  if ! run_hardhat_deploy; then
+    deploy_again_on_new_chain
+  fi
 
   # Extract Hub address from deployment log
   local hub_addr
@@ -357,8 +525,8 @@ deploy_contracts() {
   fi
 
   if [ -z "$hub_addr" ]; then
-    log "WARNING: Could not extract Hub address. Check $DEVNET_DIR/hardhat/deploy.log"
-    hub_addr="0x0000000000000000000000000000000000000000"
+    log "ERROR: Missing Hub address. Check $DEVNET_DIR/hardhat/deploy.log"
+    return 1
   fi
 
   echo "$hub_addr" > "$DEVNET_DIR/hardhat/hub_address"
@@ -397,7 +565,20 @@ deploy_contracts() {
     " 2>&1 | while read -r line; do log "$line"; done
   fi
 
-  touch "$marker"
+  local deployed_key
+  deployed_key=$(hardhat_artifact_key) || return 1
+  if [ "$deployed_key" != "$DEVNET_ARTIFACT_KEY" ]; then
+    log "ERROR: Contract artifacts changed during deployment. Run start again."
+    return 1
+  fi
+  local pid
+  pid=$(cat "$DEVNET_DIR/hardhat.pid") || return 1
+  if [ -z "$pid" ] || [ "$(find_hardhat_pid_by_port || true)" != "$pid" ]; then
+    log "ERROR: Hardhat listener changed during deployment."
+    return 1
+  fi
+  hardhat_deployment_key "$pid" > "$marker.tmp" || return 1
+  mv "$marker.tmp" "$marker" || return 1
   log "Contracts deployed. Hub address: $hub_addr"
 }
 
@@ -627,12 +808,26 @@ devnet_chain_config_block() {
 EOCHAIN
 }
 
+# The API port of a node: the apiPort of its config.json (addnode can give a
+# node another one, DEVNET_ADDNODE_API_PORT), else API_PORT_BASE + num - 1.
+node_api_port() {
+  local config="$DEVNET_DIR/node$1/config.json" port=""
+  if [ -f "$config" ]; then
+    port=$(NODE_CONFIG="$config" node -e '
+      const { apiPort } = JSON.parse(require("fs").readFileSync(process.env.NODE_CONFIG, "utf8"));
+      if (Number.isInteger(apiPort)) process.stdout.write(String(apiPort));
+    ' 2>/dev/null || true)
+  fi
+  echo "${port:-$((API_PORT_BASE + $1 - 1))}"
+}
+
+# Usage: create_node_config <num> [api port, instead of API_PORT_BASE + num - 1]
 create_node_config() {
   local node_num="$1"
   local node_dir="$DEVNET_DIR/node${node_num}"
   mkdir -p "$node_dir"
 
-  local api_port=$((API_PORT_BASE + node_num - 1))
+  local api_port="${2:-$((API_PORT_BASE + node_num - 1))}"
   local libp2p_port=$((LIBP2P_PORT_BASE + node_num - 1))
   local key_idx=$((node_num - 1))
   local node_role="edge"
@@ -1201,7 +1396,8 @@ start_node() {
 
   # Wait for API to be ready — relay node (1) gets extra time since first boot
   # compiles Solidity contracts which is CPU-intensive.
-  local api_port=$((API_PORT_BASE + node_num - 1))
+  local api_port
+  api_port=$(node_api_port "$node_num")
   local auth_token=""
   local -a auth_args=()
   if [ -f "$DEVNET_DIR/node1/auth.token" ]; then
@@ -1224,7 +1420,7 @@ start_node() {
   local i
   for i in $(seq 1 "$max_wait"); do
     [ -n "$node_pid" ] || node_pid=$(refresh_node_pidfile "$node_num" || true)
-    if curl -sf "${auth_args[@]}" "http://127.0.0.1:$api_port/api/status" > /dev/null 2>&1; then
+    if curl -sf ${auth_args[@]+"${auth_args[@]}"} "http://127.0.0.1:$api_port/api/status" > /dev/null 2>&1; then
       [ -n "$node_pid" ] || node_pid=$(refresh_node_pidfile "$node_num" || true)
       log "Node $node_num ready (PID ${node_pid:-unknown}, API http://127.0.0.1:$api_port)"
       ready=true
@@ -1248,7 +1444,7 @@ start_node() {
   local peer_id=""
   for attempt in $(seq 1 10); do
     local peer_info
-    peer_info=$(curl -sf "${auth_args[@]}" "http://127.0.0.1:$api_port/api/status" 2>/dev/null || echo "{}")
+    peer_info=$(curl -sf ${auth_args[@]+"${auth_args[@]}"} "http://127.0.0.1:$api_port/api/status" 2>/dev/null || echo "{}")
     peer_id=$(echo "$peer_info" | node -e "
       let d=''; process.stdin.on('data',c=>d+=c);
       process.stdin.on('end',()=>{
@@ -1464,7 +1660,24 @@ cmd_ui() {
   esac
 }
 
+# Nodes look for Multicall3 at their start and then only every ten minutes, so it
+# has to be on the chain before the first one starts.
+place_multicall3() {
+  local result want=place
+  if [ "$DEVNET_MULTICALL3" = "0" ]; then want=without; fi
+  if ! result=$(HARDHAT_PORT="$HARDHAT_PORT" node "$REPO_ROOT/scripts/lib/devnet-multicall3.mjs" "$want" 2>&1); then
+    log "ERROR: $result"
+    return 1
+  fi
+  log "$result"
+}
+
 cmd_start() {
+  # No leading zeros: bash would read them as octal.
+  if ! [[ "$NUM_NODES" =~ ^[1-9][0-9]?$ ]] || [ "$NUM_NODES" -gt "${#HARDHAT_KEYS[@]}" ]; then
+    log "ERROR: a devnet has 1 to ${#HARDHAT_KEYS[@]} nodes, not $NUM_NODES. Each node needs an account of its own (HARDHAT_KEYS)."
+    return 1
+  fi
   log "Starting devnet with $NUM_NODES nodes..."
   if [ -n "$DEVNET_VERSION_LAYOUT" ]; then
     log "Mixed-version layout: $DEVNET_VERSION_LAYOUT"
@@ -1476,8 +1689,11 @@ cmd_start() {
   # a mixed-version cluster comes up in one `start`. No-op for the default
   # (all-current) layout.
   prepare_layout_versions
+  claim_hardhat_start
   start_hardhat
   deploy_contracts
+  place_multicall3
+  release_hardhat_start
   start_blazegraph
   start_oxigraph_servers
 
@@ -1505,8 +1721,7 @@ cmd_start() {
   # Stop any already-running devnet nodes so they pick up the config we are about to write
   stop_devnet_nodes_only
 
-  # The chain was just freshly deployed (start_hardhat wiped the deployment
-  # artifacts + marker above), so ANY persisted per-node store state is STALE —
+  # The chain may have been freshly deployed. Persisted state can be stale —
   # it references the OLD chain. The critical case: a node's store still holds
   # the `dkg:contextGraphOnChainId` triple from a previous run, so
   # `registerContextGraph` below short-circuits on a stale "already registered"
@@ -1868,7 +2083,7 @@ cmd_start() {
   # registry — V10 publish paths consult `ContextGraphs` + `ContextGraphStorage`
   # and surface the resulting uint256 id as `v10Id` in the API. Registering
   # on the V9 contract left nodes with no V10 record to look up, so every
-  # VM publish in scripts/devnet-test.sh failed with
+  # VM publish into the graph failed with
   # "Context graph \"devnet-test\" is not registered on-chain".
   #
   # We now delegate to `POST /api/context-graph/register` on node 1, which
@@ -1997,13 +2212,9 @@ cmd_start() {
     local api_port=$((API_PORT_BASE + i - 1))
     local role="edge"
     [ "$i" -le "$NUM_CORE_NODES" ] && role="core"
-    local store_label="oxigraph-worker"
-    if [ "$i" -ge 3 ] && [ "$i" -le 4 ]; then
-      [ "$BLAZEGRAPH_AVAILABLE" = true ] && store_label="blazegraph" || store_label="oxigraph"
-    fi
-    if [ "$i" -ge 5 ]; then
-      [ "$OXIGRAPH_SERVER_AVAILABLE" = true ] && store_label="sparql-http → external Oxigraph" || store_label="oxigraph-server"
-    fi
+    # The store of the node's own config.json; without one it runs the embedded store.
+    local store_label
+    store_label=$(node -e "process.stdout.write(JSON.parse(require('fs').readFileSync('$DEVNET_DIR/node$i/config.json','utf8')).store?.backend??'oxigraph-worker')" 2>/dev/null || printf 'unknown store')
     log "Node $i ($role, $store_label): http://127.0.0.1:$api_port/ui"
   done
   log ""
@@ -2024,14 +2235,11 @@ cmd_stop() {
   stop_devnet_node_processes
 
   # Stop hardhat
-  local pid
+  local pid chain_left=""
   pid=$(refresh_hardhat_pidfile || true)
   if [ -n "$pid" ]; then
-    kill "$pid" 2>/dev/null || true
-    log "Stopped Hardhat (PID $pid)"
-    sleep 1
+    if stop_owned_hardhat "$pid"; then log "Stopped Hardhat (PID $pid)"; else chain_left="$pid"; fi
   fi
-  rm -f "$DEVNET_DIR/hardhat.pid"
 
   stop_blazegraph
   stop_oxigraph_servers
@@ -2055,6 +2263,12 @@ cmd_stop() {
   # `DEVNET_STOP_PORT_SWEEP=0` disables both. Default is scoped sweep ON.
   if [ "${DEVNET_STOP_PORT_SWEEP:-1}" = "1" ]; then
     sweep_ports_for_devnet
+  fi
+
+  # The sweep may have ended it. If not, its data stays (`clean` ends here, too).
+  if [ -n "$chain_left" ] && ! process_ended "$chain_left"; then
+    log "ERROR: Hardhat (PID $chain_left) is still running. Everything else is stopped."
+    return 1
   fi
 
   log "Devnet stopped."
@@ -2097,7 +2311,7 @@ sweep_ports_for_devnet() {
   local -a ports=("$HARDHAT_PORT")
   local i
   for i in $(seq 1 "$NUM_NODES"); do
-    ports+=("$((API_PORT_BASE + i - 1))")
+    ports+=("$(node_api_port "$i")")
     ports+=("$((LIBP2P_PORT_BASE + i - 1))")
   done
 
@@ -2186,7 +2400,8 @@ cmd_status() {
     [ -d "$node_dir" ] || continue
     local node_num
     node_num=$(basename "$node_dir" | sed 's/node//')
-    local api_port=$((API_PORT_BASE + node_num - 1))
+    local api_port
+    api_port=$(node_api_port "$node_num")
     local pidfile="$node_dir/devnet.pid"
     local pid=""
 
@@ -2249,6 +2464,9 @@ cmd_clean() {
 # Usage: devnet.sh addnode <num> [core|edge]
 #   DEVNET_ADDNODE_CONFIG_OVERRIDES='{"key": value, ...}'  config.json members
 #                                   to set before the node's first start
+#   DEVNET_ADDNODE_API_PORT=<port>  the node's API port, instead of
+#                                   API_PORT_BASE + num - 1; every later
+#                                   command reads it from the node's config.json
 cmd_addnode() {
   local node_num="${2:-}"
   local role="${3:-core}"
@@ -2268,6 +2486,13 @@ cmd_addnode() {
     core|edge) ;;
     *) echo "[devnet] role must be 'core' or 'edge'"; exit 1 ;;
   esac
+  local api_port="${DEVNET_ADDNODE_API_PORT:-}"
+  if [ -n "$api_port" ]; then
+    if ! [[ "$api_port" =~ ^[1-9][0-9]{3,4}$ ]] || [ "$api_port" -lt 1024 ] || [ "$api_port" -gt 65535 ]; then
+      echo "[devnet] DEVNET_ADDNODE_API_PORT must be a whole number from 1024 to 65535; node${node_num} was not started"
+      exit 1
+    fi
+  fi
   local hardhat_pid
   hardhat_pid=$(refresh_hardhat_pidfile || true)
   if [ -z "$hardhat_pid" ]; then
@@ -2295,7 +2520,7 @@ cmd_addnode() {
     esac
     printf '%s\n' "${DEVNET_ADDNODE_MARK_TEXT:-}" > "$DEVNET_DIR/node${node_num}/$DEVNET_ADDNODE_MARK_NAME"
   fi
-  DEVNET_NODE_ROLE_OVERRIDE="$role" create_node_config "$node_num"
+  DEVNET_NODE_ROLE_OVERRIDE="$role" create_node_config "$node_num" "$api_port"
 
   # A test that needs the new node to differ from the first second it runs
   # (the addresses it announces, for one: what a peer has once learnt about a
@@ -2332,6 +2557,21 @@ cmd_addnode() {
   log "Node $node_num up. On-chain wiring (createConviction/updateAsk) is the caller's responsibility."
 }
 
+# Ends the script unless <num> is one of this network's nodes.
+#
+# Usage: require_existing_node <command> <num>
+require_existing_node() {
+  local command="$1" node_num="$2"
+  if [ -z "$node_num" ]; then
+    echo "Usage: $0 $command <num>"
+    exit 1
+  fi
+  if [ ! -d "$DEVNET_DIR/node${node_num}" ]; then
+    echo "[devnet] node${node_num} does not exist at $DEVNET_DIR/node${node_num} — start the devnet first."
+    exit 1
+  fi
+}
+
 # Restart a single already-existing devnet node. Preserves on-chain
 # state, wallets, store backends, and CG metadata — just bounces the
 # daemon process so it picks up newly-built code.
@@ -2339,18 +2579,20 @@ cmd_addnode() {
 # Usage: devnet.sh restart-node <num>
 cmd_restart_node() {
   local node_num="${2:-}"
-  if [ -z "$node_num" ]; then
-    echo "Usage: $0 restart-node <num>"
-    exit 1
-  fi
-  if [ ! -d "$DEVNET_DIR/node${node_num}" ]; then
-    echo "[devnet] node${node_num} does not exist at $DEVNET_DIR/node${node_num} — start the devnet first."
-    exit 1
-  fi
+  require_existing_node restart-node "$node_num"
   stop_devnet_node_processes "$node_num"
   cd "$REPO_ROOT" || exit 1
   start_node "$node_num"
   log "Node $node_num restarted."
+}
+
+# Start a single already-existing devnet node that is stopped.
+#
+# Usage: devnet.sh start-node <num>
+cmd_start_node() {
+  local node_num="${2:-}"
+  require_existing_node start-node "$node_num"
+  start_node "$node_num"
 }
 
 # Stop a single already-existing devnet node. Preserves on-chain state,
@@ -2361,14 +2603,7 @@ cmd_restart_node() {
 # Usage: devnet.sh stop-node <num>
 cmd_stop_node() {
   local node_num="${2:-}"
-  if [ -z "$node_num" ]; then
-    echo "Usage: $0 stop-node <num>"
-    exit 1
-  fi
-  if [ ! -d "$DEVNET_DIR/node${node_num}" ]; then
-    echo "[devnet] node${node_num} does not exist at $DEVNET_DIR/node${node_num} — start the devnet first."
-    exit 1
-  fi
+  require_existing_node stop-node "$node_num"
   stop_devnet_node_processes "$node_num"
   log "Node $node_num stopped."
 }
@@ -2382,7 +2617,7 @@ case "${1:-}" in
   addnode)          cmd_addnode "$@" ;;
   stop-node)        cmd_stop_node "$@" ;;
   restart-node)     cmd_restart_node "$@" ;;
-  start-node)       start_node "${2:?node number required}" ;;
+  start-node)       cmd_start_node "$@" ;;
   prepare-version)  cmd_prepare_version "$@" ;;
   stop)         cmd_stop ;;
   status)       cmd_status ;;

@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: reference
+description: "Reference for the dkg command line: commands to run a node, manage Context Graphs and Knowledge Assets, publish and check your wallets."
 ---
 
 # CLI
@@ -15,7 +16,7 @@ Common commands:
 dkg init                                 # interactive setup: node name, role, relay, triple-store backend (default: oxigraph-server)
 dkg init --role core --network <name>    # initialize a Core Node that will create an on-chain node profile on startup
 dkg start [-f] [--timeout <ms>]          # start the node daemon (-f for foreground; detached readiness defaults to 120000ms)
-dkg stop                                 # graceful shutdown
+dkg stop                                 # graceful shutdown, also of a node that is still starting; exits 1 if it is still running after the shutdown deadline
 dkg status                               # node health, peer count, store status
 dkg logs                                 # tail the daemon log
 dkg debug cpu-profile [--seconds <n>]    # record a CPU profile of the node (node-admin token; 10 s default, 60 s max)
@@ -60,6 +61,7 @@ dkg ka pull-from <name> -c <cg> --layer swm|vm                # seed WM from SWM
 dkg ka discard <name> -c <cg>                                 # discard WM draft
 dkg ka query <name> -c <cg>                                   # read WM quads
 dkg ka history <name> -c <cg>                                 # lifecycle descriptor
+dkg ka list-open-private [--json]                             # assets whose private part every node may read
 
 # Compatibility aliases
 dkg assertion import-file <name> -f <file> -c <cg>  # compatibility alias for document import
@@ -137,6 +139,10 @@ independent of display labels; an unsupported selector is always an error,
 including on a machine with no detected clients. A supported but absent client
 is an idempotent no-op. Uninstall removes only the DKG entry in client configs.
 
+## Marketplace
+
+[Check the Marketplace on your node](../use-dkg/marketplace.md) shows the commands that only read, and [Paying for Marketplace Services](../use-dkg/marketplace-buying.md) those that pay. All print JSON. `dkg marketplace --help` lists every command.
+
 ## Context Graph discovery and subscriptions
 
 Every node automatically subscribes to the two protocol control-plane Context
@@ -166,6 +172,13 @@ subscription literally named "32" if there is one. `POST
 /api/context-graph/unsubscribe` and `dkg context-graph catchup-status` accept
 the same on-chain ids; unsubscribing one that is not subscribed on the node
 answers 404 `CONTEXT_GRAPH_NOT_SUBSCRIBED`.
+
+A public graph that isn't registered on chain needs the settings its owner
+signed. The node asks the nodes it is connected to. From 10.2.7, if none of them
+has the settings, it finds the owner's node by the wallet address at the start of
+the graph id, connects to it and asks it. If that fails too, the command says
+whether the owner's node is unknown, can't be reached or gave no settings, and what
+to do. Such an answer can take about a minute.
 
 Core nodes temporarily retain automatic subscription for newly discovered
 graphs because they are responsible for Storage ACK custody and the independent

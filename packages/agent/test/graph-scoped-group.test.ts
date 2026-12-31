@@ -87,6 +87,15 @@ describe('group materialization fences and physical completion', () => {
     ]) });
     expect(JSON.stringify(result)).not.toContain('untrusted');
   });
+  it('writes a group again that the store holds already', async () => {
+    const { store, group } = setup();
+    const write = vi.spyOn(store, 'replaceAssetGroup');
+    for (const times of [1, 2]) {
+      expect(await materializeVerifiedGraphScopedGroup({ store, assets: group,
+        assertCurrent: () => {}, shouldQuarantineCommitted: () => false })).toBe('applied');
+      expect(write).toHaveBeenCalledTimes(times);
+    }
+  });
   it('drains the dispatched transaction on cancellation and retains every member lock', async () => {
     const { store, group, asset } = setup(); const controller = new AbortController();
     const entered = deferred(), release = deferred(); const write = store.replaceAssetGroup.bind(store);

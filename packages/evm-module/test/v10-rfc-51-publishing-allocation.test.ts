@@ -534,9 +534,7 @@ describe('@integration OT-RFC-51 Publishing Allocation', function () {
   // ==========================================================================
   // (d) NODE SCORE: publishing allocation drives RandomSampling node score
   // ==========================================================================
-  // This is the one RFC-51 behaviour with no other RUNNING test. The V8-flow
-  // `test/integration/RandomSampling.test.ts` suite is `describe.skip`-ped
-  // (tombstone: V8 staking pipeline incompatible with V10 CSS scoring), so the
+  // This is the one RFC-51 behaviour with no other test: the
   // allocation -> P(t) -> score path is exercised here against live contracts.
   //
   // Setup primitive shared by the score cases: three V10 nodes with EQUAL

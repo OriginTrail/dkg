@@ -3,6 +3,8 @@ import type { HeldAssetFence } from './durable-recovery-materialization.js';
 import type { DurableRecoveryHost } from './durable-recovery-host.js';
 import { type DurableRecoveryAuthority } from './durable-recovery-authority.js';
 import { type OperationContext } from '@origintrail-official/dkg-core';
+import { fetchDurableMeta } from './sync/requester/durable-meta-transport.js';
+import type { PageFetchLifetime } from './sync/requester/sync-page-fetch-options.js';
 import { MemorySyncCheckpointStore } from './sync/checkpoint/state.js';
 import { createDurableSyncBudget, normalizeDurableSyncTimeoutMs } from './sync/requester/durable-sync-budget.js';
 import { runChallengeExactAssetFetch, runDurableSyncDetailed, runGraphOwnedDurableSyncDetailed, type DurableSyncCommonPorts, type DurableSyncPageTransport, type DurableSyncContext } from './sync/requester/durable-sync.js';
@@ -10,6 +12,10 @@ import { resolveSyncAgentsMeta } from './sync/agents-meta-policy.js';
 import { runExactBatchStreamDriver } from './sync/requester/exact-batch-stream-driver.js';
 import { resolveExactBatchStreamEnabled } from './sync/backpressure.js';
 import { HeldAssetsConfirmationRun, HeldGenerationNotCurrentError } from './sync/requester/durable-data-holdings.js';
+import { confirmOwnHeldAssets, proveOwnHeldAssets } from './sync/requester/own-held-assets.js';
+import { ownSyncedRows } from './sync/owned-graphs.js';
+import { notingWhereItStopped, type VmMemberBatchExchange } from './vm-recovery-member-batch.js';
+import type { SyncPageProgress } from './sync/requester/page-fetch.js';
 import { SYNC_TOTAL_TIMEOUT_MS } from './dkg-agent-constants.js';
 
 import type { DurableGraphCommonOptions, DurableGraphOptions, PhysicalDurableSyncResult } from './durable-recovery-types.js';
@@ -79,7 +85,8 @@ function prepareDurableGraph(request: DurableGraphIdentity & {
     stopOnBackoffWorthyFailure,
     admitVerifiedPage: page => authority.admitVerifiedPage(page),
     processDurableBatchInWorker: host.verification.processBatch,
-    storeInsert: request => host.storeInsert(request),
+    ownRows: (id, rows, records) => ownSyncedRows(id, rows, records, host.keepsContextGraphId),
+    storeInsert: request => host.storeInsert({ ...request, fromPeerId: remotePeerId }),
     logInfo: (opCtx, message) => host.log.info(opCtx, message),
     logWarn: (opCtx, message) => host.log.warn(opCtx, message),
     logDebug: (opCtx, message) => host.log.debug(opCtx, message),
@@ -88,15 +95,29 @@ function prepareDurableGraph(request: DurableGraphIdentity & {
 }
 
 /** Each mode supplies only its own transport policy; shared preparation captures no selection. */
-function graphPageTransport(host: DurableGraphHost, options: {
+export function graphPageTransport(host: Pick<DurableGraphHost, 'owner' | 'transport'>, options: {
   readonly forceFreshSession: boolean;
   readonly checkpointStore?: MemorySyncCheckpointStore;
+  readonly memberBatch?: VmMemberBatchExchange;
 }): DurableSyncPageTransport {
-  return { fetchSyncPages: request => host.transport.fetchPages(request, {
-    assetUals: request.exactAssetUals,
-    forceFreshSession: options.forceFreshSession,
-    checkpointStore: request.ephemeralRequesterState ? options.checkpointStore : undefined,
-  }) };
+  return { fetchSyncPages(asked) {
+    const { memberBatch } = options;
+    const request = memberBatch && asked.phase === 'data' ? { ...asked, shouldStopAfterPage: (progress: SyncPageProgress) =>
+      asked.shouldStopAfterPage?.(progress) || memberBatch.endsWithPage(progress.acceptedHeapBytesEstimate) } : asked;
+    const fetch = (lifetime?: PageFetchLifetime) => host.transport.fetchPages(request, {
+      lifetime,
+      assetUals: request.exactAssetUals,
+      forceFreshSession: options.forceFreshSession,
+      checkpointStore: request.ephemeralRequesterState ? options.checkpointStore : undefined,
+      ...(memberBatch ? { acceptAtMost: memberBatch.acceptAtMost } : {}),
+    });
+    return request.phase === 'meta'
+      ? fetchDurableMeta(host.owner, request.remotePeerId, request.contextGraphId, {
+        kind: 'recovery', deadline: request.fetchContext.deadline, signal: request.fetchContext.signal,
+        assetUals: request.exactAssetUals,
+      }, fetch)
+      : fetch();
+  } };
 }
 
 /** Ordinary physical results are independent of graph-owner continuation policy. */
@@ -125,20 +146,20 @@ export async function runAdmittedDurableGraph(request: DurableGraphRequest): Pro
   }
   const durableContext: DurableSyncContext = {
     ...ports, ...host.checkpoints,
-    ...graphPageTransport(host, { forceFreshSession: onVerifiedFullSnapshot !== undefined }),
+    ...graphPageTransport(host, { forceFreshSession: onVerifiedFullSnapshot !== undefined, memberBatch: options.memberBatch }),
     contextGraphIds: [contextGraphId],
     sinceBatchIdFor: options.sinceBatchIdFor,
     onVerifiedFullSnapshot,
     exactAssetFetchPolicyFor: () => exactAssetFetchPolicy?.kind !== 'ephemeral-challenge'
       ? exactAssetFetchPolicy : undefined,
-    storeGraphScopedAsset: materialization.storeGraphScopedAsset,
+    storeGraphScopedAsset: notingWhereItStopped(materialization.storeGraphScopedAsset, options.memberBatch),
   };
   if (exactAssetSelection !== undefined) {
     const outcome = await runExactBatchStreamDriver({
       contextGraphId, remotePeerId,
       selection: exactAssetSelection, transportMode: exactRecoveryTransportMode,
       streamEnabled: resolveExactBatchStreamEnabled(),
-      fetchDeadline: contextGraphBudget.fetchDeadline, signal, isCurrent,
+      fetchDeadline: contextGraphBudget.fetchDeadline, signal, isCurrent, maxBusyRetries: options.maxBusyRetries,
     }, {
       ...host.transport.stream(ctx, remotePeerId, contextGraphId),
       isRegisteredPublic: async () => authority.isRegisteredPublic(contextGraphId, signal),
@@ -158,7 +179,7 @@ export async function runAdmittedDurableGraph(request: DurableGraphRequest): Pro
     }
   }
   const runPaging = (fence?: HeldAssetFence) => runDurableSyncDetailed({ ...durableContext,
-    contentProofs: fence && host.heldStore ? { prove: host.heldStore.prove, assertOwnership: fence.assertCurrent } : undefined,
+    contentProofs: fence && host.heldStore ? { prove: proveOwnHeldAssets(host.heldStore.prove, host.keepsContextGraphId), assertOwnership: fence.assertCurrent } : undefined,
   });
   return host.heldStore && !onVerifiedFullSnapshot
     ? materialization.withHeldAssetFence(runPaging, signal) : runPaging();
@@ -186,10 +207,10 @@ export async function runAdmittedGraphOwnedDurableGraph(request: OwnedDurableGra
     return runGraphOwnedDurableSyncDetailed({ ...ports, ...host.checkpoints,
       ...graphPageTransport(host, { forceFreshSession: false }), contextGraphId,
       storeGraphScopedAsset: materialization.storeGraphScopedAsset,
-      contentProofs: fence && host.heldStore ? { prove: host.heldStore.prove, assertOwnership: fence.assertCurrent } : undefined,
+      contentProofs: fence && host.heldStore ? { prove: proveOwnHeldAssets(host.heldStore.prove, host.keepsContextGraphId), assertOwnership: fence.assertCurrent } : undefined,
       recovery: { ...recovery,
         held: confirmCurrent && host.heldStore && fence
-          ? { confirmCurrent } : undefined },
+          ? { confirmCurrent: confirmOwnHeldAssets(confirmCurrent, host.keepsContextGraphId) } : undefined },
     });
   };
   return host.heldStore ? materialization.withHeldAssetFence(runPaging, options.signal) : runPaging();

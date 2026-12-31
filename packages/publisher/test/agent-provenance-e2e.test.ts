@@ -1,8 +1,8 @@
 /**
- * Agent-provenance e2e walkthrough — one test per sequence diagram in
+ * Agent-provenance e2e walkthrough along the sequence diagrams in
  * `_validation_diagrams/RFC-001-implementation-walkthrough.md`.
  *
- * Each describe block maps 1:1 to a diagram and asserts the diagram's
+ * Each describe block maps to one diagram and asserts the diagram's
  * stated invariants against a real Hardhat deployment (single-node;
  * multi-node ACK quorum + P2P gossip is covered separately by the
  * `devnet/agent-provenance/automated.test.ts` suite).
@@ -13,11 +13,11 @@
  * `kc-author-route.e2e.test.ts`, the EIP-712 reference vector). This
  * file is the **single, navigable walkthrough** a reviewer can read
  * top-to-bottom against the diagrams; cross-references to existing
- * suites are noted inline. The genuine new e2e coverage is:
+ * suites are noted inline. Two diagrams have no block here: smart-wallet
+ * authors (Diagram 2), which the publisher does not sign for yet, and reading
+ * the author back (Diagram 5), which is in `kc-author-route.e2e.test.ts`.
+ * The genuine new e2e coverage is:
  *
- *   - **Diagram 2** — EIP-1271 author attestation through the chain
- *     adapter against a real `MockERC1271Wallet` deployed on the test
- *     Hardhat (the contract path was previously only Solidity-unit-tested).
  *   - **Diagram 3** — PCA-discounted publish through the publisher
  *     pipeline (the discount path was previously only Solidity-unit-tested).
  *   - **Diagram 6** — mode (e) delegated attribution to a non-self
@@ -289,39 +289,6 @@ describe('Diagram 1 — EOA author attestation, end-to-end on real Hardhat', () 
 });
 
 // =============================================================================
-// Diagram 2 — Publish with EIP-1271 / smart-wallet author
-//
-// The publisher abstraction does NOT yet wire smart-wallet authors —
-// Phase 4 (daemon-side `ChatTurnWriter` / Hermes signing) is explicitly
-// out of scope for PR #436. The contract path IS shipped and is
-// comprehensively tested at the Solidity unit level via `MockERC1271Wallet`:
-//
-//   packages/evm-module/test/unit/KnowledgeAssetsV10.test.ts
-//     → describe('EIP-1271 author attestation', ...)
-//        - happy path: MockERC1271Wallet + valid EOA sig → publish accepted
-//        - forced failure: setForceFailure(true) → publish reverts
-//        - smart-wallet replay defense (chainId / contract / cgId / root)
-//
-// Re-doing those assertions here would not exercise any new pipeline.
-// When Phase 4 lands and the publisher learns to delegate signing to a
-// smart wallet, this `describe` block will gain real e2e tests.
-// =============================================================================
-
-describe('Diagram 2 — EIP-1271 / smart-wallet author', () => {
-  it.skip('Phase 4 publisher-level e2e (pending) — see KnowledgeAssetsV10.test.ts EIP-1271 describe', () => {
-    // Intentional skip with a clear forward-pointer.
-  });
-
-  it('chain adapter exposes the EIP-1271-capable surface', async () => {
-    // Smoke check that the V10AuthorAttestation type can carry a smart-wallet
-    // author. The contract dispatches to EIP-1271 when `author.address.code.length > 0`.
-    const adapter = createEVMAdapter(HARDHAT_KEYS.CORE_OP);
-    expect(typeof adapter.createKnowledgeAssets).toBe('function');
-    expect(typeof adapter.getLatestMerkleRootAuthor).toBe('function');
-  });
-});
-
-// =============================================================================
 // Diagram 3 — PCA-discounted vs full-fee cost coverage
 // =============================================================================
 
@@ -464,30 +431,6 @@ describe('Diagram 4 — KC update writes merkleRootAuthors[len-1] unconditionall
       .toBe(author.address.toLowerCase());
     expect((await kas().getMerkleRootAuthorByIndex(kaId, 1)).toLowerCase())
       .toBe(author.address.toLowerCase());
-  });
-});
-
-// =============================================================================
-// Diagram 5 — Read author from chain via DKGAgent facade
-//
-// `kc-author-route.e2e.test.ts` covers the HTTP route end-to-end. Here we
-// assert the DKGAgent facade method directly, mirroring how /api/get
-// resolves it internally.
-// =============================================================================
-
-describe('Diagram 5 — chain canonical author via DKGAgent.getKnowledgeCollectionAuthor', () => {
-  it('agent facade returns the on-chain author, matching the chain-direct read', async () => {
-    const author = new ethers.Wallet(HARDHAT_KEYS.CORE_OP);
-    const publisher = makePublisher();
-    const result = await publishSealed(publisher, {
-      contextGraphId: CONTEXT_GRAPH,
-      quads: [q(`${ENTITY}/D5`, 'http://schema.org/name', '"FacadeRead"')],
-    });
-    const kaId = result.onChainResult!.batchId;
-
-    const adapter = createEVMAdapter(HARDHAT_KEYS.CORE_OP);
-    const direct = await adapter.getLatestMerkleRootAuthor!(kaId);
-    expect(direct.toLowerCase()).toBe(author.address.toLowerCase());
   });
 });
 

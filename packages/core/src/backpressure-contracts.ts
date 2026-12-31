@@ -24,6 +24,21 @@ export type SchedulerLaneCapacityModel = 'partitioned' | 'shared';
 interface SchedulerPressureCapacityLimits {
   queueLimit?: number | null;
   inflightLimit?: number | null;
+  /**
+   * The separate queues and slots that the limits above add up, for a
+   * scheduler that reserves some for one kind of work (`sync-global`). State
+   * is judged on each alone: room in a reserve is no room for other work.
+   */
+  pools?: readonly SchedulerPoolCapacity[];
+}
+
+export interface SchedulerPoolCapacity {
+  pool: string;
+  /** 0: the pool has no queue of its own. */
+  queueLimit: number;
+  inflightLimit: number;
+  /** The part of this pool's queue that each lane owns, under `partitioned`. */
+  laneQueueLimits?: Readonly<Record<string, number>>;
 }
 
 /**
@@ -65,6 +80,8 @@ export interface SchedulerPressureThresholds {
 export interface SchedulerPressureWork {
   lane: string;
   operation: string;
+  /** The pool whose queue the work waits in; absent or empty means `general`. */
+  pool?: string;
 }
 
 export interface SchedulerPressureTicket {
@@ -76,6 +93,14 @@ export interface BackpressureOperationSummary {
   count: number;
   oldestAgeMs: number;
 }
+
+/** One pool's work and limits. Its work counts where it waits, then where it runs. */
+export interface BackpressurePoolSnapshot extends Omit<SchedulerPoolCapacity, 'laneQueueLimits'> {
+  queued: number;
+  inflight: number;
+}
+
+export type BackpressurePoolPressure = Pick<BackpressurePoolSnapshot, 'pool' | 'queued' | 'queueLimit'>;
 
 export interface BackpressureLaneSnapshot {
   lane: string;
@@ -100,8 +125,13 @@ export interface BackpressureLaneSnapshot {
    *
    * Optional for the same backward-compatibility reason as `capacityModel`;
    * absent means `queued`.
+   *
+   * A scheduler with `pools` is the exception: this pair keeps counting all
+   * its pools together, and `state` is judged on `poolPressure`.
    */
   pressureQueued?: number;
+  /** On a scheduler with `pools`, while work of this lane waits: the queue its `state` was judged on. */
+  poolPressure?: BackpressurePoolPressure;
   queueLimit: number | null;
   /** This lane's own admitted work. The attribution signal, like `queued`. */
   inflight: number;
@@ -154,6 +184,8 @@ export interface BackpressureSnapshot {
     oldestActiveAgeMs: number;
     rejectedTotal: number;
   };
+  /** Each pool against its own limits, for a scheduler that declares pools. `totals` is their sum. */
+  pools?: BackpressurePoolSnapshot[];
   lanes: BackpressureLaneSnapshot[];
 }
 

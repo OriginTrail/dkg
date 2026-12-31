@@ -141,6 +141,22 @@ describe('marketplace Operate › Services', () => {
     expect(byTestId(c, `mkt-svc-pending-${FIXTURE_IDS.qwen14b}`)).toBeNull();
   });
 
+  it('says why a listed offer could not be updated or extended, and when the node tries again', async () => {
+    editedNode('active', (method, url, body) => {
+      if (method !== 'GET' || url !== '/api/marketplace/seller/offerings') return;
+      for (const s of body.services as Array<{ serviceId: string; listing: Record<string, unknown> }>) {
+        if (s.serviceId === FIXTURE_IDS.qwen14b) Object.assign(s.listing, { problem: 'error', message: 'insufficient funds for gas', retryAt: 1_900_000_000 });
+      }
+    });
+    const c = await render(operate());
+    await waitForText(c, 'qwen2.5-14b-instruct');
+    const row = byTestId(c, `mkt-svc-${FIXTURE_IDS.qwen14b}`);
+    expect(row?.getAttribute('data-state')).toBe('listed');
+    expect(row?.textContent).toContain('Listed until epoch 666');
+    expect(row?.textContent).toContain('The offer is listed, but the node could not update or extend it yet. The node tries again at');
+    expect(row?.textContent).toContain('insufficient funds for gas');
+  });
+
   it('says a model service whose settings state no limit on calls at once has none, not "up to null"', async () => {
     editedNode('active', (method, url, body) => {
       if (method === 'GET' && url === '/api/marketplace/seller/offerings') {
@@ -235,5 +251,18 @@ describe('marketplace Operate › Services', () => {
     expect(text(c, `mkt-svc-offerview-${FIXTURE_IDS.qwen14b}`)).toContain('Until epoch 666');
     await click(byTestId(c, `mkt-svc-addtrac-${FIXTURE_IDS.qwen7b}`));
     expect(useSubpages.getState().operate).toBe('wallets');
+  });
+
+  it('says that gas is missing when it is, without the button that adds TRAC', async () => {
+    editedNode('active', (_method, url, body) => {
+      if (url !== '/api/marketplace/seller/offerings') return;
+      for (const { listing } of body.services as Array<{ listing: { problem?: string } | null }>) if (listing?.problem === 'no-trac') listing.problem = 'no-gas';
+    });
+    const c = await render(operate());
+    await waitForText(c, 'No operational wallet has enough gas to publish this offer.');
+    expect(text(c, `mkt-svc-${FIXTURE_IDS.qwen7b}`)).toContain('The node tries again at');
+    expect(c.textContent).not.toContain('holds the TRAC to publish');
+    expect(byTestId(c, `mkt-svc-addtrac-${FIXTURE_IDS.qwen7b}`)).toBeNull();
+    expect(byTestId(c, `mkt-svc-publish-${FIXTURE_IDS.qwen7b}`)).not.toBeNull();
   });
 });

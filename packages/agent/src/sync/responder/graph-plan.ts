@@ -1,3 +1,4 @@
+import { readFreshSwmDataRowsPageFromPlan, readFreshSwmDataSnapshot, type FreshSwmDataGraphPlan } from './fresh-swm-data.js';
 import { freshSwmRowsPattern } from './fresh-swm-rows-pattern.js';
 import { snapshotBuildLimits, snapshotResponseByteLimit } from './snapshot-build-limits.js';
 import {
@@ -7,6 +8,7 @@ import {
   assertSafeIri,
   sparqlString,
   validateSubGraphName,
+  type KeepsContextGraphId,
   contextGraphCatalogUri,
   createGraphKnowledgeAssetScope,
   knowledgeAssetLayerGraphUri,
@@ -64,8 +66,11 @@ import {
   snapshotBudgetError,
   type ExactGraphPagePlan,
   type ExactGraphPagePlanMemo,
+  type ExactGraphSnapshotLimits,
   type GraphScopedVmManifest,
 } from './exact-graph-reader.js';
+import { foreignRecordSubjects, graphsOutsideOf, ownsStoredGraph } from '../owned-graphs.js';
+import { readBySessionPlan, SyncPlanChangedError } from './changed-plan.js';
 import {
   createSessionPlanGetter,
   readResponderRowsPage,
@@ -131,18 +136,6 @@ export interface SubGraphNameMemo {
     refreshGeneration?: string;
     signal?: AbortSignal;
   }): Promise<readonly string[]>;
-}
-
-interface FreshSwmDataGraphPlanEntry {
-  graph: string;
-  /** Null selects a complete graph-scoped KA; otherwise select root closures. */
-  roots: readonly string[] | null;
-  rowCount: number;
-}
-
-interface FreshSwmDataGraphPlan {
-  entries: readonly FreshSwmDataGraphPlanEntry[];
-  totalRows: number;
 }
 
 export type FreshSwmDataGraphPlanMemo = SessionPlanMemo<FreshSwmDataGraphPlan>;
@@ -723,15 +716,8 @@ export async function readSwmMetaPage(params: {
     'Shared-memory meta sync session graph plan expired before page completion',
     params.refreshGeneration,
   );
-  const loadStoreBoundedPage: StorePageLoader = async (offset, limit, signal) =>
-    readFreshSwmMetaRowsPageFromPlan(
-      params.store,
-      await getPlan(offset, signal),
-      offset,
-      limit,
-      budgetKey,
-      signal,
-    );
+  const loadStoreBoundedPage: StorePageLoader = (offset, limit, signal) => readBySessionPlan(params.store, getPlan, offset, signal,
+    (plan) => readFreshSwmMetaRowsPageFromPlan(params.store, plan, offset, limit, budgetKey, signal));
   return readResponderRowsPage(
     cache,
     loadStoreBoundedPage,
@@ -740,12 +726,8 @@ export async function readSwmMetaPage(params: {
     params.signal,
     {
       loadSnapshot: cache
-        ? async () => readBoundedFreshSwmMetaSnapshot(
-          params.store,
-          await getPlan(0, undefined),
-          cutoffIso,
-          cache,
-        )
+        ? () => readBySessionPlan(params.store, getPlan, 0, undefined,
+          (plan) => readBoundedFreshSwmMetaSnapshot(params.store, plan, cutoffIso, cache))
         : undefined,
       // Intrinsic snapshot-size refusals always degrade to the bounded
       // plan-paged reader above, never to the deleted global-sort query (#1847).
@@ -762,6 +744,8 @@ export async function readSwmDataPage(params: {
   offset: number;
   limit: number;
   signal?: AbortSignal;
+  /** Rows beyond these bytes are cut off the page. So they don't have to be read. */
+  maxPageBytes?: number;
   rowListMemo?: SyncRowListMemo;
   rowListCacheKey?: string;
   refreshRowList?: boolean;
@@ -797,43 +781,38 @@ export async function readSwmDataPage(params: {
       cache,
       params.signal,
       params.exactGraphPlanMemo,
+      undefined,
+      params.maxPageBytes,
     );
   }
 
-  const loadStoreBoundedPage: StorePageLoader = async (offset, limit, signal) => {
-    const loadPlan = () => buildFreshSwmDataGraphPlan(
+  const getPlan = createSessionPlanGetter(
+    params.freshGraphPlanMemo,
+    params.rowListCacheKey,
+    params.refreshRowList === true,
+    (signal) => buildFreshSwmDataGraphPlan(
       params.store,
       dataGraphs,
       params.graphMembership,
       params.cutoffIso!,
       params.contextGraphId,
       signal,
-    );
-    const plan = params.freshGraphPlanMemo && params.rowListCacheKey
-      ? await params.freshGraphPlanMemo.get(params.rowListCacheKey, loadPlan, {
-        refresh: offset === 0 ? params.refreshRowList : false,
-        refreshGeneration: params.refreshGeneration,
-        requireExisting: offset > 0,
-        signal,
-      })
-      : await loadPlan();
-    if (!plan) {
-      throw new Error('Shared-memory data sync session graph plan expired before page completion');
-    }
-    return readFreshSwmDataRowsPageFromPlan(
-      params.store,
-      plan,
-      offset,
-      limit,
-      signal,
-    );
-  };
+    ),
+    'Shared-memory data sync session graph plan expired before page completion',
+    params.refreshGeneration,
+  );
   return readResponderRowsPage(
     cache,
-    loadStoreBoundedPage,
+    async (offset, limit, signal) =>
+      readFreshSwmDataRowsPageFromPlan(params.store, await getPlan(offset, signal), offset, limit, { signal, maxPageBytes: params.maxPageBytes }),
     params.offset,
     params.limit,
     params.signal,
+    {
+      loadSnapshot: cache
+        ? async () => readFreshSwmDataSnapshot(params.store, await getPlan(0, undefined), cache)
+        : undefined,
+    },
   );
 }
 
@@ -841,6 +820,8 @@ export async function readDurableMetaPage(params: {
   store: TripleStore;
   contextGraphId: string;
   registeredSubGraphNames: readonly string[];
+  /** Kept ids inside this one: their names, and the assets in their graphs, are left out of the page. */
+  keptIdsInside?: readonly string[];
   offset: number;
   limit: number;
   signal?: AbortSignal;
@@ -885,9 +866,10 @@ export async function readDurableMetaPage(params: {
       params.assetUals,
     );
     const requested = new Set(params.assetUals);
+    const owns = graphsOutsideOf(params.keptIdsInside ?? []);
     const confirmedUals = manifest.confirmedEntries
-      .map((entry) => entry.ual)
-      .filter((ual) => requested.has(ual));
+      .filter((entry) => requested.has(entry.ual) && owns(entry.graph))
+      .map((entry) => entry.ual);
     return readExactDurableMetaRowsPage(
       params.store,
       params.contextGraphId,
@@ -926,6 +908,7 @@ export async function readDurableMetaPage(params: {
         store: params.store,
         contextGraphId: params.contextGraphId,
         registeredSubGraphNames: params.registeredSubGraphNames,
+        keptIdsInside: params.keptIdsInside,
         budgetKey: cache?.key ?? `durable-meta:${params.contextGraphId}`,
         signal: sessionPlan ? undefined : signal,
       }).catch((error: unknown) => {
@@ -977,6 +960,7 @@ export async function readDurableMetaPage(params: {
             params.store,
             params.contextGraphId,
             params.registeredSubGraphNames,
+            params.keptIdsInside ?? [],
             cache,
           ),
         }
@@ -1029,6 +1013,7 @@ function createAdmissionContext(
   opts: {
     includeTopMeta?: boolean;
     graphScopedVmManifest?: GraphScopedVmManifest;
+    keepsContextGraphId?: KeepsContextGraphId;
   } = {},
 ): {
   cgPrefix: string;
@@ -1047,6 +1032,7 @@ function createAdmissionContext(
   };
   let assertionGraphs: Set<string> | null = null;
   const isAdmitted = (signal?: AbortSignal) => async (graph: string): Promise<boolean> => {
+    if (!ownsStoredGraph(contextGraphId, graph, opts.keepsContextGraphId)) return false;
     const graphWithoutMeta = graph.endsWith('/_meta')
       ? graph.slice(0, -'/_meta'.length)
       : graph;
@@ -1083,6 +1069,8 @@ export async function readChangelogDeltaPage(params: {
   limit: number;
   maxResponseBytes?: number;
   signal?: AbortSignal;
+  /** Graphs that another kept context graph owns are left out of the page, names included. */
+  keepsContextGraphId?: KeepsContextGraphId;
 }): Promise<ChangelogSyncResponse> {
   const head = await params.reader.changelogHead(
     syncResponderStoreOptions(params.signal, 'sync.responder.changelogHead'),
@@ -1115,10 +1103,10 @@ export async function readChangelogDeltaPage(params: {
     params.contextGraphId,
     params.signal,
   );
-  const { isCandidateGraph, isAdmitted } = createAdmissionContext(
+  const { topMetaGraph, isCandidateGraph, isAdmitted } = createAdmissionContext(
     params.store,
     params.contextGraphId,
-    { includeTopMeta: true, graphScopedVmManifest },
+    { includeTopMeta: true, graphScopedVmManifest, keepsContextGraphId: params.keepsContextGraphId },
   );
   const lastOp = new Map<string, { seq: number; op: ChangeOp }>();
   for (const r of raw) {
@@ -1148,14 +1136,18 @@ export async function readChangelogDeltaPage(params: {
     // Changelog upserts serialize the whole admitted graph. Keep curator-only
     // moderation rows out of that snapshot at the store boundary so a long
     // join-request history is neither materialized nor sent to members.
-    const quads = serializeResponderRows(
-      await readRowsAcrossGraphsExcludingSubjectPrefix(
-        params.store,
-        [graph],
-        DKG_JOIN_REQUEST_SUBJECT_PREFIX,
-        params.signal,
-      ),
+    let rows = await readRowsAcrossGraphsExcludingSubjectPrefix(
+      params.store,
+      [graph],
+      DKG_JOIN_REQUEST_SUBJECT_PREFIX,
+      params.signal,
     );
+    if (graph === topMetaGraph && params.keepsContextGraphId !== undefined) {
+      const foreign = foreignRecordSubjects(rows, readTerms,
+        (name) => ownsStoredGraph(params.contextGraphId, name, params.keepsContextGraphId));
+      if (foreign.size > 0) rows = rows.filter((row) => !foreign.has(row.s));
+    }
+    const quads = serializeResponderRows(rows);
     // Always include at least one record; otherwise stop before exceeding the
     // budget (a single graph over budget is emitted alone, never split).
     if (records.length > 0 && bytes + quads.length > budget) {
@@ -1243,7 +1235,7 @@ export async function readDurableDataPage(params: Omit<ExactDataPageParams, 'exa
       cache,
       params.signal,
       planMemo,
-      async (planSignal) => {
+      async (planSignal, recount) => {
         const manifest = await readGraphScopedVmManifest(
           params.store,
           params.contextGraphId,
@@ -1252,7 +1244,7 @@ export async function readDurableDataPage(params: Omit<ExactDataPageParams, 'exa
         const { cgPrefix, isCandidateGraph, isAdmitted } = createAdmissionContext(
           params.store,
           params.contextGraphId,
-          { graphScopedVmManifest: manifest },
+          { graphScopedVmManifest: manifest, keepsContextGraphId: params.keepsContextGraphId },
         );
         // A just-committed exact graph may precede a stale external graph-list
         // cache. Include every confirmed non-empty manifest graph explicitly;
@@ -1283,9 +1275,10 @@ export async function readDurableDataPage(params: Omit<ExactDataPageParams, 'exa
           isAdmitted(params.rowListMemo ? undefined : planSignal),
           planSignal,
           knownRowCounts,
-          params.exactGraphReadMode,
+          params.exactGraphReadMode, recount,
         );
       },
+      params.maxPageBytes,
     );
   }
 
@@ -1300,6 +1293,7 @@ export async function readDurableDataPage(params: Omit<ExactDataPageParams, 'exa
   const { cgPrefix, topMetaGraph, isCandidateGraph, isAdmitted } =
     createAdmissionContext(params.store, params.contextGraphId, {
       graphScopedVmManifest: manifest,
+      keepsContextGraphId: params.keepsContextGraphId,
     });
   const candidateGraphs = dedupeStrings([
     ...params.graphMembership.equalOrUnder(cgPrefix, isCandidateGraph),
@@ -1364,6 +1358,7 @@ async function readPagedRowsAcrossGraphs(
   signal?: AbortSignal,
   planMemo?: ExactGraphPagePlanMemo,
   knownRowCounts?: ReadonlyMap<string, number>,
+  maxAnswerBytes?: number,
 ): Promise<SyncRow[]> {
   return readPagedRowsFromExactGraphPlanLoader(
     store,
@@ -1372,13 +1367,10 @@ async function readPagedRowsAcrossGraphs(
     cache,
     signal,
     planMemo,
-    (planSignal) => buildExactGraphPagePlan(
-      store,
-      graphs,
-      isAdmitted,
-      planSignal,
-      knownRowCounts,
+    (planSignal, recount) => buildExactGraphPagePlan(
+      store, graphs, isAdmitted, planSignal, knownRowCounts, undefined, recount,
     ),
+    maxAnswerBytes,
   );
 }
 
@@ -1389,7 +1381,8 @@ async function readPagedRowsFromExactGraphPlanLoader(
   cache: RowListCache | undefined,
   signal: AbortSignal | undefined,
   planMemo: ExactGraphPagePlanMemo | undefined,
-  loadExactGraphPlan: (signal?: AbortSignal) => Promise<ExactGraphPagePlan>,
+  loadExactGraphPlan: (signal?: AbortSignal, recount?: { graph: string; limits: ExactGraphSnapshotLimits }) => Promise<ExactGraphPagePlan>,
+  maxAnswerBytes: number | undefined,
 ): Promise<SyncRow[]> {
   const rowSnapshotLimits = cache?.memo.snapshotLoadLimits ?? {
     maxRows: SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_ROWS,
@@ -1400,20 +1393,21 @@ async function readPagedRowsFromExactGraphPlanLoader(
     planMemo,
     cache?.key,
     cache?.refresh === true,
-    (planSignal) => loadExactGraphPlan(planSignal),
+    (planSignal, graph) => loadExactGraphPlan(planSignal, graph === undefined ? undefined : { graph, limits: rowSnapshotLimits }),
     'Sync session exact-graph plan expired before page completion',
     cache?.refreshGeneration,
   );
   const loadPage: StorePageLoader = async (pageOffset, pageLimit, pageSignal) => {
-    const plan = await getPlan(pageOffset, pageSignal);
-    const rows = await readRowsPageFromExactGraphPlan(store, plan, pageOffset, pageLimit, rowSnapshotLimits, pageSignal);
+    const rows = await readBySessionPlan(store, getPlan, pageOffset, pageSignal, (plan) =>
+      readRowsPageFromExactGraphPlan(store, plan, pageOffset, pageLimit, { ...rowSnapshotLimits, maxAnswerBytes }, pageSignal));
     throwIfAborted(pageSignal);
     return rows;
   };
   return readResponderRowsPage(
     cache && { ...cache, expiredMessage: cache.expiredMessage ?? 'Durable data sync session snapshot expired before page completion' },
     loadPage, offset, limit, signal,
-    cache ? { loadSnapshot: async () => readExactGraphPlanSnapshot(store, await getPlan(0, undefined), cache, rowSnapshotLimits) } : undefined,
+    cache ? { loadSnapshot: () => readBySessionPlan(store, getPlan, 0, undefined,
+      (plan) => readExactGraphPlanSnapshot(store, plan, cache, rowSnapshotLimits)) } : undefined,
   );
 }
 
@@ -1602,26 +1596,6 @@ async function readAdmittedAssertionGraphs(
   `, syncResponderStoreOptions(signal, 'sync.responder.readAdmittedAssertionGraphs'));
   if (res.type !== 'bindings') return new Set();
   return new Set(res.bindings.map((row) => row['g']).filter(Boolean));
-}
-
-async function readRowsAcrossGraphs(
-  store: TripleStore,
-  graphs: readonly string[],
-  signal?: AbortSignal,
-): Promise<SyncRow[]> {
-  const values = graphValues(graphs);
-  if (!values) return [];
-  const res = await store.query(`
-    SELECT ?g ?s ?p ?o WHERE {
-      VALUES ?g { ${values} }
-      GRAPH ?g { ?s ?p ?o }
-    }
-  `, syncResponderStoreOptions(signal, 'sync.responder.readRowsAcrossGraphs'));
-  if (res.type !== 'bindings') return [];
-  return res.bindings
-    .map((row) => ({ s: row['s'], p: row['p'], o: row['o'], g: row['g'] }))
-    .filter((row) => row.s && row.p && row.o && row.g)
-    .sort(compareRows);
 }
 
 async function readRowsAcrossGraphsExcludingSubjectPrefix(
@@ -1947,16 +1921,16 @@ async function countFreshSwmMetaSubjectRows(
   for (const chunk of chunkValues(subjects, FRESH_SWM_META_PLAN_SUBJECT_CHUNK)) {
     let res;
     try {
-      // Blazegraph drops the groups when aggregate subjects are introduced by
-      // VALUES. Constant-subject branches keep indexed, bounded lookups on
-      // both backends; a FILTER IN would scan the whole metadata graph.
+      // Blazegraph drops the groups when it counts right beside VALUES, so the
+      // rows come out of an inner select. A FILTER IN would scan the whole
+      // metadata graph, and a branch for each subject takes far longer.
       res = await store.query(`
         SELECT ?s (COUNT(*) AS ?count) WHERE {
-          GRAPH <${assertSafeIri(graph)}> {
-            ${chunk.map((subject) => {
-              const iri = `<${assertSafeIri(subject)}>`;
-              return `{ ${iri} ?p ?o BIND(${iri} AS ?s) }`;
-            }).join(' UNION ')}
+          {
+            SELECT ?s ?p ?o WHERE {
+              VALUES ?s { ${subjectValues(chunk)} }
+              GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o }
+            }
           }
         }
         GROUP BY ?s
@@ -2147,9 +2121,10 @@ async function readFreshSwmMetaSubjectWindowRows(
     for (const entry of chunk) {
       const subjectRows = (rowsBySubject.get(entry.subject) ?? []).sort(compareRows);
       if (subjectRows.length !== entry.rowCount) {
-        throw new Error(
+        throw new SyncPlanChangedError(
           `Shared-memory meta sync plan changed while reading ${graph}: ` +
           `expected ${entry.rowCount} rows for subject ${entry.subject}, found ${subjectRows.length}`,
+          { graph, expected: entry.rowCount, found: subjectRows.length },
         );
       }
       const digest = digestSubjectRows(subjectRows);
@@ -2158,9 +2133,10 @@ async function readFreshSwmMetaSubjectWindowRows(
       if (boundDigest === undefined) {
         digestBindings.set(digestKey, digest);
       } else if (boundDigest !== digest) {
-        throw new Error(
+        throw new SyncPlanChangedError(
           `Shared-memory meta sync plan changed while reading ${graph}: ` +
           `subject ${entry.subject} content changed within an active session`,
+          { graph, expected: entry.rowCount, found: subjectRows.length },
         );
       }
       for (const row of subjectRows) rows.push(row);
@@ -2316,38 +2292,6 @@ async function readBoundedFreshSwmMetaSnapshot(
   return filterSwmMetaSnapshotRows(rows, cutoffIso);
 }
 
-// NOTE: keep in sync with its page-safe twin {@link readFreshSwmDataRowsPage} —
-// both MUST return the same SET of rows.
-async function readFreshSwmDataRows(
-  store: TripleStore,
-  dataGraphs: readonly string[],
-  graphMembership: GraphMembershipSnapshot,
-  candidateGraphsFor: (graph: string) => string[],
-  cutoffIso: string,
-  signal?: AbortSignal,
-): Promise<SyncRow[]> {
-  const rows: SyncRow[] = [];
-  for (const graph of dataGraphs) {
-    const metaGraph = `${graph}_meta`;
-    if (!graphMembership.has(metaGraph)) continue;
-    const roots = await readFreshSwmRoots(store, metaGraph, cutoffIso, signal);
-    if (roots.size === 0) continue;
-    const rootPrefixes = [...roots].map((root) => `${root}/.well-known/genid/`);
-    const graphRows = await readRowsAcrossGraphs(store, candidateGraphsFor(graph), signal);
-    // Append only matching rows, one at a time — never `rows.push(...matches)`.
-    // The spread passes every element as a call argument, so a shared-memory
-    // graph with more than V8's argument-count limit (~1.25e5) of matching rows
-    // throws `RangeError: Maximum call stack size exceeded` mid-serve. The loop
-    // also avoids allocating a filtered intermediary before appending.
-    for (const row of graphRows) {
-      if (roots.has(row.s) || rootPrefixes.some((prefix) => row.s.startsWith(prefix))) {
-        rows.push(row);
-      }
-    }
-  }
-  return rows.sort(compareRows);
-}
-
 const FRESH_SWM_PLAN_QUERY_GRAPH_CHUNK = 100;
 
 function chunkValues<T>(values: readonly T[], size: number): T[][] {
@@ -2462,9 +2406,9 @@ async function readFreshGraphScopedSwmDataGraphs(params: {
  * every branch repeated the same fresh-metadata join. A bucket with no fresh
  * legacy roots could therefore spend its complete deadline proving the same
  * empty result tens of thousands of times. Work here is proportional to the
- * fresh root set instead of the historical graph count. Paging then touches
- * one or two concrete graphs at a time with `VALUES ?root`, preserving the
- * exact root/skolem filter used by {@link readFreshSwmDataRows}.
+ * fresh root set instead of the historical graph count. Reading then touches
+ * concrete graphs only, those with older shares through
+ * {@link freshSwmRowsPattern}.
  */
 async function buildFreshSwmDataGraphPlan(
   store: TripleStore,
@@ -2528,20 +2472,40 @@ async function buildFreshSwmDataGraphPlan(
   }
 
   const countsByGraph = new Map<string, number>();
+  const byRoots = [...rootsByGraph.entries()]
+    .filter(([graph]) => !exactGraphs.has(graph))
+    .map(([graph, roots]) => ({ graph, roots: [...roots].sort(compareCodePoint) }));
   const admitted: Array<{ graph: string; roots: readonly string[] | null }> = [
-    ...[...rootsByGraph.entries()]
-      .filter(([graph]) => !exactGraphs.has(graph))
-      .map(([graph, roots]) => ({ graph, roots: [...roots].sort(compareCodePoint) })),
+    ...byRoots,
     ...[...exactGraphs].map((graph) => ({ graph, roots: null })),
   ]
     .sort((a, b) => compareCodePoint(a.graph, b.graph));
-  for (const chunk of chunkValues(admitted, FRESH_SWM_PLAN_QUERY_GRAPH_CHUNK)) {
-    const unions = chunk.map(({ graph, roots }) => roots === null ? `
-      {
-        SELECT (<${assertSafeIri(graph)}> AS ?g) (COUNT(*) AS ?count) WHERE {
-          GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o }
+  const count = async (sparql: string): Promise<void> => {
+    const countResult = await store.query(sparql, syncResponderStoreOptions(signal, 'sync.responder.countFreshSwmGraphRows'));
+    if (countResult.type !== 'bindings') return;
+    for (const row of countResult.bindings) {
+      const graph = row['g'];
+      if (graph) countsByGraph.set(graph, parseSparqlInteger(row['count']));
+    }
+  };
+  for (const chunk of chunkValues([...exactGraphs], FRESH_SWM_PLAN_QUERY_GRAPH_CHUNK)) {
+    // Blazegraph drops the groups when it counts right beside VALUES, and takes
+    // more than ten milliseconds for each graph with a select of its own.
+    // sparql-scan-allow: R2 -- at most 100 admitted exact graph IRIs
+    await count(`
+      SELECT ?g (COUNT(*) AS ?count) WHERE {
+        {
+          SELECT ?g ?s ?p ?o WHERE {
+            VALUES ?g { ${graphValues(chunk)} }
+            GRAPH ?g { ?s ?p ?o }
+          }
         }
-      }` : `
+      }
+      GROUP BY ?g
+    `);
+  }
+  for (const chunk of chunkValues(byRoots, FRESH_SWM_PLAN_QUERY_GRAPH_CHUNK)) {
+    const unions = chunk.map(({ graph, roots }) => `
       {
         SELECT (<${assertSafeIri(graph)}> AS ?g) (COUNT(*) AS ?count) WHERE {
           {
@@ -2551,17 +2515,12 @@ async function buildFreshSwmDataGraphPlan(
           }
         }
       }`);
-    const countResult = await store.query(`
+    await count(`
       SELECT ?g ?count WHERE {
         ${unions.join('\n        UNION')}
       }
       ORDER BY ?g
-    `, syncResponderStoreOptions(signal, 'sync.responder.countFreshSwmGraphRows'));
-    if (countResult.type !== 'bindings') continue;
-    for (const row of countResult.bindings) {
-      const graph = row['g'];
-      if (graph) countsByGraph.set(graph, parseSparqlInteger(row['count']));
-    }
+    `);
   }
 
   const entries = admitted
@@ -2570,54 +2529,8 @@ async function buildFreshSwmDataGraphPlan(
   return {
     entries,
     totalRows: entries.reduce((sum, entry) => sum + entry.rowCount, 0),
+    graphsReadAlone: new Set(byRoots.map(({ graph }) => graph)),
   };
-}
-
-async function readFreshSwmDataRowsPageFromPlan(
-  store: TripleStore,
-  plan: FreshSwmDataGraphPlan,
-  offset: number,
-  limit: number,
-  signal?: AbortSignal,
-): Promise<SyncRow[]> {
-  let skip = Math.max(0, Math.floor(offset));
-  let remaining = Math.max(0, Math.floor(limit));
-  if (remaining === 0 || skip >= plan.totalRows) return [];
-  const rows: SyncRow[] = [];
-  for (const entry of plan.entries) {
-    if (skip >= entry.rowCount) {
-      skip -= entry.rowCount;
-      continue;
-    }
-    const selection = entry.roots === null
-      ? `GRAPH <${assertSafeIri(entry.graph)}> { ?s ?p ?o }`
-      : freshSwmRowsPattern(entry.graph, entry.roots);
-    // sparql-scan-allow: R3 -- the retained session plan pre-counts each exact admitted graph, bounds skip to that graph rowCount, and LIMIT is the remaining response page
-    const result = await store.query(`
-      SELECT DISTINCT ?s ?p ?o WHERE {
-        ${selection}
-      }
-      ORDER BY ?s ?p ?o
-      OFFSET ${skip}
-      LIMIT ${remaining}
-    `, syncResponderStoreOptions(signal, 'sync.responder.readFreshSwmDataRowsPage'));
-    let added = 0;
-    if (result.type === 'bindings') {
-      for (const row of result.bindings) {
-        const s = row['s'];
-        const p = row['p'];
-        const o = row['o'];
-        if (s && p && o) {
-          rows.push({ s, p, o, g: entry.graph });
-          added += 1;
-        }
-      }
-    }
-    remaining -= added;
-    if (remaining <= 0) break;
-    skip = 0;
-  }
-  return rows;
 }
 
 async function readFreshSwmRoots(
@@ -2644,6 +2557,7 @@ async function readBoundedDurableMetaSnapshot(
   store: TripleStore,
   contextGraphId: string,
   registeredSubGraphNames: readonly string[],
+  keptIdsInside: readonly string[],
   cache: RowListCache,
 ): Promise<readonly SyncRow[]> {
   const limits = cache.memo.snapshotLoadLimits ?? {
@@ -2709,8 +2623,11 @@ async function readBoundedDurableMetaSnapshot(
     rawRows,
     contextGraphId,
     registeredSubGraphNames,
+    keptIdsInside,
   );
 }
+
+const readTerms = (row: SyncRow) => [row.s, row.p, row.o] as const;
 
 /**
  * Canonical durable-meta admission over one already-bounded exact graph.
@@ -2726,6 +2643,7 @@ function filterDurableMetaSnapshotRows(
   rows: readonly SyncRow[],
   contextGraphId: string,
   registeredSubGraphNames: readonly string[],
+  keptIdsInside: readonly string[],
 ): SyncRow[] {
   const cgEntity = contextGraphDataGraphUri(contextGraphId);
   const registeredSubjects = new Set(
@@ -2804,6 +2722,10 @@ function filterDurableMetaSnapshotRows(
       (row.p === PROV_GENERATED || row.p === PROV_USED) && nonWorkingSubjects.has(row.o),
     )) admitted.add(subject);
     if (namedByAssertion(subject) !== undefined) admitted.add(subject);
+  }
+
+  if (keptIdsInside.length > 0) {
+    for (const subject of foreignRecordSubjects(rows, readTerms, graphsOutsideOf(keptIdsInside))) admitted.delete(subject);
   }
 
   return rows

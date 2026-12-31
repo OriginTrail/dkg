@@ -27,6 +27,7 @@ import {
   serializeResponderRowsWithinByteBudget,
   type SyncRow,
 } from '../src/sync/responder/graph-plan.js';
+import { serializedResponderRowByteLength } from '../src/sync/responder/row-serialization.js';
 import { resolveSyncResponderRequestProfile } from '../src/sync/responder/page-framing-policy.js';
 import * as wireCompression from '../src/sync/wire-compression.js';
 import {
@@ -708,6 +709,18 @@ describe('byte-budget sync pagination', () => {
     writeRefreshed.remember(pageSizeScope('write-refreshed'), 128, 99);
     expect(writeRefreshed.preferred(pageSizeScope('write-refreshed'), 198)).toBe(128);
     expect(() => writeRefreshed.remember(pageSizeScope('invalid'), 0)).toThrow(RangeError);
+  });
+
+  it('counts the exact UTF-8 boundary including the newline, even for unpaired surrogates', () => {
+    const rows = ['"ž🌍"', '"漢\uD800"'].map(o => ({ s: 'urn:s', p: 'urn:p', o, g: 'urn:g' }));
+    const lines = rows.map(row => `<urn:s> <urn:p> ${row.o} <urn:g> .`);
+    const encoder = new TextEncoder();
+    const page = lines.join('\n');
+    const bytes = encoder.encode(page).byteLength;
+    expect(rows.map(serializedResponderRowByteLength)).toEqual(lines.map(line => encoder.encode(line).byteLength));
+    expect(serializeResponderRowsWithinByteBudget(rows, bytes)).toBe(page);
+    expect(serializeResponderRowsWithinByteBudget(rows, bytes - 1)).toBe(lines[0]);
+    expect(serializeResponderRowsWithinByteBudget(rows, 1)).toBe(lines[0]);
   });
 
   it('serializes a UTF-8-correct prefix inside the response target', () => {

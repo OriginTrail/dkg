@@ -131,12 +131,16 @@ describe('read-graph partition names in storage', () => {
   it('has the HTTP adapters refuse any dataset restriction, an empty one too', async () => {
     const blazegraph = new BlazegraphStore('http://127.0.0.1:1/blazegraph/namespace/kb/sparql');
     const http = new SparqlHttpStore({ queryEndpoint: 'http://127.0.0.1:1/query' });
-    for (const store of [blazegraph, http]) {
+    const fetched = vi.spyOn(globalThis, 'fetch');
+    const every = 'SELECT * WHERE { ?s ?p ?o }';
+    try {
       for (const withheldGraphRoots of [[], ['urn:root']]) {
-        const error = await store.query('SELECT * WHERE { ?s ?p ?o }', { withheldGraphRoots }).then(() => undefined, (caught: unknown) => caught);
-        expect(isQueryDatasetUnrestrictedError(error)).toBe(true);
+        const reads = [blazegraph.query(every, { withheldGraphRoots }), blazegraph.streamSelect(every, { withheldGraphRoots }),
+          blazegraph.longSelect(every, { withheldGraphRoots }), http.query(every, { withheldGraphRoots })];
+        for (const read of reads) expect(isQueryDatasetUnrestrictedError(await read.then(() => undefined, (caught: unknown) => caught))).toBe(true);
       }
-    }
+      expect(fetched).not.toHaveBeenCalled();
+    } finally { fetched.mockRestore(); }
     expect(isQueryDatasetUnrestrictedError(new Error('other'))).toBe(false);
   });
 

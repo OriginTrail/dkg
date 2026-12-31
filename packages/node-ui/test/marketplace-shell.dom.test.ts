@@ -18,6 +18,8 @@ import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import { byTestId, click, mount, unmountAll } from './helpers/marketplace-render.js';
 import { json, waitUntil } from './helpers/marketplace-nodes.js';
 
+vi.mock('../src/ui/lib/nodeEventStream.js', () => import('./helpers/event-source-stream.js'));
+
 // The shell opens on the dashboard, which has its own suites and reads half
 // the node; a stand-in keeps this suite on the marketplace.
 vi.mock('../src/ui/views/DashboardView.js', () => ({
@@ -29,7 +31,7 @@ const VIEWS = [
   { row: 'Overview', path: '/marketplace', page: 'overview', view: 'mkt-overview', loaded: 'ok' },
   { row: 'Browse', path: '/marketplace/browse', page: 'browse', view: 'mkt-marketplace', loaded: 'ok' },
   { row: 'Plans', path: '/marketplace/plans', page: 'plans', view: 'mkt-plans', loaded: 'active' },
-  { row: 'Access', path: '/marketplace/access', page: 'access', view: 'mkt-access', loaded: 'ok' },
+  { row: 'API keys', path: '/marketplace/access', page: 'access', view: 'mkt-access', loaded: 'ok' },
   { row: 'Operate', path: '/marketplace/operate', page: 'operate', view: 'mkt-operate', loaded: 'active' },
 ] as const;
 

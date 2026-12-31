@@ -19,10 +19,11 @@
 
 import { assertSafeIri, formatSparqlTerm, isSafeIri } from '@origintrail-official/dkg-core';
 import { deleteByPatternWithoutCount, tryUpdateWithTouchedGraphs, type Quad, type QueryOptions, type TripleStore } from '@origintrail-official/dkg-storage';
-import { decodeWorkspaceOperationTimestamp, isResolverWorkspaceOperationTimestamp } from '@origintrail-official/dkg-publisher';
+import { decodeWorkspaceOperationTimestamp, isResolverWorkspaceOperationTimestamp, SHARE_STATEMENT_PREDICATE } from '@origintrail-official/dkg-publisher';
 
 import type { ObservedStoreMutation } from '../internal/observed-store-mutation.js';
 import type { StoreMutation } from '../internal/store-mutation.js';
+import type { GraphScopedSwmRecoveryDescriptor } from './graph-scoped-swm-recovery.js';
 import { filterOversizedSyncQuads, insertPrefilteredSyncQuads, type OversizeGuardHooks } from './oversize-filter.js';
 
 const PUBLISHED_AT = 'http://dkg.io/ontology/publishedAt';
@@ -195,13 +196,13 @@ export async function insertKeepingOnePublishedAt(
  * replacement cannot lose its earlier evidence before that writer reads it.
  */
 export async function deleteSwmOperationMetadata(store: TripleStore, graph: string, subject: string,
-  retainPublishedAt: boolean, options: QueryOptions): Promise<void> {
+  retainPublishedAt: boolean, options: QueryOptions, retainStatement = false): Promise<void> {
   if (!retainPublishedAt) {
     await deleteByPatternWithoutCount(store, { graph, subject }, options);
     return;
   }
   graph = assertSafeIri(graph); subject = assertSafeIri(subject);
-  const where = `GRAPH <${graph}> { <${subject}> ?p ?o } FILTER (?p != <${PUBLISHED_AT}>)`;
+  const where = `GRAPH <${graph}> { <${subject}> ?p ?o } FILTER (?p != <${PUBLISHED_AT}>${retainStatement ? ` && ?p != <${SHARE_STATEMENT_PREDICATE}>` : ''})`;
   if (await runOperationMetadataUpdate(store, {
     graph, sparql: `DELETE { GRAPH <${graph}> { <${subject}> ?p ?o } } WHERE { ${where} }`,
     mutation: { removals: [{ graph, subject }] },
@@ -209,6 +210,19 @@ export async function deleteSwmOperationMetadata(store: TripleStore, graph: stri
   const result = await store.query(`CONSTRUCT { <${subject}> ?p ?o } WHERE { ${where} }`, options);
   if (result.type !== 'quads') throw new Error('Cannot read operation metadata for replacement');
   if (result.quads.length) await store.delete(result.quads.map(row => ({ ...row, graph })), options);
+}
+
+/**
+ * Delete the record of `subject` before that of `descriptor` takes its place. An operation that comes back keeps its clock,
+ * and its author's statement where the new record has none: a node that knows no statements doesn't take it from others. That
+ * is safe for other content too, since a statement is checked against the record at each use.
+ */
+export function deleteReplacedOperation(store: TripleStore,
+  { metaGraph, metadataQuads, equivalentOperationSubjects }: Pick<GraphScopedSwmRecoveryDescriptor, 'metaGraph' | 'metadataQuads' | 'equivalentOperationSubjects'>,
+  subject: string, options: QueryOptions): Promise<void> {
+  const comesBack = equivalentOperationSubjects.includes(subject);
+  const stated = metadataQuads.some(row => row.subject === subject && row.predicate === SHARE_STATEMENT_PREDICATE);
+  return deleteSwmOperationMetadata(store, metaGraph, subject, comesBack, options, comesBack && !stated);
 }
 
 /** Bounded set-based cleanup; every tuple retains its own operation's winner guard. */

@@ -1,5 +1,6 @@
+import { missingRecipient, recipient } from './_helpers/missing-share-recipient.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createPromoteRetryableFailure } from '@origintrail-official/dkg-publisher';
+import { PROMOTE_RECOVERY_REASONS, WorkspaceAgentEncryptionKeyMissingError, createPromoteRetryableFailure } from '@origintrail-official/dkg-publisher';
 import { USER_AUTHORED_TRUST_LEVEL_CODE, UserAuthoredTrustLevelError } from '@origintrail-official/dkg-core';
 import { tagPromoteError } from '@origintrail-official/dkg-publisher';
 import { StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
@@ -105,7 +106,7 @@ describe('knowledge-assets mutation error mapping', () => {
     } as unknown as RequestContext);
     expect(promote).toHaveBeenCalledOnce();
     expect(record.status, record.body).toBe(207);
-    expect(JSON.parse(record.body)).toMatchObject({ status: 'wm-sealed',
+    expect(JSON.parse(record.body)).toMatchObject({ status: 'wm-sealed', sealed: true, publishReady: false,
       recoveryState: 'inspection-required', retryable: false,
       errors: [{ phase: 'swm-share', error: '[promote:assertionScopedQuads] Scoped assertion read failed at [rpc]' }],
     });
@@ -216,6 +217,33 @@ describe('knowledge-assets mutation error mapping', () => {
     }
   });
 
+  it.each(PROMOTE_RECOVERY_REASONS)('adds the failed recovery check %s to the 409 and the log event', (recoveryReason) => {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const { record, res } = fakeResponse();
+    const context = { contextGraphId: 'cg', name: 'same-asset', phase: 'wm-pull-from' };
+    respondAssertionError(res, { code: 'KA_PROMOTE_RECOVERY_REQUIRED', message: 'recovery needed', recoveryReason }, context);
+    expect(record.status).toBe(409);
+    expect(JSON.parse(record.body)).toEqual({
+      code: 'KA_PROMOTE_RECOVERY_REQUIRED', error: 'recovery needed', recoveryReason,
+      retryAction: 'resume_existing_knowledge_asset', retryPhase: 'swm-share',
+      contextGraphId: 'cg', retryKnowledgeAssetName: 'same-asset',
+    });
+    expect(loggedEvents(stderr)).toEqual([
+      { event: 'knowledge_asset_recovery_required', code: 'KA_PROMOTE_RECOVERY_REQUIRED', recoveryReason, ...context },
+    ]);
+  });
+
+  it.each([undefined, 'some-other-check', `0x${'ab'.repeat(32)}`, { toString: () => 'swm-head-missing' }])(
+    'leaves a recovery reason outside the closed set out of the 409 and the log event (%s)', (recoveryReason) => {
+      const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      const { record, res } = fakeResponse();
+      respondAssertionError(res, { code: 'KA_PROMOTE_RECOVERY_REQUIRED', message: 'recovery needed', recoveryReason });
+      expect(record.status).toBe(409);
+      expect(JSON.parse(record.body)).toEqual({ code: 'KA_PROMOTE_RECOVERY_REQUIRED', error: 'recovery needed',
+        retryAction: 'resume_existing_knowledge_asset', retryPhase: 'swm-share' });
+      expect(loggedEvents(stderr)).toEqual([{ event: 'knowledge_asset_recovery_required', code: 'KA_PROMOTE_RECOVERY_REQUIRED' }]);
+    });
+
   it('returns an actionable retry for a committed share whose pointer stamp failed', () => {
     const { record, res } = fakeResponse();
     respondAssertionError(res, {
@@ -230,6 +258,26 @@ describe('knowledge-assets mutation error mapping', () => {
       contextGraphId: 'cg', retryKnowledgeAssetName: 'same-asset',
     });
 
+  });
+
+  it.each([
+    ['SNAPSHOT_STORAGE_CAPACITY', 'the node has less free disk space than it keeps in reserve', 'Insufficient capacity: 12 bytes available'],
+    ['DISK_FULL', "the node's disk is full", "ENOSPC: no space left on device, open '/srv/node-home/snapshot.nq.tmp'"],
+  ])('names the lack of room behind a committed share beside the code: %s', (causeCode, words, message) => {
+    const { record, res } = fakeResponse();
+    const cause = Object.assign(new Error(message), { code: causeCode === 'DISK_FULL' ? 'ENOSPC' : causeCode });
+    respondAssertionError(res, {
+      code: 'PROMOTE_POST_COMMIT_FAILURE',
+      message: 'A promote post-commit step failed after Shared Memory was committed',
+      cause: Object.assign(new Error('inner step'), { cause }),
+    }, { contextGraphId: 'cg', name: 'same-asset', phase: 'share' });
+    expect(record.status).toBe(503);
+    expect(JSON.parse(record.body)).toEqual({
+      code: 'PROMOTE_POST_COMMIT_FAILURE', causeCode, retryable: true,
+      error: `A promote post-commit step failed after Shared Memory was committed: ${words}`,
+      retryAction: 'resume_existing_knowledge_asset', retryPhase: 'swm-share',
+      contextGraphId: 'cg', retryKnowledgeAssetName: 'same-asset',
+    });
   });
 
   describe('a share whose prerequisite is temporarily unavailable', () => {
@@ -255,6 +303,19 @@ describe('knowledge-assets mutation error mapping', () => {
         subGraphName: 'sub',
       });
       expect(stderr).toHaveBeenCalled();
+    });
+
+    it('logs a full disk under the same code as the answer', () => {
+      const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      const { record, res } = fakeResponse();
+      respondAssertionError(res, {
+        code: 'PROMOTE_RETRYABLE_FAILURE', message: 'A promote prerequisite is temporarily unavailable',
+        cause: Object.assign(new Error('write failed'), { code: 'ENOSPC' }),
+      }, { contextGraphId: 'cg', name: 'same-asset', phase: 'swm-share' });
+      expect(JSON.parse(record.body).causeCode).toBe('DISK_FULL');
+      expect(loggedEvents(stderr)).toMatchObject([
+        { event: 'knowledge_asset_share_prerequisite_unavailable', causeCode: 'DISK_FULL' },
+      ]);
     });
 
     it('does not report that nothing started, because the draft is already sealed', () => {
@@ -407,9 +468,12 @@ describe('knowledge-assets mutation error mapping', () => {
       }]);
     });
 
-    it('is the answer of POST /api/knowledge-assets/:name/swm/share', async () => {
+    it.each(['outage', 'missing-key'])('serializes %s on POST /api/knowledge-assets/:name/swm/share', async mode => {
       vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-      const promote = vi.fn(async () => { throw shareRecipientOutage().failure; });
+      const promote = vi.fn(async () => {
+        if (mode === 'missing-key') throw new WorkspaceAgentEncryptionKeyMissingError([recipient], missingRecipient);
+        throw shareRecipientOutage().failure;
+      });
       const agent = {
         // A write preflight that accepts the graph, so the route reaches the share.
         probeContextGraphWritePreflight: async () => ({
@@ -442,6 +506,12 @@ describe('knowledge-assets mutation error mapping', () => {
       } as unknown as RequestContext);
 
       expect(promote).toHaveBeenCalledTimes(1);
+      if (mode === 'missing-key') {
+        const { error } = JSON.parse(record.body);
+        expect(record.status).toBe(500);
+        expect(error).toBe(missingRecipient);
+        return;
+      }
       expect(record.status).toBe(503);
       expect(record.headers['Retry-After']).toBe('1');
       expect(JSON.parse(record.body)).toMatchObject({
@@ -457,10 +527,24 @@ describe('knowledge-assets mutation error mapping', () => {
     });
   });
 
+  it.each([
+    ['KA_NOT_FOUND', 'wm-discard', 404, { code: 'KA_NOT_FOUND' }],
+    ['LEGACY_KA_READ_ONLY', 'wm-discard', 409, { code: 'LEGACY_KA_READ_ONLY' }],
+    ['LEGACY_KA_READ_ONLY', 'wm-import-file', 409, { code: 'LEGACY_KA_READ_ONLY' }],
+    ['LEGACY_KA_READ_ONLY', 'wm-write', 409, { code: 'LEGACY_KA_READ_ONLY' }],
+    ['LEGACY_KA_READ_ONLY', 'wm-finalize', 409, { code: 'LEGACY_KA_READ_ONLY' }],
+    ['LEGACY_KA_READ_ONLY', 'swm-share', 409, { code: 'LEGACY_KA_READ_ONLY' }],
+  ])('answers %s in %s with %i', (code, phase, status, typed) => {
+    const { record, res } = fakeResponse();
+    respondAssertionError(res, { code, message: 'the reason' }, { contextGraphId: 'cg', name: 'a', phase });
+    expect(record.status).toBe(status);
+    expect(JSON.parse(record.body)).toEqual({ error: 'the reason', ...typed });
+  });
+
   it('maps an inactive WM discard precondition to a typed conflict', () => {
     const { record, res } = fakeResponse();
     // The message the engine throws (assertWorkingMemoryLifecycleMutable).
-    const message = 'Assertion "shared-ka" is not an active Working Memory draft; reopen it before mutating it';
+    const message = 'Assertion "shared-ka" is not an active Working Memory draft; reopen it with wm/pull-from before changing it';
     respondAssertionError(res, { code: 'KA_WM_LIFECYCLE_REQUIRED', message });
 
     expect(record.status).toBe(409);

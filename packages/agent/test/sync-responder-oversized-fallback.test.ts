@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { OxigraphStore, ROW_ORDER, type Quad } from '@origintrail-official/dkg-storage';
 import { DKG_ONTOLOGY, MemoryLayer } from '@origintrail-official/dkg-core';
 import {
   DKG_NS,
@@ -11,13 +11,14 @@ import {
 } from './_helpers/sync-responder.js';
 import { estimateStringRowHeapBytes } from '../src/sync/memory-telemetry.js';
 import { readDurableDataPage, serializeResponderRows } from '../src/sync/responder/graph-plan.js';
+import { cursorAt, type ExactGraphPageCursor } from '../src/sync/responder/exact-graph-cursor-filter.js';
 import { SyncRowSnapshotBudgetError } from '../src/sync/responder/snapshot-budget.js';
 import type { SyncRequestEnvelope } from '../src/sync/auth/request-build.js';
 
 /**
  * The oversized-snapshot fallbacks for durable-meta and TTL-cutoff SWM-data
  * read store-bounded pages (durable meta: exact subject lookups from a session
- * plan; SWM data: readFreshSwmDataRowsPage) instead of re-materializing the
+ * plan; SWM data: readFreshSwmDataRowsPageFromPlan) instead of re-materializing the
  * complete filtered set per page. These tests prove the paged path returns the
  * SAME SET of rows as the canonical in-memory filter, and that its store
  * queries are bounded.
@@ -373,13 +374,13 @@ describe('oversized responder fallback is store-bounded and set-equivalent', () 
       const normalized = sparql.replace(/\s+/g, ' ').trim();
       if (
         normalized.includes(`GRAPH <${graph}>`)
-        && normalized.includes('ORDER BY ?s ?p ?o')
+        && normalized.includes('ORDER BY ?s ?p ')
         && normalized.includes('SELECT ?s ?p ?o WHERE')
         && normalized.includes('LIMIT')
       ) {
         const offsetMatch = normalized.match(/OFFSET (\d+)/);
         if (offsetMatch) pageQueryOffsets.push(Number(offsetMatch[1]));
-        else if (normalized.includes('FILTER(')) seekPageQueries += 1;
+        if (normalized.includes('FILTER(')) seekPageQueries += 1;
       }
       return originalQuery(sparql, options);
     }) as OxigraphStore['query'];
@@ -403,7 +404,7 @@ describe('oversized responder fallback is store-bounded and set-equivalent', () 
       SELECT ?s ?p ?o WHERE {
         GRAPH <${graph}> { ?s ?p ?o }
       }
-      ORDER BY ?s ?p ?o
+      ORDER BY ${ROW_ORDER}
     `);
     if (expectedResult.type !== 'bindings') throw new Error('expected bindings');
     const expected = serializeResponderRows(expectedResult.bindings.map((row) => ({
@@ -416,10 +417,11 @@ describe('oversized responder fallback is store-bounded and set-equivalent', () 
     expect(actual).toEqual(expected.split('\n'));
     expect(actual).toHaveLength(rows.length);
     expect(new Set(actual)).toHaveLength(rows.length);
-    // The first page retains the compatibility OFFSET 0 query. Every later
-    // page seeks from the session cursor and therefore has no growing OFFSET.
-    expect(pageQueryOffsets).toEqual([0]);
-    expect(seekPageQueries).toBeGreaterThan(1);
+    // Every subject has four values. Later pages seek the one in which the page
+    // before has ended, and skip what that page has had of them but the last one.
+    const later = Array.from({ length: Math.ceil(rows.length / 37) - 1 }, (_, i) => (((i + 1) * 37) % 4 || 4) - 1);
+    expect(pageQueryOffsets).toEqual([0, ...later]);
+    expect(seekPageQueries).toBe(later.length);
   });
 
   it('uses OFFSET compatibility paging when a cursor contains a blank node', async () => {
@@ -439,13 +441,12 @@ describe('oversized responder fallback is store-bounded and set-equivalent', () 
         maxSnapshotBytesEstimate: Number.MAX_SAFE_INTEGER,
       },
     });
-    const offsets: number[] = [];
+    const reads: string[] = [];
     const originalQuery = store.query.bind(store);
     store.query = (async (sparql: string, options?: Parameters<OxigraphStore['query']>[1]) => {
       const normalized = sparql.replace(/\s+/g, ' ').trim();
-      if (normalized.includes(`GRAPH <${graph}>`) && normalized.includes('ORDER BY ?s ?p ?o')) {
-        const match = normalized.match(/OFFSET (\d+)/);
-        if (match) offsets.push(Number(match[1]));
+      if (normalized.includes(`GRAPH <${graph}>`) && normalized.includes('ORDER BY ?s ?p ')) {
+        reads.push(/FILTER|OFFSET.*/.exec(normalized)![0]);
       }
       return originalQuery(sparql, options);
     }) as OxigraphStore['query'];
@@ -465,140 +466,26 @@ describe('oversized responder fallback is store-bounded and set-equivalent', () 
     expect(new Set([...first, ...second])).toHaveLength(2);
     // Blank-node ordering is backend-local, so the second page must retain
     // the deterministic numeric OFFSET path rather than emit a keyset filter.
-    expect(offsets).toContain(1);
-  });
-
-  it.each(['double', 'float'])('uses OFFSET compatibility paging for xsd:%s NaN ordering', async (datatype) => {
-    const cgId = `exact-graph-${datatype}-nan-cursor`;
-    const graph = `did:dkg:context-graph:${cgId}/context/1`;
-    const datatypeIri = `http://www.w3.org/2001/XMLSchema#${datatype}`;
-    const store = new OxigraphStore();
-    await store.insert(['-INF', '0', '1', 'INF', 'NaN'].map((value) => ({
-      graph,
-      subject: 'urn:test:s',
-      predicate: 'urn:test:p',
-      object: `"${value}"^^<${datatypeIri}>`,
-    })));
-    const cap = registerTestSyncHandler(store, {
-      syncPageSize: 1,
-      snapshotBudget: {
-        maxRows: 100,
-        maxBytesEstimate: Number.MAX_SAFE_INTEGER,
-        maxSnapshotRows: 1,
-        maxSnapshotBytesEstimate: Number.MAX_SAFE_INTEGER,
-      },
-    });
-    const offsets: number[] = [];
-    let seekPageQueries = 0;
-    const originalQuery = store.query.bind(store);
-    store.query = (async (sparql: string, options?: Parameters<OxigraphStore['query']>[1]) => {
-      const normalized = sparql.replace(/\s+/g, ' ').trim();
-      if (normalized.includes(`GRAPH <${graph}>`) && normalized.includes('ORDER BY ?s ?p ?o')) {
-        const match = normalized.match(/OFFSET (\d+)/);
-        if (match) offsets.push(Number(match[1]));
-        else if (normalized.includes('FILTER(')) seekPageQueries += 1;
-      }
-      return originalQuery(sparql, options);
-    }) as OxigraphStore['query'];
-
-    const base = {
-      contextGraphId: cgId,
-      includeSharedMemory: false,
-      phase: 'data' as const,
-      limit: 1,
-      syncSessionId: `${datatype}-nan-cursor-session`,
-    };
-    const collected: string[] = [];
-    for (let offset = 0; offset < 5; offset += 1) {
-      const page = linesFromNquads(await cap.invoke({ ...base, offset }));
-      expect(page).toHaveLength(1);
-      collected.push(...page);
-    }
-
-    expect(collected).toHaveLength(5);
-    expect(new Set(collected)).toHaveLength(5);
-    expect(collected.some((line) => line.includes(`"NaN"^^<${datatypeIri}>`))).toBe(true);
-    expect(offsets).toEqual([0, 1, 2, 3, 4]);
-    expect(seekPageQueries).toBe(0);
-  });
-
-  it('uses OFFSET compatibility paging for equal-value xsd:dateTime lexical forms', async () => {
-    const cgId = 'exact-graph-datetime-equal-value-cursor';
-    const graph = `did:dkg:context-graph:${cgId}/context/1`;
-    const datatypeIri = 'http://www.w3.org/2001/XMLSchema#dateTime';
-    const store = new OxigraphStore();
-    await store.insert([
-      '2020-01-01T00:00:00',
-      '2020-01-01T00:00:00+01:00',
-      '2020-01-01T00:00:00Z',
-      '2021-01-01T00:00:00Z',
-    ].map((value) => ({
-      graph,
-      subject: 'urn:test:s',
-      predicate: 'urn:test:p',
-      object: `"${value}"^^<${datatypeIri}>`,
-    })));
-    const cap = registerTestSyncHandler(store, {
-      syncPageSize: 1,
-      snapshotBudget: {
-        maxRows: 100,
-        maxBytesEstimate: Number.MAX_SAFE_INTEGER,
-        maxSnapshotRows: 1,
-        maxSnapshotBytesEstimate: Number.MAX_SAFE_INTEGER,
-      },
-    });
-    const offsets: number[] = [];
-    let seekPageQueries = 0;
-    const originalQuery = store.query.bind(store);
-    store.query = (async (sparql: string, options?: Parameters<OxigraphStore['query']>[1]) => {
-      const normalized = sparql.replace(/\s+/g, ' ').trim();
-      if (normalized.includes(`GRAPH <${graph}>`) && normalized.includes('ORDER BY ?s ?p ?o')) {
-        const match = normalized.match(/OFFSET (\d+)/);
-        if (match) offsets.push(Number(match[1]));
-        else if (normalized.includes('FILTER(')) seekPageQueries += 1;
-      }
-      return originalQuery(sparql, options);
-    }) as OxigraphStore['query'];
-
-    const base = {
-      contextGraphId: cgId,
-      includeSharedMemory: false,
-      phase: 'data' as const,
-      limit: 1,
-      syncSessionId: 'datetime-equal-value-cursor-session',
-    };
-    const collected: string[] = [];
-    for (let offset = 0; offset < 4; offset += 1) {
-      const page = linesFromNquads(await cap.invoke({ ...base, offset }));
-      expect(page).toHaveLength(1);
-      collected.push(...page);
-    }
-
-    expect(collected).toHaveLength(4);
-    expect(new Set(collected)).toHaveLength(4);
-    expect(offsets).toEqual([0, 1, 2, 3]);
-    expect(seekPageQueries).toBe(0);
+    // It begins with the row before it. The last one looks for a row too many.
+    expect(reads).toEqual(['OFFSET 0 LIMIT 1', 'OFFSET 0 LIMIT 3']);
   });
 
   it.each([
-    {
-      datatype: 'time',
-      values: ['00:00:00', '00:00:00+01:00', '00:00:00Z', '01:00:00Z'],
-    },
-    {
-      datatype: 'yearMonthDuration',
-      values: ['P1M', 'P2M', 'P12M'],
-    },
-  ])('uses OFFSET compatibility paging for xsd:$datatype value ordering', async ({ datatype, values }) => {
-    const cgId = `exact-graph-${datatype}-equal-value-cursor`;
+    ['double', ['-INF', '0', '1', 'INF', 'NaN']],
+    ['float', ['-INF', '0', '1', 'INF', 'NaN']],
+    ['dateTime', ['2020-01-01T00:00:00', '2020-01-01T00:00:00+01:00', '2020-01-01T00:00:00Z', '2021-01-01T00:00:00Z']],
+    ['time', ['00:00:00', '00:00:00+01:00', '00:00:00Z', '01:00:00Z']],
+    ['yearMonthDuration', ['P1M', 'P2M', 'P1Y']],
+  ])('gets every xsd:%s once when each page ends between two of them', async (datatype, values) => {
+    const cgId = `exact-graph-${datatype}-cursor`;
     const graph = `did:dkg:context-graph:${cgId}/context/1`;
-    const datatypeIri = `http://www.w3.org/2001/XMLSchema#${datatype}`;
+    const typed = (value: string) => `"${value}"^^<http://www.w3.org/2001/XMLSchema#${datatype}>`;
     const store = new OxigraphStore();
     await store.insert(values.map((value) => ({
       graph,
       subject: 'urn:test:s',
       predicate: 'urn:test:p',
-      object: `"${value}"^^<${datatypeIri}>`,
+      object: typed(value),
     })));
     const cap = registerTestSyncHandler(store, {
       syncPageSize: 1,
@@ -609,37 +496,20 @@ describe('oversized responder fallback is store-bounded and set-equivalent', () 
         maxSnapshotBytesEstimate: Number.MAX_SAFE_INTEGER,
       },
     });
-    const offsets: number[] = [];
-    let seekPageQueries = 0;
-    const originalQuery = store.query.bind(store);
-    store.query = (async (sparql: string, options?: Parameters<OxigraphStore['query']>[1]) => {
-      const normalized = sparql.replace(/\s+/g, ' ').trim();
-      if (normalized.includes(`GRAPH <${graph}>`) && normalized.includes('ORDER BY ?s ?p ?o')) {
-        const match = normalized.match(/OFFSET (\d+)/);
-        if (match) offsets.push(Number(match[1]));
-        else if (normalized.includes('FILTER(')) seekPageQueries += 1;
-      }
-      return originalQuery(sparql, options);
-    }) as OxigraphStore['query'];
-
-    const base = {
-      contextGraphId: cgId,
-      includeSharedMemory: false,
-      phase: 'data' as const,
-      limit: 1,
-      syncSessionId: `${datatype}-equal-value-cursor-session`,
-    };
     const collected: string[] = [];
     for (let offset = 0; offset < values.length; offset += 1) {
-      const page = linesFromNquads(await cap.invoke({ ...base, offset }));
+      const page = linesFromNquads(await cap.invoke({
+        contextGraphId: cgId,
+        includeSharedMemory: false,
+        phase: 'data',
+        limit: 1,
+        syncSessionId: `${datatype}-cursor-session`,
+        offset,
+      }));
       expect(page).toHaveLength(1);
       collected.push(...page);
     }
-
-    expect(collected).toHaveLength(values.length);
-    expect(new Set(collected)).toHaveLength(values.length);
-    expect(offsets).toEqual(values.map((_, offset) => offset));
-    expect(seekPageQueries).toBe(0);
+    expect([...collected].sort()).toEqual(values.map(value => `<urn:test:s> <urn:test:p> ${typed(value)} <${graph}> .`).sort());
   });
 
   it('keeps exact-graph cursor memory bounded while serving many pages', async () => {
@@ -696,13 +566,7 @@ describe('oversized responder fallback is store-bounded and set-equivalent', () 
       entries: readonly { graph: string; rowCount: number }[];
       totalRows: number;
       pagedGraphs: Set<string>;
-      cursors: Map<number, {
-        graph: string;
-        graphOffset: number;
-        s: string;
-        p: string;
-        o: string;
-      } | null>;
+      cursors: Map<number, ExactGraphPageCursor | null>;
     };
     const pageMemo = {
       snapshotLoadLimits: {
@@ -745,24 +609,12 @@ describe('oversized responder fallback is store-bounded and set-equivalent', () 
       pagedGraphs: new Set([graphA, graphB]),
       cursors,
     });
-    const cursorA0 = {
-      graph: graphA,
-      graphOffset: 1,
-      s: 'urn:a:0',
-      p: 'urn:test:p',
-      o: '"value"',
-    };
+    const cursorA0 = cursorAt({ g: graphA, s: 'urn:a:0', p: 'urn:test:p', o: '"value"' }, 1, 1);
     const crossGraph = basePlan(new Map([[1, cursorA0]]));
     // The cursor is in graph A, but the requested page continues into graph B.
     expect(await use(crossGraph, 1, 2)).toHaveLength(2);
 
-    const cursorInLaterGraph = basePlan(new Map([[2, {
-      graph: graphB,
-      graphOffset: 1,
-      s: 'urn:b:0',
-      p: 'urn:test:p',
-      o: '"value"',
-    }]]));
+    const cursorInLaterGraph = basePlan(new Map([[2, cursorAt({ g: graphB, s: 'urn:b:0', p: 'urn:test:p', o: '"value"' }, 1, 1)]]));
     // Earlier plan entries are skipped while the cursor's graph is found.
     expect(await use(cursorInLaterGraph, 2, 1)).toHaveLength(1);
 
@@ -770,13 +622,7 @@ describe('oversized responder fallback is store-bounded and set-equivalent', () 
       entries: [{ graph: graphB, rowCount: 2 }],
       totalRows: 2,
       pagedGraphs: new Set([graphB]),
-      cursors: new Map([[0, {
-        graph: graphA,
-        graphOffset: 1,
-        s: 'urn:a:0',
-        p: 'urn:test:p',
-        o: '"value"',
-      }]]),
+      cursors: new Map([[0, cursorA0]]),
     } satisfies Plan;
     // A retained cursor can outlive a narrowed graph inventory; later graphs
     // still begin at row zero and remain readable.
@@ -831,7 +677,7 @@ function watchBoundedDataPageQuery(store: OxigraphStore, graph: string) {
     if (
       /^SELECT \?s \?p \?o WHERE \{/.test(normalized) &&
       normalized.includes(`GRAPH <${graph}>`) &&
-      normalized.includes('ORDER BY ?s ?p ?o') &&
+      normalized.includes('ORDER BY ?s ?p ') &&
       /OFFSET \d+/.test(normalized) &&
       /LIMIT \d+/.test(normalized)
     ) {
@@ -881,7 +727,7 @@ function watchBoundedSwmDataPageQuery(store: OxigraphStore) {
       /^SELECT DISTINCT \?s \?p \?o WHERE \{/.test(normalized) &&
       normalized.includes('VALUES ?root') &&
       normalized.includes('GRAPH <') &&
-      normalized.includes('ORDER BY ?s ?p ?o') &&
+      normalized.includes('ORDER BY ?s ?p ') &&
       /OFFSET \d+/.test(normalized) &&
       /LIMIT \d+/.test(normalized)
     ) {

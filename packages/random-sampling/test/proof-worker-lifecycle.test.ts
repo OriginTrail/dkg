@@ -96,6 +96,23 @@ parentPort.on('message', ({ taskId }) => parentPort.postMessage({
     expect(verifyV10ProofMaterial(await worker.build(request), request.chunkId, request.expected)).toBe(true);
   });
 
+  it('builds the next proof although the crashed worker ends only after its start', async () => {
+    const script = fixture(directory => `
+      const fs = require('node:fs');
+      const { parentPort } = require('node:worker_threads');
+      const marker = ${JSON.stringify(join(directory, 'started'))};
+      if (!fs.existsSync(marker)) {
+        fs.writeFileSync(marker, 'first worker');
+        parentPort.on('message', () => { throw new Error('fixture crash'); });
+      } else { import(${JSON.stringify(pathToFileURL(entry).href)}); }
+    `);
+    const worker = builder(script);
+    const request = proofRequest();
+    // The error arrives before the end of the worker, and the next proof starts right then.
+    const next = worker.build(request).catch(() => worker.build(request));
+    expect(verifyV10ProofMaterial(await next, request.chunkId, request.expected)).toBe(true);
+  });
+
   it('rejects all pending work when the worker throws an uncaught error', async () => {
     const script = fixture(() => "require('node:worker_threads').parentPort.on('message', () => { throw new Error('fixture crash'); });");
     const worker = builder(script);

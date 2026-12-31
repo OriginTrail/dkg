@@ -125,7 +125,8 @@ describe('durable synchronous share: execution-fencing', () => {
       expect(await store.countQuads(finalized.sharedGraphUri)).toBe(1);
       expect(await store.countQuads(finalized.graphUri)).toBe(0);
       const prepared = await restarted.assertion.prepareDurableShare(CG, NAME, { agentAddress: AUTHOR });
-      expect(prepared.recoveryBinding).toEqual(failed.request.recoveryBinding);
+      // A stored operation does not say who named its access policy.
+      expect(prepared.recoveryBinding).toEqual({ ...failed.request.recoveryBinding, accessPolicyNamed: undefined });
     } finally { await supervisor.stop(); await store.close(); }
   });
 

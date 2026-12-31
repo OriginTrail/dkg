@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Connect a live Prime Intellect Prime Agent session to the DKG Node UI for chat, and see what the connection does and doesn't support."
 ---
 
 # Connect Prime Agent
@@ -29,6 +30,8 @@ Start or reload a Prime Agent session so the installed extension runs. Open the 
 ## Verify the session
 
 Send a message from the Node UI and confirm that it reaches the Prime Agent session you are using and streams a reply. With multiple live sessions, unaddressed messages route to the most recently active session. An explicit session ID overrides that routing; the current panel has no session picker.
+
+Chat from the Node UI needs the node token (`dkg auth show`); with an agent's own token the node answers `403`.
 
 Use `dkg prime-agent doctor` for diagnostics. The bridge binds loopback and requires a bridge token. A busy session can return `429`; let the existing turn finish before resending. Setup/reload problems and upstream runtime assumptions are documented in the [adapter reference](https://github.com/OriginTrail/dkg/blob/main/packages/adapter-prime-agent/README.md).
 

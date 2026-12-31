@@ -32,6 +32,13 @@ export function registerKnowledgeAssetPublishCommands(kaCmd: Command): void {
       if (result.ual) console.log(`  UAL:     ${result.ual}`);
       if (result.txHash) console.log(`  Tx hash: ${result.txHash}`);
       if (result.status) console.log(`  Status:  ${result.status}`);
+      const facts = !result.catalogObligationPending && result.publishAttribution;
+      if (facts) {
+        console.log(`  Signer ${facts.signerWallet} (node ${facts.signerNodeIdentityId ?? 'unknown'})`);
+        console.log(`  Publisher claim ${facts.publisherNodeIdentityId} · PCA ${facts.pcaAccountId} · primary node ${facts.pcaPrimaryNode ?? 'unknown'}`);
+        console.log(`  Allocation node ${facts.allocationNode ?? facts.allocationStatus}`);
+        if (facts.publisherDiffersFromPrimary) console.warn('  Warning: the publisher claim differs from the PCA primary node. Allocation follows the PCA schedule.');
+      }
     }));
 
   addFinalizedPublishOptions(addSubGraphOption(addContextGraphOption(

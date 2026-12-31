@@ -1,4 +1,7 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { sparqlString } from '@origintrail-official/dkg-core';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { DkgClient, DkgHttpError } from '../src/client.js';
 import { registerMemorySearchTool } from '../src/tools/memory-search.js';
 import { FakeServer, FakeClient, makeConfig } from './harness.js';
 
@@ -167,5 +170,167 @@ describe('dkg_memory_search — multi-layer fan-out + trust-tier dedup', () => {
     // tier in the rendered text, but the underlying Hit.layer field is
     // still the 6-element combined string per SKILL §6.3).
     expect(result.content[0].text).toMatch(/agent-context · WM/);
+  });
+});
+
+describe('dkg_memory_search names the layers it could not read', () => {
+  const notReady = () => new DkgHttpError(503, { code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true }, 'not ready');
+  const hit = { uri: { value: 'urn:doc:1' }, text: { value: 'winter plans for the whole team, written down' } };
+
+  async function search(failures: Record<string, Error>, rows: unknown[] = [hit]) {
+    const server = new FakeServer();
+    const client = new FakeClient({
+      query: async (args) => {
+        const failure = failures[`${args.contextGraphId}::${args.view}`];
+        if (failure) throw failure;
+        return { bindings: rows };
+      },
+    });
+    registerMemorySearchTool(server.asMcpServer(), client.asDkgClient(), makeConfig());
+    const result = await server.call('dkg_memory_search', { query: 'winter plans', projectId: 'team' });
+    expect(result.isError).toBeFalsy();
+    return result.content[0].text;
+  }
+
+  it.each([['with hits', [hit]], ['without hits', []]])('%s', async (_case, rows) => {
+    const text = await search({
+      'agent-context::shared-working-memory': notReady(), 'team::shared-working-memory': notReady(),
+    }, rows);
+    expect(text).toContain('searchedLayers: agent-context-wm, agent-context-vm, project-wm, project-vm\n');
+    expect(text).toContain('across 4 layers');
+    expect(text).toContain('notSearched: agent-context-swm, project-swm. These could not be read, so hits may be missing. '
+      + 'They are not ready yet: ask again in a moment.');
+    expect(text).not.toContain('swm:0');
+  });
+
+  it('gives no advice to ask again when a layer failed for another reason', async () => {
+    const text = await search({
+      'agent-context::shared-working-memory': notReady(), 'team::verifiable-memory': new Error('store failed'),
+    });
+    expect(text).toContain('notSearched: agent-context-swm, project-vm. These could not be read, so hits may be missing.');
+    expect(text).not.toContain('ask again');
+  });
+
+  // The real client, so that it is its own repeating of reads that is seen.
+  it.each([
+    ['names shared memory left out at once when the other layers answer', ['shared-working-memory'], 1],
+    ['still asks the other layers again when no layer is ready', ['working-memory', 'shared-working-memory', 'verifiable-memory'], 3],
+  ])('%s', async (_case, refusedViews, otherAsks) => {
+    const asked: string[] = [];
+    const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+      if (!init?.body) return Response.json({ agentAddress: '0xabc' });
+      const { view } = JSON.parse(String(init.body)) as { view: string };
+      asked.push(view);
+      return refusedViews.includes(view)
+        ? Response.json({ error: 'not ready', retryable: true, code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE' },
+          { status: 503, headers: { 'Retry-After': '0' } })
+        : Response.json({ result: { bindings: [] } });
+    });
+    const server = new FakeServer();
+    const config = makeConfig();
+    registerMemorySearchTool(server.asMcpServer(), new DkgClient({ config, fetcher }), config);
+    await server.call('dkg_memory_search', { query: 'winter plans', projectId: 'team' });
+
+    const asks = (view: string) => asked.filter((other) => other === view).length;
+    expect(asks('shared-working-memory')).toBe(2);
+    expect(asks('working-memory')).toBe(2 * otherAsks);
+    expect(asks('verifiable-memory')).toBe(2 * otherAsks);
+  });
+
+  it('says nothing when every layer answered', async () => {
+    const text = await search({});
+    expect(text).toContain('across 6 layers');
+    expect(text).not.toContain('notSearched');
+  });
+});
+
+// The same table as the OpenClaw adapter's and the Hermes plugin's tests.
+const examples: Array<[string, string[]]> = JSON.parse(
+  readFileSync(new URL('../../core/test/fixtures/memory-search-words.json', import.meta.url), 'utf8'),
+);
+
+describe('dkg_memory_search — the words it looks for', () => {
+  const searchWith = (rows: Array<Record<string, unknown>>) => {
+    const server = new FakeServer();
+    const client = new FakeClient({
+      query: async ({ sparql }) => ({ bindings: rows.slice(0, Number(/LIMIT (\d+)/.exec(sparql)![1])) }),
+    });
+    registerMemorySearchTool(server.asMcpServer(), client.asDkgClient(), makeConfig());
+    return { server, client };
+  };
+
+  it.each(examples)('looks for the words of %j', async (question, words) => {
+    const { server, client } = searchWith([]);
+    await server.call('dkg_memory_search', { query: question });
+    if (words.length === 0) {
+      expect(client.queryCalls).toHaveLength(0);
+      return;
+    }
+    const { sparql } = client.queryCalls[0];
+    for (const word of words) expect(sparql).toContain(`CONTAINS(LCASE(STR(?text)), ${sparqlString(word)})`);
+    expect(sparql.match(/CONTAINS\(/g)).toHaveLength(words.length);
+  });
+
+  it('ranks a stored fact first although thirty rows sharing less of the question come before it', async () => {
+    const rows = Array.from({ length: 30 }, (_, i) => ({ uri: `urn:other:${i}`, text: `Where the paint order ${i} went is not recorded.` }));
+    rows.push({ uri: 'urn:fact', text: 'The harbourlantern is kept where the north quay ends.' });
+    const { server } = searchWith(rows);
+    const result = await server.call('dkg_memory_search', { query: 'Where is the harbourlantern?', limit: 5 });
+    expect(result.content[0].text).toContain('5 hit(s)');
+    const first = result.content[0].text.split('### 1.')[1].split('### 2.')[0];
+    expect(first).toContain('north quay');
+    expect(first).toContain('score=1.00');
+  });
+});
+
+describe('dkg_memory_search — the order, and words no row had', () => {
+  const QUESTION = 'What do you know about harbourlantern?';
+  const FACT = 'The harbourlantern is kept where the north quay ends.';
+  const earlier = (count: number) => Array.from({ length: count }, (_, i) => [
+    `What do you know about topic${i}?`,
+    `Nothing is stored on topic${i} yet.`,
+  ]).flat();
+
+  /** Drafts answer like a store: the rows with any of the words, up to the limit, in the order given. */
+  const searchIn = (texts: string[], fails: (sparql: string) => boolean = () => false) => {
+    const server = new FakeServer();
+    const client = new FakeClient({
+      query: async ({ sparql, view }) => {
+        if (fails(sparql)) throw new Error('no answer');
+        const words = [...sparql.matchAll(/CONTAINS\(LCASE\(STR\(\?text\)\), "([^"]*)"\)/g)].map((match) => match[1]);
+        const rows = view !== 'working-memory' ? [] : texts.filter((text) => words.some((word) => text.toLowerCase().includes(word)));
+        return { bindings: rows.slice(0, Number(/LIMIT (\d+)/.exec(sparql)![1])).map((text) => ({ uri: `urn:${text}`, text })) };
+      },
+    });
+    registerMemorySearchTool(server.asMcpServer(), client.asDkgClient(), makeConfig());
+    const search = async () => (await server.call('dkg_memory_search', { query: QUESTION, limit: 10 })).content[0].text;
+    return { search, client };
+  };
+  const first = (text: string) => text.split('### 1.')[1].split('### 2.')[0];
+
+  it('puts a stored fact before thirty earlier questions that share five of its words', async () => {
+    const { search, client } = searchIn([...earlier(30), FACT]);
+    expect(first(await search())).toContain('north quay');
+    expect(client.queryCalls).toHaveLength(3);
+  });
+
+  it('finds the fact by its name among 20,000 rows of everyday words', async () => {
+    const { search, client } = searchIn([...earlier(10_000), FACT]);
+    expect(first(await search())).toContain('north quay');
+    expect(client.queryCalls).toHaveLength(4);
+    expect(client.queryCalls[3].sparql).toContain('LIMIT 50');
+    expect(client.queryCalls[3].sparql.match(/CONTAINS\(/g)).toHaveLength(1);
+  });
+
+  it('asks nothing a second time when no layer was full', async () => {
+    const { search, client } = searchIn(earlier(30));
+    await search();
+    expect(client.queryCalls).toHaveLength(3);
+  });
+
+  it('keeps the rows of the first round when the second one fails', async () => {
+    const { search, client } = searchIn([...earlier(250), FACT], (sparql) => sparql.includes('LIMIT 50'));
+    expect(await search()).toContain('10 hit(s)');
+    expect(client.queryCalls).toHaveLength(4);
   });
 });

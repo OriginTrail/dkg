@@ -137,7 +137,7 @@ describePerf('rootless exact-graph sync responder perf guard', () => {
       if (
         normalized.startsWith('SELECT ?s ?p ?o WHERE {')
         && normalized.includes('/_verifiable_memory/')
-        && normalized.includes('ORDER BY ?s ?p ?o')
+        && normalized.includes('ORDER BY ?s ?p ')
       ) {
         exactGraphPageQueries += 1;
         const offset = Number(/OFFSET (\d+)/.exec(normalized)?.[1] ?? 0);

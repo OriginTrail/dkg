@@ -8,17 +8,24 @@ import {
 } from '@origintrail-official/dkg-storage';
 import {
   getPromoteFailureDisposition,
-  CuratorUnconfirmedError, CuratorRejectedError,
+  CuratorUnconfirmedError, CuratorRejectedError, SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE,
+  isWorkspaceAgentEncryptionKeyMissingError, WORKSPACE_RECIPIENT_KEY_MISSING_CODE,
   type PromoteFailureDisposition,
   type PromoteFailureClassification,
 } from '@origintrail-official/dkg-publisher';
 import { isShareInventorySizeFailure, SHARE_INVENTORY_SIZE_DIAGNOSTIC } from '../share-inventory-limit.js';
+
+const RECIPIENT_KEY_MISSING_DIAGNOSTIC = Object.freeze({
+  name: 'WorkspaceAgentEncryptionKeyMissingError', code: WORKSPACE_RECIPIENT_KEY_MISSING_CODE,
+} as const);
 
 // Keep the publisher's discriminated union intact. Legacy prose/store results
 // cannot claim a publisher diagnostic with a contradictory queue disposition.
 export type ClassifiedPromoteError = (
   | PromoteFailureDisposition
   | { classification: 'fatal'; retryable: false; diagnostic: typeof SHARE_INVENTORY_SIZE_DIAGNOSTIC }
+  | { classification: 'transient'; retryable: true; diagnostic: typeof RECIPIENT_KEY_MISSING_DIAGNOSTIC }
+  | { classification: 'fatal'; retryable: false; diagnostic: typeof RECIPIENT_KEY_MISSING_DIAGNOSTIC }
   | {
       classification: PromoteFailureClassification;
       retryable: boolean;
@@ -49,6 +56,7 @@ const SAFE_ERROR_NAMES = new Set([
   'CuratorUnconfirmedError',
   'CuratorRejectedError',
   'AssertionNotPersistedError',
+  'ContextGraphNodeListIncompleteError',
 ]);
 const SAFE_ERROR_CODES = new Set([
   'PAYLOAD_TOO_LARGE',
@@ -56,6 +64,7 @@ const SAFE_ERROR_CODES = new Set([
   'CURATOR_UNCONFIRMED',
   'CURATOR_REJECTED',
   'ASSERTION_NOT_PERSISTED',
+  'CONTEXT_GRAPH_NODE_LIST_INCOMPLETE',
 ]);
 
 export function safePromoteErrorIdentity(
@@ -99,16 +108,27 @@ export function classifyPromoteError(err: unknown, options: { boundRecovery?: bo
   if (isShareInventorySizeFailure(err)) {
     return { classification: 'fatal', retryable: false, diagnostic: SHARE_INVENTORY_SIZE_DIAGNOSTIC };
   }
+  if (isWorkspaceAgentEncryptionKeyMissingError(err)) {
+    // Raised before the share changes anything. Another attempt helps only while the look for the key goes on;
+    // the queue limits these attempts for every job.
+    return err.searchUnfinished
+      ? { classification: 'transient', retryable: true, diagnostic: RECIPIENT_KEY_MISSING_DIAGNOSTIC }
+      : { classification: 'fatal', retryable: false, diagnostic: RECIPIENT_KEY_MISSING_DIAGNOSTIC };
+  }
   return options.boundRecovery ? classifyBoundRecovery(err) : classifyLegacyPromote(err);
 }
 
 const fatal = (): ClassifiedPromoteError => ({ classification: 'fatal', retryable: false });
 const transient = (): ClassifiedPromoteError => ({ classification: 'transient', retryable: true });
 
+/** New content waits while an earlier version of the asset is published. Nothing was changed, and the wait ends by itself. */
+const waitsForPublish = (err: unknown): boolean =>
+  (err as { code?: unknown } | null | undefined)?.code === 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS';
+
 /** Unlimited ownership accepts typed replay safety; arbitrary prose never grants retries. */
 function classifyBoundRecovery(err: unknown): ClassifiedPromoteError {
   if (err instanceof CuratorRejectedError) return fatal();
-  if (err instanceof CuratorUnconfirmedError) return transient();
+  if (err instanceof CuratorUnconfirmedError || waitsForPublish(err)) return transient();
   const publisher = getPromoteFailureDisposition(err);
   if (publisher) return publisher;
   if (isStoreReadTransportFailure(err)) return transient();
@@ -127,6 +147,9 @@ function classifyLegacyPromote(err: unknown): ClassifiedPromoteError {
   if (store) return store;
   if (isStoreReadTransportFailure(err)) return transient();
   const { code, message } = text;
+  // Raised before the share changes anything, while the graph's owner has not answered yet. A later attempt asks
+  // again; only for jobs with a limit on their attempts, as the owner may never answer.
+  if (code === SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE.toLowerCase() || waitsForPublish(err)) return transient();
   if (code === 'store_operation_timeout' || code === 'store_scheduler_busy'
     || message.includes('managed oxigraph') || message.includes('store scheduler')) return fatal();
   return ['fetch failed', 'econnreset', 'econnrefused', 'etimedout', 'socket hang up',

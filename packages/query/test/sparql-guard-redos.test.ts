@@ -125,7 +125,7 @@ describe('CodeQL js/redos regression: bounded runtime on adversarial preambles',
     return JSON.parse(execFileSync(process.execPath, ['--import', 'tsx', runner], {
       input: JSON.stringify({ input, expectedForm }),
       encoding: 'utf8',
-      timeout: 10_000,
+      timeout: 60_000, // starting it takes 2 s, and several times that on a busy machine
       stdio: ['pipe', 'pipe', 'pipe'],
     })).fastestMs;
   };
@@ -136,7 +136,7 @@ describe('CodeQL js/redos regression: bounded runtime on adversarial preambles',
     const ms = measure(input, 'UNKNOWN');
     expect(ms).toBeLessThan(500);
     expect(detectSparqlQueryForm(input)).toBe('UNKNOWN');
-  });
+  }, 70_000);
 
   it('classifies N=10_000 valid PREFIX decls + trailing SELECT within the hang budget', () => {
     // Positive case at scale — the scanner must accept long but
@@ -146,7 +146,7 @@ describe('CodeQL js/redos regression: bounded runtime on adversarial preambles',
     const ms = measure(input, 'SELECT');
     expect(ms).toBeLessThan(500);
     expect(detectSparqlQueryForm(input)).toBe('SELECT');
-  });
+  }, 70_000);
 
   it('rejects single PREFIX with unterminated label (no colon) within the hang budget', () => {
     // The single-regex backtrack-on-failure path: long label that
@@ -155,5 +155,5 @@ describe('CodeQL js/redos regression: bounded runtime on adversarial preambles',
     const ms = measure(input, 'UNKNOWN');
     expect(ms).toBeLessThan(500);
     expect(detectSparqlQueryForm(input)).toBe('UNKNOWN');
-  });
+  }, 70_000);
 });

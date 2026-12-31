@@ -603,6 +603,7 @@ button:not(.ds-btn) > .lucide-refresh-cw { margin-right: var(--space-6); }
 .action-outcome { font-size: var(--fs-label); color: var(--text-success); }
 .action-outcome[data-tone="warning"] { color: var(--text-warning); }
 .action-outcome[data-tone="danger"] { color: var(--text-danger); }
+.action-outcome[data-tone="pending"] { color: var(--text-secondary); }
 
 /* Operation tone: the layer an operation writes to (op-type-colors.ts picks
    the tone). The one place these colours are set; Observability and the

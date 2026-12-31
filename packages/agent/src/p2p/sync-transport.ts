@@ -7,7 +7,11 @@ import {
   getMetrics,
   type RetryAttemptContext,
 } from '@origintrail-official/dkg-core';
+import { activeRpcRequestAbortSignal } from '@origintrail-official/dkg-chain';
 import {
+  isSyncLocalRequestFailure,
+  readSyncNotServableReply,
+  SyncNotSentError,
   toSyncLocalRequestFailureError,
   toSyncTransportFailureError,
 } from '../sync/error-tags.js';
@@ -16,13 +20,14 @@ import {
   type SyncAttemptPhase,
   type SyncAttemptPlane,
 } from '../sync/attempt-telemetry.js';
-import { readSyncNotServableReply } from '../sync/not-servable.js';
 import type { Messenger } from './messenger.js';
 
 /**
  * Per-attempt sync sender. Production instances must be created with
  * {@link createSingleUseSyncSender} so the router never reuses authenticated
  * envelope bytes before this transport can rebuild them for an outer retry.
+ * `hooks.onSubmitted` is told as the request is written to a stream to the
+ * peer, past admission, the dial and any wait behind an earlier request to it.
  */
 export type SingleUseSyncSender = (
   peerId: string,
@@ -31,7 +36,12 @@ export type SingleUseSyncSender = (
   timeoutMs: number,
   messageId: string,
   signal?: AbortSignal,
+  hooks?: SingleUseSyncSendHooks,
 ) => Promise<Uint8Array>;
+
+export interface SingleUseSyncSendHooks {
+  readonly onSubmitted?: () => void;
+}
 
 /**
  * Own the sync payload-reuse invariant at the sync transport boundary.
@@ -41,11 +51,12 @@ export type SingleUseSyncSender = (
 export function createSingleUseSyncSender(
   messenger: Pick<Messenger, 'sendToPeer'>,
 ): SingleUseSyncSender {
-  return (peerId, protocolId, data, timeoutMs, _messageId, signal) =>
+  return (peerId, protocolId, data, timeoutMs, _messageId, signal, hooks) =>
     messenger.sendToPeer(peerId, protocolId, data, {
       timeoutMs,
       payloadReuse: 'single-use',
       signal,
+      ...(hooks?.onSubmitted ? { onPayloadSubmitted: hooks.onSubmitted } : {}),
     });
 }
 
@@ -92,6 +103,11 @@ export function createSingleUseSyncSender(
  * cached stale denial from replaying onto a later attempt.
  */
 interface SyncSendParams {
+  /**
+   * Runs after authentication and before each physical attempt. A
+   * {@link SyncNotSentError} from it ends the request without another attempt.
+   */
+  assertPageAvailable?: () => void;
   /** Legacy callers of this published helper may omit scoped work admission. */
   readonly workAdmission?: SyncWorkAdmission;
   remotePeerId: string;
@@ -127,6 +143,8 @@ interface SyncSendParams {
    * bounded backoff path as transport failures.
    */
   validateResponse?: (responseBytes: Uint8Array) => void | Promise<void>;
+  /** Whether every further attempt would meet this failure again. The request then ends at once. */
+  failsAgain?: (error: unknown) => boolean;
   protocolId: string;
   onRetry: (attempt: number, delay: number, err: unknown) => void;
   /**
@@ -161,6 +179,7 @@ export async function sendSyncRequest(params: SyncSendParams): Promise<Uint8Arra
             ?? (typeof params.timeoutMs === 'function' ? params.timeoutMs(attempt.remainingAttempts) : params.timeoutMs);
           const timeoutMs = workAdmission.admitTimeout(requestedTimeoutMs);
           const messageId = randomUUID();
+          params.assertPageAvailable?.();
           return () => params.send(params.remotePeerId, params.protocolId, requestBytes, timeoutMs, messageId, params.signal);
         },
         mapSendFailure: toSyncTransportFailureError,
@@ -172,10 +191,15 @@ export async function sendSyncRequest(params: SyncSendParams): Promise<Uint8Arra
       baseDelayMs: 1000,
       signal: params.signal,
       // A responder that says it cannot serve the request would say so again:
-      // the same request is not sent a second time within this fetch.
+      // the same request is not sent a second time within this fetch. A request
+      // that could not be built because the owner of its chain reads has ended
+      // (a node shutting down) cannot be built on a retry either.
       isRetryable: (error) => params.signal?.aborted !== true
         && !(error instanceof SyncWorkAdmissionExhaustedError)
+        && !(error instanceof SyncNotSentError)
         && readSyncNotServableReply(error) === null
+        && params.failsAgain?.(error) !== true
+        && !(isSyncLocalRequestFailure(error) && activeRpcRequestAbortSignal()?.aborted === true)
         && workAdmission.canAdmitWork(),
       onRetry: params.onRetry,
     },

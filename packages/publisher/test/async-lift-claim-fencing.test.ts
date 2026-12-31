@@ -32,6 +32,7 @@ import {
   walletLockSubject,
 } from '../src/async-lift-control-plane.js';
 import { seedLegacyRawLiftTestJob } from './_helpers/legacy-raw-lift.js';
+import { interceptJobWrites } from './_helpers/lift-job-writes.js';
 
 function deferred(): { promise: Promise<void>; resolve(): void } {
   let resolve!: () => void;
@@ -652,14 +653,13 @@ describe('async-lift claim fencing', () => {
   it('always releases the processing marker when claim execution escapes with a persistence fault', async () => {
     let failNextJobWrite = false;
     let jobId = '';
-    const originalReplaceSubject = store.replaceSubjectAndInsert.bind(store);
-    store.replaceSubjectAndInsert = async (...args) => {
-      if (failNextJobWrite && args[1].includes(jobId)) {
+    interceptJobWrites(store, async (_status, write) => {
+      if (failNextJobWrite) {
         failNextJobWrite = false;
         throw new Error('injected job persistence fault');
       }
-      await originalReplaceSubject(...args);
-    };
+      await write();
+    });
     const publisher = createPublisher({
       knowledgeAssetVmPublishHandler: {
         preflight: async () => {},

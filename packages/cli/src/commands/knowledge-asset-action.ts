@@ -17,3 +17,7 @@ export async function runAction(
 export function publishNextCommand(name: string, contextGraphId: string, opts: ActionOpts): string {
   return `dkg ka publish-async ${name} --context-graph-id ${contextGraphId}${subGraphName(opts) ? ` --sub-graph-name ${subGraphName(opts)}` : ''}`;
 }
+
+export function shareCommand(name: string, contextGraphId: string, opts: ActionOpts): string {
+  return `dkg ka share ${name} --context-graph-id ${contextGraphId}${subGraphName(opts) ? ` --sub-graph-name ${subGraphName(opts)}` : ''}`;
+}

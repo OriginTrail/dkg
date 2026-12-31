@@ -1,7 +1,7 @@
-import { describe, it, expect, beforeEach, afterEach, mkdtemp, rm, readFile, tmpdir, join, existsSync, ExtractionPipelineRegistry, autoPartition, findReservedSubjectPrefix, FileStore, parseBoundary, extractFromMarkdown, contextGraphAssertionUri, contextGraphMetaUri, assertionLifecycleUri, ImportFileRouteError, makeMockAgent, getDataGraphQuads, BOUNDARY, CRLF, buildMultipart, type ExtractionPipeline, type ExtractionInput, type ConverterOutput, type ExtractionStatusRecord, type CapturedQuad, type MockAgent } from './import-file-test-helpers';
+import { describe, it, expect, beforeEach, afterEach, mkdtemp, rm, readFile, tmpdir, join, existsSync, ExtractionPipelineRegistry, autoPartition, findReservedSubjectPrefix, FileStore, parseBoundary, extractFromMarkdown, contextGraphAssertionUri, contextGraphMetaUri, assertionLifecycleUri, ImportFileRouteError, makeMockAgent, workingMemoryGraph, getDataGraphQuads, BOUNDARY, CRLF, buildMultipart, type ExtractionPipeline, type ExtractionInput, type ConverterOutput, type ExtractionStatusRecord, type CapturedQuad, type MockAgent } from './import-file-test-helpers';
 import { runImportFileOrchestration } from './import-file-orchestration.shared';
 
-describe('import-file orchestration — source-file linkage (§10.1 / §6.3 / §10.2)', () => {
+describe('import-file route — source-file linkage (§10.1 / §6.3 / §10.2)', () => {
 
     let tmpDir: string;
 
@@ -271,11 +271,9 @@ describe('import-file orchestration — source-file linkage (§10.1 / §6.3 / §
         multipartBody: body, boundary: BOUNDARY, assertionName: 'd1',
       });
 
-      // Data-graph quads land in the SUB-GRAPH assertion graph URI (which
-      // embeds `decisions`), not the CG root assertion URI. Under the
-      // atomic multi-graph insert we verify this by filtering the mock's
-      // captured inserts on the sub-graph's assertion-graph URI.
-      const subGraphAssertionGraph = contextGraphAssertionUri('cg', agent.peerId, 'd1', 'decisions');
+      // Data-graph quads land in the SUB-GRAPH working-memory graph (which
+      // embeds `decisions`), not the CG root's.
+      const subGraphAssertionGraph = workingMemoryGraph(agent, 'cg', 'd1', 'decisions');
       const dataQuads = agent.insertedQuads.filter(q => q.graph === subGraphAssertionGraph);
       expect(dataQuads.length).toBeGreaterThan(0);
 
@@ -379,8 +377,8 @@ describe('import-file orchestration — source-file linkage (§10.1 / §6.3 / §
       expect(agent.insertedQuads).toHaveLength(0);
       // The assertion graph container was still created (idempotent on retry).
       expect(agent.createdAssertions).toHaveLength(1);
-      // Status record reflects the failure — the orchestration still calls
-      // recordFailed before rethrowing, so /extraction-status doesn't stay
+      // Status record reflects the failure — the route still calls
+      // recordFailedExtraction before rethrowing, so /extraction-status doesn't stay
       // stuck at in_progress on an unexpected insert failure.
       const record = status.get(contextGraphAssertionUri('cg', agent.peerId, 'atomic-fail'))!;
       expect(record).toBeDefined();
@@ -418,7 +416,7 @@ describe('import-file orchestration — source-file linkage (§10.1 / §6.3 / §
       expect(insertCalls[0]).toBeGreaterThan(0);
 
       // That single call contains quads for BOTH graphs.
-      const assertionGraph = contextGraphAssertionUri('cg', countingAgent.peerId, 'atomic');
+      const assertionGraph = workingMemoryGraph(countingAgent, 'cg', 'atomic');
       const metaGraph = contextGraphMetaUri('cg');
       const dataQuads = countingAgent.insertedQuads.filter(q => q.graph === assertionGraph);
       const metaQuads = countingAgent.insertedQuads.filter(q => q.graph === metaGraph);

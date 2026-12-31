@@ -34,6 +34,7 @@ import { parsePositiveIntegerOption, parsePositiveMsOption } from './cli-option-
 import { promptStoreBackend, applyStoreFlagsToConfig } from './store-wizard.js';
 import { runConfiguredSourceWorker } from './source-worker-runner.js';
 import { batchEntityQuads } from './batching.js';
+import { peerName, peerTextLine, peerTextLines } from './peer-text.js';
 import {
   runDaemon,
   checkForNpmVersionUpdate,
@@ -244,7 +245,7 @@ function printCatchupStatus(status: Awaited<ReturnType<ApiClient['catchupStatus'
     }
   }
   if (status.error) {
-    console.log(`Error:         ${status.error}`);
+    console.log(`Error:         ${peerTextLine(status.error)}`);
   }
   if (status.identity && status.identity.message !== status.error) {
     console.log(`Identity:      ${status.identity.message}`);
@@ -287,9 +288,10 @@ function printMessage(
 ) {
   const time = new Date(m.ts).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
   const who = m.direction === 'in'
-    ? (nameMap?.get(m.peer) ?? shortId(m.peer))
+    ? peerName(nameMap?.get(m.peer) ?? shortId(m.peer))
     : selfName;
-  console.log(`  [${time}] ${who}: ${m.text}`);
+  // Ten columns: the further lines of a message start under its sender.
+  console.log(`  [${time}] ${who}: ${peerTextLines(m.text, 10)}`);
 }
 
 function shortId(peerId: string): string {

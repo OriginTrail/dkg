@@ -133,6 +133,9 @@ describe('private share recipients with a missing member key (#2849)', () => {
       `Missing public encryption key for DKG agent ${ethers.getAddress(member.address)}`,
     );
     expect((error as Error).message).toContain('join through an invite');
+    expect((error as Error).message).toContain('Check that the allowlist uses DKG agent addresses.');
+    expect((error as Error).message).toContain('A wallet address alone cannot receive encrypted shares.');
+    expect((error as Error).message.match(/wallet address alone/g)).toHaveLength(1);
     expect(ensureAgentsInOnDemandPhonebook).toHaveBeenCalledTimes(1);
   });
 
@@ -210,6 +213,84 @@ describe('private share recipients with a missing member key (#2849)', () => {
     expect(ensureAgentsInOnDemandPhonebook).toHaveBeenCalledTimes(1);
     expect([...ensureAgentsInOnDemandPhonebook.mock.calls[0]![0]].sort())
       .toEqual([first, second].map((wallet) => wallet.address.toLowerCase()).sort());
+  });
+
+  describe('with the node\'s own phonebook fetch', () => {
+    /** Each Core answers with a complete phonebook that has the keys of `cores[i]`. */
+    function fetching(members: ethers.HDNodeWallet[], cores: ethers.HDNodeWallet[][]) {
+      const { host, store } = sender(members);
+      const asked: string[] = [];
+      // Every Core has the same profile of a member.
+      const profiles = new Map(cores.flat().map((wallet) => [wallet.address, signedKeyQuads(wallet)]));
+      Object.assign(host, { ensureAgentsInOnDemandPhonebook: DKGAgent.prototype.ensureAgentsInOnDemandPhonebook });
+      const deps = host.createOnDemandAgentsPhonebookDeps();
+      Object.assign(host, { createOnDemandAgentsPhonebookDeps: () => ({
+        ...deps,
+        isEnabled: () => true,
+        listConnectedPeers: () => cores.map((_, i) => ({ peerId: `core-${i}`, core: true })),
+        preparePeer: async () => true,
+        whileFetching: (_owner: unknown, fetch: () => Promise<void>) => fetch(),
+        syncAgentsFromPeer: async (peerId: string) => {
+          asked.push(peerId);
+          for (const wallet of cores[Number(peerId.slice(5))]!) await store.insert(profiles.get(wallet.address)!);
+          return { fetchedTriples: 75_141, insertedTriples: 6, complete: true };
+        },
+        logInfo: () => {},
+        logDebug: () => {},
+      }) });
+      return { host, asked };
+    }
+
+    it('shares to two members although the first Core has the key of only one', async () => {
+      const [first, second] = [ethers.Wallet.createRandom(), ethers.Wallet.createRandom()];
+      const { host, asked } = fetching([first, second], [[first], [first, second]]);
+      expect((await resolve(host)).recipients).toHaveLength(2);
+      expect(asked).toEqual(['core-0', 'core-1']);
+    });
+
+    it('names the member no Core has, and leaves nothing to look for', async () => {
+      const [first, second] = [ethers.Wallet.createRandom(), ethers.Wallet.createRandom()];
+      const { host, asked } = fetching([first, second], [[first], [first], [first], [first]]);
+      const error = await resolve(host).then(() => null, (thrown: unknown) => thrown);
+      expect(asked).toEqual(['core-0', 'core-1', 'core-2']);
+      expect(error).toMatchObject({
+        code: 'WORKSPACE_RECIPIENT_KEY_MISSING', agentAddresses: [ethers.getAddress(second.address)], searchUnfinished: false,
+      });
+    });
+
+    it('tells that the look is unfinished right after a fetch for another member', async () => {
+      const [first, second] = [ethers.Wallet.createRandom(), ethers.Wallet.createRandom()];
+      const { host, asked } = fetching([second], [[first]]);
+      await host.ensureAgentsInOnDemandPhonebook([first.address]);
+      const error = await resolve(host).then(() => null, (thrown: unknown) => thrown);
+      expect(asked).toEqual(['core-0']);
+      expect(error).toMatchObject({ agentAddresses: [ethers.getAddress(second.address)], searchUnfinished: true });
+    });
+  });
+
+  it('leaves the look unfinished for a key that arrives while the keys are read again', async () => {
+    const member = ethers.Wallet.createRandom();
+    const { host, store } = sender([member]);
+    const collect = (host as any).contextGraphMetaProjection.recipientKeyCollect;
+    const resolveKey = collect.resolve.bind(collect);
+    let running = true;
+    let reads = 0;
+    collect.resolve = async (address: string) => {
+      const second = ++reads === 2;
+      try {
+        return await resolveKey(address);
+      } finally {
+        if (second) {
+          await store.insert(signedKeyQuads(member));
+          running = false;
+        }
+      }
+    };
+    Object.assign(host, { recipientKeySearchUnfinished: () => running });
+
+    const error = await resolve(host).then(() => null, (thrown: unknown) => thrown);
+    expect(error).toMatchObject({ code: 'WORKSPACE_RECIPIENT_KEY_MISSING', searchUnfinished: true });
+    expect((await resolve(host)).recipients).toHaveLength(1);
   });
 
   it('counts a recipient as known to the phonebook fetcher only by a verified key', async () => {

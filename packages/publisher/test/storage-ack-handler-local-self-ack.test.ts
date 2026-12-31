@@ -17,7 +17,11 @@ import { DKGPublisher } from '../src/dkg-publisher.js';
 import { StorageACKHandler } from '../src/storage-ack-handler.js';
 import type { LocalStorageAckHeadExpectation } from '../src/storage-ack-handler.js';
 import { computeFlatKCMerkleLeafCountV10, computeFlatKCRootV10 } from '../src/merkle.js';
-import { resolveKnowledgeAssetWorkspaceHead } from '../src/workspace-resolution.js';
+import {
+  resolveKnowledgeAssetWorkspaceHead,
+  storeKnowledgeAssetOperationPublicQuads,
+  storeKnowledgeAssetWorkspaceHead,
+} from '../src/workspace-resolution.js';
 import { workspaceKnowledgeAssetHeadSubject, workspaceOperationSubject } from '../src/workspace-metadata-subjects.js';
 import {
   STORAGE_ACK_LEDGER_GRAPH,
@@ -59,7 +63,11 @@ function wireNquads(quads: readonly Quad[], graph: string): Uint8Array {
 }
 
 /** A graph-scoped public publish, payload inline; `merkleRoot` overrides the claimed root. */
-function publishIntent(quads: readonly Quad[], merkleRoot = computeFlatKCRootV10([...quads], [])): Uint8Array {
+function publishIntent(
+  quads: readonly Quad[],
+  merkleRoot = computeFlatKCRootV10([...quads], []),
+  accessPolicy: 'public' | 'allowList' = 'allowList',
+): Uint8Array {
   const stagingQuads = wireNquads(quads, layerGraph(MemoryLayer.SharedWorkingMemory, 1));
   return encodePublishIntent({
     merkleRoot,
@@ -77,8 +85,8 @@ function publishIntent(quads: readonly Quad[], merkleRoot = computeFlatKCRootV10
     assertionVersion: '1',
     publicTripleCount: quads.length,
     privateTripleCount: 0,
-    accessPolicy: 'allowList',
-    allowedPeers: [...ALLOWED_PEERS].sort(),
+    accessPolicy,
+    allowedPeers: accessPolicy === 'allowList' ? [...ALLOWED_PEERS].sort() : [],
   });
 }
 
@@ -147,6 +155,21 @@ function shareInput(version: number, shareOperationId: string, quads: readonly Q
     agentAddress: AUTHOR,
     timestamp: new Date('2026-09-24T12:00:00.000Z'),
   };
+}
+
+/** Another share of version 1 with the same content, as a share stores it: the head names it alone. */
+async function shareAgain(
+  h: Harness, shareOperationId: string, change: Partial<ReturnType<typeof shareInput>> = {},
+): Promise<void> {
+  const again = {
+    ...shareInput(1, shareOperationId, content('v1')),
+    timestamp: new Date('2026-09-24T12:01:00.000Z'),
+    ...change,
+    store: h.store,
+    graphManager: new GraphManager(h.store),
+  };
+  await storeKnowledgeAssetOperationPublicQuads(again);
+  await storeKnowledgeAssetWorkspaceHead(again);
 }
 
 function expectedHead(version: number, shareOperationId: string): LocalStorageAckHeadExpectation {
@@ -314,10 +337,7 @@ describe('StorageACK local self-ACK keeps the publisher SWM head (#2796)', () =>
     await h.publisher.stageKnowledgeAssetSharedWorkingMemoryV1(
       shareInput(1, 'queued-publish-share', content('v1')),
     );
-    await h.publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
-      ...shareInput(1, 'replacement-share', content('v1')),
-      timestamp: new Date('2026-09-24T12:01:00.000Z'),
-    });
+    await shareAgain(h, 'replacement-share');
     // SWM sync union-inserts the older, still-valid operation ID on the head.
     await h.store.insert([{
       subject: workspaceKnowledgeAssetHeadSubject(UAL),
@@ -342,18 +362,15 @@ describe('StorageACK local self-ACK keeps the publisher SWM head (#2796)', () =>
   });
 
   it.each([
-    ['operation', { shareOperationId: 'replacement-share' }],
-    ['access', { accessPolicy: 'public' as const, allowedPeers: [] }],
-    ['publisher', { publisherPeerId: REMOTE_PEER }],
-  ])('declines a queued self-ACK when the same-content head changes %s', async (_name, change) => {
+    ['operation', 'replacement-share', {}],
+    ['access', 'queued-publish-share', { accessPolicy: 'public' as const, allowedPeers: [] }],
+    ['publisher', 'queued-publish-share', { publisherPeerId: REMOTE_PEER }],
+  ] as const)('declines a queued self-ACK when the same-content head changes %s', async (_name, operation, change) => {
     const h = await harness();
     await h.publisher.stageKnowledgeAssetSharedWorkingMemoryV1(
       shareInput(1, 'queued-publish-share', content('v1')),
     );
-    await h.publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
-      ...shareInput(1, 'queued-publish-share', content('v1')),
-      ...change,
-    });
+    await shareAgain(h, operation, change);
     const changedHead = await readHead(h);
 
     const ack = decodeStorageACK(await h.handler.localHandler(
@@ -399,6 +416,47 @@ describe('StorageACK local self-ACK keeps the publisher SWM head (#2796)', () =>
     expect(await readHead(h)).toMatchObject({ shareOperationId: copy });
     expect(await swmValues(h, 1)).toEqual(['"late-commit"']);
     expect(h.signMessage).not.toHaveBeenCalled();
+  });
+
+  // A publish the user asks for directly has no queued operation. Its share is the copy the node
+  // confirms: were the head moved to the ACK copy, a publish the chain refuses would leave the
+  // author's inventory row naming an operation the head no longer has.
+  it.each([
+    ['with the access the share has', 'allowList'],
+    ['although the publish carries another access', 'public'],
+  ] as const)('keeps the share of a direct publish as the head, %s', async (_case, accessPolicy) => {
+    const h = await harness();
+    await h.publisher.stageKnowledgeAssetSharedWorkingMemoryV1(shareInput(1, 'own-share', content('v1')));
+    const before = await readHead(h);
+
+    const ack = decodeStorageACK(await h.handler.localHandler(
+      publishIntent(content('v1'), undefined, accessPolicy),
+      { toString: () => PUBLISHER_PEER },
+    ));
+
+    expect(isStorageACKDecline(ack)).toBe(false);
+    expect(h.signMessage).toHaveBeenCalledOnce();
+    expect(await readHead(h)).toEqual(before);
+    const copy = ackCopyOperationId(1, content('v1'));
+    expect(await hasOperationRows(h, copy)).toBe(true);
+    expect(await ledgerOperations(h)).toEqual([workspaceOperationSubject(SWM_GRAPH_ID, copy)]);
+  });
+
+  it('takes the head over when a direct publish confirms the share of another peer', async () => {
+    const h = await harness();
+    await h.publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
+      ...shareInput(1, 'share-of-a-member', content('v1')), publisherPeerId: REMOTE_PEER,
+    });
+
+    const ack = decodeStorageACK(await h.handler.localHandler(
+      publishIntent(content('v1')),
+      { toString: () => PUBLISHER_PEER },
+    ));
+
+    expect(isStorageACKDecline(ack)).toBe(false);
+    expect(await readHead(h)).toMatchObject({
+      shareOperationIds: [ackCopyOperationId(1, content('v1'))], publisherPeerId: PUBLISHER_PEER,
+    });
   });
 
   it('writes the head as before when no head holds the ACKed content', async () => {

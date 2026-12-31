@@ -1,3 +1,4 @@
+import { admittedPlacement } from './support/admitted-placement.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createOperationContext, type ContextGraphIdV1, type EvmAddressV1 } from '@origintrail-official/dkg-core';
 import { StorePriorityScheduler, type StoreWorkPriority } from '@origintrail-official/dkg-storage';
@@ -57,7 +58,7 @@ function fixture(reconcile: (signal: AbortSignal) => Promise<void>, queueLimit =
     writePrivateFailures: () => {},
     listFinalizedPrivateRepairs: () => [],
     listFinalizedPrivateRepairsAsync: async () => [],
-    repairFinalizedPrivatePlacement: async () => {},
+    repairFinalizedPrivatePlacement: admittedPlacement(async () => {}),
     readRepairObservation: () => ({ kind: 'active', revision: { scopeIdentity: 'scope-1', headRevision: 'revision-1' } }),
     reconcile: async ({ signal }: { signal: AbortSignal }) => { await reconcile(signal); return null; },
     warn: () => {},

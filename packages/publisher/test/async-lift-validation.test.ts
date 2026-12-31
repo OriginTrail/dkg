@@ -69,11 +69,11 @@ describe('validateLiftPublishPayload', () => {
     const input = graphInput();
     const validated = validateLiftPublishPayload(input);
 
-    expect(validated.validation).toMatchObject({
+    expect(validated.validation).toEqual(expect.objectContaining({
       canonicalRoots: [],
       canonicalRootMap: {},
       swmQuadCount: 4,
-    });
+    }));
     expect(validated.resolved).toEqual(input.resolved);
   });
 

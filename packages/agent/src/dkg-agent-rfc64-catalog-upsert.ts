@@ -21,6 +21,8 @@ import type {
   Rfc64CatalogSuccessorAssetInputV1,
 } from './dkg-agent-rfc64-catalog.js';
 import {
+  readKaUalsLeftOutByAppliedHeadV1,
+  rememberKaUalLeftOutV1,
   rfc64CatalogMutationMemoryV1,
   type Rfc64CatalogMutationStateV1,
   type Rfc64CatalogMutationV1,
@@ -39,6 +41,8 @@ import {
   snapshotAndSortRfc64PublicCatalogSuccessorAssetsV1,
   snapshotRfc64PublicCatalogSuccessorAssetV1,
 } from './rfc64/public-catalog-successor-asset-v1.js';
+import type { Rfc64ListedKaUalsV1 } from './rfc64/swm-inventory-catalog-reconciler-v1.js';
+import { listableCatalogTargetV1, type ListableCatalogTargetV1 } from './internal/listable-catalog-target.js';
 import { snapshotRfc64PublicCatalogAnnouncementPeersV1 } from './rfc64/catalog-peers-v1.js';
 import { computeRfc64AppliedInventoryDigestV1 } from './rfc64/public-catalog-inventory-completeness-v1.js';
 import type { AnnounceRfc64PublicCatalogHeadResultV1 } from './rfc64/public-catalog-service-v1.js';
@@ -95,6 +99,12 @@ interface ReconcileRfc64SwmInventoryCatalogParamsV1
   /** Lane-owned projection semantics; repair eligibility is resolved separately. */
   readonly targetPolicy: Rfc64CatalogProjectionTargetPolicyV1;
   /**
+   * The author's shares that this node can't read, by UAL. When it is given, an asset that can't be
+   * listed is left out, and one that the catalog holds keeps its row. Without it one such asset
+   * fails the whole projection.
+   */
+  readonly damaged?: ReadonlySet<string>;
+  /**
    * Projection-owned atomic boundary: verify the expected inventory head while
    * holding its scope lock, then execute the synchronous applied-head CAS
    * before releasing that lock.
@@ -111,6 +121,7 @@ export type Rfc64CatalogProjectionTargetPolicyV1 =
 interface Rfc64CatalogProjectionMutationOptionsV1 {
   readonly targetPolicy: Rfc64CatalogProjectionTargetPolicyV1;
   readonly source: 'confirmed' | 'inventory';
+  readonly damaged?: ReadonlySet<string>;
   readonly commitAppliedHead?: (
     commit: () => AppliedCatalogHeadSnapshotV1,
   ) => Promise<Rfc64SourceAwareAppliedHeadCommitResultV1>;
@@ -132,6 +143,8 @@ export interface ReconcileRfc64PublicRootCatalogExactSetResultV1 {
 interface ReconcileRfc64SwmInventoryCatalogResultV1
   extends ReconcileRfc64PublicRootCatalogExactSetResultV1 {
   readonly sourceCurrent: boolean;
+  /** With `damaged`: what the catalog did not take. */
+  readonly leftOut?: Pick<ListableCatalogTargetV1, 'refused' | 'noRoom'>;
 }
 
 export class Rfc64CatalogUpsertMethods extends DKGAgentBase {
@@ -300,6 +313,7 @@ export class Rfc64CatalogUpsertMethods extends DKGAgentBase {
     return this.reconcileRfc64PublicRootCatalogProjectionCoreV1(params, {
       targetPolicy: params.targetPolicy,
       source: 'inventory',
+      damaged: params.damaged,
       commitAppliedHead: params.commitAppliedHeadIfInventoryCurrent,
     });
   }
@@ -341,25 +355,32 @@ export class Rfc64CatalogUpsertMethods extends DKGAgentBase {
       // cannot close until a non-cooperative read actually settles.
       let state = await this.readRfc64CatalogMutationStateV1(persistence, params.scope);
       throwIfAbortedV1(params.signal);
-      if (state === null && requestedAssets.length === 0) {
+      // Reading the applied set, planning against it and producing its
+      // successor each walk every row; timers and I/O run in between.
+      await yieldMainThread();
+      throwIfAbortedV1(params.signal);
+      const held = state?.assets ?? [];
+      const signed = state;
+      const leftOut = options.damaged === undefined ? undefined : await listableCatalogTargetV1({
+        store: this.store, scope: params.scope, deployment: params.deployment, current: held,
+        requested: requestedAssets, damaged: options.damaged, signal: params.signal,
+        verifiedRows: this.rfc64VerifiedCatalogRowsV1(params.scope),
+        returning: signed === null ? undefined : () => readKaUalsLeftOutByAppliedHeadV1(persistence, signed),
+      });
+      const targetAssets = leftOut?.target
+        ?? planRfc64CatalogProjectionTargetV1(held, requestedAssets, options.targetPolicy);
+      if (state === null && targetAssets.length === 0) {
         return Object.freeze({
           status: 'empty' as const,
           appliedHead: null,
           successorsApplied: 0,
           targetAssetCount: 0,
           sourceCurrent: true,
+          leftOut,
         });
       }
       state ??= await this.createRfc64CatalogGenesisStateV1(params);
-      // Reading the applied set, planning against it and producing its
-      // successor each walk every row; timers and I/O run in between.
-      await yieldMainThread();
       throwIfAbortedV1(params.signal);
-      const targetAssets = planRfc64CatalogProjectionTargetV1(
-        state.assets,
-        requestedAssets,
-        options.targetPolicy,
-      );
       if (sameRfc64SuccessorAssetSetsV1(state.assets, targetAssets)) {
         // Nothing to sign: the catalog that answer rests on, every row's bundle included, is read
         // back from the durable store.
@@ -370,13 +391,15 @@ export class Rfc64CatalogUpsertMethods extends DKGAgentBase {
           successorsApplied: 0,
           targetAssetCount: targetAssets.length,
           sourceCurrent: true,
+          leftOut,
         });
       }
 
-      return this.applyRfc64CatalogTargetV1(persistence, state, params, targetAssets, peers, {
+      const applied = await this.applyRfc64CatalogTargetV1(persistence, state, params, targetAssets, peers, {
         source: options.source, stageOnly: authority.reconciliationLane === 'shadow-stage', mutation,
-        signal: params.signal, commitAppliedHead: options.commitAppliedHead,
+        signal: params.signal, commitAppliedHead: options.commitAppliedHead, checked: leftOut !== undefined,
       });
+      return Object.freeze({ ...applied, leftOut });
     }, params.signal);
   }
 
@@ -391,13 +414,17 @@ export class Rfc64CatalogUpsertMethods extends DKGAgentBase {
     peers: readonly string[],
     options: Readonly<Pick<Rfc64CatalogProjectionMutationOptionsV1, 'source' | 'commitAppliedHead'> & {
       stageOnly: boolean; mutation: Rfc64CatalogMutationV1;
+      /** Every asset the target changes was checked already, under the same lock. */
+      checked?: boolean;
       signal?: AbortSignal; observer?: Rfc64CatalogMutationObserverV1;
     }>,
   ): Promise<ReconcileRfc64SwmInventoryCatalogResultV1> {
-    await validateRfc64CatalogTargetAssetsV1(targetAssets, params.scope, params.deployment, options.signal,
-      this.rfc64VerifiedCatalogRowsV1(params.scope));
-    await assertCatalogTargetRevisionsV1(this.store, params.scope, state.assets, targetAssets,
-      options.source, options.signal);
+    if (options.checked !== true) {
+      await validateRfc64CatalogTargetAssetsV1(targetAssets, params.scope, params.deployment, options.signal,
+        this.rfc64VerifiedCatalogRowsV1(params.scope));
+      await assertCatalogTargetRevisionsV1(this.store, params.scope, state.assets, targetAssets,
+        options.source, options.signal);
+    }
     let successorsApplied = 0;
     const hardLimit = MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1 * 2;
     while (!sameRfc64SuccessorAssetSetsV1(state.assets, targetAssets)) {
@@ -405,12 +432,14 @@ export class Rfc64CatalogUpsertMethods extends DKGAgentBase {
       if (successorsApplied >= hardLimit) {
         throw new Error('RFC-64 exact-set reconciliation exceeded its bounded successor limit');
       }
-      const transition = planNextRfc64CatalogExactSetV1(state.assets, targetAssets);
+      const transition = planNextRfc64CatalogExactSetV1(state.assets, targetAssets, BigInt(state.current?.catalogVersion ?? 0) + 1n,
+        await readKaUalsLeftOutByAppliedHeadV1(persistence, state));
+      const tookOff = transition.nextAssets.length < state.assets.length ? transition.currentAsset?.seal.kaUal : undefined;
       const committed = await withCatalogTransitionVmAuthorizationV1(
         this.store, params.scope, transition, options.source,
         () => this.applyRfc64CatalogSuccessorV1(persistence, state, params, transition.nextAssets, peers, options.stageOnly,
           { signal: options.signal, commitAppliedHead: options.commitAppliedHead,
-            mutation: options.mutation, observer: options.observer }), options.signal,
+            mutation: options.mutation, observer: options.observer, tookOff }), options.signal,
       );
       successorsApplied += 1;
       state = committed.next;
@@ -445,6 +474,22 @@ export class Rfc64CatalogUpsertMethods extends DKGAgentBase {
       throw new Error('RFC-64 catalog authoring is disabled for legacy-mode CG');
     }
     return authority;
+  }
+
+  /**
+   * The assets an author's catalog holds now, those its last version took off, and those with a
+   * claim to its free rows (`list-row-claims.ts`).
+   */
+  async readRfc64ListedKaUalsV1(this: DKGAgent, scope: AuthorCatalogScopeV1, claims: ReadonlySet<string> | undefined):
+  Promise<Rfc64ListedKaUalsV1> {
+    const persistence = this.rfc64PersistenceV1;
+    if (persistence === undefined) throw new Error('RFC-64 persistence is unavailable');
+    const state = await this.readRfc64CatalogMutationStateV1(persistence, scope);
+    return {
+      listed: new Set((state?.assets ?? []).map(({ seal }) => seal.kaUal)),
+      leftOut: state === null ? new Set() : await readKaUalsLeftOutByAppliedHeadV1(persistence, state),
+      claimed: claims ?? new Set(),
+    };
   }
 
   /**
@@ -585,6 +630,8 @@ export class Rfc64CatalogUpsertMethods extends DKGAgentBase {
       observer?: Rfc64CatalogMutationObserverV1;
       /** The serialized mutation this successor belongs to, when it runs inside one. */
       mutation?: Rfc64CatalogMutationV1;
+      /** The asset whose row this successor takes off, by UAL. */
+      tookOff?: string;
     }> = {},
   ) {
     const { signal, commitAppliedHead, mutation } = options;
@@ -632,6 +679,7 @@ export class Rfc64CatalogUpsertMethods extends DKGAgentBase {
     const next = mutation === undefined
       ? rfc64CatalogMutationMemoryV1(this).advance(state, committed.appliedHead, successor, assets)
       : mutation.committed(state, committed.appliedHead, successor, assets);
+    rememberKaUalLeftOutV1(next, options.tookOff);
     if (!signal?.aborted) {
       // The head is durable. Hand it to the catalog service's delivery owner and return: the
       // fan-out runs outside this serialized mutation, so the next change never waits for a peer

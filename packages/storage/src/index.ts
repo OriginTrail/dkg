@@ -250,6 +250,8 @@ export {
   readExactGraph,
   readExactGraphPaged,
   readExactGraphPagedWithDiscoveredCount,
+  readExactGraphWithDiscoveredCount,
+  mayReadExactGraphInLargeAnswers,
   supportsBoundedExactGraphExport,
   type ExactGraphReadErrorCode,
   type ExactGraphReadErrorKind,
@@ -260,6 +262,7 @@ export {
   type BoundedGraphPayloadRefusalReason,
   type BoundedGraphPayloadResult,
 } from './bounded-rdf.js';
+export { ROW_ORDER } from './row-order.js';
 export {
   StoreResponseTooLargeError,
   isStoreResponseTooLargeError,
@@ -534,13 +537,13 @@ export {
   type ViewSemantics,
   type ViewSemanticsSettings,
 } from './read-graph/settings.js';
+export { withReadGraphBackgroundSlot } from './read-graph/background-slot.js';
 export {
   DEFAULT_READ_GRAPH_BATCHING,
   ReadGraphJobError,
   buildReadGraph,
   markReadGraphDirty,
   refreshReadGraphRegistry,
-  withReadGraphBackgroundSlot,
   readGraphEnumerationRoots,
   readStoredReadGraphRow,
   removeReadGraph,

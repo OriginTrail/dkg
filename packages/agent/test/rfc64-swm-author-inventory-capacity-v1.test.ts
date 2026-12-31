@@ -33,7 +33,7 @@ import {
 // limit. On CI runners they take minutes, so they live in their own file and
 // the agent shard plan weighs it with a reviewed estimate
 // (scripts/ci/timings/agent.json, estimatedBodyWeightsMs).
-const SIZE_LIMIT_TEST_TIMEOUT_MS = 300_000;
+const SIZE_LIMIT_TEST_TIMEOUT_MS = 600_000;
 
 const wallet = new ethers.Wallet(`0x${'31'.repeat(32)}`);
 const AUTHOR = wallet.address.toLowerCase() as EvmAddressV1;

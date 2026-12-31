@@ -106,7 +106,7 @@ function observe(store: OxigraphStore, payloadGraphs: readonly string[]) {
     const normalized = sparql.replace(/\s+/g, ' ').trim();
     if (payloadGraphs.some((graph) => normalized.includes(`GRAPH <${graph}>`))
       && normalized.startsWith('SELECT ?s ?p ?o WHERE')) {
-      if (normalized.includes('ORDER BY ?s ?p ?o')) {
+      if (normalized.includes('ORDER BY ?s ?p ')) {
         payloadQueries.push({ query: normalized, maxResponseBytes: options?.maxResponseBytes });
       } else payloadSnapshots += 1;
     }
@@ -114,6 +114,8 @@ function observe(store: OxigraphStore, payloadGraphs: readonly string[]) {
   }) as OxigraphStore['query'];
   return { manifestSources, payloadQueries, get payloadSnapshots() { return payloadSnapshots; } };
 }
+
+const limitsOf = (reads: ReadonlyArray<{ readonly query: string }>) => reads.map(read => Number(/\bLIMIT (\d+)/.exec(read.query)![1]));
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -135,17 +137,16 @@ describe('bounded exact DATA serving recovery', () => {
       expect(new Set(pages.flat()).size).toBe(fixture.payload.length);
       expect(reads.manifestSources).toEqual([...MANIFEST_SOURCES]);
       expect(reads.payloadSnapshots).toBe(0);
-      expect(reads.payloadQueries).toHaveLength(Math.ceil(1_200 / SYNC_REQUEST_SAFE_PAGE_SIZE));
+      // One read of the store for each page. Later ones begin with the row before the page.
+      // The last one asks for a row more, to see that there is none.
+      expect(limitsOf(reads.payloadQueries)).toEqual([512, 513, 178]);
       expect(reads.payloadQueries[0]!.query).toContain('OFFSET 0');
       for (const page of reads.payloadQueries.slice(1)) {
         expect(page.query).toContain('FILTER(');
-        expect(page.query).not.toMatch(/\bOFFSET\b/);
+        // The first row is the one in which the page before has ended.
+        expect(page.query).toContain('OFFSET 0 ');
       }
-      for (const page of reads.payloadQueries) {
-        expect(Number(/\bLIMIT (\d+)/.exec(page.query)![1]))
-          .toBeLessThanOrEqual(SYNC_REQUEST_SAFE_PAGE_SIZE + 1);
-        expect(page.maxResponseBytes).toBeLessThanOrEqual(STORE_PAGE_BYTES);
-      }
+      for (const page of reads.payloadQueries) expect(page.maxResponseBytes).toBeLessThanOrEqual(STORE_PAGE_BYTES);
       // A transport page is not a complete Merkle-bound KA. Neither page-sized
       // prefix can become verified durable data before the entire KA arrives.
       expect(verifySyncedData(fixture.payload.slice(0, 512), fixture.meta).data).toHaveLength(0);
@@ -185,7 +186,7 @@ describe('bounded exact DATA serving recovery', () => {
       expect(reads.manifestSources).toEqual([...MANIFEST_SOURCES]);
       expect(reads.payloadSnapshots).toBe(0);
       expect(reads.payloadQueries[1]!.query).toContain('FILTER(');
-      expect(reads.payloadQueries[1]!.query).not.toMatch(/\bOFFSET\b/);
+      expect(reads.payloadQueries[1]!.query).toContain('OFFSET 0 ');
       expect(reads.payloadQueries.every((query) => query.maxResponseBytes! <= STORE_PAGE_BYTES)).toBe(true);
     } finally { await store.close(); }
   });
@@ -213,13 +214,35 @@ describe('bounded exact DATA serving recovery', () => {
       const base = request(fixture);
       const first = linesFromNquads(await cap.invoke(base));
       expect(first).toHaveLength(EXACT_PAGE_ROWS);
-      expect(rejectedLimits[0]).toBe(SYNC_REQUEST_SAFE_PAGE_SIZE);
       const second = linesFromNquads(await cap.invoke({ ...base, offset: first.length }));
       expect(second).toHaveLength(188);
+      // Later it is asked for more again, because the rows are short and this store goes by their number.
+      expect(rejectedLimits.slice(0, 4)).toEqual([512, 256, 128, 64]);
       expect([...first, ...second]).toEqual(expectedLines(fixture.payload));
       expect(reads.manifestSources).toEqual([...MANIFEST_SOURCES]);
       expect(reads.payloadSnapshots).toBe(0);
       expect(reads.payloadQueries.at(-1)!.query).toContain('FILTER(');
+    } finally { await store.close(); }
+  });
+
+  it('reads few rows at a time from an embedded store when the asset is too large for one answer', async () => {
+    const store = new OxigraphStore();
+    try {
+      const fixture = asset('exact-serving-beyond-one-answer', 16, 150, { literal: 'x'.repeat(60_000) });
+      await store.insert([...fixture.meta, ...fixture.payload]);
+      const reads = observe(store, [fixture.graph]);
+      const cap = registerTestSyncHandler(store, { syncPageSize: SYNC_PAGE_SIZE });
+      const base = request(fixture);
+      const delivered: string[] = [];
+      while (delivered.length < fixture.payload.length) {
+        const lines = linesFromNquads(await cap.invoke({ ...base, offset: delivered.length }));
+        expect(lines.length).toBeGreaterThan(0);
+        delivered.push(...lines);
+      }
+      expect(delivered).toEqual(expectedLines(fixture.payload));
+      expect(reads.payloadSnapshots).toBe(0);
+      // And the row before the page.
+      expect(Math.max(...limitsOf(reads.payloadQueries))).toBe(SYNC_REQUEST_SAFE_PAGE_SIZE + 1);
     } finally { await store.close(); }
   });
 
@@ -357,7 +380,7 @@ describe('bounded exact DATA serving recovery', () => {
       expect(linesFromNquads(await cap.invoke(base))).toHaveLength(512);
       allowed = false;
       expect(await cap.invoke({ ...base, offset: 512 })).toBe(TEST_SYNC_DENIED);
-      expect(reads.payloadQueries).toHaveLength(EXACT_PAGE_ROWS / SYNC_REQUEST_SAFE_PAGE_SIZE);
+      expect(reads.payloadQueries).toHaveLength(1);
       allowed = true;
       expect(linesFromNquads(await cap.invoke({ ...base, offset: 512 })))
         .toEqual(expectedLines(fixture.payload.slice(512)));
@@ -388,7 +411,7 @@ describe('bounded exact DATA serving recovery', () => {
 
 
 describe('adaptive exact DATA wire continuations', () => {
-  it.each(['JSON', 'pipe'] as const)('keeps one plan and numeric row order across learned 64 to 512 pages for %s requests', async wire => {
+  it.each(['JSON', 'pipe'] as const)('keeps one plan and one row order across learned 64 to 512 pages for %s requests', async wire => {
     const store = new OxigraphStore();
     try {
       const fixture = asset(`adaptive-exact-${wire.toLowerCase()}`, 15, 4_000, { integerObjects: true });
@@ -464,9 +487,10 @@ describe('adaptive exact DATA wire continuations', () => {
       expect(parsedRequests[24]).toMatchObject({ offset: 3_584, limit: 500, pageRowsHint: 512 });
       expect(parsedRequests.map(request => request.pageRowsHint)).toEqual(requestedSizes);
       expect(new Set(parsedRequests.map(request => request.syncSessionId)).size).toBe(1);
-      expect(delivered).toEqual(expectedLines(fixture.payload));
+      const byLetters = [...fixture.payload].sort((a, b) => a.object < b.object ? -1 : 1);
+      expect(delivered).toEqual(expectedLines(byLetters));
       expect(new Set(delivered).size).toBe(4_000);
-      expect(verifySyncedData(fetched.quads, fixture.meta).data).toEqual(fixture.payload);
+      expect(verifySyncedData(fetched.quads, fixture.meta).data).toEqual(byLetters);
       // The frozen previous-version parser still sees the same signed limit,
       // exact selection and token while ignoring the additive small-row hint.
       for (const [index, raw] of rawRequests.entries()) {
@@ -477,7 +501,10 @@ describe('adaptive exact DATA wire continuations', () => {
       }
       expect(reads.manifestSources).toEqual([...MANIFEST_SOURCES]);
       expect(reads.payloadSnapshots).toBe(0);
-      expect(reads.payloadQueries.every(read => Number(/LIMIT (\d+)/.exec(read.query)?.[1]) <= 65)).toBe(true);
+      // One read for each page, which begins with the row before it: what is left of the last one and
+      // a row more. Nothing is read for the request after it.
+      const [firstSize, ...laterSizes] = requestedSizes.slice(0, 24);
+      expect(limitsOf(reads.payloadQueries)).toEqual([firstSize, ...laterSizes.map(rows => rows + 1), 4_000 - 3_584 + 2]);
       if (wire === 'JSON') {
         expect(signedLimits).toEqual(requestedSizes.map(rows => Math.min(rows, SYNC_PAGE_SIZE)));
         expect(rawRequests.every(raw => raw.startsWith('{'))).toBe(true);

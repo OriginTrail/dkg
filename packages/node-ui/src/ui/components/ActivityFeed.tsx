@@ -338,6 +338,9 @@ function ActivityRow({
           />
         </span>
       )}
+      {item.authorClaimed && (
+        <Badge size="sm" tone="neutral" title="The share names this agent, but this node has no signature that proves it.">Not proven</Badge>
+      )}
       <span className="v10-activity-feed-time" title={item.at ? formatDateTime(item.at) : 'no timestamp'}>
         {relativeTime(item.at)}
       </span>

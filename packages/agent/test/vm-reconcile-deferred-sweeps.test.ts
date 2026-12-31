@@ -27,6 +27,20 @@ describe('timer sweeps of bound graphs with no progress', () => {
     expect(history.due(['cold'])).toEqual(['cold']);
   });
 
+  it('counts positions whose assets rest, so that their graph waits as well', () => {
+    let now = 0;
+    const history = new DeferredVmSweeps(() => now);
+    for (const resting of [{ processed: 0, resting: 2 }, { processed: 1, resting: 1 }]) {
+      history.clear('cold');
+      for (let pass = 0; pass < 2; pass += 1) history.observe(stalled, { ...slice, ...resting }, false);
+      expect(history.due(['cold'])).toEqual([]);
+      now += 120_000;
+      expect(history.due(['cold'])).toEqual(['cold']);
+    }
+    for (let pass = 0; pass < 2; pass += 1) history.observe(stalled, { ...slice, processed: 0, resting: 1 }, false);
+    expect(history.due(['cold'])).toEqual(['cold']);
+  });
+
   it('never counts partial inventory, immediate continuations, stale targets or local pressure', () => {
     for (const change of [{ processed: 1 }, { shouldContinueImmediately: true }, { staleTarget: true },
       { localAdmissionDeferred: true }, { refused: true }]) {

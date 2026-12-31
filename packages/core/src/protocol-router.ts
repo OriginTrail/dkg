@@ -13,7 +13,9 @@ import {
 } from './message-stream-pool.js';
 import { withSpan, getMetrics } from './telemetry-api.js';
 import { RelayOnlyPeerMemory } from './relay-only-peer-memory.js';
-import { boundDuplexStreamBuffers, notifyInboundFailure, notifyInboundOpen,
+import { asAbortError } from './abort-error.js';
+import type { InboundReadGrant, InboundReadGrants } from './bounded-stream-read.js';
+import { boundDuplexStreamBuffers, closeDuplexStream, notifyInboundFailure, notifyInboundOpen, type DuplexStreamEnd,
   validateDuplexStreamOptions, type InboundDuplexDiagnostics, type InboundDuplexStage } from './duplex-stream-support.js';
 
 type AbortableByteStream = Stream | (AsyncIterable<Uint8Array> & { abort(reason?: unknown): void });
@@ -117,6 +119,12 @@ export interface SendOptions {
   /** Optional caller cancellation signal composed with timeout and node stop. */
   signal?: AbortSignal;
   /**
+   * Told as an attempt writes the payload to a stream to the peer: past
+   * admission, the dial and any wait behind an earlier pooled request to it.
+   * Told again for each retry's write. Its errors are ignored.
+   */
+  onPayloadSubmitted?: () => void;
+  /**
    * Per-call ceiling on the RESPONSE bytes read back from the peer. Clamped
    * to the router-wide {@link ProtocolRouter.maxReadBytes} (it can only
    * tighten that value, never widen it). Lets a small fixed-size protocol
@@ -214,10 +222,9 @@ export interface ProtocolRouterOptions {
 /** Per-protocol overrides applied to an inbound registration. */
 export interface ProtocolRegistrationOptions {
   /**
-   * Maximum request bytes buffered before the inbound stream is aborted.
-   * Defaults to the router-wide {@link ProtocolRouter.maxReadBytes} value.
-   */
-  maxReadBytes?: number;
+   * Maximum request bytes buffered before the inbound stream is aborted, or what says it for each stream as it opens.
+   * Defaults to the router-wide {@link ProtocolRouter.maxReadBytes} value. */
+  maxReadBytes?: number | InboundReadGrants;
 }
 
 /** Bounded duplex scope; the caller owns its wire protocol and framing. */
@@ -556,16 +563,12 @@ export class ProtocolRouter {
 
     const limit = options?.maxReadBytes ?? this.maxReadBytes;
     libp2p.handle(protocolId, async (stream: Stream, connection) => {
-      // Codex (#669#discussion_r3302188320): cache the stopSignal once at
-      // handler entry and reuse it for every step of the inbound lifecycle.
-      // The previous code re-read `this.node.stopSignal` three times — at
-      // the initial read, in the catch-path abort check, and (implicitly)
-      // for `stream.close()` (which didn't pass it at all). If `DKGNode.stop()`
-      // fires AFTER the request has been read but before the response path
-      // finishes, the controller is cleared in `finally`, so the catch-path
-      // can see `undefined` and misclassify the shutdown as a real handler
-      // error. By caching once we make the whole handler consistently
-      // abortable, and `stream.close({ signal })` participates in shutdown.
+      // Read the stopSignal once and use it for every step of the inbound
+      // lifecycle. If `DKGNode.stop()` fires after the request has been read
+      // but before the response path finishes, the controller is cleared in
+      // `finally`: a second read could see `undefined` and take the shutdown
+      // for a real handler error. Read once, the whole handler is abortable,
+      // and `stream.close({ signal })` takes part in the shutdown.
       const stopSignal = this.node.stopSignal;
       const streamController = new AbortController();
       const onStreamClose = () => {
@@ -576,6 +579,7 @@ export class ProtocolRouter {
       stream.addEventListener('close', onStreamClose as EventListener, { once: true });
       const handlerSignalScope = composeAbortSignalsScoped(streamController.signal, stopSignal);
       const handlerSignal = handlerSignalScope.signal;
+      let grant: InboundReadGrant | undefined;
       try {
         const remotePeer = connection.remotePeer.toString();
         // Drop peers we have ALREADY classified as rejected before buffering
@@ -584,7 +588,8 @@ export class ProtocolRouter {
         // holding an unread inbound stream inverts the I/O order against a
         // sender that is still writing to us. See `isPeerKnownRejected`.
         this.rejectKnownRejectedInboundPeer(remotePeer, protocolId);
-        const requestData = await readAllWithSignal(stream, limit, handlerSignal);
+        if (typeof limit !== 'number') grant = limit(remotePeer, (reason) => streamController.abort(reason));
+        const requestData = await readAllWithSignal(stream, grant?.maxBytes ?? (limit as number), handlerSignal);
         await this.requirePeerAccepted(remotePeer, protocolId, 'inbound', {
           signal: handlerSignal,
         });
@@ -630,6 +635,7 @@ export class ProtocolRouter {
           // stream already closed
         }
       } finally {
+        grant?.release?.();
         handlerSignalScope.dispose();
         stream.removeEventListener('close', onStreamClose as EventListener);
       }
@@ -764,7 +770,7 @@ export class ProtocolRouter {
       boundDuplexStreamBuffers(stream, options.maxReadBufferBytes);
       const result = await exchange(stream, signal);
       if (signal.aborted) throw asAbortError(signal.reason);
-      await this.closeDuplexStream(stream, signal);
+      await closeDuplexStream(stream, signal);
       return result;
     } finally {
       if (stream && stream.status !== 'closed') abortStream(stream, new Error('duplex stream scope ended'));
@@ -773,13 +779,17 @@ export class ProtocolRouter {
     }
   }
 
-  /** Read a bounded request, then retain its continuation for duplex work. */
+  /**
+   * Read a bounded request, then retain its continuation for duplex work. The
+   * handler can allow the peer to reset the stream at the end. By default it
+   * has to close it, and a reset is reported.
+   */
   registerDuplexStream<T>(
     protocolId: string,
     readRequest: (stream: Stream, signal: AbortSignal) => Promise<DuplexStreamRequest<T>>,
     handler: (request: DuplexStreamRequest<T> & {
       peerId: string; stream: Stream; signal: AbortSignal;
-    }) => Promise<void>,
+    }) => Promise<DuplexStreamEnd>,
     options: DuplexStreamOptions & { maxRequestBytes: number },
   ): void {
     validateDuplexStreamOptions(options, this.maxReadBytes);
@@ -808,11 +818,11 @@ export class ProtocolRouter {
         await this.requirePeerAccepted(peerId, protocolId, 'inbound', { signal, timeoutMs: options.timeoutMs });
         if (signal.aborted) throw asAbortError(signal.reason);
         stage = 'handler';
-        await handler({ ...request, peerId, stream, signal });
+        const end = await handler({ ...request, peerId, stream, signal });
         if (signal.aborted) throw asAbortError(signal.reason);
         stage = 'close';
         stream.removeEventListener('close', onClose);
-        await this.closeDuplexStream(stream, signal);
+        await closeDuplexStream(stream, signal, end);
       } catch (error) {
         // Do not log authenticated request bytes, metadata, URLs or tokens.
         notifyInboundFailure(options, peerId, stage, error, signal);
@@ -825,30 +835,6 @@ export class ProtocolRouter {
         lifecycle.release();
       }
     }, { runOnLimitedConnection: true });
-  }
-
-  private async closeDuplexStream(stream: Stream, signal: AbortSignal): Promise<void> {
-    // close() flushes and half-closes only the writable end. Wait for the
-    // peer's half-close too: resetting immediately could discard final bytes
-    // already handed to the transport but not yet consumed by the peer.
-    let onClose!: () => void;
-    let onAbort!: () => void;
-    const settled = new Promise<void>((resolve, reject) => {
-      onClose = () => stream.status === 'closed' ? resolve() : reject(new Error('Duplex stream closed before settlement'));
-      onAbort = () => reject(asAbortError(signal.reason));
-      stream.addEventListener('close', onClose, { once: true });
-      signal.addEventListener('abort', onAbort, { once: true });
-    });
-    // The close operation may fail before the close-event promise is awaited.
-    void settled.catch(() => undefined);
-    try {
-      if (signal.aborted) throw asAbortError(signal.reason);
-      await stream.close({ signal });
-      if (stream.status !== 'closed') await settled;
-    } finally {
-      stream.removeEventListener('close', onClose);
-      signal.removeEventListener('abort', onAbort);
-    }
   }
 
   /**
@@ -982,6 +968,7 @@ export class ProtocolRouter {
     const stopSignal = this.node.stopSignal;
     const overallSignal = lifecycle.signal;
     const openStream = await this.createAdmittedPeerStreamOperation(peerIdStr, protocolId, overallSignal, timeoutMs);
+    const tellSubmitted = () => { try { opts.onPayloadSubmitted?.(); } catch { /* a caller's hook never fails the send */ } };
 
     // Pooled overlay short-circuit. When `enablePooling(protocolId)`
     // has been called for this logical protocol AND the peer hasn't
@@ -997,15 +984,10 @@ export class ProtocolRouter {
     // substrate outbox can retry; without bubbling we'd convert a
     // genuine transport failure into a phantom one-shot fallback and
     // mask the underlying issue.
-    // Overall wall-clock budget guard. Codex PR #560 round-4 caught
-    // that the pool branch and the one-shot fallback each got a
-    // FRESH `timeoutMs` budget — a slow pool failure followed by a
-    // slow one-shot retry could blow the API contract by ~2x. We
-    // now stamp the start, share a single AbortSignal across both
-    // branches, and compute a remaining-budget that the one-shot
-    // fallback honors. The shared signal aborts BOTH the pool
-    // attempt and any one-shot retry as soon as the overall budget
-    // is exhausted.
+    // Overall wall-clock budget (#560): the pool branch and the one-shot
+    // fallback share one start stamp and one AbortSignal, so a slow pool
+    // failure followed by a slow one-shot retry cannot take twice
+    // `timeoutMs`; the shared signal aborts both once the budget is spent.
     const overlay = this.pooledByLogical.get(protocolId);
     const memoizedVariant = this.peerWireVariantFor(peerIdStr, protocolId);
     // Relay-only gate for the pooled wire. The pooled variant
@@ -1042,12 +1024,11 @@ export class ProtocolRouter {
       try {
         const remainingForPool = Math.max(0, timeoutMs - (Date.now() - overallStartedAt));
         const response = await overlay.pool.send(peerIdStr, data, {
-          // Share the OVERALL deadline so a fall-through to one-shot
-          // doesn't get a fresh budget. Codex PR #560 round 4.
+          // The OVERALL deadline: a fall-through to one-shot gets no fresh budget.
           signal: overallSignal,
-          // Thread the remaining wall-clock into the pool's own
-          // request timer so it lines up with the shared deadline.
+          // The pool's own request timer ends at that shared deadline.
           timeoutMs: remainingForPool,
+          onSubmitted: tellSubmitted,
         });
         this.memoizePeerWire(peerIdStr, protocolId, 'pooled');
         return response;
@@ -1135,6 +1116,7 @@ export class ProtocolRouter {
         parallelPaths,
         signal: multipathSignalWithStop,
         maxReadBytes,
+        onSubmitted: tellSubmitted,
       });
       if (multipathResult !== null) {
         const totalDurationMs = Date.now() - startedAt;
@@ -1145,10 +1127,7 @@ export class ProtocolRouter {
         }
         return multipathResult.response;
       }
-      // All multi-path candidates failed (or fewer than 2 existed) —
-      // fall through to the single-path retry loop. The single-path
-      // does resolver-prime + dialProtocol with the full 3x retry
-      // budget, so we get cold-peer recovery for free.
+      // Cold peers and exhausted races fall back to the normal dial and retry loop.
     }
 
     if (!this.peerResolver && !this.warnedMissingResolver) {
@@ -1205,10 +1184,8 @@ export class ProtocolRouter {
       // budget does, so every attempt shares the request signal.
       const attemptSignal = overallSignal;
       if (attemptSignal.aborted) throw asAbortError(attemptSignal.reason);
-      // Track which connection (if any) the fast path picked this
-      // attempt so the catch block can blacklist it on failure
-      // without needing to inspect stream/connection internals from
-      // the error.
+      // The connection (if any) the fast path picked this attempt, so the catch
+      // block can exclude it on failure without reading it from the error.
       let pickedConnection: ReusableConnection | null = null;
       let attemptedNormalDial = false;
       try {
@@ -1233,6 +1210,7 @@ export class ProtocolRouter {
 
         const sendStartedAt = Date.now();
         stream.send(data);
+        tellSubmitted();
         await stream.close({ signal: attemptSignal });
         const sendDurationMs = Date.now() - sendStartedAt;
 
@@ -1711,6 +1689,7 @@ export async function raceMultiPath(args: {
   parallelPaths: number;
   signal: AbortSignal;
   maxReadBytes: number;
+  onSubmitted?: () => void;
 }): Promise<MultiPathResult | null> {
   const { protocolId, data, parallelPaths, signal, maxReadBytes } = args;
   if (signal.aborted) throw asAbortError(signal.reason);
@@ -1778,6 +1757,7 @@ export async function raceMultiPath(args: {
       throw new Error('multipath: stream returned in closed state');
     }
     stream.send(data);
+    args.onSubmitted?.();
     await stream.close({ signal: pathSignal });
     return await readAllWithSignal(stream, maxReadBytes, pathSignal);
   });
@@ -1978,19 +1958,6 @@ function abortStream(stream: AbortableByteStream, reason: unknown): void {
       /* stream may already be torn down */
     }
   }
-}
-
-function asAbortError(reason: unknown): Error {
-  if (reason instanceof Error) {
-    if (reason.name === 'AbortError') return reason;
-    const err = new Error(reason.message || 'aborted');
-    (err as Error & { name: string }).name = 'AbortError';
-    (err as Error & { cause?: unknown }).cause = reason;
-    return err;
-  }
-  const err = new Error(typeof reason === 'string' ? reason : 'aborted');
-  (err as Error & { name: string }).name = 'AbortError';
-  return err;
 }
 
 function isAbortRelatedError(

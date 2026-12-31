@@ -1,3 +1,4 @@
+import { SwmCatalogAuthorityNotReady } from './swm-inventory-write.js';
 import { CatalogRepairConditionErrorV1 } from '../rfc64/catalog-repair-diagnostics-v1.js';
 // SPDX-License-Identifier: Apache-2.0
 
@@ -26,6 +27,10 @@ export type FinalizedPlacementDecisionV1<Lane = unknown> =
 export type FinalizedPlacementAdmissionDecisionV1 =
   | Readonly<{ status: 'ready' | 'inactive'; capacityScope: Readonly<AuthorCatalogScopeV1> | undefined }>
   | Readonly<{ status: 'unavailable'; error: Error; capacityScope: Readonly<AuthorCatalogScopeV1> | undefined }>;
+
+export function isFinalizedPlacementWarmingV1(decision: FinalizedPlacementAdmissionDecisionV1): boolean {
+  return decision.status === 'unavailable' && decision.error instanceof SwmCatalogAuthorityNotReady;
+}
 
 export function resolveFinalizedPlacementAdmissionDecisionV1(
   repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>,
