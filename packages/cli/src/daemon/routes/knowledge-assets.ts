@@ -1143,7 +1143,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
   const subGraphName = parsed.subGraphName;
   if (!validateOptionalSubGraphName(subGraphName, res)) return;
   // Parity: resolve/validate the contextGraphId before any mutation verb.
-  const contextGraphId = await resolveRequiredWriteContextGraphId(
+  const contextGraphId = await admissionStep(res, 'write_preflight', () => resolveRequiredWriteContextGraphId(
     agent,
     parsed.contextGraphId,
     res,
@@ -1153,7 +1153,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
       // This common preflight precedes every mutation and the publish enqueue fence.
       ...(layer === 'vm' && verb === 'publish-async' ? { renderUnavailable: renderPublishPreflightUnavailable } : {}),
     },
-  );
+  ));
   if (!contextGraphId) return;
 
   if (layer === 'vm' && verb === 'observe-confirmed') {
