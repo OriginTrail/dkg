@@ -229,8 +229,8 @@ test('the transfer passes only once the whole graph is there, without a pause ab
   assert.equal(judged({ ...longest, ms: 30_000 }).outcome, 'pass');
   assert.deepEqual(judged({ ...longest, ms: 45_000 }), { outcome: 'fail', text: 'stood still for 45 s with 17 of its 24 assets missing' });
   assert.deepEqual(judged({ ...longest, ms: 82_000, missing: null }), { outcome: 'fail', text: 'stood still for 82 s with some of its 24 assets missing' });
-  assert.deepEqual(judged({ ...longest, left: 3 }), { outcome: 'fail', text: 'not exercised: 3 of its 24 assets are still missing after 187 s, without a pause of more than 30 s' });
-  assert.deepEqual(judged(null), { outcome: 'fail', text: 'not exercised: the log does not say how many of its assets are missing' });
+  assert.deepEqual(judged({ ...longest, left: 3 }), { outcome: 'fail', notRun: true, text: 'not exercised: 3 of its 24 assets are still missing after 187 s, without a pause of more than 30 s' });
+  assert.deepEqual(judged(null), { outcome: 'fail', notRun: true, text: 'not exercised: the log does not say how many of its assets are missing' });
   // What is left is the last count by the end of the watch, also when it differs from the one of the longest pause.
   const left = until => transferStandstill(historyOf(`${STOPPED_LOG}\n2026-12-26 15:03:25 system p9 [DKGAgent] reconcile 0xabc/one-graph-large-1: watermark held at 0 (head=24, processed=10, reconciled=7, pending=10)`, [], { until: at(until) })).left;
   assert.deepEqual([left('15:01:50'), left('15:03:20'), left('15:03:30')], [24, 17, 10]);
@@ -651,7 +651,8 @@ test('the busy case fails as not exercised when the report reached edgeB only af
     assert.ok(Date.now() - now < 15_000, `took ${Date.now() - now} ms`);
     const failed = scenario.lines.filter(line => line.startsWith('  [FAIL] case 6: '));
     assert.equal(failed.length, 1, scenario.lines.join('\n'));
-    assert.match(failed[0], /"edgeA while edgeB is busy 1 \(1\)" .* at node9 \(edgeB\): in shared memory \d+ s after the share; not exercised: the transfer of the large graph had ended by then$/);
+    assert.equal(scenario.lines.filter(line => line.includes('NOT RUN')).length, 1);
+    assert.match(failed[0], /NOT RUN — "edgeA while edgeB is busy 1 \(1\)" .* at node9 \(edgeB\): in shared memory \d+ s after the share; not exercised: the transfer of the large graph had ended by then$/);
     assert.deepEqual(scenario.report.summary('Results'), ['6']);
   } finally {
     scenario.cleanup();
@@ -668,7 +669,7 @@ test('a promotion that waited for the busy slot may land after the transfer once
     });
     try {
       await scenario.run();
-      return scenario.lines.filter(line => /^ {2}\[(PASS|FAIL)\] case 6: "earlier \(\d\)" .* at node9/.test(line)).map(line => line.trim());
+      return scenario.lines.filter(line => /^ {2}\[(PASS|FAIL)\] case 6: (?:NOT RUN — )?"earlier \(\d\)" .* at node9/.test(line)).map(line => line.trim());
     } finally {
       scenario.cleanup();
     }
@@ -694,7 +695,7 @@ test('a promotion that arrives while the transfer has left the slot counts once 
     });
     try {
       await scenario.run();
-      return scenario.lines.filter(line => /^ {2}\[(PASS|FAIL)\] case 6: "earlier \(\d\)" .* at node9/.test(line)).map(line => line.trim());
+      return scenario.lines.filter(line => /^ {2}\[(PASS|FAIL)\] case 6: (?:NOT RUN — )?"earlier \(\d\)" .* at node9/.test(line)).map(line => line.trim());
     } finally {
       scenario.cleanup();
     }
@@ -718,7 +719,7 @@ test('the curator promotes one report after another from the subscribe on: one b
       assert.equal(promoted.length, promotions.length);
       return {
         requested: scenario.requestedAt.map(at => at - now), failed: scenario.report.summary('Results'),
-        atEdgeB: scenario.lines.filter(line => /^ {2}\[(PASS|FAIL)\] case 6: "earlier \(\d\)" .* at node9/.test(line)).map(line => line.trim()),
+        atEdgeB: scenario.lines.filter(line => /^ {2}\[(PASS|FAIL)\] case 6: (?:NOT RUN — )?"earlier \(\d\)" .* at node9/.test(line)).map(line => line.trim()),
       };
     } finally {
       scenario.cleanup();
@@ -747,7 +748,7 @@ test('the busy case without a transfer fails, and still names the reports that w
     assert.deepEqual(promoted.map(record => record.value), ['earlier (1)']);
     const failed = scenario.lines.filter(line => line.startsWith('  [FAIL] case 6: '));
     assert.equal(failed.length, 1, scenario.lines.join('\n'));
-    assert.match(failed[0], /not exercised: node9 \(edgeB\)'s transfer of the large graph was never seen in its general sync slot/);
+    assert.match(failed[0], /NOT RUN — not exercised: node9 \(edgeB\)'s transfer of the large graph was never seen in its general sync slot/);
   } finally {
     scenario.cleanup();
   }
@@ -774,7 +775,8 @@ test('the busy case fails a transfer that stands still with assets missing, and 
     await scenario.run();
     const failed = scenario.lines.filter(line => line.startsWith('  [FAIL] case 6: '));
     assert.equal(failed.length, 2, scenario.lines.join('\n'));
-    assert.match(failed[0], /"edgeA while edgeB is busy 1 \(1\)" .* at node9 \(edgeB\): .*; not exercised: the transfer of the large graph stood still by then, with 17 of its 24 assets missing$/);
+    assert.equal(scenario.lines.filter(line => line.includes('NOT RUN')).length, 1);
+    assert.match(failed[0], /NOT RUN — "edgeA while edgeB is busy 1 \(1\)" .* at node9 \(edgeB\): .*; not exercised: the transfer of the large graph stood still by then, with 17 of its 24 assets missing$/);
     assert.match(failed[1], /: node9 \(edgeB\)'s transfer of the large graph stood still for [789] s with 17 of its 24 assets missing$/);
   } finally {
     scenario.cleanup();
@@ -790,6 +792,7 @@ test('the busy case watches the transfer to its end: a pause that starts after t
     assert.ok(scenario.lines.some(line => /\[PASS\] case 6: "edgeA while edgeB is busy 1 \(1\)" .* at node9 \(edgeB\): .*, while an admission of the transfer held the general slot$/.test(line)), scenario.lines.join('\n'));
     const failed = scenario.lines.filter(line => line.startsWith('  [FAIL] case 6: '));
     assert.equal(failed.length, 1, scenario.lines.join('\n'));
+    assert.ok(scenario.lines.every(line => !line.includes('NOT RUN')));
     assert.match(failed[0], /: node9 \(edgeB\)'s transfer of the large graph stood still for [5-7] s with 17 of its 24 assets missing$/);
   } finally {
     scenario.cleanup();
@@ -803,7 +806,7 @@ test('the busy case leaves the transfer open when the graph is not complete with
     await scenario.run();
     const failed = scenario.lines.filter(line => line.startsWith('  [FAIL] case 6: '));
     assert.equal(failed.length, 1, scenario.lines.join('\n'));
-    assert.match(failed[0], /'s transfer of the large graph not exercised: 24 of its 24 assets are still missing after \d+ s, without a pause of more than 30 s$/);
+    assert.match(failed[0], /NOT RUN — node9 \(edgeB\)'s transfer of the large graph not exercised: 24 of its 24 assets are still missing after \d+ s, without a pause of more than 30 s$/);
   } finally {
     scenario.cleanup();
   }
@@ -817,6 +820,7 @@ test('a receipt in a gap between the transfer\'s admissions does not end the att
     const { shared } = await scenario.run();
     assert.deepEqual(shared.map(record => record.value), ['edgeA while edgeB is busy 1 (1)', 'edgeA while edgeB is busy 2 (2)']);
     // The first receipt, in the gap, is only noted; the second counts.
+    assert.ok(scenario.lines.every(line => !line.includes('NOT RUN')));
     assert.ok(scenario.lines.some(line => /\[NOTE\] case 6: an earlier share: "edgeA while edgeB is busy 1 \(1\)" .* at node9 \(edgeB\): in shared memory \d+ s after the share; not exercised: /.test(line)), scenario.lines.join('\n'));
     assert.ok(scenario.lines.some(line => /\[PASS\] case 6: "edgeA while edgeB is busy 2 \(2\)" .* at node9 \(edgeB\): in shared memory \d+ s after the share, while an admission of the transfer held the general slot$/.test(line)), scenario.lines.join('\n'));
     assert.deepEqual(scenario.report.summary('Results'), []);

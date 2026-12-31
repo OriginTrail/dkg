@@ -5,11 +5,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  catchupDataTriples, definitionInTime, heldAtSubscribe, memberPublishOutcome, postPromotionCheck, promotionOutcome, promotionResult,
+  catchupDataTriples, definitionInTime, heldAtSubscribe, memberPublishOutcome, memberPublishResult, postPromotionCheck, promotionOutcome, promotionResult,
   subGraphListing, subGraphWriteResult, syncedAfterRemedyResult, syncedAtEndResult,
 } from '../qa/one-graph-promotion.mjs';
 import { classify } from '../qa/known-gaps.mjs';
 import { createReport } from '../member-sharing/report.mjs';
+import { prepareBusyTransfer } from '../one-graph/busy-transfer.mjs';
 import { createReports } from '../one-graph/reports.mjs';
 import { pollUntil } from '../one-graph/poll.mjs';
 import { author, CG, LABEL, node } from './one-graph-fixtures.mjs';
@@ -48,6 +49,49 @@ test('a member\'s own publish passes the policy check only when the chain\'s pub
   // A confirmed publish is the member's, whatever its HTTP status (and whatever it says).
   assert.equal(memberPublishOutcome({ status: 207, json: { status: 'confirmed', ual: 'u' } }).verdict, 'published');
   assert.equal(memberPublishOutcome({ status: 200, json: { status: 'confirmed', ual: 'u', error: denial } }).verdict, 'published');
+});
+
+test('only an inconclusive member publish emits NOT RUN, a confirmed violation stays a measured failure', () => {
+  const record = { author, value: 'example', graph: { key: 'main' } };
+  for (const [answer, verdict] of [
+    [{ status: 503, json: { error: 'RPC down' } }, 'unexercised'],
+    [{ status: 200, json: { status: 'confirmed', ual: 'u' } }, 'published'],
+  ]) {
+    const lines = [];
+    const report = createReport({ 3: 'publish policy' }, { print: line => lines.push(line) });
+    const decision = memberPublishResult(record, answer);
+    assert.equal(decision.verdict, verdict);
+    report.record(3, decision);
+    assert.match(lines[0], /\[FAIL\] case 3:/);
+    assert.equal(lines[0].includes('NOT RUN'), verdict === 'unexercised');
+    assert.deepEqual(report.summary('results'), ['3']);
+  }
+});
+
+test('failed graph setup or a direct edge link marks case 6 NOT RUN and prevents the transfer', async () => {
+  const size = { assets: 2, triples: 5 };
+  const graph = { id: CG };
+  for (const failure of ['createGraph', 'fillLargeGraph', 'direct link', null]) {
+    const lines = [];
+    const report = createReport({ 6: 'large transfer' }, { print: line => lines.push(line) });
+    const graphs = { createGraph: async () => graph, fillLargeGraph: async () => 13 };
+    const edges = { topologyProblems: async () => ({
+      problems: failure === 'direct link' ? ['direct link between edgeA and edgeB'] : [], relayedPairs: ['edgeA and edgeB'],
+    }) };
+    if (failure && failure !== 'direct link') graphs[failure] = async () => { throw new Error('unavailable'); };
+    const result = await prepareBusyTransfer({ graphs, report, curator: author, io: {}, edges }, size);
+    if (!failure) {
+      assert.deepEqual(result, { graph, took: 13 });
+      assert.equal(lines.length, 1);
+      assert.match(lines[0], /NOTE.*linked through a relay/);
+      continue;
+    }
+    assert.equal(result, null);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /\[FAIL\] case 6: NOT RUN /);
+    assert.match(lines[0], failure === 'direct link' ? /direct link between edgeA and edgeB/ : /unavailable/);
+    assert.deepEqual(report.summary('results'), ['6']);
+  }
 });
 
 const curatorNode = { label: 'node7 (curator)', agentAddress: '0x00000000000000000000000000000000000000cc' };
@@ -146,6 +190,7 @@ test('case 5 runs only for an author whose report was promoted; a refused promot
   const dependent = postPromotionCheck({ author, report: first, promoted: false, promotion: refused });
   assert.equal(dependent.check, 'post-promotion-share');
   assert.equal(dependent.outcome, 'fail');
+  assert.equal(dependent.notRun, true);
   assert.match(dependent.text, /^node8 \(edgeA\): not exercised: its report was never promoted, so no share of it follows a promotion \(the curator could not promote/);
   assert.equal(verdictOf(dependent), 'fail');
   // A refusal for another reason, or no promotion at all: a failure, never a pass.
@@ -159,6 +204,7 @@ test('case 5 runs only for an author whose report was promoted; a refused promot
   caseReport.record(5, dependent);
   caseReport.record(5, postPromotionCheck({ author: { label: 'node9 (edgeB)' }, report: first, promoted: false, promotion: failed }));
   assert.deepEqual(caseReport.summary('Results'), ['5']);
+  assert.equal(lines.filter(line => line.includes('NOT RUN')).length, 2);
 });
 
 test('a definition shown only past its deadline does not count, however slowly the listing answered', () => {

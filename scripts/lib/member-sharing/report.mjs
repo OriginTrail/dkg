@@ -18,13 +18,17 @@ export function createReport(cases, { print = console.log } = {}) {
   const say = text => print(`[issue-3251] ${text}`);
   const note = text => print(`  [NOTE] ${text}`);
   const pass = (id, text) => { findings[id].pass += 1; print(`  [PASS] case ${id}: ${text}`); };
-  const fail = (id, text) => { findings[id].fail.push(text); print(`  [FAIL] case ${id}: ${text}`); };
+  // Only a final failure can leave a NOT RUN line. A missed attempt reported as a note is diagnostic.
+  const fail = (id, text, { notRun = false } = {}) => {
+    findings[id].fail.push(text);
+    print(`  [FAIL] case ${id}: ${notRun ? 'NOT RUN — ' : ''}${text}`);
+  };
 
   /** A check's result under its case, with the known gaps applied. */
   function record(id, result) {
     const { verdict, text, gap } = classify(result);
     if (verdict === 'pass') return pass(id, text);
-    if (verdict === 'fail') return fail(id, text);
+    if (verdict === 'fail') return fail(id, text, result);
     if (verdict === 'xfail') {
       findings[id].xfail.push(text);
       countGap(gap, 'expected');

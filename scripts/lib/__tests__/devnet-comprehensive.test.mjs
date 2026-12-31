@@ -490,3 +490,17 @@ test('pure reducer never passes empty, unknown or unfinished states', () => {
     assert.equal(summarizeComprehensive(suites).outcome, 'INCONCLUSIVE');
   }
 });
+
+test('a promotion run missing the intended overlap stays red and records the missing exercise', async t => {
+  const dir = setup(t);
+  const script = join(dir, 'scripts/devnet-test-one-graph-promotion.mjs');
+  for (const [message, notRun] of [['NOT RUN — the transfer had ended', 1], ['bad results', 0]]) {
+    writeFileSync(script, `console.log('${message}'); process.exitCode = 1;\n`);
+    const result = await launch(dir, { ONLY_SUITES: 'one-graph-promotion' }).done;
+    assert.equal(result.status, 1);
+    const [suite] = report(dir).suites;
+    assert.equal(suite.result, 'FAIL:1');
+    assert.equal(suite.notRun, notRun);
+    assert.equal(suite.note, '');
+  }
+});
