@@ -98,9 +98,13 @@ test('no file starts when the control does not behave on one of the stores, and 
   calls();
   answer({ 'good on blazegraph': [{ x: '' }] });
   assert.deepEqual(await run(['good']), { control: false, files: {} });
-  assert.deepEqual(calls(), ['control on blazegraph']);
+  assert.deepEqual(calls(), ['control on blazegraph', 'control on blazegraph']);
   // The comparison would ask Blazegraph once more.
   answer({ ...CONTROL, 'control on oxigraph': CONTROL['control on blazegraph'], 'good on blazegraph': [{ x: '' }] });
   assert.deepEqual(await run(['good']), { control: false, files: {} });
-  assert.deepEqual(calls(), CONTROLS);
+  assert.deepEqual(calls(), [...CONTROLS, 'control on oxigraph']);
+  // One slow moment is no reason to do nothing.
+  answer({ ...CONTROL, 'control on blazegraph': [{ a: 'Error: late' }, ...CONTROL['control on blazegraph']], 'good on blazegraph': [{ x: '' }] });
+  assert.equal((await run(['good'])).files['packages/query/good'].first.cases, 1);
+  assert.deepEqual(calls(), ['control on blazegraph', ...CONTROLS, 'good on blazegraph']);
 });

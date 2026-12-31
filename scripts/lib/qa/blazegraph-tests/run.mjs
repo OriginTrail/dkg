@@ -89,15 +89,17 @@ export async function runFiles({ files, known, server, root, work, minutes, keep
     keepAll();
   };
 
-  // The tests ask Blazegraph, and the comparison the built-in store. A run in which both are the same would excuse everything.
-  for (const store of ['blazegraph', 'oxigraph']) {
+  const behaves = async (store) => {
     const { results } = await vitest('query', 'vitest.config.ts', [], { workers: 1, control: true, store, limit: 5 });
     const [{ cases, errors } = { cases: [], errors: ['no result'] }] = Object.values(results);
     const behaved = controlBehaves(cases, store);
     const shows = [...cases.map(({ name, state, message }) => `${name}: ${state}${message ? ` (${reasonOf(message)})` : ''}`), ...errors.map(reasonOf)];
     note(`The control test ${behaved ? 'behaves' : 'does not behave'} as it should on ${store}${behaved ? '.' : `: ${shows.join('; ')}`}`);
-    if (!behaved) return keep({ control: false, files: {} });
-  }
+    return behaved;
+  };
+  // The tests ask Blazegraph, and the comparison the built-in store. A run in which both are the same would excuse everything.
+  // One slow moment must not cost the machine its night, so the control may fail once.
+  for (const store of ['blazegraph', 'oxigraph']) if (!await behaves(store) && !await behaves(store)) return keep({ control: false, files: {} });
 
   const enough = () => Date.now() < end;
   for (const batch of turnsOf(files)) {
