@@ -187,6 +187,24 @@ describe('BlazegraphStore (mocked HTTP)', () => {
     expect(body).toContain('<http://ex.org/caf\\u00E9>');
   });
 
+  // Blazegraph's N-Quads parser takes ASCII letters and digits only after `_:`; one other label fails the whole insert.
+  it('insert writes every blank node label in letters and digits, and keeps two labels apart', async () => {
+    setFetch(async () => new Response(null, { status: 200 }));
+    const s = new BlazegraphStore(baseUrl);
+    const labels = ['b0', '0abc', 'my-node', 'my_node', 'my.node', 'mynode', 'myZ002Dnode', 'Z', 'caf\u00E9', '\u{1F600}'];
+    await s.insert([
+      { subject: 'http://ex.org/s', predicate: 'http://ex.org/section', object: '_:my-node', graph: 'http://ex.org/g' },
+      ...labels.map((label) => ({ subject: `_:${label}`, predicate: 'http://ex.org/p', object: '"_:not-a-label"', graph: 'http://ex.org/g' })),
+    ]);
+    const [reference, ...lines] = String(fetchCalls[0][1]?.body).trimEnd().split('\n');
+    const written = lines.map((line) => /^_:([A-Za-z0-9]+) <http:\/\/ex\.org\/p> "_:not-a-label" <http:\/\/ex\.org\/g> \.$/.exec(line)?.[1]);
+    expect(written).not.toContain(undefined);
+    expect(new Set(written).size).toBe(labels.length);
+    expect(written.slice(0, 3)).toEqual(['b0', '0abc', 'myZ002Dnode']);
+    // The same label is the same node in every line.
+    expect(reference).toBe('<http://ex.org/s> <http://ex.org/section> _:myZ002Dnode <http://ex.org/g> .');
+  });
+
   it('insert throws on HTTP error with body snippet', async () => {
     setFetch(async () => new Response('bad request', { status: 400, statusText: 'Bad Request' }));
     const s = new BlazegraphStore(baseUrl);
