@@ -1,13 +1,19 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { runVitestJunit } from '../../ci/run-vitest-junit.mjs';
+import { fileURLToPath } from 'node:url';
+import { ciJobRow } from '../ci-lanes.mjs';
+import { vitestRowArguments } from '../../ci/run-vitest-lanes.mjs';
+import { buildVitestJunitInvocation, runVitestJunit } from '../../ci/run-vitest-junit.mjs';
 import { vitestFailure } from '../../ci/vitest-failure.mjs';
 
 const title = 'read-graph membership properties > equals the view route plus its exclusions for VM and SWM';
 const file = 'test/read-graph-membership.test.ts';
+const storageRow = ciJobRow('tornado-core', 0);
+const storageArgs = await vitestRowArguments(storageRow);
 // Reduced from the Dec 28 nightly. Keep only the reproducer and assertion.
 const failed = '<testsuites tests="2" failures="2"><testsuite tests="2" failures="2">' +
   '<testcase classname="' + file + '" name="' + title + '">' +
@@ -23,7 +29,7 @@ function fixture(t) {
   fs.mkdirSync(pkg, { recursive: true });
   fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ devDependencies: { vitest: '*' } }));
   const summary = path.join(root, 'summary.md');
-  const stem = path.join(pkg, 'test-results/storage-3');
+  const stem = path.join(pkg, 'test-results/storage');
   const receipt = stem + '.coverage.json';
   const report = stem + '.failure.json';
   const annotations = [];
@@ -34,16 +40,14 @@ function fixture(t) {
     GITHUB_SHA: 'c'.repeat(40), GITHUB_REF: 'refs/pull/1234/merge', GITHUB_RUN_ATTEMPT: '1',
     GITHUB_JOB: 'tornado-core', DKG_CI_ROW: '0', DKG_PROPERTY_RUNS: '1000',
   };
-  const run = (xml, result) => runVitestJunit([
-    '--lane', 'storage', '--shard', '3', '--', '--config', 'vitest.unit.config.ts', '--shard=3/4',
-  ], {
+  const run = (xml, result) => runVitestJunit(['--lane', 'storage', ...storageArgs], {
     repoRoot: root, coverage: false, diagnosticEnv: env,
     spawnProcess: () => {
       if (xml !== undefined) fs.writeFileSync(stem + '.xml', xml);
       return result;
     },
   });
-  return { env, receipt, report, run, annotations, read: () => JSON.parse(fs.readFileSync(report)), summary: () => fs.readFileSync(summary, 'utf8') };
+  return { pkg, env, receipt, report, run, annotations, read: () => JSON.parse(fs.readFileSync(report)), summary: () => fs.readFileSync(summary, 'utf8') };
 }
 
 test('the first failed case shows a replay before coverage and a clean retry clears stale files', t => {
@@ -51,7 +55,8 @@ test('the first failed case shows a replay before coverage and a clean retry cle
   assert.equal(f.run(failed, { status: 17 }), 17);
   const row = f.read();
   assert.equal(row.lane, 'storage');
-  assert.equal(row.shard, '3');
+  assert.ok(storageRow.packages.includes(row.lane));
+  assert.equal(row.shard, '0');
   assert.equal(row.attempt, 1);
   assert.equal(row.runId, '52209735892');
   assert.equal(row.commit, f.env.GITHUB_SHA);
@@ -62,11 +67,11 @@ test('the first failed case shows a replay before coverage and a clean retry cle
   assert.equal(row.seed, 18606);
   assert.equal(row.path, '1676:1:0:5');
   assert.match(row.message, /AssertionError: expected true to be false/);
-  assert.match(row.command, /^DKG_PROPERTY_SEED=18606 DKG_PROPERTY_PATH=1676:1:0:5 DKG_PROPERTY_RUNS=1000 pnpm --dir packages\/storage exec vitest run --config vitest.unit.config.ts test\/read-graph-membership.test.ts -t /);
+  assert.match(row.command, /^DKG_PROPERTY_SEED=18606 DKG_PROPERTY_PATH=1676:1:0:5 DKG_PROPERTY_RUNS=1000 pnpm --dir packages\/storage exec vitest run test\/read-graph-membership.test.ts -t /);
   const pattern = new RegExp(row.command.split(" -t '")[1].slice(0, -1));
   assert.match(title.replace(' > ', ' '), pattern);
   assert.doesNotMatch('different ' + title, pattern);
-  assert.match(f.annotations[0], /^::error title=Vitest storage shard 3 · attempt 1,file=packages\/storage\/test\/read-graph-membership.test.ts::/);
+  assert.match(f.annotations[0], /^::error title=Vitest storage · attempt 1,file=packages\/storage\/test\/read-graph-membership.test.ts::/);
   assert.match(f.summary(), /actions\/runs\/52209735892\/attempts\/1/);
   assert.ok(f.summary().includes(row.command));
   assert.doesNotMatch(f.summary(), /private input|later|second|--shard/);
@@ -77,6 +82,47 @@ test('the first failed case shows a replay before coverage and a clean retry cle
   assert.equal(fs.existsSync(f.report), false);
   assert.equal(fs.existsSync(f.receipt), false);
   assert.equal(f.annotations.length, 1);
+});
+
+test('installed Vitest selects only the recorded storage case with the generated filter', t => {
+  const f = fixture(t);
+  assert.equal(f.run(failed, { status: 1 }), 1);
+  const command = f.read().command;
+  const match = /pnpm --dir packages\/storage exec vitest run ([\w./-]+) -t '([^']+)'$/.exec(command);
+  assert.ok(match, command);
+  assert.equal(match[1], file);
+  // This script suite runs without built packages locally. Collect a nested
+  // Vitest case and a near miss without loading the storage implementation.
+  fs.mkdirSync(path.join(f.pkg, 'test'));
+  fs.writeFileSync(path.join(f.pkg, file), [
+    "describe('read-graph membership properties', () => {",
+    "  it('equals the view route plus its exclusions for VM and SWM', () => {});",
+    "  it('equals the view route plus its exclusions for VM and SWM again', () => {});",
+    '});',
+  ].join('\n'));
+  const vitest = fileURLToPath(new URL('vitest.mjs', import.meta.resolve('vitest/package.json')));
+  const list = execFileSync(process.execPath, [vitest, 'list', match[1], '-t', match[2], '--globals', '--json'],
+    { cwd: f.pkg, encoding: 'utf8', timeout: 60000 });
+  assert.deepEqual(JSON.parse(list).map(item => item.name), [title]);
+});
+
+test('the runner records either config spelling and replays only safe options for agent', () => {
+  const config = 'vitest.unit.config.ts';
+  const agentFile = 'test/agent-keystore-writes.test.ts';
+  const invocation = args => buildVitestJunitInvocation([
+    '--lane', 'agent', '--shard', '8', '--', '--maxWorkers=1', ...args, agentFile,
+  ], { coverage: true });
+  for (const args of [['--config', config], ['--config=' + config]]) {
+    const run = invocation(args);
+    assert.equal(run.config, config);
+    const command = 'pnpm --dir packages/agent exec vitest run --config ' + config;
+    assert.equal(vitestFailure(run, null, 'failed', {}).command, command);
+    const row = vitestFailure(run, { file: agentFile, test: 'case' }, 'failed', {});
+    assert.equal(row.shard, '8');
+    assert.equal(row.command, command + ' ' + agentFile + " -t '^case$'");
+  }
+  const unsafe = invocation(['--config=../other.ts']);
+  assert.equal(vitestFailure(unsafe, null, 'failed', {}).command, 'pnpm --dir packages/agent exec vitest run');
 });
 
 test('invalid or absent reports, process failures and inconsistent counts remain failures', t => {
@@ -157,9 +203,9 @@ test('replay validates seed and path together, handles signed seeds and rejects 
 });
 
 test('a shortened, changed, file-only or file-less title cannot scope a property replay', () => {
-  const invocation = { laneName: 'storage', args: ['--config=vitest.unit.config.ts'] };
+  const invocation = { laneName: 'storage' };
   const message = '{ seed: 0, path: "1:2" }';
-  const command = 'pnpm --dir packages/storage exec vitest run --config vitest.unit.config.ts';
+  const command = 'pnpm --dir packages/storage exec vitest run';
   for (const [testName, display] of [
     ['x'.repeat(361), 'x'.repeat(360)], ['two\u2028lines', 'two lines'], [file, file],
   ]) {

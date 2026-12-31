@@ -24,6 +24,11 @@ order. An absent report cannot establish a pass.
 
 All three still fail CI. Diagnostic files never satisfy coverage or release checks.
 
+A successful verification replaces the run's `verified-package-coverage` artifact.
+A failed retry can leave the previous successful upload available. Check `runId`
+and `attempt` in `coverage-results.json` and use the current coverage job's
+result for the verdict.
+
 ## Check one package before pushing
 
 With the workspace installed and prerequisites built, pass a package directory

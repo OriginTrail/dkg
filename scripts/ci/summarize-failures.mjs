@@ -5,11 +5,7 @@ import { appendFileSync, existsSync, lstatSync, readdirSync, readFileSync } from
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { summaryText } from './github-diagnostics.mjs';
-import { PACKAGE_SHARD_COUNTS } from '../lib/ci-lanes.mjs';
-
-const validRun = value => typeof value === 'string' && /^[1-9]\d{0,15}$/.test(value);
-const number = value => Number.isSafeInteger(value) && value > 0;
-const validSha = value => typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
+import { parseFailureRecord, validRun } from './vitest-failure-record.mjs';
 
 export function readFailures(directory) {
   const reports = [];
@@ -22,13 +18,7 @@ export function readFailures(directory) {
       if (!item.isFile() || !item.name.endsWith('.failure.json')) continue;
       try {
         if (lstatSync(file).size > 32 * 1024) throw new Error('oversize');
-        const row = JSON.parse(readFileSync(file, 'utf8'));
-        if (!validRun(row.runId) || !validSha(row.commit) || !number(row.attempt)
-          || !Number.isFinite(Date.parse(row.failedAt)) || !Object.hasOwn(PACKAGE_SHARD_COUNTS, row.lane)
-          || typeof row.message !== 'string' || ![row.file, row.test].every(v => v === null || typeof v === 'string')) {
-          throw new Error('invalid diagnostic');
-        }
-        reports.push(row);
+        reports.push(parseFailureRecord(JSON.parse(readFileSync(file, 'utf8'))));
       } catch {
         invalid++;
       }
@@ -42,7 +32,7 @@ export function readFailures(directory) {
 const safe = text => summaryText(text.slice(0, 360));
 
 export function failureSummary({ reports, invalid }, { runId, commit, attempt, history }) {
-  if (!validRun(runId) || !validSha(commit) || !number(attempt)) throw new Error('Expected run ID, full commit and attempt');
+  if (!validRun({ runId, commit, attempt })) throw new Error('Expected run ID, full commit and attempt');
   const selected = reports.filter(row => row.runId === runId && row.commit === commit && row.attempt <= attempt)
     .sort((a, b) => a.attempt - b.attempt || Date.parse(a.failedAt) - Date.parse(b.failedAt));
   const ignored = invalid + reports.length - selected.length;
@@ -56,13 +46,13 @@ export function failureSummary({ reports, invalid }, { runId, commit, attempt, h
   for (const row of selected.slice(0, 12)) {
     const ref = `https://github.com/OriginTrail/dkg/actions/runs/${runId}/attempts/${row.attempt}`;
     const name = [row.lane, row.file, row.test].filter(Boolean).join(' / ');
-    const replay = Number.isInteger(row.seed) && /^\d+(?::\d+)*$/.test(row.path ?? '')
+    const replay = row.seed !== null
       ? '\n' + safe(`seed ${row.seed}, path ${row.path}`) : '';
     lines.push(`[Attempt ${row.attempt}](${ref}) · ${row.attempt === attempt ? 'current' : 'earlier'}`,
       `<pre>${safe(name)}\n${safe(row.message)}${replay}</pre>`, '');
-    if (history && number(row.pr) && row.test && row.file) {
+    if (history && row.pr && row.test && row.file) {
       const others = new Set(history.reports.filter(other => other.lane === row.lane
-        && other.file === row.file && other.test === row.test && number(other.pr) && other.pr !== row.pr
+        && other.file === row.file && other.test === row.test && other.pr && other.pr !== row.pr
         && other.runId !== runId && Date.parse(other.failedAt) < Date.parse(row.failedAt)).map(other => other.pr));
       if (others.size) lines.push('Same test also failed in the supplied history on ' +
         [...others].slice(0, 8).map(pr => `[#${pr}](https://github.com/OriginTrail/dkg/pull/${pr})`).join(', ') +

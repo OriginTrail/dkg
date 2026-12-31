@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { parse } from 'yaml';
+import { vitestFailure } from '../../ci/vitest-failure.mjs';
 import { failureSummary, readFailures } from '../../ci/summarize-failures.mjs';
 
 const run = { runId: '52209735892', commit: 'a'.repeat(40), attempt: 1 };
@@ -19,6 +20,58 @@ const fixture = t => {
     dir, write: data => fs.writeFileSync(path.join(dir, ++index + '.failure.json'), JSON.stringify(data)),
   };
 };
+
+test('writer and reader share CI identity, replay bounds and a command-free summary record', t => {
+  const f = fixture(t);
+  const env = {
+    GITHUB_RUN_ID: '9876543210123456', GITHUB_SHA: run.commit, GITHUB_RUN_ATTEMPT: '2',
+    GITHUB_REF: 'refs/pull/123/merge',
+  };
+  const write = (seed, replayPath, metadata = env) => vitestFailure({ laneName: row.lane }, {
+    file: row.file, test: row.test, message: 'failure\n{ seed: ' + seed + ', path: "' + replayPath + '" }',
+  }, 'failed', metadata);
+  const record = write(-2147483648, '2147483647:0');
+  assert.equal(record.runId, env.GITHUB_RUN_ID);
+  assert.equal(record.pr, 123);
+  assert.equal(record.attempt, 2);
+  assert.match(record.command, /DKG_PROPERTY_SEED=-2147483648 DKG_PROPERTY_PATH=2147483647:0/);
+  f.write({ ...record, extra: 'untrusted' });
+  const parsed = readFailures(f.dir);
+  assert.equal(parsed.invalid, 0);
+  const { command, shard, ...expected } = record;
+  assert.ok(command && shard);
+  assert.deepEqual(parsed.reports, [expected]);
+  assert.match(failureSummary(parsed, record), /seed -2147483648, path 2147483647:0/);
+
+  const invalid = fixture(t);
+  for (const runId of ['0', '98765432101234567', 1234]) {
+    const local = write(0, '0', { ...env, GITHUB_RUN_ID: runId });
+    assert.equal(local.runId, null);
+    invalid.write({ ...record, runId });
+  }
+  const local = write(0, '0', {});
+  assert.equal(local.attempt, 1);
+  assert.equal(local.commit, null);
+  assert.equal(local.runId, null);
+  invalid.write(local);
+  assert.deepEqual(readFailures(invalid.dir), { reports: [], invalid: 4 });
+
+  const malformed = fixture(t);
+  for (const [seed, path] of [[2147483648, '0'], [1, '2147483648'], [1, '1::2'], [1, '1:'.repeat(80) + '1']]) {
+    const bad = write(seed, path);
+    assert.equal(bad.seed, null);
+    assert.equal(bad.path, null);
+    malformed.write({ ...record, seed, path, file: '../unsafe.ts', pr: '123' });
+  }
+  const records = readFailures(malformed.dir);
+  assert.equal(records.reports.length, 4);
+  for (const bad of records.reports) {
+    assert.equal(bad.seed, null);
+    assert.equal(bad.path, null);
+    assert.equal(bad.file, null);
+    assert.equal(bad.pr, null);
+  }
+});
 
 test('a green retry shows the original failure without treating unrelated artifacts as current', t => {
   const f = fixture(t);

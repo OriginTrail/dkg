@@ -29,7 +29,11 @@ try {
     mergePackageCoverage(root, name, receipts);
     results.push(checkPackageCoverage(name, { base: process.env.COVERAGE_BASE || undefined }));
   }
-  fs.writeFileSync(resultFile, JSON.stringify({ revision, node: process.version, platform: process.platform, propertySeed: process.env.DKG_PROPERTY_SEED, propertyRuns: process.env.DKG_PROPERTY_RUNS, packages: results }, null, 2) + '\n');
+  fs.writeFileSync(resultFile, JSON.stringify({
+    revision, runId: process.env.GITHUB_RUN_ID, attempt: Number(process.env.GITHUB_RUN_ATTEMPT) || undefined,
+    node: process.version, platform: process.platform,
+    propertySeed: process.env.DKG_PROPERTY_SEED, propertyRuns: process.env.DKG_PROPERTY_RUNS, packages: results,
+  }, null, 2) + '\n');
   console.log(`Verified full-source coverage for ${packages.length} selected packages.`);
 } catch (error) {
   process.exitCode = 1;

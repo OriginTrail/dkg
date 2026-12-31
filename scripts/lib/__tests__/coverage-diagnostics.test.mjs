@@ -39,7 +39,7 @@ test('untrusted coverage text is contained in the annotation and summary', () =>
   assert.equal(bad.command, undefined);
 });
 
-test('coverage stays red for a blocked lane and for absent evidence from a green lane', t => {
+test('successful retries refresh the verified report, blocked lanes and missing evidence stay red', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'coverage-report-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   // Use the real merge program with a temporary output location so the test
@@ -54,16 +54,29 @@ test('coverage stays red for a blocked lane and for absent evidence from a green
     fs.symlinkSync(path.join(repo, 'scripts/ci', script), path.join(root, 'scripts/ci', script));
   }
   fs.copyFileSync(path.join(repo, 'scripts/ci/merge-coverage.mjs'), path.join(root, 'scripts/ci/merge-coverage.mjs'));
-  for (const result of ['failure', 'cancelled', 'success']) {
+  const target = path.join(root, 'coverage-results.json');
+  const runId = '1234567';
+  // An empty plan requires no receipts. A selected package with no
+  // receipt, even on a retry of a verified run, must fail verification.
+  for (const [index, result] of ['skipped', 'skipped', 'failure', 'cancelled', 'success'].entries()) {
+    const attempt = index + 1;
     const needs = Object.fromEntries(Object.keys(COVERAGE_JOBS).map(job => [job, { result: 'skipped' }]));
     needs['tornado-core'] = { result };
     const report = path.join(root, result + '.md');
-    const target = path.join(root, 'coverage-results.json');
-    fs.writeFileSync(target, 'stale');
     const child = spawnSync(process.execPath, [path.join(root, 'scripts/ci/merge-coverage.mjs'), path.join(root, 'scripts/ci')], {
       cwd: repo, encoding: 'utf8',
-      env: { ...process.env, GITHUB_ACTIONS: 'true', GITHUB_STEP_SUMMARY: report, NEEDS_JSON: JSON.stringify(needs) },
+      env: {
+        ...process.env, GITHUB_ACTIONS: 'true', GITHUB_STEP_SUMMARY: report, NEEDS_JSON: JSON.stringify(needs),
+        GITHUB_RUN_ID: runId, GITHUB_RUN_ATTEMPT: String(attempt),
+      },
     });
+    if (result === 'skipped') {
+      assert.equal(child.status, 0, child.stderr);
+      const verified = JSON.parse(fs.readFileSync(target, 'utf8'));
+      assert.equal(verified.runId, runId);
+      assert.equal(verified.attempt, attempt);
+      continue;
+    }
     assert.equal(child.status, 1, child.stderr);
     assert.equal(fs.existsSync(target), false);
     const summary = fs.readFileSync(report, 'utf8');
@@ -75,7 +88,16 @@ test('coverage stays red for a blocked lane and for absent evidence from a green
   const workflow = parse(fs.readFileSync(path.join(repo, '.github/workflows/ci.yml'), 'utf8'));
   const job = workflow.jobs['coverage-results'];
   assert.equal(job.if, 'always()');
-  assert.equal(job.steps.find(step => step.with?.name === 'verified-package-coverage').if, 'success()');
+  // Two successful attempts publish the latest verified report under one
+  // stable name. A failed attempt skips upload and cannot pass the gate.
+  const upload = job.steps.find(step => step.with?.name === 'verified-package-coverage');
+  assert.equal(upload.if, 'success()');
+  assert.equal(upload.with.overwrite, true);
+  assert.equal(upload.with['if-no-files-found'], 'error');
+  assert.match(upload.with.path, /^coverage-results\.json$/m);
+  const gate = workflow.jobs['ci-gate'].steps.find(step => step.name === 'Require the coverage verdict');
+  assert.match(gate.env.COVERAGE_RESULT, /needs\.coverage-results\.result/);
+  assert.equal(gate.run.trim(), 'test "$COVERAGE_RESULT" = success');
 });
 
 test('preflight resolves the requested base, refreshes the package and refuses a stale check on failure', () => {

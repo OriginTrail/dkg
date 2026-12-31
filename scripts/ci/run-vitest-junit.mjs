@@ -64,6 +64,9 @@ export function buildVitestJunitInvocation(
     throw new Error('--shard must be numeric');
   }
 
+  const configIndex = testArguments.indexOf('--config');
+  const config = configIndex >= 0 ? testArguments[configIndex + 1]
+    : testArguments.find(arg => arg.startsWith('--config='))?.slice('--config='.length);
   const packageRelativePath = `packages/${laneName}`;
   const packageDirectory = repositoryPath(packageRelativePath, 'lane package directory', repoRoot);
   const packageJsonPath = path.join(packageDirectory, 'package.json');
@@ -84,6 +87,7 @@ export function buildVitestJunitInvocation(
 
   return {
     coverage,
+    config,
     laneName,
     shard,
     command: process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm',
