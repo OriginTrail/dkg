@@ -10,12 +10,23 @@ import { fileURLToPath } from 'node:url';
 const NAMESPACES = fileURLToPath(new URL('./namespaces.mjs', import.meta.url));
 const STORE = fileURLToPath(new URL('./store.mjs', import.meta.url));
 const HERE = dirname(NAMESPACES);
-/** The root has neither Vitest nor our packages. This one has both. */
-const HAS_BOTH = resolve(HERE, '../../../../packages/query/package.json');
 const MARK = '\0blazegraph-tests:';
 const ADAPTER = /^(.*\/packages\/storage\/(?:src|dist)\/adapters)\/(oxigraph|oxigraph-worker)\.(?:js|ts)$/;
 const ASKS = /\/packages\/storage\/(?:src|dist)\/adapters\/[^/]+\.(?:js|ts)$/;
 const READS = /\/packages\/storage\/(?:src|dist)\/sparql-tsv-query-result\.(?:js|ts)$/;
+
+/** The root has neither Vitest nor our packages. So the files beside this one get both from a package that has them, with either store. */
+export function packagesForTheseFiles() {
+  const hasBoth = resolve(HERE, '../../../../packages/query/package.json');
+  return {
+    name: 'packages-for-blazegraph-tests',
+    enforce: 'pre',
+    resolveId(id, importer) {
+      const ours = importer && dirname(importer.split('?')[0]) === HERE && /^(?:@origintrail-official\/|vitest$)/.test(id);
+      return ours ? this.resolve(id, hasBoth, { skipSelf: true }) : null;
+    },
+  };
+}
 
 export function blazegraphInPlaceOfOxigraph() {
   return {
@@ -26,7 +37,6 @@ export function blazegraphInPlaceOfOxigraph() {
       const from = importer?.startsWith(MARK) ? undefined : importer?.split('?')[0];
       // What the replaced module itself imports is the real thing.
       if (!from && importer) return null;
-      if (from && dirname(from) === HERE && /^(?:@origintrail-official\/|vitest$)/.test(id)) return this.resolve(id, HAS_BOTH, { skipSelf: true });
       const file = id.startsWith('.') && from ? resolve(dirname(from), id) : id;
       const found = ADAPTER.exec(file.split('?')[0]);
       return found ? `${MARK}${found[1]}/${found[2]}` : null;

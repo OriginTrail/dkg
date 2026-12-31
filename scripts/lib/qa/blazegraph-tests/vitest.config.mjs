@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Report from './report.mjs';
-import { blazegraphInPlaceOfOxigraph } from './store-plugin.mjs';
+import { blazegraphInPlaceOfOxigraph, packagesForTheseFiles } from './store-plugin.mjs';
 
 const { BLAZEGRAPH_TESTS_CONFIG: CONFIG, BLAZEGRAPH_TESTS_STORE: STORE, BLAZEGRAPH_TESTS_WORKERS: WORKERS } = process.env;
 const HERE = fileURLToPath(new URL('.', import.meta.url));
@@ -22,7 +22,7 @@ const control = process.env.BLAZEGRAPH_TESTS_CONTROL === '1';
 export default {
   ...own,
   root: process.cwd(),
-  plugins: [...(replaced ? [blazegraphInPlaceOfOxigraph()] : []), ...(own.plugins ?? [])],
+  plugins: [packagesForTheseFiles(), ...(replaced ? [blazegraphInPlaceOfOxigraph()] : []), ...(own.plugins ?? [])],
   server: { ...own.server, fs: { strict: false } },
   test: {
     ...test,

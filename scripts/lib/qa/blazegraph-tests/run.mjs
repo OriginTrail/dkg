@@ -4,7 +4,7 @@ import { createWriteStream, existsSync, mkdirSync, readFileSync, rmSync } from '
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { controlBehaves, judge, needsAnotherTry, readTry } from './results.mjs';
+import { controlBehaves, judge, needsAnotherTry, readTry, reasonOf } from './results.mjs';
 
 const CONFIG = fileURLToPath(new URL('./vitest.config.mjs', import.meta.url));
 /** A file that takes this long runs alone: others in its batch would lose their results with it. */
@@ -68,22 +68,6 @@ export async function runFiles({ files, known, server, root, work, minutes, keep
       done({ late, results: existsSync(report) ? JSON.parse(readFileSync(report, 'utf8')) : {} });
     });
   });
-  const tryFiles = async (own, options = {}) => {
-    const limit = Math.max(1, Math.min(minutesFor(own), Math.ceil((end - Date.now()) / 60_000) + 10));
-    const [{ file, config }] = own;
-    const { late, results } = await vitest(packageOf(file), config, own.map((one) => one.file), { workers: own.length > 1 ? 2 : 1, limit, ...options });
-    const found = new Map(own.map(({ file: one }) => [one, results[join(root, one)]]).filter(([, one]) => one).map(([one, result]) => [one, readTry(result)]).filter(([, one]) => one));
-    note(`${packageOf(file)}: ${own.length === 1 ? insidePackage(file) : `${own.length} files`}${options.store ? ` on ${options.store}` : ''}, `
-      + `${[...found.values()].reduce((sum, { red }) => sum + Object.keys(red).length, 0)} red${late ? `, stopped after ${limit} minutes` : ''}${found.size < own.length ? `, ${own.length - found.size} without a result` : ''}`);
-    return found;
-  };
-
-  const { results: control } = await vitest('query', 'vitest.config.ts', [], { workers: 1, control: true, limit: 5 });
-  const cases = Object.values(control).flatMap((one) => one.cases);
-  const behaved = controlBehaves(cases);
-  note(behaved ? 'The control test behaves as it should.' : `The control test does not: ${cases.map(({ name, state }) => `${name}: ${state}`).join('; ') || 'no result'}`);
-  if (!behaved) return keep({ control: false, files: {} });
-
   const records = Object.fromEntries(files.map(({ file }) => [file, {}]));
   const keepAll = () => {
     for (const line of existsSync(use) ? readFileSync(use, 'utf8').split('\n').filter(Boolean) : []) {
@@ -93,20 +77,39 @@ export async function runFiles({ files, known, server, root, work, minutes, keep
     }
     keep({ control: true, minutes: Math.round((Date.now() - began) / 6_000) / 10, files: records });
   };
+  /** One try of these files. What it shows goes into `slot` of their records and is kept before anything else starts. */
+  const tryFiles = async (slot, own, options = {}) => {
+    const limit = Math.max(1, Math.min(minutesFor(own), Math.ceil((end - Date.now()) / 60_000) + 10));
+    const [{ file, config }] = own;
+    const { late, results } = await vitest(packageOf(file), config, own.map((one) => one.file), { workers: own.length > 1 ? 2 : 1, limit, ...options });
+    const found = new Map(own.map(({ file: one }) => [one, results[join(root, one)]]).filter(([, one]) => one).map(([one, result]) => [one, readTry(result)]).filter(([, one]) => one));
+    note(`${packageOf(file)}: ${own.length === 1 ? insidePackage(file) : `${own.length} files`}${options.store ? ` on ${options.store}` : ''}, `
+      + `${[...found.values()].reduce((sum, { red }) => sum + Object.keys(red).length, 0)} red${late ? `, stopped after ${limit} minutes` : ''}${found.size < own.length ? `, ${own.length - found.size} without a result` : ''}`);
+    for (const [file, result] of found) records[file][slot] = result;
+    keepAll();
+  };
+
+  // The tests ask Blazegraph, and the comparison the built-in store. A run in which both are the same would excuse everything.
+  for (const store of ['blazegraph', 'oxigraph']) {
+    const { results } = await vitest('query', 'vitest.config.ts', [], { workers: 1, control: true, store, limit: 5 });
+    const [{ cases, errors } = { cases: [], errors: ['no result'] }] = Object.values(results);
+    const behaved = controlBehaves(cases, store);
+    const shows = [...cases.map(({ name, state, message }) => `${name}: ${state}${message ? ` (${reasonOf(message)})` : ''}`), ...errors.map(reasonOf)];
+    note(`The control test ${behaved ? 'behaves' : 'does not behave'} as it should on ${store}${behaved ? '.' : `: ${shows.join('; ')}`}`);
+    if (!behaved) return keep({ control: false, files: {} });
+  }
+
   const enough = () => Date.now() < end;
   for (const batch of turnsOf(files)) {
     if (!enough()) break;
-    const found = await tryFiles(batch);
+    await tryFiles('first', batch);
     // One file that takes its test process down leaves the whole batch without a report.
-    if (batch.length > 1) for (const one of batch) if (!found.has(one.file) && enough()) for (const [file, own] of await tryFiles([one])) found.set(file, own);
-    for (const [file, first] of found) records[file].first = first;
-    keepAll();
+    if (batch.length > 1) for (const one of batch) if (!records[one.file].first && enough()) await tryFiles('first', [one]);
   }
   for (const one of files) {
     const record = records[one.file];
     if (!record.first || !needsAnotherTry(record.first, known, one.file) || !enough()) continue;
-    record.second = (await tryFiles([one])).get(one.file);
-    if (judge(one.file, record, known).fresh.length && enough()) record.oxigraph = (await tryFiles([one], { store: 'oxigraph' })).get(one.file);
-    keepAll();
+    await tryFiles('second', [one]);
+    if (judge(one.file, record, known).fresh.length && enough()) await tryFiles('oxigraph', [one], { store: 'oxigraph' });
   }
 }

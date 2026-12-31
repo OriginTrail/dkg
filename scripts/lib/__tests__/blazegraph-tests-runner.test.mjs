@@ -27,7 +27,11 @@ for (const file of files) {
 }
 writeFileSync(report, JSON.stringify(results));
 `;
-const CONTROL = { 'control on blazegraph': [{ a: '', b: '', c: '', 'HAS TO FAIL: d': 'AssertionError: expected [] to deeply equal [ 1 ]' }] };
+const CONTROL = {
+  'control on blazegraph': [{ a: '', b: '', c: '', d: '', 'HAS TO FAIL: e': 'AssertionError: expected [] to deeply equal [ 1 ]' }],
+  'control on oxigraph': [{ a: '', b: '', c: '', d: '', 'HAS TO FAIL: e': '' }],
+};
+const CONTROLS = ['control on blazegraph', 'control on oxigraph'];
 
 function checkout(t, answers) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'blazegraph-tests-runner-')));
@@ -40,11 +44,10 @@ function checkout(t, answers) {
   const answer = (own) => put('answers.json', JSON.stringify(own));
   answer({ ...CONTROL, ...answers });
   const calls = () => { const text = fs.readFileSync(path.join(root, 'calls'), 'utf8').trim().split('\n'); fs.rmSync(path.join(root, 'calls')); return text; };
-  const run = async (names, known = { red: {} }) => {
-    let last;
+  const run = async (names, known = { red: {} }, kept = []) => {
     await runFiles({ files: names.map((name) => ({ file: `packages/query/${name}`, config: 'vitest.config.ts', seconds: 1 })), known, server: 'http://127.0.0.1:1/bigdata',
-      root, work: path.join(root, 'work'), minutes: 5, keep: (result) => { last = structuredClone(result); }, log() {} });
-    return last;
+      root, work: path.join(root, 'work'), minutes: 5, keep: (result) => { kept.push(structuredClone(result)); }, log() {} });
+    return kept.at(-1);
   };
   return { answer, calls, run };
 }
@@ -61,7 +64,7 @@ test('a new failure gets a second try alone and then one on Oxigraph, and nothin
   const known = { red: { 'packages/query/listed': { clock: { x: 'usual' } }, 'packages/query/green': { clock: { x: 'usual' } } } };
   const { control, files } = await run(['new', 'flaky', 'listed', 'anywhere', 'differs', 'green'], known);
   assert.equal(control, true);
-  assert.deepEqual(calls(), ['control on blazegraph', 'new + flaky + listed + anywhere + differs + green on blazegraph', 'new on blazegraph', 'new on oxigraph', 'flaky on blazegraph',
+  assert.deepEqual(calls(), [...CONTROLS, 'new + flaky + listed + anywhere + differs + green on blazegraph', 'new on blazegraph', 'new on oxigraph', 'flaky on blazegraph',
     'anywhere on blazegraph', 'anywhere on oxigraph', 'differs on blazegraph', 'differs on oxigraph']);
   const kinds = Object.fromEntries(Object.entries(files).map(([file, record]) => [path.basename(file),
     Object.entries(judge(file, record, known)).filter(([, ones]) => ones.length).map(([kind, ones]) => `${kind}: ${ones.map(({ name, without, there }) => [name, without, there].filter(Boolean).join(' / ')).join(', ')}`).join('; ')]));
@@ -72,11 +75,20 @@ test('a new failure gets a second try alone and then one on Oxigraph, and nothin
 test('a file that ends its test process costs the others in its batch nothing', async (t) => {
   const { calls, run } = checkout(t, { 'good on blazegraph': [{ x: '' }] });
   const { files } = await run(['good', 'ends']);
-  assert.deepEqual(calls(), ['control on blazegraph', 'good + ends on blazegraph', 'good on blazegraph', 'ends on blazegraph']);
+  assert.deepEqual(calls(), [...CONTROLS, 'good + ends on blazegraph', 'good on blazegraph', 'ends on blazegraph']);
   assert.deepEqual([files['packages/query/good'].first.cases, files['packages/query/ends'].first], [1, undefined]);
 });
 
-test('no file starts when the control does not behave, and no result of an earlier run in the same folder counts', async (t) => {
+test('what a try shows is kept before the next one starts', async (t) => {
+  const { run } = checkout(t, { 'new on blazegraph': [{ x: 'Error: no' }], 'new on oxigraph': [{ x: '' }] });
+  const kept = [];
+  await run(['new', 'ends'], undefined, kept);
+  // Both together, each one alone, and then the new failure twice more.
+  assert.deepEqual(kept.map(({ files }) => Object.values(files).map((record) => ['first', 'second', 'oxigraph'].filter((one) => record[one]).join(' + ') || 'nothing')),
+    [['nothing', 'nothing'], ['first', 'nothing'], ['first', 'nothing'], ['first + second', 'nothing'], ['first + second + oxigraph', 'nothing']]);
+});
+
+test('no file starts when the control does not behave on one of the stores, and no result of an earlier run in the same folder counts', async (t) => {
   const { answer, calls, run } = checkout(t, { 'good on blazegraph': [{ x: '' }] });
   assert.equal((await run(['good'])).files['packages/query/good'].first.cases, 1);
   calls();
@@ -84,7 +96,11 @@ test('no file starts when the control does not behave, and no result of an earli
   const again = (await run(['good'])).files['packages/query/good'];
   assert.deepEqual([again.first, again.namespaces], [undefined, undefined]);
   calls();
-  answer({});
+  answer({ 'good on blazegraph': [{ x: '' }] });
   assert.deepEqual(await run(['good']), { control: false, files: {} });
   assert.deepEqual(calls(), ['control on blazegraph']);
+  // The comparison would ask Blazegraph once more.
+  answer({ ...CONTROL, 'control on oxigraph': CONTROL['control on blazegraph'], 'good on blazegraph': [{ x: '' }] });
+  assert.deepEqual(await run(['good']), { control: false, files: {} });
+  assert.deepEqual(calls(), CONTROLS);
 });

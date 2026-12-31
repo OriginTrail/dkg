@@ -49,15 +49,17 @@ export function stateIn({ red, passed, skipped }, name) {
   return skipped.some((one) => isOrIn(name, one)) ? 'skipped' : 'gone';
 }
 
+/** How many cases the control test (`works.control.mjs`) has. */
+export const CONTROLS = 5;
 /**
- * Whether the control test (`works.control.mjs`) behaved: three cases passed, and the one that has to fail found none of two
- * graphs, as only Blazegraph does.
+ * Whether the control test behaved on this store. On Blazegraph one case has to fail, because it finds none of two graphs
+ * there. On the built-in store, with which a new failure is compared, every case passes.
  */
-export function controlBehaves(cases) {
-  const failing = cases.filter(({ name }) => name.startsWith('HAS TO FAIL'));
+export function controlBehaves(cases, store) {
+  const failing = store === 'oxigraph' ? [] : cases.filter(({ name }) => name.startsWith('HAS TO FAIL'));
   const others = cases.filter((one) => !failing.includes(one));
-  return others.length === 3 && others.every(({ state }) => state === 'passed')
-    && failing.length === 1 && failing[0].state === 'failed' && /expected \[\] to deeply equal/.test(failing[0].message);
+  return cases.length === CONTROLS && others.every(({ state }) => state === 'passed') && (store === 'oxigraph'
+    || (failing.length === 1 && failing[0].state === 'failed' && /expected \[\] to deeply equal/.test(failing[0].message)));
 }
 
 /** The list by file: name of the case → its group on the list, and the beginnings of the reasons it is red for. */
@@ -76,8 +78,8 @@ export function needsAnotherTry(first, known, file) {
 
 /**
  * Judges one file. A red case counts as new when it isn't on the list with that reason, has passed in neither of the two
- * tries, the second of which runs alone, and isn't red for the same reason on Oxigraph on the same machine. A try in which
- * it did not get to run excuses nothing.
+ * tries, the second of which runs alone, and isn't red on Oxigraph on the same machine with the very same text: 0 rows here
+ * and 2 there are two faults. A try in which it did not get to run excuses nothing.
  */
 export function judge(file, { first, second, oxigraph }, known) {
   const names = listed(known, file);
@@ -94,7 +96,7 @@ export function judge(file, { first, second, oxigraph }, known) {
       found.known.push({ name, why: entry.why, reason: usual });
       if (others.length) found.once.push({ name, reason: others[0], listed: entry.kinds[0] });
     } else if (tries.some((one) => stateIn(one, name) === 'passed')) found.once.push({ name, reason: others[0] });
-    else if (there !== undefined && others.every((reason) => kindOf(reason) === kindOf(there))) found.everywhere.push({ name, reason: others[0] });
+    else if (there !== undefined && others.every((reason) => reason === there)) found.everywhere.push({ name, reason: others[0] });
     else {
       const shows = (one) => one && ['red', 'passed'].includes(stateIn(one, name));
       const without = [...(shows(first) && shows(second) ? [] : ['a second try']), ...(shows(oxigraph) ? [] : ['a try on Oxigraph'])].join(' and ');
@@ -172,14 +174,14 @@ export function nightPage({ commit, image, plan, machines, known, gone = [], all
     for (const [file, own] of [...files].slice(0, 100)) {
       lines.push(`- \`${file}\``);
       for (const { name, reason, listed: before, without, there } of own.slice(0, 20)) {
-        const notes = [before && `on the list for another reason: ${plain(before)}`, without && `no result from ${without}`, there && `red on Oxigraph for another reason: ${plain(there)}`];
+        const notes = [before && `on the list for another reason: ${plain(before)}`, without && `no result from ${without}`, there && `on Oxigraph: ${plain(there)}`];
         if (name) lines.push(`  - ${plain(name)}${reason ? `: ${plain(reason)}` : ''}${notes.filter(Boolean).map((note) => ` (${note})`).join('')}`);
       }
       if (own.length > 20) lines.push(`  - and ${own.length - 20} more`);
     }
     if (files.size > 100) lines.push(`- and ${files.size - 100} more files, in results.json`);
   };
-  section('New', 'Red twice on Blazegraph, not red for that reason on Oxigraph, and not on the list of known cases with it.', fresh);
+  section('New', 'Red twice on Blazegraph, not red with the same text on Oxigraph, and not on the list of known cases with it.', fresh);
   section('Did not finish', 'Their time was over, or their test process ended without a result.', missing.map((file) => ({ file })));
   section('Every case skipped', 'These files ran nothing.', idle);
   section('On the list, but not red', 'Green, renamed or gone. Take them off the list when that lasts for a few nights.', [...all('green'), ...gone.map((file) => ({ file, name: 'This file is gone.' }))]);
