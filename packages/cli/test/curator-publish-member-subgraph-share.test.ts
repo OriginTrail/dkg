@@ -242,6 +242,13 @@ describe('a curator publishes a member\'s sub-graph share from shared memory (GH
       30_000,
     );
     expect(inCuratorSwm.bindings).toEqual([{ name: TITLE }]);
+    // The curator's node keeps the member's seal right after the content.
+    const author = await pollUntil(
+      () => curator.resolveAssertionAuthor(CG, NAME, { subGraphName: SUB_GRAPH, callerAgentAddress: curatorAddress }),
+      (address) => address !== undefined,
+      30_000,
+    );
+    expect(author?.toLowerCase()).toBe(memberAddress.toLowerCase());
 
     // 4. The curator promotes it to Verified Memory, naming the member as author.
     await installHardhatACKProvider(curator as any);
