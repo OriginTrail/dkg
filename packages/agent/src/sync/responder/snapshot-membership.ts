@@ -60,9 +60,10 @@ export function createSnapshotMembership(
       const graphs = [undefined, ...await ownSubGraphs()]
         .map(name => assertSafeIri(contextGraphSharedMemoryMetaUri(contextGraphId, name)));
       for (let start = 0; start < graphs.length; start += GRAPHS_PER_QUERY) {
-        // Whole triples of known graphs, so each is one lookup in the store's index.
-        const lookups = graphs.slice(start, start + GRAPHS_PER_QUERY).map(graph => `{ GRAPH <${graph}> { ${
-          REFERENCES.flatMap(p => spellings.map(o => `{ ?s <${p}> ${o} }`)).join(' UNION ')} } }`);
+        // Whole triples of known graphs, so each is one lookup in the store's index. Each names its graph
+        // itself: Blazegraph refuses a UNION that is all of a GRAPH block when that block is a branch of a UNION.
+        const lookups = graphs.slice(start, start + GRAPHS_PER_QUERY).flatMap(graph =>
+          REFERENCES.flatMap(p => spellings.map(o => `{ GRAPH <${graph}> { ?s <${p}> ${o} } }`)));
         const result = await store.query(`ASK { ${lookups.join(' UNION ')} }`, {
           signal, priority: 'background', source: 'sync.responder.snapshotMembership',
         });
