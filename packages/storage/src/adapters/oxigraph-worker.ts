@@ -738,14 +738,10 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
   // head-of-line fairness should run on an external SPARQL server, not by
   // silently fragmenting this insert into non-atomic chunks.
   async insert(quads: Quad[], options?: TripleStoreQueryOptions): Promise<void> {
-    await runTrackedStoreWrite(this.writeGen,
-      withReadGraphs({ kind: 'graphs', graphs: [...new Set(quads.map((q) => q.graph || ''))] }, options),
-      () => this.call('insert', quads, ...readGraphPlanArgs(options)),
-    );
+    await this.runPlannedWrite(quadWriteScope(quads), options, 'insert', quads);
   }
   async delete(quads: Quad[], options?: TripleStoreQueryOptions): Promise<void> {
-    await this.runPlannedWrite({ kind: 'graphs', graphs: [...new Set(quads.map(q => q.graph || ''))] },
-      options, 'delete', quads);
+    await this.runPlannedWrite(quadWriteScope(quads), options, 'delete', quads);
   }
   async deleteByPattern(pattern: Partial<Quad>, options?: TripleStoreQueryOptions): Promise<number> {
     return this.runPlannedWrite<number>(pattern.graph ? { kind: 'graphs', graphs: [pattern.graph] } : { kind: 'all' },
@@ -881,3 +877,7 @@ registerTripleStoreAdapter('oxigraph-worker', async (opts) => new OxigraphWorker
   operationTimeoutMs: typeof opts?.operationTimeoutMs === 'number' ? (opts.operationTimeoutMs as number) : undefined,
   readOnly: opts?.readOnly === true,
 }));
+
+function quadWriteScope(quads: Quad[]): GraphWriteScope {
+  return { kind: 'graphs', graphs: [...new Set(quads.map(q => q.graph || ''))] };
+}
