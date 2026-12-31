@@ -41,6 +41,7 @@ const data: Quad[] = [
   // One half of a chain in each part.
   quad('urn:item:a', NEXT, 'urn:item:b', VM), quad('urn:item:b', NOTE, '"end"', `${SWM}/2`),
   // Never in scope.
+  ...item('0', 'x', `${uri(ID)}/_shared_memory_meta`), ...item('00', 'x', uri(`${ID}-other`)),
   ...item('out', 'x', `${uri(ID)}/_shared_memory_meta`), ...item('out2', 'x', uri(`${ID}-other`)),
   ...Array.from({ length: 15 }, (_, n) => quad(`urn:s:${n}`, NAME, `"${n}"`, `${uri(ONLY_SHARED)}/_shared_memory/a/1`)),
   // The same number of different statements in each part.
@@ -199,6 +200,16 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await minus('?s', KIND)).toEqual([]);
     // The NEXT statement for a belongs to a different graph from its NAME.
     expect(await minus('?s', NEXT)).toEqual([{ s: 'urn:item:a' }]);
+  });
+
+  it('excludes earlier metadata and unrelated context rows before limiting a nested page', async () => {
+    const pattern = `?s <${NAME}> ?name`;
+    for (const inner of [pattern, `{ SELECT ?s WHERE { ${pattern} } }`]) {
+      expect(await rows(`SELECT ?s ?kind WHERE {
+        { SELECT ?s WHERE { ${inner} } ORDER BY ?s LIMIT 1 }
+        ?s <${KIND}> ?kind
+      } ORDER BY ?s`)).toEqual([{ s: 'urn:item:a', kind: 'urn:kind:x' }]);
+    }
   });
 
   it('removes the separator of a variable-free MINUS between two triples', async () => {
