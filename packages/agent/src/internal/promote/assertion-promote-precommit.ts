@@ -35,7 +35,8 @@ type AssertionPromotePreCommitHostMethod =
   | 'resolveWorkspaceRecipientsGated'
   | 'encryptWorkspacePayloadWithSenderKey'
   | 'getContextGraphOnChainPolicy'
-  | 'readLocalAccessPolicyEnum';
+  | 'readLocalAccessPolicyEnum'
+  | 'signShareStatement';
 
 type AssertionPromotePreCommitHost = {
   [Method in AssertionPromotePreCommitHostMethod]: OmitThisParameter<DKGAgent[Method]>;
@@ -208,6 +209,7 @@ export async function prepareAssertionPromote(
         encryptWorkspacePayload: (request) => resolvePromoteAuthority(
           () => host.encryptWorkspacePayloadWithSenderKey(request),
         ),
+        signShareStatement: (terms) => host.signShareStatement(terms),
         ...(shareAccessPolicy !== undefined
           ? { accessPolicy: shareAccessPolicy, accessPolicyNamed: input.options?.accessPolicy !== undefined }
           : {}),

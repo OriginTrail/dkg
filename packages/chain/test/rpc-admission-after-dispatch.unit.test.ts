@@ -150,9 +150,9 @@ describe('RPC admission after earlier dispatches in the same operation', () => {
     });
     expect(rpc.totalHits()).toBe(1);
     expect(backup.totalHits()).toBe(0);
-    expect(getRpcFailoverStats()).toMatchObject({
+    expect(getRpcFailoverStats()).toEqual(expect.objectContaining({
       failovers: 0, exhaustions: 0, preferredEstablishments: 0, byEndpointHost: {},
-    });
+    }));
     expect(governor.snapshot().foregroundQueued).toBe(0);
     // Draining a governor log window cannot erase process-cumulative failed waits.
     governor.drainWindow();

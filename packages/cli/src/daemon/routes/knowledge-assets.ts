@@ -102,7 +102,7 @@ import {
   respondAmbiguousAssertionAuthor,
   respondAuthorSelectionError,
   respondPublicationPricingPolicyError,
-  respondRetryablePublishAuthorityError, respondSubGraphRefusal,
+  respondRetryablePublishAuthorityError, respondSubGraphRefusal, respondNodeListIncomplete,
   classifyPublishStagingFence,
   respondPublishStagingFence,
 } from './knowledge-assets-error-mapping.js';
@@ -997,7 +997,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
           if (obligation !== null) return jsonResponse(res, 207, { created: true, ...result,
             ...obligation, errors: [...errors, { phase: 'vm-publish', code: obligation.code, error: obligation.error }] });
           if (respondWithPartialStoreFailure(e, 'vm-publish')) return;
-          errors.push({ phase: "vm-publish", ...(classifyPublishStagingFence(e) ?? { error: sanitizeRpcMessage(e?.message ?? String(e)) }) });
+          errors.push({ phase: "vm-publish", ...(classifyPublishStagingFence(e) ?? { error: sanitizeRpcMessage(e?.message ?? String(e)), ...(['CONTEXT_GRAPH_NODE_LIST_INCOMPLETE', 'KA_UPDATE_AUTHOR_NOT_OWNER'].includes(e?.code) ? { code: e.code } : {}) }) });
         }
       }
 
@@ -1529,7 +1529,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         // relabel an author-selection failure whose message happens to contain
         // "is not finalized" as a generic VM_PUBLISH_PRECONDITION.
         if (respondCatalogPublicationAdmissionError(res, e)) return;
-        if (respondPublicationPricingPolicyError(res, e) || respondSubGraphRefusal(res, e)) return;
+        if (respondPublicationPricingPolicyError(res, e) || respondSubGraphRefusal(res, e) || respondNodeListIncomplete(res, e)) return;
         if (respondAuthorSelectionError(res, e)) return;
         if (respondIfStoreUnavailable(res, e)) return;
         // GH#2958 — the finalized version is not the next publishable one (the async lane maps

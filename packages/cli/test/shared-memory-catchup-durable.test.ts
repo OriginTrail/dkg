@@ -1305,6 +1305,58 @@ describe('POST /api/shared-memory/catchup durable leg', () => {
       expect(other.hint).not.toMatch(/connected/);
     });
 
+    describe('from the peer of a member that the caller names', () => {
+      const taken = { insertedTriples: 4, fetchedDataTriples: 4, fetchedMetaTriples: 40, takenShares: 2, withoutProof: 0, completed: true };
+
+      function withMember(owner: string[], result: Record<string, unknown> | Error = taken) {
+        return Object.assign(memberAgent({
+          connected: ['private-core', 'private-member', 'private-owner'], owner, pull: () => ({ insertedTriples: 9 }),
+        }), {
+          isMemberPeerOf: vi.fn(async (_graph: string, peerId: string) => peerId === 'private-member'),
+          takeProvenSharesOf: vi.fn(async () => { if (result instanceof Error) throw result; return result; }),
+        });
+      }
+
+      it.each([['is known', ['private-owner']], ['is not known', []]])('takes the proven shares, and does not look for the owner, whose peer %s', async (_known, owner) => {
+        const agent = withMember(owner);
+        const body = await catchup(graph('member'), agent, { peerId: 'private-member' });
+        expect(body).toMatchObject({ ok: true, peersAttempted: 1, totalInsertedTriples: 4 });
+        expect(body).not.toHaveProperty('hint');
+        expect(body.results).toEqual([{ peerId: 'private-member', insertedTriples: 4, durableInsertedTriples: 0 }]);
+        expect(agent.takeProvenSharesOf).toHaveBeenCalledExactlyOnceWith(graph('member'), 'private-member');
+        for (const other of [agent.connectPrivateGraphOwner, agent.syncSharedMemoryFromPeerDetailed]) expect(other).not.toHaveBeenCalled();
+      });
+
+      it('tells how many shares only the owner can bring, and when not all could be read', async () => {
+        const some = await catchup(graph('member-some'), withMember([], { ...taken, withoutProof: 3 }), { peerId: 'private-member' });
+        expect(some).toMatchObject({ ok: true, totalInsertedTriples: 4 });
+        expect(some.hint).toBe(`The peer private-member is a member's, not the owner's, for "${graph('member-some')}": `
+          + '3 of its shares carry no proof of their author, and only the graph\'s owner can bring them.');
+        const cut = await catchup(graph('member-cut'), withMember([], { ...taken, completed: false, error: 'no answer' }), { peerId: 'private-member' });
+        expect(cut.hint).toMatch(/: not all of its proven shares could be read, so ask again later\.$/);
+        expect(cut.results).toMatchObject([{ peerId: 'private-member', insertedTriples: 4, swmError: 'no answer' }]);
+        const part = await catchup(graph('member-part'), withMember([], { ...taken, completed: false, notLookedAt: 7 }), { peerId: 'private-member' });
+        expect(part.hint).toMatch(/: at least 7 of its shares were not looked at, so ask again, best within ten minutes\.$/);
+        const none = await catchup(graph('member-none'), withMember([], { ...taken, notLookedAt: 2 }), { peerId: 'private-member' });
+        expect(none.hint).toMatch(/: 2 of its shares were not looked at\.$/);
+      });
+
+      it('gives the reason when the member could not be asked', async () => {
+        const body = await catchup(graph('member-silent'), withMember([], new Error('no route')), { peerId: 'private-member' });
+        expect(body.results).toMatchObject([{ peerId: 'private-member', insertedTriples: 0, swmError: 'no route' }]);
+      });
+
+      it('asks the owner\'s peer, and any other peer, as before', async () => {
+        const agent = withMember(['private-owner']);
+        expect(await catchup(graph('member-owner'), agent, { peerId: 'private-owner' })).toMatchObject({ totalInsertedTriples: 9 });
+        expect(agent.isMemberPeerOf).not.toHaveBeenCalled();
+        expect((await catchup(graph('member-owner'), agent, { peerId: 'private-core' })).hint).toMatch(/private-core is not among the peers of the private graph's owner/);
+        expect(await catchup(graph('member-owner'), agent)).toMatchObject({ totalInsertedTriples: 9 });
+        expect(agent.isMemberPeerOf).toHaveBeenCalledExactlyOnceWith(graph('member-owner'), 'private-core');
+        expect(agent.takeProvenSharesOf).not.toHaveBeenCalled();
+      });
+    });
+
     it.each([
       ['no peer of the owner', []],
       ['only the peer that the owner had before', ['private-former']],

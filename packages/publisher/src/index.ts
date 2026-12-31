@@ -178,6 +178,7 @@ export {
   resolveWorkspaceAgentRecipients,
   resolveWorkspaceAgentRecipientKeys,
   WorkspaceAgentEncryptionKeyMissingError,
+  WORKSPACE_RECIPIENT_KEY_MISSING_CODE,
   projectWorkspaceAgentRecipientFanout,
   type WorkspaceAgentRecipientFanoutSnapshot,
   type WorkspaceAgentRecipientResolution,
@@ -410,7 +411,9 @@ export {
   type PendingTransactionClearOverride,
   type TargetedLiftJobClearOptions,
 } from './terminal-job-clear.js';
-export { readOpenQueuedTransactions, refuseBesideQueuedTransaction } from './queued-publish-jobs.js';
+export {
+  ANY_JOB_WITH_TRANSACTION, graphJobsWithTransactionPattern, hasOpenQueuedTransaction, readOpenGraphJob, readOpenQueuedTransactions, refuseBesideQueuedTransaction,
+} from './queued-publish-jobs.js';
 export {
   AsyncLiftJobConflictError,
   LiftJobPendingChainProofError,
@@ -557,6 +560,8 @@ export {
 export { SharedMemoryHandler, WorkspaceHandler } from './workspace-handler.js';
 export type { SharedMemoryApplyOutcome, WorkspaceSenderKeyReceiver } from './workspace-sender-key-receive.js';
 export type { SwmAgentGateRefreshOracle, SwmAgentGateRefreshResult } from './swm-write-gate-refresh.js';
+export { canHaveAnotherDigest, workspacePublicQuadsDigestAsStored } from './workspace-public-quads-digest.js';
+export { literalsNotEveryStoreTakes, rowsForEveryStore } from './public-rows-text-forms.js';
 export {
   FileWorkspacePublicSnapshotStore,
   SnapshotStorageCapacityError,
@@ -641,11 +646,17 @@ export { assertionLifecycleWriteLockKey } from './store-write-locks.js';
 export { remainsOfShare, type GoneShareInput } from './expired-share.js';
 export { isVmPublishRunning } from './vm-publish-running.js';
 export { whileVmPublishRuns } from './vm-publish-running.js';
+export { queuedPublishPattern, readUnfinishedPublishShares, unfinishedPublishPattern } from './unfinished-publishes.js';
 
 export { assertionLifecycleAuthorCandidates, readAssertionLifecycleCandidates, readAssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+export { PUBLISHED_VERSION_VARIABLES, isPublishedContentHere, publishedVersionFromRows, publishedVersionPattern, shareContentRoot, type PublishedVersionHere } from './published-version-here.js';
 export { dropPublishedShare, newerCatalogShareVersion, type ConfirmedShareContentV1 } from './newer-catalog-share.js';
 export { SWM_SHARE_COMPLETE_PRED, keepSharedMemoryAuthorSeal, verifySharedMemoryAuthorSeal } from './shared-memory-author-seal.js';
 export { SHARE_AUTHOR_PREDICATE, SHARE_CLAIMED_AUTHOR_PREDICATE, isShareAuthorPredicate, receivedShareAuthorRows, servedShareAuthorPredicate } from './share-author-record.js';
+export {
+  MAX_STATEMENTS_PER_SHARE, SHARE_STATEMENT_PREDICATE, compactShareStatement, isShareStatementOf, readShareStatement, readStatedDigest, shareStatementAuthor,
+  shareStatementText, statedPublicDigest, type ShareStatementSigner, type ShareStatementTerms,
+} from './share-author-statement.js';
 export { contractAuthorSealOracle, type ContractAuthorSealOracle } from './share-author-proof.js';
 
 export { readShareCompletionEvidence, tryCreateShareCompletionEvidence, shareEvidenceMatchesRequest, type ShareCompletionEvidence } from './share-completion-evidence.js';

@@ -144,6 +144,15 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
     }
   }
 
+  /** Whether a later attempt can still find one of these agents' keys through the phonebook. Never throws. */
+  recipientKeySearchUnfinished(this: DKGAgent, wallets: readonly string[]): boolean {
+    try {
+      return this.onDemandAgentsPhonebook().keySearchUnfinished(wallets);
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Before an owner adds an agent to a private graph, or approves its request:
    * when this node has no verified key of the agent, looks its profile up in a

@@ -776,7 +776,7 @@ describe('DKGQueryEngine', () => {
       const exactReads = trackedQuery.calls
         .map(([sparql]) => sparql)
         .filter((sparql) =>
-          sparql.includes(`GRAPH <${vmGraph}>`) && sparql.includes('ORDER BY ?s ?p ?o'));
+          sparql.includes(`GRAPH <${vmGraph}>`) && sparql.includes('ORDER BY ?s ?p '));
       const exactCounts = trackedQuery.calls
         .map(([sparql]) => sparql)
         .filter((sparql) =>
@@ -1064,7 +1064,7 @@ describe('DKGQueryEngine', () => {
       store.query = async (...args) => {
         const result = await originalQuery(...args);
         // Registry and authority answers are node work: only the slices and the content are charged.
-        if (args[0].includes('http://ex.org/p1')) content.push(size(result));
+        if (args[0].includes('<http://ex.org/p1>')) content.push(size(result));
         return result;
       };
       store.listGraphsByPrefix = async (...args) => {

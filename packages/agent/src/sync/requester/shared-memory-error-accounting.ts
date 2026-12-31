@@ -5,6 +5,7 @@ import {
   isSyncBackoffWorthyError,
   isSyncTransportFailure,
 } from '../error-tags.js';
+import { SharesLeftOutError } from './shares-left-out.js';
 import {
   recordSharedMemoryPhaseFailure,
   type SharedMemorySyncResult,
@@ -25,6 +26,17 @@ export function recordSharedMemorySyncError(
   /** The peer already answered a request of this round. */
   peerResponded = false,
 ): boolean {
+  if (error instanceof SharesLeftOutError) {
+    // The store here did not take some shares, so the peer is not paused. The rest of the round counts as stored.
+    const { insertedDataQuads, insertedMetaQuads, droppedDataTriples, alreadyHeldGraphs = 0 } = error.recovered;
+    result.insertedDataTriples += insertedDataQuads;
+    result.insertedMetaTriples += insertedMetaQuads;
+    result.insertedTriples += insertedDataQuads + insertedMetaQuads;
+    result.droppedDataTriples += droppedDataTriples;
+    result.alreadyHeldAssets = (result.alreadyHeldAssets ?? 0) + alreadyHeldGraphs;
+    recordSharedMemoryPhaseFailure(result, 'materialization');
+    return false;
+  }
   const backoffWorthy = isSyncBackoffWorthyError(error);
   if (backoffWorthy) {
     result.backoffWorthyFailures = (result.backoffWorthyFailures ?? 0) + 1;

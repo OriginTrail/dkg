@@ -7,7 +7,8 @@ import { ethers } from 'ethers';
  * a timer and the nodes send transactions of their own, so another transaction can land
  * between the estimate and the block: a staking call then writes storage that the estimate
  * did not count and runs out of gas ("Transaction ran out of gas", `createConviction` in
- * the nightly run of 23 December). A fifth on top covers it, and unused gas is not charged.
+ * the nightly run of 23 December). A fifth on top was too little when a node's proof landed
+ * in between (`withdraw`, 30 December), so it is a half. Unused gas is not charged.
  *
  * Every wallet connected to this provider gets the margin, so no suite has to pass a gas
  * limit of its own.
@@ -15,7 +16,7 @@ import { ethers } from 'ethers';
 export class GasMarginProvider extends ethers.JsonRpcProvider {
   override async estimateGas(tx: ethers.TransactionRequest): Promise<bigint> {
     const estimate = await super.estimateGas(tx);
-    return estimate + estimate / 5n;
+    return estimate + estimate / 2n;
   }
 }
 

@@ -50,3 +50,5 @@ packages:
   - "devnet/marketplace-flows"
   - "devnet/publish-under-trouble"
   - "devnet/absent-member"
+  - "devnet/shares-with-letters"
+  - "devnet/large-asset"

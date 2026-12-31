@@ -882,10 +882,8 @@ describe('approved private bare-name replica authorization', () => {
     const request = decodeWorkspacePublishRequest(decryptedPayloads[0]);
     expect(new TextDecoder().decode(request.nquads)).toContain(secret);
     const updateResult = await sendReliable.mock.results[updateCallIndex]!.value;
-    expect(updateResult).toMatchObject({
-      delivered: true,
-      response: new Uint8Array(),
-    });
+    expect(updateResult.delivered).toBe(true);
+    expect(updateResult.response).toEqual(new Uint8Array());
   }, 90_000);
 
   it('admits eu-open-calls after approval without the wallet-namespaced seed path', async () => {
@@ -2729,15 +2727,20 @@ describe('a change of the member list on an approved private replica', () => {
     const page = (quads: Quad[], fromPeerId: string): Promise<void> => (receiver as unknown as {
       insertSyncedQuadsAndInvalidateListCache(quads: Quad[], options: { fromPeerId: string }): Promise<void>;
     }).insertSyncedQuadsAndInvalidateListCache(quads, { fromPeerId });
-    const listInUse = async () => {
+    const warn = vi.spyOn(Reflect.get(receiver, 'log') as { warn(ctx: unknown, message: string): void }, 'warn');
+    // The node looks at a changed list itself, too. When two looks overlap, the earlier one gives nothing: ask again,
+    // unless the node has given up a look of its own.
+    const listInUse = () => vi.waitFor(async () => {
       const authority = await receiver.reconcileRfc64CatalogAccessAuthorityV1(
         CONTEXT_GRAPH_ID, undefined, { kind: 'finalized-absence' },
       );
+      expect(warn.mock.calls.filter(([, message]) => message.includes('was discarded'))).toEqual([]);
+      if (!authority) throw new Error('No list in use yet');
       return {
-        version: authority?.roster?.version,
-        members: authority?.roster?.members.map(({ agentAddress }) => agentAddress),
+        version: authority.roster?.version,
+        members: authority.roster?.members.map(({ agentAddress }) => agentAddress),
       };
-    };
+    }, { timeout: 10_000 });
     expect(await listInUse()).toEqual({ version: '1000', members: [OUTSIDER, OWNER, memberAddress].sort() });
     return { ...fixture, askCurator, listInUse, members, page, row, version };
   }

@@ -991,11 +991,11 @@ jobs:
           artifact-name: vitest-publisher-${{ matrix.shard }}-of-${{ matrix.shards }}
 
   # ------------------------------------------------------------------
-  # Agent tests: four real-Hardhat shards and six hermetic shards using the
+  # Agent tests: five real-Hardhat shards and seven hermetic shards using the
   # existing unit config. Both sets come from Vitest discovery, are disjoint,
   # and together cover the full package suite. JUnit weights include every
-  # measured file; unknown files receive a conservative 60s estimate. The last
-  # unit shard reserves time for the RFC-64 evidence sidecar steps below.
+  # measured file; unknown files receive a conservative 60s estimate. One unit
+  # shard reserves time for the RFC-64 evidence sidecar steps below.
   # See scripts/ci/plan-agent-shards.mjs and scripts/ci/timings/README.md.
   # ------------------------------------------------------------------
   tornado-agent:

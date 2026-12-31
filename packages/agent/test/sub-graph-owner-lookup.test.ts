@@ -51,6 +51,7 @@ import {
   SUB_GRAPH_RESOLUTION_PHONEBOOK_WAIT_MS,
 } from '../src/peer-sub-graph-registration.js';
 import { buildAgentProfile } from '../src/profile.js';
+import { toSyncPeerRespondedError, toSyncTransportFailureError } from '../src/sync/error-tags.js';
 
 // The wait before a peer is asked again, on the clock the tests control.
 vi.mock('node:timers/promises', async (original) => ({
@@ -115,6 +116,8 @@ interface MemberOptions {
   readonly phonebook?: (store: OxigraphStore) => Promise<unknown>;
   /** Peers a dial to never ends. */
   readonly offline?: readonly string[];
+  /** Peers whose first answer breaks off because their rows changed. */
+  readonly changing?: readonly string[];
   /** Connected peers that never answer. */
   readonly silent?: readonly string[];
   /** How long a peer takes to answer. */
@@ -174,6 +177,9 @@ async function memberNode(options: MemberOptions) {
       // The router dials a peer the node is not connected to.
       if (!connections.some((connection) => connection.toString() === peerId)) await agent.ensurePeerConnected(peerId);
       if (options.silent?.includes(peerId) === true) await new Promise(() => undefined);
+      if (options.changing?.includes(peerId) === true && asked.filter((id) => id === peerId).length === 1) {
+        throw toSyncPeerRespondedError(toSyncTransportFailureError(new Error('Sync exact-graph plan changed while reading urn:g: expected 1 rows, found 2')));
+      }
       if (options.answerMs !== undefined) await new Promise((resolve) => { setTimeout(resolve, options.answerMs); });
       return {
         quads: [...definition('public'), ...(options.holders?.includes(peerId) === true ? registration() : [])],
@@ -209,6 +215,12 @@ describe('a member\'s first write into a sub-graph of a public graph whose defin
 
     await expect(firstWrite(member)).resolves.toBeUndefined();
     expect(member.asked).toEqual([CORES[0], CORES[1], EDGE, OWNER_NODE]);
+  });
+
+  it('asks an owner again whose rows changed while it answered', async () => {
+    const member = await memberNode({ connected: [OWNER_NODE], holders: [OWNER_NODE], changing: [OWNER_NODE], registry: [ownerEntry(OWNER_NODE)] });
+    await expect(member.agent.resolveSubGraphRegistration(GRAPH, REPORTS)).resolves.toEqual({ registered: true });
+    expect(member.asked).toEqual([OWNER_NODE, OWNER_NODE]);
   });
 
   it('asks at most two nodes of the owner\'s wallet, a connected one before the others, then the newest', async () => {
