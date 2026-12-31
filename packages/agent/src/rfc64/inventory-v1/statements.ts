@@ -401,7 +401,9 @@ WHERE inventory_scope_digest = :scope
   listFinalizedPrivatePlacementRepairs: `
 SELECT repair_digest, repair_json
 FROM rfc64_finalized_private_placement_repairs_v1
-ORDER BY repair_digest;`,
+WHERE repair_digest > coalesce(:after, x'')
+ORDER BY repair_digest
+LIMIT :limit;`,
   insertFinalizedPrivatePlacementRepair: `
 INSERT INTO rfc64_finalized_private_placement_repairs_v1 (repair_digest, repair_json)
 VALUES (:repairDigest, :repairJson)
@@ -474,7 +476,7 @@ export const INVENTORY_V1_STATEMENT_IDS = Object.freeze({
   deleteSwmAuthorRow: 'rfc64.swm-author-inventory.row.delete.v1',
   deleteSwmAuthorRows: 'rfc64.swm-author-inventory.rows.delete.v1',
   deleteSwmAuthorHeadCas: 'rfc64.swm-author-inventory.head.cas-delete.v1',
-  listFinalizedPrivatePlacementRepairs: 'rfc64.finalized-private-placement-repair.list.v1',
+  listFinalizedPrivatePlacementRepairs: 'rfc64.finalized-private-placement-repair.list-page.v1',
   insertFinalizedPrivatePlacementRepair: 'rfc64.finalized-private-placement-repair.insert.v1',
   deleteFinalizedPrivatePlacementRepair: 'rfc64.finalized-private-placement-repair.delete.v1',
   getFinalizedPrivatePlacementFailure: 'rfc64.finalized-private-placement-failure.get.v1',

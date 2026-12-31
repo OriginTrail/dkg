@@ -11,6 +11,11 @@ import { requestAuthentication } from './_helpers/request-authentication.js';
 const CG = 'open-publish-cg';
 const UAL = 'did:dkg:31337/0x1111111111111111111111111111111111111111/7';
 const QUADS = [{ subject: 'urn:report', predicate: 'urn:text', object: '"second"', graph: '' }];
+const EXPECTED = {
+  expectedAuthorAddress: '0x1111111111111111111111111111111111111111', expectedWmAssertionGraph: 'urn:draft',
+  expectedPredecessor: { reservedUal: UAL, swmAssertionRoot: `0x${'22'.repeat(32)}` },
+  expectedTarget: { merkleRoot: `0x${'11'.repeat(32)}`, publicTripleCount: 1, privateTripleCount: 0 },
+};
 const open = () => Object.assign(new Error('An earlier version is being published. Nothing was changed.'),
   { code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS', retryable: true });
 
@@ -57,6 +62,7 @@ const create = { name: 'report', quads: QUADS };
 describe('while an earlier version of the asset is being published', () => {
   it.each([
     ['wm/finalize', '/report/wm/finalize', {}, 'finalize'],
+    ['wm/finalize-guarded', '/report/wm/finalize-guarded', EXPECTED, 'finalize'],
     ['swm/share', '/report/swm/share', {}, 'share'],
     ['a create that meets it only as it finalizes', '', create, 'finalize'],
   ])('%s answers that the same call can be sent again', async (_route, path, body, isOpenAt) => {

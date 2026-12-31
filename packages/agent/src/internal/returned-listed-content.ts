@@ -36,10 +36,17 @@ export async function removeReturnedListedContentV1(
   store: TripleStore, contextGraphId: ContextGraphIdV1, authorAddress: EvmAddressV1, row: Readonly<SwmAuthorInventoryRowV1>,
 ): Promise<boolean> {
   const { chainId, agentAddress, kaNumber } = assertCanonicalDeterministicUalV1(row.kaUal);
-  const removal = planRfc64CatalogOwnedRowRemovalV1(
-    { networkId: chainId as NetworkIdV1, contextGraphId, subGraphName: null, authorAddress },
-    { ...row, kaId: packKnowledgeAssetIdFromIdentity({ agentAddress, kaNumber }).toString() as KaIdV1 },
-  );
+  return removeListedContentV1(store, { networkId: chainId as NetworkIdV1, contextGraphId, subGraphName: null, authorAddress },
+    { ...row, kaId: packKnowledgeAssetIdFromIdentity({ agentAddress, kaNumber }).toString() as KaIdV1 });
+}
+
+/** The same for a row of an author's signed list. */
+export async function removeListedContentV1(
+  store: TripleStore, scope: Parameters<typeof planRfc64CatalogOwnedRowRemovalV1>[0], row: Parameters<typeof planRfc64CatalogOwnedRowRemovalV1>[1],
+  /** Asked last, when everything else speaks for the removal. */
+  mayGo: () => boolean = () => true,
+): Promise<boolean> {
+  const removal = planRfc64CatalogOwnedRowRemovalV1(scope, row);
   const [held] = await snapshotRfc64SemanticTransitionV1(store, [transitionLocationFromRfc64RemovalV1(removal)]);
   const { graphQuads } = held!;
   if (graphQuads.length === 0) {
@@ -48,7 +55,8 @@ export async function removeReturnedListedContentV1(
     return true;
   }
   if (!semanticPreimageBelongsToCatalogRowV1(removal, held!)) return false;
-  if (await namedByAnOperation(store, contextGraphId, graphQuads)) return false;
+  if (await namedByAnOperation(store, scope.contextGraphId, graphQuads)) return false;
+  if (!mayGo()) return false;
   await deactivateRfc64CatalogOwnedProjectionV1(store, removal);
   // Asked instead of assumed: a copy that this node still owes to a publish may stay.
   return !await store.hasGraph(removal.swmGraph);

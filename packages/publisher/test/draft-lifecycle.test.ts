@@ -1822,8 +1822,8 @@ describe('Working Memory Assertion Lifecycle', () => {
     const confirm = vi.fn(async () => ({ applied: true }));
     const reads: string[] = [];
     store.query = async (sparql, options) => {
-      const column = sparql.includes('SELECT ?id WHERE') && sparql.includes(SHARE_OPERATION_ID_PREDICATE) ? 'id'
-        : sparql.includes('SELECT ?intent WHERE') && sparql.includes(PROMOTE_OPERATION_INTENT_PREDICATE) ? 'intent'
+      const column = sparql.includes('SELECT ?id WHERE') && sparql.includes(`<${SHARE_OPERATION_ID_PREDICATE}>`) ? 'id'
+        : sparql.includes('SELECT ?intent WHERE') && sparql.includes(`<${PROMOTE_OPERATION_INTENT_PREDICATE}>`) ? 'intent'
         : undefined;
       if (!column) return query(sparql, options);
       reads.push(column);
@@ -1849,7 +1849,9 @@ describe('Working Memory Assertion Lifecycle', () => {
     } finally {
       store.query = query;
     }
-    expect(reads.sort()).toEqual(['id', 'intent']);
+    // Nothing speaks for another writer when a value is only missing, so both are read again, three times at most.
+    const looks = outcome === 'inconclusive' ? 4 : 1;
+    expect(reads.sort()).toEqual([...Array(looks).fill('id'), ...Array(looks).fill('intent')]);
     expect(confirm).not.toHaveBeenCalled();
     expect(Boolean(await readShareOperationId())).toBe(outcome === 'corrupt');
     expect(await hasPromoteOperationIntent()).toBe(outcome === 'corrupt');

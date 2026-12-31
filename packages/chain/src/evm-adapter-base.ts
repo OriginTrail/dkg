@@ -51,7 +51,7 @@ import { SignerWriteBinding, type BoundSignerWrites } from './signer-write-state
 import { beforeReplacement, runBeforeBroadcast, type BeforeRegistrationBroadcast } from './context-graph-registration-transaction.js';
 import { floorPublishTokenAmount, withSpan, getMetrics } from '@origintrail-official/dkg-core';
 import { loadAbi } from './evm-adapter-abi.js';
-import { errorCode, errorMessage, errorStatus, enrichEvmError, isCausedByRemoteSigner, isHubStaleError, isInsufficientFundsError, InsufficientPublisherFundsError, PcaFundingUnknownError, formatNoFundedPublisherWalletMessage, type PublisherWalletBalance } from './evm-adapter-errors.js';
+import { errorCode, errorMessage, errorStatus, enrichEvmError, isCausedByRemoteSigner, isHubStaleError, isInsufficientFundsError, InsufficientPublisherFundsError, PcaFundingUnknownError, formatNoFundedPublisherWalletMessage, type PublishGasNeed, type PublisherWalletBalance } from './evm-adapter-errors.js';
 import { collectEvmErrorText } from './evm-error-text.js';
 import { readAdaptiveEvmLogRange } from './evm-log-range.js';
 import {
@@ -84,6 +84,7 @@ import  {
 } from './rpc-failover-client.js';
 import type { ContractWriteOptions, ContractWriteSender } from './unmined-spends.js';
 import { markTransactionNotSubmitted } from './transaction-submission.js';
+import { ShortWallets, isGasRefusal, refusedApproval, refusedBeforeSigning, refuseWhenShortOfGas, sendFromPayingWallet, statedGasNeed, statedShortfall } from './publish-wallet-gas.js';
 import {
   RpcUsageTracker,
   withRpcUsageConsumer,
@@ -107,7 +108,7 @@ import {
   type SelectSignerSpec,
 } from './signer-selection.js';
 export type { FundingMode, NativeAndTracFundingMode, NativeOnlyFundingMode, PcaFundingMode, SelectSignerSpec } from './signer-selection.js';
-import type { PublisherCandidateFundingAssessment, PublisherUnfundedCandidateFundingAssessment, PublisherFundingSelection } from './evm-publisher-funding.js';
+import { lacksOnlyGas, type PublisherCandidateFundingAssessment, type PublisherUnfundedCandidateFundingAssessment, type PublisherFundingSelection } from './evm-publisher-funding.js';
 import type { PublisherConvictionPlanReader } from './publisher-plan.js';
 import { HubRotationPoller } from './hub-rotation-poller.js';
 import type {
@@ -146,7 +147,7 @@ import { LazyContractBindings } from './evm-adapter-lazy-contracts.js';
 import type { ContractCache, EVMAdapterConfig } from './evm-adapter-types.js';
 import { RPC_READ_STALL_TIMEOUT_MS, CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS, DEFAULT_RANDOM_SAMPLING_HUB_REFRESH_MS, resolveFinalityConfirmations, resolveReceiptTimeoutMs, ADMIN_KEY_PURPOSE, OPERATIONAL_KEY_PURPOSE, PUBLISHER_FUNDING_CACHE_TTL_MS, CG_REGISTRY_DEFAULT_PAGE_SIZE, CHAIN_INDEX_CATCH_UP_BLOCKS,
   TX_SERIALIZER_OBSERVE_AFTER_MS,
-  TX_SERIALIZER_OBSERVE_INTERVAL_MS,
+  TX_SERIALIZER_OBSERVE_INTERVAL_MS, RESOLVE_CONTRACT_ADDRESS_MEMO_EXCLUDED, RESOLVE_CONTRACT_ADDRESS_MEMO_TTL_MS,
   resolveTxSerializerStallAfterMs,
 } from './evm-adapter-constants.js';
 import { decodeKnowledgeAssetUpdateContext } from './evm-knowledge-asset-update-context.js';
@@ -172,7 +173,7 @@ import {
 import { classifyBrowserWalletRead } from './browser-wallet-rpc-policy.js';
 import { EvmReceiptFinalityReader } from './evm-adapter-receipt-finality.js';
 
-export { CG_REGISTRY_MAX_SCAN_PAGES } from './evm-adapter-constants.js';
+export { CG_REGISTRY_MAX_SCAN_PAGES, RESOLVE_CONTRACT_ADDRESS_MEMO_TTL_MS } from './evm-adapter-constants.js';
 
 type SerializedSignerWriteContext = {
   prepare: (contract: Contract, method: string, args: readonly unknown[], label: string, opts?: ContractWriteOptions) => Promise<PreparedTransaction>;
@@ -251,83 +252,6 @@ const CHAIN_INDEX_CONTRACT_KEYS: ReadonlySet<HubContractCacheKey> = new Set([
   'contextGraphStorage',
   'knowledgeAssetStorage',
 ]);
-
-/**
- * Contract names deliberately EXCLUDED from the `resolvedContractAddressCache`
- * address memo (#1583 — the 100-KA publish-burst RPC read amplifier that funnels
- * ~150-250 redundant `Hub.getContractAddress` eth_calls through the chain RPC).
- * The memo caches a resolved proxy address to skip that read, but two families
- * MUST always resolve fresh:
- *
- *   - `RandomSampling` / `RandomSamplingStorage` — already owned by
- *     `randomSamplingPairCache`, which uses a deliberately SHORTER TTL
- *     (`randomSamplingHubRefreshMs`) as a missed-rotation backstop for the
- *     read-only prover paths plus its own `invalidateRandomSamplingPair()`
- *     lifecycle. Its loader calls `resolveContract`, so memoizing these addresses
- *     in the 1h memo would shadow that shorter backstop (and is redundant with
- *     the pair cache).
- *
- *   - `PublishingConviction` / `ShardingTable` / `DKGStakingConvictionNFT` — these
- *     three are resolved per-call (not lazy-bound) on COLD paths only: the PCA UI
- *     `version()`/`clearAgentsSupported` gate (evm-adapter-conviction.ts:610), the
- *     `listDesignatableNodes` logic read (itself behind a 30s cache), and the
- *     one-shot conviction-NFT provisioning write (evm-adapter-identity.ts:350).
- *     They are NOT excluded for a correctness reason — the round-2 unconditional
- *     rotation flush (`applyHubRotationEventName`) would self-heal them on an
- *     observed rotation exactly like the memoized names — but because memoizing a
- *     cold path saves ~nothing, keeping them fresh-every-call is a zero-cost strict
- *     non-regression (identical to pre-#1583). Excluding them also keeps this list
- *     as documentation of "which names the memo intentionally skips."
- *
- * NOTE on the two ACK-verify-floor contracts, `IdentityStorage` and
- * `ShardingTableStorage`, which ARE memoized (not excluded): both are on the
- * per-ACK hot path (`verifyACKIdentityDetailed` resolves both on every ACK, so a
- * 100-KA burst re-resolved each ~once per ACK ≈ hundreds of redundant Hub reads),
- * and both are security-sensitive only in their RESULTS — `keyHasPurpose` (key
- * revoked) and `nodeExists` (node left the table), which are NEVER cached and so
- * stay live within a single ACK regardless of this memo. The only thing memoized
- * is the proxy ADDRESS, which changes only on a Hub re-registration of the
- * contract itself (a rare, coordinated migration — NOT a key revocation or a
- * table exit). Any OBSERVED such rotation of EITHER flushes the whole memo
- * immediately: `applyHubRotationEventName` calls `resolvedContractAddressCache`
- * `.invalidateAll()` unconditionally on every Hub rotation event (round-2 fix —
- * this is what covers ShardingTableStorage, which has no lazy binding and so no
- * `HUB_BINDING_INVALIDATORS` entry). The only residual — a poller-MISSED contract
- * rotation of either — is bounded to `RESOLVE_CONTRACT_ADDRESS_MEMO_TTL_MS` (30s,
- * the staleness the codebase already accepts for the sibling `listDesignatableNodes`
- * read), across a compound edge (rare contract rotation × rare poller miss × ≤30s).
- * Memoizing these two is a deliberate reversal of the first cut's ShardingTableStorage
- * exclusion (review of PR #1615): excluding it while memoizing its ACK-path twin
- * IdentityStorage was inconsistent and left ~half of ACK-verify address
- * amplification uncut.
- */
-const RESOLVE_CONTRACT_ADDRESS_MEMO_EXCLUDED = new Set<string>([
-  'RandomSampling',
-  'RandomSamplingStorage',
-  'PublishingConviction',
-  'ShardingTable',
-  'DKGStakingConvictionNFT',
-]);
-
-/**
- * TTL for the `resolvedContractAddressCache` address memo. Deliberately SHORT
- * (30s) rather than the 1h `PREFLIGHT_TTL_MS` (review of PR #1615): it matches
- * the staleness the codebase ALREADY accepts for the same class of read — the
- * `listDesignatableNodes` sharding-table cache is 30s (evm-adapter-conviction.ts)
- * — and it bounds the only residual risk of memoizing a contract address (a Hub
- * contract-rotation the event poller MISSES → a memoized-stale address, e.g.
- * IdentityStorage behind ACK `keyHasPurpose`) to ≤30s instead of ≤1h, while a
- * publish burst (seconds–minutes) still resolves each contract from ~1 read
- * instead of ~150. Observed rotations still invalidate immediately via the
- * unconditional flush in `applyHubRotationEventName`; contract rotation is itself
- * a rare coordinated migration event.
- *
- * Exported (not a class member) so the memo unit test can couple its TTL-backstop
- * assertion to the production value without widening the adapter's protected
- * surface — the same idiom already used for `decodeConvictionCostCovered` and the
- * `CG_REGISTRY_*` consts. (Review of PR #1615, round-2.)
- */
-export const RESOLVE_CONTRACT_ADDRESS_MEMO_TTL_MS = 30_000;
 
 const KA_HIGH_WATER_VIEW_SIGNATURE = 'getMaxKaNumberForAuthor(address)';
 
@@ -733,6 +657,9 @@ export class EVMChainAdapterBase {
   // can never overwrite a valid cached TRAC balance with a fail-open `null` —
   // which a publish selection inside the TTL would misread as "TRAC-fundable".
   protected readonly fundingCache = new Map<string, { native: bigint | null; nativeTs: number; trac: bigint | null; tracTs: number }>();
+
+  /** Wallets just refused for gas money: others go first (publish-wallet-gas.ts). */
+  private readonly shortWallets = new ShortWallets();
 
   protected readonly hubAddress: string;
 
@@ -2154,7 +2081,8 @@ export class EVMChainAdapterBase {
     label: string, opts: ContractWriteOptions | undefined, { sent, spends }: BoundSignerWrites,
   ): Promise<PreparedTransaction> {
     const prepared = await sent.prepare(signer.address, label, (nonceWait) =>
-      this.rpcFailover.prepareTransaction(contract, method, args, signer, label, opts, nonceWait));
+      this.rpcFailover.prepareTransaction(contract, method, args, signer, label, opts, nonceWait))
+      .catch((err: unknown) => { throw refusedBeforeSigning(err); });
     spends.record(signer.address, prepared.transaction, opts?.spendsTrac);
     return prepared;
   }
@@ -2222,7 +2150,15 @@ export class EVMChainAdapterBase {
         markProgress();
         return receipt;
       },
-    }));
+    })).catch((err: unknown) => { this.noteShortWallet(signer.address, err); throw err; });
+  }
+
+  /** The wallet was refused for gas money: others go first for a while, and its balances are read anew. */
+  private noteShortWallet(address: string, err: unknown): void {
+    if (!isGasRefusal(err)) return;
+    const key = address.toLowerCase();
+    this.shortWallets.note(address, statedShortfall(err), this.fundingCache.get(key)?.native);
+    this.fundingCache.delete(key);
   }
 
   private async sendContractTransactionUnlocked(
@@ -2356,13 +2292,11 @@ export class EVMChainAdapterBase {
           `transferFrom-minimum workaround; not a stuck approval.`,
         );
       }
-      await approvalSender(
-        tokenWithSigner,
-        'approve',
-        [kav10Address, target],
-        signer,
-        txLabel,
-      );
+      try {
+        await approvalSender(tokenWithSigner, 'approve', [kav10Address, target], signer, txLabel);
+      } catch (err) {
+        throw refusedApproval(err);
+      }
       // #888: only on the forced re-approve (the retry after a
       // `TooLowAllowance` revert) do we confirm the approve is visible on
       // the same read path the caller's gas-estimation will use, so the
@@ -2683,11 +2617,14 @@ export class EVMChainAdapterBase {
     candidates: readonly T[], policy: { preferIdle: boolean },
   ): Promise<(assessments: PublisherCandidateFundingAssessment<T>[]) => T | undefined> {
     if (!candidates.length) return () => undefined;
-    return this.signerWrites.withState(({ serializer }) => assessments =>
-      preferredFundableCandidate(assessments.filter(assessment => assessment.kind === 'funded'), {
+    return this.signerWrites.withState(({ serializer }) => assessments => {
+      const funded = assessments.filter(assessment => assessment.kind === 'funded');
+      const ordered = policy.preferIdle && this.idleAwareSelectionDisabled ? funded : this.shortWallets.preferPaying(funded);
+      return preferredFundableCandidate(ordered, {
         ...policy, idleAwareSelectionDisabled: this.idleAwareSelectionDisabled,
         laneState: address => serializer.state(address),
-      }));
+      });
+    });
   }
 
   protected async selectFundedSigner(
@@ -2740,9 +2677,13 @@ export class EVMChainAdapterBase {
     const diagnostics = unfunded.map(({ candidate, funding }) => ({
       address: candidate.address, nativeWei: funding.native, tracWei: funding.trac,
     }));
-    return { kind: 'unfunded', assessments: unfunded, error: new InsufficientPublisherFundsError(
-      formatNoFundedPublisherWalletMessage(diagnostics), diagnostics,
-    ) };
+    return { kind: 'unfunded', assessments: unfunded, error: new InsufficientPublisherFundsError(formatNoFundedPublisherWalletMessage(diagnostics), diagnostics, {
+      onlyGasMissing: await this._lacksOnlyGas(unfunded.map(({ candidate, funding }) => ({ address: candidate.address, funding, mode: fundingFor(candidate) }))),
+    }) };
+  }
+
+  private _lacksOnlyGas(wallets: Parameters<typeof lacksOnlyGas>[0]): Promise<boolean> {
+    return lacksOnlyGas(wallets, !!this.contracts.token, (address, f, mode) => this.isWalletFundable(address, f, mode, true));
   }
 
   /** Canonical native/direct/PCA interpretation shared by funding and reconciliation. */
@@ -2793,16 +2734,55 @@ export class EVMChainAdapterBase {
    * error-enrichment path. Native+TRAC with the operator floors and PCA fallback.
    */
   protected async isWalletPublishFundable(
-    address: string,
-    f: { native: bigint | null; trac: bigint | null },
-    requiredTracWei: bigint,
+    address: string, f: { native: bigint | null; trac: bigint | null }, requiredTracWei: bigint, gasCostWei = 0n,
   ): Promise<boolean> {
-    return this.isWalletFundable(address, f, {
-      kind: 'native+trac',
-      nativeFloorWei: this.minPublisherNativeWei,
-      tracFloorWei: this.minPublisherTracWei,
-      requiredTracWei,
-      pca: { kind: 'provisional-publish' },
+    return this.isWalletFundable(address, f, this._publishFundingMode(requiredTracWei, gasCostWei));
+  }
+
+  private _publishFundingMode(requiredTracWei: bigint, gasCostWei: bigint): NativeAndTracFundingMode {
+    return {
+      kind: 'native+trac', nativeFloorWei: this.nativeFloorFor(gasCostWei), tracFloorWei: this.minPublisherTracWei,
+      requiredTracWei, pca: { kind: 'provisional-publish' },
+    };
+  }
+
+  /** The floor a balance has to be above: the operator's, or one that leaves `gasCostWei` covered. */
+  private nativeFloorFor(gasCostWei: bigint): bigint {
+    return gasCostWei > this.minPublisherNativeWei ? gasCostWei - 1n : this.minPublisherNativeWei;
+  }
+
+  /**
+   * Another wallet for a publish that `tried` could not pay the gas of: allowed to publish into the
+   * graph, with that gas and the exact TRAC on fresh balances that could be read, and with what its
+   * own transactions on their way will take on top. The lifetime is fixed by the confirmations. So
+   * when a Conviction Account was to pay, only a wallet whose account covers the same lifetime will do.
+   */
+  private async nextPublishWallet(
+    params: V10PublishParams, kaAddress: string, tried: readonly EvmSigner[], refusal: unknown,
+  ): Promise<EvmSigner | undefined> {
+    const others = this.signerPool.filter((wallet) => !tried.includes(wallet));
+    if (others.length === 0) return undefined;
+    const trac = effectivePublishAllowance(params.tokenAmount);
+    const accountPays = (wallet: EvmSigner, cost = trac): Promise<boolean> =>
+      this.isConvictionFundedAgent(wallet.address, cost, params.epochs, true);
+    const needsAccount = await accountPays(tried[0]!);
+    const { spends, serializer } = await this.signerWrites.withState(state => state);
+    const tracFor = (wallet: EvmSigner): bigint => trac + spends.total(wallet.address, kaAddress);
+    const assessments = await this._scanCandidateFunding(
+      await this._authorizedPublisherSigners(others, params.contextGraphId),
+      (wallet) => ({
+        ...this._publishFundingMode(tracFor(wallet), statedShortfall(refusal)?.cost ?? 0n),
+        pca: { kind: 'publish', epochs: params.epochs },
+      }), true, true);
+    const able: typeof assessments = [];
+    for (const assessment of assessments) {
+      const { kind, candidate, funding } = assessment;
+      if (kind !== 'funded' || funding.native === null || (funding.trac === null && this.contracts.token)) continue;
+      if (!needsAccount || await accountPays(candidate, tracFor(candidate)).catch(() => false)) able.push(assessment);
+    }
+    return preferredFundableCandidate(this.shortWallets.preferPaying(able), {
+      preferIdle: true, idleAwareSelectionDisabled: this.idleAwareSelectionDisabled,
+      laneState: (address) => serializer.state(address),
     });
   }
 
@@ -2937,6 +2917,10 @@ export class EVMChainAdapterBase {
     signer: EvmSigner,
     contextGraphId: bigint,
     requiredTracWei: bigint = 0n,
+    /** The gas money the refusal asked for, where an endpoint or our own check has said so. */
+    gasNeed?: PublishGasNeed,
+    /** The wallets the publish could have gone out from. */
+    mayPay: EvmSigner[] = this.signerPool,
   ): Promise<unknown> {
     // A signer's refusal is final as it is, never re-read as a funding failure.
     if (isCausedByRemoteSigner(err)) return err;
@@ -2959,12 +2943,14 @@ export class EVMChainAdapterBase {
       // cost-blind pre-pin, an explicit pinned address, or a stale cached
       // balance), preserve the original error so a retry can reroute to that
       // wallet instead of being told no wallet is funded.
-      if (selectedShort && !(await this.poolHasFundableSigner(contextGraphId, requiredTracWei))) {
+      if (selectedShort && !(await this.poolHasFundableSigner(contextGraphId, requiredTracWei, gasNeed?.costWei))) {
         const balances = await this.snapshotPublisherWalletBalances();
+        const mode = this._publishFundingMode(requiredTracWei, gasNeed?.costWei ?? 0n);
+        const onlyGasMissing = await this._authorizedPublisherSigners(mayPay, contextGraphId)
+          .then((wallets) => Promise.all(wallets.map(async ({ address }) => ({ address, funding: await this.getWalletFunding(address), mode }))))
+          .then((wallets) => this._lacksOnlyGas(wallets)).catch(() => false);
         return new InsufficientPublisherFundsError(
-          formatNoFundedPublisherWalletMessage(balances),
-          balances,
-          { cause: err },
+          formatNoFundedPublisherWalletMessage(balances, gasNeed), balances, { cause: err, onlyGasMissing },
         );
       }
     } catch {
@@ -2982,7 +2968,7 @@ export class EVMChainAdapterBase {
    * selected wallet merely being the wrong, recoverable pick. Cached reads;
    * fail-open per wallet.
    */
-  protected async poolHasFundableSigner(contextGraphId: bigint, requiredTracWei: bigint): Promise<boolean> {
+  protected async poolHasFundableSigner(contextGraphId: bigint, requiredTracWei: bigint, gasCostWei?: bigint): Promise<boolean> {
     const contextGraphs = this.contracts.contextGraphs;
     const checks = await Promise.all(
       this.signerPool.map(async (s) => {
@@ -2993,7 +2979,7 @@ export class EVMChainAdapterBase {
           contextGraphs, 'contextGraphs.isAuthorizedPublisher',
           'isAuthorizedPublisher', contextGraphId, s.address,
         ))) return false;
-        return this.isWalletPublishFundable(s.address, await this.getWalletFunding(s.address), requiredTracWei);
+        return this.isWalletPublishFundable(s.address, await this.getWalletFunding(s.address), requiredTracWei, gasCostWei);
       }),
     );
     return checks.some(Boolean);
@@ -4093,6 +4079,9 @@ export class EVMChainAdapterBase {
       );
     }
 
+    // A wallet that the node itself chose may give way to another one; a configured one never does.
+    const mayUseAnotherWallet = !this.fundedWalletSelectionDisabled
+      && (!params.publisherAddress || params.publisherAddressIsSuggestion === true);
     let txSigner: EvmSigner;
     if (params.publisherAddress) {
       txSigner = await this.resolvePinnedPublisherSigner(
@@ -4244,18 +4233,18 @@ export class EVMChainAdapterBase {
     // serialized per operational wallet by `dispatchSerializedV10Write`. The
     // forced re-approve + single retry runs strictly before the broadcast, so
     // it has no on-chain side effect.
-    const receipt = await this.dispatchSerializedV10Write(
-      txSigner,
+    const send = (payer: EvmSigner): Promise<ethers.TransactionReceipt> => this.dispatchSerializedV10Write(
+      payer,
       'publish',
       params.onBroadcast,
       async (ctx) => {
-        // #953: the initial allowance approve sends its OWN tx on `txSigner`,
+        // #953: the initial allowance approve sends its OWN tx on `payer`,
         // so it must run INSIDE the per-wallet lock too. If it stayed before
         // the lock, two concurrent same-wallet publishes starting from
         // insufficient allowance would race on the approve nonce and the
         // second would revert `Nonce too low` before the publish even began.
         await this.ensureV10ApproveTrac(
-          txSigner,
+          payer,
           kaAddress,
           params.tokenAmount,
           'approve V10 publish TRAC',
@@ -4263,8 +4252,8 @@ export class EVMChainAdapterBase {
           ctx.sendContractTransaction,
           params.epochs,
         );
-        return this.signPreparedTransaction(await this.prepareV10WithAllowanceRecovery(
-          txSigner,
+        const prepared = await this.prepareV10WithAllowanceRecovery(
+          payer,
           ka as Contract,
           'publish',
           publishParamsStruct,
@@ -4272,26 +4261,37 @@ export class EVMChainAdapterBase {
           params.tokenAmount,
           'approve V10 publish TRAC (forced re-approve, #888)',
           ctx,
-        ));
+        );
+        if (mayUseAnotherWallet) {
+          await refuseWhenShortOfGas(prepared, this.fundingCache.get(payer.address.toLowerCase())?.native);
+        }
+        return this.signPreparedTransaction(prepared);
       },
       () => {
         throw new Error('Transaction receipt is null');
       },
       params.onBroadcastAccepted,
       params.onBeforeReplacementBroadcast,
-    ).catch(async (err: unknown) => {
+    );
+    const { payer, sent: receipt } = await sendFromPayingWallet(txSigner, {
+      send,
+      next: async (tried, refusal) => (mayUseAnotherWallet
+        ? this.nextPublishWallet(params, kaAddress, tried, refusal) : undefined),
       // Turn an insufficient-funds failure (native gas OR a zero-TRAC
       // transferFrom revert) on the selected wallet into an actionable
       // InsufficientPublisherFundsError listing every operational wallet's
       // balances, so the user is told which wallet to fund instead of seeing a
       // raw ethers "insufficient funds" string. Non-funds errors pass through.
-      throw await this.enrichInsufficientPublisherFundsError(
+      explain: (err, lastPayer) => this.enrichInsufficientPublisherFundsError(
         err,
-        txSigner,
+        lastPayer,
         params.contextGraphId,
         floorPublishTokenAmount(params.tokenAmount),
-      );
+        mayUseAnotherWallet ? statedGasNeed(err) : undefined,
+        mayUseAnotherWallet ? undefined : [lastPayer],
+      ),
     });
+    txSigner = payer;
 
     let kaId = 0n;
     let startKAId = 0n;

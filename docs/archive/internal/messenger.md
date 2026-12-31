@@ -180,7 +180,7 @@ sequenceDiagram
     participant RIdem as Receiver Idem
     participant RApp as Receiver App
 
-    Note over Relay: Sees Noise/TLS-encrypted frames only;<br/>ReliableEnvelope opaque to relay
+    Note over Relay: Sees Noise/TLS-encrypted frames only#59;<br/>ReliableEnvelope opaque to relay
 
     SApp->>SMS: sendReliable(receiverPid, "/dkg/10.0.1/X", payload)
     SMS->>SMS: messageId = uuid()
@@ -251,7 +251,7 @@ sequenceDiagram
     and Inbound from receiver (rc.8 #536 + #537)
         RLib->>R3: receiver opens connection to sender via R3
         R3->>SLib: inbound circuit connection arrives
-        Note over SLib: rc.8 PR #536 enriches peerStore with reverse path;<br/>rc.8 PR #537 fast-path reuses existing conn for outbound stream
+        Note over SLib: rc.8 PR #536 enriches peerStore with reverse path#59;<br/>rc.8 PR #537 fast-path reuses existing conn for outbound stream
     end
 
     Note over SLib,SMS: Connection event triggers opportunistic flush
@@ -311,7 +311,7 @@ sequenceDiagram
     RApp-->>RMS: responseBytes
     RMS->>RIdem: record(... 'in', responseBytes)
 
-    Note over R3,RLib: If a slower path arrived later (parallelPaths > 2):<br/>idempotency returns cached; RApp NOT called again
+    Note over R3,RLib: If a slower path arrived later (parallelPaths > 2):<br/>idempotency returns cached#59; RApp NOT called again
 
     R2-->>SLib: response (winner)
     SLib->>SLib: abort loser streams as redundant

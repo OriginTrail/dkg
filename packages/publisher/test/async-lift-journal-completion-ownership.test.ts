@@ -22,14 +22,14 @@ describe('journal completion retains operation ownership', () => {
       if (kind === 'checkpoint') await worker.update('broadcast', { broadcast: { txHash: KA_VM_EXECUTOR_TX_HASH, walletId: 'wallet-1' } });
       const journalKind = kind === 'checkpoint' ? 'rpc-accepted' : 'broadcast';
       f.hooks.insert = (entry) => entry.kind === journalKind ? journal.wait() : Promise.resolve();
-      const commit = async (current: import('../src/lift-job.js').LiftJob, scope: LiftJobTransitionScope) => {
+      const commit = async (current: import('../src/lift-job.js').LiftJob, scope: Pick<LiftJobTransitionScope, 'commit'>) => {
         await scope.commit({ ...current, status: 'broadcast',
           broadcast: { txHash: KA_VM_EXECUTOR_TX_HASH, walletId: 'wallet-1' },
           ...(kind === 'checkpoint' ? { timestamps: { ...current.timestamps, rpcAcceptedAt: 1_000 } } : {}),
         } as import('../src/lift-job.js').LiftJob, journalKind);
       };
       if (kind === 'transition') await worker.transition(commit);
-      else if (kind === 'pre-send') await worker.preSend(commit);
+      else if (kind === 'pre-send') await worker.preSend((current, commitBroadcast) => commit(current, { commit: commitBroadcast }));
       else await worker.checkpoint(async (checkpoint) => {
         if (checkpoint.kind !== 'owned') throw new Error('Expected owned checkpoint');
         await commit(checkpoint.current, checkpoint.scope);
@@ -61,7 +61,7 @@ describe('journal completion retains operation ownership', () => {
       await worker.update('validated', { validation: KA_VM_VALIDATION });
       operations = [
         () => worker.transition(entered),
-        () => worker.preSend(async (_current, _scope, restore) => { entered(); await restore(); }),
+        () => worker.preSend(async (_current, _commitBroadcast, restore) => { entered(); await restore(); }),
         () => worker.checkpoint(entered),
       ];
       return worker.claim;
@@ -117,12 +117,15 @@ describe('journal completion retains operation ownership', () => {
       claimCoordinator: AsyncLiftClaimCoordinator; journalCompletion: AsyncLiftJournalCompletion;
     };
     let captured!: LiftJobTransitionScope;
+    let commitBroadcast!: (next: import('../src/lift-job.js').LiftJob) => Promise<unknown>;
     let restoreValidated!: () => Promise<void>;
     const stillOpen = gate();
     const operation = completion.runPublicOperation(async (owner) => {
-      await (coordinator as unknown as {
+      const worker = (coordinator as unknown as {
         openWorkerSession(owner: JournalOperation, claim: ActiveLiftJobClaim): WorkerLiftJobClaimSession;
-      }).openWorkerSession(owner, claim).preSend(async (_job, scope, restore) => { captured = scope; restoreValidated = restore; });
+      }).openWorkerSession(owner, claim);
+      await worker.transition(async (_job, scope) => { captured = scope; });
+      await worker.preSend(async (_job, commit, restore) => { commitBroadcast = commit; restoreValidated = restore; });
       await stillOpen.wait();
     });
     const primary = vi.spyOn(f.inner, 'replaceSubjectAndInsert');
@@ -133,6 +136,7 @@ describe('journal completion retains operation ownership', () => {
       const current = await publisher.getStatus(jobId);
       if (!current || current.status !== 'validated') throw new Error('Expected real validated job');
       await expect(captured.commit(current, 'validated')).rejects.toThrow('section is closed');
+      await expect(commitBroadcast(current)).rejects.toThrow('section is closed');
       await expect(restoreValidated()).rejects.toThrow('section is closed');
       await expect(captured.commitProofFinalization(repair)).rejects.toThrow('section is closed');
       await expect(captured.commitRemoval()).rejects.toThrow('section is closed');

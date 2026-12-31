@@ -5,11 +5,13 @@ import { LiftPayloadValidationError, LiftValidationStageError, type LiftValidati
 import { isCatalogFloorAuthorityUnavailable } from './catalog-floor-authority-error.js';
 import {
   getChainWriteAheadHookCause,
+  isChainWriteAheadHookError,
   isTransientRpcTransportFailureWithoutTransaction,
 } from '@origintrail-official/dkg-chain';
 import { PCA_FUNDING_UNKNOWN_CODE, RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE } from '@origintrail-official/dkg-core';
 import { isRpcPreconditionError } from './ack-errors.js';
-import type { ExecutionFailureEvidence } from './async-lift-publisher-types.js';
+import type { ExecutionFailureEvidence } from './async-lift-execution-evidence.js';
+import { StaleLiftJobClaimError } from './async-lift-publisher-types.js';
 import type { PersistedFailedJob } from './async-lift-publisher-utils.js';
 import { isPermanentAuthorCapabilityFailure, decidePublishExceptionFailure, readPublishErrorFacts } from './async-lift-publish-result.js';
 import {
@@ -33,6 +35,19 @@ import { isKnowledgeAssetWorkspaceHeadCorruptError } from './workspace-resolutio
 function isProvenStoreRejection(error: unknown): boolean {
   return isStoreOperationProvenNotStarted(error)
     || isStoreOperationProvenNotStarted(getChainWriteAheadHookCause(error));
+}
+
+/**
+ * Did the write-ahead hook itself fail? The adapter awaits it before the send and sends nothing if it
+ * fails, so the store's answer does not matter: a write that ran into its deadline may still have reached
+ * the store, but no publication was sent. The proof is the position, so this counts only with both
+ * conditions below (`validated_only`).
+ *
+ * One failure is not included. If the hook failed because this worker lost its claim, the job belongs to
+ * its next owner, and this worker must not schedule it again.
+ */
+function isWriteAheadHookFailure(error: unknown): boolean {
+  return isChainWriteAheadHookError(error) && !(getChainWriteAheadHookCause(error) instanceof StaleLiftJobClaimError);
 }
 
 /**
@@ -87,6 +102,11 @@ function codeWithoutTransaction(error: unknown): unknown {
 function isPcaFundingReadUnavailable(error: unknown): boolean {
   return codeWithoutTransaction(error) === PCA_FUNDING_UNKNOWN_CODE;
 }
+
+/** The codes of refusals before the publish that stay the same until a user changes something. */
+const isEndedUntilUserActs = (code: unknown): boolean => code === 'CONTEXT_GRAPH_NAME_TAKEN'
+  || code === 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS' || code === 'CONTEXT_GRAPH_NODE_LIST_INCOMPLETE';
+const JOB_ENDED = 'This job has ended. When the reason is gone, queue the publish again.';
 
 const NUMBER_TAKEN = 'Another transaction of the same wallet took the number (nonce) that a transaction for this job was about to use. '
   + 'Nothing was published for this job. The node tries it again by itself until its tries are spent.';
@@ -175,9 +195,9 @@ function classifyKnowledgeAssetVmPublishPreconditionCode(error: unknown): LiftJo
   // for example the members of the graph or a wrong number on the node. So the job ends, and its
   // message says to queue the publish again after that. A handler that doesn't register before the
   // publish can meet a name with several numbers itself.
-  if (structuredCode === 'CONTEXT_GRAPH_NAME_TAKEN' || structuredCode === 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS') {
-    return 'authority_forbidden';
-  }
+  // Members of a private graph without a node on its list of node ids are refused the same way,
+  // while the keys for the publish are prepared: only the graph's owner can add their nodes.
+  if (isEndedUntilUserActs(structuredCode)) return 'authority_forbidden';
   // The agent marks what the registration before the publish failed with while its result is open.
   if (isRegistrationOutcomeOpen(error)) return 'workspace_unavailable';
   if (structuredCode === 'PUBLISH_INTENT_STALE' || structuredCode === 'PUBLISH_SHARE_EXPIRED') return 'publish_intent_stale';
@@ -213,7 +233,7 @@ function classifyKnowledgeAssetVmPublishPreconditionCode(error: unknown): LiftJo
 }
 
 /** Recognize the cause once; dispatch policy below consumes only this closed result. */
-function classifyValidationFailure(error: unknown): {
+function classifyValidationFailure(error: unknown, evidence: ExecutionFailureEvidence | undefined): {
   code: LiftJobFailureCode;
   cause: LiftValidationDiagnostic['cause'];
   gate?: 'pre_dispatch' | 'validated_only';
@@ -221,7 +241,8 @@ function classifyValidationFailure(error: unknown): {
 } {
   // A structured refusal may also carry typed dispatch evidence. Keep its code precedence
   // while retaining that evidence for origin selection (for example, a rejected write-ahead).
-  const dependency = isStoreReadTransportFailure(error)
+  // A write that may still land could replace or remove the hash that a next attempt sends, so no cause allows one.
+  const dependency = evidence?.mayStillLand ? undefined : isStoreReadTransportFailure(error)
     ? { code: 'workspace_unavailable', cause: 'store_read_transport', gate: 'pre_dispatch' } as const
     : isTransientRpcFailure(error)
       ? { code: 'workspace_unavailable', cause: 'rpc_transport', gate: 'pre_dispatch' } as const
@@ -231,7 +252,7 @@ function classifyValidationFailure(error: unknown): {
           ? { code: 'workspace_unavailable', cause: 'precondition', gate: 'validated_only' } as const
           : isCatalogFloorAuthorityUnavailable(error)
             ? { code: 'authority_unavailable', cause: 'precondition', gate: 'validated_only' } as const
-            : isRefusedForTakenNonce(error)
+            : isRefusedForTakenNonce(error) || isWriteAheadHookFailure(error)
               ? { code: 'workspace_unavailable', cause: 'precondition', gate: 'validated_only' } as const : undefined;
   const structured = classifyKnowledgeAssetVmPublishPreconditionCode(error);
   if (structured) return { code: structured, cause: 'precondition', gate: dependency?.gate };
@@ -285,6 +306,8 @@ export interface ExecutionFailureInput {
  * #4552 — and for a transaction refused because another one of the wallet has its nonce
  * (`isRefusedForTakenNonce`): with the proof below it was the approval or the registration, never the
  * publication.
+ * And for a write-ahead hook that failed, whatever the reason (`isWriteAheadHookFailure`): the adapter
+ * sends nothing then. A lost claim and a write that may still land are left out.
  * All three conjuncts are required, and each is an independent barrier (the first two overlap in
  * practice — a recorded write-ahead leaves the record at 'broadcast' — which is exactly why neither
  * may stand in for the other):
@@ -295,9 +318,9 @@ export interface ExecutionFailureInput {
  *     (the state model throws), so it falls back to the held failure it has always been;
  *   - the cause is typed: the storage layer's `not_started` contract, on the thrown error or on the
  *     hook error that the chain adapter's write-ahead wrapper carries as `cause`
- *     (`isProvenStoreRejection`), the chain's transient transport failure, or ethers' code for a
- *     taken nonce. Prose never qualifies, and an absent `txHash` is never a proof — it is only one
- *     more exclusion.
+ *     (`isProvenStoreRejection`), that wrapper itself, the chain's transient transport failure, or
+ *     ethers' code for a taken nonce. Prose never qualifies, and an absent `txHash` is never a proof —
+ *     it is only one more exclusion.
  */
 export function mapExecutionFailure(input: ExecutionFailureInput): LiftJobFailureMetadata {
   return decideExecutionFailure(input).metadata;
@@ -307,7 +330,7 @@ export function decideExecutionFailure(input: ExecutionFailureInput): LiftJobFai
   const { jobId, currentStatus, requestedOrigin, evidence, now } = input;
   const staged = input.error instanceof LiftValidationStageError ? input.error : undefined;
   const error = staged ? staged.cause : input.error;
-  const classified = classifyValidationFailure(error);
+  const classified = classifyValidationFailure(error, evidence);
   const validatedBeforeDispatch = evidence?.neverDispatched === true && currentStatus === 'validated';
   const claimedBeforeDispatch = requestedOrigin === 'claimed' && currentStatus === 'claimed';
   const dependencyRetrySafe = validatedBeforeDispatch
@@ -322,7 +345,6 @@ export function decideExecutionFailure(input: ExecutionFailureInput): LiftJobFai
     const { cause } = classified;
     // Never serialize the cause: store responses and content guards can embed private payloads.
     const errorCode = readPublishErrorFacts(error).code;
-    const nameTaken = errorCode === 'CONTEXT_GRAPH_NAME_TAKEN' || errorCode === 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS';
     const diagnosticMessage = code === 'validation_unknown' ? 'Publication validation failed for an unknown reason'
       : cause === 'store_read_transport' ? 'Publication validation dependency read was interrupted'
       : cause === 'content' ? 'Publication payload failed deterministic validation'
@@ -334,7 +356,9 @@ export function decideExecutionFailure(input: ExecutionFailureInput): LiftJobFai
         + 'Share the asset again, then queue the publish again.'
       : staged ? `Publication validation failed (${code})`
       : code === 'workspace_unavailable' && isRefusedForTakenNonce(error) ? NUMBER_TAKEN
-      : nameTaken ? `${message} This job has ended. When the reason is gone, queue the publish again.` : message;
+      // A stored message has a limited length, and this one can name many members: what became of the job goes first.
+      : errorCode === 'CONTEXT_GRAPH_NODE_LIST_INCOMPLETE' ? `${JOB_ENDED} ${message}`
+      : isEndedUntilUserActs(errorCode) ? `${message} ${JOB_ENDED}` : message;
     return prepareLiftJobFailure({
       failedFromState: origin, code, message: diagnosticMessage, errorPayloadRef,
       validationDiagnostic: { ...(staged ? { stage: staged.stage } : {}), cause },

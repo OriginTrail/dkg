@@ -425,26 +425,21 @@ describe('RFC-64 private catalog activation', () => {
   });
 
   it('normalizes the previous release disabled resolved activation shapes', () => {
-    expect(resolveRfc64PublicCatalogActivationInputV1({
+    const rollout = expect.objectContaining({ killSwitch: false, defaultMode: 'catalog', contextGraphModes: {} });
+    const publicCatalog = resolveRfc64PublicCatalogActivationInputV1({
       enabled: false,
       selectedContextGraphs: [],
       rollout: { killSwitch: false, contextGraphModes: {} },
-    } as never, chainIdentity)).toMatchObject({
-      enabled: false,
-      selectedContextGraphs: [],
-      rollout: { killSwitch: false, defaultMode: 'catalog', contextGraphModes: {} },
-    });
-    expect(resolveRfc64CatalogActivationInputV1({
+    } as never, chainIdentity);
+    expect(publicCatalog).toEqual(expect.objectContaining({ enabled: false, selectedContextGraphs: [], rollout }));
+    const catalog = resolveRfc64CatalogActivationInputV1({
       enabled: false,
       selectedContextGraphs: [],
       selectedPublicContextGraphs: [],
       selectedPrivateContextGraphs: [],
       rollout: { killSwitch: false, contextGraphModes: {} },
-    } as never, chainIdentity)).toMatchObject({
-      enabled: false,
-      selectedContextGraphs: [],
-      rollout: { killSwitch: false, defaultMode: 'catalog', contextGraphModes: {} },
-    });
+    } as never, chainIdentity);
+    expect(catalog).toEqual(expect.objectContaining({ enabled: false, selectedContextGraphs: [], rollout }));
   });
 
   it('projects one legacy sync authority and never uses the kill switch as fallback', () => {

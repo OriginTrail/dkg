@@ -49,6 +49,7 @@ import {
   waitForRfc64LegacySwmPreparationAdmissionV1,
   waitForRfc64LegacySwmPromoteAdmissionV1,
   RFC64_LEGACY_SWM_FENCE_WAIT_LIMIT_MS,
+  type Rfc64LegacySwmAdmissionWaitEndV1,
   type Rfc64LegacySwmFenceCoordinatorV1,
   type Rfc64LegacySwmFenceOptionsV1,
 } from './legacy-swm-boundary-fence-v1.js';
@@ -513,10 +514,10 @@ export async function awaitRfc64LateLegacySwmBoundaryAdmissionV1(
   contextGraphId: string,
   kaUalInput: string,
   limitMs: number = RFC64_LEGACY_SWM_PREPARATION_ADMISSION_WAIT_MS,
-): Promise<void> {
+): Promise<Rfc64LegacySwmAdmissionWaitEndV1 | undefined> {
   const admission = resolveRfc64LegacySwmAdmissionV1(owner, kaUalInput);
-  if (admission === undefined) return;
-  await waitForRfc64LegacySwmPreparationAdmissionV1(admission.fence, contextGraphId, admission.kaUal, limitMs);
+  if (admission === undefined) return undefined;
+  return waitForRfc64LegacySwmPreparationAdmissionV1(admission.fence, contextGraphId, admission.kaUal, limitMs);
 }
 
 /**
@@ -650,9 +651,9 @@ export function rfc64LateLegacySwmCompanionResolverV1(owner: object) {
       input.assertionVersion,
     ),
     {
-      awaitAdmission: (input: Readonly<{ contextGraphId: string; kaUal: string }>) => (
-        awaitRfc64LateLegacySwmBoundaryAdmissionV1(owner, input.contextGraphId, input.kaUal)
-      ),
+      awaitAdmission: async (input: Readonly<{ contextGraphId: string; kaUal: string }>) => {
+        await awaitRfc64LateLegacySwmBoundaryAdmissionV1(owner, input.contextGraphId, input.kaUal);
+      },
     },
   );
 }

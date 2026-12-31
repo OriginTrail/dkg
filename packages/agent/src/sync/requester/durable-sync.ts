@@ -167,7 +167,7 @@ export interface DurableSyncFetchRequest {
    */
   readonly forceFreshSession?: boolean;
   /** Soft, progress-only page boundary supplied by a recovery owner. */
-  readonly shouldStopAfterPage?: (progress: SyncPageProgress) => boolean;
+  readonly shouldStopAfterPage?: (progress: SyncPageProgress) => boolean | 'complete';
   readonly returnAcceptedPrefixOnRetryableTransportFailure?: boolean;
   readonly requesterScope?: SyncCheckpointScope;
   /** Proof bytes own an invocation-local page/session store with terminal cleanup. */
@@ -554,7 +554,7 @@ async function executeDurableGraph(
   let responderAnswered = false;
   const notePhaseReturned = (phase: SyncPageResult) => {
     if (exactPhaseAnswered(phase)) responderAnswered = true;
-    if (responderAnswered && phase.timedOut) exactExchangeInterruption ??= 'phase-timed-out';
+    if (responderAnswered && (phase.timedOut || phase.planChanged)) exactExchangeInterruption ??= 'phase-timed-out';
   };
 
   const recordPhaseOutcome = (

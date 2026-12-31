@@ -1405,10 +1405,8 @@ describe('RFC-64 indexed Context Graph authority snapshots', () => {
         signal: abort.signal,
       });
     await gate.entered;
-    expect(harness.evidence.readOptions[0]).toMatchObject({
-      policy: 'durablePagedLogScan',
-      signal: abort.signal,
-    });
+    expect(harness.evidence.readOptions[0]?.policy).toBe('durablePagedLogScan');
+    expect(harness.evidence.readOptions[0]?.signal).toBe(abort.signal);
     expect(harness.evidence.readOptions[0]?.isRetryable?.(
       new ContextGraphAuthorityIndexRetryableError('retryable index read'),
     )).toBe(true);
@@ -1436,10 +1434,8 @@ describe('RFC-64 indexed Context Graph authority snapshots', () => {
         signal: abort.signal,
       });
     await gate.entered;
-    expect(harness.evidence.readOptions[0]).toMatchObject({
-      policy: 'durablePagedLogScan',
-      signal: abort.signal,
-    });
+    expect(harness.evidence.readOptions[0]?.policy).toBe('durablePagedLogScan');
+    expect(harness.evidence.readOptions[0]?.signal).toBe(abort.signal);
     abort.abort(new Error('name-snapshot caller left'));
     await expect(pending).rejects.toThrow('name-snapshot caller left');
     gate.release();
@@ -1453,10 +1449,8 @@ describe('RFC-64 indexed Context Graph authority snapshots', () => {
     const pending = harness.adapter.contextGraphAuthorityIndexRevisionReader!
       .resolveFinalizedContextGraphIdByNameHash!(NAME_HASH, { signal: abort.signal });
     await gate.entered;
-    expect(harness.evidence.readOptions[0]).toMatchObject({
-      policy: 'durablePagedLogScan',
-      signal: abort.signal,
-    });
+    expect(harness.evidence.readOptions[0]?.policy).toBe('durablePagedLogScan');
+    expect(harness.evidence.readOptions[0]?.signal).toBe(abort.signal);
     expect(harness.evidence.readOptions[0]?.isRetryable?.(
       new ContextGraphAuthorityIndexRetryableError('retryable index read'),
     )).toBe(true);
@@ -1550,10 +1544,8 @@ describe('RFC-64 indexed Context Graph authority snapshots', () => {
       expect.stringMatching(/^0x[0-9a-f]{64}$/u),
     ]]));
     expect(attempts).toEqual(['non-archive', 'healthy']);
-    expect(harness.evidence.readOptions[0]).toMatchObject({
-      policy: 'durablePagedLogScan',
-      signal: abort.signal,
-    });
+    expect(harness.evidence.readOptions[0]?.policy).toBe('durablePagedLogScan');
+    expect(harness.evidence.readOptions[0]?.signal).toBe(abort.signal);
   });
 
   it('fails a batch name projection over after a retryable index error', async () => {

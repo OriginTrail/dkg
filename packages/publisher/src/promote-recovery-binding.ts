@@ -3,13 +3,17 @@ import type { PromoteOwnershipReader } from './async-promote-ownership.js';
 import type { PromoteRecoveryReason } from './promote-recovery-reason.js';
 import { readAssertionPromoteEvidence } from './assertion-promote-evidence.js';
 import {
-  canonicalGraphScopedAuthorSealFromAssertionSealV1,
+  assertSafeIri, canonicalGraphScopedAuthorSealFromAssertionSealV1,
   computeCanonicalGraphScopedAuthorSealDigestV1, type AssertionSeal,
 } from '@origintrail-official/dkg-core';
-import type { TripleStore } from '@origintrail-official/dkg-storage';
+import { GraphManager, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { PublisherAssertionPromoteOptions, AssertionPromoteResult } from './assertion-promote-types.js';
 import { createShareOperationId, createPromoteOperationIntent, normalizeNamedAccess, validatePromoteOperationIntent, assertPromoteOperationIntent,
   serializePromoteOperationIntent, type PromoteOperationIntent } from './promote-operation-intent.js';
+import { decodeWorkspaceOperationTimestamp } from './workspace-operation-timestamp.js';
+
+/** The last time that a date can state. */
+const LAST_DATE_MS = 8.64e15;
 
 /** Immutable replay authority. This is produced internally, never accepted from HTTP. */
 export interface PromoteRecoveryBinding {
@@ -109,6 +113,22 @@ async function readPromoteRecoveryEvidence(
     sealDigest: computeCanonicalGraphScopedAuthorSealDigestV1(canonicalGraphScopedAuthorSealFromAssertionSealV1(seal)) };
 }
 
+/**
+ * The time of a new share. Of two shares of one version every node keeps the later one, so it is never as old as the
+ * one that this node holds, also when the clock was set back or the two are made in the same millisecond.
+ */
+export async function timeOfNextShare(
+  store: TripleStore, { contextGraphId, subGraphName, ual }: { contextGraphId: string; subGraphName?: string; ual: string },
+): Promise<number> {
+  const metaGraph = new GraphManager(store).sharedMemoryMetaUri(contextGraphId, subGraphName);
+  const held = await store.query(
+    `SELECT ?at WHERE { GRAPH <${metaGraph}> { ?share <http://dkg.io/ontology/kaUal> <${assertSafeIri(ual)}> ; <http://dkg.io/ontology/publishedAt> ?at } }`,
+    { source: 'publisher.promoteWmToSwm.heldShareTimes' },
+  );
+  const times = held.type === 'bindings' ? held.bindings.map((row) => decodeWorkspaceOperationTimestamp(row['at']!)) : [];
+  return Math.max(Date.now(), ...times.flatMap((at) => at < LAST_DATE_MS ? [at + 1] : []));
+}
+
 /** Called under the lifecycle lock; only admission may create a new intent. */
 export async function preparePromoteRecoveryBinding(
   store: TripleStore, contextGraphId: string, name: string, agentAddress: string,
@@ -153,7 +173,8 @@ export async function preparePromoteRecoveryBinding(
     if (!owner && !committed) await beforeUncommittedAdmission();
   }
   const intent = operation.kind === 'complete' ? operation.intent
-    : createPromoteOperationIntent({ operationId: createShareOperationId(), timestampMs: Date.now(),
+    : createPromoteOperationIntent({ operationId: createShareOperationId(),
+      timestampMs: await timeOfNextShare(store, { contextGraphId, subGraphName: opts?.subGraphName, ual: seal.kaUal! }),
       publisherPeerId: opts?.publisherPeerId, confirmationRequired: opts?.confirmBeforeCommit !== undefined,
       accessPolicy: opts?.accessPolicy ?? (seal.privateTripleCount ? 'ownerOnly' : 'public'), allowedPeers: opts?.allowedPeers });
   return validatePromoteRecoveryBinding({ version: 1, intent, inventoryRequired, sealDigest,

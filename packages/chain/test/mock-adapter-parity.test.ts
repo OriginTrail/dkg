@@ -216,6 +216,10 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   'poolHasFundableSigner',
   'enrichInsufficientPublisherFundsError',
   'looksLikeFundsRevert',
+  // Which wallet sends a publish when the chosen one is short of gas: the mock has one wallet and no balances.
+  'noteShortWallet',
+  'nextPublishWallet',
+  'nativeFloorFor',
   'walletKeyHash',
   'hasAdminPurpose',
   'hasOperationalPurpose',

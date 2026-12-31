@@ -46,8 +46,11 @@ test('never lists the process that asks or those it was started by', () => {
   try {
     mkdirSync(join(prefix, 'bin'));
     // The CLI itself asks, so its own command matches.
-    writeFileSync(join(prefix, 'bin/dkg'), `import(${JSON.stringify(program)}).then(({ nodeProcesses }) => console.log(JSON.stringify(nodeProcesses(${JSON.stringify(prefix)}))));`);
-    assert.equal(spawnSync(process.execPath, [join(prefix, 'bin/dkg'), 'start'], { encoding: 'utf8' }).stdout.trim(), '[]');
+    writeFileSync(join(prefix, 'bin/dkg'),
+      'import(process.env.PROGRAM).then(({ nodeProcesses }) => console.log(JSON.stringify(nodeProcesses(process.env.PREFIX))));');
+    const asked = spawnSync(process.execPath, [join(prefix, 'bin/dkg'), 'start'],
+      { encoding: 'utf8', env: { ...process.env, PROGRAM: program, PREFIX: prefix } });
+    assert.equal(asked.stdout.trim(), '[]', asked.stderr);
   } finally { rmSync(prefix, { recursive: true }); }
 });
 

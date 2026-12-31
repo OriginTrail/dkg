@@ -908,6 +908,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       requesterPeerId: this.peerId,
       phase,
       snapshotRef,
+      gzipForSeveral: true,
       refusalV1: phase === 'data' && !!syncSessionId && !includeSharedMemory && !exactAssetUals && !recovery,
       // Only a caller-supplied contiguous durable DATA watermark is gap-safe.
       sinceBatchId: phase === 'data' && !includeSharedMemory ? sinceBatchId : undefined,

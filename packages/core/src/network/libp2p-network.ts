@@ -18,10 +18,11 @@ import type {
   Address,
   DialOpts,
   PeerConnectOpts,
+  FindPeerOptions,
   PeerRecoveryStageOpts,
   ProtocolHandler,
 } from './network.js';
-import { connectLibp2pPeer, tryConnectLibp2pRecoveryStage } from './libp2p-peer-connect.js';
+import { Libp2pDialHistory, connectLibp2pPeer, tryConnectLibp2pRecoveryStage } from './libp2p-peer-connect.js';
 import type { DKGNode } from '../node.js';
 import { storedAddress } from '../peer-address-renewal.js';
 
@@ -81,6 +82,8 @@ export class LibP2PNetwork implements PeerConnectionNetwork {
       runOnLimitedConnection: true,
     });
   }
+
+  createDialHistory(peerId: NodeIdentity) { return new Libp2pDialHistory(peerId); }
 
   async connectPeer(
     peerId: NodeIdentity,
@@ -152,12 +155,12 @@ export class LibP2PNetwork implements PeerConnectionNetwork {
 
   async findPeer(
     peerId: NodeIdentity,
-    opts?: { signal?: AbortSignal; timeoutMs?: number },
+    opts?: FindPeerOptions,
   ): Promise<Address[]> {
     const pid = peerIdFromString(peerId);
     const timeoutMs = opts?.timeoutMs ?? DEFAULT_FIND_PEER_TIMEOUT_MS;
     const signal = opts?.signal ?? AbortSignal.timeout(timeoutMs);
-    const info = await this.node.libp2p.peerRouting.findPeer(pid, { signal });
+    const info = await this.node.libp2p.peerRouting.findPeer(pid, { signal, useCache: opts?.useCache });
     return (info?.multiaddrs ?? []).map((m) => m.toString());
   }
 }

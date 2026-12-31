@@ -112,10 +112,12 @@ type FinalizationAgentCapabilities = {
 interface QueuedPublishFinalizationServices {
   readonly agent: FinalizationAgentCapabilities;
   readonly publisher: Pick<DKGPublisher,
-    'clearPublishedKnowledgeAssetSwm' | 'clearRemainingSharedMemory' | 'clearSwmShareComplete'>;
+    'clearPublishedKnowledgeAssetSwm' | 'clearSwmShareComplete'>;
   readonly log: Pick<Logger, 'warn' | 'info'>;
   /** Holds the asset's lifecycle lock, so that no draft is opened or shared meanwhile. */
   readonly underLifecycleLock: (run: () => Promise<void>) => Promise<void>;
+  /** Clears every share of the graph, or none while another publish of it is open: the job is complete either way, and the log says why. */
+  readonly clearSharesOfGraph: () => Promise<unknown>;
   readonly observeConfirmedCatalog: (input: ConfirmedCatalogObligationInputV1) => Promise<void>;
   readonly onPostConfirmationStep?: LiftJobTailStepObserver;
 }
@@ -195,9 +197,8 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
       ), 'Failed to retire the legacy SWM boundary after confirmed local VM publish', 'legacySwmRetire');
     }
     if (request.clearSharedMemoryAfter === true) {
-      await required(() => publisher.clearRemainingSharedMemory(
-        request.contextGraphId, request.subGraphName, ctx,
-      ), `Failed to clear remaining SWM after confirmed queued publish of <${lifecycleUri}>`, 'remainingSwmClear');
+      await required(async () => { await services.clearSharesOfGraph(); },
+        `Failed to clear remaining SWM after confirmed queued publish of <${lifecycleUri}>`, 'remainingSwmClear');
     }
     await required(() => services.underLifecycleLock(() => agent._stampQueuedKnowledgeAssetVmPublishedLifecycle(
       request, result.ual,
