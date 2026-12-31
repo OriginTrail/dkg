@@ -115,7 +115,7 @@ describePerf('rootless exact-graph sync responder perf guard', () => {
       if (
         normalized.startsWith('SELECT ?g ?s ?p ?o WHERE {')
         && normalized.includes('VALUES ?g')
-        && normalized.includes('ORDER BY ?g ?s ?p ?o')
+        && normalized.includes('ORDER BY ?g ?s ?p ')
       ) {
         throw new Error(`rootless sync issued a global cross-graph page query: ${normalized}`);
       }

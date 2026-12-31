@@ -1,3 +1,4 @@
+import { ROW_ORDER } from './row-order.js';
 import { listStoredContextGraphOwnerCandidates } from './stored-context-graph-owners.js';
 import { readGraphInventoryByPrefix } from './graph-inventory-materialization.js';
 import type { Quad, QueryOptions, TripleStore } from './triple-store.js';
@@ -749,7 +750,7 @@ async function loadSharedMemoryQuadsPaged(
       VALUES ?g { ${graphValues} }
       GRAPH ?g { ${innerGraphPattern} }
     }
-    ORDER BY ?s ?p ?o
+    ORDER BY ${ROW_ORDER}
     OFFSET ${offset}
     LIMIT ${pageRows}`, queryOptions);
     if (result.type !== 'bindings' || result.bindings.length === 0) break;
