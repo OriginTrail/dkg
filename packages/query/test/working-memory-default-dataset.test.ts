@@ -33,6 +33,14 @@ describe('opt-in Working Memory default dataset', () => {
     ]);
   });
   afterEach(async () => { await store.close(); });
+  it('reports the same matching policy before and after the first draft', async () => {
+    const graph = 'SELECT * WHERE { GRAPH ?g { ?s ?p ?o } }';
+    for (const contextGraphId of [`${cg}-empty`, cg]) {
+      const request = { ...options, contextGraphId };
+      expect((await engine.query(join, request)).semantics).toBe('merged');
+      expect((await engine.query(graph, request)).semantics).toBe('per-asset');
+    }
+  });
   it('joins KAs with DISTINCT and paginates only authorized WM content', async () => {
     expect(await engine.query(join, options)).toEqual({ bindings: [{ name: '"A"' }, { name: '"B"' }], semantics: 'merged' });
     expect((await engine.query(join + ' LIMIT 1 OFFSET 1', options)).bindings).toEqual([{ name: '"B"' }]);

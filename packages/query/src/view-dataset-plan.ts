@@ -7,7 +7,7 @@ import {
 import {
   CURRENT_READ_GRAPH_VERSIONS, servingReadGraphGeneration,
   type ReadGraphStateRow, type ReadGraphVersions, type WorkingMemoryIdentityRule,
-  type SparqlEngineFamily, type QueryOptions as StoreQueryOptions,
+  type QueryOptions as StoreQueryOptions,
 } from '@origintrail-official/dkg-storage';
 import type { QueryOptions } from './query-engine.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';

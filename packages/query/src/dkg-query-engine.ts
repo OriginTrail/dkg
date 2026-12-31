@@ -604,6 +604,8 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
         async (listing, catalog) => graphCandidateIris(await this.collectViewGraphs(view, contextGraphId, options, facts, listing, catalog)));
     }
 
+    const mergedWorkingMemory = view === 'working-memory'
+      && options.includeContextGraphPartitions === true && !initialScope.hasGraphClause;
     if (allGraphs.length === 0) {
       reportRoutedGraphs([]);
       // PR #239 / r17-2: a zero-graph resolution (e.g. a `verifiable-memory`
@@ -613,7 +615,8 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       // for an ASK would look like a SELECT result and break clients that
       // rely on ASK's boolean binding; CONSTRUCT/DESCRIBE must carry
       // `quads: []`. Delegate to the shared kind-aware empty-result helper.
-      return emptyResultForSparql(sparql);
+      const empty = emptyResultForSparql(sparql);
+      return mergedWorkingMemory ? { ...empty, semantics: 'merged' } : empty;
     }
 
     assertExplicitGraphIrisAllowed(initialScope, allGraphs);
@@ -670,11 +673,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     // A catalog can opt into a single WM dataset so joins may span KAs.
     // Resolution above still selects only this Context Graph and agent's WM.
     // Explicit GRAPH queries retain their existing allow-set enforcement.
-    if (
-      view === 'working-memory' &&
-      options.includeContextGraphPartitions === true &&
-      !effectiveScope.hasGraphClause
-    ) {
+    if (mergedWorkingMemory) {
       const result = await this.execAndNormalize(
         reportGraphScopeRewrite(mergeDefaultGraphDataset(effectiveScope, datasetGraphs)), reads,
       );

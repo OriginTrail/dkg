@@ -10,7 +10,7 @@ import type { QueryMaterializationBudget } from './query-store-read-context.js';
 export interface QueryResult {
   bindings: Array<Record<string, string>>;
   quads?: Quad[];
-  /** The actual execution policy for a view query; absent for a query without a view. */
+  /** Matching policy for scoped queries. An unscoped query may omit this field. */
   semantics?: ViewQuerySemantics;
   /** Set when a query without a context graph was not run because the caller may not read every graph. */
   denied?: QueryDenial;
