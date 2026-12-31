@@ -120,7 +120,8 @@ describe('an asset that does not come', () => {
 
   it.each(places)('stores the others when the rows of the %s are not those that were published', async (_name, bad) => {
     const m = await createMember({ assets: 10, damaged: [bad] });
-    await m.passes(2);
+    // On Blazegraph the owner looks at the rows before it answers, so that asset is asked for alone first.
+    await m.passes(3);
     expect(await m.held()).toEqual(upTo(10).filter((ordinal) => ordinal !== bad));
   });
 

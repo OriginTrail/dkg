@@ -489,16 +489,16 @@ describe('async shares acquire durable replay authority before promotion', () =>
     let release!: () => void, entered!: () => void, paused = false;
     const blocked = new Promise<void>(r => { release = r; }), reached = new Promise<void>(r => { entered = r; });
     const pause = async () => { if (!paused) { paused = true; entered(); await blocked; } };
-    const query = f.store.query.bind(f.store), del = f.store.deleteByPattern.bind(f.store);
+    const query = f.store.query.bind(f.store), del = f.store.deleteByPatternWithoutCount.bind(f.store);
     vi.spyOn(f.store, 'query').mockImplementation(async (sparql, options) => {
       const rows = await query(sparql, options);
       if (stage === 'lookup' && options?.source === 'agent.publish.pointerVmGuard') await pause();
       return rows;
     });
-    const deletes = vi.spyOn(f.store, 'deleteByPattern').mockImplementation(async (pattern, options) => {
-      const result = await del(pattern, options);
+    // The node deletes without a count.
+    const deletes = vi.spyOn(f.store, 'deleteByPatternWithoutCount').mockImplementation(async (pattern, options) => {
+      await del(pattern, options);
       if (stage === 'deletion' && pattern.subject === subject && pattern.predicate === predicate) await pause();
-      return result;
     });
     const inserts = vi.spyOn(f.store, 'insert');
     const pointer = () => query(`CONSTRUCT { <${subject}> <${predicate}> ?o } WHERE { GRAPH <${graph}> { <${subject}> <${predicate}> ?o } }`);
