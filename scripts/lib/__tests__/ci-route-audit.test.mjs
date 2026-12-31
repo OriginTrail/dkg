@@ -126,6 +126,29 @@ test('protected replay reports only lost checks, including non-source files and 
   assert.equal(routeReport({ status: 'pass', details: fixed }, pin).warning, undefined);
 });
 
+test('identical planners import the routing rules from their own revisions', async () => {
+  const planner = `
+    import { needsBuild } from './ci-routing.mjs';
+    export const CI_LANES = ['contracts'];
+    export const EVM_SCOPES = [];
+    export function planCi({ changeEntries }) {
+      return { lanes: { contracts: false }, evmScopes: [], abiFreshnessRelevant: false,
+        buildChecks: needsBuild(changeEntries[0].paths[0]) };
+    }
+    export const needsSharedBuild = plan => plan.buildChecks;
+  `;
+  const compare = stale => replay(snapshot, endpoint => {
+    if (!endpoint.startsWith('contents/')) return fixture(endpoint, { paths: [buildOnly, readme] });
+    const [file, ref] = endpoint.slice('contents/'.length).split('?ref=');
+    if (file === 'scripts/lib/ci-delta.mjs') return blob(file, planner);
+    assert.equal(file, 'scripts/lib/ci-routing.mjs');
+    return blob(file, stale && ref === pin ? 'export const needsBuild = () => false;'
+      : `export const needsBuild = file => file === ${JSON.stringify(buildOnly)};`);
+  });
+  assert.deepEqual((await compare(true)).omissions, [{ file: buildOnly, missing: ['build'] }]);
+  assert.deepEqual((await compare(false)).omissions, []);
+});
+
 test('a current pin reuses the protected planner and downloads its modules once', async () => {
   const downloaded = [];
   const result = await replay({ ...snapshot, controller: { pin: commit } }, (endpoint) => {
