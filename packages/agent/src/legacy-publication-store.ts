@@ -21,25 +21,20 @@ type RouteFact = typeof routeFacts[number];
 const routeFact = (fact: RouteFact) => `"${fact}"`;
 const isRouteFact = (value: string): value is RouteFact => routeFacts.some(fact => fact === value);
 export type Status = 'present' | 'missing' | 'unknown';
-type Skip = { mode: 'skip' };
-type Recover = { mode: 'recover' };
-type Compare = { mode: 'compare'; publishedGraphs: readonly string[] };
-export type OldSharePolicy = Skip | Recover | Compare;
-export type Presence =
-  | { status: 'unknown'; reason: string }
-  | { status: 'unmarked'; oldShare: Recover }
-  | { status: 'missing'; oldShare: Skip | Recover }
-  | { status: 'present'; oldShare: Skip | Compare };
-
-export function published(status: 'present' | 'missing', graphs: readonly string[], namespaceEstablished: boolean): Presence {
-  // Only an established namespace can identify the share to consume.
-  if (status === 'missing') return { status, oldShare: { mode: namespaceEstablished ? 'recover' : 'skip' } };
-  return { status, oldShare: namespaceEstablished ? { mode: 'compare', publishedGraphs: graphs } : { mode: 'skip' } };
-}
-
 export type MemberCheck = { hasPrivate: boolean; shared: boolean };
-function memberCheck(hasPrivate: boolean, shared: boolean): MemberCheck | undefined {
-  return hasPrivate || shared ? { hasPrivate, shared } : undefined;
+type Ownership = 'disjoint' | 'shared' | 'unresolved';
+
+// A private commitment always needs an anchored member check. A named
+// public collision needs owner labels before it can be classified.
+type PublicDecision = Members | { status: 'present' | 'missing' };
+function nextStep(hasPrivate: boolean, ownership: 'shared' | 'disjoint', complete: boolean): PublicDecision;
+function nextStep(hasPrivate: boolean, ownership: Ownership, complete?: boolean): PublicDecision | { status: 'check-public' };
+function nextStep(hasPrivate: boolean, ownership: Ownership, complete?: boolean) {
+  if (hasPrivate || ownership === 'shared') {
+    return { status: 'check-members' as const, requirement: { hasPrivate, shared: ownership !== 'disjoint' } };
+  }
+  if (ownership === 'unresolved' || complete === undefined) return { status: 'check-public' as const };
+  return { status: complete ? 'present' as const : 'missing' as const };
 }
 
 type Route = {
@@ -47,7 +42,11 @@ type Route = {
 };
 
 type Members = { status: 'check-members'; requirement: MemberCheck };
-type Discovery = Presence | ({ route: Route } & ({ status: 'check-public' } | Members));
+type Discovery =
+  | { status: 'unknown'; reason: string }
+  | { status: 'unmarked' }
+  | { status: 'present' | 'missing'; replicas: string[]; namespaceEstablished: boolean }
+  | ({ route: Route } & ({ status: 'check-public' } | Members));
 
 function union(graphs: string[], pattern: string): string {
   return graphs.map(graph => `{ GRAPH <${assertSafeIri(graph)}> { ${pattern} } }`).join(' UNION ');
@@ -135,21 +134,22 @@ export async function legacyRoute(store: TripleStore, asset: Asset): Promise<Dis
     else if (isRouteFact(fact)) facts.add(fact);
     else return { status: 'unknown', reason: 'unrecognized presence result' };
   }
-  if (!facts.has('marked')) return { status: 'unmarked', oldShare: { mode: 'recover' } };
+  if (!facts.has('marked')) return { status: 'unmarked' };
   // A persistent label conflict will not be fixed by re-reading the
   // same metadata. Ask for recovery without trusting either namespace.
-  if (names.size > 1) return published('missing', [], false);
+  if (names.size > 1) return { status: 'missing', replicas: [], namespaceEstablished: false };
   const inferred = names.size ? stripLiteral([...names][0]!) : undefined;
   if (inferred !== undefined && !validateSubGraphName(inferred).valid) {
-    return published('missing', [], false);
+    return { status: 'missing', replicas: [], namespaceEstablished: false };
   }
   // For a named payload, a competing link must be checked against
   // its own namespace before it can force an anchor read.
   const subGraphName = hint ?? inferred;
-  const namedOverlap = !!subGraphName && facts.has('shared');
-  const snapshot = memberCheck(facts.has('private'), facts.has('shared') && (!namedOverlap || facts.has('private')));
-  if (!snapshot && !namedOverlap && inferred === undefined && !facts.has('detail')) {
-    return published(facts.has('held') && !facts.has('missing') ? 'present' : 'missing', publishedGraphs.replicas, true);
+  const ownership = !facts.has('shared') ? 'disjoint' : subGraphName ? 'unresolved' : 'shared';
+  const complete = inferred !== undefined || facts.has('detail') ? undefined : facts.has('held') && !facts.has('missing');
+  const decision = nextStep(facts.has('private'), ownership, complete);
+  if (decision.status !== 'check-members' && decision.status !== 'check-public') {
+    return { status: decision.status, replicas: publishedGraphs.replicas, namespaceEstablished: true };
   }
   const marker = union(meta, `<${ual}> <${DKG}status> "confirmed"`);
   const labels = union(meta, `<${ual}> <${DKG}subGraphName> ?name`);
@@ -159,7 +159,7 @@ export async function legacyRoute(store: TripleStore, asset: Asset): Promise<Dis
        FILTER NOT EXISTS { { ${labels} } FILTER(STR(?name) != ${sparqlString(inferred)}) }`;
   const route = { marker, meta, namespaceGuard, subGraphName, namespaceEstablished: hint !== undefined || inferred === undefined,
     ...(inferred === undefined ? publishedGraphs : legacyPublishedGraphs({ ...asset, subGraphName: inferred })) };
-  return snapshot ? { status: 'check-members', route, requirement: snapshot } : { status: 'check-public', route };
+  return { ...decision, route };
 }
 
 export type PrivateSnapshot = {
@@ -248,8 +248,7 @@ export function memberReader(store: TripleStore, { meta, data, marker, namespace
       names.set(binding.other, label);
       return previous !== undefined && previous !== label;
     });
-    const requirement = memberCheck(row.hasPrivate !== undefined, shared);
-    return requirement ? { status: 'check-members', requirement } : { status: row.complete === undefined ? 'missing' : 'present' };
+    return nextStep(row.hasPrivate !== undefined, shared ? 'shared' : 'disjoint', row.complete !== undefined);
   }
 
   function childPattern(scope: ChildScope): string {

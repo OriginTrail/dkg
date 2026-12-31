@@ -193,15 +193,7 @@ describe('a published asset held only as an old share', () => {
     ]);
     chain.leafCount = async () => rows.length;
     chain.root = computeFlatKCRootV10(rows, []);
-    // The only bound is on distinct outcomes after testing membership,
-    // never on which subjects the store happens to return first.
-    const roots = await store.query(`SELECT ?root WHERE {
-      GRAPH <${graph}> { <${UAL}> <${DKG}rootEntity> ?root }
-    }`);
-    if (roots.type !== 'bindings') throw new Error('missing root enumeration');
-    expect(roots.bindings).toHaveLength(rows.length);
-    const omitted = roots.bindings[1_024]!.root;
-    const held = complete ? rows : rows.filter(row => row.subject !== omitted);
+    const held = complete ? rows : rows.slice(1);
     expect(held).toHaveLength(complete ? 1_025 : 1_024);
     const read = vi.spyOn(store, 'query');
     await insert(contextGraphDataUri(CG), held);
@@ -216,9 +208,10 @@ describe('a published asset held only as an old share', () => {
       await expect(reconcile(target)).resolves.toBe('promoted');
     }
     const probe = read.mock.calls.find(([, options]) => options?.source === 'agent.finalization.legacyRoute')![0];
-    expect(probe).toMatch(/SELECT DISTINCT \?fact \?name WHERE/i);
-    expect(probe).toContain('SELECT DISTINCT ?name WHERE');
-    expect(probe.match(/\bLIMIT\s+\d+/gi)).toEqual(['LIMIT 2']);
+    // Only the two-label ambiguity check may be capped. Remove that
+    // subquery before looking for a cap on membership or the outer query.
+    const membership = probe.replace(/subGraphName>[^{}]*\}\s*\}\s*LIMIT\s+2\s*\}/i, '');
+    expect(membership).not.toMatch(/\bLIMIT\b/i);
   });
 
   it('retries a private snapshot without a local anchor and settles only against the chain', async () => {

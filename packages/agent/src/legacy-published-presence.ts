@@ -4,10 +4,25 @@ import { ethers } from 'ethers';
 import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import {
-  legacyRoute, memberReader, published, SKOLEM, type Asset, type MemberCheck, type Presence,
+  legacyRoute, memberReader, SKOLEM, type Asset, type MemberCheck,
   type PrivateSnapshot, type ReadSnapshot, type Status,
 } from './legacy-publication-store.js';
-export type { OldSharePolicy, Presence } from './legacy-publication-store.js';
+
+type Skip = { mode: 'skip' };
+type Recover = { mode: 'recover' };
+type Compare = { mode: 'compare'; publishedGraphs: readonly string[] };
+export type OldSharePolicy = Skip | Recover | Compare;
+export type Presence =
+  | { status: 'unknown'; reason: string }
+  | { status: 'unmarked'; oldShare: Recover }
+  | { status: 'missing'; oldShare: Skip | Recover }
+  | { status: 'present'; oldShare: Skip | Compare };
+
+function published(status: 'present' | 'missing', graphs: readonly string[], namespaceEstablished: boolean): Presence {
+  // Only an established namespace can identify the share to consume.
+  if (status === 'missing') return { status, oldShare: { mode: namespaceEstablished ? 'recover' : 'skip' } };
+  return { status, oldShare: namespaceEstablished ? { mode: 'compare', publishedGraphs: graphs } : { mode: 'skip' } };
+}
 
 /** A marker alone cannot settle an older asset. Check all linked subjects
  * and revalidate the routing evidence in the snapshot that decides it. */
@@ -15,7 +30,11 @@ export async function legacyPublishedPresence(store: TripleStore, asset: Asset):
   let step = 'legacy route';
   try {
     const next = await legacyRoute(store, asset);
-    if (next.status !== 'check-public' && next.status !== 'check-members') return next;
+    if (next.status === 'unknown') return next;
+    if (next.status === 'unmarked') return { status: 'unmarked', oldShare: { mode: 'recover' } };
+    if (next.status !== 'check-public' && next.status !== 'check-members') {
+      return published(next.status, next.replicas, next.namespaceEstablished);
+    }
     step = 'published subjects';
     const { replicas, namespaceEstablished } = next.route;
     const reader = memberReader(store, next.route, asset.ual);
