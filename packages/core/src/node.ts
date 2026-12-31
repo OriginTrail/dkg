@@ -33,7 +33,8 @@ import { webSockets } from '@libp2p/websockets';
 import { noise } from '@libp2p/noise';
 import { yamux } from '@libp2p/yamux';
 import { bootstrap } from '@libp2p/bootstrap';
-import { kadDHT, type KadDHT } from '@libp2p/kad-dht';
+import { type RefreshableDHT, withDeferredCircuits } from './network/fresh-peer-lookup.js';
+import { kadDHT } from '@libp2p/kad-dht';
 import { gossipsub, type GossipSub } from '@libp2p/gossipsub';
 import { mdns } from '@libp2p/mdns';
 import { identify, identifyPush } from '@libp2p/identify';
@@ -68,7 +69,7 @@ export {
 } from './network/address-policy.js';
 
 export interface DKGServices extends Record<string, unknown> {
-  dht: KadDHT;
+  dht: RefreshableDHT;
   pubsub: GossipSub;
   identify: unknown;
   ping: Ping;
@@ -815,13 +816,13 @@ export class DKGNode {
       identify: identify(), identifyPush: identifyPush(),
       ping: ping(),
       connectionsOutsideCallers: connectionsOutsideCallers(),
-      dht: kadDHT(buildKadDHTOptions(
+      dht: withDeferredCircuits(kadDHT(buildKadDHTOptions(
         this.config,
         dhtProtocolForNetwork(
           this.config.networkIdentity?.networkId,
           this.config.networkIdentity?.chainId,
         ),
-      )),
+      ))),
       pubsub: gossipsub({
         emitSelf: false,
         allowPublishToZeroTopicPeers: true,

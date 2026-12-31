@@ -61,7 +61,10 @@ export class DialHistory implements PeerDialHistory {
   // This is the set unavailable to a second walk, including relay slots
   // which the original walk did not have the budget to try.
   private readonly excluded = new Set<Address>();
-  constructor(private readonly key: (address: Address) => string = address => address) {}
+  constructor(
+    private readonly key: (address: Address) => string = address => address,
+    private readonly prefer: (address: Address) => boolean = () => false,
+  ) {}
 
   excludeFromRefresh(address: Address): void { this.excluded.add(this.key(address)); }
   canRefresh(address: Address): boolean {
@@ -69,25 +72,32 @@ export class DialHistory implements PeerDialHistory {
     return !!key && !this.excluded.has(key);
   }
   fresh(routes: readonly Address[]): Address[] {
-    const seen = new Set<Address>();
-    return routes.filter(address => {
+    const chosen = new Map<string, Address>();
+    for (const address of routes) {
+      if (!this.canRefresh(address)) continue;
       const key = this.key(address);
-      if (seen.has(key) || !this.canRefresh(address)) return false;
-      seen.add(key);
-      return true;
-    });
+      if (!chosen.has(key) || this.prefer(address)) chosen.set(key, address);
+    }
+    return [...chosen.values()];
   }
 }
 
 /** The time one address gets when the caller names none. */
 export const DEFAULT_CANDIDATE_TIMEOUT_MS = 5_000;
 
-export interface PeerConnectOpts {
-  /** One mutable context per logical connection. Forward it unchanged so
-   * the transport can carry its own dial policy across a fresh lookup. */
-  dialContext?: PeerDialHistory;
-  /** A refresh may try only newly resolved routes, without transport fallbacks. */
-  fallback?: 'none' | 'relays' | 'all';
+export const MAX_REFRESH_DIAL_MS = 10_000;
+const MIN_REFRESH_CANDIDATE_MS = 2_000;
+
+/** Limit a fresh route without extending either deadline or a shorter caller cap. */
+export function refreshCandidateTimeout(count: number, cap = DEFAULT_CANDIDATE_TIMEOUT_MS): number {
+  if (!count) return cap;
+  return Math.min(cap, Math.max(MIN_REFRESH_CANDIDATE_MS, Math.floor(MAX_REFRESH_DIAL_MS / count)));
+}
+
+export type PeerConnectOpts = (
+  | { phase?: 'initial'; dialContext?: PeerDialHistory; fallback?: 'none' | 'relays' | 'all' }
+  | { phase: 'refresh'; dialContext: PeerDialHistory; fallback?: 'none' }
+) & {
   /** One caller-owned deadline shared by resolution and every dial attempt. */
   signal?: AbortSignal;
   /** Per-candidate cap so one stale route cannot starve later candidates. */
@@ -98,7 +108,7 @@ export interface PeerConnectOpts {
   skipIdentityFallback?: boolean;
   /** Explicitly try resolved, terminal target-bound private direct routes. */
   allowResolvedPrivateDirect?: boolean;
-}
+};
 
 interface PeerRecoveryStageBase {
   dialContext?: PeerDialHistory;
@@ -178,6 +188,9 @@ export interface Network {
    */
   addKnownAddresses(peerId: NodeIdentity, addrs: Address[]): Promise<void>;
 
+  /** A transport may defer persistence of routes that still need a successful dial. */
+  prepareFreshRoutes?(routes: Address[], prime: (routes: Address[]) => Promise<Address[]>): Promise<Address[]>;
+
   /**
    * Optional: ask the transport's peer-routing layer to find addresses
    * for `peerId`. For libp2p this is a Kademlia DHT walk; for future
@@ -208,6 +221,9 @@ export interface Network {
  * and open protocol streams.
  */
 export interface PeerConnectionNetwork extends Network {
+  /** Opt in only when the transport divides the shared budget across usable routes itself. */
+  plansRefreshTimeouts?: boolean;
+
   /** Transport-specific route equivalence and fallback reservations. */
   createDialHistory?(peerId: NodeIdentity): PeerDialHistory;
   /**
