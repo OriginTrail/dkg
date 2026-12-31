@@ -91,9 +91,12 @@ it.each([
   ['1.50', '1.5', 'double', true], ['1.50', '1.51', 'double', false], ['1', 'true', 'boolean', true], ['1', 'false', 'boolean', false],
   ['PT60S', 'PT1M', 'duration', true], ['PT60S', 'PT2M', 'duration', false],
   ['10:40:28.300+00:00', '10:40:28.3Z', 'time', true], ['10:40:28+01:00', '09:40:28Z', 'time', true], ['10:40:28.300', '10:40:28.3', 'time', true],
-  ['10:40:28.30010Z', '10:40:28.3001Z', 'time', true], ['10:40:28.3001Z', '10:40:28.3Z', 'time', false], ['10:40:28', '10:40:28Z', 'time', false],
+  ['10:40:28.30010Z', '10:40:28.3001Z', 'time', true], ['10:40:28.3001Z', '10:40:28.3Z', 'time', false],
+  ['10:40:28.3001Z', '10:40:28.3002Z', 'time', false], ['10:40:28', '10:40:28Z', 'time', false],
   ['2026-11-03T10:40:28.000', '2026-11-03T10:40:28', 'dateTime', true], ['2026-11-03T10:40:28', '2026-11-03T10:40:28Z', 'dateTime', false],
-  ['2026-11-03T24:00:00', '2026-11-04T00:00:00', 'dateTime', true], ['a.b', 'ab', 'dateTime', false],
+  ['2026-11-03T24:00:00', '2026-11-04T00:00:00', 'dateTime', true],
+  // The built-in store writes this hour 24 as the next day, too.
+  ['2026-11-03T24:30:00Z', '2026-11-04T00:30:00Z', 'dateTime', true], ['a.b', 'ab', 'dateTime', false],
   ['2026-11-03T11:40:28.3001+01:00', '2026-11-03T10:40:28.3001Z', 'dateTime', true],
   ['2026-11-03+00:00', '2026-11-03Z', 'date', true], ['2026-11-03Z', '2026-11-03', 'date', false], ['2026-11-03+01:00', '2026-11-02Z', 'date', false],
   ['2026-11-03+01:00', '2026-11-02', 'date', false], ['---03+00:00', '---03Z', 'gDay', true], ['---03Z', '---03', 'gDay', false],
@@ -108,7 +111,8 @@ it('compares a time with very many digits in one pass', () => {
 const [moment, price] = [dt('2026-11-03T10:40:28.300Z'), typed('1.50', 'decimal')];
 it.each([
   [moment, dt('2026-11-03T11:40:28.300+01:00'), true], [moment, dt('2026-11-03T10:40:28.301Z'), false],
-  [moment, dt('2026-11-03T10:40:28.3001Z'), false], [moment, '"2026-11-03T10:40:28.300Z"', false], [moment, 'urn:different', false],
+  [moment, dt('2026-11-03T10:40:28.3001Z'), false], [dt('2026-11-03T10:40:28.3001Z'), dt('2026-11-03T10:40:28.3002Z'), false],
+  [moment, '"2026-11-03T10:40:28.300Z"', false], [moment, 'urn:different', false],
   [price, typed('1.5', 'decimal'), true], [price, typed('1.51', 'decimal'), false], [price, typed('1.50', 'double'), false], [price, '"1.50"', false],
   [typed('PT60S', 'duration'), typed('PT2M', 'duration'), false], [typed('1', 'boolean'), typed('false', 'boolean'), false],
   [typed('1.50', 'double'), typed('1.51', 'double'), false],
