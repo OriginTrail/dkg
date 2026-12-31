@@ -1,5 +1,4 @@
-import { VIEW_QUERY_SEMANTICS } from '@origintrail-official/dkg-core/query-result';
-import { validateSubGraphName, validateAssertionName } from '@origintrail-official/dkg-core';
+import { VIEW_QUERY_SEMANTICS, validateSubGraphName, validateAssertionName } from '@origintrail-official/dkg-core';
 /**
  * DKG MCP read-tool registrations. Every tool:
  *   - Takes a `DkgClient` + resolved `DkgConfig` so it can honour the
