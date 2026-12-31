@@ -299,8 +299,8 @@ describe('a store that cannot limit its answers, asked for the size first', () =
     await expect(unknown(store, { maxQuadCount: 2 })).rejects.toMatchObject({ kind: 'limit', code: 'QUAD_COUNT_LIMIT_EXCEEDED', actual: 3, limit: 2 });
     await expect(known(store, 3, { maxQuadCount: 2 })).rejects.toMatchObject({ kind: 'limit', code: 'QUAD_COUNT_LIMIT_EXCEEDED', actual: 3, limit: 2 });
     await expect(known(store, 2)).rejects.toMatchObject({ kind: 'integrity', code: 'QUAD_COUNT_MISMATCH', expected: 2, actual: 3 });
-    for (const read of [unknown(store, { maxNQuadsBytes: 60 }), known(store, 3, { maxNQuadsBytes: 60 })]) {
-      await expect(read).rejects.toMatchObject({ kind: 'limit', code: 'NQUADS_BYTE_LIMIT_EXCEEDED', limit: 60 });
+    for (const read of [() => unknown(store, { maxNQuadsBytes: 60 }), () => known(store, 3, { maxNQuadsBytes: 60 })]) {
+      await expect(read()).rejects.toMatchObject({ kind: 'limit', code: 'NQUADS_BYTE_LIMIT_EXCEEDED', limit: 60 });
     }
   });
 });
