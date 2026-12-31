@@ -28,7 +28,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Logger } from '@origintrail-official/dkg-core';
 import { StoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
 import type { ActiveLiftJobClaim } from '../src/index.js';
-import { executePublishWithWriteAhead, warnIfUnrecorded } from '../src/async-lift-write-ahead.js';
+import { executePublishWithWriteAhead } from '../src/async-lift-write-ahead.js';
 import { TX_HASH, confirmedPublishResult, createAsyncLift2270Harness, expectFailed, scheduledDelay } from './_helpers/async-lift-2270-harness.js';
 import { seedLegacyRawLiftTestJob } from './_helpers/legacy-raw-lift.js';
 import { KA_VM_VALIDATION, kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
@@ -553,10 +553,9 @@ describe('GH#2940 store-scheduler rejection vs transaction-submission timeout: c
             write = before({ txHash: confirmed.onChainResult.txHash });
             return confirmed;
           },
+          confirmation: value => value,
         });
         if (result.kind !== 'succeeded') throw result.error;
-        expect(result.recordedDurable).toBe(false);
-        warnIfUnrecorded(result.recordedDurable, result.value);
         expect(warn).toHaveBeenCalledOnce();
         expect(warn.mock.calls[0]![1]).toContain('onBeforeBroadcast');
       } finally {
@@ -566,12 +565,20 @@ describe('GH#2940 store-scheduler rejection vs transaction-submission timeout: c
       }
     });
 
-    it('only warns on confirmed transactions with a hash and no durable record', () => {
+    it('only warns on confirmed transactions with a hash and no durable record', async () => {
       const warn = vi.spyOn(Logger.prototype, 'warn');
       try {
-        warnIfUnrecorded(true, confirmedPublishResult());
-        warnIfUnrecorded(false, { ...confirmedPublishResult(), status: 'tentative' });
-        warnIfUnrecorded(false, { status: 'confirmed' });
+        for (const confirmation of [
+          () => ({ ...confirmedPublishResult(), status: 'tentative' as const }),
+          () => ({ status: 'confirmed' as const }),
+          () => undefined,
+          () => { throw new Error('diagnostic unavailable'); },
+        ]) {
+          const result = await executePublishWithWriteAhead({
+            confirmation, recordBeforeSend: async () => {}, execute: async () => 'done',
+          });
+          expect(result).toEqual({ kind: 'succeeded', value: 'done' });
+        }
         expect(warn).not.toHaveBeenCalled();
       } finally { warn.mockRestore(); }
     });
@@ -579,6 +586,7 @@ describe('GH#2940 store-scheduler rejection vs transaction-submission timeout: c
     it.each(['not-reached', 'rolled-back-pre-send', 'recorded-durable'] as const)(
       'proves no dispatch only without a durable write-ahead (%s)', async stage => {
         const result = await executePublishWithWriteAhead({
+          confirmation: () => undefined,
           recordBeforeSend: async () => { if (stage === 'rolled-back-pre-send') throw new Error('flush failed'); },
           execute: async onBeforeBroadcast => {
             if (stage !== 'not-reached') await onBeforeBroadcast({ txHash: '0x1234' });

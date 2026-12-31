@@ -9,9 +9,10 @@ type Confirmation = Pick<PublishResult, 'status' | 'onChainResult'>;
 type BeforeBroadcast = (record: PreBroadcastRecord) => Promise<void>;
 interface WriteAheadExecution<T> {
   readonly recordBeforeSend: BeforeBroadcast;
+  readonly confirmation: (value: T) => Confirmation | undefined;
   readonly execute: (onBeforeBroadcast: BeforeBroadcast) => Promise<T>;
 }
-type WriteAheadSuccess<T> = { readonly kind: 'succeeded'; readonly value: T; readonly recordedDurable: boolean };
+type WriteAheadSuccess<T> = { readonly kind: 'succeeded'; readonly value: T };
 type PublishExecutionResult<T> =
   | WriteAheadSuccess<T>
   | { readonly kind: 'failed'; readonly error: unknown; readonly evidence: ExecutionFailureEvidence };
@@ -35,17 +36,17 @@ export async function executePublishWithWriteAhead<T>(input: WriteAheadExecution
     if (error instanceof StaleLiftJobClaimError) throw error;
     return { kind: 'failed', error, evidence: { neverDispatched: !recordedDurable } };
   }
-  return { kind: 'succeeded', value, recordedDurable };
-}
-
-/** A diagnostic must never turn a confirmed execution into a retry. */
-export function warnIfUnrecorded(recordedDurable: boolean, result: Confirmation): void {
-  if (recordedDurable) return;
-  try {
-    if (result.status === 'confirmed' && result.onChainResult?.txHash) {
-      log.warn(createOperationContext('publish'), 'Executor confirmed a transaction without a durable onBeforeBroadcast record');
-    }
-  } catch { /* observational only */ }
+  // Diagnostics (including a custom selector) must never turn a
+  // confirmed publication into a retry or warn about a detached attempt.
+  if (!recordedDurable) {
+    try {
+      const result = input.confirmation(value);
+      if (result?.status === 'confirmed' && result.onChainResult?.txHash) {
+        log.warn(createOperationContext('publish'), 'Executor confirmed a transaction without a durable onBeforeBroadcast record');
+      }
+    } catch { /* observational only */ }
+  }
+  return { kind: 'succeeded', value };
 }
 
 type KnowledgeAssetVmPublishExecutionResult<T> =
