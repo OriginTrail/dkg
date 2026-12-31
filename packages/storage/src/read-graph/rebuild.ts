@@ -64,7 +64,7 @@ import {
   readGraphRebuildFrom,
   readStoredReadGraphBuildProgress,
   type MemberCounts,
-  type ReadGraphBuildProgress,
+  type ReadGraphBuildProgress, type StoredReadGraphBuildProgress,
 } from './build-progress.js';
 import { listReadGraphMemberGraphs, type ReadGraphMemberGraphs } from './member-listing.js';
 import { matchesGraphNameTest, readGraphMembership, type GraphNameTest } from './membership.js';
@@ -330,7 +330,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
    * restore of the store meanwhile may take back copies it counts: the journal then keeps a start-up from going on from it.
    * Returns the row `planned` and the one the store then holds, `started`: the build, with its progress, is the planned one's.
    */
-  async start(stored: ReadGraphStateRow | undefined, recorded: ReadGraphBuildProgress | undefined, membership: GraphNameTest): Promise<{
+  async start(stored: ReadGraphStateRow | undefined, recorded: StoredReadGraphBuildProgress | undefined, membership: GraphNameTest): Promise<{
     readonly planned: ReadGraphStateRow; readonly started: ReadGraphStateRow | undefined; readonly kept?: ReadGraphBuildProgress;
   }> {
     if (stored === undefined) {
@@ -511,7 +511,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
   }
 
   /** The record of progress stored for this read graph (`./build-progress.ts`), under the lock the caller holds. */
-  recordedProgress(): Promise<ReadGraphBuildProgress | undefined> {
+  recordedProgress(): Promise<StoredReadGraphBuildProgress | undefined> {
     this.trace.at('progress record', { action: 'read' });
     return readStoredReadGraphBuildProgress(this.maintenance, this.readGraph, this.options);
   }
