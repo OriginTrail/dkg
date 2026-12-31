@@ -10,12 +10,17 @@
     "vitest.unit.config.ts",
     "test/rfc64-unregistered-seed-fetch-agent.test.ts",
     "-t",
-    "reserves\\ window\\ slots\\ for\\ non\\-core\\ peers\\ so\\ a\\ lone\\ edge\\ author\\ is\\ asked\\ in\\ the\\ first\\ window",
+    "Rfc64SeedFetchMethods\\ replica\\ peer\\ selection\\ reserves\\ window\\ slots\\ for\\ non\\-core\\ peers\\ so\\ a\\ lone\\ edge\\ author\\ is\\ asked\\ in\\ the\\ first\\ window",
     "--reporter=json",
     "--outputFile=<report>"
   ],
   "exitCode": 0,
-  "rawReportSha256": "5a8208c99c807bdbea113870100ae1ca90a4fb5ce5d669de69487cf6a9dfed0d",
+  "rawReportSha256": "958806481b79f2ad10846d47cec354c613792bd6364bc6d257da1979848a065c",
+  "retainedReport": {
+    "file": "test-policy/incidents/evidence/GH-3467/green-report.json",
+    "sha256": "e88c936fa2c9b8df0fa7c3fe2268376f794d1819287325cf067960abaed15009",
+    "normalization": "checkout and linked dependency roots replaced with <checkout>; JSON formatted"
+  },
   "assertions": [
     {
       "ancestorTitles": [
@@ -24,7 +29,7 @@
       "fullName": "Rfc64SeedFetchMethods replica peer selection reserves window slots for non-core peers so a lone edge author is asked in the first window",
       "status": "passed",
       "title": "reserves window slots for non-core peers so a lone edge author is asked in the first window",
-      "duration": 3.1787079999994603,
+      "duration": 23.928750000006403,
       "failureMessages": [],
       "meta": {},
       "tags": []

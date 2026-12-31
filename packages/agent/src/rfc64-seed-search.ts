@@ -48,7 +48,7 @@ export interface SeedSearchInput<Fetched> {
   /** How many connected peers the round may ask. */
   readonly maxPeers: number;
   /** Ask these connected peers; null when none gave a valid answer. `once`: a single attempt per peer. */
-  readonly fetch: (peerIds: readonly string[], options: { readonly signal?: AbortSignal; readonly once: boolean }) => Promise<Fetched | null>;
+  readonly fetch: (peerIds: readonly string[], options: { readonly signal?: AbortSignal; readonly once: boolean; readonly onDispatch: (peerId: string) => void }) => Promise<Fetched | null>;
   /** Keep the first valid answer. Called at most once. */
   readonly store: (fetched: Fetched) => Promise<void>;
   readonly signal?: AbortSignal;
@@ -56,7 +56,7 @@ export interface SeedSearchInput<Fetched> {
 
 export interface SeedSearchResult {
   readonly outcome: 'fetched' | 'no-connected-peers' | 'not-found' | OwnerSearchMiss;
-  /** How many connected peers the round asked. */
+  /** How many distinct peers the round and the owner search actually contacted. */
   readonly askedPeers: number;
 }
 
@@ -87,9 +87,11 @@ export async function searchSeed<Fetched>(agent: DKGAgent, input: SeedSearchInpu
   const asked = new Set<string>();
   const askedAsOwner = new Set<string>();
 
+  const dispatched = new Set<string>();
+  const onDispatch = (peerId: string) => { dispatched.add(peerId); };
   let stored: Promise<void> | undefined;
   const ask = async (peerIds: readonly string[], once = false): Promise<boolean> => {
-    const fetched = await input.fetch(peerIds, { ...(signal === undefined ? {} : { signal }), once });
+    const fetched = await input.fetch(peerIds, { ...(signal === undefined ? {} : { signal }), once, onDispatch });
     if (fetched === null) return false;
     stored ??= input.store(fetched).catch((error: unknown) => {
       stop.abort(error);
@@ -106,7 +108,7 @@ export async function searchSeed<Fetched>(agent: DKGAgent, input: SeedSearchInpu
     });
     if (ownerAddress === undefined || listing === undefined) {
       const outcome = await round ? 'fetched' : asked.size === 0 ? 'no-connected-peers' : 'not-found';
-      return { outcome, askedPeers: asked.size };
+      return { outcome, askedPeers: dispatched.size };
     }
     const askOwner = async (listed: readonly string[]): Promise<'fetched' | OwnerSearchMiss> => {
       if (leading === undefined) {
@@ -128,7 +130,7 @@ export async function searchSeed<Fetched>(agent: DKGAgent, input: SeedSearchInpu
       }));
     };
     const owner = listing.then(askOwner);
-    return { outcome: await firstAnswer(round, owner), askedPeers: asked.size };
+    return { outcome: await firstAnswer(round, owner), askedPeers: dispatched.size };
   } finally {
     stop.abort();
   }

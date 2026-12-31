@@ -156,6 +156,7 @@ async function subscribingNode(options: NodeOptions) {
       }
     },
   };
+  const info = vi.fn();
   const failures: string[] = [];
   const service = new Rfc64PublicCatalogServiceV1({
     router: router as unknown as ProtocolRouter,
@@ -176,7 +177,7 @@ async function subscribingNode(options: NodeOptions) {
   const agent = Object.assign(Object.create(Rfc64SeedFetchMethods.prototype), {
     store, peerId: SELF,
     discovery: new DiscoveryClient(new DKGQueryEngine(store)),
-    log: { info: vi.fn(), warn: vi.fn(), debug: vi.fn() },
+    log: { info, warn: vi.fn(), debug: vi.fn() },
     config: { rfc64CatalogDeploymentProfile: { networkId: NETWORK_ID } },
     node: {
       libp2p: {
@@ -225,7 +226,7 @@ async function subscribingNode(options: NodeOptions) {
     return { outcome: await watched, ms: Date.now() - startedAt };
   };
   return {
-    attempts, dialled, stored, failures,
+    attempts, dialled, stored, failures, info,
     askedOnce: () => [...new Set(attempts.map(({ peerId }) => peerId))],
     firstAsked: (peerId: string) => attempts.find((attempt) => attempt.peerId === peerId)?.at,
     /** The fetch of a subscribe, and that of a read nobody waits for. */
@@ -243,9 +244,13 @@ describe('the search for the settings of a public graph that is not registered o
       registry: [ownerEntry(ownerNode)],
     });
 
-    const { outcome, ms } = await node.subscribe();
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => Date.now());
+    const { outcome, ms } = await node.subscribe().finally(() => clock.mockRestore());
     expect(outcome).toBe('fetched');
     expect(node.askedOnce().slice(0, 4)).toContain(ownerNode);
+    expect(ms).toBe(200);
+    expect(node.info).toHaveBeenCalledWith(expect.anything(),
+      `RFC-64 subscribe settings graph=${GRAPH} result=fetched peers=${node.askedOnce().length} tookMs=200`);
     expect(ms).toBeLessThan(1_000);
     expect(node.stored).toEqual([seed]);
     expect(node.dialled).toEqual([]);
@@ -260,6 +265,11 @@ describe('the search for the settings of a public graph that is not registered o
 
     const { outcome, ms } = await node.subscribe();
     expect(outcome).toBe('fetched');
+    const contacted = new Set(node.attempts.map(({ peerId }) => peerId));
+    expect(contacted.has(ownerNode)).toBe(true);
+    expect(cores.some(id => contacted.has(id))).toBe(true);
+    expect(node.info).toHaveBeenCalledWith(expect.anything(), expect.stringContaining(
+      `RFC-64 subscribe settings graph=${GRAPH} result=fetched peers=${contacted.size} tookMs=`));
     expect(node.dialled.map(({ peerId }) => peerId)).toEqual([ownerNode]);
     expect(ms).toBeLessThan(3_000);
     expect(node.stored).toEqual([seed]);

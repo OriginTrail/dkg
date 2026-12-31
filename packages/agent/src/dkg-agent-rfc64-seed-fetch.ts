@@ -368,17 +368,18 @@ export class Rfc64SeedFetchMethods extends DKGAgentBase {
       return 'already-present';
     }
 
+    const started = performance.now();
     const { outcome, askedPeers } = await searchSeed(this, {
       contextGraphId: scope.contextGraphId,
       ownerAddress: options.connectToOwner === true
         ? rfc64UnregisteredAuthorityOwnerV1(scope.contextGraphId) ?? undefined
         : undefined,
       maxPeers: RFC64_UNREGISTERED_AUTHORITY_FETCH_MAX_PEERS_V1,
-      fetch: (peerIds, { signal: searchSignal, once }) => service.fetchUnregisteredAuthorityFromPeers({
+      fetch: (peerIds, { signal: searchSignal, once, onDispatch }) => service.fetchUnregisteredAuthorityFromPeers({
         networkId: scope.networkId,
         contextGraphId: scope.contextGraphId,
         peerIds,
-        signal: searchSignal,
+        signal: searchSignal, onDispatch,
         ...(once ? { singleAttempt: true } : {}),
       }),
       store: async (fetched) => {
@@ -397,6 +398,10 @@ export class Rfc64SeedFetchMethods extends DKGAgentBase {
       },
       signal,
     });
+    if (options.connectToOwner) {
+      this.log.info(createOperationContext('system'),
+        `RFC-64 subscribe settings graph=${contextGraphId} result=${outcome} peers=${askedPeers} tookMs=${Math.round(performance.now() - started)}`);
+    }
     if (outcome !== 'fetched' && outcome !== 'no-connected-peers') {
       this.log.debug(
         createOperationContext('system'),

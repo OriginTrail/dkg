@@ -99,7 +99,9 @@ export function startContextGraphCatchupJob(
   const settled = runWalkCatchupJob(job, async () => {
     if (DEBUG_SYNC_TRACE) console.log(`[catchup] job=${jobId} contextGraph=${jobContextGraphId} started`);
     let targetContextGraphId = jobContextGraphId;
-    if (shouldSyncSharedMemory) activateCatchupLane(agent, targetContextGraphId);
+    const trace = (id: string, stage: string, ms: number) => {
+      if (DEBUG_SYNC_TRACE) console.log(`[catchup] job=${jobId} contextGraph=${id} stage=${stage} tookMs=${Math.round(ms)}`);
+    };
     // The first subscribe may activate the catalog receiver before its
     // finalized public policy is accepted. That transition's one-shot
     // metadata pull then declines, while subsequent catch-up retries skip
@@ -114,11 +116,21 @@ export function startContextGraphCatchupJob(
         registeredPublicProof(readAuthority, id),
       ).catch(() => undefined);
     };
-    let metadataPull = await pullMetadata(targetContextGraphId);
-    let result = await daemonState.catchupRunner!.run({
-      contextGraphId: targetContextGraphId,
-      includeSharedMemory: shouldSyncSharedMemory,
-    });
+    const walk = async (id: string) => {
+      if (shouldSyncSharedMemory) activateCatchupLane(agent, id, ms => trace(id, 'receiver-selection', ms));
+      const start = performance.now();
+      const metadata = await pullMetadata(id);
+      const ready = performance.now();
+      trace(id, 'metadata', ready - start);
+      try {
+        return { metadata, result: await daemonState.catchupRunner!.run({
+          contextGraphId: id, includeSharedMemory: shouldSyncSharedMemory,
+        }) };
+      } finally {
+        trace(id, 'first-walk', performance.now() - ready);
+      }
+    };
+    let { metadata: metadataPull, result } = await walk(targetContextGraphId);
     // The name hash may have been resolved to its verified cleartext id
     // while this job ran; the graph syncs only under that id, so continue
     // there. Still one job with one terminal status.
@@ -127,12 +139,7 @@ export function startContextGraphCatchupJob(
       targetContextGraphId = resolvedContextGraphId;
       job.resolvedContextGraphId = resolvedContextGraphId;
       catchupTracker.latestByContextGraph.set(resolvedContextGraphId, jobId);
-      if (shouldSyncSharedMemory) activateCatchupLane(agent, targetContextGraphId);
-      metadataPull = await pullMetadata(targetContextGraphId);
-      result = await daemonState.catchupRunner!.run({
-        contextGraphId: targetContextGraphId,
-        includeSharedMemory: shouldSyncSharedMemory,
-      });
+      ({ metadata: metadataPull, result } = await walk(targetContextGraphId));
     }
     // The pull asks only the peers connected when it starts. The peer that
     // holds the declaration can be away just then, for instance while a
