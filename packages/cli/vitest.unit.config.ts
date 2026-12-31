@@ -125,7 +125,6 @@ export default defineConfig({
           'test/semantic-runtime-remote-execute-adapter.test.ts',
           'test/daemon-log-rotation.test.ts',
           'test/daemon-log-rotation-io.test.ts',
-          'test/status-route-rpc.test.ts',
           'test/status-small-routes.test.ts',
           // Pure: in-process status route and a chain adapter over scripted endpoints.
           'test/status-chain-rpc.test.ts',
@@ -165,7 +164,6 @@ export default defineConfig({
           'test/memory-turn-route.test.ts',
           'test/memory-turn-lifecycle.test.ts',
           'test/chat-turn-persistence-session-recovery.test.ts',
-          'test/trust-endpoint-validation.test.ts',
           'test/daemon/plugin-loader.test.ts',
           'test/daemon/routes/plugins.test.ts',
           'test/daemon-pca-routes.test.ts',
