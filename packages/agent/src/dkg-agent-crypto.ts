@@ -9,6 +9,7 @@
  */
 import { withSwmSenderKeyReceiveLock } from './internal/swm-sender-key-receive.js';
 import { acquireSwmSenderKeyEpoch, type SwmSenderKeyEpochRequest } from './swm-sender-key-epoch-setup.js';
+import { ContextGraphNodeListIncompleteError, settleSetupsUnlessNodeListRefuses, splitByNodeList } from './context-graph-node-list.js';
 import { swmSenderKeySetupFailure, type SwmSenderKeyRejectingAgent } from './swm-sender-key-setup-failure.js';
 import { provenDelegatees } from './private-graph-member-proof.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -30,6 +31,7 @@ import { coreHostedOwnerPeerTie } from './core-hosted-definition.js';
 import { refuseUnlistedWorkspaceSigner } from './internal/context-graph-authority/approved-member-metadata-pending.js';
 import { readAgainAfterMemberListChange, refreshMemberListBeforeShare } from './internal/share-member-list-refresh.js';
 import { SyncTargetSupersededError } from './sync/error-tags.js';
+import { withMemberKeyHint } from './swm/missing-member-key.js';
 import { resolveAssetUalFromKaIdentity } from './ka-identity.js';
 
 import { type AgentKeyRecord } from './agent-keystore.js';
@@ -257,27 +259,6 @@ function bindLiveAuthorityRead<T>(
     ...(signal ? { signal } : {}),
     freshness,
   });
-}
-
-/**
- * The recipient-key failure a sender reports once fetching cannot help: why
- * the keys are unknown and what gets them here (#2849).
- */
-function withMemberKeyHint(
-  error: WorkspaceAgentEncryptionKeyMissingError,
-): WorkspaceAgentEncryptionKeyMissingError {
-  const { agentAddresses } = error;
-  const one = agentAddresses.length === 1;
-  return new WorkspaceAgentEncryptionKeyMissingError(
-    agentAddresses,
-    `${new WorkspaceAgentEncryptionKeyMissingError(agentAddresses).message}: this node has neither `
-      + (one ? 'a join request from the agent nor its profile.' : 'join requests from these agents nor their profiles.')
-      + ' Check that the allowlist uses DKG agent addresses. A wallet address alone cannot receive encrypted shares. '
-      + (one ? 'Have the member' : 'Have each member')
-      + ' join through an invite, or retry once '
-      + (one ? 'its profile has' : 'their profiles have')
-      + ' reached this node (profiles are re-published about every 20 minutes).',
-  );
 }
 
 function hasExactRecipientAgentRoster(
@@ -1497,26 +1478,14 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
         }
         if (transport.allowedPeers.length === 0) return nodeWideSnapshot(resolution, attemptRevision);
 
-        const allowedPeerSet = new Set(transport.allowedPeers);
-        const effectiveAgentAddresses = new Set(
-          resolution.recipients.map(({ agentAddress }) => agentAddress.toLowerCase()),
-        );
-        const authorizedRecipients = resolution.recipients.filter((recipient) => (
-          recipient.peerId !== undefined && allowedPeerSet.has(recipient.peerId)
-        ));
-        const authorizedAgentAddresses = new Set(
-          authorizedRecipients.map(({ agentAddress }) => agentAddress.toLowerCase()),
-        );
-        for (const agentAddress of effectiveAgentAddresses) {
-          if (!authorizedAgentAddresses.has(agentAddress)) {
-            throw new Error(
-              `Approved private replica "${input.contextGraphId}" requires encrypted SWM gossip but `
-              + `effective DKG agent ${ethers.getAddress(agentAddress)} has no recipient key `
-              + 'advertised by a peer in the context graph allowlist',
-            );
-          }
+        const { listed, unlistedAgents } = splitByNodeList(resolution.recipients, transport.allowedPeers);
+        if (unlistedAgents.length > 0) {
+          throw new ContextGraphNodeListIncompleteError({
+            contextGraphId: input.contextGraphId, graph: 'Approved private replica',
+            member: 'effective DKG agent', agentAddresses: unlistedAgents,
+          });
         }
-        const [firstRecipient, ...remainingRecipients] = authorizedRecipients;
+        const [firstRecipient, ...remainingRecipients] = listed;
         if (!firstRecipient) {
           throw new Error(
             `Approved private replica "${input.contextGraphId}" requires encrypted SWM gossip but has no allowed DKG agent recipients`,
@@ -1557,11 +1526,11 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
         const attemptRevision = projection.recipientKeyRouteFence.revision;
         const attemptGate = projection.peerGateRevision.read(input.contextGraphId);
         const allowedPeers = await this.getContextGraphAllowedPeers(input.contextGraphId);
-        const allowedPeerSet = allowedPeers === null ? null : new Set(allowedPeers);
         const recipients: WorkspaceAgentRecipient[] = [];
         // Every member without a key is named at once, so one phonebook fetch
         // can cover them all (#2849). Any other key failure still stops here.
         const missingKeys: string[] = [];
+        const unlistedAgents: string[] = [];
         for (const agentAddress of participantAgents) {
           let agentRecipients: WorkspaceAgentRecipient[];
           try {
@@ -1571,19 +1540,19 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
             missingKeys.push(...error.agentAddresses);
             continue;
           }
-          const authorizedRecipients = allowedPeerSet === null
-            ? agentRecipients
-            : agentRecipients.filter((recipient) => (
-              recipient.peerId !== undefined && allowedPeerSet.has(recipient.peerId)
-            ));
-          if (authorizedRecipients.length === 0) {
-            throw new Error(
-              `Registered context graph "${input.contextGraphId}" requires encrypted SWM gossip but `
-              + `chain-authorized DKG agent ${ethers.getAddress(agentAddress)} has no recipient key `
-              + 'advertised by a peer in the context graph allowlist',
-            );
+          if (allowedPeers === null) {
+            recipients.push(...agentRecipients);
+            continue;
           }
-          recipients.push(...authorizedRecipients);
+          const { listed } = splitByNodeList(agentRecipients, allowedPeers);
+          if (listed.length === 0) unlistedAgents.push(agentAddress);
+          recipients.push(...listed);
+        }
+        if (unlistedAgents.length > 0) {
+          throw new ContextGraphNodeListIncompleteError({
+            contextGraphId: input.contextGraphId, graph: 'Private context graph',
+            member: 'DKG agent', agentAddresses: unlistedAgents,
+          });
         }
         if (missingKeys.length > 0) throw new WorkspaceAgentEncryptionKeyMissingError(missingKeys);
         const [firstRecipient, ...remainingRecipients] = recipients;
@@ -1605,22 +1574,26 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
     // Every member still needs a key, so a share that cannot get one stays
     // closed.
     const resolveWithPhonebookHydration = async (): Promise<RecipientSnapshot> => {
+      let searchUnfinished: boolean;
       try {
         return await resolveKeys();
       } catch (error) {
         if (!isWorkspaceAgentEncryptionKeyMissingError(error)) throw error;
         if (typeof this.ensureAgentsInOnDemandPhonebook !== 'function') {
-          throw withMemberKeyHint(error);
+          throw withMemberKeyHint(error, false);
         }
         await this.ensureAgentsInOnDemandPhonebook(
           error.agentAddresses.map((address) => address.toLowerCase()),
           AbortSignal.timeout(SWM_RECIPIENT_KEY_FETCH_WAIT_MS),
         );
+        // Asked before the keys are read again: a fetch that ends during that read may have brought the key.
+        searchUnfinished = this.recipientKeySearchUnfinished?.(error.agentAddresses) ?? false;
       }
       try {
         return await resolveKeys();
       } catch (error) {
-        throw isWorkspaceAgentEncryptionKeyMissingError(error) ? withMemberKeyHint(error) : error;
+        throw isWorkspaceAgentEncryptionKeyMissingError(error)
+          ? withMemberKeyHint(error, searchUnfinished) : error;
       }
     };
     let snapshot = await resolveWithPhonebookHydration();
@@ -1832,8 +1805,20 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
       | { kind: 'failure'; agentAddress: string; keyId: string; error: Error; pendingLocally?: true };
 
     let pendingSenderKeyQueued = false;
-    const settled = await Promise.allSettled(
-      input.recipients.map(async (recipient): Promise<PerRecipientOutcome> => {
+    // Set once the setup has ended without an epoch: a send that comes back later queues nothing.
+    let ended = false;
+    const queuePackage = (entry: PendingSenderKeyEntry): void => {
+      if (ended) return;
+      this.enqueuePendingSenderKey(entry);
+      pendingSenderKeyQueued = true;
+    };
+    const settled = await settleSetupsUnlessNodeListRefuses({
+      contextGraphId: input.contextGraphId,
+      recipients: input.recipients.map(({ agentAddress, peerId }) => (
+        { agentAddress, peerId: peerId ?? (this.hasLocalAgent(agentAddress) ? this.node.peerId.toString() : undefined) }
+      )),
+      readAllowedPeers: () => this.resolveSwmAllowedPeersForCurrentAuthority(input.contextGraphId),
+      setups: input.recipients.map(async (recipient): Promise<PerRecipientOutcome> => {
         const recipientAgentAddress = ethers.getAddress(recipient.agentAddress);
         const pkg = await this.createSignedSwmSenderKeyPackage({
           state,
@@ -1914,7 +1899,7 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
           // soft-success contract: durably remember the package and
           // attempt delivery once the agent shows up (via the
           // connection:open drain below).
-          this.enqueuePendingSenderKey({
+          queuePackage({
             senderAgentAddress: senderAgentAddress.toLowerCase(),
             recipientAgentAddress: recipientAgentAddress.toLowerCase(),
             recipientKeyId: recipient.recipientKeyId,
@@ -1924,7 +1909,6 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
             packageBytes,
             createdAtMs: Date.now(),
           });
-          pendingSenderKeyQueued = true;
           this.log.warn(
             input.ctx,
             `SWM sender-key setup for ${recipientAgentAddress} keyId=${recipient.recipientKeyId} ` +
@@ -1975,7 +1959,7 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
             { messageId },
           );
           if (!sendResult.delivered) {
-            this.enqueuePendingSenderKey({
+            queuePackage({
               senderAgentAddress: senderAgentAddress.toLowerCase(),
               recipientAgentAddress: recipientAgentAddress.toLowerCase(),
               recipientKeyId: recipient.recipientKeyId,
@@ -1987,7 +1971,6 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
               messageId,
               createdAtMs: Date.now(),
             });
-            pendingSenderKeyQueued = true;
             this.log.warn(
               input.ctx,
               `SWM sender-key setup for ${recipientAgentAddress} keyId=${recipient.recipientKeyId} ` +
@@ -1999,7 +1982,7 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
           try {
             ack = decodeSwmSenderKeyPackageAck(sendResult.response);
           } catch {
-            this.enqueuePendingSenderKey({
+            queuePackage({
               senderAgentAddress: senderAgentAddress.toLowerCase(),
               recipientAgentAddress: recipientAgentAddress.toLowerCase(),
               recipientKeyId: recipient.recipientKeyId,
@@ -2011,7 +1994,6 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
               messageId: this.nextSwmSenderKeyPackageMessageId(packageBytes),
               createdAtMs: Date.now(),
             });
-            pendingSenderKeyQueued = true;
             this.log.warn(
               input.ctx,
               `SWM sender-key setup for ${recipientAgentAddress} keyId=${recipient.recipientKeyId} ` +
@@ -2023,7 +2005,7 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
             ack.version !== SWM_SENDER_KEY_PACKAGE_VERSION ||
             ack.type !== SWM_SENDER_KEY_PACKAGE_ACK_TYPE
           ) {
-            this.enqueuePendingSenderKey({
+            queuePackage({
               senderAgentAddress: senderAgentAddress.toLowerCase(),
               recipientAgentAddress: recipientAgentAddress.toLowerCase(),
               recipientKeyId: recipient.recipientKeyId,
@@ -2035,7 +2017,6 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
               messageId: this.nextSwmSenderKeyPackageMessageId(packageBytes),
               createdAtMs: Date.now(),
             });
-            pendingSenderKeyQueued = true;
             this.log.warn(
               input.ctx,
               `SWM sender-key setup for ${recipientAgentAddress} keyId=${recipient.recipientKeyId} ` +
@@ -2046,7 +2027,7 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
           if (!ack.accepted) {
             const reason = ack.reason ?? 'unknown reason';
             if (this.isRetryableSwmSenderKeySetupAckReason(ack.reasonCode)) {
-              this.enqueuePendingSenderKey({
+              queuePackage({
                 senderAgentAddress: senderAgentAddress.toLowerCase(),
                 recipientAgentAddress: recipientAgentAddress.toLowerCase(),
                 recipientKeyId: recipient.recipientKeyId,
@@ -2058,7 +2039,6 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
                 messageId: this.nextSwmSenderKeyPackageMessageId(packageBytes),
                 createdAtMs: Date.now(),
               });
-              pendingSenderKeyQueued = true;
               this.log.warn(
                 input.ctx,
                 `SWM sender-key setup for ${recipientAgentAddress} keyId=${recipient.recipientKeyId} ` +
@@ -2070,7 +2050,7 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
               kind: 'failure',
               agentAddress: recipientAgentAddress,
               keyId: recipient.recipientKeyId,
-              error: new Error(`${ack.reasonCode ? `${ack.reasonCode}: ` : ''}${reason}`),
+              error: ack.reasonCode ? new SwmSenderKeySetupRejectionError(ack.reasonCode, `${ack.reasonCode}: ${reason}`) : new Error(reason),
             };
           }
           return { kind: 'success', agentAddress: recipientAgentAddress };
@@ -2083,7 +2063,11 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
           };
         }
       }),
-    );
+    }).catch(async (error: unknown) => {
+      ended = true;
+      if (pendingSenderKeyQueued) await this.saveSwmSenderKeyState();
+      throw error;
+    });
 
     const failuresByAgent = new Map<string, string[]>();
     const successByAgent = new Set<string>();

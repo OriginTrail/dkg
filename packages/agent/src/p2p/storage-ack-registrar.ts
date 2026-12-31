@@ -51,6 +51,7 @@ export interface StorageACKRegistrarPorts {
   initialIdentityId: bigint;
   transientIdentityUnresolved: boolean;
   pendingAckTxWindowMs: number;
+  isPublishOpen: NonNullable<StorageACKHandlerConfig['isPublishOpen']>;
   isRegistered(): boolean;
   isStarted(): boolean;
   ensureWalletsRegistered(ctx: OperationContext, identityId: bigint): Promise<boolean>;
@@ -209,6 +210,7 @@ export function createStorageACKRegistrationPlan(ports: StorageACKRegistrarPorts
         readKnowledgeAssetRootCount: (kaUal, signal) =>
           ports.readStorageAckKnowledgeAssetRootCount(kaUal, signal),
         pendingAckTxWindowMs: ports.pendingAckTxWindowMs,
+        isPublishOpen: (contextGraphId, kaUal) => ports.isPublishOpen(contextGraphId, kaUal),
         // Testnet dead-air fix: `isOperationalWalletRegistered` is a
         // LIVE chain read the handler runs on EVERY inbound StorageACK.
         // With the raw wiring, one degraded shared RPC made the lookup

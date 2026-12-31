@@ -9,16 +9,23 @@ import {
 import {
   getPromoteFailureDisposition,
   CuratorUnconfirmedError, CuratorRejectedError, SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE,
+  isWorkspaceAgentEncryptionKeyMissingError, WORKSPACE_RECIPIENT_KEY_MISSING_CODE,
   type PromoteFailureDisposition,
   type PromoteFailureClassification,
 } from '@origintrail-official/dkg-publisher';
 import { isShareInventorySizeFailure, SHARE_INVENTORY_SIZE_DIAGNOSTIC } from '../share-inventory-limit.js';
+
+const RECIPIENT_KEY_MISSING_DIAGNOSTIC = Object.freeze({
+  name: 'WorkspaceAgentEncryptionKeyMissingError', code: WORKSPACE_RECIPIENT_KEY_MISSING_CODE,
+} as const);
 
 // Keep the publisher's discriminated union intact. Legacy prose/store results
 // cannot claim a publisher diagnostic with a contradictory queue disposition.
 export type ClassifiedPromoteError = (
   | PromoteFailureDisposition
   | { classification: 'fatal'; retryable: false; diagnostic: typeof SHARE_INVENTORY_SIZE_DIAGNOSTIC }
+  | { classification: 'transient'; retryable: true; diagnostic: typeof RECIPIENT_KEY_MISSING_DIAGNOSTIC }
+  | { classification: 'fatal'; retryable: false; diagnostic: typeof RECIPIENT_KEY_MISSING_DIAGNOSTIC }
   | {
       classification: PromoteFailureClassification;
       retryable: boolean;
@@ -49,6 +56,7 @@ const SAFE_ERROR_NAMES = new Set([
   'CuratorUnconfirmedError',
   'CuratorRejectedError',
   'AssertionNotPersistedError',
+  'ContextGraphNodeListIncompleteError',
 ]);
 const SAFE_ERROR_CODES = new Set([
   'PAYLOAD_TOO_LARGE',
@@ -56,6 +64,7 @@ const SAFE_ERROR_CODES = new Set([
   'CURATOR_UNCONFIRMED',
   'CURATOR_REJECTED',
   'ASSERTION_NOT_PERSISTED',
+  'CONTEXT_GRAPH_NODE_LIST_INCOMPLETE',
 ]);
 
 export function safePromoteErrorIdentity(
@@ -98,6 +107,13 @@ export function safePromoteRetryCauseCode(cause: unknown): string | undefined {
 export function classifyPromoteError(err: unknown, options: { boundRecovery?: boolean } = {}): ClassifiedPromoteError {
   if (isShareInventorySizeFailure(err)) {
     return { classification: 'fatal', retryable: false, diagnostic: SHARE_INVENTORY_SIZE_DIAGNOSTIC };
+  }
+  if (isWorkspaceAgentEncryptionKeyMissingError(err)) {
+    // Raised before the share changes anything. Another attempt helps only while the look for the key goes on;
+    // the queue limits these attempts for every job.
+    return err.searchUnfinished
+      ? { classification: 'transient', retryable: true, diagnostic: RECIPIENT_KEY_MISSING_DIAGNOSTIC }
+      : { classification: 'fatal', retryable: false, diagnostic: RECIPIENT_KEY_MISSING_DIAGNOSTIC };
   }
   return options.boundRecovery ? classifyBoundRecovery(err) : classifyLegacyPromote(err);
 }

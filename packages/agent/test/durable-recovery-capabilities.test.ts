@@ -32,6 +32,7 @@ function fixture() {
     bindSubscription: () => { throw new Error('already bound'); },
     recordDrops: () => {},
       logTiming: () => {},
+    assetStored: () => {},
     reconcile: (asset, ctx) => cleanup.reconcileAfterMaterialization(
       {} as Parameters<typeof cleanup.reconcileAfterMaterialization>[0], asset, ctx),
   };
@@ -49,7 +50,7 @@ it('rejects rebinding during authentication before dispatching a physical write'
   const f = fixture();
   const entered = deferred();
   const release = deferred();
-  const write = vi.spyOn(materialization, 'materializeVerifiedGraphScopedAsset');
+  const write = vi.spyOn(materialization, 'recoverVerifiedGraphScopedAsset');
   f.authority.authenticate = async () => {
     entered.resolve(); await release.promise;
     return { asset: f.asset, onChainContextGraphId: '1' };
@@ -68,8 +69,8 @@ it('retains physical ownership through atomic settlement and cleanup after calle
   const entered = deferred(); const releaseWrite = deferred();
   const cleanupEntered = deferred(); const releaseCleanup = deferred();
   const controller = new AbortController();
-  vi.spyOn(materialization, 'materializeVerifiedGraphScopedAsset').mockImplementation(async () => {
-    entered.resolve(); await releaseWrite.promise; return 'applied';
+  vi.spyOn(materialization, 'recoverVerifiedGraphScopedAsset').mockImplementation(async () => {
+    entered.resolve(); await releaseWrite.promise; return { outcome: 'applied', contentAdded: false };
   });
   vi.spyOn(cleanup, 'reconcileAfterMaterialization').mockImplementation(async () => {
     cleanupEntered.resolve(); await releaseCleanup.promise;

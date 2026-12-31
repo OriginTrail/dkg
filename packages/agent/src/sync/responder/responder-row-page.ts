@@ -1,4 +1,5 @@
 import type { SessionPlanMemo } from './session-plan-memo.js';
+import { isChangedPlan, type SessionPlanGetter } from './changed-plan.js';
 import type { SyncRow, SyncRowListMemo } from './snapshot-cache.js';
 import { isSyncRowSnapshotPagingRequiredError } from './snapshot-cache.js';
 import { snapshotBuildLimits } from './snapshot-build-limits.js';
@@ -17,8 +18,8 @@ export interface RowListCache {
 }
 
 /**
- * Session-plan getter shared by the plan-backed lanes (exact-graph and TTL SWM
- * meta), owning the one lifecycle both must agree on:
+ * Session-plan getter shared by the plan-backed lanes (exact-graph, and TTL
+ * SWM data and meta), owning the one lifecycle all must agree on:
  *
  *  - the explicit session refresh is consumed exactly ONCE, so when a snapshot
  *    build crosses its budget, the immediate page-zero fallback reuses the
@@ -27,10 +28,6 @@ export interface RowListCache {
  *  - offset>0 REQUIRES the existing plan — silently rebuilding against moved
  *    data would make the numeric offset skip or duplicate rows;
  *  - memo expiry becomes the lane's session-expired error.
- *
- * The SWM data lane intentionally does not use this helper: it has no snapshot
- * lane, so a single plan access per page means per-call refresh semantics are
- * equivalent and simpler there.
  */
 /**
  * Sessionless callers (no `syncSessionId` => no memo cache key) rebuild the
@@ -46,7 +43,7 @@ export function createSessionPlanGetter<T>(
   memo: SessionPlanMemo<T> | undefined,
   cacheKey: string | undefined,
   initialRefreshPending: boolean,
-  loadPlan: (signal?: AbortSignal) => Promise<T>,
+  loadPlan: (signal?: AbortSignal, changedGraph?: string) => Promise<T>,
   expiredMessage: string,
   /** The session generation of the request; see {@link SessionPlanMemo.get}. */
   refreshGeneration?: string,
@@ -56,19 +53,22 @@ export function createSessionPlanGetter<T>(
    * under the same token has used no page of the old one. Later pages keep it.
    */
   isCurrent?: (plan: T) => boolean,
-): (pageOffset: number, pageSignal: AbortSignal | undefined) => Promise<T> {
+): SessionPlanGetter<T> {
   let planRefreshPending = initialRefreshPending;
-  return async (pageOffset, pageSignal) => {
+  return async (pageOffset, pageSignal, changedGraph) => {
     const refreshPlan = pageOffset === 0 && planRefreshPending;
     if (refreshPlan) planRefreshPending = false;
-    const keptPlan = (refresh: boolean) => memo!.get(cacheKey!, () => loadPlan(pageSignal), {
+    const keptPlan = (refresh: boolean) => memo!.get(cacheKey!, () => loadPlan(pageSignal, changedGraph), {
       refresh,
       refreshGeneration,
       requireExisting: pageOffset > 0,
       signal: pageSignal,
     });
-    let plan = memo && cacheKey ? await keptPlan(refreshPlan) : await loadPlan(pageSignal);
-    if (memo && cacheKey && plan && pageOffset === 0 && isCurrent?.(plan) === false) plan = await keptPlan(true);
+    let plan = memo && cacheKey ? await keptPlan(refreshPlan) : await loadPlan(pageSignal, changedGraph);
+    if (memo && cacheKey && plan) {
+      if (pageOffset > 0) plan = isChangedPlan(plan) ? null : plan;
+      else if (isChangedPlan(plan) || isCurrent?.(plan) === false) plan = await keptPlan(true);
+    }
     if (!plan) throw new Error(expiredMessage);
     return plan;
   };

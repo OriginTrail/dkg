@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 import { SERVICE_CLASS_INFERENCE } from '@origintrail-official/dkg-chain';
-import type { CallShape, PaidAnswer } from './gateway.js';
-import { inputUnitsBound } from './seller-bounds.js';
+import { leastSizeOf } from './gateway-large.js';
+import type { CallShape, PaidAnswer } from './gateway-types.js';
+import { inputUnitsUnder } from './large-calls.js';
 import { amount } from './views.js';
 import {
   resultCommitmentOf, serveResponseFromWire, usesTools,
-  type InferenceBody, type ServeResult, type ServeUsage,
+  type InferenceBody, type LargeTerms, type ServeResult, type ServeUsage,
 } from './wire.js';
 
 /**
@@ -14,12 +15,14 @@ import {
  * prompt and completion tokens when the seller said how and that adds up to the receipt's units, else the total alone.
  */
 export function chatShape(serviceId: string, model: string, body: InferenceBody) {
+  const json = JSON.stringify(body);
   return {
     serviceId,
     serviceClass: SERVICE_CLASS_INFERENCE,
     maxUnits: unitsBound(body),
-    needs: { tools: usesTools(body) },
-    body,
+    unitsUnder: (terms: LargeTerms) => unitsBound(body, terms),
+    needs: { tools: usesTools(body), size: leastSizeOf(json, body.messages.length) },
+    json,
     read: serveResponseFromWire,
     commitmentOf: resultCommitmentOf,
     answer(result, served) {
@@ -50,9 +53,9 @@ export function chatShape(serviceId: string, model: string, body: InferenceBody)
 
 type ChatCompletionAnswer = ReturnType<ReturnType<typeof chatShape>['answer']>;
 
-/** The most units a call can take: the most its input can (`inputUnitsBound`, as its seller counts it), and `max_tokens`. */
-export function unitsBound(body: InferenceBody): bigint {
-  return inputUnitsBound(body) + BigInt(body.max_tokens);
+/** The most units a call can take: the most its input can (`inputUnitsUnder`, as its seller counts it), and `max_tokens`. */
+export function unitsBound(body: InferenceBody, terms?: LargeTerms): bigint {
+  return inputUnitsUnder(body, terms) + BigInt(body.max_tokens);
 }
 
 /** A seller's split of a call's units, when it adds up to the receipt's: it is not signed, and the receipt's units are. */

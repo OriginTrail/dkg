@@ -204,6 +204,13 @@ A new container's Java VM gets a bounded heap and `-XX:+ExitOnOutOfMemoryError`.
 
 A reused legacy container is never recreated automatically, because doing so could discard its journal. If its volume or log policy does not match the current configuration, the CLI prints explicit backup/migration and unbounded-log warnings instead.
 
+With the `blazegraph` backend, `dkg status` and `GET /api/status?probeStore=true`
+read one entry from the named store identity graph. This catches a stalled index
+even when a basic `ASK` still works. An empty answer counts as reachable. If the
+read is still pending after five seconds, status reports `no-answer`. Concurrent
+checks share the pending read. The probe writes nothing and never restarts the
+container.
+
 #### Move an existing container onto the bounded heap
 
 Docker cannot change the Java options of a container that exists, so a container created before 10.2.2 runs on the Java VM's default heap until it is recreated. `dkg store blazegraph-heap` recreates it for you. On its own it changes nothing: it inspects the container and shows what it would do.

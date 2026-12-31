@@ -9,6 +9,7 @@ import {
 import {
   computeFlatKCRootV10,
   generateKnowledgeAssetShareMetadata,
+  rowsForEveryStore,
   swmKaWriteLockKey,
   withKeyedLocks,
   workspacePublicQuadsDigest,
@@ -25,6 +26,9 @@ import {
 import { commitmentFromVmAsset } from '../src/sync/requester/finalized-vm-asset-commitment.js';
 import { parseGraphScopedSwmRecoveryDescriptors } from '../src/sync/graph-scoped-swm-recovery.js';
 import type { VerifiedGraphScopedAsset } from '../src/sync/requester/graph-scoped-materialization.js';
+import { digestInOrderOf, languageDependentRows, useSystemLanguage } from '../../../scripts/testing/system-language.js';
+import { asBlazegraphAnswers, BlazegraphTextStore, ROWS_WITH_LETTERS } from './_helpers/blazegraph-text-store.js';
+import { openLaneStore } from './_helpers/lane-store.js';
 
 const CG = 'durable-vm-swm-twin';
 const AUTHOR = '0x1111111111111111111111111111111111111111';
@@ -36,6 +40,7 @@ const OPERATION_ID = 'op-finalized-twin';
 function fixture(
   subGraphName?: string,
   privateCommitment?: Readonly<{ tripleCount: number; merkleRoot: string }>,
+  rows?: readonly Quad[],
 ): Readonly<{
   asset: VerifiedGraphScopedAsset;
   swmGraph: string;
@@ -59,7 +64,7 @@ function fixture(
     scope,
     subGraphName,
   );
-  const payload: Quad[] = [
+  const payload: Quad[] = rows?.map((row) => ({ ...row, graph: vmGraph })) ?? [
     { subject: 'urn:asset', predicate: 'urn:value', object: '"finalized"', graph: vmGraph },
     { subject: 'urn:asset', predicate: 'urn:version', object: '"3"', graph: vmGraph },
   ];
@@ -273,6 +278,41 @@ describe('durable VM / SWM tier reconciliation', () => {
       expect(query.mock.calls.filter(([, options]) => options?.source === 'agent.durableSync.finalizedSwmTwin.readHead')).toHaveLength(1);
     });
   }
+
+  it('retires the copy of a share that a node with another system language recorded before all sorted alike', async () => {
+    const system = useSystemLanguage('da-DK');
+    try {
+      const store = new OxigraphStore(), rows = languageDependentRows('urn:asset'), input = fixture(undefined, undefined, rows);
+      await seedTwin(store, input);
+      const digest = { subject: `urn:dkg:share:${CG}:${OPERATION_ID}`, predicate: `${DKG}publicQuadsDigest`, graph: input.swmMetaGraph };
+      await store.deleteByPattern(digest);
+      await store.insert([{ ...digest, object: `"${digestInOrderOf('da-DK', rows)}"` }]);
+      const retire = vi.fn(async () => {});
+      const reconcile = () => reconcileFinalizedSwmTwin({ store, writeLocks: new Map(), asset: input.asset, retire });
+      expect(await reconcile()).toBe('retired');
+      expect(retire).toHaveBeenCalledTimes(1);
+
+      await store.deleteByPattern(digest);
+      await store.insert([{ ...digest, object: `"${digestInOrderOf('da-DK', rows.slice(1))}"` }]);
+      expect(await reconcile()).toBe('swm-commitment-mismatch');
+    } finally { system.end(); }
+  });
+
+  it.each([['letters', ROWS_WITH_LETTERS], ['ASCII', asBlazegraphAnswers(ROWS_WITH_LETTERS)]] as const)(
+    'retires the copy of a share whose author named it by its text in %s, with either store', async (_text, rows) => {
+      const lane = await openLaneStore();
+      try {
+        for (const store of [new OxigraphStore(), new BlazegraphTextStore(), lane.store]) {
+          const input = fixture(undefined, undefined, rows), retire = vi.fn(async () => {});
+          await seedTwin({ insert: (quads: Quad[]) => store.insert(rowsForEveryStore(quads)) } as OxigraphStore, input);
+          expect(await reconcileFinalizedSwmTwin({ store, writeLocks: new Map(), asset: input.asset, retire })).toBe('retired');
+          await store.delete([{ ...ROWS_WITH_LETTERS[0]!, graph: input.swmGraph }]);
+          await store.insert([{ ...rows[0]!, object: '"cafe"', graph: input.swmGraph }]);
+          expect(await reconcileFinalizedSwmTwin({ store, writeLocks: new Map(), asset: input.asset, retire })).toBe('content-mismatch');
+          expect(retire).toHaveBeenCalledTimes(1);
+        }
+      } finally { await lane.close(); }
+    });
 
   it.each([undefined, 'code'])('does not reread finalized VM when no SWM head exists for subgraph %s', async (subGraphName) => {
     const store = new OxigraphStore();

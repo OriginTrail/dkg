@@ -30,7 +30,7 @@ import {
   mergeLocalBudgetYieldEvidence,
 } from '../shared-memory-completion.js';
 import {
-  receivedShareAuthorRows, workspacePublicQuadsDigest,
+  receivedShareAuthorRows, rowsForEveryStore, workspacePublicQuadsDigest,
   withSnapshotScope,
   snapshotOperation,
   type WorkspaceSnapshotScope,
@@ -40,6 +40,7 @@ import {
 import type { SyncPhase } from '../auth/request-build.js';
 import { isSyncPermanentRejection } from '../error-tags.js';
 import { recordSharedMemorySyncError } from './shared-memory-error-accounting.js';
+import { noteShareLeftOut } from './shares-left-out.js';
 import {
   isNamedSubgraphSharedMemoryDataGraph,
   isNamedSubgraphSharedMemoryMetaGraph,
@@ -67,7 +68,7 @@ import {
   type FinalizedTwinReconciler,
   type HeldFinalizedTwinCheck,
 } from './graph-scoped-snapshot-commit.js';
-import { storedHeadOutranksDescriptor } from './swm-stored-head-proof.js';
+import { headCertifiesDescriptor, laterVersionIsPublished, publishKeepsStoredHead, storedHeadOutranksDescriptor } from './swm-stored-head-proof.js';
 
 const sharedMemorySyncFetchSharingIdentity = createSyncFetchSharingIdentity();
 const directSnapshotWalkFetchSharingIdentity = createSyncFetchSharingIdentity();
@@ -322,6 +323,8 @@ export interface SharedMemorySyncContext {
    * it, where a write would only be retired again.
    */
   heldAsRetiredFinalizedTwin?: HeldFinalizedTwinCheck;
+  /** An asset is held without its rows being stored, and their storing would have registered its sub-graph. */
+  registerHeldSubGraph?: (descriptor: GraphScopedSwmRecoveryDescriptor) => Promise<void>;
   publicSnapshotStore?: WorkspacePublicSnapshotStore;
   getRegisteredSubGraphNames?: (contextGraphId: string) => Promise<readonly string[]>;
   getExcludedSubGraphNames?: (contextGraphId: string) => Promise<readonly string[]>;
@@ -357,6 +360,7 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
     resolveRootSnapshotAtomicCompanion,
     reconcileFinalizedTwin,
     heldAsRetiredFinalizedTwin,
+    registerHeldSubGraph,
     publicSnapshotStore,
     getRegisteredSubGraphNames,
     getExcludedSubGraphNames,
@@ -766,24 +770,6 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
         contextGraphEnsured = true;
       };
       /**
-       * True when the stored head already certifies exactly THIS descriptor's
-       * version. Anything else — no head at all, or an older one — must be
-       * rewritten: by this point `storedHeadOutranksDescriptor` has already
-       * returned for every stored version that outranks or fails to parse, so a
-       * surviving mismatch is a head that under-states what the store holds.
-       * That is reachable whenever a pass replaced the graph and stopped before
-       * the head swap, and it never self-heals through partial rounds — which is
-       * the only kind of round #2050's scenario gets.
-       */
-      const headCertifiesDescriptor = (stored: string | null, descriptorVersion: string): boolean => {
-        if (stored === null) return false;
-        try {
-          return BigInt(stored) === BigInt(descriptorVersion);
-        } catch {
-          return false;
-        }
-      };
-      /**
        * Write this descriptor's verified metadata, and count each distinct row
        * once. The filter is defensive only: on the public lane descriptors are
        * parsed from `processed.verifiedMeta` itself and `metadataQuads` is a
@@ -864,6 +850,22 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
         logWarn(ctx, `SWM sync for "${pid}": the stored head of ${descriptor.kaUal} is newer, but its content is not here`);
         return false;
       };
+      /** Published here with this content, or in a later version: the asset is held, and none of its rows is stored. */
+      const holdAsPublished = async (descriptor: GraphScopedSwmRecoveryDescriptor, graphKey?: string): Promise<void> => {
+        if (graphKey !== undefined) materializedKeys.add(graphKey);
+        snapshotCommit.suppressRows(descriptor.metadataQuads);
+        summary.alreadyHeldAssets += 1;
+        logDebug(ctx, `SWM sync for "${pid}": ${descriptor.kaUal} is published here; version ${descriptor.assertionVersion} is not stored again`);
+        await registerHeldSubGraph?.(descriptor);
+      };
+      /** This node publishes what it stores: the peer's share is missing here until a sync after the result. */
+      const waitsForPublish = async (stored: StoredWorkspaceHeadState, descriptor: GraphScopedSwmRecoveryDescriptor): Promise<boolean> => {
+        if (!await publishKeepsStoredHead(snapshotMaterializer!, pid, stored, descriptor)) return false;
+        snapshotCommit.suppressRows(descriptor.metadataQuads.filter((quad) => quad.subject === descriptor.headSubject));
+        summary.supersededUnprovenAssets += 1;
+        logInfo(ctx, `SWM sync for "${pid}": the stored share of ${descriptor.kaUal} is being published; the peer's one waits for the result`);
+        return true;
+      };
       // Graph-backed legacy descriptors do not enter the immutable snapshot
       // manifest: their source bytes travel in the aggregate data phase. An
       // already-materialized root can nevertheless predate late-boundary
@@ -893,10 +895,12 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
                 await supersededAssetIsHeld(descriptor);
                 return;
               }
+              if (laterVersionIsPublished(storedHead, descriptor)) return await holdAsPublished(descriptor);
               let exactGraph = await snapshotMaterializer!
                 .readExactMaterializedGraph(descriptor);
               const materializedNewGraph = exactGraph === null;
               if (exactGraph === null) {
+                if (await waitsForPublish(storedHead, descriptor)) return;
                 const asset = await materializeGraphScopedSwmRecoveryAsset({
                   descriptor,
                   // V2 graph-scoped operations intentionally have no
@@ -908,6 +912,7 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
                   fetchedDataQuads,
                   publicSnapshotStore,
                 });
+                if (storedHead.published && await snapshotMaterializer!.isPublishedContent(storedHead, descriptor, asset.quads)) return await holdAsPublished(descriptor);
                 exactGraph = [...asset.quads];
                 await ensureContextGraphOnce();
               }
@@ -961,8 +966,8 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
           // commit point can be reached.
           recoveryBoundary.assertCurrent();
           materializationFailures += 1;
-          logWarn(ctx, `SWM sync for "${pid}": graph-backed root boundary backfill failed for `
-            + `${descriptor.kaUal}: ${err instanceof Error ? err.message : String(err)}`);
+          snapshotCommit.suppressRows(descriptor.metadataQuads);
+          noteShareLeftOut((message) => logWarn(ctx, message), pid, descriptor, err);
         }
       }
       const materializeReadySnapshot = async (snapshotRef: string): Promise<void> => {
@@ -997,7 +1002,7 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
             summary.alreadyHeldAssets += 1;
             continue;
           }
-          let deferredToCatalogAuthority = false;
+          let nothingToRetire = false;
           try {
             await recoveryBoundary.admitAsyncMutation(() => snapshotMaterializer.withKaWriteLock(
               pid,
@@ -1012,7 +1017,7 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
                   ) return false;
                   snapshotCommit.suppressRows(descriptor.metadataQuads);
                   materializedKeys.add(graphKey);
-                  deferredToCatalogAuthority = true;
+                  nothingToRetire = true;
                   summary.catalogDeferredAssets += 1;
                   logDebug(ctx, `SWM sync for "${pid}": deferred root snapshot `
                     + `${snapshotRef} to RFC-64 catalog authority`);
@@ -1083,6 +1088,10 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
                   logDebug(ctx, `SWM sync for "${pid}": snapshot ${snapshotRef} superseded by `
                     + `stored version ${storedHead.version} (descriptor ${descriptor.assertionVersion}); skipping`);
                   return;
+                }
+                if (laterVersionIsPublished(storedHead, descriptor)) {
+                  nothingToRetire = true;
+                  return await holdAsPublished(descriptor, graphKey);
                 }
                 // (b) Exact content already present. Count AND digest: a
                 // marker-only or short graph is the pre-fix broken state and
@@ -1178,6 +1187,10 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
                     const winner = await decideAndWithholdStoredIdentity(descriptor, 'kept head');
                     if (winner !== null) {
                       await snapshotMaterializer.repairHeadPreservingIdentity(pid, descriptor, winner);
+                    } else if (await waitsForPublish(storedHead, descriptor)) {
+                      // The same public content, with another private part or other access settings.
+                      refMaterialized = false;
+                      return;
                     }
                   }
                   // Healthy and preserved heads still finish their metadata
@@ -1187,11 +1200,16 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
                   summary.alreadyHeldAssets += 1;
                   return;
                 }
+                if (await waitsForPublish(storedHead, descriptor)) {
+                  refMaterialized = false;
+                  return;
+                }
                 const asset = await materializeGraphScopedSwmRecoveryAsset({
                   descriptor,
                   fetchedDataQuads: [],
                   publicSnapshotStore,
                 });
+                if (storedHead.published && await snapshotMaterializer!.isPublishedContent(storedHead, descriptor, asset.quads)) return await holdAsPublished(descriptor, graphKey);
                 await ensureContextGraphOnce();
                 // Snapshot loading and context creation may have yielded after
                 // the first check. Re-read authority immediately before the
@@ -1242,7 +1260,7 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
             // arrives. Reconcile only after releasing the materialization
             // lock; the production callback reacquires the same per-KA lock
             // and re-verifies current head + both graph digests before delete.
-            if (!deferredToCatalogAuthority) {
+            if (!nothingToRetire) {
               await recoveryBoundary.admitAsyncMutation(() => snapshotCommit.reconcileAfterMaterialization({
                 contextGraphId: pid,
                 descriptor,
@@ -1283,10 +1301,9 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
               // cannot lose refs we already know failed to write.
               unresolvedRefSampleForCg.push(boundSampledRef(snapshotRef));
             }
-            // Mirrored outside the `try` so a later throw cannot lose it.
             materializedFailuresForCg = materializationFailures;
-            logWarn(ctx, `SWM sync failed to materialize snapshot ${snapshotRef} for "${pid}": `
-              + `${err instanceof Error ? err.message : String(err)}`);
+            snapshotCommit.suppressRows(descriptor.metadataQuads);
+            noteShareLeftOut((message) => logWarn(ctx, message), pid, descriptor, err);
           }
         }
         // Resolved means LOCALLY MATERIALIZED — every descriptor for this ref
@@ -1400,8 +1417,7 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
         && descriptorsAuthoritativeForCg
         && snapshotEvidenceAccepted;
       if (materializationFailures > 0) {
-        logWarn(ctx, `SWM sync for "${pid}": ${materializationFailures} snapshot(s) verified but `
-          + `not materialized — holding the phase incomplete so metadata cannot certify them`);
+        logWarn(ctx, `SWM sync for "${pid}": ${materializationFailures} snapshot(s) verified but not materialized — holding the phase incomplete`);
       }
       if (!descriptorsAuthoritativeForCg) {
         logWarn(ctx, `SWM sync for "${pid}": snapshot descriptors could not be parsed — holding `
@@ -1430,15 +1446,16 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
       const storeStartedAt = Date.now();
       let metaForBulkInsert: Quad[] = [];
       let newlyCountedMeta = 0;
-      if (snapshotPhaseUsable && verifiedMetaForInsert.length > 0) {
-        // Per-KA metadata was already counted under its lock. Only rows
-        // never committed by that path remain for this append and its counter.
+      // Everything but the shares that failed above, whose rows are suppressed, still arrives.
+      const onlySharesLeftOut = !snapshotPhaseUsable && snapshotSync.completed && descriptorsAuthoritativeForCg && snapshotEvidenceAccepted;
+      if ((snapshotPhaseUsable || onlySharesLeftOut) && verifiedMetaForInsert.length > 0) {
+        // Per-KA metadata was counted under its lock. This append takes the other rows.
         metaForBulkInsert = snapshotCommit.bulkRows(verifiedMetaForInsert);
         newlyCountedMeta = metaForBulkInsert.length;
       }
 
-      const entityRecoveryPhase: EntityRecoveryPhaseOutcome = snapshotPhaseUsable
-        ? { kind: 'usable', metadataRows: metaForBulkInsert, newlyCountedMetadataRows: newlyCountedMeta }
+      const entityRecoveryPhase: EntityRecoveryPhaseOutcome = snapshotPhaseUsable || onlySharesLeftOut
+        ? { kind: onlySharesLeftOut ? 'shares-left-out' : 'usable', metadataRows: metaForBulkInsert, newlyCountedMetadataRows: newlyCountedMeta }
         : !snapshotEvidenceAccepted
           ? { kind: 'evidence-rejected' }
           : !descriptorsAuthoritativeForCg
@@ -1446,7 +1463,7 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
             : { kind: 'incomplete' };
       const entityRecovery = planEntityRecovery({
         phase: entityRecoveryPhase,
-        verifiedDataRows: validWsQuads,
+        verifiedDataRows: rowsForEveryStore(validWsQuads),
         entityAuthority: entitySnapshotAuthority,
         readyRefs: readyEntityRefs,
       });
@@ -1794,7 +1811,7 @@ export async function syncPublicSnapshotsInScope(params: {
         hasIndependentShortfall = true;
         continue;
       }
-      const actualDigest = workspacePublicQuadsDigest(snapshotQuads);
+      const actualDigest = workspacePublicQuadsDigest(snapshotQuads, snapshot.digest);
       if (actualDigest !== snapshot.digest || snapshotQuads.length !== snapshot.count) {
         throw new Error(
           `Shared-memory public snapshot ${snapshot.ref} failed digest/count validation ` +
@@ -1951,5 +1968,5 @@ async function hasValidSnapshot(
     return false;
   }
   if (!quads) return false;
-  return quads.length === snapshot.count && workspacePublicQuadsDigest(quads) === snapshot.digest;
+  return quads.length === snapshot.count && workspacePublicQuadsDigest(quads, snapshot.digest) === snapshot.digest;
 }

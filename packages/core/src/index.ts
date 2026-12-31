@@ -26,6 +26,7 @@ export * from './graph-knowledge-asset-metadata.js';
 export * from './trust.js';
 export * from './sparql-operation.js';
 export * from './code-point-order.js';
+export { compareInOneLanguage } from './text-order.js';
 export { BoundedLruCache } from './bounded-lru-cache.js';
 export * from './coalescing-recurring-task.js';
 export * from './look-again.js';
@@ -573,9 +574,10 @@ export { canonicalizeJson, type CanonicalJsonValue } from './canonical-json.js';
 export * from './bulk-graph-wire.js';
 export * from './bulk-graph-transport.js';
 
-export { ProtocolReadLimitError } from './bounded-stream-read.js';
+export { ProtocolReadLimitError, type InboundReadGrant, type InboundReadGrants } from './bounded-stream-read.js';
 
 export * from './async-admission-usage.js';
+export * from './sync-progress-usage.js';
 export * from './async-admission-diagnostic-context.js';
 export * from './write-answer-deadline.js';
 

@@ -411,29 +411,33 @@ describe('a published asset held only as an old share', () => {
     await expect(reconcile(handler())).resolves.toBe('no-swm');
   });
 
-  it('waits for the next pass when the chain gives no answer, listed or not', async () => {
+  // `no-swm` lets the pass ask a peer at once. A listed one would count as confirmed with it, and never be visited again.
+  const WITHOUT_ANSWER = [['listed in the older layout', 'unverified'], ['not listed', 'no-swm']] as const;
+
+  it.each(WITHOUT_ANSWER)('is visited again when the chain gives no answer (%s)', async (_layout, outcome) => {
     await seedOldShare(ROWS);
-    await listInOlderLayout();
+    if (outcome === 'unverified') await listInOlderLayout();
     vi.spyOn(chain, 'leafCount').mockRejectedValueOnce(new Error('no endpoint answers'));
 
-    await expect(reconcile(handler())).resolves.toBe('unverified');
+    await expect(reconcile(handler())).resolves.toBe(outcome);
     await expect(store.countQuads(PUBLISHED)).resolves.toBe(0);
     await expect(reconcile(handler())).resolves.toBe('promoted');
   });
 
-  it.each(['listed', 'not listed'])('waits for the next pass when the chain fails just before the copy is stored (%s)', async (layout) => {
+  it.each(WITHOUT_ANSWER)('is visited again when the chain fails just before the copy is stored (%s)', async (_layout, outcome) => {
     await seedOldShare(ROWS);
-    if (layout === 'listed') await listInOlderLayout();
+    if (outcome === 'unverified') await listInOlderLayout();
     vi.spyOn(chain, 'latestRoot').mockRejectedValueOnce(new Error('no endpoint answers'));
     const target = handler();
 
-    await expect(reconcile(target)).resolves.toBe('unverified');
+    await expect(reconcile(target)).resolves.toBe(outcome);
     await expect(store.countQuads(PUBLISHED)).resolves.toBe(0);
     await expect(reconcile(target)).resolves.toBe('promoted');
   });
 
-  it('waits for the next pass when the store fails to read the share', async () => {
+  it.each(WITHOUT_ANSWER)('is visited again when the store fails to read the share (%s)', async (_layout, outcome) => {
     await seedOldShare(ROWS);
+    if (outcome === 'unverified') await listInOlderLayout();
     const query = store.query.bind(store);
     let fails = true;
     vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
@@ -442,7 +446,7 @@ describe('a published asset held only as an old share', () => {
     });
     const target = handler();
 
-    await expect(reconcile(target)).resolves.toBe('unverified');
+    await expect(reconcile(target)).resolves.toBe(outcome);
     fails = false;
     await expect(reconcile(target)).resolves.toBe('promoted');
   });

@@ -383,6 +383,183 @@ describe('RecipientKeyRouteFence (GH#3067)', () => {
       expect(moved(fence, () => fence.noteRemoval({ graph: DATA_GRAPH }))).toBe(true);
     });
 
+    describe('after an update of unknown outcome that named its graphs', () => {
+      const OTHER_GRAPH = 'urn:dkg:never-held-keys';
+      const update = (...writtenGraphs: string[]) => ({ everything: true, writtenGraphs });
+
+      it('counts those as key graphs for good, and trusts the next scan for the others', async () => {
+        const { store, query } = scanStore([PROFILE_GRAPH]);
+        const fence = new RecipientKeyRouteFence(store);
+        await fence.ensureReady();
+        expect(moved(fence, () => fence.begin(update(DATA_GRAPH, 'urn:dkg:second'))('indeterminate'))).toBe(true);
+        expect(moved(fence, () => fence.noteRemoval({ graph: OTHER_GRAPH })), 'before a scan').toBe(true);
+        for (const scans of [2, 3]) {
+          await fence.ensureReady();
+          expect(query).toHaveBeenCalledTimes(scans);
+          expect(moved(fence, () => fence.noteRemoval({ graph: OTHER_GRAPH }))).toBe(false);
+          for (const graph of [DATA_GRAPH, 'urn:dkg:second', PROFILE_GRAPH]) expect(moved(fence, () => fence.noteRemoval({ graph }))).toBe(true);
+          fence.begin(update(OTHER_GRAPH))('changed');
+        }
+        // What was read before the late commit is not kept.
+        await fence.ensureReady();
+        expect(fence.cacheable).toBe(false);
+      });
+
+      it('trusts no scan that ran beside it, and none while another update is open', async () => {
+        let finishScan!: () => void;
+        const scanning = new Promise<void>((resolve) => { finishScan = resolve; });
+        const query = vi.fn(async () => { await scanning; return { type: 'bindings' as const, bindings: [{ g: PROFILE_GRAPH }] }; });
+        const fence = new RecipientKeyRouteFence({ query } as unknown as TripleStore);
+        const [first, second] = [fence.begin(update(DATA_GRAPH)), fence.begin(update('urn:dkg:second'))];
+        const ready = fence.ensureReady();
+        first('indeterminate');
+        finishScan();
+        await ready;
+        expect(moved(fence, () => fence.noteRemoval({ graph: OTHER_GRAPH }))).toBe(true);
+        await fence.ensureReady();
+        expect(moved(fence, () => fence.noteRemoval({ graph: OTHER_GRAPH }))).toBe(true);
+        second('indeterminate');
+        await fence.ensureReady();
+        expect(moved(fence, () => fence.noteRemoval({ graph: OTHER_GRAPH }))).toBe(false);
+        for (const graph of [DATA_GRAPH, 'urn:dkg:second']) expect(moved(fence, () => fence.noteRemoval({ graph }))).toBe(true);
+      });
+
+      it('counts a removal of such a graph that is in flight', async () => {
+        const fence = await readyFence();
+        const settleRemoval = fence.begin({ removals: [{ graph: DATA_GRAPH }] });
+        expect(fence.hasPendingWrites).toBe(false);
+        fence.begin(update(DATA_GRAPH))('indeterminate');
+        await fence.ensureReady();
+        expect(fence.hasPendingWrites).toBe(true);
+        expect(moved(fence, settleRemoval)).toBe(true);
+        expect(fence.hasPendingWrites).toBe(false);
+      });
+
+      it.each([
+        ['no graph', update()],
+        ['a graph in brackets', update(DATA_GRAPH, `<${OTHER_GRAPH}>`)],
+        ['an empty name', update(DATA_GRAPH, '')],
+        ['quads beside its graphs', { ...update(DATA_GRAPH), quads: [quad('urn:x:s', MEMORY_LAYER, OTHER_GRAPH)] }],
+      ])('never trusts a scan again when it named %s', async (_label, mutation) => {
+        const fence = await readyFence();
+        fence.begin(mutation)('indeterminate');
+        await fence.ensureReady();
+        expect(moved(fence, () => fence.noteRemoval({ graph: OTHER_GRAPH }))).toBe(true);
+      });
+    });
+
+    describe('while a removal empties a graph whose key no scan has seen', () => {
+      const removals = [['the graph', { graph: DATA_GRAPH }], ['the rows of its agent', { graph: DATA_GRAPH, subject: AGENT }]] as const;
+      const roster = [AGENT.slice('did:dkg:agent:'.length)];
+      /** Each scan answers what the store holds when it is asked; `null` lets it fail. */
+      async function fenceOverScans() {
+        const state: { graphs: string[] | null } = { graphs: [PROFILE_GRAPH] };
+        const fence = new RecipientKeyRouteFence({ query: async () => {
+          if (!state.graphs) throw new Error('busy');
+          return { type: 'bindings' as const, bindings: state.graphs.map((g) => ({ g })) };
+        } } as unknown as TripleStore);
+        await fence.ensureReady();
+        return { fence, state };
+      }
+      const current = (fence: RecipientKeyRouteFence, revision: number) => [[], roster].map((agents) => fence.isCurrentFor(revision, agents));
+      const addsTheKey = { everything: true, writtenGraphs: [DATA_GRAPH] };
+      const OTHER = 'urn:dkg:ledger';
+
+      const timeouts = ['never', 'before', 'between', 'after'].flatMap((when) => (when === 'never' ? [[when, [OTHER]]] : [[when, [OTHER]], [when, undefined]]) as [string, string[] | undefined][]);
+      describe.each(timeouts)('(another update times out: %s, its graphs: %s)', (when, writtenGraphs) => {
+        const timesOut = async (fence: RecipientKeyRouteFence, now: string) => {
+          if (now === when) fence.begin({ everything: true, writtenGraphs })('indeterminate');
+        };
+        const listIsTrusted = when !== 'after' && (when === 'never' || writtenGraphs !== undefined);
+
+        it.each(removals)('refuses who read the key when the removal of %s began before a scan', async (_name, removal) => {
+          const { fence, state } = await fenceOverScans();
+          await timesOut(fence, 'before');
+          await fence.ensureReady();
+          fence.begin(addsTheKey)('changed');
+          state.graphs = null;
+          await fence.ensureReady();
+          const read = fence.revision;
+          const settle = fence.begin({ removals: [removal] });
+          await timesOut(fence, 'between');
+          state.graphs = [PROFILE_GRAPH];
+          await fence.ensureReady();
+          expect(current(fence, read), 'in flight').toEqual([false, false]);
+          const afterTheScan = fence.revision;
+          await timesOut(fence, 'after');
+          settle();
+          expect(current(fence, read), 'settled').toEqual([false, false]);
+          expect(current(fence, afterTheScan), 'whoever read after the scan').toEqual([listIsTrusted, listIsTrusted]);
+        });
+
+        it.each(removals)('refuses who read the key when an update added it while the removal of %s was in flight', async (_name, removal) => {
+          const { fence, state } = await fenceOverScans();
+          await timesOut(fence, 'before');
+          await fence.ensureReady();
+          const settle = fence.begin({ removals: [removal] });
+          fence.begin(addsTheKey)('changed');
+          state.graphs = null;
+          await fence.ensureReady();
+          const read = fence.revision;
+          await timesOut(fence, 'between');
+          state.graphs = [PROFILE_GRAPH];
+          await fence.ensureReady();
+          expect(current(fence, read), 'in flight').toEqual([false, false]);
+          const afterTheScan = fence.revision;
+          await timesOut(fence, 'after');
+          settle();
+          expect(current(fence, read), 'settled').toEqual([false, false]);
+          expect(current(fence, afterTheScan), 'whoever read after the scan').toEqual([listIsTrusted, listIsTrusted]);
+        });
+      });
+
+      it('keeps what was read beside a steady flow of updates that end well and removals that overlap them', async () => {
+        const { fence } = await fenceOverScans();
+        let settle = () => {};
+        for (let round = 0; round < 5; round += 1) {
+          fence.begin({ everything: true, writtenGraphs: [OTHER] })('changed');
+          const settleNext = fence.begin({ removals: [{ graph: `${DATA_GRAPH}/${round}` }] });
+          await fence.ensureReady();
+          const read = fence.revision;
+          settle();
+          settleNext();
+          settle = fence.begin({ removals: [{ graph: `${DATA_GRAPH}/${round}/next` }] });
+          expect(current(fence, read), `round ${round}`).toEqual([true, true]);
+        }
+      });
+
+      it('counts a removal whose graph the scan finds to hold a key', async () => {
+        const { fence, state } = await fenceOverScans();
+        fence.begin(addsTheKey)('changed');
+        const settle = fence.begin({ removals: [{ graph: DATA_GRAPH }] });
+        state.graphs = [PROFILE_GRAPH, DATA_GRAPH];
+        await fence.ensureReady();
+        const read = fence.revision;
+        expect(current(fence, read)).toEqual([false, false]);
+        settle();
+        expect(current(fence, read)).toEqual([false, false]);
+      });
+
+      it('keeps what was read when the update beside it named other graphs', async () => {
+        const { fence } = await fenceOverScans();
+        const settle = fence.begin({ removals: [{ graph: DATA_GRAPH }] });
+        fence.begin({ everything: true, writtenGraphs: ['urn:dkg:ledger'] })('changed');
+        const read = fence.revision;
+        await fence.ensureReady();
+        settle();
+        expect(current(fence, read)).toEqual([true, true]);
+      });
+
+      it('moves once for a write that names a key and removes such a graph', async () => {
+        const { fence, state } = await fenceOverScans();
+        fence.noteUnscopedWrite();
+        state.graphs = null;
+        const before = fence.revision;
+        fence.begin({ quads: [quad(AGENT, DKG_ONTOLOGY.DKG_PEER_ID)], removals: [{ graph: DATA_GRAPH }] })('changed');
+        expect(fence.revision).toBe(before + 1);
+      });
+    });
+
     it('keeps trusting the scan after a write that named every graph and whose outcome is unknown', async () => {
       const fence = await readyFence([PROFILE_GRAPH]);
       fence.begin({ quads: [quad(AGENT, DKG_ONTOLOGY.DKG_PEER_ID, DATA_GRAPH)] })('indeterminate');

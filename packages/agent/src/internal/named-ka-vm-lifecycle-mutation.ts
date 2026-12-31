@@ -19,9 +19,6 @@ const STATE_PRED = 'http://dkg.io/ontology/state';
 const PUBLISHED_UAL_PRED = 'http://dkg.io/ontology/publishedUal';
 const ASSERTION_GRAPH_PRED = 'http://dkg.io/ontology/assertionGraph';
 
-/** An earlier version of an asset, which its record names with `PROV_WAS_REVISION_OF`. `root`: lowercase hex digits without 0x. */
-export const assertionRevisionUri = (lifecycleUri: string, root: string): string => `${lifecycleUri}#assertion-${root}`;
-
 export interface PublishedNamedKaVmLifecycleInput {
   readonly contextGraphId: string;
   readonly agentAddress: string;
@@ -43,7 +40,11 @@ import type { StoreMutation } from './store-mutation.js';
 
 /** One validated source of truth for query scope and observer scope; no caller-supplied hints. */
 export function buildNamedKaVmLifecycleMutation(input: PublishedNamedKaVmLifecycleInput): {
-  readonly replacements: readonly Quad[];
+  /**
+   * All replacements, apart by what a retry goes by when a store takes the rows one by one: `version` and then `state`
+   * are the last two. Each is absent when the record keeps what it has.
+   */
+  readonly replacements: { readonly first: readonly Quad[]; readonly version?: Quad; readonly state?: Quad };
   readonly appendOnly: readonly Quad[];
   readonly deletions: readonly { graph: string; subject: string; predicate: string }[];
   readonly graph: string;
@@ -73,15 +74,13 @@ export function buildNamedKaVmLifecycleMutation(input: PublishedNamedKaVmLifecyc
   const replacement = (subject: string, predicate: string, object: string): Quad => ({
     subject, predicate, object, graph: metaGraph,
   });
-  const replacements = [
-    ...(input.preserveVerifiedVmProof ? [] : [
-      replacement(lifecycleUri, VM_CURRENT_ASSERTION_PRED, sparqlString(bareMerkleRoot)),
-      ...(input.besideNewerContent ? [] : [replacement(lifecycleUri, MEMORY_LAYER_PRED, sparqlString(MemoryLayer.VerifiableMemory))]),
-    ]),
-    ...(input.besideNewerContent ? [] : [
-      replacement(assertionUri, MEMORY_LAYER_PRED, sparqlString(MemoryLayer.VerifiableMemory)),
-      replacement(lifecycleUri, STATE_PRED, sparqlString('published')),
-    ]),
+  const version = input.preserveVerifiedVmProof
+    ? undefined : replacement(lifecycleUri, VM_CURRENT_ASSERTION_PRED, sparqlString(bareMerkleRoot));
+  const state = input.besideNewerContent ? undefined : replacement(lifecycleUri, STATE_PRED, sparqlString('published'));
+  const first = [
+    ...(input.preserveVerifiedVmProof || input.besideNewerContent
+      ? [] : [replacement(lifecycleUri, MEMORY_LAYER_PRED, sparqlString(MemoryLayer.VerifiableMemory))]),
+    ...(input.besideNewerContent ? [] : [replacement(assertionUri, MEMORY_LAYER_PRED, sparqlString(MemoryLayer.VerifiableMemory))]),
     ...(input.publishedUal !== undefined
       ? [replacement(lifecycleUri, PUBLISHED_UAL_PRED, sparqlString(input.publishedUal))] : []),
   ];
@@ -93,18 +92,20 @@ export function buildNamedKaVmLifecycleMutation(input: PublishedNamedKaVmLifecyc
     const layerGraph = (layer: MemoryLayer) => contextGraphLayerUri(
       input.contextGraphId, layer, vmAuthor, vmNumber, input.subGraphName,
     );
-    replacements.push(
+    first.push(
       replacement(lifecycleUri, ASSERTION_GRAPH_PRED, layerGraph(MemoryLayer.VerifiableMemory)),
       replacement(layerGraph(MemoryLayer.WorkingMemory), MEMORY_LAYER_PRED, sparqlString(MemoryLayer.VerifiableMemory)),
     );
   }
+
+  const replacements = [...first, ...(version ? [version] : []), ...(state ? [state] : [])];
 
   const appendOnly: Quad[] = [];
   const deletions: { graph: string; subject: string; predicate: string }[] = [];
   if (input.priorAssertion !== undefined) {
     const prior = input.priorAssertion.toLowerCase().replace(/^0x/, '');
     if (!/^[0-9a-f]{64}$/.test(prior)) throw new Error('Invalid prior assertion for named KA VM lifecycle');
-    const priorUri = assertionRevisionUri(lifecycleUri, prior);
+    const priorUri = `${lifecycleUri}#assertion-${prior}`;
     appendOnly.push(replacement(lifecycleUri, PROV_WAS_REVISION_OF, priorUri),
       replacement(priorUri, VM_CURRENT_ASSERTION_PRED, sparqlString(prior)));
     if (!input.besideNewerContent) deletions.push({ graph: metaGraph, subject: lifecycleUri, predicate: WM_CURRENT_ASSERTION_PRED });
@@ -124,7 +125,7 @@ export function buildNamedKaVmLifecycleMutation(input: PublishedNamedKaVmLifecyc
     ${formatSparqlTerm(object, { position: 'object' })}
   )`).join('\n');
   return {
-    replacements, appendOnly, deletions,
+    replacements: { first, version, state }, appendOnly, deletions,
     graph: metaGraph,
     sparql: `
       DELETE { GRAPH ${graph} { ?subject ?predicate ?previous . ${deletion} } }

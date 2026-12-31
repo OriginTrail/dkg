@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
-import { createOperationContext, ed25519Sign } from '@origintrail-official/dkg-core';
+import { createOperationContext, ed25519Sign, syncProgressUsage } from '@origintrail-official/dkg-core';
 import { verifyCacheProof, cacheProofPayload, type CoreChainCacheChallenge } from '../src/core-chain-cache-proof.js';
 import { CORE_CHAIN_CACHE_SOURCE_PROTOCOL, CORE_CHAIN_CACHE_SNAPSHOT_PROTOCOL, type CoreChainCacheNetwork } from '../src/core-chain-cache-config.js';
 import { NetworkAdmissionCoordinator } from '../src/p2p/network-admission-coordinator.js';
@@ -62,18 +62,22 @@ describe('cross-network chain cache admission', () => {
       deletePeerFromPeerStore: async () => {},
     });
     const policy = createNetworkAdmissionRouterPolicy(coordinator);
+    syncProgressUsage.reset();
     for (const protocol of [CORE_CHAIN_CACHE_SOURCE_PROTOCOL, CORE_CHAIN_CACHE_SNAPSHOT_PROTOCOL])
       expect(await policy.isPeerAccepted(remote, protocol, 'outbound')).toBe(true);
     for (const protocol of ['/dkg/publish/1', '/dkg/private/1', '/dkg/10.0.0/public-graph-snapshot/1'])
       expect(await policy.isPeerAccepted(remote, protocol, 'inbound')).toBe(false);
     expect(coordinator.verifiedSameNetworkPeerIds().has(remote)).toBe(false);
     expect(close).not.toHaveBeenCalled();
+    // A peer that may serve the cache has not failed its probe.
+    expect(syncProgressUsage.take()).toMatchObject({ probeFailures: 0 });
     // Re-probing after cache expiry must reject a switch to a different environment.
     now += 31_000;
     try {
       claimed = { ...foreign, networkId: `other-${environment}`, genesisId: `other-${environment}` };
       expect(await coordinator.ensureCacheAdmitted(remote, createOperationContext('connect'))).toBe(false);
       expect(close).toHaveBeenCalled();
+      expect(syncProgressUsage.take()).toMatchObject({ probeFailures: 1, probeFailedPeers: 1 });
     } finally { vi.restoreAllMocks(); }
   });
 });

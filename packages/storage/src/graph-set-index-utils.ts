@@ -16,11 +16,11 @@ export function normalizeGraphUris(graphs: readonly string[]): string[] {
 }
 
 /**
- * Drop the update-only `touchedGraphs` hint, yielding the read-path `QueryOptions`
+ * Drop the update-only `touchedGraphs` and `change`, yielding the read-path `QueryOptions`
  * (source/priority/signal) to forward to index-maintenance reads (`hasGraph`) — so
- * the update-only field never crosses into a read call via structural assignability.
+ * the update-only fields never cross into a read call via structural assignability.
  */
 export function queryOptionsFromUpdateOptions(options: UpdateOptions): QueryOptions {
-  const { touchedGraphs: _touchedGraphs, ...readOptions } = options;
+  const { touchedGraphs: _touchedGraphs, change: _change, ...readOptions } = options;
   return readOptions;
 }

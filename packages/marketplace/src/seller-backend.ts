@@ -63,8 +63,9 @@ export interface ServiceBackendSettings {
   timeoutMs: number;
 }
 
+/** A call refused as too long for the model says nothing of its tools. */
 const refusedAsMade = (err: unknown): err is UpstreamError =>
-  err instanceof UpstreamError && err.status !== undefined && CALL_INVALID.has(err.status);
+  err instanceof UpstreamError && err.status !== undefined && CALL_INVALID.has(err.status) && !err.tooLong;
 
 export class ServiceBackend {
   private answered: 'up' | 'down' = 'up';
@@ -139,17 +140,18 @@ export class ServiceBackend {
 
   /**
    * A buyer's call, as the connector answers it. A call with tools refused as made while nothing is known of the
-   * backend's tools waits for their check, within its time limit, and then fails with its own error.
+   * backend's tools waits for their check, within its time limit, and then fails with its own error. A large call
+   * brings its own time limit (`timeoutMs`).
    */
-  async complete(call: CompletionCall, continuationScope?: string): Promise<Completion> {
+  async complete(call: CompletionCall, continuationScope?: string, timeoutMs?: number): Promise<Completion> {
     const sentAt = Date.now();
     let completion: Completion;
     try {
-      completion = await this.connector.complete(call, continuationScope);
+      completion = await (timeoutMs === undefined ? this.connector.complete(call, continuationScope) : this.connector.complete(call, continuationScope, timeoutMs));
     } catch (err) {
       this.failed(err);
       if (call.tools && refusedAsMade(err) && this.tools === undefined) {
-        await within(this.checkTools(), Math.min(TOOLS_CHECK_WAIT_MS, this.settings.timeoutMs - (Date.now() - sentAt)));
+        await within(this.checkTools(), Math.min(TOOLS_CHECK_WAIT_MS, (timeoutMs ?? this.settings.timeoutMs) - (Date.now() - sentAt)));
       }
       throw err;
     }

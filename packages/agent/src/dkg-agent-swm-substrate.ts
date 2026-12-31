@@ -143,6 +143,7 @@ import {
 import { SyncVerifyWorker } from './sync-verify-worker.js';
 import { prepareRfc64LateLegacySwmBoundaryV1 } from
   './rfc64/legacy-swm-boundary-v1.js';
+import { SharesAfterTheirListV1 } from './internal/share-after-its-list.js';
 import { bindRandomSampling, type RandomSamplingHandle, type RandomSamplingStatus } from './random-sampling-bind.js';
 import { connectToMultiaddr, ensurePeerConnected as ensurePeerConnectedAtom, primeCatchupConnections as primeCatchupConnectionsAtom } from './p2p/peer-connect.js';
 import { Messenger, type SloProtocolStats } from './p2p/messenger.js';
@@ -501,8 +502,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
       // legacy publish/update/finalization authority. The 10.0.16 catalog owns
       // this CG's ROOT SWM scope, while named subgraphs retain a disjoint legacy
       // compatibility lane until RFC-64 indexes/replay support non-null scope.
-      const syncSet = new Set<string>(this.config.syncContextGraphs ?? []);
-      if (syncSet.delete(contextGraphId)) this.config.syncContextGraphs = [...syncSet];
+      this.configOwner.removeSyncContextGraph(contextGraphId);
       const subscription = this.setContextGraphSubscription(
         contextGraphId,
         nextSubscription(),
@@ -622,10 +622,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
 
     // Drop from the active sync scope so background sweeps no longer treat
     // this as a subscribed CG to keep current.
-    const syncSet = new Set<string>(this.config.syncContextGraphs ?? []);
-    if (syncSet.delete(contextGraphId)) {
-      this.config.syncContextGraphs = [...syncSet];
-    }
+    this.configOwner.removeSyncContextGraph(contextGraphId);
 
     // Tear down the per-CG gossip topics. These four carry only the member
     // handlers installed by `subscribeToContextGraph`, so a topic-wide
@@ -1227,11 +1224,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     if (systemContextGraphs.has(contextGraphId)) return false;
     if (!this.rfc64LegacySwmGossipAllowedForContextGraph(contextGraphId)) return false;
 
-    const syncSet = new Set<string>(this.config.syncContextGraphs ?? []);
-    if (syncSet.has(contextGraphId)) return false;
-    syncSet.add(contextGraphId);
-    this.config.syncContextGraphs = [...syncSet];
-    return true;
+    return this.configOwner.addSyncContextGraph(contextGraphId);
   }
 
   /**
@@ -1275,13 +1268,17 @@ export class SwmSubstrateMethods extends DKGAgentBase {
 
   getOrCreateSharedMemoryHandler(this: DKGAgent): InstanceType<typeof SharedMemoryHandler> {
     if (!this.sharedMemoryHandler) {
+      const afterTheirList = new SharesAfterTheirListV1({
+        persistence: () => this.rfc64PersistenceV1, service: () => this.rfc64PublicCatalogServiceV1,
+        warn: (message) => this.log.warn(createOperationContext('share'), message),
+      });
       this.sharedMemoryHandler = new SharedMemoryHandler(this.store, this.eventBus, {
         sharedMemoryOwnedEntities: this.workspaceOwnedEntities,
         writeLocks: this.writeLocks,
         localAgentAddresses: () => [...this.localAgents.keys()],
         // GH#3294 — the graph's curator publishes its members' shared assets,
         // so it keeps the author seals their shares carry; other nodes do not.
-        keepsAuthorSeals: (cgId: string) => this.isCuratorOf(cgId), contractAuthorSeal: contractAuthorSealOracle(this.chain),
+        keepsAuthorSeals: (cgId: string) => this.isCuratorOf(cgId), contractAuthorSeal: contractAuthorSealOracle(this.chain), deploymentId: () => this.chain.deploymentId,
         contextGraphMetaOracle: async (cgId: string) => {
           // The approved-private proof authorizes this receiver only. Another
           // member can be revoked after the metadata snapshot but before that
@@ -1341,13 +1338,9 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         ),
         resolveDurableRootAtomicCompanion: (input) => {
           if (this.config.dataDir === undefined) return;
-          return prepareRfc64LateLegacySwmBoundaryV1(
-            this,
-            input.contextGraphId,
-            input.kaUal,
-            input.shareOperationId,
-            input.assertionVersion,
-          );
+          return afterTheirList.markUnlessListed(input, prepareRfc64LateLegacySwmBoundaryV1(
+            this, input.contextGraphId, input.kaUal, input.shareOperationId, input.assertionVersion,
+          ));
         },
         // OT-RFC-38 / LU-6 Phase B: chain-backed agent-allowlist
         // fallback. Cores hosting curated CGs they are NOT members
@@ -1647,12 +1640,13 @@ export class SwmSubstrateMethods extends DKGAgentBase {
    *     substrate outbox owns retry for these.
    */
   async swmSubstrateTopUp(this: DKGAgent, {
-    shareOperationId, cgId, payload, missingPeers,
+    shareOperationId, cgId, payload, missingPeers, sooner,
   }: {
     shareOperationId: string;
     cgId: string;
     payload: Uint8Array;
     missingPeers: readonly string[];
+    sooner?: true;
   }): Promise<void> {
     const ctx = createOperationContext('share', shareOperationId);
     const noteDeclinedForNow = this.swmAckQuorum?.declinedForNowNoter(shareOperationId);
@@ -1753,11 +1747,13 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     await Promise.allSettled(topUpPeers.map(async (peerId: string) => {
       try {
         const sendResult = await this.messenger.sendReliable(peerId, PROTOCOL_SWM_UPDATE, payload, {
-          messageId: `swm-topup-${shareOperationId}-${peerId}`,
+          messageId: this.swmAckQuorum?.topUpMessageId(shareOperationId, peerId),
           timeoutMs: DKGAgentBase.SWM_SUBSTRATE_FANOUT_TIMEOUT_MS,
         });
         const classified = classifySendResult(peerId, sendResult);
-        if (quorumRecord?.enumerationSource === 'topic-subscribers' && !direct.has(peerId)) {
+        // A sooner try that is not answered for good leaves the peer to the next tries: the record would keep it out for 2 minutes.
+        if (quorumRecord?.enumerationSource === 'topic-subscribers' && !direct.has(peerId)
+          && !(sooner && classifySwmFanoutPeerOutcome(classified) === 'nonTerminal')) {
           this.recordSwmFanoutPeerRecord(cgId, classified);
         }
         switch (classified.outcome) {
@@ -1785,7 +1781,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         this.log.warn(ctx, `SWM top-up to ${peerId} failed: ${reason}`);
       }
     }));
-    if (rearmCount > 0) {
+    if (rearmCount > 0 && !sooner) {
       this.log.info(
         ctx,
         `SWM top-up saw ${rearmCount} non-terminal outcome(s) — re-arming watchdog`,

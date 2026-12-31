@@ -22,6 +22,8 @@ export interface PublisherAddressResolution {
   address?: string;
   planningPin?: string;
   planningPinLabel?: 'publisherPrivateKey' | 'configured publisherAddress' | 'publisherAddressResolver';
+  /** Nobody configured the pin: the node's own resolver proposed it. */
+  pinIsSuggestion?: true;
 }
 
 interface PublisherPlanningStateLocal {
@@ -62,6 +64,7 @@ export type FinalizedPublisherPlan =
     pcaCandidate?: PublisherPublishPlan['pcaCandidate'];
     signer: PublisherSigner;
     publisherAddress: string;
+    publisherAddressIsSuggestion?: true;
     publishEpochs: number;
     tokenAmount: bigint;
   };
@@ -100,6 +103,18 @@ export function coercePublisherAddress(value: unknown): string | undefined {
   if (typeof value !== 'string' || !ethers.isAddress(value)) return undefined;
   const normalized = ethers.getAddress(value);
   return normalized === ethers.ZeroAddress ? undefined : normalized;
+}
+
+export function normalizePublisherAddress(address: string | undefined): string | undefined {
+  if (address === undefined) return undefined;
+  if (!ethers.isAddress(address)) {
+    throw new Error(`Invalid publisherAddress: "${address}" is not a valid EVM address`);
+  }
+  const normalized = ethers.getAddress(address);
+  if (normalized === ethers.ZeroAddress) {
+    throw new Error('Invalid publisherAddress: zero address is not a valid publisher');
+  }
+  return normalized;
 }
 
 /**
@@ -241,6 +256,7 @@ export class PublisherPlanner {
     initialSigner?: PublisherSigner;
     pinnedPublisherAddress?: string;
     pinnedPublisherLabel?: string;
+    pinIsSuggestion?: true;
     explicitPublishEpochs: number | undefined;
     billableByteSize: bigint;
     ctx: OperationContext;
@@ -278,13 +294,14 @@ export class PublisherPlanner {
       explicitPublishEpochs: input.explicitPublishEpochs,
       defaultPublishEpochs: DEFAULT_PUBLISH_EPOCHS,
       publisherAddress: pinnedPublisherAddress,
+      ...(input.pinIsSuggestion ? { publisherAddressIsSuggestion: true } : {}),
     });
     const plannedAddress = coercePublisherAddress(resolvedPlan.publisherAddress);
     if (!plannedAddress) {
       throw new Error('Publisher publish plan returned no valid publisher address.');
     }
     if (
-      pinnedPublisherAddress
+      pinnedPublisherAddress && !input.pinIsSuggestion
       && plannedAddress.toLowerCase() !== pinnedPublisherAddress.toLowerCase()
     ) {
       throw new Error(
@@ -325,11 +342,12 @@ export class PublisherPlanner {
       initialSigner: state.kind === 'legacy-on-chain' ? state.initialSigner : undefined,
       pinnedPublisherAddress: state.selection.planningPin,
       pinnedPublisherLabel: state.selection.planningPinLabel,
+      pinIsSuggestion: state.selection.pinIsSuggestion,
       explicitPublishEpochs: input.explicitPublishEpochs,
       billableByteSize: input.billableByteSize,
       ctx: input.ctx,
     });
-    return { kind: 'on-chain', ...plan };
+    return { kind: 'on-chain', ...plan, ...(state.selection.pinIsSuggestion ? { publisherAddressIsSuggestion: true } : {}) };
   }
 
   private isChainV10Ready(): boolean {

@@ -3,6 +3,7 @@ import {
   ChangelogStore,
   GraphSetIndexStore,
   OxigraphStore,
+  sparqlEngineOf,
   type Quad,
 } from '@origintrail-official/dkg-storage';
 import {
@@ -123,6 +124,7 @@ function watchBoundedPageQuery(
   const originalQuery = store.query.bind(store);
   let observedPageQueries = 0;
   store.query = (async (sparql: string) => {
+    let limit = expectedLimit;
     const normalized = sparql.replace(/\s+/g, ' ').trim();
     const isTargetPageQuery = /^SELECT (?:DISTINCT )?\?s \?p \?o WHERE \{/.test(normalized) &&
       normalized.includes(`GRAPH <${graph}>`) && normalized.includes('ORDER BY');
@@ -130,23 +132,29 @@ function watchBoundedPageQuery(
       normalized.includes(`VALUES ?g { <${graph}>`) && normalized.includes('ORDER BY');
     if (isTargetPageQuery || isTargetMultiGraphPageQuery) {
       observedPageQueries++;
-      expect(normalized).toMatch(/ORDER BY \?g \?s \?p \?o|ORDER BY \?s \?p \?o/);
+      expect(normalized).toMatch(/ORDER BY (\?g )?\?s \?p /);
       const expectedOffsets: readonly number[] = typeof expectedOffset === 'number'
         ? [expectedOffset]
         : expectedOffset;
-      const usesExpectedOffset = expectedOffsets.some((offset) => normalized.includes(`OFFSET ${offset}`));
+      const offset = Number(/\bOFFSET (\d+)/.exec(normalized)?.[1] ?? 0);
+      const usesExpectedOffset = expectedOffsets.includes(offset);
       // Oversized exact-graph sessions may seek from the previous page's
       // cursor instead of repeating a large OFFSET.  Keep requiring the
       // established offset for ordinary bounded reads while recognizing the
       // explicit RDF-term cursor predicate used by the new path.
       const usesExactGraphCursor = normalized.includes('STR(?s)') &&
         normalized.includes('?s =') && normalized.includes('FILTER');
-      expect(usesExpectedOffset || usesExactGraphCursor).toBe(true);
-      expect(normalized).toContain(`LIMIT ${expectedLimit}`);
+      // Before a release these tests also run with Blazegraph in the store's place.
+      // It skips by number, up to the row of the cursor.
+      const skipsToCursor = sparqlEngineOf(store) === 'blazegraph' && expectedOffsets.includes(offset + 1);
+      expect(usesExpectedOffset || usesExactGraphCursor || skipsToCursor).toBe(true);
+      // A page after a cursor begins with the row of the cursor.
+      if (usesExactGraphCursor || !usesExpectedOffset) limit += 1;
+      expect(normalized).toContain(`LIMIT ${limit}`);
     }
     const result = await originalQuery(sparql);
     if ((isTargetPageQuery || isTargetMultiGraphPageQuery) && result.type === 'bindings') {
-      expect(result.bindings.length).toBeLessThanOrEqual(expectedLimit);
+      expect(result.bindings.length).toBeLessThanOrEqual(limit);
     }
     return result;
   }) as OxigraphStore['query'];

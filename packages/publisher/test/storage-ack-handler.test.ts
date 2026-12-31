@@ -262,13 +262,13 @@ describe('StorageACKHandler', () => {
   });
 
   it('skips unobserved signed ACK lifecycle decisions before resolving assetUal', async () => {
+    // The observer swallows a failure of the resolver, so only its calls tell.
+    const resolveAssetUal = vi.fn(async () => undefined);
     const observer = createStorageAckLifecycleObserver({
       localPeerId: 'receiver-peer',
       localNodeIdentityId: coreIdentityId,
       shouldObserve: () => false,
-      resolveAssetUalForPublishIntent: vi.fn(() => {
-        throw new Error('must not resolve assetUal for skipped ACK decisions');
-      }),
+      resolveAssetUalForPublishIntent: resolveAssetUal,
     });
 
     await observer({
@@ -294,6 +294,7 @@ describe('StorageACKHandler', () => {
       })),
       peerId: 'publisher-0',
     });
+    expect(resolveAssetUal).not.toHaveBeenCalled();
   });
 
   it('logs declined ACK lifecycle decisions as summary when debug logging is off', async () => {

@@ -268,7 +268,7 @@ export function registerMarketplaceCommand(program: Command): void {
     .action((identityId: string) => call('GET', `/sellers/${id(identityId)}`));
   cmd
     .command('activity')
-    .description("The calls through the gateway, this epoch's by default, and whether each is held, landed or missed")
+    .description("The calls through the gateway, this epoch's by default, and whether each is held, landed, missed or refused")
     .option('--epoch <epoch>', 'current, next or an epoch number')
     .option('--key <keyId>', "one access key's calls")
     .action((opts: { epoch?: string; key?: string }) => {

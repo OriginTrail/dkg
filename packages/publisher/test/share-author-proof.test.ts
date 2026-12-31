@@ -43,7 +43,7 @@ const PROV_AUTHOR = 'http://www.w3.org/ns/prov#wasAttributedTo';
 const CLAIMED_AUTHOR = 'http://dkg.io/ontology/claimedAuthor';
 const did = (address: string) => `did:dkg:agent:${address.toLowerCase()}`;
 
-interface ShareOptions { subGraphName?: string; sealedBy?: ethers.Wallet; sealedValue?: string; version?: number; number?: number; peer?: string }
+interface ShareOptions { subGraphName?: string; sealedBy?: ethers.Wallet; sealedValue?: string; version?: number; number?: number; peer?: string; madeAt?: number }
 
 async function sealBy(signer: ethers.Wallet, value: string, version: number, number: number): Promise<AssertionSeal> {
   const merkleRoot = computeFlatKCRootV10([{ subject: 'urn:report:1', predicate: 'http://schema.org/name', object: `"${value}"`, graph: '' }], []);
@@ -65,14 +65,14 @@ async function sealBy(signer: ethers.Wallet, value: string, version: number, num
 const ualOf = (number: number) => `did:dkg:evm:31337/${AUTHOR.address.toLowerCase()}/${number}`;
 
 /** A share of the author's asset with one triple, whose text is `value`. */
-async function shareOf(value: string, { subGraphName = SUB, sealedBy, sealedValue = value, version = 1, number = 7, peer = PEER }: ShareOptions = {}) {
+async function shareOf(value: string, { subGraphName = SUB, sealedBy, sealedValue = value, version = 1, number = 7, peer = PEER, madeAt = Date.now() }: ShareOptions = {}) {
   return encodeWorkspacePublishRequest({
     contextGraphId: CG,
     nquads: new TextEncoder().encode(`<urn:report:1> <http://schema.org/name> "${value}" <did:dkg:context-graph:${CG}> .`),
     manifest: [],
     publisherPeerId: peer,
     shareOperationId: `op-${number}-${value}`,
-    timestampMs: Date.now(),
+    timestampMs: madeAt,
     ...(subGraphName ? { subGraphName } : {}),
     agentAddress: AUTHOR.address.toLowerCase(),
     kaNumber: String(number),
@@ -354,11 +354,14 @@ describe('the next share of an asset that another peer shared before', () => {
     expect(await handler.handle(await signed('two', { version: 2, peer: OTHER_PEER }), OTHER_PEER)).toMatchObject({ applied: true });
   });
 
-  it('leaves one of the same version in place when that one is signed, or when nobody proves the new one', async () => {
+  it('leaves one of the same version in place when that one is signed and not older, or when nobody proves the new one', async () => {
     const { handler } = receiver();
-    await handler.handle(await signed('one', { peer: OTHER_PEER }), OTHER_PEER);
+    const madeAt = Date.now() - 5_000;
+    await handler.handle(await signed('one', { peer: OTHER_PEER, madeAt }), OTHER_PEER);
     expect(await handler.handle(await shareOf('two', root), PEER)).toMatchObject(CONFLICT);
-    expect(await handler.handle(await signed('two', {}), PEER)).toMatchObject(CONFLICT);
+    expect(await handler.handle(await signed('two', { madeAt: madeAt - 1 }), PEER)).toMatchObject(CONFLICT);
+    expect(await handler.handle(await signed('two', { madeAt }), PEER)).toMatchObject(CONFLICT);
+    expect(await handler.handle(await signed('two', { madeAt: madeAt + 1 }), PEER)).toMatchObject({ applied: true });
     const claimed = receiver();
     await claimed.handler.handle(await shareOf('one', { ...root, peer: OTHER_PEER }), OTHER_PEER);
     expect(await claimed.handler.handle(await signed('two', {}, OTHER), PEER)).toMatchObject(CONFLICT);
@@ -371,7 +374,8 @@ describe('the next share of an asset that another peer shared before', () => {
       operationSubject: workspaceOperationSubject(CG, 'op-7-one'), namespace: CG, metaGraph: ROOT_META, contextGraphId: '1',
       kaUal: ualOf(7), assertionVersion: 1, operation: 'publish', signedAt: new Date(),
     }));
-    expect(await owed.handler.handle(await signed('mine', {}), PEER)).toMatchObject(CONFLICT);
+    expect(await owed.handler.handle(await signed('mine', {}), PEER))
+      .toMatchObject({ applied: false, retryable: true, reason: expect.stringContaining('OWED_STORAGE_ACK_COPY') });
 
     const published = receiver();
     await published.handler.handle(await shareOf('one', { ...root, peer: OTHER_PEER }), OTHER_PEER);

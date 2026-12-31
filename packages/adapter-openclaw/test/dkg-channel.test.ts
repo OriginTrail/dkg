@@ -1977,6 +1977,7 @@ describe('DkgChannelPlugin', () => {
     expect(reply.text).toBe('Hello from agent');
     expect(reply.correlationId).toBe('corr-1');
     expect(reply.sessionKey).toBe('session-1');
+    expect(dispatched.cfg).toEqual(mockCfg);
     expect(dispatched).toMatchObject({
       ctx: expect.objectContaining({
         BodyForAgent: 'Hello',
@@ -1984,12 +1985,11 @@ describe('DkgChannelPlugin', () => {
         CorrelationId: 'corr-1',
         SessionKey: 'session-1',
       }),
-      cfg: mockCfg,
       dispatcherOptions: expect.objectContaining({
         deliver: expect.any(Function),
         onError: expect.any(Function),
       }),
-      replyOptions: {},
+      replyOptions: { sourceReplyDeliveryMode: 'automatic' },
     });
     expect(recordInboundSession.calls[0][0]).toEqual(expect.objectContaining({
       storePath: '/tmp/store',
@@ -2786,10 +2786,10 @@ describe('DkgChannelPlugin', () => {
     expect(sessionCalls[0].self).toBe(runtime.channel.session);
     expect(dispatchCalls).toHaveLength(1);
     expect(dispatchCalls[0].self).toBe(runtime.channel.reply);
+    expect(dispatchCalls[0].params.cfg).toEqual(mockCfg);
     expect(dispatchCalls[0].params).toMatchObject({
       ctx: expect.objectContaining({ BodyForAgent: 'Hello', SessionKey: 'session-1' }),
-      cfg: mockCfg,
-      replyOptions: {},
+      replyOptions: { sourceReplyDeliveryMode: 'automatic' },
     });
   });
 
@@ -3231,6 +3231,7 @@ describe('DkgChannelPlugin', () => {
       events.push(event as any);
     }
 
+    expect(dispatched.cfg).toEqual(mockCfg);
     expect(dispatched).toMatchObject({
       ctx: expect.objectContaining({
         BodyForAgent: expect.stringContaining('Attached Working Memory items:'),
@@ -3242,7 +3243,6 @@ describe('DkgChannelPlugin', () => {
         CorrelationId: 'corr-stream-runtime',
         SessionKey: 'session-1',
       }),
-      cfg: mockCfg,
       dispatcherOptions: expect.objectContaining({
         deliver: expect.any(Function),
         onError: expect.any(Function),

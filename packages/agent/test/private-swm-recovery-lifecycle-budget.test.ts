@@ -256,12 +256,13 @@ describe('private recovery job ownership and lifecycle outcome', () => {
           _kaUal: string,
           fn: () => Promise<unknown>,
         ) => fn(),
-        readStoredHead: async () => ({
-          version: null,
-          shareOperationId: null,
-          shareOperationIds: [],
+        // A held asset has the head of its share, and all of its rows.
+        readStoredHead: async ({ assertionVersion, shareOperationId }: { assertionVersion: string; shareOperationId: string }) => ({
+          version: assertionVersion,
+          shareOperationId,
           needsRepair: false,
         }),
+        holdsHeadRows: async () => true,
         isGraphAssetMaterialized,
         preserveStoredIdentityForSkippedAsset: async () => ({ outcome: 'replace' }),
       } as unknown as SharedMemorySnapshotMaterializer,

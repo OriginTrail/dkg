@@ -14,6 +14,7 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-author-catalog-capacity.test.ts",
   "test/rfc64-full-catalog-parking.test.ts",
   // #3134 — a pass over thousands of parked markers does no per-marker work and yields to timers.
+  "test/finalized-private-marker-listing-pages.test.ts",
   "test/finalized-private-placement-parked-backlog.test.ts",
   "test/finalized-private-placement-warm-work.test.ts",
   "test/rfc64-full-author-catalog.test.ts",
@@ -68,6 +69,14 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-later-share-than-listed.test.ts",
   // A list that brings an expired share back: the author's node removes it with the row.
   "test/rfc64-returned-expired-share.test.ts",
+  // A list beside a share that the node publishes: everything else of it arrives.
+  "test/list-beside-open-publish.test.ts",
+  // A listed share without an operation: each node applies its own time limit to it.
+  "test/rfc64-listed-copy-expiry.test.ts",
+  "test/rfc64-listed-copy-orders.test.ts",
+  "test/rfc64-listed-copy-registration.test.ts",
+  "test/rfc64-applied-catalog-reading-v1.test.ts",
+  "test/rfc64-listed-arrival-store-v1.test.ts",
   "test/catalog-asset-vm-boundary.test.ts",
   "test/rfc64-inventory-v1-candidate-plans.test.ts",
   "test/rfc64-inventory-v1-candidate-latency.test.ts",
@@ -102,6 +111,7 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-receiver-task-lifecycle-scoped-idle-v1.test.ts",
   // A lease turn applies the newest delivered head of its scope.
   "test/rfc64-receiver-lease-coalescing.test.ts",
+  "test/rfc64-catalog-apply-pace.test.ts",
   // An announced head no provider serves is re-pulled with a doubling delay, then left quiet.
   "test/rfc64-announced-current-head-retry-v1.test.ts",
   "test/rfc64-public-catalog-reconciliation-outcome-v1.test.ts",
@@ -143,6 +153,7 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-catalog-placement-memory-rules.test.ts",
   "test/rfc64-dkg-agent-successor-publication.integration.test.ts",
   "test/rfc64-catalog-access-policy-v1.test.ts",
+  "test/rfc64-private-graph-join-reads.integration.test.ts",
   "test/rfc64-catalog-authority-refresh-loop-v1.test.ts",
   "test/rfc64-catalog-authority-refresh-binding-v1.test.ts",
   "test/rfc64-catalog-authority-revision-projection-v1.test.ts",
@@ -161,6 +172,8 @@ export const RFC64_UNIT_TESTS = [
   // What becomes of the shares from before a registration when they cannot simply go on the new list.
   "test/owner-list-carry-over.test.ts",
   "test/rfc64-unregistered-replica-authority.integration.test.ts",
+  "test/catchup-lane-lease-kept.test.ts",
+  "test/responsibility-batch-timing.test.ts",
   "test/rfc64-replay-worklist.integration.test.ts",
   "test/rfc64-catalog-replay-connection-runtime-v1.test.ts",
   "test/rfc64-catalog-replay-connection-retry-v1.test.ts",
@@ -169,6 +182,7 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-catalog-head-replay-peers.test.ts",
   "test/rfc64-unregistered-seed-fetch-agent.test.ts",
   "test/rfc64-seed-owner-search.test.ts",
+  "test/rfc64-seed-search.test.ts",
   "test/rfc64-catalog-replay-recovery-runtime-v1.test.ts",
   "test/rfc64-catalog-replay-staged-corroboration.test.ts",
   "test/rfc64-catalog-replay-physical-bounds.test.ts",

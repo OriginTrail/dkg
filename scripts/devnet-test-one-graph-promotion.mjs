@@ -117,18 +117,19 @@
 //   6  edgeB's only sync slot is held by a large Verified Memory transfer of
 //      another graph (ONE_GRAPH_LARGE_ASSETS x ONE_GRAPH_LARGE_TRIPLES, which
 //      the curator publishes) while edgeA shares a report and the curator
-//      promotes edgeA's report of case 3 and its own second report. edgeB
-//      must hold the new report, and each promoted one in Verified Memory and
-//      not in shared memory, within the bound and within the transfer's life
-//      (once one promoted report arrived in it, the other may land after its
-//      end), with edgeB's log and diagnostics as the evidence of the busy slot. The
-//      transfer is many short admissions (`durable:<graph>:<peer>`, one or a
+//      promotes four: edgeA's report of case 3 and three of its own, one every
+//      8 s from edgeB's subscribe on, since nobody knows beforehand when the
+//      transfer begins and ends. edgeB must hold the new report, and each
+//      promoted one in Verified Memory and not in shared memory, within the
+//      bound. The new report and one promoted one at least must arrive while the
+//      transfer runs, with edgeB's log and diagnostics as the evidence of the
+//      busy slot. The transfer is many short admissions (`durable:<graph>:<peer>`, one or a
 //      few assets each). A report, which arrives through gossip, must land
 //      while one of them holds the slot, so edgeA shares again, up to 6 times
-//      while the transfer runs, until one does. A promotion, whose delivery
-//      needs the slot itself, must have contended with the transfer: a
-//      reading between the promotion and the receipt shows it in the slot.
-//      A receipt without that evidence fails as not exercised. edgeB must
+//      while the transfer runs, until one does. A promoted one must have met the
+//      transfer in the slot: a reading between the promotion and the receipt
+//      shows it there, or it held the slot all through the delivery. Without
+//      that evidence the case fails as not exercised. edgeB must
 //      also get the whole large graph, and never pause for more than 30 s
 //      while it does (scripts/lib/one-graph/busy-transfer.mjs)
 //   7  the late Edge: its subscription checks as in case 2; it recovers both
@@ -160,7 +161,9 @@
 //                             folder and no listener on their libp2p port; one
 //                             whose API port is in use gets another)
 //   ONE_GRAPH_LARGE_ASSETS    assets of the large graph of case 6 (24)
-//   ONE_GRAPH_LARGE_TRIPLES   triples per asset of that graph (3000)
+//   ONE_GRAPH_LARGE_TRIPLES   triples per asset of that graph (8000). At least one
+//                             of the four promoted reports has to arrive while
+//                             the transfer runs
 //   ONE_GRAPH_KEEP_NODES=1    leave the temporary nodes running (debugging)
 // Run it with the DEVNET_* environment the devnet was started with: the Edges
 // get the config blocks it selects (the publisher's, the chain RPC budget).
@@ -216,7 +219,7 @@ const DEFINITION_MS = 90_000;
 // The reports that should already be where they are, read once more.
 const CHECK_MS = 30_000;
 const LARGE_ASSETS = Math.round(positive('ONE_GRAPH_LARGE_ASSETS', 24));
-const LARGE_TRIPLES = Math.round(positive('ONE_GRAPH_LARGE_TRIPLES', 3000));
+const LARGE_TRIPLES = Math.round(positive('ONE_GRAPH_LARGE_TRIPLES', 8000));
 const SUB = 'reports';
 const STAMP = `${new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')}-${process.pid}`;
 const STARTED = Date.now();
@@ -662,7 +665,17 @@ async function run() {
   }
   noteHeldByCurator(await settle(again));
 
-  // Case 6: edgeB's only sync slot busy with a large transfer of another graph.
+  // Case 6: edgeB's only sync slot busy with a large transfer of another graph,
+  // while the curator promotes edgeA's second report and three of its own.
+  const more = [];
+  const moreWatches = [];
+  for (const n of [3, 4]) {
+    const record = await io.share(curator, main, `curator report ${n}`);
+    shared.push(record);
+    more.push(record);
+    moreWatches.push(io.watch(io.pairs(6, record, others(curator), 'swm')));
+  }
+  await settle(moreWatches);
   let large = null;
   try {
     large = await graphs.createGraph(curator, 'large', { publishPolicy: 0 });
@@ -674,7 +687,7 @@ async function run() {
   }
   if (large && await precondition(6, 'before the large transfer')) {
     const busy = await busyEdge({ devnet, edges, graphs, io, report, caseId: 6, boundMs: BOUND_MS, stamp: STAMP, ensureDefinition, promote: promoteChecked }, main, { ...large, assets: LARGE_ASSETS },
-      [a2, c2].filter(record => !record.error && !promoted.has(record)));
+      [a2, c2, ...more].filter(record => !record.error && !promoted.has(record)));
     shared.push(...busy.shared);
     for (const record of busy.promoted) promoted.add(record);
   }

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
-  BlazegraphStore, EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES, EXACT_GRAPH_EXPORT_MAX_ROWS, OxigraphStore,
+  BlazegraphStore, EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES, EXACT_GRAPH_EXPORT_MAX_ROWS, mayReadExactGraphInLargeAnswers, OxigraphStore,
   readBoundedGraphPayload, readExactGraph, readExactGraphWithDiscoveredCount, SparqlHttpStore,
   type QueryOptions, type QueryResult, type TripleStore,
 } from '../src/index.js';
@@ -195,7 +195,7 @@ describe('a store that cannot limit its answers, asked for the size first', () =
   it.each([
     ['at the limits', size(300, EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES), ['whole', 'count']],
     ['with too many characters', size(300, EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES + 1), PAGES],
-    ['with too many rows', size(EXACT_GRAPH_EXPORT_MAX_ROWS + 1, 10), PAGES],
+    ['with too many rows', size(EXACT_GRAPH_EXPORT_MAX_ROWS + 1, 10), ['count', 'page', 'count']],
     ['without a sum', size(300), PAGES],
     ['with an answer that is no number', size('many', 10), PAGES],
     ['with an answer that is no table', () => ({ type: 'boolean', value: true }) as QueryResult, PAGES],
@@ -213,16 +213,60 @@ describe('a store that cannot limit its answers, asked for the size first', () =
     expect(sorted(await known(store, 300))).toEqual(sorted(quads(300)));
   });
 
-  it('does not ask for a count beyond one answer, nor for a caller that has not asked for it', async () => {
+  it('reads a graph beyond one answer in pages as large as one answer, when it is small enough', async () => {
+    const rows = quads(EXACT_GRAPH_EXPORT_MAX_ROWS + 1);
+    const store = await embedded(rows);
+    const questions = asked(store);
+    expect(sorted(await known(store, rows.length))).toEqual(sorted(rows));
+    expect(sorted(await unknown(store))).toEqual(sorted(rows));
+    const large = ['size', 'count', 'page', 'page', 'count'];
+    expect(questions()).toEqual([...large, ...large]);
+    const limits = vi.mocked(store.query).mock.calls.flatMap(([sparql]) => /LIMIT (\d+)\s+OFFSET/.exec(sparql)?.[1] ?? []);
+    expect(limits.map(Number)).toEqual([EXACT_GRAPH_EXPORT_MAX_ROWS, 2, EXACT_GRAPH_EXPORT_MAX_ROWS, 2]);
+  });
+
+  it('asks for half as many rows when the letters take more bytes than there are characters', async () => {
+    const rows = quads(8_000).map((quad, n) => ({ ...quad, object: `"${String(n).padEnd(550, 'ж')}"` }));
+    const store = await embedded(rows);
+    const questions = asked(store);
+    expect(sorted(await known(store, rows.length))).toEqual(sorted(rows));
+    expect(questions()).toEqual(['size', 'whole', 'count', 'page', 'page', 'page', 'page', 'count']);
+    const pages = vi.mocked(store.query).mock.calls.flatMap(([sparql]) => /LIMIT (\d+)\s+OFFSET (\d+)/.exec(sparql)?.slice(1).join(' from ') ?? []);
+    expect(pages).toEqual(['8001 from 0', '4000 from 0', '4000 from 4000', '1 from 8000']);
+  });
+
+  it('does not ask for a caller that has not asked for it', async () => {
     const store = await embedded(quads(300));
     const questions = asked(store);
     await expect(known(store, EXACT_GRAPH_EXPORT_MAX_ROWS + 1)).rejects.toMatchObject({ code: 'QUAD_COUNT_MISMATCH', actual: 300 });
     await readExactGraph(store, graph, { expectedQuadCount: 300, profile: 'bounded-single-result' });
     await readExactGraphWithDiscoveredCount(store, graph);
-    expect(questions()).toEqual(['count', ...PAGES, ...PAGES]);
+    expect(questions()).toEqual(['size', 'count', ...PAGES, ...PAGES]);
     const profile = { maxRows: 300, maxResponseBytes: 100_000, maxNQuadsBytes: 100_000, maxHeapBytes: 1_000_000, rowOverheadBytes: 0 };
     expect(await readBoundedGraphPayload(store, graph, { expectedQuadCount: 300, profile: { ...profile, heapAccounting: 'output-graph' } }))
       .toEqual({ status: 'refused', reason: 'store-capability' });
+  });
+
+  it('tells a caller that has its own pages whether they may be large', async () => {
+    const store = await embedded(quads(300));
+    const questions = asked(store);
+    expect(await mayReadExactGraphInLargeAnswers(store, graph, { source: 'test' })).toBe(true);
+    await expect(mayReadExactGraphInLargeAnswers(store, 'urn:a> { ?s ?p ?o } #')).rejects.toThrow();
+    expect(questions()).toEqual(['size']);
+    expect(vi.mocked(store.query).mock.calls[0]![1]?.source).toBe('test');
+    // Any number of rows will do, since each page has a limit. All of them together have to fit.
+    for (const [answer, may] of [
+      [size(EXACT_GRAPH_EXPORT_MAX_ROWS * 2, EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES), true],
+      [size(3, EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES + 1), false], [size(3), false], [size('many', 10), false],
+    ] as const) {
+      const other = await embedded([]);
+      afterSize(other, answer);
+      expect(await mayReadExactGraphInLargeAnswers(other, graph)).toBe(may);
+    }
+    const limitsItsAnswers = new BlazegraphStore('http://store.test/query');
+    const query = vi.spyOn(limitsItsAnswers, 'query');
+    expect(await mayReadExactGraphInLargeAnswers(limitsItsAnswers, graph)).toBe(true);
+    expect(query).not.toHaveBeenCalled();
   });
 
   it('reads blank nodes in one document', async () => {

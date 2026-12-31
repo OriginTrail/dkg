@@ -252,7 +252,7 @@ it('keeps diagnostics outside canonical operation metrics and reconciles their s
   act(() => store.dispatch({ type: 'SIMULATION_ERROR', id: 'old-run', message: 'late error' }));
   expect(store.state.liveMetrics.errors).toBe(0);
   act(() => store.dispatch({ type: 'SIMULATION_ERROR', id: 'current-errors', message: 'setup failed' }));
-  expect(store.state.liveMetrics).toMatchObject({ total: 0, success: 0, errors: 0, byType: {} });
+  expect(store.state.liveMetrics).toEqual(expect.objectContaining({ total: 0, success: 0, errors: 0, byType: {} }));
   expect(store.state.simulationRuns[0].diagnosticCount).toBe(1);
   expect(store.state.simulationRuns[0].error).toBe('setup failed');
   act(() => store.dispatch({ type: 'RECONCILE_SIMULATION', id: 'current-errors', snapshot: {

@@ -1,3 +1,4 @@
+import { DEFAULT_MAX_READ_BYTES } from '@origintrail-official/dkg-core';
 import { describe, expect, it, vi } from 'vitest';
 import {
   BlazegraphStore,
@@ -202,8 +203,9 @@ describe('readExactGraphPaged', () => {
       graph,
     })));
     expect(queries).toHaveLength(2);
-    expect(queries[0]).toMatch(/ORDER BY \?s \?p \?o\s+LIMIT 2\s+OFFSET 0/);
-    expect(queries[1]).toMatch(/ORDER BY \?s \?p \?o\s+LIMIT 2\s+OFFSET 2/);
+    // By value, numbers and dates have another order on each store, and 1 and 1.0 none at all.
+    expect(queries[0]).toMatch(/ORDER BY \?s \?p STR\(\?o\) DATATYPE\(\?o\) LANG\(\?o\) \?o\s+LIMIT 2\s+OFFSET 0/);
+    expect(queries[1]).toMatch(/ORDER BY \?s \?p STR\(\?o\) DATATYPE\(\?o\) LANG\(\?o\) \?o\s+LIMIT 2\s+OFFSET 2/);
     expect(seenOptions).toHaveLength(4);
     for (const options of seenOptions) {
       expect(options).toMatchObject(queryOptions);
@@ -427,6 +429,8 @@ describe('storage-owned exact graph profiles', () => {
   function httpStore(rows: Array<Record<string, string>>, options: {
     counts?: string[];
     oversized?: boolean;
+    /** An answer with more rows than this is too large. */
+    mostRows?: number;
   } = {}) {
     const store = new BlazegraphStore('http://store.test/query');
     let counts = 0;
@@ -440,10 +444,22 @@ describe('storage-owned exact graph profiles', () => {
       }
       const offset = Number(/OFFSET\s+(\d+)/.exec(sparql)?.[1] ?? 0);
       const limit = Number(/LIMIT\s+(\d+)/.exec(sparql)![1]);
-      return { type: 'bindings', bindings: rows.slice(offset, offset + limit) };
+      const page = rows.slice(offset, offset + limit);
+      if (page.length > (options.mostRows ?? Infinity)) {
+        throw new StoreResponseTooLargeError(EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES,
+          EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES + 1);
+      }
+      return { type: 'bindings', bindings: page };
     });
     return { store, query };
   }
+
+  const manyRows = (length: number) => Array.from({ length }, (_, index) => ({ s: `urn:s:${index}`, p: 'urn:p', o: 'urn:o' }));
+  /** Rows and place of every sorted page that was asked for, with the limit of its answer. */
+  const pagesOf = ({ mock }: ReturnType<typeof httpStore>['query']) => mock.calls.flatMap(([sparql, options]) => {
+    const page = /ORDER BY \?s \?p .+ \?o\s+LIMIT (\d+)\s+OFFSET (\d+)/.exec(sparql);
+    return page ? [{ rows: Number(page[1]), at: Number(page[2]), maxResponseBytes: options?.maxResponseBytes }] : [];
+  });
 
   it('uses one bounded payload and a final count fence and keeps queries on decorators', async () => {
     const { store: innerStore, query } = httpStore([row]);
@@ -462,7 +478,8 @@ describe('storage-owned exact graph profiles', () => {
       EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES, 64 * 1024,
     ]);
     for (const [, options] of query.mock.calls) {
-      expect(options).toMatchObject({ source: 'test.exact-profile', priority: 'background', signal });
+      expect(options).toMatchObject({ source: 'test.exact-profile', priority: 'background' });
+      expect(options?.signal).toBe(signal);
     }
   });
 
@@ -522,20 +539,63 @@ describe('storage-owned exact graph profiles', () => {
     expect(query.mock.calls[1]![0]).toMatch(/ORDER BY[\s\S]+LIMIT 2[\s\S]+OFFSET 0/);
   });
 
-  it('falls back before a large payload when the expected count exceeds the profile', async () => {
-    const rows = Array.from({ length: EXACT_GRAPH_EXPORT_MAX_ROWS + 1 }, (_, index) => ({
-      s: `urn:s:${index}`, p: 'urn:p', o: 'urn:o',
-    }));
+  // The store sorts the whole graph again for every page, so their number decides how long the read takes.
+  it('reads a graph beyond one answer in pages as large as one answer', async () => {
+    const rows = manyRows(EXACT_GRAPH_EXPORT_MAX_ROWS + 1);
     const { store, query } = httpStore(rows);
-    await expect(readExactGraph(store, graph, {
+    const quads = await readExactGraph(store, graph, {
       expectedQuadCount: rows.length, profile: 'bounded-single-result', outputGraph: '',
-    })).resolves.toHaveLength(rows.length);
-    const payloads = query.mock.calls.filter(([sparql]) => !sparql.includes('COUNT(*)'));
-    expect(payloads.length).toBeGreaterThan(1);
-    for (const [sparql] of payloads) {
-      expect(sparql).toContain('ORDER BY');
-      expect(Number(/LIMIT\s+(\d+)/.exec(sparql)![1])).toBeLessThanOrEqual(256);
-    }
+    });
+    expect(quads.map(({ subject }) => subject)).toEqual(rows.map(({ s }) => s));
+    expect(pagesOf(query)).toEqual([
+      { rows: EXACT_GRAPH_EXPORT_MAX_ROWS, at: 0, maxResponseBytes: EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES },
+      { rows: 2, at: EXACT_GRAPH_EXPORT_MAX_ROWS, maxResponseBytes: DEFAULT_MAX_READ_BYTES },
+    ]);
+    // Two counts besides the pages, and nothing else.
+    expect(query).toHaveBeenCalledTimes(4);
+  });
+
+  it('asks at the same place for half as many rows when a page is too large', async () => {
+    const rows = manyRows(1500);
+    const { store, query } = httpStore(rows, { mostRows: 600 });
+    const quads = await readExactGraph(store, graph, { expectedQuadCount: rows.length, profile: 'paged', outputGraph: '' });
+    expect(quads.map(({ subject }) => subject)).toEqual(rows.map(({ s }) => s));
+    expect(pagesOf(query).map(({ rows: asked, at }) => [asked, at])).toEqual([
+      [1501, 0], [750, 0], [375, 0], [375, 375], [375, 750], [375, 1125], [1, 1500],
+    ]);
+    expect(query.mock.calls.filter(([sparql]) => sparql.includes('COUNT(*)'))).toHaveLength(2);
+  });
+
+  it('gives up on a page of 256 rows that is too large, and on any other error at once', async () => {
+    const rows = manyRows(1500);
+    const long = httpStore(rows, { mostRows: 200 });
+    await expect(readExactGraph(long.store, graph, { expectedQuadCount: rows.length, profile: 'paged' }))
+      .rejects.toBeInstanceOf(StoreResponseTooLargeError);
+    expect(pagesOf(long.query).map(({ rows: asked }) => asked)).toEqual([1501, 750, 375, 256]);
+    const broken = httpStore(rows);
+    const answer = broken.query.getMockImplementation()!;
+    broken.query.mockImplementation(async (sparql, options) => {
+      if (sparql.includes('ORDER BY')) throw new Error('store is gone');
+      return answer.call(broken.store, sparql, options);
+    });
+    await expect(readExactGraph(broken.store, graph, { expectedQuadCount: rows.length, profile: 'paged' }))
+      .rejects.toThrow('store is gone');
+    expect(pagesOf(broken.query)).toHaveLength(1);
+  });
+
+  it('keeps small pages for a store that cannot limit its answers, and the page size and the limit of its caller', async () => {
+    const rows = manyRows(600);
+    const limited = httpStore(rows);
+    const store = { query: (sparql: string, options?: QueryOptions) => limited.store.query(sparql, options) } as TripleStore;
+    await expect(readExactGraph(store, graph, { expectedQuadCount: rows.length, profile: 'paged' })).resolves.toHaveLength(rows.length);
+    expect(pagesOf(limited.query).map(({ rows: asked, at }) => [asked, at])).toEqual([[256, 0], [256, 256], [89, 512]]);
+    limited.query.mockClear();
+    await expect(readExactGraph(limited.store, graph, { expectedQuadCount: rows.length, profile: 'paged', pageSize: 500 }))
+      .resolves.toHaveLength(rows.length);
+    expect(pagesOf(limited.query).map(({ rows: asked, at }) => [asked, at])).toEqual([[500, 0], [101, 500]]);
+    limited.query.mockClear();
+    await readExactGraph(limited.store, graph, { expectedQuadCount: rows.length, profile: 'paged', queryOptions: { maxResponseBytes: 1_000_000 } });
+    expect(pagesOf(limited.query)).toEqual([{ rows: 601, at: 0, maxResponseBytes: 1_000_000 }]);
   });
 
   it('restarts oversized results with fresh count fences instead of retaining a prefix', async () => {
@@ -545,7 +605,7 @@ describe('storage-owned exact graph profiles', () => {
       expectedQuadCount: rows.length, profile: 'bounded-single-result',
     })).resolves.toHaveLength(rows.length);
     expect(query.mock.calls.filter(([sparql]) => sparql.includes('COUNT(*)'))).toHaveLength(2);
-    expect(query.mock.calls.filter(([sparql]) => sparql.includes('OFFSET'))).toHaveLength(2);
+    expect(pagesOf(query).map(({ rows: asked, at }) => [asked, at])).toEqual([[301, 0]]);
     const raced = httpStore([row], { oversized: true, counts: ['2'] });
     await expect(readExactGraph(raced.store, graph, {
       expectedQuadCount: 1, profile: 'bounded-single-result',

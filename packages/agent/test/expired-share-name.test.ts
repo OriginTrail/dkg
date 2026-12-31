@@ -17,7 +17,9 @@ import { DKGPublisher, TripleStoreAsyncLiftPublisher, assertionLifecycleWriteLoc
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { KA_VM_BROADCAST_TX, KA_VM_INCLUSION, KA_VM_VALIDATION, kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
+import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
 import { expiredInventoryRowsV1 } from '../src/internal/expired-inventory-row.js';
+import { hasOpenPublish } from '../src/late-publish-record.js';
 import { applyPublishedNamedKaVmLifecycle, type PublishedNamedKaVmLifecycleInput } from '../src/named-ka-vm-lifecycle.js';
 import { selectVerifiedDurableSyncQuads } from '../src/sync/durable-integrity.js';
 import { readDurableMetaPage } from '../src/sync/responder/graph-plan.js';
@@ -70,7 +72,7 @@ describe('the name of an expired share', () => {
     Object.assign(agent, {
       node: { peerId: agent.peerId }, chain, publisher, writeLocks: publisher.writeLocks, workspaceOwnedEntities: new Map(), localAgents: new Map(),
       kaNumberAllocator: makeTestKaNumberAllocator(), reconciledKaAuthors: new Set<string>(),
-      invalidateListContextGraphsCache: () => {},
+      invalidateListContextGraphsCache: () => {}, workLifetime: new AgentWorkLifetime(),
       publishedNamedKaVmLifecycleWriter: (input: PublishedNamedKaVmLifecycleInput) => applyPublishedNamedKaVmLifecycle(store, input),
     });
     const opts = { subGraphName };
@@ -104,8 +106,10 @@ describe('the name of an expired share', () => {
       contextGraphId: CG, agentAddress: AUTHOR, name: NAME, subGraphName, publishedUal: seal.kaUal,
       merkleRoot: ethers.hexlify(seal.merkleRoot), packedKaId: seal.reservedKaId,
     });
-    /** The confirmed version of `seal` on a node, whoever published it. */
+    /** The confirmed version of `seal` on a node, whoever published it. It is the current one on the chain. */
     const confirm = async (seal: Seal) => {
+      Object.assign(chain, { readKnowledgeAssetVersionSnapshot: async () => (
+        { latestRoot: ethers.hexlify(seal.merkleRoot), rootCount: BigInt(seal.assertionVersion), blockNumber: 1 }) });
       const shared = layerGraph(seal, MemoryLayer.SharedWorkingMemory);
       const result = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${shared}> { ?s ?p ?o } }`);
       const vm = layerGraph(seal, MemoryLayer.VerifiableMemory);
@@ -178,9 +182,11 @@ describe('the name of an expired share', () => {
       preflight: ({ request }) => node.agent.preflightQueuedKnowledgeAssetVmPublishExecution(request),
       execute: async () => { throw new Error('nothing may be sent'); },
     } });
-    const jobId = await queue.enqueueKnowledgeAssetVmPublish(await node.agent.resolveFinalizedAssertionVmPublishIntent(CG, NAME));
+    // While the job is there the share stays: this one is gone before the job is in the queue.
+    const intent = await node.agent.resolveFinalizedAssertionVmPublishIntent(CG, NAME);
     later(31);
     await node.expire();
+    const jobId = await queue.enqueueKnowledgeAssetVmPublish(intent);
     await expect(node.create()).rejects.toThrow();
 
     expect(await queue.processNext('wallet')).toMatchObject({ jobId, status: 'failed', failure: { code: 'publish_intent_stale', retryable: false,
@@ -580,7 +586,8 @@ describe('the name of an expired share', () => {
       }],
       ['the transaction of a publish without a job is still open', (node, seal) => node.store.insert([
         q('urn:tx', 'urn:dkg:local:unconfirmed-publishes:ual', `"${seal.kaUal}"`, 'urn:dkg:local:unconfirmed-publishes'),
-        q('urn:tx', 'urn:dkg:local:unconfirmed-publishes:record', `"${Buffer.from('{}').toString('base64url')}"`, 'urn:dkg:local:unconfirmed-publishes')])],
+        q('urn:tx', 'urn:dkg:local:unconfirmed-publishes:record', `"${Buffer.from(JSON.stringify(
+          { txHash: '0x01', signedAtMs: Date.now(), request: { kaUal: seal.kaUal } })).toString('base64url')}"`, 'urn:dkg:local:unconfirmed-publishes')])],
       ['the time of the share cannot be read', async node => {
         await node.store.deleteByPattern({ graph: META, subject: node.lifecycle, predicate: `${DKG}promoteOperationIntent` });
         await node.store.insert([q(node.lifecycle, `${DKG}promoteOperationIntent`, '"{}"', META)]);
@@ -688,7 +695,10 @@ describe('the name of an expired share', () => {
     await sync(node.store, quads => curator.insert(quads));
     await applyPublishedNamedKaVmLifecycle(curator, node.publishedAs(first));
     const shared = await node.record();
-    const syncWithCurator = () => sync(curator, quads => node.agent.insertSyncedQuadsAndInvalidateListCache(quads));
+    const syncWithCurator = async () => {
+      await sync(curator, quads => node.agent.insertSyncedQuadsAndInvalidateListCache(quads));
+      await node.agent.workLifetime.drain();
+    };
 
     // The member's word alone is not enough.
     await syncWithCurator();
@@ -716,7 +726,10 @@ describe('the name of an expired share', () => {
     await sync(node.store, quads => curator.insert(quads));
     await applyPublishedNamedKaVmLifecycle(curator, node.publishedAs(first));
     await node.confirm(first);
-    const syncWithCurator = () => sync(curator, quads => node.agent.insertSyncedQuadsAndInvalidateListCache(quads));
+    const syncWithCurator = async () => {
+      await sync(curator, quads => node.agent.insertSyncedQuadsAndInvalidateListCache(quads));
+      await node.agent.workLifetime.drain();
+    };
 
     const failing = vi.spyOn(node.agent, 'publishedNamedKaVmLifecycleWriter').mockRejectedValueOnce(new Error('store is busy'));
     await syncWithCurator();
@@ -786,8 +799,10 @@ describe('the name of an expired share', () => {
       assertionCoordinate: NAME, assertionVersion: seal.assertionVersion, kaUal: seal.kaUal, sharedAt: `${sharedAt}`,
     }) as SwmAuthorInventoryRowV1;
     /** Whether the row can leave the list now. */
-    const canGo = async ({ store, publisher }: Node, row: SwmAuthorInventoryRowV1, sharedMemoryTtlMs?: number) => {
-      const rows = expiredInventoryRowsV1({ store, publisher, writeLocks: new Map(), sharedMemoryTtlMs }, CG as ContextGraphIdV1, author);
+    const canGo = async ({ store, publisher, agent }: Node, row: SwmAuthorInventoryRowV1, sharedMemoryTtlMs?: number) => {
+      const rows = expiredInventoryRowsV1({
+        store, publisher, writeLocks: new Map(), sharedMemoryTtlMs, hasOpenPublish: kaUal => hasOpenPublish(agent, kaUal),
+      }, CG as ContextGraphIdV1, author);
       return rows !== undefined && rows.isDue(row) && await rows.isGone(row);
     };
     const expired = async () => {

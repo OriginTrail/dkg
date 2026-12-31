@@ -2373,30 +2373,23 @@ export class FinalizationHandler {
     }
   }
 
-  /** Advance only the O(1) ordering stamp after exact VM and metadata verification. */
+  /**
+   * Advance only the O(1) ordering stamp after exact VM and metadata verification. It never goes back, so when it is
+   * there already nobody has to wait for the lock, which the catalog holds for as long as it signs and places the asset.
+   */
   private async advanceExactGraphScopedVersion(input: {
     contextGraphId: string;
     scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
     materializedVersion: MaterializedVersion;
   }): Promise<void> {
     const metaGraph = contextGraphMetaUri(input.contextGraphId);
+    const isThere = async () => {
+      const current = await readMaterializedVersion(this.store, metaGraph, input.scope.ual);
+      return current !== null && compareMaterializedVersion(input.materializedVersion, current) <= 0;
+    };
+    if (await isThere()) return;
     await withMaterializationLock(metaGraph, input.scope.ual, async () => {
-      const current = await readMaterializedVersion(
-        this.store,
-        metaGraph,
-        input.scope.ual,
-      );
-      if (
-        !current
-        || compareMaterializedVersion(input.materializedVersion, current) > 0
-      ) {
-        await writeMaterializedVersion(
-          this.store,
-          metaGraph,
-          input.scope.ual,
-          input.materializedVersion,
-        );
-      }
+      if (!await isThere()) await writeMaterializedVersion(this.store, metaGraph, input.scope.ual, input.materializedVersion);
     });
   }
 
@@ -2487,8 +2480,9 @@ export class FinalizationHandler {
   /**
    * Normal chain reconciliation: the exact operation, then the historical confirmed marker of a KA
    * materialized before per-KA graphs. A KA with no local graph-scoped state answers `no-swm` and the
-   * caller fetches it from peers, unless its own old share gives the chain root: then the confirmed
-   * copy is stored from it, and the share goes. Historical operations are never searched.
+   * caller fetches it from peers, unless a share of it here gives the chain root: then the confirmed
+   * copy is stored from it, and the share goes. Historical operations are never searched. When the
+   * chain or the store gives no answer about that share, peers are asked in this pass as well.
    */
   async handleChainReconciledKC(
     rawInput: ChainReconciledKCInput,
@@ -2506,14 +2500,15 @@ export class FinalizationHandler {
     const share = await findPublishedContentInOldShare(
       this.store, this.chain, { ...input, oldShare: presence.oldShare }, this.unmatchedOldShares,
     );
+    const withoutAnswer = presence.status === 'unmarked' ? exact.outcome : 'unverified';
     if (share.status === 'unknown') {
       this.log.info(ctx, `Chain-reconcile: old share of ${ual} not checked, next pass tries again: ${share.reason}`);
-      return 'unverified';
+      return withoutAnswer;
     }
     if (share.status === 'found') {
-      const stored = await this.applyPublicFinalizedMaterialization({ ...input, ...share.materialization, keepShare: true, retryAs: 'unverified', ctx });
-      if (stored === 'promoted') return giveUpOldShare(ual, () => this.reconcileConfirmedGraphScopedVmWithoutWorkspaceHead(input, ctx), (why) => this.log.info(ctx, why));
-      if (stored !== 'verified-vm-metadata-pending') return stored;
+      const stored = await this.applyPublicFinalizedMaterialization({ ...exact.input, ...share.materialization, keepShare: true, retryAs: 'unverified', ctx });
+      if (stored === 'promoted') return giveUpOldShare(ual, () => this.reconcileConfirmedGraphScopedVmWithoutWorkspaceHead(exact.input, ctx), (why) => this.log.info(ctx, why));
+      if (stored !== 'verified-vm-metadata-pending') return stored === 'unverified' ? withoutAnswer : stored;
     }
     if (presence.status === 'present') return 'already-confirmed';
     if (presence.status === 'missing') {

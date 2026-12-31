@@ -323,9 +323,12 @@ function planOrdinalPass(
     },
     scanAfter: (recovery) => {
       // The executor names a place to go on when it had no request left for
-      // some of the pass. Then all of the pass counts, also an ordinal that one
-      // peer did not have: the next cycle asks another peer for it.
-      const leftOver = recovery.continuationOrdinal === undefined ? [] : ordinals;
+      // some of the pass, and says when another peer can be asked at once. Then
+      // all of the pass counts, also an ordinal that one peer did not have: the
+      // next cycle asks another peer for it.
+      const leftOver = recovery.continuationOrdinal !== undefined || recovery.kind === 'provider-continuation'
+        ? ordinals
+        : [];
       if (recovery.kind === 'local-admission') {
         // Retry the same historical slice after local capacity becomes usable.
         // A never-started fetch cannot move this cursor past untouched KAs.

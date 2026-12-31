@@ -40,11 +40,18 @@ const cannotRemoveKeyRouteFact = ({ subject, predicate }: StoreRemoval): boolean
   isNonAgentIri(subject) || (isBareIri(predicate) && !RECIPIENT_KEY_ROUTE_PREDICATES.has(predicate))
 );
 
+/** The graphs of an opaque write that can change no other: it names them all, by bare IRIs. */
+const onlyGraphsOf = ({ quads, removals, writtenGraphs = [] }: StoreMutation): readonly string[] | undefined => (
+  !quads && !removals && writtenGraphs.length > 0 && writtenGraphs.every(isBareIri) ? writtenGraphs : undefined
+);
+
 /** Removals of one write that only the emptiness of their graphs proves harmless, while the write is in flight. */
 interface GraphBoundRemoval {
   readonly graphs: readonly string[];
   /** Set once one of the graphs gains a key or route fact: the write then counts as a pending key write. */
   counted: boolean;
+  /** Set while one of the graphs may hold such a fact that no scan has looked for yet. */
+  doubted: boolean;
 }
 
 // How many graphs with a removal of unknown outcome are remembered before memoizing is given up.
@@ -64,13 +71,21 @@ const UNSETTLED_REMOVAL_GRAPHS_MAX = 256;
  * name that is not a bare IRI (an adapter may store it under another name): the
  * list is not trusted while it is in flight, nor after it has changed something,
  * until a scan has run again. An opaque write whose outcome is unknown may still
- * commit later, into a graph no scan has seen, so after one the list is never
- * trusted again and a removal moves the revision unless its subject or predicate
- * proves it harmless.
+ * commit later, into a graph no scan has seen. If it named every graph it may
+ * change, those count as key graphs from then on, whatever they hold, and the next
+ * scan is trusted for all others. If it named none, or one that is not a bare IRI,
+ * the list is never trusted again and a removal moves the revision unless its
+ * subject or predicate proves it harmless.
  *
+ * A write is judged when it begins and moves the revision once, when it settles.
  * A removal that only the emptiness of its graph proves harmless stops being
  * harmless when that graph gains a key fact. While such a removal is in flight
- * it then counts as a pending key write; and after one whose outcome is unknown,
+ * it then counts as a pending key write. So it does while the list is untrusted: a
+ * removal that begins before a scan that is still to come, or beside an opaque write
+ * that may add a key fact to its graph, is in doubt until the list is trusted again.
+ * That scan can have read the graph after the removal had emptied it, so it moves the
+ * revision for what was read before it; the removal itself then moves it only if its
+ * graph holds a key fact, or if the list is untrusted again when it settles. After one whose outcome is unknown,
  * a key fact that lands in its graph can vanish unannounced, so nothing is
  * memoized from then on.
  */
@@ -122,7 +137,7 @@ export class RecipientKeyRouteFence {
   }
 
   /** Undefined proves harmless; null is a global dependency; a set names affected agents. */
-  private scope(mutation: StoreMutation): RecipientKeyRouteScope | undefined {
+  private scope(mutation: StoreMutation, anyGraphHoldsKeys = false, scanToCome = false): RecipientKeyRouteScope | undefined {
     if (mutation.everything) return null;
     const agents = new Set<string>();
     const add = (subject: string | undefined): boolean => {
@@ -138,7 +153,7 @@ export class RecipientKeyRouteFence {
       if (!add(quad.subject)) return null;
     }
     for (const removal of mutation.removals ?? []) {
-      if (!this.removalMayChange(removal)) continue;
+      if (anyGraphHoldsKeys ? cannotRemoveKeyRouteFact(removal) : !this.removalMayChange(removal, scanToCome)) continue;
       if (!isBareIri(removal.graph)) return null;
       if (!add(removal.subject)) return null;
     }
@@ -165,19 +180,21 @@ export class RecipientKeyRouteFence {
       || mutation.quads?.some((quad) => !isBareIri(quad.predicate)) === true
       || mutation.removals?.some(({ graph }) => !isBareIri(graph)) === true;
     let opaque = unscoped;
-    const scope = unscoped ? null : this.scope(mutation);
+    // While a scan is still to come, a removal from a graph not known to hold keys is in doubt until that scan.
+    const scanToCome = !this.trusted && !this.graphsUnknown;
+    const scope = unscoped ? null : this.scope(mutation, false, scanToCome);
     const relevant = scope !== undefined;
     const settleScope = scope !== undefined ? this.changes.begin(scope) : undefined;
     // A mixed mutation can name one agent's key and remove a currently empty
     // graph. The removal can acquire another agent's dependency while pending.
-    const graphBound = this.watchGraphBoundRemovals(mutation.removals);
+    const graphBound = this.watchGraphBoundRemovals(mutation.removals, scanToCome);
     for (const quad of mutation.quads ?? []) {
       if (!isKeyRouteFact(quad)) continue;
       if (isBareIri(quad.graph)) this.learnKeyGraph(quad.graph);
       else opaque = true;
     }
     if (opaque) {
-      this.staleGeneration += 1;
+      this.distrustGraphs(mutation);
       this.pendingEverything += 1;
     }
     let settled = false;
@@ -186,45 +203,79 @@ export class RecipientKeyRouteFence {
       settled = true;
       try {
         if (outcome !== 'unchanged') {
-          if (unscoped) this.noteUnscopedWrite();
+          if (unscoped) this.noteUnscopedWrite(mutation);
           else {
-            for (const removal of mutation.removals ?? []) this.noteRemoval(removal);
-            if (mutation.quads) this.noteQuads(mutation.quads);
+            if (mutation.quads) this.learnQuads(mutation.quads);
+            const counts = graphBound && (graphBound.counted || !this.trusted) ? this.scope(mutation, true) : scope;
+            if (counts !== undefined) this.moved(counts);
           }
         }
       } finally {
         settleScope?.();
         if (graphBound) this.graphBoundRemovals.delete(graphBound);
-        if (relevant || graphBound?.counted) {
+        if (relevant || graphBound?.counted || graphBound?.doubted) {
           if (outcome === 'indeterminate') this.recipientWritesUnknown = true;
         } else if (graphBound && outcome === 'indeterminate') {
           this.rememberUnsettledRemoval(graphBound.graphs);
         }
         if (opaque) {
           this.pendingEverything -= 1;
-          if (outcome === 'indeterminate') this.graphsUnknown = true;
+          if (outcome === 'indeterminate') this.expectLateCommit(mutation);
         }
       }
     };
   }
 
+  /** An opaque write whose outcome is unknown may still add a key fact, to any graph it did not rule out. */
+  private expectLateCommit(mutation: StoreMutation): void {
+    const graphs = onlyGraphsOf(mutation);
+    if (graphs) for (const graph of graphs) this.learnKeyGraph(graph);
+    else this.graphsUnknown = true;
+  }
+
+  /** An opaque write may add a key fact, also to a graph that a removal in flight empties. */
+  private distrustGraphs(mutation: StoreMutation): void {
+    this.staleGeneration += 1;
+    const graphs = onlyGraphsOf(mutation);
+    for (const removal of this.graphBoundRemovals) {
+      if (!graphs || removal.graphs.some((graph) => graphs.includes(graph))) removal.doubted = true;
+    }
+  }
+
+  /**
+   * The list is trusted again. A doubted removal can have emptied its graph just before the scan, and a resolution
+   * can have read a key there before that, so what was read earlier is not current any more.
+   */
+  private settleDoubts(): void {
+    let doubted = false;
+    for (const removal of this.graphBoundRemovals) {
+      doubted ||= removal.doubted;
+      removal.doubted = false;
+    }
+    if (doubted) this.moved(null);
+  }
+
   /** Quads that were inserted, removed or replaced into a graph. */
   noteQuads(quads: readonly Quad[]): void {
-    for (const quad of quads) {
-      if (!isKeyRouteFact(quad)) continue;
-      // A name that is not a bare IRI may be stored under another one: the next scan learns it.
-      if (isBareIri(quad.graph)) this.learnKeyGraph(quad.graph);
-      else this.staleGeneration += 1;
-    }
+    this.learnQuads(quads);
     const scope = this.scope({ quads });
     if (scope !== undefined) this.moved(scope);
   }
 
+  private learnQuads(quads: readonly Quad[]): void {
+    for (const quad of quads) {
+      if (!isKeyRouteFact(quad)) continue;
+      // A name that is not a bare IRI may be stored under another one: the next scan learns it.
+      if (isBareIri(quad.graph)) this.learnKeyGraph(quad.graph);
+      else this.distrustGraphs({ quads: [quad] });
+    }
+  }
+
   /** A removal whose scope is known, in whole or in part. */
-  private removalMayChange(removal: StoreRemoval): boolean {
+  private removalMayChange(removal: StoreRemoval, scanToCome = false): boolean {
     if (cannotRemoveKeyRouteFact(removal)) return false;
     const { graph } = removal;
-    if (isBareIri(graph) && this.trusted && !this.keyGraphs.has(graph)) return false;
+    if (isBareIri(graph) && (this.trusted || scanToCome) && !this.keyGraphs.has(graph)) return false;
     return true;
   }
 
@@ -245,13 +296,13 @@ export class RecipientKeyRouteFence {
    * Removals that neither subject nor predicate proves harmless are harmless only while their graphs
    * hold no key fact, so they are watched until the write settles.
    */
-  private watchGraphBoundRemovals(removals: readonly StoreRemoval[] | undefined): GraphBoundRemoval | undefined {
+  private watchGraphBoundRemovals(removals: readonly StoreRemoval[] | undefined, scanToCome: boolean): GraphBoundRemoval | undefined {
     const graphs = (removals ?? [])
-      .filter((removal) => !cannotRemoveKeyRouteFact(removal) && !this.removalMayChange(removal))
+      .filter((removal) => !cannotRemoveKeyRouteFact(removal) && !this.removalMayChange(removal, scanToCome))
       .map(({ graph }) => graph)
       .filter(isBareIri);
     if (graphs.length === 0) return undefined;
-    const watched: GraphBoundRemoval = { graphs, counted: false };
+    const watched: GraphBoundRemoval = { graphs, counted: false, doubted: scanToCome };
     this.graphBoundRemovals.add(watched);
     return watched;
   }
@@ -271,9 +322,9 @@ export class RecipientKeyRouteFence {
   }
 
   /** A write that may have changed anything has changed something (an UPDATE, a prefix delete). */
-  noteUnscopedWrite(): void {
+  noteUnscopedWrite(mutation: StoreMutation = { everything: true }): void {
     this.moved(null);
-    this.staleGeneration += 1;
+    this.distrustGraphs(mutation);
   }
 
   /**
@@ -296,7 +347,10 @@ export class RecipientKeyRouteFence {
       for (const row of result.bindings) {
         if (typeof row['g'] === 'string') this.learnKeyGraph(unwrapIri(row['g']));
       }
-      if (generation === this.staleGeneration && this.pendingEverything === 0) this.scannedGeneration = generation;
+      if (generation === this.staleGeneration && this.pendingEverything === 0) {
+        this.scannedGeneration = generation;
+        this.settleDoubts();
+      }
     } catch {
       // Not ready: every removal that cannot be proven harmless by subject or predicate still moves the revision.
     }
