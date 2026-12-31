@@ -77,6 +77,11 @@ describe('readEmptyGraphBlocks', () => {
       .toBe(`PREFIX u: <urn:> SELECT ?copy WHERE { VALUES ?g { <urn:a> <urn:b> } ${held('?g')} ${spelled} }`);
     expect(read(`SELECT * WHERE { GRAPH $g {} OPTIONAL { VALUES ?g { <urn:c> } } VALUES ?g { <urn:a> } }`))
       .toBe(`SELECT * WHERE { VALUES $g { <urn:a> } ${held('$g')} OPTIONAL { VALUES ?g { <urn:c> } } VALUES ?g { <urn:a> } }`);
+    // A list in the SELECT line or in ORDER BY is another one.
+    const other = '(EXISTS { VALUES ?g { <urn:a> } }';
+    expect(read(`SELECT ${other} AS ?e) ?copy WHERE { GRAPH ?g {} ${later} }`))
+      .toBe(`SELECT ${other} AS ?e) ?copy WHERE { VALUES ?g { <urn:a> <urn:b> } ${held('?g')} ${later} }`);
+    expect(read(`SELECT ?g WHERE { GRAPH ?g {} } ORDER BY ${other})`)).toBe(`SELECT ?g WHERE { ${held('?g')} } ORDER BY ${other})`);
     // A FILTER EXISTS directly inside an EXISTS is false to Blazegraph wherever the EXISTS is a part of an expression.
     expect(read('ASK { GRAPH <urn:g> {} FILTER(1 = 2 || EXISTS { GRAPH <urn:h> {} }) }'))
       .toBe('ASK { GRAPH <urn:g> {} FILTER(1 = 2 || EXISTS { GRAPH <urn:h> { ?__dkgHeldSubject ?__dkgHeldPredicate ?__dkgHeldObject } }) }');
