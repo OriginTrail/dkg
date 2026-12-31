@@ -100,29 +100,26 @@ export async function planAgentRegistrationTimes(
   nowMs: number,
   options: QueryOptions,
 ): Promise<{ readonly insert: readonly Quad[]; readonly remove: readonly Quad[] }> {
-  return planRegistrationWrites(await readHeldTimes(store, [...updates.keys()], options), nowMs, updates);
-}
-
-/** The same reduction applies to a locked maintenance page and to an incoming profile. */
-export function planRegistrationWrites(
-  heldTimes: ReadonlyMap<string, readonly Quad[]>,
-  nowMs: number,
-  updates?: ReadonlyMap<string, readonly Quad[]>,
-): { insert: Quad[]; remove: Quad[] } {
+  const held = await readHeldTimes(store, [...updates.keys()], options);
   const insert: Quad[] = [];
   const remove: Quad[] = [];
-  for (const subject of (updates ?? heldTimes).keys()) {
-    const update = updates?.get(subject) ?? [];
-    const held = heldTimes.get(subject) ?? [];
-    const kept = earliestRegistrationQuad(subject, [...held, ...update].map(timeOf), nowMs);
-    if (!kept) continue;
-    if (!held.some((quad) => quad.object === kept.object)) insert.push(kept);
-    for (const quad of held) {
-      // A SPARQL endpoint deletes a blank node as a pattern, which would take the kept time with it.
-      if (quad.object !== kept.object && !quad.object.startsWith('_:')) remove.push(quad);
-    }
+  for (const [subject, update] of updates) {
+    const plan = planRegistrationWrites(subject, held.get(subject) ?? [], update, nowMs);
+    if (plan.insert) insert.push(plan.insert);
+    for (const row of plan.remove) remove.push(row);
   }
   return { insert, remove };
+}
+
+/** Return the survivor even when it already exists and needs no insertion. */
+export function planRegistrationWrites(
+  subject: string, held: readonly Quad[], update: readonly Quad[], nowMs: number,
+): { kept?: Quad; insert?: Quad; remove: Quad[] } {
+  const kept = earliestRegistrationQuad(subject, [...held, ...update].map(timeOf), nowMs);
+  if (!kept) return { remove: [] };
+  // A SPARQL endpoint deletes a blank node as a pattern, which would take the kept time with it.
+  const remove = held.filter(quad => quad.object !== kept.object && !quad.object.startsWith('_:'));
+  return held.some(quad => quad.object === kept.object) ? { kept, remove } : { kept, insert: kept, remove };
 }
 
 /**

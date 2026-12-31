@@ -88,9 +88,16 @@ export class RegistrationTimeCleanup {
         held.push(quad);
         groups.set(subject, held);
       }
-      const anchor = split && cursor.anchor?.subject === first ? cursor.anchor : undefined;
-      const { insert, remove } = planRegistrationWrites(groups, now,
-        anchor && groups.has(anchor.subject) ? new Map([[anchor.subject, [anchor]]]) : undefined);
+      const insert: Quad[] = [];
+      const remove: Quad[] = [];
+      let anchor: Quad | undefined;
+      for (const [subject, held] of groups) {
+        const previous = split && cursor.anchor?.subject === subject ? [cursor.anchor] : [];
+        const plan = planRegistrationWrites(subject, held, previous, now);
+        if (plan.insert) insert.push(plan.insert);
+        remove.push(...plan.remove);
+        if (split) anchor = plan.kept;
+      }
       // Insert the canonical survivor first. Exact deletes can then be
       // retried after any partial failure without losing the earliest value.
       if (insert.length) await store.insert(insert, options);
@@ -100,7 +107,7 @@ export class RegistrationTimeCleanup {
       else if (!remove.length) this.cursor = { phase: 'probe', subject: first!, previous: cursor.after };
       // Keep the survivor across split pages, even if unordered results
       // put its stored copy outside the next page.
-      else this.cursor = { phase: 'scan', after: cursor.after, anchor: insert[0] ?? anchor };
+      else this.cursor = { phase: 'scan', after: cursor.after, anchor };
       return remove.length;
     });
   }

@@ -75,6 +75,21 @@ it('seeks past complete subjects without skipping the split one', async () => {
   expect(await store.countQuads()).toBe(2);
 });
 
+it('carries a stored survivor through a split page containing only unusable times', async () => {
+  const valid = [time(0), ...Array.from({ length: 1024 }, (_, i) => time(i + 1))];
+  const invalid = Array.from({ length: 1025 }, (_, i) => ({ ...time(0), object: `"bad${i}"` }));
+  await store.insert([...valid, ...invalid]);
+  const bindings = (rows: typeof valid) => rows.map(({ subject: s, object: o }) => ({ s, o }));
+  vi.spyOn(store, 'query')
+    .mockResolvedValueOnce({ type: 'bindings', bindings: bindings(valid) })
+    .mockResolvedValueOnce({ type: 'bindings', bindings: bindings(invalid) });
+  const cleanup = new RegistrationTimeCleanup();
+  expect(await cleanup.step(store, now)).toBe(1024);
+  expect(await cleanup.step(store, now)).toBe(1025);
+  await store.delete([time(0)]);
+  expect(await store.countQuads()).toBe(0);
+});
+
 it('holds incoming profile reads until cleanup finishes writing the stored time', async () => {
   await store.insert([time(1), time(2)]);
   const query = vi.spyOn(store, 'query');
@@ -117,7 +132,8 @@ it('retries a failed offline registration cleanup on the next profile heartbeat'
     const tick = intervals.mock.calls.find(([, ms]) => ms === period)?.[0];
     if (typeof tick !== 'function') throw new Error('No profile heartbeat scheduled');
     intervals.mockRestore();
-    const rows = [time(0, 'offline'), time(1, 'offline')];
+    const past = Date.now() - first - 60_000;
+    const rows = [time(past, 'offline'), time(past + 1, 'offline')];
     await db.insert(rows);
     const read = db.query.bind(db);
     let attempts = 0;
