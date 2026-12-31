@@ -75,7 +75,11 @@ it.each([
 });
 it('seals one value that is given in two spellings', async () => {
   const f = await fixture(typed('1.50', 'decimal'), typed('1.5', 'decimal'));
-  try { expect((await f.run()).status).toBe('succeeded'); } finally { await f.close(); }
+  try {
+    const result = await f.run(); expect(result.status).toBe('succeeded');
+    const sealed = await f.assertion.query(graph, JSON.parse((result as any).output).name, { agentAddress: f.executor.address });
+    expect(sealed.map(exactStoredTripleKey)).toEqual([exactStoredTripleKey(quad(typed('1.5', 'decimal')))]);
+  } finally { await f.close(); }
 });
 it.each([
   ['1.50', '1.5', 'decimal', true], ['1.50', '1.51', 'decimal', false], ['01', '1', 'integer', true], ['01', '10', 'integer', false],
