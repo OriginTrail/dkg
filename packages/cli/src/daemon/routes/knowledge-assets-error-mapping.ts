@@ -346,12 +346,12 @@ function classifyAssertionErrorBody(e: any): AssertionFailureResponse {
  * knowledge-asset write routes answer `e` as a retryable 503, and the
  * `Retry-After` they send with it. It says nothing of what was already written.
  */
-export function classifyRetryableUnavailable(e: unknown): { headers?: Record<string, string> } | undefined {
+export function classifyRetryableUnavailable(e: unknown): Pick<AssertionFailureResponse, 'headers' | 'storeDiagnostic'> | undefined {
   if (isRetryableContextGraphAuthorityUnavailableError(e)) {
     return { headers: { 'Retry-After': PUBLISH_AUTHORITY_RETRY_AFTER_SECONDS } };
   }
-  const { status, body, headers } = classifyAssertionError(e);
-  return status === 503 && body.retryable === true ? { headers } : undefined;
+  const { status, body, headers, storeDiagnostic } = classifyAssertionError(e);
+  return status === 503 && body.retryable === true ? { headers, storeDiagnostic } : undefined;
 }
 
 export function respondAssertionError(res: RequestContext["res"], e: any, context?: PromoteRecoveryContext): void {

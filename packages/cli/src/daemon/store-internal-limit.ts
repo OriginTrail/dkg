@@ -67,8 +67,7 @@ const recordStoreInternalLimit = createStoreInternalLimitDiagnostics();
  * Pure classification: the retryable body carries the diagnostic fields.
  * The store-failure rendering boundary records them once, including partial answers.
  */
-export function storeInternalLimitResponseBody(err: StoreInternalLimitLike): Record<string, unknown> {
-  const fields = readStoreInternalLimit(err) ?? { limitName: 'unknown' };
+export function storeInternalLimitResponseBody(fields: StoreInternalLimitFields): Record<string, unknown> {
   return {
     error: 'The node reached one of its internal store limits; retry later',
     code: STORE_INTERNAL_LIMIT_CODE,

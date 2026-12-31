@@ -3,6 +3,7 @@
  * been written, whatever kind of failure it was; `publishAsync` tells it when the writing begins. Here the route runs
  * the agent's own `publishAsync` and the real publish queue, with a failure at one step at a time.
  */
+import { Logger } from '@origintrail-official/dkg-core';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { describe, expect, it } from 'vitest';
@@ -82,6 +83,23 @@ async function captureFailingAt(step: Step, failure: Error, subGraphName?: strin
   await inner.close();
   return { status: res.statusCode, retryAfter: res.headers['Retry-After'], body: JSON.parse(res.body) as Record<string, unknown>, jobs, assetName };
 }
+
+it('logs an internal store limit once after rendering the retryable capture response', async () => {
+  const messages: string[] = [];
+  Logger.setSink(record => { messages.push(record.message); });
+  try {
+    const error = Object.assign(new Error('catalog limit'), {
+      code: 'STORE_INTERNAL_LIMIT', limitName: 'STORE_GRAPH_CATALOG_MAX_BYTES', limitBytes: 12, actualBytes: 17,
+    });
+    const result = await captureFailingAt('graphLookup', error);
+    expect(result.status).toBe(503);
+    expect(result.retryAfter).toBe('1');
+    expect(result.body).toMatchObject({ error: 'EnqueueFailed', retryable: true });
+    expect(messages.filter(line => line.includes('answered 503 STORE_INTERNAL_LIMIT'))).toHaveLength(1);
+  } finally {
+    Logger.setSink(null);
+  }
+});
 
 const FAILURES = [
   ['a busy store', new StoreSchedulerBusyError('queue_full', 'normal', 'insert')],

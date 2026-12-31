@@ -1,5 +1,5 @@
 import { readStoreInternalLimit, type StoreInternalLimitFields, STORE_OPERATION_TIMEOUT_CODE, isStoreSchedulerBusyError, isStoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
-import { isStoreInternalLimit, storeInternalLimitResponseBody } from './store-internal-limit.js';
+import { storeInternalLimitResponseBody } from './store-internal-limit.js';
 
 /**
  * Map transient triple-store pressure to one retryable HTTP contract across
@@ -36,8 +36,8 @@ export function classifyStoreUnavailable(
     };
   }
 
-  if (isStoreInternalLimit(err)) return { outcome: 'indeterminate', body: storeInternalLimitResponseBody(err),
-    diagnostic: readStoreInternalLimit(err) ?? { limitName: 'unknown' } };
+  const diagnostic = readStoreInternalLimit(err);
+  if (diagnostic) return { outcome: 'indeterminate', body: storeInternalLimitResponseBody(diagnostic), diagnostic };
   if (!isStoreOperationTimeoutError(err)) return null;
   const outcome = err.outcome ?? 'indeterminate';
   return {
