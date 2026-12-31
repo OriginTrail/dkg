@@ -110,23 +110,17 @@ export function readEmptyGraphBlocks(scope: PreparedSparqlQuery): PreparedSparql
   const blocks = scope.graphTargets.filter(({ kind, targetTokenIndex }) => kind !== 'invalid' && is(targetTokenIndex + 1, '{') && is(targetTokenIndex + 2, '}'));
   if (!blocks.length) return scope;
   const groups = groupOfEachToken(scope);
-  const lists = laterLists(scope, blocks);
+  const later = laterLists(scope, blocks);
   const allocate = createVariableAllocator(scope);
   return edited(scope, blocks.flatMap((target) => {
     const { keywordTokenIndex, targetTokenIndex, braceDepth } = target;
     const { inExists = false, counted = false } = (target.kind === 'iri' && groups[keywordTokenIndex]) || {};
     if (target.kind === 'iri' && (scope.operation === 'ASK' ? braceDepth === 1 : inExists)) return [];
-    let list: string | null = '';
-    if (target.kind === 'variable') {
-      list = lists.get(target.variable.logicalName) ?? null;
-      if (list === null) return [];
-      // The blocks that follow know the variable then.
-      lists.set(target.variable.logicalName, '');
-    }
+    if (target.kind === 'variable' && later.unreadable.has(target.variable.logicalName)) return [];
     const triple = ['Subject', 'Predicate', 'Object'].map(term => allocate(`__dkgHeld${term}`)).join(' ');
     const block = `GRAPH ${scope.source.slice(tokens[targetTokenIndex].start, tokens[targetTokenIndex].end)} { ${triple} }`;
     const oneRow = () => `{ SELECT (1 AS ${allocate('__dkgHeld')}) WHERE { ${block} } LIMIT 1 }`;
-    const text = !inExists ? `${list}FILTER EXISTS { ${block} }` : counted ? oneRow() : block;
+    const text = !inExists ? `${later.lists.get(targetTokenIndex) ?? ''}FILTER EXISTS { ${block} }` : counted ? oneRow() : block;
     return [{ start: tokens[keywordTokenIndex].start, end: tokens[targetTokenIndex + 2].end, text }];
   }));
 }
@@ -141,21 +135,27 @@ function addressOf(name: SparqlLexicalToken, prefixes: ReadonlyMap<string, strin
   return base === undefined ? null : `${base}${name.logicalValue.slice(colon + 1)}`;
 }
 
+/** What the caller's own lists further on mean for the blocks before them. */
+interface LaterLists {
+  /** The list that a block gets in front, by the token of its variable. Only the first block of a variable gets one: the others know the variable then. */
+  readonly lists: ReadonlyMap<number, string>;
+  /** The variables with a list in which a name isn't written plainly, so that it can't be copied. */
+  readonly unreadable: ReadonlySet<string>;
+}
+
 /**
- * What the first of these blocks with a variable gets in front, by the variable's name: a list with the graphs, each
- * once, that the caller's own list gives it further on, or nothing. Null when one of the names isn't written plainly.
- * Block and list are in the query's own group: a scoped read refuses a GRAPH variable anywhere else, and a list in the
- * SELECT line or in ORDER BY is not the query's.
+ * Reads the lists that come after the first of these blocks with their variable. Each graph is named once. Block and
+ * list are in the query's own group: a scoped read refuses a GRAPH variable anywhere else, and a list in the SELECT
+ * line or in ORDER BY is not the query's.
  */
-function laterLists({ prepared: { tokens }, structure: { braces }, prefixes, where }: PreparedSparqlQuery, blocks: PreparedSparqlQuery['graphTargets']): Map<string, string | null> {
-  const lists = new Map<string, string | null>();
+function laterLists({ prepared: { tokens }, structure: { braces }, prefixes, where }: PreparedSparqlQuery, blocks: PreparedSparqlQuery['graphTargets']): LaterLists {
+  const lists = new Map<number, string>(), unreadable = new Set<string>();
+  /** The first block of each variable whose list hasn't come yet. */
   const waiting = new Map<string, number>();
   for (const block of blocks) {
-    if (block.kind !== 'variable' || lists.has(block.variable.logicalName)) continue;
-    lists.set(block.variable.logicalName, '');
-    waiting.set(block.variable.logicalName, block.targetTokenIndex);
+    if (block.kind === 'variable' && !waiting.has(block.variable.logicalName)) waiting.set(block.variable.logicalName, block.targetTokenIndex);
   }
-  if (!where || !waiting.size) return lists;
+  if (!where || !waiting.size) return { lists, unreadable };
   for (const index of sparqlTokenIndexesAtDepth(braces, braces.depthBefore[where.openingTokenIndex] + 1, where.openingTokenIndex + 1, where.closingTokenIndex)) {
     const variable = tokens[index + 1];
     if (!isSparqlKeyword(tokens, index, 'VALUES') || variable?.kind !== 'variable') continue;
@@ -163,10 +163,10 @@ function laterLists({ prepared: { tokens }, structure: { braces }, prefixes, whe
     // Only the first list of a variable counts.
     if (block === undefined || !waiting.delete(name) || index < block) continue;
     const graphs = tokens.slice(index + 3, braces.matchingTokenIndexes[index + 2]).map(graph => addressOf(graph, prefixes));
-    lists.set(name, graphs.every(graph => graph !== null && isSafeIri(graph))
-      ? `VALUES ${tokens[block].raw} { ${[...new Set(graphs)].map(graph => `<${graph}>`).join(' ')} } ` : null);
+    if (!graphs.every(graph => graph !== null && isSafeIri(graph))) unreadable.add(name);
+    else lists.set(block, `VALUES ${tokens[block].raw} { ${[...new Set(graphs)].map(graph => `<${graph}>`).join(' ')} } `);
   }
-  return lists;
+  return { lists, unreadable };
 }
 
 /**

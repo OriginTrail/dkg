@@ -424,10 +424,13 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     const [stored, ...others] = new Set(found.map(row => row.o));
     expect(others).toEqual([]);
     expect(stored).toMatch(/^_:/);
-    const { quads: made = [] } = await query(`CONSTRUCT { _:item <${NEXT}> ?o } WHERE { ?s <${NEXT}> ?o }`, options);
-    expect(made.map(({ object }) => object)).toEqual([stored, stored]);
+    const { quads: made = [] } = await query(`CONSTRUCT { _:item <${HAS}> _:child . _:child <${NEXT}> ?o } WHERE { ?s <${NEXT}> ?o }`, options);
+    const [items, children] = [HAS, NEXT].map(predicate => made.filter(row => row.predicate === predicate));
+    expect(children!.map(({ object }) => object)).toEqual([stored, stored]);
+    // Each match has an item and a child of its own, and these two still belong together.
+    expect(items!.map(({ object }) => object).sort()).toEqual(children!.map(({ subject }) => subject).sort());
     for (const { subject } of made) expect(subject).toMatch(/^_:/);
-    expect(new Set([stored, ...made.map(({ subject }) => subject)]).size).toBe(3);
+    expect(new Set([stored, ...made.map(({ subject }) => subject)]).size).toBe(5);
   });
 
   it('sends a count without a context graph as it stands', async () => {
