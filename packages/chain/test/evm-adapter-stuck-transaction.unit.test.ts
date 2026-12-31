@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { SignerWriteState } from '../src/signer-write-state.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { EVMChainAdapter, type EVMAdapterConfig } from '../src/evm-adapter.js';
@@ -371,7 +372,7 @@ describe('V10 write speed-up through the adapter', () => {
       original.signedTx,
       original.txHash,
       'approve V10 publish TRAC',
-      { signer, nonce: original.nonce, markProgress: () => { progress += 1; } },
+      { state: new SignerWriteState(), signer, nonce: original.nonce, markProgress: () => { progress += 1; } },
     );
     expect(sent).toHaveLength(2);
     expect(receipt.hash).toBe(ethers.Transaction.from(sent[1]).hash);

@@ -1,3 +1,4 @@
+import { signerWalletKey } from './signer-wallet-key.js';
 /** Health of one operational-wallet transaction lane. */
 export type SignerTxLaneState = 'idle' | 'busy' | 'stalled';
 
@@ -34,12 +35,28 @@ interface Waiter {
   queuedAt: number;
 }
 
+export class SignerTxLanes {
+  readonly #lanes = new Map<string, Lane>();
+  #now?: () => number;
+
+  create(options: SignerTxSerializerOptions): SignerTxSerializer {
+    // Waiter and holder timestamps must share a clock across adapter handoffs.
+    this.#now ??= options.now ?? Date.now;
+    return new SignerTxSerializer({ ...options, now: this.#now }, this.#lanes);
+  }
+}
+
 interface Lane {
+  timerPolicy?: Pick<SignerTxSerializerOptions, 'observeAfterMs' | 'observeIntervalMs'>;
+  lastObservationAt?: number;
   /** Authoritative FIFO tail for this lane. It never rejects. */
   tail: Promise<void>;
   /** Queued + running operations. */
   depth: number;
-  holder?: { label: string; startedAt: number; lastProgressAt: number };
+  holder?: {
+    label: string; startedAt: number; lastProgressAt: number;
+    policy: SignerTxSerializerOptions; observe: (observation: SignerTxSerializerObservation) => void;
+  };
   /** Insertion-ordered, so the first entry is the longest-waiting. */
   waiters: Set<Waiter>;
   /** Exactly one observer lifecycle per wallet lane. */
@@ -57,11 +74,10 @@ interface Lane {
  * later after their predecessor eventually settles.
  */
 export class SignerTxSerializer {
-  private readonly lanes = new Map<string, Lane>();
   private readonly now: () => number;
   private readonly onObserve: (observation: SignerTxSerializerObservation) => void;
 
-  constructor(private readonly options: SignerTxSerializerOptions) {
+  constructor(private readonly options: SignerTxSerializerOptions, private readonly lanes = new Map<string, Lane>()) {
     this.now = options.now ?? Date.now;
     this.onObserve = options.onObserve ?? defaultObserve;
   }
@@ -71,6 +87,8 @@ export class SignerTxSerializer {
    * production diagnostic identifies the operation holding or waiting.
    */
   run<T>(key: string, fn: (markProgress: () => void) => Promise<T>, label: string): Promise<T> {
+    const displayKey = key;
+    key = signerWalletKey(key);
     let lane = this.lanes.get(key);
     if (!lane) {
       lane = { tail: Promise.resolve(), depth: 0, waiters: new Set() };
@@ -80,13 +98,13 @@ export class SignerTxSerializer {
     currentLane.depth += 1;
     const waiter: Waiter = { label, queuedAt: this.now() };
     currentLane.waiters.add(waiter);
-    this.ensureObserver(key, currentLane);
 
     const execute = async (): Promise<T> => {
       currentLane.waiters.delete(waiter);
       const startedAt = this.now();
-      const holder = { label, startedAt, lastProgressAt: startedAt };
+      const holder = { label, startedAt, lastProgressAt: startedAt, policy: this.options, observe: this.onObserve };
       currentLane.holder = holder;
+      this.ensureObserver(displayKey, currentLane);
       const markProgress = () => {
         // Ignore a late callback from a holder that has already released the
         // lane; it must never refresh the health of its successor.
@@ -123,7 +141,7 @@ export class SignerTxSerializer {
 
   /** True while `key` has an in-flight or queued transaction. */
   isActive(key: string): boolean {
-    return this.lanes.has(key);
+    return this.lanes.has(signerWalletKey(key));
   }
 
   get activeKeyCount(): number {
@@ -132,29 +150,44 @@ export class SignerTxSerializer {
 
   /** Queued + running transactions on `key`. */
   depth(key: string): number {
-    return this.lanes.get(key)?.depth ?? 0;
+    return this.lanes.get(signerWalletKey(key))?.depth ?? 0;
   }
 
   /** Canonical health classification consumed by both logs and wallet choice. */
   state(key: string): SignerTxLaneState {
-    return classifyLaneState(this.lanes.get(key), this.now(), this.options.stallAfterMs);
+    const lane = this.lanes.get(signerWalletKey(key));
+    return classifyLaneState(lane, this.now(), lane?.holder?.policy.stallAfterMs ?? this.options.stallAfterMs);
   }
 
   private ensureObserver(key: string, lane: Lane): void {
-    if (lane.firstTimer !== undefined || lane.repeatTimer !== undefined) return;
+    const policy = lane.holder?.policy;
+    if (!policy) return;
+    const previous = lane.timerPolicy;
+    if (previous?.observeAfterMs === policy.observeAfterMs && previous.observeIntervalMs === policy.observeIntervalMs) return;
+    this.clearObserver(lane);
+    lane.timerPolicy = { observeAfterMs: policy.observeAfterMs, observeIntervalMs: policy.observeIntervalMs };
+    // A succession of short holders must not restart the oldest waiter's
+    // delay. Also respect the new observer's repeat interval across handoff.
+    const oldest = lane.waiters.values().next().value as Waiter | undefined;
+    const now = this.now();
+    const due = oldest === undefined ? now + policy.observeAfterMs : Math.max(
+      oldest.queuedAt + policy.observeAfterMs,
+      (lane.lastObservationAt ?? -Infinity) + policy.observeIntervalMs,
+    );
     lane.firstTimer = setTimeout(() => {
       lane.firstTimer = undefined;
       this.emit(key, lane);
       lane.repeatTimer = setInterval(
         () => this.emit(key, lane),
-        this.options.observeIntervalMs,
+        policy.observeIntervalMs,
       );
       lane.repeatTimer.unref?.();
-    }, this.options.observeAfterMs);
+    }, Math.max(0, due - now));
     lane.firstTimer.unref?.();
   }
 
   private clearObserver(lane: Lane): void {
+    lane.timerPolicy = undefined;
     if (lane.firstTimer !== undefined) {
       clearTimeout(lane.firstTimer);
       lane.firstTimer = undefined;
@@ -177,10 +210,11 @@ export class SignerTxSerializer {
     // holders. Do not transfer that age to a newly-acquired holder: report only
     // when the CURRENT hold or CURRENT oldest wait is itself interesting.
     if (
-      holdElapsedMs < this.options.observeAfterMs
-      && (oldestWaiterMs ?? 0) < this.options.observeAfterMs
+      holdElapsedMs < holder.policy.observeAfterMs
+      && (oldestWaiterMs ?? 0) < holder.policy.observeAfterMs
     ) return;
-    this.onObserve({
+    lane.lastObservationAt = now;
+    holder.observe({
       key,
       depth: lane.depth,
       waiting: lane.waiters.size,
@@ -189,7 +223,7 @@ export class SignerTxSerializer {
       progressElapsedMs,
       oldestWaiterLabel: oldest?.label,
       oldestWaiterMs,
-      state: classifyLaneState(lane, now, this.options.stallAfterMs),
+      state: classifyLaneState(lane, now, holder.policy.stallAfterMs),
     });
   }
 }

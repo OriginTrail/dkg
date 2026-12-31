@@ -7,6 +7,7 @@ import { ethers } from 'ethers';
 import { DKGAgentWallet } from '@origintrail-official/dkg-agent';
 import {
   RpcRequestGovernor,
+  SignerWriteRegistry,
   buildKnowledgeAssetUal,
   mergeRpcUsageWindows,
   type CanonicalFinalizationReceipt,
@@ -422,6 +423,7 @@ export async function createPublisherRuntime(args: {
     : bindRuntimeRpcRequestGovernor(
         projectedChainBase,
         new RpcRequestGovernor(merged?.rpcRequestBudget),
+        new SignerWriteRegistry(),
       );
   return createPublisherRuntimeFromBase({
     dataDir: args.dataDir,

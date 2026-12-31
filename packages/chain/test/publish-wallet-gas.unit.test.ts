@@ -107,7 +107,7 @@ describe('a publish whose wallet cannot pay the gas', () => {
     const node = setup([SHORT, PLENTY]);
     node.allowAll();
     node.wallets[1]!.trac = 2n * TRAC - 1n;
-    node.adapter.unminedSpends.record(node.wallets[1]!.address, { to: `0x${'aa'.repeat(20)}`, nonce: 6 }, TRAC);
+    node.adapter.signerWrites.bound.spends.record(node.wallets[1]!.address, { to: `0x${'aa'.repeat(20)}`, nonce: 6 }, TRAC);
     expect((await settled(node.publishSuggested())).error).toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
     expect(node.chain.asked.sends).toBe(0);
   });
@@ -233,7 +233,7 @@ describe('a wallet that a publish left before the signature', () => {
     const node = setup([SHORT, PLENTY]);
     node.allowAll();
     expect((await settled(node.publishSuggested())).error).toBeUndefined();
-    expect(node.adapter.unminedSpends.total(node.wallets[0]!.address, `0x${'aa'.repeat(20)}`)).toBe(0n);
+    expect(node.adapter.signerWrites.bound.spends.total(node.wallets[0]!.address, `0x${'aa'.repeat(20)}`)).toBe(0n);
     node.wallets[0]!.native = PLENTY;
     expect((await settled(node.write(0))).error).toBeUndefined();
     expect(node.sent()).toEqual(['1 publish 7', '0 other 7']);
@@ -252,7 +252,7 @@ describe('a wallet that a publish left before the signature', () => {
       if (!behind) {
         behind = node.write(0);
         behind.catch(() => {});
-        inLane = node.adapter.signerTxSerializer.depth(address);
+        inLane = node.adapter.signerWrites.bound.serializer.depth(address);
       }
       return prepare(...args);
     };
@@ -359,8 +359,8 @@ describe('other writes of a wallet that is short', () => {
     const contract = new ethers.Contract(`0x${'aa'.repeat(20)}`, ['function other(uint256 id)']);
     const send = () => adapter.sendFromRegisteredSigner((signer: unknown) => (kind === 'proof'
       ? adapter.sendContractTransaction(contract, 'other', [1n], signer, 'submitProof')
-      : adapter.dispatchSerializedV10Write(signer, kind, undefined, async () => adapter.signPreparedTransaction(
-        await adapter.prepareAcrossProviders(contract, 'other', [1n], signer, kind)), () => { throw new Error('no receipt'); })));
+      : adapter.dispatchSerializedV10Write(signer, kind, undefined, async ({ prepare }: { prepare: (...args: unknown[]) => Promise<unknown> }) => adapter.signPreparedTransaction(
+        await prepare(contract, 'other', [1n], kind)), () => { throw new Error('no receipt'); })));
     chain.onSend = (_method, from) => { from.native = 1n; };
     expect((await settled(send())).error).toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
     expect(chain.asked.sends).toBe(1);
@@ -378,7 +378,7 @@ describe('a proof after a publish was refused for gas money', () => {
     const node = setup([SHORT, PLENTY]);
     const { adapter, wallets } = node;
     adapter.shortWallets.note(wallets[0]!.address, { balance: SHORT, cost: PUBLISH_COST, queued: 0n }, undefined);
-    adapter.signerTxSerializer.state = (address: string) => (address === wallets[1]!.address ? otherLane : 'idle');
+    adapter.signerWrites.bound.serializer.state = (address: string) => (address === wallets[1]!.address ? otherLane : 'idle');
     adapter.signerIndex = 0;
     return node;
   }

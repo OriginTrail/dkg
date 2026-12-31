@@ -11,7 +11,7 @@ import { classifyContextGraphRegistrationFailure } from '../src/context-graph-re
 import { isContextGraphNameHashOvertaken } from '../src/context-graph-name-hash-resolver.js';
 import { runBeforeBroadcast, type SentContextGraphRegistration, type SentContextGraphRegistrationCall } from '../src/context-graph-registration-transaction.js';
 import { fixture, historicalFixture, minimalConfig, NAME_HASH, OTHER_HASH } from './context-graph-name-hash-reverse-resolution.fixtures.js';
-import { SentNonces } from '../src/sent-nonces.js';
+import { SignerWriteRegistry } from '../src/signer-write-state.js';
 import { rpcRefusal } from './helpers/rpc-refusal.js';
 import { fakeClock, settled, simulatedWalletChain } from './helpers/simulated-wallet-chain.js';
 
@@ -72,7 +72,8 @@ describe('a registration that is sent again', () => {
   /** The create got an accepted answer and was then lost. `held`: the endpoint still counts it. `keeps`: how many versions can be stored. */
   async function lost({ held = false, baseFeePerGas = 100n, keeps = Infinity } = {}) {
     fakeClock();
-    const sim = simulatedWalletChain();
+    const signerWrites = new SignerWriteRegistry();
+    const sim = simulatedWalletChain({ signerWrites });
     const { adapter, chain } = sim;
     const provider = adapter.providers[0];
     const { broadcastTransaction, getTransactionCount, getBlock } = provider;
@@ -107,7 +108,7 @@ describe('a registration that is sent again', () => {
     expect(sim.sent()).toEqual(['12 approve']);
     state.swallow = false;
     return {
-      ...sim, state, swallowed, kept, keep, sentUnkept, mine: broadcastTransaction as (signedTx: string) => Promise<unknown>,
+      ...sim, signerWrites, state, swallowed, kept, keep, sentUnkept, mine: broadcastTransaction as (signedTx: string) => Promise<unknown>,
       again: (sent = kept.at(-1)!, hook = keep, requireCurrent: (call: SentContextGraphRegistrationCall | undefined) => Promise<void> = current) => (
         settled<bigint>(adapter.resendContextGraphRegistration(sent, hook, requireCurrent))),
     };
@@ -226,8 +227,11 @@ describe('a registration that is sent again', () => {
     expect(sent()).toEqual(['12 approve', '13 other']);
   });
 
-  it('does not push out a write of this node that has got the nonce', async () => {
-    const { again, write, sent, endpoints: [endpoint] } = await lost();
+  it.each(['original', 'publisher'] as const)('does not replace an intervening write from the %s adapter', async source => {
+    const node = await lost();
+    const { again, sent, endpoints: [endpoint] } = node;
+    const { write } = source === 'original' ? node
+      : simulatedWalletChain({ ledger: node.chain, signerWrites: node.signerWrites });
     // It waits for the first registration to be counted, and then takes the free nonce.
     expect((await settled(write())).error).toBeUndefined();
     const sends = endpoint!.asked.sends;
@@ -236,11 +240,27 @@ describe('a registration that is sent again', () => {
     expect(sent()).toEqual(['12 approve', '13 other']);
   });
 
+  it('reserves a timed-out replay deposit against a sibling adapter after restart', async () => {
+    const { kept, keep, chain, sent, reverted, leaveAllowance } = await lost();
+    const signerWrites = new SignerWriteRegistry();
+    const restarted = simulatedWalletChain({ ledger: chain, signerWrites });
+    const publisher = simulatedWalletChain({ ledger: chain, signerWrites });
+    leaveAllowance();
+    // Longer than the replay window, within the sibling's 20s receipt budget.
+    chain.blockMs = 15_000;
+    const replay = restarted.adapter.resendContextGraphRegistration(kept.at(-1)!, keep, current);
+    expect((await settled(replay)).error.message).toContain('timed out');
+    chain.blockMs = 0;
+    expect((await settled(publisher.register())).value).toMatchObject({ success: true });
+    expect(sent()).toEqual(['12 approve', '13 createContextGraph', '14 approve', '15 createContextGraph']);
+    expect(reverted()).toBe(0);
+  });
+
   it('does not push out the registration of another graph that has got the nonce, which can be sent again itself', async () => {
-    const { again, adapter, kept, keep, sent, state, chain } = await lost();
+    const { again, adapter, kept, keep, sent, state, chain, signerWrites } = await lost();
     const first = kept.at(-1)!;
     // The allowance is enough for both, so the second one needs no approval, which would take the nonce.
-    vi.spyOn(adapter.unminedSpends, 'total').mockReturnValue(0n);
+    vi.spyOn(signerWrites.forChain(100n).spends, 'total').mockReturnValue(0n);
     state.swallow = true;
     await settled(adapter.createOnChainContextGraph({ ...GRAPH, nameHash: OTHER_HASH, beforeBroadcast: keep }));
     state.swallow = false;
@@ -252,7 +272,7 @@ describe('a registration that is sent again', () => {
   });
 
   it('is sent only while its caller still wants what it says, asked when it is the turn of the wallet', async () => {
-    const { again, adapter, kept, keep, sent, endpoints: [endpoint] } = await lost();
+    const { again, adapter, kept, keep, sent, endpoints: [endpoint], chain: adapterLedger } = await lost();
     const sends = endpoint!.asked.sends;
     const refuse = vi.fn(async () => { throw new Error('a member was removed'); });
     expect((await again(undefined, undefined, refuse)).error.message).toBe('a member was removed');
@@ -260,12 +280,15 @@ describe('a registration that is sent again', () => {
     expect(endpoint!.asked.sends).toBe(sends);
 
     // After a restart the node knows nothing of the nonce, and here it can't read the transaction either.
-    adapter.sentNonces.uses.clear();
+    const restarted = simulatedWalletChain({ ledger: adapterLedger, signerWrites: new SignerWriteRegistry() });
     const { signedTx, ...record } = kept.at(-1)!;
     const other = ethers.Transaction.from(signedTx);
     Object.assign(other, { data: '0x12345678', signature: null });
     const unknown = vi.fn(async () => { throw new Error('unknown'); });
-    expect((await again({ ...record, signedTx: await adapter.signer.signTransaction(other) }, undefined, unknown)).error.message).toBe('unknown');
+    const replay = restarted.adapter.resendContextGraphRegistration(
+      { ...record, signedTx: await restarted.adapter.signer.signTransaction(other) }, keep, unknown);
+    expect((await settled(replay)).error.message).toBe('unknown');
+    expect(restarted.endpoints[0].asked.sends).toBe(0);
     expect(unknown).toHaveBeenCalledWith(undefined);
     expect(endpoint!.asked.sends).toBe(sends);
 
@@ -310,7 +333,7 @@ describe('a registration that is sent again', () => {
   });
 
   it('comes before a write that is asked for right after it, and leaves the next nonces as they are', async () => {
-    const { adapter, chain, kept, keep, write, sent } = await lost();
+    const { adapter, chain, kept, keep, write, sent, signerWrites } = await lost();
     chain.blockMs = 3_000;
     const first = adapter.resendContextGraphRegistration(kept.at(-1)!, keep, current);
     await vi.advanceTimersByTimeAsync(10);
@@ -319,17 +342,17 @@ describe('a registration that is sent again', () => {
     expect((await settled(write())).error).toBeUndefined();
     expect(sent()).toEqual(['12 approve', '13 createContextGraph', '14 other', '15 other']);
 
-    adapter.sentNonces.acceptedRegistration(adapter.signer.address, 13, '0x');
+    signerWrites.forChain(100n).sent.acceptedRegistration(adapter.signer.address, 13, '0x');
     expect((await settled(write())).error).toBeUndefined();
     expect(sent().at(-1)).toBe('16 other');
   });
 
   it('does not hold up the next write while a transaction before it is missing, and is mined after that one', async () => {
-    const { adapter, chain, kept, keep, write, sent, again, state } = await lost();
+    const { chain, kept, keep } = await lost();
     // The approval is gone, too, and the node was started again since.
     Object.assign(chain.states.at(-1)!, { next: 12 });
     chain.sent.length = 0;
-    adapter.sentNonces = new SentNonces();
+    const { adapter, write, sent } = simulatedWalletChain({ ledger: chain, signerWrites: new SignerWriteRegistry() });
     const provider = adapter.providers[0];
     const { broadcastTransaction } = provider;
     const queued: number[] = [];
@@ -348,8 +371,8 @@ describe('a registration that is sent again', () => {
     expect(queued).toEqual([13]);
     expect(sent()).toEqual(['12 other']);
 
-    state.swallow = false;
-    expect(await again()).toMatchObject({ value: 7n });
+    expect(await settled(adapter.resendContextGraphRegistration(kept.at(-1)!, keep, current)))
+      .toMatchObject({ value: 7n });
     expect(sent()).toEqual(['12 other', '13 createContextGraph']);
   });
 
