@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: Apache-2.0
+import { isSparqlKeyword, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
+import type { QueryResult } from '@origintrail-official/dkg-storage';
+import { transitionGraphScope } from './sparql-query-transition.js';
+import { createVariableAllocator } from './sparql-rewrite-names.js';
+
+// Query forms that Blazegraph answers with other rows than SPARQL asks for, written so that it answers them right,
+// and the names it gives to new blank nodes.
+
+interface Replacement { readonly start: number; readonly end: number; readonly text: string }
+
+/** The scope with these ranges replaced. They are in the order of the text. */
+function replaceRanges(scope: PreparedSparqlQuery, replacements: readonly Replacement[]): PreparedSparqlQuery {
+  if (!replacements.length) return scope;
+  const parts: string[] = [];
+  let from = 0;
+  for (const { start, end, text } of replacements) {
+    parts.push(scope.source.slice(from, start), text);
+    from = end;
+  }
+  return transitionGraphScope(scope, `${parts.join('')}${scope.source.slice(from)}`);
+}
+
+/** Reads the symbols of a query, and steps over a group in brackets to its closing one. */
+function symbolsOf({ prepared: { tokens }, structure: { braces, parentheses } }: PreparedSparqlQuery) {
+  const is = (index: number, value: string) => {
+    const token = tokens[index];
+    return token?.kind === 'symbol' && token.logicalValue === value;
+  };
+  const closing = (index: number) => {
+    const match = (is(index, '(') ? parentheses : braces).matchingTokenIndexes[index] ?? -1;
+    return match < 0 ? tokens.length : match;
+  };
+  return { is, closing };
+}
+
+/**
+ * Whether every row of the group between these braces binds a variable: one of the group's own triple
+ * patterns, also inside a GRAPH block, or the name of such a block. What stands in any other group can be
+ * optional or an alternative.
+ */
+function bindsInEveryRow(scope: PreparedSparqlQuery, opening: number, end: number): boolean {
+  const { tokens } = scope.prepared;
+  const { is, closing } = symbolsOf(scope);
+  for (let index = opening + 1; index < end; index++) {
+    if (tokens[index].kind === 'variable') {
+      if (!isSparqlKeyword(tokens, index - 1, 'VALUES')) return true;
+    } else if (is(index, '(') || (is(index, '{') && !isSparqlKeyword(tokens, index - 2, 'GRAPH'))) {
+      index = closing(index);
+    }
+  }
+  return false;
+}
+
+/**
+ * Blazegraph's `COUNT(*)` leaves out a row that binds no variable: a match of a pattern without variables, or
+ * of one whose only variables stand in an OPTIONAL that found nothing. `COUNT(1)` counts every row. It takes
+ * the place of `COUNT(*)` where a SELECT can have such a row; any other count keeps the form that Blazegraph
+ * can answer from its index alone. `COUNT(DISTINCT *)` has no other form and stays.
+ */
+export function countRowsWithoutBindings(scope: PreparedSparqlQuery): PreparedSparqlQuery {
+  const { tokens } = scope.prepared;
+  const { is, closing } = symbolsOf(scope);
+  const stars: number[] = [];
+  for (let select = 0; select < tokens.length; select++) {
+    if (!isSparqlKeyword(tokens, select, 'SELECT')) continue;
+    // What belongs to this SELECT itself: its projection, its pattern, and what follows up to the end of its group.
+    const counts: number[] = [];
+    let pattern = -1;
+    for (let index = select + 1; index < tokens.length && !is(index, '}'); index++) {
+      if (is(index, '{')) {
+        if (pattern < 0 && !isSparqlKeyword(tokens, index - 1, 'EXISTS')) pattern = index;
+        index = closing(index);
+      } else if (isSparqlKeyword(tokens, index, 'COUNT') && is(index + 1, '(') && is(index + 2, '*') && is(index + 3, ')')) {
+        counts.push(index + 2);
+      }
+    }
+    if (counts.length && pattern >= 0 && !bindsInEveryRow(scope, pattern, closing(pattern))) stars.push(...counts);
+  }
+  return replaceRanges(scope, stars.sort((a, b) => a - b)
+    .map(index => ({ start: tokens[index].start, end: tokens[index].end, text: '1' })));
+}
+
+/**
+ * `GRAPH ?g {}` names every graph that holds something. Blazegraph gives no row for it once a VALUES list binds
+ * `?g`, as it does in every scoped read. With a fixed name it gives a row for every statement of the graph, or an
+ * error. So the block asks for any triple there, which takes as long as reading these graphs. The list stays: it is
+ * what limits the names. A block with a fixed name in an ASK's own group is right as it is, and faster.
+ */
+export function readEmptyGraphBlocks(scope: PreparedSparqlQuery): PreparedSparqlQuery {
+  const { tokens } = scope.prepared;
+  const { is } = symbolsOf(scope);
+  const allocate = createVariableAllocator(scope);
+  return replaceRanges(scope, scope.graphTargets.flatMap(({ kind, keywordTokenIndex, targetTokenIndex, braceDepth }) => {
+    if (kind === 'invalid' || (kind === 'iri' && scope.operation === 'ASK' && braceDepth === 1)) return [];
+    if (!is(targetTokenIndex + 1, '{') || !is(targetTokenIndex + 2, '}')) return [];
+    const triple = ['Subject', 'Predicate', 'Object'].map(term => allocate(`__dkgHeld${term}`)).join(' ');
+    const name = scope.source.slice(tokens[targetTokenIndex].start, tokens[targetTokenIndex].end);
+    return [{ start: tokens[keywordTokenIndex].start, end: tokens[targetTokenIndex + 2].end,
+      text: `FILTER EXISTS { GRAPH ${name} { ${triple} } }` }];
+  }));
+}
+
+/**
+ * Blazegraph calls the blank nodes that a CONSTRUCT makes `b0`, `b1` … anew in every answer. So they get other names in
+ * an answer that is put together with another one. A stored node is called `t…` in all answers and keeps its name.
+ */
+export function renameMadeBlankNodes(answer: QueryResult): QueryResult {
+  if (answer.type !== 'quads') return answer;
+  const renamed = (term: string) => term.replace(/^_:b(\d+)$/, '_:c$1');
+  return { ...answer, quads: answer.quads.map(quad => ({ ...quad, subject: renamed(quad.subject), object: renamed(quad.object) })) };
+}
