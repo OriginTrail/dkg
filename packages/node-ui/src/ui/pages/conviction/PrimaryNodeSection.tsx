@@ -27,11 +27,12 @@ export function PrimaryNodeSection({ accountId, current, owner, access, ownerTit
   const [pendingNode, setPendingNode] = useState<string>();
   useEffect(() => {
     if (!state.warning || !pendingNode || current !== pendingNode) return;
+    deviceProgress.reset();
     setState(IDLE);
     setPendingNode(undefined);
     setChecked(false);
     setNode(value => value === pendingNode ? '' : value);
-  }, [current, pendingNode, state.warning, setState]);
+  }, [current, pendingNode, state.warning, setState, deviceProgress]);
   const disabled = state.busy || !access.writesEnabled || (!!state.warning && !checked);
   const change = async () => {
     if (disabled || !valid || current === node) return;

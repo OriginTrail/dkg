@@ -286,7 +286,11 @@ describe('ConvictionDetailView §8A owner-gating', () => {
   it('sends a primary node above Number.MAX_SAFE_INTEGER without rounding', async () => {
     const node = '9007199254740993';
     mocks.fetchWalletsBalances.mockResolvedValue(OWNER_WB);
-    mocks.pcaSetPrimaryNode.mockResolvedValue({ accountId: '7', primaryNode: node, txHash: '0xabc' });
+    mocks.fetchPca.mockResolvedValue(snap({ primaryNode: '1' }));
+    mocks.pcaSetPrimaryNode.mockImplementation(async () => {
+      mocks.fetchPca.mockResolvedValue(snap({ primaryNode: node }));
+      return { accountId: '7', primaryNode: node, txHash: '0xabc' };
+    });
     const { container, unmount } = await render(React.createElement(ConvictionDetailView, { accountId: '7' }));
     await waitForText(container, 'Funding');
     const button = btn(container, '[data-testid="pca-primary-btn"]');
@@ -296,6 +300,11 @@ describe('ConvictionDetailView §8A owner-gating', () => {
     await act(async () => { button.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
     expect(mocks.pcaSetPrimaryNode).toHaveBeenCalledWith('7', node);
     await waitForText(container, 'Primary node changed');
+    await waitForText(container, `Node #${node}`);
+    await act(async () => {
+      setInputValue(container.querySelector<HTMLInputElement>('input[aria-label="New primary node ID"]')!, node);
+    });
+    expect(btn(container, '[data-testid="pca-primary-btn"]').disabled).toBe(true);
     await unmount();
   });
 
@@ -414,7 +423,11 @@ describe('ConvictionDetailView §8A owner-gating', () => {
     });
     mocks.fetchWalletsBalances.mockResolvedValue(OWNER_WB);
     mocks.fetchPca.mockResolvedValue(snap({ owner: CONNECTED_OWNER, primaryNode: '1' }));
-    mocks.walletPrimary.mockRejectedValue(error);
+    mocks.walletPrimary.mockImplementation(async () => {
+      const { onProgress } = mocks.walletOwnerActionSubmitter.mock.calls.at(-1)![0];
+      onProgress({ step: 'action', state: 'failed', error });
+      throw error;
+    });
     const { container, unmount } = await render(React.createElement(ConvictionDetailView, { accountId: '7' }));
     try {
       await waitForText(container, 'It signs top-ups, wallet approvals');
@@ -429,6 +442,7 @@ describe('ConvictionDetailView §8A owner-gating', () => {
       expect(mocks.pcaSetPrimaryNode).not.toHaveBeenCalled();
       await waitForText(container, feedback);
       if (scenario === 'unconfirmed') {
+        expect(container.textContent).toContain('Wallet transaction failed');
         const submit = btn(container, '[data-testid="pca-primary-btn"]');
         expect(submit.disabled).toBe(true);
         await act(async () => { submit.click(); });
@@ -449,6 +463,8 @@ describe('ConvictionDetailView §8A owner-gating', () => {
         expect(input.disabled).toBe(false);
         expect(input.value).toBe('');
         expect(container.textContent).not.toContain('0xpendingprimary');
+        expect(container.textContent).not.toContain('Wallet transaction failed');
+        expect(container.textContent).toContain('Node #42');
         await act(async () => { setInputValue(input, '42'); });
         expect(btn(container, '[data-testid="pca-primary-btn"]').disabled).toBe(true);
         await act(async () => { setInputValue(input, '43'); });
