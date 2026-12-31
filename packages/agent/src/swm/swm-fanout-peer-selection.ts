@@ -11,7 +11,7 @@ const DEFAULT_MAX_ENTRIES = 4096;
 const KEY_SEPARATOR = '\0';
 
 interface SwmFanoutPeerEntry {
-  outcome: SwmFanoutPeerOutcome;
+  outcome: SwmFanoutPeerOutcome | 'catalogRefusal';
   expiresAt: number;
   updatedAt: number;
 }
@@ -68,7 +68,7 @@ export class SwmFanoutPeerSelector {
   // that lane without sidelining the subscriber for other subgraphs.
   recordDelivery(contextGraphId: string, record: Pick<FanOutPeerRecord, 'outcome' | 'peerId' | 'error'>, attempt: SwmDeliveryAttempt, now = Date.now()): void {
     if (attempt.carriedByCatalog && record.outcome === 'rejected') {
-      this.remember(catalogKey(contextGraphId, record.peerId), 'failed', now);
+      this.remember(catalogKey(contextGraphId, record.peerId), 'catalogRefusal', now);
       return;
     }
     const outcome = classifySwmFanoutPeerOutcome(record);
@@ -78,7 +78,7 @@ export class SwmFanoutPeerSelector {
     this.record(contextGraphId, record.peerId, outcome, now);
   }
 
-  private remember(key: string, outcome: SwmFanoutPeerOutcome, now: number): void {
+  private remember(key: string, outcome: SwmFanoutPeerEntry['outcome'], now: number): void {
     const ttl = outcome === 'good' ? this.goodTtlMs : this.negativeTtlMs;
     if (ttl <= 0) {
       this.entries.delete(key);
@@ -97,10 +97,11 @@ export class SwmFanoutPeerSelector {
   }
 
   get(contextGraphId: string, peerId: string, now = Date.now()): SwmFanoutPeerOutcome | undefined {
-    return this.read(cacheKey(contextGraphId, peerId), now);
+    const outcome = this.read(cacheKey(contextGraphId, peerId), now);
+    return outcome === 'catalogRefusal' ? undefined : outcome;
   }
 
-  private read(key: string, now: number): SwmFanoutPeerOutcome | undefined {
+  private read(key: string, now: number): SwmFanoutPeerEntry['outcome'] | undefined {
     const entry = this.entries.get(key);
     if (!entry) return undefined;
     if (entry.expiresAt <= now) {
@@ -130,7 +131,11 @@ export class SwmFanoutPeerSelector {
 
     for (const peerId of candidatePeers) {
       const refusal = input.carriedByCatalog ? this.read(catalogKey(input.contextGraphId, peerId), now) : undefined;
-      const outcome = refusal ?? this.get(input.contextGraphId, peerId, now);
+      if (refusal === 'catalogRefusal') {
+        skippedRecentPeers.push(peerId);
+        continue;
+      }
+      const outcome = this.get(input.contextGraphId, peerId, now);
       if (outcome === 'good') {
         knownGoodPeers.push(peerId);
       } else if (outcome) {
