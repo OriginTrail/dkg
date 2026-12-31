@@ -1046,6 +1046,14 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
     expect(boot.internals.config.ackSendTimeoutMs).toBeUndefined();
   });
 
+  it('rejects an incomplete resolved handoff before startup can apply environment defaults', async () => {
+    const timing = { ...resolveStorageAckTiming() };
+    Reflect.deleteProperty(timing, 'handlerDeadlineMs');
+    await expect(DKGAgent.create({
+      name: 'ACKTimingIncompleteHandoffTest', storageAckTiming: timing,
+    })).rejects.toThrow(/requires all resolved timing values/);
+  });
+
   it('rejects conflicting storageAckTiming and legacy ACK timing aliases', async () => {
     await expect(DKGAgent.create({
       name: 'ACKTimingConflictingAliasesTest',
@@ -1096,7 +1104,9 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
 
   it.each([[0, 20_000], [55_000, 60_000]])(
     'uses the resolved daemon deadline %i after an environment change', async (deadline, timeoutMs) => {
-      const timing = resolveStorageAckTiming(undefined, 'storageAck', 55_000, String(deadline));
+      const timing = resolveStorageAckTiming(undefined, 'storageAck', {
+        fallbackHandlerDeadlineMs: 55_000, environmentDeadline: String(deadline),
+      });
       vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '65000');
       try {
         const boot = await bootProviderAgent({ storageAckTiming: timing });

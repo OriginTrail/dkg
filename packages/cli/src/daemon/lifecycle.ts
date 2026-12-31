@@ -1423,7 +1423,10 @@ async function runDaemonInnerWithStartupOwnership(
   }
 
   const storageAckTiming = resolveStorageAckTiming(
-    config.storageAck, 'storageAck', config.storageAckHandlerDeadlineMs, process.env.DKG_STORAGE_ACK_HANDLER_DEADLINE_MS,
+    config.storageAck, 'storageAck', {
+      fallbackHandlerDeadlineMs: config.storageAckHandlerDeadlineMs,
+      environmentDeadline: process.env.DKG_STORAGE_ACK_HANDLER_DEADLINE_MS,
+    },
   );
   // GH#2270 — fail the boot here, at the same boundary as StorageACK timing, on
   // a bad publisher retry knob — but ONLY when the publisher will actually run:

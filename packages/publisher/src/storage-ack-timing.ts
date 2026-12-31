@@ -19,15 +19,13 @@ export interface ResolvedStorageAckTiming extends StorageAckTiming {
   readonly [resolvedTiming]: true;
 }
 
-export function isResolvedStorageAckTiming(value: unknown): value is ResolvedStorageAckTiming {
-  return typeof value === 'object' && value !== null && resolvedTiming in value && value[resolvedTiming] === true;
-}
-
-/** Validate the in-process handoff without applying the environment a second time. */
-export function validateStorageAckTiming(
-  timing: ResolvedStorageAckTiming,
+// Raw input falls through to configuration resolution. Never expose a
+// partially copied handoff as a validated timing value.
+export function readResolvedStorageAckTiming(
+  timing: StorageAckTimingInput | ResolvedStorageAckTiming | null | undefined,
   label = 'storageAck',
-): ResolvedStorageAckTiming {
+): ResolvedStorageAckTiming | undefined {
+  if (!timing || typeof timing !== 'object' || !(resolvedTiming in timing) || timing[resolvedTiming] !== true) return;
   if (timing.handlerDeadlineMs === undefined || timing.sendTimeoutMs === undefined ||
       timing.maxConcurrentCollections === undefined) {
     throw new Error(`${label} requires all resolved timing values`);
@@ -67,8 +65,10 @@ const MAX_TIMER_MS = 2_147_483_647;
 export function resolveStorageAckTiming(
   storageAck?: StorageAckTimingInput | null,
   label = 'storageAck',
-  fallbackHandlerDeadlineMs?: number,
-  environmentDeadline?: string,
+  { fallbackHandlerDeadlineMs, environmentDeadline }: {
+    fallbackHandlerDeadlineMs?: number;
+    environmentDeadline?: string;
+  } = {},
 ): ResolvedStorageAckTiming {
   if (storageAck != null && (typeof storageAck !== 'object' || Array.isArray(storageAck))) {
     throw new Error(

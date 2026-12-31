@@ -1,48 +1,47 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, it } from 'vitest';
-import { isResolvedStorageAckTiming, validateStorageAckTiming, resolveStorageAckTiming, STORAGE_ACK_TIMING_SAFETY_MARGIN_MS } from '../src/storage-ack-timing.js';
+import { readResolvedStorageAckTiming, resolveStorageAckTiming, STORAGE_ACK_TIMING_SAFETY_MARGIN_MS } from '../src/storage-ack-timing.js';
 
 describe('storage ACK timer resolution', () => {
   it('uses the environment, configured handler and legacy fallback in order, preserving zero', () => {
     const input = { handlerDeadlineMs: 600_000, maxConcurrentCollections: 3 };
-    expect(resolveStorageAckTiming(input, 'ack', 500, ' 0 ').handlerDeadlineMs).toBe(0);
-    const timing = resolveStorageAckTiming(input, 'ack', 500, ' ');
+    expect(resolveStorageAckTiming(input, 'ack', { fallbackHandlerDeadlineMs: 500, environmentDeadline: ' 0 ' }).handlerDeadlineMs).toBe(0);
+    const timing = resolveStorageAckTiming(input, 'ack', { fallbackHandlerDeadlineMs: 500, environmentDeadline: ' ' });
     expect(timing.handlerDeadlineMs).toBe(600_000);
     expect(timing.sendTimeoutMs).toBeGreaterThanOrEqual(600_000 + STORAGE_ACK_TIMING_SAFETY_MARGIN_MS);
     expect(timing.maxConcurrentCollections).toBe(3);
-    expect(resolveStorageAckTiming({}, 'ack', 500).handlerDeadlineMs).toBe(500);
+    expect(resolveStorageAckTiming({}, 'ack', { fallbackHandlerDeadlineMs: 500 }).handlerDeadlineMs).toBe(500);
   });
 
   it('retains a resolved in-process copy and treats persisted configuration as raw input', () => {
     const timing = resolveStorageAckTiming({ handlerDeadlineMs: 400 });
-    expect(isResolvedStorageAckTiming({ ...timing })).toBe(true);
-    expect(validateStorageAckTiming({ ...timing })).toEqual(timing);
+    expect(readResolvedStorageAckTiming({ ...timing })).toEqual(timing);
     const persisted = JSON.parse(JSON.stringify(timing));
-    expect(isResolvedStorageAckTiming(persisted)).toBe(false);
-    expect(resolveStorageAckTiming(persisted, 'ack', 700, '0').handlerDeadlineMs).toBe(0);
-    expect(() => validateStorageAckTiming({ ...timing, sendTimeoutMs: 1 })).toThrow(/sendTimeoutMs/);
+    expect(readResolvedStorageAckTiming(persisted)).toBeUndefined();
+    expect(resolveStorageAckTiming(persisted, 'ack', { fallbackHandlerDeadlineMs: 700, environmentDeadline: '0' }).handlerDeadlineMs).toBe(0);
+    expect(() => readResolvedStorageAckTiming({ ...timing, sendTimeoutMs: 1 })).toThrow(/sendTimeoutMs/);
   });
 
   it.each(['handlerDeadlineMs', 'sendTimeoutMs', 'maxConcurrentCollections'] as const)(
     'rejects an incomplete resolved handoff missing %s before applying the environment', (field) => {
       const timing = { ...resolveStorageAckTiming() };
       Reflect.deleteProperty(timing, field);
-      expect(() => validateStorageAckTiming(timing))
+      expect(() => readResolvedStorageAckTiming(timing))
         .toThrow(/requires all resolved timing values/);
     },
   );
 
   it('validates the sender against the environment before accepting a fallback', () => {
-    expect(() => resolveStorageAckTiming({ sendTimeoutMs: 20_000 }, 'storageAck', 0, '65000')).toThrow(/sendTimeoutMs/);
-    expect(() => resolveStorageAckTiming(undefined, 'storageAck', 0, '-1')).toThrow(/DKG_STORAGE_ACK_HANDLER_DEADLINE_MS/);
+    expect(() => resolveStorageAckTiming({ sendTimeoutMs: 20_000 }, 'storageAck', { fallbackHandlerDeadlineMs: 0, environmentDeadline: '65000' })).toThrow(/sendTimeoutMs/);
+    expect(() => resolveStorageAckTiming(undefined, 'storageAck', { fallbackHandlerDeadlineMs: 0, environmentDeadline: '-1' })).toThrow(/DKG_STORAGE_ACK_HANDLER_DEADLINE_MS/);
   });
 
   it('rejects a timer overflow including the derived safety margin', () => {
     const max = 2_147_483_647;
-    expect(() => resolveStorageAckTiming(undefined, 'storageAck', 0, String(max + 1))).toThrow(/handlerDeadlineMs/);
-    expect(() => resolveStorageAckTiming(undefined, 'storageAck', max - 4999)).toThrow(/sendTimeoutMs/);
+    expect(() => resolveStorageAckTiming(undefined, 'storageAck', { fallbackHandlerDeadlineMs: 0, environmentDeadline: String(max + 1) })).toThrow(/handlerDeadlineMs/);
+    expect(() => resolveStorageAckTiming(undefined, 'storageAck', { fallbackHandlerDeadlineMs: max - 4999 })).toThrow(/sendTimeoutMs/);
     expect(() => resolveStorageAckTiming({ sendTimeoutMs: max + 1, handlerDeadlineMs: 0 })).toThrow(/sendTimeoutMs/);
-    expect(resolveStorageAckTiming(undefined, 'storageAck', max - 5000).sendTimeoutMs).toBe(max);
+    expect(resolveStorageAckTiming(undefined, 'storageAck', { fallbackHandlerDeadlineMs: max - 5000 }).sendTimeoutMs).toBe(max);
   });
 
   it('returns the stock 15s handler deadline and 20s send timeout when unset', () => {
@@ -54,12 +53,12 @@ describe('storage ACK timer resolution', () => {
   });
 
   it('validates the top-level fallback with the configured sender and concurrency', () => {
-    expect(resolveStorageAckTiming({ maxConcurrentCollections: 3 }, 'storageAck', 55_000)).toMatchObject({
+    expect(resolveStorageAckTiming({ maxConcurrentCollections: 3 }, 'storageAck', { fallbackHandlerDeadlineMs: 55_000 })).toMatchObject({
       handlerDeadlineMs: 55_000, sendTimeoutMs: 60_000, maxConcurrentCollections: 3,
     });
-    expect(() => resolveStorageAckTiming({ sendTimeoutMs: 20_000 }, 'storageAck', 55_000)).toThrow(/sendTimeoutMs/);
-    expect(() => resolveStorageAckTiming(undefined, 'storageAck', -1)).toThrow(/handlerDeadlineMs/);
-    expect(resolveStorageAckTiming({ handlerDeadlineMs: 0 }, 'storageAck', 40_000).handlerDeadlineMs).toBe(0);
+    expect(() => resolveStorageAckTiming({ sendTimeoutMs: 20_000 }, 'storageAck', { fallbackHandlerDeadlineMs: 55_000 })).toThrow(/sendTimeoutMs/);
+    expect(() => resolveStorageAckTiming(undefined, 'storageAck', { fallbackHandlerDeadlineMs: -1 })).toThrow(/handlerDeadlineMs/);
+    expect(resolveStorageAckTiming({ handlerDeadlineMs: 0 }, 'storageAck', { fallbackHandlerDeadlineMs: 40_000 }).handlerDeadlineMs).toBe(0);
   });
 
   it('normalizes a raised handler-only deadline by preserving the 5s send margin', () => {
