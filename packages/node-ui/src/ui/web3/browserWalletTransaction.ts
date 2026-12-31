@@ -162,9 +162,9 @@ export async function submitBrowserWalletTransaction<
     throw new WalletTxStepError(step, cause);
   }
   progress.submitted(hash);
+  let confirmedHash = hash;
   try {
     let receipt: TransactionReceipt;
-    let confirmedHash = hash;
     let cancelled = false;
     try {
       receipt = await ctx.publicClient.waitForTransactionReceipt({
@@ -190,7 +190,7 @@ export async function submitBrowserWalletTransaction<
     progress.confirmed(confirmedHash);
     return { hash: confirmedHash, receipt };
   } catch (cause) {
-    progress.failed(cause, hash);
+    progress.failed(cause, confirmedHash);
     throw cause;
   }
 }

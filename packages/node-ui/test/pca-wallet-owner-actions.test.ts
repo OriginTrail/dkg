@@ -382,6 +382,21 @@ describe('walletOwnerActionSubmitter action shapes', () => {
     expect(h.progress.some(event => event.state === 'confirmed')).toBe(false);
   });
 
+  it('reports the mined replacement on a reverted speed-up', async () => {
+    const h = makeHarness();
+    h.waitForTransactionReceipt.mockImplementationOnce(async request => {
+      const original = { to: NFT, input: '0xab', value: 0n, hash: ACTION_HASH };
+      const params = request as { onReplaced?: (details: unknown) => void };
+      params.onReplaced?.({
+        reason: 'repriced', replacedTransaction: original,
+        transaction: { ...original, hash: SECOND_ACTION_HASH },
+      });
+      return receipt(SECOND_ACTION_HASH, 'reverted');
+    });
+    await expect(h.submitter.setPrimaryNode('7', '42')).rejects.toMatchObject({ txHash: SECOND_ACTION_HASH });
+    expect(h.progress.at(-1)).toMatchObject({ state: 'failed', txHash: SECOND_ACTION_HASH });
+  });
+
   it('changes the primary node with one wallet signature and no allowance request', async () => {
     const h = makeHarness();
     const node = (1n << 72n) - 1n;
