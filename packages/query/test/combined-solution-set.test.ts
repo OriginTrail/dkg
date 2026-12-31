@@ -285,6 +285,11 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     } ORDER BY ?y`;
     expect(await rows(page)).toEqual([]);
     expect(await rows(page.replace(`?y <${NEXT}>`, `?y <${NOTE}>`))).toEqual([{ y: 'urn:item:b' }]);
+    const wildcard = page.replace('SELECT ?x ?y', 'SELECT *')
+      .replace('SELECT ?x WHERE {', 'SELECT ?x WHERE { { SELECT ?x WHERE {')
+      .replace('} ORDER BY ?x', '} } } ORDER BY ?x')
+      .replace(`?y <${NEXT}>`, `?y <${NOTE}>`);
+    expect(await rows(wildcard)).toEqual([{ y: 'urn:item:b' }]);
     expect(await rows(page.replace('LIMIT 1', 'LIMIT 1 OFFSET 1')))
       .toEqual([{ x: 'urn:item:a', y: 'urn:item:a' }]);
   });
@@ -483,6 +488,17 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     }`);
     await expect(first('ASC(?primary) DESC(?secondary)')).rejects.toThrow(/unsupported compound hidden ordering/);
     expect(await first('ASC(?primary)')).toEqual([{ s: 'urn:item:a' }]);
+  });
+
+  it.each(['?rank', 'ASC(?rank)'])('pages the unbound occurrence first for %s', async order => {
+    const read = (offset: number) => rows(`SELECT ?s WHERE {
+      { SELECT DISTINCT ?s WHERE { ?s <${NAME}> ?n
+        VALUES (?s ?rank) { (<urn:item:a> 10) (<urn:item:b> 5) (<urn:item:a> UNDEF) }
+      } ORDER BY ${order} LIMIT 1 OFFSET ${offset} }
+      ?s <${KIND}> ?kind
+    }`);
+    expect(await read(0)).toEqual([{ s: 'urn:item:a' }]);
+    expect(await read(1)).toEqual([{ s: 'urn:item:b' }]);
   });
 
   it.each([[1, 10], [10, 1]])('orders groups in both directions with hidden keys %i then %i', async (a, b) => {

@@ -25,11 +25,10 @@ interface SelectLayout {
   slice: SourceSpan;
   trailing: SourceSpan;
 }
-type SelectPlan = { kind: 'literal'; source: string } | SelectLayout & (
+type SelectPlan = { volatile: boolean } & ({ kind: 'literal'; source: string } | SelectLayout & (
   | { kind: 'direct'; projection: string }
-  | { kind: 'once'; projection: string; names: string[]; sort: OriginSort }
-  | { kind: 'page'; page: PageProjection; tieBreak: string }
-);
+  | { kind: 'page'; page: PageProjection; entry: SolutionSelect; singlePass?: { projection: string; sort: OriginSort } }
+));
 
 interface PageProjection {
   /** Prefix to the original projection span, including any expansion of *. */
@@ -39,7 +38,7 @@ interface PageProjection {
   deferred?: DeferredProjection;
 }
 
-type Copy = 'original' | 'match';
+type Copy = 'original' | 'winner' | 'match';
 
 interface DeferredProjection {
   variable: string;
@@ -84,31 +83,19 @@ function deferredOutput(scope: PreparedSparqlQuery, select: ResolvedSelect, call
   return { hidden, variable: variable.source, expression: scope.source.slice(tokens[open]!.start, tokens[close]!.end), omit };
 }
 
-type ReplayDecision =
-  | { kind: 'stable' }
-  | { kind: 'defer'; output: DeferredProjection }
-  | { kind: 'once' };
-
-interface AnalysedSelect {
-  select: ResolvedSelect;
-  children: AnalysedSelect[];
-  replay: ReplayDecision;
-  volatile: boolean;
-}
-
-/** Analyse each token in its own SELECT. ORDER BY runs only in the
- * winner, but rerunning the entire SELECT would evaluate that order again. */
-function analyseSelect(scope: PreparedSparqlQuery, select: ResolvedSelect): AnalysedSelect {
-  const children = select.children.map(child => analyseSelect(scope, child));
+// ORDER BY runs only in the winner, but rerunning the entire SELECT
+// would evaluate that order again. Skip tokens owned by child plans.
+function localCalls(scope: PreparedSparqlQuery, select: ResolvedSelect) {
+  const { children } = select;
   const { entry, where } = select;
   const through = where?.closingTokenIndex ?? entry.endTokenIndex;
   const calls: number[] = [];
   let volatile = false, child = 0;
   for (let i = entry.projectionTokenIndex; i < entry.endTokenIndex; i++) {
     const nested = children[child];
-    if (nested && i === nested.select.entry.selectTokenIndex) {
+    if (nested && i === nested.entry.selectTokenIndex) {
       child++;
-      i = nested.select.entry.endTokenIndex;
+      i = nested.entry.endTokenIndex;
       continue;
     }
     const kind = expressionCall(scope, i);
@@ -116,14 +103,7 @@ function analyseSelect(scope: PreparedSparqlQuery, select: ResolvedSelect): Anal
     volatile = true;
     if (i < through) calls.push(i);
   }
-  const descendant = children.some(nested => nested.volatile);
-  let replay: ReplayDecision = { kind: 'stable' };
-  if (descendant || calls.length) {
-    const output = !descendant && calls.length === 1 && entry.sliceTokenIndex !== undefined
-      ? deferredOutput(scope, select, calls[0]!) : undefined;
-    replay = output ? { kind: 'defer', output } : { kind: 'once' };
-  }
-  return { select, children, replay, volatile: volatile || descendant };
+  return { volatile, calls };
 }
 
 function pageProjection(select: ResolvedSelect, deferred?: DeferredProjection): PageProjection {
@@ -152,7 +132,7 @@ function originSort(scope: PreparedSparqlQuery, select: ResolvedSelect, order: S
   const { start, end } = order;
   const plain = { bindings: '', aggregates: '', order: source.slice(start, end) };
   const visible = new Set(select.outputs.map(output => output.logicalName));
-  let hidden: { from: number; to: number; descending: boolean } | undefined;
+  let hidden: { start: number; from: number; to: number; descending: boolean } | undefined;
   for (const { variables, expression } of orderExpressions(scope, select.entry)) {
     if (variables.every(name => visible.has(name))) continue;
     if (hidden || !expression) return;
@@ -162,10 +142,19 @@ function originSort(scope: PreparedSparqlQuery, select: ResolvedSelect, order: S
   const { from, to, descending } = hidden;
   const value = allocate('__dkgSortValue');
   const key = allocate('__dkgOrder');
-  return {
-    bindings: `(${source.slice(from, to)} AS ${value})`,
-    aggregates: `(${descending ? 'MAX' : 'MIN'}(${value}) AS ${key})`,
+  const bindings = `(${source.slice(from, to)} AS ${value})`;
+  if (descending) return {
+    bindings, aggregates: `(MAX(${value}) AS ${key})`,
     order: source.slice(start, from) + key + source.slice(to, end),
+  };
+  // ASC puts unbound values first. MIN can drop them, so use a separate
+  // rank and tie all groups with a missing value on this sort component.
+  const rank = allocate('__dkgBoundOrder');
+  const missing = `COUNT(${value}) < COUNT(*)`;
+  return {
+    bindings,
+    aggregates: `(IF(${missing}, 0, 1) AS ${rank}) (IF(${missing}, 0, MIN(${value})) AS ${key})`,
+    order: source.slice(start, hidden.start) + ` ASC(${rank}) ` + source.slice(hidden.start, from) + key + source.slice(to, end),
   };
 }
 
@@ -196,33 +185,35 @@ function planLocalSubqueries(scope: PreparedSparqlQuery, allocate: VariableAlloc
     if (span.open === openingTokenIndex && span.close === closingTokenIndex) return;
   }
 
-  type Mode = 'normal' | 'stable-order';
-  function planOperand(node: AnalysedSelect, mode: Mode): Operand {
-    const { entry, outputs } = node.select;
+  function planOperand(node: ResolvedSelect): Operand {
+    const { entry, outputs } = node;
     const { open, close } = operand(entry);
     if (isSparqlKeyword(tokens, open - 1, 'MINUS')) {
       const span = { start: tokens[open - 1]!.start, end: tokens[close]!.end };
       if (!outputs.length) return { ...span, kind: 'omit' };
-      return { ...span, kind: 'minus', domain: outputs.map(output => output.source), plan: planSelect(node, mode) };
+      return { ...span, kind: 'minus', domain: outputs.map(output => output.source), plan: planSelect(node) };
     }
     return { start: tokens[entry.selectTokenIndex]!.start, end: tokens[entry.endTokenIndex]!.start,
-      kind: 'join', plan: planSelect(node, mode) };
+      kind: 'join', plan: planSelect(node) };
   }
 
-  function planSelect({ select, children, replay }: AnalysedSelect, mode: Mode): SelectPlan {
+  function planSelect(select: ResolvedSelect): SelectPlan {
     const { entry, where } = select;
     const from = tokens[entry.selectTokenIndex]!.start, to = tokens[entry.endTokenIndex]!.start;
-    if (!where) return { kind: 'literal', source: source.slice(from, to) };
+    const local = localCalls(scope, select);
+    if (!where) return { kind: 'literal', source: source.slice(from, to), volatile: local.volatile };
+    const children = select.children.map(planOperand);
+    const descendant = children.some(child => child.kind !== 'omit' && child.plan.volatile);
+    const volatile = local.volatile || descendant;
     const first = tokens[entry.projectionTokenIndex]!;
     const opening = tokens[where.openingTokenIndex]!, closing = tokens[where.closingTokenIndex]!;
     const trailing = entry.valuesTokenIndex === undefined ? to : tokens[entry.valuesTokenIndex]!.start;
     const sliced = entry.sliceTokenIndex !== undefined;
     const slice = entry.sliceTokenIndex === undefined ? trailing : tokens[entry.sliceTokenIndex]!.start;
-    const childMode = sliced ? 'stable-order' : mode;
     const layout: SelectLayout = {
       head: { start: from, end: first.start },
       prefix: { start: entry.wildcard ? first.end : first.start, end: opening.end },
-      body: { start: opening.end, end: closing.start, children: children.map(child => planOperand(child, childMode)) },
+      body: { start: opening.end, end: closing.start, children },
       closing: { start: closing.start, end: closing.end },
       order: { start: closing.end, end: slice },
       slice: { start: slice, end: trailing },
@@ -230,27 +221,24 @@ function planLocalSubqueries(scope: PreparedSparqlQuery, allocate: VariableAlloc
     };
     const names = select.outputs.map(output => output.source);
     const projection = entry.wildcard ? names.join(' ') + ' ' : '';
-    if (!sliced) return { ...layout, kind: 'direct', projection };
-
-    // A leaf can keep its origins in a single pass. A replayed child
-    // needs stable ordering, and a deferred ID needs its original key.
-    if (!children.length && names.length && mode === 'normal' && replay.kind !== 'defer') {
-      const sort = originSort(scope, select, layout.order, allocate);
-      if (sort) return { ...layout, kind: 'once', names, projection, sort };
-      if (replay.kind === 'once') {
-        throw new ScopedQueryViolationError('unsupported compound hidden ordering on a volatile nested page');
-      }
+    if (!sliced) return { ...layout, kind: 'direct', projection, volatile };
+    if (descendant) throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
+    const deferred = local.calls.length === 1 ? deferredOutput(scope, select, local.calls[0]!) : undefined;
+    const sort = !children.length && names.length && !deferred
+      ? originSort(scope, select, layout.order, allocate) : undefined;
+    if (local.calls.length && !deferred && !sort) {
+      throw new ScopedQueryViolationError(!children.length && names.length
+        ? 'unsupported compound hidden ordering on a volatile nested page'
+        : 'cannot replay a volatile expression in a nested solution page');
     }
-    if (replay.kind === 'once') {
-      throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
-    }
-    const page = pageProjection(select, replay.kind === 'defer' ? replay.output : undefined);
-    const tieBreak = mode === 'stable-order' && page.keys.length ? replayOrder(entry, page.keys) : '';
-    return { ...layout, kind: 'page', page, tieBreak };
+    return {
+      ...layout, kind: 'page', volatile, entry, page: pageProjection(select, deferred),
+      singlePass: sort ? { projection, sort } : undefined,
+    };
   }
 
   return { start: openEnd, end: close, children: top.map(entry =>
-    planOperand(analyseSelect(scope, resolveSelectProjection(scope, entry)), 'normal')) };
+    planOperand(resolveSelectProjection(scope, entry))) };
 }
 
 function renderLocalSubqueries(
@@ -308,15 +296,16 @@ function renderLocalSubqueries(
       return `${head}${graph} ${plan.projection}${matchBody(copy)}${part(plan.order)}${slice}${trailing}`;
     }
     reserve(1, 'solution pages');
-    if (plan.kind === 'once') {
-      const { projection, names } = plan;
+    if (copy === 'original' && plan.singlePass) {
+      const { projection, sort } = plan.singlePass;
+      const names = plan.page.visible;
       // Evaluate volatile filters once. Page the projected bindings with
       // their contributing graph IRIs and expand only the winning groups.
       // SPARQL IRIs cannot contain literal spaces.
       const origins = allocate('__dkgOrigins');
       const outputs = names.join(' ');
       const origin = allocate('__dkgOrigin');
-      const { bindings, aggregates, order } = plan.sort;
+      const { bindings, aggregates, order } = sort;
       const matches = part(plan.prefix) + ' ' + access.origins(part(plan.body), origin) + ' ' + part(plan.closing);
       return `{ SELECT ${graph} ${outputs} WHERE {
         { SELECT ${outputs} ${aggregates} (GROUP_CONCAT(DISTINCT STR(${origin}); SEPARATOR=" ") AS ${origins}) WHERE {
@@ -327,7 +316,9 @@ function renderLocalSubqueries(
       } }`;
     }
     const { keys: names, visible, matchProjection, deferred } = plan.page;
-    const body = matchBody(copy, deferred) + part(plan.order) + plan.tieBreak + slice + trailing;
+    // Only a replaying parent requests stable ordering, in both copies.
+    const tieBreak = copy !== 'original' && names.length ? replayOrder(plan.entry, names) : '';
+    const body = matchBody(copy === 'match' ? 'match' : 'winner', deferred) + part(plan.order) + tieBreak + slice + trailing;
     // The distinct page owns its slice. Restore the graph of each selected
     // binding by matching the same terms AND the same boundness. Otherwise
     // an unbound winner would also match a losing bound row.

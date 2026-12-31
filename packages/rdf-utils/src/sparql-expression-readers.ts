@@ -48,7 +48,7 @@ function readOrderTerm(scope: PreparedSparqlQuery, start: number, index: number)
   if (first > start) {
     const descending = isSparqlKeyword(tokens, first - 1, 'DESC');
     if (descending || isSparqlKeyword(tokens, first - 1, 'ASC')) {
-      return { first: first + 1, last: last - 1, descending };
+      return { first: first + 1, last: last - 1, descending, wrapper: first - 1 };
     }
     const kind = tokens[first - 1]?.kind;
     if (kind === 'iri' || kind === 'prefixed-name' || kind === 'word') first--;
@@ -74,7 +74,7 @@ export function* orderExpressions(scope: PreparedSparqlQuery, entry: SolutionSel
     const { first, last, descending } = term;
     const variables = tokens.slice(first, last + 1)
       .filter(part => part.kind === 'variable').map(part => part.logicalValue.slice(1));
-    yield { variables, expression: { from: tokens[first]!.start, to: tokens[last]!.end, descending } };
+    yield { variables, expression: { start: tokens[term.wrapper ?? first]!.start, from: tokens[first]!.start, to: tokens[last]!.end, descending } };
     i = last;
   }
 }
