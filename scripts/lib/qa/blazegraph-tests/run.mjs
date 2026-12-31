@@ -1,5 +1,5 @@
 /** Runs the test files of one machine with Blazegraph in place of the built-in store. */
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createWriteStream, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
@@ -35,6 +35,8 @@ export async function runFiles({ files, known, server, root, work, minutes, log 
   const began = Date.now();
   const end = began + minutes * 60_000;
   const use = resolve(work, 'use.jsonl');
+  /** What the code under test makes a namespace with. */
+  const namespace = execFileSync(process.execPath, ['packages/cli/blazegraph-image-metadata.cjs', '--namespace-xml', 'NAME'], { cwd: root, encoding: 'utf8' });
   let runs = 0;
   const note = (text) => log(`${String(Math.round((Date.now() - began) / 1000)).padStart(5)} s  ${text}`);
 
@@ -47,7 +49,7 @@ export async function runFiles({ files, known, server, root, work, minutes, log 
     const child = spawn(process.execPath, [entry, 'run', ...own.map(insidePackage), '--config', CONFIG, '--reporter=json', `--outputFile.json=${report}`], {
       cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, NO_COLOR: '1', BLAZEGRAPH_TESTS_CONFIG: config, BLAZEGRAPH_TESTS_STORE: store, BLAZEGRAPH_TESTS_SERVER: server,
-        BLAZEGRAPH_TESTS_WORKERS: String(workers), BLAZEGRAPH_TESTS_CONTROL: control ? '1' : '', BLAZEGRAPH_TESTS_USE: use },
+        BLAZEGRAPH_TESTS_WORKERS: String(workers), BLAZEGRAPH_TESTS_CONTROL: control ? '1' : '', BLAZEGRAPH_TESTS_USE: use, BLAZEGRAPH_TESTS_NAMESPACE: namespace },
     });
     child.stdout.pipe(output, { end: false });
     child.stderr.pipe(output, { end: false });

@@ -4,11 +4,14 @@
  */
 import { appendFileSync } from 'node:fs';
 import { afterAll, vi } from 'vitest';
-import { state } from './namespaces.mjs';
+import { namespaceFor, state } from './namespaces.mjs';
 
 const { fetch, setImmediate: nextTurn } = globalThis;
 const { now } = Date;
 const began = now();
+
+// Some test files ask a Blazegraph by themselves once they have its address, as in ci.yml. Every file gets one.
+process.env.BLAZEGRAPH_TEST_URL = namespaceFor(undefined, {}, (name) => process.env.BLAZEGRAPH_TESTS_NAMESPACE.replace('NAME', name));
 
 /** Until no call is open, for at most three real seconds: one of them may itself wait for the clock. */
 async function answered() {
@@ -48,8 +51,10 @@ vi.useFakeTimers = (config) => useFakeTimers.call(vi, { ...config, toFake: confi
 
 afterAll(async () => {
   const names = state.made.splice(0);
+  // One of them is the address that every file gets, and a test may have made some itself.
+  const namespaces = Math.max(names.length - 1, state.asked ? 1 : 0);
   const file = globalThis.__vitest_worker__?.filepath ?? '?';
-  appendFileSync(process.env.BLAZEGRAPH_TESTS_USE, `${JSON.stringify({ file, namespaces: names.length, makeMs: state.tookMs, ms: now() - began })}\n`);
+  appendFileSync(process.env.BLAZEGRAPH_TESTS_USE, `${JSON.stringify({ file, namespaces, makeMs: state.tookMs, ms: now() - began })}\n`);
   for (const name of names) {
     await fetch(`${process.env.BLAZEGRAPH_TESTS_SERVER}/namespace/${name}`, { method: 'DELETE', signal: AbortSignal.timeout(60_000) })
       .then((answer) => answer.arrayBuffer()).catch(() => { /* The server goes away with the machine. */ });

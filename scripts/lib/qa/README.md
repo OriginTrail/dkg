@@ -340,6 +340,8 @@ gh workflow run blazegraph-tests.yml --ref main -f machines=1 -f files=packages/
 - **After a night.** Correct the node or the test, or put the case on the list under its reason. The artifact `blazegraph-tests`
   holds a `known.json` in which the new cases stand under `open` and those that turned green are gone, and a
   `seconds.json` with the times by which the files are shared out. Take over from them what you have looked at.
+- **Tests with Blazegraph cases of their own** run those, too: every file gets the address of an empty namespace in
+  `BLAZEGRAPH_TEST_URL`. The nightly uses the image that nodes run, while the lane in `ci.yml` has an older server.
 - **A control runs first on every machine** (`blazegraph-tests/works.control.mjs`). It fails when the tests would quietly
   use the built-in store, and then nothing else runs there.
 
