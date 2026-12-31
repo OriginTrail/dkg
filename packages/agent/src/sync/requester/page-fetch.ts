@@ -1278,8 +1278,8 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     // cached pre-timeout row list on a retry converges to a STALE snapshot (up to
     // the session TTL old) instead of current state, because the responder's
     // `refreshRowList` only fires on a NEW syncSessionId (Codex #1173). Drop the
-    // session so the retry mints a fresh id and the responder re-reads.
-    if (!recovery) {
+    // session so the retry mints a fresh id and the responder re-reads. A caller that reads in parts goes on in its session.
+    if (!recovery || shouldStopAfterPage) {
       // Durable rootless verification may safely reclassify a transport-
       // complete response as an incomplete manifest prefix. Retain the token
       // until that higher layer deletes the checkpoint after a truly complete

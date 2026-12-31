@@ -27,6 +27,8 @@ import {
   toHex,
 } from './metadata.js';
 import { computePrivateRootV10 as computePrivateRoot } from './merkle.js';
+import { shareAuthorProofRow, type ShareAuthorProof } from './share-author-record.js';
+import { shareStatementRows } from './share-author-statement.js';
 import { WorkspaceSnapshotIntegrityError } from './workspace-snapshot-error.js';
 import { publicQuadsUnderDigest, workspacePublicQuadsDigest, type WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
 import {
@@ -915,6 +917,8 @@ type StoreKnowledgeAssetOperationPublicQuadsParams = {
   accessPolicy?: 'public' | 'ownerOnly' | 'allowList';
   allowedPeers?: readonly string[];
   agentAddress?: string; claimedAgentAddress?: string;
+  authorStatement?: Uint8Array;
+  authorProof?: ShareAuthorProof;
   subGraphName?: string;
   timestamp?: Date;
   publicSnapshotStore?: WorkspacePublicSnapshotStore;
@@ -972,19 +976,13 @@ export const storeKnowledgeAssetOperationPublicQuads = snapshotOperation<StoreKn
     },
     workspaceMetaGraph,
   );
-  metadata.push({
-    subject: operationSubject,
-    predicate: `${DKG}publicQuadsDigest`,
-    object: lit(digest),
-    graph: workspaceMetaGraph,
-  });
+  metadata.push(
+    { subject: operationSubject, predicate: `${DKG}publicQuadsDigest`, object: lit(digest), graph: workspaceMetaGraph },
+    ...shareStatementRows(params.contextGraphId, params.shareOperationId, params.authorStatement, workspaceMetaGraph, normalizedQuads),
+    ...(params.authorProof ? [shareAuthorProofRow(params.contextGraphId, params.shareOperationId, params.authorProof, workspaceMetaGraph)] : []),
+  );
   if (snapshotGraph) {
-    metadata.push({
-      subject: operationSubject,
-      predicate: `${DKG}publicSnapshotGraph`,
-      object: snapshotGraph,
-      graph: workspaceMetaGraph,
-    });
+    metadata.push({ subject: operationSubject, predicate: `${DKG}publicSnapshotGraph`, object: snapshotGraph, graph: workspaceMetaGraph });
   }
   await params.store.insert(metadata);
 });

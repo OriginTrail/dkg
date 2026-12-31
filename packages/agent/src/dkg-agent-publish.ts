@@ -1608,9 +1608,9 @@ export class PublishMethods extends DKGAgentBase {
         publisherPeerId: this.node.peerId.toString(),
         senderAgentAddress: gossipSigner?.agentAddress,
         localOnly: opts?.localOnly === true,
-        accessPolicy,
-        allowedPeers,
+        accessPolicy, allowedPeers,
         confirmBeforeCommit,
+        signShareStatement: (terms) => this.signShareStatement(terms),
       },
     );
     if (!promoted.shareOperationId) {
