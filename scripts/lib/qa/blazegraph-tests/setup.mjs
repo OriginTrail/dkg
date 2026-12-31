@@ -56,11 +56,11 @@ for (const name of ['advanceTimersToNextTimerAsync', 'runAllTimersAsync', 'runOn
   };
 }
 /**
- * What asks a server has to go on while a test holds the clock: Node's HTTP client, which uses these two for its answers
- * and idle connections, and the reader of long answers. The built-in store needs neither of them. So their calls keep to
- * the real clock, also when a test moves the time by minutes or counts the timers that are left.
+ * Node's HTTP client uses these two for its answers and idle connections, so it has to go on while a test holds the clock,
+ * also when that moves the time by minutes or counts the timers that are left. It takes the global functions at each call
+ * and can't be handed others. Only the caller tells its timers from those of the code under test.
  */
-const ASKS_A_SERVER = /node:internal\/deps\/undici|\/packages\/storage\/(?:src|dist)\/sparql-tsv-query-result/;
+const HTTP_CLIENT = /node:internal\/deps\/undici/;
 const useFakeTimers = vi.useFakeTimers;
 vi.useFakeTimers = (...config) => {
   useFakeTimers.apply(vi, config);
@@ -69,7 +69,7 @@ vi.useFakeTimers = (...config) => {
     if (faked === real || faked.leavesTheServerAlone) continue;
     const mixed = function mixed(...args) {
       const caller = new Error().stack?.split('\n')[2] ?? '';
-      return (ASKS_A_SERVER.test(caller) ? real : faked).apply(this, args);
+      return (HTTP_CLIENT.test(caller) ? real : faked).apply(this, args);
     };
     globalThis[name] = Object.defineProperties(mixed, {
       ...Object.getOwnPropertyDescriptors(faked), leavesTheServerAlone: { value: true },

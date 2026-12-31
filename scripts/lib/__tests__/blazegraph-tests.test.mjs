@@ -116,6 +116,10 @@ test('the store asks its server itself, whatever a test puts in the place of fet
   assert.match(plugin.transform(source, '/x/packages/storage/src/adapters/blazegraph.ts').code, /^import \{ fetchForStore as fetch \} from "[^"]+namespaces\.mjs"; \/\/ SPDX\nconst answer/);
   assert.equal(plugin.transform('export const prefetch = 1;', '/x/packages/storage/src/adapters/blazegraph.ts'), null);
   assert.equal(plugin.transform(source, '/x/packages/storage/src/blazegraph-namespace-manager.ts'), null);
+  // The reader of long answers gives the event loop a turn now and then. It has to be there under this name.
+  const reader = 'packages/storage/src/sparql-tsv-query-result.ts';
+  assert.match(read(reader), /\bsetImmediate\(/);
+  assert.match(plugin.transform(read(reader), `/x/${reader}`).code, /^import \{ nextTurn as setImmediate \} from "[^"]+namespaces\.mjs"; /);
 
   const asked = [];
   const key = Symbol.for('blazegraph-tests-node');
