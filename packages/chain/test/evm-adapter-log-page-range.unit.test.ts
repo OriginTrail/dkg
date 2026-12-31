@@ -92,8 +92,8 @@ afterEach(() => {
 });
 
 describe('queryEventLogsPage refusal classification', () => {
-  function read(first: 'depth' | 'span', second: 'depth' | 'span' | 'success') {
-    const endpoints = [first, second].map((answer, i) => fakeLogRpc({
+  function read(...answers: Array<'depth' | 'span' | 'success'>) {
+    const endpoints = answers.map((answer, i) => fakeLogRpc({
       url: `https://rpc${i}.example`,
       head: () => HEAD,
       logs: () => [createdLog(HEAD, 9n)],
@@ -120,6 +120,14 @@ describe('queryEventLogsPage refusal classification', () => {
       for (const endpoint of endpoints) expect(endpoint.logRanges()).toEqual([[HEAD, HEAD]]);
     },
   );
+
+  it('retains a middle span refusal when the last provider lacks history', async () => {
+    const { endpoints, page } = read('depth', 'span', 'depth');
+    const error = await page.catch((e: unknown) => e);
+    expect(error.cause).toMatchObject({ limit: { kind: 'depth' } });
+    expect(historyUnavailable(error)).toBe(false);
+    for (const endpoint of endpoints) expect(endpoint.logRanges()).toEqual([[HEAD, HEAD]]);
+  });
 
   it('returns the backup page when the first provider has no history', async () => {
     const { endpoints, page } = read('depth', 'success');
