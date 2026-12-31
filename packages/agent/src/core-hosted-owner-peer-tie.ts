@@ -150,10 +150,11 @@ export function ownerPeerClaimHolds(claim: OwnerPeerClaim): boolean {
  * running, another node is not checked until one of them ends.
  */
 export class OwnerTieCheckBudget {
+  // Leave the final tenth of each resource available for graphs we already
+  // host. A single shared counter still enforces each existing hard limit.
+  // Round down the reserve so a small budget can still admit a pending tie.
   readonly #now: () => number;
-  readonly #perSender: number;
-  readonly #perMinute: number;
-  readonly #sendersMax: number;
+  readonly #limits: Record<'normal' | 'pending', { perSender: number; perMinute: number; sendersMax: number }>;
   /** Each sender's minute, oldest start first. */
   readonly #senders = new Map<string, { readonly start: number; count: number }>();
   #all = { start: Number.NEGATIVE_INFINITY, count: 0 };
@@ -162,26 +163,32 @@ export class OwnerTieCheckBudget {
     limits: { readonly perSender?: number; readonly perMinute?: number; readonly sendersMax?: number } = {},
     now: () => number = Date.now,
   ) {
-    this.#perSender = limits.perSender ?? OWNER_TIE_CHECKS_PER_SENDER_PER_MINUTE;
-    this.#perMinute = limits.perMinute ?? OWNER_TIE_CHECKS_PER_MINUTE;
-    this.#sendersMax = limits.sendersMax ?? OWNER_TIE_CHECK_SENDERS_MAX;
+    const perSender = limits.perSender ?? OWNER_TIE_CHECKS_PER_SENDER_PER_MINUTE;
+    const perMinute = limits.perMinute ?? OWNER_TIE_CHECKS_PER_MINUTE;
+    const sendersMax = limits.sendersMax ?? OWNER_TIE_CHECK_SENDERS_MAX;
+    const pending = (total: number) => total - Math.floor(total / 10);
+    this.#limits = {
+      normal: { perSender, perMinute, sendersMax },
+      pending: { perSender: pending(perSender), perMinute: pending(perMinute), sendersMax: pending(sendersMax) },
+    };
     this.#now = now;
   }
 
   /** Counts one check for `peerId`; false when its own or the node's limit for the minute is reached. */
-  allow(peerId: string): boolean {
+  allow(peerId: string, priority: 'normal' | 'pending' = 'normal'): boolean {
     const now = this.#now();
+    if (now - this.#all.start >= MINUTE_MS) this.#all = { start: now, count: 0 };
+    const limits = this.#limits[priority];
+    if (this.#all.count >= limits.perMinute) return false;
     let window = this.#senders.get(peerId);
     if (window === undefined || now - window.start >= MINUTE_MS) {
       this.#senders.delete(peerId);
       this.#dropEnded(now);
-      if (this.#senders.size >= this.#sendersMax) return false;
+      if (this.#senders.size >= limits.sendersMax) return false;
       window = { start: now, count: 0 };
       this.#senders.set(peerId, window);
     }
-    if (window.count >= this.#perSender) return false;
-    if (now - this.#all.start >= MINUTE_MS) this.#all = { start: now, count: 0 };
-    if (this.#all.count >= this.#perMinute) return false;
+    if (window.count >= limits.perSender) return false;
     window.count += 1;
     this.#all.count += 1;
     return true;

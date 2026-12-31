@@ -556,8 +556,8 @@ export function noteCoreHostedOwnerShare(agentObject: object, wire: Uint8Array, 
     if (state.ties.renew(header.contextGraphId, fromPeerId)) return;
     if (agent.localContextGraphProvenance.hasLocalCreate(header.contextGraphId)) return;
     const claim = readOwnerPeerClaim(header, fromPeerId, Date.now());
-    if (claim === null || !state.tieChecks.allow(fromPeerId) || !ownerPeerClaimHolds(claim)) return;
-    const hosted = agent.subscribedContextGraphs.get(claim.contextGraphId)?.coreHosted === true;
+    const hosted = agent.subscribedContextGraphs.get(header.contextGraphId)?.coreHosted === true;
+    if (claim === null || !state.tieChecks.allow(fromPeerId, hosted ? 'normal' : 'pending') || !ownerPeerClaimHolds(claim)) return;
     state.ties.record(claim.contextGraphId, claim.owner, fromPeerId, hosted);
     askTiedOwnerPeer(agent, state, claim.contextGraphId);
   } catch {
