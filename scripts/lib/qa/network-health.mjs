@@ -1,23 +1,28 @@
 // Read network-tests.json as observations, including the advisory rows that GitHub allows to fail.
 // The manifest is the one at the tested commit. Never infer completeness from a green workflow.
-import { planJobs, suitesFromManifest } from './devnet-suites.mjs';
+import { planJobs, rootScript, suitesFromManifest } from './devnet-suites.mjs';
 
-export const FIXES = ['answers-expired-shares', 'rfc38-member-from-member'];
+// A test with the right name but a different command cannot demonstrate a repair.
+// A store-only Vitest -t filter in either the manifest or package.json can omit arrival and expiration.
+const repairs = new Map([
+  ['answers-expired-shares', (suite, scripts) => suite.env?.DKG_REQUIRE_ALL_STORES === '1'
+    && !suite.script && suite.pnpm === undefined && !suite.args?.length
+    && scripts?.[rootScript(suite)] === 'vitest run --config devnet/answers-expired-shares/vitest.config.ts'],
+  ['rfc38-member-from-member', suite => suite.script === 'scripts/devnet-test-rfc38-late-joiner.sh'
+    && suite.args?.length === 1 && suite.args[0] === 'member-from-member'],
+]);
+export const FIXES = [...repairs.keys()];
 export const DAYS = 7;
 const stores = ['oxigraph-server', 'oxigraph-server', 'blazegraph', 'blazegraph', 'sparql-http', 'sparql-http'];
 export const isSHA = sha => typeof sha === 'string' && /^[0-9a-f]{40}$/.test(sha);
 export const positive = n => Number.isSafeInteger(n) && n > 0;
 const executed = state => state === 'pass' || state === 'fail';
 
-// A test with the right name but a different command cannot demonstrate either repair.
-function coversFix(suite) {
-  if (!FIXES.includes(suite.id)) return true;
+function coversFix(suite, scripts) {
+  const check = repairs.get(suite.id);
+  if (!check) return true;
   if (!suite.extra || suite.network === 'none' || (suite.args !== undefined && !Array.isArray(suite.args))) return false;
-  // Even a store-only Vitest -t filter can pass without checking share arrival or expiration.
-  if (suite.id === FIXES[0]) return suite.env?.DKG_REQUIRE_ALL_STORES === '1' && !suite.script && suite.pnpm === undefined
-    && !suite.args?.length;
-  return suite.script === 'scripts/devnet-test-rfc38-late-joiner.sh'
-    && suite.args?.length === 1 && suite.args[0] === 'member-from-member';
+  return check(suite, scripts);
 }
 
 function status(row, job, commit, attempt) {
@@ -36,7 +41,7 @@ function status(row, job, commit, attempt) {
 
 // link is present only for the scheduled dispatcher. Its identity comes from the parent run, never from a
 // child's branch name or time of day. A manual candidate and its comparison are ineligible for promotion.
-export function observation({ run, manifest, table, link }) {
+export function observation({ run, manifest, scripts, table, link }) {
   const { id, head_sha: commit, run_attempt: attempt, conclusion } = run;
   const suites = suitesFromManifest(manifest);
   const ids = suites.map(s => s.id);
@@ -51,7 +56,7 @@ export function observation({ run, manifest, table, link }) {
   const rows = jobs.flatMap(job => job.suites.map(id => {
     const [row, duplicate] = byId.get(id) ?? [];
     const suite = suites.find(s => s.id === id);
-    const state = duplicate ? 'unstable' : coversFix(suite) ? status(row, job, commit, attempt) : 'invalid';
+    const state = duplicate ? 'unstable' : coversFix(suite, scripts) ? status(row, job, commit, attempt) : 'invalid';
     return { id, job: job.name, advisory: job.advisory, state, known: Boolean(suite.known || row?.known) };
   }));
   const complete = byId.size === ids.length && table.rows.length === ids.length && rows.every(row => executed(row.state));

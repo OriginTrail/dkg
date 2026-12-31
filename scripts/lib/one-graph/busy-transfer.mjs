@@ -196,7 +196,7 @@ export async function busyEdge(ctx, main, large, promotions) {
     }
     if (!seen.ok) {
       await slots.stop();
-      report.fail(caseId, `NOT RUN — not exercised: ${edgeB.label}'s transfer of the large graph was never seen in its general sync slot (last reading: ${seen.state}); raise ONE_GRAPH_LARGE_ASSETS / ONE_GRAPH_LARGE_TRIPLES`);
+      report.fail(caseId, `not exercised: ${edgeB.label}'s transfer of the large graph was never seen in its general sync slot (last reading: ${seen.state}); raise ONE_GRAPH_LARGE_ASSETS / ONE_GRAPH_LARGE_TRIPLES`, { notRun: true });
       return { shared: [], promoted: (await promoting).promoted };
     }
     const policy = admissionPolicyProblem(seen.admission);
@@ -294,13 +294,12 @@ export async function busyEdge(ctx, main, large, promotions) {
       const result = pairOutcome(pair, { boundMs: ctx.boundMs });
       const verdict = receipts.has(pair) ? busyReceiptOutcome(result, { ...receipts.get(pair), deliveredDuring }) : result;
       if (receipts.has(pair) && pair.kind === 'swm' && pair !== lastAttempt) report.note(`case ${caseId}: an earlier share: ${verdict.text}`);
-      else if (verdict.outcome === 'pass') report.pass(caseId, verdict.text);
-      else report.fail(caseId, verdict.notRun ? `NOT RUN — ${verdict.text}` : verdict.text);
+      else report.record(caseId, verdict);
     }
     const whole = transferOutcome({
       still: transferStandstill(transferBy(watchedUntil)), allowedMs: ctx.standstillMs ?? STANDSTILL_MS, watchedMs: watchedUntil - subscribedAt,
     });
-    (whole.outcome === 'pass' ? report.pass : report.fail)(caseId, `${edgeB.label}'s transfer of the large graph ${whole.text}`);
+    report.record(caseId, { ...whole, text: `${edgeB.label}'s transfer of the large graph ${whole.text}` });
     const occupancy = transferOccupancy({ readings: slots.readings, admissions: all, isTransfer, from, until });
     const reserved = all.filter(admission => admission.reserved && admission.label.startsWith(`shared-memory:${main.id}:`) && admission.at >= from - 1000 && admission.at <= until);
     report.note(`case ${caseId}: the transfer ran ${life ? `${life.admissions} admission(s) from ${secs(life.from - subscribedAt)} s to ${secs(life.to - subscribedAt)} s after the subscribe` : 'no admission'}; in the window of ${secs(until - from)} s, ${occupancy.transfer} of ${occupancy.total} slot readings show it in the general slot; ${countLogLines(log, 'Sync backpressure rejected ', { from, until })} sync admission(s) refused, ${reserved.length} pull(s) of the graph in the reserved shared-memory slot`);

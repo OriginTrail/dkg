@@ -12,6 +12,7 @@ import { summarizeRun } from '../qa/network-report.mjs';
 
 const read = file => readFileSync(new URL('../../../' + file, import.meta.url), 'utf8');
 const actual = JSON.parse(read('devnet/suites.json'));
+const { scripts } = JSON.parse(read('package.json'));
 // Keep the fixture stable as suites are added or promoted. Use production commands and the real planner.
 const manifest = {
   comprehensive: actual.comprehensive.filter(s => ['rc11-promote-crash', 'rc11-promote-finish'].includes(s.id)),
@@ -49,7 +50,7 @@ function fixtures(days = 7) {
   const source = {
     previous: () => parents,
     run: id => [...parents, ...children].find(r => r.id === id),
-    manifest: sha => { assert.equal(sha, commit); return manifest; },
+    definitions: sha => { assert.equal(sha, commit); return { manifest, scripts }; },
     artifact(run, name, file) {
       if (name === 'network-review') {
         assert.equal(file, 'nightly-child.json');
@@ -71,7 +72,7 @@ test('Dec 30–31 replay includes all three advisory failures, known issues, rec
     const table = full(historical);
     for (const suite of FIXES) fail(row(table, suite));
     if (i === 1) fail(row(table, 'one-graph-promotion'));
-    return observation({ run: { ...runAt(i, false), id, conclusion: i ? 'success' : 'failure' }, manifest: historical, table });
+    return observation({ run: { ...runAt(i, false), id, conclusion: i ? 'success' : 'failure' }, manifest: historical, scripts, table });
   });
   const green = review([nights[1]]);
   assert.equal(green.verdict, 'INVESTIGATE');
@@ -162,7 +163,7 @@ test('a store-only Vitest pass cannot certify share expiration or earn promotion
   const f = fixtures();
   const altered = structuredClone(manifest);
   const suite = altered.networkExtras.find(s => s.id === FIXES[0]);
-  f.source.manifest = () => altered;
+  f.source.definitions = () => ({ manifest: altered, scripts });
   suite.args = [];
   assert.equal(candidate(commit, 200, undefined, f.source).verdict, 'PASS');
   for (const args of [['-t', 'every kind of store takes part'], '--passWithNoTests', {}]) {
@@ -171,6 +172,20 @@ test('a store-only Vitest pass cannot certify share expiration or earn promotion
     assert.equal(report.verdict, 'INVESTIGATE');
     assert.equal(report.fixes[0].verdict, 'INVESTIGATE');
     assert.equal(row(report.current).state, 'invalid');
+    assert.equal(row(report.current, FIXES[1]).state, 'pass');
+    assert.deepEqual(f.report().proposal, []);
+  }
+});
+
+test('a filtered or missing root command cannot certify expiration even on a green suite', () => {
+  const f = fixtures();
+  const name = 'test:devnet:answers-expired-shares';
+  for (const command of [undefined, scripts[name] + ' -t "every kind of store takes part"']) {
+    f.source.definitions = () => ({ manifest, scripts: { ...scripts, [name]: command } });
+    const report = candidate(commit, 200, undefined, f.source);
+    assert.equal(report.verdict, 'INVESTIGATE');
+    assert.equal(report.fixes[0].verdict, 'INVESTIGATE');
+    assert.deepEqual(report.current.rows.filter(r => r.state !== 'pass').map(r => r.id), ['answers-expired-shares']);
     assert.deepEqual(f.report().proposal, []);
   }
 });
@@ -249,6 +264,11 @@ test('scheduled parent keeps the dispatcher isolated and the exact child tied to
   assert.equal(step.env.DISPATCH_RESULT, '${{ needs.nightly.result }}');
   assert.match(step.run, /review-network.mjs nightly$/);
   assert.equal(job.steps.at(-1).with.name, 'network-review');
+  assert.deepEqual(job.steps.at(-1).with.path.trim().split('\n'), [
+    '${{ runner.temp }}/nightly-child.json',
+    '${{ runner.temp }}/network-review.json',
+    '${{ runner.temp }}/network-proposal.json',
+  ]);
   assert.equal(job.steps.at(-1).if, 'always()');
 });
 
@@ -267,6 +287,7 @@ test('candidate data comes from the intended workflow and the claimed setup stil
   apply({ status: 'in_progress' }, /Wrong network/);
   assert.throws(() => candidate(commit, 200, 200, f.source), /different preceding/);
   const [expiration, catchUp] = FIXES.map(id => manifest.networkExtras.find(s => s.id === id));
+  assert.deepEqual(FIXES, ['answers-expired-shares', 'rfc38-member-from-member']);
   assert.equal(expiration.env.DKG_REQUIRE_ALL_STORES, '1');
   assert.deepEqual(catchUp.args, ['member-from-member']);
   assert.equal(catchUp.script, 'scripts/devnet-test-rfc38-late-joiner.sh');
@@ -276,8 +297,10 @@ test('candidate data comes from the intended workflow and the claimed setup stil
     const suite = altered.networkExtras.find(s => s.id === id);
     if (id === FIXES[0]) suite.env.DKG_REQUIRE_ALL_STORES = '0';
     else suite.args = [];
-    f.source.manifest = () => altered;
-    assert.equal(check().verdict, 'INVESTIGATE');
+    f.source.definitions = () => ({ manifest: altered, scripts });
+    const report = check();
+    assert.equal(report.verdict, 'INVESTIGATE');
+    assert.deepEqual(report.current.rows.filter(r => r.state !== 'pass').map(r => r.id), [id]);
   }
 });
 
@@ -304,6 +327,11 @@ test('the CLI downloads only the exact table, fails closed and records the sched
   }
   serve('actions/runs/100', 'parent', f.parents[0]);
   serve('contents/devnet/suites.json?ref=' + commit, 'manifest', { content: Buffer.from(JSON.stringify(manifest)).toString('base64') });
+  const pkg = command => serve('contents/package.json?ref=' + commit, 'package', {
+    content: Buffer.from(JSON.stringify({ scripts: { 'test:devnet:answers-expired-shares': command } })).toString('base64'),
+  });
+  const command = scripts['test:devnet:answers-expired-shares'];
+  pkg(command);
   serve('actions/workflows/nightly-ci.yml/runs?branch=main&event=schedule&per_page=10', 'history', { workflow_runs: f.parents });
   const receipt = i => archive(f.parents[i], 'network-review', 'nightly-child.json', f.receipts[i]);
   const table = i => archive(f.children[i], 'network-tests-table', 'network-tests.json', f.tables[i]);
@@ -329,6 +357,9 @@ esac
   const good = direct();
   assert.equal(good.status, 0, good.stderr);
   assert.match(good.stdout, /Network review — PASS/);
+  pkg(command + ' -t "every kind of store takes part"');
+  assert.equal(direct().status, 1);
+  pkg(command);
   const saved = name => JSON.parse(readFileSync(join(dir, name), 'utf8'));
   assert.equal(run('nightly').status, 0);
   const expected = f.report().proposal;

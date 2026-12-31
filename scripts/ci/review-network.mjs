@@ -31,9 +31,19 @@ function artifact(run, name, file) {
   }
 }
 
+// A scheduled week can contain several runs of the same commit. Read its immutable commands once.
+const definitions = new Map();
+function readDefinitions(sha) {
+  if (!definitions.has(sha)) {
+    const read = path => JSON.parse(Buffer.from(JSON.parse(api(`contents/${path}?ref=${sha}`)).content, 'base64'));
+    definitions.set(sha, { manifest: read('devnet/suites.json'), scripts: read('package.json').scripts });
+  }
+  return definitions.get(sha);
+}
+
 const github = {
   run: id => JSON.parse(api(`actions/runs/${id}`)),
-  manifest: sha => JSON.parse(Buffer.from(JSON.parse(api(`contents/devnet/suites.json?ref=${sha}`)).content, 'base64')),
+  definitions: readDefinitions,
   previous: () => JSON.parse(api('actions/workflows/nightly-ci.yml/runs?branch=main&event=schedule&per_page=10')).workflow_runs,
   artifact,
 };
@@ -52,7 +62,7 @@ export function networkRun(id, { expected, link, source = github } = {}) {
       && (!link.ended || Date.parse(run.created_at) <= Date.parse(link.ended)), 'Wrong canary child');
   }
   const table = source.artifact(run, 'network-tests-table', 'network-tests.json');
-  return observation({ run, manifest: source.manifest(run.head_sha), table, link });
+  return observation({ run, ...source.definitions(run.head_sha), table, link });
 }
 
 function scheduled(parent) {

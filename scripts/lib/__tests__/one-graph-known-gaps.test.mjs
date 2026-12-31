@@ -146,7 +146,8 @@ test('case 5 runs only for an author whose report was promoted; a refused promot
   const dependent = postPromotionCheck({ author, report: first, promoted: false, promotion: refused });
   assert.equal(dependent.check, 'post-promotion-share');
   assert.equal(dependent.outcome, 'fail');
-  assert.match(dependent.text, /^NOT RUN — node8 \(edgeA\): not exercised: its report was never promoted, so no share of it follows a promotion \(the curator could not promote/);
+  assert.equal(dependent.notRun, true);
+  assert.match(dependent.text, /^node8 \(edgeA\): not exercised: its report was never promoted, so no share of it follows a promotion \(the curator could not promote/);
   assert.equal(verdictOf(dependent), 'fail');
   // A refusal for another reason, or no promotion at all: a failure, never a pass.
   const other = { status: 502, json: { status: 'tentative' }, text: 'did not confirm' };
@@ -159,6 +160,7 @@ test('case 5 runs only for an author whose report was promoted; a refused promot
   caseReport.record(5, dependent);
   caseReport.record(5, postPromotionCheck({ author: { label: 'node9 (edgeB)' }, report: first, promoted: false, promotion: failed }));
   assert.deepEqual(caseReport.summary('Results'), ['5']);
+  assert.equal(lines.filter(line => line.includes('NOT RUN')).length, 2);
 });
 
 test('a definition shown only past its deadline does not count, however slowly the listing answered', () => {

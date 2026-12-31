@@ -92,8 +92,10 @@ run ID. Optionally append a previous full run ID to compare outcomes.
 node scripts/ci/review-network.mjs candidate "$CANDIDATE_SHA" "$RUN_ID" "$PREVIOUS_RUN_ID"
 ```
 
-This downloads only the run metadata, its manifest and the small network table archive
-for each requested run. Each request has a 20-second limit and a 2 MiB cap. A partial
+This downloads the run metadata, its manifest, root `package.json` and the small
+network table archive. The command check reads both files at the tested SHA and
+rejects filters in either the suite arguments or the root test script. Each
+request has a 20-second limit and a 2 MiB cap. A partial
 selection or a retry cannot prove the fixes. Keep the Markdown output with the release
 notes. Exit 0 means the entire network review passed. Exit 1 requires investigation of
 the recorded observations. Exit 2 indicates unavailable or invalid evidence or arguments.
