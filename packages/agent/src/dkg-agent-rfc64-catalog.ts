@@ -1,3 +1,4 @@
+import { localRoster, verifiedRoster } from './internal/catalog-roster.js';
 import type { AuthorityReadResult } from './internal/authority-read-result.js';
 import { selectCatalogLocalAgent } from './internal/catalog-local-agent-selection.js';
 import { describeSeedRequestFailure } from './rfc64-seed-search.js';
@@ -1437,15 +1438,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     options: Pick<ContextGraphAuthorityReadOptions, 'freshness'> = {},
   ): Promise<AuthorityReadResult<readonly EvmAddressV1[] | null>> {
     const result = await this.readRfc64PrivateRosterGateV1(contextGraphId, options);
-    if (result.kind === 'unavailable') return result;
-    const gate = result.value;
-    if (gate === null || gate.length === 0) return { kind: 'answered', value: null };
-    const members = new Set<EvmAddressV1>();
-    for (const candidate of gate) {
-      if (!ethers.isAddress(candidate) || candidate === ethers.ZeroAddress) continue;
-      members.add(candidate.toLowerCase() as EvmAddressV1);
-    }
-    return { kind: 'answered', value: members.size === 0 ? null : Object.freeze([...members].sort()) };
+    return verifiedRoster(result);
   }
 
   /** Acquire the fenced gate before normalizing its answered roster. */
@@ -1528,22 +1521,9 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     }
     if (approvedReplicaGate !== undefined) return { kind: 'answered', value: approvedReplicaGate };
     if (localFirst) {
-      const value = await (async () => {
-        const revision = this.contextGraphMetaProjection
-          .readContextGraphAuthorityFactsRevision(contextGraphId);
-        const merged = await this.getLocalMetadataMemberRecoveryGate(contextGraphId);
-        const own = await this.getOwnCgMetaFacts(contextGraphId);
-        if (
-          !await this.isLocalFirstUnregisteredContextGraph(contextGraphId)
-          || this.contextGraphMetaProjection
-            .readContextGraphAuthorityFactsRevision(contextGraphId) !== revision
-        ) return null;
-        const named = new Set(
-          [...own.allowedAgents, ...own.participantAgents]
-            .map((address) => address.toLowerCase()),
-        );
-        return merged?.filter((address) => named.has(address.toLowerCase())) ?? null;
-      })().catch(() => null);
+      const value = await localRoster(this, contextGraphId,
+        () => this.contextGraphMetaProjection.readContextGraphAuthorityFactsRevision(contextGraphId),
+      ).catch(() => null);
       return { kind: 'answered', value };
     }
     return await withRpcUsageSite(CG_AUTH_RPC_SITES.rfc64Roster,
@@ -5151,9 +5131,6 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
               evidence.catalogHeadDigest,
               observed,
             );
-            if (evidence.appliedHeadStatus === 'applied' && evidence.activatedTripleCount > 0) {
-              this.eventBus.emit(DKGEvent.MEMORY_GRAPH_CHANGED, { contextGraphId: trustedCatalogScope.contextGraphId, layers: ['swm'] });
-            }
             return evidence;
           });
         const nativeReceiverClient: Rfc64BoundedPublicRootCatalogNativeReceiverClientV1 =
