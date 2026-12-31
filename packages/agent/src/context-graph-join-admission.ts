@@ -469,15 +469,13 @@ export class ContextGraphJoinAdmission {
     // refresh a cold agent's independently wallet-attested key bundle only
     // after the signed carrier and monotonic delegation checks succeed.
     await this.host.cacheVerifiedEncryptionKeys(delegation, carrierPeerId);
-    let refreshMutationStarted = false;
+    const prepared = await this.host.prepareMemberRefresh({
+      admissionLockToken,
+      contextGraphId,
+      delegation,
+      ownerAgentAddress: ownerAgentAddress ?? undefined,
+    });
     try {
-      const prepared = await this.host.prepareMemberRefresh({
-        admissionLockToken,
-        contextGraphId,
-        delegation,
-        ownerAgentAddress: ownerAgentAddress ?? undefined,
-      });
-      refreshMutationStarted = true;
       await this.host.commitPreparedMemberRefresh({
         admissionLockToken,
         contextGraphId,
@@ -521,11 +519,8 @@ export class ContextGraphJoinAdmission {
         alreadyMember: true,
       };
     } catch (error) {
-      if (refreshMutationStarted) {
-        this.host.markRetryableAdmission(contextGraphId, delegation, repairPolicyEpoch);
-        throw retryableJoinAdmissionError(error);
-      }
-      throw error;
+      this.host.markRetryableAdmission(contextGraphId, delegation, repairPolicyEpoch);
+      throw retryableJoinAdmissionError(error);
     }
   }
 

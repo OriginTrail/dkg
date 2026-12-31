@@ -79,6 +79,7 @@ describe('a join request while the curator cannot read its member list', () => {
           .some(({ agentAddress }) => agentAddress.toLowerCase() === wallet.address.toLowerCase()),
         notices: () => notices.filter((address) => address.toLowerCase() === wallet.address.toLowerCase()).length,
         wallet,
+        repair: () => agent.getRetryableContextGraphJoinAdmission(graph, delegation),
       };
     };
     /** From here on the chain does not say who the members are; the result ends that. */
@@ -86,7 +87,15 @@ describe('a join request while the curator cannot read its member list', () => {
       const silent = vi.spyOn(agent as any, 'resolveSwmRegisteredAuthority').mockResolvedValue(UNREAD);
       return () => silent.mockRestore();
     };
-    return { agent, owner, requester, createGraph, chainFallsSilent };
+    const failNextPreflight = (reason: typeof UNREAD.reason | 'chain-participant-authority-invalid' | 'finalized-name-absence-unaccepted') => {
+      const prepare = agent.prepareInviteAgentToContextGraph.bind(agent);
+      return vi.spyOn(agent, 'prepareInviteAgentToContextGraph')
+        .mockImplementationOnce(async (...args) => {
+          vi.spyOn(agent, 'resolveRegisteredContextGraphAuthority').mockResolvedValueOnce({ ...UNREAD, reason });
+          return prepare(...args);
+        });
+    };
+    return { agent, owner, requester, createGraph, chainFallsSilent, failNextPreflight };
   }
 
   it.each([['an invited agent', true], ['a stranger', false]] as const)(
@@ -108,6 +117,66 @@ describe('a join request while the curator cannot read its member list', () => {
       expect(joiner.notices()).toBe(1);
     }, 30_000,
   );
+
+  it('keeps an invited member pending when only the live preflight loses its chain read', async () => {
+    const { agent, requester, failNextPreflight } = await curator();
+    const member = await requester('invited', true);
+    const repair = vi.spyOn(agent, 'markRetryableContextGraphJoinAdmission');
+    const attempt = failNextPreflight(UNREAD.reason);
+    await expect(member.send()).rejects.toMatchObject(UNANSWERED);
+    expect(attempt).toHaveBeenCalledOnce();
+    expect(repair).not.toHaveBeenCalled();
+    expect(await member.status()).toBe('pending');
+    expect(await member.listed()).toBe(true);
+    expect(member.notices()).toBe(1);
+    await expect(member.send()).resolves.toMatchObject({ ok: true, alreadyMember: true });
+    expect(await member.status()).toBe('approved');
+    expect(member.notices()).toBe(1);
+  }, 30_000);
+
+  it.each(['chain-participant-authority-invalid', 'finalized-name-absence-unaccepted'] as const)(
+    'propagates %s at live preflight without scheduling repair', async reason => {
+      const { agent, requester, failNextPreflight } = await curator();
+      const member = await requester('invited', true);
+      const repair = vi.spyOn(agent, 'markRetryableContextGraphJoinAdmission');
+      const attempt = failNextPreflight(reason);
+      await expect(member.send()).resolves.toMatchObject({ ok: false, error: expect.stringContaining(reason) });
+      expect(attempt).toHaveBeenCalledOnce();
+      expect(repair).not.toHaveBeenCalled();
+      expect(await member.listed()).toBe(false);
+      expect(member.notices()).toBe(0);
+    }, 30_000,
+  );
+
+  it('retains the retry marker if an already-member refresh fails after live preflight', async () => {
+    const { agent, requester } = await curator();
+    const member = await requester('invited', true);
+    const repair = vi.spyOn(agent, 'markRetryableContextGraphJoinAdmission');
+    const commit = vi.spyOn(agent, 'commitPreparedInviteAgentToContextGraph')
+      .mockRejectedValueOnce(new Error('member refresh write interrupted'));
+    await expect(member.send()).rejects.toMatchObject(UNANSWERED);
+    expect(commit).toHaveBeenCalledOnce();
+    expect(member.repair()).toEqual({ policyEpoch: undefined });
+    expect(repair).toHaveBeenCalledWith(CONTEXT_GRAPH, expect.objectContaining({
+      agentAddress: member.wallet.address,
+    }), undefined);
+    await expect(member.send()).resolves.toMatchObject({ ok: true, alreadyMember: true });
+    expect(member.repair()).toBeNull();
+    expect(member.notices()).toBe(0);
+  }, 30_000);
+
+  it('leaves a local member pending when only the live preflight times out', async () => {
+    const { agent, requester, failNextPreflight } = await curator();
+    const local = await requester('local-invited', true, { carrier: agent.peerId });
+    const attempt = failNextPreflight(UNREAD.reason);
+    await expect(local.sendLocally()).resolves.toEqual({
+      status: 'pending', autoApproved: false, reason: 'member-list-unread',
+    });
+    expect(attempt).toHaveBeenCalledOnce();
+    expect(await local.listed()).toBe(true);
+    expect(local.repair()).toBeNull();
+    expect(local.notices()).toBe(1);
+  }, 30_000);
 
   it('does not refuse a request that finds no room among the pending ones', async () => {
     const { agent, requester, chainFallsSilent } = await curator();
