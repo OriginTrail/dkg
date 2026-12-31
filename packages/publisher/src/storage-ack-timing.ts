@@ -9,11 +9,30 @@ import {
 const resolvedTiming = Symbol('resolvedStorageAckTiming');
 
 export interface StorageAckTiming {
-  readonly [resolvedTiming]?: true;
   handlerDeadlineMs: number;
   sendTimeoutMs: number;
   /** Maximum ACK collection rounds that this publisher may run at once. */
   maxConcurrentCollections: number;
+}
+
+export interface ResolvedStorageAckTiming extends StorageAckTiming {
+  readonly [resolvedTiming]: true;
+}
+
+export function isResolvedStorageAckTiming(value: unknown): value is ResolvedStorageAckTiming {
+  return typeof value === 'object' && value !== null && resolvedTiming in value && value[resolvedTiming] === true;
+}
+
+/** Validate the in-process handoff without applying the environment a second time. */
+export function validateStorageAckTiming(
+  timing: ResolvedStorageAckTiming,
+  label = 'storageAck',
+): ResolvedStorageAckTiming {
+  if (timing.handlerDeadlineMs === undefined || timing.sendTimeoutMs === undefined ||
+      timing.maxConcurrentCollections === undefined) {
+    throw new Error(`${label} requires all resolved timing values`);
+  }
+  return resolveStorageAckTiming(timing, label);
 }
 
 export interface StorageAckTimingInput {
@@ -46,11 +65,11 @@ function requireNonNegativeSafeIntegerMs(value: unknown, label: string): number 
 const MAX_TIMER_MS = 2_147_483_647;
 
 export function resolveStorageAckTiming(
-  storageAck?: StorageAckTimingInput | StorageAckTiming | null,
+  storageAck?: StorageAckTimingInput | null,
   label = 'storageAck',
   fallbackHandlerDeadlineMs?: number,
   environmentDeadline?: string,
-): StorageAckTiming {
+): ResolvedStorageAckTiming {
   if (storageAck != null && (typeof storageAck !== 'object' || Array.isArray(storageAck))) {
     throw new Error(
       `${label} must be an object with optional handlerDeadlineMs/sendTimeoutMs/` +
@@ -59,12 +78,7 @@ export function resolveStorageAckTiming(
   }
   // Normalize the handler before deriving or validating the sender budget.
   // In particular, an explicit zero disables the deadline.
-  const resolved = storageAck && resolvedTiming in storageAck && storageAck[resolvedTiming] === true;
-  if (resolved && (storageAck.handlerDeadlineMs === undefined || storageAck.sendTimeoutMs === undefined ||
-      storageAck.maxConcurrentCollections === undefined)) {
-    throw new Error(`${label} requires all resolved timing values`);
-  }
-  const raw = resolved ? undefined : environmentDeadline?.trim();
+  const raw = environmentDeadline?.trim();
   const handlerOverride = raw ? requireNonNegativeSafeIntegerMs(
     Number(raw), 'DKG_STORAGE_ACK_HANDLER_DEADLINE_MS',
   ) : requireNonNegativeSafeIntegerMs(

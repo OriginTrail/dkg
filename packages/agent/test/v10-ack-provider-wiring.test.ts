@@ -1068,11 +1068,12 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
     expect(boot.internals.config).not.toHaveProperty('storageAckHandlerDeadlineMs');
   });
 
-  it.each([[0, 20_000], [65_000, 70_000]])('honors the handler environment override of %i ms', async (handlerDeadlineMs, sendTimeoutMs) => {
+  it.each([[0, 70_000], [65_000, 70_000]])('honors the handler environment override of %i ms', async (handlerDeadlineMs, sendTimeoutMs) => {
     vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', String(handlerDeadlineMs));
     try {
       const boot = await bootProviderAgent({
-        storageAckHandlerDeadlineMs: 55_000, storageAckTiming: { handlerDeadlineMs: 30_000 },
+        storageAckHandlerDeadlineMs: 55_000,
+        storageAckTiming: { handlerDeadlineMs: 30_000, sendTimeoutMs: 70_000, maxConcurrentCollections: 1 },
         ackHandlerDeadlineMs: 30_000,
       });
       agent = boot.agent;

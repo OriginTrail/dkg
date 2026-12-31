@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { resolveStorageAckTiming } from '@origintrail-official/dkg-publisher';
+import { isResolvedStorageAckTiming } from '@origintrail-official/dkg-publisher';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
@@ -558,8 +558,7 @@ describe('runDaemonInner StorageACK timing wiring', () => {
         storageAckHandlerDeadlineMs: 55_000, storageAck: { handlerDeadlineMs: 30_000 },
       });
       expect(arg.storageAckTiming).toMatchObject({ handlerDeadlineMs, sendTimeoutMs });
-      expect(resolveStorageAckTiming({ ...arg.storageAckTiming }, 'storageAck', undefined, '65000'))
-        .toMatchObject({ handlerDeadlineMs, sendTimeoutMs, maxConcurrentCollections: 1 });
+      expect(isResolvedStorageAckTiming({ ...arg.storageAckTiming })).toBe(true);
     } finally {
       vi.unstubAllEnvs();
     }

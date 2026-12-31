@@ -252,6 +252,9 @@ export {
   type StorageAckLifecycleObserverOptions,
 } from './storage-ack-lifecycle-observer.js';
 export {
+  isResolvedStorageAckTiming,
+  validateStorageAckTiming,
+  type ResolvedStorageAckTiming,
   resolveStorageAckTiming,
   STORAGE_ACK_SEND_TIMEOUT_DEFAULT_MS,
   STORAGE_ACK_HANDLER_DEADLINE_DEFAULT_MS,

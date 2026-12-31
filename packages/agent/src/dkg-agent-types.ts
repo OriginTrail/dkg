@@ -59,7 +59,7 @@ import type {
   PublicationPricingPolicy,
   PhaseCallback,
   SharedMemoryPublicSnapshotStorageConfig,
-  StorageAckTiming,
+  ResolvedStorageAckTiming,
   StorageAckTimingInput,
   WorkspacePublicSnapshotStore,
   CursorPersistence as ChainEventCursorPersistence,
@@ -1615,11 +1615,11 @@ export interface DKGAgentConfig extends NodeHeldAuthorConfig, Pick<EVMAdapterCon
    */
   storageAckRegistrationRetryMs?: number;
   /**
-   * Resolved StorageACK timing policy. Prefer this single object over the
+   * Raw options or the daemon’s resolved StorageACK timing. Prefer this over the
    * legacy loose aliases below so the handler deadline and publisher send
    * timeout are treated as one invariant.
    */
-  storageAckTiming?: StorageAckTimingInput | StorageAckTiming;
+  storageAckTiming?: StorageAckTimingInput | ResolvedStorageAckTiming;
   /**
    * @deprecated Use `storageAckTiming.handlerDeadlineMs`. Kept as a
    * compatibility alias and normalized by `DKGAgent.create`.
@@ -1913,7 +1913,7 @@ export type ResolvedDKGAgentConfig =
   > & {
     readonly coreChainCacheNetworks: readonly CoreChainCacheNetwork[];
     contextGraphSubscriptionRehydrationEnabled: boolean;
-    storageAckTiming: StorageAckTiming;
+    storageAckTiming: ResolvedStorageAckTiming;
     syncReconcilerTiming: SyncReconcilerTiming;
     /** Resolved once per boot from `chainConfig` and the environment overrides. */
     chainAuthorityReadBudgets: ChainAuthorityReadBudgets;
