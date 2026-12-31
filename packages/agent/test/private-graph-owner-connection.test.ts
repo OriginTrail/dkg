@@ -17,7 +17,7 @@ import { curatorPeerCandidates } from '../src/curator-peer-candidates.js';
 import { ListedMemberJoinMethods } from '../src/dkg-agent-listed-member-join.js';
 import { DKGAgent } from '../src/index.js';
 import { signedPeerWalletsOf } from '../src/private-graph-member-proof.js';
-import { ListedOwnerPeers } from '../src/private-graph-owner-peer.js';
+import { ListedOwnerPeers, listedOwnerPeersOf, ownerOf } from '../src/private-graph-owner-peer.js';
 import { buildAgentProfile } from '../src/profile.js';
 import { AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS } from '../src/sync/on-demand-agents-phonebook.js';
 import { emptyDetailedSync } from './_helpers/sync-on-connect-test-fixture.js';
@@ -151,6 +151,130 @@ describe('connecting to the owner of a private graph', () => {
     expect(h.dials).toEqual([OWNER_PEER]);
     expect(await h.plan(OWNER_PEER)).toEqual([GRAPH]);
     expect(await h.plan(CORE_PEER)).toEqual([]);
+  });
+
+  it('honours cancellation during discovery and before a local owner lookup', async () => {
+    const { internals } = await createMember();
+    const controller = new AbortController();
+    const failure = new Error('owner lookup cancelled');
+    const current = vi.spyOn(internals.discovery, 'findCurrentAgentPeerIds').mockImplementationOnce(async () => {
+      controller.abort(failure);
+      return [];
+    });
+    const refresh = vi.spyOn(internals, 'ensureAgentsInOnDemandPhonebook').mockResolvedValue(undefined);
+    const peers = { isConnected: () => false, failedRecently: () => true };
+    const lookup = () => internals.lookUpGraphOwnerPeers(GRAPH, peers, controller.signal);
+    await expect(lookup()).rejects.toBe(failure);
+    expect(current).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ signal: controller.signal }));
+    internals.localAgents.set(OWNER_WALLET.address, { agentAddress: OWNER_WALLET.address });
+    await expect(lookup()).rejects.toBe(failure);
+    expect(current).toHaveBeenCalledOnce();
+
+    internals.localAgents.delete(OWNER_WALLET.address);
+    const next = new AbortController();
+    current.mockImplementationOnce(async () => {
+      next.abort(failure);
+      return [OWNER_PEER];
+    });
+    await expect(internals.lookUpGraphOwnerPeers(GRAPH, {
+      isConnected: () => true, failedRecently: () => false,
+    }, next.signal)).rejects.toBe(failure);
+    expect(current).toHaveBeenCalledTimes(2);
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it('ignores usable remote peers when the owner becomes local during discovery', async () => {
+    const { internals } = await createMember();
+    const current = vi.spyOn(internals.discovery, 'findCurrentAgentPeerIds').mockImplementation(async () => {
+      internals.localAgents.set(OWNER_WALLET.address, { agentAddress: OWNER_WALLET.address });
+      return [OWNER_PEER];
+    });
+    const refresh = vi.spyOn(internals, 'ensureAgentsInOnDemandPhonebook').mockResolvedValue(undefined);
+    const peers = { isConnected: () => true, failedRecently: () => false };
+    expect(await internals.lookUpGraphOwnerPeers(GRAPH, peers)).toEqual([]);
+    expect(current).toHaveBeenCalledOnce();
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it.each(['owner', 'peer'] as const)('checks a connected peer previously asked in vain for a %s lookup', async need => {
+    const { agent, internals } = await createMember();
+    const wallet = ownerOf(GRAPH);
+    listedOwnerPeersOf(agent).askedInVain(wallet, OWNER_PEER);
+    const peers = { isConnected: () => true, failedRecently: () => false };
+    vi.spyOn(internals, 'graphOwnerRoutePortsV1').mockReturnValue(peers);
+    const lookup = vi.spyOn(internals.discovery, 'findCurrentAgentPeerIds').mockResolvedValue([OWNER_PEER, MEMBER_PEER]);
+    const refresh = vi.spyOn(internals, 'ensureAgentsInOnDemandPhonebook').mockResolvedValue(undefined);
+    expect(await internals.lookUpGraphOwnerPeers(GRAPH, peers, undefined, need)).toEqual([OWNER_PEER]);
+    expect(refresh).toHaveBeenCalledTimes(need === 'owner' ? 1 : 0);
+    const phonebook = internals.createOnDemandAgentsPhonebookDeps();
+    expect(await phonebook.phonebookHasWallet(wallet, undefined, need)).toBe(need === 'peer');
+    const { isLive } = lookup.mock.calls.at(-1)![1] as { isLive: (peerId: string) => boolean };
+    expect(isLive(OWNER_PEER)).toBe(need === 'peer');
+    expect(isLive(CORE_PEER)).toBe(true);
+  });
+
+  it.each([false, true])('reconsiders a recently failed owner peer when connected=%s', async connected => {
+    const { internals } = await createMember();
+    const peers = {
+      isConnected: (id: string) => id === OWNER_PEER && connected,
+      failedRecently: (id: string) => id === OWNER_PEER,
+    };
+    vi.spyOn(internals, 'graphOwnerRoutePortsV1').mockReturnValue(peers);
+    const lookup = vi.spyOn(internals.discovery, 'findCurrentAgentPeerIds').mockResolvedValue([OWNER_PEER]);
+    const refresh = vi.spyOn(internals, 'ensureAgentsInOnDemandPhonebook').mockImplementation(async () => {
+      lookup.mockResolvedValue([CORE_PEER]);
+    });
+    const phonebook = internals.createOnDemandAgentsPhonebookDeps();
+    expect(await phonebook.phonebookHasWallet(ownerOf(GRAPH), undefined, 'owner')).toBe(connected);
+    expect(await internals.lookUpGraphOwnerPeers(GRAPH, peers, undefined, 'owner'))
+      .toEqual([connected ? OWNER_PEER : CORE_PEER]);
+    expect(refresh).toHaveBeenCalledTimes(connected ? 0 : 1);
+  });
+
+  it('does one current lookup per pass, including after a phonebook refresh', async () => {
+    const { internals } = await createMember();
+    const legacy = vi.spyOn(internals, 'resolveCuratorPeerIdsForCg');
+    const current = vi.spyOn(internals.discovery, 'findCurrentAgentPeerIds')
+      .mockResolvedValueOnce([]).mockResolvedValueOnce([OWNER_PEER, MEMBER_PEER, CORE_PEER]);
+    const refresh = vi.spyOn(internals, 'ensureAgentsInOnDemandPhonebook').mockResolvedValue(undefined);
+    const peers = { isConnected: () => true, failedRecently: () => false };
+    expect(await internals.lookUpGraphOwnerPeers(GRAPH, peers)).toEqual([OWNER_PEER, CORE_PEER]);
+    expect(legacy).not.toHaveBeenCalled();
+    expect(current).toHaveBeenCalledTimes(2);
+    expect(refresh).toHaveBeenCalledOnce();
+    const [first, second] = current.mock.invocationCallOrder;
+    expect(refresh.mock.invocationCallOrder[0]).toBeGreaterThan(first!);
+    expect(refresh.mock.invocationCallOrder[0]).toBeLessThan(second!);
+  });
+
+  it('does not search for a local wallet owner', async () => {
+    const { internals } = await createMember();
+    const current = vi.spyOn(internals.discovery, 'findCurrentAgentPeerIds');
+    const legacy = vi.spyOn(internals, 'resolveCuratorPeerIdsForCg');
+    internals.localAgents.set(OWNER_WALLET.address, { agentAddress: OWNER_WALLET.address });
+    const peers = { isConnected: () => true, failedRecently: () => false };
+    expect(await internals.lookUpGraphOwnerPeers(GRAPH, peers)).toEqual([]);
+    expect(current).not.toHaveBeenCalled();
+    expect(legacy).not.toHaveBeenCalled();
+  });
+
+  it('filters the local node from legacy lookup results and honors cancellation during the read', async () => {
+    const { internals } = await createMember();
+    const current = vi.spyOn(internals.discovery, 'findCurrentAgentPeerIds');
+    const legacy = vi.spyOn(internals, 'resolveCuratorPeerIdsForCg');
+    const peers = { isConnected: () => true, failedRecently: () => false };
+    const answer = { peerIds: [MEMBER_PEER, OWNER_PEER], curatorIsLocal: false, legacyTripleResolved: true };
+    legacy.mockResolvedValueOnce(answer);
+    expect(await internals.lookUpGraphOwnerPeers('legacy', peers)).toEqual([OWNER_PEER]);
+    const controller = new AbortController();
+    const failure = new Error('legacy lookup cancelled');
+    legacy.mockImplementationOnce(async () => {
+      controller.abort(failure);
+      return answer;
+    });
+    await expect(internals.lookUpGraphOwnerPeers('legacy', peers, controller.signal)).rejects.toBe(failure);
+    expect(legacy).toHaveBeenCalledTimes(2);
+    expect(current).not.toHaveBeenCalled();
   });
 
   it('does not hold up a background pass, and the next one pulls from the owner', async () => {
