@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 
-const CALLS = [
-  'query', 'insert', 'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'deleteBySubjectPrefix', 'update',
-  'replaceGraph', 'createGraph', 'dropGraph', 'hasGraph', 'listGraphs', 'countQuads',
-];
+type Call = (...args: unknown[]) => unknown;
+
+/** The names of all methods that this store has, also from the classes above its own. */
+function methodsOf(store: object): Set<string> {
+  const names = new Set<string>();
+  for (let level: unknown = store; level && level !== Object.prototype; level = Object.getPrototypeOf(level)) {
+    for (const [name, { value }] of Object.entries(Object.getOwnPropertyDescriptors(level))) {
+      if (name !== 'constructor' && typeof value === 'function') names.add(name);
+    }
+  }
+  return names;
+}
 
 /**
  * Counts the calls that this store has not answered yet. The in-memory store answers at once and a server takes a while,
@@ -12,13 +20,18 @@ const CALLS = [
  */
 export function openStoreCalls(store: TripleStore): () => number {
   let open = 0;
-  const calls = store as unknown as Record<string, ((...args: unknown[]) => unknown) | undefined>;
-  for (const name of CALLS) {
-    const call = calls[name];
-    if (typeof call !== 'function') continue;
-    calls[name] = async (...args: unknown[]) => {
-      open += 1;
-      try { return await call.apply(store, args); } finally { open -= 1; }
+  const done = () => { open -= 1; };
+  const calls = store as unknown as Record<string, Call>;
+  for (const name of methodsOf(store)) {
+    // A method that a test replaces on the class later on is still the one that answers.
+    const own = Object.hasOwn(store, name) ? calls[name] : undefined;
+    calls[name] = (...args) => {
+      const answer = (own ?? (Object.getPrototypeOf(store) as Record<string, Call>)[name]!).apply(store, args);
+      if (answer instanceof Promise) {
+        open += 1;
+        answer.then(done, done);
+      }
+      return answer;
     };
   }
   return () => open;
