@@ -1252,6 +1252,15 @@ jobs:
     with:
       suites: night
 
+  # All test files once more, with Blazegraph in place of the built-in store. It only warns: its page lists what is new.
+  nightly-blazegraph:
+    name: Tests on Blazegraph
+    needs: changes
+    if: needs.changes.outputs.run_node == 'true' && github.event_name == 'workflow_dispatch' && needs.changes.outputs.profile == 'nightly-equivalent'
+    uses: ./.github/workflows/blazegraph-tests.yml
+    with:
+      advisory: true
+
   # node-ui Playwright e2e — REAL NODE, NO MOCKS. Each shard boots its OWN
   # isolated 4-node devnet (Hardhat + four DKG daemons) via Playwright's
   # `webServer` (see `e2e/bootstrap-devnet.ts`, chained `bootstrap && pnpm
