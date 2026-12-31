@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import { isSparqlKeyword, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
+import { isSafeIri } from '@origintrail-official/dkg-core';
+import { isSparqlKeyword, type PreparedSparqlQuery, type SparqlLexicalToken } from '@origintrail-official/dkg-rdf-utils/sparql';
 import type { QueryResult } from '@origintrail-official/dkg-storage';
 import { transitionGraphScope } from './sparql-query-transition.js';
 import { createVariableAllocator } from './sparql-rewrite-names.js';
@@ -93,11 +94,21 @@ export function readEmptyGraphBlocks(scope: PreparedSparqlQuery): PreparedSparql
   }));
 }
 
+/** The address that a name in a list stands for, or null when the name isn't written plainly. */
+function addressOf(name: SparqlLexicalToken, prefixes: ReadonlyMap<string, string>): string | null {
+  if (name.raw.includes('\\')) return null;
+  if (name.kind === 'iri') return name.logicalValue;
+  if (name.kind !== 'prefixed-name') return null;
+  const colon = name.logicalValue.indexOf(':');
+  const base = prefixes.get(name.logicalValue.slice(0, colon));
+  return base === undefined ? null : `${base}${name.logicalValue.slice(colon + 1)}`;
+}
+
 /**
- * A list with the names, each once, that the caller's own list gives this variable further on. The two are in one group:
- * a scoped read refuses a GRAPH variable anywhere but in the query's own group.
+ * A list with the graphs, each once, that the caller's own list gives this variable further on. The two are in one
+ * group: a scoped read refuses a GRAPH variable anywhere but in the query's own group.
  */
-function laterList({ source, prepared: { tokens }, structure: { braces } }: PreparedSparqlQuery, variable: number, depth: number): string {
+function laterList({ prepared: { tokens }, structure: { braces }, prefixes }: PreparedSparqlQuery, variable: number, depth: number): string {
   const nameAt = (index: number) => {
     const token = tokens[index];
     return token?.kind === 'variable' ? token.logicalValue.slice(1) : null;
@@ -105,8 +116,13 @@ function laterList({ source, prepared: { tokens }, structure: { braces } }: Prep
   const list = tokens.findIndex((_token, index) => isSparqlKeyword(tokens, index, 'VALUES')
     && braces.depthBefore[index] === depth && nameAt(index + 1) === nameAt(variable));
   if (list < variable) return '';
-  const names = tokens.slice(list + 3, braces.matchingTokenIndexes[list + 2]).map(({ start, end }) => source.slice(start, end));
-  return `VALUES ${tokens[variable].raw} { ${[...new Set(names)].join(' ')} } `;
+  const graphs = new Set<string>();
+  for (const name of tokens.slice(list + 3, braces.matchingTokenIndexes[list + 2])) {
+    const address = addressOf(name, prefixes);
+    if (address === null || !isSafeIri(address)) return '';
+    graphs.add(`<${address}>`);
+  }
+  return `VALUES ${tokens[variable].raw} { ${[...graphs].join(' ')} } `;
 }
 
 /**

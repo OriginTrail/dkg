@@ -69,6 +69,10 @@ describe('readEmptyGraphBlocks', () => {
     // What stands between the block and the caller's own list has to know the names already.
     const later = 'BIND(?g AS ?copy) VALUES ?g { <urn:a> <urn:b> <urn:a> }';
     expect(read(`SELECT ?copy WHERE { GRAPH ?g {} ${later} }`)).toBe(`SELECT ?copy WHERE { VALUES ?g { <urn:a> <urn:b> } ${held('?g')} ${later} }`);
+    // Two spellings of one graph count once.
+    const spelled = 'BIND(?g AS ?copy) VALUES ?g { u:a <urn:a> u:b }';
+    expect(read(`PREFIX u: <urn:> SELECT ?copy WHERE { GRAPH ?g {} ${spelled} }`))
+      .toBe(`PREFIX u: <urn:> SELECT ?copy WHERE { VALUES ?g { <urn:a> <urn:b> } ${held('?g')} ${spelled} }`);
     expect(read(`SELECT * WHERE { GRAPH $g {} OPTIONAL { VALUES ?g { <urn:c> } } VALUES ?g { <urn:a> } }`))
       .toBe(`SELECT * WHERE { VALUES $g { <urn:a> } ${held('$g')} OPTIONAL { VALUES ?g { <urn:c> } } VALUES ?g { <urn:a> } }`);
     expect(read('ASK { GRAPH <urn:g> {} FILTER NOT EXISTS { GRAPH <urn:h> {} } }')).toBe(`ASK { GRAPH <urn:g> {} FILTER NOT EXISTS { ${held('<urn:h>')} } }`);
