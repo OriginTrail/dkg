@@ -1,10 +1,10 @@
 /** Runs the test files of one machine with Blazegraph in place of the built-in store. */
 import { execFileSync, spawn } from 'node:child_process';
-import { createWriteStream, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { createWriteStream, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { judge, listed, needsAnotherTry, readTry } from './results.mjs';
+import { controlBehaves, judge, listed, needsAnotherTry, readTry } from './results.mjs';
 
 const CONFIG = fileURLToPath(new URL('./vitest.config.mjs', import.meta.url));
 /** A file that takes this long runs alone: others in its batch would lose their results with it. */
@@ -36,6 +36,7 @@ export async function runFiles({ files, known, server, root, work, minutes, keep
   const began = Date.now();
   const end = began + minutes * 60_000;
   const use = resolve(work, 'use.jsonl');
+  rmSync(use, { force: true });
   /** What the code under test makes a namespace with. */
   const namespace = execFileSync(process.execPath, ['packages/cli/blazegraph-image-metadata.cjs', '--namespace-xml', 'NAME'], { cwd: root, encoding: 'utf8' });
   let runs = 0;
@@ -45,6 +46,8 @@ export async function runFiles({ files, known, server, root, work, minutes, keep
   const vitest = (name, config, own, { store = 'blazegraph', workers = 2, control = false, limit }) => new Promise((done) => {
     const cwd = join(root, 'packages', name);
     const report = resolve(work, `${runs += 1}.json`);
+    // An earlier run may have used the same folder.
+    rmSync(report, { force: true });
     const output = createWriteStream(resolve(work, `${runs}.log`));
     const entry = join(dirname(createRequire(join(cwd, 'package.json')).resolve('vitest/package.json')), 'vitest.mjs');
     const child = spawn(process.execPath, [entry, 'run', ...own.map(insidePackage), '--config', CONFIG], {
@@ -82,8 +85,7 @@ export async function runFiles({ files, known, server, root, work, minutes, keep
 
   const { results: control } = await vitest('query', 'vitest.config.ts', [], { workers: 1, control: true, limit: 5 });
   const cases = Object.values(control).flatMap((one) => one.cases);
-  const behaved = cases.length === 4 && cases.every(({ name, state, message }) => (name.startsWith('HAS TO FAIL')
-    ? state === 'failed' && /expected \[\] to deeply equal/.test(message) : state === 'passed'));
+  const behaved = controlBehaves(cases);
   note(behaved ? 'The control test behaves as it should.' : `The control test does not: ${cases.map(({ name, state }) => `${name}: ${state}`).join('; ') || 'no result'}`);
   if (!behaved) return keep({ control: false, files: {} });
 

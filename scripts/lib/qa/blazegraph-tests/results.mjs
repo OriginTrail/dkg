@@ -47,6 +47,17 @@ export function readTry({ state: ended, cases, errors, groups, strays, seconds }
 /** Whether `name` stands for a failed group, and the case belongs to it. */
 const isIn = (name, one) => name.endsWith(GROUP) && one.startsWith(`${name.slice(0, -GROUP.length)} > `);
 
+/**
+ * Whether the control test (`works.control.mjs`) behaved: three cases passed, and the one that has to fail found none of two
+ * graphs, as only Blazegraph does.
+ */
+export function controlBehaves(cases) {
+  const failing = cases.filter(({ name }) => name.startsWith('HAS TO FAIL'));
+  const others = cases.filter((one) => !failing.includes(one));
+  return others.length === 3 && others.every(({ state }) => state === 'passed')
+    && failing.length === 1 && failing[0].state === 'failed' && /expected \[\] to deeply equal/.test(failing[0].message);
+}
+
 /** The list by file: name of the case → its group on the list, and the beginnings of the reasons it is red for. */
 export function listed(known, file) {
   return new Map(Object.entries(known.red[file] ?? {}).flatMap(([why, cases]) =>
@@ -68,7 +79,7 @@ const hasPassed = (one, name) => !isRed(one, name) && one.others?.[name] === 'pa
 
 /**
  * Judges one file. A red case counts as new when it isn't on the list with that reason, is red in the second try as well,
- * which runs alone, and is green on Oxigraph on the same machine. A try that left no result for it excuses nothing.
+ * which runs alone, and is green on Oxigraph on the same machine. A try in which it did not get to run excuses nothing.
  */
 export function judge(file, { first, second, oxigraph }, known) {
   const names = listed(known, file);
@@ -84,9 +95,9 @@ export function judge(file, { first, second, oxigraph }, known) {
       found.known.push({ name, why: entry.why, reason: usual });
       if (other !== undefined) found.once.push({ name, reason: other, listed: entry.kinds[0] });
     } else if (name in first.red ? second && hasPassed(second, name) : !isRed(first, name)) found.once.push({ name, reason: other });
-    else if (oxigraph && isRed(oxigraph, name)) found.everywhere.push({ name, reason: other });
+    else if (oxigraph && name in oxigraph.red) found.everywhere.push({ name, reason: other });
     else {
-      const ran = (one) => one && (isRed(one, name) || hasPassed(one, name));
+      const ran = (one) => one && (name in one.red || hasPassed(one, name));
       const without = [...(ran(second) ? [] : ['a second try']), ...(ran(oxigraph) ? [] : ['a try on Oxigraph'])].join(' and ');
       found.fresh.push({ name, reason: reasons.at(-1), ...(entry ? { listed: entry.kinds[0] } : {}), ...(without ? { without } : {}) });
     }

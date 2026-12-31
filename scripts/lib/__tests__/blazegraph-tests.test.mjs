@@ -8,7 +8,7 @@ import { parse } from 'yaml';
 import { fetchForStore } from '../qa/blazegraph-tests/namespaces.mjs';
 import { chosen, planMachines, testFiles } from '../qa/blazegraph-tests/plan.mjs';
 import Report from '../qa/blazegraph-tests/report.mjs';
-import { GROUP, judge, kindOf, needsAnotherTry, nextList, nightPage, readTry, reasonOf, WHOLE_FILE } from '../qa/blazegraph-tests/results.mjs';
+import { controlBehaves, GROUP, judge, kindOf, needsAnotherTry, nextList, nightPage, readTry, reasonOf, WHOLE_FILE } from '../qa/blazegraph-tests/results.mjs';
 import { minutesFor, turnsOf } from '../qa/blazegraph-tests/run.mjs';
 import { blazegraphInPlaceOfOxigraph } from '../qa/blazegraph-tests/store-plugin.mjs';
 
@@ -183,6 +183,18 @@ test('the reporter notes every case with what it says, and what failed outside o
   assert.deepEqual([one.strays, other.strays], [['Here or in a file that ran beside this one: Error: lost'], []]);
 });
 
+test('the control has to see its one failure, and that Blazegraph found nothing there', () => {
+  const failing = { name: 'HAS TO FAIL: finds two graphs', state: 'failed', message: 'AssertionError: expected [] to deeply equal [ …(2) ]' };
+  const passing = ['a', 'b', 'c'].map((name) => ({ name, state: 'passed' }));
+  assert.equal(controlBehaves([...passing, failing]), true);
+  for (const cases of [[], passing, [failing], [...passing, { ...failing, name: 'finds two graphs' }], [...passing, { name: 'd', state: 'passed' }], [...passing, { name: 'd', state: 'passed' }, failing], [...passing, failing, failing],
+    [...passing, { ...failing, state: 'passed' }], [...passing, { ...failing, message: 'Error: fetch failed' }], [...passing.slice(1), { name: 'a', state: 'skipped' }, failing]]) {
+    assert.equal(controlBehaves(cases), false, JSON.stringify(cases));
+  }
+  const names = [...read('scripts/lib/qa/blazegraph-tests/works.control.mjs').matchAll(/^it\('([^']+)'/gm)].map(([, name]) => name);
+  assert.deepEqual([names.length, names.filter((name) => name.startsWith('HAS TO FAIL')).length], [4, 1]);
+});
+
 test('one try is read from what the reporter noted', () => {
   const one = (name, state, message) => ({ name, state, message });
   const report = { state: 'failed', seconds: 2.5, cases: [one('a', 'passed'), one('b', 'failed', 'Error: no\n at x'), one('b', 'failed', 'Error: also'), one('c', 'skipped')], errors: [], groups: [], strays: [] };
@@ -228,7 +240,13 @@ test('a red case is new when it is not on the list for that reason, stays red, a
   assert.deepEqual([late.fresh, late.once], [[{ name: 'g > a', reason: 'one' }], [{ name: `g${GROUP}`, reason: 'no' }]]);
   // A case that is only red in the second try is on the page, too.
   assert.deepEqual(judge(A, { first: tried({ a: 'one' }), second: tried({ b: 'two' }, ['a']) }, list()).once, [{ name: 'a', reason: 'one' }, { name: 'b', reason: 'two' }]);
-  assert.deepEqual(names({ first, second: first, oxigraph: tried({ [WHOLE_FILE]: 'no' }) }), []);
+  // On Oxigraph the case itself has to fail. When its file or its group did not get that far, nothing is compared.
+  for (const blocked of [{ [WHOLE_FILE]: 'no' }, { [`g${GROUP}`]: 'no' }]) {
+    const both = tried({ 'g > a': 'one' });
+    assert.deepEqual(judge(A, { first: both, second: both, oxigraph: tried(blocked) }, list()).fresh, [{ name: 'g > a', reason: 'one', without: 'a try on Oxigraph' }]);
+    const same = tried(blocked);
+    assert.deepEqual(judge(A, { first: same, second: same, oxigraph: same }, list()), { ...nothing, everywhere: [{ name: Object.keys(blocked)[0], reason: 'no' }] });
+  }
   assert.equal(judge(A, {}, list()).missing, true);
   assert.deepEqual(judge(A, { first: { ...tried(), strays: ['Error: late'] } }, list()), { ...nothing, strays: [{ name: 'outside of its cases', reason: 'Error: late' }] });
   const names1 = list({ [A]: { clock: { a: ['one #', 'two'] } } });

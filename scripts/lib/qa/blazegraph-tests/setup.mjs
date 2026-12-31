@@ -84,8 +84,12 @@ afterAll(async () => {
   const namespaces = Math.max(names.length - 1, state.asked ? 1 : 0);
   const file = globalThis.__vitest_worker__?.filepath ?? '?';
   appendFileSync(process.env.BLAZEGRAPH_TESTS_USE, `${JSON.stringify({ file, namespaces, makeMs: state.tookMs, ms: now() - began })}\n`);
+  // One after the other, for the sake of the file that runs beside this one. What is left when the time is over goes away
+  // with the machine.
+  const until = now() + 100_000;
   for (const name of names) {
+    if (now() > until) break;
     await fetch(`${process.env.BLAZEGRAPH_TESTS_SERVER}/namespace/${name}`, { method: 'DELETE', signal: AbortSignal.timeout(60_000) })
-      .then((answer) => answer.arrayBuffer()).catch(() => { /* The server goes away with the machine. */ });
+      .then((answer) => answer.arrayBuffer()).catch(() => { /* It stays until then, too. */ });
   }
 }, 180_000);

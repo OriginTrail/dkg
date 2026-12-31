@@ -1,7 +1,7 @@
 /**
  * Shows on every machine that the tests really ask Blazegraph: three cases have to pass and the last one has to fail, by
  * an answer that only Blazegraph gives. So it also shows that a failure gets from here into the results. `run.mjs` starts
- * no test file otherwise.
+ * no test file otherwise (`controlBehaves` in `results.mjs`).
  */
 import { createTripleStore, OxigraphStore, sparqlEngineOf } from '@origintrail-official/dkg-storage';
 import { expect, it, vi } from 'vitest';
