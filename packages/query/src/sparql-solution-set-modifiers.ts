@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { createVariableAllocator } from './sparql-rewrite-names.js';
 import { transitionGraphScope } from './sparql-query-transition.js';
 import { type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
 
@@ -49,15 +50,21 @@ export function combinedSolutionScope(scope: PreparedSparqlQuery): PreparedSparq
   return rewritten === source ? scope : transitionGraphScope(scope, rewritten);
 }
 
-export function adaptBlazegraphAsk(routed: PreparedSparqlQuery): PreparedSparqlQuery {
-  // Blazegraph rejects solution modifiers on ASK. Apply them once to
-  // the already scoped rows, keeping the dataset clauses on the outer ASK.
+export function adaptCombinedAsk(routed: PreparedSparqlQuery, blazegraph: boolean): PreparedSparqlQuery {
+  // Blazegraph rejects solution modifiers on ASK. Oxigraph also rejects
+  // aggregate HAVING expressions there. Keep the dataset on the outer ASK.
   if (routed.operation === 'ASK' && routed.where) {
     const tail = routed.prepared.tokens[routed.where.closingTokenIndex + 1];
-    if (tail?.kind === 'word' && ['ORDER', 'LIMIT', 'OFFSET', 'GROUP', 'HAVING'].includes(tail.upper)) {
+    if (tail?.kind !== 'word') return routed;
+    const grouped = tail.upper === 'GROUP' || tail.upper === 'HAVING';
+    if (grouped || (blazegraph && ['ORDER', 'LIMIT', 'OFFSET'].includes(tail.upper))) {
       const { openEnd } = routed.where;
+      // SELECT * is invalid with grouping. Keep one row per surviving group
+      // so the subquery's OFFSET and LIMIT still apply before ASK.
+      const projection = grouped
+        ? `(1 AS ${createVariableAllocator(routed)('__dkgAsk')})` : '*';
       return transitionGraphScope(routed,
-        `${routed.source.slice(0, openEnd)} { SELECT * WHERE { ${routed.source.slice(openEnd)}\n} }`);
+        `${routed.source.slice(0, openEnd)} { SELECT ${projection} WHERE { ${routed.source.slice(openEnd)}\n} }`);
     }
   }
   return routed;

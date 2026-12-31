@@ -428,14 +428,26 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await rows(text)).toEqual([{ key: `urn:item:${name}` }]);
   });
 
-  it.each([['ASC', 'a', 0], ['DESC', 'b', 0], ['DESC', 'a', 1]] as const)(
-    'binds a projected alias before ranking it with a hidden input (%s, %s, offset %i)', async (order, name, offset) => {
+  it.each([['ASC', 'b', 0], ['DESC', 'a-long-projected-key', 0], ['ASC', 'a-long-projected-key', 1]] as const)(
+    'binds a projected alias before ranking it with a hidden input (%s, %s, offset %i)', async (order, key, offset) => {
+      // Length reverses the order that ?size alone would give.
       const text = `SELECT ?key WHERE {
-        { SELECT (STR(?s) AS ?key) WHERE { ?s <${SIZE}> ?size }
+        { SELECT (IF(?s = <urn:item:a>, "a-long-projected-key", "b") AS ?key) WHERE { ?s <${SIZE}> ?size }
           ORDER BY ${order}(STRLEN(?key) + ?size) LIMIT 1 OFFSET ${offset} }
-        { SELECT ?key WHERE { ?t <${NAME}> ?n BIND(STR(?t) AS ?key) } }
+        { SELECT ?key WHERE { VALUES ?key { "a-long-projected-key" "b" } } }
       }`;
-      expect(await rows(text)).toEqual([{ key: `urn:item:${name}` }]);
+      expect(await rows(text)).toEqual([{ key }]);
+    },
+  );
+
+  it.each([`?s <${NAME}> ?v`, `{ SELECT ?s WHERE { ?s <${NAME}> ?v } }`])(
+    'keeps generated braces outside a page comment in %s', async body => {
+      const text = `SELECT ?s WHERE {
+        { SELECT ?s WHERE { ${body} } ORDER BY ?s LIMIT 1 # first row
+        }
+        ?s <${KIND}> ?kind
+      }`;
+      expect(await rows(text)).toEqual([{ s: 'urn:item:a' }]);
     },
   );
 
@@ -783,6 +795,14 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     const ask = (offset: number) => rows(`ASK WHERE { ?s <${NAME}> ?name } OFFSET ${offset}`);
     expect(await ask(5)).toEqual([{ result: 'true' }]);
     expect(await ask(6)).toEqual([{ result: 'false' }]);
+  });
+
+  it('answers grouped ASK after filtering, then slicing the surviving groups', async () => {
+    const ask = (min: number, skip = 0) => rows(`ASK WHERE { ?s <${KIND}> ?__dkgAsk }
+      GROUP BY ?__dkgAsk HAVING(COUNT(?s) > ${min}) LIMIT 1 OFFSET ${skip}`);
+    expect(await ask(2)).toEqual([{ result: 'true' }]);
+    expect(await ask(3)).toEqual([{ result: 'false' }]);
+    expect(await ask(2, 1)).toEqual([{ result: 'false' }]);
   });
 
   it('applies ASK offsets once across both layers', async () => {

@@ -421,13 +421,13 @@ function renderLocalSubqueries(
       const matches = prefix + ' ' + access.origins(body + predicates, origin) + ' ' + part(plan.closing);
       const ranked = sort.kind === 'hidden' && sort.inputs.length
         ? `SELECT ${origin} ${outputs} ${bindings} WHERE {
-            { ${head}${origin} ${sort.inputs.join(' ')} ${projection}${matches} ${after} }
+            { ${head}${origin} ${sort.inputs.join(' ')} ${projection}${matches} ${after}\n}
           }`
         : `${head}${origin} ${bindings} ${projection}${matches} ${after}`;
       return `{ SELECT ${graph} ${outputs} WHERE {
         { SELECT ${outputs} ${aggregates} (GROUP_CONCAT(DISTINCT STR(${origin}); SEPARATOR=" ") AS ${origins}) WHERE {
-          { ${ranked} }
-        } GROUP BY ${outputs} ${order}${slice} }
+          { ${ranked}\n}
+        } GROUP BY ${outputs} ${order}${slice}\n}
         ${access.expand(graph)}
         FILTER(CONTAINS(CONCAT(" ", ${origins}, " "), CONCAT(" ", STR(${graph}), " ")))
       } }`;
@@ -442,10 +442,10 @@ function renderLocalSubqueries(
     const unit = names.length ? '' : `(1 AS ${allocate('__dkgUnit')}) `;
     const flags = names.map(name => `(BOUND(${name}) AS ${allocate('__dkgBound')})`).join(' ');
     const outputs = names.join(' ');
-    const page = `${head}${unit}${matchProjection}${body}`;
+    const page = `${head}${unit}${matchProjection}${body}\n`;
     const winner = names.length ? `SELECT ${outputs} ${deferred?.expression ?? ''} ${flags} WHERE { { ${page} } }` : page;
     const matches = matchBody('match', deferred);
-    const replay = `${head}${graph} ${matchProjection}${matches} ${trailing}`;
+    const replay = `${head}${graph} ${matchProjection}${matches} ${trailing}\n`;
     const replayText = names.length ? `SELECT ${graph} ${outputs} ${flags} WHERE { { ${replay} } }` : replay;
     const joined = `{ ${winner} } { ${replayText} }`;
     if (!names.length) return `SELECT ${graph} ${deferred?.expression ?? ''} WHERE { ${joined} }`;
