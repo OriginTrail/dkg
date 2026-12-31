@@ -161,7 +161,10 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Discovery>
     data: inferred === undefined ? publishedGraphs.data : legacyPublishedGraphs({ ...asset, subGraphName: inferred }).data,
     share: inferred === undefined ? { mode: 'eligible', replicas: publishedGraphs.replicas } : { mode: 'skip' },
   };
-  if (hasPrivate || (shared && !subGraphName)) {
+  // Discovery sees counts on the UAL only. With token membership, let
+  // readPublic check token counts across both metadata partitions before
+  // a shared subject can be accepted against a public-only anchor.
+  if (hasPrivate || (shared && !subGraphName && !facts.has('detail'))) {
     return { status: 'check-members', requirement: { hasPrivate, shared }, route };
   }
   return { status: 'check-public', route };

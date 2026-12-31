@@ -678,6 +678,24 @@ describe('legacy published presence', () => {
     await expectMissing(handler());
   });
 
+  it.each([true, false])('checks token counts despite a shared direct root and a stale public anchor (split=%s)', async split => {
+    const graph = contextGraphMetaUri(CG);
+    const row = ROWS[0]!;
+    const token = UAL + '/1';
+    const publicRoot = ethers.hexlify(computeFlatKCRootV10([row], []));
+    chain.root = computeFlatKCRootV10([row], [new Uint8Array(32).fill(26)]);
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${publicRoot}"`, graph },
+      ...[UAL, UAL + '0', token].map(subject => ({ subject, predicate: DKG + 'entity', object: row.subject, graph })),
+      { subject: token, predicate: DKG + 'partOf', object: UAL, graph },
+      { subject: token, predicate: DKG + 'privateTripleCount', object: '"1"',
+        graph: split ? contextGraphMetaUri(CG, ON_CHAIN_CG.toString()) : graph },
+    ]);
+    await insert(contextGraphDataUri(CG), [row]);
+    await expectMissing(handler());
+  });
+
   it('keeps a declared zero private count on the public fast path', async () => {
     const graph = contextGraphMetaUri(CG);
     const row = ROWS[0]!;

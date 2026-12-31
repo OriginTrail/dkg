@@ -15,6 +15,17 @@ import {
 useLegacyAsset();
 
 describe('a published asset held only as an old share', () => {
+  it('skips a matching default share when the only inferred namespace is invalid', async () => {
+    await listInOlderLayout();
+    await insert(contextGraphDataUri(CG), ROWS);
+    await seedOldShare(ROWS);
+    await store.insert([{ subject: UAL, predicate: DKG + 'subGraphName', object: '"bad/name"', graph: contextGraphMetaUri(CG) }]);
+    const read = vi.spyOn(store, 'query');
+    await expect(reconcile(handler())).resolves.toBe('no-swm');
+    expect(read.mock.calls.some(([, options]) => options?.source?.startsWith('agent.finalization.oldShare'))).toBe(false);
+    await expect(store.countQuads(CHECKSUM_SHARE)).resolves.toBe(ROWS.length);
+  });
+
   it.each([
     ['in checksum spelling', CHECKSUM_SHARE],
     ['in lower case', LOWER_CASE_SHARE],
