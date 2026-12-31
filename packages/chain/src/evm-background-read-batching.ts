@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { KeyedSingleFlight } from './keyed-ttl-single-flight-cache.js';
 import { captureRpcActivityObserver, notifyRpcActivity } from './rpc-activity-observer.js';
 /**
  * Background contract views, and grouped foreground ones, through Multicall3.
@@ -251,7 +252,7 @@ export class BackgroundContractReadBatching {
    * caller does not wait for a background check, which the closed background
    * budget can hold for half a minute after start.
    */
-  readonly #multicall3Checks: Partial<Record<ReadLane, Promise<void>>> = {};
+  readonly #multicall3Checks = new KeyedSingleFlight<ReadLane>();
 
   constructor(deps: BackgroundContractReadBatchingDeps) {
     this.#deps = deps;
@@ -374,7 +375,7 @@ export class BackgroundContractReadBatching {
 
   #multicall3Present(lane: ReadLane): boolean {
     if (this.#multicall3IsPresent) return true;
-    this.#startMulticall3Check(lane);
+    void this.#startMulticall3Check(lane);
     return false;
   }
 
@@ -386,15 +387,12 @@ export class BackgroundContractReadBatching {
     return this.#multicall3IsPresent;
   }
 
-  /** Start the bytecode check when one is due. Returns the check that is out, if any. */
+  /** Join a running check before testing the shared cooldown: a different
+   * lane may have entered cooldown while this one still has a request out. */
   #startMulticall3Check(lane: ReadLane): Promise<void> | undefined {
     const checks = this.#multicall3Checks;
-    if (checks[lane] === undefined && this.#now() >= this.#checkNotBefore) {
-      const check = this.#checkMulticall3(lane);
-      checks[lane] = check;
-      void check.then(() => { checks[lane] = undefined; });
-    }
-    return checks[lane];
+    if (this.#now() < this.#checkNotBefore) return checks.join(lane, lane);
+    return checks.run(lane, lane, () => this.#checkMulticall3(lane));
   }
 
   async #checkMulticall3(lane: ReadLane): Promise<void> {
