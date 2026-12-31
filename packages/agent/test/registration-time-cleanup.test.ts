@@ -86,7 +86,23 @@ it('carries a stored survivor through a split page containing only unusable time
   const cleanup = new RegistrationTimeCleanup();
   expect(await cleanup.step(store, now)).toBe(1024);
   expect(await cleanup.step(store, now)).toBe(1025);
+  expect(await store.countQuads()).toBe(1);
   await store.delete([time(0)]);
+  expect(await store.countQuads()).toBe(0);
+});
+
+it('finishes after an oversized group without a usable time and keeps all its rows', async () => {
+  const malformed = Array.from({ length: 1025 }, (_, i) => ({ ...time(0), object: `"bad${i}"` }));
+  await store.insert([...malformed, time(1, 'b'), time(2, 'b')]);
+  const cleanup = new RegistrationTimeCleanup();
+  // Scan the split subject, seek two lexical pages, then process B.
+  for (let step = 0; step < 3; step++) expect(await cleanup.step(store, now)).toBe(0);
+  expect(await cleanup.step(store, now)).toBe(1);
+  const query = vi.spyOn(store, 'query');
+  expect(await cleanup.step(store, now)).toBe(0);
+  expect(query).not.toHaveBeenCalled();
+  expect(await store.countQuads()).toBe(1026);
+  await store.delete([...malformed, time(1, 'b')]);
   expect(await store.countQuads()).toBe(0);
 });
 
@@ -114,6 +130,7 @@ it('holds incoming profile reads until cleanup finishes writing the stored time'
     await Promise.all([cleanup, update]);
   }
   expect(query.mock.calls.some(([, options]) => options?.source === 'agent.agentProfile.readRegistrationTimes')).toBe(true);
+  expect(await store.countQuads()).toBe(1);
   await store.delete([time(0)]);
   expect(await store.countQuads()).toBe(0);
 });
