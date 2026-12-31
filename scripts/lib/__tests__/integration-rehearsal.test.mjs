@@ -6,6 +6,7 @@ import { basename, dirname, join, posix } from 'node:path';
 import test from 'node:test';
 import { parse } from 'yaml';
 import { rehearsalSummary } from '../../ci/integration-rehearsal.mjs';
+import { checkMochaReport } from '../../ci/check-mocha-report.mjs';
 import { planJobs, readSuites } from '../qa/devnet-suites.mjs';
 import { summarizeRun } from '../qa/network-report.mjs';
 import { rehearsalNetwork } from '../qa/rehearsal-network.mjs';
@@ -142,6 +143,7 @@ if [[ "$MODE" != omit ]]; then
     echo '${JSON.stringify(report)}' > "$DKG_MOCHA_REPORT"
   fi
 fi
+if [[ "$MODE" == failed ]]; then exit 17; fi
 `, { mode: 0o755 });
   const run = (i, mode = '') => spawnSync('bash', [runner, String(i)], {
     cwd: root, env: { PATH: root + ':' + process.env.PATH, MODE: mode }, encoding: 'utf8',
@@ -162,6 +164,10 @@ fi
   const invalid = run(1, 'empty');
   assert.notEqual(invalid.status, 0);
   assert.match(invalid.stderr, /Mocha report has no verified passing tests/);
+  const failed = run(1, 'failed');
+  assert.equal(failed.status, 17, failed.stderr);
+  const leftBehind = JSON.parse(readFileSync(join(root, shardArtifact(1, 2).file), 'utf8'));
+  assert.equal(checkMochaReport(leftBehind).passed, 1);
   rmSync(join(pkg, 'selected'));
   const stale = run(1, 'stale');
   assert.notEqual(stale.status, 0);
