@@ -313,6 +313,7 @@ describe('which reads leave in a batch', () => {
   });
 
   it.each([
+    ['an unfamiliar option', { futurePolicy: true }],
     ['a named timeout policy', { policy: 'watchdogPointRead' }],
     ['its own retry classifier', { isRetryable: () => false }],
     ['a consumer override', { rpcUsageConsumer: null }],
