@@ -490,6 +490,19 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await first('ASC(?primary)')).toEqual([{ s: 'urn:item:a' }]);
   });
 
+  it.each([
+    ['ASC', 'DESC', 0, 'a'], ['DESC', 'ASC', 0, 'b'],
+    ['ASC', 'ASC', 0, 'b'], ['ASC', 'DESC', 1, 'b'],
+  ] as const)('replays deterministic pages with two hidden keys (%s, %s, offset %i)', async (first, second, offset, winner) => {
+    const result = await rows(`SELECT * WHERE {
+      { SELECT DISTINCT ?s WHERE { ?s <${NAME}> ?name
+        VALUES (?s ?primary ?secondary) { (<urn:item:a> 1 10) (<urn:item:b> 1 5) (<urn:item:b> 2 20) }
+      } ORDER BY ${first}(?primary) ${second}(?secondary) LIMIT 1 OFFSET ${offset} }
+      { SELECT ?side WHERE { ?side <${SIZE}> ?size } }
+    }`);
+    expect(result).toEqual([{ s: `urn:item:${winner}`, side: `urn:item:${winner}` }]);
+  });
+
   it.each(['?rank', 'ASC(?rank)'])('pages the unbound occurrence first for %s', async order => {
     const read = (offset: number) => rows(`SELECT ?s WHERE {
       { SELECT DISTINCT ?s WHERE { ?s <${NAME}> ?n
