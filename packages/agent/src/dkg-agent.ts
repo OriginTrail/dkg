@@ -706,7 +706,6 @@ type StorageAckNormalizedDKGAgentConfig = Omit<
 > & Pick<ResolvedDKGAgentConfig, 'storageAckTiming'>;
 
 function normalizeStorageAckConfig(config: DKGAgentConfig): StorageAckNormalizedDKGAgentConfig {
-  const hasStorageAckTiming = config.storageAckTiming !== undefined && config.storageAckTiming !== null;
   if (config.ackHandlerDeadlineMs !== undefined) {
     assertLegacyStorageAckAlias(
       config.ackHandlerDeadlineMs,
@@ -721,6 +720,18 @@ function normalizeStorageAckConfig(config: DKGAgentConfig): StorageAckNormalized
     }
   }
 
+  if (config.ackSendTimeoutMs !== undefined) {
+    assertLegacyStorageAckAlias(
+      config.ackSendTimeoutMs,
+      'DKGAgentConfig.ackSendTimeoutMs',
+      { allowZero: false },
+    );
+    const nested = config.storageAckTiming?.sendTimeoutMs;
+    if (nested !== undefined && config.ackSendTimeoutMs !== nested) {
+      throwStorageAckTimingConflict();
+    }
+  }
+
   const timing = resolveStorageAckTiming(
     config.storageAckTiming,
     'DKGAgentConfig.storageAckTiming',
@@ -731,17 +742,6 @@ function normalizeStorageAckConfig(config: DKGAgentConfig): StorageAckNormalized
       environmentDeadline: process.env.DKG_STORAGE_ACK_HANDLER_DEADLINE_MS,
     },
   );
-
-  if (hasStorageAckTiming && config.ackSendTimeoutMs !== undefined) {
-    assertLegacyStorageAckAlias(
-      config.ackSendTimeoutMs,
-      'DKGAgentConfig.ackSendTimeoutMs',
-      { allowZero: false },
-    );
-    if (config.storageAckTiming?.sendTimeoutMs !== undefined && config.ackSendTimeoutMs !== timing.sendTimeoutMs) {
-      throwStorageAckTimingConflict();
-    }
-  }
 
   const {
     storageAckTiming: _storageAckTiming, storageAckHandlerDeadlineMs: _storageAckHandlerDeadlineMs,

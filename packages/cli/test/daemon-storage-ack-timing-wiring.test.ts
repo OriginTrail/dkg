@@ -595,7 +595,11 @@ describe('runDaemonInner StorageACK timing wiring', () => {
     expect(mocks.agentCreate).not.toHaveBeenCalled();
   });
 
-  it('passes the resolved send timeout through the daemon async publisher startup handoff', async () => {
+  it.each([
+    { origin: 'configured', deadline: undefined, storageAck: { handlerDeadlineMs: 55_000, sendTimeoutMs: 60_000 }, expected: 60_000 },
+    { origin: 'environment', deadline: '65000', storageAck: { handlerDeadlineMs: 55_000 }, expected: 70_000 },
+  ])('passes the $origin send timeout through the daemon async publisher startup handoff', async ({ deadline, storageAck, expected }) => {
+    vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', deadline);
     const realSetTimeout = globalThis.setTimeout;
     vi.spyOn(globalThis, 'setTimeout').mockImplementation(((handler: Parameters<typeof setTimeout>[0], timeout?: number, ...args: any[]) => {
       const handle = realSetTimeout(handler, timeout, ...args);
@@ -643,7 +647,7 @@ describe('runDaemonInner StorageACK timing wiring', () => {
       },
       store: {},
       node: { libp2p: { getMultiaddrs: vi.fn(() => []) } },
-      eventBus: { on: vi.fn() },
+      eventBus: { on: vi.fn(), off: vi.fn() },
       assertion: {
         create: vi.fn(),
         write: vi.fn(),
@@ -687,7 +691,7 @@ describe('runDaemonInner StorageACK timing wiring', () => {
       promoteQueue: { enabled: false },
       publisher: { enabled: true },
       source: 'monorepo',
-      storageAck: { handlerDeadlineMs: 55_000, sendTimeoutMs: 60_000 },
+      storageAck,
       chain: {
         type: 'evm',
         rpcUrl: 'https://private-rpc.example',
@@ -702,7 +706,7 @@ describe('runDaemonInner StorageACK timing wiring', () => {
 
     expect(mocks.startPublisherRuntimeWithOutcome).toHaveBeenCalledTimes(1);
     expect(createACKTransportFactory).toHaveBeenCalledWith(expect.objectContaining({
-      sendTimeoutMs: 60_000,
+      sendTimeoutMs: expected,
       log: expect.any(Function),
     }));
 
@@ -718,7 +722,7 @@ describe('runDaemonInner StorageACK timing wiring', () => {
 
     await expect(transport.sendP2P('peer-a', '/dkg/test/storage-ack', payload)).resolves.toEqual(response);
     expect(sendReliable).toHaveBeenCalledWith('peer-a', '/dkg/test/storage-ack', payload, {
-      timeoutMs: 60_000,
+      timeoutMs: expected,
     });
     expect(transport.getConnectedCorePeers('/dkg/test/storage-ack')).toEqual(['peer-a']);
   });
