@@ -15,13 +15,18 @@
  */
 
 import { ASSERTION_SEAL_PREDICATES, parseDeterministicKnowledgeAssetUal, writeAnswerTimeLeftMs, type AssertionSeal } from '@origintrail-official/dkg-core';
-import { readConfirmedGraphKnowledgeAssetMetadataEnvelope, readOpenQueuedTransactions } from '@origintrail-official/dkg-publisher';
-import { tryReplaceSubjectAtomically, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import {
+  ANY_JOB_WITH_TRANSACTION, readConfirmedGraphKnowledgeAssetMetadataEnvelope, readOpenQueuedTransactions, resolveKnowledgeAssetWorkspaceHead, swmKaWriteLockKey, withKeyedLocks,
+  workspacePublicQuadsDigest, type KnowledgeAssetVmPublishRequest,
+} from '@origintrail-official/dkg-publisher';
+import { GraphManager, tryReplaceSubjectAtomically, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { DKGAgent } from '../dkg-agent.js';
-import { HOLD_BACK_PENDING_MS, bareRoot, holdsBackNewContent, publishInProgress, readOtherPublishes } from '../late-publish-record.js';
-import { findOwnAsset } from '../sync/own-asset-records.js';
+import { clearSharesLockKey } from './clear-shares-beside-publish.js';
+import { HOLD_BACK_PENDING_MS, bareRoot, holdsBackNewContent, isPublishRunning, isTransactionAwaited, publishInProgress, readOtherPublishes } from '../late-publish-record.js';
+import { recordOf, recordsInMemory, recordsPattern, type ShareGraph } from '../late-publish-store.js';
+import { assetsOfRecords, recordAndSealPattern } from '../sync/own-asset-records.js';
 
 /** The daemon answers a write within 25 s, and clients give it 30 s. What follows the wait needs the rest. */
 export const openPublishWait = { timeoutMs: 20_000, answerWithinMs: 25_000, askEveryMs: 1_000 };
@@ -67,14 +72,60 @@ const readRecentlyQueued = async (agent: DKGAgent, asset: Pick<NewContent, 'cont
 
 /**
  * Whether a publish of the asset, whoever its author is, runs on this node or has sent a transaction whose result is not
- * known. What is in memory is asked first. Throws when the store gives no answer.
+ * known. One that no endpoint knows after 15 minutes does not count. Throws when the store gives no answer.
+ *
+ * Every share asks that is to replace another one, so this takes one look at the store, and none while the publish runs.
+ * It is always taken: what this process remembers says nothing about the time before its start. Only where the queue has
+ * a job that can have sent a transaction, the jobs of the asset are read as well.
  */
 export async function isAnyPublishOpen(agent: DKGAgent, contextGraphId: string, ual: string): Promise<boolean> {
-  const { isRunning, sent } = await readOtherPublishes(agent, ual);
-  if (isRunning || sent.length > 0) return true;
+  if (isPublishRunning(agent, ual)) return true;
+  // Before the store is read: the record of a transaction can go from here into the store meanwhile.
+  const inMemory = recordsInMemory(agent.store, ual);
+  const found = await agent.store.query(
+    `SELECT ?record ?asset ?job WHERE { { ${recordsPattern(ual)} } UNION { ${recordAndSealPattern(contextGraphId, ual)} } UNION ${ANY_JOB_WITH_TRANSACTION} }`,
+    { source: 'agent.openPublish.ofAsset' },
+  );
+  if (found.type !== 'bindings') throw new Error(`Cannot read whether a publish of ${ual} is open`);
+  const inStore = found.bindings.flatMap(({ record }) => record ? [recordOf(record)] : []);
+  if ([...inMemory, ...inStore].some((record) => isTransactionAwaited(agent, record))) return true;
+  if (!found.bindings.some(({ job }) => job)) return false;
   // Jobs are kept by the name of the asset.
-  const asset = await findOwnAsset(agent.store, { contextGraphId, ual }, () => [parseDeterministicKnowledgeAssetUal(ual).agentAddress]);
-  return asset !== undefined && (await readRecentlyQueued(agent, asset)).length > 0;
+  const assets = assetsOfRecords(contextGraphId, found.bindings.map(({ asset }) => asset), [parseDeterministicKnowledgeAssetUal(ual).agentAddress]);
+  return (await Promise.all(assets.map((asset) => readRecentlyQueued(agent, asset)))).flat().length > 0;
+}
+
+/**
+ * For a publish that others can tell is running, before it reads its content: a share that was checked before that is
+ * written first, and one that is checked from now on waits for the result. A clear of the graph's shares ends first, too.
+ */
+export async function afterSharesBeingWritten(
+  agent: DKGAgent, { contextGraphId, subGraphName, kaUal }: Pick<NewContent, 'contextGraphId' | 'subGraphName' | 'kaUal'>,
+): Promise<void> {
+  // One after the other: a share can take long, and must not hold up the other publishes of the graph.
+  await withKeyedLocks(agent['writeLocks'], [swmKaWriteLockKey(contextGraphId, subGraphName, kaUal)], async () => {});
+  await afterClearOfShares(agent, { contextGraphId, subGraphName });
+}
+
+/** A clear of the graph's shares that has begun ends first. One that begins from now on sees the running publish. */
+export async function afterClearOfShares(agent: DKGAgent, graph: ShareGraph): Promise<void> {
+  await withKeyedLocks(agent['writeLocks'], [clearSharesLockKey(graph)], async () => {});
+}
+
+/** For a queued publish, whose content was read before that: throws when that share is not here any more, or another one has taken its place since. */
+export async function assertShareIsStored(agent: DKGAgent, request: KnowledgeAssetVmPublishRequest, publicQuads: readonly Quad[]): Promise<void> {
+  const { contextGraphId, subGraphName, kaUal, assertionVersion, shareOperationId, privateMerkleRoot } = request;
+  if (kaUal === undefined) return;
+  await afterSharesBeingWritten(agent, { contextGraphId, subGraphName, kaUal });
+  const head = await resolveKnowledgeAssetWorkspaceHead({ store: agent.store, graphManager: new GraphManager(agent.store), contextGraphId, kaUal, subGraphName });
+  // The queue found the head with this version and this share right before, so whatever else is here came after that.
+  if (head && BigInt(head.assertionVersion) === BigInt(assertionVersion!)) {
+    if (head.shareOperationIds.includes(shareOperationId)) return;
+    if (bareRoot(head.privateMerkleRoot) === bareRoot(privateMerkleRoot)
+      && head.publicQuadsDigest === workspacePublicQuadsDigest(publicQuads, head.publicQuadsDigest)) return;
+  }
+  throw Object.assign(new Error(`The share of ${kaUal} that this publish was queued for is gone: it was cleared, or a later share has taken its place. Nothing was sent.`),
+    { code: 'PUBLISH_INTENT_STALE' as const });
 }
 
 type Question = { readonly answer: Promise<unknown>; keepUntilMs: number };

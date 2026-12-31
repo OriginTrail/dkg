@@ -4,6 +4,7 @@ import {
   createOperationContext,
   ed25519Sign,
   QuietRetryableHandlerError,
+  syncProgressUsage,
 } from '@origintrail-official/dkg-core';
 import {
   NetworkAdmissionCoordinator,
@@ -264,6 +265,7 @@ describe('NetworkAdmissionCoordinator', () => {
       });
       const probe = () => expect(coordinator.ensureAdmitted(REMOTE_PEER_ID, createOperationContext('connect')))
         .rejects.toBeInstanceOf(NetworkAdmissionProbeError);
+      syncProgressUsage.reset();
       await probe();
       now += 500;
       await probe();
@@ -277,6 +279,8 @@ describe('NetworkAdmissionCoordinator', () => {
       expect(sendIdentityProbe).toHaveBeenCalledTimes(4);
       expect(log.warn).toHaveBeenCalledTimes(3);
       expect(log.warn.mock.calls[2][1]).toContain('suppressed=1');
+      // The `sync_progress` line counts the probe whose warning was suppressed too.
+      expect(syncProgressUsage.take()).toMatchObject({ probeFailures: 4, probeFailedPeers: 1 });
     } finally {
       clock.mockRestore();
     }
@@ -1043,6 +1047,25 @@ describe('NetworkAdmissionCoordinator', () => {
     expect(fixture.cleanupRejectedPeerState).toHaveBeenCalledWith(REMOTE_PEER_ID);
     expect(fixture.close).toHaveBeenCalledTimes(1);
     expect(fixture.deletePeerFromPeerStore).toHaveBeenCalledWith(REMOTE_PEER_ID);
+  });
+
+  it('counts a peer whose identity proof is rejected as one failed probe, however many callers waited for it', async () => {
+    const sendIdentityProbe = vi.fn(async () => new TextEncoder().encode(JSON.stringify({
+      version: 1, peerId: REMOTE_PEER_ID, networkId: 'network-b', genesisId: identity.genesisId,
+      proofKind: 'ed25519-peer-id', signature: 'invalid-signature',
+    })));
+    const fixture = buildCoordinator({ identity, sendIdentityProbe });
+    const admit = () => fixture.coordinator.ensureAdmitted(REMOTE_PEER_ID, createOperationContext('connect'));
+    syncProgressUsage.reset();
+
+    await expect(Promise.all([admit(), admit()])).resolves.toEqual([false, false]);
+    expect(sendIdentityProbe).toHaveBeenCalledTimes(1);
+    expect(syncProgressUsage.take()).toMatchObject({ probeFailures: 1, probeFailedPeers: 1 });
+
+    // Within the cooldown nothing is probed, so nothing is counted.
+    await expect(admit()).resolves.toBe(false);
+    expect(sendIdentityProbe).toHaveBeenCalledTimes(1);
+    expect(syncProgressUsage.take()).toMatchObject({ probeFailures: 0, probeFailedPeers: 0 });
   });
 
   it('re-probes a quarantined peer once the quarantine cooldown elapses', async () => {

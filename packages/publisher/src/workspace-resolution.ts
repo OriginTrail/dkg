@@ -27,8 +27,10 @@ import {
   toHex,
 } from './metadata.js';
 import { computePrivateRootV10 as computePrivateRoot } from './merkle.js';
+import { shareAuthorProofRow, type ShareAuthorProof } from './share-author-record.js';
+import { shareStatementRows } from './share-author-statement.js';
 import { WorkspaceSnapshotIntegrityError } from './workspace-snapshot-error.js';
-import { workspacePublicQuadsDigest, type WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
+import { publicQuadsUnderDigest, workspacePublicQuadsDigest, type WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
 import {
   publisherWorkspaceOperationSemanticsKey,
   selectEquivalentWorkspaceOperation,
@@ -908,13 +910,15 @@ type StoreKnowledgeAssetOperationPublicQuadsParams = {
   shareOperationId: string;
   kaUal: string;
   assertionVersion: string | number | bigint;
-  quads: readonly Quad[];
+  quads: readonly Quad[]; /** The form its digest takes. */ digestAs?: string;
   privateMerkleRoot?: Uint8Array;
   privateTripleCount?: number;
   publisherPeerId?: string;
   accessPolicy?: 'public' | 'ownerOnly' | 'allowList';
   allowedPeers?: readonly string[];
   agentAddress?: string; claimedAgentAddress?: string;
+  authorStatement?: Uint8Array;
+  authorProof?: ShareAuthorProof;
   subGraphName?: string;
   timestamp?: Date;
   publicSnapshotStore?: WorkspacePublicSnapshotStore;
@@ -934,10 +938,10 @@ export const storeKnowledgeAssetOperationPublicQuads = snapshotOperation<StoreKn
   const publisherPeerId = params.publisherPeerId?.trim() || 'unknown';
   const timestamp = params.timestamp ?? new Date();
   const normalizedQuads = params.quads.map((quad) => ({ ...quad, graph: '' }));
-  const digest = workspacePublicQuadsDigest(normalizedQuads);
+  const { digest, quads: rowsOfDigest } = publicQuadsUnderDigest(normalizedQuads, params.digestAs);
   let snapshotGraph: string | undefined;
   if (params.publicSnapshotStore) {
-    await params.publicSnapshotStore.putSnapshot({ digest, quads: normalizedQuads });
+    await params.publicSnapshotStore.putSnapshot({ digest, quads: rowsOfDigest });
   } else {
     snapshotGraph = workspaceKnowledgeAssetOperationSnapshotGraph(
       params.contextGraphId,
@@ -972,19 +976,13 @@ export const storeKnowledgeAssetOperationPublicQuads = snapshotOperation<StoreKn
     },
     workspaceMetaGraph,
   );
-  metadata.push({
-    subject: operationSubject,
-    predicate: `${DKG}publicQuadsDigest`,
-    object: lit(digest),
-    graph: workspaceMetaGraph,
-  });
+  metadata.push(
+    { subject: operationSubject, predicate: `${DKG}publicQuadsDigest`, object: lit(digest), graph: workspaceMetaGraph },
+    ...shareStatementRows(params.contextGraphId, params.shareOperationId, params.authorStatement, workspaceMetaGraph, normalizedQuads),
+    ...(params.authorProof ? [shareAuthorProofRow(params.contextGraphId, params.shareOperationId, params.authorProof, workspaceMetaGraph)] : []),
+  );
   if (snapshotGraph) {
-    metadata.push({
-      subject: operationSubject,
-      predicate: `${DKG}publicSnapshotGraph`,
-      object: snapshotGraph,
-      graph: workspaceMetaGraph,
-    });
+    metadata.push({ subject: operationSubject, predicate: `${DKG}publicSnapshotGraph`, object: snapshotGraph, graph: workspaceMetaGraph });
   }
   await params.store.insert(metadata);
 });
@@ -1127,7 +1125,7 @@ export async function resolveKnowledgeAssetOperationPublicQuads(params: {
   }
   if (
     quads.length !== expectedCount ||
-    workspacePublicQuadsDigest(quads) !== expectedDigest
+    workspacePublicQuadsDigest(quads, expectedDigest) !== expectedDigest
   ) {
     throw new WorkspaceSnapshotIntegrityError(
       `Immutable graph-scoped public snapshot is missing or corrupt for ` +
@@ -1516,7 +1514,7 @@ async function resolveCompactWorkspaceOperationPublicQuads(params: {
       missingRoots.push(root);
       continue;
     }
-    const snapshotDigest = workspacePublicQuadsDigest(snapshotQuads);
+    const snapshotDigest = workspacePublicQuadsDigest(snapshotQuads, expectedDigest);
     if (snapshotDigest !== expectedDigest || snapshotQuads.length !== expectedCount) {
       staleRoots.push(root);
       continue;

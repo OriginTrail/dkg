@@ -175,6 +175,85 @@ describe('prepared assertion reuse across responder restarts', () => {
   });
 });
 
+it.each([['another asset', 'has'], ['another asset', 'lacks'], ['the access of the asset', 'has'], ['the access of the asset', 'lacks']] as const)(
+  'looks again when %s is written during the disk read, and the disk %s the copy', async (kind, disk) => {
+  const f = fixture(3); let revision = 1, saved: PreparedContent | undefined;
+  Object.assign(f.store, { getWriteRevision: () => ({ generation: revision, stable: true }) });
+  const asked = vi.fn(async () => true), request = { ...f, checkGraphPublic: asked };
+  const take = (get: () => PreparedContent | null) => createBoundedExactAssetExportCache({ store: f.store, budget: f.budget,
+    preparedContentCache: { get: async () => get(), put: async (_key, content) => { saved = content; } } }).acquireEncoded(request);
+  const cold = (await take(() => null))!; await cold.assertCurrent(); cold.release();
+  const baseline = f.budget.stats(), warm = take(() => {
+    if (kind === 'the access of the asset') f.meta.find(quad => quad.predicate === 'http://dkg.io/ontology/accessPolicy')!.object = '"private"';
+    revision++;
+    return disk === 'has' ? saved! : null;
+  });
+  if (kind === 'another asset') {
+    const copy = (await warm)!;
+    expect(copy.wholePayloadExports).toBe(disk === 'has' ? 0 : 1);
+    expect(asked).toHaveBeenCalledOnce();
+    copy.release();
+  } else {
+    await expect(warm).rejects.toMatchObject({ code: 'SYNC_EXACT_EXPORT_CHANGED' });
+    expect(f.budget.stats()).toEqual(baseline);
+  }
+});
+
+it.each([['nothing', 0], ['something', 1]])('uses kept rows after a disk read that found no copy when %s was written meanwhile', async (written, exports) => {
+  const f = fixture(3); let revision = 1;
+  Object.assign(f.store, { getWriteRevision: () => ({ generation: revision, stable: true }) });
+  const cache = createBoundedExactAssetExportCache({ store: f.store, budget: f.budget,
+    preparedContentCache: { get: async () => { if (written === 'something') revision++; return null; }, put: async () => {} } });
+  (await cache.acquire(f))!.release();
+  const copy = (await cache.acquireEncoded({ ...f, checkGraphPublic: async () => true }))!;
+  expect(copy.wholePayloadExports).toBe(exports);
+  copy.release();
+});
+
+it.each(['has', 'lacks'] as const)('reads the content afresh and keeps no copy while a write goes on that began during the disk read, and the disk %s it', async disk => {
+  const f = fixture(3), request = { ...f, checkGraphPublic: async () => true }; let stable = true, saved: PreparedContent | undefined;
+  Object.assign(f.store, { getWriteRevision: () => ({ generation: stable ? 1 : 2, stable }) });
+  const put = vi.fn(async (_key: string, content: PreparedContent) => { saved = content; });
+  const take = async (get: () => PreparedContent | null) => {
+    const cache = createBoundedExactAssetExportCache({ store: f.store, budget: f.budget, preparedContentCache: { get: async () => get(), put } });
+    const copy = (await cache.acquireEncoded(request))!; await copy.assertCurrent(); copy.release();
+    return { reads: copy.wholePayloadExports, kept: cache.stats().encodedCacheEntries };
+  };
+  expect([await take(() => null), await take(() => saved!)]).toEqual([{ reads: 1, kept: 1 }, { reads: 0, kept: 1 }]);
+  const before = f.budget.stats();
+  expect(await take(() => { stable = false; return disk === 'has' ? saved! : null; })).toEqual({ reads: 1, kept: 0 });
+  expect(put).toHaveBeenCalledOnce(); // Only the first one was saved.
+  expect(f.budget.stats()).toEqual(before); // Nothing is held for the copy that was not used.
+});
+
+it('neither looks on disk nor saves a copy there for a request that began during a write, also when that has ended', async () => {
+  const f = fixture(3), request = { ...f, checkGraphPublic: async () => true }; let stable = false;
+  Object.assign(f.store, { getWriteRevision: () => ({ generation: stable ? 2 : 1, stable }) });
+  const get = vi.fn(async () => null), put = vi.fn(async () => {});
+  const cache = createBoundedExactAssetExportCache({ store: f.store, budget: f.budget, preparedContentCache: { get, put } });
+  const take = async () => {
+    const copy = (await cache.acquireEncoded(request))!;
+    stable = true;
+    await copy.assertCurrent(); copy.release();
+    return { reads: copy.wholePayloadExports, looked: get.mock.calls.length, saved: put.mock.calls.length };
+  };
+  expect([await take(), await take()]).toEqual([{ reads: 1, looked: 0, saved: 0 }, { reads: 1, looked: 1, saved: 1 }]);
+});
+
+it.each([[true], [false]])('asks about the graph again when something is written while a copy is being saved, and it is public: %s', async stays => {
+  const f = fixture(3); let revision = 1, publicGraph = true, finish!: () => void;
+  Object.assign(f.store, { getWriteRevision: () => ({ generation: revision, stable: true }) });
+  const saving = new Promise<void>(resolve => { finish = resolve; }), put = vi.fn(() => saving);
+  const cache = createBoundedExactAssetExportCache({ store: f.store, budget: f.budget, preparedContentCache: { get: async () => null, put } });
+  const copy = (await cache.acquireEncoded({ ...f, checkGraphPublic: async () => publicGraph }))!, check = copy.assertCurrent();
+  await vi.waitFor(() => expect(put).toHaveBeenCalledOnce());
+  revision++; publicGraph = stays; finish();
+  if (stays) { await check; await copy.assertCurrent(); }
+  else await expect(check).rejects.toMatchObject({ code: 'SYNC_EXACT_EXPORT_CHANGED' });
+  expect(put).toHaveBeenCalledOnce();
+  copy.release();
+});
+
 it('owns a cancelled prepared-read reservation until the disk read settles', async () => {
   const f=fixture(3), controller=new AbortController();
   let enter!:()=>void, finish!:()=>void;

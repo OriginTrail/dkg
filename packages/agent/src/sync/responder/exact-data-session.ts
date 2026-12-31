@@ -1,5 +1,6 @@
 import type { KeepsContextGraphId } from '@origintrail-official/dkg-core';
-import { asGraphWriteRevisionSource, type TripleStore } from '@origintrail-official/dkg-storage';
+import { asGraphWriteRevisionSource, mayReadExactGraphInLargeAnswers, type TripleStore } from '@origintrail-official/dkg-storage';
+import { SYNC_REQUEST_SAFE_PAGE_SIZE } from '../../dkg-agent-constants.js';
 import type { GraphMembershipSnapshot } from '../graph-membership-snapshot.js';
 import type { ExactGraphReadMode } from './durable-data-request-policy.js';
 import { createSessionPlanMemo, createPageOnlySessionPlanMemo, type SessionPlanMemo } from './session-plan-memo.js';
@@ -21,6 +22,7 @@ import {
   type ExactGraphSnapshotLimits,
 } from './exact-graph-reader.js';
 import { createSessionPlanGetter, readResponderRowsPage, type RowListCache } from './responder-row-page.js';
+import { readBySessionPlan } from './changed-plan.js';
 import { exactAssetFilterKey } from '../exact-assets.js';
 import { ownsStoredGraph } from '../owned-graphs.js';
 import {
@@ -45,7 +47,7 @@ interface DurableDataPageBaseParams {
   refreshGeneration?: string;
   /** Server-derived peer/CG/selection/session identity, independent of row caching. */
   exactGraphPlanCacheKey?: string;
-  /** Assemble byte-budgeted pages from conservative store chunks. */
+  /** What fits into the answer: a page ends before the row that doesn't. Selected assets are read in chunks up to there. */
   maxPageBytes?: number;
   /** Keep the immutable row snapshot until an explicit empty-page EOF. */
   releaseCacheOnShortPage?: boolean;
@@ -140,17 +142,18 @@ export async function readExactDataSessionPage(params: ExactDataPageParams): Pro
     signal => loadExactDataSession(params, cache, limits, Boolean(memo && key), signal),
     'Sync session exact-graph plan expired before page completion', params.refreshGeneration, isCurrentSession);
   if (!cache) {
-    return (await getSession(params.offset, params.signal)).read(
+    return readBySessionPlan(params.store, getSession, params.offset, params.signal, session => session.read(
       params.offset, params.limit, params.maxPageBytes, params.signal,
-    );
+    ));
   }
   // Snapshot fallback calls the same retained owner and cannot rebuild against
   // a moved manifest or reinterpret an already-returned byte-page offset.
   return { rows: await readResponderRowsPage(
     { ...cache, expiredMessage: cache.expiredMessage ?? 'Durable data sync session snapshot expired before page completion' },
-    async (offset, limit, signal) => (await (await getSession(offset, signal)).read(offset, limit, params.maxPageBytes, signal)).rows,
+    async (offset, limit, signal) => (await readBySessionPlan(params.store, getSession, offset, signal,
+      session => session.read(offset, limit, params.maxPageBytes, signal))).rows,
     params.offset, params.limit, params.signal,
-    { loadSnapshot: async () => (await getSession(0, undefined)).snapshot(cache) },
+    { loadSnapshot: () => readBySessionPlan(params.store, getSession, 0, undefined, session => session.snapshot(cache)) },
   ) };
 }
 
@@ -199,6 +202,8 @@ async function loadExactDataSession(params: ExactDataPageParams, cache: RowListC
 /** The bounded memo retains this owner itself, alongside its reusable store cursor state. */
 class ExactDataSessionOwner implements ExactDataSession {
   private readonly reader?: ExactPageSessionReader;
+  /** What is known of the graph that was read last. */
+  private known?: { readonly graph: string; readonly mayReadLargeAnswers: boolean };
 
   constructor(readonly graphPlan: ExactGraphPagePlan, private readonly store: TripleStore,
     private readonly limits: ExactGraphSnapshotLimits, private readonly fences: readonly ExactDataRevisionFence[],
@@ -206,6 +211,7 @@ class ExactDataSessionOwner implements ExactDataSession {
     if (byteBounded) this.reader = new ExactPageSessionReader({ totalRows: graphPlan.totalRows,
       readRows: (offset, limit, maxResponseBytes, signal) => readRowsPageFromExactGraphPlan(
         this.store, this.graphPlan, offset, limit, { ...this.limits, maxPageResponseBytes: maxResponseBytes }, signal),
+      mostRowsPerRead: (offset, signal) => this.mostRowsPerRead(offset, signal),
       rememberReturnedPrefix: (offset, rows) => rememberExactGraphReturnedPrefix(this.graphPlan, offset, rows),
     }, exportScope, requiresVerifiedExport);
   }
@@ -246,7 +252,28 @@ class ExactDataSessionOwner implements ExactDataSession {
     this.assertCurrent();
     return rows;
   }
+
+  /**
+   * The rest of the graph that `offset` is in, if one answer may be that large.
+   * Otherwise as few rows as fit whatever their length. One graph at a time,
+   * because each is an answer of its own, with the size limit of the whole read.
+   */
+  private async mostRowsPerRead(offset: number, signal?: AbortSignal): Promise<number> {
+    let end = 0;
+    for (const { graph, rowCount } of this.graphPlan.entries) {
+      end += rowCount;
+      if (offset >= end) continue;
+      if (end - offset <= SYNC_REQUEST_SAFE_PAGE_SIZE) return end - offset;
+      if (this.known?.graph !== graph) {
+        this.known = { graph, mayReadLargeAnswers: await mayReadExactGraphInLargeAnswers(this.store, graph,
+          { priority: 'background', source: 'sync.responder.readExactGraphSize', signal }) };
+      }
+      return this.known.mayReadLargeAnswers ? end - offset : SYNC_REQUEST_SAFE_PAGE_SIZE;
+    }
+    return SYNC_REQUEST_SAFE_PAGE_SIZE;
+  }
 }
+
 export function durableDataRowListCacheKey(
   scope: string,
   contextGraphId: string,

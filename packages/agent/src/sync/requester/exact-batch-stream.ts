@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { ExactBatchTransportSession } from '@origintrail-official/dkg-core';
+import { isTransportTimeoutError, type ExactBatchTransportSession } from '@origintrail-official/dkg-core';
 import {
   EXACT_BATCH_BATCH_INDEX, EXACT_BATCH_FRAME_KIND as K, EXACT_BATCH_STREAM_WINDOW_SIZE,
   ExactBatchReceiveWindow, decodeExactBatchAsset,
@@ -51,7 +51,9 @@ export class ExactBatchPartialSyncError extends Error {
      * cancellation caused it. False for a refusal, for an asset this node
      * rejected or could not store, and for a frame the receive window refused.
      */
-    readonly streamInterrupted = false) {
+    readonly streamInterrupted = false,
+    /** What went wrong after that, while the assets that had arrived by then were still being stored. */
+    readonly lateFailure?: unknown) {
     super('Exact batch stopped before verified completion', { cause });
   }
 }
@@ -69,7 +71,25 @@ function withoutStreamFailureTag(failure: unknown): unknown {
 }
 interface ExactBatchProgress {
   readonly committedAssetUals: string[];
+  /** The session's: aborted when the exchange is cancelled, and when its time runs out. */
+  signal?: AbortSignal;
   refusalObservation?: ExactBatchRefusalObservation;
+  /**
+   * Why nothing more arrives: the peer refused, or the stream failed. What has
+   * arrived in full by then is still stored before the exchange ends.
+   * `aborted`: the session had been aborted by then.
+   */
+  streamEnd?: { readonly reason: ExactBatchRefusalError | ExactBatchStreamFailure; readonly aborted: boolean };
+  lateFailure?: unknown;
+}
+/**
+ * What an aborted session saw last says nothing about the peer or the stream,
+ * with one exception: the stream had ended before, and only the time ran out
+ * after that, while what had arrived was being stored.
+ */
+function wasAborted({ signal, streamEnd }: ExactBatchProgress): boolean {
+  if (!signal?.aborted) return false;
+  return streamEnd?.aborted === true || !isTransportTimeoutError(signal.reason);
 }
 function committedPrefix(progress: ExactBatchProgress): readonly string[] {
   return Object.freeze([...progress.committedAssetUals]);
@@ -79,11 +99,11 @@ function committedPrefix(progress: ExactBatchProgress): readonly string[] {
  * read left pending rejects only later, once the stream is torn down. A
  * cancelled session is never an interrupted stream.
  */
-function partialSyncError(progress: ExactBatchProgress, failure: unknown, signal?: AbortSignal): ExactBatchPartialSyncError {
-  const cause = withoutStreamFailureTag(failure);
+function partialSyncError(progress: ExactBatchProgress, failure: unknown): ExactBatchPartialSyncError {
+  const cause = withoutStreamFailureTag(failure), counts = !wasAborted(progress);
   return new ExactBatchPartialSyncError(committedPrefix(progress), cause,
-    cause instanceof ExactBatchRefusalError && !signal?.aborted ? progress.refusalObservation : undefined,
-    failure instanceof ExactBatchStreamFailure && !signal?.aborted);
+    counts && cause instanceof ExactBatchRefusalError ? progress.refusalObservation : undefined,
+    counts && failure instanceof ExactBatchStreamFailure, progress.lateFailure);
 }
 /** Exact wire adaptation preserves its unchanged negotiated payload and ACK contract. */
 export function createExactBatchAssetVerifier(options: ExactBatchAssetVerifierOptions) {
@@ -128,7 +148,7 @@ export async function consumeExactBatchVerifiedSession(session: ExactBatchAgentS
   try {
     return await consumeExactBatchWithProgress(session, options, selected, progress);
   } catch (cause) {
-    throw partialSyncError(progress, cause, session.signal);
+    throw partialSyncError(progress, cause);
   }
 }
 
@@ -141,6 +161,7 @@ function validateExactBatchSelection(session: ExactBatchAgentSession, options: E
 
 async function consumeExactBatchWithProgress(session: ExactBatchAgentSession, options: ExactBatchVerifiedReceiverOptions,
   selected: readonly string[], progress: ExactBatchProgress): Promise<ExactBatchVerifiedResult> {
+  progress.signal = session.signal;
   const window = new ExactBatchReceiveWindow({ assetUals: selected, windowSize: EXACT_BATCH_STREAM_WINDOW_SIZE });
   const cancellation = new AbortController();
   const signal = AbortSignal.any([session.signal, cancellation.signal]);
@@ -154,39 +175,57 @@ async function consumeExactBatchWithProgress(session: ExactBatchAgentSession, op
   let stopped = false, batchEnded = false, acknowledgedAssets = 0;
   let wake: (() => void) | undefined;
   const notify = () => { const waiting = wake; wake = undefined; waiting?.(); };
-  const onStream = async <T>(io: () => Promise<T>): Promise<T> => {
-    try { return await io(); } catch (cause) { throw new ExactBatchStreamFailure(cause); }
+  let streamEnded!: () => void;
+  const streamEnd = new Promise<void>(resolve => { streamEnded = resolve; });
+  const endStream = (reason: ExactBatchRefusalError | ExactBatchStreamFailure) => {
+    if (progress.streamEnd) return;
+    progress.streamEnd = { reason, aborted: session.signal.aborted };
+    streamEnded(); notify();
+  };
+  const acknowledge = async (frame: ExactBatchFrame) => {
+    // Once the stream has ended, nobody waits for an acknowledgement.
+    if (progress.streamEnd) return;
+    try {
+      await Promise.race([session.send(frame).then(() => { acknowledgedAssets += 1; }), streamEnd]);
+    } catch (cause) { endStream(new ExactBatchStreamFailure(cause)); }
   };
   const reader = (async () => {
     while (!stopped) {
-      const incoming = await onStream(() => session.next());
-      if (stopped) return;
-      if (!incoming) throw new ExactBatchStreamFailure(new Error('Exact batch ended without explicit completion'));
-      window.accept(incoming); notify();
-      if (incoming.kind === K.REFUSE) throw new ExactBatchRefusalError(window.refusal!, window.startedCount, window.atAssetBoundary);
+      let incoming: ExactBatchFrame | undefined;
+      try { incoming = await session.next(); } catch (cause) { endStream(new ExactBatchStreamFailure(cause)); }
+      // Once the stream has ended, nothing counts that it still brings.
+      if (stopped || progress.streamEnd) return;
+      if (!incoming) { endStream(new ExactBatchStreamFailure(new Error('Exact batch ended without explicit completion'))); return; }
+      window.accept(incoming);
+      if (incoming.kind === K.REFUSE) { endStream(new ExactBatchRefusalError(window.refusal!, window.startedCount, window.atAssetBoundary)); return; }
       if (incoming.kind === K.BATCH_END) { batchEnded = true; notify(); return; }
+      notify();
     }
   })();
   const committer = (async () => {
     while (!stopped && window.committedCount < selected.length) {
       signal.throwIfAborted();
       const asset = window.takeReady();
-      if (!asset) { await new Promise<void>(resolve => { wake = resolve; }); continue; }
-      const acknowledged = await window.commitAsset(asset, commit, { signal });
-      await onStream(() => session.send(acknowledged));
-      acknowledgedAssets += 1;
+      if (asset) await acknowledge(await window.commitAsset(asset, commit, { signal }));
+      else if (progress.streamEnd) break;
+      else await new Promise<void>(resolve => { wake = resolve; });
     }
   })();
   try {
-    await Promise.all([reader, committer]);
+    // The reader may still wait for a stream on which only the sending has failed.
+    await Promise.all([Promise.race([reader, streamEnd]), committer]);
+    if (progress.streamEnd) throw progress.streamEnd.reason;
     if (!batchEnded || !window.complete) throw new Error('Exact batch did not reach verified completion');
     return Object.freeze({ complete: true, committedAssetUals: committedPrefix(progress) });
-  } catch (failure) {
+  } catch (thrown) {
+    // What ended the stream came first, whatever happened to the last assets after it.
+    const failure = progress.streamEnd?.reason ?? thrown;
+    if (thrown !== failure) progress.lateFailure = thrown;
     const cause = withoutStreamFailureTag(failure);
     stopped = true; cancellation.abort(cause); notify();
     await window.close();
     const prefix = progress.committedAssetUals;
-    progress.refusalObservation = cause instanceof ExactBatchRefusalError && !session.signal.aborted
+    progress.refusalObservation = cause instanceof ExactBatchRefusalError
       ? Object.freeze({ code: cause.refusal, startedAssets: cause.startedCount,
           committedAssets: prefix.length, acknowledgedAssets, atAssetBoundary: cause.atAssetBoundary,
           verifiedPrefix: cause.atAssetBoundary && !batchEnded
@@ -219,13 +258,10 @@ export async function exchangeExactBatchVerified(
   options: ExactBatchVerifiedReceiverOptions,
 ): Promise<ExactBatchVerifiedResult> {
   const progress: ExactBatchProgress = { committedAssetUals: [] };
-  let sessionSignal: AbortSignal | undefined;
   try {
-    return await exchange(session => {
-      sessionSignal = session.signal;
-      return consumeExactBatchWithProgress(session, options, validateExactBatchSelection(session, options), progress);
-    });
+    return await exchange(session =>
+      consumeExactBatchWithProgress(session, options, validateExactBatchSelection(session, options), progress));
   } catch (cause) {
-    throw partialSyncError(progress, cause, sessionSignal);
+    throw partialSyncError(progress, cause);
   }
 }

@@ -73,12 +73,12 @@ import { retrieveMemorySearch } from "./memory-search-retrieval.js";
 import { buildAutoRegisterFailureBody } from "./shared-assertion-helpers.js";
 import { handleSharedMemoryHostCatchupRoute } from './shared-memory-host-catchup.js';
 import {
+  askPeerForSharedMemory,
   recordSwmCatchupPeerOutcome,
   swmCatchupPeerSelector,
-  swmCatchupResultFromInserted,
+  swmMemberHint,
   swmNobodyAskedHint,
   uniquePeerIds,
-  type SwmCatchupDetailedResult,
 } from './shared-memory-catchup-peers.js';
 import {
   DashboardDB,
@@ -728,9 +728,11 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
         });
         continue;
       }
-      // Only the owner's peer serves a private graph's shared memory: find it before the peers are chosen. A peer
-      // the caller names is asked without that when this node knows it as the owner's.
-      if (canUseSharedMemory && !(peerIdParam && (await privateCuratorPeersForContextGraph(cgId))?.includes(peerIdParam))) {
+      // The owner's peer serves a private graph's whole shared memory: find it before the peers are chosen. A peer the caller
+      // names is asked without that when this node knows it as the owner's, or as a member's, which brings proven shares only.
+      const namesOwner = canUseSharedMemory && !!peerIdParam && !!(await privateCuratorPeersForContextGraph(cgId))?.includes(peerIdParam);
+      const namedMember = canUseSharedMemory && !!peerIdParam && !namesOwner && await agent.isMemberPeerOf?.(cgId, peerIdParam) === true;
+      if (canUseSharedMemory && !namesOwner && !namedMember) {
         await withTimeout(Promise.resolve(agent.connectPrivateGraphOwner?.(cgId)), PER_PEER_SWM_BUDGET_MS, `Owner lookup for ${cgId}`)
           .catch((err: any) => console.warn(`[shared-memory] catch-up goes on without the owner's peer: ${err?.message ?? String(err)}`));
       }
@@ -743,7 +745,7 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
         ? new Set<string>()
         : await unsupportedPeersForContextGraph(cgId, baseCandidatePeers);
       const privateCuratorPeerIds = await privateCuratorPeersForContextGraph(cgId);
-      const swmSelectedPeers = canUseSharedMemory
+      const swmSelectedPeers = namedMember ? [peerIdParam] : canUseSharedMemory
         ? swmCatchupPeerSelector.select({
             contextGraphId: cgId,
             candidatePeers: baseCandidatePeers,
@@ -796,29 +798,15 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
           let durableError: string | undefined;
           if (swmSelected.has(candidate)) {
             try {
-              const syncExecution = await withTimeout(
-                selectedPublicCatalog
-                  ? agent.syncSelectedSharedMemoryFromPeerDetailed(candidate, [cgId], {
-                      selectedSwmPriority: true,
-                      requestedScope: {
-                        kind: 'selected-public',
-                        targets: [{ contextGraphId: cgId, lane: 'selected-public' }],
-                      },
-                      source: 'catchup-foreground',
-                    })
-                  : typeof (agent as any).syncSharedMemoryFromPeerDetailed === 'function'
-                    ? (agent as any).syncSharedMemoryFromPeerDetailed(candidate, [cgId])
-                    : agent.syncSharedMemoryFromPeer(candidate, [cgId]).then(swmCatchupResultFromInserted),
+              const syncResult = await withTimeout(
+                askPeerForSharedMemory(agent, candidate, cgId, namedMember ? 'member' : selectedPublicCatalog ? 'selected-public' : 'ordinary'),
                 PER_PEER_SWM_BUDGET_MS,
                 `SWM catchup from ${candidate} for ${cgId}`,
               );
-              // Selected recovery has a typed terminal wrapper; the route's
-              // existing accounting consumes the underlying SWM diagnostics.
-              const syncResult = (selectedPublicCatalog
-                ? (syncExecution as Awaited<ReturnType<typeof agent.syncSelectedSharedMemoryFromPeerDetailed>>).shared
-                : syncExecution) as SwmCatchupDetailedResult;
               swm = Number(syncResult.insertedTriples ?? 0);
               swmNotAsked = syncResult.notAsked;
+              swmError = syncResult.memberError;
+              hints.push(...swmMemberHint(cgId, candidate, syncResult));
               recordSwmCatchupPeerOutcome(
                 cgId,
                 candidate,

@@ -7,6 +7,8 @@
  * `Retry-After`, at once.
  */
 import { EventEmitter } from 'node:events';
+import { createServer, request as httpRequest } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -46,12 +48,12 @@ let sends: number;
 let gate: Promise<void> | undefined;
 
 /** A request through the route, and its response as a client would see it; `res` closes as a client that goes away. */
-function request(body: unknown) {
+function request(body: unknown, raw = JSON.stringify(body)) {
   const res: any = Object.assign(new EventEmitter(), { statusCode: 0, body: '', writableEnded: false, destroyed: false });
   res.writeHead = (status: number, headers?: Record<string, string>) => { res.statusCode = status; res.headers = headers; };
   res.setHeader = () => undefined;
   res.end = (text: string) => { res.body = text; res.writableEnded = true; };
-  const req: any = Object.assign(new EventEmitter(), { method: 'POST', url: PATH, __dkgPrebufferedBody: Buffer.from(JSON.stringify(body)) });
+  const req: any = Object.assign(new EventEmitter(), { method: 'POST', url: PATH, __dkgPrebufferedBody: Buffer.from(raw) });
   const url = new URL(`http://127.0.0.1${PATH}`);
   const done = handleMarketplaceRoutes({
     req, res, url, path: url.pathname, marketplaceGateway: gateway,
@@ -146,6 +148,132 @@ describe('replaying a paid answer over SSE', () => {
     await done;
     expect(res).toMatchObject({ statusCode: 400, headers: { 'Content-Type': 'application/json' } });
     expect(JSON.parse(res.body).error.code).toBe('bad_request');
+    expect(sends).toBe(0);
+  });
+});
+
+describe("the chat route's body", () => {
+  const LIMIT = 5 * 1024 * 1024;
+  /** The chat call, padded with blanks, which JSON allows, to a body of `bytes`. */
+  const sized = (bytes: number) => JSON.stringify(CHAT).padEnd(bytes, ' ');
+
+  it('answers 413 to a body over the limit while the client is still sending it', async () => {
+    await setUp();
+    const url = new URL(`http://127.0.0.1${PATH}`);
+    const server = createServer((req, res) => void handleMarketplaceRoutes({
+      req, res, url, path: url.pathname, marketplaceGateway: gateway,
+      actor: { authentication: requestAuthentication({ kind: 'anonymous', mode: 'public', presentedToken: secret }) },
+    } as unknown as RequestContext));
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    // Over the limit, and never ended: the answer comes while the body is still open.
+    const client = httpRequest({ host: '127.0.0.1', port: (server.address() as AddressInfo).port, method: 'POST', path: PATH });
+    try {
+      const answer = new Promise<{ status?: number; body: string }>((resolve, reject) => {
+        client.on('error', reject);
+        client.on('response', res => {
+          let body = '';
+          res.on('data', chunk => { body += chunk; });
+          res.on('end', () => resolve({ status: res.statusCode, body }));
+        });
+      });
+      client.write(sized(LIMIT + 1));
+      const { status, body } = await answer;
+      expect(status).toBe(413);
+      // With the largest body any seller takes, where the gateway's own refusal has it.
+      expect(JSON.parse(body)).toEqual({
+        error: { code: 'request_too_large', type: 'marketplace', message: 'the body is larger than 5242880 bytes: send a shorter conversation' },
+        max_request_bytes: 5_234_688,
+      });
+      expect(sends).toBe(0);
+    } finally {
+      client.destroy();
+      server.closeAllConnections();
+      server.close();
+    }
+  });
+
+  it('takes a body of exactly the limit', async () => {
+    await setUp();
+    const { res, done } = request(undefined, sized(LIMIT));
+    await done;
+    expect(res.statusCode).toBe(200);
+    expect(sends).toBe(1);
+  });
+
+  /** The route over real HTTP, its body in chunks without a stated size, or with one. */
+  async function post(body: string, headers: Record<string, string | number> = {}, path = PATH) {
+    const server = createServer((req, res) => void handleMarketplaceRoutes({
+      req, res, url: new URL(`http://127.0.0.1${path}`), path, marketplaceGateway: gateway,
+      actor: { authentication: requestAuthentication({ kind: 'anonymous', mode: 'public', presentedToken: secret }) },
+    } as unknown as RequestContext));
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      return await new Promise<{ status?: number; retryAfter?: string; body: string }>((resolve, reject) => {
+        const client = httpRequest({ host: '127.0.0.1', port: (server.address() as AddressInfo).port, method: 'POST', path, headers }, res => {
+          let text = '';
+          res.on('data', chunk => { text += chunk; });
+          res.on('end', () => resolve({ status: res.statusCode, retryAfter: res.headers['retry-after'], body: text }));
+        });
+        client.on('error', reject);
+        // An answer may come before the whole body went out: what the socket says after it no longer matters.
+        client.on('socket', socket => socket.on('error', () => undefined));
+        client.write(body.slice(0, 1_000));
+        client.end(body.slice(1_000));
+      });
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  }
+
+  it('takes room for a body past 512 KiB before it reads it, gives it back after the answer, and answers 503 without any', async () => {
+    await setUp();
+    const room = gateway.largeRoom;
+    const before = room.free;
+    const large = sized(600 * 1024);
+    const stated = { 'Content-Length': Buffer.byteLength(large) };
+    let open!: () => void;
+    gate = new Promise<void>((resolve) => { open = resolve; });
+    const running = post(large, stated);
+    await vi.waitFor(() => expect(sends).toBe(1));
+    expect(room.free).toBe(before - 1);
+    open();
+    expect((await running).status).toBe(200);
+    expect((await post(large)).status).toBe(200);
+    expect(room.free).toBe(before);
+
+    const held = Array.from({ length: before }, () => room.take()!);
+    try {
+      for (const headers of [stated, {}]) {
+        const refused = await post(large, headers);
+        expect(refused).toMatchObject({ status: 503, retryAfter: '15' });
+        expect(JSON.parse(refused.body).error.code).toBe('large_calls_busy');
+      }
+      // A smaller body needs none, whether or not it states its size.
+      const small = sized(1_000);
+      expect((await post(small, { 'Content-Length': 1_000 })).status).toBe(200);
+      expect((await post(small)).status).toBe(200);
+      expect(sends).toBe(4);
+    } finally {
+      for (const giveBack of held) giveBack();
+    }
+  });
+
+  it('refuses a body whose stated size no seller takes without reading it, and a call service still takes 512 KiB', async () => {
+    await setUp();
+    expect(await post(sized(LIMIT + 1), { 'Content-Length': LIMIT + 1 })).toMatchObject({ status: 413 });
+    const run = await post(sized(512 * 1024 + 1), {}, '/api/marketplace/v1/calls/run');
+    expect(run.status).toBe(413);
+    expect(JSON.parse(run.body).error.message).toBe('the body is larger than 512 KiB: send shorter inputs to a call service');
+    expect(sends).toBe(0);
+  });
+
+  it('answers 400 to a body that is not JSON', async () => {
+    await setUp();
+    const { res, done } = request(undefined, '{"model":');
+    await done;
+    expect(res.statusCode).toBe(400);
+    expect(JSON.parse(res.body).error).toEqual({ code: 'bad_request', type: 'marketplace', message: 'the body must be JSON' });
     expect(sends).toBe(0);
   });
 });

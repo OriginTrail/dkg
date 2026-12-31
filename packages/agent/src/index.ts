@@ -695,6 +695,7 @@ export { preparePublicSnapshotCheckpoint } from './public-snapshot-checkpoint.js
 export { buildNativeSnapshotCheckpoint } from './snapshot-native-build.js';
 
 export { resumePublicCheckpointEdge, openResumablePublicCheckpointEdge } from './snapshot-resume-edge.js';
+export { ContextGraphNodeListIncompleteError, CONTEXT_GRAPH_NODE_LIST_INCOMPLETE_CODE } from './context-graph-node-list.js';
 export { CatalogPublicationAdmissionError, CATALOG_PUBLICATION_ADMISSION_CODE } from './catalog-publication-admission-error.js';
 export type { SwmHostCatchupOptions, SwmHostCatchupResult, SwmHostCatchupEntryReport, SwmConnectedHostCatchupOptions, SwmConnectedHostCatchupResult } from './swm/host-catchup-types.js';
 

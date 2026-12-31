@@ -308,3 +308,80 @@ export function resolveTxSerializerStallAfterMs(
 ): number {
   return Math.max(receiptTimeoutMs, TX_SERIALIZER_NO_PROGRESS_STALL_AFTER_MS) + 1;
 }
+
+/**
+ * Contract names deliberately EXCLUDED from the `resolvedContractAddressCache`
+ * address memo (#1583 — the 100-KA publish-burst RPC read amplifier that funnels
+ * ~150-250 redundant `Hub.getContractAddress` eth_calls through the chain RPC).
+ * The memo caches a resolved proxy address to skip that read, but two families
+ * MUST always resolve fresh:
+ *
+ *   - `RandomSampling` / `RandomSamplingStorage` — already owned by
+ *     `randomSamplingPairCache`, which uses a deliberately SHORTER TTL
+ *     (`randomSamplingHubRefreshMs`) as a missed-rotation backstop for the
+ *     read-only prover paths plus its own `invalidateRandomSamplingPair()`
+ *     lifecycle. Its loader calls `resolveContract`, so memoizing these addresses
+ *     in the 1h memo would shadow that shorter backstop (and is redundant with
+ *     the pair cache).
+ *
+ *   - `PublishingConviction` / `ShardingTable` / `DKGStakingConvictionNFT` — these
+ *     three are resolved per-call (not lazy-bound) on COLD paths only: the PCA UI
+ *     `version()`/`clearAgentsSupported` gate (evm-adapter-conviction.ts:610), the
+ *     `listDesignatableNodes` logic read (itself behind a 30s cache), and the
+ *     one-shot conviction-NFT provisioning write (evm-adapter-identity.ts:350).
+ *     They are NOT excluded for a correctness reason — the round-2 unconditional
+ *     rotation flush (`applyHubRotationEventName`) would self-heal them on an
+ *     observed rotation exactly like the memoized names — but because memoizing a
+ *     cold path saves ~nothing, keeping them fresh-every-call is a zero-cost strict
+ *     non-regression (identical to pre-#1583). Excluding them also keeps this list
+ *     as documentation of "which names the memo intentionally skips."
+ *
+ * NOTE on the two ACK-verify-floor contracts, `IdentityStorage` and
+ * `ShardingTableStorage`, which ARE memoized (not excluded): both are on the
+ * per-ACK hot path (`verifyACKIdentityDetailed` resolves both on every ACK, so a
+ * 100-KA burst re-resolved each ~once per ACK ≈ hundreds of redundant Hub reads),
+ * and both are security-sensitive only in their RESULTS — `keyHasPurpose` (key
+ * revoked) and `nodeExists` (node left the table), which are NEVER cached and so
+ * stay live within a single ACK regardless of this memo. The only thing memoized
+ * is the proxy ADDRESS, which changes only on a Hub re-registration of the
+ * contract itself (a rare, coordinated migration — NOT a key revocation or a
+ * table exit). Any OBSERVED such rotation of EITHER flushes the whole memo
+ * immediately: `applyHubRotationEventName` calls `resolvedContractAddressCache`
+ * `.invalidateAll()` unconditionally on every Hub rotation event (round-2 fix —
+ * this is what covers ShardingTableStorage, which has no lazy binding and so no
+ * `HUB_BINDING_INVALIDATORS` entry). The only residual — a poller-MISSED contract
+ * rotation of either — is bounded to `RESOLVE_CONTRACT_ADDRESS_MEMO_TTL_MS` (30s,
+ * the staleness the codebase already accepts for the sibling `listDesignatableNodes`
+ * read), across a compound edge (rare contract rotation × rare poller miss × ≤30s).
+ * Memoizing these two is a deliberate reversal of the first cut's ShardingTableStorage
+ * exclusion (review of PR #1615): excluding it while memoizing its ACK-path twin
+ * IdentityStorage was inconsistent and left ~half of ACK-verify address
+ * amplification uncut.
+ */
+export const RESOLVE_CONTRACT_ADDRESS_MEMO_EXCLUDED = new Set<string>([
+  'RandomSampling',
+  'RandomSamplingStorage',
+  'PublishingConviction',
+  'ShardingTable',
+  'DKGStakingConvictionNFT',
+]);
+
+/**
+ * TTL for the `resolvedContractAddressCache` address memo. Deliberately SHORT
+ * (30s) rather than the 1h `PREFLIGHT_TTL_MS` (review of PR #1615): it matches
+ * the staleness the codebase ALREADY accepts for the same class of read — the
+ * `listDesignatableNodes` sharding-table cache is 30s (evm-adapter-conviction.ts)
+ * — and it bounds the only residual risk of memoizing a contract address (a Hub
+ * contract-rotation the event poller MISSES → a memoized-stale address, e.g.
+ * IdentityStorage behind ACK `keyHasPurpose`) to ≤30s instead of ≤1h, while a
+ * publish burst (seconds–minutes) still resolves each contract from ~1 read
+ * instead of ~150. Observed rotations still invalidate immediately via the
+ * unconditional flush in `applyHubRotationEventName`; contract rotation is itself
+ * a rare coordinated migration event.
+ *
+ * Exported (not a class member) so the memo unit test can couple its TTL-backstop
+ * assertion to the production value without widening the adapter's protected
+ * surface — the same idiom already used for `decodeConvictionCostCovered` and the
+ * `CG_REGISTRY_*` consts. (Review of PR #1615, round-2.)
+ */
+export const RESOLVE_CONTRACT_ADDRESS_MEMO_TTL_MS = 30_000;

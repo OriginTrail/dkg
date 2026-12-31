@@ -145,7 +145,7 @@ describe('native exact compressed export integration', () => {
     } finally { await f.close(); }
   });
 
-  it('keeps an unnegotiated plain request on the old 512-row and 64-row physical read path', async () => {
+  it('keeps an unnegotiated plain request on the old 512-row pages, each of them one read of the store', async () => {
     const f = await fixture(700);
     try {
       const body = await f.invoke({ ...f.base, responseEncoding: undefined });
@@ -153,8 +153,7 @@ describe('native exact compressed export integration', () => {
       expect(new TextDecoder().decode(body).split('\n')).toHaveLength(512);
       expect(f.physicalReads.filter((read) => read.source === 'sync.responder.exactAssetExport.payload')).toHaveLength(0);
       const reads = f.physicalReads.filter((read) => read.source === 'sync.responder.readExactGraphRowsPage');
-      expect(reads).toHaveLength(8);
-      expect(reads.every((read) => Number(/LIMIT\s+(\d+)/i.exec(read.query)?.[1]) <= 64)).toBe(true);
+      expect(reads.map((read) => Number(/LIMIT\s+(\d+)/i.exec(read.query)?.[1]))).toEqual([512]);
       expect(f.authorize).toHaveBeenCalledOnce();
     } finally { await f.close(); }
   });

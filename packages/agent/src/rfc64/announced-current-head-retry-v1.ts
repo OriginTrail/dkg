@@ -154,6 +154,8 @@ interface AnnouncedHeadPullV1 {
   readonly scope: Readonly<Rfc64PublicCatalogCurrentHeadScopeV1>;
   readonly announcement: Rfc64PublicCatalogHeadAnnouncementV1;
   readonly remotePeerIds: ReadonlySet<string>;
+  /** The pull waited for the rest of its graph; the head may be applied by now. */
+  readonly heldBack?: boolean;
 }
 
 export interface AnnouncedHeadFailureV1 extends AnnouncedHeadPullV1 {
@@ -161,8 +163,8 @@ export interface AnnouncedHeadFailureV1 extends AnnouncedHeadPullV1 {
 }
 
 // Snapshot membership too. A callback must never gain access to the lane's Set.
-function pullView({ scope, announcement, remotePeerIds }: AnnouncedCurrentHeadTargetV1): AnnouncedHeadPullV1 {
-  return { scope, announcement, remotePeerIds: new Set(remotePeerIds) };
+function pullView({ scope, announcement, remotePeerIds, heldBack }: AnnouncedCurrentHeadTargetV1): AnnouncedHeadPullV1 {
+  return { scope, announcement, remotePeerIds: new Set(remotePeerIds), ...(heldBack === true ? { heldBack } : {}) };
 }
 
 function failureView(target: AnnouncedCurrentHeadTargetV1): AnnouncedHeadFailureV1 {
@@ -185,6 +187,10 @@ interface AnnouncedCurrentHeadTargetV1 {
    * timed re-pull is the lane's own business, not work a caller is waiting on.
    */
   pullRequested: boolean;
+  /** A pass left the target for later because `holds` said so. No attempt is counted. */
+  heldBack?: boolean;
+  /** Somebody waits for what the lane holds: the next pass takes the target. */
+  holdOver?: boolean;
 }
 
 /**
@@ -297,6 +303,12 @@ export class Rfc64AnnouncedCurrentHeadLaneV1 {
   readonly #retry: Rfc64AnnouncedHeadRetryScheduleV1;
   constructor(private readonly options: {
     intervalMs: number; maxScopes: number; maxProviders: number; maxAttempts: number;
+    /**
+     * Whether pulls of this scope wait for now: its graph rests between two
+     * lists, and the receiver has the announced head as well. The target stays,
+     * no waiter counts it as outstanding, and the armed lane looks again.
+     */
+    holds?: (scope: Readonly<Rfc64PublicCatalogCurrentHeadScopeV1>) => boolean;
   }) { this.#retry = new Rfc64AnnouncedHeadRetryScheduleV1(options); }
 
   get maxAttempts(): number { return this.options.maxAttempts; }
@@ -309,7 +321,7 @@ export class Rfc64AnnouncedCurrentHeadLaneV1 {
   }
   outstanding(contextGraphId: string): readonly Rfc64PublicCatalogHeadAnnouncementV1[] {
     return [...this.#inFlight.values()].flatMap(targets => [...targets])
-      .concat([...this.#targets.values()].filter(target => target.pullRequested))
+      .concat([...this.#targets.values()].filter(target => target.pullRequested && !this.#holds(target)))
       .filter(target => target.scope.contextGraphId === contextGraphId)
       .map(target => target.announcement);
   }
@@ -317,7 +329,8 @@ export class Rfc64AnnouncedCurrentHeadLaneV1 {
     const key = announcedCurrentHeadScopeKeyV1(announcement);
     const retained = this.#targets.get(key);
     if (this.#inFlight.has(key)
-      || (retained !== undefined && !hintSettlesRetainedAnnouncedHeadV1(retained, announcement))) return false;
+      || (retained !== undefined && !hintSettlesRetainedAnnouncedHeadV1(
+        this.#holds(retained) ? { ...retained, pullRequested: false } : retained, announcement))) return false;
     if (!isSatisfied()) return false;
     this.#targets.delete(key);
     return true;
@@ -369,10 +382,31 @@ export class Rfc64AnnouncedCurrentHeadLaneV1 {
     return this.#targets.size > 0 ? 'rearm' : 'idle';
   }
 
+  /**
+   * Somebody waits for this graph, or for all: the pulls requested so far are taken, also when their graph
+   * begins to rest before the next pass. Returns whether one is held now, or was held and not taken since.
+   */
+  endHolds(contextGraphId?: string): boolean {
+    let ended = false;
+    for (const target of this.#targets.values()) {
+      if (contextGraphId !== undefined && target.scope.contextGraphId !== contextGraphId) continue;
+      if (!target.pullRequested) continue;
+      ended ||= target.heldBack === true || this.#holds(target);
+      target.holdOver = true;
+    }
+    return ended;
+  }
+
+  #holds(target: AnnouncedCurrentHeadTargetV1): boolean {
+    return target.holdOver !== true && this.options.holds?.(target.scope) === true;
+  }
+
   #takeDue(): AnnouncedCurrentHeadTargetV1[] {
     const due: AnnouncedCurrentHeadTargetV1[] = [];
     for (const [key, target] of this.#targets) {
       if (!target.pullRequested && !this.#retry.isDue(target.retryAt)) continue;
+      if (this.#holds(target)) { target.heldBack = true; continue; }
+      target.holdOver = undefined;
       due.push(target);
       this.#targets.delete(key); target.pullRequested = false;
       let running = this.#inFlight.get(key);

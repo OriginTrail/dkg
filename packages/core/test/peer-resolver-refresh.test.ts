@@ -1,0 +1,455 @@
+// SPDX-License-Identifier: Apache-2.0
+import { describe, expect, it, vi } from 'vitest';
+import { PeerResolver, StubNetworkStateRegistry, PeerConnectionUnresolvedError } from '../src/network/index.js';
+import { Libp2pDialHistory } from '../src/network/libp2p-peer-connect.js';
+import { LibP2PNetwork } from '../src/network/libp2p-network.js';
+import { makeAgentDir, makeNetwork, RELAY_ADDR, TARGET_PEER_ID as peer } from './peer-resolver-fixtures.js';
+
+const old = '/ip4/178.104.54.178/tcp/9090';
+const moved = '/ip4/178.104.54.178/tcp/9091';
+function fixture() {
+  const net = makeNetwork();
+  net.createDialHistory = id => new Libp2pDialHistory(id);
+  const resolver = new PeerResolver({ network: net, registry: new StubNetworkStateRegistry(), agentDirectory: makeAgentDir() });
+  return { net, resolver };
+}
+
+describe('stale address recovery', () => {
+  it.each([true, false])('refreshes after exhausting a cached record (empty=%s)', async empty => {
+    const { net, resolver } = fixture();
+    const initial = empty ? [] : [old];
+    net.__findPeerImpl = async (_, opts) => opts?.useCache === false
+      ? [...initial.map(a => a + '/p2p/' + peer), moved, moved] : initial;
+    const connect = vi.spyOn(net, 'connectPeer').mockRejectedValueOnce(
+      empty ? new PeerConnectionUnresolvedError() : new Error('connection refused'),
+    )
+      .mockResolvedValueOnce(undefined);
+    await expect(resolver.connect(peer)).resolves.toEqual({ status: 'connected', resolvedAddresses: [moved] });
+    expect(connect.mock.calls[0]?.[1]).toEqual(initial);
+    expect(connect.mock.calls[1]?.[1]).toEqual([moved]);
+    expect(connect.mock.calls[1]?.[2]?.fallback).toBe('none');
+  });
+
+  it('reports and dials only successfully stored fresh addresses after a malformed batch', async () => {
+    const { net, resolver } = fixture();
+    net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [old, 'bad', moved] : [old];
+    const save = vi.spyOn(net, 'addKnownAddresses').mockImplementation(async (_, routes) => {
+      if (routes.includes('bad')) throw new Error('invalid address');
+    });
+    const dial = vi.spyOn(net, 'connectPeer').mockRejectedValueOnce(new Error('moved'))
+      .mockResolvedValueOnce(undefined);
+    await expect(resolver.connect(peer)).resolves.toEqual({ status: 'connected', resolvedAddresses: [moved] });
+    expect(save.mock.calls.map(([, routes]) => routes)).toEqual([[old], ['bad', moved], ['bad'], [moved]]);
+    expect(dial.mock.calls.map(([, routes]) => routes)).toEqual([[old], [moved]]);
+  });
+
+  it('retries a complete circuit after an unusable targetless circuit', async () => {
+    const { net, resolver } = fixture();
+    const partial = RELAY_ADDR + '/p2p-circuit';
+    const complete = partial + '/p2p/' + peer;
+    net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [complete] : [partial];
+    const calls: string[] = [];
+    const host = {
+      getConnections: () => calls.includes(complete) ? [{ remotePeer: { toString: () => peer } }] : [],
+      peerStore: { merge: vi.fn(async () => undefined) },
+      dial: async (target: { toString(): string }) => {
+        const address = target.toString();
+        calls.push(address);
+        if (address === peer) throw Object.assign(new Error('no usable cached route'), { name: 'NoValidAddressesError' });
+        if (address === complete) net.__conns.set(peer, [{ remoteAddr: { toString: () => complete } }]);
+      },
+    };
+    const adapter = new LibP2PNetwork({ libp2p: host, getConfiguredRelayTargets: () => [] } as never);
+    net.createDialHistory = adapter.createDialHistory.bind(adapter);
+    net.connectPeer = adapter.connectPeer.bind(adapter);
+    const dial = vi.spyOn(net, 'connectPeer');
+    await expect(resolver.connect(peer)).resolves.toEqual({ status: 'connected', resolvedAddresses: [complete] });
+    expect(calls).toEqual([peer, RELAY_ADDR, complete]);
+    expect(dial.mock.calls.map(([, routes]) => routes)).toEqual([[partial], [complete]]);
+    expect(dial.mock.calls[1]![2]!.dialContext).toBe(dial.mock.calls[0]![2]!.dialContext);
+  });
+
+  it('surfaces a transport failure on a fresh route after an empty lookup', async () => {
+    const { net, resolver } = fixture();
+    net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [moved] : [];
+    const offline = new Error('new address unreachable');
+    const dial = vi.spyOn(net, 'connectPeer').mockRejectedValueOnce(new PeerConnectionUnresolvedError())
+      .mockRejectedValueOnce(offline);
+    await expect(resolver.connect(peer)).rejects.toBe(offline);
+    expect(dial.mock.calls.map(([, routes]) => routes)).toEqual([[], [moved]]);
+  });
+
+  it('preserves the first dial error if every new address is filtered', async () => {
+    const { net, resolver } = fixture();
+    net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [old, moved] : [old];
+    const offline = new Error('direct route offline');
+    const dial = vi.spyOn(net, 'connectPeer').mockRejectedValueOnce(offline)
+      .mockRejectedValueOnce(new PeerConnectionUnresolvedError());
+    await expect(resolver.connect(peer)).rejects.toBe(offline);
+    expect(dial.mock.calls.map(([, routes]) => routes)).toEqual([[old], [moved]]);
+  });
+
+  it('throttles misses and never retries an unchanged route or skips a caller opt-out', async () => {
+    const { net, resolver } = fixture();
+    let walks = 0;
+    net.__findPeerImpl = async (_, opts) => {
+      if (opts?.useCache === false) walks++;
+      return [old];
+    };
+    const dial = vi.spyOn(net, 'connectPeer').mockRejectedValue(new Error('offline'));
+    vi.useFakeTimers();
+    try {
+      await expect(resolver.connect(peer, { skipDht: true })).rejects.toThrow('offline');
+      expect(walks).toBe(0);
+      for (let i = 0; i < 2; i++) await expect(resolver.connect(peer)).rejects.toThrow('offline');
+      expect(walks).toBe(1);
+      vi.advanceTimersByTime(60_000);
+      await expect(resolver.connect(peer)).rejects.toThrow('offline');
+      expect(walks).toBe(2);
+      expect(dial).toHaveBeenCalledTimes(4);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('admits the oldest key again when 4,096 separate peers have consumed reservations', async () => {
+    const { net, resolver } = fixture();
+    const walks: string[] = [];
+    net.__findPeerImpl = async (id, opts) => {
+      if (opts?.useCache === false) walks.push(id);
+      return [];
+    };
+    net.connectPeer = async () => { throw new PeerConnectionUnresolvedError(); };
+    vi.useFakeTimers();
+    try {
+      for (let i = 0; i < 4096; i++) await resolver.connect(String(i));
+      await resolver.connect('0');
+      expect(walks).toHaveLength(4096);
+      await resolver.connect('4096');
+      await resolver.connect('0');
+      expect(walks.slice(-2)).toEqual(['4096', '0']);
+    } finally { vi.useRealTimers(); }
+  }, 15_000);
+
+  it('bounds a stalled fresh lookup even if the transport ignores cancellation', async () => {
+    const { net, resolver } = fixture();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException('Timed out', 'TimeoutError')), ms);
+      return controller.signal;
+    });
+    const started = vi.fn();
+    net.__findPeerImpl = async (_, opts) => {
+      if (opts?.useCache !== false) return [old];
+      started(opts.signal);
+      return new Promise<string[]>(() => {});
+    };
+    const error = new Error('unreachable');
+    const dial = vi.spyOn(net, 'connectPeer').mockRejectedValue(error);
+    vi.useFakeTimers();
+    try {
+      const settled = vi.fn();
+      const result = resolver.connect(peer, { perStepTimeoutMs: 50 }).finally(settled);
+      const failure = expect(result).rejects.toBe(error);
+      await vi.advanceTimersByTimeAsync(49);
+      expect(started).toHaveBeenCalledExactlyOnceWith(expect.any(AbortSignal));
+      const signal = started.mock.calls[0]![0] as AbortSignal;
+      expect(signal.aborted).toBe(false);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(signal.aborted).toBe(true);
+      await failure;
+      expect(dial).toHaveBeenCalledOnce();
+    } finally {
+      timeout.mockRestore();
+      vi.useRealTimers();
+    }
+  }, 2_000);
+
+  it.each([
+    [undefined, 1_500], [15_000, 1_500], [400, 400],
+  ])('a refused connection ends soon when a node in the routing table does not answer (step limit %s ms: %s ms)', async (perStepTimeoutMs, limitMs) => {
+    const { net, resolver } = fixture();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException('Timed out', 'TimeoutError')), ms);
+      return controller.signal;
+    });
+    net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? new Promise<string[]>(() => {}) : [old];
+    const refused = new Error('connection refused');
+    vi.spyOn(net, 'connectPeer').mockRejectedValue(refused);
+    vi.useFakeTimers();
+    try {
+      const settled = vi.fn();
+      const failure = expect(resolver.connect(peer, { perStepTimeoutMs }).finally(settled)).rejects.toBe(refused);
+      await vi.advanceTimersByTimeAsync(limitMs - 1);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toHaveBeenCalledOnce();
+      await failure;
+    } finally {
+      timeout.mockRestore();
+      vi.useRealTimers();
+    }
+  }, 2_000);
+
+  describe('the time for the addresses of a fresh lookup', () => {
+    const refused = new Error('connection refused');
+    /** Fresh addresses: those in `answering` connect after 100 ms, the others stay silent. The old address refuses at once. */
+    function silentRoutes(fresh: string[], answering: string[] = [], kept: string[] = [old]) {
+      const { net, resolver } = fixture();
+      net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? fresh : kept;
+      const calls: string[] = [];
+      let connected = false;
+      const adapter = new LibP2PNetwork({
+        getConfiguredRelayTargets: () => [],
+        libp2p: {
+          getConnections: () => connected ? [{ remotePeer: { toString: () => peer } }] : [],
+          peerStore: { merge: vi.fn(async () => undefined) },
+          dial: (target: { toString(): string }, { signal }: { signal: AbortSignal }) => new Promise<void>((resolve, reject) => {
+            const address = target.toString();
+            calls.push(address);
+            if (answering.includes(address)) setTimeout(() => { connected = true; resolve(); }, 100);
+            else if (fresh.includes(address)) signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+            else reject(address === peer && kept.length === 0 ? Object.assign(new Error('no address'), { name: 'NoValidAddressesError' }) : refused);
+          }),
+        },
+      } as never);
+      net.createDialHistory = adapter.createDialHistory.bind(adapter);
+      net.connectPeer = adapter.connectPeer.bind(adapter);
+      return { resolver, calls };
+    }
+    /** How a connection ends, and after how many milliseconds of fake time. */
+    async function ended(connection: () => Promise<unknown>) {
+      vi.useFakeTimers();
+      const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+        const controller = new AbortController();
+        setTimeout(() => controller.abort(new DOMException('Timed out', 'TimeoutError')), ms);
+        return controller.signal;
+      });
+      try {
+        const from = Date.now();
+        const result = connection().then(value => ({ value, ms: Date.now() - from }), (error: unknown) => ({ error, ms: Date.now() - from }));
+        await vi.advanceTimersByTimeAsync(60_000);
+        return await result;
+      } finally {
+        timeout.mockRestore();
+        vi.useRealTimers();
+      }
+    }
+    const silent = Array.from({ length: 8 }, (_, i) => `/ip4/178.104.54.${100 + i}/tcp/9090`);
+
+    it('ends after ten seconds with the first error, however many there are', async () => {
+      const { resolver, calls } = silentRoutes(silent);
+      expect(await ended(() => resolver.connect(peer))).toEqual({ error: refused, ms: 10_000 });
+      expect(calls).toEqual([old, peer, ...silent.slice(0, 5)]);
+    });
+
+    it('does not say that nothing was found when the addresses did not answer in time', async () => {
+      const { resolver } = silentRoutes(silent, [], []);
+      expect(await ended(() => resolver.connect(peer))).toEqual({
+        error: expect.objectContaining({ name: 'Error', message: `None of the addresses found for ${peer} answered in time` }), ms: 10_000,
+      });
+    });
+
+    it('still reaches a good address behind silent ones', async () => {
+      const { resolver, calls } = silentRoutes([...silent.slice(0, 3), moved], [moved]);
+      const { ms, ...result } = await ended(() => resolver.connect(peer)) as { ms: number };
+      expect(result).toEqual({ value: { status: 'connected', resolvedAddresses: [...silent.slice(0, 3), moved] } });
+      expect(ms).toBeLessThan(10_000);
+      expect(calls.at(-1)).toBe(moved);
+    });
+
+    it('keeps a smaller limit of the caller, for all of them and for each', async () => {
+      const all = silentRoutes(silent);
+      const caller = new AbortController();
+      const stopped = new Error('the caller stopped waiting');
+      expect(await ended(() => {
+        setTimeout(() => caller.abort(stopped), 3_000);
+        return all.resolver.connect(peer, { signal: caller.signal });
+      })).toEqual({ error: stopped, ms: 3_000 });
+      const each = silentRoutes(silent.slice(0, 3));
+      expect(await ended(() => each.resolver.connect(peer, { candidateTimeoutMs: 500 }))).toMatchObject({ ms: 1_500 });
+      expect(each.calls).toEqual([old, peer, ...silent.slice(0, 3)]);
+    });
+  });
+
+  it('filters the implicit configured relay and carries dial history into the fresh attempt', async () => {
+    const { net, resolver } = fixture();
+    const circuit = '/ip4/178.104.54.179/tcp/9091/p2p-circuit/p2p/' + peer;
+    net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [old, circuit, moved] : [old];
+    net.connectPeer = async (_, routes, opts) => {
+      if (opts?.fallback !== 'none') {
+        opts!.dialContext!.excludeFromRefresh(circuit);
+        throw new Error('relay offline');
+      }
+      expect(opts.dialContext?.fresh([circuit])).toEqual([]);
+      expect(routes).toEqual([moved]);
+    };
+    await expect(resolver.connect(peer)).resolves.toEqual({ status: 'connected', resolvedAddresses: [moved] });
+  });
+
+  it('aborts the pending walk and never dials again on caller cancellation', async () => {
+    const { net, resolver } = fixture();
+    const ctrl = new AbortController();
+    const started = Promise.withResolvers<AbortSignal>();
+    const late = Promise.withResolvers<string[]>();
+    const writes = vi.spyOn(net, 'addKnownAddresses');
+    net.__findPeerImpl = async (_, opts) => {
+      if (opts?.useCache !== false) return [old];
+      started.resolve(opts.signal!);
+      return late.promise;
+    };
+    const dial = vi.spyOn(net, 'connectPeer').mockRejectedValue(new Error('offline'));
+    const pending = resolver.connect(peer, { signal: ctrl.signal, perStepTimeoutMs: 60_000 });
+    const signal = await started.promise;
+    expect(signal.aborted).toBe(false);
+    ctrl.abort();
+    expect(signal.aborted).toBe(true);
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    late.resolve([moved]);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(writes).toHaveBeenCalledExactlyOnceWith(peer, [old]);
+    expect(dial).toHaveBeenCalledOnce();
+  }, 2_000);
+
+  it('shares one context and suppresses repeated identity dials on legacy transports', async () => {
+    const { net, resolver } = fixture();
+    const factory = vi.spyOn(net, 'createDialHistory');
+    const identity = vi.fn();
+    const context = new Libp2pDialHistory(peer);
+    factory.mockReturnValue(context);
+    const stages: unknown[] = [];
+    net.tryConnectRecoveryStage = async (_, stage) => {
+      if (stage.kind === 'cached') identity();
+      stages.push(stage.dialContext);
+      return false;
+    };
+    net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [moved] : [old];
+    net.connectPeer = async (_, routes, opts) => {
+      stages.push(opts?.dialContext);
+      if (!opts?.skipIdentityFallback) identity();
+      if (!routes.includes(moved)) throw new Error('offline');
+      net.__conns.set(peer, [{ remoteAddr: { toString: () => moved } }]);
+    };
+    await expect(resolver.connect(peer, { recovery: { verifiedInitialAddress: old } }))
+      .resolves.toEqual({ status: 'connected', resolvedAddresses: [moved] });
+    expect(identity).toHaveBeenCalledOnce();
+    expect(factory).toHaveBeenCalledExactlyOnceWith(peer);
+    expect(stages).toHaveLength(4);
+    for (const stage of stages) expect(stage).toBe(context);
+  });
+
+  it('throttles overlapping walks independently per peer', async () => {
+    const { net, resolver } = fixture();
+    const release = Promise.withResolvers<string[]>();
+    const walks: string[] = [];
+    net.__findPeerImpl = async (id, opts) => {
+      if (opts?.useCache !== false) return [];
+      walks.push(id);
+      return release.promise;
+    };
+    vi.spyOn(net, 'connectPeer').mockRejectedValue(new PeerConnectionUnresolvedError());
+    const requests = [peer, peer, 'other'].map(id => resolver.connect(id));
+    try {
+      await vi.waitFor(() => expect([...walks].sort()).toEqual([peer, 'other'].sort()));
+      expect((await requests[1]!).status).toBe('unresolved');
+    } finally { release.resolve([]); }
+    await Promise.all(requests);
+    expect(walks).toHaveLength(2);
+  });
+
+  it('keeps the unresolved outcome for unusable refreshed routes and forwards the dial policy', async () => {
+    const { net, resolver } = fixture();
+    net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [moved] : [];
+    net.tryConnectRecoveryStage = async () => false;
+    const dial = vi.spyOn(net, 'connectPeer').mockRejectedValue(new PeerConnectionUnresolvedError());
+    const log = vi.fn();
+    expect(await resolver.connect(peer, { recovery: {}, candidateTimeoutMs: 456, log })).toEqual({
+      status: 'unresolved', resolvedAddresses: [],
+    });
+    expect(dial).toHaveBeenCalledTimes(2);
+    expect(dial.mock.calls.map(([, , opts]) => opts?.fallback)).toEqual(['relays', 'none']);
+    for (const [, , options] of dial.mock.calls) expect(options).toMatchObject({
+      signal: expect.any(AbortSignal), candidateTimeoutMs: 456, log,
+      allowResolvedPrivateDirect: true,
+    });
+  });
+
+  it.each([true, false])('keeps a short hint distinct from a full attempt (ordinary route=%s)', async ordinary => {
+    const { net, resolver } = fixture();
+    const calls: string[] = [];
+    const hint = old + '/p2p/' + peer;
+    const working = ordinary ? old : moved;
+    const host = {
+      getConnections: () => calls.includes(working) ? [{ remotePeer: { toString: () => peer } }] : [],
+      dial: async (target: { toString(): string }) => {
+        calls.push(target.toString());
+        if (target.toString() === hint) throw new DOMException('hint timed out', 'TimeoutError');
+        if (target.toString() !== working) throw new Error('offline');
+        net.__conns.set(peer, [{ remoteAddr: { toString: () => working } }]);
+      },
+      peerStore: { merge: vi.fn(async () => undefined) },
+    };
+    const adapter = new LibP2PNetwork({ libp2p: host, getConfiguredRelayTargets: () => [] } as never);
+    net.createDialHistory = adapter.createDialHistory.bind(adapter);
+    net.connectPeer = adapter.connectPeer.bind(adapter);
+    net.tryConnectRecoveryStage = adapter.tryConnectRecoveryStage.bind(adapter);
+    net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [old, moved] : ordinary ? [old] : [];
+    await expect(resolver.connect(peer, { recovery: { verifiedInitialAddress: hint } }))
+      .resolves.toEqual({ status: 'connected', resolvedAddresses: [working] });
+    expect(calls).toEqual([hint, peer, working]);
+  });
+
+  it.each([true, false])('limits the adapter refresh to new routes (public first=%s)', async publicFirst => {
+    const { net, resolver } = fixture();
+    const relayIds = [
+      '12D3KooWSmU3owJvB9sFw8uApDgKrv2VBMecsGGvgAc4Gq6hB57M',
+      '12D3KooWJqhnnfouiNRUyJBEREpuKtV4A448LUbS6JiVCe8Q82bZ',
+      '12D3KooWDCuLesNUYHGEUY5ksEsfJGbShbZ9ep2Pu7uqCNGvgwnb',
+      '12D3KooWFWm8sg6dkitmdBd5Uxaqp3CDRL27mFcM7vEHK92Xapyy',
+      '12D3KooWPvHB21rJUKQuPb7sZDCyveJmtsL3PryNN3y99n6hqRNh',
+    ];
+    const relays = relayIds.map((peerId, i) => ({ peerId, addresses: [`/ip4/178.104.54.${10 + i}/tcp/9090/p2p/${peerId}`] }));
+    const circuits = relays.map(r => r.addresses[0] + '/p2p-circuit/p2p/' + peer);
+    const offline = new Error('public address offline');
+    const calls: string[] = [];
+    const host = {
+      getConnections: () => [...relayIds, ...(calls.includes(moved) ? [peer] : [])]
+        .map(id => ({ remotePeer: { toString: () => id } })),
+      peerStore: { merge: vi.fn(async () => undefined) },
+      dial: async (target: { toString(): string }) => {
+        const address = target.toString();
+        calls.push(address);
+        if (address === peer) throw Object.assign(new Error('no addresses'), { name: 'NoValidAddressesError' });
+        if (relays.some(r => r.addresses[0] === address)) return; // successful relay preconnection
+        if (address === moved) return;
+        if (address !== old) vi.advanceTimersByTime(50);
+        throw offline;
+      },
+    };
+    const adapter = new LibP2PNetwork({ libp2p: host, getConfiguredRelayTargets: () => relays } as never);
+    net.connectPeer = adapter.connectPeer.bind(adapter);
+    net.createDialHistory = adapter.createDialHistory.bind(adapter);
+    const lookups: string[] = [];
+    net.__findPeerImpl = async (id, opts) => {
+      if (opts?.useCache !== false) return publicFirst ? [old] : [];
+      lookups.push(id);
+      return publicFirst ? ['/ip4/192.168.1.20/tcp/9091'] : [circuits[4]!, moved];
+    };
+    vi.useFakeTimers();
+    try {
+      const connection = resolver.connect(peer, { candidateTimeoutMs: 50 });
+      if (publicFirst) await expect(connection).rejects.toBe(offline);
+      else await expect(connection).resolves.toEqual({ status: 'connected', resolvedAddresses: [moved] });
+      expect(lookups).toEqual([peer]);
+      const relayWalk = relays.slice(0, 4).flatMap((relay, i) => [relay.addresses[0], circuits[i]]);
+      expect(calls).toEqual(publicFirst ? [old, peer] : [...relayWalk, peer, moved]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('passes useCache through to libp2p routing', async () => {
+    const findPeer = vi.fn(async () => ({ multiaddrs: [] }));
+    const network = new LibP2PNetwork({ libp2p: { peerRouting: { findPeer } } } as never);
+    await network.findPeer(peer, { useCache: false });
+    expect(findPeer).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ useCache: false }));
+  });
+});

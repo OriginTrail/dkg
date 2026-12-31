@@ -142,7 +142,7 @@ describe('StoreSchedulerStats', () => {
     first.queueWaitBuckets.fill(99);
     stats.recordQueueWait('background', 2_000);
     expect(laneWait(stats, 'background')).toMatchObject({ queueWaitCount: 1, queueWaitBuckets: { [at(2048)]: 1 } });
-    expect(laneWait(stats, 'background')).toMatchObject({ queueWaitCount: 0, queueWaitBuckets: {} });
+    expect(laneWait(stats, 'background')).toEqual(expect.objectContaining({ queueWaitCount: 0, queueWaitBuckets: {} }));
   });
 
   it('estimates the P95 of a lane from its bucket counts', () => {

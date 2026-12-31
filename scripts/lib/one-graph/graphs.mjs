@@ -75,7 +75,7 @@ export function createGraphs(devnet, { stamp, say }) {
         subject: `urn:one-graph:large:${stamp}:${i}:${Math.floor(t / perSubject)}`, predicate: `urn:one-graph:payload:${t % perSubject}`,
         object: `"row ${t} of asset ${i} ${'x'.repeat(80)}"`, graph: '',
       }));
-      const shared = await io.createAndShare(curator, { contextGraphId: graph.id, name, quads }, { createTimeoutMs: 300_000, jobTimeoutMs: 300_000, pollMs: 2000 });
+      const shared = await io.createAndShare(curator, { contextGraphId: graph.id, name, quads }, { createTimeoutMs: 300_000, jobTimeoutMs: 300_000, pollMs: 500 });
       if (shared.error) throw new Error(`asset ${i} of the large graph was not shared: ${shared.error}`);
       const answer = await api(curator, 'POST', `/api/knowledge-assets/${encodeURIComponent(name)}/vm/publish`, { contextGraphId: graph.id }, { timeoutMs: 300_000 });
       const published = promotionOutcome(answer, { authorAddress: curator.agentAddress });

@@ -13,7 +13,7 @@ import { verifyCompletedLegacyPromote } from './completed-legacy-promote.js';
 import { snapshotPublisherPromoteOptions, type PublisherAssertionPromoteOptions, type AssertionPromoteResult } from './assertion-promote-types.js';
 export type { PublisherAssertionPromoteOptions } from './assertion-promote-types.js';
 import { tryCreateShareCompletionEvidence } from './share-completion-evidence.js';
-import { preparePromoteRecoveryBinding, assertPromoteRecoveryBinding, namedAccessOfShare, type PromoteRecoveryAdmission } from './promote-recovery-binding.js';
+import { preparePromoteRecoveryBinding, assertPromoteRecoveryBinding, namedAccessOfShare, timeOfNextShare, type PromoteRecoveryAdmission } from './promote-recovery-binding.js';
 import { throwIfCatalogFloorAuthorityUnavailable } from './catalog-floor-authority-error.js';
 import { readAssertionLifecycleRecord, resolveAssertionReadAuthor, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { resetAssertionLifecycle } from './assertion-lifecycle-reset.js';
@@ -53,7 +53,8 @@ import {
   classifyPromoteCompanionSettlementFailure,
 } from './promote-replay-safety.js';
 import { finalizeCommittedAssertionPromote } from './assertion-promote-finalization.js';
-import { SWM_SHARE_COMPLETE_PRED, sharedMemoryAuthorSealFields } from './shared-memory-author-seal.js';
+import { encodePromotedShare } from './promoted-share-message.js';
+import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
 import {
   createShareOperationId,
   createPromoteOperationIntent,
@@ -133,7 +134,7 @@ import {
   type StageKnowledgeAssetSharedWorkingMemoryInputV1,
   type StagedKnowledgeAssetSharedWorkingMemoryV1,
 } from './knowledge-asset-swm-staging.js';
-import type { WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
+import { workspacePublicQuadsDigestAsStored, type WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
 import { assertUpdateAccess, PrivateContentAccessRecords, type PrivateContentAccess, type PrivateContentVersion, type StartsAnew } from './private-content-access.js';
 import { verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { snapshotAssertionPullOptions, verifyExactAssertionDraft, draftRecoveryError, rethrowDraftSourceFailure, rethrowDraftVerificationFailure, type AssertionPullFromOptions, type AssertionPullFromResult } from './assertion-draft-recovery.js';
@@ -177,6 +178,7 @@ import { PublishLifecycleLogger } from './publish-lifecycle-logger.js';
 import {
   PublisherPlanner,
   coercePublisherAddress,
+  normalizePublisherAddress,
   type PublisherAddressResolution,
   type PublisherSigner,
 } from './publisher-planning.js';
@@ -458,6 +460,8 @@ export interface DKGPublisherConfig {
   publisherAddress?: string;
   /** Retryable publisher address resolver for adapter-backed signing. */
   publisherAddressResolver?: (contextGraphId?: bigint) => Promise<string | undefined>;
+  /** The resolver only suggests one of the node's own wallets; without this its answer is binding. */
+  publisherAddressResolverSuggests?: boolean;
   /** EVM private key for signing publish requests (hex string with 0x prefix) */
   publisherPrivateKey?: string;
   /** Author (asset owner) signing attestations instead of the paying wallet; `null`, or omitted over a chain whose wallets sign externally: the paying wallet never authors. */
@@ -514,18 +518,6 @@ export type { WorkspaceSenderKeyEncryptInput, WorkspaceSenderKeyEncryptor } from
 interface PublisherAddressResolutionOptions {
   includeReservingPublisherProbe?: boolean;
   includeGenericSignMessageProbe?: boolean;
-}
-
-function normalizePublisherAddress(address: string | undefined): string | undefined {
-  if (address === undefined) return undefined;
-  if (!ethers.isAddress(address)) {
-    throw new Error(`Invalid publisherAddress: "${address}" is not a valid EVM address`);
-  }
-  const normalized = ethers.getAddress(address);
-  if (normalized === ethers.ZeroAddress) {
-    throw new Error('Invalid publisherAddress: zero address is not a valid publisher');
-  }
-  return normalized;
 }
 
 function resolvePublishEpochsOverride(value: number | undefined): number | undefined {
@@ -985,6 +977,7 @@ export class DKGPublisher implements Publisher {
   private publisherNodeIdentityId: bigint;
   private readonly publisherAddress?: string;
   private readonly publisherAddressResolver?: (contextGraphId?: bigint) => Promise<string | undefined>;
+  private readonly publisherAddressResolverSuggests: boolean;
   private readonly publisherWallet?: ethers.Wallet;
   private readonly fallbackAuthor: () => Promise<FallbackAuthor | undefined>;
   private readonly publisherPlanner: PublisherPlanner;
@@ -1030,6 +1023,7 @@ export class DKGPublisher implements Publisher {
     this.keypair = config.keypair;
     this.publisherNodeIdentityId = config.publisherNodeIdentityId ?? 0n;
     this.publisherAddressResolver = config.publisherAddressResolver;
+    this.publisherAddressResolverSuggests = config.publisherAddressResolverSuggests === true;
     this.fallbackAuthor = fallbackAuthorResolver(config.authorSigner, config.chain, () => this.resolvePublisherAddress(), (address) => this.getPublisherSigner(address));
 
     const configuredPublisherAddress = normalizePublisherAddress(config.publisherAddress);
@@ -1324,6 +1318,7 @@ export class DKGPublisher implements Publisher {
           address: resolved,
           planningPin: resolved,
           planningPinLabel: 'publisherAddressResolver',
+          ...(this.publisherAddressResolverSuggests ? { pinIsSuggestion: true } : {}),
         };
       }
     }
@@ -3887,6 +3882,9 @@ export class DKGPublisher implements Publisher {
             publishOperationId,
             contextGraphId: v10CgId,
             publisherAddress: publisherSigner.address,
+            // A durable record of the send (the queue's) is tied to one wallet and its nonces.
+            ...(finalizedPublisherPlan.kind === 'on-chain' && finalizedPublisherPlan.publisherAddressIsSuggestion
+              && !onBeforeBroadcast ? { publisherAddressIsSuggestion: true } : {}),
             reservedKaId,
             merkleRoot: kcMerkleRoot,
             knowledgeAssetsAmount: kaCount,
@@ -4432,7 +4430,7 @@ export class DKGPublisher implements Publisher {
         : { publicSnapshotStore: this.publicSnapshotStore }),
     });
     const quads = snapshot.quads.filter((quad) => !isSwmMerkleExcludedQuad(quad));
-    if (snapshot.publicQuadsDigest !== stagedOperation.publicQuadsDigest) {
+    if (workspacePublicQuadsDigestAsStored(snapshot.quads, snapshot.publicQuadsDigest, stagedOperation.publicQuadsDigest) !== stagedOperation.publicQuadsDigest) {
       throw new Error('Staged SWM operation snapshot differs from its immutable reference');
     }
     if (quads.length !== stagedOperation.tripleCount) {
@@ -8353,14 +8351,12 @@ export class DKGPublisher implements Publisher {
 
     const operationIntent = durablePromoteIntent ?? opts?.recoveryBinding?.intent ?? createPromoteOperationIntent({
       operationId,
-      timestampMs: Date.now(),
+      timestampMs: await timeOfNextShare(this.store, { contextGraphId, subGraphName: opts?.subGraphName, ual: contentScope.ual }),
       publisherPeerId: opts?.publisherPeerId,
       confirmationRequired: opts?.confirmBeforeCommit !== undefined,
       accessPolicy: opts?.accessPolicy ?? (normalizedPrivateQuads.length > 0 ? 'ownerOnly' : 'public'),
       allowedPeers: opts?.allowedPeers,
     });
-    const accessPolicy = operationIntent.accessPolicy;
-    const allowedPeers = operationIntent.allowedPeers;
     if (opts?.confirmBeforeCommit && !operationIntent.publisherPeerId) {
       throw Object.assign(
         new Error('Curator-confirmed promote requires a publisherPeerId before claiming an operation ID'),
@@ -8377,39 +8373,16 @@ export class DKGPublisher implements Publisher {
     // mutations, so oversized promotions are rejected cleanly while the
     // assertion is still intact in WM.
     let gossipPayload: EncodedWorkspaceGossipPayload | undefined;
+    let authorStatement: Uint8Array | undefined;
     const operationPublisherPeerId = operationIntent.publisherPeerId;
     if (operationPublisherPeerId) {
-      const dataGraph = this.graphManager.dataGraphUri(contextGraphId);
-      const nquadsStr = normalizedQuads
-        .map(
-          (q) =>
-            `<${q.subject}> <${q.predicate}> ${q.object.startsWith('"') ? q.object : `<${q.object}>`} <${dataGraph}> .`,
-        )
-        .join('\n');
       const timestampMs = operationIntent.timestampMs;
-      const encoded = encodeWorkspacePublishRequest({
-        contextGraphId: contextGraphId,
-        nquads: new TextEncoder().encode(nquadsStr),
-        manifest: [],
-        publisherPeerId: operationPublisherPeerId,
-        shareOperationId: operationId,
-        timestampMs,
-        operationId,
-        subGraphName: opts?.subGraphName,
-        agentAddress: contentScope.agentAddress,
-        kaNumber: contentScope.kaNumber,
-        contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
-        kaUal: contentScope.ual,
-        assertionVersion: contentScope.assertionVersion,
-        publicTripleCount: normalizedQuads.length,
-        ...(promotedPrivateRoot ? { privateMerkleRoot: promotedPrivateRoot } : {}),
-        privateTripleCount: normalizedPrivateQuads.length,
-        accessPolicy,
-        allowedPeers: [...allowedPeers],
-        // GH#3294 — the seal travels with the share, so a curator can publish
-        // this asset as the author's.
-        ...sharedMemoryAuthorSealFields(name, seal),
-      });
+      const promoted = await encodePromotedShare({
+        contextGraphId, subGraphName: opts?.subGraphName, dataGraph: this.graphManager.dataGraphUri(contextGraphId), contentScope,
+        operationIntent: { ...operationIntent, publisherPeerId: operationPublisherPeerId }, publicQuads: normalizedQuads,
+        privateMerkleRoot: promotedPrivateRoot, privateTripleCount: normalizedPrivateQuads.length, assertionName: name, seal,
+      }, opts?.localOnly ? undefined : opts?.signShareStatement);
+      authorStatement = promoted.authorStatement;
 
       // Wrap the plaintext publish-request in the encrypted envelope
       // when the CG requires it. Mirrors the `share()` and
@@ -8421,7 +8394,7 @@ export class DKGPublisher implements Publisher {
       const wrapped = await tagPromoteStep('encodeWorkspaceGossipPayload', () =>
         this.encodeWorkspaceGossipPayload(
           contextGraphId,
-          encoded,
+          promoted.message,
           {
             localOnly: opts?.localOnly === true,
             senderAgentAddress: opts?.senderAgentAddress,
@@ -8488,7 +8461,7 @@ export class DKGPublisher implements Publisher {
       // cannot both pass an empty-state check and confirm different IDs. This
       // is a conservative compare-after-insert: a collision may make both
       // callers withdraw, but it can never let both escape externally.
-      const [claimedIdsResult, claimedIntentsResult] = await Promise.all([
+      const refusal = await promoteClaimRefusal(() => Promise.all([
         this.store.query(
           `SELECT ?id WHERE { GRAPH <${assertSafeIri(promoteMetaGraph)}> {
             <${assertSafeIri(lifecycleSubject)}> <${SHARE_OPERATION_ID_PRED}> ?id
@@ -8499,8 +8472,7 @@ export class DKGPublisher implements Publisher {
             <${assertSafeIri(lifecycleSubject)}> <${PROMOTE_OPERATION_INTENT_PRED}> ?intent
           } } LIMIT 2`,
         ),
-      ]);
-      const refusal = promoteClaimRefusal(claimedIdsResult, claimedIntentsResult, operationId, serializedOperationIntent);
+      ]), operationId, serializedOperationIntent);
       if (refusal) {
         // Record the bounded comparison even if withdrawing the local claim fails.
         this.log.warn(createOperationContext('share'), refusal.error.message);
@@ -8651,6 +8623,7 @@ export class DKGPublisher implements Publisher {
         promotedPrivateRoot,
         privateTripleCount: normalizedPrivateQuads.length,
         operationIntent,
+        authorStatement,
       });
     };
     // The graph, its snapshot and its head are several writes. Under the asset's write lock no

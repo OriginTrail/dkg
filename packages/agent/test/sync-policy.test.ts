@@ -600,6 +600,10 @@ describe('curator sync-peer provenance', () => {
 
     expect(await rank.call(hintOnly as never, CG)).toBe(HINT);
     expect(await authority.call(hintOnly as never, CG)).toBeUndefined();
+
+    // The curator's own node has nobody to rank first.
+    expect(await rank.call({ ...confirmedCurator, peerId: CURATOR } as never, CG)).toBeUndefined();
+    expect(await rank.call({ ...confirmedCurator, peerId: HINT } as never, CG)).toBe(CURATOR);
   });
 });
 

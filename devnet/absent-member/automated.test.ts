@@ -20,7 +20,11 @@
  *      twice, reads the last version of each and no other. Would have caught
  *      #3123 (an asset missed while a node was down still lacked minutes after
  *      its start) and #4425 (the old value next to the new one) on a receiver.
- *   4. A removed member gets nothing that the curator writes afterwards,
+ *   4. A member and the curator restart, one after the other. From its first
+ *      answer on, each node gives the right rows or says "try again". For a
+ *      public graph, #4409 (a restarted node says that it has no shares)
+ *      has a test in answers-on-every-store.
+ *   5. A removed member gets nothing that the curator writes afterwards,
  *      shared or published, not even when its own node asks for what it
  *      missed, while the other member goes on. The curator's shares go out
  *      under a new key from then on.
@@ -30,10 +34,11 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { detectDevnet } from '../_bootstrap/harness';
+import { restart, watchThrough } from '../answers-on-every-store/nodes';
 import {
   EVERY_WAY, PUBLISHED, SHARED,
-  addTemporaryEdge, api, askToJoin, createPrivateGraph, decide, directShares, identify, joinGraph, left, logSize,
-  namesInStore, participants, publish, removeTemporaryEdges, restartTogether, says, share, start, stays, staysRead, stop, until,
+  addTemporaryEdge, api, asking, askToJoin, createPrivateGraph, decide, directShares, identify, joinGraph, left, logSize,
+  namesInStore, participants, publish, removeTemporaryEdges, restartTogether, say, says, share, start, stays, staysRead, stop, until,
   untilOpened, untilReads, untilRequested, update, watchApprovals,
   type Answer, type Asset, type Graph, type Person,
 } from './away-devnet';
@@ -128,6 +133,27 @@ describe('a member who was off', () => {
     // Versions that arrive late and in the wrong order must not win either.
     await staysRead(member, all, EVERY_WAY, 15_000);
   });
+
+  it('has its rows from its first answer after a restart, or says "try again", and so does the curator', async () => {
+    const graph = await createPrivateGraph(curator, 'restart', [member]);
+    await joinGraph(member, graph);
+    const published = await publish(curator, await share(curator, graph, 'published'));
+    const shared = await share(curator, graph, 'shared');
+    await untilReads(member, [shared], [SHARED], 4 * MINUTE);
+    await untilReads(member, [published], EVERY_WAY, 4 * MINUTE);
+
+    const questions = [
+      asking([shared], SHARED),
+      ...EVERY_WAY.map((reading) => asking(reading.options.includeSharedMemory ? [published, shared] : [published], reading)),
+    ];
+    for (const node of [member, curator]) {
+      const watched = await watchThrough(node, questions, restart, 5 * MINUTE);
+      const story = `node${node.num}:\n${watched.seen.join('\n')}`;
+      say(story);
+      expect(watched.wrong, story).toEqual([]);
+      expect(watched.rightAfterMs, `the right rows never came for good. ${story}`).not.toBeNull();
+    }
+  });
 });
 
 describe('a member who joins late and one who is removed', () => {
@@ -205,9 +231,10 @@ describe('a member who joins late and one who is removed', () => {
       const names = await namesInStore(other, [before, shared, published]);
       return names.length === 1 && names[0] === before.name ? '' : `its store has [${names.join(', ')}] instead of [${before.name}]`;
     };
-    // Until its node knows of the removal, it asks the curator and gets nothing. From then on it asks no member.
+    // Until its node knows of the removal, it asks the curator and gets nothing. From then on it asks no member. A node
+    // looks at the member list several times while it joins, so mostly it knows within seconds. Later it looks every five minutes.
     let caughtUp: Answer | undefined;
-    const catchUp = until('the removed member\'s node asks no member any more', MINUTE, async () => {
+    const catchUp = until('the removed member\'s node asks no member any more', 6 * MINUTE, async () => {
       caughtUp = await api(other, 'POST', '/api/shared-memory/catchup', { contextGraphId: graph.id }, 2 * MINUTE);
       const problem = catchUpProblem(caughtUp, graph.id);
       if (problem) throw new Error(`the catch-up of the removed member: ${problem}: ${says(caughtUp)}`);

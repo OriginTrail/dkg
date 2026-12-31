@@ -76,11 +76,12 @@ import { swmKaWriteLockKey, withKeyedLocks, workspacePublicQuadsDigest } from '@
 import { ethers } from 'ethers';
 
 import { parseNQuads } from '../dkg-agent-utils.js';
-import { endRowBesideLaterShareV1, keepLaterShareThanListedV1, readHeldUnderLockV1, restoreSealsBesideLaterSharesV1 } from '../internal/later-share-than-listed.js';
-import type { Rfc64PublicCatalogNativeCommittedHeadTokenV1 } from
-  './public-catalog-native-committed-head-token-v1.js';
-export type { Rfc64PublicCatalogNativeCommittedHeadTokenV1 } from
-  './public-catalog-native-committed-head-token-v1.js';
+import { leaveListedAssetOutV1 } from '../internal/expired-listed-asset.js';
+import { endRowBesideLaterShareV1, readHeldUnderLockV1, restoreSealsBesideLaterSharesV1 } from '../internal/later-share-than-listed.js';
+import type { LeftForPublishV1, ListsBesideOpenPublishV1 } from '../internal/lists-beside-open-publish.js';
+import type { ListedArrivalsForReceiverV1 } from './listed-arrival-store-v1.js';
+import type { Rfc64PublicCatalogNativeCommittedHeadTokenV1 } from './public-catalog-native-committed-head-token-v1.js';
+export type { Rfc64PublicCatalogNativeCommittedHeadTokenV1 } from './public-catalog-native-committed-head-token-v1.js';
 import type {
   Rfc64PublicCatalogNativeAdmissionPlanV1,
   Rfc64PublicCatalogNativeAppliedHeadLifecycleV1,
@@ -109,10 +110,7 @@ import {
   type VerifiedAuthorCatalogRowAuthorshipV1,
   type VerifiedAuthorCatalogRowAuthorshipSnapshotV1,
 } from './catalog-row-authorship.js';
-import {
-  RFC64_CONTROL_OBJECT_STORE_MAX_STAGE_OBJECTS,
-  type Rfc64ControlObjectOperationsV1,
-} from './control-object-store-v1.js';
+import { RFC64_CONTROL_OBJECT_STORE_MAX_STAGE_OBJECTS, type Rfc64ControlObjectOperationsV1 } from './control-object-store-v1.js';
 import type {
   AppliedCatalogHeadSnapshotV1,
   Rfc64InventoryV1OperationsV1,
@@ -217,6 +215,8 @@ export interface Rfc64PublicCatalogNativeReceiverOptionsV1<
   readonly store: TripleStore;
   /** Shared-memory write locks, held while a row is written. The way back from a refused head takes none: it also restores what was removed meanwhile. */
   readonly writeLocks?: Map<string, Promise<void>>;
+  /** Asked before a share that this node holds is replaced or taken away: one that it publishes stays, and the list is taken without it. */
+  readonly openPublishes?: ListsBesideOpenPublishV1;
   /** Use the service's configured verifier for both network and cache paths. */
   readonly verifyIssuerSignature?: (
     envelope: SignedControlEnvelopeV1,
@@ -267,6 +267,8 @@ export interface Rfc64PublicCatalogNativeReceiverOptionsV1<
     }>[]) => Promise<void>;
     release: () => void;
   }>>;
+  /** What has expired here stays out of shared memory. */
+  readonly listedArrivals?: ListedArrivalsForReceiverV1;
   readonly transportTimeoutMs?: number;
 }
 
@@ -1222,7 +1224,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         }
       }
       const targetKaIds = new Set(preparedRows.map(({ row }) => row.kaId));
-      const endedRows = predecessorRows.filter((row) => !targetKaIds.has(row.kaId));
+      const endedRows = (this.options.openPublishes?.withLeftRows(catalogScopeDigest, predecessorRows) ?? predecessorRows).filter((row) => !targetKaIds.has(row.kaId));
       const plannedRemovals = endedRows.map((row) => planOwnedRowRemoval(trustedCatalogScope, row));
       const transitionLocations = [
         ...plannedRemovals.map((removal) => transitionLocationFromRemoval(removal)),
@@ -1260,6 +1262,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
       const touched = new Set<Readonly<Rfc64SemanticTransitionPreimageV1>>();
       // With the write lock of each kept place's asset.
       const kept = new Map<Readonly<Rfc64SemanticTransitionPreimageV1>, string>();
+      const left: LeftForPublishV1 = { listed: [], ended: [] };
       const removedRows: Rfc64PublicCatalogNativeRemovedRowEvidenceV1[] = [];
       const activatedRows: Rfc64PublicCatalogNativeActivatedRowEvidenceV1[] = [];
       const activatedPrecommitRows: Rfc64PublicCatalogNativePrecommitRowPlanV1[] = [];
@@ -1292,6 +1295,10 @@ export class Rfc64PublicCatalogNativeReceiverV1<
           const outcome = await withKeyedLocks(this.options.writeLocks ?? new Map(), [lock], async () => {
             const held = await readHeldUnderLockV1(this.options.store, transitionJournal, transitionLocations[index]!);
             if (await endRowBesideLaterShareV1(this.options.store, trustedCatalogScope, held, kept, endedRows[index]!)) return 'kept-later-share';
+            if (await this.options.openPublishes?.keepsPlace(trustedCatalogScope, removal.kaUal, held)) {
+              left.ended.push(endedRows[index]!);
+              return 'left-for-publish';
+            }
             touched.add(held);
             return deactivateExactOwnedPublicProjection(this.options.store, removal);
           });
@@ -1307,7 +1314,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
               const place = transitionLocations[plannedRemovals.length + index]!;
               const held = await readHeldUnderLockV1(this.options.store, transitionJournal, place);
               const unwritten = unchangedListedAssetV1(held, prepared)
-                ?? await keepLaterShareThanListedV1(this.options.store, trustedCatalogScope, held, kept, prepared);
+                ?? await leaveListedAssetOutV1(this.options, trustedCatalogScope, held, kept, left, prepared);
               if (unwritten !== undefined) return unwritten;
               touched.add(held);
               return activateExactPublicProjection(this.options.store, head, prepared.row, kaUal,
@@ -1478,6 +1485,8 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         // Once the exact target head is known durable, SWM and VM are the target
         // generation. Finalize that recovery unit before a diagnostic post-read:
         // a later read fault must never restore VM behind the committed head.
+        // What the list lacks is noted first: it is the applied one from here on, whatever fails after this.
+        this.options.openPublishes?.note(catalogScopeDigest, head.objectDigest, left);
         await finalizeTargetTransition();
         const durablePostRead = this.options.inventory.readAppliedCatalogHeadV1(
           catalogScopeDigest,
@@ -1499,6 +1508,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         } else {
           // A confirmed or possibly committed CAS fences predecessor rollback.
           // Keep both semantic journals on the target for exact durable repair.
+          this.options.openPublishes?.note(catalogScopeDigest, head.objectDigest, left);
           await finalizeTargetTransition();
         }
         throw cause;
@@ -1520,6 +1530,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
           assertionVersion: prepared.row.assertionVersion,
         })
       )));
+      this.options.openPublishes?.assertComplete(left);
 
       if (activatedRows.length === 1) {
         const [only] = activatedRows;
