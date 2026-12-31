@@ -108,6 +108,7 @@ interface CheckRead extends ReadGraphTarget {
 }
 
 interface CheckContext {
+  readonly registryCurrent: () => boolean;
   readonly reads: CheckRead;
   readonly layer: ReadGraphStore;
   readonly target: TripleStore;
@@ -178,14 +179,21 @@ async function contextOf(store: TripleStore, readGraph: string, options: ReadGra
   const target = readGraphPartitionMaintenanceStore(store);
   const queryOptions: QueryOptions = { signal: options.signal, priority: 'background', source: SOURCE };
   const contextGraphId = key.scope.contextGraphId;
-  const cached = layer.runtime.registries.get(contextGraphId);
+  const { registries } = layer.runtime;
+  const before = registries.version(contextGraphId);
+  const cached = registries.get(contextGraphId);
   const registry = cached && !fresh ? cached : await readReadGraphRegistry(target, contextGraphId, queryOptions);
-  if (!cached) layer.runtime.registries.set(registry);
+  // A registry fence can pause and resume the row without advancing
+  // its generation. Do not install or probe a superseded snapshot.
+  if (registries.version(contextGraphId) !== before) return undefined;
+  if (!cached) registries.set(registry);
+  const version = registries.version(contextGraphId);
   // The row as it is once the registry is read: one that left service meanwhile is not checked.
   const row = layer.runtime.mirror.get(readGraph);
   if (row?.state !== 'ready') return undefined;
   const membership = readGraphMembership(key, registry, layer.runtime.workingMemoryIdentity);
   return {
+    registryCurrent: () => registries.version(contextGraphId) === version,
     layer, target, catalog: store, row, root: contextGraphDataUri(contextGraphId),
     reads: {
       readGraph, membership, query: target.query.bind(target),
@@ -333,7 +341,7 @@ async function mismatch(context: CheckContext, direction: ReadGraphCheckDirectio
 /** The row this check started from is still the mirror's. */
 function unchanged(context: CheckContext): boolean {
   const row = context.layer.runtime.mirror.get(context.reads.readGraph);
-  return row !== undefined && row.state === 'ready' && row.generation === context.row.generation;
+  return row !== undefined && row.state === 'ready' && row.generation === context.row.generation && context.registryCurrent();
 }
 
 /**

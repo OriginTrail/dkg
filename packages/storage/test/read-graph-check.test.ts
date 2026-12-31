@@ -329,6 +329,48 @@ describe('read-graph checks under concurrent writes', () => {
     expect(rechecks).toBe(2);
   });
 
+  async function registryRace() {
+    const { fixture, layer, adapter, store, wholeVm, observer } = await fullFixture();
+    const { registries, mirror } = layer.runtime;
+    const row = mirror.get(wholeVm);
+    const replacement = { ...fixture.registry, subGraphNames: [...fixture.registry.subGraphNames, 'active'] };
+    const replace = vi.fn(() => {
+      registries.leaveUnread(fixture.registry.contextGraphId);
+      registries.set(replacement);
+    });
+    const expectSkipped = async (mode: 'sampled' | 'full' = 'full') => {
+      expect((await checkReadGraph(store, wholeVm, mode)).outcome).toBe('skipped');
+      expect(replace).toHaveBeenCalledOnce();
+      expect(mirror.get(wholeVm)).toEqual(row);
+      expect(registries.get(fixture.registry.contextGraphId)).toEqual(replacement);
+    };
+    return { adapter, observer, store, wholeVm, replace, expectSkipped, fixture, registries };
+  }
+
+  it.each(['sampled', 'full'] as const)('never probes members of a registry replaced during the %s cold read', async mode => {
+    const { adapter, store, wholeVm, replace, expectSkipped, fixture, registries } = await registryRace();
+    registries.clear();
+    const probes: string[] = [];
+    adapter.beforeQuery = async sparql => {
+      if (!replace.mock.calls.length) replace();
+      if (isMissingProbe(sparql)) probes.push(sparql);
+    };
+    await expectSkipped(mode);
+    expect(probes).toEqual([]);
+    const extra = `${fixture.root}/active`;
+    adapter.cachedGraphs = [extra];
+    expect((await checkReadGraph(store, wholeVm, 'sampled', { counting: false, sampleSubjects: 0 })).outcome).toBe('consistent');
+    expect(probes).toContain(readGraphMissingTripleAsk(wholeVm, extra));
+    expect((await checkReadGraph(store, wholeVm, 'full')).outcome).toBe('consistent');
+  });
+
+  it('discards a full check when a probe races a registry replacement', async () => {
+    const { store, observer, wholeVm, replace, expectSkipped } = await registryRace();
+    observer.before(async event => { if (event.kind === 'probe' && !replace.mock.calls.length) replace(); });
+    await expectSkipped();
+    expect((await checkReadGraph(store, wholeVm, 'full')).outcome).toBe('consistent');
+  });
+
   it.each([false, true])('restarts at the listing after a write during a recheck (counting %s)', async (counting) => {
     const { fixture, layer, store, wholeVm, observer } = await fullFixture();
     let listings = 0, probes = 0;
