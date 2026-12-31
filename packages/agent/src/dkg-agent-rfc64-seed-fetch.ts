@@ -368,6 +368,7 @@ export class Rfc64SeedFetchMethods extends DKGAgentBase {
       return 'already-present';
     }
 
+    const started = performance.now();
     const { outcome, askedPeers } = await searchSeed(this, {
       contextGraphId: scope.contextGraphId,
       ownerAddress: options.connectToOwner === true
@@ -397,6 +398,10 @@ export class Rfc64SeedFetchMethods extends DKGAgentBase {
       },
       signal,
     });
+    if (options.connectToOwner) {
+      this.log.info(createOperationContext('system'),
+        `RFC-64 subscribe settings graph=${contextGraphId} result=${outcome} peers=${askedPeers} tookMs=${Math.round(performance.now() - started)}`);
+    }
     if (outcome !== 'fetched' && outcome !== 'no-connected-peers') {
       this.log.debug(
         createOperationContext('system'),

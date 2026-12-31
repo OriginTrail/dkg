@@ -19,15 +19,18 @@ import { selectedCatchupState } from '../shared-memory-catchup-admission.js';
  * they are in memory, so the selection asks neither the chain nor a peer. A host
  * that cannot tell keeps to the scheduled batch.
  */
-export function activateCatchupLane(agent: DKGAgent, contextGraphId: string): void {
+export function activateCatchupLane(agent: DKGAgent, contextGraphId: string, report?: (ms: number) => void): void {
   const isPending = () => selectedCatchupState(agent, contextGraphId) === 'pending'
     && agent.hasAcceptedRfc64PublicUnregisteredAuthorityV1?.(contextGraphId) === true;
   void (async () => {
     if (!isPending()) return;
+    const started = performance.now();
     try {
       await agent.reconcileRfc64CatalogResponsibilityV1(contextGraphId);
     } catch {
       if (isPending()) agent.scheduleRfc64CatalogResponsibilityReconciliationV1?.(contextGraphId);
+    } finally {
+      report?.(Math.round(performance.now() - started));
     }
   })().catch(() => undefined);
 }

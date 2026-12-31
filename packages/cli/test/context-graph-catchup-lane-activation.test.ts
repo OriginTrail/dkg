@@ -2,7 +2,7 @@
 // selection that activates the graph's shared-memory lane at its start, beside
 // its first steps, and again as its last step. The job's outcome does not
 // depend on the first of the two.
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CatchupRunner } from '../src/catchup-runner.js';
 import { startContextGraphCatchupJob } from '../src/daemon/context-graph-catchup-job.js';
 import { daemonState } from '../src/daemon/state.js';
@@ -23,6 +23,10 @@ interface JobOptions {
   /** The id the graph gets while the job runs. */
   readonly resolvesTo?: string;
 }
+
+vi.mock('../src/daemon/state.js', async (original) => ({
+  ...await original<typeof import('../src/daemon/state.js')>(), DEBUG_SYNC_TRACE: true,
+}));
 
 describe('the start of a catch-up job', () => {
   const previousRunner = daemonState.catchupRunner;
@@ -73,6 +77,18 @@ describe('the start of a catch-up job', () => {
   const outcome = ({ job, subscription }: Awaited<ReturnType<typeof runJob>>) => ({
     status: job.status, error: job.error, result: job.result, durablePlane: job.durablePlane,
     inactive: job.selectedLaneFoundInactive, subscription,
+  });
+
+  it('times receiver selection separately from metadata and the first peer walk', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const { job } = await runJob();
+      for (const stage of ['receiver-selection', 'metadata', 'first-walk']) {
+        expect(log).toHaveBeenCalledWith(expect.stringContaining(`job=${job.jobId} contextGraph=${CG} stage=${stage} tookMs=`));
+      }
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it('activates the lane before the job asks its first peer', async () => {

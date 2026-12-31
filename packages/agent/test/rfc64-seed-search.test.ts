@@ -156,6 +156,7 @@ async function subscribingNode(options: NodeOptions) {
       }
     },
   };
+  const info = vi.fn();
   const failures: string[] = [];
   const service = new Rfc64PublicCatalogServiceV1({
     router: router as unknown as ProtocolRouter,
@@ -176,7 +177,7 @@ async function subscribingNode(options: NodeOptions) {
   const agent = Object.assign(Object.create(Rfc64SeedFetchMethods.prototype), {
     store, peerId: SELF,
     discovery: new DiscoveryClient(new DKGQueryEngine(store)),
-    log: { info: vi.fn(), warn: vi.fn(), debug: vi.fn() },
+    log: { info, warn: vi.fn(), debug: vi.fn() },
     config: { rfc64CatalogDeploymentProfile: { networkId: NETWORK_ID } },
     node: {
       libp2p: {
@@ -225,7 +226,7 @@ async function subscribingNode(options: NodeOptions) {
     return { outcome: await watched, ms: Date.now() - startedAt };
   };
   return {
-    attempts, dialled, stored, failures,
+    attempts, dialled, stored, failures, info,
     askedOnce: () => [...new Set(attempts.map(({ peerId }) => peerId))],
     firstAsked: (peerId: string) => attempts.find((attempt) => attempt.peerId === peerId)?.at,
     /** The fetch of a subscribe, and that of a read nobody waits for. */
@@ -246,6 +247,7 @@ describe('the search for the settings of a public graph that is not registered o
     const { outcome, ms } = await node.subscribe();
     expect(outcome).toBe('fetched');
     expect(node.askedOnce().slice(0, 4)).toContain(ownerNode);
+    expect(node.info).toHaveBeenCalledWith(expect.anything(), expect.stringMatching(/subscribe settings .*result=fetched peers=\d+ tookMs=\d+/));
     expect(ms).toBeLessThan(1_000);
     expect(node.stored).toEqual([seed]);
     expect(node.dialled).toEqual([]);
