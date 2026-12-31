@@ -307,7 +307,11 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
       expect(names).toHaveLength(2 * graphs.length);
       expect(await triples(`CONSTRUCT WHERE { ?s <${NAME}> ?o }`, options)).toEqual(names);
       expect(await triples(`CONSTRUCT WHERE { ?s <${NAME}> ?o . # every name\n }`, options)).toEqual(names);
-      expect(await triples(`PREFIX p: <urn:p:> construct where { ?s p:name ?o } ORDER BY ?o LIMIT 1`, { ...options, includeSharedMemory: undefined })).toHaveLength(1);
+      const onePart = { ...options, includeSharedMemory: undefined }, named = (triple: string) => triple.slice(triple.indexOf('"'));
+      const inOrder = (await triples(`CONSTRUCT WHERE { ?s <${NAME}> ?o }`, onePart)).sort((a, b) => (named(a) < named(b) ? -1 : 1));
+      for (const [order, triple] of [['?o', inOrder[0]], ['DESC(?o)', inOrder.at(-1)]]) {
+        expect(await triples(`PREFIX p: <urn:p:> construct where { ?s p:name ?o } ORDER BY ${order} LIMIT 1`, onePart), order).toEqual([triple]);
+      }
       expect(await triples(`CONSTRUCT WHERE { ${statement} }`, options)).toEqual([statement.replace(/[<>]/g, '')]);
       expect(await triples(`CONSTRUCT WHERE { ${elsewhere} }`, options)).toEqual([]);
     });
