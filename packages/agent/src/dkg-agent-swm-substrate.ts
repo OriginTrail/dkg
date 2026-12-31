@@ -1746,7 +1746,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     await Promise.allSettled(topUpPeers.map(async (peerId: string) => {
       try {
         const sendResult = await this.messenger.sendReliable(peerId, PROTOCOL_SWM_UPDATE, payload, {
-          messageId: `swm-topup-${shareOperationId}-${peerId}`,
+          messageId: this.swmAckQuorum?.topUpMessageId(shareOperationId, peerId),
           timeoutMs: DKGAgentBase.SWM_SUBSTRATE_FANOUT_TIMEOUT_MS,
         });
         const classified = classifySendResult(peerId, sendResult);
