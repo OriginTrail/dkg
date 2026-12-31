@@ -640,6 +640,41 @@ describe('legacy published presence', () => {
     await expectMissing(handler());
   });
 
+  it.each(['ual', 'token', 'split'])('requires the last private commitment if a positive count survives (%s)', async layout => {
+    const graph = contextGraphMetaUri(CG);
+    const subject = layout === 'ual' ? UAL : UAL + '/1';
+    const row = ROWS[0]!;
+    const secret = new Uint8Array(32).fill(26);
+    chain.root = computeFlatKCRootV10([row], [secret]);
+    const commitment = { subject, predicate: DKG + 'privateMerkleRoot', object: `"${ethers.hexlify(secret)}"`, graph };
+    const count = { subject, predicate: DKG + 'privateTripleCount',
+      object: layout === 'split' ? '"1"' : '"1"^^<http://www.w3.org/2001/XMLSchema#integer>',
+      graph: layout === 'split' ? contextGraphMetaUri(CG, ON_CHAIN_CG.toString()) : graph };
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(chain.root)}"`, graph },
+      ...(subject === UAL ? [] : [{ subject, predicate: DKG + 'partOf', object: UAL, graph }]),
+      { subject, predicate: DKG + 'entity', object: row.subject, graph },
+      commitment, count,
+    ]);
+    await insert(contextGraphDataUri(CG), [row]);
+    await expectLegacyCopy(handler());
+    await store.delete([commitment]);
+    await expectMissing(handler());
+  });
+
+  it('keeps a declared zero private count on the public fast path', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const row = ROWS[0]!;
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'entity', object: row.subject, graph },
+      { subject: UAL, predicate: DKG + 'privateTripleCount', object: '"0"', graph },
+    ]);
+    await insert(contextGraphDataUri(CG), [row]);
+    await expectLegacyCopy(handler());
+  });
+
   it.each([0, 1])('needs both distinct publisher commitments when member %i loses its root', async lost => {
     const roots = [new Uint8Array(32).fill(15), new Uint8Array(32).fill(27)];
     chain.root = computeFlatKCRootV10([], roots);

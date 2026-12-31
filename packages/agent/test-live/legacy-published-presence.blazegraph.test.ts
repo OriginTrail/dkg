@@ -121,6 +121,12 @@ it('reads both published and private members in one native Blazegraph snapshot',
         'agent.finalization.legacyRoute', 'agent.finalization.legacyPresence',
       ]);
 
+      await store.insert([first, {
+        subject: token, predicate: 'http://dkg.io/ontology/privateTripleCount',
+        object: '"1"^^<http://www.w3.org/2001/XMLSchema#integer>', graph: contextGraphMetaUri(contextGraphId, '42'),
+      }]);
+      expect((await legacyPublishedPresence(store, direct)).status).toBe('missing');
+
       const named = { contextGraphId, onChainCgId: '42', subGraphName: 'alpha', ual: ual + '-alpha' };
       const sameRoot = 'urn:shared:name';
       const nameRow = (subject: string, name: string) => ({

@@ -4,7 +4,7 @@ import { ethers } from 'ethers';
 import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import {
-  readLegacyPublication, SKOLEM, type Asset, type MemberRead, type PrivateSnapshot, type Status,
+  readLegacyPublication, SKOLEM, type Asset, type MemberRead, type ShareEligibility, type ChildScope, type PrivateSnapshot, type Status,
 } from './legacy-publication-store.js';
 
 type Skip = { mode: 'skip' };
@@ -17,10 +17,10 @@ export type Presence =
   | { status: 'missing'; oldShare: Skip | Recover }
   | { status: 'present'; oldShare: Skip | Compare };
 
-function published(status: 'present' | 'missing', graphs?: readonly string[]): Presence {
-  // Only an established namespace can identify the share to consume.
-  if (status === 'missing') return { status, oldShare: { mode: graphs ? 'recover' : 'skip' } };
-  return { status, oldShare: graphs ? { mode: 'compare', publishedGraphs: graphs } : { mode: 'skip' } };
+function published(status: 'present' | 'missing', share: ShareEligibility): Presence {
+  if (share.mode === 'skip') return { status, oldShare: share };
+  if (status === 'missing') return { status, oldShare: { mode: 'recover' } };
+  return { status, oldShare: { mode: 'compare', publishedGraphs: share.replicas } };
 }
 
 /** A marker alone cannot settle an older asset. Check all linked subjects
@@ -31,11 +31,11 @@ export async function legacyPublishedPresence(store: TripleStore, asset: Asset):
     const next = await readLegacyPublication(store, asset);
     if (next.status === 'unknown') return next;
     if (next.status === 'unmarked') return { status: 'unmarked', oldShare: { mode: 'recover' } };
-    if (next.status !== 'check-members') return published(next.status, next.shareReplicas);
+    if (next.status !== 'check-members') return published(next.status, next.share);
     step = 'member snapshot';
     const status = await verifyMemberSnapshot(next, asset.merkleRoot);
     if (status === 'unknown') return { status, reason: 'inconclusive member snapshot or anchor' };
-    return published(status, next.shareReplicas);
+    return published(status, next.share);
   } catch (error) {
     return { status: 'unknown', reason: `${step}: ${error instanceof Error ? error.message : String(error)}` };
   }
@@ -50,38 +50,30 @@ const MAX_LINKED_READS = 4;
 async function verifyMemberSnapshot(
   { readSnapshot, hasPrivate }: MemberRead, expected?: Uint8Array,
 ): Promise<Status> {
-  const verify = (snapshot: PrivateSnapshot) => verifyPrivateMembers(snapshot, hasPrivate, expected);
-  const direct = await readSnapshot('roots');
-  if (direct.kind !== 'complete') return direct.kind;
-  const status = verify(direct);
-  if (status !== 'mismatch') return status;
-  if (!direct.quads.length) return 'missing';
-  const children = new Set<string>();
-  let bytes = 0;
-  let current = direct;
-  // Bound both work and query size. Follow only the asset's own links,
-  // accumulating the exact subjects so each read can verify the whole copy.
-  for (let pass = 0; pass < MAX_LINKED_READS; pass++) {
-    const before = children.size;
-    for (const { object } of current.quads) {
-      const boundary = object.lastIndexOf(SKOLEM);
-      if (boundary < 0 || children.has(object) || !current.members.has(object.slice(0, boundary)) || !isSafeIri(object)) continue;
-      bytes += Buffer.byteLength(object) + 3;
-      if (bytes > MAX_CHILD_HINT_BYTES) break;
-      children.add(object);
-    }
-    if (children.size === before || bytes > MAX_CHILD_HINT_BYTES) break;
-    const linked = await readSnapshot(children);
-    if (linked.kind !== 'complete') return linked.kind;
-    const linkedStatus = verify(linked);
-    if (linkedStatus !== 'mismatch') return linkedStatus;
-    current = linked;
+  let scope: ChildScope = 'roots';
+  const hints = { children: new Set<string>(), bytes: 0 };
+  for (let pass = 0; ; pass++) {
+    const snapshot = await readSnapshot(scope);
+    if (snapshot.kind !== 'complete') return snapshot.kind;
+    const status = verifyPrivateMembers(snapshot, hasPrivate, expected);
+    if (status !== 'mismatch') return status;
+    if (scope === 'descendants' || (scope === 'roots' && !snapshot.quads.length)) return 'missing';
+    // Disconnected or deeper skolem subjects require one final broad read.
+    scope = pass < MAX_LINKED_READS && extendHints(snapshot, hints) ? hints.children : 'descendants';
   }
-  // Older layouts can include disconnected or deeper skolem subjects.
-  const full = await readSnapshot('descendants');
-  if (full.kind !== 'complete') return full.kind;
-  const result = verify(full);
-  return result === 'mismatch' ? 'missing' : result;
+}
+
+function extendHints(snapshot: PrivateSnapshot, hints: { children: Set<string>; bytes: number }): boolean {
+  const { children } = hints;
+  const before = children.size;
+  for (const { object } of snapshot.quads) {
+    const boundary = object.lastIndexOf(SKOLEM);
+    if (boundary < 0 || children.has(object) || !snapshot.members.has(object.slice(0, boundary)) || !isSafeIri(object)) continue;
+    hints.bytes += Buffer.byteLength(object) + 3;
+    if (hints.bytes > MAX_CHILD_HINT_BYTES) return false;
+    children.add(object);
+  }
+  return children.size > before;
 }
 
 // Missing evidence cannot be repaired by fetching more child statements.
