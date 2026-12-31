@@ -382,6 +382,13 @@ describe('walletOwnerActionSubmitter action shapes', () => {
     expect(h.progress.some(event => event.state === 'confirmed')).toBe(false);
   });
 
+  it('refuses a different mined hash without a replacement notification', async () => {
+    const h = makeHarness();
+    h.waitForTransactionReceipt.mockResolvedValueOnce(receipt(SECOND_ACTION_HASH));
+    await expect(h.submitter.setPrimaryNode('7', '42')).rejects.toBeInstanceOf(WalletTxStepError);
+    expect(h.progress.some(event => event.state === 'confirmed')).toBe(false);
+  });
+
   it('reports the mined replacement on a reverted speed-up', async () => {
     const h = makeHarness();
     h.waitForTransactionReceipt.mockImplementationOnce(async request => {

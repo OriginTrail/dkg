@@ -428,6 +428,17 @@ describe('ConvictionDetailView §8A owner-gating', () => {
       else expect(mocks.walletPrimary).toHaveBeenCalledExactlyOnceWith('7', '42');
       expect(mocks.pcaSetPrimaryNode).not.toHaveBeenCalled();
       await waitForText(container, feedback);
+      if (scenario === 'unconfirmed') {
+        const submit = btn(container, '[data-testid="pca-primary-btn"]');
+        expect(submit.disabled).toBe(true);
+        await act(async () => { submit.click(); });
+        expect(mocks.walletPrimary).toHaveBeenCalledTimes(1);
+        expect(container.textContent).toContain('0xpendingprimary');
+        const check = submit.closest('section')!.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+        await act(async () => { check.click(); });
+        expect(submit.disabled).toBe(false);
+        expect(container.textContent).toContain('0xpendingprimary');
+      }
       expect(container.textContent).not.toContain('Primary node changed to');
     } finally {
       await unmount();

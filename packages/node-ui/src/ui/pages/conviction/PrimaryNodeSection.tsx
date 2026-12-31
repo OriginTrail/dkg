@@ -23,11 +23,13 @@ export function PrimaryNodeSection({ accountId, current, owner, access, ownerTit
   const [node, setNode] = useState('');
   const [state, setState] = usePcaAction();
   const valid = /^[1-9]\d{0,21}$/.test(node) && BigInt(node) < (1n << 72n);
-  const disabled = state.busy || !access.writesEnabled;
+  const [checked, setChecked] = useState(false);
+  const disabled = state.busy || !access.writesEnabled || (!!state.warning && !checked);
   const change = async () => {
     if (disabled || !valid || current === node) return;
     if (access.mode === 'wallet') deviceProgress.begin('primary');
     else deviceProgress.reset();
+    setChecked(false);
     setState({ busy: true, result: null, error: null });
     try {
       const result = await owner.setPrimaryNode(accountId, node);
@@ -58,6 +60,12 @@ export function PrimaryNodeSection({ accountId, current, owner, access, ownerTit
       <Button onClick={change} disabled={disabled || !valid || current === node}
         title={ownerTitle} data-testid="pca-primary-btn">{state.busy ? 'Changing…' : 'Change primary node'}</Button>
       <ActionFeedback state={state} explorer={explorer} onRecheck={refresh} />
+      {state.warning && current !== node && (
+        <label>
+          <input type="checkbox" checked={checked} onChange={event => setChecked(event.target.checked)} />
+          I checked the transaction and confirmed it failed or was dropped.
+        </label>
+      )}
     </section>
   );
 }
