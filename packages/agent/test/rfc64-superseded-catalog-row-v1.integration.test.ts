@@ -218,11 +218,13 @@ describe('a reader of a private graph, after the head of an asset\'s former owne
     const key = swmKaWriteLockKey(CONTEXT_GRAPH_ID, undefined, UAL);
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
-    node.whenChecked(async () => { node.writeLocks.set(key, held); });
+    let taken = false;
+    node.whenChecked(async () => { node.writeLocks.set(key, held); taken = true; });
 
     const applied = node.applyHead();
     try {
       await vi.waitFor(() => {
+        expect(taken).toBe(true);
         expect(node.writeLocks.get(key)).toBeDefined();
         expect(node.writeLocks.get(key)).not.toBe(held);
       }, { timeout: 20_000 });

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import Database from 'better-sqlite3';
 import { startOxigraphSparqlEndpoint } from '../../storage/test/helpers/oxigraph-sparql-endpoint.js';
-import { OxigraphStore, SparqlHttpStore, SharedMemoryLiteralBlobStore, StoreResponseTooLargeError } from '@origintrail-official/dkg-storage';
+import { GraphSetIndexStore, OxigraphStore, SparqlHttpStore, SharedMemoryLiteralBlobStore, StoreResponseTooLargeError } from '@origintrail-official/dkg-storage';
 import { DKGQueryEngine } from '../../query/src/dkg-query-engine.js';
 import { EntityGraphReader } from '../src/entity-search/documents.js';
 import { indexKey } from '../src/entity-search/identity.js';
@@ -32,7 +32,8 @@ async function fixture(count = 3, capacity = 100_000, http = false, blobs = fals
   const endpoint = http ? await startOxigraphSparqlEndpoint() : undefined;
   if (endpoint) cleanup.push(() => endpoint.close());
   const inner = endpoint ? new SparqlHttpStore({ queryEndpoint: endpoint.queryEndpoint, updateEndpoint: endpoint.updateEndpoint }) : new OxigraphStore();
-  const graph = blobs ? new SharedMemoryLiteralBlobStore(inner, { blobDir: join(dir, 'blobs'), thresholdBytes: 40 }) : inner;
+  // As on a node, which keeps the list of graphs in memory.
+  const graph = blobs ? new GraphSetIndexStore(new SharedMemoryLiteralBlobStore(inner, { blobDir: join(dir, 'blobs'), thresholdBytes: 40 })) : inner;
   cleanup.push(() => graph.close());
   const engine = new DKGQueryEngine(graph);
   let permitted = true;
@@ -486,7 +487,7 @@ it('rejects an externalized document before loading its oversized literal', asyn
     { graph: sourceGraph, subject: 'urn:oversized', predicate: 'urn:description', object: JSON.stringify('x'.repeat(1024 * 1024)) },
     { graph: sourceGraph, subject: 'urn:oversized', predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', object: 'urn:Topic' },
   ]);
-  const reads = vi.spyOn(f.graph as unknown as { readBlob(hash: string, constraints: { maxBytes?: number }): Promise<string> }, 'readBlob');
+  const reads = vi.spyOn(SharedMemoryLiteralBlobStore.prototype as unknown as { readBlob(hash: string, constraints: { maxBytes?: number }): Promise<string> }, 'readBlob');
   await expect(f.reader.document({ ...spec, view: 'shared-working-memory' },
     { sourceGraph, entityUri: 'urn:oversized' }, AbortSignal.timeout(5000), performance.now() + 5000))
     .rejects.toMatchObject({ code: 'ENTITY_DOCUMENT_TOO_LARGE' });

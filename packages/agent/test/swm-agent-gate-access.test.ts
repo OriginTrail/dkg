@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import {
   contextGraphDataUri,
@@ -232,9 +232,7 @@ describe('DKGAgent SWM agent-gate access', () => {
     const subject = await insertSharedMemorySecret(agent, contextGraphId, 'CallerScopeSecret');
 
     agent.subscribeToContextGraph(contextGraphId);
-    await flushAsync();
-
-    expect(gossip.subscribed.has(contextGraphWorkspaceTopic(ethers.keccak256(ethers.toUtf8Bytes(contextGraphId)).toLowerCase()))).toBe(true);
+    await vi.waitFor(() => expect(gossip.subscribed.has(contextGraphWorkspaceTopic(ethers.keccak256(ethers.toUtf8Bytes(contextGraphId)).toLowerCase()))).toBe(true), { timeout: 5_000 });
     expect(await internals.canUseSharedMemoryForContextGraph(contextGraphId, {
       callerAgentAddress: deniedRecord.agentAddress,
     })).toBe(false);
@@ -262,9 +260,7 @@ describe('DKGAgent SWM agent-gate access', () => {
     });
 
     agent.subscribeToContextGraph(contextGraphId);
-    await flushAsync();
-
-    expect(gossip.subscribed.has(contextGraphWorkspaceTopic(ethers.keccak256(ethers.toUtf8Bytes(contextGraphId)).toLowerCase()))).toBe(true);
+    await vi.waitFor(() => expect(gossip.subscribed.has(contextGraphWorkspaceTopic(ethers.keccak256(ethers.toUtf8Bytes(contextGraphId)).toLowerCase()))).toBe(true), { timeout: 5_000 });
 
     await agent.store.deleteByPattern({
       graph: contextGraphMetaUri(contextGraphId),

@@ -46,7 +46,7 @@ async function moveActiveSealToNumberedSubject(publisher: DKGPublisher, store: O
   }`);
   const predicates = new Set<string>(Object.values(ASSERTION_SEAL_PREDICATES));
   const sealQuads = result.type === 'quads'
-    ? result.quads.filter((candidate) => predicates.has(candidate.predicate))
+    ? result.quads.filter((candidate) => predicates.has(candidate.predicate)).map((candidate) => ({ ...candidate, graph: metaGraph }))
     : [];
   expect(sealQuads.some(
     (candidate) => candidate.predicate === ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT,

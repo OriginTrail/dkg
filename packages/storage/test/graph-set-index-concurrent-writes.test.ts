@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { isSparqlUpdateOperation } from '@origintrail-official/dkg-core';
 import { GraphSetIndexStore, OxigraphStore, PreparedSubjectProjection, type GraphSetIndexStoreOptions, type Quad, type QueryOptions, type QueryResult } from '../src/index.js';
 import { ATOMIC_GRAPH_REPLACE_STAGING_PREFIX } from '../src/atomic-graph-replace.js';
@@ -30,6 +30,8 @@ abstract class SentWritesStore extends OxigraphStore {
   override insert(...args: Args<'insert'>) { return this.sent(() => super.insert(...args)); }
   override delete(...args: Args<'delete'>) { return this.sent(() => super.delete(...args)); }
   override deleteByPattern(...args: Args<'deleteByPattern'>) { return this.sent(() => super.deleteByPattern(...args)); }
+  /** Sent once on every store: the embedded one does it through `deleteByPattern`. */
+  override async deleteByPatternWithoutCount(...args: Args<'deleteByPatternWithoutCount'>) { await this.sent(() => super.deleteByPattern(...args)); }
   override deleteBySubjectPrefix(...args: Args<'deleteBySubjectPrefix'>) { return this.sent(() => super.deleteBySubjectPrefix(...args)); }
   override dropGraph(...args: Args<'dropGraph'>) { return this.sent(() => super.dropGraph(...args)); }
   override update(...args: Args<'update'>) { return this.sent(() => super.update(...args)); }
@@ -209,12 +211,11 @@ describe('a full listing that writes overtake', () => {
     })();
     const reading = store.listGraphs();
     await hold.reached;
-    await turns(20);
+    await vi.waitFor(() => expect(written).toBeGreaterThan(10), { timeout: 10_000 });
     hold.release();
     await reading;
     writing = false;
     await writer;
-    expect(written).toBeGreaterThan(10);
     expect(inner.listings).toBe(2);
     expect((await store.listGraphs()).sort()).toEqual(await inner.held());
   });

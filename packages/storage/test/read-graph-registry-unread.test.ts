@@ -712,8 +712,7 @@ describe('a registry write that got no answer', () => {
     // The looks at a registry that is read end after a while.
     const look = () => new Promise((resolve) => setTimeout(resolve, 25));
     adapter.registryReads = 0;
-    await look();
-    expect(adapter.registryReads).toBeGreaterThan(0);
+    await vi.waitFor(() => expect(adapter.registryReads).toBeGreaterThan(0), { timeout: 10_000 });
     const later = Date.now() + 60_001;
     vi.spyOn(Date, 'now').mockImplementation(() => later);
     await look();

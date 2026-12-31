@@ -427,9 +427,9 @@ describe('building a read graph', () => {
     adapter.onInsert = undefined;
     let finished = false;
     const job = buildReadGraph(context, vm).then((result) => { finished = true; return result; });
+    await vi.waitFor(() => expect(layer.runtime.mirror.get(fixture.readGraphs.wholeVm)?.state).toBe('building'), { timeout: 10_000 });
     for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve));
     expect(finished).toBe(false);
-    expect(layer.runtime.mirror.get(fixture.readGraphs.wholeVm)?.state).toBe('building');
     release();
     await write;
     expect(await job).toMatchObject({ outcome: 'done' });
@@ -448,7 +448,7 @@ describe('building a read graph', () => {
     // With no row yet, the unregistration passes the registry by, and the build reads the registry from before it.
     const write = store.update!(unregistering, { writtenGraphs: [`${fixture.root}/_meta`] });
     const job = buildReadGraph(context, vm);
-    await vi.waitFor(() => expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('building'));
+    await vi.waitFor(() => expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('building'), { timeout: 10_000 });
     release();
     await write;
     expect(await job).toMatchObject({ outcome: 'lost' });
@@ -1051,7 +1051,7 @@ describe('installing the working-memory identity rule', () => {
       await held;
     };
     const installing = installWorkingMemoryIdentity(context, { defaultAgentAddress: AGENT, peerId: 'peer-1' });
-    await vi.waitFor(() => expect(seen).toHaveLength(2));
+    await vi.waitFor(() => expect(seen).toHaveLength(2), { timeout: 10_000 });
     expect(seen).toEqual(['dirty@5', 'undefined']);
     release();
     expect(await installing).toEqual({ marked: [agentWm], recorded: true });
@@ -1116,14 +1116,14 @@ describe('installing the working-memory identity rule', () => {
     const first = { defaultAgentAddress: AGENT, peerId: 'peer-1' };
     const second = { defaultAgentAddress: `0x${'cd'.repeat(20)}`, peerId: 'peer-1' };
     const installingFirst = installWorkingMemoryIdentity(context, first);
-    await vi.waitFor(() => expect(gates).toHaveLength(1));
+    await vi.waitFor(() => expect(gates).toHaveLength(1), { timeout: 10_000 });
     const installingSecond = installWorkingMemoryIdentity(context, second);
     gates[0]!();
     // After its flush the first finds a newer identity installed, and records nothing.
     expect(await installingFirst).toEqual({ marked: [agentWm], recorded: false });
     expect(recordedWorkingMemoryIdentity(dataDir)).toBeUndefined();
     // The second stores its own mark (the read graph moved again), flushes, and records only when the flush ends.
-    await vi.waitFor(() => expect(gates).toHaveLength(2));
+    await vi.waitFor(() => expect(gates).toHaveLength(2), { timeout: 10_000 });
     expect(await storedRows(adapter)).toEqual({ [agentWm]: 'dirty@6' });
     expect(recordedWorkingMemoryIdentity(dataDir)).toBeUndefined();
     gates[1]!();
@@ -2190,8 +2190,7 @@ describe('the read-graph builder', () => {
     };
     adapter.requests.length = 0;
     const first = buildReadGraph(context, vm);
-    for (let turn = 0; turn < 50 && !holding; turn += 1) await new Promise((resolve) => setImmediate(resolve));
-    expect(holding).toBe(true);
+    await vi.waitFor(() => expect(holding).toBe(true), { timeout: 10_000 });
     const second = buildReadGraph(context, swm);
     for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve));
     expect(adapter.requests.some((request) => request.includes(wholeSwm))).toBe(false);
