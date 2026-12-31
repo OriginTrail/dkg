@@ -1,0 +1,39 @@
+import json
+import unittest
+from unittest.mock import patch
+
+from metadata_evidence import operation_pair, preserves_original_operation
+from verify import valid_operation_pairs
+
+
+def record(operation='op1'):
+    def row(name, text):
+        return {'g': {'type': 'uri', 'value': 'urn:g'}, 's': {'type': 'uri', 'value': 'urn:s'},
+                'p': {'type': 'uri', 'value': 'http://dkg.io/ontology/' + name},
+                'o': {'type': 'literal', 'value': text}}
+    return [row('shareOperationId', operation), row('promoteOperationIntent', json.dumps({
+        'version': 1, 'operationId': operation, 'timestampMs': 1, 'accessPolicy': 'public',
+        'allowedPeers': [], 'confirmationRequired': False,
+    }))]
+
+
+class OperationEvidence(unittest.TestCase):
+    def test_identity_is_separate_from_codec_validity(self):
+        old, new, mismatch, malformed = record(), record('op2'), record(), record()
+        mismatch[0]['o']['value'] = 'op3'
+        malformed[1]['o']['value'] = '{'
+        valid = valid_operation_pairs({'a': old, 'b': new}, {'a': mismatch, 'b': malformed})
+        self.assertEqual(valid, {operation_pair(old), operation_pair(new)})
+        for bad in [[], old[:1], old + old[:1], mismatch, malformed]:
+            self.assertNotIn(operation_pair(bad), valid)
+        self.assertTrue(preserves_original_operation([], new, valid))
+        self.assertTrue(preserves_original_operation(old, old[::-1], valid))
+        self.assertFalse(preserves_original_operation(old, new, valid))
+        self.assertFalse(preserves_original_operation(malformed, malformed, valid))
+
+    @patch('verify.subprocess.run')
+    def test_partial_or_untyped_verdicts_are_not_accepted(self, run):
+        for response in ('[]', '[1]', '[true,false]'):
+            run.return_value.stdout = response
+            with self.assertRaises(ValueError):
+                valid_operation_pairs({'a': record()})
