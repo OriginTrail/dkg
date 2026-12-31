@@ -18,7 +18,10 @@ const STEP_LIMITS_MINUTES = 120;
 
 /** Every suite in its order: the comprehensive ones, then the extras. */
 export function readSuites(file = new URL('../../../devnet/suites.json', import.meta.url)) {
-  const { comprehensive, networkExtras } = JSON.parse(readFileSync(file, 'utf8'));
+  return suitesFromManifest(JSON.parse(readFileSync(file, 'utf8')));
+}
+
+export function suitesFromManifest({ comprehensive, networkExtras }) {
   if (!Array.isArray(comprehensive) || !Array.isArray(networkExtras)) {
     throw new Error('devnet/suites.json of this version has no list of network suites');
   }
