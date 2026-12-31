@@ -351,6 +351,8 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
       expect(await count(`SELECT ?y WHERE { ${statement} OPTIONAL { ?x <${SECRET}> ?y } }`)).toEqual(['1']);
       expect(await count(`${statement} FILTER(1 = 1)`, 'COUNT(*) + 1')).toEqual(['2']);
       expect(await count(elsewhere)).toEqual(['0']);
+      // Two matches without variables are two rows.
+      if (!options.includeSharedMemory) expect(await count(`{ ${statement} } UNION { ${statement} }`)).toEqual(['2']);
       expect(await count(`${statement} FILTER(1 = 2)`)).toEqual(['0']);
     });
 
