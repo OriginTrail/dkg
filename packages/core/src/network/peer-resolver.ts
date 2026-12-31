@@ -46,7 +46,7 @@ import type {
   PeerConnectOpts,
 } from './network.js';
 import { createBoundedKeyedLimiter } from '../bounded-denial-logger.js';
-import { MAX_REFRESH_DIAL_MS, DialHistory, PeerConnectionUnresolvedError, type PeerDialHistory } from './network.js';
+import { MAX_REFRESH_DIAL_MS, refreshCandidateTimeout, DialHistory, PeerConnectionUnresolvedError, type PeerDialHistory } from './network.js';
 import { startRequestAbortLifecycle } from '../request-abort-lifecycle.js';
 import { resolveWithinAbort } from '../abort-boundary.js';
 import type { NetworkStateRegistry } from './network-state-registry.js';
@@ -601,6 +601,8 @@ export class PeerResolver {
       try {
         const result = await resolveWithinAbort(() => dial(fresh, {
           ...options, phase: 'refresh', fallback: 'none', signal: deadline,
+          candidateTimeoutMs: supportsPeerConnection(this.network) && this.network.plansRefreshTimeouts
+            ? options.candidateTimeoutMs : refreshCandidateTimeout(fresh.length, options.candidateTimeoutMs),
         }), deadline);
         if (!result) throw deadline.reason;
         return result;

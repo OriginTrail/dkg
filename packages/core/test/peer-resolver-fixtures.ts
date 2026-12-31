@@ -90,6 +90,7 @@ export function installDialAdapter(
     libp2p: { ...host, peerStore: { merge: async () => undefined } },
     getConfiguredRelayTargets: () => relays,
   } as unknown as DKGNode);
+  net.plansRefreshTimeouts = adapter.plansRefreshTimeouts;
   net.createDialHistory = adapter.createDialHistory.bind(adapter);
   net.connectPeer = adapter.connectPeer.bind(adapter);
   if (recovery) net.tryConnectRecoveryStage = adapter.tryConnectRecoveryStage.bind(adapter);

@@ -655,6 +655,9 @@ describe('connectLibp2pPeer', () => {
       expect(host.dial).toHaveBeenCalledTimes(4);
       expect(history.canRefresh(circuitThrough(relays[4]!))).toBe(false);
       const untried = circuitThrough(relays[4]!);
+      await expect(connectLibp2pPeer(host, TARGET, [untried], { ...options, fallback: 'none' }))
+        .rejects.toMatchObject({ code: 'PEER_CONNECTION_UNRESOLVED' });
+      expect(host.dial).toHaveBeenCalledTimes(4);
       const freshCircuit = circuitThrough(SEVEN_CONFIGURED_RELAYS[6]!);
       expect(history.canRefresh(freshCircuit)).toBe(true);
       await expect(connectLibp2pPeer(host, TARGET, [untried, TARGETLESS_DIRECT, freshCircuit], {

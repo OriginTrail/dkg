@@ -86,6 +86,14 @@ export class DialHistory implements PeerDialHistory {
 export const DEFAULT_CANDIDATE_TIMEOUT_MS = 5_000;
 
 export const MAX_REFRESH_DIAL_MS = 10_000;
+const MIN_REFRESH_CANDIDATE_MS = 2_000;
+
+/** Limit a fresh route without extending either deadline or a shorter caller cap. */
+export function refreshCandidateTimeout(count: number, cap = DEFAULT_CANDIDATE_TIMEOUT_MS): number {
+  if (!count) return cap;
+  return Math.min(cap, Math.max(MIN_REFRESH_CANDIDATE_MS, Math.floor(MAX_REFRESH_DIAL_MS / count)));
+}
+
 export type PeerConnectOpts = (
   | { phase?: 'initial'; dialContext?: PeerDialHistory; fallback?: 'none' | 'relays' | 'all' }
   | { phase: 'refresh'; dialContext: PeerDialHistory; fallback?: 'none' }
@@ -213,6 +221,9 @@ export interface Network {
  * and open protocol streams.
  */
 export interface PeerConnectionNetwork extends Network {
+  /** Opt in only when the transport divides the shared budget across usable routes itself. */
+  plansRefreshTimeouts?: boolean;
+
   /** Transport-specific route equivalence and fallback reservations. */
   createDialHistory?(peerId: NodeIdentity): PeerDialHistory;
   /**

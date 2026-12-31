@@ -31,6 +31,7 @@ const DEFAULT_DIAL_TIMEOUT_MS = 10_000;
 const DEFAULT_FIND_PEER_TIMEOUT_MS = 5_000;
 
 export class LibP2PNetwork implements PeerConnectionNetwork {
+  readonly plansRefreshTimeouts = true;
   private readonly node: DKGNode;
 
   constructor(node: DKGNode) {

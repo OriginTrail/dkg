@@ -340,6 +340,22 @@ describe('stale address recovery', () => {
     }
     const silent = Array.from({ length: 8 }, (_, i) => `/ip4/178.104.54.${100 + i}/tcp/9090`);
 
+    it('divides the refresh time for a transport that only observes the supplied per-route cap', async () => {
+      const { resolver, net } = fixture();
+      const fresh = silent.slice(0, 4);
+      net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? fresh : [old];
+      const calls: string[] = [];
+      vi.spyOn(net, 'connectPeer').mockRejectedValueOnce(refused)
+        .mockImplementation(async (_, routes, options) => {
+          calls.push(routes[0]!);
+          await new Promise(resolve => setTimeout(resolve, options?.candidateTimeoutMs));
+          calls.push(routes[1]!);
+        });
+      expect(await ended(() => resolver.connect(peer, { candidateTimeoutMs: 10_000 })))
+        .toMatchObject({ value: { status: 'connected' }, ms: 2_500 });
+      expect(calls).toEqual(fresh.slice(0, 2));
+    });
+
     it.each([false, true])('settles even when the transport ignores cancellation (late=%s)', async late => {
       const { resolver, net } = fixture();
       net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [moved] : [old];
@@ -628,11 +644,11 @@ describe('stale address recovery', () => {
       const { net, resolver } = fixture();
       net.__findPeerImpl = network.findPeer.bind(network);
       const dial = vi.spyOn(net, 'connectPeer').mockImplementationOnce(async () => {
-        expect(provider).not.toHaveBeenCalled();
         throw new Error('connection refused');
       }).mockResolvedValueOnce(undefined);
       await expect(resolver.connect(peer)).resolves.toEqual({ status: 'connected', resolvedAddresses: [moved] });
       expect(dial.mock.calls.map(([, routes]) => routes)).toEqual([[old], [moved]]);
+      expect(dial.mock.invocationCallOrder[0]).toBeLessThan(provider.mock.invocationCallOrder[0]!);
       expect(provider).toHaveBeenCalledTimes(1);
       expect(provider.mock.calls[0]?.[0]).toEqual(id.toMultihash().bytes);
     } finally {

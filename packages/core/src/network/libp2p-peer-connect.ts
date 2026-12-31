@@ -3,7 +3,7 @@ import type { PeerId } from '@libp2p/interface';
 import { multiaddr, type Component, type Multiaddr } from '@multiformats/multiaddr';
 import { isPublicLikeAddress, isUnspecifiedAddress } from './address-policy.js';
 import type { Address, NodeIdentity, PeerConnectOpts, PeerRecoveryStageOpts } from './network.js';
-import { DEFAULT_CANDIDATE_TIMEOUT_MS, MAX_REFRESH_DIAL_MS, DialHistory, PeerConnectionUnresolvedError } from './network.js';
+import { DEFAULT_CANDIDATE_TIMEOUT_MS, refreshCandidateTimeout, DialHistory, PeerConnectionUnresolvedError } from './network.js';
 import { canonicalPeerIdString, type CanonicalPeerId } from './peer-id.js';
 import type { ConfiguredRelayTarget } from './relay-target.js';
 import { startRequestAbortLifecycle } from '../request-abort-lifecycle.js';
@@ -54,7 +54,6 @@ function trimTrailingSlashes(value: string): string {
   return end === value.length ? value : value.slice(0, end);
 }
 
-const MIN_REFRESH_CANDIDATE_MS = 2_000;
 export type Libp2pPeerConnectOpts = PeerConnectOpts & {
   /** Canonical relay targets owned by the libp2p transport. */
   configuredRelayTargets?: readonly ConfiguredRelayTarget[];
@@ -361,12 +360,14 @@ function dialPlan(
 
   // Only usable, distinct fresh routes participate in the time split.
   // A short-lived hint is not a full attempt at the resolver's budget.
-  const candidates = refresh
-    ? planned.filter(candidate => options.dialContext.canRefresh(candidate.address)) : planned;
-  const cap = options.candidateTimeoutMs ?? DEFAULT_CANDIDATE_TIMEOUT_MS;
-  const candidateTimeoutMs = refresh && candidates.length
-    ? Math.min(cap, Math.max(MIN_REFRESH_CANDIDATE_MS, Math.floor(MAX_REFRESH_DIAL_MS / candidates.length)))
-    : cap;
+  // Before phase was introduced, fallback:none plus history meant a
+  // filtered retry. An explicit initial walk still handles its own history.
+  const history = refresh || (options.phase === undefined && fallbackPolicy === 'none')
+    ? options.dialContext : undefined;
+  const candidates = history ? planned.filter(candidate => history.canRefresh(candidate.address)) : planned;
+  const candidateTimeoutMs = refresh
+    ? refreshCandidateTimeout(candidates.length, options.candidateTimeoutMs)
+    : options.candidateTimeoutMs ?? DEFAULT_CANDIDATE_TIMEOUT_MS;
   // Reserve all configured circuits, even those skipped by the relay budget.
   if (!refresh && options.dialContext) {
     for (const candidate of planned) options.dialContext.excludeFromRefresh(candidate.address);
