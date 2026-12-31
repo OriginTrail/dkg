@@ -336,9 +336,9 @@ gh workflow run blazegraph-tests.yml --ref main -f machines=1 -f files=packages/
   night to night. Most of them test something that only the built-in store has, or expect it to answer at once. Those
   under `fault` have an issue, and nobody has looked at those under `open` yet.
 - **What counts as new.** A red case that isn't on the list with this error, stays red when its file runs a second time
-  alone, and doesn't fail with the same error on the built-in store of the same machine. When there was no time for one
+  alone, and doesn't fail with the same text on the built-in store of the same machine. When there was no time for one
   of these tries, or the case didn't run in it, the page says so beside the case, and likewise when it fails there with
-  another error. It shows such cases with their first line, and next to it the files that didn't end, ran with neither
+  another text. It shows such cases with their first line, and next to it the files that didn't end, ran with neither
   store or skipped every case. It also says when a night has far fewer files that open a store than `withStore` on the
   list. An error that no case waited for is on the page, too, but doesn't count.
 - **After a night.** Correct the node or the test, or put the case on the list under its reason. The artifact `blazegraph-tests`
@@ -346,11 +346,13 @@ gh workflow run blazegraph-tests.yml --ref main -f machines=1 -f files=packages/
   `seconds.json` with the times by which the files are shared out, and a `results.json` with every reason. Take over from
   them what you have looked at. A file that was renamed is on the page as gone: rename it on the list, too.
 - **Tests with Blazegraph cases of their own** run those, too: every file gets the address of an empty namespace in
-  `BLAZEGRAPH_TEST_URL`. The nightly uses the image that nodes run, while the lane in `ci.yml` has an older server.
+  `BLAZEGRAPH_TEST_URL`. The nightly uses the image that nodes run, while the lane in `ci.yml` has an older server. In
+  the comparison with the built-in store these cases are skipped, because they would only ask Blazegraph once more.
 - **A store that opens in another process** stays what the test names, for example when it starts a whole node. For those the
   local networks have Blazegraph nodes.
-- **A control runs first on every machine** (`blazegraph-tests/works.control.mjs`). It fails when the tests would quietly
-  use the built-in store, and then nothing else runs there.
+- **A control runs first on every machine**, once with each store (`blazegraph-tests/works.control.mjs`). It fails when
+  the tests would quietly use the built-in store, when the comparison wouldn't use it, or when a clock that a test moves
+  doesn't wait for the store. Then nothing else runs there.
 
 To try one file on your machine, in an installed and built checkout with Docker:
 
