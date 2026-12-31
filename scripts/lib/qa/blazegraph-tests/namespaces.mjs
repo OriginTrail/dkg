@@ -37,12 +37,14 @@ export function namespaceFor(path, options, xml) {
 
 /**
  * The `fetch` of the storage package's adapters (`store-plugin.mjs`). A request to one of our namespaces takes Node's own,
- * and every other one what stands in its place now, such as the answers that a test gives.
+ * and every other one what stands in its place now, such as the answers that a test gives. So does the namespace whose
+ * address a test file gets: what a test puts in front of that server is meant for it.
  */
 export function fetchForStore(url, init) {
   if (String(url).startsWith(SERVER)) state.asked = true;
   const node = globalThis[Symbol.for('blazegraph-tests-node')];
-  if (!node || !OURS.test(String(url))) return globalThis.fetch(url, init);
+  const given = process.env.BLAZEGRAPH_TEST_URL;
+  if (!node || !OURS.test(String(url)) || (given && String(url).startsWith(given))) return globalThis.fetch(url, init);
   const { signal } = init ?? {};
   if (!signal || signal instanceof node.AbortSignal) return node.fetch(url, init);
   // Node's fetch takes no signal of a browser environment.

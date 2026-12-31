@@ -108,6 +108,13 @@ test('the store asks its server itself, whatever a test puts in the place of fet
   assert.equal(await fetchForStore('http://127.0.0.1:9999/bigdata/namespace/kb/sparql'), 'the test');
   assert.equal(await fetchForStore('/api/query'), 'the test');
 
+  // The namespace whose address the file was given: a test puts its own fetch in front of that server on purpose.
+  const given = ours.replace('01234567', '76543210');
+  const address = process.env.BLAZEGRAPH_TEST_URL;
+  t.after(() => { if (address === undefined) delete process.env.BLAZEGRAPH_TEST_URL; else process.env.BLAZEGRAPH_TEST_URL = address; });
+  process.env.BLAZEGRAPH_TEST_URL = given;
+  assert.deepEqual([await fetchForStore(given), await fetchForStore(ours)], ['the test', 'the server']);
+
   // A browser environment has a signal of its own, which Node's fetch refuses.
   const foreign = Object.assign(new EventTarget(), { aborted: false, reason: undefined });
   await fetchForStore(ours, { signal: foreign });
