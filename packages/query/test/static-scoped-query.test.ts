@@ -39,7 +39,8 @@ describe('static scoped query admission', () => {
   it.each(['includeSharedMemory', 'includeWorkspace'] as const)('bypasses occupied discovery in the combined %s route', async option => {
     const store = new OxigraphStore();
     try {
-      await store.insert([{ subject: 'urn:item', predicate: SCHEMA_NAME, object: '"scoped"', graph: META }]);
+      // Two rows with the same name: the combined route gives each row once, also when it asks once.
+      await store.insert(['urn:item', 'urn:other'].map(subject => ({ subject, predicate: SCHEMA_NAME, object: '"scoped"', graph: META })));
       store.listGraphs = async () => { throw new Error('catalog lane occupied'); };
       const query = store.query.bind(store);
       const caller = vi.spyOn(store, 'query').mockImplementation((sparql, options) => {
