@@ -2,10 +2,12 @@ import type { PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sp
 
 function freshNames(taken: Iterable<string>): (preferred: string) => string {
   const used = new Set(taken);
+  const suffixes = new Map<string, number>();
   return (preferred) => {
     let name = preferred;
-    let suffix = 0;
+    let suffix = suffixes.get(preferred) ?? 0;
     while (used.has(name)) name = `${preferred}${suffix++}`;
+    suffixes.set(preferred, suffix);
     used.add(name);
     return name;
   };
