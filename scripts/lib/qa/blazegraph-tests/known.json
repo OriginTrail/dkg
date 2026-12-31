@@ -18,6 +18,7 @@
   "packages/storage/test/read-graph-kill-at-commit.test.ts": "Stops a process while the built-in store writes its file.",
   "packages/storage/test/read-graph-snapshot-import-restart.test.ts": "Reads a copy of the built-in store's file.",
   "packages/cli/test/publisher-offline-read-only.test.ts": "Opens the built-in store's file for reading only.",
+  "packages/cli/test/semantic-runtime-safe-llm-adapter.test.ts": "Opens no store, and one case needs a Rust program that is not built here.",
   "packages/cli/test/context-graph-restored-empty-vm.evm.test.ts": "Prepares the built-in store's file for a second process.",
   "packages/agent/test/vm-recovery-busy-peers.test.ts": "Asks the store all through hours of a moved clock. Over HTTP that takes a quarter of an hour, longer than its cases may.",
   "packages/agent/test/share-access-settings.test.ts": "Goes through 16 combinations in most of its 83 cases. Over HTTP that takes more than an hour, and a case more than its two minutes."
