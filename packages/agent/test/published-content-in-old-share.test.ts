@@ -184,7 +184,8 @@ describe('a published asset held only as an old share', () => {
     expect(await store.countQuads(PUBLISHED)).toBe(0);
   });
 
-  it.each([true, false])('checks all 1,025 roots and still tries a matching share (complete=%s)', async complete => {
+  it.each([-1, 0, 1_024])('checks all 1,025 roots and still tries a matching share (missing index %i)', async omitted => {
+    const complete = omitted === -1;
     const rows = Array.from({ length: 1_025 }, (_, i) => ({ ...ROWS[0]!, subject: 'urn:entity:' + String(i).padStart(4, '0') }));
     const graph = contextGraphMetaUri(CG);
     await store.insert([
@@ -193,7 +194,7 @@ describe('a published asset held only as an old share', () => {
     ]);
     chain.leafCount = async () => rows.length;
     chain.root = computeFlatKCRootV10(rows, []);
-    const held = complete ? rows : rows.slice(1);
+    const held = rows.filter((_, index) => index !== omitted);
     expect(held).toHaveLength(complete ? 1_025 : 1_024);
     const read = vi.spyOn(store, 'query');
     await insert(contextGraphDataUri(CG), held);
