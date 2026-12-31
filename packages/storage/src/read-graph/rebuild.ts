@@ -55,7 +55,7 @@ import { isStoreOperationNotStarted } from '../store-operation-outcome.js';
 import type { QueryOptions } from '../triple-store.js';
 import { declaredBatchTargetMs, missingReadGraphMethods, streamingAdapterOf, type ReadGraphAdapterCapabilities } from './adapter-contract.js';
 import { timed } from './batch-clock.js';
-import { expiredInStoreQueue, mayGoAgain, waitToGoAgain } from './batch-sends.js';
+import { expiredInStoreQueue, expiredUnsentQuery, mayGoAgain, waitToGoAgain } from './batch-sends.js';
 import {
   mayResumeReadGraphBuild,
   readGraphBuildProgressDelete,
@@ -313,12 +313,12 @@ class ReadGraphJob extends ReadGraphLifecycle {
    * expired in the store queue and so was never sent. The step takes its locks itself, so writes to the member graphs
    * pass between two tries, and none of them waits for more than one request that expires.
    */
-  async again<T>(step: () => Promise<T>): Promise<T> {
+  async again<T>(step: () => Promise<T>, eligible = expiredInStoreQueue): Promise<T> {
     for (let attempt = 1; ; attempt += 1) {
       try {
         return await step();
       } catch (error) {
-        if (this.kind !== 'build' || !expiredInStoreQueue(error) || !(await this.retries(error, attempt))) throw error;
+        if (this.kind !== 'build' || !(await this.retries(error, attempt, eligible))) throw error;
       }
     }
   }
@@ -389,17 +389,12 @@ class ReadGraphJob extends ReadGraphLifecycle {
   }
 
   // Only the unlocked build loop may wait here. The initial removal probe runs under the graph lock.
-  private async dropProbe(inService: () => boolean): Promise<boolean | undefined> {
-    for (let attempt = 1; ; attempt++) {
+  private dropProbe(inService: () => boolean): Promise<boolean | undefined> {
+    return this.again(async () => {
       this.context.signal?.throwIfAborted();
       if (this.restarted() || !inService()) return undefined;
-      try {
-        return await this.holdsTriple();
-      } catch (error) {
-        const unsent = expiredInStoreQueue(error) && isStoreOperationNotStarted(error, 'query');
-        if (this.kind !== 'build' || !unsent || !(await this.retries(error, attempt))) throw error;
-      }
-    }
+      return this.holdsTriple();
+    }, expiredUnsentQuery);
   }
 
   /** Empty the read graph in fenced batches, sized by time like the copies. `false` when its row moved on. */
@@ -583,9 +578,9 @@ class ReadGraphJob extends ReadGraphLifecycle {
    * Whether a batch that failed with `error` goes again ({@link mayGoAgain}), for at most `batchAttempts` sends in all: after
    * a wait, and after foreground work that waits on the store, since a batch in the store's queue holds the read graph's lock.
    */
-  private async retries(error: unknown, attempt: number): Promise<boolean> {
+  private async retries(error: unknown, attempt: number, eligible = (failure: unknown) => mayGoAgain(failure, this.serialUpdates)): Promise<boolean> {
     const signal = this.context.signal;
-    if (signal?.aborted || attempt >= this.batching.batchAttempts || !mayGoAgain(error, this.serialUpdates)) return false;
+    if (signal?.aborted || attempt >= this.batching.batchAttempts || !eligible(error)) return false;
     this.trace.passed(error);
     await waitToGoAgain(attempt, this.batching, signal);
     await this.pause(0);
