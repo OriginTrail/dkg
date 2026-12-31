@@ -102,6 +102,7 @@ describe('worker catch-up retry folding', () => {
     expect(sharedCalls).toBe(2);
     expect(result.peersSucceeded).toBe(1);
     expect(result.deferredBackpressure).toBe(0);
+    expect(result.diagnostics?.sharedMemory.deferredBackpressure).toBe(0);
     expect(result.diagnostics?.attemptTotals).toMatchObject({
       durable: { attempts: 1, bytesReceived: 10, completedPhases: 1 },
       sharedMemory: { attempts: 2, bytesReceived: 20, completedPhases: 2, failedPhases: 1, deferredBackpressure: 1 },

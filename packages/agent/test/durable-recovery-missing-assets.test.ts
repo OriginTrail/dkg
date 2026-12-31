@@ -1,3 +1,4 @@
+import { collectCatchupAttempts } from '../src/sync/catchup-attempt-totals.js';
 import { exactRecoveryActionOutcome } from '../src/sync/durable-recovery-action.js';
 import type { DurableRecoveryRoundOutcome } from '../src/sync/durable-recovery-round.js';
 import { describe, expect, it, vi } from 'vitest';
@@ -98,6 +99,15 @@ describe('durable recovery fetches the assets a held generation lacks', () => {
     expect(f.exactRequests).toEqual([['ual-1', 'ual-2'], ['ual-9']]);
     expect(f.offered).toEqual([true, true]);
     expect(execution.slices).toBe(4);
+    // The worker gets one combined result. The direct path sees one
+    // result per peer. Both must account for all four slices once.
+    for (const answers of [[execution.result], execution.peerResults.map(row => row.result)]) {
+      const diagnostics = {};
+      const collect = collectCatchupAttempts(diagnostics);
+      for (const answer of answers) collect('durable', answer);
+      collect('sharedMemory', { deferredBackpressure: 1 });
+      expect(diagnostics).toMatchObject({ attemptTotals: { durable: { attempts: 4, insertedDataTriples: 14 } } });
+    }
     expect(execution.result.insertedDataTriples).toBe(14);
   });
 

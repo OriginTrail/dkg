@@ -1,3 +1,4 @@
+import { addAttempts, type Counts } from './catchup-attempt-totals.js';
 import type { GraphOwnedRecoveryInput } from './requester/graph-owned-recovery.js';
 import {
   exactRecoveryActionOutcome, observationOf, recoveryActionDiagnostics, runRecoveryRequest,
@@ -162,6 +163,7 @@ function withProgressTotals(
 type MutablePeerExecution = {
   diagnostics: DurableRecoveryDiagnostics;
   progressTotals: ProgressTotals;
+  counts: Counts;
 };
 
 type LocalStop = { stop: 'local'; refusal: NonNullable<DurableSyncResult['notAttempted']>; eligibilityFailed?: true };
@@ -323,15 +325,18 @@ export class DurableRecoveryRunner {
     let lastPeerId: string | undefined;
     let lastDiagnostics = recoveryActionDiagnostics(createIncompleteDurableSyncResult());
     let safeOffset = 0;
+    const counts: Counts = { attempts: 0 };
     const peerExecutions = new Map<string, MutablePeerExecution>();
     const metaContinuations = new Map<string, DurableMetaContinuation>();
 
     const recordPeerSlice = (peerId: string, diagnostics: DurableRecoveryDiagnostics): void => {
       let execution = peerExecutions.get(peerId);
       if (!execution) {
-        execution = { diagnostics, progressTotals: createProgressTotals() };
+        execution = { diagnostics, progressTotals: createProgressTotals(), counts: { attempts: 0 } };
         peerExecutions.set(peerId, execution);
       }
+      addAttempts(counts, diagnostics);
+      addAttempts(execution.counts, diagnostics);
       execution.diagnostics = diagnostics;
       accumulateProgress(execution.progressTotals, diagnostics);
     };
@@ -350,7 +355,7 @@ export class DurableRecoveryRunner {
         }
       }
       const peers = [...peerExecutions].map(([peerId, execution]) => ({
-        peerId, diagnostics: withProgressTotals(execution.diagnostics, execution.progressTotals),
+        peerId, counts: execution.counts, diagnostics: withProgressTotals(execution.diagnostics, execution.progressTotals),
       }));
       let diagnostics = withProgressTotals(lastDiagnostics, progressTotals);
       if (outcome !== 'terminal' && peers.length > 1) {
@@ -370,9 +375,11 @@ export class DurableRecoveryRunner {
         // An ineligible continuation cannot erase evidence from slices that ran.
         ...interrupted,
         result: local && !slices ? skippedDurableSync(local.refusal)
-          : { ...diagnostics, ...interrupted, complete: outcome === 'terminal' },
-        peerResults: peers.map(({ peerId, diagnostics }) => ({ peerId,
+          : { ...diagnostics, ...interrupted, complete: outcome === 'terminal',
+              ...(counts.attempts > 1 ? { recoveryAttempts: counts } : {}) },
+        peerResults: peers.map(({ peerId, diagnostics, counts: perPeer }) => ({ peerId,
           result: { ...(outcome === 'deferred' && peerId === lastPeerId ? deferred(diagnostics) : diagnostics),
+            ...(perPeer.attempts > 1 ? { recoveryAttempts: perPeer } : {}),
             ...interrupted, complete: outcome === 'terminal' && peerId === lastPeerId } })),
         slices,
         ...(lastPeerId ? { peerId: lastPeerId } : {}),
