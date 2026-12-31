@@ -4,7 +4,7 @@ import type { GraphAccess } from './sparql-graph-access.js';
 import { hasAggregation } from './sparql-solution-set-modifiers.js';
 import { createBlankNodeRenamer, type VariableAllocator } from './sparql-rewrite-names.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
-import { isSparqlKeyword, orderExpressions, readSparqlAssignment, resolveSelectProjection, selectBodyVariables, type SolutionSelect, type ResolvedSelect, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
+import { isSparqlKeyword, orderExpressions, visitGroupBindings, readSparqlAssignment, resolveSelectProjection, selectBodyVariables, type SolutionSelect, type ResolvedSelect, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
 
 // One budget for the entire expansion, including copies inside replays.
 const MAX_SUBQUERY_BRANCHES = 128;
@@ -13,7 +13,7 @@ interface SourceSpan { start: number; end: number }
 type Operand = SourceSpan & (
   | { kind: 'omit' }
   | { kind: 'join'; plan: SelectPlan }
-  | { kind: 'minus'; plan: SelectPlan; domain: string[] }
+  | { kind: 'minus'; body: ScopePlan; domain: string[] }
 );
 interface ScopePlan extends SourceSpan { children: Operand[] }
 interface SelectLayout {
@@ -220,21 +220,51 @@ function planLocalSubqueries(scope: PreparedSparqlQuery): ScopePlan | undefined 
     if (span.open === openingTokenIndex && span.close === closingTokenIndex) return;
   }
 
-  function planOperand(node: ResolvedSelect, willReplay: boolean): Operand {
-    const { entry, outputs } = node;
-    const { open, close } = operand(entry);
-    if (isSparqlKeyword(tokens, open - 1, 'MINUS')) {
-      const span = { start: tokens[open - 1]!.start, end: tokens[close]!.end };
-      if (!outputs.length) {
-        // An empty visible domain cannot remove a mapping. Drop the
-        // optional group separator too, even across whitespace or comments.
-        const separator = tokens[close + 1];
-        return { start: span.start, end: separator?.raw === '.' ? separator.end : span.end, kind: 'omit' };
+  // A MINUS may contain multiple subqueries and ordinary patterns. Guard
+  // the entire right group, using its public domain before graph injection.
+  function planGroup(nodes: ResolvedSelect[], open: number, close: number, willReplay: boolean): Operand[] {
+    if (!nodes.length) return [];
+    const nested = new Map(nodes.map(node => [node.entry.selectTokenIndex, node]));
+    const operands: Operand[] = [];
+    for (let i = open + 1; i < close; i++) {
+      const child = nested.get(i);
+      if (child) {
+        const end = child.entry.endTokenIndex;
+        operands.push({ kind: 'join', start: tokens[i]!.start, end: tokens[end]!.start, plan: planSelect(child, willReplay) });
+        i = end;
+        continue;
       }
-      return { ...span, kind: 'minus', domain: outputs.map(output => output.source), plan: planSelect(node, willReplay) };
+      if (!isSparqlKeyword(tokens, i, 'MINUS') || tokens[i + 1]?.raw !== '{') continue;
+      const last = scope.structure.braces.matchingTokenIndexes[i + 1];
+      if (last == null || last >= close) throw new ScopedQueryViolationError('invalid MINUS operand');
+      const inside = nodes.filter(({ entry }) => entry.selectTokenIndex > i && entry.selectTokenIndex < last);
+      if (inside.length) {
+        const names = new Map<string, string>();
+        visitGroupBindings(scope, i + 1, last, (index, name) => names.set(name, tokens[index]!.raw), index => {
+          const select = nested.get(index);
+          if (!select) return;
+          for (const output of select.outputs) names.set(output.logicalName, output.source);
+          return select.entry.endTokenIndex;
+        });
+        const span = { start: tokens[i]!.start, end: tokens[last]!.end };
+        if (names.size) {
+          const body = { start: tokens[i + 1]!.end, end: tokens[last]!.start,
+            children: planGroup(inside, i + 1, last, willReplay) };
+          operands.push({ ...span, kind: 'minus', domain: [...names.values()], body });
+        } else {
+          // Removing the empty-domain group must consume its separator too.
+          const separator = tokens[last + 1];
+          operands.push({ ...span, end: separator?.raw === '.' ? separator.end : span.end, kind: 'omit' });
+        }
+      }
+      i = last;
     }
-    return { start: tokens[entry.selectTokenIndex]!.start, end: tokens[entry.endTokenIndex]!.start,
-      kind: 'join', plan: planSelect(node, willReplay) };
+    return operands;
+  }
+
+  function isVolatile(child: Operand): boolean {
+    if (child.kind === 'minus') return child.body.children.some(isVolatile);
+    return child.kind === 'join' && child.plan.volatile;
   }
 
   function planSelect(select: ResolvedSelect, willReplay: boolean): SelectPlan {
@@ -271,8 +301,8 @@ function planLocalSubqueries(scope: PreparedSparqlQuery): ScopePlan | undefined 
       return { kind: 'page' as const };
     }
     const strategy = chooseStrategy();
-    const children = select.children.map(child => planOperand(child, willReplay || strategy.kind === 'page'));
-    const descendant = children.some(child => child.kind !== 'omit' && child.plan.volatile);
+    const children = planGroup(select.children, where.openingTokenIndex, where.closingTokenIndex, willReplay || strategy.kind === 'page');
+    const descendant = children.some(isVolatile);
     const volatile = local.volatile || descendant;
     const layout: SelectLayout = {
       head: { start: from, end: first.start },
@@ -290,8 +320,8 @@ function planLocalSubqueries(scope: PreparedSparqlQuery): ScopePlan | undefined 
     return { ...layout, ...strategy, volatile, page, tieBreak };
   }
 
-  return { start: openEnd, end: close, children: top.map(entry =>
-    planOperand(resolveSelectProjection(scope, entry), false)) };
+  const children = planGroup(top.map(entry => resolveSelectProjection(scope, entry)), openingTokenIndex, closingTokenIndex, false);
+  return { start: openEnd, end: close, children };
 }
 
 function renderLocalSubqueries(
@@ -307,7 +337,7 @@ function renderLocalSubqueries(
   function renderOperand(operand: Operand, copy: Copy): string {
     if (operand.kind === 'omit') return '';
     if (operand.kind === 'join') return renderSelect(operand.plan, copy);
-    const { plan, domain: minus } = operand;
+    const { body, domain: minus } = operand;
     reserve(minus.length, 'MINUS alternatives');
     // Graph identity alone cannot make two disjoint domains overlap.
     // Each emitted copy needs private marks, even inside a parent replay.
@@ -315,7 +345,11 @@ function renderLocalSubqueries(
     const mark = domain.map(({ name, flag }) => `BIND(BOUND(${name}) AS ${flag})`).join(' ');
     const choices = domain.map(({ flag }) => `{ VALUES ${flag} { true } }`).join(' UNION ');
     const overlap = domain.map(({ name, flag }) => `(BOUND(${flag}) && BOUND(${name}))`).join(' || ');
-    return ` ${mark} MINUS { { ${renderSelect(plan, copy)} } { ${choices} } FILTER(${overlap}) } `;
+    const right = render(body.start, body.end, body.children, copy);
+    // Keep computed bindings local to the right operand before testing
+    // domain overlap. A backend may otherwise lift a BIND out of MINUS.
+    const scoped = `SELECT ${graph} ${minus.join(' ')} WHERE { ${right} }`;
+    return ` ${mark} MINUS { { ${scoped} } { ${choices} } FILTER(${overlap}) } `;
   }
   function render(from: number, to: number, children: Operand[], copy: Copy, deferred?: DeferredProjection): string {
     const slice = copy === 'match' ? replaySource : (a: number, b: number) => source.slice(a, b);
@@ -378,12 +412,18 @@ function renderLocalSubqueries(
         cursor = check.end;
       }
       prefix += original({ start: cursor, end: plan.prefix.end });
-      const matches = prefix + ' ' + access.origins(original(plan.body) + predicates, origin) + ' ' + part(plan.closing);
+      // A trailing VALUES joins the completed WHERE mappings before projection.
+      // Keep it outside the original group so it cannot influence its filters.
+      const joinValues = plan.checks.length > 0 && plan.trailing.start < plan.trailing.end;
+      const body = joinValues ? `{ ${original(plan.body)} } ${trailing}
+` : original(plan.body);
+      const after = joinValues ? '' : trailing;
+      const matches = prefix + ' ' + access.origins(body + predicates, origin) + ' ' + part(plan.closing);
       const ranked = sort.kind === 'hidden' && sort.inputs.length
         ? `SELECT ${origin} ${outputs} ${bindings} WHERE {
-            { ${head}${origin} ${sort.inputs.join(' ')} ${projection}${matches} ${trailing} }
+            { ${head}${origin} ${sort.inputs.join(' ')} ${projection}${matches} ${after} }
           }`
-        : `${head}${origin} ${bindings} ${projection}${matches} ${trailing}`;
+        : `${head}${origin} ${bindings} ${projection}${matches} ${after}`;
       return `{ SELECT ${graph} ${outputs} WHERE {
         { SELECT ${outputs} ${aggregates} (GROUP_CONCAT(DISTINCT STR(${origin}); SEPARATOR=" ") AS ${origins}) WHERE {
           { ${ranked} }

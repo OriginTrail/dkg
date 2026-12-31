@@ -233,6 +233,25 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     }]);
   });
 
+  it.each(['a', 'b'])('joins trailing VALUES before testing projected EXISTS for %s', async subject => {
+    const text = `SELECT ?hit ?miss WHERE {
+      { SELECT (IF(EXISTS { ?s <${NAME}> "a" }, "yes", "no") AS ?hit)
+          (IF(NOT EXISTS { ?s <${NAME}> "a" }, "yes", "no") AS ?miss)
+        WHERE { <urn:item:a> <${NAME}> "a" } LIMIT 1 VALUES ?s { <urn:item:${subject}> } }
+      BIND(1 AS ?other)
+    } ORDER BY ?hit`;
+    expect(await rows(text)).toEqual([{ hit: subject === 'a' ? 'yes' : 'no', miss: subject === 'a' ? 'no' : 'yes' }]);
+  });
+
+  it('checks the public domain of a mixed MINUS group, including its BIND outputs', async () => {
+    const minus = (target: string) => rows(`SELECT ?s WHERE {
+      { SELECT ?s WHERE { ?s <${NAME}> "a" } }
+      MINUS { { SELECT ?t WHERE { ?t <${NAME}> "a" } } BIND(?t AS ${target}) }
+    } ORDER BY ?s`);
+    expect(await minus('?flag')).toEqual([{ s: 'urn:item:a' }]);
+    expect(await minus('?s')).toEqual([]);
+  });
+
   it('restores OPTIONAL only from the winning graph and retains an unmatched winner', async () => {
     const page = (layer: string) => rows(`SELECT ?s ?note WHERE {
       { SELECT ?s WHERE { ?s <${VIA}> "${layer}" } LIMIT 1 }
