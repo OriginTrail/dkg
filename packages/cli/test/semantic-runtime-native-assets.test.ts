@@ -10,6 +10,7 @@ import { SemanticRuntimeStore, hashCanonicalPlan } from '@origintrail-official/d
 import { ethers } from 'ethers';
 import { expect, it, vi } from 'vitest';
 import { createAssetCreationAdapter } from '../src/semantic-runtime-asset-adapter.js';
+import { exactStoredTripleKey } from '../src/semantic-runtime-rdf.js';
 const graph = 'native-assets';
 const dt = (value: string) => `"${value}"^^<http://www.w3.org/2001/XMLSchema#dateTime>`;
 const quad = (object: string) => ({ subject: 'urn:asset:1', predicate: 'urn:observed', object });
@@ -64,7 +65,7 @@ it.each(['.000', '.100', '.300', '.630', '.3001'])('seals typed-date %s with non
 const typed = (value: string, type: string) => `"${value}"^^<http://www.w3.org/2001/XMLSchema#${type}>`;
 it.each([
   typed('1.50', 'decimal'), typed('1.0', 'decimal'), typed('1.50', 'double'), typed('01', 'integer'), typed('7', 'int'),
-  typed('1', 'boolean'), typed('10:40:28.300Z', 'time'), typed('P0Y1M', 'duration'),
+  typed('1', 'boolean'), typed('P0Y1M', 'duration'), typed('10:40:28.300Z', 'time'), typed('10:40:28+01:00', 'time'), typed('2026-11-03', 'date'),
 ])('seals a value that stores write in their own way: %s', async object => {
   const f = await fixture(object);
   try {
@@ -77,23 +78,24 @@ it('seals one value that is given in two spellings', async () => {
   try { expect((await f.run()).status).toBe('succeeded'); } finally { await f.close(); }
 });
 it.each([
-  [typed('1.5', 'decimal'), true], [typed('1.51', 'decimal'), false], [typed('1.50', 'double'), false], ['"1.50"', false],
-] as const)('takes over a partial write of 1.50 only when the value is the same: %s', async (stored, equal) => {
-  const f = await fixture(typed('1.50', 'decimal'));
-  try {
-    const write = f.assertion.write.getMockImplementation();
-    f.assertion.write.mockImplementationOnce(async (g: string, n: string, _q: unknown, lane: unknown) => { await write(g, n, [quad(stored)], lane); throw new Error('lost response'); });
-    await expect(f.run()).rejects.toThrow('lost response'); f.reopen();
-    if (equal) expect((await f.run()).status).toBe('succeeded');
-    else await expect(f.run()).rejects.toThrow('ASSET_CONTENT_CONFLICT');
-    expect(f.assertion.write).toHaveBeenCalledTimes(1);
-  } finally { await f.close(); }
+  ['1.50', '1.5', 'decimal', true], ['1.50', '1.51', 'decimal', false], ['01', '1', 'integer', true], ['PT60S', 'PT1M', 'duration', true],
+  ['10:40:28.300+00:00', '10:40:28.3Z', 'time', true], ['10:40:28+01:00', '09:40:28Z', 'time', true], ['10:40:28.300', '10:40:28.3', 'time', true],
+  ['10:40:28.30010Z', '10:40:28.3001Z', 'time', true], ['10:40:28.3001Z', '10:40:28.3Z', 'time', false], ['10:40:28', '10:40:28Z', 'time', false],
+  ['2026-11-03T10:40:28.000', '2026-11-03T10:40:28', 'dateTime', true], ['2026-11-03T10:40:28', '2026-11-03T10:40:28Z', 'dateTime', false],
+  ['2026-11-03+00:00', '2026-11-03Z', 'date', true], ['2026-11-03Z', '2026-11-03', 'date', false], ['2026-11-03+01:00', '2026-11-02Z', 'date', false],
+  ['2026-11-03+01:00', '2026-11-02', 'date', false], ['---03+00:00', '---03Z', 'gDay', true], ['---03Z', '---03', 'gDay', false],
+] as const)('takes %s and %s (%s) as the same: %s', (one, other, type, same) => {
+  expect(exactStoredTripleKey(quad(typed(one, type))) === exactStoredTripleKey(quad(typed(other, type)))).toBe(same);
 });
+const [moment, price] = [dt('2026-11-03T10:40:28.300Z'), typed('1.50', 'decimal')];
 it.each([
-  [dt('2026-11-03T11:40:28.300+01:00'), true], [dt('2026-11-03T10:40:28.301Z'), false],
-  [dt('2026-11-03T10:40:28.3001Z'), false], ['"2026-11-03T10:40:28.300Z"', false], ['urn:different', false],
-] as const)('compares owned partial writes by exact typed value: %s', async (stored, equal) => {
-  const f = await fixture(dt('2026-11-03T10:40:28.300Z'));
+  [moment, dt('2026-11-03T11:40:28.300+01:00'), true], [moment, dt('2026-11-03T10:40:28.301Z'), false],
+  [moment, dt('2026-11-03T10:40:28.3001Z'), false], [moment, '"2026-11-03T10:40:28.300Z"', false], [moment, 'urn:different', false],
+  [price, typed('1.5', 'decimal'), true], [price, typed('1.51', 'decimal'), false], [price, typed('1.50', 'double'), false], [price, '"1.50"', false],
+  [typed('10:40:28.3001Z', 'time'), typed('10:40:28.300Z', 'time'), false],
+  [typed('2026-11-03+01:00', 'date'), typed('2026-11-02Z', 'date'), false],
+] as const)('compares owned partial writes by exact typed value: %s, stored %s', async (asked, stored, equal) => {
+  const f = await fixture(asked);
   try {
     const write = f.assertion.write.getMockImplementation();
     f.assertion.write.mockImplementationOnce(async (g: string, n: string, _q: unknown, lane: unknown) => { await write(g, n, [quad(stored)], lane); throw new Error('lost response'); });
