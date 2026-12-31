@@ -16,6 +16,7 @@ import {
 import {
   asGraphWriteRevisionSource,
   loadSortedGraphCatalog,
+  ROW_ORDER,
   StoreResponseTooLargeError,
   type QueryOptions,
   type TripleStore,
@@ -1767,7 +1768,7 @@ async function readSwmMetaRowsPage(
         ?s ?p ?o .
       }
     }
-    ORDER BY ?g ?s ?p ?o
+    ORDER BY ?g ${ROW_ORDER}
     OFFSET ${safeOffset}
     LIMIT ${safeLimit}
   `, syncResponderStoreOptions(signal, 'sync.responder.readSwmMetaRowsPage'));
@@ -2790,7 +2791,7 @@ async function readDurableDeltaRowsPageAcrossGraphs(
       ${durableDeltaWhereClauseForGraphs(values, metaGraphs)}
     }
     ${durableDeltaGroupClause(metaGraphs, sinceBatchId, true)}
-    ORDER BY ?g ?s ?p ?o
+    ORDER BY ?g ${ROW_ORDER}
     OFFSET ${safeOffset}
     LIMIT ${safeLimit}
   `, syncResponderStoreOptions(signal, 'sync.responder.readDurableDeltaRowsPageAcrossGraphs'));
