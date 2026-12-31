@@ -2030,6 +2030,18 @@ jobs:
             packages/*/coverage/
           retention-days: 14
           if-no-files-found: error
+      # Diagnostics do not feed coverage receipts or change the gate.
+      - name: Collect test failures across attempts
+        if: always() && (failure() || github.run_attempt != '1')
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: failure-*-vitest-*
+          path: ${{ runner.temp }}/test-failures
+      - name: Show the earliest reported test failures
+        if: always() && (failure() || github.run_attempt != '1')
+        continue-on-error: true
+        run: node scripts/ci/summarize-failures.mjs "$RUNNER_TEMP/test-failures"
 
   profile-results:
     name: Verify execution profile
