@@ -1,3 +1,4 @@
+import { hasImmutablePromoteRecoveryFormat } from './async-promote-format.js';
 import { isBoundPromoteRequest } from './bound-promote-request.js';
 /**
  * Async Promote Queue — utils.
@@ -21,6 +22,7 @@ import {
   type PromoteAttemptError,
   type PromoteCommitMarker,
   type PromoteJob,
+  type PromoteJobCaller,
   type PromoteJobState,
   type PromoteLease,
   type PromoteRequest,
@@ -99,6 +101,13 @@ export type PromoteLaneConflictScope = {
 export function normalizePromoteAgentLane(agentAddress?: string): string {
   const lane = agentAddress?.trim() ?? '';
   return /^0x[0-9a-fA-F]{40}$/.test(lane) ? lane.toLowerCase() : lane;
+}
+
+/** Whether `caller` may act on a job; no caller is the node operator, who may act on every job. */
+export function promoteJobIsOpenTo(job: Pick<PromoteJob, 'request'>, caller?: PromoteJobCaller): boolean {
+  if (caller === undefined) return true;
+  const lane = normalizePromoteAgentLane(caller.agentAddress);
+  return lane !== '' && lane === normalizePromoteAgentLane(job.request?.agentAddress);
 }
 
 export function legacyUniquenessKey(request: PromoteUniquenessInput): string {
@@ -332,7 +341,7 @@ export function classifyJobPayload(binding: string | undefined): PromoteJobParse
     // state), so — like every other malformed field — it is `malformed`, never `unknown`.
     if (typeof parsed['state'] !== 'string' || parsed['state'].length === 0) return { kind: 'malformed' };
     if (!isPromoteRequest(parsed['request'])) return { kind: 'malformed' };
-    if (parsed['request'].recoveryBinding !== undefined && parsed['formatVersion'] !== 4) return { kind: 'malformed' };
+    if (parsed['request'].recoveryBinding !== undefined && !hasImmutablePromoteRecoveryFormat(parsed['formatVersion'])) return { kind: 'malformed' };
     if (!isFiniteNumber(parsed['enqueuedAt']) || !isFiniteNumber(parsed['updatedAt'])) return { kind: 'malformed' };
     if (!isRecord(parsed['attempt'])) return { kind: 'malformed' };
     if (!isFiniteNumber(parsed['attempt']['count']) || !isFiniteNumber(parsed['attempt']['maxRetries'])) {
@@ -359,7 +368,10 @@ export function classifyJobPayload(binding: string | undefined): PromoteJobParse
  * skip such rows rather than crashing.
  */
 export function parseJobPayload(binding: string | undefined): PromoteJob | null {
-  const result = classifyJobPayload(binding);
+  return knownPromoteJob(classifyJobPayload(binding));
+}
+
+export function knownPromoteJob(result: PromoteJobParseResult): PromoteJob | null {
   if (result.kind !== 'job') return null;
   // Re-apply the enum drop classifyJobPayload defers: a well-formed job whose state string is
   // not a recognized value is skipped by the list/read/conflict paths. The cast is honest only

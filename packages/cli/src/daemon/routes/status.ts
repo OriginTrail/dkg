@@ -75,7 +75,7 @@ import { resolveManagedOxigraphPort } from '../oxigraph-managed.js';
 import { parseStatusQuery, type StoreQuadsStatusFields } from '../../status-store-quads-wire.js';
 import { requestExternalStoreQuads, peekCachedExternalStoreQuads } from '../store-quads-cache.js';
 import { probeExternalStore } from '../store-reachability.js';
-import { backpressureRegistry, computeNetworkId, createOperationContext, DKGEvent, Logger, PayloadTooLargeError, GET_VIEWS, TrustLevel, validateSubGraphName, validateAssertionName, isSafeIri, assertSafeIri, sparqlIri, contextGraphSharedMemoryUri, contextGraphAssertionUri, contextGraphMetaUri } from '@origintrail-official/dkg-core';
+import { backpressureRegistry, computeNetworkId, createOperationContext, DKGEvent, Logger, PayloadTooLargeError, GET_VIEWS, TrustLevel, validateSubGraphName, validateAssertionName, isSafeIri, assertSafeIri, sparqlIri, contextGraphSharedMemoryUri, contextGraphAssertionUri, contextGraphMetaUri, resolveRelayServer } from '@origintrail-official/dkg-core';
 import { findReservedSubjectPrefix, isSkolemizedUri } from '@origintrail-official/dkg-publisher';
 import {
   DashboardDB,
@@ -244,6 +244,7 @@ import {
   respondIfChainRpcTransportError,
 } from '../http-utils.js';
 import { requireNodeAdmin } from '../node-admin-guard.js';
+import { walletBalancesView, walletListView } from './wallet-addresses-view.js';
 import {
   normalizeRepo,
   isValidRepoSpec,
@@ -687,17 +688,13 @@ export async function handleStatusRoutes(ctx: RequestContext): Promise<void> {
       config.blockExplorerUrl ?? deriveBlockExplorerUrl(chainConf?.chainId);
     const identityId = agent.publisher.getIdentityId();
     const localAgentIntegrations = listLocalAgentIntegrations(config);
-    // Relay capability + capacity snapshot. Shape built by `buildRelayStatusBlock`
-    // (../relay-status-block.ts) — same shape on edge and core (role-irrelevant
-    // fields null) so consumers parse one schema. Common alerts:
-    //   relay.isCore && reservationsHeld === reservationCapacity
-    //     → Core at saturation, grow the fleet
-    //   relay.isCore && relay.natStatus === 'private'
-    //     → Core boots but the network can't reach it
-    const isCore = (config.nodeRole ?? 'edge') === 'core';
-    const relayStats = isCore ? agent.node.getRelayStats() : null;
+    // Keep relay.isCore consistent with nodeRole. Either role can override the
+    // relay default, so only the stats depend on the resolved setting. Startup
+    // already warned about any invalid value.
+    const servesRelay = resolveRelayServer(config, () => {});
+    const relayStats = servesRelay ? agent.node.getRelayStats() : null;
     const relayBlock = buildRelayStatusBlock({
-      isCore,
+      isCore: config.nodeRole === 'core',
       relayStats,
       natStatus: daemonState.natStatus,
       advertisedAddresses: agent.multiaddrs,
@@ -715,7 +712,7 @@ export async function handleStatusRoutes(ctx: RequestContext): Promise<void> {
         : peekCachedExternalStoreQuads(storeQuadsNow);
     // Started now so its wait overlaps the awaits below; awaited for the reply.
     const storeReachabilityCheck = reportsExternalStoreQuads && probeStore
-      ? probeExternalStore(agent)
+      ? probeExternalStore(agent, { backend: config.store?.backend })
       : undefined;
     const backpressure = backpressureRegistry.capture();
     // RFC-41 §4.9 + §4.3: expose build-info + installMode for
@@ -855,6 +852,7 @@ export async function handleStatusRoutes(ctx: RequestContext): Promise<void> {
       vmPromotion: typeof agent.getVmPromotionStatus === 'function'
         ? agent.getVmPromotionStatus()
         : undefined,
+      vmRefreshPressure: canAdministerNode(nodeAuth()) ? agent.getVmRefreshPressure?.() : undefined,
       connectedPeers: uniquePeers.size,
       connections: {
         total: allConns.length,
@@ -882,7 +880,7 @@ export async function handleStatusRoutes(ctx: RequestContext): Promise<void> {
       hasOpenClawChannel: hasConfiguredLocalAgentChat(config, 'openclaw'),
       localAgentIntegrations,
       connectedLocalAgentIds: localAgentIntegrations.filter((integration) => integration.enabled).map((integration) => integration.id),
-      autoUpdate: resolveAutoUpdateEnabled(config),
+      autoUpdate: resolveAutoUpdateEnabled(),
       // The static summary plus process-wide endpoint observability (see status-chain-rpc.ts).
       chain: publicChainSummary ? { ...publicChainSummary, ...chainRpcStatusFields(routeRpcTransport) } : null,
       updateAvailable:
@@ -917,7 +915,7 @@ export async function handleStatusRoutes(ctx: RequestContext): Promise<void> {
       peers: uniquePeers.size,
       contextGraphs: resolveContextGraphs(config).length,
       telemetry: config.telemetry?.enabled ?? false,
-      autoUpdate: resolveAutoUpdateEnabled(config),
+      autoUpdate: resolveAutoUpdateEnabled(),
       auth: config.auth?.enabled !== false,
     });
   }
@@ -1056,15 +1054,15 @@ export async function handleStatusRoutes(ctx: RequestContext): Promise<void> {
     }
   }
 
-  // GET /api/wallets (list addresses only)
+  // GET /api/wallets (addresses only, for the node operator)
   if (
     req.method === "GET" &&
     (path === "/api/wallet" || path === "/api/wallets")
   ) {
-    return jsonResponse(res, 200, {
+    return jsonResponse(res, 200, walletListView(nodeAuth(), {
       wallets: opWallets.wallets.map((w) => w.address),
       chainId: resolveChainConfig(config, network)?.chainId,
-    });
+    }));
   }
 
   // GET /api/wallets/balances — ETH + TRAC per wallet, RPC health
@@ -1074,14 +1072,13 @@ export async function handleStatusRoutes(ctx: RequestContext): Promise<void> {
     const hubAddress = chain?.hubAddress;
     const chainId = chain?.chainId ?? null;
     if (!rpcUrl || !hubAddress || !opWallets.wallets.length) {
-      return jsonResponse(res, 200, {
-        wallets: [],
-        balances: [],
+      return jsonResponse(res, 200, walletBalancesView(nodeAuth(), {
+        wallets: [], balances: [],
         chainId,
         rpcUrl: rpcUrl ?? null,
         rpcUrls: chain?.rpcUrls ?? [],
         error: !rpcUrl || !hubAddress ? "Chain not configured" : "No wallets",
-      });
+      }));
     }
     try {
       const { balances, tokenSymbol } = await withRouteEvmProvider(
@@ -1125,23 +1122,23 @@ export async function handleStatusRoutes(ctx: RequestContext): Promise<void> {
           return { balances, tokenSymbol };
         },
       );
-      return jsonResponse(res, 200, {
+      return jsonResponse(res, 200, walletBalancesView(nodeAuth(), {
         wallets: opWallets.wallets.map((w) => w.address),
         balances,
         chainId,
         rpcUrl,
         rpcUrls: chain?.rpcUrls ?? [],
         symbol: tokenSymbol,
-      });
+      }));
     } catch (err: any) {
-      return jsonResponse(res, 200, {
+      return jsonResponse(res, 200, walletBalancesView(nodeAuth(), {
         wallets: opWallets.wallets.map((w) => w.address),
         balances: [],
         chainId,
         rpcUrl,
         rpcUrls: chain?.rpcUrls ?? [],
         error: err.message,
-      });
+      }));
     }
   }
 
@@ -1442,7 +1439,8 @@ export async function handleStatusRoutes(ctx: RequestContext): Promise<void> {
   if (req.method === "POST" && path === "/api/shutdown") {
     if (!requireNodeAdmin(nodeAuth(), res, 'POST /api/shutdown', 'stop the node')) return;
     jsonResponse(res, 200, { ok: true });
-    setTimeout(() => process.kill(process.pid, "SIGTERM"), 100);
+    // Not by signalling itself: on Windows that ends the process at once, without a shutdown.
+    setTimeout(ctx.requestShutdown, 100);
     return;
   }
 }

@@ -77,7 +77,7 @@ describe('VM refresh check — why there is no version view', () => {
     await expect(confirm(unavailableRead(NO_ENDPOINT_SERVES))).resolves.toStrictEqual({
       kind: 'settled',
       attempt: {
-        outcome: 'retry',
+        outcome: 'retry', retryReason: 'version-unavailable',
         detail: `${NO_VIEW}: ${NO_ENDPOINT_SERVES_WORDS}`,
         // The report itself, for a caller that needs the endpoints: nothing has to read the detail.
         versionViewUnavailable: NO_ENDPOINT_SERVES,
@@ -88,7 +88,7 @@ describe('VM refresh check — why there is no version view', () => {
   it('says exactly what it said before when the adapter reports nothing', async () => {
     await expect(confirm(async () => null)).resolves.toStrictEqual({
       kind: 'settled',
-      attempt: { outcome: 'retry', detail: NO_VIEW },
+      attempt: { outcome: 'retry', retryReason: 'version-unavailable', detail: NO_VIEW },
     });
   });
 
@@ -105,7 +105,7 @@ describe('VM refresh check — why there is no version view', () => {
     expect(versionViewCause(report)).toMatch(/^: \S/);
     await expect(confirm(unavailableRead(report))).resolves.toStrictEqual({
       kind: 'settled',
-      attempt: { outcome: 'retry', detail: `${NO_VIEW}${versionViewCause(report)}`, versionViewUnavailable: report },
+      attempt: { outcome: 'retry', retryReason: 'version-unavailable', detail: `${NO_VIEW}${versionViewCause(report)}`, versionViewUnavailable: report },
     });
   });
 
@@ -127,12 +127,13 @@ describe('VM refresh check — why there is no version view', () => {
     });
     await expect(confirm(reportingBeside({ ...view, blockNumber: 140 }))).resolves.toStrictEqual({
       kind: 'settled',
-      attempt: { outcome: 'retry', detail: "the chain view at block 140 is behind the update's block 150" },
+      attempt: { outcome: 'retry', retryReason: 'chain-behind', detail: "the chain view at block 140 is behind the update's block 150" },
     });
   });
 
-  it('still reads through the adapter itself, with its asset and its signal', async () => {
-    const { signal } = new AbortController();
+  it('keeps the adapter receiver and asset, and links the read deadline to caller cancellation', async () => {
+    const owner = new AbortController();
+    const { signal } = owner;
     const chain = {
       seen: [] as unknown[][],
       // A method that needs its adapter, as the real one does.
@@ -142,15 +143,16 @@ describe('VM refresh check — why there is no version view', () => {
       },
     };
 
-    await SwmHostModeMethods.prototype.confirmVmRefreshCurrentAtEventBlock.call(
-      { chain } as never,
-      TARGET,
-      LOCAL,
-      () => true,
-      signal,
+    const pending = SwmHostModeMethods.prototype.confirmVmRefreshCurrentAtEventBlock.call(
+      { chain } as never, TARGET, LOCAL, () => true, signal,
     );
-
-    expect(chain.seen).toEqual([[KA_ID, { signal, onUnavailable: expect.any(Function) }]]);
+    expect(chain.seen).toEqual([[KA_ID, { signal: expect.any(AbortSignal), onUnavailable: expect.any(Function) }]]);
+    const child = (chain.seen[0]![1] as { signal: AbortSignal }).signal;
+    expect(child).not.toBe(signal);
+    expect(child.aborted).toBe(false);
+    owner.abort(new Error('worker stopped'));
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(child.aborted).toBe(true);
   });
 
   it('from the chain adapter: names an endpoint that refuses the pinned read, and not its URL', async () => {
@@ -161,7 +163,7 @@ describe('VM refresh check — why there is no version view', () => {
     expect(confirmed).toStrictEqual({
       kind: 'settled',
       attempt: {
-        outcome: 'retry',
+        outcome: 'retry', retryReason: 'version-unavailable',
         detail: `${NO_VIEW}: ${REFUSING_ENDPOINT_WORDS}`,
         versionViewUnavailable: REFUSING_ENDPOINT_REPORT,
       },

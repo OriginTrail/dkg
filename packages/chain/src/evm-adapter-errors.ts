@@ -389,6 +389,20 @@ export function isInsufficientFundsError(err: unknown): boolean {
   return /insufficient funds/i.test(errorMessage(err));
 }
 
+/**
+ * The gas an endpoint says an estimate had to fit into: `gas required exceeds allowance (N)`, by some
+ * endpoints without the parentheses, or `out of gas: gas required exceeds: N`. ethers reports that
+ * answer as a revert without data and keeps the endpoint's text inside.
+ * `undefined` when no error in the chain says it.
+ */
+export function statedGasAllowance(err: unknown): bigint | undefined {
+  for (const { message } of wrappedRpcErrorRecords(err)) {
+    const stated = typeof message === 'string' ? /gas required exceeds(?: allowance)?:? \(?(\d+)/i.exec(message) : null;
+    if (stated) return BigInt(stated[1]!);
+  }
+  return undefined;
+}
+
 /** Machine-readable code carried by {@link InsufficientPublisherFundsError}.
  *  Defined in dkg-core (UI-safe shared package) and re-exported here so chain
  *  consumers can keep importing it from dkg-chain. */
@@ -413,10 +427,13 @@ export interface PublisherWalletBalance {
 export class InsufficientPublisherFundsError extends Error {
   readonly code = NO_FUNDED_PUBLISHER_WALLET_CODE;
   readonly balances: PublisherWalletBalance[];
-  constructor(message: string, balances: PublisherWalletBalance[], options?: { cause?: unknown }) {
+  /** A wallet that may pay has the TRAC, or needs none: gas is all it lacks. */
+  readonly onlyGasMissing: boolean;
+  constructor(message: string, balances: PublisherWalletBalance[], options?: { cause?: unknown; onlyGasMissing?: boolean }) {
     super(message, options);
     this.name = 'InsufficientPublisherFundsError';
     this.balances = balances;
+    this.onlyGasMissing = options?.onlyGasMissing === true;
   }
 }
 
@@ -447,14 +464,23 @@ function formatWeiOrUnknown(wei: bigint | null): string {
   return wei === null ? 'unknown' : ethers.formatEther(wei);
 }
 
+/** What a refused publish can cost in gas; `approvalOnly`: that is the approval's part, the publish itself wasn't priced yet. */
+export interface PublishGasNeed {
+  readonly costWei: bigint;
+  readonly approvalOnly: boolean;
+}
+
 /** Build the actionable, user-facing no-funded-wallet publish error message. */
-export function formatNoFundedPublisherWalletMessage(balances: PublisherWalletBalance[]): string {
+export function formatNoFundedPublisherWalletMessage(balances: PublisherWalletBalance[], gasNeed?: PublishGasNeed): string {
   const lines = balances
     .map((b) => `  ${b.address}: ${formatWeiOrUnknown(b.tracWei)} TRAC, ${formatWeiOrUnknown(b.nativeWei)} gas`)
     .join('\n');
   return (
     `${NO_FUNDED_PUBLISHER_WALLET_MESSAGE_PREFIX} to publish to Verifiable Memory — ` +
     'each publish needs native gas AND TRAC on the same wallet. ' +
+    (gasNeed === undefined ? '' : gasNeed.approvalOnly
+      ? `This one needs up to ${ethers.formatEther(gasNeed.costWei)} gas for the TRAC approval alone, and the publish itself comes on top. `
+      : `This one needs up to ${ethers.formatEther(gasNeed.costWei)} gas. `) +
     'Operational wallet balances:\n' + lines + '\n' +
     'Fund one of these wallets (run `dkg wallets` to list addresses) and retry the publish.'
   );

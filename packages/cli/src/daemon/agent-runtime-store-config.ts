@@ -1,6 +1,5 @@
-import { join } from 'node:path';
 import {
-  withManagedOxigraphRuntimeStoreConfigV1,
+  defaultEmbeddedStoreConfig, withManagedOxigraphRuntimeStoreConfigV1,
   type ChangelogEraGuard,
   type GraphCatalogStoreConfig,
   type ManagedOxigraphRuntimeStoreConfigV1,
@@ -31,7 +30,7 @@ export function buildAgentRuntimeStoreConfig(
     // default. The daemon passes none on a node that starts from a public checkpoint, whose store the checkpoint builds.
     return input.readGraphs === undefined || input.dataDir === undefined
       ? undefined
-      : { backend: 'oxigraph-worker', options: { path: join(input.dataDir, 'store.nq') }, readGraphs: input.readGraphs, graphCatalog: input.graphCatalog };
+      : { ...defaultEmbeddedStoreConfig(input.dataDir), readGraphs: input.readGraphs, graphCatalog: input.graphCatalog };
   }
   if (input.changelogEnabled && !input.changelogEraGuard) {
     throw new Error('enabled changelog requires its durable era guard');

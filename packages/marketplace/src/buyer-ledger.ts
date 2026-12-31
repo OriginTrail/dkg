@@ -47,9 +47,10 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { rename, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { CallBook, exposureOf, type HeldReceipt, type KeptReceipt, type OpenReceipt, type UnresolvedReceipt } from './gateway-book.js';
+import { CallBook, type HeldReceipt, type KeptReceipt, type OpenReceipt, type UnresolvedReceipt } from './gateway-book.js';
 import { Journal, KeyedLock, syncDirectory, writeDurably } from './journal.js';
 import type { KeptKey } from './keys.js';
+import { isKept } from './nonce-costs.js';
 import type { ReconciledRow } from './reconcile.js';
 
 export const BUYER_LEDGER_FILE = 'buyer-ledger.jsonl';
@@ -190,25 +191,55 @@ export class BuyerLedger {
   /**
    * Reserve `value` of the key's budget for a call about to be sent: false,
    * reserving nothing, when what its calls cost, what is reserved and `value`
-   * would pass its budget.
+   * would pass its budget. With `epoch`, what its calls cost is what those of
+   * that epoch did (`spentIn`), and what is reserved is what is reserved for
+   * that epoch (`reservedIn`): a budget that renews each epoch.
    */
-  async reserve(keyId: string, value: bigint): Promise<boolean> {
+  async reserve(keyId: string, value: bigint, epoch?: number): Promise<boolean> {
     await this.load();
     const held = this.keys.get(keyId);
     if (!held) return false;
-    if (BigInt(held.key.spent) + this.reservedOf(keyId) + value > BigInt(held.key.budget)) return false;
+    const spent = epoch === undefined ? BigInt(held.key.spent) : this.spentIn(keyId, epoch);
+    const reserved = epoch === undefined ? this.reservedOf(keyId) : this.reservedIn(keyId, epoch);
+    if (spent + reserved + value > BigInt(held.key.budget)) return false;
     this.hold(keyId, value);
     return true;
   }
 
+  /**
+   * What a key's calls of `epoch` cost, accepted with their receipts, while the epoch is not made final. A call whose
+   * accepted record is still being written, or could not be, is not one of them: it counts at the reservation it
+   * holds (`reservedIn`), as a call sent.
+   */
+  spentIn(keyId: string, epoch: number): bigint {
+    return this.calls.callsOf(epoch)
+      .filter((r): r is KeptReceipt => r.keyId === keyId && isKept(r))
+      .reduce((v, r) => v + BigInt(r.receipt.valueWei), 0n);
+  }
+
+  /**
+   * What is reserved of a key's budget for `epoch`: all it reserves, less what its calls of earlier epochs whose cost
+   * is not known still hold. Those belong to their own epochs, and are given back once each is known to have landed
+   * or not.
+   */
+  reservedIn(keyId: string, epoch: number): bigint {
+    const earlier = this.calls.keyReservedBefore(keyId, epoch);
+    const all = this.reservedOf(keyId);
+    return all > earlier ? all - earlier : 0n;
+  }
+
   /** Reserve `value` whatever the key has left: a call whose cost is not known yet. */
   hold(keyId: string, value: bigint): void {
-    this.reserved.set(keyId, this.reservedOf(keyId) + value);
+    this.settle(keyId, value);
   }
 
   release(keyId: string, value: bigint): void {
-    const left = this.reservedOf(keyId) - value;
-    if (left > 0n) this.reserved.set(keyId, left);
+    this.settle(keyId, -value);
+  }
+
+  private settle(keyId: string, change: bigint): void {
+    const value = this.reservedOf(keyId) + change;
+    if (value > 0n) this.reserved.set(keyId, value);
     else this.reserved.delete(keyId);
   }
 
@@ -233,31 +264,36 @@ export class BuyerLedger {
     return nonce;
   }
 
-  /** A call's first record: on disk before it is sent, and counted only then. A call that cannot be written down is not sent. */
-  async recordSent(r: OpenReceipt): Promise<void> {
+  /**
+   * A call's first record: on disk before it is sent, and counted only then. A call that cannot be written down is not
+   * sent. `reserved` is what was reserved of its key for it: less than its most value under a nonce it takes over.
+   */
+  async recordSent(r: OpenReceipt, reserved = BigInt(r.request.maxValueWei)): Promise<void> {
     await this.load();
     await this.append({ type: 'call', ...r });
-    this.calls.record(r);
+    this.settle(r.keyId, this.calls.record(r) - reserved);
   }
 
   /**
    * A sent call accepted with its checked receipt, settled in its record's
-   * place: counted at once at the receipt's value, then on disk with what it
-   * charges its key, the receipt's value at `at` (chain seconds). Once that
-   * record is on disk the key takes the charge, and the reservation the call
-   * held of the key's budget is given back. A write that fails leaves the call
-   * counted, its key not charged, and the reservation held.
+   * place: on disk first, with what it charges its key, the receipt's value at
+   * `at` (chain seconds); then, at once, counted at the receipt's value, its
+   * key charged, and the reservation the call held of the key's budget given
+   * back, but for what a refused call under its nonce holds beyond it. While
+   * the record is written the call stays as sent, counting against its key's
+   * budget, and its epoch's, at that reservation alone. A write that fails
+   * leaves it so, as a restart reads it: its cost not known, its most value
+   * held, its key not charged, and its reservation held for its own epoch until
+   * the gateway knows whether it landed.
    */
   async recordAccepted(r: KeptReceipt, at: number): Promise<void> {
     await this.load();
-    // Read before the record takes the call's place: a call kept with its receipt no longer holds its key.
-    const reserved = this.calls.isKeyHeld(r.callId) ? BigInt(r.request.maxValueWei) : 0n;
     const value = BigInt(r.receipt.valueWei);
-    this.epochs.add(r.epoch);
-    this.calls.record(r);
     await this.append({ type: 'call', ...r, charge: { value: value.toString(), at } });
+    this.epochs.add(r.epoch);
     this.charged(r.keyId, value, at);
-    this.release(r.keyId, reserved);
+    // Counted once on disk: the gateway's job may have given its reservation back meanwhile.
+    this.settle(r.keyId, this.calls.record(r));
   }
 
   /**
@@ -270,7 +306,7 @@ export class BuyerLedger {
   async recordUnresolved(r: UnresolvedReceipt): Promise<void> {
     await this.load();
     this.epochs.add(r.epoch);
-    this.calls.record(r);
+    this.settle(r.keyId, this.calls.record(r));
     await this.append({ type: 'call', ...r });
   }
 
@@ -289,28 +325,32 @@ export class BuyerLedger {
     return this.calls.unlandedOf(epoch);
   }
 
-  /** The refused and open calls of epochs before `epoch` whose key still reserves their most value. */
+  /** The nonces of epochs before `epoch` a key still reserves for, each by the call it counts as. */
   keyHeldBefore(epoch: number): HeldReceipt[] {
     return this.calls.keyHeldBefore(epoch);
   }
 
   /** What a budget's calls not seen landed may still cost; `budget` is its subscription id and index. */
+  budgetExposure(budget: string) {
+    return this.calls.budgetExposure(budget);
+  }
+
   heldValue(budget: string): bigint {
     return this.calls.heldValue(budget);
   }
 
-  /** A call seen landed: out of the value its budget's calls may still cost, in memory. */
-  landed(r: HeldReceipt): void {
-    this.calls.landed(r);
+  landedValue(budget: string): bigint {
+    return this.calls.landedValue(budget);
   }
 
-  /**
-   * A refused or open call of an ended epoch that did not land: the reservation it held of its key's budget given
-   * back, at the key and most value of the call as kept. A call that holds none gives back nothing.
-   */
+  /** A call seen landed: out of the value its budget's calls may still cost, in memory, with all signed under its nonce. */
+  landed(r: HeldReceipt): void {
+    this.settle(...this.calls.landed(r));
+  }
+
+  /** A call of an ended epoch that did not land: what its nonce still reserved of its key's budget given back, once. */
   releaseCall(r: HeldReceipt): void {
-    const kept = this.calls.release(r);
-    if (kept) this.release(kept.keyId, exposureOf(kept));
+    this.settle(...this.calls.release(r));
   }
 
   /** One more call its seller refused or never answered in its epoch: how many so far, until the epoch is made final. */
@@ -347,9 +387,27 @@ export class BuyerLedger {
     });
     for (const c of charges) this.charged(c.keyId, c.value, c.at);
     this.finals.set(epoch, rows);
-    for (const r of this.calls.drop(epoch, subscriptionId)) this.release(r.keyId, exposureOf(r));
+    for (const r of this.calls.callsOf(epoch)) this.releaseCall(r);
+    this.calls.drop(epoch, subscriptionId);
     this.epochs.delete(epoch);
     for (const key of this.nonces.keys()) if (key.startsWith(subscriptionId)) this.nonces.delete(key);
+  }
+
+  /** Migrate receipts in place, preserving charge records, nonces and journal order. */
+  async saveReceiptDigests(digests: ReadonlyMap<string, string>): Promise<void> {
+    if (!digests.size) return;
+    await this.lock.run('journal', async () => {
+      const entries = await this.journal.read();
+      for (const e of entries) {
+        if (e.type === 'call' && isKept(e)) e.receiptDigest ??= digests.get(e.callId);
+      }
+      await this.journal.replace(entries);
+      for (const epoch of this.epochs) {
+        for (const call of this.calls.callsOf(epoch)) {
+          if (isKept(call)) call.receiptDigest ??= digests.get(call.callId);
+        }
+      }
+    });
   }
 
   // --------------------------------------------------------- the journal
@@ -395,8 +453,7 @@ export class BuyerLedger {
       this.epochs.add(n.epoch);
     }
     for (const { type: _call, charge, ...call } of [...held.calls.values()].sort((a, b) => a.epoch - b.epoch)) {
-      this.calls.record(call);
-      if (this.calls.isKeyHeld(call.callId)) this.hold(call.keyId, exposureOf(call));
+      this.settle(call.keyId, this.calls.record(call));
       this.epochs.add(call.epoch);
       if (charge) this.charged(call.keyId, BigInt(charge.value), charge.at);
     }

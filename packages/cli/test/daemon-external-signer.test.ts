@@ -359,8 +359,8 @@ describe('daemon with an external signer', () => {
     const publish = await published.json() as Record<string, unknown>;
     expect(published.status, JSON.stringify(publish)).toBe(200);
 
-    // The author key signed the author attestation, the shared-memory gossip
-    // envelope (four length-framed fields: type, context graph, timestamp,
+    // The author key signed the author attestation, the author's statement about
+    // the share (a text of its own kind), the shared-memory gossip envelope (four length-framed fields: type, context graph, timestamp,
     // payload) and, where RFC-64 catalog authority is active, the control
     // objects the author issues (EIP-191 over 32-byte object digests); the
     // payers signed transactions only.
@@ -371,7 +371,11 @@ describe('daemon with an external signer', () => {
     expect(messages.length + 1).toBe(author.length);
     for (const message of messages) expect(ethers.getAddress(String(message.params[0]))).toBe(defaultAuthor.address);
     const isDigest = (request: (typeof messages)[number]) => ethers.getBytes(String(request.params[1])).length === 32;
-    const envelopes = messages.filter((request) => !isDigest(request));
+    const isStatement = (request: (typeof messages)[number]) => (
+      Buffer.from(ethers.getBytes(String(request.params[1]))).toString('utf8').startsWith('dkg-share-statement/1\n[')
+    );
+    expect(messages.filter(isStatement)).toHaveLength(1);
+    const envelopes = messages.filter((request) => !isDigest(request) && !isStatement(request));
     expect(envelopes).toHaveLength(1);
     const fields = framedFields(ethers.getBytes(String(envelopes[0]!.params[1])));
     expect(fields).toHaveLength(4);

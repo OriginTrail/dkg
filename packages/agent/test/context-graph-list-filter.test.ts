@@ -134,6 +134,7 @@ function fakeAgent() {
     getContextGraphCurator: async (id: string) => record(`curator:${id}`, undefined),
     isPrivateContextGraph: async (id: string) => record(`private:${id}`, id === WIRE_ONLY_ID),
     curatorDidMatchesChecksumAgent: () => false,
+    localApprovedAgentByCG: new Map<string, string>(),
     callerIsAllowlistedAgentParticipant: async (id: string) => record(`allowlist:${id}`, false),
   };
   return { agent, reads, facts };

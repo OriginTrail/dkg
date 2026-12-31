@@ -1,5 +1,6 @@
 import { test, expect } from '../fixtures/base.js';
 import { sel } from '../helpers/selectors.js';
+import { PRIMARY_CG } from '../helpers/real-node.js';
 
 test.describe('Header', () => {
   test.beforeEach(async ({ shell, page }) => {
@@ -111,21 +112,28 @@ test.describe('Header', () => {
     await expect(page.locator('.v10-notif-pane-title')).toHaveText(/notifications/i);
   });
 
-  test('notification items have timestamps when present', async ({ header, page }) => {
-    // formatNotificationTimestamp() emits one of four shapes depending
-    // on age: same-day "h:mm AM/PM", "Yesterday h:mm AM/PM",
-    // "<weekday> h:mm AM/PM", or "Mon D, YYYY h:mm AM/PM". The legacy
-    // assertion required seconds (`h:mm:ss`) which the helper has never
-    // produced. Match the union of the four real shapes — and accept
-    // 0 items, since a fresh browser context starts with no notifs.
+  test('notification items have timestamps', async ({ shell, header, page }) => {
+    // formatNotificationTimestamp() emits one of four shapes depending on age: same-day
+    // "h:mm AM/PM", "Yesterday h:mm AM/PM", "<weekday> h:mm AM/PM", or "Mon D, YYYY, h:mm AM/PM".
+    // A fresh node has no notification, so the feed is prepared: one from now, one from last year.
+    const entry = (id: number, ts: number) => ({
+      type: 'join_approved', id, ts, read: 0, contextGraphId: PRIMARY_CG, meta: { contextGraphName: PRIMARY_CG },
+    });
+    const now = Date.now();
+    await page.route('**/api/notifications', (route) => route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        notifications: [entry(1, now), entry(2, now - 365 * 24 * 60 * 60_000)], badgeCount: 2,
+      }),
+    }));
+    await shell.goto();
     await header.openNotifications();
     const times = page.locator('.v10-notif-time');
-    const count = await times.count();
-    if (count === 0) return;
-    const firstTime = (await times.first().textContent())?.trim() ?? '';
-    expect(firstTime).toMatch(
-      /^(?:Yesterday\s+|[A-Za-z]{3}\s+|[A-Za-z]{3}\s+\d{1,2},\s+\d{4}\s+)?\d{1,2}:\d{2}\s*(?:AM|PM)$/,
-    );
+    await expect(times).toHaveCount(2, { timeout: 15_000 });
+    // "Yesterday" only if midnight passes between the two lines above.
+    await expect(times.first()).toHaveText(/^(?:Yesterday\s+)?\d{1,2}:\d{2}\s*(?:AM|PM)$/);
+    await expect(times.last()).toHaveText(/^[A-Za-z]{3}\s+\d{1,2},\s+\d{4},?\s+\d{1,2}:\d{2}\s*(?:AM|PM)$/);
   });
 
   test('clicking notification bell again closes the dropdown', async ({ header }) => {

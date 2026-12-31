@@ -1,7 +1,8 @@
 import type { ShareCompletionEvidence } from './share-completion-evidence.js';
 import type { PublishOptions } from './publisher.js';
+import type { ShareStatementSigner } from './share-author-statement.js';
 import { validatePromoteRecoveryBinding, type PromoteRecoveryBinding } from './promote-recovery-binding.js';
-import type { WorkspaceAgentRecipientResolver } from './workspace-agent-recipients.js';
+import type { WorkspaceAgentRecipientResolver, WorkspaceSenderKeyEncryptor } from './workspace-agent-recipients.js';
 import type { ConfirmWorkspaceGossipBeforeCommit, EncodedWorkspaceGossipPayload } from './workspace-gossip-payload.js';
 
 /** Ephemeral worker authority; never serialized in a recovery binding or accepted from HTTP. */
@@ -24,6 +25,11 @@ export type PublisherAssertionPromoteOptions = {
   localOnly?: boolean;
   /** Immutable access envelope persisted with the graph-scoped share. */
   accessPolicy?: PublishOptions['accessPolicy'];
+  /**
+   * False when nobody named `accessPolicy` for this share and it is the policy of the context graph. It then says how
+   * the draft travels, and who may read the private part is worked out separately.
+   */
+  accessPolicyNamed?: boolean;
   allowedPeers?: readonly string[];
   trustedNonManifestCatalogTriples?: PublishOptions['trustedNonManifestCatalogTriples'];
   onChainContextGraphId?: string | bigint;
@@ -36,6 +42,10 @@ export type PublisherAssertionPromoteOptions = {
   confirmBeforeCommit?: ConfirmWorkspaceGossipBeforeCommit;
   /** Promote-scoped authority resolver; defaults to the configured workspace resolver. */
   resolveWorkspaceRecipients?: WorkspaceAgentRecipientResolver;
+  /** Promote-scoped Sender Key encryptor; defaults to the configured one. */
+  encryptWorkspacePayload?: WorkspaceSenderKeyEncryptor;
+  /** Signs what the asset's author states about the share. Without it, or without an answer, the share goes out without a statement. */
+  signShareStatement?: ShareStatementSigner;
 };
 
 export type AssertionPromoteResult = {
@@ -46,6 +56,8 @@ export type AssertionPromoteResult = {
   promotedAllRoots: boolean;
   shareOperationId?: string;
   shareEvidence?: ShareCompletionEvidence;
+  /** Trusted node-owned handoff receipt; never accepted from a share request. */
+  swmObservationOwner?: 'durable';
 };
 
 /** Snapshot caller-owned collections before waiting on the lifecycle lock. */

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { ChainReadOptions } from './chain-adapter.js';
+import type { PublishReceiptReadOptions } from './chain-adapter.js';
 
-export interface CanonicalFinalizationReceiptReadOptions extends ChainReadOptions {
+export interface CanonicalFinalizationReceiptReadOptions extends PublishReceiptReadOptions {
   /** Persisted block identity supplied during replay canonicality checks. */
   expectedBlockHash?: string;
   expectedBlockNumber?: number;

@@ -69,10 +69,13 @@ export type ApprovedPrivateReplicaAuthorityResolution =
       authority: ApprovedPrivateReplicaAuthority;
     }>;
 
-/**
- * Hooks for a caller that may run the proof again for the same decision. Both
- * can only take a result away from a run; neither can add one.
- */
+/** Single-run result, including a discarded read that may be repeated. */
+export type ApprovedPrivateReplicaProofRunOutcome =
+  | Readonly<{ kind: 'proved'; resolution: ApprovedPrivateReplicaAuthorityResolution }>
+  | Readonly<{ kind: 'absent' }>
+  | Readonly<{ kind: 'metadata-moved' }>;
+
+/** A caller may hold successive runs to the first request generation. */
 export interface ApprovedPrivateReplicaProofRun {
   /**
    * Called with the generation of the approved request the run starts from.
@@ -80,11 +83,6 @@ export interface ApprovedPrivateReplicaProofRun {
    * decision is held to the generation the first one read.
    */
   acceptsRequestGeneration(requestGeneration: string): boolean;
-  /**
-   * Called when a run is discarded for a moved metadata revision and nothing
-   * else: every check before that one held.
-   */
-  metadataMoved(): void;
 }
 
 /**
@@ -127,13 +125,28 @@ export async function resolveApprovedPrivateReplicaAuthority(
   approvalStillHolds: () => boolean,
   metadataStillCurrent: () => boolean,
   signal?: AbortSignal,
-  run?: ApprovedPrivateReplicaProofRun,
 ): Promise<ApprovedPrivateReplicaAuthorityResolution | null> {
+  const result = await proveApprovedPrivateReplicaAuthority(
+    agent, contextGraphId, approvedAgentAddress, approvalStillHolds, metadataStillCurrent, signal,
+  );
+  return result.kind === 'proved' ? result.resolution : null;
+}
+
+/** One proof attempt; a moved metadata revision is distinct from absent authority. */
+export async function proveApprovedPrivateReplicaAuthority(
+  agent: DKGAgent,
+  contextGraphId: string,
+  approvedAgentAddress: string | undefined,
+  approvalStillHolds: () => boolean,
+  metadataStillCurrent: () => boolean,
+  signal?: AbortSignal,
+  run?: ApprovedPrivateReplicaProofRun,
+): Promise<ApprovedPrivateReplicaProofRunOutcome> {
   const approved = approvedAgentAddress?.toLowerCase();
   const hasLocalAgent = () => agent.listLocalAgents().some(
     ({ agentAddress }) => agentAddress.toLowerCase() === approved,
   );
-  if (!approved || !hasLocalAgent()) return null;
+  if (!approved || !hasLocalAgent()) return { kind: 'absent' };
   // Own-meta reads and the proof query are separate store operations. Fence the
   // projection revision so a root/member/delegation mutation between them
   // cannot authorize from a mixed generation.
@@ -145,8 +158,8 @@ export async function resolveApprovedPrivateReplicaAuthority(
     || !state.curatorAgentAddress
     || !EVM_ADDRESS.test(state.curatorAgentAddress)
     || state.curatorAgentAddress === ZERO_ADDRESS
-  ) return null;
-  if (run?.acceptsRequestGeneration(state.requestGeneration) === false) return null;
+  ) return { kind: 'absent' };
+  if (run?.acceptsRequestGeneration(state.requestGeneration) === false) return { kind: 'absent' };
 
   const ownerAddress = state.curatorAgentAddress;
   const meta = await agent.getOwnCgMetaFacts(contextGraphId, { signal });
@@ -165,7 +178,7 @@ export async function resolveApprovedPrivateReplicaAuthority(
     // not override an explicit curator-maintained receiver allowlist.
     || (meta.allowedPeers.length > 0 && !meta.allowedPeers.includes(agent.peerId))
     || registrationStatus === 'pending'
-  ) return null;
+  ) return { kind: 'absent' };
 
   // Bind the same current membership and active delegation proof used by
   // private metadata bootstrap to this physical receiver's peer identity.
@@ -174,11 +187,11 @@ export async function resolveApprovedPrivateReplicaAuthority(
     { approvedAgentAddress: approved, expectedDelegateePeerId: agent.peerId },
   ), { signal, source: 'agent.contextGraph.approvedPrivateReplica' });
   signal?.throwIfAborted();
-  if (proof.type !== 'bindings') return null;
+  if (proof.type !== 'bindings') return { kind: 'absent' };
   const delegationExpiry = parseApprovedMemberDelegationExpiry(proof.bindings);
-  if (delegationExpiry === undefined) return null;
+  if (delegationExpiry === undefined) return { kind: 'absent' };
   const registeredMetaOnChainId = parseRegisteredMetaOnChainId(proof.bindings);
-  if (registeredMetaOnChainId === undefined) return null;
+  if (registeredMetaOnChainId === undefined) return { kind: 'absent' };
 
   // Approval and requester state are local mutable authority. Re-read their
   // complete generation binding after every metadata/store await so a
@@ -193,7 +206,7 @@ export async function resolveApprovedPrivateReplicaAuthority(
       && currentRegistrationStatus !== 'unregistered'
     )
   ) {
-    return null;
+    return { kind: 'absent' };
   }
   const current = await agent.readRequesterJoinRequestState(contextGraphId, approved);
   if (
@@ -204,17 +217,16 @@ export async function resolveApprovedPrivateReplicaAuthority(
     || current.curatorPeerId !== state.curatorPeerId
     || current.curatorAgentAddress !== ownerAddress
     || current.curatorAuthorityEra !== '0'
-  ) return null;
+  ) return { kind: 'absent' };
   // Checked last, so a run discarded here had every earlier check hold.
   if (!metadataStillCurrent()) {
-    run?.metadataMoved();
-    return null;
+    return { kind: 'metadata-moved' };
   }
 
   // The proof query embeds its start time. Recheck the deadline it proved
   // after every await so a delegation cannot expire while the read is in
   // flight and still authorize the replica.
-  if (!isApprovedMemberDelegationExpiryActive(delegationExpiry)) return null;
+  if (!isApprovedMemberDelegationExpiryActive(delegationExpiry)) return { kind: 'absent' };
 
   const authority = Object.freeze({
     approvedAgentAddress: approved,
@@ -231,14 +243,14 @@ export async function resolveApprovedPrivateReplicaAuthority(
     delegationExpiresAtMs: delegationExpiry,
   });
   if (registeredMetaOnChainId !== null) {
-    return Object.freeze({
+    return { kind: 'proved', resolution: Object.freeze({
       kind: 'confirmed-registered-meta',
       onChainId: registeredMetaOnChainId,
       authority,
-    });
+    }) };
   }
-  return Object.freeze({
+  return { kind: 'proved', resolution: Object.freeze({
     kind: 'unregistered-private-replica',
     authority,
-  });
+  }) };
 }

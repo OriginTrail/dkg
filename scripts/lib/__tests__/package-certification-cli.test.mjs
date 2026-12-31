@@ -32,6 +32,7 @@ async function cliFixture(t, mode) {
     'scripts/ci/resolve-ci-profile.mjs', 'scripts/lib/playwright-executions.mjs',
     'scripts/lib/libp2p-pins.mjs', 'scripts/lib/package-certification/source.mjs',
     'scripts/lib/package-certification/bundle.mjs', 'scripts/lib/package-certification/publish.mjs',
+    'scripts/lib/package-certification/stage.mjs',
     'packages/cli/blazegraph-image-metadata.cjs', 'packages/storage/blazegraph-namespace-contract.cjs',
     'blazegraph-image.json',
   ]) write(name, fs.readFileSync(path.join(repository, name)));
@@ -84,10 +85,12 @@ process.stdout.write(results[key]);`);
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + '\\n');
 if (args[0] === 'dist-tag' && args[1] === 'ls') {
-  process.stdout.write('canary: ${version}\\nlatest: 10.0.24\\n'); process.exit(0);
+  process.stdout.write(${JSON.stringify(mode)} === 'staged' ? 'latest: 10.0.24\\n' : 'canary: ${version}\\nlatest: 10.0.24\\n'); process.exit(0);
 }
+if (args[0] === '--version') { process.stdout.write('11.21.3\\n'); process.exit(0); }
+if (args[0] === 'stage' && args[1] === 'list') { process.stdout.write('[]'); process.exit(0); }
 if (args[0] !== 'view') process.exit(91);
-if (${JSON.stringify(mode)} === 'publish-prepared') {
+if (${JSON.stringify(mode)} !== 'promote') {
   process.stdout.write(JSON.stringify({ error: { code: 'E404' } })); process.exitCode = 1;
 } else process.stdout.write(JSON.stringify({ integrity: ${JSON.stringify(integrity)}[args[1]] }));`);
   return { ...f, source, env, calls, tag, bin };
@@ -116,6 +119,25 @@ for (const mode of ['publish-prepared', 'promote']) for (const mismatch of [fals
     }
   });
 }
+
+test('publish-prepared --staged dry-run reads what npm holds and stages nothing; a tag nodes update from is refused', async t => {
+  const f = await cliFixture(t, 'staged');
+  const command = channel => spawnSync(process.execPath, [path.join(f.source, 'scripts/release-packages.mjs'), 'publish-prepared',
+    '--bundle', f.bundle, '--certificate', f.receiptFile, '--commit', f.expected.commit, '--version', f.expected.version,
+    '--profile', PROFILE, '--tag', f.tag, '--dist-tag', channel, '--staged', '--dry-run',
+  ], { cwd: f.source, env: f.env, encoding: 'utf8', timeout: 30_000 });
+  const result = command('canary');
+  assert.equal(result.status, 0, result.stderr);
+  const progress = JSON.parse(result.stdout.slice(result.stdout.indexOf('{')));
+  assert.deepEqual([progress.staged, progress.dryRun, progress.status, progress.completed, progress.planned.length], [true, true, 'planned', [], f.manifest.packages.length]);
+  const calls = fs.readFileSync(f.calls, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(calls.filter(args => args[0] === 'stage').map(args => args[1]), Array(f.manifest.packages.length).fill('list'));
+  assert.ok(calls.every(args => ['view', '--version', 'stage'].includes(args[0]) || (args[0] === 'dist-tag' && args[1] === 'ls')), JSON.stringify(calls));
+  const refused = command('mainnet');
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /cannot carry the mainnet tag: nodes update from it/);
+  assert.equal(fs.readFileSync(f.calls, 'utf8').trim().split('\n').length, calls.length, 'the refusal reads nothing');
+});
 
 for (const withNightly of [true, false]) test(`promotion dry-run verifies default GitHub acquisition and complete candidate evidence before planning tags${withNightly ? '' : ', with no nightly run'}`, async t => {
   const f = await cliFixture(t, 'promote');

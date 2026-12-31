@@ -27,10 +27,10 @@ import type { TargetedLiftJobClearOptions, TerminalJobClearOutcome } from './ter
 import type { VmPublishJobPager } from './lift-job-page.js';
 import type { VmPublishRetentionAccess } from './async-lift-retention-access.js';
 import type { AsyncLiftWalletBalanceReader } from './async-lift-wallet-funding.js';
-
+import type { ExecutionFailureEvidence } from './async-lift-execution-evidence.js';
+export type { ExecutionFailureEvidence } from './async-lift-execution-evidence.js';
 export class AsyncLiftJobConflictError extends Error {
   readonly code = 'ASYNC_LIFT_JOB_CONFLICT';
-
   constructor(
     message: string,
     readonly existingJobId: string,
@@ -39,7 +39,6 @@ export class AsyncLiftJobConflictError extends Error {
     this.name = 'AsyncLiftJobConflictError';
   }
 }
-
 /**
  * GH#2270 — admission refused to republish a failed job that may already have submitted a
  * transaction. The job is untouched and keeps its lifecycle subject (`existingJobId`).
@@ -102,24 +101,6 @@ export type ActiveLiftJobClaim = LiftJobClaimed & {
     readonly claimLeaseExpiresAt: number;
   };
 };
-
-/**
- * GH#2940 — facts the CALLER proved about a failed execution attempt, beyond the error value.
- *
- * The thrown error alone cannot say whether a transaction left this node: the pre-send write-ahead
- * is the only witness, and it lives in the caller's recorder closure. This carries the witness to
- * the one place that records the failure, so nothing is ever inferred from which record fields
- * happen to be absent afterwards.
- */
-export interface ExecutionFailureEvidence {
-  /**
-   * The write-ahead never durably recorded a transaction (`not-reached` or
-   * `rolled-back-pre-send`), so no PUBLISH transaction was signed-and-sent (a TRAC approval or a
-   * context-graph registration may have preceded it; neither is a publish). Absent or false means a
-   * publish transaction may be on the wire, and the failure keeps its chain-proof classification.
-   */
-  readonly neverDispatched?: boolean;
-}
 
 /**
  * The mutation authority for one acquired claim.
@@ -188,10 +169,11 @@ export interface AsyncLiftAdmissionContext {
   /**
    * The authenticated identity admitting the job. REQUIRED whenever a context is supplied
    * (3825162430): an authenticated admission has exactly one principal, so `{}` must not compile
-   * into a job that is silently unowned. A caller with no principal omits the whole argument,
-   * which is a different and visible statement.
+   * into an unowned job. Callers without a principal omit the entire argument.
    */
   readonly admittedByAgentAddress: string;
+  /** Optional wait limit only for acquiring the admission lock. Never persisted or used after grant. */
+  readonly claimWait?: { readonly timeoutMs: number; readonly refusal: Error };
 }
 
 export interface AsyncLiftPublisher {
@@ -214,6 +196,8 @@ export interface AsyncLiftPublisher {
    */
   update(jobId: string, status: LiftJobState, data?: Partial<LiftJob>): Promise<void>;
   getStatus(jobId: string): Promise<PersistedLiftJob | null>;
+  /** Startup recovery guard. A stored included status counts even if its payload is unreadable. */
+  hasIncludedJobs?(): Promise<boolean>;
   list(filter?: { status?: LiftJobState; contextGraphId?: string }): Promise<PersistedLiftJob[]>;
   inspectPreparedPayload(jobId: string): Promise<AsyncPreparedPublishPayload | null>;
   processNext(walletId: string): Promise<PersistedLiftJob | null>;
@@ -238,8 +222,8 @@ export interface AsyncLiftPublisher {
    */
   reconcileTransactions?(): Promise<number>;
   /**
-   * The latest re-check of this HELD job that did not settle it, when this process holds one for this
-   * exact incarnation (GH#2945). In memory only: absent before the first re-check and after a restart,
+   * The latest re-check of this HELD job (or one in flight, 15 minutes after sending) that did not settle
+   * it, when this process holds one for this exact incarnation (GH#2945). In memory only: absent before the first re-check and after a restart,
    * and only the publisher that runs the chain-proof dispatcher has it. Older implementations can omit it.
    */
   lastChainProofCheck?(job: PersistedLiftJob): AsyncLiftLastChainCheck | undefined;
@@ -438,9 +422,8 @@ export interface VmPublisherControl
  * earned it.
  */
 export interface CanonicalUpdateEvidence {
-  /** The chain-verified new root — already proven equal to the root the queued seal intended. */
+  readonly knowledgeAssetsContract?: string;
   readonly onChainRoot: LiftJobHex;
-  /** The receipt's canonical block hash, when the verification produced one. */
   readonly blockHash?: LiftJobHex;
   /** The receipt's transaction index, when the verification produced one. */
   readonly txIndex?: number;
@@ -473,7 +456,10 @@ export interface CanonicalCreateEvidence {
   readonly kaId: `${bigint}`;
   readonly startKAId: `${bigint}`;
   readonly endKAId: `${bigint}`;
+  /** UAL address, including the compatibility fallback on older adapters. */
   readonly knowledgeAssetsContract: LiftJobHex;
+  /** Only a receipt-proven address may pin a historical storage read. */
+  readonly receiptEmitter?: LiftJobHex;
   readonly chainId: string;
 }
 
@@ -493,6 +479,7 @@ export interface AsyncKnowledgeAssetVmPublishRecoveryEvidence
     readonly blockHash: LiftJobHex;
   };
   readonly publishProof: {
+    readonly knowledgeAssetsContract?: string;
     readonly merkleRoot: LiftJobHex;
     readonly authorAddress: LiftJobHex;
     readonly txIndex: number;
@@ -639,19 +626,18 @@ export type AsyncLiftChainProofResolution =
    */
   | { status: 'not-found' }
   /** Publisher-only: nothing was established. Never absence, never proof. */
-  | { status: 'inconclusive'; reason?: AsyncLiftChainProofInconclusiveReason };
-
+  | { status: 'inconclusive'; reason?: AsyncLiftChainProofInconclusiveReason; lookupUnavailable?: typeof LOOKUP_UNAVAILABLE[number] };
 /**
- * Why a lookup established nothing, when the resolver KNOWS (GH#2945). Closed and optional: a resolver
- * that cannot say omits it, and the publisher copies only these exact literals. Absent means "not
- * classified" - never "the chain RPC was fine".
- *  - `rpc-unavailable`: the chain RPC could not answer (every endpoint failed, a bounded request timed out,
- *    or the local request governor was full).
- *  - `absence-unproven`: the chain has no record of the transaction, but the proof that would let this node
- *    release the job is not established (absence is never proof for an UPDATE; for a CREATE the signed nonce
- *    is not provably spent, the pinned identity is minted or unreadable, or the snapshot could not be read).
+ * Lookup availability is separate from a transient RPC failure or an unproven absence.
  */
-export type AsyncLiftChainProofInconclusiveReason = 'rpc-unavailable' | 'absence-unproven';
+export const LOOKUP_UNAVAILABLE = ['wallet-adapter-missing', 'publish-lookup-unsupported'] as const;
+export type RecoveryAssessment = { available: true } | { available: false; lookupUnavailable?: typeof LOOKUP_UNAVAILABLE[number] };
+export type RecoveryProbe = (
+  walletId: string, kind: 'create' | 'update' | undefined,
+  binding?: import('./chain-proof-binding.js').RecoveryBinding,
+) => RecoveryAssessment;
+export const CHAIN_PROOF_REASONS = ['rpc-unavailable', 'absence-unproven'] as const;
+export type AsyncLiftChainProofInconclusiveReason = typeof CHAIN_PROOF_REASONS[number];
 
 /**
  * What the most recent re-check of a held job found, as the publisher saw it (GH#2945): the chain's
@@ -668,6 +654,7 @@ export type AsyncLiftChainCheckOutcome =
 /** The latest NON-SETTLING re-check of one held job incarnation, in this process's memory only. */
 export interface AsyncLiftLastChainCheck {
   readonly outcome: AsyncLiftChainCheckOutcome;
+  readonly lookupUnavailable?: typeof LOOKUP_UNAVAILABLE[number];
   /**
    * When this node recorded it - when the re-check finished, after its answer was applied or declined
    * (the publisher's clock, epoch ms): the age of the observation. Not a liveness claim: a paused
@@ -690,6 +677,8 @@ export interface AsyncLiftLastChainCheck {
  * something it is not.
  */
 interface AsyncLiftChainProofLookupBase {
+  readonly sealKav10Address?: string; // Lifecycle contract named by the queued seal.
+  readonly sealChainId?: string; // Numeric EVM chain of the queued KA seal, absent on raw lifts.
   /** The transaction to ask about, from either evidence carrier. */
   readonly txHash: LiftJobHex;
   /** The wallet that signed it — the account whose nonce proves consumption. */
@@ -793,8 +782,8 @@ export type AsyncKnowledgeAssetVmPublishRecoveryResolver = (
    * resolver, which stops `recover()` hanging but leaves the resolver's own chain reads running
    * after the pass gave up. Handed through so a cooperating resolver cancels its reads instead of
    * leaking them once per timed-out pass. Aborting establishes nothing, so the job stays held.
-   */
-  options?: { readonly signal?: AbortSignal },
+   * `sameProcess`: the executor that sent it still runs, so the seal's network is not checked again. */
+  options?: { readonly signal?: AbortSignal; readonly sameProcess?: boolean },
 ) => Promise<AsyncKnowledgeAssetVmPublishRecoveryEvidence | null>;
 
 export interface AsyncLiftPublisherConfig {
@@ -861,13 +850,11 @@ export interface AsyncLiftPublisherConfig {
    * the ability to answer is per adapter: with one capable wallet and one legacy wallet, a
    * node-wide boolean advertises an automatic exit for jobs that will never get one.
    *
-   * Absent, every wallet is treated as capable — the single-adapter case, where the resolver's own
-   * presence is the whole answer.
+   * Without either probe, capability follows the configured resolver.
    */
-  chainProofCapableForWallet?: (
-    walletId: string,
-    operationKind: 'create' | 'update' | undefined,
-  ) => boolean;
+  chainProofCapableForWallet?: (walletId: string, kind: 'create' | 'update' | undefined) => boolean;
+  /** Typed probe takes precedence when both it and the legacy predicate are configured. */
+  recoveryProbe?: RecoveryProbe;
   knowledgeAssetVmPublishRecoveryResolver?: AsyncKnowledgeAssetVmPublishRecoveryResolver;
   /**
    * Return a named-KA queue job as soon as the RPC has accepted its signed transaction, leaving

@@ -137,21 +137,54 @@ describe('probeExternalStore', () => {
     },
   );
 
+  it('stops waiting for a named read at exactly five seconds by default', async () => {
+    vi.useFakeTimers();
+    const answer = deferred<unknown>();
+    try {
+      const { agent, calls } = agentAnswering(() => answer.promise);
+      const settled = vi.fn();
+      const probe = probeExternalStore(agent, { backend: 'blazegraph' }).then(settled);
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(calls).toHaveLength(1);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toHaveBeenCalledExactlyOnceWith('no-answer');
+      await probe;
+    } finally {
+      answer.resolve({ type: 'bindings', bindings: [] });
+      vi.useRealTimers();
+    }
+  });
+
+  it('shares like probes without letting a bare ASK mask a stalled named read on the same store', async () => {
+    const named = deferred<unknown>();
+    const { agent, calls } = agentAnswering(async text =>
+      text.startsWith('ASK') ? { type: 'boolean', value: true } : named.promise);
+    try {
+      const options = { waitMs: 15, backend: 'blazegraph' };
+      expect(await Promise.all([
+        probeExternalStore(agent, { waitMs: 100 }), probeExternalStore(agent, options), probeExternalStore(agent, options),
+      ])).toEqual(['reachable', 'no-answer', 'no-answer']);
+      expect(calls).toHaveLength(2);
+      expect(calls.filter(call => call.sparql.startsWith('SELECT'))).toHaveLength(1);
+    } finally { named.resolve({ type: 'bindings', bindings: [] }); }
+  });
+
   it('stops waiting without cancelling the probe, and shares it until it settles', async () => {
     const answer = deferred<unknown>();
     const { agent, calls } = agentAnswering(() => answer.promise);
 
-    await expect(probeExternalStore(agent, 10)).resolves.toBe('no-answer');
-    await expect(probeExternalStore(agent, 10)).resolves.toBe('no-answer');
+    await expect(probeExternalStore(agent, { waitMs: 10 })).resolves.toBe('no-answer');
+    await expect(probeExternalStore(agent, { waitMs: 10 })).resolves.toBe('no-answer');
     expect(calls).toHaveLength(1);
 
     answer.resolve({ type: 'boolean', value: true });
-    await expect(probeExternalStore(agent, 10)).resolves.toBe('reachable');
+    await expect(probeExternalStore(agent, { waitMs: 10 })).resolves.toBe('reachable');
     expect(calls).toHaveLength(1);
 
     // A settled probe is not reused: the next check asks the store again.
     await nextTick();
-    await probeExternalStore(agent, 10);
+    await probeExternalStore(agent, { waitMs: 10 });
     expect(calls).toHaveLength(2);
   });
 
@@ -162,16 +195,16 @@ describe('probeExternalStore', () => {
       throw new Error('connect ECONNREFUSED 127.0.0.1:7890');
     });
 
-    await expect(probeExternalStore(first.agent, 10)).resolves.toBe('no-answer');
+    await expect(probeExternalStore(first.agent, { waitMs: 10 })).resolves.toBe('no-answer');
     // The first store's probe is still running; the second store gets its own.
-    await expect(probeExternalStore(second.agent, 10)).resolves.toBe('unreachable');
+    await expect(probeExternalStore(second.agent, { waitMs: 10 })).resolves.toBe('unreachable');
     expect(first.calls).toHaveLength(1);
     expect(second.calls).toHaveLength(1);
 
     // The first store's late answer is its own: the second store still fails.
     stalled.resolve({ type: 'boolean', value: true });
-    await expect(probeExternalStore(first.agent, 10)).resolves.toBe('reachable');
-    await expect(probeExternalStore(second.agent, 10)).resolves.toBe('unreachable');
+    await expect(probeExternalStore(first.agent, { waitMs: 10 })).resolves.toBe('reachable');
+    await expect(probeExternalStore(second.agent, { waitMs: 10 })).resolves.toBe('unreachable');
   });
 
   it('runs one probe for concurrent callers', async () => {
@@ -229,7 +262,7 @@ describe('probeExternalStore over a real SPARQL HTTP store', () => {
     const queued = scheduler.run('health', 'test.queued', async () => {});
 
     try {
-      await expect(probeExternalStore(agent, 10_000)).resolves.toBe('no-answer');
+      await expect(probeExternalStore(agent, { waitMs: 10_000 })).resolves.toBe('no-answer');
       expect(requests).toEqual([]);
     } finally {
       release.resolve();
@@ -251,7 +284,7 @@ describe('probeExternalStore over a real SPARQL HTTP store', () => {
     await vi.waitFor(() => expect(requests).toHaveLength(1));
 
     try {
-      await expect(probeExternalStore(agent, 10_000)).resolves.toBe('no-answer');
+      await expect(probeExternalStore(agent, { waitMs: 10_000 })).resolves.toBe('no-answer');
       expect(requests).toHaveLength(1);
     } finally {
       requests[0].fail(new Error('test finished'));
@@ -264,7 +297,7 @@ describe('probeExternalStore over a real SPARQL HTTP store', () => {
     const { agent, store } = agentWithStore(new StorePriorityScheduler({ maxConcurrent: 4 }));
     const query = vi.spyOn(store, 'query');
 
-    await expect(probeExternalStore(agent, 20)).resolves.toBe('no-answer');
+    await expect(probeExternalStore(agent, { waitMs: 20 })).resolves.toBe('no-answer');
     // Well after the caller gave up, the request is still open: aborting a
     // read Oxigraph is evaluating makes a managed store restart itself.
     await sleep(100);

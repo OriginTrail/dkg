@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Tune the share and publish queues on a DKG node: the settings that you might change, when to change them, and how to clean up finished jobs."
 ---
 
 # Async Queue Operations

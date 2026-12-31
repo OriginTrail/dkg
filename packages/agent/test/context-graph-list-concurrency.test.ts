@@ -63,6 +63,7 @@ describe('context graph list row concurrency', () => {
         accessPolicy: 'public',
       }),
       curatorDidMatchesChecksumAgent: () => false,
+      localApprovedAgentByCG: new Map<string, string>(),
       callerIsAllowlistedAgentParticipant: async () => probe.run(false),
     };
 
@@ -99,6 +100,7 @@ describe('context graph list row concurrency', () => {
       getContextGraphCurator: async () => probe.run(undefined),
       isPrivateContextGraph: async () => probe.run(false),
       curatorDidMatchesChecksumAgent: () => false,
+      localApprovedAgentByCG: new Map<string, string>(),
       callerIsAllowlistedAgentParticipant: async () => probe.run(false),
     };
 

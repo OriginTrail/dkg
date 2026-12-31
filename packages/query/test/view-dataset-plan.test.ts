@@ -212,6 +212,17 @@ describe('the check after the read', () => {
     expect(isViewDatasetPlanCurrent(plan, readGraphs([row(VM, 'dirty', 7)]))).toBe(false);
     expect(isViewDatasetPlanCurrent(plan, readGraphs([]))).toBe(false);
   });
+
+  it('ends when the registry was left unread since, with the read graph back at the planned generation', () => {
+    let times = 2;
+    const source = { ...readGraphs([row(VM)]), registryTimesUnread: () => times };
+    const made = planViewDataset('verifiable-memory', CG, { semantics: 'merged' }, source) as MergedViewDatasetPlan;
+    expect(made).toEqual({ ...plan, registryTimesUnread: 2 });
+    expect(mergedViewDatasetPlan('verifiable-memory', CG, {}, source)).toEqual(made);
+    expect(isViewDatasetPlanCurrent(made, source)).toBe(true);
+    times += 1;
+    expect(isViewDatasetPlanCurrent(made, source)).toBe(false);
+  });
 });
 
 describe('the dataset of a merged query', () => {
@@ -222,11 +233,11 @@ describe('the dataset of a merged query', () => {
   };
 
   it('sets the read graph as the default graph, and named graphs only when given', () => {
-    expect(withMergedViewDataset(scope('SELECT ?s WHERE { ?s ?p ?o }'), VM, []).source)
+    expect(withMergedViewDataset(scope('SELECT ?s WHERE { ?s ?p ?o }'), VM, []).value.source)
       .toBe(`SELECT ?s FROM <${VM}> WHERE { ?s ?p ?o }`);
     const withNamed = withMergedViewDataset(scope('SELECT ?g WHERE { ?s ?p ?o GRAPH ?g { ?s ?q ?x } }'), VM, ['urn:g:1', 'urn:g:2']);
-    expect(withNamed.source).toContain(`FROM <${VM}>`);
-    expect(withNamed.source).toContain('FROM NAMED <urn:g:1> FROM NAMED <urn:g:2>');
-    expect(withNamed.hasDatasetClause).toBe(true);
+    expect(withNamed.value.source).toContain(`FROM <${VM}>`);
+    expect(withNamed.value.source).toContain('FROM NAMED <urn:g:1> FROM NAMED <urn:g:2>');
+    expect(withNamed.value.hasDatasetClause).toBe(true);
   });
 });

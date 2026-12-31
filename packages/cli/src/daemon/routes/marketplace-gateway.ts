@@ -14,13 +14,14 @@
 
 import type { EventEmitter } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { PEER_LIMITS, callServicesView, runCall } from '@origintrail-official/dkg-marketplace';
-import { jsonResponse, readBody } from '../http-utils.js';
+import { type Gateway, type GatewayCaller, type GatewayChatAnswer, PEER_LIMITS, callServicesView, runCall } from '@origintrail-official/dkg-marketplace';
+import { isPayloadTooLargeError, jsonResponse, readBody, serializeJsonResponse, sendSerializedJsonResponse } from '../http-utils.js';
 import { MARKETPLACE_GATEWAY_ROUTES, isMarketplaceGatewayRoute } from './marketplace-gateway-paths.js';
 import type { RequestContext } from './context.js';
+import { readChatBody } from './marketplace-chat-body.js';
 
-/** A chat call's body: no more than a seller takes in one message. */
-const CHAT_BODY_BYTES = PEER_LIMITS.serveRequestBytes;
+/** The body of a call to a call service: no more than a seller takes in one message. */
+const CALL_BODY_BYTES = PEER_LIMITS.serveRequestBytes;
 
 const refuse = (code: string, message: string) => ({ error: { code, message, type: 'marketplace' } });
 
@@ -28,7 +29,7 @@ const refuse = (code: string, message: string) => ({ error: { code, message, typ
  * A signal aborted when the client goes away before the answer is written, and the listeners to remove after. A
  * request or response that takes no listeners (a stand-in for one) is never seen going away.
  */
-function clientSignal(req: IncomingMessage, res: ServerResponse): { signal: AbortSignal; dispose(): void } {
+export function clientSignal(req: IncomingMessage, res: ServerResponse): { signal: AbortSignal; dispose(): void } {
   const controller = new AbortController();
   const left = () => {
     if (!res.writableEnded) controller.abort();
@@ -57,21 +58,64 @@ export async function handleMarketplaceGatewayRoutes(ctx: RequestContext): Promi
     const answer = path === MARKETPLACE_GATEWAY_ROUTES.models.path ? await gateway.models() : await callServicesView(gateway);
     return jsonResponse(res, answer.status, answer.body);
   }
+  if (path === MARKETPLACE_GATEWAY_ROUTES.runCall.path) return runCallRoute(ctx, gateway, checked.caller);
+  const read = await readChatBody(req, gateway.largeRoom);
+  if (!read.ok) {
+    return jsonResponse(res, read.status, { ...refuse(read.code, read.message), ...read.more }, undefined, read.status === 503 ? { 'Retry-After': '15' } : undefined);
+  }
+  const client = clientSignal(req, res);
+  try {
+    const answer = await gateway.chatCompletion(checked.caller, read.body, { signal: client.signal });
+    if (client.signal.aborted || res.destroyed) return;
+    return sendChatAnswer(res, answer);
+  } finally {
+    client.dispose();
+    read.release();
+  }
+}
+
+/** A call to a call service: its inputs are never larger than `serve` takes. */
+async function runCallRoute(ctx: RequestContext, gateway: Gateway, caller: GatewayCaller): Promise<void> {
+  const { req, res } = ctx;
   let body: unknown;
   try {
-    body = JSON.parse(await readBody(req, CHAT_BODY_BYTES));
-  } catch {
+    body = JSON.parse(await readBody(req, CALL_BODY_BYTES));
+  } catch (error) {
+    if (isPayloadTooLargeError(error)) {
+      return jsonResponse(res, 413, refuse('request_too_large', `the body is larger than ${CALL_BODY_BYTES / 1024} KiB: send shorter inputs to a call service`));
+    }
     return jsonResponse(res, 400, refuse('bad_request', 'the body must be JSON'));
   }
   const client = clientSignal(req, res);
   try {
-    const answer = path === MARKETPLACE_GATEWAY_ROUTES.runCall.path
-      ? await runCall(gateway, checked.caller, body, { signal: client.signal })
-      : await gateway.chatCompletion(checked.caller, body, { signal: client.signal });
-    // Nobody is left to read it.
+    const answer = await runCall(gateway, caller, body, { signal: client.signal });
     if (client.signal.aborted || res.destroyed) return;
     return jsonResponse(res, answer.status, answer.body, undefined, answer.headers);
   } finally {
     client.dispose();
   }
+}
+
+/** Wait for the paid answer before committing headers. Refusals, including 429,
+ * retain their JSON envelope and status. Only the final HTTP encoding changes. */
+export function sendChatAnswer(res: ServerResponse, answer: GatewayChatAnswer): void {
+  if (answer.kind !== 'completion' || !answer.stream) {
+    return jsonResponse(res, answer.status, answer.body, undefined, answer.headers);
+  }
+  const { id, created, model, choices, usage, marketplace } = answer.body;
+  const { index, message, finish_reason } = choices[0]!;
+  const delta = {
+    ...message,
+    tool_calls: message.tool_calls?.map((call, index) => ({ ...call, index })),
+  };
+  const chunk = (fields: object) => 'data: ' + serializeJsonResponse(200, {
+    id, object: 'chat.completion.chunk', created, model, ...fields,
+  }) + '\n\n';
+  const frames = chunk({ choices: [{ index, delta, finish_reason: null }] })
+    + chunk({ choices: [{ index, delta: {}, finish_reason }] })
+    + chunk({ choices: [], usage, marketplace })
+    + 'data: [DONE]\n\n';
+  sendSerializedJsonResponse(res, 200, frames, undefined, {
+    ...answer.headers, 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform',
+  });
 }

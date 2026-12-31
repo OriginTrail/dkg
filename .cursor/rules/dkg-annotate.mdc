@@ -5,7 +5,7 @@ alwaysApply: true
 
 # DKG annotation protocol (V10)
 
-This repository is bound to a DKG V10 context graph (`dkg-code-project`). Use the `dkg` MCP server to keep the graph rich and convergent. The full canonical instructions live in [`AGENTS.md`](mdc:AGENTS.md); this file is the Cursor-specific mirror.
+This workspace belongs to the DKG V10 context graph named in `.dkg/config.yaml` (`contextGraph`). Use the `dkg` MCP server to keep the graph rich and convergent. If the project has an `AGENTS.md`, read it too.
 
 ## Session context — read this every turn
 

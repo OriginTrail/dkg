@@ -10,6 +10,7 @@ import {
   createGraphKnowledgeAssetScope,
   createOperationContext,
   knowledgeAssetLayerGraphUri,
+  workspaceKnowledgeAssetOperationSnapshotGraph,
 } from '@origintrail-official/dkg-core';
 import {
   computeFlatKCRootV10,
@@ -103,10 +104,8 @@ describe('SwmTargetExecutorV1 private recovery wiring', () => {
 
     expect(fetchSyncPages).toHaveBeenCalled();
     for (const call of fetchSyncPages.mock.calls) {
-      expect(call[7]).toMatchObject({
-        recovery: true,
-        signal: controller.signal,
-      });
+      expect(call[7]?.recovery).toBe(true);
+      expect(call[7]?.signal).toBe(controller.signal);
       // The composed capability owns both bounds at the transport boundary.
       expect(call[7]?.workAdmission?.capTimeout(1_000)).toBe(50);
     }
@@ -271,13 +270,16 @@ describe('SwmTargetExecutorV1 public finalized-twin wiring', () => {
   });
 
   /**
-   * A finalized asset whose shared-memory snapshot a peer still serves: VM is
-   * local with the same bytes, so a round writes the snapshot and retires it.
+   * A finalized asset whose shared-memory snapshot a peer still serves. The
+   * publication ends between the first round's write and its proof: VM is local
+   * with the same bytes then, so the round retires the copy it wrote. With
+   * `publishedBefore` the publication has ended before the first round. With
+   * `graphBacked` the peer serves the bytes in its data pages, as older shares are.
    * `retireMarker` undefined: the node has no legacy marker lane.
    */
   async function finalizedTwinRounds(
     contextGraphId: string,
-    options: { readonly retireMarker?: () => Promise<void>; readonly requestReadGraphBuild?: () => void } = {},
+    options: { readonly retireMarker?: () => Promise<void>; readonly requestReadGraphBuild?: () => void; readonly publishedBefore?: true; readonly graphBacked?: true } = {},
   ) {
     const store = new OxigraphStore();
     stores.push(store);
@@ -296,7 +298,7 @@ describe('SwmTargetExecutorV1 public finalized-twin wiring', () => {
       { subject: 'urn:twin:c', predicate: 'http://schema.org/status', object: '"finalized"', graph: '' },
     ];
     const digest = workspacePublicQuadsDigest(payload);
-    await store.insert([
+    const publishedRows: Quad[] = [
       ...payload.map((quad) => ({ ...quad, graph: vmGraph })),
       { subject: ual, predicate: `${dkg}assertionVersion`, object: `"1"^^<${xsdInteger}>`, graph: vmMetaGraph },
       { subject: ual, predicate: `${dkg}assertionGraph`, object: vmGraph, graph: vmMetaGraph },
@@ -309,7 +311,15 @@ describe('SwmTargetExecutorV1 public finalized-twin wiring', () => {
         object: `"${ethers.hexlify(computeFlatKCRootV10(payload, []))}"`,
         graph: vmMetaGraph,
       },
-    ]);
+    ];
+    if (options.publishedBefore) await store.insert(publishedRows);
+    else {
+      const replaceGraph = store.replaceGraph.bind(store);
+      vi.spyOn(store, 'replaceGraph').mockImplementationOnce(async (...args) => {
+        await replaceGraph(...args);
+        await store.insert(publishedRows);
+      });
+    }
     const remoteMeta: Quad[] = [
       ...generateKnowledgeAssetShareMetadata({
         shareOperationId,
@@ -322,7 +332,9 @@ describe('SwmTargetExecutorV1 public finalized-twin wiring', () => {
         timestamp: new Date(0),
       }, swmMetaGraph),
       { subject: operationSubject, predicate: `${dkg}publicQuadsDigest`, object: `"${digest}"`, graph: swmMetaGraph },
-      { subject: operationSubject, predicate: `${dkg}publicSnapshotRef`, object: `"${digest}"`, graph: swmMetaGraph },
+      options.graphBacked
+        ? { subject: operationSubject, predicate: `${dkg}publicSnapshotGraph`, object: workspaceKnowledgeAssetOperationSnapshotGraph(contextGraphId, shareOperationId), graph: swmMetaGraph }
+        : { subject: operationSubject, predicate: `${dkg}publicSnapshotRef`, object: `"${digest}"`, graph: swmMetaGraph },
       { subject: headSubject, predicate: `${dkg}contentScopeVersion`, object: `"${GRAPH_KA_CONTENT_SCOPE_VERSION}"^^<${xsdInteger}>`, graph: swmMetaGraph },
       { subject: headSubject, predicate: `${dkg}kaUal`, object: ual, graph: swmMetaGraph },
       { subject: headSubject, predicate: `${dkg}assertionVersion`, object: `"1"^^<${xsdInteger}>`, graph: swmMetaGraph },
@@ -358,7 +370,8 @@ describe('SwmTargetExecutorV1 public finalized-twin wiring', () => {
       listSubGraphs: async () => [],
       createContextGraphSyncDeadline: () => Number.MAX_SAFE_INTEGER,
       fetchSyncPages: async (_ctx, _peerId, _contextGraphId, _includeSharedMemory, phase) => {
-        const quads = phase === 'meta' ? remoteMeta.map((quad) => ({ ...quad })) : [];
+        const quads = phase === 'meta' ? remoteMeta.map((quad) => ({ ...quad }))
+          : options.graphBacked ? payload.map((quad) => ({ ...quad, graph: swmGraph })) : [];
         return {
           quads,
           bytesReceived: 0,
@@ -370,7 +383,7 @@ describe('SwmTargetExecutorV1 public finalized-twin wiring', () => {
         };
       },
       processSharedMemoryBatch: async (dataQuads, metaQuads) => ({
-        verifiedData: dataQuads,
+        verifiedData: options.graphBacked ? [] : dataQuads,
         verifiedMeta: metaQuads,
         totalFetchedDataQuads: dataQuads.length,
         totalFetchedMetaQuads: metaQuads.length,
@@ -412,6 +425,7 @@ describe('SwmTargetExecutorV1 public finalized-twin wiring', () => {
       remainingContextGraphs: 1,
       mode: { kind: 'ordinary' },
     });
+    const privateRound = () => sessions.createSession().recoverPrivateTarget({ remotePeerId: 'peer-source', contextGraphId });
     // A share that brings the copy back: graph, head and operation, as its apply writes them.
     const shareAgain = () => store.insert([
       ...payload.map((quad) => ({ ...quad, graph: swmGraph })),
@@ -424,20 +438,100 @@ describe('SwmTargetExecutorV1 public finalized-twin wiring', () => {
         { subject: ual, predicate: `${dkg}assertionVersion`, object: `"2"^^<${xsdInteger}>`, graph: vmMetaGraph },
       ]);
     };
+    // The published version has other content of the same size than the snapshot.
+    const publishOtherContent = async () => {
+      const other = payload.map((quad) => ({ ...quad, object: '"another"' }));
+      await store.dropGraph(vmGraph);
+      await store.deleteByPattern({ graph: vmMetaGraph, subject: ual, predicate: `${dkg}merkleRoot` });
+      await store.insert([
+        ...other.map((quad) => ({ ...quad, graph: vmGraph })),
+        { subject: ual, predicate: `${dkg}merkleRoot`, object: `"${ethers.hexlify(computeFlatKCRootV10(other, []))}"`, graph: vmMetaGraph },
+      ]);
+    };
     // A partial replay left one row of the head, and nothing else of the copy.
     const leavePartialHead = () => store.insert([
       { subject: headSubject, predicate: `${dkg}assertionVersion`, object: `"1"^^<${xsdInteger}>`, graph: swmMetaGraph },
     ]);
     return {
       store, ual, payload, vmGraph, swmGraph, headSubject, operationSubject, subjectRows, swmRowsWhenRetired,
-      retireFinalizedSwmTwin, invalidateListContextGraphsCache, logInfo, logWarn, ctx, round, shareAgain,
-      finalizeLaterVersion, leavePartialHead,
+      retireFinalizedSwmTwin, invalidateListContextGraphsCache, logInfo, logWarn, ctx, round, privateRound, shareAgain,
+      finalizeLaterVersion, publishOtherContent, leavePartialHead,
     };
   }
   type FinalizedTwinRounds = Awaited<ReturnType<typeof finalizedTwinRounds>>;
   const loggedTimes = (log: { readonly mock: { readonly calls: readonly (readonly unknown[])[] } }, text: string) => (
     log.mock.calls.filter(([, message]) => String(message).includes(text)).length
   );
+
+  it('does not bring the shared copy of a published version back in the first round that is offered it', async () => {
+    const rounds = await finalizedTwinRounds('public-published-first-offer', { publishedBefore: true });
+    const first = await rounds.round();
+    expect(first).toMatchObject({ failedPhases: 0, alreadyHeldAssets: 1, insertedTriples: 0 });
+    expect(first.swmCoverage).toMatchObject({ snapshotsResolved: 1, snapshotsTotal: 1, missingCount: 0 });
+    // What a reader could see before the retirement: the copy's quads, then its head rows.
+    expect(rounds.swmRowsWhenRetired).toEqual([]);
+    expect(await rounds.store.countQuads(rounds.swmGraph)).toBe(0);
+    expect(await rounds.subjectRows(rounds.headSubject)).toEqual([]);
+    expect(await rounds.subjectRows(rounds.operationSubject)).toEqual([]);
+    expect(await rounds.store.countQuads(rounds.vmGraph)).toBe(rounds.payload.length);
+  });
+
+  it('does not bring the shared copy of a published version back in a private round', async () => {
+    const rounds = await finalizedTwinRounds('private-published-first-offer', { publishedBefore: true });
+    for (let turn = 0; turn < 2; turn += 1) {
+      expect(await rounds.privateRound()).toMatchObject({ completed: true, replacedGraphs: 0, insertedDataQuads: 0, insertedMetaQuads: 0, alreadyHeldGraphs: 1 });
+      expect(await rounds.store.countQuads(rounds.swmGraph)).toBe(0);
+      expect(await rounds.subjectRows(rounds.headSubject)).toEqual([]);
+      expect(await rounds.subjectRows(rounds.operationSubject)).toEqual([]);
+    }
+  });
+
+  it.each(['round', 'privateRound'] as const)('does not store a version older than the published one (%s)', async (lane) => {
+    const rounds = await finalizedTwinRounds(`published-later-${lane.toLowerCase()}`, { publishedBefore: true });
+    await rounds.finalizeLaterVersion();
+    await rounds[lane]();
+    await rounds[lane]();
+    expect(await rounds.store.countQuads(rounds.swmGraph)).toBe(0);
+    expect(await rounds.subjectRows(rounds.headSubject)).toEqual([]);
+    expect(await rounds.subjectRows(rounds.operationSubject)).toEqual([]);
+  });
+
+  it.each([
+    ['of the published version', 0, async () => undefined],
+    ['older than the published version', 0, (rounds: FinalizedTwinRounds) => rounds.finalizeLaterVersion()],
+    ['with other content than the published version', 1, (rounds: FinalizedTwinRounds) => rounds.publishOtherContent()],
+  ] as const)('stores a copy that a peer serves in its data pages only when it is not published (%s)', async (label, stored, change) => {
+    const rounds = await finalizedTwinRounds(`published-data-pages-${label.replace(/ /g, '-')}`, { publishedBefore: true, graphBacked: true });
+    await change(rounds);
+    expect(await rounds.round()).toMatchObject({ failedPhases: 0, alreadyHeldAssets: 1 - stored });
+    expect(await rounds.store.countQuads(rounds.swmGraph)).toBe(stored * rounds.payload.length);
+    expect(await rounds.subjectRows(rounds.headSubject)).toHaveLength(stored * 5);
+  });
+
+  it.each(['round', 'privateRound'] as const)('stores other content that carries the number of the published version (%s)', async (lane) => {
+    const rounds = await finalizedTwinRounds(`published-other-content-${lane.toLowerCase()}`, { publishedBefore: true });
+    await rounds.publishOtherContent();
+    await rounds[lane]();
+    expect(await rounds.store.countQuads(rounds.swmGraph)).toBe(rounds.payload.length);
+    expect(await rounds.subjectRows(rounds.headSubject)).toHaveLength(5);
+  });
+
+  it.each(['round', 'privateRound'] as const)('stores the snapshot when the content of the published version is not here (%s)', async (lane) => {
+    const rounds = await finalizedTwinRounds(`published-content-missing-${lane.toLowerCase()}`, { publishedBefore: true });
+    await rounds.store.dropGraph(rounds.vmGraph);
+    await rounds[lane]();
+    expect(await rounds.store.countQuads(rounds.swmGraph)).toBe(rounds.payload.length);
+  });
+
+  it.each(['round', 'privateRound'] as const)('writes no content beside a head that its publication left (%s)', async (lane) => {
+    const rounds = await finalizedTwinRounds(`published-head-left-${lane.toLowerCase()}`, { publishedBefore: true });
+    await rounds.shareAgain();
+    await rounds.store.dropGraph(rounds.swmGraph);
+    const replaceGraph = vi.spyOn(rounds.store, 'replaceGraph');
+    await rounds[lane]();
+    expect(replaceGraph).not.toHaveBeenCalled();
+    expect(await rounds.store.countQuads(rounds.swmGraph)).toBe(0);
+  });
 
   it('keeps retired SWM metadata out of the bulk append when legacy marker retirement fails', async () => {
     const contextGraphId = 'public-finalized-twin-marker-deferral';
@@ -519,9 +613,20 @@ describe('SwmTargetExecutorV1 public finalized-twin wiring', () => {
     expect(rounds.retireFinalizedSwmTwin).toHaveBeenCalledTimes(2);
   });
 
+  it('holds the snapshot, and writes nothing, once a later version is finalized', async () => {
+    const rounds = await finalizedTwinRounds('public-finalized-twin-later-version');
+    await rounds.round();
+    expect(rounds.retireFinalizedSwmTwin).toHaveBeenCalledOnce();
+
+    await rounds.finalizeLaterVersion();
+    expect(await rounds.round()).toMatchObject({ failedPhases: 0, alreadyHeldAssets: 1, insertedTriples: 0 });
+    expect(await rounds.store.countQuads(rounds.swmGraph)).toBe(0);
+    expect(await rounds.subjectRows(rounds.headSubject)).toEqual([]);
+    expect(rounds.retireFinalizedSwmTwin).toHaveBeenCalledOnce();
+  });
+
   it.each([
     ['its graph dropped', (rounds: FinalizedTwinRounds) => rounds.store.dropGraph(rounds.vmGraph)],
-    ['a later version finalized', (rounds: FinalizedTwinRounds) => rounds.finalizeLaterVersion()],
   ] as const)('takes the snapshot again once Verified Memory no longer proves the retirement (%s)', async (label, change) => {
     const rounds = await finalizedTwinRounds(`public-finalized-twin-vm-${label.replace(/ /g, '-')}`);
     await rounds.round();
@@ -609,5 +714,33 @@ describe('SwmTargetExecutorV1 public finalized-twin wiring', () => {
       assertionVersion: '1',
       subGraphName: undefined,
     });
+  });
+
+  it('keeps a shared operation that names a second entity when the first one is replaced', async () => {
+    const store = new OxigraphStore();
+    stores.push(store);
+    const contextGraphId = 'two-entities-one-operation';
+    const graph = contextGraphWorkspaceMetaGraphUri(contextGraphId);
+    const row = (predicate: string, object: string): Quad => ({ subject: 'urn:dkg:share:op', predicate, object, graph });
+    await store.insert([
+      row(DKG_ENTITY, 'urn:entity:first'),
+      row(DKG_ENTITY, 'urn:entity:second'),
+      row('http://dkg.io/ontology/shareOperationId', '"op"'),
+    ]);
+    const runtime = createSwmRecoveryMutationRuntimeV1({
+      store,
+      recordDrops: () => undefined,
+      invalidateListContextGraphsCache: () => undefined,
+    });
+    const stored = async () => {
+      const rows = await store.query(`SELECT ?o WHERE { GRAPH <${graph}> { <urn:dkg:share:op> ?p ?o } }`);
+      return rows.type === 'bindings' ? rows.bindings.map(({ o }) => o).sort() : [];
+    };
+
+    await runtime.replaceMetaForRoots(contextGraphId, [{ entity: 'urn:entity:first' }], []);
+    expect(await stored()).toEqual(['"op"', 'urn:entity:second']);
+
+    await runtime.replaceMetaForRoots(contextGraphId, [{ entity: 'urn:entity:second' }], []);
+    expect(await stored()).toEqual([]);
   });
 });

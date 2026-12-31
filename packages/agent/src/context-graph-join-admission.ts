@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { createHash } from 'node:crypto';
+import { prepareReservedJoinApproval } from './context-graph-join-admission-prepare.js';
 import {
   OPEN_ENROLLMENT_MAX_AGENT_NAME_LENGTH,
   createOperationContext,
@@ -8,7 +9,8 @@ import {
 } from '@origintrail-official/dkg-core';
 import type { SignedAgentDelegation } from './auth/agent-delegation.js';
 import {
-  JOIN_ADMISSION_LOG, JoinAdmissionDeferredError, checkJoinAdmissionEncryptionKey, releaseUnusedApprovalReservation,
+  JOIN_ADMISSION_LOG, JoinAdmissionDeferredError, RETRYABLE_JOIN_ADMISSION_ERROR_NAME,
+  checkJoinAdmissionEncryptionKey, releaseUnusedApprovalReservation,
   type ContextGraphJoinAdmissionOptions, type JoinAdmissionKeyCheck,
 } from './context-graph-join-admission-key-read.js';
 import type { ContextGraphJoinAdmissionLockToken } from './context-graph-join-admission-lock.js';
@@ -20,11 +22,11 @@ import type {
   ContextGraphJoinPolicyRecord,
   ContextGraphJoinPolicyStore,
 } from './dkg-agent-types.js';
+import { JoinAdmissionMembersUnreadError } from './internal/context-graph-authority/join-admission-members.js';
 
 const OPEN_ENROLLMENT_REQUEST_MAX_AGE_MS = 10 * 60 * 1000;
 const OPEN_ENROLLMENT_NODE_APPROVALS_PER_HOUR = 100;
 const MAX_PENDING_JOIN_REQUESTS_PER_CONTEXT_GRAPH = 1_000;
-const RETRYABLE_JOIN_ADMISSION_ERROR_NAME = 'RetryableJoinAdmissionError';
 
 type JoinAdmissionPendingEventType =
   | 'join_auto_decision'
@@ -45,6 +47,8 @@ export interface IncomingJoinRequestInput {
   agentName: string | undefined;
   carrierPeerId: string;
   ingressReserved?: boolean;
+  /** The request was handed in on this node, where no outbox sends it again. */
+  carrierIsThisNode?: boolean;
 }
 
 interface VerifiedIncomingJoinRequest extends IncomingJoinRequestInput {
@@ -98,6 +102,7 @@ export interface ContextGraphJoinAdmissionHost {
   ): Promise<T>;
   isPolicyDisableRequested(contextGraphId: string): boolean;
   getContextGraphMeta(contextGraphId: string): Promise<{ revokedAgents: string[] }>;
+  /** `null` without a member list. Throws `JoinAdmissionMembersUnreadError` when the list could not be read. */
   getActiveMembers(contextGraphId: string): Promise<string[] | null>;
   getContextGraphOwner(contextGraphId: string): Promise<string | null>;
   resolveLocalOwnerAddress(ownerDid: string): string | null;
@@ -117,6 +122,10 @@ export interface ContextGraphJoinAdmissionHost {
     contextGraphId: string;
     prepared: PreparedContextGraphAgentInviteMutation;
   }): Promise<void>;
+  /** Whether the curator rejected this very request, by its generation. */
+  hasRejectedJoinRequest(contextGraphId: string, agentAddress: string, requestGeneration: string): Promise<boolean>;
+  /** Tell the requester again; does not wait for it. */
+  notifyJoinRejection(contextGraphId: string, agentAddress: string, requestGeneration: string): void;
   getJoinRequestStatus(contextGraphId: string, agentAddress: string): Promise<string | null>;
   hasJoinRequestRecord(contextGraphId: string, agentAddress: string): Promise<boolean>;
   markJoinRequestApproved(contextGraphId: string, agentAddress: string): Promise<void>;
@@ -142,7 +151,7 @@ export interface ContextGraphJoinAdmissionHost {
   assertJoinPolicyTarget(
     contextGraphId: string,
     ownerAgentAddress: string,
-    requireLocalOwner: boolean,
+    requireLocalOwner: true,
   ): Promise<OpenEnrollmentAdmissionTarget>;
   assertActiveEncryptionKey(agentAddress: string): Promise<void>;
   prepareJoinRequestApproval(input: {
@@ -180,6 +189,10 @@ function retryableJoinAdmissionError(error: unknown): Error {
   );
   wrapped.name = RETRYABLE_JOIN_ADMISSION_ERROR_NAME;
   return wrapped;
+}
+
+function alreadyDecidedError(status: string): Error {
+  return new Error(`Join request generation is already ${status}; submit a newly signed request to retry.`);
 }
 
 function evaluateDelegationSnapshot(input: {
@@ -272,6 +285,12 @@ export class ContextGraphJoinAdmission {
           admissionLockToken,
           repairPolicyEpoch: retryableAdmission?.policyEpoch,
         }));
+    } catch (error) {
+      // Nobody would send the request again. It is stored, and the owner decides.
+      if (input.carrierIsThisNode && error instanceof JoinAdmissionMembersUnreadError) {
+        return { status: 'pending', autoApproved: false, reason: 'member-list-unread' };
+      }
+      throw error;
     } finally {
       releaseIngress();
     }
@@ -307,6 +326,7 @@ export class ContextGraphJoinAdmission {
     )) {
       return null;
     }
+    if (await this.host.hasRejectedJoinRequest(contextGraphId, delegation.agentAddress, requestGeneration)) return null;
     const activeMembers = await this.host.getActiveMembers(contextGraphId) ?? [];
     if (!activeMembers.some(
       (address) => address.toLowerCase() === delegation.agentAddress.toLowerCase(),
@@ -375,15 +395,42 @@ export class ContextGraphJoinAdmission {
   private async processVerifiedUnderLock(
     request: VerifiedIncomingJoinRequest,
   ): Promise<IncomingJoinRequestDecision> {
-    const repaired = await this.repairExistingMemberUnderLock(request);
-    if (repaired) return repaired;
+    // A rejection stands for the request it names, also when its agent is on the
+    // member list: the requester's node may send that request again before it has
+    // the answer. Only a newly signed one asks again.
+    const { contextGraphId, delegation: { agentAddress }, requestGeneration } = request;
+    if (await this.host.hasRejectedJoinRequest(contextGraphId, agentAddress, requestGeneration)) {
+      this.host.notifyJoinRejection(contextGraphId, agentAddress, requestGeneration);
+      throw alreadyDecidedError('rejected');
+    }
+    let unread: JoinAdmissionMembersUnreadError | undefined;
+    try {
+      const repaired = await this.repairExistingMemberUnderLock(request);
+      if (repaired) return repaired;
+    } catch (error) {
+      if (!(error instanceof JoinAdmissionMembersUnreadError)) throw error;
+      unread = error;
+    }
 
     // Reject an invalid wallet-attested bundle before any pending mutation.
     // Persistence happens later, only after capacity and the stored signed
     // generation/terminal state have accepted this request.
     this.host.validateEncryptionKeyBundle(request.delegation, request.carrierPeerId);
-    await this.persistPendingUnderLock(request);
-    return this.evaluatePolicyUnderLock(request);
+    const isNew = await this.persistPendingUnderLock(request, unread);
+    let decision: IncomingJoinRequestDecision | undefined;
+    try {
+      // Stored for the owner to see; the repeat is decided on a list that was read.
+      if (unread) throw unread;
+      decision = await this.evaluatePolicyUnderLock(request);
+      return decision;
+    } finally {
+      // The owner is told of a request once, when it is stored: also when it stays
+      // unanswered, for its repeat is not new any more.
+      if (isNew && (decision === undefined || decision.status === 'pending')) {
+        const { contextGraphId, delegation, agentName } = request;
+        this.host.emitPendingJoinRequest({ contextGraphId, agentAddress: delegation.agentAddress, agentName });
+      }
+    }
   }
 
   private async repairExistingMemberUnderLock(
@@ -482,7 +529,16 @@ export class ContextGraphJoinAdmission {
     }
   }
 
-  private async persistPendingUnderLock(request: VerifiedIncomingJoinRequest): Promise<void> {
+  /**
+   * Store the request as pending; true when it was not stored before. With
+   * `unread`, a request that cannot be stored now is left unanswered instead of
+   * refused: its requester would take the refusal for the owner's decision.
+   */
+  private async persistPendingUnderLock(
+    request: VerifiedIncomingJoinRequest,
+    unread: JoinAdmissionMembersUnreadError | undefined,
+  ): Promise<boolean> {
+    const unanswered = request.carrierIsThisNode ? undefined : unread;
     const { contextGraphId, delegation, agentName } = request;
     const existingRequestStatus = await this.host.getJoinRequestStatus(
       contextGraphId,
@@ -493,7 +549,7 @@ export class ContextGraphJoinAdmission {
       && await this.host.countPendingJoinRequests(contextGraphId)
         >= MAX_PENDING_JOIN_REQUESTS_PER_CONTEXT_GRAPH
     ) {
-      throw new Error(
+      throw unanswered ?? new Error(
         `Join-request queue for "${contextGraphId}" is full (${MAX_PENDING_JOIN_REQUESTS_PER_CONTEXT_GRAPH}); try again after curator review.`,
       );
     }
@@ -504,11 +560,9 @@ export class ContextGraphJoinAdmission {
       () => this.host.cacheVerifiedEncryptionKeys(delegation, request.carrierPeerId),
     );
     if (!persisted && existingRequestStatus && existingRequestStatus !== 'pending') {
-      throw new Error(
-        `Join request generation is already ${existingRequestStatus}; `
-        + 'submit a newly signed request to retry.',
-      );
+      throw unanswered ?? alreadyDecidedError(existingRequestStatus);
     }
+    return persisted;
   }
 
   private async leavePending(
@@ -517,7 +571,7 @@ export class ContextGraphJoinAdmission {
     reason: string,
     eventType: JoinAdmissionPendingEventType = 'join_auto_decision',
   ): Promise<IncomingJoinRequestDecision> {
-    const { contextGraphId, delegation, agentName, requestDigest } = request;
+    const { contextGraphId, delegation, requestDigest } = request;
     if (automaticEvaluationStarted) {
       (this.options.log ?? JOIN_ADMISSION_LOG).warn(createOperationContext('system'),
         `Automatic join admission for "${contextGraphId}" left ${delegation.agentAddress} pending: ${reason}`);
@@ -533,11 +587,6 @@ export class ContextGraphJoinAdmission {
         requestDigest,
       }).catch(() => {});
     }
-    this.host.emitPendingJoinRequest({
-      contextGraphId,
-      agentAddress: delegation.agentAddress,
-      agentName,
-    });
     return { status: 'pending', autoApproved: false, reason };
   }
 
@@ -576,6 +625,7 @@ export class ContextGraphJoinAdmission {
         true,
       );
     } catch (error) {
+      if (error instanceof JoinAdmissionMembersUnreadError) throw error;
       return leavePending(
         `policy-target-invalid:${error instanceof Error ? error.message : String(error)}`,
       );
@@ -652,85 +702,29 @@ export class ContextGraphJoinAdmission {
     ) => Promise<IncomingJoinRequestDecision>,
   ): Promise<IncomingJoinRequestDecision> {
     const { contextGraphId, delegation, requestDigest, admissionLockToken } = request;
-    // A pending answer before the membership mutation gives the reservation back.
-    const releaseReservation = (reason: string) => releaseUnusedApprovalReservation(policyStore, {
-      contextGraphId, requestDigest, policyEpoch: policy.updatedAt, reason,
-    }, this.options.log ?? JOIN_ADMISSION_LOG);
-    const leavePending = async (reason: string, eventType?: JoinAdmissionPendingEventType) => {
-      await releaseReservation(reason);
-      return leavePendingUnreserved(reason, eventType);
-    };
-    let membershipMutationStarted = false;
+    const preparation = await prepareReservedJoinApproval({
+      host: this.host, policyStore, policy, target, contextGraphId,
+      agentAddress: delegation.agentAddress, requestDigest, admissionLockToken, maxMembers,
+      checkEncryptionKey: () => this.checkEncryptionKey(delegation.agentAddress),
+    });
+    if (preparation.kind !== 'ready') {
+      await releaseUnusedApprovalReservation(policyStore, {
+        contextGraphId, requestDigest, policyEpoch: policy.updatedAt, reason: preparation.reason,
+      }, this.options.log ?? JOIN_ADMISSION_LOG);
+      if (preparation.kind === 'deferred') {
+        throw preparation.error instanceof JoinAdmissionMembersUnreadError
+          ? preparation.error
+          : this.deferForUnreadableKey(request, preparation.error);
+      }
+      return leavePendingUnreserved(preparation.reason, preparation.eventType);
+    }
+    // Repair intent is durable. Every failure from this boundary must retain it.
     try {
-      if (this.host.isPolicyDisableRequested(contextGraphId)) {
-        return leavePending('policy-disabled-before-commit');
-      }
-      const currentPolicy = await policyStore.load(contextGraphId);
-      if (
-        !currentPolicy
-        || !isBoundedOpenEnrollmentPolicy(currentPolicy, contextGraphId)
-        || normalizeAgentDid(currentPolicy.ownerDid) !== normalizeAgentDid(target.ownerDid)
-        || currentPolicy.updatedAt !== policy.updatedAt
-      ) {
-        return leavePending('policy-disabled-before-commit');
-      }
-      let finalTarget: OpenEnrollmentAdmissionTarget;
-      try {
-        finalTarget = await this.host.assertJoinPolicyTarget(
-          contextGraphId,
-          target.ownerAgentAddress,
-          true,
-        );
-      } catch (error) {
-        return leavePending(
-          `policy-target-invalid-before-commit:${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-      if (normalizeAgentDid(finalTarget.ownerDid) !== normalizeAgentDid(target.ownerDid)) {
-        return leavePending('policy-owner-changed-before-commit');
-      }
-      const finalMeta = await this.host.getContextGraphMeta(contextGraphId);
-      if (finalMeta.revokedAgents.some(
-        (address) => address.toLowerCase() === delegation.agentAddress.toLowerCase(),
-      )) {
-        return leavePending('agent-revoked-before-commit');
-      }
-      const finalMembers = new Set(
-        (await this.host.getActiveMembers(contextGraphId) ?? [])
-          .map((address) => address.toLowerCase()),
-      );
-      if (!finalMembers.has(delegation.agentAddress.toLowerCase()) && finalMembers.size >= maxMembers) {
-        return leavePending('member-cap-reached-before-commit', 'join_admission_throttled');
-      }
-      const key = await this.checkEncryptionKey(delegation.agentAddress);
-      if (key.kind === 'invalid') return leavePending('encryption-key-invalid-before-commit');
-      if (key.kind === 'store-unavailable') {
-        await releaseReservation('encryption-key-unreadable-before-commit');
-        throw this.deferForUnreadableKey(request, key.error);
-      }
-      const prepared = await this.host.prepareJoinRequestApproval({
-        admissionLockToken,
-        contextGraphId,
-        agentAddress: delegation.agentAddress,
-        ownerAgentAddress: target.ownerAgentAddress,
-      });
-      if (this.host.isPolicyDisableRequested(contextGraphId)) {
-        throw new Error('Open enrollment was switched to manual before the membership mutation.');
-      }
-      const repairPendingRecorded = await policyStore.markAutomaticApprovalRepairPending({
-        contextGraphId,
-        requestDigest,
-        policyEpoch: policy.updatedAt,
-      });
-      if (!repairPendingRecorded) {
-        throw new Error('Automatic approval reservation is missing before membership mutation.');
-      }
-      membershipMutationStarted = true;
       await this.host.commitPreparedJoinRequestApproval({
         admissionLockToken,
         contextGraphId,
         agentAddress: delegation.agentAddress,
-        prepared,
+        prepared: preparation.prepared,
       });
       const committedAuditRecorded = await policyStore.commitAutomaticApproval({
         timestamp: Date.now(),
@@ -740,7 +734,7 @@ export class ContextGraphJoinAdmission {
         requestDigest,
         policyEpoch: policy.updatedAt,
         details: {
-          memberCountBefore: finalMembers.size,
+          memberCountBefore: preparation.memberCount,
           maxMembers,
           contextGraphApprovalsLastHour: reservation.contextGraphApprovalsLastHour,
           nodeApprovalsLastHour: reservation.nodeApprovalsLastHour,
@@ -758,15 +752,8 @@ export class ContextGraphJoinAdmission {
       this.host.clearRetryableAdmission(contextGraphId, delegation);
       return { status: 'approved', autoApproved: true };
     } catch (error) {
-      if (error instanceof JoinAdmissionDeferredError) throw error;
-      if (membershipMutationStarted) {
-        this.host.markRetryableAdmission(contextGraphId, delegation, policy.updatedAt);
-        throw retryableJoinAdmissionError(error);
-      }
-      return leavePending(
-        `automatic-approval-failed:${error instanceof Error ? error.message : String(error)}`,
-        'join_admission_failed',
-      );
+      this.host.markRetryableAdmission(contextGraphId, delegation, policy.updatedAt);
+      throw retryableJoinAdmissionError(error);
     }
   }
 
@@ -777,7 +764,7 @@ export class ContextGraphJoinAdmission {
 
   /**
    * Defer an admission whose key the store could not read, with no pending
-   * audit or notice. The requester sends it again. Nothing is marked for a
+   * audit. The requester sends it again. Nothing is marked for a
    * retry: that mark is for membership repairs and waives the join ingress
    * limits, which every attempt of an unadmitted request must pass.
    */

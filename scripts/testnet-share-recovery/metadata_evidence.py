@@ -1,5 +1,6 @@
 """Authoritative metadata selection shared by main-run evidence reducers."""
 from collections import defaultdict
+from rdf_identity import XSD_STRING, quad_multiset, term_identity
 
 
 def index_authoritative_metadata(rows, metadata_graph):
@@ -15,7 +16,6 @@ def valid_operation_record(rows):
     """Require one complete, mutually consistent immutable operation record."""
     import json, re
     from collections import Counter
-    from payload_evidence import XSD_STRING
     prefix = 'http://dkg.io/ontology/'
     predicates = {prefix + 'shareOperationId', prefix + 'promoteOperationIntent'}
     original = [row for row in rows if row['p']['value'] in predicates]
@@ -24,9 +24,11 @@ def valid_operation_record(rows):
     values = {}
     for row in original:
         obj = row['o']
-        if (row['s']['type'] != 'uri' or row['p']['type'] != 'uri'
-                or obj['type'] not in ('literal', 'typed-literal')
-                or obj.get('datatype', XSD_STRING) != XSD_STRING or obj.get('xml:lang')):
+        try:
+            string_literal = term_identity(obj) == ('literal', obj['value'], XSD_STRING, '')
+        except (ValueError, KeyError):
+            return False
+        if row['s']['type'] != 'uri' or row['p']['type'] != 'uri' or not string_literal:
             return False
         values[row['p']['value']] = obj['value']
     try:
@@ -51,10 +53,8 @@ def valid_operation_record(rows):
 
 def preserves_original_operation(before, after):
     """Preservation is distinct from validity of a newly created final record."""
-    from collections import Counter
-    from payload_evidence import rdf_tuple
     predicates = {'http://dkg.io/ontology/' + p for p in ('shareOperationId', 'promoteOperationIntent')}
     original = [row for row in before if row['p']['value'] in predicates]
     current = [row for row in after if row['p']['value'] in predicates]
     return not original or (valid_operation_record(original)
-                            and Counter(map(rdf_tuple, original)) == Counter(map(rdf_tuple, current)))
+                            and quad_multiset(original) == quad_multiset(current))

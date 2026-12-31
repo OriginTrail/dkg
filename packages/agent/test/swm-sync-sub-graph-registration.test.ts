@@ -100,6 +100,19 @@ function share(subGraph: string | null = SUB) {
 
 type Share = ReturnType<typeof share>;
 
+const VM_GRAPH = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(UAL, 1), SUB);
+
+/** What a node stores of the share's content once its publication has ended. */
+const publishedRows = (shared: Share): Quad[] => [
+  ...shared.payload.map((quad) => ({ ...quad, graph: VM_GRAPH })),
+  { subject: UAL, predicate: `${DKG}assertionVersion`, object: `"1"^^<${XSD_INTEGER}>`, graph: META },
+  { subject: UAL, predicate: `${DKG}assertionGraph`, object: VM_GRAPH, graph: META },
+  { subject: UAL, predicate: `${DKG}status`, object: '"confirmed"', graph: META },
+  { subject: UAL, predicate: `${DKG}publicTripleCount`, object: `"${shared.payload.length}"^^<${XSD_INTEGER}>`, graph: META },
+  { subject: UAL, predicate: `${DKG}privateTripleCount`, object: `"0"^^<${XSD_INTEGER}>`, graph: META },
+  { subject: UAL, predicate: `${DKG}merkleRoot`, object: `"${ethers.hexlify(computeFlatKCRootV10(shared.payload, []))}"`, graph: META },
+];
+
 function snapshotStoreFor(shared: Share): WorkspacePublicSnapshotStore {
   return {
     putSnapshot: async (input) => ({ ref: input.digest, byteLength: 0 }),
@@ -348,20 +361,61 @@ describe('a sub-graph share that a member receives only by sync (#1611)', () => 
     expect((await registrationRows(store)).map(([p]) => p)).toContain(`${DKG}createdBy`);
     expect(m.logInfo).toHaveBeenCalledWith(expect.anything(), AUTO_REGISTERED);
   });
+  it('keeps executor follow-ups for the first registration when the second registration fails', async () => {
+    const store = newStore();
+    // Verified legacy metadata shares one bulk commit. Graph-scoped snapshot
+    // metadata commits per asset and would not exercise a later failure in the same batch.
+    const meta: Quad[] = [SUB, 'drafts'].map((name) => ({
+      subject: `urn:share:${name}`, predicate: `${DKG}publisherPeerId`,
+      object: `"${PUBLISHER}"`, graph: contextGraphSharedMemoryMetaUri(CG, name),
+    }));
+    const m = member(store, { ...share(), meta });
+    const draftUri = `did:dkg:context-graph:${CG}/drafts`;
+    const draftLog = `Auto-registered sub-graph "drafts" in context graph "${CG}" from SWM sync`;
+    const insert = store.insert.bind(store);
+    let failSecond = true;
+    let invalidationsBeforeFirst = -1;
+    let invalidationsAtSecond = -1;
+    vi.spyOn(store, 'insert').mockImplementation(async (quads, ...rest) => {
+      const registration = quads.find((quad) => quad.object === `${DKG}SubGraph`);
+      if (registration?.subject === SUB_GRAPH_URI) {
+        invalidationsBeforeFirst = m.invalidateListContextGraphsCache.mock.calls.length;
+      }
+      if (failSecond && registration?.subject === draftUri) {
+        invalidationsAtSecond = m.invalidateListContextGraphsCache.mock.calls.length;
+        throw new Error('second registration failed');
+      }
+      return insert(quads, ...rest);
+    });
+
+    expect((await syncFromOwner(m.executor())).failedPhases).toBe(0);
+    expect(invalidationsBeforeFirst).toBeGreaterThanOrEqual(0);
+    expect(invalidationsAtSecond).toBe(invalidationsBeforeFirst + 1);
+    expect(await registrationRows(store)).not.toEqual([]);
+    expect(await registrationRows(store, draftUri)).toEqual([]);
+    expect(m.logInfo).toHaveBeenCalledWith(expect.anything(), AUTO_REGISTERED);
+    expect(m.logInfo).not.toHaveBeenCalledWith(expect.anything(), draftLog);
+    expect(m.logWarn).toHaveBeenCalledWith(expect.anything(),
+      `SWM sync stored shared memory of a sub-graph of "${CG}" it could not register: second registration failed`);
+    for (const row of meta) expect(await store.countQuads(row.graph)).toBe(1);
+
+    failSecond = false;
+    m.logInfo.mockClear();
+    expect((await syncFromOwner(m.executor())).failedPhases).toBe(0);
+    expect(await registrationRows(store, draftUri)).not.toEqual([]);
+    expect(m.logInfo).toHaveBeenCalledWith(expect.anything(), draftLog);
+    expect(m.logInfo).not.toHaveBeenCalledWith(expect.anything(), AUTO_REGISTERED);
+  });
+
   it('registers the sub-graph of a finalized twin it holds, after the round that retired it could not', async () => {
     const store = newStore();
     const shared = share();
-    // Verified Memory already holds the share's content, finalized: the round that syncs it retires the twin.
-    const vmGraph = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(UAL, 1), SUB);
-    await store.insert([
-      ...shared.payload.map((quad) => ({ ...quad, graph: vmGraph })),
-      { subject: UAL, predicate: `${DKG}assertionVersion`, object: `"1"^^<${XSD_INTEGER}>`, graph: META },
-      { subject: UAL, predicate: `${DKG}assertionGraph`, object: vmGraph, graph: META },
-      { subject: UAL, predicate: `${DKG}status`, object: '"confirmed"', graph: META },
-      { subject: UAL, predicate: `${DKG}publicTripleCount`, object: `"${shared.payload.length}"^^<${XSD_INTEGER}>`, graph: META },
-      { subject: UAL, predicate: `${DKG}privateTripleCount`, object: `"0"^^<${XSD_INTEGER}>`, graph: META },
-      { subject: UAL, predicate: `${DKG}merkleRoot`, object: `"${ethers.hexlify(computeFlatKCRootV10(shared.payload, []))}"`, graph: META },
-    ]);
+    // The publication ends once the round has written the share: Verified Memory holds its content, and the round retires the twin.
+    const replaceGraph = store.replaceGraph.bind(store);
+    vi.spyOn(store, 'replaceGraph').mockImplementationOnce(async (...args) => {
+      await replaceGraph(...args);
+      await store.insert(publishedRows(shared));
+    });
     const swmRows = async () => (await store.countQuads(shared.assertionGraph))
       + (await store.countQuads(shared.metaGraph));
     const headRows = async () => {
@@ -401,7 +455,18 @@ describe('a sub-graph share that a member receives only by sync (#1611)', () => 
     // Its retired shared memory stays as the retirement left it.
     expect(await swmRows()).toBe(swmRowsAfterRetirement);
     expect(await headRows()).toBe(0);
-    expect(await partitionsHolding(store, 'urn:member-one:note')).toEqual([vmGraph]);
+    expect(await partitionsHolding(store, 'urn:member-one:note')).toEqual([VM_GRAPH]);
+  });
+
+  it('registers the sub-graph of a published asset whose shared copy it does not store', async () => {
+    const store = newStore();
+    const shared = share();
+    await store.insert(publishedRows(shared));
+    const m = member(store, shared);
+    expect(await syncFromOwner(m.executor())).toMatchObject({ failedPhases: 0, alreadyHeldAssets: 1 });
+    expect(await store.countQuads(shared.assertionGraph)).toBe(0);
+    expect(m.logInfo).toHaveBeenCalledWith(expect.anything(), AUTO_REGISTERED);
+    expect(await partitionsHolding(store, 'urn:member-one:note')).toEqual([VM_GRAPH]);
   });
 });
 
@@ -469,7 +534,32 @@ describe('SyncedSubGraphRegistration', () => {
       .toBe(`did:dkg:agent:${SYNCED_SUB_GRAPH_CREATED_BY_FALLBACK}`);
   });
 
-  it('reads nothing for rows outside any sub-graph or of a name the node admitted, and settles a name once', async () => {
+  it('runs each committed follow-up even when a later registration fails', async () => {
+    const store = newStore();
+    const insert = store.insert.bind(store);
+    let failSecond = true;
+    vi.spyOn(store, 'insert').mockImplementation(async (quads, ...rest) => {
+      if (failSecond && quads.some(q => q.object === `${DKG}SubGraph` && q.subject.endsWith('/drafts'))) {
+        throw new Error('second registration failed');
+      }
+      return insert(quads, ...rest);
+    });
+    const registration = new SyncedSubGraphRegistration({ store, writeLocks: new Map(),
+      admittedNames: async () => [], isKnownChildContextGraph: async () => false });
+    const rows = [row(subGraphMeta), row(contextGraphSharedMemoryUri(CG, 'drafts'))];
+    const committed: string[] = [];
+    const followup = (name: string) => {
+      committed.push(name);
+    };
+    await expect(registration.registerFor(CG, rows, followup)).rejects.toThrow('second registration failed');
+    expect(committed).toEqual([SUB]);
+    expect(await registrationRows(store)).not.toEqual([]);
+    failSecond = false;
+    await registration.registerFor(CG, rows, followup);
+    expect(committed).toEqual([SUB, 'drafts']);
+  });
+
+  it('reads nothing for rows outside any sub-graph or of a name the node admitted, and rechecks previously registered names', async () => {
     const store = newStore();
     const query = vi.spyOn(store, 'query');
     const admittedNames = vi.fn(async () => [SUB]);
@@ -489,8 +579,8 @@ describe('SyncedSubGraphRegistration', () => {
 
     expect(await registration.registerFor(CG, [row(contextGraphSharedMemoryUri(CG, 'drafts'))])).toEqual(['drafts']);
     expect(await registration.registerFor(CG, [row(contextGraphSharedMemoryUri(CG, 'drafts'))])).toEqual([]);
-    // One registration check for `drafts`, none for the admitted name.
-    expect(query).toHaveBeenCalledOnce();
-    expect(isKnownChildContextGraph).toHaveBeenCalledExactlyOnceWith(CG, 'drafts');
+    // No settled cache: durable registration is rechecked, but never inserted twice.
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(isKnownChildContextGraph).toHaveBeenCalledTimes(2);
   });
 });

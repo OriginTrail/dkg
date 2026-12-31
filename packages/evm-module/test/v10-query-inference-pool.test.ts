@@ -70,7 +70,7 @@ describe('@integration The query/inference pool of an epoch', function () {
   // -------------------------------------------------------------------------
 
   const epochStart = async (e: bigint) => f.Chronos.timestampForEpoch(e);
-  const setLambda = async (value: bigint) => h.forward(f.QIS, 'setLambdaBps', [value]);
+  const setLambda = async (value: bigint) => h.forward(f.Params, 'setLambdaBps', [value]);
   const gross = async (e: bigint, s: Seller) => f.QS.queryInferenceGross(e, s.identityId);
   const funding = async (e: bigint) => {
     const [wallet, conviction] = await f.QIS.fundingIn(e);
@@ -121,7 +121,6 @@ describe('@integration The query/inference pool of an epoch', function () {
     ).deploy(await f.Hub.getAddress())) as unknown as QueryInferenceStorage;
     await fresh.waitForDeployment();
     await f.Hub.setContractAddress('QueryInferenceStorage', await fresh.getAddress());
-    await h.forward(fresh, 'initialize');
     for (const c of [f.QS, f.SSW, f.SS]) await h.forward(c, 'initialize');
     domain = await queryInferenceDomain(fresh);
     h = rewardsHelpers({ f, domain, firstAccount: 50, key });
@@ -486,7 +485,7 @@ describe('@integration The query/inference pool of an epoch', function () {
 
       const read = async () => [await f.QS.epochPool(e), await gross(e, a), await gross(e, b)];
       // A pool of 14 at the deploy's λ of 0.5: R 4 and 2, scores 2 and 1.8.
-      expect(await f.QIS.lambdaBps()).to.equal(5_000n);
+      expect(await f.Params.lambdaBps()).to.equal(5_000n);
       const totalWeighted = (38n * TRAC) / 10n;
       const final = [
         14n * TRAC,
@@ -564,7 +563,7 @@ describe('@integration The query/inference pool of an epoch', function () {
       const slack = async () => (await h.balanceOf(await h.vault())) - (await h.owed([a, b]));
       const before = await slack();
       const e = await h.epochNow();
-      expect(await f.QIS.lambdaBps()).to.equal(5_000n);
+      expect(await f.Params.lambdaBps()).to.equal(5_000n);
       const pool = 1_000n * TRAC;
       const p = await h.walletFund(buyer, e, pool);
       await land(a, p, 200n * TRAC);
@@ -678,7 +677,7 @@ describe('@integration The query/inference pool of an epoch', function () {
       const a = await h.createSeller(STAKE_S_50, 0n);
       const b = await h.createSeller(STAKE_S_90, 0n);
       const e = await h.epochNow();
-      expect(await f.QIS.lambdaBps()).to.equal(5_000n);
+      expect(await f.Params.lambdaBps()).to.equal(5_000n);
       const p = await h.walletFund(buyer, e, 10n * TRAC);
       expect(await f.QS.epochPool(e)).to.equal(0n);
       expect(await gross(e, a)).to.equal(0n);

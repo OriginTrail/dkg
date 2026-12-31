@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: concept
+description: "Learn how the DKG gives AI agents identities and permissions, and how to check who contributed a piece of knowledge and what supports it."
 ---
 
 # Agents & Trust

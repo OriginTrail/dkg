@@ -134,6 +134,24 @@ describe('the data phase of a public shared-memory round (#3421)', () => {
 });
 
 describe('a public shared-memory round of graph-scoped shares (#3421)', () => {
+  it('still fetches data when completed graph-scoped metadata resumed from a nonzero checkpoint', async () => {
+    const share = fixtures.share({ version: 1, operationId: 'op-resumed', marker: 'resumed', ual: SHARE_UAL });
+    const phases: string[] = [];
+    const { summary } = await runManagedSwmSyncHarness({
+      ctx, contextGraphId: CG, served: share,
+      fetchPage: async ({ phase }, fallback) => {
+        phases.push(phase);
+        return phase === 'meta'
+          ? { ...fallback, resumedFromOffset: 42, nextOffset: 42 + share.meta.length, responderSessionStartedFresh: false }
+          : fallback;
+      },
+    });
+    expect(phases).toContain('data');
+    expect(summary.resumedPhases).toBe(1);
+    expect(summary.insertedDataTriples).toBe(share.payload.length);
+    expect(summary.failedPhases).toBe(0);
+  });
+
   it('materializes the share without asking for the data phase, even where that phase would fail', async () => {
     const share = fixtures.share({ version: 1, operationId: 'op-1', marker: 'one', ual: 'did:dkg:hardhat:31337/0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/1' });
     const phases: string[] = [];

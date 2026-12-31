@@ -27,7 +27,7 @@
 import { assertSafeIri, readGraphStateGraphIri, validateSubGraphName, type ReadGraphKey } from '@origintrail-official/dkg-core';
 import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
 import { noteReadGraphPartitionsOfRuntime } from './data-directories.js';
-import { noteStoreMayHoldReadGraphPartitions } from '../read-graph-partition-store.js';
+import { noteReadGraphBackendPartitions } from '../read-graph-partition-presence.js';
 import type { QueryOptions, TripleStore } from '../triple-store.js';
 import { readGraphMembership, type ReadGraphRegistrySnapshot, type WorkingMemoryIdentityRule } from './membership.js';
 import { RECORDED_REGISTRIES as RECORDED } from './recorded-registries.js';
@@ -126,7 +126,7 @@ export async function recordReadGraphRegistry(
   if (recorded !== undefined && sameRegistry(recorded, snapshot)) return;
   if (!store.update) throw new Error('This store cannot record a read-graph registry: it has no update()');
   noteReadGraphPartitionsOfRuntime(runtime, dataDir);
-  noteStoreMayHoldReadGraphPartitions(store);
+  noteReadGraphBackendPartitions(store, runtime);
   await store.update(readGraphRegistryRecordUpdate(snapshot), { ...options, source: 'storage.readGraphRegistryRecord' });
   if (encodeRecord(snapshot) !== undefined) noteReadGraphRegistryRecord(runtime, snapshot);
 }

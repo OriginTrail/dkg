@@ -364,7 +364,7 @@ describe("DkgNodePlugin", () => {
     expect((plugin as any).memoryPlugin.isRegistered()).toBe(false);
 
     const result = await (plugin as any).handleBeforePromptBuild(
-      { messages: [{ role: 'user', content: 'tatooine suns' }] },
+      { prompt: 'tatooine suns', messages: [] },
       { sessionKey: 'sk' },
     );
     expect(result).toBeUndefined();

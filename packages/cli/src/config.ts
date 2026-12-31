@@ -1,11 +1,13 @@
 import { normalizeOxigraphMemoryLimits, oxigraphMemorySupportError } from './oxigraph-memory-limits.js';
+import { programConfigurationForFile } from './semantic-runtime-configuration.js';
 import { resolveBooleanEnvOverride } from './boolean-env-override.js';
 import { readFile, writeFile, mkdir, symlink, rename, unlink, readlink } from 'node:fs/promises';
 import { resolveAsyncLiftRetryTuning, type AsyncLiftRetryTuning, type SharedMemoryPublicSnapshotStorageConfig } from '@origintrail-official/dkg-publisher';
 import { join, dirname, basename } from 'node:path';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { configFileSources, parseConfigText } from './config-file-source.js';
+import { configFileSources, parseConfigText, savedRpcUrls } from './config-file-source.js';
+import { inConfigSaveTurn, replaceConfigFile } from './config-saves.js';
 import type { DKGAgentConfig, SyncAdmissionConfig, SyncContextGraphPriorityConfig } from '@origintrail-official/dkg-agent';
 // The config loader must stay off the agent package ROOT at runtime: that entry
 // loads the whole agent runtime (libp2p, sync lanes, the process-wide
@@ -53,6 +55,7 @@ import {
   type RpcRequestGovernorPolicyInput,
 } from '@origintrail-official/dkg-chain';
 import { runtimeAssetRoots } from './runtime-assets.js';
+import { assertHermesChannelResponseTimeoutConfig } from './daemon/hermes-response-timeout.js';
 import type { SemanticRuntimeNodeSettings } from './semantic-runtime-node-settings.js';
 
 /**
@@ -164,8 +167,8 @@ export interface AutoUpdateConfig {
    *
    * Implementation: read once at boot via `resolveStandaloneInstall(source)`
    * in `daemon/state.ts`, which writes the result into the shared
-   * `daemonState.standaloneCache` memo so every later caller (status
-   * route, `dkg update` CLI subcommand, …) sees the same answer.
+   * `daemonState.standaloneCache` memo so every later caller in the same
+   * process sees the same answer.
    */
   source?: 'auto' | 'npm' | 'git' | 'monorepo';
 }
@@ -578,6 +581,8 @@ export interface LocalAgentIntegrationConfig {
   name?: string;
   description?: string;
   enabled?: boolean;
+  /** Absolute Hermes channel forward deadline in milliseconds. Default 900000; maximum 86400000. */
+  responseTimeoutMs?: number;
   transport?: LocalAgentIntegrationTransport;
   capabilities?: LocalAgentIntegrationCapabilities;
   manifest?: LocalAgentIntegrationManifest;
@@ -641,8 +646,8 @@ export interface DkgConfig extends Pick<DKGAgentConfig, 'syncResponderSnapshotLi
    * Opt an edge into authority snapshots from explicitly trusted core PeerIDs.
    * Local operator config only: network discovery/relay lists do not establish
    * authority trust. Omission preserves the independent historical index.
-   * The edge scans at most maxTailBlocks after the snapshot (default 2,000;
-   * minimum 200, maximum 10,000), refreshing from a core when farther behind.
+   * The edge scans at most maxTailBlocks after the snapshot (200 to 10,000,
+   * default 10,000), refreshing from a core when farther behind.
    * Increment cacheEpoch to discard an old trusted snapshot without changing peers.
    */
   authorityIndex?: DKGAgentConfig['authorityIndex'];
@@ -668,19 +673,10 @@ export interface DkgConfig extends Pick<DKGAgentConfig, 'syncResponderSnapshotLi
      */
     allowDegradedRelay?: boolean;
   };
-  /**
-   * Core Node relay-server capacity tuning. Forwarded into the libp2p
-   * relay configuration via `DKGNodeConfig.relayServerCapacity`. Sets
-   * the maximum number of simultaneous circuit-relay v2 reservations
-   * this node will hold; HOP/STOP stream caps and
-   * `connectionManager.maxConnections` are derived at a 1:2 ratio
-   * (capacity=1024 → 2048 streams + 2048 max conns).
-   *
-   * Default: 1024 when omitted on a Core Node. Ignored on edge nodes
-   * (with a startup warning if set there). Invalid values (0,
-   * negative, fractional, NaN) fall back to the default with a
-   * warning. See packages/core/src/types.ts and packages/cli/README.md
-   * for the full rationale + ulimit -n requirements.
+  /** Serve circuit relay v2 independently of role. Defaults on for Core and off for Edge. */
+  enableRelayServer?: boolean;
+  /** Maximum concurrent relay reservations. Defaults to 1024 when serving.
+   * Ignored when disabled. See packages/cli/README.md for resource sizing.
    */
   relayServerCapacity?: number;
   /**
@@ -689,7 +685,7 @@ export interface DkgConfig extends Pick<DKGAgentConfig, 'syncResponderSnapshotLi
    * when relayPeers are configured (N-2 tolerance to relay blackouts).
    * Capped at 16. Ignored (with a warning when set explicitly) in two
    * cases: no relayPeers configured, or the node itself runs a relay
-   * server (core / `enableRelayServer: true` — relay servers don't
+   * server (relay servers don't
    * multi-reserve through other relays). Invalid values
    * (0/neg/NaN/fractional/non-numeric/over-cap) fall back to the
    * default with a warning. See packages/core/src/types.ts for the
@@ -820,8 +816,8 @@ export interface DkgConfig extends Pick<DKGAgentConfig, 'syncResponderSnapshotLi
   syncSystemContextGraphsOnConnect?: boolean;
   /**
    * Fetch the `agents` phonebook once, bounded and on demand, when a public
-   * wallet-scoped Context Graph needs its owner's profile to reach holders.
-   * Default true; inert when `agents` already syncs on every connect. Set
+   * wallet-scoped Context Graph needs its owner's profile to reach holders,
+   * or a private one needs a member's key or its owner's peer. Default true; inert when `agents` already syncs on every connect. Set
    * false to disable. Env DKG_ON_DEMAND_AGENTS_PHONEBOOK wins.
    */
   onDemandAgentsPhonebook?: boolean;
@@ -1823,9 +1819,10 @@ export function resolveChainConfig(
       isLoopbackRpcUrl(cfg.rpcUrl) ||
       (cfg?.chainId !== undefined && net?.chainId !== undefined && cfg.chainId !== net.chainId)
     );
-  const suppressInheritedBackups = cfg?.rpcUrls === undefined && operatorPinnedOffOverlayPrimary;
+  const ownRpcUrls = savedRpcUrls(cfg?.rpcUrls, net);
+  const suppressInheritedBackups = ownRpcUrls === undefined && operatorPinnedOffOverlayPrimary;
   const backupRpcUrls =
-    cfg?.rpcUrls ?? (suppressInheritedBackups ? [] : net?.rpcUrls) ?? [];
+    ownRpcUrls ?? (suppressInheritedBackups ? [] : net?.rpcUrls) ?? [];
   const orderedRpcUrls: string[] = [];
   for (const candidate of [primaryRpcUrl, ...backupRpcUrls]) {
     if (typeof candidate !== 'string') continue;
@@ -1834,7 +1831,7 @@ export function resolveChainConfig(
     orderedRpcUrls.push(trimmed);
   }
   if (orderedRpcUrls[0] !== undefined) merged.rpcUrl = orderedRpcUrls[0];
-  if (orderedRpcUrls.length > 1 || cfg?.rpcUrls !== undefined || net?.rpcUrls !== undefined) {
+  if (orderedRpcUrls.length > 1 || ownRpcUrls !== undefined || net?.rpcUrls !== undefined) {
     merged.rpcUrls = orderedRpcUrls.slice(1);
   }
   const walletRpcUrls = cfg?.walletRpcUrls ?? (operatorPinnedOffOverlayPrimary ? undefined : net?.walletRpcUrls);
@@ -2437,8 +2434,12 @@ export class DkgHomeFiles {
   }
 
   async saveConfig(config: DkgConfig): Promise<void> {
-    await mkdir(this.home, { recursive: true });
-    await writeFile(this.configPath, JSON.stringify(config, null, 2) + '\n');
+    await inConfigSaveTurn(async () => {
+      await mkdir(this.home, { recursive: true });
+      const persisted = config.semanticRuntime ? { ...config, semanticRuntime: programConfigurationForFile(config.semanticRuntime) } : config;
+      // Written whole; a config.json made beside config.yaml takes its owner, group and permissions.
+      await replaceConfigFile(this.configPath, JSON.stringify(persisted, null, 2) + '\n', { beside: [this.configYamlPath] });
+    });
   }
 
   readPid(): Promise<number | null> { return this.readControlNumber(this.pidPath); }
@@ -2483,6 +2484,10 @@ function mergePersistedConfig(raw: unknown): DkgConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...DEFAULT_CONFIG };
   const config = { ...DEFAULT_CONFIG, ...(raw as Partial<DkgConfig>) };
   assertAuthorityIndexConfigPlacement(config);
+  // `"autoUpdate": false` (or true) is short for `{ "enabled": false }`; read as an object, it was ignored.
+  const autoUpdate: unknown = config.autoUpdate;
+  if (typeof autoUpdate === 'boolean') config.autoUpdate = { enabled: autoUpdate };
+  assertHermesChannelResponseTimeoutConfig(config);
   return config;
 }
 

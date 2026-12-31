@@ -4,7 +4,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MarketplaceView } from '../src/ui/marketplace/views/MarketplaceView.js';
 import { PLAYGROUND_KEY_STORAGE, forgetPlaygroundKey } from '../src/ui/marketplace/views/Playground.js';
 import { marketplaceGateway } from '../src/ui/marketplace/api/client.js';
-import { FIXTURE_IDS, FIXTURE_SECRET, fixtureFetch } from '../src/ui/marketplace/api/fixtures.js';
+import { FIXTURE_IDS, FIXTURE_SECRET } from '../src/ui/marketplace/api/fixtures.js';
+import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import { byTestId, click, flush, render, type, unmountAll, waitForText } from './helpers/marketplace-render.js';
 import { waitUntil } from './helpers/marketplace-nodes.js';
 
@@ -23,7 +24,7 @@ async function openPlayground(): Promise<HTMLElement> {
   const c = await render(React.createElement(MarketplaceView));
   await waitForText(c, 'Playground');
   await click(Array.from(c.querySelectorAll('[role="tab"]')).find((t) => t.textContent === 'Playground'));
-  await waitForText(c, 'qwen2.5-14b-instruct · 72% left');
+  await waitForText(c, 'qwen2.5-14b-instruct: 72% left');
   return c;
 }
 
@@ -221,13 +222,13 @@ describe('marketplace playground key', () => {
       const c = await openPlayground();
       await type(byTestId(c, 'mkt-play-input'), 'hello');
       await click(byTestId(c, 'mkt-play-send'));
-      await waitForText(c, { uncharged: 'nothing was charged', unknown: 'is not known', busy: 'try again in a moment' }[outcome]);
+      await waitForText(c, { uncharged: 'nothing was charged', unknown: 'can\'t tell whether you were charged', busy: 'try again in a moment' }[outcome]);
       const bubble = byTestId(c, 'mkt-error-bubble');
       expect(bubble?.getAttribute('data-code')).toBe(code);
       expect(bubble?.getAttribute('data-outcome')).toBe(outcome);
       if (outcome === 'unknown') {
         expect(bubble?.textContent).not.toContain('nothing was charged');
-        expect(bubble?.textContent).toContain('check Recent calls in Plans before sending it again');
+        expect(bubble?.textContent).toContain('Check Recent calls in Plans before you send it again');
       }
       if (outcome === 'busy') {
         expect(bubble?.textContent).not.toContain('nothing was charged');
@@ -247,7 +248,7 @@ describe('marketplace playground key', () => {
     await click(byTestId(c, 'mkt-play-send'));
     await waitForText(c, 'The key\'s budget is spent — nothing was charged');
     expect(byTestId(c, 'mkt-error-bubble')?.getAttribute('data-code')).toBe('key_budget');
-    expect(byTestId(c, 'mkt-play-key')?.textContent).toContain('your next message makes a new key');
+    expect(byTestId(c, 'mkt-play-key')?.textContent).toContain('Your next message creates a new one');
     // This epoch's subscription is topped up; the next message makes a key from it, revoking the spent one.
     node.topUp(500_000_000_000_000_000n);
     await flush(50);
@@ -272,9 +273,9 @@ describe('marketplace playground key', () => {
     await send(c, 'first');
     node.topUp(500_000_000_000_000_000n);
     // Opened again, the playground reads the subscription as it is now.
-    await click(Array.from(c.querySelectorAll('[role="tab"]')).find((t) => t.textContent === 'Models'));
+    await click(Array.from(c.querySelectorAll('[role="tab"]')).find((t) => t.textContent === 'Services'));
     await click(Array.from(c.querySelectorAll('[role="tab"]')).find((t) => t.textContent === 'Playground'));
-    await waitForText(c, 'qwen2.5-14b-instruct ·');
+    await waitForText(c, 'qwen2.5-14b-instruct:');
     await type(byTestId(c, 'mkt-play-input'), 'second');
     await click(byTestId(c, 'mkt-play-send'));
     await waitUntilAnswers(c, 1);
@@ -297,9 +298,9 @@ describe('marketplace playground key', () => {
       await click(byTestId(c, 'mkt-play-send'));
       await waitUntil(() => node.heldKeys === 1, 'the first key to be asked for');
       // The playground goes and comes back, and the new one sends while that key is on its way.
-      await click(Array.from(c.querySelectorAll('[role="tab"]')).find((t) => t.textContent === 'Models'));
+      await click(Array.from(c.querySelectorAll('[role="tab"]')).find((t) => t.textContent === 'Services'));
       await click(Array.from(c.querySelectorAll('[role="tab"]')).find((t) => t.textContent === 'Playground'));
-      await waitForText(c, 'qwen2.5-14b-instruct ·');
+      await waitForText(c, 'qwen2.5-14b-instruct:');
       await type(byTestId(c, 'mkt-play-input'), 'second');
       await click(byTestId(c, 'mkt-play-send'));
       await flush(50);

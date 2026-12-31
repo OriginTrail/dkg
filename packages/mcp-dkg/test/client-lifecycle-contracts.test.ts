@@ -271,7 +271,7 @@ describe('idempotent creation distinguishes duplicates from transport failures',
     },
   );
   it.each(['subgraph', 'assertion'] as const)(
-    'accepts a legacy duplicate %s response but propagates other failures',
+    'accepts the 409 an older daemon gives for a duplicate %s, and passes other failures on',
     async (kind) => {
       const { client, fetcher } = harness();
       const run = () =>

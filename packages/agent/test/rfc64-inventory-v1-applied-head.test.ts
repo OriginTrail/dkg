@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -22,6 +22,7 @@ import {
   CandidateInventoryV1,
   createAppliedCatalogHeadsSnapshotV1,
 } from '../src/rfc64/inventory-v1/candidate.js';
+import { PAGED_INVENTORY_TABLE_NAMES } from '../src/rfc64/inventory-v1/sql.js';
 
 const SCOPE = `0x${'11'.repeat(32)}` as const;
 const AUTHOR = `0x${'22'.repeat(20)}` as const;
@@ -102,8 +103,10 @@ describe('RFC-64 SQL-1 durable applied-head CAS', () => {
     initialized.close();
     const path = join(directory, INVENTORY_V1_RELATIVE_PATH);
     const legacy = new DatabaseSync(path);
+    // The v1 schema had none of the later tables, the paged inventory's included.
     legacy.exec(`
       PRAGMA journal_mode = DELETE;
+      ${[...PAGED_INVENTORY_TABLE_NAMES].reverse().map(name => `DROP TABLE ${name};`).join('\n      ')}
       DROP TABLE rfc64_unregistered_authority_seeds_v1;
       DROP TABLE rfc64_staged_catalog_heads_v1;
       DROP TABLE rfc64_private_placement_failures_v1;
@@ -121,6 +124,8 @@ describe('RFC-64 SQL-1 durable applied-head CAS', () => {
       quarantineCapability: INVENTORY_V1_POSIX_QUARANTINE_CAPABILITY,
     });
     foundations.push(migrated);
+    // Migrated in place: a schema the node does not recognise would be moved to quarantine and rebuilt instead.
+    expect(existsSync(join(dirname(path), 'quarantine'))).toBe(false);
     const database = new DatabaseSync(path, { readOnly: true });
     try {
       expect(database.prepare('PRAGMA application_id').get()?.application_id)

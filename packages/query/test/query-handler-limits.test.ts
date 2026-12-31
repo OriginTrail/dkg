@@ -5,7 +5,7 @@ import { QueryHandler, REMOTE_SPARQL_MAX_RESULT_BYTES } from '../src/query-handl
 import { QueryResultTooLargeError } from '../src/query-result-size-error.js';
 import { QueryMaterializationTooLargeError } from '../src/query-materialization-error.js';
 import type { QueryRequest } from '../src/query-types.js';
-import { CONTEXT_GRAPH, ENTITY_A, SCHEMA_NAME, SCHEMA_PERSON, insertPeople, makeRequest, q } from './helpers/query-handler-fixture.js';
+import { CONTEXT_GRAPH, ENTITY_A, RDF_TYPE, SCHEMA_NAME, SCHEMA_PERSON, insertPeople, makeRequest, q } from './helpers/query-handler-fixture.js';
 
 describe('QueryHandler limits', () => {
   let store: OxigraphStore;
@@ -44,6 +44,28 @@ describe('QueryHandler limits', () => {
       expect(JSON.parse(response.bindings!)).toHaveLength(1);
       expect(response.resultCount).toBe(2);
       expect(response.truncated).toBe(true);
+    });
+
+    it('calls an answer cut short only when rows are left out', async () => {
+      const handler = new QueryHandler(engine, { defaultPolicy: 'public' });
+      const names = (limit: number) => handler.handle(
+        makeRequest({ lookupType: 'SPARQL_QUERY', limit, sparql: `SELECT ?name WHERE { ?s <${SCHEMA_NAME}> ?name }` }), 'peer-1');
+
+      expect(await names(2)).toMatchObject({ status: 'OK', resultCount: 2, truncated: false });
+      expect(await names(1)).toMatchObject({ status: 'OK', truncated: true });
+    });
+
+    it('gives a peer at most 1,000 rows, however many it asks for', async () => {
+      await store.insert(Array.from({ length: 1_001 }, (_, n) => q(`urn:test:item${n}`, RDF_TYPE, 'urn:test:Item')));
+      const handler = new QueryHandler(engine, { defaultPolicy: 'public' });
+      const byType = await handler.handle(
+        makeRequest({ lookupType: 'ENTITIES_BY_TYPE', rdfType: 'urn:test:Item', limit: 5_000 }), 'peer-1');
+      const bySparql = await handler.handle(
+        makeRequest({ lookupType: 'SPARQL_QUERY', sparql: 'SELECT ?s WHERE { ?s a <urn:test:Item> }', limit: 5_000 }), 'peer-1');
+
+      expect(byType.entityUris).toHaveLength(1_000);
+      expect(JSON.parse(bySparql.bindings!)).toHaveLength(1_000);
+      expect([byType.truncated, bySparql.truncated]).toEqual([true, true]);
     });
 
     it('caps SPARQL execution time using the context-graph sparqlTimeout policy', async () => {

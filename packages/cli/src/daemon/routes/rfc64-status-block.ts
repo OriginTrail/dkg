@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto';
 
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
+import { compareInOneLanguage } from '@origintrail-official/dkg-core';
 import {
   rfc64CatalogRolloutModeForContextGraphV1,
 } from '@origintrail-official/dkg-agent/rfc64/public-catalog-activation-config-v1';
@@ -121,7 +122,7 @@ export function buildRfc64CatalogConfigurationEvidenceV1(
     : false;
   const deprecatedDisabledOverride = execution.mode === 'compatibility-rollback';
   const modes = Object.entries(execution.rollout.contextGraphModes)
-    .sort(([left], [right]) => left.localeCompare(right));
+    .sort(([left], [right]) => compareInOneLanguage(left, right));
   const defaultMode = execution.rollout.defaultMode;
   const source = deprecatedDisabledOverride
     ? 'explicit-disabled'
@@ -270,6 +271,9 @@ export async function buildRfc64StatusBlocksV1(input: Readonly<{
           accepted?.policyEnvelope.payload.accessPolicy === 1
           && accepted.policyEnvelope.payload.source.kind === 'finalized-chain',
         targetCount: targets.length,
+        // Targets whose last check ended with an error, also those that stay `applied`.
+        // Only the number: no provider and no error text.
+        failingTargetCount: targets.filter(({ lastError }) => lastError !== null).length,
         outcomeCounts,
         completionReasons,
       };

@@ -4,10 +4,12 @@
  * The `marketplace` block of the node's config. The marketplace is off unless
  * `enabled` is true.
  */
+import { validateBackendOptions } from './backend-options.js';
 import { ethers } from 'ethers';
 import { CALL_LIMITS, catalogQueryServiceIdOf } from './calls.js';
 import { MAX_TOKENS_FIELDS, type ConnectorSettings } from './connector.js';
 import { DEFAULT_LANDING, type LandingSettings } from './landing.js';
+import { MAX_CONTEXT_TOKENS } from './large-calls.js';
 import { serviceIdOf } from './offers.js';
 import { DEFAULT_STOP_SERVING_SECONDS } from './seller.js';
 import { DEFAULT_CALL_CAPACITY, MAX_CALL_TIMEOUT_MS } from './seller-call.js';
@@ -29,13 +31,30 @@ export interface MarketplaceConfig {
    * The Marketplace Context Graph, where sellers share their offers and buyers read them. A graph that admits every
    * node: registered on chain as public, or in its owner's wallet namespace (`0x<owner>/<name>`), whose owner's
    * signed policy a node fetches from its peers. A node shares into it and reads it once it is admitted. Unset, the
-   * daemon uses the graph its network config names (`network/<name>.json#marketplace.contextGraphId`; testnet's).
+   * daemon uses the graph its network config names, if any (`network/<name>.json#marketplace.contextGraphId`).
    */
   contextGraphId?: string;
   /** Selling: off unless `seller.enabled`, and only while the node is a Core Node. */
   seller?: SellerConfig;
   /** A reference rate the catalog shows USD by; none by default. */
   fx?: { tracUsd?: number; source?: string; asOf?: number };
+  /** What the node's agents may do with the marketplace (agent-purchases.ts); nothing by default. */
+  agents?: AgentsConfig;
+}
+
+/** What the node's agents may do: buy services for the node within a cap, and call them through the node. */
+export interface AgentsConfig {
+  /** Whether agents may buy services for the node. Off by default. */
+  buying?: boolean;
+  /**
+   * The most agents may spend on any one epoch's subscription, in TRAC wei, as paid (an account's discount applied).
+   * Required while `buying` is on.
+   */
+  maxSpendPerEpoch?: string;
+  /** Where agents' purchases pay from: the buyer wallet by default, or an account that granted it. */
+  source?: { kind: 'wallet' } | { kind: 'account'; accountId: string };
+  /** The id of the access key that agents' calls through the node are charged to; unset, agents cannot call. */
+  callKey?: string;
 }
 
 /** The catalog's reference rate (`Fx`): USD per TRAC, where it comes from and when it was read; a null rate hides USD. */
@@ -113,6 +132,13 @@ export interface SellerServiceConfig {
    * llama.cpp, whose server takes tools only when it runs with a tool-calling chat template.
    */
   tools?: boolean;
+  /** For a service added from an epoch on: its offer is first published in that epoch, never before. */
+  listFromEpoch?: number;
+  /**
+   * The model's context, in tokens: set, the service takes calls larger than 512 KiB, up to what that context holds
+   * (large-calls.ts), at the same price per token. Off by default: some providers charge more for a long input.
+   */
+  contextTokens?: number;
   backend: ConnectorSettings;
 }
 
@@ -285,15 +311,24 @@ export function resolveSellerConfig(config: MarketplaceConfig | undefined): Reso
     if (b.apiKeyEnv !== undefined && !/^[A-Z_][A-Z0-9_]*$/.test(b.apiKeyEnv)) {
       throw new Error(`${at}.backend.apiKeyEnv must name an environment variable`);
     }
+    if (b.apiKeyFile !== undefined && (typeof b.apiKeyFile !== 'string' || b.apiKeyFile === '' || b.apiKeyEnv !== undefined)) {
+      throw new Error(`${at}.backend.apiKeyFile must name a file, and the backend's key comes from it or from apiKeyEnv, not both`);
+    }
     if (s.tools !== undefined && typeof s.tools !== 'boolean') throw new Error(`${at}.tools must be true or false`);
+    // An offer carries one of these two alone: buyers discard any other, and the seller could not load it back.
+    if (s.provenance !== undefined && s.provenance !== 'weights-pinned' && s.provenance !== 'upstream-claimed') {
+      throw new Error(`${at}.provenance must be weights-pinned or upstream-claimed`);
+    }
+    if (s.listFromEpoch !== undefined && (!Number.isSafeInteger(s.listFromEpoch) || s.listFromEpoch < 1)) throw new Error(`${at}.listFromEpoch must be an epoch`);
+    if (s.contextTokens !== undefined && (!Number.isSafeInteger(s.contextTokens) || s.contextTokens < 1 || s.contextTokens > MAX_CONTEXT_TOKENS)) {
+      throw new Error(`${at}.contextTokens must be the model's context in tokens, from 1 to ${MAX_CONTEXT_TOKENS}: a model with a longer context can't take large calls yet`);
+    }
+    validateBackendOptions(b, `${at}.backend`, Error);
     if (b.maxTokensField !== undefined && !MAX_TOKENS_FIELDS.includes(b.maxTokensField)) {
       throw new Error(`${at}.backend.maxTokensField must be max_tokens or max_completion_tokens`);
     }
     if (b.temperature !== undefined && b.temperature !== null && (typeof b.temperature !== 'number' || !Number.isFinite(b.temperature) || b.temperature < 0 || b.temperature > 2)) {
       throw new Error(`${at}.backend.temperature must be a number from 0 to 2, or null to send none`);
-    }
-    if (b.reasoningEffortWithTools !== undefined && (typeof b.reasoningEffortWithTools !== 'string' || !/^[a-z]{1,16}$/.test(b.reasoningEffortWithTools))) {
-      throw new Error(`${at}.backend.reasoningEffortWithTools must be a reasoning effort, such as none or low`);
     }
     return {
       model: s.model,
@@ -303,6 +338,8 @@ export function resolveSellerConfig(config: MarketplaceConfig | undefined): Reso
       provenance: s.provenance ?? (b.kind === 'llamacpp' ? 'weights-pinned' : 'upstream-claimed'),
       tools: s.tools ?? b.kind === 'openai',
       ...(s.tokenizerBundle ? { tokenizerBundle: s.tokenizerBundle } : {}),
+      ...(s.listFromEpoch !== undefined ? { listFromEpoch: s.listFromEpoch } : {}),
+      ...(s.contextTokens !== undefined ? { contextTokens: s.contextTokens } : {}),
       backend: b,
     };
   });

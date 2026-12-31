@@ -1,3 +1,4 @@
+import { assertContextGraphNameFree } from './context-graph-names.js';
 import { checkpointObservationAcceptor } from './snapshot-checkpoint-inventory.js';
 export { PublicCheckpointMethods } from './dkg-agent-public-checkpoint.js';
 import { PublicSnapshotProofRuntime } from './public-snapshot-proof-runtime.js';
@@ -98,6 +99,7 @@ export class PublicSnapshotMethods extends PublicSnapshotSessionMethods {
       const { normalized: { contextGraphId, onChainId, mode, transport }, initial, sourcePlan,
         signal, deadline, startedAt, admitSubscription, assertCurrent, isCurrent, readFresh } = session;
       const snapshot = initial.snapshot;
+      await assertContextGraphNameFree(this, contextGraphId);
       session.assertInitialInventoryCurrent();
       // From admission onward every captured write premise stays strict.
       // A validated public snapshot admits this job without scheduling the
@@ -118,9 +120,9 @@ export class PublicSnapshotMethods extends PublicSnapshotSessionMethods {
             observation.snapshot.chainId, observation.snapshot.assetStorage, BigInt(a.id)));
           const recovery = { contextGraphId, peerBatches: sourcePlan.contentPeerBatches, uals, evidence, signal, assertCurrent };
           if (transport === 'bulk') {
-            const { verification, reconcile } = DKGAgentBase.createDurableRecoveryCapabilities(this);
+            const { verification, reconcile, keepsContextGraphId } = DKGAgentBase.createDurableRecoveryCapabilities(this);
             return recoverPublicSnapshotBulk({
-              store: this.store, router: this.router, verification, reconcile,
+              store: this.store, router: this.router, verification, reconcile, keepsContextGraphId,
               ensurePeerConnected: (peer, options) => this.ensurePeerConnected(peer, options),
             }, { ...recovery, deadline, dataDir: this.config.dataDir,
               shouldQuarantineCommitted: () => {

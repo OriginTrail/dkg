@@ -624,7 +624,7 @@ describe('A24 — shutdown closes catch-up admission BEFORE its first await', ()
     const order: string[] = [];
     await beginGracefulShutdown({
       state: daemonState,
-      endShareAdmissionWaits: () => {
+      beginAgentShutdown: () => {
         order.push(`end share waits (accepting jobs: ${daemonState.catchupAcceptingJobs})`);
       },
       stopCatchupTriggers: () => {

@@ -1,7 +1,9 @@
 import type { PeerId } from '@origintrail-official/dkg-core';
-import { assertSafeIri, escapeSparqlLiteral } from '@origintrail-official/dkg-core';
+import { assertSafeIri, createBoundedKeyedLimiter, escapeSparqlLiteral } from '@origintrail-official/dkg-core';
 import {
   isStoreSchedulerBusyError,
+  readStoreInternalLimit,
+  type StoreInternalLimitFields,
   quadsToNQuads,
   type StoreSchedulerBusyErrorLike,
 } from '@origintrail-official/dkg-storage';
@@ -87,6 +89,13 @@ export interface QueryHandlerDeps {
    * the requester can retry instead of results.
    */
   servingWithheld?: (contextGraphId: string) => boolean;
+  /**
+   * The context graph whose access policy answers for an id that has no
+   * `queryAccess.contextGraphs` entry of its own: a sub-graph is read under
+   * the rules of the graph that owns its name. `null` when the id names a part
+   * of a graph that is not queryable by itself. Omitted: every id stands for itself.
+   */
+  policyContextGraphId?: (contextGraphId: string) => Promise<string | null>;
 }
 
 export class QueryHandler {
@@ -153,7 +162,9 @@ export class QueryHandler {
     if (rateResult) return { ...rateResult, operationId: opId };
 
     // Access policy check
-    const accessResult = await this.checkAccess(request.lookupType, contextGraphId, peerId);
+    const policyId = contextGraphId && request.lookupType !== 'ENTITY_BY_UAL'
+      ? await this.policyContextGraphId(contextGraphId) : contextGraphId;
+    const accessResult = await this.checkAccess(request.lookupType, contextGraphId, policyId, peerId);
     if (accessResult) return { ...accessResult, operationId: opId };
 
     // Dispatch to lookup handler
@@ -164,7 +175,7 @@ export class QueryHandler {
       await this.deps.assertReadEvidence?.(evidenceScope);
       const limit = Math.min(request.limit ?? DEFAULT_LIMIT, MAX_LIMIT);
       const timeout = Math.min(request.timeout ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS);
-      const contextGraphPolicy = this.contextGraphPolicy(contextGraphId);
+      const contextGraphPolicy = this.contextGraphPolicy(policyId ?? undefined);
 
       let response: QueryNonBusyResponse;
 
@@ -216,6 +227,7 @@ export class QueryHandler {
   private async checkAccess(
     lookupType: LookupType,
     contextGraphId: string | undefined,
+    policyId: string | null | undefined,
     peerId: string,
   ): Promise<QueryNonBusyResponse | null> {
     const defaultPolicy = this.config.defaultPolicy ?? 'deny';
@@ -234,7 +246,14 @@ export class QueryHandler {
       return null;
     }
 
-    return this.checkContextGraphAccess(lookupType, contextGraphId!, peerId);
+    // A denial names the id the requester sent, never the graph that owns it.
+    return this.checkContextGraphAccess(lookupType, policyId, peerId, { kind: 'Context graph', id: contextGraphId! });
+  }
+
+  /** The id whose access policy answers for `contextGraphId`; an operator's own entry for the id comes first. */
+  private async policyContextGraphId(contextGraphId: string): Promise<string | null> {
+    if (!this.deps.policyContextGraphId || this.contextGraphPolicy(contextGraphId)) return contextGraphId;
+    return this.deps.policyContextGraphId(contextGraphId).catch(() => null);
   }
 
   /**
@@ -243,12 +262,13 @@ export class QueryHandler {
    */
   private async checkContextGraphAccess(
     lookupType: LookupType,
-    contextGraphId: string,
+    contextGraphId: string | null | undefined,
     peerId: string,
-    // What a denial names: the context graph by default, or what the
-    // requester actually asked for when the graph is a local detail.
-    subject: AccessDenialSubject = { kind: 'Context graph', id: contextGraphId },
+    // What a denial names: what the requester actually asked for, since the
+    // graph whose policy answers can be a local detail.
+    subject: AccessDenialSubject,
   ): Promise<QueryNonBusyResponse | null> {
+    if (!contextGraphId) return errorResponse('', 'ACCESS_DENIED', `${subject.kind} '${subject.id}' is not queryable`);
     // Before the access policy, which may read the chain.
     if (this.deps.servingWithheld?.(contextGraphId)) {
       return errorResponse('', 'ERROR', `${subject.kind} '${subject.id}' is not served yet; retry later`);
@@ -384,7 +404,7 @@ export class QueryHandler {
     // local detail the requester didn't name, and may be private.
     const denied = await this.checkContextGraphAccess(
       'ENTITY_BY_UAL',
-      resolved.contextGraphId,
+      await this.policyContextGraphId(resolved.contextGraphId),
       peerId,
       { kind: 'Knowledge asset', id: ual },
     );
@@ -412,15 +432,16 @@ export class QueryHandler {
       return errorResponse(opId, 'ERROR', 'Invalid request: missing rdfType');
     }
 
-    const sparql = `SELECT DISTINCT ?entity WHERE { ?entity a <${assertSafeIri(rdfType)}> } LIMIT ${limit}`;
+    // One more than asked for shows whether anything is left out.
+    const sparql = `SELECT DISTINCT ?entity WHERE { ?entity a <${assertSafeIri(rdfType)}> } LIMIT ${limit + 1}`;
     const result = await this.queryEngine.query(sparql, remoteLookupOptions(contextGraphId, 'verifiable-memory'));
-    const entityUris = result.bindings.map(b => b['entity']);
+    const entityUris = result.bindings.slice(0, limit).map(b => b['entity']);
 
     return {
       operationId: opId,
       status: 'OK',
       entityUris,
-      truncated: entityUris.length >= limit,
+      truncated: result.bindings.length > limit,
       resultCount: entityUris.length,
     };
   }
@@ -492,10 +513,8 @@ export class QueryHandler {
     // expensive remote query keeps consuming CPU/memory in the background
     // until it completes naturally. The result budget bounds the bytes the
     // engine materializes; `limit` below still slices the rows after that.
-    // Injecting a `LIMIT` into the user query here is NOT a safe shortcut: for scoped
-    // queries it would push the statement into the multi-graph
-    // solution-set-modifier rejection path (see #789), so it is
-    // deliberately left to the engine-level follow-up.
+    // Injecting a `LIMIT` into the user query here is deliberately left to the
+    // engine-level follow-up.
     let timer: ReturnType<typeof setTimeout> | undefined;
     let result: Awaited<ReturnType<DKGQueryEngine['query']>>;
     try {
@@ -601,15 +620,9 @@ function storeBusyResponse(
  * bounds. Recognized by its code, as the store error crosses package and
  * worker boundaries.
  */
-function isStoreInternalLimit(error: unknown): error is { code: 'STORE_INTERNAL_LIMIT'; limitName?: unknown } {
-  return typeof error === 'object' && error !== null
-    && (error as { code?: unknown }).code === 'STORE_INTERNAL_LIMIT';
-}
-
-function storeInternalLimitCause(error: unknown): { limitName?: unknown } | null {
-  if (isStoreInternalLimit(error)) return error;
-  if (error instanceof UalResolutionError && isStoreInternalLimit(error.cause)) return error.cause;
-  return null;
+function storeInternalLimitCause(error: unknown): StoreInternalLimitFields | null {
+  return readStoreInternalLimit(error)
+    ?? (error instanceof UalResolutionError ? readStoreInternalLimit(error.cause) : null);
 }
 
 /** The retryable BUSY answer. A remote peer learns only that it is a node-side condition. */
@@ -626,8 +639,6 @@ function storeInternalLimitResponse(opId: string): QueryBusyResponse {
   };
 }
 
-const LIMIT_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
-
 /**
  * One warning per interval naming the limit; the next warning reports how many
  * answers it held back.
@@ -635,22 +646,14 @@ const LIMIT_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 function createStoreInternalLimitWarnings(
   now: () => number = () => performance.now(),
   intervalMs = 60_000,
-): { record(error: { limitName?: unknown }): void } {
-  let warnedAt: number | undefined;
-  let heldBack = 0;
+): { record(error: StoreInternalLimitFields): void } {
+  const decide = createBoundedKeyedLimiter({ now, intervalMs, cacheMax: 1 });
   return {
     record(error) {
-      const at = now();
-      if (warnedAt !== undefined && at - warnedAt >= 0 && at - warnedAt < intervalMs) {
-        heldBack += 1;
-        return;
-      }
-      const limit = typeof error.limitName === 'string' && LIMIT_NAME.test(error.limitName)
-        ? error.limitName : 'unknown';
-      console.warn(`[query-handler] Node-side store limit reached, answered BUSY STORE_INTERNAL_LIMIT: limit=${limit}`
+      const heldBack = decide('store-internal-limit');
+      if (heldBack === undefined) return;
+      console.warn(`[query-handler] Node-side store limit reached, answered BUSY STORE_INTERNAL_LIMIT: limit=${error.limitName}`
         + (heldBack > 0 ? ` (${heldBack} more since the last warning)` : ''));
-      warnedAt = at;
-      heldBack = 0;
     },
   };
 }

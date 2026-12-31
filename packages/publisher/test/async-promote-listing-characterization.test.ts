@@ -15,6 +15,7 @@ import { describe, expect, it } from 'vitest';
 import { OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
 import { TripleStoreAsyncPromoteQueue } from '../src/async-promote-queue-impl.js';
 import { PROMOTE_JOB_STATES, PromoteJobConflictError, type PromoteJob, type PromoteJobState } from '../src/async-promote-queue-types.js';
+import { serializeJobRecord, DEFAULT_PROMOTE_CONTROL_GRAPH_URI } from '../src/async-promote-queue-utils.js';
 import { PROMOTE_POST_COMMIT_FAILURE_MESSAGE } from '../src/promote-replay-safety.js';
 import { ROW_AGENT, ROW_NOW as NOW, seedShareRows, seedUnreadableRow, shareRow, type ShareRowSpec } from './_helpers/share-job-rows.js';
 
@@ -33,6 +34,14 @@ async function seeded(specs: readonly ShareRowSpec[], clock = NOW) {
 }
 
 const ids = (jobs: readonly PromoteJob[]) => jobs.map((job) => job.jobId);
+
+// Write malformed metadata directly, bypassing the queue's current-format writer.
+async function seedRawFormat(store: TripleStore, spec: ShareRowSpec, format: unknown): Promise<PromoteJob> {
+  const job = { ...shareRow(spec), formatVersion: format as number };
+  await store.insert(serializeJobRecord(job, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads);
+  return job;
+}
+
 
 describe('list(): order, filters and completeness', () => {
   const population: ShareRowSpec[] = [
@@ -142,6 +151,28 @@ describe('recoverPostCommitFailures()', () => {
   const failed = (id: string, at: number, over: Partial<ShareRowSpec> = {}): ShareRowSpec =>
     ({ id, state: 'failed', enqueuedAt: NOW + at, lastError: postCommit, attemptCount: 1, maxRetries: 3, ...over });
 
+  it.each([3.5, '4', null, 5, -1, { version: 4 }])('leaves failed post-commit jobs with an unsupported format untouched (%j)', async format => {
+    const store = new OxigraphStore();
+    try {
+      const original = await seedRawFormat(store, failed('unreadable-format', 0), format);
+      const { queue } = queueOver(store, NOW + 500);
+      expect(await queue.recoverPostCommitFailures()).toEqual([]);
+      expect(await queue.getStatus(original.jobId)).toEqual(original);
+    } finally { await store.close(); }
+  });
+
+  it.each([2, 3, 4])('recovers supported post-commit format %s with an explicit lane', async format => {
+    const store = new OxigraphStore();
+    try {
+      await seedRawFormat(store, failed('supported-format', 0), format);
+      const { queue } = queueOver(store, NOW + 500);
+      expect(await queue.recoverPostCommitFailures()).toEqual([
+        { jobId: 'supported-format', action: 'requeued', attempt: 1, maxAttempts: 3, nextRetryAt: NOW + 1_500 },
+      ]);
+      expect((await queue.getStatus('supported-format'))?.state).toBe('failed_retrying');
+    } finally { await store.close(); }
+  });
+
   const population: ShareRowSpec[] = [
     failed('requeue-code', 10),
     failed('requeue-message', 20, { lastError: legacyMessage }),
@@ -238,6 +269,37 @@ describe('recoverPostCommitFailures()', () => {
   });
 });
 
+describe('recover(): persisted format authority', () => {
+  for (const agentAddress of [null, ROW_AGENT]) {
+    it.each([null, -1, 3.5, '4', 5, { version: 4 }])(
+      `does not upgrade unsupported format %j with storage lane ${agentAddress ?? 'absent'}`, async format => {
+        const store = new OxigraphStore();
+        try {
+          const original = await seedRawFormat(store, { id: 'unknown', state: 'failed', agentAddress,
+            authorAgentAddress: ROW_AGENT }, format);
+          const { queue } = queueOver(store);
+          await expect(queue.recover(original.jobId)).rejects.toThrow(/unsupported persistence format/);
+          expect(await queue.getStatus(original.jobId)).toEqual(original);
+          expect(await queue.claimNext('new-worker')).toBeNull();
+        } finally { await store.close(); }
+      },
+    );
+  }
+
+  it.each([3, 4])('retains explicit recovery of known format %s author-only default lanes', async format => {
+    const store = new OxigraphStore();
+    try {
+      await seedRawFormat(store, { id: 'known', state: 'failed', agentAddress: null, authorAgentAddress: ROW_AGENT }, format);
+      const { queue } = queueOver(store);
+      await queue.recover('known');
+      const claimed = await queue.claimNext('new-worker');
+      expect(claimed?.jobId).toBe('known');
+      expect(claimed?.request.agentAddress).toBeUndefined();
+      expect(claimed?.request.authorAgentAddress).toBe(ROW_AGENT);
+    } finally { await store.close(); }
+  });
+});
+
 describe('claimNext(): the complete active set, ready-time order and the lane-conflict guard', () => {
   async function drain(queue: TripleStoreAsyncPromoteQueue, workers = 'w'): Promise<string[]> {
     const order: string[] = [];
@@ -300,6 +362,19 @@ describe('claimNext(): the complete active set, ready-time order and the lane-co
       { id: 'elsewhere', state: 'queued', name: 'asset-2', agentAddress: ROW_AGENT, enqueuedAt: NOW + 3 },
     ]);
     expect(await drain(queue)).toEqual(['elsewhere']);
+  });
+
+  it.each([null, 3.5, '4', 5, -1, { version: 4 }])('does not narrow an active missing-lane owner with unsupported format %j', async format => {
+    const store = new OxigraphStore();
+    try {
+      const owner = await seedRawFormat(store, { id: 'unknown-owner', state: 'running', name: 'asset', agentAddress: null }, format);
+      // Separate reconstructed queues exercise the durable lookup and complete running set independently.
+      await expect(queueOver(store).queue.enqueue({ contextGraphId: 'cg-rows', assertionName: 'asset',
+        entities: 'all', agentAddress: ROW_AGENT })).rejects.toMatchObject({ existingJobId: owner.jobId });
+      await seedShareRows(store, [{ id: 'explicit-candidate', state: 'queued', name: 'asset', agentAddress: ROW_AGENT }]);
+      expect(await queueOver(store).queue.claimNext('new-worker')).toBeNull();
+      expect(await queueOver(store).queue.getStatus(owner.jobId)).toEqual(owner);
+    } finally { await store.close(); }
   });
 
   it('holds back a pre-v3 candidate that carries no lane while any lane of its assertion is running', async () => {

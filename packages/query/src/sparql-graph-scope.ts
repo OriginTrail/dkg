@@ -13,10 +13,11 @@ import {
   type SparqlRewriteResult,
 } from './sparql-rewrite-result.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
-import { applyGraphDataset, applyEmptyGraphDataset, withDatasetClauses } from './sparql-graph-dataset.js';
+import { applyGraphDataset, applyEmptyGraphDataset, hasAlternatives, hasNestedSelect, hasRepeatedCompoundPath, hasRepeatedPathStep, hasUnion, withDatasetClauses, graphDatasetRewriteReady, type GraphDatasetRewriteResult } from './sparql-graph-dataset.js';
+import { MAX_CALLER_GRAPH_BRANCHES } from './sparql-caller-graph-read.js';
 import { graphSubselectLimit } from './sparql-subselect-limit.js';
-import { renderDedupPattern } from './sparql-dedup-pattern-source.js';
-import { analyzeDedupPattern } from './sparql-dedup-pattern.js';
+import { equalRowsAreOneMatch, numberUnionBranches } from './sparql-dedup-pattern.js';
+import { buildDeduplicatedGraphPattern, projectsEveryVariable } from './sparql-dedup-graph-pattern.js';
 import { hasTopLevelDefaultGraphPattern } from './sparql-default-graph-pattern.js';
 import { createGraphAccess, type GraphAccess } from './sparql-graph-access.js';
 import { createBlankNodeRenamer, createVariableAllocator, type VariableAllocator } from './sparql-rewrite-names.js';
@@ -49,7 +50,6 @@ export type GraphScopeRewriteResult = SparqlRewriteResult<
 
 export type GraphScopeUnsupportedReason =
   | 'missing-where'
-  | 'nested-union'
   | 'strategy-rejected'
   | 'no-projected-variables';
 
@@ -124,14 +124,14 @@ export function assertExplicitGraphIrisAllowed(
 export function mergeDefaultGraphDataset(
   scope: PreparedGraphScope,
   graphUris: readonly string[],
-): GraphScopeRewriteResult {
+): GraphDatasetRewriteResult<GraphScopeUnsupportedReason> {
   if (scope.hasGraphClause || scope.hasDatasetClause || graphUris.length === 0) {
-    return unsupported('strategy-rejected');
+    return sparqlRewriteUnsupported('strategy-rejected');
   }
   const source = withDatasetClauses(scope, graphUris, 'FROM');
   return source === null
-    ? unsupported('missing-where')
-    : ready(transitionGraphScope(scope, source));
+    ? sparqlRewriteUnsupported('missing-where')
+    : graphDatasetRewriteReady(transitionGraphScope(scope, source), graphUris);
 }
 export function wrapWithGraph(
   scope: PreparedGraphScope,
@@ -149,14 +149,25 @@ export function wrapWithGraph(
   ));
 }
 
-export function wrapWithGraphUnion(
+interface EmptyProjection {
+  /** What a subselect projects when the caller's pattern has no variables: a private variable. */
+  readonly variable: string;
+  readonly bind: string;
+}
+
+/**
+ * One branch per graph. Blazegraph refuses a branch that is itself only a UNION (see `hasAlternatives`),
+ * and accepts it with the branch's read in a subselect.
+ */
+function wrapWithGraphUnion(
   scope: PreparedGraphScope,
   graphUris: readonly string[],
+  subselect?: { readonly empty?: EmptyProjection },
 ): GraphScopeRewriteResult {
   if (scope.hasGraphClause) return ready(transitionGraphScope(scope, scope.source));
   if (graphUris.length === 0) return ready(transitionGraphScope(scope, scope.source));
   if (!scope.where) return unsupported('missing-where');
-  const { openEnd, close, hasUnion } = scope.where;
+  const { openEnd, close } = scope.where;
   const before = scope.source.slice(0, openEnd);
   const inner = scope.source.slice(openEnd, close);
   const after = scope.source.slice(close);
@@ -166,10 +177,15 @@ export function wrapWithGraphUnion(
       `${before} GRAPH <${assertSafeIri(graphUris[0])}> { ${inner} } ${after}`,
     ));
   }
-  if (hasUnion) return unsupported('nested-union');
   const branchSource = createBlankNodeRenamer(scope);
+  const variables = scope.whereVariables.map(variable => variable.source).join(' ') || subselect?.empty?.variable;
   const branches = graphUris
-    .map((graph) => `{ GRAPH <${assertSafeIri(graph)}> { ${branchSource(openEnd, close)} } }`)
+    .map((graph) => {
+      const read = `GRAPH <${assertSafeIri(graph)}> { ${branchSource(openEnd, close)} }`;
+      return subselect
+        ? `{ SELECT ${variables} WHERE { ${read}${subselect.empty?.bind ?? ''} }${graphSubselectLimit(scope)} }`
+        : `{ ${read} }`;
+    })
     .join(' UNION ');
   return ready(transitionGraphScope(scope, `${before} ${branches} ${after}`));
 }
@@ -177,6 +193,8 @@ export function wrapWithGraphUnion(
 interface ProjectedGraphPattern {
   readonly pattern: string;
   readonly distinct?: boolean;
+  /** Private variables that tell equal rows apart for DISTINCT. They never leave the subselect. */
+  readonly hidden?: readonly string[];
   /** What the subselect projects when the caller's pattern has no variables: a private variable, never bound. */
   readonly emptyProjection?: string;
 }
@@ -199,102 +217,20 @@ function wrapWithProjectedGraphSubselect(
       `${scope.source.slice(0, openEnd)} GRAPH <${assertSafeIri(graphs[0])}> { ${inner} } ${scope.source.slice(close)}`,
     ));
   }
-  if (hasUnion) return unsupported('nested-union');
-  const built = buildPattern(inner, graphs);
+  const built = buildPattern(hasUnion ? `{ ${inner} }` : inner, graphs);
   if (!built) return unsupported('strategy-rejected');
-  const { pattern, distinct, emptyProjection } = built;
+  const { pattern, distinct, hidden = [], emptyProjection } = built;
 
   const innerVariables = scope.whereVariables;
   const variables = innerVariables.length ? innerVariables.map(variable => variable.source).join(' ') : emptyProjection;
   if (!variables) return unsupported('no-projected-variables');
-  const replacement = `{ SELECT ${distinct ? 'DISTINCT ' : ''}${variables} WHERE { ${pattern} }${graphSubselectLimit(scope)} }`;
+  const select = (projection: string, body: string) => `SELECT ${projection} WHERE { ${body} }`;
+  const selected = select([distinct ? 'DISTINCT' : '', variables, ...hidden].join(' ').trim(), pattern);
+  const replacement = `{ ${hidden.length ? select(variables, `{ ${selected} }`) : selected}${graphSubselectLimit(scope)} }`;
   return ready(transitionGraphScope(
     scope,
     `${scope.source.slice(0, openEnd)} ${replacement} ${scope.source.slice(close)}`,
   ));
-}
-
-/** Own graph choice and FILTER placement inside the shared projection boundary. */
-function buildDeduplicatedGraphPattern(
-  scope: PreparedGraphScope, access: GraphAccess, allocate: VariableAllocator,
-): ProjectedGraphPattern | null {
-  const plan = analyzeDedupPattern(scope);
-  if (!plan) return null;
-  const { uniqueMappings, filters } = plan;
-  // Deduplicate only mappings known to be unique within one graph. ASK uses
-  // the same row semantics, including its modifiers and volatile FILTERs.
-  const distinct = uniqueMappings;
-  const movedFilters = filters;
-  // Every retained row evaluates each moved FILTER once. Hidden blank-node
-  // variables stay private across graph selection and replay.
-  const callerVariables = scope.whereVariables.map(variable => variable.source);
-  // A mapping is read from one graph. The caller's variables are the mapping; blank nodes, like paths, then
-  // repeat as often as the chosen graph holds them. Without caller variables the blank nodes are the mapping:
-  // a mirrored match is read once, and distinct blank matches each. A collection's list nodes have no private
-  // variable, and a path group is not told apart from a collection here: without caller variables, a pattern
-  // that holds either keeps one branch per graph.
-  if (!callerVariables.length && holdsParenthesis(scope, movedFilters)) return null;
-  const { pattern: inner, blankVariables } = renderDedupPattern(scope, movedFilters, allocate, callerVariables.length === 0);
-  // A pattern without caller variables projects one private variable, so its rows are read through this route too
-  // and keep their multiplicity. Blazegraph counts no row that binds no variable, so the variable is bound, except
-  // where the query projects every variable (`*`): there the rows themselves are the answer, and stay empty.
-  const emptyProjection = callerVariables.length ? undefined : allocate('__dkgNoVariable');
-  const bindEmpty = emptyProjection && !projectsEveryVariable(scope) ? ` BIND(true AS ${emptyProjection})` : '';
-  const variables = callerVariables.length ? callerVariables.join(' ') : emptyProjection!;
-  const keys = (callerVariables.length ? callerVariables : blankVariables).join(' ');
-  const filterVariables = movedFilters.map((_filter, index) => allocate(`__dkgDedupFilter${index}`));
-  // BIND evaluates on every retained row on the right of the rejoin. A raw
-  // FILTER can be pushed onto the grouped left side by either engine, sampling
-  // once for all identical mappings. Filtering these booleans after OPTIONAL
-  // also discards its unmatched fallback row and expression errors.
-  const filterBindings = movedFilters.map(({ expressionStart, end }, index) =>
-    `BIND(${scope.source.slice(expressionStart, end)} AS ${filterVariables[index]})`,
-  ).join(' ');
-  const bindings = { pattern: filterBindings, projectedVariables: filterVariables };
-  const graph = allocate('__dkgDedupGraph');
-  const matchGraph = distinct ? graph : allocate('__dkgDedupMatchGraph');
-  const candidate = access.candidate(inner, matchGraph);
-  if (distinct) {
-    if (!movedFilters.length) return { pattern: `${candidate}${bindEmpty}`, distinct, emptyProjection };
-    const trailing = filterVariables.map(variable => `FILTER(${variable})`).join(' ');
-    return { pattern: `{ SELECT DISTINCT ${variables} WHERE { ${candidate}${bindEmpty} } } ${filterBindings} ${trailing}`, emptyProjection };
-  }
-  // Choose one graph deterministically and replay its hidden-path multiplicity.
-  // The access implementation owns the barriers required by its backend plan.
-  const replay = access.replay(inner, graph, keys, bindings);
-  const trailing = filterVariables.map(variable => `FILTER(${variable})`).join(' ');
-  // Without keys all matches form one group, and no match still leaves its row with an unbound graph, which
-  // the replay must never read: that row is dropped before the replay joins.
-  const chosen = keys
-    ? `{ SELECT ${keys} (MIN(${matchGraph}) AS ${graph}) WHERE { ${candidate} } GROUP BY ${keys} }`
-    : `{ { SELECT (MIN(${matchGraph}) AS ${graph}) WHERE { ${candidate} } } FILTER(BOUND(${graph})) }`;
-  return { pattern: `${chosen} ${replay} ${trailing}${bindEmpty}`, emptyProjection };
-}
-
-/** Whether the pattern holds a parenthesis outside its FILTERs: a collection or a path group. */
-function holdsParenthesis(scope: PreparedGraphScope, filters: readonly { readonly start: number; readonly end: number }[]): boolean {
-  const { tokens } = scope.prepared;
-  for (let index = scope.where!.openingTokenIndex + 1; index < scope.where!.closingTokenIndex; index++) {
-    const token = tokens[index];
-    if (token.kind !== 'symbol' || token.logicalValue !== '(') continue;
-    if (!filters.some(range => token.start >= range.start && token.start < range.end)) return true;
-  }
-  return false;
-}
-
-/** Whether the query projects every in-scope variable: `SELECT *` or `DESCRIBE *`, not the `*` of `COUNT(*)`. */
-function projectsEveryVariable(scope: PreparedGraphScope): boolean {
-  if ((scope.operation !== 'SELECT' && scope.operation !== 'DESCRIBE') || !scope.where) return false;
-  const { tokens } = scope.prepared;
-  let depth = 0;
-  for (let index = scope.prepared.prologue.endTokenIndex + 1; index < scope.where.openingTokenIndex; index++) {
-    const token = tokens[index];
-    if (token.kind !== 'symbol') continue;
-    if (token.logicalValue === '(') depth += 1;
-    else if (token.logicalValue === ')') depth -= 1;
-    else if (token.logicalValue === '*' && depth === 0) return true;
-  }
-  return false;
 }
 
 /** Scope a graph set, reading each mapping from one graph even when several hold it. */
@@ -326,6 +262,8 @@ export function wrapWithGraphValues(
 
 export type GraphSetRoutingPolicy =
   | 'deduplicated-values-union'
+  /** As above, and a pattern that strategy declines still reads a match held by several graphs once, where equal rows are one match. */
+  | 'distinct-values-union'
   | 'values-union'
   | 'union-only';
 
@@ -335,17 +273,39 @@ export function rewriteGraphSet(
   graphUris: GraphRouteSelection,
   policy: GraphSetRoutingPolicy,
   engine: SparqlEngineFamily | null = null,
-): GraphScopeRewriteResult {
+): GraphDatasetRewriteResult<GraphScopeUnsupportedReason> {
   if ('kind' in graphUris) return applyEmptyGraphDataset(scope, graphUris.absentGraph);
   return applyGraphDataset(scope, graphUris, engine, (graphAccess) => {
     const allocate = createVariableAllocator(scope);
-    const access = createGraphAccess(graphAccess, [...new Set(graphUris)], allocate);
-    const strategies = [wrapWithGraphUnion];
-    if (policy !== 'union-only') {
-      strategies.unshift((input, graphs) => wrapWithProjectedGraphSubselect(input, graphs, inner => ({ pattern: access.fallback(inner) })));
-      if (policy === 'deduplicated-values-union') {
-        strategies.unshift((input, graphs) => wrapWithDeduplicatedGraphSelection(input, graphs, access, allocate));
-      }
+    const access = createGraphAccess(graphAccess, [...new Set(graphUris)], allocate, engine);
+    const strategies: ((input: PreparedGraphScope, graphs: readonly string[]) => GraphScopeRewriteResult)[] = [
+      (input, graphs) => wrapWithGraphUnion(input, graphs),
+    ];
+    // Blazegraph fails on a branch whose pattern comes down to a UNION, also after it has moved a FILTER, a
+    // BIND or braces out of the way. A pattern with alternatives is therefore not written as a plain branch.
+    // Oxigraph takes any path as a branch, and counts one between two fixed terms twice under a graph variable.
+    const alternatives = engine === 'oxigraph' ? hasUnion(scope) : hasAlternatives(scope);
+    const emptyVariable = alternatives && !scope.whereVariables.length ? allocate('__dkgNoVariable') : undefined;
+    // Blazegraph counts no row that binds no variable. `*` shows the variable, so there it stays unbound.
+    const empty = emptyVariable
+      ? { variable: emptyVariable, bind: projectsEveryVariable(scope) ? '' : ` BIND(true AS ${emptyVariable})` } : undefined;
+    if (policy !== 'union-only' || alternatives) {
+      const distinct = policy === 'distinct-values-union' && equalRowsAreOneMatch(scope);
+      const numbered = distinct && alternatives ? numberUnionBranches(scope, allocate) : undefined;
+      strategies.unshift((input, graphs) => wrapWithProjectedGraphSubselect(input, graphs, inner => ({
+        pattern: `${access.fallback(numbered ? `{ ${numbered.pattern} }` : inner)}${empty?.bind ?? ''}`,
+        distinct, hidden: numbered?.variables, emptyProjection: empty?.variable,
+      })));
+    }
+    // A repeated path in parentheses keeps its graph for certain only with a constant graph. It gets a branch per graph,
+    // up to a limit that keeps the query short: above it, the table. So does a query with a nested SELECT, whose count,
+    // DISTINCT or LIMIT must cover all graphs. `union-only` writes branches anyway, for both and without a limit.
+    if (engine !== 'oxigraph' && (policy === 'union-only' ? hasRepeatedPathStep(scope)
+      : hasRepeatedCompoundPath(scope) && !hasNestedSelect(scope) && new Set(graphUris).size <= MAX_CALLER_GRAPH_BRANCHES)) {
+      strategies.unshift((input, graphs) => wrapWithGraphUnion(input, [...new Set(graphs)], alternatives ? { empty } : undefined));
+    }
+    if (policy === 'deduplicated-values-union' || policy === 'distinct-values-union') {
+      strategies.unshift((input, graphs) => wrapWithDeduplicatedGraphSelection(input, graphs, access, allocate));
     }
     let last = unsupported('strategy-rejected');
     for (const strategy of strategies) {
@@ -358,38 +318,23 @@ export function rewriteGraphSet(
 }
 
 /** Scope a read to one graph on a store with this engine. */
-export function rewriteSingleGraph(scope: PreparedGraphScope, graphUri: string, engine: SparqlEngineFamily | null): GraphScopeRewriteResult {
+export function rewriteSingleGraph(scope: PreparedGraphScope, graphUri: string, engine: SparqlEngineFamily | null): GraphDatasetRewriteResult<GraphScopeUnsupportedReason> {
   return applyGraphDataset(scope, [graphUri], engine, () => wrapWithGraph(scope, graphUri));
 }
 
 export type GraphRouteSelection = readonly string[] | { readonly kind: 'empty'; readonly absentGraph: string };
 
-/** Apply a graph-set policy and its single-graph compatibility fallback. */
+/** Apply a graph-set policy, or read the root graph where no graph was selected. */
 export function rewriteGraphRoute(
   scope: PreparedGraphScope,
   graphUris: GraphRouteSelection,
   fallbackGraphUri: string,
   policy: GraphSetRoutingPolicy,
-  fallbackPolicy: 'compatibility' | 'preserve-scope' = 'compatibility',
   engine: SparqlEngineFamily | null = null,
-  /** Receives the graphs the rewrite it returns reads: the set, or the fallback graph alone. */
-  routed?: (graphs: readonly string[]) => void,
-): GraphScopeRewriteResult {
-  if ('kind' in graphUris) {
-    routed?.([]);
-    return rewriteGraphSet(scope, graphUris, policy, engine);
-  }
-  if (graphUris.length > 0) {
-    const selected = rewriteGraphSet(scope, graphUris, policy, engine);
-    if (selected.kind === 'ready') {
-      routed?.(graphUris);
-      return selected;
-    }
-    if (fallbackPolicy === 'preserve-scope' && graphUris.some(graph => graph !== fallbackGraphUri)) return selected;
-  }
-  const single = rewriteSingleGraph(scope, fallbackGraphUri, engine);
-  if (single.kind === 'ready') routed?.([fallbackGraphUri]);
-  return single;
+): GraphDatasetRewriteResult<GraphScopeUnsupportedReason> {
+  return 'kind' in graphUris || graphUris.length > 0
+    ? rewriteGraphSet(scope, graphUris, policy, engine)
+    : rewriteSingleGraph(scope, fallbackGraphUri, engine);
 }
 
 /**

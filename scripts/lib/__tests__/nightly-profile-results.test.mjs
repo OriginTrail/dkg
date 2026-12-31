@@ -116,6 +116,18 @@ for (const title of LIFECYCLE_TESTS) {
   });
 }
 
+test('every dashboard spec that only the nightly runs has to run, without a skipped test', () => {
+  const localSpecs = ['messages.devnet.spec.ts', LIFECYCLE_FILE.split('/')[1]];
+  const messages = { title: 'a message', identity: 'a message', file: `devnet-local/${localSpecs[0]}`, project: 'real-node', expectedStatus: 'passed' };
+  const verdict = (tests) => {
+    const input = packet(); input.browsers[4].tests.push(...tests);
+    return summarizeNightlyProfile({ ...input, localSpecs });
+  };
+  assert.equal(verdict([{ ...messages, attempts: [{ status: 'failed' }, { status: 'passed' }] }]).status, 'passed');
+  assert.deepEqual(verdict([]).errors, [`No shard ran devnet-local/${localSpecs[0]}`]);
+  assert.deepEqual(verdict([{ ...messages, attempts: [{ status: 'skipped' }] }]).errors, [`Skipped in devnet-local/${localSpecs[0]}: a message`]);
+});
+
 test('a failed property remains visible alongside missing browser evidence', () => {
   const input = packet(); input.browsers = []; input.campaigns[0].status = 'failed';
   input.needs['tornado-publisher'].result = 'failure';

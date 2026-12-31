@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { ethers } from 'ethers';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { contextGraphDataUri } from '@origintrail-official/dkg-core';
 import { DKGAgent } from '../src/index.js';
 import { resolveRfc64CatalogExecutionPlanV1 } from
   '../src/rfc64/public-catalog-activation-config-v1.js';
-import { encodeRootlessWorkspaceRequest, rootlessSharedMemoryGraphFromWire } from
+import { encodeRootlessWorkspaceRequest, rootlessSharedMemoryGraphFromWire, signedWorkspaceShare } from
   '../../publisher/test/_helpers/rootless-workspace.js';
 
 const CONTEXT_GRAPH = 'rfc64-live-share-authority-wiring';
@@ -89,7 +90,9 @@ describe('agent wires RFC-64 authority into legacy live SHARE materialization', 
     }
 
     const wireContextGraph = internals.contextGraphNameCommitment(CONTEXT_GRAPH);
+    const author = ethers.Wallet.createRandom();
     const subgraphWire = encodeRootlessWorkspaceRequest({
+      agentAddress: author.address,
       contextGraphId: wireContextGraph,
       subGraphName: 'research',
       nquads: new TextEncoder().encode(
@@ -100,14 +103,15 @@ describe('agent wires RFC-64 authority into legacy live SHARE materialization', 
       shareOperationId: 'rfc64-live-subgraph-authority',
       timestampMs: Date.now(),
     });
-    await expect(handler.handle(subgraphWire, PEER)).resolves.toMatchObject({
+    const signedSubgraphWire = await signedWorkspaceShare(subgraphWire, author);
+    await expect(handler.handle(signedSubgraphWire, PEER)).resolves.toMatchObject({
       applied: false,
       retryable: false,
       reason: expect.stringContaining('not authoritative'),
     });
 
     internals.subscribedContextGraphs.set(CONTEXT_GRAPH, { subscribed: true });
-    await expect(handler.handle(subgraphWire, PEER)).resolves.toMatchObject({
+    await expect(handler.handle(signedSubgraphWire, PEER)).resolves.toMatchObject({
       applied: true,
     });
     await expect(internals.store.hasGraph(rootlessSharedMemoryGraphFromWire(subgraphWire)))

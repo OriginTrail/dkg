@@ -4,10 +4,11 @@
  * the real seller in the same process as the far end (`send` calls it), and a
  * stub backend: a call through to its receipt, the soft ceiling, the boundary,
  * a bad receipt taking its seller out of routing, the router's order and its
- * memory, the keys' scopes, and what landed: the held value at the gateway's
+ * memory, the sellers pinned for a call's epoch and the seller it stays with
+ * across epochs, the keys' scopes, and what landed: the held value at the gateway's
  * tick, reconciliation, and an ended epoch made final.
  */
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -35,6 +36,8 @@ import {
   SIGNER_TTL_MS,
   UNREACHABLE_MS,
   hashServiceOffer,
+  parseStoredPlan,
+  pinnedFromPlan,
   receiptFromWire,
   serviceIdOf,
   signServiceOffer,
@@ -42,6 +45,7 @@ import {
   type AccessKey,
   type GatewayAnswer,
   type GatewayDeps,
+  type RouterDeps,
   type ServeResponse,
   type ServiceOffer,
 } from '../src/index.js';
@@ -127,9 +131,29 @@ afterEach(async () => {
 });
 
 describe('a call through the gateway', () => {
+  it('trades through a live Hub replacement with a warm seller, router and gateway and a restarted buyer', async () => {
+    await setUp();
+    expect((await call()).status).toBe(200);
+    const old = await chain.getMarketplaceContracts();
+    const replacement = requestDomain(old.chainId, ethers.Wallet.createRandom().address);
+    vi.spyOn(chain, 'getMarketplaceContracts').mockResolvedValue({
+      ...old, requestDomain: replacement, queryInferenceStorage: replacement.verifyingContract,
+    });
+    await seller.tick();
+    expect(await router.pick(SERVICE, 1, 100n)).toBeNull();
+    const { signature: _before, ...terms } = offers[0]!;
+    offers = [await signServiceOffer(chain, NODE.address, replacement, { ...terms, signedAt: 2 })];
+    expect((await call()).status).toBe(200);
+    const restarted = new Gateway({ ...gatewayDeps, keys: new AccessKeys(join(dir, 'buyer')), router: new Router({
+      chain, offers: async () => offers, quote: async (_peer, services) => seller.quote({ services }),
+    }) });
+    await restarted.load();
+    expect((await call(CHAT, restarted)).status).toBe(200);
+  });
+
   it('is served by the routed seller, its receipt checked and kept, and the answer is OpenAI-shaped', async () => {
     await setUp();
-    expect(body(await gateway.models())).toEqual({ object: 'list', data: [{ id: MODEL, object: 'model', owned_by: 'dkg-marketplace', service_id: SERVICE }] });
+    expect(body(await gateway.models())).toEqual({ object: 'list', data: [{ id: MODEL, object: 'model', owned_by: 'dkg-marketplace', service_id: SERVICE, max_request_bytes: 516_096 }] });
     const answer = await call();
     expect(answer.status).toBe(200);
     expect(body(answer)).toMatchObject({
@@ -264,7 +288,7 @@ describe('a call through the gateway', () => {
 
   it('refuses a bad body, and a call larger than a seller takes without blaming the seller', async () => {
     await setUp(10n ** 12n);
-    for (const bad of [{ ...CHAT, model: '' }, { ...CHAT, stream: true }, { ...CHAT, messages: [] }, null]) {
+    for (const bad of [{ ...CHAT, model: '' }, { ...CHAT, stream: 'yes' }, { ...CHAT, messages: [] }, null]) {
       expect((await call(bad)).status).toBe(400);
     }
     const large = await call({ ...CHAT, messages: [{ role: 'user', content: 'x'.repeat(600 * 1024) }] });
@@ -336,7 +360,7 @@ describe('the router', () => {
   /** The wallets the chain was asked about, in order; while `chainDown`, every read fails. */
   let identityReads: string[];
   let chainDown: boolean;
-  const routerWith = (pinned: bigint[] = []) => new Router({
+  const routerWith = (pinned: bigint[] | RouterDeps['pinned'] = []) => new Router({
     chain: {
       isShardingTableMember: async (id) => id !== 9n,
       getMarketplaceContracts: async () => ({ requestDomain: domain }) as MarketplaceContracts,
@@ -354,7 +378,7 @@ describe('the router', () => {
       const id = peer.slice(5);
       return { seller: id, epoch: quotedEpoch, offers: services.map((s) => ({ serviceId: s, pricePerUnit: String(list.find((o) => String(o.seller) === id)!.pricePerUnit), available: true, capacity: null })) };
     },
-    pinned: async () => pinned,
+    pinned: typeof pinned === 'function' ? pinned : async () => ({ sellers: pinned }),
     clock: () => clock,
   });
 
@@ -428,6 +452,8 @@ describe('the router', () => {
     router.measured(1n, 5);
     expect(await router.pick(SERVICE, 1, 100n)).toEqual({ seller: 2n, peerId: 'peer-2', pricePerUnit: 20n });
     expect(await routerWith([1n]).pick(SERVICE, 1, 100n)).toMatchObject({ seller: 1n });
+    // A `pinned` that answers with an array, its earlier answer, pins the sellers in it.
+    expect(await routerWith(async () => [1n]).pick(SERVICE, 1, 100n)).toMatchObject({ seller: 1n });
     // Sticky: the cheaper seller that appears later does not take over.
     list.push(offer(7n, 15n));
     expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 2n });
@@ -436,6 +462,133 @@ describe('the router', () => {
     clock += 5 * 60_000;
     await router.pick(SERVICE, 1, 100n);
     expect(quoted.filter((p) => p === 'peer-2')).toHaveLength(2);
+    // A `pinned` that answers with nothing, as one written in JavaScript may, pins none: the cheapest is first.
+    expect(await routerWith(async () => null as never).pick(SERVICE, 1, 100n)).toMatchObject({ seller: 7n });
+  });
+
+  /** A service of a plan, as `plan.json` holds it. */
+  const planned = (pinnedSeller?: number) =>
+    ({ serviceId: SERVICE, serviceClass: 'inference', value: '1000', maxPricePerUnit: '100', ...(pinnedSeller ? { pinnedSeller } : {}) });
+  /** One router whose pins come from the plan `plan()` says, as the node reads it from `plan.json`: its pick in an epoch. */
+  const routerOf = (plan: () => object) => {
+    const router = routerWith(pinnedFromPlan({ readPlan: async () => parseStoredPlan({ source: { kind: 'wallet' }, renew: false, ...plan() }) }));
+    return async (epoch: number) => {
+      quotedEpoch = epoch;
+      return (await router.pick(SERVICE, epoch, 100n))?.seller;
+    };
+  };
+
+  it("tries first the sellers pinned for a call's epoch: a plan saved for a later epoch moves no call before then, and moves them from then", async () => {
+    // Seller 1 at 1 wei, seller 2 at 10 and seller 5 at 30.
+    list = [offer(1n, 1n), offer(2n, 10n), offer(5n, 30n)];
+    // A plan from epoch 2 pins seller 2: epoch 1's calls stay with the cheaper seller, and epoch 2's go to seller 2.
+    const pinsSeller2 = routerOf(() => ({ fromEpoch: 2, services: [planned(2)] }));
+    expect([await pinsSeller2(1), await pinsSeller2(1), await pinsSeller2(2), await pinsSeller2(2)]).toEqual([1n, 1n, 2n, 2n]);
+    // And the other way: seller 2 is pinned when the plan from epoch 2, which pins none, is saved.
+    const pinnedWhenSaved = routerOf(() => ({ fromEpoch: 2, services: [planned()], pinnedBefore: [{ serviceId: SERVICE, seller: 2 }] }));
+    expect([await pinnedWhenSaved(1), await pinnedWhenSaved(2)]).toEqual([2n, 1n]);
+    // Seller 2 is pinned when the plan from epoch 2, pinning seller 5, is saved.
+    const pinsAnother = routerOf(() => ({ fromEpoch: 2, services: [planned(5)], pinnedBefore: [{ serviceId: SERVICE, seller: 2 }] }));
+    expect([await pinsAnother(1), await pinsAnother(2)]).toEqual([2n, 5n]);
+  });
+
+  it('stays with the seller that answered across epochs, and moves the calls at once when PUT /plan pins another, or no seller', async () => {
+    list = [offer(1n, 10n), offer(2n, 20n)];
+    let plan: object = { services: [planned()] };
+    const pick = routerOf(() => plan);
+    expect(await pick(1)).toBe(1n);
+    // A cheaper seller appears and the next epoch starts: the calls stay with seller 1.
+    list.push(offer(7n, 5n));
+    expect(await pick(2)).toBe(1n);
+    // A plan in force at once pins seller 2: the calls move to seller 2 at once, and stay with it into the next epoch.
+    plan = { services: [planned(2)] };
+    expect([await pick(2), await pick(2), await pick(3)]).toEqual([2n, 2n, 2n]);
+    // The same pin saved again moves nothing.
+    plan = { services: [planned(2)] };
+    expect(await pick(3)).toBe(2n);
+    // The pin is taken off: the next pick goes by price, to seller 7, and the calls stay with it.
+    plan = { services: [planned()] };
+    expect(await pick(3)).toBe(7n);
+    list.push(offer(8n, 1n));
+    expect(await pick(3)).toBe(7n);
+  });
+
+  it('leaves a seller chosen under other pins once a plan saved for later puts its pins in force, after another change in that epoch too', async () => {
+    list = [offer(1n, 1n), offer(2n, 10n), offer(5n, 30n)];
+    let plan: object = { services: [planned()] };
+    const pick = routerOf(() => plan);
+    // Seller 1 is chosen under no pins; in epoch 1 a plan from epoch 2 pins seller 2, and epoch 1's calls stay with seller 1.
+    expect(await pick(1)).toBe(1n);
+    plan = { fromEpoch: 2, services: [planned(2)] };
+    expect(await pick(1)).toBe(1n);
+    // In epoch 2, before any of its calls, another change from epoch 3 pins seller 5, keeping the pins of epoch 2 and since when.
+    plan = { fromEpoch: 3, services: [planned(5)], pinnedBefore: [{ serviceId: SERVICE, seller: 2 }], pinnedSince: 2 };
+    // Epoch 2's calls go to seller 2, as with the first plan alone, and epoch 3's to seller 5.
+    expect([await pick(2), await pick(2), await pick(3), await pick(3)]).toEqual([2n, 2n, 5n, 5n]);
+  });
+
+  it('stays, from the first epoch of a plan saved for later, with the seller it chose under the same pins', async () => {
+    list = [offer(1n, 10n), offer(2n, 20n)];
+    let plan: object = { services: [planned()] };
+    const pick = routerOf(() => plan);
+    expect(await pick(1)).toBe(1n);
+    // Saved in epoch 1, from epoch 2, pinning none, as the plan in force does; then a cheaper seller appears.
+    plan = { fromEpoch: 2, services: [planned()] };
+    list.push(offer(7n, 5n));
+    expect([await pick(1), await pick(2), await pick(2)]).toEqual([1n, 1n, 1n]);
+  });
+
+  it('moves the calls at once to the seller a pin PUT /plan saves, and keeps them there until a plan saved for later starts, whose pins then order the pick', async () => {
+    list = [offer(1n, 1n), offer(2n, 10n), offer(5n, 30n)];
+    // The plan saved for later pins seller 5, or seller 2 as the plan in force at once does.
+    for (const [seller, atStart] of [[5, 5n], [2, 2n]] as const) {
+      let plan: object = { services: [planned()] };
+      const pick = routerOf(() => plan);
+      expect(await pick(1)).toBe(1n);
+      plan = { services: [planned(2)] };
+      expect(await pick(1)).toBe(2n);
+      // Saved in epoch 1, from epoch 3: the pins of epochs 1 and 2 are those a plan in force at once put in force.
+      plan = { fromEpoch: 3, services: [planned(seller)], pinnedBefore: [{ serviceId: SERVICE, seller: 2 }] };
+      expect([await pick(1), await pick(2), await pick(3), await pick(3)], String(seller)).toEqual([2n, 2n, atStart, atStart]);
+    }
+  });
+
+  it('returns to the pinned seller once it can take calls after a hold-out', async () => {
+    list = [offer(1n, 10n), offer(2n, 20n)];
+    const router = routerWith([2n]);
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 2n });
+
+    router.unreachable(2n);
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 1n });
+    clock += UNREACHABLE_MS;
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 2n });
+
+    router.demote(2n);
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 1n });
+    clock += UNREACHABLE_MS;
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 2n });
+  });
+
+  it('tries the pinned seller again in a new epoch after receipt failure', async () => {
+    list = [offer(1n, 10n), offer(2n, 20n)];
+    const router = routerWith([2n]);
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 2n });
+
+    router.failed(2n, 1);
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 1n });
+    quotedEpoch = 2;
+    expect(await router.pick(SERVICE, 2, 100n)).toMatchObject({ seller: 2n });
+  });
+
+  it('no longer stays with a seller it demoted, once the demotion is over', async () => {
+    list = [offer(2n, 20n)];
+    const router = routerWith();
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 2n });
+    list.push(offer(1n, 10n));
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 2n });
+    router.demote(2n);
+    clock += UNREACHABLE_MS;
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 1n });
   });
 
   it("asks again right after an epoch's boundary, while the last epoch's quote is within its five minutes", async () => {
@@ -497,6 +650,99 @@ describe('landing, reconciliation and pruning', () => {
     expect(await seller.lander.tick()).toMatchObject({ sent: [expect.anything()] });
   }
 
+  it.each(['early', 'end', 'opening', 'intermediate', 'offline'])('upgrades legacy digests at the %s binding', async binding => {
+    const early = binding === 'early';
+    await setUp();
+    const { epoch } = await chain.getEpochTimes();
+    const original = (await chain.getMarketplaceContracts()).requestDomain;
+    expect((await call()).status).toBe(200);
+    laterBy(31);
+    await landAll();
+    const file = join(dir, 'buyer', BUYER_LEDGER_FILE);
+    const journal = await readFile(file, 'utf8');
+    expect(journal).toContain('receiptDigest');
+    await writeFile(file, journal.split('\n').map(line => {
+      if (!line) return line;
+      const e = JSON.parse(line);
+      delete e.receiptDigest;
+      return JSON.stringify(e);
+    }).join('\n'));
+    const restart = async () => {
+      const keys = new AccessKeys(join(dir, 'buyer'));
+      const snapshots = keys.ledger.callsOf.bind(keys.ledger);
+      vi.spyOn(keys.ledger, 'callsOf').mockImplementation(e => snapshots(e).map(r => ({ ...r })));
+      const g = new Gateway({ ...gatewayDeps, keys });
+      await g.load();
+      return g;
+    };
+    if (early) await restart();
+    vi.spyOn(mock, 'getEvmChainId').mockResolvedValue((await mock.getEvmChainId()) + 1n);
+    const upgraded = await restart();
+    if (!early) {
+      await expect(upgraded.reconciliation(epoch)).rejects.toThrow('historical signing domain');
+      const landed = await chain.listReceiptsLanded(subscriptionIdOf(NODE.address, epoch));
+      const block = landed.groups[0]!.blockNumber;
+      const current = (await chain.getMarketplaceContracts()).requestDomain;
+      if (binding === 'offline') {
+        const preserved = await readFile(file, 'utf8');
+        const records = preserved.trim().split('\n').map(line => JSON.parse(line));
+        expect(records.map(r => r.type)).toEqual(expect.arrayContaining(['call', 'nonce']));
+        expect(records.some(r => r.type === 'final')).toBe(false);
+        mock.__advanceEpoch();
+        mock.__advanceEpoch();
+        await expect(upgraded.tick()).rejects.toThrow('historical signing domain');
+        expect(await readFile(file, 'utf8')).toBe(preserved);
+      }
+      chain.marketplaceDomainHistory = async function* (blocks) {
+        expect(blocks).toContain(block);
+        if (binding !== 'end') yield current;
+        if (binding === 'intermediate') yield { ...current, chainId: current.chainId + 1 };
+        yield original;
+        throw new Error('should stop after verifying the last receipt');
+      };
+    }
+    const recovered = binding === 'offline' ? await restart() : upgraded;
+    if (binding === 'offline') await recovered.tick();
+    expect((await recovered.reconciliation(epoch)).rows[0]!.landed.matched).toBe(1);
+    if (binding !== 'offline') expect(await readFile(file, 'utf8')).toContain('receiptDigest');
+    delete chain.marketplaceDomainHistory;
+    const restarted = await restart();
+    mock.__advanceEpoch();
+    mock.__advanceEpoch();
+    await restarted.tick();
+    expect(await restarted.reconciliation(epoch)).toMatchObject({
+      final: true, rows: [{ landed: { count: 1, matched: 1 } }],
+    });
+  });
+
+  it('matches both signing domains after a restart and finalization', async () => {
+    await setUp();
+    const { epoch } = await chain.getEpochTimes();
+    expect((await call()).status).toBe(200);
+    laterBy(31);
+    await landAll();
+    expect((await gateway.reconciliation()).rows[0]!.landed.matched).toBe(1);
+    vi.mocked(chain.getEpochTimes).mockRestore();
+    // The mock contract derives both its verification and request domains from chainId.
+    vi.spyOn(mock, 'getEvmChainId').mockResolvedValue((await mock.getEvmChainId()) + 1n);
+    await seller.tick();
+    const { requestDomain: current } = await chain.getMarketplaceContracts();
+    const { signature: _old, ...terms } = offers[0]!;
+    offers = [await signServiceOffer(chain, NODE.address, current, { ...terms, signedAt: 2 })];
+    expect((await call()).status).toBe(200);
+    laterBy(31);
+    await landAll();
+    const restarted = new Gateway({ ...gatewayDeps, keys: new AccessKeys(join(dir, 'buyer')) });
+    await restarted.load();
+    expect((await restarted.reconciliation(epoch)).rows[0]!.landed).toMatchObject({ count: 2, matched: 2 });
+    mock.__advanceEpoch();
+    mock.__advanceEpoch();
+    await restarted.tick();
+    expect(await restarted.reconciliation(epoch)).toMatchObject({
+      final: true, rows: [{ landed: { count: 2, matched: 2 } }],
+    });
+  });
+
   it('takes the receipts that landed out of the held value at its tick, and matches them to what landed', async () => {
     // 1,000 wei: the soft ceiling is 950, and a call costs 120 and may cost 620.
     await setUp(1_000n);
@@ -504,12 +750,13 @@ describe('landing, reconciliation and pruning', () => {
     expect((await call()).status).toBe(200);
     laterBy(31);
     await landAll();
-    // Landed, and still held until the tick: 240 used, 240 held and 620 is over 950.
-    expect(body(await call()).error.code).toBe('soft_ceiling');
+    const { epoch } = await chain.getEpochTimes();
+    const id = subscriptionIdOf(NODE.address, epoch);
+    expect(gateway.heldValue(id, 0)).toBe(240n);
     await gateway.tick();
+    expect(gateway.heldValue(id, 0)).toBe(0n);
     expect((await call()).status).toBe(200);
 
-    const { epoch } = await chain.getEpochTimes();
     const reconciled = await gateway.reconciliation();
     expect(reconciled).toMatchObject({ epoch, final: false });
     expect(reconciled.rows).toEqual([{
@@ -556,10 +803,15 @@ describe('landing, reconciliation and pruning', () => {
     tamper = (answer) => (answer.ok ? { ...answer, receiptSignature: '0x00' } : answer);
     expect(body(await call())).toMatchObject({ problem: 'bad_signature' });
     tamper = undefined;
+    const { epoch } = await chain.getEpochTimes();
+    const id = subscriptionIdOf(NODE.address, epoch);
+    expect(gateway.budgetExposure(id, 0)).toEqual({ held: 740n, reserved: 620n });
     laterBy(31);
     await landAll();
     await gateway.tick();
-    const { epoch } = await chain.getEpochTimes();
+    expect(gateway.budgetExposure(id, 0)).toEqual({ held: 0n, reserved: 0n });
+    await gateway.tick();
+    expect(gateway.budgetExposure(id, 0)).toEqual({ held: 0n, reserved: 0n });
     const rows = (await gateway.reconciliation()).rows;
     expect(rows).toMatchObject([{ held: { count: 0 }, landed: { count: 2, matched: 0, value: '240' } }]);
 
@@ -584,17 +836,276 @@ describe('landing, reconciliation and pruning', () => {
     expect(await restarted.reconciliation(epoch)).toEqual({ epoch, final: true, rows });
   });
 
-  it('runs its job at start and on a timer, and logs a tick that fails', async () => {
+  it('runs its job at start and on a timer, and logs a tick that fails, which has not looked which calls landed', async () => {
     await setUp();
     const logs: string[] = [];
     const job = new Gateway({ ...gatewayDeps, log: (m) => logs.push(m) });
     await job.load();
+    let looked = false;
+    void job.looked.then(() => { looked = true; });
     vi.spyOn(chain, 'getEpochTimes').mockRejectedValueOnce(new Error('socket hang up'));
     job.start(3_600);
     job.start(3_600);
-    await vi.waitFor(() => expect(logs).toEqual([expect.stringMatching(/gateway tick failed: socket hang up/)]));
+    await vi.waitFor(() => expect(logs).toEqual([expect.stringMatching(/gateway tick failed: socket hang up/)]), { timeout: 10_000 });
+    expect(looked).toBe(false);
+    await job.tick();
+    await job.looked;
+    expect(looked).toBe(true);
     await job.stop();
     await job.stop();
+  });
+
+  it('has looked which calls landed only once a tick has read their nonces', async () => {
+    await setUp();
+    expect((await call()).status).toBe(200);
+    let looked = false;
+    void gateway.looked.then(() => { looked = true; });
+    vi.spyOn(chain, 'nonceWord').mockRejectedValueOnce(new Error('socket hang up'));
+    await expect(gateway.tick()).rejects.toThrow('socket hang up');
+    expect(looked).toBe(false);
+    await gateway.tick();
+    await gateway.looked;
+    expect(looked).toBe(true);
+  });
+
+  it('looks which calls landed when asked, the first step of its tick, without the rest of it', async () => {
+    await setUp();
+    expect((await call()).status).toBe(200);
+    expect((await call()).status).toBe(200);
+    laterBy(31);
+    await landAll();
+    const id = subscriptionIdOf(NODE.address, (await chain.getEpochTimes()).epoch);
+    expect(gateway.heldValue(id, 0)).toBe(240n);
+    const tick = vi.spyOn(gateway, 'tick');
+    await gateway.look();
+    // The two that landed leave the held value.
+    expect(gateway.heldValue(id, 0)).toBe(0n);
+    expect(tick).not.toHaveBeenCalled();
+  });
+
+  describe('at the soft ceiling, between two ticks of its job', () => {
+    let id: string;
+    let landings: number;
+    const OTHER_CHAT = { ...CHAT, model: 'urn:test:model:gateway-two' };
+    // 1,000 wei for each of two services, the first the one `call()` uses: the soft ceiling is 950, and a call costs
+    // 120 and may cost 620.
+    beforeEach(async () => {
+      await setUp(1_000n, [MODEL, OTHER_CHAT.model]);
+      id = subscriptionIdOf(NODE.address, (await chain.getEpochTimes()).epoch);
+      landings = 0;
+    });
+    /** What the seller holds lands, all but a call `tooLate` makes, and the gateway's job has not looked since. */
+    async function land(tooLate = async (): Promise<void> => {}): Promise<void> {
+      if (landings > 0) vi.mocked(chain.getEpochTimes).mockRestore();
+      laterBy(31 * ++landings);
+      await tooLate();
+      await landAll();
+    }
+    async function twoLanded(): Promise<void> {
+      expect((await call()).status).toBe(200);
+      expect((await call()).status).toBe(200);
+      await land();
+    }
+    /** The next read of what the budget used answers what it is now, once `meanwhile` is done. */
+    function duringBalanceRead(meanwhile: () => Promise<void>): void {
+      const read = chain.budgetUsed.bind(chain);
+      vi.spyOn(chain, 'budgetUsed').mockImplementationOnce(async (...of) => {
+        const used = await read(...of);
+        await meanwhile();
+        return used;
+      });
+    }
+    /** A call that the seller serves and will land, while its answer is lost on the way: the gateway has no receipt. */
+    async function lostCall(): Promise<void> {
+      tamper = () => ({ ok: false, code: 'EpochEnding', retry: true });
+      expect((await call()).status).toBe(502);
+      tamper = undefined;
+    }
+    const busy = { status: 503, headers: { 'Retry-After': '5' }, body: { error: { code: 'gateway_busy' }, serviceId: SERVICE } };
+    const usedUp = { status: 402, body: { error: { code: 'soft_ceiling' }, serviceId: SERVICE, left: '590', fork: { topUp: true } } };
+
+    it('counts a call that landed once: the next one that fits goes through, and one that does not is told what is left', async () => {
+      await twoLanded();
+      // 240 used, and the same 240 still held.
+      expect(gateway.heldValue(id, 0)).toBe(240n);
+      expect((await call()).status).toBe(200);
+      // 240 used, 120 held and 620 is over 950.
+      expect(await call()).toMatchObject(usedUp);
+      await land();
+      // 360 used and nothing held: as much is left.
+      expect(await call()).toMatchObject(usedUp);
+    });
+
+    it('looks for calls that landed only at the ceiling, and only when the chain counts more than it has seen land', async () => {
+      const balance = vi.spyOn(chain, 'budgetUsed');
+      const nonces = vi.spyOn(chain, 'nonceWord');
+      const readsOf = async (status: number): Promise<{ balance: number; nonces: number }> => {
+        balance.mockClear();
+        nonces.mockClear();
+        expect((await call()).status).toBe(status);
+        return { balance: balance.mock.calls.length, nonces: nonces.mock.calls.length };
+      };
+      expect(await readsOf(200)).toEqual({ balance: 1, nonces: 0 });
+      await land();
+      expect(await readsOf(200)).toEqual({ balance: 1, nonces: 0 });
+      expect(await readsOf(200)).toEqual({ balance: 2, nonces: 1 });
+      // Used up, and its caller goes on calling.
+      expect(await readsOf(402)).toEqual({ balance: 1, nonces: 0 });
+      expect(await readsOf(402)).toEqual({ balance: 1, nonces: 0 });
+      await land();
+      expect(await readsOf(402)).toEqual({ balance: 2, nonces: 1 });
+      expect(await readsOf(402)).toEqual({ balance: 1, nonces: 0 });
+    });
+
+    it.each(['nonceWord', 'budgetUsed'] as const)('sends nothing and asks for another try when the chain does not answer its %s', async (read) => {
+      await twoLanded();
+      const failing = vi.spyOn(chain, read);
+      // The balance as first read is over the ceiling; the read after the look fails.
+      if (read === 'budgetUsed') failing.mockResolvedValueOnce(240n);
+      failing.mockRejectedValueOnce(new Error('socket hang up'));
+      expect(await call()).toMatchObject(busy);
+      expect((await ledgerLines('call')).map((r) => r.state)).toEqual(['open', 'held', 'open', 'held']);
+      expect(keys.reservedOf(caller.key.keyId)).toBe(0n);
+      expect((await call()).status).toBe(200);
+    });
+
+    it('reads the budget again before it refuses a call, once, and asks for another try when the chain does not answer', async () => {
+      await twoLanded();
+      expect((await call()).status).toBe(200);
+      const budgets = vi.spyOn(chain, 'getBudgets');
+      expect(await call()).toMatchObject(usedUp);
+      // The first read is the one every call starts with.
+      expect(budgets).toHaveBeenCalledTimes(2);
+      budgets.mockResolvedValueOnce(await chain.getBudgets(id)).mockRejectedValueOnce(new Error('socket hang up'));
+      expect(await call()).toMatchObject(busy);
+      expect(await call()).toMatchObject(usedUp);
+    });
+
+    it('counts a call that its job sees land while the balance is read', async () => {
+      await twoLanded();
+      // The balance has the two calls, and by the time it is there they have left the held value.
+      duringBalanceRead(() => gateway.tick());
+      expect((await call()).status).toBe(200);
+      // The balance does not have the third yet, and by the time it is there the third has left the held value.
+      duringBalanceRead(async () => {
+        await land();
+        await gateway.tick();
+      });
+      expect(await call()).toMatchObject(usedUp);
+      expect(gateway.heldValue(id, 0)).toBe(0n);
+    });
+
+    it('counts a call whose receipt never came when its job sees it land while the balance is read', async () => {
+      await twoLanded();
+      await gateway.look();
+      await lostCall();
+      duringBalanceRead(async () => {
+        await land();
+        await gateway.tick();
+      });
+      // 240 used by this balance, up to 620 for the lost call, and 620 is over 950.
+      expect(await call()).toMatchObject({ status: 402, body: { error: { code: 'soft_ceiling' } } });
+      expect(gateway.heldValue(id, 0)).toBe(0n);
+      // The next balance has what the lost call really cost.
+      expect(await call()).toMatchObject(usedUp);
+    });
+
+    it('counts a lost call it has just seen land when the balance is then read a block behind', async () => {
+      await lostCall();
+      await land();
+      expect(gateway.heldValue(id, 0)).toBe(620n);
+      vi.spyOn(chain, 'budgetUsed').mockResolvedValueOnce(120n).mockResolvedValueOnce(0n);
+      // 120 used and 840 is over 950.
+      expect(await call({ ...CHAT, max_tokens: 42 })).toMatchObject({ status: 402, body: { error: { code: 'soft_ceiling' }, left: '830' } });
+    });
+
+    it('counts a call it has just seen land when the balance is then read a block behind', async () => {
+      await twoLanded();
+      expect((await call()).status).toBe(200);
+      const behind = await chain.budgetUsed(id, 0);
+      await land();
+      const now = await chain.budgetUsed(id, 0);
+      vi.spyOn(chain, 'budgetUsed').mockResolvedValueOnce(now).mockResolvedValueOnce(behind);
+      // 240 used and 620 would fit: the third call has left the held value, and this balance does not have it.
+      expect(await call()).toMatchObject(usedUp);
+    });
+
+    it('counts the calls it has seen land when a later call reads an older balance', async () => {
+      const older = await chain.budgetUsed(id, 0);
+      await twoLanded();
+      // This call looks, and the two leave the held value.
+      expect((await call()).status).toBe(200);
+      vi.spyOn(chain, 'budgetUsed').mockResolvedValueOnce(older);
+      // 240 used, 120 held and 620 is over 950: this balance has none of the 240.
+      expect(await call()).toMatchObject(usedUp);
+    });
+
+    it('sends a call whose budget is topped up between the reads of its value and of its balance', async () => {
+      await twoLanded();
+      expect((await call()).status).toBe(200);
+      await land();
+      // 360 used, all seen landed.
+      expect(await call()).toMatchObject(usedUp);
+      const before = await chain.getBudgets(id);
+      await chain.approveServiceSubscriptionsWallet(1_000n);
+      await chain.topUpFromWallet(id, [{ ...before[0]!, value: 1_000n }], ethers.ZeroHash);
+      vi.spyOn(chain, 'getBudgets').mockResolvedValueOnce(before);
+      expect((await call()).status).toBe(200);
+    });
+
+    it('does not take the money of a top-up as used when the balance is read a block behind', async () => {
+      await twoLanded();
+      expect((await call()).status).toBe(200);
+      const behind = await chain.budgetUsed(id, 0);
+      await land();
+      expect(await call()).toMatchObject(usedUp);
+      const before = await chain.getBudgets(id);
+      await chain.approveServiceSubscriptionsWallet(2_000n);
+      await chain.topUpFromWallet(id, [{ ...before[0]!, value: 2_000n }], ethers.ZeroHash);
+      vi.spyOn(chain, 'getBudgets').mockResolvedValueOnce(before);
+      vi.spyOn(chain, 'budgetUsed').mockResolvedValueOnce(behind);
+      // 360 used and 620 is far under 2,850.
+      expect((await call()).status).toBe(200);
+    });
+
+    it('looks when calls landed on the budget a call uses, whatever it has seen land on another', async () => {
+      await twoLanded();
+      await gateway.tick();
+      expect((await call(OTHER_CHAT)).status).toBe(200);
+      expect((await call(OTHER_CHAT)).status).toBe(200);
+      await land();
+      // 240 used of the other budget too, and the same 240 still held.
+      expect((await call(OTHER_CHAT)).status).toBe(200);
+    });
+
+    it('looks only at the calls on the budget that is at its ceiling, which is no look for its job', async () => {
+      let looked = false;
+      void gateway.looked.then(() => { looked = true; });
+      // A call on the other budget, with its nonce in a word of its own.
+      vi.spyOn(keys.ledger, 'takeNonce').mockResolvedValueOnce(300n);
+      expect((await call(OTHER_CHAT)).status).toBe(200);
+      await twoLanded();
+      const nonces = vi.spyOn(chain, 'nonceWord');
+      expect((await call()).status).toBe(200);
+      expect(nonces.mock.calls.map(([, , word]) => word)).toEqual([0n]);
+      expect(gateway.heldValue(id, 1)).toBe(120n);
+      expect(looked).toBe(false);
+      // Its job looks at all of them.
+      await gateway.tick();
+      expect(nonces.mock.calls.map(([, , word]) => word)).toEqual([0n, 1n, 0n]);
+      expect(gateway.heldValue(id, 1)).toBe(0n);
+      await gateway.looked;
+    });
+
+    it('counts a call that has not landed when it sees the others land', async () => {
+      expect((await call()).status).toBe(200);
+      expect((await call()).status).toBe(200);
+      await land(async () => { expect((await call()).status).toBe(200); });
+      expect(gateway.heldValue(id, 0)).toBe(360n);
+      // 240 used, 120 held and 620 is over 950.
+      expect(await call()).toMatchObject(usedUp);
+      expect(gateway.heldValue(id, 0)).toBe(120n);
+    });
   });
 
   it('keeps a revocation when it folds the keys', async () => {

@@ -15,6 +15,7 @@ import {
   type ProtocolOutboxPayloadInspection,
   type ProtocolRouter,
   type SendOptions,
+  type InboundReadGrants,
 } from '@origintrail-official/dkg-core';
 import {
   OutboxDrainer,
@@ -193,7 +194,7 @@ export interface MessengerDeps {
 }
 
 /** Router options exposed by Messenger's legacy pass-through send. */
-export type SendOpts = Pick<SendOptions, 'timeoutMs' | 'payloadReuse' | 'signal'>;
+export type SendOpts = Pick<SendOptions, 'timeoutMs' | 'payloadReuse' | 'signal' | 'onPayloadSubmitted'>;
 
 /**
  * Result of `Messenger.sendReliable`. Three terminal shapes:
@@ -289,10 +290,9 @@ export type OutboxResponseHandler = (
 /** Per-protocol inbound limits for reliable messenger registrations. */
 export interface MessengerRegisterOptions {
   /**
-   * Maximum encoded `ReliableEnvelope` bytes accepted from the wire.
-   * This limit is enforced by `ProtocolRouter` before envelope decoding.
-   */
-  maxWireBytes?: number;
+   * Maximum encoded `ReliableEnvelope` bytes accepted from the wire, or what says it as each stream opens.
+   * This limit is enforced by `ProtocolRouter` before envelope decoding. */
+  maxWireBytes?: number | InboundReadGrants;
 }
 
 /**

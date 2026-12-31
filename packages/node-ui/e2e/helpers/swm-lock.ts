@@ -1,13 +1,13 @@
 /**
  * Cross-worker mutex for SHARED-MEMORY-mutating publish pipelines.
  *
- * The WM → SWM → VM publish specs (wm-swm-vm-lifecycle, conviction-publishing,
- * messaging-ownership-extended) and every `seedVmEntity` beforeAll all promote
- * assertions into — and publish out of — the SAME shared memory of `cgs[0]`.
+ * The WM → SWM → VM publish specs (publish-ack-quorum, wm-swm-vm-lifecycle,
+ * conviction-publishing) and `seedVmEntity` all promote assertions into — and
+ * publish out of — the SAME shared memory of one graph (`PRIMARY_CG`).
  * Playwright's `test.describe.configure({ mode: 'serial' })` only serialises
  * tests WITHIN one file; these mutators live in separate files and run on
- * parallel workers. One of them (the conviction baseline) publishes with
- * `clearAfter: true`, a CG-wide SWM wipe. When that clear lands between another
+ * parallel workers. A publish with `clearAfter: true` is a CG-wide SWM wipe
+ * (the one spec that does it uses a graph of its own). If such a clear landed between another
  * pipeline's promote and publish, the publish fails with a real, correct
  * `500 No quads in shared memory for context graph <cg> matching selection`.
  * That's not a product bug — it's two tests stomping a shared mutable resource.

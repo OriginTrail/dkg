@@ -154,6 +154,7 @@ async function exhaustTouchedGraphProbeRetries(
     const graph = `did:dkg:context-graph:churn-${attempt}`;
     expectedGraphs.push(graph);
     await store.insert([q(graph)]);
+    await store.dropGraph(probed);
     controlled.releaseProbe();
   }
   await mutation;
@@ -540,7 +541,7 @@ describe('GraphSetIndexStore', () => {
     });
   });
 
-  it('concurrent mutation during an in-flight touched-graph probe re-probes instead of scheduling a full rebuild', async () => {
+  it('keeps a touched-graph probe valid across a write to a different graph', async () => {
     const probed = 'did:dkg:context-graph:probe-under-race';
     const concurrent = 'did:dkg:context-graph:concurrent-writer';
     const inner = new OxigraphStore();
@@ -565,14 +566,49 @@ describe('GraphSetIndexStore', () => {
     gated.releaseProbe();
     await racedDelete;
 
-    // The maintenance RE-PROBED (second hasGraph call) and applied the result
-    // incrementally. Pre-fix this race demoted to scheduleFullRefresh and the
-    // read below would re-scan (listGraphsCalls = 2).
-    expect(gated.hasGraphOptions).toHaveLength(2);
+    // The unrelated insert cannot change the pending read of the deleted graph.
+    expect(gated.hasGraphOptions).toHaveLength(1);
     await expect(store.listGraphs()).resolves.toEqual([concurrent]);
     expect(gated.listGraphsCalls).toBe(1);
     expect(events).toContainEqual({ type: 'graph-removed', graph: probed, source: 'delete' });
     expect(events).toContainEqual({ type: 'graph-added', graph: concurrent, source: 'insert' });
+  });
+
+  it('preserves newly discovered membership across a pending presence read', async () => {
+    const graph = 'urn:probe:external-change';
+    let now = 0;
+    const inner = new ControlledProbeStore(new OxigraphStore());
+    const store = new GraphSetIndexStore(inner, { revalidate: 'blocking', revalidateMs: 100, now: () => now });
+    await store.insert([q(graph)]);
+    await store.listGraphs();
+    inner.enableProbeGates();
+    const deleting = store.delete([q(graph)]);
+    await inner.waitForProbe();
+    await inner.insert([q(graph)]);
+    now = 1_000;
+    await expect(store.listGraphs()).resolves.toEqual([graph]);
+    inner.disableProbeGates();
+    inner.releaseProbe();
+    await deleting;
+    await expect(store.listGraphs()).resolves.toEqual([graph]);
+    expect(inner.hasGraphOptions).toHaveLength(2);
+  });
+
+  it('invalidates a pending presence read when a write has unknown scope', async () => {
+    const graph = 'urn:probe:unknown-scope';
+    const inner = new ControlledProbeStore(new OxigraphStore());
+    const store = new GraphSetIndexStore(inner);
+    await store.insert([q(graph)]);
+    await store.listGraphs();
+    inner.enableProbeGates();
+    const deleting = store.delete([q(graph)]);
+    await inner.waitForProbe();
+    await store.update(`INSERT DATA { GRAPH <${graph}> { <urn:s> <urn:p> "new" } }`);
+    inner.disableProbeGates();
+    inner.releaseProbe();
+    await deleting;
+    expect(inner.hasGraphOptions).toHaveLength(2);
+    await expect(store.listGraphs()).resolves.toEqual([graph]);
   });
 
   it('falls back to one background full rebuild when the generation stays unstable past the probe-retry cap', async () => {
@@ -1204,7 +1240,7 @@ describe('GraphSetIndexStore', () => {
     }
   });
 
-  it('restarts an in-flight refresh when a local write lands during the scan', async () => {
+  it('keeps an in-flight refresh, with the written graph in it, when a local write lands during the scan', async () => {
     const inner = new OxigraphStore();
     await inner.insert([q('did:dkg:context-graph:before')]);
     const counting = new CountingStore(inner);
@@ -1223,7 +1259,46 @@ describe('GraphSetIndexStore', () => {
     await expect(listed).resolves.toEqual(
       expect.arrayContaining(['did:dkg:context-graph:before', 'did:dkg:context-graph:after']),
     );
-    expect(counting.listGraphsCalls).toBe(2);
+    expect(counting.listGraphsCalls).toBe(1);
+  });
+
+  it('finishes with one scan although writes overlap it, with the graphs written meanwhile', async () => {
+    const inner = new OxigraphStore();
+    await inner.insert([q('did:dkg:context-graph:kept'), q('did:dkg:context-graph:dropped')]);
+    const counting = new CountingStore(inner);
+    const store = new GraphSetIndexStore(counting);
+    // The answer of the scan is older than the writes that end before the scan does.
+    const scan = counting.listGraphs.bind(counting);
+    let scans = 0;
+    counting.listGraphs = async (options) => {
+      const graphs = await scan(options);
+      scans += 1;
+      if (scans > 20) throw new Error('the listing never ends');
+      await store.insert([q(`did:dkg:context-graph:during-${scans}`)]);
+      await store.dropGraph('did:dkg:context-graph:dropped');
+      return graphs;
+    };
+
+    expect([...await store.listGraphs()].sort()).toEqual([
+      'did:dkg:context-graph:during-1', 'did:dkg:context-graph:kept',
+    ]);
+    expect(scans).toBe(1);
+  });
+
+  it('scans again while a write that names no graphs overlaps', async () => {
+    const counting = new CountingStore(new OxigraphStore());
+    const store = new GraphSetIndexStore(counting);
+    const scan = counting.listGraphs.bind(counting);
+    let scans = 0;
+    counting.listGraphs = async (options) => {
+      const graphs = await scan(options);
+      scans += 1;
+      if (scans <= 3) await store.update(`INSERT DATA { GRAPH <did:dkg:context-graph:opaque-${scans}> { <urn:s> <urn:p> "v" } }`);
+      return graphs;
+    };
+
+    expect(await store.listGraphs()).toHaveLength(3);
+    expect(scans).toBe(4);
   });
 
   it('restarts an in-flight refresh when a deferred SPARQL mutation lands during the scan', async () => {
@@ -1417,7 +1492,7 @@ describe('GraphSetIndexStore', () => {
     // rebuild scan on the next read); here the index stays warm with zero scans.
     await store.update(
       'INSERT DATA { GRAPH <did:dkg:context-graph:heal> { <urn:s> <urn:p> "v" } }',
-      { touchedGraphs: [healed], priority: 'ack', source: 'test.explicit-update' },
+      { touchedGraphs: [healed], change: { removals: [], quads: [q(healed)] }, priority: 'ack', source: 'test.explicit-update' },
     );
 
     expect(counting.listGraphsCalls).toBe(1); // incremental hasGraph, NOT a full scan

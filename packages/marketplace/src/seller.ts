@@ -11,8 +11,8 @@
  *   keeps what the last one read.
  * - **Prices.** A service's price per unit, in wei, is set per epoch. The
  *   current epoch's is frozen the first time it is used and kept on disk. The
- *   next epoch's can be set ahead of it, until that epoch starts; the settings'
- *   price applies to epochs neither frozen nor set.
+ *   next epoch's can be set ahead of it, until that epoch starts. A set price
+ *   stands until changed unless it is explicitly for one epoch.
  * - **Offers.** Each service's offer is a Knowledge Asset in the Marketplace
  *   Context Graph's Verifiable Memory, kept by the offer job (offer-job.ts):
  *   it names the node's peer id, and the receipts' operational wallet signs
@@ -22,10 +22,10 @@
  *   subscription's, a call reads nothing from chain but that subscription:
  *   the chain's time is the last tick's, moved on by this host's clock, and
  *   the request's signer is recovered before the subscription is read. A
- *   subscription once read is kept for its epoch, and an id with none is kept
+ *   subscription is kept until settlement disagrees or the epoch ends. A missing id is kept
  *   as missing for a while; a peer may start only so many reads of
  *   subscriptions not kept, and only so many run at once. A subscription's
- *   budgets are read once its signature checks, and again only when they fund
+ *   budgets are read once its signature checks, and again on invalidation or when they fund
  *   no budget for the call's service. The call is then cut to the units the
  *   request allows, and
  *   its receipt signed by an operational wallet. A call with tools is taken
@@ -62,6 +62,9 @@
  *   either served, the refusal was that call's own, and the service keeps its
  *   tools. The refused call waits for that a few seconds at most, and never
  *   past its backend's time limit, which the buyer's wait for it outlasts.
+ * - **Large calls.** A service whose settings name its model's context takes
+ *   calls past `serve`'s size, in places given before they are signed
+ *   (seller-large.ts), with a time limit of their own.
  * - **The end of the epoch.** Within `stopServingSeconds` of it, new calls are
  *   refused: their receipts could not land in time.
  * - **The job.** Ticks every `tickSeconds` from the epoch's start, and once
@@ -70,8 +73,6 @@
  *   waits for, beside landing, each on its own. A tick that fails as a whole
  *   is tried again soon, and never past the final tick.
  */
-import { join } from 'node:path';
-import { readFile } from 'node:fs/promises';
 import { ethers } from 'ethers';
 import {
   QUERY_INFERENCE_RECEIPT_TYPES,
@@ -86,19 +87,23 @@ import {
   type ServiceRequest,
   type Subscription,
 } from '@origintrail-official/dkg-chain';
-import { MarketplaceRefusal } from './buyer.js';
-import { UpstreamError, type Connector } from './connector.js';
-import { KeyedLock, setAside, writeDurably } from './journal.js';
+import { UpstreamError } from './connector.js';
+import { KeyedLock } from './journal.js';
+import { SellerPrices } from './seller-prices.js';
 import { DEFAULT_LANDING, Lander, nextLandingAt, secondsToNextTick, secondsToRetry, type LandingReport, type LandingSettings } from './landing.js';
 import { callInputsOf, type CallInputs } from './calls.js';
 import { SellerLedger, type ServedCall } from './ledger.js';
-import { MODEL_OFFERS, OfferJob, type Listing, type OfferAssets } from './offer-job.js';
+import { MODEL_OFFERS, OfferJob, type Listing } from './offer-job.js';
 import { CALL_OFFERS, type CallServiceOffer, type OfferedCall } from './offers-call.js';
 import { ServiceBackend } from './seller-backend.js';
-import { inputUnitsBound } from './seller-bounds.js';
-import { CallServices, type CallServeAnswer, type SellerCallService, type SellerCallSetting } from './seller-call.js';
-import { answerOf, minBig, pricesFrom, resultOf } from './seller-results.js';
+import { inputUnitsUnder } from './large-calls.js';
+import type { SellerDeps, SellerService, SubscriptionEntry } from './seller-deps.js';
+import { LargeCalls, type AskReads, type LargePlace } from './seller-large.js';
+import { CallServices, type CallServeAnswer, type SellerCallService } from './seller-call.js';
+import { answerOf, minBig, resultOf } from './seller-results.js';
 import {
+  CALL_MESSAGES,
+  LARGE_CALL_MESSAGES,
   PEER_LIMITS,
   WireError,
   callBodyFromWire,
@@ -106,6 +111,7 @@ import {
   quoteRequestFromWire,
   receiptToWire,
   refusal,
+  requestFromWire,
   requestToWire,
   resultCommitmentOf,
   serveEnvelopeFromWire,
@@ -148,46 +154,7 @@ const PEERS_KEPT = 4_096;
  */
 const CALL_REFUSED: ReadonlySet<number> = new Set([400, 404, 413, 415, 422]);
 
-export interface SellerService {
-  /** The model's URN; `serviceId` is its keccak256. */
-  model: string;
-  serviceId: string;
-  /** Wei per unit, for epochs whose price is not frozen yet. */
-  pricePerUnit: bigint;
-  capacity: number | null;
-  provenance: 'weights-pinned' | 'upstream-claimed';
-  tokenizerBundle?: string;
-  connector: Connector;
-  /** The connector's time limit: a request that expires sooner, and the receipt after it, is refused. `DEFAULT_BACKEND_TIMEOUT_MS` by default. */
-  backendTimeoutMs?: number;
-  /**
-   * Whether it takes tool calls: said in its quotes. Off unless set; off too, until the node restarts, once its
-   * backend refuses the seller's own minimal calls with tools as made (`ServiceBackend`).
-   */
-  tools?: boolean;
-}
-
-export interface SellerDeps {
-  chain: MarketplaceChainAdapter;
-  /** Where the seller's ledger and frozen prices go. */
-  dir: string;
-  services: SellerService[];
-  /** The call services it sells (seller-call.ts). Given, even empty, its call offers are kept: withdrawn once none is named. */
-  calls?: SellerCallSetting[];
-  /** The operational wallet that signs receipts and offers. */
-  signer: string;
-  /** The node's own libp2p peer id: its offers name it, and buyers dial it. */
-  peerId: string;
-  /** The node's operational wallets, which send its batches; the signer's alone by default. */
-  wallets?: readonly string[];
-  stopServingSeconds: number;
-  tickSeconds: number;
-  /** The landing loop's settings; the defaults otherwise. */
-  landing?: LandingSettings;
-  /** Where the offers are published: the Marketplace Context Graph's Verifiable Memory. Without it, none are. */
-  offers?: OfferAssets;
-  log?: (message: string) => void;
-}
+export type { SellerDeps, SellerService } from './seller-deps.js';
 
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
@@ -206,27 +173,21 @@ export class Seller {
   readonly callOffers: OfferJob<OfferedCall, CallServiceOffer> | undefined;
   /** What the last tick's landing did. */
   lastLanding: LandingReport | undefined;
-  private readonly landing: LandingSettings;
+  readonly landing: LandingSettings;
+  /** Which services take large calls, and the places they are served in. */
+  readonly large: LargeCalls;
   private readonly lock = new KeyedLock();
-  private prices: Record<string, Record<string, string>> = {};
+  private readonly prices: SellerPrices;
   private identityId = 0n;
   private open = false;
   private domain: MarketplaceDomain | undefined;
-  /** service id => its backend: whether the last call answered, and what it has shown of tools. */
-  private readonly backends: ReadonlyMap<string, ServiceBackend>;
+  /** service id => its backend: whether the last call answered and when, and what it has shown of tools. */
+  readonly backends: ReadonlyMap<string, ServiceBackend>;
   /** The chain's time as the last tick read it, and when, by this host's clock. */
   private lastTimes: { times: EpochTimes; at: number } | undefined;
   /** request digest => the refusal of a call whose backend ran but gave nothing to sign, oldest first. */
-  private readonly failed = new Map<string, ServeRefusal>();
-  /**
-   * subscription id => the subscription as read, `null` when there was none: a found one until its epoch has
-   * passed, as nothing a call is checked against changes in it, and a missing one until `missingUntil`.
-   */
-  private readonly subscriptions = new Map<string, { subscription: Subscription | null; missingUntil: number }>();
-  /** subscription id => its read in flight: calls that name it meanwhile wait for that read. */
-  private readonly subscriptionReads = new Map<string, Promise<Subscription | null>>();
-  /** subscription id => its budgets as last read. A top-up only adds to them or appends new ones. */
-  private readonly budgets = new Map<string, ServiceBudget[]>();
+  private readonly failed = new Map<string, { refused: ServeRefusal; peerId?: string; subscriptionId?: string }>();
+  private readonly subscriptions = new Map<string, SubscriptionEntry>();
   /** peer => the reads of subscriptions not kept it may still start, and when that was counted. */
   private readonly newReads = new Map<string, { left: number; at: number }>();
   private newReadsRunning = 0;
@@ -239,14 +200,21 @@ export class Seller {
   private read: Promise<void> = Promise.resolve();
 
   constructor(private readonly deps: SellerDeps) {
-    this.services = new Map(deps.services.map((s) => [s.serviceId.toLowerCase(), s]));
+    this.services = new Map(deps.services.map((service) => {
+      const serviceId = service.serviceId.toLowerCase();
+      return [serviceId, serviceId === service.serviceId ? service : { ...service, serviceId }];
+    }));
     this.backends = new Map(deps.services.map((s) => [
       s.serviceId.toLowerCase(),
       new ServiceBackend(s.connector, { model: s.model, takesTools: s.tools === true, timeoutMs: s.backendTimeoutMs ?? DEFAULT_BACKEND_TIMEOUT_MS }, deps.log),
     ]));
     this.landing = deps.landing ?? DEFAULT_LANDING;
+    this.large = new LargeCalls(deps.services, deps.log, deps.largeRoom);
     this.ledger = new SellerLedger(deps.dir, deps.log);
-    this.lander = new Lander({ chain: deps.chain, ledger: this.ledger, settings: this.landing, ...(deps.log ? { log: deps.log } : {}) });
+    this.lander = new Lander({
+      chain: deps.chain, ledger: this.ledger, settings: this.landing, ...(deps.log ? { log: deps.log } : {}),
+      invalidateSubscription: id => this.subscriptions.delete(id.toLowerCase()),
+    });
     this.calls = new CallServices({
       chain: deps.chain, ledger: this.ledger, signer: deps.signer, services: deps.calls ?? [],
       failedOnce: (digest, refused) => this.failedOnce(digest, refused), ...(deps.log ? { log: deps.log } : {}),
@@ -255,10 +223,8 @@ export class Seller {
       chain: deps.chain, dir: deps.dir, signer: deps.signer, peerId: deps.peerId, tickSeconds: deps.tickSeconds, ...(deps.log ? { log: deps.log } : {}),
     };
     const gate = () => ({ identityId: this.identityId, open: this.open, domain: this.domain });
-    const prices = async (serviceId: string, epoch: number) => {
-      const service = this.serviceOf(serviceId);
-      return { price: await this.priceFor(service, epoch, epoch), nextPrice: await this.priceFor(service, epoch + 1, epoch) };
-    };
+    this.prices = new SellerPrices(deps.dir, async () => (await deps.chain.getEpochTimes()).epoch, deps.log);
+    const prices = (serviceId: string, epoch: number) => this.prices.pair(this.serviceOf(serviceId), epoch);
     this.offers = deps.offers && new OfferJob({
       ...job, assets: deps.offers, kind: MODEL_OFFERS, seller: { gate, services: () => [...this.services.values()], prices },
     });
@@ -298,62 +264,25 @@ export class Seller {
     return this.lastLanding;
   }
 
-  /** A service's price this epoch, which freezes it, and the next epoch's. */
-  async pricesOf(serviceId: string): Promise<{ price: bigint; nextPrice: bigint }> {
+  /** A service's current frozen price and where its next price comes from. */
+  async pricesOf(serviceId: string) {
     const service = this.serviceOf(serviceId);
-    const { epoch } = await this.deps.chain.getEpochTimes();
-    return { price: await this.priceFor(service, epoch, epoch), nextPrice: await this.priceFor(service, epoch + 1, epoch) };
+    return this.prices.pair(service, (await this.deps.chain.getEpochTimes()).epoch);
   }
 
-  /**
-   * Set a service's price for the next epoch; this epoch's stays as it is
-   * frozen. Refused with `EpochStarted` when that epoch starts before the
-   * price is kept: its price may be frozen by then.
-   */
-  async setNextPrice(serviceId: string, price: bigint): Promise<void> {
-    const service = this.serviceOf(serviceId);
-    const next = (await this.deps.chain.getEpochTimes()).epoch + 1;
-    await this.lock.run('prices', async () => {
-      // Read again under the lock: the epoch may have turned while this waited for it.
-      if ((await this.deps.chain.getEpochTimes()).epoch >= next) throw new MarketplaceRefusal('EpochStarted', [service.serviceId, String(next)]);
-      await this.storePrice(service.serviceId, next, price);
-    });
+  /** Schedule a price without changing the current epoch, and publish it now, whatever its offer's last run waits for. */
+  async setNextPrice(serviceId: string, price: bigint, standing = true): Promise<void> {
+    await this.prices.setNext(this.serviceOf(serviceId), price, standing);
+    this.offersOf(serviceId)?.publishNow(serviceId);
   }
 
-  /**
-   * Read the ledger, the offers published and the frozen prices. Call once
-   * before serving. A prices file that is empty or not prices, as a power loss
-   * during a write can leave it, is moved aside and logged, and the seller
-   * starts with none: this epoch's prices are frozen again from the settings.
-   * A ledger that cannot be read starts empty (`SellerLedger.load`). A prices
-   * file it cannot read at all, a read error that may pass, or a record of the
-   * offers published that cannot be read (`OfferJob.load`) fails the load.
-   */
+  /** Read the ledger, the offers published and both price files before serving. */
   async load(): Promise<void> {
     await this.ledger.load();
     await this.offers?.load();
     await this.callOffers?.load();
     await this.calls.refresh();
-    const file = join(this.deps.dir, 'seller-prices.json');
-    let text: string;
-    try {
-      text = await readFile(file, 'utf8');
-    } catch (err) {
-      if ((err as { code?: string }).code !== 'ENOENT') throw err;
-      return;
-    }
-    const prices = pricesFrom(text);
-    if (prices) {
-      this.prices = prices;
-      return;
-    }
-    let where: string;
-    try {
-      where = `it was moved to ${await setAside(file)}`;
-    } catch (err) {
-      where = `it could not be moved aside (${messageOf(err)})`;
-    }
-    this.deps.log?.(`[marketplace] the seller's prices ${file} could not be read; ${where}, and this epoch's prices are frozen again from the settings`);
+    await this.prices.load([...this.services.values(), ...this.calls.services.values()], this.calls.unresolvedOperations());
   }
 
   /** The gate, then landing, beside the offer jobs and the call services' definitions read. Returns the seconds to the next tick. */
@@ -406,6 +335,7 @@ export class Seller {
     this.timer = undefined;
     await this.ticking;
     this.calls.stop();
+    this.large.stop();
     await this.read;
     await this.offers?.stop();
     await this.callOffers?.stop();
@@ -423,7 +353,18 @@ export class Seller {
     try {
       const identityId = await chain.getIdentityId();
       const open = identityId > 0n && await chain.isShardingTableMember(identityId);
-      this.domain ??= (await chain.getMarketplaceContracts()).requestDomain;
+      const domain = (await chain.getMarketplaceContracts()).requestDomain;
+      const previous = this.domain;
+      this.domain = domain;
+      if (previous && (previous.chainId !== domain.chainId || previous.name !== domain.name
+        || previous.version !== domain.version || previous.verifyingContract.toLowerCase() !== domain.verifyingContract.toLowerCase())) {
+        // Old subscription lookups may still be in flight. Their entry
+        // identity checks prevent a late answer from restoring the cache.
+        this.subscriptions.clear();
+        const outstanding = [...this.ledger.inState('served'), ...this.ledger.inState('sent')];
+        const value = outstanding.reduce((sum, call) => sum + BigInt(call.receipt.valueWei), 0n);
+        this.deps.log?.(`[marketplace] signing domain changed from ${previous.verifyingContract} to ${domain.verifyingContract}. ${outstanding.length} outstanding receipts worth ${value} wei may no longer settle. Already submitted batches still require confirmation.`);
+      }
       this.identityId = identityId;
       this.open = open;
     } catch (err) {
@@ -433,8 +374,9 @@ export class Seller {
 
   // -------------------------------------------------------------- quote
 
-  async quote(raw: unknown): Promise<QuoteResponse> {
-    const { services } = quoteRequestFromWire(raw);
+  /** Answer a `quote` from the peer `from`; a question before a large call is answered with its service's offer. */
+  async quote(raw: unknown, from = ''): Promise<QuoteResponse> {
+    const { services, large: ask } = quoteRequestFromWire(raw);
     // The chain's time from the last tick: a quote reads nothing from chain, and before the first tick offers nothing.
     const times = this.timesNow();
     if (!times) return { seller: this.identityId.toString(), epoch: 0, offers: [] };
@@ -443,14 +385,32 @@ export class Seller {
     for (const id of services) {
       const s = this.services.get(id);
       const c = this.calls.definitionOf(id) ? this.calls.services.get(id) : undefined;
-      if (c) offers.push({ serviceId: c.serviceId, pricePerUnit: (await this.priceFor(c, times.epoch, times.epoch)).toString(), available, capacity: c.capacity });
+      if (c) offers.push({ serviceId: c.serviceId, pricePerUnit: (await this.prices.at(c, times.epoch)).toString(), available, capacity: c.capacity });
       if (!s) continue;
+      const price = await this.prices.at(s, times.epoch);
+      const serves = available && this.offers?.states.serves(id) !== false;
+      const large = this.large.termsOf(id);
+      const why = large && ask && services.length === 1 ? (serves ? await this.large.answer(ask, id, price, this.asker(from)) : 'busy') : undefined;
       offers.push({
-        serviceId: s.serviceId, pricePerUnit: (await this.priceFor(s, times.epoch, times.epoch)).toString(), available, capacity: s.capacity,
+        serviceId: s.serviceId, pricePerUnit: price.toString(), available: serves, capacity: s.capacity,
         ...(this.backendFor(s).takesTools ? { tools: true as const } : {}),
+        ...(large ? { large: { ...large, ...(why === undefined ? {} : why === 'ready' ? { ready: true } : { ready: false, why }) } } : {}),
       });
     }
     return { seller: this.identityId.toString(), epoch: times.epoch, offers };
+  }
+
+  /** What the seller reads to check a question before a large call from the peer `from` (`LargeCalls.answer`). */
+  private asker(from: string): AskReads {
+    return {
+      from, chain: this.deps.chain, domain: this.domain, seller: this.identityId, times: this.timesNow(),
+      mayRead: () => this.startNewRead(from, Date.now()),
+      entryOf: (id) => this.subscriptionEntry(id, from),
+      isCurrent: (entry) => this.isCurrent(entry),
+      budgetsOf: (entry, serviceId) => this.budgetsOf(entry, serviceId),
+      unlanded: (id, index) => this.ledger.unlanded(id, index),
+      isKept: (digest, id) => [this.ledger.served(digest), this.failed.get(digest)].some((c) => c?.peerId === from && c.subscriptionId === id),
+    };
   }
 
   // -------------------------------------------------------------- serve
@@ -458,23 +418,25 @@ export class Seller {
   /**
    * Answer a `serve` message from the peer `from`, as its connection
    * authenticated it: the result and its receipt, or a refusal. Never throws.
+   * One that came on `serve-large` (`large`) is served in its peer's place.
    */
-  async serve(raw: unknown, from: string): Promise<SellerResponse> {
+  async serve(raw: unknown, from: string, large = false): Promise<SellerResponse> {
     try {
-      return await this.checkAndServe(raw, from);
+      return await this.checkAndServe(raw, from, large);
     } catch (err) {
       this.deps.log?.(`[marketplace] a call could not be served: ${messageOf(err)}`);
       return refusal('Unavailable');
     }
   }
 
-  private async checkAndServe(raw: unknown, from: string): Promise<SellerResponse> {
+  private async checkAndServe(raw: unknown, from: string, large: boolean): Promise<SellerResponse> {
     const startedAt = Date.now();
     let call: { request: ServiceRequest; signature: string; body: InferenceBody | { inputs: unknown } };
     try {
       // The body as its service's kind reads it: a call service's inputs, or a model's messages.
       const envelope = serveEnvelopeFromWire(raw);
-      const body = this.calls.takesInputs(envelope.request.serviceId) ? callBodyFromWire(envelope.body) : inferenceBodyFromWire(envelope.body);
+      const body = this.calls.takesInputs(envelope.request.serviceId) ? callBodyFromWire(envelope.body)
+        : inferenceBodyFromWire(envelope.body, large ? LARGE_CALL_MESSAGES : CALL_MESSAGES);
       call = { ...envelope, body };
     } catch (err) {
       return refusal('BadRequest', err instanceof WireError ? err.message : undefined);
@@ -482,9 +444,19 @@ export class Seller {
     if (!this.open || !this.domain) return refusal('NotServing');
     // The request as this seller would have been named in it: a request for another seller recovers to another key.
     const request: ServiceRequest = { ...call.request, seller: this.identityId };
-    const requestDigest = hashServiceRequest(this.domain, request);
-    const repeat = this.repeatOf(requestDigest, call.signature, from, call.body, startedAt);
-    if (repeat) return repeat;
+    // Bind the entire call to its request. A tick may replace the gate
+    // while the backend is running, including before the receipt is signed.
+    const domain = this.domain;
+    const requestDigest = hashServiceRequest(domain, request);
+    const repeat = this.repeatOf(domain, request, requestDigest, call.signature, from, call.body, startedAt);
+    if (repeat) {
+      if (large) this.large.answered(from, requestDigest);
+      return repeat;
+    }
+    const place = large ? this.large.take(from, {
+      digest: requestDigest, subscriptionId: request.subscriptionId, serviceId: request.serviceId, messages: (call.body as InferenceBody).messages?.length ?? 0,
+    }) : undefined;
+    if (large && !place) return refusal('Unavailable');
 
     const chain = this.deps.chain;
     // The chain's time from the last tick and this host's clock: until its signature is known to be the
@@ -492,6 +464,7 @@ export class Seller {
     // again when the call was issued after the time this seller has.
     const times = await this.timesFor(request.issuedAt, from);
     if (!times) return refusal('NotServing');
+    if (this.offers?.states.serves(request.serviceId) === false) return refusal('UnknownService', 'the seller has paused or withdrawn this service');
     const readAt = Date.now();
     // 1. Not too near the epoch's end, at this epoch's price.
     if (times.endsAt - times.now <= this.deps.stopServingSeconds) return refusal('EpochEnding');
@@ -511,21 +484,24 @@ export class Seller {
       // A buyer sends a call with tools only to a seller whose quote says it takes them.
       return refusal('BadRequest', 'this service takes no tool calls');
     }
-    if (request.pricePerUnit !== await this.priceFor(service, times.epoch, times.epoch)) return refusal('WrongPrice');
+    if (request.pricePerUnit !== await this.prices.at(service, times.epoch)) return refusal('WrongPrice');
     // 2. A signature with a low s, from some key: the subscription's session key is checked once it is read.
     const signer = recoverSigner(requestDigest, call.signature);
     if (!signer) return refusal('BadSignature');
     // 3. Not issued in the future, and not expiring before the backend's longest answer and the receipt after it.
     if (request.issuedAt > times.now) return refusal('NotYetValid');
-    if (this.expiresTooSoon(service, request, times.now)) return refusal('Expired');
+    if (this.expiresTooSoon(service, request, times.now, place)) return refusal('Expired');
     // 4. A subscription of this epoch, whose session key signed the call, and that funds the service under its price cap.
-    const subscription = await this.subscriptionOf(request.subscriptionId, from);
-    if (subscription === 'busy') return refusal('Unavailable');
+    const entry = this.subscriptionEntry(request.subscriptionId, from);
+    if (!entry) return refusal('Unavailable');
+    const subscription = await entry.read;
+    if (!this.isCurrent(entry)) return refusal('Unavailable');
     if (!subscription) return refusal('SubscriptionNotFound');
     if (subscription.epoch !== times.epoch) return refusal('NotCurrentEpoch');
     if (signer !== ethers.getAddress(subscription.sessionKey)) return refusal('BadSignature');
     if (request.issuedAt < subscription.startsAt) return refusal('NotYetValid');
-    const budgets = await this.budgetsOf(request.subscriptionId, request.serviceId);
+    const budgets = await this.budgetsOf(entry, request.serviceId);
+    if (!this.isCurrent(entry)) return refusal('Unavailable');
     const budgetIndex = budgets.findIndex((b) => b.serviceId.toLowerCase() === request.serviceId && (!definition || b.serviceClass === SERVICE_CLASS_QUERY));
     if (budgetIndex < 0) return refusal('ServiceNotFunded', definition ? 'no query-class budget of the subscription funds this call service' : undefined);
     if (request.pricePerUnit > budgets[budgetIndex]!.maxPricePerUnit) return refusal('PriceOverCap');
@@ -534,28 +510,32 @@ export class Seller {
       const end = await chain.grantEnd(subscription.accountId, subscription.buyer, subscription.grantNonce);
       if (request.issuedAt >= end) return refusal('GrantEnded');
     }
+    // From here the place served its purpose: the call is its subscription's own.
+    if (place) place.used = true;
     // One call at a time per subscription: its nonces are one set, whatever the budget.
     return this.lock.run(request.subscriptionId, async () => {
       // A repeat that came while the call it repeats was served gets its answer too.
-      const repeated = this.repeatOf(requestDigest, call.signature, from, call.body, startedAt);
+      const repeated = this.repeatOf(domain, request, requestDigest, call.signature, from, call.body, startedAt);
       if (repeated) return repeated;
       // 6. A nonce new to the ledger. 7. Budget left, less this seller's receipts not landed, covers the call.
       if (this.ledger.nonceUsed(request.subscriptionId, request.nonce.toString())) return refusal('NonceUsed');
       const left = await chain.budgetLeft(request.subscriptionId, budgetIndex);
+      // A call may have waited for its turn across a landing disagreement.
+      if (!this.isCurrent(entry)) return refusal('Unavailable');
       if (left - this.ledger.unlanded(request.subscriptionId, budgetIndex) < request.maxValueWei) return refusal('BudgetExhausted');
       // 4 again, by the time the calls before it took, on this host's clock.
-      const inTime = () => !this.expiresTooSoon(service, request, times.now + Math.ceil((Date.now() - readAt) / 1_000));
+      const inTime = () => !this.expiresTooSoon(service, request, times.now + Math.ceil((Date.now() - readAt) / 1_000), place);
       if (!inTime()) return refusal('Expired');
       // 8. Units for an answer: a call service's call is one unit; a model's, more than the most its input could take.
       const unitCap = minBig(request.maxUnits, request.maxValueWei / request.pricePerUnit);
       if (definition) {
         if (unitCap < 1n) return refusal('UnitsTooFew');
-        const at = { requestDigest, signature: call.signature, budgetIndex, epoch: times.epoch, from, startedAt, inTime };
-        return this.calls.serve(callService!, definition, request, inputs!, at, this.domain!);
+        const at = { requestDigest, signature: call.signature, budgetIndex, buyer: subscription.buyer, epoch: times.epoch, from, startedAt, inTime };
+        return this.calls.serve(callService!, definition, request, inputs!, at, domain);
       }
-      const room = unitCap - inputUnitsBound(call.body as InferenceBody);
+      const room = unitCap - inputUnitsUnder(call.body as InferenceBody, place?.terms);
       if (room <= 0n) return refusal('UnitsTooFew');
-      return this.run(model!, request, call as { signature: string; body: InferenceBody }, { requestDigest, budgetIndex, epoch: times.epoch, unitCap, room, from });
+      return this.run(model!, request, call as { signature: string; body: InferenceBody }, { domain, requestDigest, budgetIndex, buyer: subscription.buyer, epoch: times.epoch, unitCap, room, from, place });
     });
   }
 
@@ -567,30 +547,43 @@ export class Seller {
     service: SellerService,
     request: ServiceRequest,
     call: { signature: string; body: InferenceBody },
-    at: { requestDigest: string; budgetIndex: number; epoch: number; unitCap: bigint; room: bigint; from: string },
+    at: { domain: MarketplaceDomain; requestDigest: string; budgetIndex: number; buyer: string; epoch: number; unitCap: bigint; room: bigint; from: string; place: LargePlace | undefined },
   ): Promise<ServeResponse> {
     const { requestDigest, unitCap } = at;
+    const failedOnce = (refused: ServeRefusal) => this.failedOnce(requestDigest, refused, { peerId: at.from, subscriptionId: request.subscriptionId });
+    const minimum = service.connector.minOutputTokens ?? 1;
+    if (call.body.max_tokens < minimum) return refusal('BadRequest', `this service needs at least ${minimum} output tokens`);
+    if (at.room < BigInt(minimum)) return refusal('UnitsTooFew');
+    const expiresInMs = (request.expiry - (this.timesNow()?.now ?? request.expiry)) * 1_000;
+    if (at.place && this.large.backendMsFor(at.place, expiresInMs) === 0) return refusal('Expired');
     let completion;
     try {
       const { max_tokens: maxTokens, ...body } = call.body;
       // A call with tools refused as made may first wait, within its time limit, for the check of the backend's tools.
-      // No more output than the cap pays for once the input takes the most it could.
-      completion = await this.backendFor(service).complete({ ...body, maxTokens: Number(minBig(BigInt(maxTokens), at.room)) });
+      // No more output than the cap pays for once the input takes the most it could. A large call has its own time.
+      const asked = { ...body, maxTokens: Number(minBig(BigInt(maxTokens), at.room)) };
+      const backend = this.backendFor(service);
+      completion = at.place
+        ? await this.large.complete(at.place, expiresInMs, (timeoutMs) => backend.complete(asked, request.subscriptionId, timeoutMs))
+        : await backend.complete(asked, request.subscriptionId);
     } catch (err) {
       // The backend's detail (a missing key's variable, an address, its own words) stays in the log.
       this.deps.log?.(`[marketplace] the backend of ${service.model} failed: ${err instanceof UpstreamError ? err.message : String(err)}`);
-      const status = err instanceof UpstreamError ? err.status : undefined;
+      const { status, tooLong } = err instanceof UpstreamError ? err : { status: undefined, tooLong: false };
       // No answer, or one about the seller's key, quota or load: the call may be served later.
-      if (status === undefined || !CALL_REFUSED.has(status)) return this.failedOnce(requestDigest, refusal('UpstreamError'));
-      return this.failedOnce(requestDigest, refusal('BadRequest', `the service's backend refused the call (${status})`));
+      if (status === undefined || !CALL_REFUSED.has(status)) return failedOnce(refusal('UpstreamError'));
+      return failedOnce({ ...refusal('BadRequest', `the service's backend refused the call (${status})`), ...(tooLong ? { tooLong } : {}) });
     }
     try {
       const input = BigInt(completion.promptTokens);
-      if (input >= unitCap) return this.failedOnce(requestDigest, refusal('UnitsTooFew'));
+      if (input >= unitCap) {
+        if (at.place) this.large.tooLong(at.place, service.model, completion.promptTokens);
+        return failedOnce(refusal('UnitsTooFew'));
+      }
       // The chain's own time for the receipt, read once the backend has served a call its subscription signed.
       const completedAt = Math.max((await this.deps.chain.getEpochTimes()).now, request.issuedAt);
       // The chain refuses a receipt completed after its request's expiry: no receipt, and no answer.
-      if (completedAt > request.expiry) return this.failedOnce(requestDigest, refusal('Expired'));
+      if (completedAt > request.expiry) return failedOnce(refusal('Expired'));
       const output = minBig(BigInt(completion.completionTokens), unitCap - input);
       const result = resultOf(completion, Number(output));
       const units = input + output;
@@ -601,10 +594,11 @@ export class Seller {
         valueWei: units * request.pricePerUnit,
         completedAt,
       };
-      const receiptSignature = await this.deps.chain.signTypedDataAs(this.deps.signer, this.domain!, QUERY_INFERENCE_RECEIPT_TYPES, { ...receipt });
+      const receiptSignature = await this.deps.chain.signTypedDataAs(this.deps.signer, at.domain, QUERY_INFERENCE_RECEIPT_TYPES, { ...receipt });
       const served: ServedCall & { result: ServeResult } = {
         requestDigest,
         subscriptionId: request.subscriptionId,
+        buyer: at.buyer,
         budgetIndex: at.budgetIndex,
         epoch: at.epoch,
         request: requestToWire(request),
@@ -619,7 +613,7 @@ export class Seller {
       return answerOf(served);
     } catch (err) {
       this.deps.log?.(`[marketplace] a call could not be served: ${messageOf(err)}`);
-      return this.failedOnce(requestDigest, refusal('Unavailable'));
+      return failedOnce(refusal('Unavailable'));
     }
   }
 
@@ -628,8 +622,20 @@ export class Seller {
    * signature are public once its receipt lands; the stored refusal of one whose backend ran but gave nothing to
    * sign. `undefined` for a call new to the seller.
    */
-  private repeatOf(requestDigest: string, signature: string, from: string, body: unknown, startedAt: number): SellerResponse | Promise<SellerResponse> | undefined {
-    const served = this.ledger.served(requestDigest);
+  private repeatOf(
+    domain: MarketplaceDomain, request: ServiceRequest, requestDigest: string,
+    signature: string, from: string, body: unknown, startedAt: number,
+  ): SellerResponse | Promise<SellerResponse> | undefined {
+    let served = this.ledger.served(requestDigest);
+    if (!served) {
+      // Rotation changes the digest of a byte-for-byte retry. Compare the
+      // complete signed fields under ONE domain, then require the original
+      // signature and peer. Never validate a new call against an old domain.
+      const prior = this.ledger.servedByNonce(request.subscriptionId, request.nonce.toString());
+      if (prior?.signature === signature && hashServiceRequest(domain, requestFromWire(prior.request)) === requestDigest) {
+        served = prior;
+      }
+    }
     if (served) {
       if (served.signature !== signature) return refusal('BadSignature');
       if (served.peerId !== from) return refusal('NonceUsed');
@@ -637,7 +643,7 @@ export class Seller {
       if (served.call) return this.calls.repeat(served, body as { inputs: unknown }, this.timesNow()?.now, startedAt);
       return answerOf(served as ServedCall & { result: ServeResult });
     }
-    return this.failed.get(requestDigest);
+    return this.failed.get(requestDigest)?.refused;
   }
 
   /** The chain's time now: the last tick's read, moved on by this host's clock since. `undefined` before the first tick. */
@@ -673,38 +679,44 @@ export class Seller {
     return this.timesNow();
   }
 
-  /**
-   * The subscription `subscriptionId` names, as kept or read now; `null` when it has none. `'busy'`, reading
-   * nothing, when it is not kept and `from` may start no more reads now, or `NEW_READS_AT_ONCE` run already. A read
-   * that fails is not kept.
-   */
-  private async subscriptionOf(subscriptionId: string, from: string): Promise<Subscription | null | 'busy'> {
+  private isCurrent(entry: SubscriptionEntry): boolean {
+    return this.subscriptions.get(entry.id) === entry;
+  }
+
+  /** Share even an unfinished read. Only a fresh one consumes the peer and global allowances. */
+  private subscriptionEntry(subscriptionId: string, from: string): SubscriptionEntry | undefined {
     const id = subscriptionId.toLowerCase();
     const now = Date.now();
     const kept = this.subscriptions.get(id);
-    if (kept && (kept.subscription || kept.missingUntil > now)) return kept.subscription;
-    const reading = this.subscriptionReads.get(id);
-    if (reading) return reading;
-    if (!this.startNewRead(from, now)) return 'busy';
-    const read = (async () => {
-      this.newReadsRunning++;
-      try {
-        const subscription = await this.deps.chain.getSubscription(subscriptionId);
-        this.subscriptions.delete(id);
-        this.subscriptions.set(id, { subscription, missingUntil: Date.now() + SUBSCRIPTION_MISSING_MS });
-        while (this.subscriptions.size > SUBSCRIPTIONS_KEPT) {
-          const oldest = this.subscriptions.keys().next().value!;
-          this.subscriptions.delete(oldest);
-          this.budgets.delete(oldest);
+    if (kept && (!kept.expiry || 'epoch' in kept.expiry || kept.expiry.missingUntil > now)) return kept;
+    if (!this.startNewRead(from, now)) return undefined;
+    this.newReadsRunning++;
+    // Install the entry before calling an adapter that might throw synchronously.
+    const entry: SubscriptionEntry = { id, read: Promise.resolve().then(() => this.loadSubscription(entry)) };
+    this.subscriptions.set(id, entry);
+    return entry;
+  }
+
+  private async loadSubscription(entry: SubscriptionEntry): Promise<Subscription | null> {
+    try {
+      const subscription = await this.deps.chain.getSubscription(entry.id);
+      if (this.isCurrent(entry)) {
+        entry.expiry = subscription ? { epoch: subscription.epoch } : { missingUntil: Date.now() + SUBSCRIPTION_MISSING_MS };
+        // Preserve completion order. Never evict a read that other callers are still joining.
+        this.subscriptions.delete(entry.id);
+        this.subscriptions.set(entry.id, entry);
+        for (const [id, oldest] of this.subscriptions) {
+          if (this.subscriptions.size <= SUBSCRIPTIONS_KEPT) break;
+          if (oldest.expiry) this.subscriptions.delete(id);
         }
-        return subscription;
-      } finally {
-        this.newReadsRunning--;
-        this.subscriptionReads.delete(id);
       }
-    })();
-    this.subscriptionReads.set(id, read);
-    return read;
+      return subscription;
+    } catch (error) {
+      if (this.isCurrent(entry)) this.subscriptions.delete(entry.id);
+      throw error;
+    } finally {
+      this.newReadsRunning--;
+    }
   }
 
   /** Whether `from` may start a read of a subscription not kept now: a token from its allowance, if one is left. */
@@ -719,61 +731,39 @@ export class Seller {
   }
 
   /** A subscription's budgets, once a call its session key signed names it: as kept, unless they fund no `serviceId`. */
-  private async budgetsOf(subscriptionId: string, serviceId: string): Promise<ServiceBudget[]> {
-    const id = subscriptionId.toLowerCase();
-    const kept = this.budgets.get(id);
-    if (kept?.some((b) => b.serviceId.toLowerCase() === serviceId)) return kept;
-    const budgets = await this.deps.chain.getBudgets(subscriptionId);
-    if (this.subscriptions.has(id)) this.budgets.set(id, budgets);
-    return budgets;
+  private async budgetsOf(entry: SubscriptionEntry, serviceId: string): Promise<ServiceBudget[]> {
+    if (entry.budgets?.some((b) => b.serviceId.toLowerCase() === serviceId)) return entry.budgets;
+    entry.budgets = await this.deps.chain.getBudgets(entry.id);
+    return entry.budgets;
   }
 
-  /** Forget the subscriptions of epochs before `epoch`, their budgets, and the ids found missing a while ago. */
+  /** Keep unfinished reads, current subscriptions and recently missing ids. */
   private forgetSubscriptionsBefore(epoch: number): void {
     const now = Date.now();
-    for (const [id, kept] of this.subscriptions) {
-      if (kept.subscription ? kept.subscription.epoch < epoch : kept.missingUntil <= now) {
+    for (const [id, { expiry }] of this.subscriptions) {
+      if (expiry && ('epoch' in expiry ? expiry.epoch < epoch : expiry.missingUntil <= now)) {
         this.subscriptions.delete(id);
-        this.budgets.delete(id);
       }
     }
   }
 
   /** Keep a call whose backend ran but gave nothing to sign, and its refusal: the newest `FAILED_CALLS_KEPT`. */
-  private failedOnce(requestDigest: string, refused: ServeRefusal): ServeRefusal {
+  private failedOnce(requestDigest: string, refused: ServeRefusal, by?: { peerId: string; subscriptionId: string }): ServeRefusal {
     this.failed.delete(requestDigest);
-    this.failed.set(requestDigest, refused);
+    this.failed.set(requestDigest, { refused, ...by });
     if (this.failed.size > FAILED_CALLS_KEPT) this.failed.delete(this.failed.keys().next().value!);
     return refused;
   }
 
-  /** The service's backend: one per service, made with the seller. */
   private backendFor(service: SellerService): ServiceBackend {
     return this.backends.get(service.serviceId.toLowerCase())!;
   }
 
   /** Whether `request` expires before the service's backend could answer and its receipt be signed, at chain time `now`. */
-  private expiresTooSoon(service: SellerService | SellerCallService, request: ServiceRequest, now: number): boolean {
+  private expiresTooSoon(service: SellerService | SellerCallService, request: ServiceRequest, now: number, place?: LargePlace): boolean {
+    if (place) return this.large.backendMsFor(place, (request.expiry - now) * 1_000) === 0;
     const timeoutMs = 'connector' in service ? service.backendTimeoutMs ?? DEFAULT_BACKEND_TIMEOUT_MS : service.timeoutMs;
     return request.expiry - now < Math.ceil(timeoutMs / 1_000) + RECEIPT_SECONDS;
-  }
-
-  /** The price of `service` in `epoch`, frozen and stored once the epoch is current. */
-  private async priceFor(service: { serviceId: string; pricePerUnit: bigint }, epoch: number, current: number): Promise<bigint> {
-    const stored = () => this.prices[service.serviceId]?.[String(epoch)];
-    if (stored() !== undefined) return BigInt(stored()!);
-    if (epoch !== current) return service.pricePerUnit;
-    return this.lock.run('prices', async () => {
-      if (stored() === undefined) await this.storePrice(service.serviceId, epoch, service.pricePerUnit);
-      return BigInt(stored()!);
-    });
-  }
-
-  /** Keep a price for an epoch on disk: written beside the prices file, synced, then renamed over it. Under the prices lock. */
-  private async storePrice(serviceId: string, epoch: number, price: bigint): Promise<void> {
-    const prices = { ...this.prices, [serviceId]: { ...this.prices[serviceId], [String(epoch)]: price.toString() } };
-    await writeDurably(join(this.deps.dir, 'seller-prices.json'), `${JSON.stringify(prices, null, 2)}\n`);
-    this.prices = prices;
   }
 
   private serviceOf(serviceId: string): SellerService | SellerCallService {
@@ -790,8 +780,12 @@ export class Seller {
 
   /** A service's offer as Operate shows it, in `epoch`; `null` while the seller publishes none. */
   listingOf(serviceId: string, epoch: number): Listing | null {
-    const job = this.calls.services.has(serviceId.toLowerCase()) ? this.callOffers : this.offers;
-    return job ? job.listingOf(serviceId, epoch) : null;
+    return this.offersOf(serviceId)?.listingOf(serviceId, epoch) ?? null;
+  }
+
+  /** The job that keeps a service's offer. */
+  private offersOf(serviceId: string) {
+    return this.calls.services.has(serviceId.toLowerCase()) ? this.callOffers : this.offers;
   }
 }
 

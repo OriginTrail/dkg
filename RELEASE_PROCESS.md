@@ -65,6 +65,14 @@ git pull --ff-only origin main
 git rev-parse --short HEAD
 ```
 
+The devnet of this gate must have a node on Blazegraph. `devnet.sh start` puts nodes 3 and 4 on it when Docker can run the pinned image and otherwise falls back to Oxigraph with a note; the suite's `issue-3198-content-shapes` entry fails on such a devnet, because a store that returns a literal in another form than it was given is exactly what an all-Oxigraph devnet cannot show. Where the image cannot run (Apple silicon), start the native server before the devnet, add `DEVNET_BLAZEGRAPH_CTX=blazegraph` to the `devnet.sh start` line below, and stop it after `devnet.sh stop`:
+
+```bash
+BLAZEGRAPH_JAR=/path/to/blazegraph.jar ./scripts/devnet-blazegraph-native.sh start
+# ... the gate, with DEVNET_BLAZEGRAPH_CTX=blazegraph on the start line ...
+./scripts/devnet-blazegraph-native.sh stop
+```
+
 Run the comprehensive devnet suite on that checkout:
 
 ```bash
@@ -75,6 +83,12 @@ DEVNET_ENABLE_PUBLISHER=1 ./scripts/devnet.sh start 6
 ```
 
 Keep the generated devnet report with the release notes. If this gate fails, fix `main` through PR review and rerun the gate before tagging.
+
+The run ends with the regression scripts and the upgrade suite (`scripts/devnet-test-upgrade.sh`). The upgrade suite replaces the devnet with one on the previous release (`DEVNET_UPGRADE_FROM`, by default the newest release tag that is not above the workspace version), writes through it on every store, restarts every node on this checkout's build with the same data, and requires that the network still serves what it held and can publish and receive again. It needs Docker, and the first run on a tag builds that tag once under `.devnet-versions/`.
+
+A suite that could not test anything is reported as `SKIPPED` and the run as `INCONCLUSIVE`. That is not a pass: remove the cause (for example a devnet started without `DEVNET_ENABLE_PUBLISHER=1`) and run the gate again.
+
+The workflow "Network tests" runs the same suites side by side on GitHub's machines, for an earlier answer or to repeat a single suite (see [`scripts/lib/qa/README.md`](./scripts/lib/qa/README.md#side-by-side-on-githubs-machines)). It does not replace this gate.
 
 ## 5) Canary tagging workflow
 
@@ -376,6 +390,71 @@ moves only the tags still missing. Dry-run performs reads only, asks for no code
 and never prints OTPs or registry credentials. The supported wrapper cannot prevent
 a credential holder bypassing it with direct npm commands.
 
+### 6b.1) Staged publication: one npm approval for every package
+
+A direct `publish-prepared` run needs npm's second factor once per package. With
+`--staged` the same command uses npm staged publishing instead: `npm stage publish`
+puts each certified tarball in the registry as a staged version, which is not
+public until a maintainer approves it and needs no one-time code, and npmjs.com
+approves up to 100 staged versions, one per package, with one 2FA challenge.
+Staging needs npm 11.15.0 or newer on Node 22.14.0 or newer; the command checks
+both versions before anything else. It takes no `--otp`, so leave
+`NPM_CONFIG_OTP` unset.
+
+```bash
+npm --version   # 11.15.0 or newer; otherwise npm install --global npm@11
+npm whoami      # the maintainer account that approves the batch
+# Dry run: the same preflight as a direct publish, plus what npm already holds staged.
+pnpm release:publish-prepared --bundle "$BUNDLE" --certificate "$ATTEMPT/receipt.json" \
+  --commit "$COMMIT" --version "$VERSION" --profile installed-local-rdf-v1 \
+  --tag "v$VERSION" --dist-tag canary --staged --dry-run
+# Stage every unpublished package; the run ends with the versions to approve.
+pnpm release:publish-prepared --bundle "$BUNDLE" --certificate "$ATTEMPT/receipt.json" \
+  --commit "$COMMIT" --version "$VERSION" --profile installed-local-rdf-v1 \
+  --tag "v$VERSION" --dist-tag canary --staged
+# After approving them on npmjs.com, run the staged command again until it reports
+# "Every package is published", then verify as after a direct publish.
+pnpm release:verify-published --bundle "$BUNDLE" --commit "$COMMIT" --version "$VERSION" \
+  --profile installed-local-rdf-v1 --tags canary
+```
+
+To approve, open **Staged Packages** in the npmjs.com account settings, choose
+**Add to batch** on each version the command listed (npmjs.com shows the same
+name, version, `canary` tag and shasum), check that the **Batched** list holds
+exactly those, choose **Approve (N)**, then **Approve packages**, and answer the
+one 2FA challenge. Approve stays off while a selected version is still
+validating. npm is rolling batch approval out gradually; if the account does not
+offer it yet, approve the versions one at a time in the order listed, which puts
+dependencies first, or reject them and publish directly as above.
+
+A staged run keeps every check of a direct publish: the certificate, signed-tag
+and ancestry preflight, the integrity check of every existing registry version,
+the recheck of package and evidence bytes just before the first write,
+dependency order, and the identity of each tarball before and after its
+`npm stage publish`. It also downloads each staged copy (`npm stage download`)
+and compares its size, SHA-256 and integrity with the certified tarball, and its
+tag with the requested one, both for copies staged by an earlier run and right
+after staging. npm names the file it downloads after the archive's own name and
+version, so that download runs under Node's permission model, with npm allowed to
+write only inside a fresh scratch folder: an archive whose name or version leads
+elsewhere fails there with `ERR_ACCESS_DENIED` and writes nothing. A copy that
+differs, or fails that way, stops the run before anything more is staged and
+names the stage id to reject. Each run reuses what is published, checks again
+what is staged, leaves alone a version whose approval is still processing (the
+tag is on it, but npm does not show the version yet), and stages only the rest,
+so after a failure or a partial approval the same command runs again. Failures
+carry npm's error code at most, never its output.
+
+npm approves each version of a batch on its own and does not roll back the ones
+that succeeded, so a batch can end partly published; the next run names every
+published package whose internal dependency is not published yet. For that
+reason `--staged` refuses the tags nodes update from (`latest`, `dev`, `beta`,
+`next`, `mainnet` and `testnet`): stage with `canary`, and move the others with
+`release:promote` once `verify-published --tags canary` passes. A staged version
+keeps the tag it was staged with; to change it, reject the version and run the
+command again. Staging a package name npm has never seen also publishes a public
+`0.0.0-stage` placeholder version of it.
+
 ### 6c) Create the GitHub Release (manual)
 
 Because there is no tag-triggered release workflow, make the Release by hand from the signed tag. **This section owns GitHub Release note generation.** The notes are the matching `CHANGELOG.md` section copied *verbatim* — including its `### Upgrading from <PRIOR>` matrix, if §10 put one there — with only fixed metadata added around it. Do not reword, reorder, or drop bullets while assembling; if the notes need to say something the CHANGELOG does not, fix the CHANGELOG first so the two cannot drift.
@@ -404,6 +483,25 @@ gh release view vX.Y.Z --repo OriginTrail/dkg
 ```
 
 After the `mainnet` dist-tag moves, update at least one mainnet node, execute the mainnet smoke test, and validate `/api/status` reports the expected version, commit, dist-tag, and package build metadata.
+
+### 6e) Update the MCP Registry listing
+
+`@origintrail-official/dkg-mcp` is listed in the official MCP Registry as `io.github.OriginTrail/dkg` from the root `server.json`. Glama and PulseMCP read the listing from there. After a release is on npm and promoted to the `latest` dist-tag, run the **Publish to MCP Registry** workflow from `main` and enter the released `@origintrail-official/dkg-mcp` version, for example `10.2.3`:
+
+```bash
+gh workflow run publish-mcp-registry.yml --repo OriginTrail/dkg --ref main -f version=X.Y.Z
+# The run takes a few seconds to appear. Check that this is the one you started.
+gh run list --repo OriginTrail/dkg --workflow publish-mcp-registry.yml --event workflow_dispatch --limit 3
+```
+
+With that run's ID, wait for it and then look up the exact version. The lookup runs only if the run succeeded, and fails if that version isn't listed, even when an older one is:
+
+```bash
+gh run watch RUN_ID --repo OriginTrail/dkg --exit-status \
+  && curl -fsS "https://registry.modelcontextprotocol.io/v0/servers/io.github.OriginTrail%2Fdkg/versions/X.Y.Z"
+```
+
+The run writes that version into every version field of the listing (`packages/mcp-dkg/scripts/mcp-registry/render.mjs`), so `server.json` in the repository needs no edit per release. Only exact versions are accepted, not dist-tags. A run started from any other branch than `main` fails without publishing. The `validate` job renders the listing once, validates it and saves it as an artifact. The `smoke` job checks that the version is on npm `latest` (a canary-only version stops here), waits for it on npm and checks that `npx` starts the package the listing names, with no DKG node, using the MCP SDK client. It has no OIDC permission. The `publish` job then signs in with GitHub Actions OIDC, checks npm `latest` again and makes one attempt to publish that exact file. If the registry can't see the npm version yet, rerun the job. It installs nothing and runs no npm code. A rerun for a version that is already listed with the same content succeeds. The listing artifact is kept 30 days, so a failed `publish` job can be rerun on its own within that time. After that, run the workflow again. The first listing needs a release that includes the `dkg-mcp` entrypoint fix: 10.2.2 and earlier exit without starting when launched through `npx` on Linux and macOS.
 
 ## 7) Node update policy
 

@@ -25,6 +25,7 @@
 import { ethers } from 'ethers';
 import type { IdentityReadOptions, TxResult, V10PublishingConvictionAccountInfo } from './chain-adapter.js';
 import type { MockChainAdapter } from './mock-adapter.js';
+import { MockMarketplaceVersionMethods } from './mock-adapter-marketplace-versions.js';
 import { enrichEvmError, getErrorInterface } from './evm-adapter-errors.js';
 import {
   BUYER_GRANT_TYPES,
@@ -47,7 +48,7 @@ import {
   type EpochFunding,
   type EpochTimes,
   type EpochTotals,
-  type KnowledgeAssetExtension,
+  type KnowledgeAssetExtension, type KnowledgeAssetExtensionOptions,
   type MarketplaceChain,
   type MarketplaceChainAdapter,
   type MarketplaceContracts,
@@ -124,14 +125,14 @@ function requireInOrder(budgets: readonly ServiceBudget[], i: number): void {
   if (i > 0 && BigInt(budgets[i]!.serviceId) <= BigInt(budgets[i - 1]!.serviceId)) revert('InvalidFundingRequest', 'budgetOrder');
 }
 
-export abstract class MockMarketplaceMethods implements MarketplaceChain {
+export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMethods implements MarketplaceChain {
   abstract readonly signerAddress: string;
   abstract getCurrentEpoch(): Promise<bigint>;
   abstract getIdentityId(options?: IdentityReadOptions): Promise<bigint>;
   abstract getEvmChainId(): Promise<bigint>;
   abstract getPublishingConvictionAccountInfo(accountId: bigint): Promise<V10PublishingConvictionAccountInfo | null>;
   /** On MockChainAdapter, beside the Knowledge Assets it extends (mock-adapter.ts). */
-  abstract extendKnowledgeAssetLifetime(kaId: bigint, epochs: number, opts?: MarketplaceWriteOptions): Promise<KnowledgeAssetExtension>;
+  abstract extendKnowledgeAssetLifetime(kaId: bigint, epochs: number, opts?: KnowledgeAssetExtensionOptions): Promise<KnowledgeAssetExtension>;
   abstract signTypedDataAs(
     address: string,
     domain: ethers.TypedDataDomain,
@@ -153,6 +154,8 @@ export abstract class MockMarketplaceMethods implements MarketplaceChain {
     /** accountId => every buyer ever granted on it, in grant order, each once. */
     buyers: new Map<bigint, string[]>(),
     replacedGrantEnds: new Map<string, number>(),
+    /** accountId/buyer/nonce => the digest of the terms the grant that consumed the nonce was added with. */
+    grantDigests: new Map<string, string>(),
     subscriptions: new Map<string, Subscription>(),
     budgets: new Map<string, ServiceBudget[]>(),
     budgetUsed: new Map<string, bigint>(),
@@ -174,14 +177,15 @@ export abstract class MockMarketplaceMethods implements MarketplaceChain {
   /** The base fee the mock's latest block reports, in wei. */
   mockBaseFee: bigint | null = 10n ** 6n;
 
+  // The mock has fixed storage addresses and no Hub updates.
+  async *marketplaceDomainHistory(blocks: readonly number[]) {
+    if (blocks.length) yield (await this.getMarketplaceContracts()).requestDomain;
+  }
   async getMarketplaceContracts(): Promise<MarketplaceContracts> {
     const chainId = await this.getEvmChainId();
-    return {
-      chainId: Number(chainId),
-      ...ADDRESSES,
+    return { chainId: Number(chainId), ...ADDRESSES,
       requestDomain: requestDomain(chainId, ADDRESSES.queryInferenceStorage),
-      grantDomain: grantDomain(chainId, ADDRESSES.serviceSubscriptions),
-    };
+      grantDomain: grantDomain(chainId, ADDRESSES.serviceSubscriptions) };
   }
 
   async getEpochTimes(): Promise<EpochTimes> {
@@ -223,6 +227,7 @@ export abstract class MockMarketplaceMethods implements MarketplaceChain {
       maxCostPerEpoch: terms.maxCostPerEpoch, grantedAt: now, expiresAt: terms.expiresAt, revokedAt: 0, nonce: expected, owner,
     });
     this.marketplace.grantNonces.set(terms.accountId, expected + 1n);
+    this.marketplace.grantDigests.set(key(terms.accountId, buyer, expected), digest);
     return this.txResult(true);
   }
 
@@ -355,6 +360,10 @@ export abstract class MockMarketplaceMethods implements MarketplaceChain {
     return accounts.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   }
 
+  async grantDigest(accountId: bigint, buyer: string, nonce: bigint): Promise<string | null> {
+    return this.marketplace.grantDigests.get(key(accountId, buyer, nonce)) ?? null;
+  }
+
   // --------------------------------------------- QueryInferenceSettlement
 
   async submitReceiptBatch(groups: ReceiptGroup[], opts: ReceiptBatchSendOptions = {}): Promise<ReceiptBatch> {
@@ -452,6 +461,7 @@ export abstract class MockMarketplaceMethods implements MarketplaceChain {
     const batch: ReceiptBatch = {
       ...tx,
       gasUsed: BigInt(60_000 + 15_000 * itemCount),
+      gasPrice: 10n ** 9n,
       seller,
       batchDigest: receiptsDigest(digests),
       itemCount,
@@ -555,9 +565,9 @@ export abstract class MockMarketplaceMethods implements MarketplaceChain {
     return identityId > 0n ? SCALE18 : 0n;
   }
 
-  async profileExists(identityId: bigint): Promise<boolean> {
-    return identityId > 0n;
-  }
+  async profileExists(identityId: bigint): Promise<boolean> { return identityId > 0n; }
+
+  async getNodeName(identityId: bigint): Promise<string> { return identityId > 0n ? `Node ${identityId}` : ''; }
 
   async getNodeStake(identityId: bigint): Promise<bigint> {
     return identityId > 0n ? MOCK_NODE_STAKE : 0n;

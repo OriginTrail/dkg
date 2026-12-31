@@ -74,6 +74,8 @@ export interface SyncResponderSnapshotBudget {
   release(id: symbol): void;
   remove(id: symbol, reason?: 'expired' | 'released' | 'replaced'): void;
   stats(): SyncResponderSnapshotBudgetStats;
+  /** Maximum candidate that can coexist with the currently pinned sessions. */
+  headroom(replaceId?: symbol): Pick<SyncResponderSnapshotBudgetOptions, 'maxRows' | 'maxBytesEstimate'>;
   /** Limits used to stop a snapshot while it is still being read in pages. */
   limits(): Readonly<SyncResponderSnapshotBudgetOptions>;
 }
@@ -216,6 +218,15 @@ export function createSyncResponderSnapshotBudget(
     },
     stats() {
       return { snapshots: entries.size, rows, bytesEstimate };
+    },
+    headroom(replaceId) {
+      let { maxRows, maxBytesEstimate } = limits;
+      for (const entry of entries.values()) {
+        if (!entry.pinned || entry.id === replaceId) continue;
+        maxRows -= entry.rows;
+        maxBytesEstimate -= entry.bytesEstimate;
+      }
+      return { maxRows, maxBytesEstimate };
     },
     limits() {
       return { ...limits };

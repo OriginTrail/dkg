@@ -18,6 +18,7 @@ type ChainAdapterConstructionConfig = Pick<
   | 'localContextGraphAuthorityHistoryStore'
   | 'localContextGraphAuthorityIndexStore'
   | 'chainEventLogStore'
+  | 'buyerGrantsFile'
 >;
 
 const EXTERNAL_SIGNERS_EDGE_ONLY = 'External EVM signers are supported for edge nodes only: a core node signs StorageACKs, '
@@ -90,6 +91,7 @@ export function constructConfiguredChainAdapter(
       // adapter owns a tick; every other adapter in the process reads the
       // binding it publishes.
       chainEventLogStore: config.chainEventLogStore,
+      buyerGrantsFile: config.buyerGrantsFile,
       contextGraphAuthorityIndexBootstrap,
     };
     const chain = config.chainConfig.adminPrivateKey

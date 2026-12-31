@@ -200,6 +200,25 @@ describe('knowledge-assets publish routes — transport-status mapping (#1329)',
     expect(historyCalls).toBe(2);
   });
 
+  it('answers draft-open when the create opened a draft under a name that still had an older status', async () => {
+    const agent = publishAgent({
+      assertion: {
+        history: async () => ({ status: 'wm-sealed' }),
+        create: async (_cg: string, _name: string, opts: any) => {
+          opts.onDisposition('created');
+          return 'urn:test:reopened-assertion';
+        },
+      },
+    });
+    const { res, done } = runKaCtx('POST', '/api/knowledge-assets', agent, {
+      contextGraphId: 'cg-1', name: 'half-freed',
+    });
+
+    await done;
+    expect(res.statusCode).toBe(201);
+    expect(JSON.parse(res.body)).toMatchObject({ assertionUri: 'urn:test:reopened-assertion', status: 'draft-open' });
+  });
+
   it('fails closed when a concurrent sealed no-op cannot be read back', async () => {
     const agent = publishAgent({
       assertion: {
@@ -422,6 +441,44 @@ describe('knowledge-assets publish routes — transport-status mapping (#1329)',
         retryKnowledgeAssetName: 'partial-vm',
       });
     });
+  });
+
+  it.each([true, false])('includes confirmed PCA attribution next to the cost on an atomic create and publish (readable=%s)', async readable => {
+    const signerWallet = '0x0000000000000000000000000000000000000001';
+    const publishAttribution = {
+      signerWallet, signerNodeIdentityId: '11', publisherNodeIdentityId: '11', pcaAccountId: '77',
+      pcaPrimaryNode: '22', allocationNode: '22', allocationStatus: 'designated', publisherDiffersFromPrimary: true,
+    };
+    const convictionCostCovered = {
+      accountId: 77n, epoch: 9, baseCost: 1000n, discountedCost: 700n, drawnFromEpoch: 500n, drawnFromTopUp: 200n,
+    };
+    const onChainResult = { txHash: '0xabc', convictionCostCovered };
+    const asked: unknown[] = [];
+    let recorded = false;
+    const agent = publishAgent({
+      assertion: {
+        history: async () => null,
+        create: async () => {},
+        write: async () => {},
+        finalize: async () => ({ merkleRoot: new Uint8Array(32), authorAddress: signerWallet }),
+      },
+      publishFromFinalizedAssertion: async () => { recorded = true; return { status: 'confirmed', kaId: '42', onChainResult }; },
+      chain: { readPublishAttribution: async (result: unknown) => {
+        asked.push([recorded, result]);
+        if (!readable) throw new Error('no endpoint');
+        return publishAttribution;
+      } },
+    });
+    const { res, done } = runKaCtx('POST', '/api/knowledge-assets', agent, {
+      contextGraphId: 'cg-1', name: 'funded', alsoPublishVm: true,
+      quads: [{ subject: 'http://s', predicate: 'http://p', object: '"o"' }],
+    });
+    await done;
+    expect(res.statusCode).toBe(201);
+    const body = JSON.parse(res.body);
+    expect(body).toMatchObject({ status: 'vm-confirmed', txHash: '0xabc', convictionCostCovered: { accountId: '77', discountedCost: '700' } });
+    expect(body.publishAttribution).toEqual(readable ? publishAttribution : undefined);
+    expect(asked).toEqual([[true, onChainResult]]);
   });
 
   it('preserves partial-create context for a replay-safe SWM store timeout', async () => {

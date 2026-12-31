@@ -52,6 +52,7 @@ import {
   carryForwardBundledMarkItDownBinary,
 } from './manifest.js';
 import { writeFileAtomic } from './fs-utils.js';
+import { acquireUpdateLock, releaseUpdateLock } from './auto-update-lock.js';
 import { daemonState } from './state.js';
 import {
   expectedBundledMarkItDownBuildMetadata,
@@ -609,77 +610,10 @@ export async function checkForNewCommitWithStatus(
 }
 
 let _updateInProgress = false;
-let _lockToken: string | null = null;
 export type UpdateStatus = "updated" | "up-to-date" | "failed";
 
-export async function acquireUpdateLock(log: (msg: string) => void): Promise<boolean> {
-  const { releasesDir, mkdir, openSync, closeSync, writeFileSync, readFileSync, unlinkSync } = _autoUpdateIo;
-  const lockPath = join(releasesDir(), ".update.lock");
-  try {
-    await mkdir(releasesDir(), { recursive: true });
-    const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
-    const fd = openSync(lockPath, "wx");
-    writeFileSync(fd, token);
-    closeSync(fd);
-    _lockToken = token;
-    return true;
-  } catch (err: any) {
-    if (err.code === "EEXIST") {
-      try {
-        const raw = String(readFileSync(lockPath, "utf-8")).trim();
-        const parts = raw.split(":");
-        const pidStr = parts[0] ?? raw;
-        const lockPid = parseInt(pidStr, 10);
-        const lockTime = parseInt(parts[1] ?? "0", 10);
-        const STALE_MS = 15 * 60 * 1000; // 15 minutes
-        if (lockTime && Date.now() - lockTime > STALE_MS) {
-          try {
-            unlinkSync(lockPath);
-          } catch {}
-          return acquireUpdateLock(log);
-        }
-        if (lockPid === process.pid) {
-          _lockToken = raw;
-          return true;
-        }
-        if (lockPid) {
-          try {
-            process.kill(lockPid, 0);
-            log("Auto-update: another update process holds the lock, skipping");
-            return false;
-          } catch {
-            // Lock holder is dead, remove stale lock
-            try {
-              unlinkSync(lockPath);
-            } catch {}
-            return acquireUpdateLock(log);
-          }
-        }
-      } catch {
-        /* can't read lock */
-      }
-    }
-    // Fail closed: do not proceed if lock semantics are uncertain.
-    log(
-      `Auto-update: could not acquire lock (${err.code ?? err.message}), skipping`,
-    );
-    return false;
-  }
-}
-
-export async function releaseUpdateLock(): Promise<void> {
-  const { releasesDir, readFileSync, unlinkSync } = _autoUpdateIo;
-  const lockPath = join(releasesDir(), ".update.lock");
-  try {
-    if (!_lockToken) return;
-    const raw = String(readFileSync(lockPath, "utf-8")).trim();
-    if (raw !== _lockToken) return;
-    unlinkSync(lockPath);
-  } catch {
-    /* ok */
-  }
-  _lockToken = null;
-}
+// The update lock file itself is handled in ./auto-update-lock.ts.
+export { acquireUpdateLock, releaseUpdateLock };
 
 // ─── Build-step helpers ────────────────────────────────────────────────
 

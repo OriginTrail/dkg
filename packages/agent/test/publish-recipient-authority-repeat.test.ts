@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
+import { WorkspaceCryptoMethods } from '../src/dkg-agent-crypto.js';
 import { PublishMethods } from '../src/dkg-agent-publish.js';
 import { computeSwmSenderKeyRecipientRouteHash } from '../src/dkg-agent-swm-state.js';
 import {
@@ -51,6 +52,8 @@ function publishingAgent(reads: Array<() => Resolution>) {
     getLocalSigningAgentForAddress: vi.fn((agentAddress: string) => ({ agentAddress })),
     resolveWorkspaceAgentRecipientsForCurrentAuthority: resolveRecipients,
     swmSenderKeySendStates: new Map(),
+    writeLocks: new Map(),
+    acquireWorkspaceSenderKeyEpoch: WorkspaceCryptoMethods.prototype.acquireWorkspaceSenderKeyEpoch,
     prunePendingSenderKeysForEpochRotation: () => 0,
     saveSwmSenderKeyState: vi.fn(async () => undefined),
     drainPendingSenderKeyForRecipients: vi.fn(async () => 0),

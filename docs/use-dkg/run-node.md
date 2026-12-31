@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Start, stop and check a DKG node, choose between the Edge and Core roles, and register a Core Node profile with the stake that it needs."
 ---
 
 # Daemon Lifecycle
@@ -332,9 +333,21 @@ applies, when:
   flight); or
 - the chain has moved past its version (a later version landed), so it can no
   longer be promoted as-is; or
-- it is older than 90 days (`DKG_STORAGE_ACK_RETENTION_MAX_MS`) and the audit
-  never saw it registered on chain. A copy seen registered is kept until it is
-  promoted or superseded.
+- it is older than 90 days (`DKG_STORAGE_ACK_RETENTION_MAX_MS`), its record
+  does not name the Context Graph on chain (a copy stored before the ledger),
+  and it was never seen registered on chain. Any other copy is kept, whatever
+  its age, until one of the points above holds. On a node that runs no audit (an
+  Edge that was a Core before, or a Core with `vmReconcilerEnabled` off), the 90
+  days hold for a copy with a named Context Graph as well.
+
+The audit asks the chain about at most 32 copies every 15 minutes, about 3,000 a
+day, and needs two looks at a copy that never landed. A Core with a long backlog
+of such copies releases them over several days.
+
+An expired share, signed for or not, also stays while this node publishes the
+asset, while a queued publish of the share is unfinished, and while a
+transaction of the asset is not settled. Until the ledger is ready after a
+start, every copy with the `storage-ack-` prefix stays.
 
 An ACK signature carries no on-chain deadline and does not name the Knowledge
 Asset id, so the absence check is conservative evidence rather than proof; the
@@ -409,3 +422,32 @@ or none, leaves it on. The node reads the setting when it first writes a
 catalog, so restart the node after changing it. Catalogs are signed the same,
 byte for byte, with the memory on or off; only the time a placement takes
 differs.
+
+## Private share inventories
+
+A node keeps a signed inventory of the assets each author has shared into a
+graph. In a public graph, an asset leaves the inventory once it is published.
+In a registered private graph, it stays, so that inventory only grows.
+
+Up to 8 MiB of row data, an inventory has one signed head over all its rows,
+and every share reads and signs the whole set. When a share into a registered
+private graph would take the inventory past that size, the node moves it to
+pages once. That share takes longer: the node copies the signed rows into pages
+in batches, letting other work run between batches, checks every row against
+the signed copy, then signs a head over the pages and deletes the old copy in
+the same step. After that, a share reads and writes only the pages on its own
+path, so its cost grows only slowly with the inventory's size. A paged
+inventory holds up to 1,000,000 rows per author and graph.
+
+If the node stops while it moves an inventory, the next share for that author
+and graph continues from the last finished batch. Until the new head is signed,
+the old copy stays in charge.
+
+`DKG_RFC64_PAGED_INVENTORY_FROM_BYTES` sets the size, in bytes of row data,
+above which a registered private inventory moves to pages. It defaults to, and
+cannot be set above, 8 MiB (8388608). Test setups set a small value to page an
+inventory with a few assets. The node reads it at each share.
+
+A release before 10.1.4 cannot read pages: `dkg rollback` to such a release
+refuses while any inventory on the node is paged. An inventory that is still
+being moved does not stop a rollback; the older release keeps the old copy.

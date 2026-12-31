@@ -13,6 +13,7 @@ import {
   SEMANTICS_UNSUPPORTED_CODE,
   UNSCOPED_QUERY_INVALIDATED_CODE,
   UNSCOPED_QUERY_INVALIDATED_MESSAGE,
+  UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH_CODE,
   VIEW_NOT_READY_CODE,
 } from "@origintrail-official/dkg-core";
 import { isSparqlHttpResponseError } from "@origintrail-official/dkg-storage";
@@ -141,6 +142,8 @@ function viewSemanticsFailure(err: unknown): { code: string; message: string; hi
  *
  * - A node-side store limit was reached: a retryable 503 `STORE_INTERNAL_LIMIT`.
  *   It is the node's own state, so it is never the caller's 413.
+ * - The store cannot answer the query without a context graph: 400
+ *   `UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH`, with the sentence the agent throws.
  * - The caller's own SPARQL was rejected: 400, see {@link isClientQueryFailure}.
  * - A merged view query: 503 `VIEW_NOT_READY` with `Retry-After` while its scope is not
  *   ready, 400 `SEMANTICS_UNSUPPORTED` where merged does not apply.
@@ -173,6 +176,11 @@ export function respondToQueryFailure(res: ServerResponse, err: unknown): boolea
   }
   if (view) {
     jsonResponse(res, 400, { error: view.message, code: view.code, hint: view.hint });
+    return true;
+  }
+  const unscoped = err as { code?: unknown; message?: unknown } | null | undefined;
+  if (unscoped?.code === UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH_CODE) {
+    jsonResponse(res, 400, { error: unscoped.message, code: unscoped.code });
     return true;
   }
   if (isClientQueryFailure(err)) {

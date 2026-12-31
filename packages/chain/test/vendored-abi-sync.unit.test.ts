@@ -112,8 +112,9 @@ describe('every contract the adapter loads by name is vendored', () => {
           if (entry.name !== 'archive') visit(join(dir, entry.name));
         } else if (entry.name.endsWith('.ts')) {
           const source = readFileSync(join(dir, entry.name), 'utf8');
-          for (const match of source.matchAll(/\b(?:loadAbi|resolveContract|resolveAssetStorage)\(\s*'(\w+)'/g)) {
-            names.add(match[1]!);
+          // A Hub name other than its contract's names the ABI second: resolveContract('EpochStorageV8', 'EpochStorage').
+          for (const match of source.matchAll(/\b(?:loadAbi|resolveContract|resolveAssetStorage)\(\s*'(\w+)'(?:\s*,\s*'(\w+)')?/g)) {
+            names.add(match[2] ?? match[1]!);
           }
         }
       }

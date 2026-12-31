@@ -48,6 +48,13 @@ beforeEach(() => {
   chain.setMockACKSigner(SIGNER);
 });
 
+it('returns the mock profile name for a seller and an empty name for identity zero', async () => {
+  expect(await chain.getNodeName(0n)).toBe('');
+  expect(await chain.getNodeName(42n)).toBe('Node 42');
+  const largest = (1n << 72n) - 1n;
+  expect(await chain.getNodeName(largest)).toBe(`Node ${largest}`);
+});
+
 describe('mock marketplace: wallet subscriptions', () => {
   it('funds the current epoch under the allowance, once per buyer and epoch, and tops up', async () => {
     const { epoch, startsAt, endsAt } = await chain.getEpochTimes();
@@ -109,6 +116,8 @@ describe('mock marketplace: Conviction Account subscriptions', () => {
     expect(await chain.getSubscription(funded.subscriptionId)).toMatchObject({ accountId, startsAt: endsAt, epoch: epoch + 1, discountBps: 2000 });
     expect(await chain.fundingIn(epoch + 1)).toEqual({ wallet: 0n, account: 400n * TRAC });
     expect((await chain.currentWindowAllowance(accountId)).baseRemaining).toBe((50_000n * TRAC) / 12n - 400n * TRAC);
+    expect(await chain.getServiceSubscriptionsVersion()).toBe('1.4.0');
+    expect(await chain.getPublishingConvictionVersion()).toBe('10.4.0');
 
     expect(await revertName(chain.topUpFromAccount(funded.subscriptionId, [budget(SERVICE_A, 1_000n * TRAC)], PLAN))).toBe('LimitExceeded');
     expect(await chain.topUpFromAccount(funded.subscriptionId, [budget(SERVICE_A, 100n * TRAC)], PLAN)).toMatchObject({ cost: 80n * TRAC });
@@ -145,6 +154,10 @@ describe('mock marketplace: Conviction Account subscriptions', () => {
     expect(await chain.getAccountBuyers(accountId)).toEqual([buyer.address]);
     expect(await chain.listBuyerAccounts(buyer.address)).toEqual([accountId]);
     expect(await chain.listBuyerAccounts(SIGNER.address)).toEqual([]);
+    // The terms it was added with, as signed, by the nonce it consumed; none for a nonce or a buyer no grant consumed.
+    expect(await chain.grantDigest(accountId, buyer.address, 0n)).toBe(hashBuyerGrant(grantDomain, terms));
+    expect(await chain.grantDigest(accountId, buyer.address, 1n)).toBeNull();
+    expect(await chain.grantDigest(accountId, SIGNER.address, 0n)).toBeNull();
     expect(await chain.getProtocolTreasury()).toBe(ethers.ZeroAddress);
     expect((await chain.getWalletBalances(buyer.address)).trac).toBeGreaterThan(0n);
   });

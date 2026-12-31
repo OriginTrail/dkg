@@ -87,10 +87,11 @@ import { requestAuthentication } from './_helpers/request-authentication.js';
 
 // A node asks again, on its reconcile sweep, for a Knowledge Asset it failed to fetch. When a fetch breaks
 // off (a page that times out on a busy runner) and the node cannot resolve the graph's curator, as the
-// buyer here cannot, the asset is not asked for again until its collection window ends: ten minutes by
-// default, far past this file's waits. So this file's nodes sweep every 5 s with a 20 s window, and that
-// retry lands inside the waits. Set before the agent package loads, which reads them once; `beforeAll`
-// checks that it did.
+// buyer here cannot, the asset is asked for again only after a pause: about a minute by default, then
+// three times as long after each round, which is past most of this file's waits. So this file's nodes sweep
+// every 5 s and set the ordinary maximum to 20 s. The pauses are then about 5, 15 and 40 s (the longest is
+// twice that maximum), and the retries land inside the waits. Set before the agent package loads, which
+// reads them once; `beforeAll` checks that it did.
 const reconcileTimers = vi.hoisted(() => {
   const timers = { DKG_VM_RECONCILE_INTERVAL_MS: '5000', DKG_VM_RECONCILE_BACKOFF_MAX_MS: '20000' };
   const before = Object.fromEntries(Object.keys(timers).map((name) => [name, process.env[name]]));
@@ -106,6 +107,12 @@ const PRICE = 1_000n;
 const BODY = { messages: [{ role: 'user', content: 'synthetic question' }], max_tokens: 16 };
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const SELLER_WALLET = new Wallet(HARDHAT_KEYS.CORE_OP).address;
+
+// The collectionUpdates lane runs every 60 s on a 12 s timer. A one-minute
+// wait can expire before its next scheduled poll. Include that tick and the
+// bounded VM recovery retry above while still exercising the real poller.
+const UPDATE_OBSERVATION_WAIT_MS = 120_000;
+const UPDATE_CASE_TIMEOUT_MS = UPDATE_OBSERVATION_WAIT_MS + 30_000;
 
 /** What later tests build on, each marked by the test that shows it, once that test has. */
 const GROUNDWORK = {
@@ -124,10 +131,10 @@ function needs(skip: TestContext['skip'], ...groundwork: Groundwork[]): void {
   skip(missing.length > 0, `needs ${missing.map((g) => GROUNDWORK[g]).join(' and ')}, which an earlier test failed to show`);
 }
 
-/** Ask `read` until `done` says yes, for up to a minute; the last answer either way. */
-async function until<T>(read: () => Promise<T>, done: (value: T) => boolean): Promise<T> {
+/** Ask `read` until `done` says yes, with a bounded polling budget; return the last answer either way. */
+async function until<T>(read: () => Promise<T>, done: (value: T) => boolean, waitMs = 60_000): Promise<T> {
   let value = await read();
-  for (let i = 0; i < 240 && !done(value); i++) {
+  for (let i = 0; i < waitMs / 250 && !done(value); i++) {
     await sleep(250);
     value = await read();
   }
@@ -490,6 +497,7 @@ describe('serving between two nodes on Hardhat', () => {
     expect(reconciled).toMatchObject({ status: 200, body: { epoch, final: false } });
     expect(reconciled.body.rows).toEqual([{
       subscriptionId: subscriptionIdOf(new Wallet(HARDHAT_KEYS.EXTRA2).address, epoch), budgetIndex: 0, serviceId: A, seller: Number(sellerIdentity),
+      sellerName: 'CoreNode1', // Profile registered by the Hardhat harness for CORE_OP.
       held: { count: 0, value: '0', valueTrac: '0.0' },
       landed: { count: 1, matched: 1, value: String(15n * PRICE), valueTrac: ethers.formatEther(15n * PRICE), counted: String(15n * PRICE), countedTrac: ethers.formatEther(15n * PRICE), txs: [expect.stringMatching(/^0x[0-9a-f]{64}$/)] },
     }]);
@@ -504,14 +512,14 @@ describe('serving between two nodes on Hardhat', () => {
     const after = await listings();
     expect(after[A]).toMatchObject({ listed: true, kaId: before[A].kaId });
     expect(after[B]).toEqual(before[B]);
-    const nextOfA = await until(async () => (await gateway.router.offersOf([epoch + 1])).find((o) => o.serviceId === A), (o) => o?.pricePerUnit === 2n * PRICE);
+    const nextOfA = await until(async () => (await gateway.router.offersOf([epoch + 1])).find((o) => o.serviceId === A), (o) => o?.pricePerUnit === 2n * PRICE, UPDATE_OBSERVATION_WAIT_MS);
     expect(nextOfA).toMatchObject({ seller: sellerIdentity, pricePerUnit: 2n * PRICE, peerId: sellerAgent.peerId });
     expect((await gateway.router.offersOf([epoch])).find((o) => o.serviceId === A)?.pricePerUnit).toBe(PRICE);
     // The buyer holds the newest version alone.
     const rows = await offersInVm(buyerAgent);
     expect(rows.map((o) => o.serviceId).sort()).toEqual([A, B].sort());
     expect(rows.find((o) => o.serviceId === A)).toMatchObject({ pricePerUnit: PRICE, priceEpoch: epoch, nextPricePerUnit: 2n * PRICE });
-  }, 120_000);
+  }, UPDATE_CASE_TIMEOUT_MS);
 
   it('sends no transaction after a restart, and the buyer routes as before', async ({ skip }) => {
     needs(skip, 'routed', 'key');
@@ -534,10 +542,10 @@ describe('serving between two nodes on Hardhat', () => {
     selling = await startSeller([MODEL_A]);
     await runOffers();
     expect(selling.seller.offers!.listingOf(B, epoch)).toMatchObject({ listed: false, withdrawn: true, kaId: before[B].kaId });
-    const offered = await until(() => gateway.router.offersOf([epoch]), (offers) => !offers.some((o) => o.serviceId === B));
+    const offered = await until(() => gateway.router.offersOf([epoch]), (offers) => !offers.some((o) => o.serviceId === B), UPDATE_OBSERVATION_WAIT_MS);
     expect(offered.map((o) => o.serviceId)).toEqual([A]);
     expect((await offersInVm(buyerAgent)).find((o) => o.serviceId === B)).toMatchObject({ withdrawn: true });
-  }, 120_000);
+  }, UPDATE_CASE_TIMEOUT_MS);
 
   it('takes a seller whose receipt over-reports out of routing, with a rogue handler on the seller node', async ({ skip }) => {
     needs(skip, 'routed', 'key');
@@ -599,7 +607,7 @@ describe('serving between two nodes on Hardhat', () => {
     expect(await sellerToken.balanceOf(SELLER_WALLET)).toBeLessThan(tokens);
     expect(await listings()).toMatchObject({ [A]: { listed: true, kaId: String(kaId), validUntilEpoch: epoch + 2 * TERM_EPOCHS } });
     // B, listed again by the seller's restart after the rogue handler, is extended too: A is looked for by its id.
-    const routed = await until(() => gateway.router.offersOf([epoch + TERM_EPOCHS + 1]), (offers) => offers.some((o) => o.serviceId === A));
+    const routed = await until(() => gateway.router.offersOf([epoch + TERM_EPOCHS + 1]), (offers) => offers.some((o) => o.serviceId === A), UPDATE_OBSERVATION_WAIT_MS);
     expect(routed.find((o) => o.serviceId === A)).toMatchObject({ seller: sellerIdentity, serviceId: A });
   }, 180_000);
 });

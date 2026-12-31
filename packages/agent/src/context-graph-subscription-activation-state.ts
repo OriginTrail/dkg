@@ -6,7 +6,7 @@ import { accountSubscriptionChanges, type SubscriptionAccountingChange } from '.
 import { rehydratedSubscriptionReachedSafeState, type PersistedContextGraphSubscriptionActivationOptions, type PersistedContextGraphSubscriptionActivationPorts } from './context-graph-subscription-authority-recovery.js';
 import type { ContextGraphSub, ContextGraphSubscriptionRecord, ContextGraphSubscriptionRehydrationInternalStatus } from './dkg-agent-types.js';
 import type { ContextGraphDormancyReason } from './context-graph-subscription-dormancy.js';
-import { sameSubscriptionIntent, sameDurableSubscriptionIntent, contextGraphSubscriptionAdmissionPremisesEqual, isContextGraphSubscriptionStoredAgain } from './context-graph-subscription-policy.js';
+import { sameSubscriptionIntent, sameDurableSubscriptionIntent, contextGraphSubscriptionAdmissionPremisesEqual, contextGraphSubscriptionAdmissionPremisesHold, isContextGraphSubscriptionStoredAgain } from './context-graph-subscription-policy.js';
 
 type Dormancy = ReadonlyMap<string, ContextGraphDormancyReason>;
 function applyDormancy(dormancy: Map<string, ContextGraphDormancyReason>, id: string, after: ContextGraphDormancyReason | undefined): void {
@@ -112,6 +112,8 @@ export class ContextGraphSubscriptionActivations {
   constructor(private readonly ports: SubscriptionActivationPorts) {}
   private readonly pending = new Map<string, ActivationAttempt>();
   private readonly recoveryReservations = new Set<string>();
+  /** Rows the store holds as a member's; a dormant row in memory no longer says so. */
+  private readonly savedMembers = new Set<string>();
   // Startup uses the same incremental transitions as retries, but only publishes
   // the completed report once the startup lifecycle finishes its authority pass.
   private startupAccounting: ContextGraphSubscriptionRehydrationInternalStatus | null = null;
@@ -119,6 +121,8 @@ export class ContextGraphSubscriptionActivations {
     rehydrationEnabled: boolean; systemExcluded: number; activationCap: number;
   }): void {
     this.ports.contextGraphSubscriptionRehydrationAccountedIds.clear();
+    this.savedMembers.clear();
+    for (const row of rows) if (row.subscribed) this.savedMembers.add(row.id);
     this.startupAccounting = { ...options, persistedTotal: 0, activated: 0,
       hostedActivated: 0, hostedActivatedIds: [], capDisabled: options.activationCap === 0,
       completedAt: 0, updatedAt: Date.now() };
@@ -149,6 +153,7 @@ export class ContextGraphSubscriptionActivations {
   }
   /** Persistence acknowledges durability; only intent replacement or commit retires an activation. */
   recordPersistence(id: string, persisted?: Pick<ContextGraphSubscriptionRecord, 'subscribed' | 'coreHosted'>): void {
+    if (persisted?.subscribed) this.savedMembers.add(id); else this.savedMembers.delete(id);
     const live = this.ports.subscribedContextGraphs.get(id);
     const isPersisted = persisted?.subscribed === true || persisted?.coreHosted === true;
     const active = !this.pending.has(id) && (live?.subscribed === true || live?.coreHosted === true);
@@ -310,7 +315,7 @@ export class ContextGraphSubscriptionActivations {
       try {
         // A live subscribe may take custody of the very same provisional row.
         // Attempt identity, rather than row identity alone, authorizes rollback.
-        if (this.isInstalled(attempt)) {
+        if (this.installedRow(attempt) !== undefined) {
           try { ports.rollbackNetworkEffects(row.id, options.rollbackSlotRelease ?? 'activation-rollback'); }
           finally {
             ports.remove(row.id);
@@ -324,22 +329,33 @@ export class ContextGraphSubscriptionActivations {
       throw error;
     }
   }
-  private isInstalled(attempt: ActivationAttempt): boolean {
+  isInstalling(id: string): boolean {
+    return this.pending.get(id)?.phase.kind === 'installing';
+  }
+  /** A saved member subscription that has not started; its row in memory is not subscribed. */
+  isDormantMember(id: string): boolean {
+    const reason = this.ports.contextGraphSubscriptionDormancyById.get(id);
+    return reason !== undefined && reason !== 'deactivated' && this.savedMembers.has(id);
+  }
+
+  private installedRow(attempt: ActivationAttempt): ContextGraphSub | undefined {
     const phase = attempt.phase;
     const live = this.ports.subscribedContextGraphs.get(attempt.intent.id);
     return this.pending.get(attempt.intent.id) === attempt && live !== undefined
       && (live.subscribed || live.coreHosted === true) && phase.kind === 'installing'
       && isContextGraphSubscriptionStoredAgain(phase.subscription, live)
-      && contextGraphSubscriptionAdmissionPremisesEqual(phase.subscription, live);
+      && contextGraphSubscriptionAdmissionPremisesEqual(phase.subscription, live) ? live : undefined;
   }
   /** Mandatory generation fence after asynchronous preparation and before commit. */
-  private assertInstalled(attempt: ActivationAttempt): void {
-    if (!this.isInstalled(attempt)) throw changed();
+  private assertInstalled(attempt: ActivationAttempt): ContextGraphSub {
+    const row = this.installedRow(attempt);
+    if (!row) throw changed();
+    return row;
   }
   /** The installing retry owns both strict persistence and acknowledgement. */
   private async persistRepair(attempt: ActivationAttempt, subscription: ContextGraphSub,
     ports: PersistedContextGraphSubscriptionActivationPorts, isCurrent: () => boolean = () => true): Promise<void> {
-    const isRetryCurrent = () => this.isInstalled(attempt)
+    const isRetryCurrent = () => this.installedRow(attempt) !== undefined
       && attempt.phase.kind === 'installing' && attempt.phase.subscription === subscription;
     const assertRetry = () => { if (!isRetryCurrent()) throw changed(); };
     assertRetry();
@@ -354,11 +370,10 @@ export class ContextGraphSubscriptionActivations {
     if (sameSubscriptionIntent(attempt.intent, record)) attempt.repaired = { ...record };
   }
   /** One owner commits bookkeeping, settles waiters, then publishes activation. */
-  private commit(attempt: ActivationAttempt, write: (id: string) => ContextGraphSub): ContextGraphSub {
+  private commit(attempt: ActivationAttempt, write: (id: string, current: ContextGraphSub) => ContextGraphSub): ContextGraphSub {
     const ports = this.ports, id = attempt.intent.id;
     // Fence the old owner before the verified transition retires any wire custody.
-    this.assertInstalled(attempt);
-    const live = write(id);
+    const live = write(id, this.assertInstalled(attempt));
     // The canonical setter may legitimately start a new line when it adopts
     // verified Core hosting. The canonical write returns its committed row.
     if (this.pending.get(id) !== attempt || ports.subscribedContextGraphs.get(id) !== live
@@ -414,7 +429,7 @@ export function waitForSubscriptionActivation(
       assertLifetime();
       const current = subscriptions.get(id);
       if (!isContextGraphSubscriptionStoredAgain(captured, current)
-        || !contextGraphSubscriptionAdmissionPremisesEqual(captured, current)
+        || !contextGraphSubscriptionAdmissionPremisesHold(captured, current)
         || ((captured.subscribed || captured.coreHosted) && dormancy.has(id))) throw changed();
     };
     assertCurrent();

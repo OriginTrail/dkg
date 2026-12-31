@@ -22,6 +22,20 @@ import { cleanupRuntimeFixtures, ownerWallet, owner, executor, foreignExecutor, 
 
 afterEach(cleanupRuntimeFixtures);
 
+it('pages approvals only for the authenticated graph manager and keeps exact/legacy reads compatible', async () => {
+  const f = await fixture(); await f.activate();
+  const path = '/api/programs/bindings?contextGraphId=' + encodeURIComponent(graph);
+  const page = await request(f.target, 'owner', 'GET', path + '&page=true&limit=50');
+  expect(page.status).toBe(200);
+  expect(page.body.items).toHaveLength(1);
+  expect(page.body.nextCursor).toBeNull();
+  expect((await request(f.target, 'member', 'GET', path + '&page=true')).status).toBe(403);
+  expect((await request(f.target, 'owner', 'GET', path + '&page=true&limit=257')).status).toBe(400);
+  expect((await request(f.target, 'owner', 'GET', path + '&page=true&cursor=invalid')).status).toBe(400);
+  expect(Array.isArray((await request(f.target, 'owner', 'GET', path)).body)).toBe(true);
+  expect((await request(f.target, 'owner', 'GET', inspect)).body.bindingDigest).toBe(page.body.items[0].bindingDigest);
+});
+
 type ReceiptLayer = 'wm' | 'swm' | 'vm';
 const receiptStages = (layer: ReceiptLayer) => ['create', 'write', 'finalize',
   ...(layer === 'wm' ? [] : ['promote']), ...(layer === 'vm' ? ['publish'] : [])];
@@ -726,13 +740,22 @@ describe('TypeScript direct tools through shared authorization and effects', () 
 });
 
 describe('durable Program management API', () => {
-  it('discovers supported tools without activating a runtime or granting permissions', async () => {
+  it('reports Programs as off, with no tools, until the operator turns them on', async () => {
     const f = await fixture();
-    expect((await request(f.target, 'operator', 'GET', '/api/programs/tools')).body.enabled).toBe(true);
-    expect(f.target.runtime).toBeNull();
+    const tools = async () => (await request(f.target, 'operator', 'GET', '/api/programs/tools')).body;
+    // The daemon gives every node a semanticRuntime section, also when Programs were never turned on.
+    expect(f.target.config.semanticRuntime.enabled).toBeUndefined();
+    expect(await tools()).toEqual({ enabled: false, tools: [] });
     f.target.config.semanticRuntime.enabled = false;
-    expect((await request(f.target, 'operator', 'GET', '/api/programs/tools')).body).toEqual({ enabled: false, tools: [] });
-    delete f.target.config.semanticRuntime.enabled;
+    expect(await tools()).toEqual({ enabled: false, tools: [] });
+    f.target.config.semanticRuntime.enabled = true;
+    expect((await tools()).enabled).toBe(true);
+    expect((await tools()).tools.length).toBeGreaterThan(0);
+    expect(f.target.runtime).toBeNull();
+  });
+
+  it('discovers supported tools without changing approvals or granting permissions', async () => {
+    const f = await fixture();
     expect((await f.activate()).status).toBe(201);
     const before = await request(f.target, 'operator', 'GET', inspect);
     const catalog = await request(f.target, 'operator', 'GET', '/api/programs/tools');

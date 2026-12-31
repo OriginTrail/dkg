@@ -36,10 +36,28 @@ export async function decodeSparqlHttpQueryResponse(
     throw new SparqlHttpResponseError('query', response.status, text.slice(0, 300));
   }
 
-  // Managed Oxigraph honors TSV. A proxy that explicitly identifies JSON
-  // keeps the established fallback; generic endpoints never request TSV.
+  if (options.mode === 'select-tsv') {
+    return decodeSparqlSelectResponse(response, { ...options, fallback: 'tsv' });
+  }
+  const text = await readSparqlResponseText(response, options);
+  return decodeSparqlJsonQueryResult(text, options.mode === 'ask-json' ? 'ask' : 'select');
+}
+
+export interface SparqlSelectResponseOptions extends Omit<SparqlQueryResponseOptions, 'mode'> {
+  /** Managed Oxigraph defaults to TSV; Blazegraph proxies without a TSV header retain JSON. */
+  readonly fallback: 'tsv' | 'json';
+}
+
+/** Decode a successful SELECT body with the adapter's explicit format fallback. */
+export async function decodeSparqlSelectResponse(
+  response: Response,
+  options: SparqlSelectResponseOptions,
+): Promise<QueryResult> {
   const contentType = response.headers?.get?.('content-type')?.toLowerCase() ?? '';
-  if (options.mode === 'select-tsv' && !contentType.includes('json')) {
+  const tsv = options.fallback === 'tsv'
+    ? !contentType.includes('json')
+    : contentType.includes('text/tab-separated-values');
+  if (tsv) {
     // A complete graph list is decoded in bounded steps, letting other work run between chunks.
     return decodeSparqlTsvSelectResponse(response, {
       maxResponseBytes: options.maxResponseBytes,
@@ -48,10 +66,5 @@ export async function decodeSparqlHttpQueryResponse(
       ? line => assertManagedOxigraphSparqlResponseComplete(line, options.operation)
       : undefined);
   }
-  const text = await readSparqlResponseText(response, {
-    maxResponseBytes: options.maxResponseBytes,
-    managedOxigraph: options.managedOxigraph,
-    operation: options.operation,
-  });
-  return decodeSparqlJsonQueryResult(text, options.mode === 'ask-json' ? 'ask' : 'select');
+  return decodeSparqlJsonQueryResult(await readSparqlResponseText(response, options), 'select');
 }

@@ -37,6 +37,7 @@ import {
   runPublisherPagingScenario,
   runPublisherWakeScenario,
   runPublisherWorkload,
+  runUnfinishedSharesScenario,
   type PublisherStack,
 } from './_helpers/publisher-queue-scenarios.js';
 
@@ -46,14 +47,20 @@ const CONTROL_SOURCES = PUBLISHER_TAGGING_ROWS.filter((row) => row.lane === 'con
 
 /** The one source only the fallback path of the job-record writer makes. */
 const FALLBACK_ONLY_SOURCE = 'publisher.asyncLift.writeJobRequest';
+/** The one source only a store that can check what a write replaces has: the read after such a write. */
+const ATOMIC_ONLY_SOURCE = 'publisher.asyncLift.verifyJob';
 /** The sources of the bounded page and COUNT reads (P9a). The scripted workload is the AC2 base and has none; their scenario is below. */
-const PAGE_SOURCES = ['publisher.asyncLift.listPage', 'publisher.asyncLift.stats'];
+const BOUNDED_READ_SOURCES = ['publisher.asyncLift.listPage', 'publisher.asyncLift.stats', 'publisher.asyncLift.hasIncludedJobs'];
 /**
  * The scripted workload is the AC2 base, which has no retention (P11): the sweep's five sources are driven by its own scenario
  * (`async-lift-retention-control-oracle.test.ts`).
  */
 const RETENTION_ONLY_SOURCES = ['scan', 'siblings', 'verify', 'walletLocks'].map((name) => `publisher.asyncLift.retention.${name}`);
-const PAGE_ONLY_SOURCES = ['publisher.asyncLift.listPage', ...RETENTION_ONLY_SOURCES];
+// The startup probe runs in the worker wake scenario below.
+const STARTUP_PROBE = 'publisher.asyncLift.hasIncludedJobs';
+/** The read of the shares that queued publishes still need. It has a scenario of its own below. */
+const UNFINISHED_SHARES = 'publisher.asyncLift.unfinishedShares';
+const PAGE_ONLY_SOURCES = [STARTUP_PROBE, 'publisher.asyncLift.listPage', UNFINISHED_SHARES, ...RETENTION_ONLY_SOURCES];
 
 const synthetic = (over: Partial<RecordedStoreCall>): RecordedStoreCall => ({
   index: 0,
@@ -103,6 +110,7 @@ describe('publisher queue boundary oracle: the oracle itself', () => {
     expect(PUBLISHER_ROW_SOURCES.get('publisher.asyncLift.reconciliationInventory')?.lane).toBe('normal');
     expect(PUBLISHER_ROW_SOURCES.get('publisher.asyncLift.ensureVmPublishIntentIndex')?.lane).toBe('normal');
     expect(PUBLISHER_ROW_SOURCES.get('publisher.asyncLift.listPage')?.lane).toBe('normal');
+    expect(PUBLISHER_ROW_SOURCES.get(STARTUP_PROBE)?.lane).toBe('normal');
     expect(PUBLISHER_ROW_SOURCES.get('publisher.asyncLift.stats')?.lane).toBe('normal');
     expect(PUBLISHER_ROW_SOURCES.get('publisher.queueUsage.lift')?.lane).toBe('background');
     expect(PUBLISHER_ROW_SOURCES.get('publisher.queueUsage.liftJournal')?.lane).toBe('background');
@@ -154,7 +162,8 @@ describe.each(STACKS)('publisher queue boundary oracle: %s stack', (stack) => {
     expect(audit.violations).toEqual([]);
     expect(audit.queueCalls).toBeGreaterThan(100);
     const driven = ALL_SOURCES.filter((source) => !PAGE_ONLY_SOURCES.includes(source));
-    const expected = stack === 'atomic' ? driven.filter((source) => source !== FALLBACK_ONLY_SOURCE) : driven;
+    const otherStack = stack === 'atomic' ? FALLBACK_ONLY_SOURCE : ATOMIC_ONLY_SOURCE;
+    const expected = driven.filter((source) => source !== otherStack);
     expect([...audit.sourcesSeen].sort()).toEqual([...expected].sort());
   });
 
@@ -164,7 +173,7 @@ describe.each(STACKS)('publisher queue boundary oracle: %s stack', (stack) => {
     const methods = new Set(writeJob.map((call) => call.method));
     expect(writeJob.length).toBeGreaterThan(10);
     if (stack === 'atomic') {
-      expect([...methods]).toEqual(['replaceSubjectAndInsert']);
+      expect([...methods].sort()).toEqual(['replaceSubjectAndInsert', 'update']);
       expect(run.calls.some((call) => call.source === FALLBACK_ONLY_SOURCE)).toBe(false);
       expect(run.calls.filter((call) => call.source === 'publisher.asyncLift.walletLock.write').map((call) => call.method))
         .toContain('replaceSubject');
@@ -221,16 +230,17 @@ describe.each(STACKS)('publisher queue boundary oracle: %s stack', (stack) => {
 describe.each(STACKS)('publisher queue boundary oracle: bounded page reads (P9a), %s stack', (stack) => {
   const AMBIENTS: ReadonlyArray<StoreWorkPriority | undefined> = [undefined, 'background'];
 
-  it.each(AMBIENTS)('keeps the page and stats reads on the caller\'s lane with the path on and off (ambient %s)', async (ambient) => {
+  it.each(AMBIENTS)('keeps the page, stats and startup reads on the caller\'s lane with the path on and off (ambient %s)', async (ambient) => {
     const run = await runPublisherPagingScenario(stack, { ambient });
     for (const pathOn of [true, false]) {
       const audit = auditPublisherCalls(run.calls, { pathOn });
       expect(audit.violations, `path ${pathOn ? 'on' : 'off'}`).toEqual([]);
-      for (const source of PAGE_SOURCES) expect(audit.sourcesSeen.has(source), source).toBe(true);
+      for (const source of BOUNDED_READ_SOURCES) expect(audit.sourcesSeen.has(source), source).toBe(true);
     }
-    const reads = run.calls.filter((call) => PAGE_SOURCES.includes(call.source!));
+    const reads = run.calls.filter((call) => BOUNDED_READ_SOURCES.includes(call.source!));
     expect(reads.filter((call) => call.source === 'publisher.asyncLift.listPage')).toHaveLength(3);
     expect(reads.filter((call) => call.source === 'publisher.asyncLift.stats')).toHaveLength(1);
+    expect(reads.filter((call) => call.source === 'publisher.asyncLift.hasIncludedJobs')).toHaveLength(1);
     for (const call of reads) {
       expect(call.method).toBe('query');
       expect(call.graphs).toEqual(['job']);
@@ -242,12 +252,12 @@ describe.each(STACKS)('publisher queue boundary oracle: bounded page reads (P9a)
     }
   });
 
-  it('never routes a page or stats read to the publisher\'s control instance, the path being on', async () => {
+  it('never routes a page, stats or startup read to the publisher\'s control instance, the path being on', async () => {
     const run = await runPublisherPagingScenario(stack);
     const on = buildStoreControlPath({ share: 1, publisher: 2 });
     setStoreControlPathForTesting(on);
-    const reads = run.calls.filter((call) => PAGE_SOURCES.includes(call.source!));
-    expect(reads.length).toBe(4);
+    const reads = run.calls.filter((call) => BOUNDED_READ_SOURCES.includes(call.source!));
+    expect(reads.length).toBe(5);
     for (const call of reads) {
       expect(selectStoreScheduler(externalStorePriorityScheduler, call.options), `${call.method} ${call.source}`)
         .toBe(externalStorePriorityScheduler);
@@ -256,6 +266,23 @@ describe.each(STACKS)('publisher queue boundary oracle: bounded page reads (P9a)
     const admission = run.calls.filter((call) => call.source === 'publisher.asyncLift.findActiveVmPublish');
     expect(admission.length).toBe(3);
     for (const call of admission) expect(selectStoreScheduler(externalStorePriorityScheduler, call.options)).toBe(on.publisher);
+  });
+});
+
+describe.each(STACKS)('publisher queue boundary oracle: the shares that queued publishes still need, %s stack', (stack) => {
+  it.each([undefined, 'background'] as const)('names the queued and the open one, not the settled one, in the lane of the caller (ambient %s)', async (ambient) => {
+    const run = await runUnfinishedSharesScenario(stack, { ambient });
+    expect(run.all).toEqual(['share-open', 'share-queued']);
+    expect(run.among).toEqual(['share-open']);
+    for (const pathOn of [true, false]) expect(auditPublisherCalls(run.calls, { pathOn }).violations).toEqual([]);
+    const reads = run.calls.filter((call) => call.source === UNFINISHED_SHARES);
+    expect(reads).toHaveLength(2);
+    for (const call of reads) {
+      expect(call.graphs).toEqual(['job']);
+      expect(call.options).toEqual({ source: UNFINISHED_SHARES });
+      expect(resolveLane(call, true)).toBe(ambient ?? 'normal');
+      expect(resolveLane(call, false)).toBe(ambient ?? 'normal');
+    }
   });
 });
 
@@ -284,6 +311,7 @@ describe('publisher queue boundary oracle: claim -> processClaim', () => {
     const background = await runPublisherWakeScenario(stack, 'background');
     for (const run of [bare, background]) {
       expect(auditPublisherCalls(run.calls, { pathOn: true }).violations).toEqual([]);
+      expect(run.calls.filter(call => call.source === STARTUP_PROBE)).toHaveLength(1);
       expect(run.handlerObservations.map((seen) => seen.phase)).toEqual([
         'test.worker.preflight', 'test.worker.preflight', 'test.worker.execute',
       ]);

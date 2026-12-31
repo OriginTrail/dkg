@@ -29,6 +29,7 @@ describe('MockChainAdapter: live context graph authority', () => {
     const roster = vi.spyOn(chain, 'getContextGraphParticipantAgents');
 
     await expect(chain.getContextGraphLiveAuthority(contextGraphId)).resolves.toEqual({
+      owner: MOCK_DEFAULT_SIGNER.toLowerCase(),
       active: true,
       accessPolicy: 1,
       participantAgents: [MEMBER],
@@ -47,6 +48,7 @@ describe('MockChainAdapter: live context graph authority', () => {
     const roster = vi.spyOn(chain, 'getContextGraphParticipantAgents');
 
     await expect(chain.getContextGraphLiveAuthority(contextGraphId)).resolves.toEqual({
+      owner: MOCK_DEFAULT_SIGNER.toLowerCase(),
       active: true,
       accessPolicy: 0,
       participantAgents: [],

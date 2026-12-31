@@ -30,7 +30,6 @@ import {
   KnowledgeAssetOperationPublicSnapshotNotFoundError,
   resolveKnowledgeAssetWorkspaceHeadPublicQuads,
   resolvePublishedKnowledgeAssetWorkspaceHead,
-  workspaceHeadIncludesShareOperationId,
   type WorkspacePublicSnapshotStore,
 } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
@@ -157,11 +156,13 @@ async function resolveDurableCatalogAssetV1(
   }));
   throwIfAbortedV1(params.signal);
 
+  // The operation is not compared. A publish of the same version may have stored the copy once more
+  // under an operation of its own, and when the chain refuses it the head goes on naming that one.
+  // What the row signs is its seal and its projection: both are checked against the copy below.
   const inventoryRowDiffers = resolution.kind === 'inventory-row'
     && head !== undefined
     && (
-      !workspaceHeadIncludesShareOperationId(head, resolution.row.shareOperationId)
-      || head.publicTripleCount !== Number(resolution.row.publicTripleCount)
+      head.publicTripleCount !== Number(resolution.row.publicTripleCount)
       || head.privateTripleCount !== Number(resolution.row.privateTripleCount)
     );
   const workspaceHeadMatches = head !== undefined
@@ -344,9 +345,10 @@ function checkStrictSealV1(
   let seal: CanonicalGraphScopedAuthorSealV1;
   try {
     seal = canonicalGraphScopedAuthorSealFromAssertionSealV1(candidate.seal);
-  } catch (failure) {
-    // Reported as it was thrown when no other candidate is the identity's seal.
-    return Object.freeze({ ok: false, failure });
+  } catch (cause) {
+    return Object.freeze({ ok: false, failure: new CatalogRepairIntegrityErrorV1(
+      cause instanceof Error ? cause.message : `durable RFC-64 catalog asset ${identity.kaUal} has an unusable author seal`, { cause },
+    ) });
   }
   return checkCanonicalSealV1(seal, identity);
 }

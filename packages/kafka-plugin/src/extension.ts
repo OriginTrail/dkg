@@ -1,4 +1,4 @@
-import { z, type ZodObject, type ZodRawShape, type ZodTypeAny } from 'zod';
+import { z, type ZodObject, type ZodRawShape } from 'zod';
 
 export interface KafkaPluginExtension<TParsed> {
   schema: ZodObject<ZodRawShape>;
@@ -37,7 +37,7 @@ export function validateExtensionAgainstCore<TParsed>(
   if (!extShape || typeof extShape !== 'object') {
     throw new TypeError('kafka-plugin extension.schema must be a Zod object schema (has .shape)');
   }
-  const catchall = extension.schema._def.catchall;
+  const catchall = extension.schema.def.catchall;
   if (catchall && !(catchall instanceof z.ZodNever)) {
     throw new ExtensionSchemaUnsupportedFieldError(['*']);
   }
@@ -55,19 +55,24 @@ export function validateExtensionAgainstCore<TParsed>(
   }
 }
 
-function isSupportedScalarField(schema: ZodTypeAny): boolean {
-  if (hasNullableWrapper(schema)) return false;
-  const unwrapped = unwrapScalarWrapper(schema);
+function isSupportedScalarField(schema: unknown): boolean {
+  // Zod 4 keeps refinements on the scalar itself. Only unwrap wrappers that
+  // preserve its output type. Nullable schemas and transforms stay unsupported.
+  while (
+    schema instanceof z.ZodOptional ||
+    schema instanceof z.ZodDefault ||
+    schema instanceof z.ZodCatch
+  ) {
+    schema = schema.unwrap();
+  }
+  if (schema instanceof z.ZodLiteral) {
+    return [...schema.values].every(isNonNullScalar);
+  }
   return (
-    unwrapped instanceof z.ZodString ||
-    unwrapped instanceof z.ZodNumber ||
-    unwrapped instanceof z.ZodBoolean ||
-    unwrapped instanceof z.ZodEnum ||
-    unwrapped instanceof z.ZodNativeEnum ||
-    (
-      unwrapped instanceof z.ZodLiteral &&
-      isNonNullScalar((unwrapped as z.ZodLiteral<unknown>)._def.value)
-    )
+    schema instanceof z.ZodString ||
+    schema instanceof z.ZodNumber ||
+    schema instanceof z.ZodBoolean ||
+    schema instanceof z.ZodEnum
   );
 }
 
@@ -77,43 +82,4 @@ function isNonNullScalar(value: unknown): boolean {
     typeof value === 'number' ||
     typeof value === 'boolean'
   );
-}
-
-function hasNullableWrapper(schema: ZodTypeAny): boolean {
-  let current = schema;
-  while (true) {
-    if (current instanceof z.ZodNullable) return true;
-    if (current instanceof z.ZodOptional) {
-      current = current.unwrap();
-      continue;
-    }
-    if (current instanceof z.ZodDefault || current instanceof z.ZodCatch) {
-      current = current._def.innerType;
-      continue;
-    }
-    if (current instanceof z.ZodEffects && current._def.effect.type === 'refinement') {
-      current = current._def.schema;
-      continue;
-    }
-    return false;
-  }
-}
-
-function unwrapScalarWrapper(schema: ZodTypeAny): ZodTypeAny {
-  let current = schema;
-  while (true) {
-    if (current instanceof z.ZodOptional || current instanceof z.ZodNullable) {
-      current = current.unwrap();
-      continue;
-    }
-    if (current instanceof z.ZodDefault || current instanceof z.ZodCatch) {
-      current = current._def.innerType;
-      continue;
-    }
-    if (current instanceof z.ZodEffects && current._def.effect.type === 'refinement') {
-      current = current._def.schema;
-      continue;
-    }
-    return current;
-  }
 }

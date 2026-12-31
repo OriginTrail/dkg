@@ -216,7 +216,7 @@ describe('registerStoreControlPath', () => {
     expect(controlIds(statsIds())).toEqual([]);
   });
 
-  it('undoes the backpressure registration when the stats registration of the same instance fails', () => {
+  it('refuses registration when a legacy stats source already owns the id', () => {
     const path = buildStoreControlPath({ share: 1, publisher: 0 });
     const release = squatStats('store-control-share');
     try {
@@ -321,15 +321,15 @@ describe('the process-wide control path', () => {
       expect(selectStoreScheduler(externalStorePriorityScheduler, { controlQueue: 'publisher' })).toBe(path.publisher);
       expect(warn).toHaveBeenCalledTimes(1);
       expect(warn.mock.calls[0][0]).toContain('not registered with the diagnostics');
-      // Nothing half-registered is left behind.
+      // The original owner remains in both views; no partial replacement remains.
       expect(registeredIds().filter((id) => id.startsWith('store-control-'))).toEqual(['store-control-publisher']);
-      expect(statsIds().filter((id) => id.startsWith('store-control-'))).toEqual([]);
+      expect(statsIds().filter((id) => id.startsWith('store-control-'))).toEqual(['store-control-publisher']);
     } finally {
       undo();
     }
   });
 
-  it('keeps admission working, with one warning, when only the stats registration is refused', () => {
+  it('keeps admission working, with one warning, when a legacy stats source owns the id', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const release = registerStoreSchedulerStats({ backpressureId: 'store-control-publisher', stats: new StoreSchedulerStats(['control']) });
     try {

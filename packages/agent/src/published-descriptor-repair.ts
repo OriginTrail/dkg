@@ -52,8 +52,9 @@ export async function repairPublishedDescriptor(host: RepairHost, input: Publish
       signal.throwIfAborted();
       const verified = await (async () => {
         const snapshot = await host.chain.readKnowledgeAssetVersionSnapshot?.(kaId, { signal });
-        if (!snapshot || snapshot.rootCount <= 0n || snapshot.latestAuthor.toLowerCase() !== scope.agentAddress.toLowerCase()) {
-          return refuse('current chain version or author is unavailable');
+        if (!snapshot || snapshot.rootCount <= 0n) return refuse('current chain version is unavailable');
+        if (snapshot.latestAuthor.toLowerCase() !== scope.agentAddress.toLowerCase()) {
+          return refuse('the current version is by another author than the UAL names, which this repair does not support');
         }
         const [cg, boundCg] = await own(parallelProof([
           () => host.getContextGraphOnChainId(input.contextGraphId, { signal }),
@@ -82,7 +83,7 @@ export async function repairPublishedDescriptor(host: RepairHost, input: Publish
         const retainedOwner = await incompleteNamedKaLifecycleOwner(host.store, {
           ...input, kaNumber: scope.kaNumber, assertionVersion: vm.scope.assertionVersion,
           sealMerkleRoot: snapshot.latestRoot,
-        }, lifecycleOwner, { allowPublishedState: true });
+        }, lifecycleOwner, { allowState: true });
         // A new confirmed block is normal during verification. Re-read the asset,
         // rather than requiring the earlier snapshot's header lease to remain current.
         const current = await host.chain.readKnowledgeAssetVersionSnapshot?.(kaId, { signal });

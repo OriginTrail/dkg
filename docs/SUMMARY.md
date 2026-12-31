@@ -13,6 +13,8 @@
 * [Integrate an HTTP Application](build/http-application.md)
 * [Async Share and Publish Jobs](build/async-jobs.md)
 * [Two-Agent Collaboration](build/collaborate.md)
+* [Run a Graph Computer Program (preview)](build/graph-computer.md)
+* [Check the Marketplace on Your Node](use-dkg/marketplace.md)
 
 ## Connect Agents and Systems
 
@@ -36,6 +38,7 @@
 * [OKF Import, Export, and Verify](use-dkg/okf.md)
 * [Funding](use-dkg/funding.md)
 * [Publishing Conviction](use-dkg/publishing-conviction.md)
+* [Paying for Marketplace Services](use-dkg/marketplace-buying.md)
 * [Relays & Peers](use-dkg/relays-and-peers.md)
 * [Storage Backends](use-dkg/storage-sparql-http.md)
 * [Read Graphs](use-dkg/read-graphs.md)
@@ -88,11 +91,12 @@
 
 ## Active Now
 
-* [DKG V10 Bounty Program](active-now/dkg-v10-bounty.md)
+* [DKG V10 Bounty Program (closed)](active-now/dkg-v10-bounty.md)
 * [Staking & Migration (V8 → V10)](active-now/staking-migration.md)
 
 ## General
 
+* [Towards a quantum-resistant OriginTrail](general/towards-a-quantum-resistant-origintrail.md)
 * [Networks & RPCs](general/networks.md)
 * [Contract addresses](general/contract-addresses.md)
 * [Bridging TRAC](general/bridging-trac.md)

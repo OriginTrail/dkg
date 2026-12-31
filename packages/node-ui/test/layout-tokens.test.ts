@@ -1,5 +1,5 @@
 // Layers, breakpoints, motion and line height come from fixed scales (see
-// DESIGN.md · Layout and overlays).
+// DESIGN.md, Layout and overlays).
 import { describe, expect, it } from 'vitest';
 import { classify, declarations, type Kind } from '../scripts/design-rules.mjs';
 import { cssFiles as css, findAll, read, tsxFiles as tsx, where, withoutCssComments as strip } from './helpers/source.js';
@@ -17,7 +17,7 @@ const sheets = css.filter((f) => !f.endsWith('00-theme.css'));
 
 const OFF_SCALE_SPACING = 0;
 // Values from data only: colours, sizes and positions the code works out at runtime.
-const INLINE_STYLES = 40; // 37, plus the Marketplace meter bars' worked-out widths and heights (marketplace/purchase/Meters.tsx).
+const INLINE_STYLES = 39; // 37, plus the Marketplace's one bar fill width (marketplace/parts/Item.tsx) and its sparkline heights (marketplace/purchase/Meters.tsx).
 const INLINE_FONT_SIZES = 0; // Canvas options take numbers and sit outside style attributes.
 
 describe('layout tokens', () => {

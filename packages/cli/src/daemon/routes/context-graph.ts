@@ -1,6 +1,6 @@
 import { handlePublicSnapshotJob } from './public-snapshot-job.js';
 import { handlePublicCheckpointJob } from './public-checkpoint-job.js';
-import { requireContextGraphReadAuthority } from './context-graph-read-authority.js';
+import { hasNodeOperatorReadAccess, requireContextGraphReadAuthority } from './context-graph-read-authority.js';
 import { parseContextGraphListQuery } from './context-graph-list-query.js';
 // daemon/routes/context-graph.ts
 //
@@ -17,6 +17,7 @@ import { parseContextGraphListQuery } from './context-graph-list-query.js';
 // extraction driver.
 
 import { catchupShuttingDownResponse, catchupAuthorityUnavailableResponse, authorityUnavailableResponse } from './context-graph-catchup-responses.js';
+import { registrationPendingBody, respondMemberChangeError } from './context-graph-registration-pending.js';
 import {
   createServer,
   type IncomingMessage,
@@ -74,6 +75,7 @@ import {
   ContextGraphOnChainIdUnresolvedError,
   DKGAgent,
   describeContextGraphOnChainIdResolution,
+  isRetryableContextGraphAuthorityUnavailableError,
   loadOpWallets,
   refusesPrivateContextGraphByOnChainId,
   type ContextGraphOnChainIdRefusal,
@@ -138,6 +140,7 @@ import {
 } from '../../context-graph-readiness.js';
 import { settlePrivateEmptyVmAtSubscribe } from '../../context-graph-empty-vm-readiness.js';
 import { canAdministerNode, loadTokens, httpAuthGuard } from '../../auth.js';
+import { requireNodeAdmin } from '../node-admin-guard.js';
 import { ExtractionPipelineRegistry } from '@origintrail-official/dkg-core';
 import { MarkItDownConverter, isMarkItDownAvailable, extractFromMarkdown, extractWithLlm } from '../../extraction/index.js';
 import {
@@ -167,6 +170,7 @@ import {
   planInstall as planInstallImpl,
   writeInstall as writeInstallImpl,
   buildReviewMarkdown as buildReviewMarkdownImpl,
+  plainValue,
   type InstallContext,
 } from '@origintrail-official/dkg-mcp/manifest/install';
 import { DkgClient } from '@origintrail-official/dkg-mcp/client';
@@ -182,15 +186,13 @@ import {
 } from '../state.js';
 import {
   type CatchupJobState,
-  type CatchupJob,
   type CatchupTracker,
   toCatchupStatusResponse,
 } from '../types.js';
 import {
   recordCatchupRequest,
-  recordSyntheticCatchupJob,
 } from '../catchup-telemetry.js';
-import { startContextGraphCatchupJob } from '../context-graph-catchup-job.js';
+import { startContextGraphCatchupJob, createSyntheticCatchupJob } from '../context-graph-catchup-job.js';
 import { followContextGraphCatchupJob } from '../context-graph-readiness-repeat.js';
 import { createStoreQueryRequestLifecycle } from '../store-query-lifecycle.js';
 import { mayFollowOnChainIdToRow } from '../context-graph-on-chain-id-gate.js';
@@ -257,6 +259,7 @@ import {
   sleep,
   deriveBlockExplorerUrl,
   classifyChainRpcTransportStatus,
+  sanitizeRpcMessage,
 } from '../http-utils.js';
 import {
   normalizeRepo,
@@ -364,6 +367,9 @@ import {
 import type { RequestContext } from './context.js';
 import { actorFromRequestContext } from './context.js';
 
+const ALREADY_ON_CHAIN_HINT = 'The same owner had registered this context graph before. The node uses that '
+  + 'registration with the settings it has on chain, and sent no transaction. You can now publish SWM to Verifiable Memory.';
+
 /**
  * Map a `registerContextGraph` failure to an HTTP status +
  * stable error body. Shared by:
@@ -395,6 +401,15 @@ function classifyRegisterContextGraphError(err: unknown): { status: number; body
     : err && typeof err === 'object' && 'message' in err
       ? String((err as { message?: unknown }).message ?? '')
       : '';
+  // The chain did not say whether the name is registered, so nothing was sent.
+  if (isRetryableContextGraphAuthorityUnavailableError(err)) {
+    return { status: 503, body: { error: sanitizeRpcMessage(msg), code: err.code, retryable: true } };
+  }
+  // Neither is a 409: clients take that as "registered" and go on to publish.
+  const pending = registrationPendingBody(err);
+  if (pending) return { status: 503, body: { ...pending } };
+  const code = (err as { code?: unknown } | null | undefined)?.code;
+  if (code === 'CONTEXT_GRAPH_NAME_TAKEN') return { status: 403, body: { error: msg, code } };
   if (isPcaUnavailableError(err) || /DKGPublishingConvictionNFT (?:is )?not deployed on this Hub/i.test(msg)) {
     return { status: 503, body: { error: msg || 'PCA support is unavailable on this network.' } };
   }
@@ -633,6 +648,15 @@ async function handleFetchContextGraphAssetsRoute(
   }
 }
 
+/** Why the installed dkg-mcp doesn't fit the version a project's manifest asks for, or null when it does. */
+function mcpDkgVersionProblem(required: string | undefined): string | null {
+  const installed = required ? readMcpDkgVersion() : null;
+  if (!required || !installed || versionSatisfiesRange(installed, required)) return null;
+  return `This project asks for another version of @origintrail-official/dkg-mcp than the installed v${installed}. ` +
+    `To update, run: npm install -g @origintrail-official/dkg ` +
+    `(version named in the project's data: "${plainValue(required)}")`;
+}
+
 export async function handleContextGraphRoutes(ctx: RequestContext): Promise<void> {
   const {
     req,
@@ -821,6 +845,8 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       ) {
         return jsonResponse(res, 409, { error: msg });
       }
+      if (msg.includes("uses wallet namespace")) return jsonResponse(res, 403, { error: msg });
+      if (msg.startsWith("Invalid context graph ID")) return jsonResponse(res, 400, { error: msg });
       throw err;
     }
     // Registration is opt-in: callers that want on-chain registration
@@ -839,6 +865,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
           uri: `did:dkg:context-graph:${id}`,
           registered: true,
           onChainId: regResult.onChainId,
+          ...(regResult.alreadyOnChain ? { alreadyOnChain: true, hint: ALREADY_ON_CHAIN_HINT } : {}),
         });
       } catch (regErr: any) {
         const regMsg = regErr?.message ?? 'unknown error';
@@ -868,8 +895,10 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
           uri: `did:dkg:context-graph:${id}`,
           registered: false,
           registerError: regMsg,
-          ...(classified ? { registerErrorStatus: classified.status } : {}),
-          hint: 'CG created locally. Use POST /api/context-graph/register to retry on-chain registration.',
+          ...(classified ? { registerErrorStatus: classified.status, registerErrorCode: classified.body?.code } : {}),
+          hint: regErr?.code === 'CONTEXT_GRAPH_NAME_TAKEN'
+            ? 'CG created locally. Its name is on chain and cannot be used from this node: registerError says what to do.'
+            : 'CG created locally. Use POST /api/context-graph/register to retry on-chain registration.',
         });
       }
     }
@@ -954,7 +983,10 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
         registered: resolvedContextGraphId,
         onChainId: result.onChainId,
         ...(result.txHash ? { txHash: result.txHash } : {}),
-        hint: 'Context graph registered on-chain. You can now publish SWM to Verifiable Memory.',
+        ...(result.alreadyOnChain ? { alreadyOnChain: true } : {}),
+        hint: result.alreadyOnChain
+          ? ALREADY_ON_CHAIN_HINT
+          : 'Context graph registered on-chain. You can now publish SWM to Verifiable Memory.',
       });
     } catch (err: any) {
       const msg = err?.message ?? '';
@@ -1060,13 +1092,8 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     try {
       if (!(await requireContextGraphReadAuthority(ctx, contextGraphId))) return;
       const registered = await agent.listSubGraphs(contextGraphId!);
-      // Enumerate named graphs through the graph-set index, then aggregate
-      // exact-IRI query batches. Sub-graph ownership is inferred from the
-      // named-graph path segment after the context-graph id:
-      //   did:dkg:context-graph:<cg>/<subGraph>/assertion/<author>/<name>
-      //   did:dkg:context-graph:<cg>/<subGraph>   (committed sub-graph view)
-      // Unlike the old GRAPH ?g aggregate, this never creates a giant VALUES
-      // allow-list or an unbounded CartesianProductJoinIterator in Oxigraph.
+      // Batch exact names from the graph-set index. Registered subgraphs are
+      // distinct from root chat assertions, which have their own session API.
       const counts = new Map<string, { entityCount: number; tripleCount: number }>();
       try {
         const prefix = `did:dkg:context-graph:${contextGraphId}/`;
@@ -1100,7 +1127,10 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
         entityCount: counts.get(sg.name)?.entityCount ?? 0,
         tripleCount: counts.get(sg.name)?.tripleCount ?? 0,
       }));
-      return jsonResponse(res, 200, { contextGraphId, subGraphs: items });
+      const rootMemory = hasNodeOperatorReadAccess(ctx) && memoryManager?.contextGraphId === contextGraphId
+        ? { view: 'working-memory', sessions: '/api/memory/sessions' }
+        : undefined;
+      return jsonResponse(res, 200, { contextGraphId, subGraphs: items, rootMemory });
     } catch (err: any) {
       if (err.message?.includes("not found") || err.message?.includes("Invalid")) {
         return jsonResponse(res, 400, { error: err.message });
@@ -1129,8 +1159,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       await agent.inviteAgentToContextGraph(resolvedContextGraphId, agentAddress, requestAgentAddress);
       return jsonResponse(res, 200, { ok: true, contextGraphId: resolvedContextGraphId, agentAddress });
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return jsonResponse(res, 400, { error: msg });
+      return respondMemberChangeError(res, err);
     }
   }
 
@@ -1154,8 +1183,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       await agent.removeAgentFromContextGraph(resolvedContextGraphId, agentAddress, requestAgentAddress);
       return jsonResponse(res, 200, { ok: true, contextGraphId: resolvedContextGraphId, agentAddress });
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return jsonResponse(res, 400, { error: msg });
+      return respondMemberChangeError(res, err);
     }
   }
 
@@ -1296,8 +1324,18 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
         // instead of a generic "no curator". Silent error swallowing here
         // hid bugs like protocol-format skew between curator and joiner
         // versions during PR #448 multi-laptop testing.
+        // The CLI and most API clients show only `error`, so a refusal is told
+        // there too. Nothing proves that the peer asked is the curator, and any
+        // peer can answer the two reasons below, so they point at the invite.
+        const { refusal } = result;
         return jsonResponse(res, 502, {
-          error: 'Could not deliver join request to curator. No reachable curator found.',
+          error: refusal === undefined
+            ? 'Could not deliver join request to curator. No reachable curator found.'
+            : `The peer named as the curator did not accept the join request: ${refusal}`
+              + (refusal === 'unknown CG' || refusal === 'not curator'
+                ? '. Check the context graph id and the curator peer id in the invite.'
+                : ''),
+          ...(refusal === undefined ? {} : { refusal }),
           ...(result.errors.length > 0 ? { errors: result.errors } : {}),
         });
       }
@@ -1429,8 +1467,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       await agent.approveJoinRequest(resolvedContextGraphId, agentAddress, requestAgentAddress);
       return jsonResponse(res, 200, { ok: true, status: 'approved', agentAddress });
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return jsonResponse(res, 400, { error: msg });
+      return respondMemberChangeError(res, err);
     }
   }
 
@@ -1472,14 +1509,13 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     }
   }
 
-  // GET /api/context-graphs/pending-redeliveries — operator diagnostic for
-  // join-approvals currently stuck in the retry queue across all curated CGs.
-  // Useful for "is anyone still waiting on an approval that failed to deliver?"
-  // dashboards. Read-only; the actual retry firing happens via the periodic
-  // tick + on-connect listener inside the agent.
+  // GET /api/context-graphs/pending-redeliveries — join approvals that have not
+  // reached the member yet and wait in the messenger's outbox, for the graphs
+  // whose join requests the caller may list. Read-only; the outbox tries again
+  // by itself, and redeliver-approval above does it at once.
   if (req.method === "GET" && path === '/api/context-graphs/pending-redeliveries') {
     try {
-      const entries = agent.listPendingJoinApprovalRetries();
+      const entries = await agent.listPendingJoinApprovalRetries(requestAgentAddress);
       return jsonResponse(res, 200, { pending: entries });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1564,16 +1600,10 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
   //
   // These three routes power the CreateProjectModal (curator side,
   // /publish) and JoinProjectModal (joiner side, /plan-install +
-  // /install) wire-workspace flow. They reuse the same publish /
-  // fetch / plan / write helpers that scripts/import-manifest.mjs
-  // and `dkg-mcp join` use, by constructing a self-pointing DkgClient
-  // that talks back to this same daemon over HTTP.
-  //
-  // Why a self-client and not direct internal calls? Two reasons:
-  // (1) keeps the manifest helpers framework-agnostic (one wire
-  // format whether they're called from CLI, browser-via-daemon, or
-  // anywhere else), (2) honours the same auth/rate-limit/audit path
-  // any other client would go through.
+  // /install) wire-workspace flow. They reuse the helpers behind
+  // scripts/import-manifest.mjs and `dkg-mcp join` through a DkgClient
+  // that talks back to this same daemon over HTTP: one wire format for
+  // every caller, and the auth and rate limits any other client gets.
 
   const manifestPublishMatch = path.match(/^\/api\/context-graph\/([^/]+)\/manifest\/publish$/);
   if (req.method === 'POST' && manifestPublishMatch) {
@@ -1681,6 +1711,10 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     }
   }
 
+  // Both install routes work in the operator's own folders.
+  if (req.method === 'POST' && /^\/api\/context-graph\/[^/]+\/manifest\/(plan-)?install$/.test(path)
+    && !requireNodeAdmin(authentication, res, `POST ${path}`, 'set up files on the node\'s computer')) return;
+
   const manifestPlanInstallMatch = path.match(/^\/api\/context-graph\/([^/]+)\/manifest\/plan-install$/);
   if (req.method === 'POST' && manifestPlanInstallMatch) {
     const contextGraphId = decodeURIComponent(manifestPlanInstallMatch[1]);
@@ -1700,7 +1734,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       // Fail fast when the intersection of requested tools and the
       // manifest's supportedTools is empty (Codex tier-4k N28). Without
       // this, `plan-install` happily returns a "successful" plan that
-      // writes AGENTS.md / config.yaml but no usable Cursor/Claude
+      // writes config.yaml but no usable Cursor/Claude
       // wiring, because the planner gates each wiring block on
       // `supportedTools.includes(…)`. Operators then hit a confusing
       // "install succeeded but nothing works" state. Return 400 with
@@ -1724,19 +1758,8 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       // is absent OR when we can't read the local mcp-dkg version — the
       // latter is very rare (no resolution path) and erring-permissive
       // keeps existing deployments working.
-      if (fetched.requiresMcpDkgVersion) {
-        const installedVersion = readMcpDkgVersion();
-        if (installedVersion && !versionSatisfiesRange(installedVersion, fetched.requiresMcpDkgVersion)) {
-          return jsonResponse(res, 400, {
-            error:
-              `This project's manifest requires @origintrail-official/dkg-mcp ` +
-              `"${fetched.requiresMcpDkgVersion}", but the local installation is ` +
-              `v${installedVersion}. Upgrade mcp-dkg (e.g. \`pnpm add -g ` +
-              `@origintrail-official/dkg-mcp@${fetched.requiresMcpDkgVersion}\`) ` +
-              `before running install.`,
-          });
-        }
-      }
+      const versionProblem = mcpDkgVersionProblem(fetched.requiresMcpDkgVersion);
+      if (versionProblem) return jsonResponse(res, 400, { error: versionProblem });
       const manifest = {
         ...fetched,
         supportedTools: filteredSupportedTools,
@@ -1806,19 +1829,8 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       // (Codex tier-4k N30). Blocking here prevents the writeInstallImpl
       // step from spraying incompatible wiring onto disk that the local
       // mcp-dkg can't actually service.
-      if (fetched.requiresMcpDkgVersion) {
-        const installedVersion = readMcpDkgVersion();
-        if (installedVersion && !versionSatisfiesRange(installedVersion, fetched.requiresMcpDkgVersion)) {
-          return jsonResponse(res, 400, {
-            error:
-              `This project's manifest requires @origintrail-official/dkg-mcp ` +
-              `"${fetched.requiresMcpDkgVersion}", but the local installation is ` +
-              `v${installedVersion}. Upgrade mcp-dkg (e.g. \`pnpm add -g ` +
-              `@origintrail-official/dkg-mcp@${fetched.requiresMcpDkgVersion}\`) ` +
-              `before running install.`,
-          });
-        }
-      }
+      const versionProblem = mcpDkgVersionProblem(fetched.requiresMcpDkgVersion);
+      if (versionProblem) return jsonResponse(res, 400, { error: versionProblem });
       const manifest = {
         ...fetched,
         supportedTools: filteredSupportedTools,
@@ -2009,7 +2021,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     let readAuthority: Awaited<ReturnType<typeof agent.resolveContextGraphSubscriptionBootstrapAuthority>>;
     try {
       ({ callerAgentAddress: callerAddr, authority: readAuthority } =
-        await readContextGraphSubscriptionAdmission(agent, contextGraphId, requestAgentAddress));
+        await readContextGraphSubscriptionAdmission(agent, contextGraphId, requestAgentAddress, undefined, { connectToOwner: true }));
     } catch (error) {
       return catchupAuthorityUnavailableResponse(res, shouldSyncSharedMemory, error);
     }
@@ -2029,7 +2041,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     if (readAuthority.outcome === 'denied') {
       recordCatchupRequest('forbidden', shouldSyncSharedMemory);
       return jsonResponse(res, 403, {
-        error: callerAddr
+        code: 'CONTEXT_GRAPH_READ_DENIED', error: callerAddr
           ? `Your agent (${callerAddr}) is not authorized to read this project. Ask the curator to invite you first.`
           : 'This node has no agent authorized to read this project. Ask the curator to invite an agent first.',
       });
@@ -2092,7 +2104,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
           syncMode: effectiveSyncMode,
           catchup: {
             status: existingJob.status,
-            includeWorkspace: existingJob.includeWorkspace,
+            includeWorkspace: existingJob.includeWorkspace, includeSharedMemory: existingJob.includeWorkspace,
             jobId: existingJob.jobId,
           },
         }));
@@ -2136,24 +2148,10 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
           return catchupShuttingDownResponse(res, shouldSyncSharedMemory);
         }
         effectiveSyncMode = lifetimeMutation.syncMode;
-        const jobId = reusableDoneJob?.jobId ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-        if (!reusableDoneJob) {
-          const syntheticJob: CatchupJob = {
-            jobId,
-            contextGraphId,
-            includeWorkspace: shouldSyncSharedMemory,
-            status: "done",
-            durablePlane: readAuthority.registration === 'unregistered' ? 'not-applicable' : 'required',
-            queuedAt: Date.now(),
-            startedAt: Date.now(),
-            finishedAt: Date.now(),
-          };
-          catchupTracker.jobs.set(jobId, syntheticJob);
-          catchupTracker.latestByContextGraph.set(contextGraphId, jobId);
-          // Born terminal, so its I8 point is owed right here — there is no
-          // continuation that could later emit it. No I9: it never ran.
-          recordSyntheticCatchupJob(syntheticJob);
-        }
+        const jobId = (reusableDoneJob ?? createSyntheticCatchupJob(catchupTracker, {
+          contextGraphId, includeWorkspace: shouldSyncSharedMemory,
+          durablePlane: readAuthority.registration === 'unregistered' ? 'not-applicable' : 'required',
+        })).jobId;
         recordCatchupRequest(
           reusableDoneJob ? 'ready_replay' : 'ready_synthetic',
           shouldSyncSharedMemory,
@@ -2163,7 +2161,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
           syncMode: effectiveSyncMode,
           catchup: {
             status: "done",
-            includeWorkspace: shouldSyncSharedMemory,
+            includeWorkspace: shouldSyncSharedMemory, includeSharedMemory: shouldSyncSharedMemory,
             jobId,
           },
         }));
@@ -2223,6 +2221,11 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     // Same synchronous run: this call's repeat sequence replaces any older one.
     followContextGraphCatchupJob({ ...subscribeJob, requestAgentAddress }, started);
     const { jobId } = started.job;
+    // The catch-up leaves a registered graph's published assets to the VM reconciler.
+    // Ask it for this graph now, and again once the job is over, however it ended.
+    agent.requestVmReconcilePassAtSubscribe?.(contextGraphId);
+    void started.settled.then(() =>
+      agent.requestVmReconcilePassAfterSubscribe?.(started.job.resolvedContextGraphId ?? contextGraphId));
 
     try {
       await settlePrivateEmptyVmAtSubscribe(agent, dashDb, contextGraphId, readAuthority, callerAddr);
@@ -2237,7 +2240,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       syncMode: effectiveSyncMode,
       catchup: {
         status: "queued",
-        includeWorkspace: shouldSyncSharedMemory,
+        includeWorkspace: shouldSyncSharedMemory, includeSharedMemory: shouldSyncSharedMemory,
         jobId,
       },
     }));

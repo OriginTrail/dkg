@@ -1,6 +1,9 @@
+import type { PagedSwmInventoryCapabilityV1 } from './swm-author-inventory-contracts.js';
+import { CandidateSwmAuthorInventoryV1 } from './candidate-swm-author-inventory.js';
 import { FinalizedPrivateRepairPersistenceV1 } from './finalized-private-repair-persistence.js';
 import { inventoryPersistenceFailure, inheritInventoryPersistenceFailure } from '../inventory-persistence-failure.js';
 import { type Rfc64SwmAuthorInventoryOperationsV1 } from './swm-author-inventory-contracts.js';
+import type { Rfc64SwmInventorySummaryOperationsV1 } from './swm-inventory-summary-v1.js';
 export { createRfc64SwmAuthorInventoryOperationsViewV1, type Rfc64SwmAuthorInventoryOperationsV1 } from './swm-author-inventory-contracts.js';
 import { randomBytes } from 'node:crypto';
 
@@ -52,7 +55,6 @@ import {
   type SignedAuthorCatalogBucketEnvelopeV1,
   type SignedAuthorCatalogHeadEnvelopeV1,
   type SubGraphNameV1,
-  type LocalSwmInventorySnapshot,
   type SwmAuthorInventoryRowV1,
   type VerifiedAuthorCatalogDirectoryPathV1,
   type VerifiedCgSharedProjectionV1,
@@ -74,16 +76,6 @@ import {
 } from './scalars.js';
 import { INVENTORY_V1_STATEMENT_SQL } from './statements.js';
 import {
-  prepareVerifiedMergeSwmAuthorInventoryCommitInputV1,
-  prepareVerifiedSwmAuthorInventoryCommitInputV1,
-} from './swm-author-inventory-auth-v1.js';
-import {
-  encodeSwmAuthorInventoryKeyV1,
-  prepareMergeSwmAuthorInventoryCommitV1,
-  prepareSwmAuthorInventoryCommitV1,
-} from './swm-author-inventory-commit-plan.js';
-import { SwmAuthorInventoryPersistenceV1 } from './swm-author-inventory-persistence.js';
-import {
   type Rfc64FinalizedPrivatePlacementRepairOperationsV1,
 } from '../finalized-private-placement-repair-store-v1.js';
 import {
@@ -95,7 +87,6 @@ import type {
   CompareAndSwapMergeSwmAuthorInventoryInputV1,
   CompareAndSwapSwmAuthorInventoryInputV1,
   DeleteSwmAuthorInventoryInputV1,
-  SwmAuthorInventoryCasResultV1,
   SwmAuthorInventoryErrorCodeV1,
 } from './swm-author-inventory-contracts.js';
 export type {
@@ -331,8 +322,10 @@ export class InventoryV1CandidateError extends Error {
 
 export interface Rfc64InventoryV1CandidateApi
   extends Rfc64SwmAuthorInventoryOperationsV1,
+    Rfc64SwmInventorySummaryOperationsV1,
     Rfc64FinalizedPrivatePlacementRepairOperationsV1,
     Rfc64UnregisteredAuthoritySeedOperationsV1 {
+  readonly pagedInventory: PagedSwmInventoryCapabilityV1;
   purgeNextStartupStaleCandidateBatch(): CandidateSessionGcBatchResultV1;
   createCandidateSession(): CandidateSessionV1;
   putVerifiedCandidateBucket(load: VerifiedCandidateBucketLoadV1): CandidateBucketPutResultV1;
@@ -580,7 +573,7 @@ interface DeleteTargetV1 {
 
 type IndeterminateCommitResolutionV1 = 'committed' | 'not-committed';
 
-interface IndeterminateCommitStrategyV1<T> {
+export interface IndeterminateCommitStrategyV1<T> {
   readonly resolve: (result: T) => IndeterminateCommitResolutionV1;
   readonly retry: (result: T) => T;
   readonly resolvedCommittedResult?: (result: T) => T;
@@ -645,11 +638,17 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
   readonly #traversals = new WeakMap<object, TraversalRecordV1>();
   readonly #verifiedRows = new WeakMap<object, VerifiedCandidateCatalogRowRecordV1>();
   readonly #pins = new Map<string, number>();
-  readonly #swmAuthorInventory = new SwmAuthorInventoryPersistenceV1({
+  readonly #swm = new CandidateSwmAuthorInventoryV1({
+    assertOpen: () => this.assertOpen(),
+    db: () => this.database,
     prepare: sql => this.prepare(sql),
     statement: operation => this.statement(operation),
+    read: operation => this.readTransaction(operation),
+    write: (label, operation, indeterminate) => this.writeTransaction(label, operation, indeterminate),
     error: swmAuthorInventoryErrorV1,
+    failure: (message, cause) => cause instanceof InventoryV1CandidateError ? cause : databaseError(message, cause),
   });
+  readonly pagedInventory: PagedSwmInventoryCapabilityV1 = this.#swm.paged;
   #startupPurgeDone = false;
   #committedOverruns = 0;
   #available = true;
@@ -856,152 +855,14 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
     }
   }
 
-  listSwmAuthorInventoryScopesV1(): ReturnType<Rfc64SwmAuthorInventoryOperationsV1['listSwmAuthorInventoryScopesV1']> {
-    this.assertOpen();
-    return this.readTransaction(() => this.#swmAuthorInventory.listScopes());
-  }
-
-  readSwmAuthorInventoryHeadDigestV1(
-    inventoryScopeDigest: Digest32V1,
-    authorAddress: EvmAddressV1,
-  ): Digest32V1 | null {
-    this.assertOpen();
-    const persistence = this.#swmAuthorInventory;
-    const key = encodeSwmAuthorInventoryKeyV1(
-      inventoryScopeDigest, authorAddress, swmAuthorInventoryErrorV1,
-    );
-    return this.readTransaction(() => persistence.readHeadDigest(key));
-  }
-
-  readSwmAuthorInventoryRowV1(
-    inventoryScopeDigest: Digest32V1,
-    authorAddress: EvmAddressV1,
-    kaUal: SwmAuthorInventoryRowV1['kaUal'],
-  ): Readonly<SwmAuthorInventoryRowV1> | null {
-    this.assertOpen();
-    const persistence = this.#swmAuthorInventory;
-    const key = encodeSwmAuthorInventoryKeyV1(
-      inventoryScopeDigest, authorAddress, swmAuthorInventoryErrorV1,
-    );
-    return this.readTransaction(() => persistence.readRow(key, kaUal));
-  }
-
-  readSwmAuthorInventorySnapshotV1(
-    inventoryScopeDigest: Digest32V1,
-    authorAddress: EvmAddressV1,
-  ): LocalSwmInventorySnapshot | null {
-    this.assertOpen();
-    const persistence = this.#swmAuthorInventory;
-    const key = encodeSwmAuthorInventoryKeyV1(
-      inventoryScopeDigest,
-      authorAddress,
-      swmAuthorInventoryErrorV1,
-    );
-    return this.readTransaction(() => persistence.read(key));
-  }
-
-  deleteSwmAuthorInventoryV1(input: DeleteSwmAuthorInventoryInputV1): void {
-    this.assertOpen();
-    const persistence = this.#swmAuthorInventory;
-    const key = encodeSwmAuthorInventoryKeyV1(
-      input.inventoryScopeDigest,
-      input.authorAddress,
-      swmAuthorInventoryErrorV1,
-    );
-    const expectedHead = digest32ToSqlBlobV1(input.expectedCurrentHeadDigest);
-    const deleteExact = (): void => {
-      const current = persistence.read(key);
-      if (current === null) return;
-      if (current.head.objectDigest !== input.expectedCurrentHeadDigest) {
-        throw swmAuthorInventoryErrorV1(
-          'swm-inventory-cas-conflict',
-          `SWM inventory deletion expected ${input.expectedCurrentHeadDigest}`
-            + ` but found ${current.head.objectDigest}`,
-        );
-      }
-      const statement = this.prepare(INVENTORY_V1_STATEMENT_SQL.deleteSwmAuthorHeadCas);
-      const result = this.statement(() => statement.run({
-        scope: key.scope,
-        author: key.author,
-        expectedHead,
-      }));
-      if (Number(result.changes) !== 1 || persistence.read(key) !== null) {
-        throw swmAuthorInventoryErrorV1(
-          'swm-inventory-database-corrupt',
-          'SWM inventory deletion did not remove exactly the expected head and rows',
-        );
-      }
-    };
-    this.writeTransaction('delete SWM author inventory', deleteExact, {
-      resolve: () => persistence.read(key) === null ? 'committed' : 'not-committed',
-      retry: deleteExact,
-      resolvedCommittedResult: () => undefined,
-    });
-  }
-
-  compareAndSwapSwmAuthorInventoryV1(
-    input: CompareAndSwapSwmAuthorInventoryInputV1,
-  ): SwmAuthorInventoryCasResultV1 {
-    this.assertOpen();
-    const persistence = this.#swmAuthorInventory;
-    const verified = prepareVerifiedSwmAuthorInventoryCommitInputV1(
-      input,
-      swmAuthorInventoryErrorV1,
-    );
-    const prepared = prepareSwmAuthorInventoryCommitV1(
-      verified,
-      swmAuthorInventoryErrorV1,
-    );
-    try {
-      return this.writeTransaction(
-        'compare-and-swap SWM author inventory',
-        () => persistence.apply(prepared),
-        {
-          resolve: () => persistence.resolve(prepared),
-          retry: () => persistence.apply(prepared),
-          resolvedCommittedResult: () => Object.freeze({
-            status: 'applied' as const,
-            snapshot: prepared.snapshot,
-          }),
-        },
-      );
-    } catch (cause) {
-      if (cause instanceof InventoryV1CandidateError) throw cause;
-      throw databaseError('failed to compare-and-swap SWM author inventory', cause);
-    }
-  }
-
-  compareAndSwapMergeSwmAuthorInventoryV1(
-    input: CompareAndSwapMergeSwmAuthorInventoryInputV1,
-  ): SwmAuthorInventoryCasResultV1 {
-    this.assertOpen();
-    const persistence = this.#swmAuthorInventory;
-    const verified = prepareVerifiedMergeSwmAuthorInventoryCommitInputV1(
-      input,
-      swmAuthorInventoryErrorV1,
-    );
-    const prepared = prepareMergeSwmAuthorInventoryCommitV1(
-      verified,
-      swmAuthorInventoryErrorV1,
-    );
-    try {
-      return this.writeTransaction(
-        'compare-and-swap exact-merge SWM author inventory',
-        () => persistence.applyExactMerge(prepared),
-        {
-          resolve: () => persistence.resolveExactMerge(prepared),
-          retry: () => persistence.applyExactMerge(prepared),
-          resolvedCommittedResult: () => Object.freeze({
-            status: 'applied' as const,
-            snapshot: prepared.snapshot,
-          }),
-        },
-      );
-    } catch (cause) {
-      if (cause instanceof InventoryV1CandidateError) throw cause;
-      throw databaseError('failed to exact-merge SWM author inventory', cause);
-    }
-  }
+  listSwmAuthorInventoryScopesV1() { return this.#swm.listSwmAuthorInventoryScopesV1(); }
+  listSwmAuthorInventorySummariesV1() { return this.#swm.listSwmAuthorInventorySummariesV1(); }
+  readSwmAuthorInventoryHeadDigestV1(scope: Digest32V1, author: EvmAddressV1) { return this.#swm.readSwmAuthorInventoryHeadDigestV1(scope, author); }
+  readSwmAuthorInventoryRowV1(scope: Digest32V1, author: EvmAddressV1, kaUal: SwmAuthorInventoryRowV1['kaUal']) { return this.#swm.readSwmAuthorInventoryRowV1(scope, author, kaUal); }
+  readSwmAuthorInventorySnapshotV1(scope: Digest32V1, author: EvmAddressV1) { return this.#swm.readSwmAuthorInventorySnapshotV1(scope, author); }
+  deleteSwmAuthorInventoryV1(input: DeleteSwmAuthorInventoryInputV1): void { this.#swm.deleteSwmAuthorInventoryV1(input); }
+  compareAndSwapSwmAuthorInventoryV1(input: CompareAndSwapSwmAuthorInventoryInputV1) { return this.#swm.compareAndSwapSwmAuthorInventoryV1(input); }
+  compareAndSwapMergeSwmAuthorInventoryV1(input: CompareAndSwapMergeSwmAuthorInventoryInputV1) { return this.#swm.compareAndSwapMergeSwmAuthorInventoryV1(input); }
 
   putVerifiedCandidateBucket(load: VerifiedCandidateBucketLoadV1): CandidateBucketPutResultV1 {
     this.assertOpen();
@@ -1592,7 +1453,7 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
-    this.#swmAuthorInventory.clearVerifiedRows();
+    this.#swm.flat.clearVerifiedRows();
     this.#available = false;
     this.invalidateTraversals();
     this.#sessionRecords.clear();
@@ -2467,7 +2328,7 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
         { cause: this.#unavailableCause }), this.#closed ? undefined : this.#unavailableCause);
     }
     this.invalidateTraversals();
-    this.#swmAuthorInventory.clearVerifiedRows();
+    this.#swm.flat.clearVerifiedRows();
     // A new low-level handle: nothing listed through the old one is reused.
     this.#appliedCatalogHeadsSnapshot = null;
     const previous = this.database;
@@ -2775,12 +2636,7 @@ function appliedHeadCasConflict(
 }
 
 function swmAuthorInventoryErrorV1(
-  code: Extract<
-    InventoryV1CandidateErrorCode,
-    | 'swm-inventory-input'
-    | 'swm-inventory-cas-conflict'
-    | 'swm-inventory-database-corrupt'
-  >,
+  code: SwmAuthorInventoryErrorCodeV1,
   message: string,
   options: ErrorOptions = {},
 ): InventoryV1CandidateError {

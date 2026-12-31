@@ -1,7 +1,5 @@
 import type { AdmittedReadDeadline } from '../admitted-read-cancellation.js';
-import { readResponseTextBounded } from '../http-response-limit.js';
-import { decodeSparqlJsonQueryResult } from '../sparql-json-query-result.js';
-import { decodeSparqlTsvSelectResponse } from '../sparql-tsv-query-result.js';
+import { decodeSparqlSelectResponse } from './sparql-query-response.js';
 
 /**
  * Blazegraph's complete graph list. The store answers the graph-list query in
@@ -21,11 +19,8 @@ export async function decodeBlazegraphGraphList(
   maxResponseBytes: number | undefined,
   visible: (graph: string) => boolean,
 ): Promise<string[]> {
-  const tsv = (response.headers.get('content-type') ?? '').toLowerCase().includes(GRAPH_LIST_ACCEPT);
-  const result = tsv
-    ? await deadline.waitFor(decodeSparqlTsvSelectResponse(response, { maxResponseBytes, yieldBetweenChunks: true }))
-    : decodeSparqlJsonQueryResult(await deadline.waitFor(maxResponseBytes === undefined
-      ? response.text()
-      : readResponseTextBounded(response, maxResponseBytes)), 'select');
+  const result = await deadline.waitFor(decodeSparqlSelectResponse(response, {
+    fallback: 'json', managedOxigraph: false, operation: 'listGraphs', maxResponseBytes,
+  }));
   return result.type === 'bindings' ? result.bindings.map((binding) => binding.g).filter(visible) : [];
 }

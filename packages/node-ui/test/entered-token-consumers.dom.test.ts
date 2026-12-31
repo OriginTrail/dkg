@@ -1,8 +1,8 @@
 // @vitest-environment happy-dom
 
-// Consumers that do not use the fetch Authorization header must also follow a
-// token entered in the prompt: the SSE stream carries it as a query parameter,
-// and the current-agent cache keys its loads by it.
+// Consumers outside the API client must also follow a token entered in the
+// prompt: the event stream sends it in its Authorization header, and the
+// current-agent cache keys its loads by it.
 
 import React, { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -23,13 +23,8 @@ vi.mock('../src/ui/api-wrapper.js', () => ({
 const { useNodeEvents } = await import('../src/ui/hooks/useNodeEvents.js');
 const { useCurrentAgent } = await import('../src/ui/hooks/useCurrentAgent.js');
 
-class RecordingEventSource {
-  static urls: string[] = [];
-  onerror: (() => void) | null = null;
-  constructor(url: string) { RecordingEventSource.urls.push(url); }
-  addEventListener() {}
-  close() {}
-}
+/** The event stream requests: address and Authorization header. */
+let streamRequests: Array<[string, string | undefined]> = [];
 
 const roots: ReactRoot[] = [];
 
@@ -56,9 +51,12 @@ beforeEach(() => {
   window.sessionStorage.clear();
   delete window.__DKG_TOKEN__;
   forgetEnteredApiToken();
-  RecordingEventSource.urls = [];
+  streamRequests = [];
   hoisted.loadsUnderToken = [];
-  vi.stubGlobal('EventSource', RecordingEventSource);
+  vi.stubGlobal('fetch', vi.fn((url: string, init: RequestInit) => {
+    streamRequests.push([url, (init.headers as Record<string, string>).Authorization]);
+    return new Promise<Response>(() => {});
+  }));
 });
 
 afterEach(async () => {
@@ -78,14 +76,14 @@ describe('SSE stream', () => {
   it('connects with an entered token', async () => {
     saveEnteredApiToken('remote token');
     await mount(React.createElement(Listener));
-    expect(RecordingEventSource.urls).toEqual(['/api/events?token=remote%20token']);
+    expect(streamRequests).toEqual([['/api/events', 'Bearer remote token']]);
   });
 
   it('prefers the token served with the page', async () => {
     window.__DKG_TOKEN__ = 'served-token';
     saveEnteredApiToken('remote token');
     await mount(React.createElement(Listener));
-    expect(RecordingEventSource.urls).toEqual(['/api/events?token=served-token']);
+    expect(streamRequests).toEqual([['/api/events', 'Bearer served-token']]);
   });
 });
 

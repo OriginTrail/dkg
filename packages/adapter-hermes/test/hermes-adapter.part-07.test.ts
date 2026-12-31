@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -38,6 +38,11 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 import { createTrackingApi, trackingRes, type TrackingApi } from './hermes-adapter.shared';
+
+// Modes mean nothing on Windows.
+const expectMode = (path: string, mode: number) => {
+  if (process.platform !== 'win32') expect(statSync(path).mode & 0o777).toBe(mode);
+};
 
 describe('Hermes profile setup helpers', () => {
 
@@ -470,6 +475,24 @@ describe('Hermes profile setup helpers', () => {
     const backups = entries.filter((e) => /^config\.yaml\.bak\.\d+$/.test(e));
     expect(backups.length).toBe(1);
     expect(readFileSync(join(hermesHome, backups[0]), 'utf-8')).toBe(original);
+  });
+
+  // config.yaml can hold a provider key; its backup must not be readable by
+  // more users than the file itself.
+  it.each([['0600', 0o600], ['0640', 0o640], ['0644', 0o644]])('replacement keeps mode %s on config.yaml and on its backup', async (_octal, mode) => {
+    const { disconnectHermesProfile, setupHermesProfile } = await import('../src/setup.js');
+    const hermesHome = mkdtempSync(join(tmpdir(), 'hermes-backup-mode-'));
+    const configPath = join(hermesHome, 'config.yaml');
+    writeFileSync(configPath, 'memory:\n  provider: claude-memory\n  api_key: sk-fake\n');
+    chmodSync(configPath, mode);
+
+    setupHermesProfile({ hermesHome });
+
+    const [backup] = readdirSync(hermesHome).filter((e) => /^config\.yaml\.bak\.\d+$/.test(e));
+    expectMode(join(hermesHome, backup), mode);
+    expectMode(configPath, mode);
+    disconnectHermesProfile({ hermesHome });
+    expectMode(configPath, mode);
   });
 
   // H-AC-29: replacement captures prior provider in adapter state.

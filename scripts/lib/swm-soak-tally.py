@@ -4,7 +4,9 @@ scripts/swm-soak-test.sh runs this module as
 
   report <logDir> <selfTag> <peersExpected> <contextGraphs> <totalCycles>
       prints the per-CG delivery report and the ship-gate verdict, and exits 0
-      on PASS and 1 on FAIL;
+      on PASS and 1 on FAIL. Delivery is measured against the accepted writes,
+      so a daemon that refuses most of its writes would still look perfect:
+      fewer than 90% of <totalCycles> accepted writes in a graph fail too;
   missing-tombstones <logDir> <selfTag> <peersExpected> <contextGraphs>
       prints the peers the report would mark INDETERMINATE because no
       writes-accepted tombstone of theirs was observed, as
@@ -20,6 +22,9 @@ import re
 import sys
 
 SOAK_SUBJECT = re.compile(r'^urn:swm-soak:([^:]+):(\d+)$')
+
+
+MIN_ACCEPTED_SHARE = 0.9
 
 
 def csv(text):
@@ -180,7 +185,7 @@ class Tally:
                 if self.denominator(cg, peer)[0] == 'missing']
 
 
-def report(tally):
+def report(tally, cycles):
     self_tag = tally.self_tag
     ship_ok = bool(tally.cgs)
     for cg in tally.cgs:
@@ -203,6 +208,9 @@ def report(tally):
             sanity = '' if got == denom else f'  [WARN: observed {got} self-shares but accepted {denom} locally]'
             print(f'    self ({self_tag}): {got}/{denom} = {pct:.2f}% (denom=local writes.jsonl){sanity}')
             if got != denom:
+                ship_ok = False
+            if denom < cycles * MIN_ACCEPTED_SHARE:
+                print(f'    self ({self_tag}): only {denom} of {cycles} writes were accepted  [BELOW {MIN_ACCEPTED_SHARE:.0%} — see writes.jsonl]')
                 ship_ok = False
 
         reported, seen = tally.peers(cg)
@@ -234,10 +242,7 @@ def main(argv):
     command, args = (argv[1] if len(argv) > 1 else None), argv[2:]
     if command == 'report' and len(args) == 5:
         log_dir, self_tag, peers_expected, cgs, cycles = args
-        # The report does not use the cycle count, but an unparsable one has
-        # always stopped the tally, and still does.
-        int(cycles or '0')
-        return report(Tally(log_dir, self_tag, csv(peers_expected), csv(cgs), note=print))
+        return report(Tally(log_dir, self_tag, csv(peers_expected), csv(cgs), note=print), int(cycles or '0'))
     if command == 'missing-tombstones' and len(args) == 4:
         log_dir, self_tag, peers_expected, cgs = args
         missing = Tally(log_dir, self_tag, csv(peers_expected), csv(cgs)).missing_tombstones()

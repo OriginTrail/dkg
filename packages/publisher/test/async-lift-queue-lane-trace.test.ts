@@ -22,6 +22,7 @@ import {
   selectStoreScheduler,
   setStoreControlPathForTesting,
   type StoreWorkPriority,
+  type UpdateOptions,
 } from '@origintrail-official/dkg-storage';
 import {
   LABEL_TO_BASE,
@@ -57,6 +58,12 @@ describe('publisher queue lane trace with the control path off (AC2)', () => {
     '%s stack, ambient %s: the same multiset of (lane, source label) as the base SHA, site by site',
     async (stack, ambient) => {
       const run = await runPublisherWorkload(stack, { ambient });
+      const reads = run.calls.filter(call => call.source === 'publisher.workspaceSnapshot.read');
+      expect(reads).toHaveLength(3);
+      for (const read of reads) {
+        expect(read.method).toBe('query');
+        expect(read.options).toEqual({ source: 'publisher.workspaceSnapshot.read' });
+      }
       expect(sourceTrace(run.calls)).toEqual(BASE_BY_SOURCE[`${stack}/${ambient ?? 'none'}`]);
     },
   );
@@ -83,9 +90,12 @@ describe('publisher queue lane trace with the control path off (AC2)', () => {
   });
 
   it('maps the labels the PR adds to the base label of the same operation', () => {
-    expect(LABEL_TO_BASE).toEqual({
+    expect(LABEL_TO_BASE).toStrictEqual({
       'publisher.asyncLift.retryList': 'publisher.asyncLift.list',
       'publisher.asyncLift.stats': 'publisher.asyncLift.list',
+      'publisher.asyncLift.hasIncludedJobs': 'publisher.asyncLift.list',
+      'publisher.workspaceSnapshot.read': undefined,
+      'publisher.graphMetadata.read': undefined,
     });
   });
 
@@ -95,7 +105,9 @@ describe('publisher queue lane trace with the control path off (AC2)', () => {
       const tagged = run.calls.filter((call) => call.options?.controlQueue !== undefined);
       expect(tagged.length).toBeGreaterThan(100);
       for (const call of tagged) {
-        expect(call.options, `${call.method} ${call.source}`).toEqual({ source: call.source, controlQueue: 'publisher' });
+        // What an update says about its own change (`UpdateOptions`) has no part in its lane.
+        const { touchedGraphs: _touched, writtenGraphs: _written, change: _change, ...rest } = call.options as UpdateOptions;
+        expect(rest, `${call.method} ${call.source}`).toEqual({ source: call.source, controlQueue: 'publisher' });
       }
     }
   });

@@ -5,8 +5,10 @@ import {
   contextGraphMetaGraphUri,
   createOperationContext,
   DKG_ONTOLOGY,
+  PROTOCOL_SYNC_CHANGELOG,
+  syncProgressUsage,
 } from '@origintrail-official/dkg-core';
-import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { ChangelogStore, OxigraphStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { DEFAULT_SYNC_SHARED_MEMORY_QUEUE_LIMIT } from '../src/sync/shared-memory-reserve.js';
 import { ControlPlaneRefusalSummary, syncRefusalReporter } from '../src/sync/control-plane-refusals.js';
 import {
@@ -21,8 +23,14 @@ import { holdsAuthoritativePublicDefinitionV1 } from '../src/context-graph-meta-
 import { buildAuthoritativePublicMetaQuads } from '../src/context-graph-public-meta-proof.js';
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
 import { DurableRecoveryRunner, type DurableRecoveryRunnerDependencies } from '../src/sync/durable-recovery-runner.js';
+import { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
+import * as recoveryGraph from '../src/durable-recovery-graph.js';
+import { MemorySyncCheckpointStore } from '../src/sync/checkpoint/state.js';
 import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
 import type { SyncAdmissionSource, SyncSchedulerLane } from '../src/sync/policy.js';
+import { AgentConfigOwner } from '../src/agent-config-owner.js';
+import type { ResolvedDKGAgentConfig } from '../src/dkg-agent-types.js';
+import { manualClock } from './_helpers/manual-clock.js';
 import { pageResult } from './_helpers/sync-requester-fixtures.js';
 
 // Issue #3280: a member configured with one sync slot and no queue
@@ -159,8 +167,14 @@ function published() {
 
 
 let savedEnv: Partial<Record<(typeof SYNC_ENV)[number], string>> = {};
+let skippedMs = 0;
 
 beforeEach(() => {
+  // A refusal keeps its lane `saturated` for a minute on the scheduler that
+  // all tests share, so each test starts more than a minute after the last.
+  const real = performance.now.bind(performance);
+  skippedMs += 61_000;
+  vi.spyOn(performance, 'now').mockImplementation(() => real() + skippedMs);
   savedEnv = {};
   for (const name of SYNC_ENV) {
     if (process.env[name] !== undefined) savedEnv[name] = process.env[name];
@@ -174,6 +188,100 @@ afterEach(() => {
     else process.env[name] = savedEnv[name];
   }
   vi.restoreAllMocks();
+});
+
+describe('pressure report of the general pool and the reserves (#3280)', () => {
+  const lane = (name: string) => published()!.lanes.find((row) => row.lane === name);
+
+  it('reports a full general queue as saturated whatever room the reserves have', () => withHolds(async (keep) => {
+    const policy = resolveSyncGlobalBackpressure({ syncGlobalMaxInflight: 10, syncGlobalQueueLimit: 20 });
+    for (let i = 0; i < 29; i += 1) keep(hold(longTransfer(policy, `urn:cg:transfer-${i}`)));
+    await tick();
+    expect(syncAdmissionWouldBeRefused(policy, longTransfer(policy))).toBe(false);
+    expect(published()!.state).toBe('degraded');
+    keep(hold(longTransfer(policy, 'urn:cg:transfer-29')));
+    await tick();
+
+    expect(syncAdmissionWouldBeRefused(policy, longTransfer(policy))).toBe(true);
+    expect(published()!.state).toBe('saturated');
+    expect(published()).toMatchObject({
+      // The sums stay as they were: everything the scheduler can admit.
+      totals: { queued: 20, queueLimit: 36, inflight: 10, inflightLimit: 12 },
+      pools: [
+        { pool: 'general', queued: 20, queueLimit: 20, inflight: 10, inflightLimit: 10 },
+        { pool: 'shared-memory', queued: 0, queueLimit: 16, inflight: 0, inflightLimit: 1 },
+        { pool: 'control-plane', queued: 0, queueLimit: 0, inflight: 0, inflightLimit: 1 },
+      ],
+    });
+    expect(lane('durable')).toMatchObject({
+      state: 'saturated',
+      stateReasons: ['depth'],
+      poolPressure: { pool: 'general', queued: 20, queueLimit: 20 },
+    });
+  }));
+
+  it('shows full reserves, and does not hold them against a transfer that still has room', () => withHolds(async (keep) => {
+    const policy = resolveSyncGlobalBackpressure({ syncGlobalMaxInflight: 1, syncGlobalQueueLimit: 4 });
+    keep(hold(longTransfer(policy)));
+    keep(hold(metadataRefresh(policy, 'urn:cg:private')));
+    for (let i = 0; i <= DEFAULT_SYNC_SHARED_MEMORY_QUEUE_LIMIT; i += 1) keep(hold(sharedMemoryPull(policy, `urn:cg:pull-${i}`)));
+    keep(hold(longTransfer(policy, 'urn:cg:queued-transfer')));
+    await tick();
+
+    expect(syncAdmissionWouldBeRefused(policy, sharedMemoryPull(policy, 'urn:cg:small'))).toBe(true);
+    expect(syncAdmissionWouldBeRefused(policy, longTransfer(policy, 'urn:cg:other'))).toBe(false);
+    expect(published()!.state).toBe('saturated');
+    expect(published()).toMatchObject({
+      totals: { queued: 17, queueLimit: 20, inflight: 3, inflightLimit: 3 },
+      pools: [
+        { pool: 'general', queued: 1, queueLimit: 4, inflight: 1, inflightLimit: 1 },
+        { pool: 'shared-memory', queued: 16, queueLimit: 16, inflight: 1, inflightLimit: 1 },
+        { pool: 'control-plane', queued: 0, queueLimit: 0, inflight: 1, inflightLimit: 1 },
+      ],
+    });
+    expect(lane('shared_memory')).toMatchObject({
+      state: 'saturated',
+      stateReasons: ['depth'],
+      poolPressure: { pool: 'shared-memory', queued: 16, queueLimit: 16 },
+    });
+    expect(lane('durable')).toMatchObject({
+      state: 'healthy', stateReasons: [], poolPressure: { pool: 'general', queued: 1, queueLimit: 4 },
+    });
+  }));
+
+  it('counts work where it waits, then where it runs', () => withHolds(async (keep) => {
+    const policy = resolveSyncGlobalBackpressure({ syncGlobalMaxInflight: 1, syncGlobalQueueLimit: 4 });
+    const pools = () => Object.fromEntries(
+      published()!.pools!.map(({ pool, queued, inflight }) => [pool, `${inflight} running, ${queued} queued`]),
+    );
+    const transfer = keep(hold(longTransfer(policy)));
+    for (const id of ['first', 'second']) {
+      keep(hold(sharedMemoryPull(policy, `urn:cg:${id}`)));
+      keep(hold(metadataRefresh(policy, `urn:cg:${id}`)));
+    }
+    await tick();
+    // The second refresh waits in the general queue: its reserve has none.
+    expect(pools()).toEqual({
+      general: '1 running, 1 queued', 'shared-memory': '1 running, 1 queued', 'control-plane': '1 running, 0 queued',
+    });
+
+    // The waiting pull asked first, so the freed general slot is its own.
+    transfer.release();
+    await transfer.done;
+    await tick();
+    expect(pools()).toEqual({
+      general: '1 running, 1 queued', 'shared-memory': '1 running, 0 queued', 'control-plane': '1 running, 0 queued',
+    });
+  }));
+
+  it('reports only the general pool when both reserves are off', () => {
+    process.env[RESERVE_ENV] = '0';
+    process.env[SHARED_MEMORY_RESERVE_ENV] = '0';
+    resolveSyncGlobalBackpressure({ syncGlobalMaxInflight: 1, syncGlobalQueueLimit: 2 });
+    expect(published()!.pools).toEqual([
+      { pool: 'general', queued: 0, queueLimit: 2, inflight: 0, inflightLimit: 1 },
+    ]);
+  });
 });
 
 describe('reserved control-plane slot (#3280)', () => {
@@ -257,19 +365,23 @@ describe('reserved control-plane slot (#3280)', () => {
 
     for (const contextGraphId of ['urn:cg:second', 'urn:cg:third', 'urn:cg:second']) {
       await expect(withGlobalSyncBackpressure(reported(metadataRefresh(policy, contextGraphId)), async () => undefined))
-        .rejects.toMatchObject({ reason: 'queue_full', state: 'global inflight=1/1, queued=0/0, reserved control-plane inflight=1/1' });
+        .rejects.toMatchObject({ reason: 'queue_full', reported: 'summary', state: 'global inflight=1/1, queued=0/0, reserved control-plane inflight=1/1' });
     }
     // A durable sync refused for the same lack of a slot is counted under its source.
     await expect(withGlobalSyncBackpressure(reported(longTransfer(policy, 'urn:cg:second-large')), async () => undefined))
-      .rejects.toMatchObject({ reason: 'queue_full', state: 'global inflight=1/1, queued=0/0' });
+      .rejects.toMatchObject({ reason: 'queue_full', reported: 'summary', state: 'global inflight=1/1, queued=0/0' });
     // Work of another lane keeps its own line.
     const changelog: Admission = {
       policy, ctx, contextGraphId: 'urn:cg:changelog', label: 'changelog:urn:cg:changelog:peer', lane: 'changelog', source: 'on-connect',
     };
-    await expect(withGlobalSyncBackpressure(reported(changelog), async () => undefined)).rejects.toMatchObject({ reason: 'queue_full' });
+    await expect(withGlobalSyncBackpressure(reported(changelog), async () => undefined)).rejects.toMatchObject({ reason: 'queue_full', reported: 'logged' });
     // Without a reporter the admission logs every refusal itself.
     await expect(withGlobalSyncBackpressure({ ...metadataRefresh(policy, 'urn:cg:fourth'), logInfo }, async () => undefined))
-      .rejects.toMatchObject({ reason: 'queue_full' });
+      .rejects.toMatchObject({ reason: 'queue_full', reported: 'logged' });
+
+    // Diagnostics alone do not claim that an admission with no reporter was logged.
+    await expect(withGlobalSyncBackpressure(metadataRefresh(policy, 'urn:cg:unreported'), async () => undefined))
+      .rejects.toMatchObject({ reason: 'queue_full', reported: 'not-reported', state: expect.any(String) });
 
     expect(messages).toEqual([
       'Sync backpressure rejected changelog:urn:cg:changelog:peer (global inflight=1/1, queued=0/0)',
@@ -441,14 +553,17 @@ const BOOTSTRAP_REFRESH = Object.freeze({
  * admission path (`runContextGraphSyncWithBackpressure`) under a real curator
  * metadata refresh. Only the network edge (`fetchSyncPages`) is stubbed.
  */
-function createOneSlotMember(store: OxigraphStore, contextGraphId: string) {
+function createOneSlotMember(store: TripleStore, contextGraphId: string) {
   const fetches: string[] = [];
   const noop = () => {};
   const log = { info: vi.fn(), warn: vi.fn(), debug: vi.fn() };
   const summaryLines: string[] = [];
   const stop = new AbortController();
+  const configOwner = new AgentConfigOwner({ syncGlobalMaxInflight: 1, syncGlobalQueueLimit: 0 } as unknown as ResolvedDKGAgentConfig);
+  const durableRecoveryProgress = new DurableRecoveryProgress(configOwner.syncScope);
   const agent = {
-    config: { syncGlobalMaxInflight: 1, syncGlobalQueueLimit: 0 },
+    configOwner,
+    config: configOwner.view,
     peerId: 'local-peer',
     node: {
       stopSignal: stop.signal,
@@ -466,6 +581,8 @@ function createOneSlotMember(store: OxigraphStore, contextGraphId: string) {
     contextGraphMetaProjection: { markDirty: noop },
     subscribedContextGraphs: new Map([[contextGraphId, {}]]),
     syncCheckpoints: new Map<string, number>(),
+    durableRecoveryProgress,
+    durableRecovery: new DurableRecoveryRunner({ observer: durableRecoveryProgress }),
     log,
     controlPlaneRefusals: new ControlPlaneRefusalSummary({ emit: (line) => summaryLines.push(line) }),
   };
@@ -576,10 +693,108 @@ describe('metadata refresh on a node with one sync slot and no queue (#3280)', (
       expect(dependencies.stopSignal!()).toBe(restarted.signal);
       // The recovery scope is the node's live sync scope.
       expect(dependencies.inRecoveryScope!()).toBe(false);
-      (member.agent.config as { syncContextGraphs?: string[] }).syncContextGraphs = [contextGraphId];
+      member.agent.configOwner.addSyncContextGraph(contextGraphId);
       expect(dependencies.inRecoveryScope!()).toBe(true);
+      member.agent.configOwner.removeSyncContextGraph(contextGraphId);
+      expect(dependencies.inRecoveryScope!()).toBe(false);
     } finally {
       run.mockRestore();
+      await store.close();
+    }
+  }));
+
+  it('counts a refused recovery once, and once more for each retry that finds the slot still taken', () => withHolds(async (keep) => {
+    const contextGraphId = `${OWNER}/refused-recovery`;
+    const store = new OxigraphStore();
+    const { clock, advance } = manualClock();
+    try {
+      const member = createOneSlotMember(store, contextGraphId);
+      // The production wiring of the runner, its rounds and their admission. Only what comes before a round is stubbed.
+      const agent = Object.assign(member.agent, {
+        started: true,
+        syncCheckpoints: new MemorySyncCheckpointStore(),
+        durableRecovery: new DurableRecoveryRunner({
+          observer: member.agent.durableRecoveryProgress,
+          clock,
+        }),
+        runGraphOwnedRound: LifecycleSyncMethods.prototype.runGraphOwnedRound,
+        networkAdmissionCoordinator: { isProbeBackedOff: () => false },
+        resolvePreferredSyncPeerId: async () => undefined,
+        ensurePeerAdmittedForRecovery: async () => true,
+        isPrivateContextGraph: async () => false,
+        canUseLegacyDurableSyncForContextGraphV1: async () => true,
+      });
+      agent.configOwner.addSyncContextGraph(contextGraphId);
+      const rounds = vi.spyOn(agent, 'runGraphOwnedRound');
+      // What a round does once the admission let it in: here it completes the graph, while it holds the only slot.
+      const othersMeanwhile: string[] = [];
+      const transferred = vi.spyOn(recoveryGraph, 'runAdmittedGraphOwnedDurableGraph').mockImplementation(async () => {
+        othersMeanwhile.push(await running(keep(member.admit('urn:cg:third', 'durable:urn:cg:third:peer', 'on-connect')))
+          .then(() => 'admitted', (error: { reason?: string }) => error.reason ?? 'failed'));
+        return { result: { ...createIncompleteDurableSyncResult(), complete: true }, decision: { strategy: 'legacy' } };
+      });
+      const recover = () => LifecycleSyncMethods.prototype.syncDurableRecoveryContextGraph.call(agent as never, contextGraphId, {
+        candidatePeerIds: [SERVING_PEER_ID], restrictToCandidatePeerIds: true, candidatesAreSyncCapable: true,
+      });
+      const transfer = keep(member.admit('urn:cg:other-verified', 'durable:urn:cg:other-verified:peer', 'on-connect'));
+      await running(transfer);
+
+      syncProgressUsage.reset();
+      await expect(recover()).resolves.toMatchObject({ outcome: 'deferred' });
+      expect(rounds).toHaveBeenCalledOnce();
+      expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: 1 });
+
+      // The next interval: its retry reads that the slot is still taken, and starts no round.
+      advance(999);
+      expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 0, deferredGraphs: 0 });
+      advance(1);
+      expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: 1 });
+      expect(rounds).toHaveBeenCalledOnce();
+      expect(transferred).not.toHaveBeenCalled();
+
+      // Once the slot is free, the retry's round passes the real admission, runs its transfer once and counts nothing.
+      transfer.release();
+      await transfer.done;
+      advance(2_000);
+      await vi.waitFor(() => expect(rounds).toHaveBeenCalledTimes(2));
+      await expect(rounds.mock.results[1]!.value).resolves.toMatchObject({ decision: { strategy: 'legacy' } });
+      expect(transferred).toHaveBeenCalledOnce();
+      expect(othersMeanwhile).toEqual(['queue_full']);
+      expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 0, deferredGraphs: 0 });
+    } finally {
+      await store.close();
+    }
+  }));
+
+  it('counts a changelog sync that finds no slot once, beside the line that its admission logs', () => withHolds(async (keep) => {
+    const contextGraphId = `${OWNER}/refused-changelog`;
+    const store = new ChangelogStore(new OxigraphStore());
+    try {
+      const member = createOneSlotMember(store, contextGraphId);
+      const runLegacyDurableSync = vi.fn();
+      // The durable sync entry, its changelog lane and the admission are the production ones.
+      const agent = Object.assign(member.agent, {
+        getPeerProtocols: async () => [PROTOCOL_SYNC_CHANGELOG],
+        isPrivateContextGraph: async () => false,
+        runChangelogLane: LifecycleSyncMethods.prototype.runChangelogLane,
+        runLegacyDurableSync,
+      });
+      Object.assign(agent.config, { rfc64CatalogExecutionPlan: { killSwitchActive: true } });
+      await running(keep(member.admit('urn:cg:other-verified', 'durable:urn:cg:other-verified:peer', 'on-connect')));
+
+      syncProgressUsage.reset();
+      member.log.info.mockClear();
+      await expect(LifecycleSyncMethods.prototype.syncFromPeerDetailed.call(agent as never, SERVING_PEER_ID, [contextGraphId]))
+        .resolves.toMatchObject({ deferredBackpressure: 1, complete: false });
+
+      expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: 1 });
+      expect(member.log.info.mock.calls.map(([, message]) => message)).toEqual([
+        expect.stringMatching(/^Sync backpressure rejected changelog:/),
+        expect.stringMatching(/^Deferring changelog sync at CG /),
+      ]);
+      expect(runLegacyDurableSync).not.toHaveBeenCalled();
+      expect(member.fetches).toEqual([]);
+    } finally {
       await store.close();
     }
   }));

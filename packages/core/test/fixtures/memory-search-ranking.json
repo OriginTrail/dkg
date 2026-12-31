@@ -1,0 +1,40 @@
+{
+  "order": [
+    {
+      "name": "one rare word comes before five that most rows have",
+      "words": ["what", "do", "you", "know", "about", "harbourlantern"],
+      "rows": [["What do you know about quietharbor?", 1.0, 20], ["The harbourlantern is kept at the north quay.", 1.0]],
+      "order": ["The harbourlantern is kept at the north quay.", "What do you know about quietharbor?"]
+    },
+    {
+      "name": "one rare word comes before four that half of the rows have",
+      "words": ["what", "do", "you", "know", "about", "harbourlantern"],
+      "rows": [["What do you know about quietharbor?", 1.0, 10], ["I cannot tell you anything on quietharbor.", 1.0, 10], ["The harbourlantern is kept at the north quay.", 1.0]],
+      "order": ["The harbourlantern is kept at the north quay.", "What do you know about quietharbor?", "I cannot tell you anything on quietharbor."]
+    },
+    {
+      "name": "words that are equally common keep the order by share of words and layer",
+      "words": ["alpha", "beta"],
+      "rows": [["alpha only", 1.3], ["beta only", 1.15], ["alpha beta", 1.0]],
+      "order": ["alpha beta", "alpha only", "beta only"]
+    },
+    {
+      "name": "the layer counts when the words are the same",
+      "words": ["quay"],
+      "rows": [["quay draft", 1.0], ["quay published", 1.3], ["quay shared", 1.15]],
+      "order": ["quay published", "quay shared", "quay draft"]
+    },
+    {
+      "name": "equal rows stay as they came",
+      "words": ["quay"],
+      "rows": [["quay one", 1.0], ["quay two", 1.0], ["quay three", 1.0]],
+      "order": ["quay one", "quay two", "quay three"]
+    }
+  ],
+  "unseen": [
+    { "name": "no layer was full", "words": ["lantern"], "layers": [[["a row", 199]], [["a row", 199]]], "ask": [] },
+    { "name": "a full layer and a word no row has", "words": ["row", "lantern"], "layers": [[["a row", 200]]], "ask": ["lantern"] },
+    { "name": "every word was seen", "words": ["row", "lantern"], "layers": [[["a row", 200]], [["a lantern", 1]]], "ask": [] },
+    { "name": "at most the three longest", "words": ["ox", "lantern", "berth", "harbourlantern", "quay"], "layers": [[["a row", 200]]], "ask": ["harbourlantern", "lantern", "berth"] }
+  ]
+}

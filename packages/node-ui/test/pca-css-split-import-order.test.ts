@@ -1,13 +1,3 @@
-// #1354 — the PCA stylesheet is split into surface files whose combined
-// cascade is correct ONLY when `styles.css` @imports them in source order with
-// `26-pca-followup-overrides.css` LAST (its equal-specificity overrides win by
-// source order alone). The other CSS tests read every file under `src/ui/styles`
-// directly (readdirSync / concatenation), so a regression that reorders or drops
-// one of these @imports in `styles.css` would leave the selectors present in
-// those reads and pass anyway. This test parses `styles.css`'s ACTUAL @import
-// order — the only thing that reflects how Vite loads the bundle — so a
-// reorder/drop of the override layer fails loudly.
-
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,16 +6,12 @@ import { describe, expect, it } from 'vitest';
 const here = fileURLToPath(new URL('.', import.meta.url));
 const uiDir = resolve(here, '../src/ui');
 
-// The PCA split files, in the exact cascade order they must be imported.
-// `26-pca-followup-overrides.css` MUST stay last — it patches earlier surfaces
-// by equal-specificity source order.
 const EXPECTED_PCA_ORDER = [
   './styles/26-pca-primitives.css',
   './styles/26-pca-overview-cards.css',
   './styles/26-pca-shell-dashboard.css',
   './styles/26-pca-modals-detail.css',
   './styles/26-pca-publish-eligibility.css',
-  './styles/26-pca-followup-overrides.css',
 ];
 
 /** The ordered list of `@import '<path>';` targets in styles.css. */
@@ -42,8 +28,13 @@ describe('PCA CSS split — styles.css import order (#1354)', () => {
     expect(pcaImports).toEqual(EXPECTED_PCA_ORDER);
   });
 
-  it('imports the follow-up override layer LAST among the PCA files', () => {
-    expect(pcaImports[pcaImports.length - 1]).toBe('./styles/26-pca-followup-overrides.css');
+  it('keeps compact and responsive controls with their owning surfaces', () => {
+    const css = (name: string) => readFileSync(resolve(uiDir, `styles/26-${name}.css`), 'utf8');
+    expect(css('wallet-primitives')).toContain('.v10-wallet-connect.compact .v10-wallet-note');
+    expect(css('pca-primitives')).toMatch(/\.v10-pca-handshake-copyall\s*\{[^}]*margin-top: var\(--space-8\)/);
+    expect(css('pca-overview-cards')).toContain('[data-narrow] .v10-pca-section-head > .v10-pca-overview-cta-group');
+    expect(css('pca-modals-detail')).toContain('@container pca-node-picker (max-width: 560px)');
+    expect(css('pca-modals-detail')).toMatch(/\.v10-pca-create-section\s*\{\s*margin-bottom: 0;/);
   });
 
   it('loads node identity-wallet styles as an independent feature layer', () => {

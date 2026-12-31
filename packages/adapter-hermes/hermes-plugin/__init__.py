@@ -30,6 +30,10 @@ from urllib.parse import urlencode
 
 from agent.memory_provider import MemoryProvider
 from tools.registry import tool_error
+from .rdf_object_normalization import is_rdf_term as _is_rdf_term, quote_literal as _quote_literal
+from .memory_words import MEMORY_SEARCH_CANDIDATES, MEMORY_SEARCH_SECOND_ROWS, keyword_overlap as _keyword_overlap
+from .memory_words import add_unseen_memory_rows as _add_unseen_memory_rows, memory_row_ranker as _memory_row_ranker
+from .memory_words import memory_search_words as _memory_search_words, ranked_memory_hits as _ranked_memory_hits
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +103,7 @@ def _load_config() -> dict:
         except Exception:
             pass
 
+    file_daemon_url = config["daemon_url"]
     for env_name, config_key in (
         ("DKG_DAEMON_URL", "daemon_url"),
         ("DKG_CONTEXT_GRAPH", "context_graph"),
@@ -109,6 +114,14 @@ def _load_config() -> dict:
         env_value = os.environ.get(env_name)
         if env_value is not None and env_value != "":
             config[config_key] = env_value
+
+    # dkg.json's dkg_home was set for dkg.json's address: an address from the
+    # environment gets that home's token only where the home itself allows it.
+    same_address = str(config["daemon_url"]).rstrip("/") == str(file_daemon_url).rstrip("/")
+    if not same_address and config.get("dkg_home"):
+        from .client import _may_use_home_token, _resolve_dkg_home
+        if not _may_use_home_token(config["daemon_url"], _resolve_dkg_home(config["dkg_home"])):
+            del config["dkg_home"]
 
     direct_publish_env = os.environ.get("DKG_ALLOW_DIRECT_PUBLISH")
     if direct_publish_env is not None and direct_publish_env != "":
@@ -895,6 +908,23 @@ DKG_SUB_GRAPH_LIST_SCHEMA = {
     },
 }
 
+def _sub_graph_scope_error(args: Dict[str, Any]) -> Optional[str]:
+    if "sub_graph_name" not in args:
+        return None
+    name = args["sub_graph_name"]
+    if not isinstance(name, str) or not name or name.startswith("_") or name in ("context", "assertion", "draft") or re.search(r'[<>"{}|^`\\\s/]', name):
+        return '"sub_graph_name" must be a non-empty, non-reserved flat name safe for IRIs.'
+    return None
+
+
+def _concrete_context_graph_id(value: Any) -> str:
+    """The one context graph a value names, normalized; '' when the daemon would read
+    every graph instead (an empty id, or its unscoped 'all' sentinel)."""
+    from .client import _normalize_context_graph_id
+    normalized = _normalize_context_graph_id(value)
+    return "" if normalized == "all" else normalized
+
+
 MEMORY_SEARCH_SCHEMA = {
     "name": "memory_search",
     "description": (
@@ -905,6 +935,7 @@ MEMORY_SEARCH_SCHEMA = {
         "type": "object",
         "properties": {
             "query": {"type": "string", "description": "Free-text search query."},
+            "sub_graph_name": {"type": "string", "description": "Restrict only the project memory layers to this subgraph; agent-context recall keeps its scope."},
             "limit": {"type": "integer", "description": "Max results, default 20, capped at 100."},
             "context_graph_id": {"type": "string", "description": "Optional context graph override. " + EXISTING_CONTEXT_GRAPH_ID_DESCRIPTION},
         },
@@ -999,6 +1030,120 @@ DKG_JOIN_REQUEST_REJECT_SCHEMA = {
         },
         "required": ["context_graph_id", "agent_address"],
     },
+}
+
+# Marketplace tools: thin over the node's /api/marketplace/agent routes, which
+# hold every request to what the node operator allows (whether agents may buy,
+# how much they may spend per epoch, the access key calls are charged to). The
+# same tools, by name and meaning, as the MCP server's and OpenClaw's.
+
+MARKETPLACE_SERVICE_DESCRIPTION = (
+    "The service: its id (0x and 64 hex digits) or its model's URN, as "
+    "dkg_marketplace_services lists it."
+)
+
+DKG_MARKETPLACE_SERVICES_SCHEMA = {
+    "name": "dkg_marketplace_services",
+    "description": (
+        "Find services on the DKG marketplace that this node can buy: each one's model, "
+        "its class (inference: a model to call; query: a knowledge query), its price per "
+        "token and its sellers, and what this node already holds of it: funded this "
+        "epoch and what is left, funded for the next epoch, in the standing plan. "
+        "Reading costs nothing."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "match": {"type": "string", "description": "Words of a model's name or a service id to look for; every service on offer when left out."},
+        },
+        "required": [],
+    },
+}
+
+DKG_MARKETPLACE_BUY_SCHEMA = {
+    "name": "dkg_marketplace_buy",
+    "description": (
+        "Buy a marketplace service for this node, for one epoch: the next epoch unless "
+        "the user asked for the running one. Two calls of this tool: (1) without "
+        "quote_id, the node returns a quote and pays nothing; show the user its notice "
+        "as it is (the cost, the epoch, and that the money goes to that epoch's service "
+        "pool and is not refunded) and ask for a yes. (2) Only after the user's yes, "
+        "call it again with the same service, value_trac and epoch, and the quote's "
+        "quote_id: the node pays once; a repeat with that quote_id gets the first answer "
+        "and never pays twice. Never set user_asked_for_running_epoch unless the user "
+        "asked in this conversation to pay for the running epoch. The node operator "
+        "decides whether agents may buy and caps what they spend per epoch; a refusal "
+        "says what would change it. This never changes the node's standing plan."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "service": {"type": "string", "description": MARKETPLACE_SERVICE_DESCRIPTION},
+            "value_trac": {"type": "string", "description": "The budget to buy for the epoch, in TRAC, such as \"5\" or \"2.5\": the amount the user agreed to."},
+            "epoch": {"type": "string", "description": "The one epoch to buy: \"next\" (the default), \"current\" for the epoch running now, or an epoch number, such as \"691\"."},
+            "user_asked_for_running_epoch": {"type": "boolean", "description": "True only when the user asked, in this conversation, to pay for the epoch running now."},
+            "quote_id": {"type": "string", "description": "The id of the quote the user said yes to. Without it, the tool only quotes, and pays nothing."},
+        },
+        "required": ["service", "value_trac"],
+    },
+}
+
+DKG_MARKETPLACE_CALL_SCHEMA = {
+    "name": "dkg_marketplace_call",
+    "description": (
+        "Call a model service on the DKG marketplace through this node: a chat "
+        "completion, paid from this node's budget for the service in the running epoch. "
+        "The node calls with its own access key; you never handle one. Buy the service "
+        "first (dkg_marketplace_buy) when the running epoch has no budget for it. "
+        "Returns the model's answer, what the call cost, and what the budget has left."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "service": {"type": "string", "description": MARKETPLACE_SERVICE_DESCRIPTION},
+            "prompt": {"type": "string", "description": "The question for the model, sent as a user message."},
+            "messages": {
+                "type": "array",
+                "description": "The conversation for the model, as chat messages { role, content }, in place of or before prompt.",
+                "items": {
+                    "type": "object",
+                    "properties": {"role": {"type": "string"}, "content": {"type": "string"}},
+                    "required": ["role", "content"],
+                },
+            },
+            "system": {"type": "string", "description": "A system message to put first."},
+            "max_tokens": {"type": "integer", "description": "The most tokens the answer may take, 512 by default."},
+        },
+        "required": ["service"],
+    },
+}
+
+DKG_MARKETPLACE_BUDGET_SCHEMA = {
+    "name": "dkg_marketplace_budget",
+    "description": (
+        "Show what this node's marketplace budgets have used and have left: for the "
+        "running epoch, and the next one when it is funded, each service's budget, what "
+        "it used, what calls in flight hold, what is left, and where calls stop; what "
+        "agents may still spend on purchases; and what the access key for calls through "
+        "the node has left. Reading costs nothing."
+    ),
+    "parameters": {"type": "object", "properties": {}, "required": []},
+}
+
+MARKETPLACE_SCHEMAS = [
+    DKG_MARKETPLACE_SERVICES_SCHEMA,
+    DKG_MARKETPLACE_BUY_SCHEMA,
+    DKG_MARKETPLACE_CALL_SCHEMA,
+    DKG_MARKETPLACE_BUDGET_SCHEMA,
+]
+
+# What the gateway's refusal of a call means for the agent.
+_MARKETPLACE_CALL_HINTS = {
+    "no_subscription": "No budget funds this service in the running epoch; buy it first (dkg_marketplace_buy), or check dkg_marketplace_budget.",
+    "soft_ceiling": "This epoch's budget for the service is used up; buy more, or wait for the next epoch.",
+    "key_budget": "The access key the node charges calls to has spent its budget; the node operator can name a new key in marketplace.agents.callKey.",
+    "epoch_ending": "The epoch is ending; calls resume when the next one starts.",
+    "no_seller": "No seller serves this service now; try again later.",
 }
 
 
@@ -1109,7 +1254,8 @@ class DKGMemoryProvider(MemoryProvider):
                 "memory_search or dkg_query to search, and the dkg_knowledge_asset_* "
                 "lifecycle (create -> write -> finalize -> share) to share named knowledge "
                 "assets with the team. Verifiable Memory publish and context-graph "
-                "collaboration tools are available."
+                "collaboration tools are available, and dkg_marketplace_* finds, buys "
+                "and calls marketplace services."
             )
 
         memory_facts = [f for f in facts if f.get("target") == "memory"]
@@ -1176,6 +1322,12 @@ class DKGMemoryProvider(MemoryProvider):
             "  dkg_read_messages — Read messages from other agents\n"
             "  dkg_invoke_skill — Call a remote agent's skill\n"
             "\n"
+            "MARKETPLACE:\n"
+            "  dkg_marketplace_services — Find services to buy: models, prices, sellers, and what this node holds\n"
+            "  dkg_marketplace_buy — Buy a service for one epoch: quote first, show the user its notice, buy only with their yes\n"
+            "  dkg_marketplace_call — Call a model service this node has bought, through the node\n"
+            "  dkg_marketplace_budget — What the budgets used and have left\n"
+            "\n"
             "PROJECT MANAGEMENT:\n"
             "  dkg_list_context_graphs — List caller-created/joined projects by default; pass scope='all' for every known graph\n"
             "  dkg_context_graph_create — Create a new project/knowledge space\n"
@@ -1231,6 +1383,7 @@ class DKGMemoryProvider(MemoryProvider):
             DKG_ASSERTION_HISTORY_SCHEMA,
             DKG_SUB_GRAPH_CREATE_SCHEMA,
             DKG_SUB_GRAPH_LIST_SCHEMA,
+            *MARKETPLACE_SCHEMAS,
         ]
         if self._direct_publish_allowed():
             publish_index = schemas.index(DKG_STATUS_SCHEMA)
@@ -1284,6 +1437,10 @@ class DKGMemoryProvider(MemoryProvider):
             "dkg_knowledge_asset_history": self._handle_assertion_history,
             "dkg_sub_graph_create": self._handle_sub_graph_create,
             "dkg_sub_graph_list": self._handle_sub_graph_list,
+            "dkg_marketplace_services": self._handle_marketplace_services,
+            "dkg_marketplace_buy": self._handle_marketplace_buy,
+            "dkg_marketplace_call": self._handle_marketplace_call,
+            "dkg_marketplace_budget": self._handle_marketplace_budget,
         }
         handler = handlers.get(tool_name)
         if handler:
@@ -1509,8 +1666,13 @@ class DKGMemoryProvider(MemoryProvider):
             return tool_error('"semantics" must be merged or per-asset.')
         if view and not _first_text(args, "context_graph_id"):
             return tool_error(f'"view: {view}" requires "context_graph_id".')
-        if view and _first_text(args, "sub_graph_name"):
-            return tool_error('"sub_graph_name" cannot be combined with view-based dkg_query routing.')
+        scope_error = _sub_graph_scope_error(args)
+        if scope_error:
+            return tool_error(scope_error)
+        if "sub_graph_name" in args and not _concrete_context_graph_id(cg):
+            return tool_error('"sub_graph_name" requires a concrete context graph, not "all" or an empty id.')
+        if args.get("assertion_name") is not None and view != "working-memory":
+            return tool_error('"assertion_name" requires view: working-memory.')
         if args.get("agent_address") is not None and not isinstance(args.get("agent_address"), str):
             return tool_error('"agent_address" must be a string.')
         if isinstance(args.get("agent_address"), str) and not args.get("agent_address", "").strip():
@@ -1537,6 +1699,15 @@ class DKGMemoryProvider(MemoryProvider):
         return json.dumps(result)
 
     def _handle_memory_search(self, args: Dict[str, Any]) -> str:
+        scope_error = _sub_graph_scope_error(args)
+        if scope_error:
+            return tool_error(scope_error)
+        sub_graph_name = args.get("sub_graph_name")
+        project = _first_text(args, "context_graph_id") or self._context_graph
+        if sub_graph_name is not None and _concrete_context_graph_id(project) in ("", AGENT_CONTEXT_GRAPH_ID):
+            return tool_error('"sub_graph_name" requires a project context graph distinct from agent-context, not "all" or an empty id.')
+        if sub_graph_name is not None and (self._offline or not self._client):
+            return tool_error("Project subgraph recall is unavailable while the daemon is offline.")
         query = _first_text(args, "query")
         if len(query) < 2:
             return tool_error("query must be at least 2 characters.")
@@ -1544,11 +1715,11 @@ class DKGMemoryProvider(MemoryProvider):
         if self._offline or not self._client:
             return json.dumps(_cache_memory_search(query, self._cache, limit))
 
-        keywords = [k for k in query.lower().split() if len(k) >= 2]
+        keywords = _memory_search_words(query)
         if not keywords:
             return json.dumps({"query": query, "count": 0, "scope": None, "hits": []})
 
-        sparql = _build_memory_search_sparql(keywords, limit)
+        sparql = _build_memory_search_sparql(keywords, MEMORY_SEARCH_CANDIDATES)
         agent_address = self._client._resolve_agent_address()
         if "context_graph" in args:
             return tool_error('"context_graph" is not a supported parameter on memory_search. Use "context_graph_id".')
@@ -1558,8 +1729,20 @@ class DKGMemoryProvider(MemoryProvider):
             if cg and cg not in context_graphs:
                 context_graphs.append(cg)
 
-        hits: List[Dict[str, Any]] = []
-        successful_queries = 0
+        def ask(cg: str, view: str, sparql: str) -> Any:
+            scoped = sub_graph_name is not None and cg == project_context_graph and cg != "agent-context"
+            return self._client.query(
+                sparql,
+                cg,
+                view=view,
+                **({"sub_graph_name": sub_graph_name} if scoped else {}),
+                agent_address=agent_address if view == "working-memory" else None,
+            )
+
+        read: List[Tuple[str, str, float]] = []
+        layer_rows: List[List[Any]] = []
+        successful_queries, refusal, all_not_ready = 0, "", True
+        not_searched: List[str] = []
         for cg in context_graphs:
             for view, weight in (
                 ("working-memory", 1.0),
@@ -1567,85 +1750,87 @@ class DKGMemoryProvider(MemoryProvider):
                 ("verifiable-memory", 1.3),
             ):
                 if view == "working-memory" and not agent_address:
+                    # The node has not said whose drafts to read.
+                    not_searched.append(_memory_search_layer(cg, view))
+                    all_not_ready = False
                     continue
-                result = self._client.query(
-                    sparql,
-                    cg,
-                    view=view,
-                    agent_address=agent_address if view == "working-memory" else None,
-                )
+                result = ask(cg, view, sparql)
                 if _client_result_failed(result):
+                    not_searched.append(_memory_search_layer(cg, view))
+                    all_not_ready = all_not_ready and result.get("code") == "CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE"
+                    refusal = refusal or (f" {not_searched[-1]}: {result['error']}" if cg == project_context_graph and result.get("error") else "")
                     continue
                 successful_queries += 1
-                for binding in _extract_query_bindings(result):
-                    text = _binding_value(binding.get("text") or binding.get("o"))
-                    uri = _binding_value(binding.get("uri") or binding.get("s"))
-                    pred = _binding_value(binding.get("pred") or binding.get("p"))
-                    if not text:
-                        continue
-                    score = _keyword_overlap(text, keywords)
-                    layer = _memory_search_layer(cg, view)
-                    source = "sessions" if cg == "agent-context" else "memory"
-                    hits.append({
-                        "snippet": text[:500],
-                        "layer": layer,
-                        "source": source,
-                        "score": round(score, 4),
-                        "_rank": score * weight,
-                        "path": f"dkg://{cg}/{layer}/{_stable_scope_hash(uri or text)}",
-                        "predicate": pred,
-                    })
+                read.append((cg, view, weight))
+                layer_rows.append(_extract_query_bindings(result))
+
+        def text_of(binding: Dict[str, Any]) -> str:
+            return _binding_value(binding.get("text") or binding.get("o"))
+
+        def ask_again(index: int, unseen: List[str]) -> List[Any]:
+            cg, view, _ = read[index]
+            result = ask(cg, view, _build_memory_search_sparql(unseen, MEMORY_SEARCH_SECOND_ROWS))
+            return [] if _client_result_failed(result) else _extract_query_bindings(result)
+
+        layer_rows = _add_unseen_memory_rows(keywords, layer_rows, text_of, ask_again)
+        rank_row = _memory_row_ranker(keywords, [text_of(row) for rows in layer_rows for row in rows])
+        hits: List[Dict[str, Any]] = []
+        for (cg, view, weight), rows in zip(read, layer_rows):
+            for binding in rows:
+                text = text_of(binding)
+                uri = _binding_value(binding.get("uri") or binding.get("s"))
+                pred = _binding_value(binding.get("pred") or binding.get("p"))
+                if not text:
+                    continue
+                layer = _memory_search_layer(cg, view)
+                hits.append({
+                    "snippet": text[:500],
+                    "layer": layer,
+                    "source": "sessions" if cg == "agent-context" else "memory",
+                    "score": round(_keyword_overlap(text, keywords), 4),
+                    "_rank": rank_row(text, weight),
+                    "path": f"dkg://{cg}/{layer}/{_stable_scope_hash(uri or text)}",
+                    "predicate": pred,
+                })
 
         if not hits and successful_queries == 0:
+            if sub_graph_name is not None:
+                return tool_error("All memory query layers failed; project subgraph recall is unavailable." + refusal)
             fallback = _cache_memory_search(query, self._cache, limit)
             fallback["scope"] = project_context_graph if project_context_graph != "agent-context" else None
+            status = self._client.status()
+            # A node that answers, if only with a refusal, is not offline: name what it did not read.
+            if not _client_result_failed(status) or status.get("status"):
+                del fallback["offline"]
+                fallback.update(_left_out_layers(not_searched, all_not_ready))
             return json.dumps(fallback)
+        left_out = _left_out_layers(not_searched, all_not_ready)
         if not hits:
             return json.dumps({
                 "query": query,
                 "count": 0,
                 "scope": project_context_graph if project_context_graph != "agent-context" else None,
                 "hits": [],
+                **left_out,
             })
 
-        trust_order = {
-            "agent-context-vm": 3,
-            "project-vm": 3,
-            "agent-context-swm": 2,
-            "project-swm": 2,
-            "agent-context-wm": 1,
-            "project-wm": 1,
-        }
-        deduped: Dict[str, Dict[str, Any]] = {}
-        for hit in hits:
-            key = f"{hit.get('source')}::{hit.get('path')}"
-            existing = deduped.get(key)
-            if not existing:
-                deduped[key] = hit
-                continue
-            hit_layer = str(hit.get("layer") or "project-wm")
-            existing_layer = str(existing.get("layer") or "project-wm")
-            if (
-                trust_order.get(hit_layer, 1) > trust_order.get(existing_layer, 1)
-                or (
-                    trust_order.get(hit_layer, 1) == trust_order.get(existing_layer, 1)
-                    and float(hit.get("score", 0)) > float(existing.get("score", 0))
-                )
-            ):
-                deduped[key] = hit
-        ranked = sorted(deduped.values(), key=lambda h: float(h.get("_rank", 0)), reverse=True)[:limit]
-        public_hits = [{k: v for k, v in hit.items() if k != "_rank"} for hit in ranked]
+        public_hits = _ranked_memory_hits(hits, limit)
         return json.dumps({
             "query": query,
             "count": len(public_hits),
             "scope": project_context_graph if project_context_graph != "agent-context" else None,
             "hits": public_hits,
+            **left_out,
         })
 
     def _handle_status(self, args: Dict[str, Any]) -> str:
         if self._offline:
+            note = {}
+            if self._client and self._client.health_check():
+                note["next_step"] = "The node answers now, but this session started without it. Restart Hermes to connect."
             return json.dumps({
                 "status": "offline",
+                **note,
                 "daemon_url": self._config.get("daemon_url"),
                 "cached_memory_entries": len(self._cache.get("memory", [])),
                 "cached_user_entries": len(self._cache.get("user", [])),
@@ -1654,8 +1839,18 @@ class DKGMemoryProvider(MemoryProvider):
 
         status = self._client.status()
         cg_list = self._client.list_context_graphs()
+        # Not kept in `_offline`: the other tools would then stop asking the node.
+        state = "connected"
+        note = {}
+        if _client_result_failed(status):
+            state = "refused" if status.get("status") else "offline"
+        elif not (isinstance(status, dict) and (status.get("peerId") or status.get("ok"))):
+            # The same test as `health_check`: something answered, but not as a node does.
+            state = "unexpected"
+            note["next_step"] = "The answer is not a DKG node's status. Check that daemon_url points to the node."
         return json.dumps({
-            "status": "connected",
+            "status": state,
+            **note,
             "daemon_url": self._config.get("daemon_url"),
             "node": status,
             "context_graphs": cg_list,
@@ -1670,7 +1865,13 @@ class DKGMemoryProvider(MemoryProvider):
     def _handle_wallet(self, args: Dict[str, Any]) -> str:
         if self._offline:
             return tool_error("DKG daemon is offline.")
-        return json.dumps(self._client._get("/api/wallets/balances"))
+        result = self._client._get("/api/wallets/balances")
+        # The addresses are there for the node operator's token. RPC endpoints stay out of the conversation.
+        if isinstance(result, dict):
+            result = {key: value for key, value in result.items() if key not in ("rpcUrl", "rpcUrls")}
+            if isinstance(result.get("error"), str):
+                result["error"] = re.sub(r"https?://[^\s,)'\"]+", "[rpc]", result["error"])
+        return json.dumps(result)
 
     def _handle_list_context_graphs(self, args: Dict[str, Any]) -> str:
         if self._offline:
@@ -1970,6 +2171,9 @@ class DKGMemoryProvider(MemoryProvider):
         # the opt-in SWM share fails; the client treats 207 as success. Judge from the
         # OUTCOME, not the requested flag (parity with MCP + OpenClaw), so agents don't
         # publish an asset that never reached SWM.
+        unfinished = _unfinished_one_shot_share(name, cg, result)
+        if unfinished is not None:
+            return unfinished
         share_failure = _create_swm_share_error(result, bool(also_share_swm))
         if share_failure is not None:
             return tool_error(
@@ -2097,7 +2301,8 @@ class DKGMemoryProvider(MemoryProvider):
                 # "already registered"/"already exists" is success — continue to
                 # publish. Any other registration failure is fatal: surface it and
                 # do NOT publish.
-                if "already registered" not in error and "already exists" not in error:
+                if registration.get("code") == "CONTEXT_GRAPH_NAME_TAKEN" or (
+                        "already registered" not in error and "already exists" not in error):
                     return json.dumps(registration)
                 # Normalize the already-registered short-circuit to a success
                 # shape (Codex #1084:1810) — leaving the raw {success:false,...} on
@@ -2288,6 +2493,87 @@ class DKGMemoryProvider(MemoryProvider):
         if not cg:
             return tool_error("context_graph_id is required.")
         return json.dumps(self._client.list_sub_graphs(cg))
+
+    # -- Handlers: marketplace ---------------------------------------------------
+
+    def _marketplace_answer(self, method: str, route: str, data: Optional[Dict[str, Any]] = None) -> str:
+        """Ask the node's agent routes: its answer, or its refusal as the node says it."""
+        if self._offline:
+            return tool_error("DKG daemon is offline.")
+        answer = self._client.marketplace_agent(method, route, data)
+        if answer.get("success") is False:
+            return tool_error(_marketplace_refusal(answer))
+        return json.dumps(answer)
+
+    def _handle_marketplace_services(self, args: Dict[str, Any]) -> str:
+        match = _first_text(args, "match")
+        return self._marketplace_answer("GET", f"/services?match={urllib.parse.quote(match)}" if match else "/services")
+
+    def _handle_marketplace_buy(self, args: Dict[str, Any]) -> str:
+        if self._offline:
+            return tool_error("DKG daemon is offline.")
+        service = _first_text(args, "service")
+        value = args.get("value_trac")
+        value_trac = str(value).strip() if isinstance(value, (str, int, float)) and not isinstance(value, bool) else ""
+        if not service or not value_trac:
+            return tool_error("service and value_trac are required.")
+        body: Dict[str, Any] = {
+            "service": service,
+            "valueTrac": value_trac,
+            "epoch": args.get("epoch") if args.get("epoch") not in (None, "") else "next",
+            "userAskedForRunningEpoch": args.get("user_asked_for_running_epoch") is True,
+        }
+        quote_id = _first_text(args, "quote_id")
+        if quote_id:
+            return self._marketplace_answer("POST", "/purchases", {**body, "quoteId": quote_id})
+        answer = self._client.marketplace_agent("POST", "/purchases/preview", body)
+        if answer.get("success") is False:
+            return tool_error(_marketplace_refusal(answer))
+        refusal = answer.get("refusal")
+        next_step = (
+            f"The node would refuse this purchase now: {refusal.get('code')}: {refusal.get('detail')}"
+            if isinstance(refusal, dict)
+            else "Nothing is paid yet. Show the user the notice and ask for a yes; with it, call dkg_marketplace_buy "
+            f"again with the same service, value_trac and epoch, and quote_id \"{answer.get('quoteId')}\"."
+        )
+        return json.dumps({**answer, "next_step": next_step})
+
+    def _handle_marketplace_call(self, args: Dict[str, Any]) -> str:
+        if self._offline:
+            return tool_error("DKG daemon is offline.")
+        service = _first_text(args, "service")
+        if not service:
+            return tool_error("service is required.")
+        messages: List[Dict[str, str]] = []
+        system = _first_text(args, "system")
+        if system:
+            messages.append({"role": "system", "content": system})
+        for message in args.get("messages") or []:
+            if isinstance(message, dict) and isinstance(message.get("role"), str) and isinstance(message.get("content"), str):
+                messages.append({"role": message["role"], "content": message["content"]})
+        prompt = _first_text(args, "prompt")
+        if prompt:
+            messages.append({"role": "user", "content": prompt})
+        if not any(m["role"] == "user" for m in messages):
+            return tool_error("give the model a prompt, or messages with a user message.")
+        body: Dict[str, Any] = {"model": service, "messages": messages}
+        max_tokens = args.get("max_tokens")
+        if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens > 0:
+            body["max_tokens"] = max_tokens
+        answer = self._client.marketplace_agent("POST", "/chat", body)
+        if answer.get("success") is False:
+            return tool_error(_marketplace_refusal(answer))
+        choices = answer.get("choices") or [{}]
+        message = (choices[0] or {}).get("message") or {}
+        return json.dumps({
+            "answer": message.get("content"),
+            **({"tool_calls": message["tool_calls"]} if message.get("tool_calls") else {}),
+            "usage": answer.get("usage"),
+            "marketplace": answer.get("marketplace"),
+        })
+
+    def _handle_marketplace_budget(self, args: Dict[str, Any]) -> str:
+        return self._marketplace_answer("GET", "")
 
     # -- Internal: backlog import ----------------------------------------------
 
@@ -2511,27 +2797,10 @@ def _is_uri(value: str) -> bool:
     return bool(value) and any(value.startswith(prefix) for prefix in ("http://", "https://", "urn:", "did:"))
 
 
-# #1265 cross-adapter create/write one-shot quad-object contract. Shares the
-# URI/blank-node/literal CLASSIFICATION and angle-bracket stripping with MCP's
-# normalizeRdfObject/isRdfTerm (mcp-dkg assertions.ts) and core's
-# normalizeDkgPublisherObject/isDkgRdfTerm (publisher-extension.ts) — keep that
-# classification in sync. NOTE: literal escaping is Hermes-local (_quote_literal
-# also UCHAR-escapes ASCII control bytes; MCP/core escape only the ECHAR set), so
-# this is not a byte-for-byte parity guarantee for control-byte literals.
-_RDF_URI_SCHEME_RE = re.compile(r"^(?:https?://|urn:|did:)", re.IGNORECASE)
-
-
 def _strip_angle_brackets(term: str) -> str:
     """`<urn:foo>` -> `urn:foo`. Mirrors the MCP/OpenClaw bracket strip applied to
     subject/predicate/object before classification, so a bracketed URI stays a URI."""
     return term[1:-1] if len(term) >= 2 and term.startswith("<") and term.endswith(">") else term
-
-
-def _is_rdf_term(value: str) -> bool:
-    """Object-term predicate for the create/write one-shot (parity with MCP isRdfTerm /
-    core isDkgRdfTerm): a CASE-INSENSITIVE http(s)/urn/did URI, a blank node (`_:`), or an
-    already-quoted literal (`"`). Anything else is a bare literal to quote + ECHAR-escape."""
-    return bool(_RDF_URI_SCHEME_RE.match(value)) or value.startswith("_:") or value.startswith('"')
 
 
 def _escape_sparql(text: str) -> str:
@@ -2552,6 +2821,21 @@ def _client_result_failed(result: Any) -> bool:
     if not isinstance(result, dict):
         return False
     return result.get("success") is False or result.get("ok") is False or bool(result.get("error"))
+
+
+def _marketplace_refusal(answer: Dict[str, Any]) -> str:
+    """The node's refusal as the node says it: its code and the sentence that says
+    what would change it, with the new quote when it carries one; or the gateway's
+    refusal of a call, with a hint."""
+    error = answer.get("error")
+    if isinstance(error, dict):
+        code = error.get("code")
+        hint = _MARKETPLACE_CALL_HINTS.get(str(code))
+        return f"{code}: {error.get('message')}" + (f". {hint}" if hint else "")
+    code = answer.get("code")
+    text = f"{code}: {error}" if code else str(error or f"the node answered {answer.get('status')}")
+    quote = answer.get("quote")
+    return text + (f"\nThe quote as it stands now: {json.dumps(quote)}" if isinstance(quote, dict) else "")
 
 
 def _first_text(args: Dict[str, Any], *keys: str) -> str:
@@ -2641,44 +2925,6 @@ def _normalize_wm_agent_address(agent_address: str) -> str:
 
 def _required_cg_and_name(args: Dict[str, Any]) -> tuple[str, str]:
     return _first_text(args, "context_graph_id"), _first_text(args, "name")
-
-
-_ECHAR_REPLACEMENTS = {
-    "\b": "\\b",
-    "\t": "\\t",
-    "\n": "\\n",
-    "\f": "\\f",
-    "\r": "\\r",
-}
-
-
-def _quote_literal(value: str) -> str:
-    """
-    Wrap a free-text string as an N-Triples literal.
-
-    Escapes the full set the daemon's storage parser requires:
-    * the two structural ECHARs (`\\` and `"`) first, so subsequent
-      escape introducers don't get themselves doubled;
-    * the five common ECHAR control bytes (`\\b`, `\\t`, `\\n`, `\\f`, `\\r`);
-    * every remaining ASCII control byte (0x00-0x1F and 0x7F) as a
-      `\\uXXXX` UCHAR escape — without this, inputs containing NUL,
-      VT, DEL, etc. produce an invalid literal that the parser rejects.
-
-    Mirrors the OpenClaw side of the parity hardening (PR #413, defensive
-    post-pass over `escapeDkgRdfLiteral`). The TypeScript canonical helper
-    has the same gap upstream — see issue #416.
-    """
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-    out: List[str] = []
-    for ch in escaped:
-        code = ord(ch)
-        if ch in _ECHAR_REPLACEMENTS:
-            out.append(_ECHAR_REPLACEMENTS[ch])
-        elif code < 0x20 or code == 0x7F:
-            out.append(f"\\u{code:04X}")
-        else:
-            out.append(ch)
-    return '"' + "".join(out) + '"'
 
 
 def _uri_segment(value: Any, fallback: str) -> str:
@@ -2868,14 +3114,17 @@ ATOMIC_SHARE_SIGNING_RECOVERY = (
 )
 
 
-def _create_swm_share_error(result: Any, also_share_swm: bool) -> Optional[str]:
-    """Return the share-failure tail when a create one-shot's opt-in SWM share failed.
+def _held_share(reason: Any, job: Any, url: Any) -> str:
+    """What follows "but " when the share's job has failed: only its recovery runs the share again."""
+    follow = (f" Its share job {job} is inspection-required, and a share of this name is refused until that job is recovered: look at "
+              f"it with dkg ka share-job {job}" + (f" or GET {url}" if url else "") + f", remove the cause, run dkg ka recover-share-job "
+              f"{job}, and publish once the job has succeeded. If recovery is refused, as after a partial promote, check what reached "
+              "Shared Working Memory before you share the content under another name.") if job else ""
+    return f"the node could not confirm its share to Shared Working Memory{f' ({reason})' if reason else ''}.{follow} Don't create the asset again under this name."
 
-    The daemon returns 207 + ``errors:[{phase:"swm-share"}]`` when create+seal lands but
-    the opt-in ``also_share_swm`` tail fails; the client treats 207 as success. So judge
-    from the OUTCOME (parity with the MCP + OpenClaw adapters), not the requested flag.
-    Returns ``None`` when the share succeeded or was not requested.
-    """
+
+def _create_swm_share_error(result: Any, also_share_swm: bool) -> Optional[str]:
+    """The rest of the create tool's reply when the one-shot's share failed (207), else ``None``."""
     if not also_share_swm or not isinstance(result, dict):
         return None
     errors = result.get("errors")
@@ -2885,14 +3134,45 @@ def _create_swm_share_error(result: Any, also_share_swm: bool) -> Optional[str]:
     ) if isinstance(errors, list) else None
     if share_error is None and result.get("publishReady") is not False:
         return None
-    detail = ""
-    if isinstance(share_error, dict) and share_error.get("error"):
-        detail = ": " + str(share_error["error"])
-    return (
-        "the opt-in Shared Working Memory share FAILED" + detail + ". The asset did NOT "
-        "reach Shared Working Memory and is NOT publish-ready -- do not publish yet; retry "
-        "the share with dkg_knowledge_asset_share, then publish."
+    reason = str(share_error.get("error") or "") if isinstance(share_error, dict) else ""
+    state, job, url = result.get("recoveryState"), result.get("recoveryJobId"), result.get("recoveryStatusUrl")
+    if state == "completed":  # the call failed, the share's job did not
+        return (f"the share reported an error{f' ({reason})' if reason else ''}. The node reports the share's job{f' {job}' if job else ''} as completed, so the "
+                "asset is in Shared Working Memory. Don't create the asset again; publish it with dkg_knowledge_asset_publish.")
+    if state == "inspection-required":
+        return _held_share(reason, job, url)
+    return ("the opt-in Shared Working Memory share FAILED" + (": " + reason if reason else "") + ". The asset did NOT reach Shared "
+            "Working Memory and is NOT publish-ready -- do not publish yet; retry the share with dkg_knowledge_asset_share, then publish.")
+
+
+def _unfinished_one_shot_share(name: str, context_graph_id: str, result: Any) -> Optional[str]:
+    """The create tool's reply to a sealed asset with an unfinished share (503, ``created``), else ``None``; ``pending`` is no error.
+    The MCP and OpenClaw adapters say the same; each adapter's tests compare with ``tests/fixtures/partial-outcomes.json``."""
+    if (not isinstance(result, dict) or result.get("success") is not False
+            or result.get("created") is not True or result.get("failedPhase") != "swm-share"):
+        return None
+    job, url = result.get("recoveryJobId"), result.get("recoveryStatusUrl")
+    follow = ""
+    if job:
+        follow = f" Follow recovery job {job} with dkg ka share-job {job}" + (f" or GET {url}." if url else ".")
+    created = f"Created and sealed knowledge asset '{name}' in '{context_graph_id}'"
+    reason = result.get("error")
+    if result.get("recoveryState") == "inspection-required":
+        return tool_error(f"{created}, but {_held_share(reason, job, url)}")
+    running = result.get("recoveryState") == "pending"
+    if running:
+        text = f"{created}. Its share to Shared Working Memory is still running ({reason}); the node completes it by itself."
+    else:
+        text = f"{created}, but the node could not confirm its share to Shared Working Memory ({reason})."
+    text += (
+        f"{follow} Don't create the asset again and don't publish it yet: call dkg_knowledge_asset_share with the "
+        "same name, and publish once it says that the asset is shared."
     )
+    if not running:
+        return tool_error(text)
+    kept = {key: result[key] for key in ("created", "assertionUri", "status", "sealed", "publishReady",
+                                         "recoveryJobId", "recoveryStatusUrl") if key in result}
+    return json.dumps({**kept, "name": name, "shareRunning": True, "warning": text})
 
 
 def _annotate_share_seal(result: Any, entities: Any = None) -> Any:
@@ -2947,6 +3227,19 @@ def _annotate_vm_publish_partial(result: Any) -> Any:
     """
     if not isinstance(result, dict):
         return result
+    # 207 too: the transaction is confirmed and the entry in the graph's catalog is not
+    # recorded yet. The daemon's ``error`` moves into the warning: beside it, a published
+    # asset would read as failed.
+    if result.get("catalogObligationPending") is True:
+        return {
+            **{key: value for key, value in result.items() if key != "error"},
+            "partial": True,
+            "warning": (
+                "The knowledge asset IS published on-chain and confirmed; only its entry in the context graph's "
+                f"catalog is still pending ({result.get('error')}). Do NOT publish it again. Keep this answer and "
+                "pass it to the node operator: it holds what completes the entry."
+            ),
+        }
     context_graph_error = result.get("contextGraphError")
     if isinstance(context_graph_error, str) and context_graph_error:
         return {
@@ -3021,13 +3314,6 @@ def _binding_value(value: Any) -> str:
     return text.replace('\\"', '"').replace("\\n", "\n")
 
 
-def _keyword_overlap(text: str, keywords: List[str]) -> float:
-    lower = text.lower()
-    if not keywords:
-        return 0.0
-    return len([keyword for keyword in keywords if keyword in lower]) / len(keywords)
-
-
 def _memory_search_layer(context_graph_id: str, view: str) -> str:
     suffix = {
         "working-memory": "wm",
@@ -3038,9 +3324,20 @@ def _memory_search_layer(context_graph_id: str, view: str) -> str:
     return f"{prefix}-{suffix}"
 
 
+def _left_out_layers(layers: List[str], all_not_ready: bool) -> Dict[str, Any]:
+    """What a memory search adds to its answer when it could not read every layer."""
+    if not layers:
+        return {}
+    again = " They were not ready yet: search again in a moment." if all_not_ready else ""
+    return {"not_searched": layers, "note": "Some memory layers could not be read, so hits may be missing." + again}
+
+
 def _cache_memory_search(query: str, cache: Dict[str, Any], limit: int) -> Dict[str, Any]:
-    keywords = [k for k in query.lower().split() if len(k) >= 2]
+    keywords = _memory_search_words(query)
     hits: List[Dict[str, Any]] = []
+    cached = [str(entry.get("content", "")) for target in ("memory", "user") if isinstance(cache.get(target), list)
+              for entry in cache[target] if isinstance(entry, dict)]
+    rank_row = _memory_row_ranker(keywords, cached)
     for target in ("memory", "user"):
         entries = cache.get(target, [])
         if not isinstance(entries, list):
@@ -3057,9 +3354,11 @@ def _cache_memory_search(query: str, cache: Dict[str, Any], limit: int) -> Dict[
                 "layer": "local-cache",
                 "source": target,
                 "score": round(score, 4),
+                "_rank": rank_row(content, 1.0),
                 "path": f"local-cache://{target}/{_stable_scope_hash(content)}",
             })
-    ranked = sorted(hits, key=lambda h: float(h.get("score", 0)), reverse=True)[:limit]
+    hits.sort(key=lambda hit: hit["_rank"], reverse=True)
+    ranked = [{key: value for key, value in hit.items() if key != "_rank"} for hit in hits[:limit]]
     return {"query": query, "count": len(ranked), "scope": None, "hits": ranked, "offline": True}
 
 

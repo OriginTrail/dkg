@@ -2,7 +2,9 @@
 
 import { ethers } from 'ethers';
 
+import { RETRYABLE_JOIN_ADMISSION_ERROR_NAME } from '../../context-graph-join-admission-key-read.js';
 import type { RegisteredContextGraphAuthority } from '../../registered-context-graph-authority.js';
+import { isRetryableContextGraphAuthorityUnavailableReason } from './context-graph-authority.js';
 
 /** The member-list fields of the graph's own `_meta`. */
 interface OwnMemberListFacts {
@@ -17,8 +19,21 @@ interface JoinAdmissionMembersAgent {
     readContextGraphAuthorityFactsRevision(contextGraphId: string): string;
   };
   getMemberRecoveryRosterSource(contextGraphId: string): Promise<string[] | null>;
+  getLocalMetadataMemberRecoveryGate(contextGraphId: string): Promise<string[] | null>;
   getOwnCgMetaFacts(contextGraphId: string): Promise<OwnMemberListFacts>;
   resolveSwmRegisteredAuthority(contextGraphId: string): Promise<RegisteredContextGraphAuthority>;
+}
+
+/**
+ * The graph's member list could not be read, which says nothing about who is
+ * a member. Its name is the one the join request handler rethrows, so the
+ * requester's messenger keeps the request in its outbox and sends it again.
+ */
+export class JoinAdmissionMembersUnreadError extends Error {
+  constructor(contextGraphId: string, detail: string) {
+    super(`The member list of "${contextGraphId}" could not be read (${detail}). Try again in a moment.`);
+    this.name = RETRYABLE_JOIN_ADMISSION_ERROR_NAME;
+  }
 }
 
 /** The allowed and participant agents of the graph's own `_meta`, revoked ones left out. */
@@ -45,6 +60,12 @@ function ownMembers(facts: OwnMemberListFacts): string[] | null {
  * public graph are the curator's own list: the graph's own `_meta` only, read
  * under the authority-facts fence the unregistered roster uses. The member
  * recovery roster itself is unchanged.
+ *
+ * `null` means that the graph has no member list. A list that got no answer,
+ * or that changed while it was read, throws `JoinAdmissionMembersUnreadError`:
+ * taken for "nobody is a member", it made an invited agent wait for an
+ * approval by hand. A name that is absent on chain is an answer, and so is an
+ * authority that asking again cannot change.
  */
 export async function joinAdmissionActiveMembers(
   agentObject: object,
@@ -53,10 +74,41 @@ export async function joinAdmissionActiveMembers(
   const agent = agentObject as JoinAdmissionMembersAgent;
   const roster = await agent.getMemberRecoveryRosterSource(contextGraphId);
   if (roster !== null) return roster;
-  if ((await agent.resolveSwmRegisteredAuthority(contextGraphId)).kind !== 'public') return null;
+  // The roster is `null` for several reasons, so the registration is asked which one it was.
+  const registered = await agent.resolveSwmRegisteredAuthority(contextGraphId);
+  if (registered.kind === 'private') return [...registered.participantAgents];
+  if (registered.kind === 'unavailable') {
+    if (registered.reason === 'finalized-name-absence-unaccepted'
+      || !isRetryableContextGraphAuthorityUnavailableReason(registered.reason)) return null;
+    throw new JoinAdmissionMembersUnreadError(contextGraphId, registered.reason);
+  }
   const projection = agent.contextGraphMetaProjection;
   const revision = projection.readContextGraphAuthorityFactsRevision(contextGraphId);
-  const members = ownMembers(await agent.getOwnCgMetaFacts(contextGraphId));
-  // An authority fact written during the read invalidates it; admission retries.
-  return projection.readContextGraphAuthorityFactsRevision(contextGraphId) === revision ? members : null;
+  const members = registered.kind === 'public'
+    ? ownMembers(await agent.getOwnCgMetaFacts(contextGraphId))
+    : await agent.getLocalMetadataMemberRecoveryGate(contextGraphId);
+  // An authority fact written during the read invalidates it.
+  if (projection.readContextGraphAuthorityFactsRevision(contextGraphId) !== revision) {
+    throw new JoinAdmissionMembersUnreadError(contextGraphId, 'it changed during the read');
+  }
+  return members;
+}
+
+/**
+ * How many members a join policy's limit counts. `undefined` when the list
+ * could not be read and the caller does not need it: the owner can look at the
+ * policy, and turn open enrollment off, while the chain does not answer.
+ */
+export async function joinPolicyMemberCount(
+  agent: object,
+  contextGraphId: string,
+  required: boolean,
+): Promise<number | undefined> {
+  try {
+    const members = await joinAdmissionActiveMembers(agent, contextGraphId);
+    return new Set((members ?? []).map((address) => address.toLowerCase())).size;
+  } catch (error) {
+    if (required || !(error instanceof JoinAdmissionMembersUnreadError)) throw error;
+    return undefined;
+  }
 }

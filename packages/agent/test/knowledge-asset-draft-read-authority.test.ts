@@ -199,3 +199,73 @@ describe('dedicated draft authority retains the general graph-read contract', ()
     } finally { meta.mockRestore(); authority.mockRestore(); }
   });
 });
+
+describe('the drafts of the agents of one node', () => {
+  const graph = 'draft-readers';
+  const store = new OxigraphStore();
+  let agent: DKGAgent;
+  let owner: string;
+  let member: string;
+  const read = (callerAgentAddress: string, target: Partial<KnowledgeAssetReadInput>, options: KnowledgeAssetReadOptions = {}) =>
+    resolveKnowledgeAssetRead(agent, { cg: graph, name: 'draft', agentAddress: owner, kind: 'identifier', lookup: 'descriptor', ...target } as KnowledgeAssetReadInput,
+      { callerAgentAddress, ...options });
+
+  beforeAll(async () => {
+    agent = await DKGAgent.create({ name: graph, store, chainAdapter: new MockChainAdapter(),
+      kaNumberAllocator: new KaNumberAllocator(makeTestKaNumberStore()), nodeRole: 'edge', listenHost: '127.0.0.1', listenPort: 0 });
+    await agent.start();
+    owner = (await agent.registerAgent('owner')).agentAddress;
+    await agent.reconcileDefaultAgent();
+    expect(agent.getDefaultAgentAddress()).toBe(owner);
+    member = (await agent.registerAgent('member')).agentAddress;
+    await agent.createContextGraph({ id: graph, name: graph, accessPolicy: 1, callerAgentAddress: owner, allowedAgents: [owner, member] });
+    for (const name of ['draft', 'shared']) {
+      await agent.assertion.create(graph, name, { agentAddress: owner });
+      await agent.assertion.write(graph, name, [{ subject: `urn:asset:${name}`, predicate: 'http://schema.org/name', object: `"${name}"`, graph: '' }], { agentAddress: owner });
+      await agent.assertion.finalize(graph, name, { agentAddress: owner, authorAgentAddress: owner });
+    }
+    await agent.assertion.promote(graph, 'shared', { agentAddress: owner, authorAgentAddress: owner });
+  });
+  afterAll(async () => { try { await agent?.stop(); } finally { await store.close(); } });
+
+  it('gives an agent its own draft in any letter case, the default agent also under the peer ID of the node', async () => {
+    for (const agentAddress of [owner, owner.toLowerCase(), agent.peerId]) {
+      expect(await read(owner, { agentAddress, lookup: 'quads', layer: 'wm' })).toMatchObject({ outcome: 'admitted', target: { agentAddress } });
+    }
+    expect(await read(owner, {})).toMatchObject({ outcome: 'admitted', target: { descriptor: { name: 'draft', status: 'wm-sealed' } } });
+  });
+
+  it.each([
+    ['its quads', { lookup: 'quads' }], ['its descriptor', { layer: 'wm' }], ['a literal name', { kind: 'literal', lookup: 'none', layer: 'wm' }],
+  ] as const)('refuses a draft read that names another agent before any lookup: %s', async (_what, target) => {
+    const assertion = agent.assertion;
+    const history = vi.spyOn(assertion, 'history');
+    const facade = vi.spyOn(agent, 'assertion', 'get').mockReturnValue(assertion);
+    try {
+      expect(await read(member, target as Partial<KnowledgeAssetReadInput>)).toMatchObject({ outcome: 'refused', target: null });
+      expect(await read(member, { ...target, agentAddress: agent.peerId } as Partial<KnowledgeAssetReadInput>)).toMatchObject({ outcome: 'refused' });
+      expect(history).not.toHaveBeenCalled();
+    } finally { facade.mockRestore(); history.mockRestore(); }
+  });
+
+  it('has no descriptor for the draft of another agent, by name or by number', async () => {
+    const number = (await read(owner, {})).target?.descriptor?.kaNumber;
+    expect(number).toBeDefined();
+    const byNumber = { name: `${owner}:${number}`, agentAddress: member };
+    expect(await read(member, {})).toMatchObject({ outcome: 'admitted', target: { name: 'draft', descriptor: null } });
+    for (const lookup of ['descriptor', 'quads'] as const) {
+      expect(await read(member, { ...byNumber, lookup })).toMatchObject({ outcome: 'admitted', target: { name: byNumber.name, descriptor: null } });
+    }
+    expect(await read(owner, { ...byNumber, agentAddress: owner })).toMatchObject({ target: { name: 'draft', descriptor: { status: 'wm-sealed' } } });
+  });
+
+  it('keeps the descriptor of a shared asset open to the readers of the graph', async () => {
+    expect(await read(member, { name: 'shared' })).toMatchObject({ outcome: 'admitted', target: { descriptor: { name: 'shared', status: 'swm-shared' } } });
+  });
+
+  it('lets a caller that administers the node name any agent', async () => {
+    for (const target of [{ lookup: 'quads', layer: 'wm' }, { lookup: 'descriptor' }] as const) {
+      expect(await read(member, target, { readsEveryDraft: true })).toMatchObject({ outcome: 'admitted', target: { agentAddress: owner } });
+    }
+  });
+});

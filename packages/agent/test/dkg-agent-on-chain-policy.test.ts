@@ -103,7 +103,7 @@ async function callPolicy(stub: AgentStub, contextGraphId: string) {
 interface AckCurationStub {
   onChainAccessPolicyCache: Map<string, number>;
   /** Rows by local id: the local shortcut answers only for a row bound to its own slot. */
-  subscribedContextGraphs?: Map<string, { onChainId?: string }>;
+  subscribedContextGraphs: Map<string, { onChainId?: string }>;
   isPrivateContextGraph: (id: string) => Promise<boolean>;
   chain: ChainStub;
   log: { warn: (ctx: unknown, msg: string) => void };
@@ -112,6 +112,7 @@ interface AckCurationStub {
 function makeAckCurationStub(overrides: Partial<AckCurationStub> = {}): AckCurationStub {
   return {
     onChainAccessPolicyCache: new Map(),
+    subscribedContextGraphs: new Map(),
     isPrivateContextGraph: recorder(async () => false),
     chain: {},
     log: { warn: recorder(() => undefined) },

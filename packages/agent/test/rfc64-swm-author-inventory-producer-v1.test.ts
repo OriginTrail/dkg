@@ -89,10 +89,10 @@ describe('RFC-64 SWM author inventory producer', () => {
     const first = await maintainRfc64SwmAuthorInventoryV1(inventory, input(ROW_A));
     expect(first.snapshot.head.objectType).toBe(SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1);
     const home = directories[0]!;
-    expect(planRfc64InventoryRollbackV1(home, 6).action).toBe('none');
+    expect(planRfc64InventoryRollbackV1(home, 6).action).toBe('downgrade');
     inventory.close();
     const legacyReady = await prepareRfc64InventoryForRollbackV1(home, 6);
-    expect(legacyReady.outcome).toBe('compatible');
+    expect(legacyReady.outcome).toBe('downgraded');
     legacyReady.release();
     const writer = await openInventoryV1(home);
     foundations.push(writer);
@@ -112,6 +112,11 @@ describe('RFC-64 SWM author inventory producer', () => {
         .rejects.toMatchObject({ reason: 'incompatible-inventory-head' });
     }
     expect(beforeChange).not.toHaveBeenCalled();
+    // A target that reads schema v7 also reads the larger local head.
+    expect(planRfc64InventoryRollbackV1(home, 7).action).toBe('none');
+    const kept = await prepareRfc64InventoryForRollbackV1(home, 7);
+    expect(kept.outcome).toBe('compatible');
+    kept.release();
     const reopened = await openInventoryV1(home);
     foundations.push(reopened);
     const persisted = reopened.readSwmAuthorInventorySnapshotV1(SCOPE_DIGEST, AUTHOR)!;
@@ -123,7 +128,7 @@ describe('RFC-64 SWM author inventory producer', () => {
     expect(replay.status).toBe('existing');
     expect(replay.snapshot.head.objectDigest).toBe(second.snapshot.head.objectDigest);
     expect(sign).toHaveBeenCalledTimes(1);
-  }, 120000);
+  }, 240_000);
 
   it('initializes a multi-row inventory with one signature and replays idempotently', async () => {
     const inventory = await createInventory();
@@ -463,6 +468,69 @@ describe('RFC-64 SWM author inventory producer', () => {
     expect(staleConfirmation).toMatchObject({ status: 'absent', attempts: 1 });
     expect(staleConfirmation.snapshot?.head.objectDigest).toBe(newer.snapshot.head.objectDigest);
     expect(staleConfirmation.snapshot?.rows).toEqual([ROW_A_V2]);
+  });
+
+  it('keeps the row of the same content shared again when the row of the earlier share is to go', async () => {
+    const inventory = await createInventory();
+    const again = { ...ROW_A, shareOperationId: 'shared-again' } as typeof ROW_A;
+    await maintainRfc64SwmAuthorInventoryV1(inventory, input(again));
+    const remove = (shareOperationId: typeof ROW_A.shareOperationId) => removeRfc64SwmAuthorInventoryRowV1(inventory, {
+      scope: SCOPE,
+      expectedRow: { ...exactRemovalIdentity(ROW_A), shareOperationId },
+      issuedAt: '1700000000300' as TimestampMsV1,
+      signer: input(ROW_A).signer,
+    });
+    expect(await remove(ROW_A.shareOperationId)).toMatchObject({ status: 'absent', snapshot: { rows: [again] } });
+    expect(await remove(again.shareOperationId)).toMatchObject({ status: 'applied', snapshot: { rows: [] } });
+  });
+
+  it('removes several rows in one signed successor, and keeps one that was shared again meanwhile', async () => {
+    const inventory = await createInventory();
+    const sign = vi.fn((digest: `0x${string}`) => wallet.signMessage(digest));
+    const before = await mergeRfc64SwmAuthorInventoryRowsV1(inventory, exactMergeInput([ROW_A, ROW_B, ROW_C], sign));
+    const identity = (row: typeof ROW_A, shareOperationId = row.shareOperationId) => ({ ...exactRemovalIdentity(row), shareOperationId });
+    const removed = await removeRfc64SwmAuthorInventoryRowV1(inventory, {
+      scope: SCOPE,
+      expectedRow: identity(ROW_A),
+      moreRows: [identity(ROW_B, 'an-earlier-share' as typeof ROW_B.shareOperationId), identity(ROW_C)],
+      issuedAt: '1700000000300' as TimestampMsV1,
+      signer: { issuer: AUTHOR, signDigest: sign },
+    });
+    expect(removed).toMatchObject({ status: 'applied', removedRows: 2, snapshot: { rows: [ROW_B] } });
+    expect(removed.snapshot!.head.payload.previousHeadDigest).toBe(before.snapshot.head.objectDigest);
+    expect(sign).toHaveBeenCalledTimes(2);
+    inventory.close();
+    const reopened = await openInventoryV1(directories[0]!);
+    foundations.push(reopened);
+    expect(reopened.readSwmAuthorInventorySnapshotV1(SCOPE_DIGEST, AUTHOR)).toEqual(removed.snapshot);
+  });
+
+  it('keeps a row that is shared again while the removal of several is being signed', async () => {
+    const inventory = await createInventory();
+    await mergeRfc64SwmAuthorInventoryRowsV1(inventory, exactMergeInput([ROW_A, ROW_B, ROW_C]));
+    // The same content once more: only the operation differs.
+    const again = { ...ROW_B, shareOperationId: 'shared-again' } as typeof ROW_B;
+    const identity = (row: typeof ROW_A) => ({ ...exactRemovalIdentity(row), shareOperationId: row.shareOperationId });
+    let signed = 0;
+    const removed = await removeRfc64SwmAuthorInventoryRowV1(inventory, {
+      scope: SCOPE,
+      expectedRow: identity(ROW_A),
+      moreRows: [identity(ROW_B)],
+      issuedAt: '1700000000300' as TimestampMsV1,
+      signer: {
+        issuer: AUTHOR,
+        signDigest: async (digest) => {
+          signed += 1;
+          if (signed === 1) await maintainRfc64SwmAuthorInventoryV1(inventory, input(again));
+          return wallet.signMessage(digest);
+        },
+      },
+    });
+    expect(removed).toMatchObject({ status: 'applied', attempts: 2, removedRows: 1, snapshot: { rows: [again, ROW_C] } });
+    inventory.close();
+    const reopened = await openInventoryV1(directories[0]!);
+    foundations.push(reopened);
+    expect(reopened.readSwmAuthorInventorySnapshotV1(SCOPE_DIGEST, AUTHOR)).toEqual(removed.snapshot);
   });
 
   it('re-reads a real winning writer before rebuilding a removal retry', async () => {

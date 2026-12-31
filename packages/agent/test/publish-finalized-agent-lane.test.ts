@@ -112,10 +112,12 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
     const warnings: string[] = [];
 
     const agent = Object.create(DKGAgent.prototype) as any;
+    agent.writeLocks = new Map();
     agent.store = store;
     agent.config = confirmedPublicationCatalogConfigV1();
     agent.chain = {};
     agent.defaultAgentAddress = DEFAULT_AGENT;
+    agent.localAgents = new Map();
     Object.defineProperty(agent, 'peerId', {
       value: '12D3KooWQz2bQbQueABKRSjV9koF8VYsXk5TdCsUmPf5zAEZg3q6',
       configurable: true,
@@ -217,10 +219,12 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
     await store.insert(buildGraphSeal(assertionUri));
 
     const agent = Object.create(DKGAgent.prototype) as any;
+    agent.writeLocks = new Map();
     agent.store = store;
     agent.config = confirmedPublicationCatalogConfigV1();
     agent.chain = {};
     agent.defaultAgentAddress = AGENT_B;
+    agent.localAgents = new Map();
     Object.defineProperty(agent, 'peerId', { value: 'peer-source-empty', configurable: true });
     agent.log = makeLog();
     agent.publisher = {
@@ -269,10 +273,12 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
 
     let publishCalls = 0;
     const agent = Object.create(DKGAgent.prototype) as any;
+    agent.writeLocks = new Map();
     agent.store = store;
     agent.config = confirmedPublicationCatalogConfigV1();
     agent.chain = {};
     agent.defaultAgentAddress = AGENT_B;
+    agent.localAgents = new Map();
     Object.defineProperty(agent, 'peerId', { value: 'peer-legacy-finalized', configurable: true });
     agent.log = makeLog();
     agent.publisher = {
@@ -315,10 +321,12 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
     const cleanupCalls: any[][] = [];
     const updateCalls: any[][] = [];
     const agent = Object.create(DKGAgent.prototype) as any;
+    agent.writeLocks = new Map();
     agent.store = store;
     agent.config = confirmedPublicationCatalogConfigV1();
     agent.chain = {};
     agent.defaultAgentAddress = AGENT_B;
+    agent.localAgents = new Map();
     Object.defineProperty(agent, 'peerId', { value: 'peer-update', configurable: true });
     agent.log = makeLog();
     agent.publisher = {
@@ -385,10 +393,12 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
     let swmLoads = 0;
     let publishes = 0;
     const agent = Object.create(DKGAgent.prototype) as any;
+    agent.writeLocks = new Map();
     agent.store = store;
     agent.config = confirmedPublicationCatalogConfigV1();
     agent.chain = {};
     agent.defaultAgentAddress = AGENT_B;
+    agent.localAgents = new Map();
     Object.defineProperty(agent, 'peerId', { value: 'peer-namespace', configurable: true });
     agent.log = makeLog();
     agent.publisher = {

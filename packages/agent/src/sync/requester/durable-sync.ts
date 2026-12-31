@@ -9,7 +9,7 @@ import type { DurableMetaContinuation } from './durable-meta-continuation.js';
 import type { GraphOwnedRecoveryContext } from './graph-owned-recovery.js';
 import { verifyDurablePage } from './durable-verified-page.js';
 export type { DurableMetaContinuation, DurableMetaContinuationState } from './durable-meta-continuation.js';
-import type { DurableRecoveryRoundDecision, DurableRecoveryRoundOutcome } from '../durable-recovery-round.js';
+import type { DurableResumeRejection, DurableRecoveryRoundDecision, DurableRecoveryRoundOutcome } from '../durable-recovery-round.js';
 import type { VerifiedDurableBoundary } from '../durable-recovery-boundary-seed.js';
 import type { DetailedDurableSyncResult } from './durable-sync-result.js';
 import { randomUUID } from 'node:crypto';
@@ -20,6 +20,7 @@ import type { Quad } from '@origintrail-official/dkg-storage';
 import type { PhaseCallback } from '@origintrail-official/dkg-publisher';
 import type { DurableBatchVerificationMode } from '../../sync-verify-worker.js';
 import {
+  didSyncFailAfterAnswer,
   didSyncPeerRespond,
   isSyncBackoffWorthyError,
   isSyncPermanentRejection,
@@ -52,18 +53,21 @@ import {
 } from './verified-asset-preparation.js';
 import type { DurableSyncBudget } from './durable-sync-budget.js';
 import { prepareDurableHoldingsPhase, type PreparedDurableDataStrategy } from './durable-holdings-phase.js';
-import { type DurableDataStrategy } from './durable-data-holdings.js';
+import type { DurableDataStrategy, FullRoundContinuation } from './durable-data-holdings.js';
 import {
   normalizeDurableSyncContext,
   type LegacyDurableSyncContext, type NormalizedDurableSyncContext,
 } from './durable-sync-compat.js';
 import {
   exactAssetFetchSessionPolicy,
+  exactPhaseAnswered,
   mergeExactAssetResponderCapability,
   mergeExactDurableFetchDisposition,
+  mergeExactExchangeInterruption,
   type ExactAssetFetchSessionPolicy,
   type ExactAssetResponderCapability,
   type ExactDurableFetchDisposition,
+  type ExactExchangeInterruption,
 } from './exact-durable-fetch.js';
 import {
   exactAssetUalsForSelection,
@@ -71,7 +75,6 @@ import {
   type ExactAssetCommitment,
   type UalOnlyExactAssetSelection,
 } from '../exact-assets.js';
-
 export {
   createContextGraphSyncDeadline,
   createDurableMetaPhaseFetchDeadline,
@@ -164,7 +167,7 @@ export interface DurableSyncFetchRequest {
    */
   readonly forceFreshSession?: boolean;
   /** Soft, progress-only page boundary supplied by a recovery owner. */
-  readonly shouldStopAfterPage?: (progress: SyncPageProgress) => boolean;
+  readonly shouldStopAfterPage?: (progress: SyncPageProgress) => boolean | 'complete';
   readonly returnAcceptedPrefixOnRetryableTransportFailure?: boolean;
   readonly requesterScope?: SyncCheckpointScope;
   /** Proof bytes own an invocation-local page/session store with terminal cleanup. */
@@ -179,6 +182,8 @@ export type DurableSyncPhaseRequest = Pick<DurableSyncFetchRequest,
 
 export interface DurableSyncStoreInsertRequest {
   readonly quads: Quad[];
+  /** The peer that served the quads. */
+  readonly fromPeerId?: string;
   /** Whole-operation cancellation only; plain inserts have no auth deadline. */
   readonly signal?: AbortSignal;
 }
@@ -234,6 +239,8 @@ export interface DurableSyncCommonPorts {
   /** Whole-operation cancellation propagated by bounded foreground callers. */
   signal?: AbortSignal;
   contentProofs?: HeldAssetContentSource;
+  /** Verified rows without those that another kept context graph owns; `records` is the page's metadata. */
+  ownRows?: (contextGraphId: string, rows: Quad[], records: readonly Quad[]) => Quad[];
   stopOnBackoffWorthyFailure?: boolean;
   processDurableBatchInWorker: (
     dataQuads: Quad[],
@@ -371,8 +378,8 @@ interface DurableGraphExecutionResult extends Omit<DurableSyncExecutionResult, '
   /** Unfinalized physical counters and terminal boundaries fold without losing evidence. */
   readonly progress: DurableSyncAccumulator;
   readonly dataStrategy?: DurableDataStrategy<unknown, {
-    readonly graphScoped: boolean; readonly continuation: 'full-graph' | 'reconsider-holdings' }>;
-  readonly rejectedResumeOffset?: number;
+    readonly graphScoped: boolean; readonly continuation: FullRoundContinuation }>;
+  readonly resumeRejection?: DurableResumeRejection;
   readonly continueFanout: boolean;
 }
 interface DurableGraphExecutionContext extends Omit<InternalDurableSyncContext, 'contextGraphIds'> {
@@ -427,10 +434,10 @@ export async function runGraphOwnedDurableSyncDetailed(
     : strategy.kind === 'full' ? (strategy.graphScoped
       ? { strategy: 'full', continuation: strategy.continuation } : { strategy: 'legacy' })
     : strategy.kind === 'held' ? { strategy: 'held' }
-    : { strategy: 'exact-missing', batches: strategy.batches };
+    : { strategy: 'exact-missing', batches: strategy.batches, unchecked: strategy.unchecked };
   return { result: finishDurableSync(sharedContext, graph.progress),
-    decision: graph.rejectedResumeOffset === undefined ? decision
-      : { ...decision, rejectedResumeOffset: graph.rejectedResumeOffset } };
+    decision: graph.resumeRejection === undefined ? decision
+      : { ...decision, resumeRejection: graph.resumeRejection } };
 }
 
 export async function runChallengeExactAssetFetch(
@@ -472,6 +479,7 @@ async function runDurableSyncWithBudget(context: InternalDurableSyncContext): Pr
   const progress = createDurableSyncAccumulator();
   let exactFetchDisposition: ExactDurableFetchDisposition | undefined;
   let exactResponderCapability: ExactAssetResponderCapability | undefined;
+  let exactExchangeInterruption: ExactExchangeInterruption | undefined;
   for (const [index, contextGraphId] of contextGraphIds.entries()) {
     const graph = await executeDurableGraph({ ...sharedContext, contextGraphId,
       remainingContextGraphs: contextGraphIds.length - index });
@@ -479,6 +487,7 @@ async function runDurableSyncWithBudget(context: InternalDurableSyncContext): Pr
     if (graph.exactFetchDisposition !== undefined) {
       exactFetchDisposition = mergeExactDurableFetchDisposition(exactFetchDisposition, graph.exactFetchDisposition);
       exactResponderCapability = mergeExactAssetResponderCapability(exactResponderCapability, graph.exactResponderCapability);
+      exactExchangeInterruption = mergeExactExchangeInterruption(exactExchangeInterruption, graph.exactExchangeInterruption);
     }
     if (!graph.continueFanout) break;
   }
@@ -486,6 +495,7 @@ async function runDurableSyncWithBudget(context: InternalDurableSyncContext): Pr
     result: finishDurableSync(context, progress),
     ...(exactFetchDisposition ? { exactFetchDisposition } : {}),
     ...(exactResponderCapability ? { exactResponderCapability } : {}),
+    ...(exactExchangeInterruption ? { exactExchangeInterruption } : {}),
   };
 }
 
@@ -537,6 +547,15 @@ async function executeDurableGraph(
   const accumulator = createDurableSyncAccumulator();
   let exactFetchDisposition: ExactDurableFetchDisposition | undefined;
   let exactResponderCapability: ExactAssetResponderCapability | undefined;
+  // How the exchange stopped early, decided as each phase returns (in the phase
+  // fetcher) or fails (in the catch): a META cut short is rejected before any
+  // phase accounting runs.
+  let exactExchangeInterruption: ExactExchangeInterruption | undefined;
+  let responderAnswered = false;
+  const notePhaseReturned = (phase: SyncPageResult) => {
+    if (exactPhaseAnswered(phase)) responderAnswered = true;
+    if (responderAnswered && (phase.timedOut || phase.planChanged)) exactExchangeInterruption ??= 'phase-timed-out';
+  };
 
   const recordPhaseOutcome = (
     result: SyncPageResult,
@@ -598,7 +617,7 @@ async function executeDurableGraph(
   const settlement = new DurableGraphSettlementGuard(() => {
     if (signal?.aborted) throw normalizeDurableSyncAbortReason(signal.reason);
   }, context.contentProofs);
-  let rejectedResumeOffset: number | undefined;
+  let resumeRejection: DurableResumeRejection | undefined;
   let graphDataStrategy: DurableGraphExecutionResult['dataStrategy'];
   let activePhase: 'fetch' | 'verify' | 'store' | undefined;
   let peerRespondedForContextGraph = false;
@@ -613,9 +632,12 @@ async function executeDurableGraph(
   };
 
   const finishGraph = (continueFanout = true): DurableGraphExecutionResult => ({
-    progress: accumulator, dataStrategy: graphDataStrategy, rejectedResumeOffset, continueFanout,
+    progress: accumulator, dataStrategy: graphDataStrategy, resumeRejection, continueFanout,
     ...(exactFetchDisposition ? { exactFetchDisposition } : {}),
     ...(exactResponderCapability ? { exactResponderCapability } : {}),
+    // A cancelled exchange was not interrupted by its responder, whatever it saw first.
+    ...(exactFetchDisposition && exactExchangeInterruption && !signal?.aborted
+      ? { exactExchangeInterruption } : {}),
   });
 
   try {
@@ -660,11 +682,11 @@ async function executeDurableGraph(
     logInfo(ctx, `Syncing context graph "${pid}" from ${remotePeerId}`);
 
     const skipAgentsMeta = pid === SYSTEM_CONTEXT_GRAPHS.AGENTS && syncAgentsMeta === false;
-    const createPhaseFetcher = (durableMetaContinuation?: DurableMetaContinuation, durableResumeBoundary?: VerifiedDurableBoundary) => (
+    const createPhaseFetcher = (durableMetaContinuation?: DurableMetaContinuation, durableResumeBoundary?: VerifiedDurableBoundary) => async (
       request: DurableSyncPhaseRequest,
     ): Promise<SyncPageResult> => {
       const { phase } = request;
-      return fetchSyncPages({
+      const result = await fetchSyncPages({
         ...request,
         ctx,
         remotePeerId,
@@ -691,6 +713,9 @@ async function executeDurableGraph(
         ephemeralRequesterState: isProofOnlyChallengeFetch || undefined,
         fetchContext: fetchContext(phase === 'meta' ? metaFetchDeadline : deadline),
       });
+      // Each phase as it returned, before any projection or rejection.
+      notePhaseReturned(result);
+      return result;
     };
     // One graph scope owns phase order, accounting, checkpoint effects and finalization.
     const continuation = dataPolicy?.metaContinuation;
@@ -726,7 +751,7 @@ async function executeDurableGraph(
       requireCompleteSnapshot: onVerifiedFullSnapshot !== undefined,
       fetchData: createPhaseFetcher(undefined, dataPlan.kind === 'full' ? dataPlan.boundary : undefined),
       settlement, events: { peerResponded: () => { peerRespondedForContextGraph = true; },
-        rejectResume: offset => { rejectedResumeOffset = offset; } },
+        rejectResume: rejection => { resumeRejection = rejection; } },
     });
     endPhase();
     const fetchDurationMs = Date.now() - fetchStartedAt;
@@ -792,6 +817,8 @@ async function executeDurableGraph(
     if (isSyncTargetSupersededError(pidErr)) {
       // The node adopted this name-hash id's cleartext id mid-sync. Nothing
       // was written under the retired id, and it is no fault of the peer.
+      // Like a cancellation, it leaves no exchange interrupted.
+      exactExchangeInterruption = undefined;
       logDebug(ctx, `Sync for context graph "${pid}" from ${remotePeerId} stopped: ${pidErr.message}`);
       return finishGraph(!signal?.aborted);
     }
@@ -816,6 +843,12 @@ async function executeDurableGraph(
     const backoffWorthy = isSyncBackoffWorthyError(pidErr);
     if (backoffWorthy) {
       recordDurableSyncDiagnostics(accumulator, { backoffWorthyFailures: 1 });
+    }
+    // The transport tags every failed send. It counts as an interruption once
+    // the responder had answered: an earlier phase showed it, or the failing
+    // phase had delivered a page before its transport failed.
+    if ((responderAnswered || didSyncFailAfterAnswer(pidErr)) && isSyncTransportFailure(pidErr)) {
+      exactExchangeInterruption ??= 'transport-failed';
     }
     if ((pidErr as Error & { syncDenied?: boolean }).syncDenied) {
       onAccessDenied?.(pid);

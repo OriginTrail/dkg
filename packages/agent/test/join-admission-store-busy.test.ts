@@ -17,6 +17,7 @@ import {
   isStoreUnavailableForKeyRead,
   type JoinAdmissionKeyReadTiming,
 } from '../src/context-graph-join-admission-key-read.js';
+import { JoinAdmissionMembersUnreadError } from '../src/internal/context-graph-authority/join-admission-members.js';
 import type { ContextGraphJoinAdmissionLockToken } from '../src/context-graph-join-admission-lock.js';
 import type { PreparedContextGraphAgentInviteMutation } from '../src/dkg-agent-context-graph.js';
 import type {
@@ -101,6 +102,8 @@ function harness(keyReads: Array<() => void>, overrides: Partial<ContextGraphJoi
     assertAlreadyMemberDelegationRefresh: async () => {},
     prepareMemberRefresh: async () => ({}) as PreparedContextGraphAgentInviteMutation,
     commitPreparedMemberRefresh: async () => {},
+    hasRejectedJoinRequest: async () => false,
+    notifyJoinRejection: () => {},
     getJoinRequestStatus: async () => null,
     hasJoinRequestRecord: async () => true,
     markJoinRequestApproved: async () => {},
@@ -178,7 +181,8 @@ describe('automatic join admission when the store is busy (#3366)', () => {
     expect(host.getRetryableAdmission(CONTEXT_GRAPH, signed)).toBeNull();
     expect(host.commitPreparedJoinRequestApproval).not.toHaveBeenCalled();
     expect(policyStore.markAutomaticApprovalRepairPending).not.toHaveBeenCalled();
-    expect(host.emitPendingJoinRequest).not.toHaveBeenCalled();
+    // The request is stored and undecided. Its repeat is not new, so the owner hears of it now or never.
+    expect(host.emitPendingJoinRequest).toHaveBeenCalledTimes(1);
     expect(pendingAudit()).toEqual([]);
   });
 
@@ -267,12 +271,158 @@ describe('automatic join admission when the store is busy (#3366)', () => {
       `Automatic join admission for "${CONTEXT_GRAPH}" could not release its approval reservation: ledger unavailable`);
   });
 
+  it.each([
+    ['policy-mode', 'policy-disabled-before-commit'],
+    ['policy-epoch', 'policy-disabled-before-commit'],
+    ['policy-owner', 'policy-disabled-before-commit'],
+    ['target-error', 'policy-target-invalid-before-commit:authority changed'],
+    ['target-owner', 'policy-owner-changed-before-commit'],
+    ['member-cap', 'member-cap-reached-before-commit'],
+  ] as const)('releases the reservation if %s changes before the membership commit', async (change, reason) => {
+    let reserved = false;
+    const otherOwnerDid = `did:dkg:agent:${AGENT}`;
+    const run = harness([ok], {
+      assertJoinPolicyTarget: async () => {
+        if (reserved && change === 'target-error') throw new Error('authority changed');
+        return { ownerDid: reserved && change === 'target-owner' ? otherOwnerDid : OWNER_DID,
+          ownerAgentAddress: OWNER_ADDRESS, memberCount: 1 };
+      },
+      getActiveMembers: async () => reserved && change === 'member-cap'
+        ? Array.from({ length: POLICY.maxMembers! }, (_, index) => `0x${index.toString(16).padStart(40, '0')}`)
+        : [OWNER_ADDRESS],
+    });
+    run.policyStore.load.mockImplementation(async () => ({
+      ...POLICY,
+      ...(reserved && change === 'policy-mode' ? { mode: 'manual' as const } : {}),
+      ...(reserved && change === 'policy-epoch' ? { updatedAt: POLICY.updatedAt + 1 } : {}),
+      ...(reserved && change === 'policy-owner' ? { ownerDid: otherOwnerDid } : {}),
+    }));
+    run.policyStore.reserveAutomaticApproval.mockImplementation(async () => {
+      reserved = true;
+      return { allowed: true, contextGraphApprovalsLastHour: 1, nodeApprovalsLastHour: 1 };
+    });
+    await expect(run.process()).resolves.toMatchObject({ status: 'pending', autoApproved: false, reason });
+    expect(reserved).toBe(true);
+    expect(run.policyStore.releaseAutomaticApproval).toHaveBeenCalledTimes(1);
+    expect(run.policyStore.releaseAutomaticApproval).toHaveBeenCalledWith(expect.objectContaining({ reason }));
+    expect(run.pendingAudit()).toEqual([expect.objectContaining({ reason,
+      eventType: change === 'member-cap' ? 'join_admission_throttled' : 'join_auto_decision' })]);
+    expect(run.policyStore.markAutomaticApprovalRepairPending).not.toHaveBeenCalled();
+    expect(run.host.commitPreparedJoinRequestApproval).not.toHaveBeenCalled();
+    expect(run.host.markRetryableAdmission).not.toHaveBeenCalled();
+  });
+
+  it.each(['prepare', 'repair-record-false', 'repair-record-error'] as const)(
+    'releases exactly once when preparation ends at %s', async step => {
+      const run = harness([ok], step === 'prepare' ? {
+        prepareJoinRequestApproval: async () => { throw new Error('preparation failed'); },
+      } : {});
+      if (step === 'repair-record-false') run.policyStore.markAutomaticApprovalRepairPending.mockResolvedValueOnce(false);
+      if (step === 'repair-record-error') run.policyStore.markAutomaticApprovalRepairPending.mockRejectedValueOnce(new Error('ledger unavailable'));
+      await expect(run.process()).resolves.toMatchObject({ status: 'pending', autoApproved: false });
+      expect(run.policyStore.releaseAutomaticApproval).toHaveBeenCalledTimes(1);
+      expect(run.pendingAudit()).toHaveLength(1);
+      expect(run.host.commitPreparedJoinRequestApproval).not.toHaveBeenCalled();
+      expect(run.host.markRetryableAdmission).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['membership', 'audit', 'profile', 'notice'] as const)(
+    'retains the repair reservation after a %s commit failure, and tells the owner of the stored request', async step => {
+      const fail = () => { throw new Error('commit interrupted'); };
+      const run = harness([ok], {
+        ...(step === 'membership' ? { commitPreparedJoinRequestApproval: async () => fail() } : {}),
+        ...(step === 'profile' ? { publishApprovalAuthorityProfile: async () => fail() } : {}),
+        ...(step === 'notice' ? { notifyJoinApproval: fail } : {}),
+      });
+      if (step === 'audit') run.policyStore.commitAutomaticApproval.mockResolvedValueOnce(false);
+      await expect(run.process()).rejects.toMatchObject({ name: 'RetryableJoinAdmissionError' });
+      expect(run.policyStore.markAutomaticApprovalRepairPending).toHaveBeenCalledTimes(1);
+      expect(run.policyStore.releaseAutomaticApproval).not.toHaveBeenCalled();
+      expect(run.host.markRetryableAdmission).toHaveBeenCalledWith(CONTEXT_GRAPH, run.signed, POLICY.updatedAt);
+      expect(run.pendingAudit()).toEqual([]);
+      expect(run.host.emitPendingJoinRequest).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it('logs no warning for a request a manual policy keeps pending', async () => {
     const { policyStore, process, log, pendingAudit } = harness([ok]);
     policyStore.load.mockResolvedValue({ ...POLICY, mode: 'manual' });
 
     await expect(process()).resolves.toMatchObject({ status: 'pending', reason: 'manual-policy' });
     expect(log.warn).not.toHaveBeenCalled();
+    expect(pendingAudit()).toEqual([]);
+  });
+});
+
+describe('join admission when the member list cannot be read', () => {
+  const unread = () => { throw new JoinAdmissionMembersUnreadError(CONTEXT_GRAPH, 'chain-access-policy-timeout'); };
+
+  it('does not finish a recorded approval that the owner has rejected since', async () => {
+    const run = harness([ok], {
+      getActiveMembers: async () => [OWNER_ADDRESS, AGENT], hasRejectedJoinRequest: async () => true,
+    });
+    run.policyStore.getAutomaticApprovalRepair.mockResolvedValue(
+      { policyEpoch: POLICY.updatedAt, actor: OWNER_DID, agentAddress: AGENT } as never,
+    );
+
+    await expect(run.process()).rejects.toThrow(/already rejected/);
+    expect(run.policyStore.commitAutomaticApproval).not.toHaveBeenCalled();
+    expect(run.host.notifyJoinApproval).not.toHaveBeenCalled();
+  });
+
+  it('finishes a recorded approval with the repeat, when the list could not be read at first', async () => {
+    let answers = false;
+    const storePendingJoinRequest = vi.fn(async () => true);
+    const run = harness([ok], {
+      getActiveMembers: async () => (answers ? [OWNER_ADDRESS, AGENT] : unread()), storePendingJoinRequest,
+    });
+    run.policyStore.getAutomaticApprovalRepair.mockResolvedValue(
+      { policyEpoch: POLICY.updatedAt, actor: OWNER_DID, agentAddress: AGENT } as never,
+    );
+
+    await expect(run.process()).rejects.toBeInstanceOf(JoinAdmissionMembersUnreadError);
+    expect(run.policyStore.commitAutomaticApproval).not.toHaveBeenCalled();
+    expect(run.host.notifyJoinApproval).not.toHaveBeenCalled();
+    expect(run.pendingAudit()).toEqual([]);
+
+    answers = true;
+    await expect(run.process()).resolves.toEqual({ status: 'approved', autoApproved: true, alreadyMember: true });
+    expect(run.policyStore.commitAutomaticApproval).toHaveBeenCalledTimes(1);
+    expect(run.host.notifyJoinApproval).toHaveBeenCalledTimes(1);
+    // The approval was given before, so the request never waits for the owner again.
+    expect(storePendingJoinRequest).not.toHaveBeenCalled();
+  });
+
+  it('does not compare the member limit with a count that could not be read', async () => {
+    const { host, policyStore, process, pendingAudit } = harness([ok], {
+      assertJoinPolicyTarget: async () => unread(),
+    });
+
+    await expect(process()).rejects.toBeInstanceOf(JoinAdmissionMembersUnreadError);
+    expect(policyStore.reserveAutomaticApproval).not.toHaveBeenCalled();
+    expect(host.commitPreparedJoinRequestApproval).not.toHaveBeenCalled();
+    expect(pendingAudit()).toEqual([]);
+  });
+
+  it.each(['count', 'list'] as const)('admits nobody when the %s before the commit cannot be read', async (last) => {
+    let reserved = false;
+    const target = { ownerDid: OWNER_DID, ownerAgentAddress: OWNER_ADDRESS, memberCount: 1 };
+    const { host, policyStore, process, pendingAudit } = harness([ok], {
+      assertJoinPolicyTarget: async () => (reserved && last === 'count' ? unread() : target),
+      getActiveMembers: async () => (reserved && last === 'list' ? unread() : [OWNER_ADDRESS]),
+    });
+    policyStore.reserveAutomaticApproval.mockImplementation(async () => {
+      reserved = true;
+      return { allowed: true, contextGraphApprovalsLastHour: 1, nodeApprovalsLastHour: 1 };
+    });
+
+    await expect(process()).rejects.toBeInstanceOf(JoinAdmissionMembersUnreadError);
+    expect(reserved).toBe(true);
+    expect(host.commitPreparedJoinRequestApproval).not.toHaveBeenCalled();
+    expect(policyStore.releaseAutomaticApproval).toHaveBeenCalledTimes(1);
+    expect(policyStore.releaseAutomaticApproval)
+      .toHaveBeenCalledWith(expect.objectContaining({ reason: 'member-list-unread-before-commit' }));
     expect(pendingAudit()).toEqual([]);
   });
 });

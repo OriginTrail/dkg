@@ -54,12 +54,13 @@ const GRAPH_REFERENCE_FILES: Readonly<Record<string, string>> = {
  */
 const SITE_FILES: Readonly<Record<string, readonly OptionsClass[]>> = {
   [`${SRC}async-promote-queue-impl.ts`]: ['control'],
+  [`${SRC}promote-worker-snapshot.ts`]: ['control'],
   [`${SRC}bound-promote-job.ts`]: ['control'],
   [`${SRC}share-reconciliation-inventory.ts`]: ['control'],
   [`${SRC}promote-job-retirement.ts`]: ['control'],
   [`${SRC}promote-job-page.ts`]: ['control'],
   [`${SRC}promote-job-listing.ts`]: ['control'],
-  [`${SRC}promote-post-commit-sweep.ts`]: [],
+  [`${SRC}promote-replay-reader.ts`]: ['control'],
   [`${SRC}async-promote-ownership.ts`]: ['parameter', 'reader'],
   [`${SRC}async-queue-depth.ts`]: ['parameter', 'monitoring'],
   [`${SRC}promote-admission-persistence.ts`]: [],
@@ -233,7 +234,7 @@ describe('the scanners report what they must', () => {
       "await this.store.query(sql);",
       "await this.store.query(sql, controlStoreOptions('publisher', 'publisher.asyncLift.e'));",
       "await deleteByPatternWithoutCount(this.store, pattern, { source: 'publisher.asyncPromote.f' });",
-      "await replaceSubjectAtomicallyOrFallback(store, graph, subject, quads, 'publisher.asyncPromote.g');",
+      "await replaceSubjectAtomicallyOrFallback(store, graph, subject, quads, { source: 'publisher.asyncPromote.g' });",
       "await this.store.createGraph(graph); await this.store.flush?.();",
     ].join('\n');
     expect(storeSites(fixture('fixture.ts', text)).map((s) => [s.callee, s.options])).toEqual([

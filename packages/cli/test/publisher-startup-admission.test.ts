@@ -3,6 +3,7 @@ import timersPromises, { setTimeout as nativeDelay } from 'node:timers/promises'
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   activeRpcRequestContext,
+  captureRpcActivityObserver,
   EVMChainAdapter,
   RpcRequestGovernor,
 } from '@origintrail-official/dkg-chain';
@@ -112,7 +113,7 @@ describe('transaction-free publisher startup admission', () => {
     const pending = budget().readIdentity(async () => {
       for (let request = 0; request < 9; request++) {
         await governor.acquireActiveRequest();
-        activeRpcRequestContext().onProgress?.();
+        captureRpcActivityObserver()?.();
       }
       return 1n;
     });
@@ -130,7 +131,7 @@ describe('transaction-free publisher startup admission', () => {
       // One governed request for each binding, reported as the transport
       // reports a request that has succeeded.
       await governor.acquireActiveRequest();
-      activeRpcRequestContext().onProgress?.();
+      captureRpcActivityObserver()?.();
     });
     const pending = budget().readIdentity(() => adapter.getIdentityId());
     const resolved = expect(pending).resolves.toBe(7n);
@@ -145,7 +146,8 @@ describe('transaction-free publisher startup admission', () => {
     let reads = 0;
     let ended: unknown;
     const adapter = uninitializedAdapter(() => new Promise<void>((resolve, reject) => {
-      const { signal, onProgress } = activeRpcRequestContext();
+      const { signal } = activeRpcRequestContext();
+      const onProgress = captureRpcActivityObserver();
       // Three bindings answer 20 seconds apart. The fourth never does.
       if (++reads <= 3) {
         setTimeout(() => { onProgress?.(); resolve(); }, 20_000);
@@ -176,7 +178,8 @@ describe('transaction-free publisher startup admission', () => {
     vi.useFakeTimers();
     const startup = budget();
     const read = vi.fn(() => new Promise<bigint>((_resolve, reject) => {
-      const { signal, onProgress } = activeRpcRequestContext();
+      const { signal } = activeRpcRequestContext();
+      const onProgress = captureRpcActivityObserver();
       setTimeout(() => onProgress?.(), 30_000);
       signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
     }));
@@ -272,7 +275,7 @@ describe('transaction-free publisher startup admission', () => {
     const startup = budget();
     let oldProgress: (() => void) | undefined;
     await startup.readIdentity(async () => {
-      oldProgress = activeRpcRequestContext().onProgress;
+      oldProgress = captureRpcActivityObserver();
       return 1n;
     });
     const pending = startup.readIdentity(() => new Promise<bigint>((_resolve, reject) => {

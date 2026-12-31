@@ -25,6 +25,8 @@ import { receiptFromWire, type ReceiptWire, type ServiceRequestWire } from './wi
 
 /** A receipt the buyer holds, as reconciliation reads it. */
 export interface HeldReceiptRef {
+  /** Digest at acceptance, absent on receipts recorded before domain rotation support. */
+  receiptDigest?: string;
   callId: string;
   subscriptionId: string;
   budgetIndex: number;
@@ -77,7 +79,7 @@ export function reconcileSubscription(
   for (const row of rows.values()) {
     row.receipts.sort(byLandingOrder);
     row.open = row.receipts.filter(used).map((r) => ({
-      receipt: r, digest: hashQueryInferenceReceipt(domain, receiptFromWire(r.receipt)), value: BigInt(r.receipt.valueWei),
+      receipt: r, digest: r.receiptDigest ?? hashQueryInferenceReceipt(domain, receiptFromWire(r.receipt)), value: BigInt(r.receipt.valueWei),
     }));
   }
   for (const group of landed) {
