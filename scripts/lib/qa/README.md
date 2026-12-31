@@ -331,15 +331,17 @@ gh workflow run blazegraph-tests.yml --ref main -f machines=1 -f files=packages/
 - **Which files.** All of `agent`, `publisher`, `query`, `storage` and `cli`, and those of a few other packages that
   name a store (`WHOLE` and `SOME` in `blazegraph-tests/plan.mjs`). `skip` in the list below names those that can't work
   there. One that you name yourself runs anyway. The files of `cli` run with the newer Node that CI uses for them.
-- **The list of known cases** is `blazegraph-tests/known.json`. It says which cases are red there, sorted by the reason.
-  Most of them test something that only the built-in store has, or expect it to answer at once. Those under `fault` have an
-  issue, and nobody has looked at those under `open` yet.
-- **What counts as new.** A red case that isn't on the list, stays red when its file runs a second time alone, and is
-  green on the built-in store of the same machine. The page of the run shows such cases with their first line. A
-  file that doesn't end is shown, too.
+- **The list of known cases** is `blazegraph-tests/known.json`. It says which cases are red there, sorted by why, each
+  with the beginning of its error (`#` stands for a number). Most of them test something that only the built-in store has,
+  or expect it to answer at once. Those under `fault` have an issue, and nobody has looked at those under `open` yet.
+- **What counts as new.** A red case that isn't on the list with this error, stays red when its file runs a second time
+  alone, and is green on the built-in store of the same machine. The page of the run shows such cases with their first
+  line, and next to it the files that didn't end or ran with neither store. It also says when a night has far fewer
+  files that open a store than `withStore` on the list.
 - **After a night.** Correct the node or the test, or put the case on the list under its reason. The artifact `blazegraph-tests`
-  holds a `known.json` in which the new cases stand under `open` and those that turned green are gone, and a
-  `seconds.json` with the times by which the files are shared out. Take over from them what you have looked at.
+  holds a `known.json` in which the new cases stand under `open` and those that turned green are gone, a
+  `seconds.json` with the times by which the files are shared out, and a `results.json` with every reason. Take over from
+  them what you have looked at. A file that was renamed is on the page as gone: rename it on the list, too.
 - **Tests with Blazegraph cases of their own** run those, too: every file gets the address of an empty namespace in
   `BLAZEGRAPH_TEST_URL`. The nightly uses the image that nodes run, while the lane in `ci.yml` has an older server.
 - **A store that opens in another process** stays what the test names, for example when it starts a whole node. For those the

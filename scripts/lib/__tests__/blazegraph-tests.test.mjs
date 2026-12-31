@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { fetchForStore } from '../qa/blazegraph-tests/namespaces.mjs';
 import { chosen, planMachines, testFiles } from '../qa/blazegraph-tests/plan.mjs';
-import { judge, needsAnotherTry, nextList, nightPage, readTry, reasonOf, WHOLE_FILE } from '../qa/blazegraph-tests/results.mjs';
+import Report from '../qa/blazegraph-tests/report.mjs';
+import { GROUP, judge, kindOf, needsAnotherTry, nextList, nightPage, readTry, reasonOf, WHOLE_FILE } from '../qa/blazegraph-tests/results.mjs';
 import { minutesFor, turnsOf } from '../qa/blazegraph-tests/run.mjs';
 import { blazegraphInPlaceOfOxigraph } from '../qa/blazegraph-tests/store-plugin.mjs';
 
@@ -19,22 +20,19 @@ const B = 'packages/storage/test/b.test.ts';
 const list = (red = {}, skip = {}) => ({ why: { clock: 'Moves time.' }, skip, red });
 const tried = (red = {}, cases = 10) => ({ cases, red, seconds: 1 });
 
-test('every entry of the list names a test file and a reason that there is', () => {
+test('every entry of the list has a group that there is, and the beginning of its reason', () => {
   const files = Object.keys(known.red);
   assert.ok(files.length > 0);
   for (const file of files) {
-    assert.ok(fs.existsSync(path.join(root, file)), file);
-    const names = Object.entries(known.red[file]).flatMap(([why, own]) => { assert.ok(known.why[why], `${file}: ${why}`); assert.ok(own.length, file); return own; });
-    assert.equal(new Set(names).size, names.length, `${file} has a case twice`);
+    const cases = Object.entries(known.red[file]).flatMap(([why, own]) => { assert.ok(known.why[why], `${file}: ${why}`); assert.ok(Object.keys(own).length, file); return Object.entries(own); });
+    assert.equal(new Set(cases.map(([name]) => name)).size, cases.length, `${file} has a case twice`);
+    for (const [name, kinds] of cases) for (const kind of [kinds].flat()) assert.equal(kind, kindOf(kind), `${file}: ${name}`);
   }
   assert.deepEqual(files, [...files].sort());
-  // What is left out does not run, so it cannot be red either, and a path that fits nothing is left over.
-  const inStorage = new Map(fs.readdirSync(path.join(root, 'packages/storage/test')).filter((file) => file.endsWith('.test.ts'))
-    .map((file) => [`packages/storage/test/${file}`, 'vitest.config.ts']));
-  const all = new Map([...inStorage, ...Object.keys(known.skip).filter((file) => !file.includes('*')).map((file) => [file, 'vitest.config.ts']), ...files.map((file) => [file, 'vitest.config.ts'])]);
-  const running = new Set(chosen(all, 'all', known.skip));
+  assert.ok(Number.isInteger(known.withStore));
+  // What is left out does not run, so it cannot be red either.
+  const running = new Set(chosen(new Map(files.map((file) => [file, 'vitest.config.ts'])), 'all', known.skip));
   for (const file of files) assert.ok(running.has(file), `${file} is on the list and left out`);
-  for (const pattern of Object.keys(known.skip)) assert.ok(chosen(all, 'all', { [pattern]: '' }).length < all.size, `${pattern} fits no file`);
 });
 
 test('a file runs with the config that starts no chain where it can, and of some packages only what names a store', (t) => {
@@ -148,34 +146,75 @@ test('a reason is one line, without what the server wrote', () => {
   assert.equal(reasonOf('\n  AssertionError: expected 1 to be 2 // Object.is equality\n    at x'), 'AssertionError: expected 1 to be 2 // Object.is equality');
   assert.equal(reasonOf(undefined), '');
   assert.equal(reasonOf('x'.repeat(900)).length, 240);
+  assert.equal(kindOf('Error: 12 rows of 0xAb12 in 1.5 s, id 0123abcdef'), 'Error: # rows of # in # s, id #');
+  assert.equal(kindOf(`Error: ${'long '.repeat(40)}`), `Error: ${'long '.repeat(10)}lon`);
 });
 
-test('one try is read from the JSON report of Vitest', () => {
-  const one = (title, status, failureMessages = []) => ({ ancestorTitles: ['group'], title, status, failureMessages });
-  const result = { startTime: 1_000, endTime: 3_460, status: 'failed', message: '', assertionResults: [one('a', 'passed'), one('b', 'failed', ['Error: no\n at x']), one('c', 'skipped'), one('d', 'todo')] };
-  assert.deepEqual(readTry(result), { cases: 2, red: { 'group > b': 'Error: no' }, seconds: 2.5 });
-  assert.deepEqual(readTry({ ...result, assertionResults: [], message: 'Error: cannot load' }).red, { [WHOLE_FILE]: 'Error: cannot load' });
+test('the reporter notes every case with what it says, and what failed outside of the cases', (t) => {
+  const dir = fs.mkdtempSync(path.join(tmpdir(), 'dkg-blazegraph-report-'));
+  const before = process.env.BLAZEGRAPH_TESTS_REPORT;
+  t.after(() => { fs.rmSync(dir, { recursive: true, force: true }); if (before === undefined) delete process.env.BLAZEGRAPH_TESTS_REPORT; else process.env.BLAZEGRAPH_TESTS_REPORT = before; });
+  process.env.BLAZEGRAPH_TESTS_REPORT = path.join(dir, 'report.json');
+  const failed = { name: 'AssertionError', message: 'no\nmore' };
+  const module = {
+    moduleId: '/x/a.test.ts', state: () => 'failed', diagnostic: () => ({ duration: 2_460 }), errors: () => [{ message: 'cannot load' }],
+    children: {
+      * allTests() { yield { fullName: 'group > a', result: () => ({ state: 'passed' }) }; yield { fullName: 'group > b', result: () => ({ state: 'failed', errors: [failed] }) }; },
+      * allSuites() { yield { fullName: 'group', errors: () => [] }; yield { fullName: 'other', errors: () => [failed] }; },
+    },
+  };
+  new Report().onTestRunEnd([module], [{ name: 'Error', message: 'late', VITEST_TEST_PATH: '/x/a.test.ts' }, { name: 'Error', message: 'elsewhere', VITEST_TEST_PATH: '/x/b.test.ts' }]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(process.env.BLAZEGRAPH_TESTS_REPORT, 'utf8')), { '/x/a.test.ts': {
+    state: 'failed', seconds: 2.5, cases: [{ name: 'group > a', state: 'passed' }, { name: 'group > b', state: 'failed', message: 'AssertionError: no\nmore' }],
+    errors: ['Error: cannot load'], groups: [{ name: 'other', errors: ['AssertionError: no\nmore'] }], strays: ['Error: late'],
+  } });
 });
 
-test('a red case is new when it is not on the list, stays red, and is green on Oxigraph', () => {
-  const first = tried({ a: 'one', b: 'two', c: 'three', d: 'four' });
-  const file = { first, second: tried({ a: 'one', b: 'later' , c: 'three' }), oxigraph: tried({ c: 'three' }), namespaces: 2 };
-  assert.deepEqual(judge(A, file, list({ [A]: { clock: ['a', 'gone'] } })), {
-    fresh: [{ name: 'b', reason: 'later' }], known: [{ name: 'a', why: 'clock' }], green: [{ name: 'gone', why: 'clock' }],
+test('one try is read from what the reporter noted', () => {
+  const one = (name, state, message) => ({ name, state, message });
+  const report = { state: 'failed', seconds: 2.5, cases: [one('a', 'passed'), one('b', 'failed', 'Error: no\n at x'), one('b', 'failed', 'Error: also'), one('c', 'skipped')], errors: [], groups: [], strays: [] };
+  assert.deepEqual(readTry(report), { cases: 3, red: { b: 'Error: no', 'b (2)': 'Error: also' }, seconds: 2.5 });
+  assert.deepEqual(readTry({ ...report, cases: [], errors: ['Error: cannot load'] }).red, { [WHOLE_FILE]: 'Error: cannot load' });
+  assert.deepEqual(readTry({ ...report, cases: [one('g > a', 'skipped')], groups: [{ name: 'g', errors: ['Error: no server'] }] }), { cases: 0, red: { [`g${GROUP}`]: 'Error: no server' }, seconds: 2.5 });
+  assert.deepEqual(readTry({ ...report, strays: ['Error: late 1', 'Error: late 1'] }).strays, ['Error: late 1']);
+  // The process ended before its cases did: that is no result, however many of them were green.
+  assert.equal(readTry({ ...report, cases: [one('a', 'passed'), one('b', 'pending')] }), undefined);
+  assert.equal(readTry({ ...report, state: 'queued', cases: [] }), undefined);
+});
+
+test('a red case is new when it is not on the list for that reason, stays red, and is green on Oxigraph', () => {
+  const first = tried({ a: 'one 1', b: 'two', c: 'three', d: 'four' });
+  const file = { first, second: tried({ a: 'one 2', b: 'later', c: 'three' }), oxigraph: tried({ c: 'three' }), namespaces: 2 };
+  const nothing = { fresh: [], known: [], green: [], once: [], everywhere: [], strays: [] };
+  assert.deepEqual(judge(A, file, list({ [A]: { clock: { a: 'one #', gone: 'x' } } })), {
+    ...nothing, fresh: [{ name: 'b', reason: 'later' }], known: [{ name: 'a', why: 'clock', reason: 'one 1' }], green: [{ name: 'gone', why: 'clock' }],
     once: [{ name: 'd', reason: 'four' }], everywhere: [{ name: 'c', reason: 'three' }],
   });
   const names = (record) => judge(A, record, list()).fresh.map(({ name }) => name);
-  // A try without a result, or one in which the file did not even load, excuses nothing.
+  // A try without a result excuses nothing, and neither does one in which the file did not even load.
   assert.deepEqual(names({ first, namespaces: 1 }), ['a', 'b', 'c', 'd']);
   assert.deepEqual(names({ first, second: tried({ [WHOLE_FILE]: 'no' }), namespaces: 1 }), ['a', 'b', 'c', 'd']);
+  assert.deepEqual(names({ first: tried({ 'g > a': 'no' }), second: tried({ [`g${GROUP}`]: 'no' }), namespaces: 1 }), ['g > a']);
   assert.deepEqual(names({ first, second: first, oxigraph: tried({ [WHOLE_FILE]: 'no' }), namespaces: 1 }), []);
   assert.deepEqual(names({ first, second: first, namespaces: 0 }), []);
   assert.equal(judge(A, {}, list()).missing, true);
-  assert.deepEqual([needsAnotherTry(first, list(), A), needsAnotherTry(tried({ a: '' }), list({ [A]: { clock: ['a'] } }), A), needsAnotherTry(tried(), list(), A)], [true, false, false]);
+  assert.deepEqual(judge(A, { first: { ...tried(), strays: ['Error: late'] }, namespaces: 1 }, list()), { ...nothing, strays: [{ name: 'outside of its cases', reason: 'Error: late' }] });
+  const names1 = list({ [A]: { clock: { a: ['one #', 'two'] } } });
+  assert.deepEqual([needsAnotherTry(first, list(), A), needsAnotherTry(tried({ a: 'one 7' }), names1, A), needsAnotherTry(tried({ a: 'two' }), names1, A), needsAnotherTry(tried(), list(), A)], [true, false, false, false]);
+});
+
+test('a case on the list that is red for another reason is new again', () => {
+  const names = list({ [A]: { clock: { a: 'one #' } } });
+  const other = tried({ a: 'an error' });
+  assert.equal(needsAnotherTry(other, names, A), true);
+  assert.deepEqual(judge(A, { first: other, second: other, oxigraph: tried(), namespaces: 1 }, names).fresh, [{ name: 'a', reason: 'an error', listed: 'one #' }]);
+  assert.deepEqual(judge(A, { first: other, second: tried({ a: 'one 3' }), oxigraph: tried(), namespaces: 1 }, names).known, [{ name: 'a', why: 'clock', reason: 'one 3' }]);
+  // A case that didn't get to run isn't green.
+  assert.deepEqual(judge(A, { first: tried({ [WHOLE_FILE]: 'no' }), namespaces: 1 }, names).green, []);
 });
 
 const plan = [{ machine: 1, files: [{ file: A }] }, { machine: 2, files: [{ file: B }] }];
-const page = (machines, names = list()) => nightPage({ commit: 'abc', image: 'server:1@sha256:0', plan, machines, known: names });
+const page = (machines, names = list(), more = {}) => nightPage({ commit: 'abc', image: 'server:1@sha256:0', plan, machines, known: names, ...more });
 const good = [{ machine: 1, control: true, files: { [A]: { first: tried(), namespaces: 3 } } }, { machine: 2, control: true, files: { [B]: { first: tried({}, 1), namespaces: 0 } } }];
 
 test('a night without anything new passes', () => {
@@ -194,24 +233,46 @@ test('a night tells what is new, what did not run, and which machine is missing'
   assert.deepEqual(page([good[0], { machine: 2, control: false, files: {} }]).problems, ['The control test of machine 2 did not behave as it should, so nothing ran there.']);
 });
 
-test('the next list takes the new cases and drops those that are not red any more', () => {
-  const before = list({ [A]: { clock: ['a', 'gone'] }, [B]: { clock: ['b'] } });
-  const judged = new Map([[A, judge(A, { first: tried({ a: '', c: '' }), namespaces: 1 }, before)], [B, judge(B, { first: tried(), namespaces: 1 }, before)]]);
-  assert.deepEqual(nextList(before, judged).red, { [A]: { clock: ['a'], open: ['c'] } });
-  assert.deepEqual(before.red[A].clock, ['a', 'gone']);
+test('a night tells when a file ran with neither store, when fewer files open one, and which files are gone', () => {
+  const broken = tried({ [WHOLE_FILE]: 'Error: no module' }, 0);
+  const files = { [A]: { first: broken, second: broken, oxigraph: broken, namespaces: 0 } };
+  assert.deepEqual(page([{ machine: 1, control: true, files }, good[1]]).problems, ['1 file did not run as a whole with either store.']);
+  const names = { ...list({ [A]: { clock: { a: 'one' } } }), withStore: 3 };
+  assert.deepEqual(page(good, names).problems, []);
+  assert.deepEqual(page(good, names, { all: true }).problems, ['Only 1 files opened a store, and it was 3 when the list was made.']);
+  assert.match(page(good, list(), { gone: ['packages/query/test/old.test.ts'] }).text, /not red: 1\n[^#]*- `packages\/query\/test\/old\.test\.ts`\n {2}- This file is gone\./);
+  const red = { [A]: { first: tried({ a: 'an error' }), namespaces: 1 } };
+  assert.match(page([{ machine: 1, control: true, files: red }, good[1]], names).text, / {2}- a: an error \(on the list for another reason: one\)/);
 });
 
-test('the nightly starts all files, only warns, and every job outlasts its steps', () => {
+test('the next list takes the new cases with their reasons and drops those that are not red any more', () => {
+  const before = list({ [A]: { clock: { a: 'one', gone: 'x', other: 'y' } }, [B]: { clock: { b: 'z' } } });
+  const judged = new Map([[A, judge(A, { first: tried({ a: 'one', c: 'seen 3 times', other: 'an error' }), namespaces: 1 }, before)], [B, judge(B, { first: tried(), namespaces: 1 }, before)]]);
+  assert.deepEqual(nextList(before, judged).red, { [A]: { clock: { a: 'one' }, open: { c: 'seen # times', other: 'an error' } } });
+  assert.deepEqual(Object.keys(before.red[A].clock), ['a', 'gone', 'other']);
+});
+
+test('the nightly starts all files, only warns, and waits longer than all of it can take', () => {
   const { jobs } = parse(read('.github/workflows/blazegraph-tests.yml'));
   const { jobs: ci } = parse(read('.github/workflows/ci.yml'));
   assert.deepEqual(ci['nightly-blazegraph'].with, { advisory: true });
   assert.equal(ci['nightly-blazegraph'].if, ci['nightly-devnet'].if);
   for (const { needs } of Object.values(ci)) assert.ok(![needs].flat().includes('nightly-blazegraph'), 'no job waits for it');
-  assert.deepEqual([jobs.tests, jobs.summary].map((job) => job['continue-on-error']), ['${{ inputs.advisory || false }}', '${{ inputs.advisory || false }}']);
-  const limits = jobs.tests.steps.map((step) => step['timeout-minutes']);
+  const all = [jobs.build, jobs.tests, jobs.summary];
+  assert.deepEqual(Object.values(jobs), all);
+  for (const job of all) assert.equal(job['continue-on-error'], '${{ inputs.advisory || false }}');
+  // A failed build that only warns counts as a success for the jobs after it.
+  for (const job of all.slice(1)) assert.match(job.if, /needs\.build\.outputs\.packaged == 'success'/);
+  assert.equal(jobs.build.steps.at(-1).id, 'packaged');
+  const minutes = (job) => job['timeout-minutes'];
+  const waiting = Object.values(parse(read('.github/workflows/nightly-ci.yml')).jobs).map(minutes);
+  assert.ok(all.reduce((sum, job) => sum + minutes(job), 0) < Math.max(...waiting));
+  const limits = jobs.tests.steps.map(minutes);
   assert.ok(limits.every(Number.isInteger), 'every step has a limit');
-  assert.ok(jobs.tests['timeout-minutes'] > limits.reduce((sum, one) => sum + one, 0));
+  assert.ok(minutes(jobs.tests) > limits.reduce((sum, one) => sum + one, 0));
   assert.equal(jobs.tests.steps.find(({ uses }) => uses?.startsWith('actions/setup-node@')).with['node-version'], '${{ matrix.node }}');
   const running = jobs.tests.steps.find(({ name }) => name === 'Run the tests');
-  assert.ok(running['timeout-minutes'] >= Number(running.env.MINUTES) + 20);
+  // The last file that starts gets up to ten minutes more.
+  assert.ok(minutes(running) >= Number(running.env.MINUTES) + 12);
+  assert.equal(jobs.summary.steps.find(({ name }) => name === 'Compare with the list of known cases').env.FILES, '${{ inputs.files }}');
 });

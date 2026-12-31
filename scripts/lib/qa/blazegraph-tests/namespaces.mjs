@@ -60,13 +60,11 @@ export function countOpenCalls(target, source) {
     if (name === 'constructor' || typeof value !== 'function') continue;
     const counted = function counted(...args) {
       const answer = value.apply(this, args);
-      if (typeof answer?.then === 'function') {
-        const done = () => { state.open -= 1; };
-        state.open += 1;
-        state.calls += 1;
-        answer.then(done, done);
-      }
-      return answer;
+      if (!(answer instanceof Promise)) return answer;
+      state.open += 1;
+      state.calls += 1;
+      // The caller gets this promise, so a call that fails unheard still shows.
+      return answer.finally(() => { state.open -= 1; });
     };
     Object.defineProperty(target, name, { configurable: true, writable: true, value: counted });
   }

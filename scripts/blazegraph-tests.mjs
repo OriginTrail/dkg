@@ -5,7 +5,7 @@
  *
  *   blazegraph-tests.mjs plan PLAN              $FILES (all, or paths), $MACHINES. Writes PLAN and prints the machines.
  *   blazegraph-tests.mjs run PLAN MACHINE OUT   $BLAZEGRAPH_TESTS_SERVER, $MINUTES. Needs an installed and built checkout.
- *   blazegraph-tests.mjs summary PLAN RESULTS OUT   $COMMIT, $IMAGE. Exits with 1 when something new failed or did not run.
+ *   blazegraph-tests.mjs summary PLAN RESULTS OUT   $FILES as above, $COMMIT, $IMAGE. Exits with 1 when something new failed or did not run.
  */
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -46,9 +46,11 @@ async function run([file, number, out]) {
 
 function summary([file, results, out]) {
   const machines = existsSync(results) ? readdirSync(results).filter((one) => one.endsWith('.json')).map((one) => json(join(results, one))) : [];
-  const { text, problems, judged, missing } = nightPage({ commit: process.env.COMMIT ?? 'unknown', image: process.env.IMAGE ?? 'unknown', plan: json(file), machines, known: known() });
+  const all = ['', 'all'].includes((process.env.FILES ?? '').trim());
+  const { text, problems, judged, missing, withStore } = nightPage({ commit: process.env.COMMIT ?? 'unknown', image: process.env.IMAGE ?? 'unknown', plan: json(file), machines,
+    known: known(), all, gone: Object.keys(known().red).filter((one) => !existsSync(join(root, one))) });
   save(join(out, 'results.json'), { problems, missing, files: Object.fromEntries(judged) });
-  save(join(out, 'known.json'), nextList(known(), judged));
+  save(join(out, 'known.json'), { ...nextList(known(), judged), ...(all ? { withStore } : {}) });
   const seconds = machines.flatMap(({ files }) => Object.entries(files)).filter(([, { first }]) => first?.seconds >= 15);
   save(join(out, 'seconds.json'), Object.fromEntries(seconds.map(([one, { first }]) => [one, Math.round(first.seconds)]).sort(([a], [b]) => (a < b ? -1 : 1))));
   writeFileSync(join(out, 'blazegraph-tests.md'), text);

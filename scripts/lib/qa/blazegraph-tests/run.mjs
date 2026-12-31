@@ -46,10 +46,11 @@ export async function runFiles({ files, known, server, root, work, minutes, log 
     const report = resolve(work, `${runs += 1}.json`);
     const output = createWriteStream(resolve(work, `${runs}.log`));
     const entry = join(dirname(createRequire(join(cwd, 'package.json')).resolve('vitest/package.json')), 'vitest.mjs');
-    const child = spawn(process.execPath, [entry, 'run', ...own.map(insidePackage), '--config', CONFIG, '--reporter=json', `--outputFile.json=${report}`], {
+    const child = spawn(process.execPath, [entry, 'run', ...own.map(insidePackage), '--config', CONFIG], {
       cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, NO_COLOR: '1', BLAZEGRAPH_TESTS_CONFIG: config, BLAZEGRAPH_TESTS_STORE: store, BLAZEGRAPH_TESTS_SERVER: server,
-        BLAZEGRAPH_TESTS_WORKERS: String(workers), BLAZEGRAPH_TESTS_CONTROL: control ? '1' : '', BLAZEGRAPH_TESTS_USE: use, BLAZEGRAPH_TESTS_NAMESPACE: namespace },
+        BLAZEGRAPH_TESTS_WORKERS: String(workers), BLAZEGRAPH_TESTS_CONTROL: control ? '1' : '', BLAZEGRAPH_TESTS_USE: use, BLAZEGRAPH_TESTS_NAMESPACE: namespace,
+        BLAZEGRAPH_TESTS_REPORT: report },
     });
     child.stdout.pipe(output, { end: false });
     child.stderr.pipe(output, { end: false });
@@ -60,25 +61,24 @@ export async function runFiles({ files, known, server, root, work, minutes, log 
     child.on('close', () => {
       clearTimeout(timer);
       output.end();
-      done({ late, results: existsSync(report) ? JSON.parse(readFileSync(report, 'utf8')).testResults : [] });
+      done({ late, results: existsSync(report) ? JSON.parse(readFileSync(report, 'utf8')) : {} });
     });
   });
   const tryFiles = async (own, options = {}) => {
     const limit = Math.max(1, Math.min(minutesFor(own), Math.ceil((end - Date.now()) / 60_000) + 10));
     const [{ file, config }] = own;
     const { late, results } = await vitest(packageOf(file), config, own.map((one) => one.file), { workers: own.length > 1 ? 2 : 1, limit, ...options });
-    const tried = new Map(results.map((result) => [result.name, readTry(result)]));
-    const found = new Map(own.map((one) => [one.file, tried.get(join(root, one.file))]).filter(([, one]) => one));
+    const found = new Map(own.map(({ file: one }) => [one, results[join(root, one)]]).filter(([, one]) => one).map(([one, result]) => [one, readTry(result)]).filter(([, one]) => one));
     note(`${packageOf(file)}: ${own.length === 1 ? insidePackage(file) : `${own.length} files`}${options.store ? ` on ${options.store}` : ''}, `
       + `${[...found.values()].reduce((sum, { red }) => sum + Object.keys(red).length, 0)} red${late ? `, stopped after ${limit} minutes` : ''}${found.size < own.length ? `, ${own.length - found.size} without a result` : ''}`);
     return found;
   };
 
   const { results: control } = await vitest('query', 'vitest.config.ts', [], { workers: 1, control: true, limit: 5 });
-  const cases = control.flatMap(({ assertionResults }) => assertionResults);
-  const behaved = cases.length === 4 && cases.every(({ title, status, failureMessages }) => (title.startsWith('HAS TO FAIL')
-    ? status === 'failed' && /expected \[\] to deeply equal/.test(failureMessages.join(' ')) : status === 'passed'));
-  note(behaved ? 'The control test behaves as it should.' : `The control test does not: ${cases.map(({ title, status }) => `${title}: ${status}`).join('; ') || 'no result'}`);
+  const cases = Object.values(control).flatMap((one) => one.cases);
+  const behaved = cases.length === 4 && cases.every(({ name, state, message }) => (name.startsWith('HAS TO FAIL')
+    ? state === 'failed' && /expected \[\] to deeply equal/.test(message) : state === 'passed'));
+  note(behaved ? 'The control test behaves as it should.' : `The control test does not: ${cases.map(({ name, state }) => `${name}: ${state}`).join('; ') || 'no result'}`);
   if (!behaved) return { control: false, files: {} };
 
   const records = Object.fromEntries(files.map(({ file }) => [file, {}]));

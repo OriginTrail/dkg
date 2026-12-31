@@ -2,53 +2,73 @@
 
 /** Stands for a file that fails outside its cases, for example while it loads. */
 export const WHOLE_FILE = '(the file itself)';
+/** Behind the name of a group whose preparation or clean-up fails. Its cases may not have run then. */
+export const GROUP = ' > (the group itself)';
 
 /** The first line of a failure. What a server answered after its status is left out: it can be long, and it isn't ours. */
 export function reasonOf(message) {
-  const line = String(message ?? '').split('\n').find((one) => one.trim() && !/^\s+at /.test(one)) ?? '';
+  const line = String(message ?? '').split('\n').find((one) => one.trim()) ?? '';
   return line.replace(/(\bfailed \(\d{3}\)).*/, '$1').trim().slice(0, 240);
 }
 
-/** One try of one file from Vitest's JSON report: the red cases with their reasons, and how many cases there were. */
-export function readTry(result) {
-  const red = {};
-  let cases = 0;
-  for (const { ancestorTitles, title, status, failureMessages } of result.assertionResults) {
-    if (status === 'passed' || status === 'failed') cases += 1;
-    if (status === 'failed') red[[...ancestorTitles, title].join(' > ')] = reasonOf(failureMessages?.[0]);
-  }
-  if (result.status === 'failed' && !Object.keys(red).length) red[WHOLE_FILE] = reasonOf(result.message);
-  return { cases, red, seconds: Math.round((result.endTime - result.startTime) / 100) / 10 };
-}
-
-/** The list by file: name of the case → why it is red. */
-export function listed(known, file) {
-  return new Map(Object.entries(known.red[file] ?? {}).flatMap(([why, names]) => names.map((name) => [name, why])));
-}
-
-/** Whether a file needs its second try: some red case isn't on the list. */
-export function needsAnotherTry(first, known, file) {
-  const names = listed(known, file);
-  return Object.keys(first.red).some((name) => !names.has(name));
-}
+/** What stays the same of a reason from night to night: its beginning, with a # for every number. */
+export const kindOf = (reason) => reason.replace(/\b0x[0-9a-f]+\b|\b[0-9a-f]{8,}\b|\d+(?:\.\d+)?/gi, '#').slice(0, 60).trim();
 
 /**
- * Judges one file. A red case counts as new when it isn't on the list, is red in the second try as well, which runs alone,
- * and is green on Oxigraph on the same machine. A try that left no result excuses nothing. A file that opened no store
- * says nothing about Blazegraph.
+ * One try of one file, from what `report.mjs` wrote: how many cases ran, and what is red with its reason. Nothing when the
+ * test process ended before the cases did.
+ */
+export function readTry({ state: ended, cases, errors, groups, strays, seconds }) {
+  if (['queued', 'pending'].includes(ended) || cases.some(({ state }) => state === 'pending')) return undefined;
+  const red = {};
+  const count = new Map();
+  for (const { name, state, message } of cases) {
+    // A second case with the same name is another one.
+    count.set(name, (count.get(name) ?? 0) + 1);
+    if (state === 'failed') red[count.get(name) > 1 ? `${name} (${count.get(name)})` : name] = reasonOf(message);
+  }
+  for (const { name, errors: own } of groups) red[`${name}${GROUP}`] = reasonOf(own[0]);
+  if (errors.length) red[WHOLE_FILE] = reasonOf(errors[0]);
+  return { cases: cases.filter(({ state }) => state !== 'skipped').length, red, seconds, ...(strays.length ? { strays: [...new Set(strays.map(reasonOf))].slice(0, 5) } : {}) };
+}
+
+/** The list by file: name of the case → its group on the list, and the beginnings of the reasons it is red for. */
+export function listed(known, file) {
+  return new Map(Object.entries(known.red[file] ?? {}).flatMap(([why, cases]) =>
+    Object.entries(cases).map(([name, kinds]) => [name, { why, kinds: [kinds].flat() }])));
+}
+
+const asListed = (entry, reason) => reason !== undefined && Boolean(entry?.kinds.includes(kindOf(reason)));
+
+/** Whether a file needs its second try: something red isn't on the list, or not for that reason. */
+export function needsAnotherTry(first, known, file) {
+  const names = listed(known, file);
+  return Object.entries(first.red).some(([name, reason]) => !asListed(names.get(name), reason));
+}
+
+/** Whether a case is red in this try, or did not get to run because its file or group failed before it. */
+const isRed = ({ red }, name) => name in red || WHOLE_FILE in red
+  || Object.keys(red).some((one) => one.endsWith(GROUP) && name.startsWith(one.slice(0, -GROUP.length)));
+
+/**
+ * Judges one file. A red case counts as new when it isn't on the list with that reason, is red in the second try as well,
+ * which runs alone, and is green on Oxigraph on the same machine. A try that left no result excuses nothing. A file that
+ * opened no store says nothing about Blazegraph.
  */
 export function judge(file, { first, second, oxigraph, namespaces }, known) {
   const names = listed(known, file);
-  const found = { fresh: [], known: [], green: [], once: [], everywhere: [] };
+  const found = { fresh: [], known: [], green: [], once: [], everywhere: [], strays: [] };
   if (!first) return { ...found, missing: true };
-  const isRed = (one, name) => name in one.red || WHOLE_FILE in one.red;
   for (const [name, reason] of Object.entries(first.red)) {
-    if (names.has(name)) found.known.push({ name, why: names.get(name) });
+    const entry = names.get(name);
+    const again = second?.red[name];
+    if (asListed(entry, reason) || asListed(entry, again)) found.known.push({ name, why: entry.why, reason: asListed(entry, reason) ? reason : again });
     else if (second && !isRed(second, name)) found.once.push({ name, reason });
     else if (namespaces === 0 || (oxigraph && isRed(oxigraph, name))) found.everywhere.push({ name, reason });
-    else found.fresh.push({ name, reason: second?.red[name] ?? reason });
+    else found.fresh.push({ name, reason: again ?? reason, ...(entry ? { listed: entry.kinds[0] } : {}) });
   }
-  for (const name of names.keys()) if (!(name in first.red)) found.green.push({ name, why: names.get(name) });
+  for (const [name, { why }] of names) if (!isRed(first, name)) found.green.push({ name, why });
+  for (const reason of first.strays ?? []) found.strays.push({ name: 'outside of its cases', reason });
   return found;
 }
 
@@ -56,12 +76,11 @@ export function judge(file, { first, second, oxigraph, namespaces }, known) {
 export function nextList(known, judged) {
   const red = structuredClone(known.red);
   for (const [file, { fresh, green }] of judged) {
-    for (const { name, why } of green) {
-      red[file][why] = red[file][why].filter((one) => one !== name);
-      if (!red[file][why].length) delete red[file][why];
-    }
-    if (fresh.length) (red[file] ??= {}).open = [...(red[file].open ?? []), ...fresh.map(({ name }) => name)];
-    if (red[file] && !Object.keys(red[file]).length) delete red[file];
+    const own = red[file] ?? {};
+    for (const cases of Object.values(own)) for (const { name } of [...green, ...fresh]) delete cases[name];
+    for (const { name, reason } of fresh) (own.open ??= {})[name] = kindOf(reason);
+    const left = Object.entries(own).filter(([, cases]) => Object.keys(cases).length);
+    if (left.length) red[file] = Object.fromEntries(left); else delete red[file];
   }
   return { ...known, red: Object.fromEntries(Object.entries(red).sort(([a], [b]) => (a < b ? -1 : 1))) };
 }
@@ -70,8 +89,11 @@ const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
 /** A case's name goes into a table on GitHub, so nothing in it may be read as markup. */
 const plain = (text) => text.replace(/[\r\n]+/g, ' ').replace(/[\\`|<>[\]*_]/g, (sign) => `\\${sign}`).slice(0, 300);
 
-/** The page of a night. `problems` is empty when nothing new was found and everything ran. */
-export function nightPage({ commit, image, plan, machines, known }) {
+/**
+ * The page of a night. `problems` is empty when nothing new was found and everything ran. `gone`: the files on the list that
+ * aren't there any more. `all`: whether every file was asked for.
+ */
+export function nightPage({ commit, image, plan, machines, known, gone = [], all: complete = false }) {
   const judged = new Map();
   const problems = [];
   const missing = [];
@@ -95,6 +117,9 @@ export function nightPage({ commit, image, plan, machines, known }) {
   const fresh = all('fresh');
   if (fresh.length) problems.unshift(`${plural(fresh.length, 'case')} failed on Blazegraph and ${fresh.length === 1 ? "isn't" : "aren't"} on the list.`);
   if (missing.length) problems.push(`${plural(missing.length, 'file')} did not finish.`);
+  const nowhere = all('everywhere').filter(({ name }) => name === WHOLE_FILE || name.endsWith(GROUP));
+  if (nowhere.length) problems.push(`${plural(new Set(nowhere.map(({ file }) => file)).size, 'file')} did not run as a whole with either store.`);
+  if (complete && withStore < known.withStore * 0.9) problems.push(`Only ${withStore} files opened a store, and it was ${known.withStore} when the list was made.`);
 
   const lines = ['# All test files on Blazegraph', '',
     `Commit ${commit}, ${image.split('@')[0]}. ${judged.size} files with ${cases} cases ran, ${withStore} of them opened a store. `
@@ -106,16 +131,19 @@ export function nightPage({ commit, image, plan, machines, known }) {
     const files = Map.groupBy(ones, ({ file }) => file);
     for (const [file, own] of [...files].slice(0, 100)) {
       lines.push(`- \`${file}\``);
-      for (const { name, reason } of own.slice(0, 20)) if (name) lines.push(`  - ${plain(name)}${reason ? `: ${plain(reason)}` : ''}`);
+      for (const { name, reason, listed: before } of own.slice(0, 20)) {
+        if (name) lines.push(`  - ${plain(name)}${reason ? `: ${plain(reason)}` : ''}${before ? ` (on the list for another reason: ${plain(before)})` : ''}`);
+      }
       if (own.length > 20) lines.push(`  - and ${own.length - 20} more`);
     }
     if (files.size > 100) lines.push(`- and ${files.size - 100} more files, in results.json`);
   };
-  section('New', 'Red twice on Blazegraph, green on Oxigraph, and not on the list of known cases.', fresh);
+  section('New', 'Red twice on Blazegraph, green on Oxigraph, and not on the list of known cases with that reason.', fresh);
   section('Did not finish', 'Their time was over, or their test process ended without a result.', missing.map((file) => ({ file })));
-  section('On the list, but not red', 'Green, renamed or gone. Take them off the list when that lasts for a few nights.', all('green'));
+  section('On the list, but not red', 'Green, renamed or gone. Take them off the list when that lasts for a few nights.', [...all('green'), ...gone.map((file) => ({ file, name: 'This file is gone.' }))]);
   section('Red once', 'Green in the second try, so they do not count.', all('once'));
   section('Red with either store', 'Not about Blazegraph: these cases fail on these machines anyway.', all('everywhere'));
+  section('Errors outside of the cases', 'Nobody waited for what failed here, so no case is red. In CI such an error ends the run as failed.', all('strays'));
   lines.push('', `${plural(all('known').length, 'case')} on the list failed as expected.`);
-  return { text: `${lines.join('\n')}\n`, problems, judged, missing };
+  return { text: `${lines.join('\n')}\n`, problems, judged, missing, withStore };
 }

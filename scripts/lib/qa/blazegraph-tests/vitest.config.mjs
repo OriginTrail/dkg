@@ -5,6 +5,7 @@
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import Report from './report.mjs';
 import { blazegraphInPlaceOfOxigraph } from './store-plugin.mjs';
 
 const { BLAZEGRAPH_TESTS_CONFIG: CONFIG, BLAZEGRAPH_TESTS_STORE: STORE, BLAZEGRAPH_TESTS_WORKERS: WORKERS } = process.env;
@@ -30,6 +31,7 @@ export default {
     isolate: true,
     allowOnly: false,
     passWithNoTests: true,
+    reporters: [new Report()],
     testTimeout: Math.max(test.testTimeout ?? 0, 120_000),
     hookTimeout: Math.max(test.hookTimeout ?? 0, 120_000),
     // A config that starts a chain shares it between its files, so these run one after the other.
