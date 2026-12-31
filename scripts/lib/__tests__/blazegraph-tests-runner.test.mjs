@@ -7,7 +7,7 @@ import test from 'node:test';
 import { judge } from '../qa/blazegraph-tests/results.mjs';
 import { runFiles } from '../qa/blazegraph-tests/run.mjs';
 
-/** Notes how it was started and reports what `answers.json` holds for that try. A file without an answer ends the process. */
+/** Notes how it was started and reports what `answers.json` holds for that try: its cases and how many stores it opened. A file without an answer ends the process. */
 const STAND_IN = `
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -22,8 +22,9 @@ for (const file of files) {
   const tries = answers[file + ' on ' + store] ?? [];
   const own = tries[Math.min(calls.filter((call) => call.endsWith(' on ' + store) && call.split(' on ')[0].split(' + ').includes(file)).length, tries.length - 1)];
   if (!own) process.exit(1);
-  results[join(process.cwd(), file)] = { state: 'passed', seconds: 1, errors: [], groups: [], strays: [], cases: Object.entries(own).map(([name, message]) => ({ name, ...(message ? { state: 'failed', message } : { state: 'passed' }) })) };
-  if (!control) appendFileSync(use, JSON.stringify({ file: join(process.cwd(), file), namespaces: 2, makeMs: 5 }) + '\\n');
+  const { namespaces = 2, ...cases } = own;
+  results[join(process.cwd(), file)] = { state: 'passed', seconds: 1, errors: [], groups: [], strays: [], cases: Object.entries(cases).map(([name, message]) => ({ name, ...(message ? { state: 'failed', message } : { state: 'passed' }) })) };
+  if (!control) appendFileSync(use, JSON.stringify({ file: join(process.cwd(), file), namespaces, makeMs: 5 }) + '\\n');
 }
 writeFileSync(report, JSON.stringify(results));
 `;
@@ -54,7 +55,7 @@ function checkout(t, answers) {
 
 test('a new failure gets a second try alone and then one on Oxigraph, and nothing else does', async (t) => {
   const { calls, run } = checkout(t, {
-    'new on blazegraph': [{ x: 'Error: no', y: '' }], 'new on oxigraph': [{ x: '', y: '' }],
+    'new on blazegraph': [{ x: 'Error: no', y: '', namespaces: 3 }, { x: 'Error: no', y: '', namespaces: 1 }], 'new on oxigraph': [{ x: '', y: '', namespaces: 0 }],
     'flaky on blazegraph': [{ x: 'Error: late' }, { x: '' }],
     'listed on blazegraph': [{ x: 'Error: usual' }],
     'anywhere on blazegraph': [{ x: 'Error: no' }], 'anywhere on oxigraph': [{ x: 'Error: no' }],
@@ -69,7 +70,8 @@ test('a new failure gets a second try alone and then one on Oxigraph, and nothin
   const kinds = Object.fromEntries(Object.entries(files).map(([file, record]) => [path.basename(file),
     Object.entries(judge(file, record, known)).filter(([, ones]) => ones.length).map(([kind, ones]) => `${kind}: ${ones.map(({ name, without, there }) => [name, without, there].filter(Boolean).join(' / ')).join(', ')}`).join('; ')]));
   assert.deepEqual(kinds, { new: 'fresh: x', flaky: 'once: x', listed: 'known: x', anywhere: 'everywhere: x', differs: 'fresh: x / Error: no fixture', green: 'green: x' });
-  assert.equal(files['packages/query/green'].namespaces, 2);
+  // The most that one try opened counts, so a comparison on Oxigraph doesn't take a file off the ones with a store.
+  assert.deepEqual(['green', 'new'].map((file) => files[`packages/query/${file}`].namespaces), [2, 3]);
 });
 
 test('a file that ends its test process costs the others in its batch nothing', async (t) => {

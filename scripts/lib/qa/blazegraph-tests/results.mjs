@@ -1,4 +1,5 @@
 /** What the results of a night mean: which red cases are new, and which are on the list of known ones. */
+import { createHash } from 'node:crypto';
 
 /** Stands for a file that fails outside its cases, for example while it loads. */
 export const WHOLE_FILE = '(the file itself)';
@@ -11,27 +12,31 @@ export function reasonOf(message) {
   return line.replace(/(\bfailed \(\d{3}\)).*/, '$1').trim().slice(0, 240);
 }
 
+/** Tells two failures apart that begin with the same line, and doesn't keep what follows it. */
+const digestOf = (message) => createHash('sha256').update(String(message ?? '')).digest('hex').slice(0, 16);
+
 /** What stays the same of a reason from night to night: the beginning of its text, with a # for every number but a server's status. */
 export const kindOf = (reason) => reason.replace(/^(?:(?:Assertion)?Error: )+/, '')
   .replace(/\b0x[0-9a-f]+\b|\b[0-9a-f]{8,}\b|(?<!failed \(\d*)\d+(?:\.\d+)?/gi, '#').slice(0, 60).trim() || 'no text';
 
 /**
- * One try of one file, from what `report.mjs` wrote: how many cases ran, what is red with its reason, and which cases passed
- * or were skipped. Nothing when the test process ended before the cases did.
+ * One try of one file, from what `report.mjs` wrote: how many cases ran, what is red with its reason and a digest of its
+ * whole text, and which cases passed or were skipped. Nothing when the test process ended before the cases did.
  */
 export function readTry({ state: ended, cases, errors, groups, strays, seconds }) {
   if (['queued', 'pending'].includes(ended) || cases.some(({ state }) => state === 'pending')) return undefined;
-  const [red, passed, skipped, count] = [{}, [], [], new Map()];
+  const [red, texts, passed, skipped, count] = [{}, {}, [], [], new Map()];
+  const fails = (name, message) => { red[name] = reasonOf(message); texts[name] = digestOf(message); };
   for (const { name, state, message } of cases) {
     // A second case with the same name is another one.
     count.set(name, (count.get(name) ?? 0) + 1);
     const own = count.get(name) > 1 ? `${name} (${count.get(name)})` : name;
-    if (state === 'failed') red[own] = reasonOf(message);
+    if (state === 'failed') fails(own, message);
     else (state === 'skipped' ? skipped : passed).push(own);
   }
-  for (const { name, errors: own } of groups) red[`${name}${GROUP}`] = reasonOf(own[0]);
-  if (errors.length) red[WHOLE_FILE] = reasonOf(errors[0]);
-  return { cases: cases.length - skipped.length, red, passed, skipped, seconds, ...(strays.length ? { strays: [...new Set(strays.map(reasonOf))].slice(0, 5) } : {}) };
+  for (const { name, errors: own } of groups) fails(`${name}${GROUP}`, own[0]);
+  if (errors.length) fails(WHOLE_FILE, errors[0]);
+  return { cases: cases.length - skipped.length, red, texts, passed, skipped, seconds, ...(strays.length ? { strays: [...new Set(strays.map(reasonOf))].slice(0, 5) } : {}) };
 }
 
 /** Whether `one` is what `name` stands for, or belongs to the group or the file that it stands for. */
@@ -78,8 +83,8 @@ export function needsAnotherTry(first, known, file) {
 
 /**
  * Judges one file. A red case counts as new when it isn't on the list with that reason, has passed in neither of the two
- * tries, the second of which runs alone, and isn't red on Oxigraph on the same machine with the very same text: 0 rows here
- * and 2 there are two faults. A try in which it did not get to run excuses nothing.
+ * tries, the second of which runs alone, and isn't red on Oxigraph on the same machine with the very same text, also behind
+ * its first line: 0 rows here and 2 there are two faults. A try in which it did not get to run excuses nothing.
  */
 export function judge(file, { first, second, oxigraph }, known) {
   const names = listed(known, file);
@@ -92,19 +97,20 @@ export function judge(file, { first, second, oxigraph }, known) {
     const usual = reasons.find((reason) => asListed(entry, reason));
     const others = reasons.filter((reason) => !asListed(entry, reason));
     const there = oxigraph?.red[name];
+    const asThere = ({ red, texts }) => !(name in red) || (red[name] === there && texts?.[name] === oxigraph.texts?.[name]);
     if (usual !== undefined) {
       found.known.push({ name, why: entry.why, reason: usual });
       if (others.length) found.once.push({ name, reason: others[0], listed: entry.kinds[0] });
     } else if (tries.some((one) => stateIn(one, name) === 'passed')) found.once.push({ name, reason: others[0] });
-    else if (there !== undefined && others.every((reason) => reason === there)) found.everywhere.push({ name, reason: others[0] });
+    else if (there !== undefined && tries.every(asThere)) found.everywhere.push({ name, reason: others[0] });
     else {
       const shows = (one) => one && ['red', 'passed'].includes(stateIn(one, name));
       const without = [...(shows(first) && shows(second) ? [] : ['a second try']), ...(shows(oxigraph) ? [] : ['a try on Oxigraph'])].join(' and ');
-      found.fresh.push({ name, reason: reasons.at(-1), ...(entry ? { listed: entry.kinds[0] } : {}), ...(without ? { without } : {}), ...(there === undefined ? {} : { there }) });
+      found.fresh.push({ name, reason: reasons.findLast((reason) => reason !== there) ?? there, ...(entry ? { listed: entry.kinds[0] } : {}), ...(without ? { without } : {}), ...(there === undefined ? {} : { there }) });
     }
   }
   for (const [name, { why }] of names) if (tries.every((one) => ['passed', 'gone'].includes(stateIn(one, name)))) found.green.push({ name, why });
-  for (const reason of first.strays ?? []) found.strays.push({ name: 'outside of its cases', reason });
+  for (const reason of new Set(tries.flatMap(({ strays }) => strays ?? []))) found.strays.push({ name: 'outside of its cases', reason });
   return found;
 }
 
@@ -174,7 +180,7 @@ export function nightPage({ commit, image, plan, machines, known, gone = [], all
     for (const [file, own] of [...files].slice(0, 100)) {
       lines.push(`- \`${file}\``);
       for (const { name, reason, listed: before, without, there } of own.slice(0, 20)) {
-        const notes = [before && `on the list for another reason: ${plain(before)}`, without && `no result from ${without}`, there && `on Oxigraph: ${plain(there)}`];
+        const notes = [before && `on the list for another reason: ${plain(before)}`, without && `no result from ${without}`, there && (there === reason ? 'on Oxigraph the text only begins like this' : `on Oxigraph: ${plain(there)}`)];
         if (name) lines.push(`  - ${plain(name)}${reason ? `: ${plain(reason)}` : ''}${notes.filter(Boolean).map((note) => ` (${note})`).join('')}`);
       }
       if (own.length > 20) lines.push(`  - and ${own.length - 20} more`);

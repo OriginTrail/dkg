@@ -167,7 +167,7 @@ test('the reporter notes every case with what it says, and what failed outside o
   const before = process.env.BLAZEGRAPH_TESTS_REPORT;
   t.after(() => { fs.rmSync(dir, { recursive: true, force: true }); if (before === undefined) delete process.env.BLAZEGRAPH_TESTS_REPORT; else process.env.BLAZEGRAPH_TESTS_REPORT = before; });
   process.env.BLAZEGRAPH_TESTS_REPORT = path.join(dir, 'report.json');
-  const failed = { name: 'AssertionError', message: 'no\nmore' };
+  const failed = { name: 'AssertionError', message: 'no\nmore', diff: '- 0 rows' };
   const module = {
     moduleId: '/x/a.test.ts', state: () => 'failed', diagnostic: () => ({ duration: 2_460 }), errors: () => [{ message: 'cannot load' }],
     children: {
@@ -177,8 +177,8 @@ test('the reporter notes every case with what it says, and what failed outside o
   };
   new Report().onTestRunEnd([module], [{ name: 'Error', message: 'late', VITEST_TEST_PATH: '/x/a.test.ts' }, { message: 'nobody knows where' }]);
   assert.deepEqual(JSON.parse(fs.readFileSync(process.env.BLAZEGRAPH_TESTS_REPORT, 'utf8')), { '/x/a.test.ts': {
-    state: 'failed', seconds: 2.5, cases: [{ name: 'group > a', state: 'passed' }, { name: 'group > b', state: 'failed', message: 'AssertionError: no\nmore' }],
-    errors: ['Error: cannot load'], groups: [{ name: 'other', errors: ['AssertionError: no\nmore'] }], strays: ['Error: late', 'Error: nobody knows where'],
+    state: 'failed', seconds: 2.5, cases: [{ name: 'group > a', state: 'passed' }, { name: 'group > b', state: 'failed', message: 'AssertionError: no\nmore\n- 0 rows' }],
+    errors: ['Error: cannot load'], groups: [{ name: 'other', errors: ['AssertionError: no\nmore\n- 0 rows'] }], strays: ['Error: late', 'Error: nobody knows where'],
   } });
   // An error without a file goes to the first of several.
   const quiet = (moduleId) => ({ moduleId, state: () => 'passed', diagnostic: () => ({ duration: 0 }), errors: () => [], children: { allTests: () => [], allSuites: () => [] } });
@@ -209,9 +209,16 @@ test('the control has to see its one failure on Blazegraph, which found nothing 
 test('one try is read from what the reporter noted', () => {
   const one = (name, state, message) => ({ name, state, message });
   const report = { state: 'failed', seconds: 2.5, cases: [one('a', 'passed'), one('b', 'failed', 'Error: no\n at x'), one('b', 'failed', 'Error: also'), one('c', 'skipped')], errors: [], groups: [], strays: [] };
-  assert.deepEqual(readTry(report), { cases: 3, red: { b: 'Error: no', 'b (2)': 'Error: also' }, passed: ['a'], skipped: ['c'], seconds: 2.5 });
+  const { texts, ...rest } = readTry(report);
+  assert.deepEqual(rest, { cases: 3, red: { b: 'Error: no', 'b (2)': 'Error: also' }, passed: ['a'], skipped: ['c'], seconds: 2.5 });
+  assert.deepEqual(Object.keys(texts), Object.keys(rest.red));
+  // What follows the first line isn't kept, but it tells two failures apart.
+  const [zero, again, two] = ['0 rows', '0 rows', '2 rows'].map((text) => readTry({ ...report, cases: [], errors: [`Error: two lists\n${text}`] }));
+  assert.deepEqual([zero.red, two.red], [{ [WHOLE_FILE]: 'Error: two lists' }, zero.red]);
+  assert.deepEqual([zero.texts[WHOLE_FILE] === again.texts[WHOLE_FILE], zero.texts[WHOLE_FILE] === two.texts[WHOLE_FILE]], [true, false]);
+  assert.doesNotMatch(JSON.stringify(two), /2 rows/);
   assert.deepEqual(readTry({ ...report, cases: [], errors: ['Error: cannot load'] }).red, { [WHOLE_FILE]: 'Error: cannot load' });
-  assert.deepEqual(readTry({ ...report, cases: [one('g > a', 'skipped')], groups: [{ name: 'g', errors: ['Error: no server'] }] }), { cases: 0, red: { [`g${GROUP}`]: 'Error: no server' }, passed: [], skipped: ['g > a'], seconds: 2.5 });
+  assert.deepEqual(readTry({ ...report, cases: [one('g > a', 'skipped')], groups: [{ name: 'g', errors: ['Error: no server'] }] }).red, { [`g${GROUP}`]: 'Error: no server' });
   assert.deepEqual(readTry({ ...report, strays: ['Error: late 1', 'Error: late 1'] }).strays, ['Error: late 1']);
   // The process ended before its cases did: that is no result, however many of them were green.
   assert.equal(readTry({ ...report, cases: [one('a', 'passed'), one('b', 'pending')] }), undefined);
@@ -263,10 +270,16 @@ test('a red case is new when it is not on the list for that reason, stays red, a
   assert.deepEqual(judge(A, { first: tried({ a: 'one' }, ['b']), second: tried({ b: 'two' }, ['a']) }, list()).once, [{ name: 'a', reason: 'one' }, { name: 'b', reason: 'two' }]);
   // What fails there with another text, or like only one of the two tries, excuses nothing. A number can be the wrong
   // answer itself: 0 rows here and 2 there. The page shows that text.
-  for (const [second, there] of [['one 1', 'late'], ['one 1', 'one 2'], ['one 2', 'one 1'], ['late', 'late']]) {
+  for (const [second, there, reason = second] of [['one 1', 'late'], ['one 1', 'one 2'], ['one 2', 'one 1'], ['late', 'late', 'one 1']]) {
     const record = { first: tried({ a: 'one 1' }), second: tried({ a: second }), oxigraph: tried({ a: there }) };
-    assert.deepEqual(judge(A, record, list()), { ...nothing, fresh: [{ name: 'a', reason: second, there }] });
+    assert.deepEqual(judge(A, record, list()), { ...nothing, fresh: [{ name: 'a', reason, there }] });
   }
+  // The first line can be the same, and the wrong answer stands behind it.
+  const [zero, two] = ['0 rows', '2 rows'].map((text) => ({ ...tried({ a: 'two lists' }), texts: { a: text } }));
+  for (const [one, other] of [[zero, zero], [zero, two], [two, zero]]) {
+    assert.deepEqual(judge(A, { first: one, second: other, oxigraph: two }, list()), { ...nothing, fresh: [{ name: 'a', reason: 'two lists', there: 'two lists' }] });
+  }
+  assert.deepEqual(judge(A, { first: two, second: two, oxigraph: two }, list()), { ...nothing, everywhere: [{ name: 'a', reason: 'two lists' }] });
   // On Oxigraph the case itself has to fail. When its file or its group did not get that far, nothing is compared.
   for (const blocked of [{ [WHOLE_FILE]: 'no' }, { [`g${GROUP}`]: 'no' }]) {
     const both = tried({ 'g > a': 'one' });
@@ -276,6 +289,10 @@ test('a red case is new when it is not on the list for that reason, stays red, a
   }
   assert.equal(judge(A, {}, list()).missing, true);
   assert.deepEqual(judge(A, { first: { ...tried(), strays: ['Error: late'] } }, list()), { ...nothing, strays: [{ name: 'outside of its cases', reason: 'Error: late' }] });
+  // Also one that only comes in the second try. What happens on Oxigraph isn't about Blazegraph.
+  const strays = (...own) => ({ ...tried(), strays: own });
+  const { strays: shown } = judge(A, { first: strays('Error: late'), second: strays('Error: late', 'Error: lost'), oxigraph: strays('Error: there') }, list());
+  assert.deepEqual(shown.map(({ reason }) => reason), ['Error: late', 'Error: lost']);
   const names1 = list({ [A]: { clock: { a: ['one #', 'two'] } } });
   assert.deepEqual([needsAnotherTry(first, list(), A), needsAnotherTry(tried({ a: 'one 7' }), names1, A), needsAnotherTry(tried({ a: 'two' }), names1, A), needsAnotherTry(tried(), list(), A)], [true, false, false, false]);
 });
@@ -337,6 +354,8 @@ test('a night tells when a file ran with neither store, when fewer files open on
   assert.match(page([{ machine: 1, control: true, files: red }, good[1]], names).text, / {2}- a: an error \(on the list for another reason: one\) \(no result from a second try and a try on Oxigraph\)/);
   const differs = { [A]: { first: red[A].first, second: red[A].first, oxigraph: tried({ a: 'late' }), namespaces: 1 } };
   assert.match(page([{ machine: 1, control: true, files: differs }, good[1]]).text, / {2}- a: an error \(on Oxigraph: late\)\n/);
+  differs[A].oxigraph = { ...red[A].first, texts: { a: 'of another text' } };
+  assert.match(page([{ machine: 1, control: true, files: differs }, good[1]]).text, / {2}- a: an error \(on Oxigraph the text only begins like this\)\n/);
 });
 
 test('the next list takes the new cases with their reasons and drops those that are not red any more', () => {

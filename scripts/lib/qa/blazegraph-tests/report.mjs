@@ -6,7 +6,8 @@
  */
 import { renameSync, writeFileSync } from 'node:fs';
 
-const said = ({ name, message }) => `${name || 'Error'}: ${message}`;
+/** The message names a long value as `Array(2)`, and only the comparison behind it says what is in there. */
+const said = ({ name, message, diff }) => `${name || 'Error'}: ${message}${diff ? `\n${diff}` : ''}`;
 
 export default class Report {
   onTestRunEnd(modules, unhandled) {
