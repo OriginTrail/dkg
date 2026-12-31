@@ -46,3 +46,25 @@ it('keeps the canonical survivor before a failed delete and retries safely after
   await store.delete([time(0)]);
   expect(await store.countQuads()).toBe(0);
 });
+
+it('passes oversized unusable pages, reduces later valid values and reaches the next subject', async () => {
+  const malformed = Array.from({ length: 1025 }, (_, i) => ({ ...time(0), object: `"0bad${i}"` }));
+  await store.insert([...malformed, time(2), time(1), time(3, 'b'), time(4, 'b')]);
+  const spy = vi.spyOn(store, 'query').mockResolvedValueOnce({
+    type: 'bindings', bindings: malformed.map(({ subject: s, object: o }) => ({ s, o })),
+  });
+  const cleanup = new RegistrationTimeCleanup();
+  for (let i = 0; i < 8; i++) await cleanup.step(store, now);
+  expect(spy.mock.calls.some(([q]) => String(q).includes('FILTER(STR(?v) >'))).toBe(true);
+  expect(await store.countQuads()).toBe(2);
+  await store.delete([time(1), time(3, 'b')]);
+  expect(await store.countQuads()).toBe(0);
+});
+
+it('seeks past complete subjects without skipping the split one', async () => {
+  await store.insert([...Array.from({ length: 1024 }, (_, i) => time(i)), time(3, 'b'), time(4, 'b')]);
+  const cleanup = new RegistrationTimeCleanup();
+  expect(await cleanup.step(store, now)).toBe(1023);
+  expect(await cleanup.step(store, now)).toBe(1);
+  expect(await store.countQuads()).toBe(2);
+});
