@@ -12,6 +12,7 @@ import {
   type ManualUpdateDoctorOps,
   type ManualUpdateInstallerOps,
   type ManualUpdatePreflightResult,
+  type ManualUpdateState,
 } from '../src/update/manual-update.js';
 import {
   classifyNpmDistTag,
@@ -320,7 +321,7 @@ describe('dkg update command stable-only wiring', () => {
 
   function commandHarness(
     resolvedTag: string | null = null,
-    runPreflight = vi.fn(async (): Promise<ManualUpdatePreflightResult> => ({
+    runPreflight = vi.fn(async (_config: DkgConfig): Promise<ManualUpdatePreflightResult> => ({
       status: 'ok',
     })),
   ) {
@@ -348,7 +349,7 @@ describe('dkg update command stable-only wiring', () => {
       stopDaemon: vi.fn(async () => true),
     };
     const deps: ManualUpdateDependencies = {
-      loadState: vi.fn(async () => ({
+      loadState: vi.fn(async (): Promise<ManualUpdateState> => ({
         config,
         context: {
           installMode: 'npm',
@@ -357,7 +358,7 @@ describe('dkg update command stable-only wiring', () => {
       })),
       resolveExplicitTarget: (target, allowPrerelease) =>
         resolveExplicitNpmUpdateTarget(target, allowPrerelease, fetchNpmDistTags),
-      checkForUpdate: vi.fn(async () => ({ status: 'up-to-date' })),
+      checkForUpdate: vi.fn(async (): Promise<NpmVersionStatus> => ({ status: 'up-to-date' })),
       runPreflight,
       applyUpdate: (updateConfig, version, log) =>
         applyManualUpdate(updateConfig, version, log, installerOps),
@@ -538,7 +539,7 @@ describe('dkg update command stable-only wiring', () => {
 
   it('uses the resolved manual-update context as one workflow boundary', async () => {
     const harness = commandHarness();
-    harness.deps.loadState = vi.fn(async () => ({
+    harness.deps.loadState = vi.fn(async (): Promise<ManualUpdateState> => ({
       config: harness.config,
       context: {
         installMode: 'npm',
