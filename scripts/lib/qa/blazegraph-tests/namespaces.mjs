@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { watch } from './count-lost.mjs';
 
 // Tests put clocks of their own in place of Date.now.
 const { now } = Date;
@@ -46,12 +47,13 @@ export function fetchForStore(url, init) {
   const given = process.env.BLAZEGRAPH_TEST_URL;
   if (!node || !OURS.test(String(url)) || (given && String(url).startsWith(given))) return globalThis.fetch(url, init);
   const { signal } = init ?? {};
-  if (!signal || signal instanceof node.AbortSignal) return node.fetch(url, init);
+  const seenBy = (promise) => promise.then((answer) => watch(url, init, answer, node.fetch));
+  if (!signal || signal instanceof node.AbortSignal) return seenBy(node.fetch(url, init));
   // Node's fetch takes no signal of a browser environment.
   const own = new node.AbortController();
   const stop = () => own.abort(signal.reason);
   if (signal.aborted) stop(); else signal.addEventListener('abort', stop, { once: true });
-  return node.fetch(url, { ...init, signal: own.signal });
+  return seenBy(node.fetch(url, { ...init, signal: own.signal }));
 }
 
 /** Counts the calls that wait for the server, so that a clock moved by a test can wait for them (`setup.mjs`). */
