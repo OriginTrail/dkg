@@ -189,3 +189,45 @@ test('a first share that missed the late member must still arrive with a sync, w
   assert.match(lateMember('1|2'), /WAIT 870\nPASS Node 4 has Node 2's first share by now/);
   assert.match(lateMember('1|2', false), /two in a row[\s\S]*FAIL Node 4 never got Node 2's first share/);
 });
+
+test('the invite test reads the historical triple again after an empty answer only, and at most 15 times', t => {
+  const source = script('devnet-test-invite-flow.sh');
+  const parts = [/^ok\(\).*$/m, /^fail\(\).*$/m, /^note\(\).*$/m,
+    /^for attempt in \$\(seq 1 15\); do\n  pre_member_query=[\s\S]*?^ok "N2 holds the exact historical SWM triple from catch-up"$/m]
+    .map(pattern => source.match(pattern)?.[0]);
+  assert.ok(parts.every(Boolean), 'execute the script\'s own read');
+  const home = mkdtempSync(join(tmpdir(), 'dkg-invite-read-'));
+  t.after(() => rmSync(home, { recursive: true }));
+  const log = join(home, 'asked');
+  /** Runs the read against a node that answers `replies` in turn (the last one repeats), without waiting. */
+  const read = (...replies) => {
+    writeFileSync(log, '');
+    const cases = replies.map((reply, i) => `${i === replies.length - 1 ? '*' : i + 1}) printf '%s\\n' '${reply}' ;;`).join('\n');
+    const { status, stdout, stderr } = spawnSync('bash', ['-c', `
+      set -uo pipefail
+      N2=n2; pre_query_body='{}'
+      api() { echo "$1 $2 $3" >> "$ASKED"; case "$(grep -c . "$ASKED")" in
+        ${cases}
+      esac; }
+      sleep() { :; }
+      ${parts.join('\n')}
+    `], { encoding: 'utf8', env: { ...process.env, ASKED: log } });
+    return { status, stdout, stderr, asked: readFileSync(log, 'utf8').match(/^n2 POST \/api\/query$/gm)?.length };
+  };
+  const answer = (...values) => JSON.stringify({ result: { bindings: values.map(value => ({ o: `"${value}"` })) } });
+  const right = answer('Before approval');
+
+  for (const [replies, asked] of [[[right], 1], [[answer(), right], 2]]) {
+    const passed = read(...replies);
+    assert.deepEqual([passed.status, passed.asked], [0, asked], passed.stderr);
+    assert.match(passed.stdout, /N2 holds the exact historical SWM triple/);
+  }
+  for (const wrong of [answer('After approval'), answer('Before approval', 'After approval'), '{"error":"busy"}', 'not JSON']) {
+    const failed = read(wrong, right);
+    assert.deepEqual([failed.status, failed.asked], [1, 1], wrong);
+    assert.match(failed.stdout, /N2 missed historical SWM data/);
+  }
+  const never = read(answer());
+  assert.deepEqual([never.status, never.asked], [1, 15], never.stderr);
+  assert.match(never.stdout, /N2 missed historical SWM data/);
+});

@@ -15,6 +15,7 @@ import {
 } from '../_bootstrap/harness';
 import { devnetPortEnv } from '../_bootstrap/node-lifecycle';
 import { selectBindings } from '../_bootstrap/select-response';
+import type { Ask } from '../answers-on-every-store/nodes';
 
 const run = promisify(execFile);
 /** Part of every name this run makes, so it can run again on the same devnet. */
@@ -272,6 +273,17 @@ export async function untilReads(node: DevnetNode, assets: Asset[], readings: Re
 
 export const staysRead = (node: DevnetNode, assets: Asset[], readings: Reading[], forMs: number): Promise<void> =>
   stays(`node${node.num} does not keep what it read`, forMs, () => allDifferences(node, assets, readings));
+
+/**
+ * The question for these assets of one graph and the right answer, for a watch
+ * over what a node says. It names the assets: while a node catches up, shared
+ * memory can show a published asset again for a moment.
+ */
+export const asking = (assets: Asset[], { name, options, distinct }: Reading): Ask => ({
+  name, options, contextGraphId: assets[0]!.graph.id,
+  sparql: `SELECT ${distinct ? 'DISTINCT ' : ''}?s ?o WHERE { VALUES ?s { ${assets.map((asset) => `<${asset.subject}>`).join(' ')} } ?s <${PREDICATE}> ?o }`,
+  right: assets.map((asset) => ({ s: asset.subject, o: asset.value })),
+});
 
 /** The assets of a graph that lie in the node's own store, asked there and not through the node. */
 export async function namesInStore(node: DevnetNode, assets: Asset[]): Promise<string[]> {

@@ -587,11 +587,12 @@ describe('core VM-promotion guarantees', () => {
       expect(await count(internals.store, update.metaGraph, update.op)).toBe(0);
     });
 
-    it('applies the ceiling only to copies never seen registered on chain', async () => {
+    it('applies the ceiling only to copies without a known target that were never seen registered on chain', async () => {
       const internals = await boot({ sharedMemoryTtlMs: 60_000 });
       await internals.ensureStorageAckLedgerReady();
       const cg = 'ttl-ceiling-cg';
       const unproven = await seedCopy(internals.store, { namespace: cg, n: 25, ageMs: 100 * DAY });
+      await internals.store.deleteByPattern({ graph: STORAGE_ACK_LEDGER_GRAPH, subject: unproven.op, predicate: LEDGER.contextGraphId });
       const registered = await seedCopy(internals.store, {
         namespace: cg, n: 26, ageMs: 100 * DAY, registered: true,
       });

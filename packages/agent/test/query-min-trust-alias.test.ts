@@ -105,8 +105,8 @@ describe('DKGAgent.query forwards `_minTrust` alias (PR #239 iter-6)', () => {
       maxResponseBytes: 10 * 1024 * 1024,
     });
 
+    expect(seen.signal).toBe(controller.signal);
     expect(seen).toMatchObject({
-      signal: controller.signal,
       priority: 'background',
       source: 'api.query',
       maxResponseBytes: 10 * 1024 * 1024,

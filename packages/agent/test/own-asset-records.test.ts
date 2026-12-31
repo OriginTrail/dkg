@@ -6,7 +6,7 @@ import {
   assertionLifecycleUri, contextGraphAssertionUri, contextGraphDataUri, contextGraphMetaUri,
 } from '@origintrail-official/dkg-core';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
-import { withoutOwnAssetRecords } from '../src/sync/own-asset-records.js';
+import { findOwnAsset, withoutOwnAssetRecords } from '../src/sync/own-asset-records.js';
 
 const CG = '0x8ba1f109551bD432803012645Ac136ddd64DBA72/records';
 const META = contextGraphMetaUri(CG);
@@ -136,7 +136,11 @@ describe('withoutOwnAssetRecords', () => {
     // Whatever its author has done with the asset since.
     expect(await elsewhere(draft(OWN, subGraphName, name), published)).toEqual([asset]);
     expect(await elsewhere([...record, version('cd')], published)).toEqual([asset]);
-    expect(await elsewhere([...record, version('0xAB')], published)).toEqual([]);
+    // Named already, but still shared: the state is written last, so that write was cut short.
+    expect(await elsewhere([...record, version('0xAB')], published)).toEqual([asset]);
+    const recorded = record.map(quad => quad.predicate.endsWith('/state') ? { ...quad, object: '"published"' } : quad);
+    expect(await elsewhere([...recorded, version('0xAB')], published)).toEqual([]);
+    expect(await elsewhere([...recorded, version('cd')], published)).toEqual([asset]);
     expect(await elsewhere([], published)).toEqual([]);
   });
 
@@ -147,6 +151,31 @@ describe('withoutOwnAssetRecords', () => {
     const page = names.flatMap(name => served(OWN, undefined, name).record);
     expect(new Set(await kept(node, page))).toEqual(new Set(served(OWN, undefined, 'report-299').record));
     expect(query).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('findOwnAsset', () => {
+  it.each(['first', 'last'])('finds an asset that names the version while its record still has the state before, which the store returns %s', async (at) => {
+    const store = new OxigraphStore();
+    try {
+      const [ual, root] = [`did:dkg:31337/${OWN.toLowerCase()}/1`, 'ab'.repeat(32)];
+      const record = assertionLifecycleUri(CG, OWN, 'report');
+      const before = q(record, 'state', '"promoted"');
+      await store.insert([q(record, 'reservedUal', `"${ual}"`), q(record, 'vmCurrentAssertion', `"${root}"`), q(record, 'state', '"published"'), before]);
+      const query = store.query.bind(store);
+      vi.spyOn(store, 'query').mockImplementation(async (...args) => {
+        const result = await query(...args);
+        if (result.type !== 'bindings') return result;
+        const isBefore = (row: Record<string, string>) => Number(row['state'] === before.object);
+        return { ...result, bindings: [...result.bindings].sort((a, b) => (isBefore(b) - isBefore(a)) * (at === 'first' ? 1 : -1)) };
+      });
+      const find = () => findOwnAsset(store, { contextGraphId: CG, ual, merkleRoot: `0x${root}` }, () => [OWN]);
+
+      expect(await find()).toMatchObject({ contextGraphId: CG, agentAddress: OWN, name: 'report' });
+
+      await store.delete([before]);
+      expect(await find()).toBeUndefined();
+    } finally { await store.close(); }
   });
 });
 

@@ -10,6 +10,7 @@ import type {
 import {
   partitionSupersededContextGraphNamePlaceholders,
 } from '../src/dkg-agent-cg-name-resolution.js';
+import { syncScopeOwner } from './_helpers/sync-scope.js';
 
 const CLEARTEXT = 'argus-vault';
 const NAME_HASH = ethers.keccak256(ethers.toUtf8Bytes(CLEARTEXT)).toLowerCase();
@@ -48,10 +49,11 @@ type AliasMethods = Pick<DKGAgent,
 
 /** Real composed alias methods, before dormant rows enter the live map. */
 function aliasHarness() {
+  const configOwner = syncScopeOwner(NAME_HASH);
   return Object.assign(Object.create(DKGAgent.prototype) as AliasMethods, {
     subscribedContextGraphs: new Map<string, ContextGraphSub>(),
     wireIdToLocalCgId: new Map<string, string>(),
-    config: { syncContextGraphs: [NAME_HASH] },
+    configOwner, config: configOwner.view,
     log: { info: vi.fn() },
   });
 }
@@ -178,7 +180,7 @@ describe('persisted aliases preserve the exact numeric Context Graph slot', () =
 
     // Re-select the saved hash against the new full durable snapshot. A prior
     // alias must not redirect this selection after its slot proof disappears.
-    agent.config.syncContextGraphs = [NAME_HASH];
+    agent.configOwner.replaceSyncContextGraphs([NAME_HASH]);
     agent.recordPersistedContextGraphIdAliases(rows);
     expect(agent.resolveContextGraphIdAlias(NAME_HASH)).toBeNull();
     agent.rewriteContextGraphSyncScopeAliases();

@@ -16,6 +16,7 @@ import {
   type ProtocolOutboxPayloadInspection,
   type ProtocolRouter,
   type SendOptions,
+  type InboundReadGrants,
 } from '@origintrail-official/dkg-core';
 import {
   OutboxDrainer,
@@ -254,10 +255,9 @@ export type OutboxResponseHandler = (
 /** Per-protocol inbound limits for reliable messenger registrations. */
 export interface MessengerRegisterOptions {
   /**
-   * Maximum encoded `ReliableEnvelope` bytes accepted from the wire.
-   * This limit is enforced by `ProtocolRouter` before envelope decoding.
-   */
-  maxWireBytes?: number;
+   * Maximum encoded `ReliableEnvelope` bytes accepted from the wire, or what says it as each stream opens.
+   * This limit is enforced by `ProtocolRouter` before envelope decoding. */
+  maxWireBytes?: number | InboundReadGrants;
 }
 
 /**

@@ -62,7 +62,7 @@ import { isAddressResolutionFailure } from './transport-failure.js';
 import { ownerNodesByWallet, resolutionPeers, type SubGraphLookupOwnership, type SubGraphLookupPeersAgent } from './sub-graph-lookup-peers.js';
 import { connectToGraphOwner, type GraphOwnerConnectionPorts } from './swm/relay-only-share-routes.js';
 import { runSyncSingleFlight, syncSingleFlightKey } from './sync-single-flight.js';
-import { isKnownRetryableSyncTransportInterruption } from './sync/error-tags.js';
+import { isKnownRetryableSyncTransportInterruption, isSyncResponderPlanChangedError } from './sync/error-tags.js';
 import { fetchFreshContextGraphMeta, type FreshMetaFetchAgent } from './sync/requester/fresh-meta-fetch.js';
 import { isSyncResponderSessionInvalidError } from './sync/requester/page-fetch.js';
 import { isKnownContextGraphUri } from './context-graph-classification.js';
@@ -682,11 +682,12 @@ async function askPeers(lookup: PeerLookup, peerIds: readonly string[], until: n
 /**
  * Whether a fetch that failed with `error` broke off a peer's answer, so that
  * asking again can help: a session the peer refused (its own words, when they
- * get through) or a retryable interruption of the transport. A peer this node
- * found no address for is not asked again within the lookup.
+ * get through), rows that changed while it read them, or a retryable
+ * interruption of the transport. A peer this node found no address for is not
+ * asked again within the lookup.
  */
 function answerBrokeOff(error: unknown): boolean {
-  if (isSyncResponderSessionInvalidError(error)) return true;
+  if (isSyncResponderSessionInvalidError(error) || isSyncResponderPlanChangedError(error)) return true;
   return isKnownRetryableSyncTransportInterruption(error) && !isAddressResolutionFailure(error);
 }
 

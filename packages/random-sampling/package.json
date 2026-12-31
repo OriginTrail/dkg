@@ -1,6 +1,6 @@
 {
   "name": "@origintrail-official/dkg-random-sampling",
-  "version": "10.2.7",
+  "version": "10.2.8",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

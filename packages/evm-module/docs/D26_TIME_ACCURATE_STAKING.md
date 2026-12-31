@@ -253,14 +253,14 @@ sequenceDiagram
     Note over RS,CSS: --- D26 timestamp-accurate denominator block ---
 
     RS->>CSS: settleNodeTo(42, tsNow = T0+3d)
-    Note over CSS: Queue head ts = T0+30d, which is > T0+3d, so nothing is drained. nodeLastSettledAt advances to T0+3d; running stake stays 8000.
+    Note over CSS: Queue head ts = T0+30d, which is > T0+3d, so nothing is drained. nodeLastSettledAt advances to T0+3d#59; running stake stays 8000.
 
     RS->>CSS: getNodeRunningEffectiveStake(42) → 8000
     RS->>RSS: getEpochLastScorePerStake(42, 100) → 0
     Note over RS: First proof of the epoch: prior score-per-stake is 0. delta = 840e18 * 1e18 / 8000 = 105e33.
 
     RS->>RSS: appendCheckpoint(42, 100, T0+3d, 105e33)
-    Note over RSS: lastScorePerStake36 := 105e33; mid.push({ts:T0+3d, val:105e33}); firstInitialized := true.
+    Note over RSS: lastScorePerStake36 := 105e33#59; mid.push({ts:T0+3d, val:105e33})#59; firstInitialized := true.
 ```
 
 **Line-by-line walk-through** (numbers match the `autonumber` arrows in the diagram; `autonumber` only indexes arrows, not notes):
@@ -530,7 +530,7 @@ sequenceDiagram
     end
 
     rect rgb(255, 245, 225)
-    Note over NodeOps,CSS: --- PHASE 3 — T = T0+30d. Lock expires. Nothing happens on-chain; drop is LAZY. Next proof (or any CSS mutator) will drain it. ---
+    Note over NodeOps,CSS: --- PHASE 3 — T = T0+30d. Lock expires. Nothing happens on-chain#59; drop is LAZY. Next proof (or any CSS mutator) will drain it. ---
     end
 
     rect rgb(230, 250, 230)
@@ -550,7 +550,7 @@ sequenceDiagram
     Note over SV10: now ≥ expiryTimestamp → unlocked, withdraw permitted.
 
     SV10->>SV10: _claim(1)
-    Note over SV10: Auto-claim first (see §5.4). Epoch 104 does ONE binary search; others are O(1).
+    Note over SV10: Auto-claim first (see §5.4). Epoch 104 does ONE binary search#59; others are O(1).
 
     SV10->>CSS: getPosition(1)
     Note over SV10: Re-read: raw may have grown via auto-compound.

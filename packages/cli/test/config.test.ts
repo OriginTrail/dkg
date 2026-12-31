@@ -570,6 +570,8 @@ describe('loadNetworkConfig', () => {
         hubAddress: '0x882D0BF07F956b1b94BBfe9E77F47c6fc7D4EC8f',
         // Relays populated + pre-deployment gate lifted (#1292).
         pending: false,
+        // OT-RFC-27: the Gnosis mainnet Marketplace Context Graph, the default for a node whose config names none.
+        marketplace: { contextGraphId: 'mainnet-gnosis-marketplace' },
       },
       {
         name: 'mainnet-neuroweb',
@@ -596,7 +598,7 @@ describe('loadNetworkConfig', () => {
       // must match the committed values.
       expect(cfg.networkId).not.toBe(testnetNetworkId);
       expect(cfg.relays).not.toEqual(testnetRelays);
-      // OT-RFC-27: Base mainnet names its Marketplace Context Graph; the other mainnets name none yet.
+      // OT-RFC-27: Base and Gnosis mainnet name their Marketplace Context Graphs; NeuroWeb mainnet names none yet.
       expect(cfg.marketplace).toEqual(expected.marketplace);
       expect(cfg.networkName).toBe(expected.networkName);
       expect(cfg.genesisId).toBe(expected.genesisId);

@@ -36,7 +36,7 @@ describe('PeerResolver recovery', () => {
     };
     net.connectPeer = async (peerId, addresses, options) => {
       stages.push('connect');
-      expect(options?.skipIdentityFallback).toBe(true);
+      expect(options?.fallback).toBe('relays');
       expect(options?.allowResolvedPrivateDirect).toBe(true);
       expect(addresses).toEqual(['/ip4/178.104.54.178/tcp/9090']);
       net.__conns.set(peerId, [{ remoteAddr: { toString: () => addresses[0]! } }]);
@@ -63,7 +63,7 @@ describe('PeerResolver recovery', () => {
     };
     net.connectPeer = async (peerId, addresses, options) => {
       stages.push('connect');
-      expect(options?.skipIdentityFallback).toBe(true);
+      expect(options?.fallback).toBe('relays');
       expect(options?.allowResolvedPrivateDirect).toBe(true);
       expect(addresses).toEqual([privateRoute]);
       expect(net.__addedAddresses).toContainEqual({ peerId, addrs: [privateRoute] });
@@ -158,7 +158,7 @@ describe('PeerResolver recovery', () => {
   it('falls back to the unchanged canonical path when recovery capability is absent', async () => {
     net.__findPeerImpl = async () => [];
     net.connectPeer = async (peerId, addrs, opts) => {
-      expect(opts?.skipIdentityFallback).toBeUndefined();
+      expect(opts?.fallback).toBe('all');
       expect(opts?.allowResolvedPrivateDirect).toBeUndefined();
       expect(opts?.signal).toBeInstanceOf(AbortSignal);
       net.__connectCalls.push({ peerId, addrs });

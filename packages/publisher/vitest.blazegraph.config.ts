@@ -8,6 +8,7 @@ export default defineConfig({
       // These run on Oxigraph in the unit lane and here once more on Blazegraph.
       'test/assertion-read-author.test.ts',
       'test/assertion-pull-from.test.ts',
+      'test/unfinished-publishes.test.ts',
       // Live-only suites throw without BLAZEGRAPH_TEST_URL, so they live outside test/ (the default config globs it) and are listed here and in test-policy/test-routes.json.
       'test-live/**/*.blazegraph.test.ts',
     ],

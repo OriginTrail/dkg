@@ -35,6 +35,7 @@ import {
   type WorkspaceRecipientEncryptionKey,
 } from './workspace-encryption.js';
 import { ed25519Sign, ed25519Verify } from './ed25519.js';
+import { compareInOneLanguage } from '../text-order.js';
 
 export const SWM_SENDER_KEY_CHAIN_KEY_BYTES = 32;
 export const SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT = 64;
@@ -146,8 +147,8 @@ export function computeSwmSenderKeyMembershipHash(
 
   const framedMembers = [...uniqueMembers.values()]
     .sort((a, b) => {
-      const byAgent = a.agentAddress.localeCompare(b.agentAddress);
-      return byAgent !== 0 ? byAgent : a.recipientKeyId.localeCompare(b.recipientKeyId);
+      const byAgent = compareInOneLanguage(a.agentAddress, b.agentAddress);
+      return byAgent !== 0 ? byAgent : compareInOneLanguage(a.recipientKeyId, b.recipientKeyId);
     })
     .flatMap((member) => [
       framedString('agentAddress'),

@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync, existsSync, statSync } from 'node:fs';
 import { resolve, dirname, relative, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { markdownFiles, sequenceDiagramFaults } from './sequence-diagrams.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const read = path => readFileSync(resolve(root, path), 'utf8');
@@ -95,6 +96,10 @@ updateTable('docs/references/availability.md', 'capabilities', availability);
 updateTable('docs/references/tool-route-map.md', 'tool-routes', table);
 
 validateLinks();
+// Every page counts, also one that isn't published: the repository shows its diagrams, too.
+for (const file of ['docs', 'packages'].filter(folder => existsSync(resolve(root, folder))).flatMap(folder => markdownFiles(resolve(root, folder)))) {
+  for (const { line, fault } of sequenceDiagramFaults(readFileSync(file, 'utf8'))) failures.push(`${posix(relative(root, file))}:${line}: ${fault}`);
+}
 const quickstart = read('docs/getting-started/quickstart.md');
 const inlineFixture = quickstart.match(/```turtle\n([\s\S]*?)```/)?.[1];
 if (inlineFixture !== read('examples/docs/atlas.ttl')) failures.push('Quickstart Turtle differs from the executable fixture');

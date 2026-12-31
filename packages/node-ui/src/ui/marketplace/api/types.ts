@@ -326,7 +326,8 @@ export interface Call {
   units: number;
   value: string;
   valueTrac: string;
-  state: 'held' | 'landed' | 'missed';
+  /** `refused`: its seller refused it, and another call took its place and landed. */
+  state: 'held' | 'landed' | 'missed' | 'refused';
 }
 
 export interface ActivityAnswer { calls: Call[] }
@@ -375,7 +376,7 @@ export interface MadeKey extends Key { secret: string }
 
 /** Why a seller's offer is not listed, or why its last publish or extension failed. */
 export type ListingProblem =
-  | 'not-core-node' | 'not-admitted' | 'no-trac' | 'no-ack-quorum' | 'graph-not-registered' | 'catalog-pending' | 'expired' | 'error';
+  | 'not-core-node' | 'not-admitted' | 'no-trac' | 'no-gas' | 'no-ack-quorum' | 'graph-not-registered' | 'catalog-pending' | 'expired' | 'error';
 
 /**
  * Whether a service's offer is in the catalog: published to Verifiable

@@ -10,6 +10,7 @@
 import type { CompletionApi } from './completion-api.js';
 import { responsesApi } from './responses.js';
 import { readFile } from 'node:fs/promises';
+import { refusedAsTooLong } from './too-long.js';
 import { WireError, answerFromWire, type Answer, type FinishReason, type InferenceBody } from './wire.js';
 
 /**
@@ -35,7 +36,8 @@ export interface Connector {
   readonly kind: 'openai' | 'llamacpp';
   /** The backend's host and port, from its base URL: never its path, query or credentials. */
   readonly host?: string;
-  complete(call: CompletionCall, continuationScope?: string): Promise<Completion>;
+  /** `timeoutMs` is this call's own time limit, in place of the settings'. */
+  complete(call: CompletionCall, continuationScope?: string, timeoutMs?: number): Promise<Completion>;
   /**
    * Whether the backend answers, at no cost: its model list (`GET <baseUrl>/models`), which spends no tokens, with the
    * key its calls send. Throws `UpstreamError`, with the backend's own words, when it does not answer, or answers with
@@ -211,15 +213,17 @@ function decodedOr(text: string): string {
 /**
  * The backend failed or answered without text and token counts: nothing was served. `status` is the HTTP status of
  * a backend that refused the call with one; it is unset when the backend did not answer, or answered with nothing to
- * serve.
+ * serve. `tooLong` says that the backend refused the call for having more tokens than the model takes (too-long.ts).
  */
 export class UpstreamError extends Error {
   readonly status: number | undefined;
+  readonly tooLong: boolean;
 
-  constructor(message: string, status?: number) {
+  constructor(message: string, status?: number, tooLong = false) {
     super(message);
     this.name = 'UpstreamError';
     this.status = status;
+    this.tooLong = tooLong;
   }
 }
 
@@ -291,7 +295,7 @@ export function connectorOf(settings: ConnectorSettings, options: { apiKey?: str
       }
       await res.body?.cancel().catch(() => undefined);
     },
-    async complete(input, continuationScope) {
+    async complete(input, continuationScope, timeoutMs) {
       const call = { ...input, continuationScope };
       if (api.minOutputTokens && call.maxTokens < api.minOutputTokens) {
         throw new UpstreamError(`The backend requires an allowance of at least ${api.minOutputTokens} output tokens`, 400);
@@ -303,14 +307,15 @@ export function connectorOf(settings: ConnectorSettings, options: { apiKey?: str
           method: 'POST',
           headers: { 'content-type': 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) },
           body: JSON.stringify(api.request(call)),
-          signal: AbortSignal.timeout(settings.timeoutMs ?? 60_000),
+          signal: AbortSignal.timeout(timeoutMs ?? settings.timeoutMs ?? 60_000),
         });
       } catch (err) {
         throw unanswered(err, key, credentials, address);
       }
       if (!res.ok) {
-        const said = backendMessageOf(await res.json().catch(() => null), key, credentials);
-        throw new UpstreamError(`the backend answered ${res.status}${said ? `: ${said}` : ''}`, res.status);
+        const refused: unknown = await res.json().catch(() => null);
+        const said = backendMessageOf(refused, key, credentials);
+        throw new UpstreamError(`the backend answered ${res.status}${said ? `: ${said}` : ''}`, res.status, refusedAsTooLong(res.status, refused));
       }
       const raw: unknown = await res.json().catch(() => null);
       const decoded = api.decode(raw, call);

@@ -252,4 +252,17 @@ describe('marketplace Operate › Services', () => {
     await click(byTestId(c, `mkt-svc-addtrac-${FIXTURE_IDS.qwen7b}`));
     expect(useSubpages.getState().operate).toBe('wallets');
   });
+
+  it('says that gas is missing when it is, without the button that adds TRAC', async () => {
+    editedNode('active', (_method, url, body) => {
+      if (url !== '/api/marketplace/seller/offerings') return;
+      for (const { listing } of body.services as Array<{ listing: { problem?: string } | null }>) if (listing?.problem === 'no-trac') listing.problem = 'no-gas';
+    });
+    const c = await render(operate());
+    await waitForText(c, 'No operational wallet has enough gas to publish this offer.');
+    expect(text(c, `mkt-svc-${FIXTURE_IDS.qwen7b}`)).toContain('The node tries again at');
+    expect(c.textContent).not.toContain('holds the TRAC to publish');
+    expect(byTestId(c, `mkt-svc-addtrac-${FIXTURE_IDS.qwen7b}`)).toBeNull();
+    expect(byTestId(c, `mkt-svc-publish-${FIXTURE_IDS.qwen7b}`)).not.toBeNull();
+  });
 });

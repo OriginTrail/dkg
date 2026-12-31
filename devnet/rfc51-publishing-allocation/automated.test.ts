@@ -38,6 +38,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ethers } from 'ethers';
 import { devnetRpc } from '../_bootstrap/devnet-rpc.js';
+import { devnetProvider } from '../_bootstrap/gas-margin-provider.js';
 
 const REPO_ROOT = resolve(__dirname, '../..');
 const RPC = devnetRpc();
@@ -183,7 +184,7 @@ async function detectDevnet(): Promise<DevnetState | null> {
     return null;
   }
 
-  const provider = new ethers.JsonRpcProvider(RPC, { chainId: 31337, name: 'localhost' });
+  const provider = devnetProvider(RPC);
   const addrs = await loadContractAddresses(provider, hubAddress);
 
   const token = new ethers.Contract(

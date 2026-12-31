@@ -1,20 +1,23 @@
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { notFullShareError } from './vm-publish-workflow-helpers.js';
 import type { DKGAgent } from './dkg-agent.js';
-import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from './vm-publish-workflow.js';
+import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment, vmPublishAssetId } from './vm-publish-workflow.js';
 import { clearSharedCopyAfterConfirmedUpdate } from './queued-publish-finalization.js';
 import { planKnowledgeAssetVmPublication, type FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
-import { forgetUnconfirmedPublishes, isPublishOpen, onePublishAtATime, publishKeepingTransactions, settleBeforeReplacing, settleEarlierPublish } from './late-publish-record.js';
+import { forgetUnconfirmedPublishes, isPublishOpen, onePublishAtATime, publishKeepingTransactions, settleBeforeReplacing, settleEarlierPublish, watchTransactions } from './late-publish-record.js';
 import { storeAdmissionRetrier } from './store-admission-retry.js';
 import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, buildAssertionPublishReceiptQuads, parseAssertionSealQuads, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, type SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
-import { refuseBesideQueuedTransaction, validateSealedKnowledgeAssetPayload, resolveKnowledgeAssetWorkspaceHead, assertionLifecycleWriteLockKey, whileVmPublishRuns, withKeyedLocks, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
+import { refuseBesideQueuedTransaction, validateSealedKnowledgeAssetPayload, resolveKnowledgeAssetWorkspaceHead, assertionLifecycleWriteLockKey, withKeyedLocks, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import { finishConfirmedPublish, recordPublishElsewhere } from './finish-confirmed-publish.js';
 import { findOwnAsset, type ConfirmedVersionRef, type OwnAsset } from './sync/own-asset-records.js';
-import { isAnyPublishOpen, waitForOpenPublish, type NewContent } from './internal/open-publish-wait.js';
+import { clearSharesOfGraph } from './internal/clear-shares-beside-publish.js';
+import { leaveToOwnPublish, whileOwnPublishRuns } from './internal/left-to-own-publish.js';
+import { lookBesideOtherWork } from './internal/published-elsewhere-queue.js';
+import { afterSharesBeingWritten, isAnyPublishOpen, waitForOpenPublish, type NewContent } from './internal/open-publish-wait.js';
 import { stampPublishedVersion } from './named-ka-vm-lifecycle.js';
 import { keepCatalogShareAuthorSeal } from './catalog-share-author-seal.js';
 
@@ -35,20 +38,39 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
 
   /** Whether a publish of the asset runs on this node, or has sent a transaction whose result is not known. */
   isAnyPublishOpen(this: DKGAgent, contextGraphId: string, kaUal: string): Promise<boolean> {
-    return isAnyPublishOpen(this, contextGraphId, kaUal);
+    return isAnyPublishOpen(this, contextGraphId, kaUal).catch((error: unknown) => {
+      // Whoever asks takes that for "yes": a store that never answers would hold back every later share, and nothing would say why.
+      this.log.warn(createOperationContext('share'), `Cannot read whether a publish of ${kaUal} is open, so its later shares wait: ${error instanceof Error ? error.message : String(error)}`);
+      throw error;
+    });
   }
 
   /**
-   * Bring this node's records of own assets up to date with what another node has published. What fails now is done with
-   * the next sync. `failedTxHash`: a transaction of this node that did not publish them, although it can still be kept.
+   * Bring this node's record of an own asset up to date with what another node has published. What this node publishes
+   * right now is looked at again after that, and what fails now, or `signal` ends, is done with the next sync: then this
+   * returns `false`. Never throws.
    */
-  async recordPublishesElsewhere(this: DKGAgent, assets: Iterable<OwnAsset>, failedTxHash?: string): Promise<void> {
-    const host = {
-      ...this.confirmedPublishHost(), publisher: this.publisher, isPublishOpen: (kaUal: string) => isPublishOpen(this, kaUal, failedTxHash),
-    };
+  private async recordPublishElsewhere(this: DKGAgent, asset: OwnAsset, signal: AbortSignal): Promise<boolean> {
+    return recordPublishElsewhere({
+      ...this.confirmedPublishHost(), publisher: this.publisher, chain: this.chain, ownAuthors: () => this.ownAuthors(),
+      isPublishOpen: (kaUal, whenRunning, chainSays) => isPublishOpen(this, kaUal, whenRunning, chainSays),
+      watchTransactions: kaUal => watchTransactions(this, kaUal),
+      leaveToPublish: runsUnder => leaveToOwnPublish(this, runsUnder, asset), signal,
+    }, asset).catch((error: unknown) => {
+      if (!signal.aborted) this.warnNotRecorded(asset.name, error);
+      return false;
+    });
+  }
+
+  /**
+   * The same for assets that others may have published, without keeping the caller waiting for the chain: a few at a time
+   * in the whole node. What has not begun when the node stops, or still waits for the chain, is left to the next sync.
+   */
+  recordPublishesElsewhere(this: DKGAgent, assets: readonly OwnAsset[]): void {
+    const { signal } = this.workLifetime;
     for (const asset of assets) {
-      await recordPublishElsewhere(host, asset)
-        .catch((error: unknown) => this.warnNotRecorded(asset.name, error));
+      lookBesideOtherWork(this, assertionLifecycleWriteLockKey(asset.contextGraphId, asset.name, asset.agentAddress, asset.subGraphName),
+        async () => { if (!signal.aborted) await this.recordPublishElsewhere(asset, signal); });
     }
   }
 
@@ -58,16 +80,27 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
    * locks of the asset.
    */
   onVersionConfirmed(this: DKGAgent, version: ConfirmedVersionRef): void {
-    this.workLifetime.track(this.recordVersionConfirmed(version));
+    this.workLifetime.track(this.findConfirmed(version).then(found => { if (found?.asset) this.recordPublishesElsewhere([found.asset]); }));
   }
 
-  /** Record the version of an own asset that is confirmed in this node's store, if there is one. Never throws. */
-  async recordVersionConfirmed(this: DKGAgent, version: ConfirmedVersionRef, failedTxHash?: string): Promise<void> {
+  /**
+   * Record the version of an own asset that is confirmed in this node's store, if there is one, for a caller that needs
+   * the result: it does not queue behind what the syncs bring. Asks the chain until the node stops. Never throws.
+   * Returns `false` when something failed or was stopped, or is left to a publish that runs, so that it is worth another try.
+   */
+  async recordVersionConfirmed(this: DKGAgent, version: ConfirmedVersionRef): Promise<boolean> {
+    const { signal } = this.workLifetime;
+    const found = await this.findConfirmed(version);
+    return found?.asset ? this.recordPublishElsewhere(found.asset, signal) : found !== undefined;
+  }
+
+  /** `undefined` when the store gives no answer. */
+  private async findConfirmed(this: DKGAgent, version: ConfirmedVersionRef): Promise<{ readonly asset?: OwnAsset } | undefined> {
     try {
-      const asset = await findOwnAsset(this.store, version, () => this.ownAuthors());
-      if (asset) await this.recordPublishesElsewhere([asset], failedTxHash);
+      return { asset: await findOwnAsset(this.store, version, () => this.ownAuthors()) };
     } catch (error) {
       this.warnNotRecorded(version.ual, error);
+      return undefined;
     }
   }
 
@@ -100,8 +133,9 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     // A catalog share leaves its author's seal in the graph's catalog metadata: from here on it is in `_meta`.
     const agentAddress = await keepCatalogShareAuthorSeal(this.catalogShareSealHost(), { contextGraphId, name, subGraphName: opts?.subGraphName },
       await this.resolveFinalizedAssertionPublishAuthor(contextGraphId, name, opts));
-    return whileVmPublishRuns(this.publisher, assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress, opts?.subGraphName),
-      () => onePublishAtATime<FinalizedVmPublishResult>(this, opts, (claim) =>
+    const lifecycleKey = assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress, opts?.subGraphName);
+    return whileOwnPublishRuns(this, lifecycleKey,
+      () => onePublishAtATime<FinalizedVmPublishResult>(this, { contextGraphId, subGraphName: opts?.subGraphName }, opts, (claim) =>
         FinalizedVmPublishMethods.prototype.publishFinalizedAssertionAs.call(this, claim, agentAddress, catalogObligationRequired, contextGraphId, name, opts)));
   }
 
@@ -121,11 +155,10 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       opts?.subGraphName,
     );
     const metaGraph = contextGraphMetaUri(contextGraphId);
-    const clearRemainingShares = async (): Promise<{ sharedMemoryClearError?: string }> => {
+    const clearRemainingShares = async (kaUal: string): Promise<{ sharedMemoryClearError?: string }> => {
       const ctx = opts?.operationCtx ?? createOperationContext('publishFromSWM');
       try {
-        await publisher.clearRemainingSharedMemory(contextGraphId, opts?.subGraphName, ctx);
-        return {};
+        return await clearSharesOfGraph(this, publisher, { contextGraphId, subGraphName: opts?.subGraphName }, kaUal, ctx);
       } catch (err) {
         const sharedMemoryClearError = err instanceof Error ? err.message : String(err);
         const lifecycle = assertionLifecycleUri(contextGraphId, agentAddress, name, opts?.subGraphName);
@@ -167,9 +200,13 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     if (running) {
       return {
         ...running,
-        ...(running.status === 'confirmed' && opts?.clearSharedMemoryAfter === true ? await clearRemainingShares() : {}),
+        // That is the answer to the other request.
+        sharedMemoryClearError: undefined,
+        ...(running.status === 'confirmed' && opts?.clearSharedMemoryAfter === true ? await clearRemainingShares(seal.kaUal) : {}),
       };
     }
+
+    await afterSharesBeingWritten(this, { contextGraphId, subGraphName: opts?.subGraphName, kaUal: seal.kaUal });
 
     // #2976 — an earlier transaction for this version may have been mined after its publish stopped
     // waiting. Before the marker gate, because recording that publish uses up the share.
@@ -178,7 +215,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       return {
         kaId: earlier.batchId, ual: graphScope.ual, merkleRoot: seal.merkleRoot, kaManifest: [],
         status: 'confirmed', onChainResult: earlier, assertionUri, seal,
-        ...(opts?.clearSharedMemoryAfter === true ? await clearRemainingShares() : {}),
+        ...(opts?.clearSharedMemoryAfter === true ? await clearRemainingShares(seal.kaUal) : {}),
       };
     }
 
@@ -260,30 +297,9 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     });
     const stampedNumberStr = stripLit(pointerRow?.['kaNum']);
 
-    if (graphScope.agentAddress.toLowerCase() !== seal.authorAddress.toLowerCase()) {
-      throw new Error(
-        `Graph-scoped seal author ${seal.authorAddress} does not match UAL author ${graphScope.agentAddress}`,
-      );
-    }
-    const packedKaId =
-      (BigInt(graphScope.agentAddress) << 96n)
-      | BigInt(graphScope.kaNumber);
-    if (
-      stampedNumberStr !== undefined
-      && stampedNumberStr !== ''
-      && BigInt(stampedNumberStr) !== BigInt(graphScope.kaNumber)
-    ) {
-      throw new Error(
-        `Lifecycle kaId number ${stampedNumberStr} does not match graph-scoped UAL number ${graphScope.kaNumber}`,
-      );
-    }
+    const packedKaId = vmPublishAssetId(operationPlan.kind, graphScope, seal, stampedNumberStr);
     const newMerkleHexBare = ethers.hexlify(seal.merkleRoot).slice(2);
     const recoveredReservedKaId = seal.reservedKaId ?? packedKaId;
-    if (recoveredReservedKaId !== packedKaId) {
-      throw new Error(
-        `Graph-scoped seal reservedKaId ${recoveredReservedKaId} does not match UAL-derived kaId ${packedKaId}`,
-      );
-    }
     const sharedMemoryScope: SharedMemoryGraphScope = {
       kind: 'named-lifecycle',
       identity: {
@@ -332,7 +348,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
 
     let result: PublishResult;
     if (operationPlan.kind === 'update') {
-    result = await publishKeepingTransactions(this, { contextGraphId, name, kaUal: seal.kaUal, merkleRoot: seal.merkleRoot, isUpdate: true, opts },
+    result = await publishKeepingTransactions(this, { contextGraphId, name, kaUal: seal.kaUal, assertionVersion: seal.assertionVersion, merkleRoot: seal.merkleRoot, isUpdate: true, opts },
       (onPhase) => executeSealedKnowledgeAssetVmUpdate({
         host: this, publisher, seal, packedKaId, contextGraphId,
         publicQuads: canonicalSwmQuads, privateQuads: canonicalPrivateQuads,
@@ -350,7 +366,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       }
 
     } else {
-        result = await publishKeepingTransactions(this, { contextGraphId, name, kaUal: seal.kaUal, merkleRoot: seal.merkleRoot, isUpdate: false, opts },
+        result = await publishKeepingTransactions(this, { contextGraphId, name, kaUal: seal.kaUal, assertionVersion: seal.assertionVersion, merkleRoot: seal.merkleRoot, isUpdate: false, opts },
         (onPhase) => this.publishFromSharedMemory(
         contextGraphId,
         'all',
@@ -473,7 +489,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     // that runs only after a confirmed publish/update. If it fails, the publish
     // stays confirmed and the result tells the caller.
     const clearFailure = result.status === 'confirmed' && opts?.clearSharedMemoryAfter === true
-      ? await clearRemainingShares() : {};
+      ? await clearRemainingShares(seal.kaUal) : {};
 
     return { ...result, assertionUri, seal, ...clearFailure };
   }

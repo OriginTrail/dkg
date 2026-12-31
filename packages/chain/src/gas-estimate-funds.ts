@@ -71,6 +71,6 @@ function isUnexplainedEstimateFailure(error: unknown): boolean {
 }
 
 /** The publish queue reads the cost from this wording, and waits until the balance covers it. */
-function refusedForFunds(balance: bigint, cost: bigint, cause: unknown): Error {
-  return Object.assign(new Error(`insufficient funds for gas: balance ${balance}, tx cost ${cost}`, { cause }), { code: 'INSUFFICIENT_FUNDS' as const });
+export function refusedForFunds(balance: bigint, cost: bigint, cause?: unknown): Error {
+  return Object.assign(new Error(`insufficient funds for gas: balance ${balance}, tx cost ${cost}`, cause === undefined ? {} : { cause }), { code: 'INSUFFICIENT_FUNDS' as const });
 }

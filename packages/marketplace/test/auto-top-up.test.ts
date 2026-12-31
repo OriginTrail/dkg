@@ -213,7 +213,7 @@ describe('what the decision reads of a budget', () => {
   /** One of this node's calls on the budget, at most `value`. */
   const call = (n: number, value: bigint) => ({
     callId: `c${n}`, epoch: 1, subscriptionId: id, budgetIndex: 0, seller: '1', keyId: 'k',
-    request: { issuedAt: n, maxValueWei: value.toString() }, signature: '0x', state: 'open',
+    request: { nonce: String(n), issuedAt: n, maxValueWei: value.toString() }, signature: '0x', state: 'open',
   }) as unknown as HeldReceipt;
   /** One of this node's calls answered, at most `most`, its checked receipt at `value`. */
   const kept = (n: number, most: bigint, value: bigint) =>
@@ -252,6 +252,26 @@ describe('what the decision reads of a budget', () => {
     expect(decideTopUps([{ ...before, held: 90n * TRAC }], times(), undefined).additions).toHaveLength(1);
     // Landed and seen: the chain's 9 TRAC, nothing held.
     expect(await read(9n * TRAC, calls, calls)).toMatchObject({ used: 9n * TRAC, held: 0n, recent: 9n * TRAC, largestCall: 10n * TRAC });
+  });
+
+  it('counts the calls under one nonce once, at the most one of them could cost, and at the served one’s receipt once it landed', async () => {
+    const under = (r: HeldReceipt, nonce: string) => ({ ...r, request: { ...r.request, nonce } }) as HeldReceipt;
+    // Three refused calls under one nonce, each up to 30 TRAC.
+    const refused = [0, 1, 2].map((n) => under(call(DAY + n, 30n * TRAC), '7'));
+    for (const looked of [false, true]) {
+      const use = await read(0n, refused, [], looked);
+      expect(use).toMatchObject({ used: 0n, held: 30n * TRAC, recent: 30n * TRAC, largestCall: 30n * TRAC });
+      // Counted one by one they would leave 5 TRAC of the budget's 95, and a top-up would go.
+      expect(topUpOutlook({ ...use, recent: 0n }, times(), undefined)?.runsOutAt).not.toBe(times().now);
+      expect(topUpOutlook({ ...use, held: 90n * TRAC, recent: 0n }, times(), undefined)?.runsOutAt).toBe(times().now);
+    }
+    // The next one served at 1 TRAC: still the most of them until it landed, then its receipt alone.
+    const calls = [...refused, under(kept(DAY + 3, 20n * TRAC, TRAC), '7')];
+    expect(await read(0n, calls, [], true)).toMatchObject({ used: 0n, held: 30n * TRAC, recent: 30n * TRAC });
+    expect(await read(TRAC, calls)).toMatchObject({ used: TRAC, held: 29n * TRAC });
+    expect(await read(TRAC, calls, calls, true)).toMatchObject({ used: TRAC, held: 0n, recent: TRAC });
+    // One that landed without an answer: what the chain shows.
+    expect(await read(2n * TRAC, refused, refused, true)).toMatchObject({ used: 2n * TRAC, held: 0n, recent: 2n * TRAC });
   });
 
   it('counts the last lead time’s calls seen landed without a receipt at no more than landed beyond the receipts', async () => {

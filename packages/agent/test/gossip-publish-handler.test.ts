@@ -572,7 +572,8 @@ describe('GossipPublishHandler', () => {
   it.each([
     ['keeps a newer share that arrives while the publish is checked', '2', ['"newer"']],
     ['drops the share of the published version', '1', []],
-  ])('%s', async (_, sharedVersion, left) => {
+    ['keeps other content that the author shared under the same number since', '1', ['"later"'], 'later'],
+  ])('%s', async (_, sharedVersion, left, since = 'newer') => {
     const author = '0x70997970c51812dc3a010c7d01b50e0d17dc79c8';
     const packedKaId = (BigInt(author) << 96n) | 61n;
     const ual = `did:dkg:base:8453/${author}/61`;
@@ -580,9 +581,9 @@ describe('GossipPublishHandler', () => {
     const vmGraph = knowledgeAssetLayerGraphUri(CONTEXT_GRAPH, MemoryLayer.VerifiableMemory, scope);
     const swmGraph = knowledgeAssetLayerGraphUri(CONTEXT_GRAPH, MemoryLayer.SharedWorkingMemory, scope);
     const store = new OxigraphStore();
-    const share = async (version: string, value: string) => {
+    const share = async (version: string, value: string, shareOperationId = `share-${version}`) => {
       const operation = { store, graphManager: new GraphManager(store), contextGraphId: CONTEXT_GRAPH,
-        shareOperationId: `share-${version}`, kaUal: ual, assertionVersion: version };
+        shareOperationId, kaUal: ual, assertionVersion: version };
       const quad: Quad = { subject: 'urn:asset:one', predicate: 'urn:p:value', object: `"${value}"`, graph: '' };
       await storeKnowledgeAssetOperationPublicQuads({ ...operation, quads: [quad], privateTripleCount: 0,
         publisherPeerId: '12D3KooWPublisher', accessPolicy: 'public' });
@@ -601,7 +602,8 @@ describe('GossipPublishHandler', () => {
       chainId: 'base:8453',
       getKAContextGraphId: async () => 7n,
       async *listenForEvents() {
-        if (sharedVersion !== '1') await share(sharedVersion, 'newer');
+        if (since !== 'newer') await store.deleteByPattern({ subject: `${ual}#dkg-swm-head` });
+        if (sharedVersion !== '1' || since !== 'newer') await share(sharedVersion, since, `share-${since}`);
         yield { type: 'KCCreated', blockNumber: 10, data: { txHash, publisherAddress: author,
           merkleRoot: computeFlatKCRootV10([published], []), startKAId: String(packedKaId), endKAId: String(packedKaId) } };
       },
