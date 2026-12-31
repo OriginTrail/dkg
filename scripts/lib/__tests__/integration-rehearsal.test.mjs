@@ -126,6 +126,12 @@ test('the shared Hardhat runner compiles, rebuilds bindings, partitions files on
   for (const file of [runner, 'scripts/ci/check-mocha-report.mjs']) copyFileSync(join(REPO_ROOT, file), join(root, file));
   const files = ['a', 'b', 'c', 'd', 'nested/e f', 'nested/g'].map(file => `test/${file}.test.ts`);
   for (const file of files) writeFileSync(join(pkg, file), '');
+  // Return a reproducibly unsorted discovery order, independent of the host filesystem.
+  writeFileSync(join(root, 'find'), `#!/bin/bash
+set -eu
+test "$*" = 'test -type f -name *.test.ts'
+printf '%s\\n' ${files.toReversed().map(file => "'" + file + "'").join(' ')}
+`, { mode: 0o755 });
   writeFileSync(join(root, 'npx'), `#!/bin/bash
 set -eu
 if [[ "$*" == 'hardhat compile --config hardhat.node.config.ts' ]]; then touch compiled; exit 0; fi
