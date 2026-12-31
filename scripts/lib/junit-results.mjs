@@ -1,5 +1,13 @@
 import { SaxesParser } from 'saxes';
 
+/** A complete, internally consistent report with one or more failed cases. */
+export class JunitFailure extends Error {
+  constructor(count, firstFailure) {
+    super('JUnit reports ' + count + ' failed cases');
+    this.firstFailure = firstFailure;
+  }
+}
+
 /** Require actual executed cases, not merely a nonempty XML file or suite header. */
 export function inspectJunitResults(xml) {
   const parser = new SaxesParser();
@@ -7,6 +15,17 @@ export function inspectJunitResults(xml) {
   let rootDeclared;
   let suite;
   let current;
+  let firstFailure;
+  // A sibling with the same display name can make a focused replay ambiguous.
+  // Include passed and skipped cases, even if they precede the failure.
+  const titlesByFile = new Map();
+  let capture = false;
+  const captureBody = text => {
+    if (capture && firstFailure.body.length < 8192) firstFailure.body += text.slice(0, 8192 - firstFailure.body.length);
+  };
+  parser.on('text', captureBody);
+  parser.on('cdata', captureBody);
+  parser.on('doctype', () => { throw new Error('JUnit must not include a document type'); });
   let cases = 0;
   let skipped = 0;
   let failures = 0;
@@ -32,20 +51,30 @@ export function inspectJunitResults(xml) {
     }
     if (name === 'testsuite') {
       if (suite) throw new Error('nested testsuite is unsupported');
-      suite = { declared: declaredCounts(attributes), tests: 0, skipped: 0, failures: 0, errors: 0 };
+      suite = { name: attributes.name, declared: declaredCounts(attributes), tests: 0, skipped: 0, failures: 0, errors: 0 };
     }
     if (name === 'testcase') {
       if (stack.at(-1) !== 'testsuite' || current || !suite) throw new Error('testcase must belong to a testsuite');
-      current = { skipped: false, failures: 0, errors: 0 };
+      current = { file: attributes.file || attributes.classname || suite.name, test: attributes.name,
+        skipped: false, failures: 0, errors: 0 };
+      if (!titlesByFile.has(current.file)) titlesByFile.set(current.file, []);
+      titlesByFile.get(current.file).push(current.test);
     }
     if (['skipped', 'failure', 'error'].includes(name)) {
       if (!current || stack.at(-1) !== 'testcase') throw new Error(`unexpected ${name} outside a testcase`);
       if (name === 'skipped') current.skipped = true;
-      else current[name === 'failure' ? 'failures' : 'errors']++;
+      else {
+        current[name === 'failure' ? 'failures' : 'errors']++;
+        if (!firstFailure) {
+          firstFailure = { file: current.file, test: current.test, message: attributes.message?.slice(0, 8192), body: '' };
+          capture = true;
+        }
+      }
     }
     stack.push(name);
   });
   parser.on('closetag', ({ name }) => {
+    if (name === 'failure' || name === 'error') capture = false;
     if (name === 'testcase') {
       cases++;
       if (current.skipped) skipped++;
@@ -65,7 +94,11 @@ export function inspectJunitResults(xml) {
     stack.pop();
   });
   parser.write(xml).close();
-  if (failures || errors) throw new Error(`JUnit reports ${failures + errors} failed cases`);
+  // Only a complete, consistent document may supply reproduction details.
+  if (failures || errors) {
+    firstFailure.fileTitles = titlesByFile.get(firstFailure.file);
+    throw new JunitFailure(failures + errors, firstFailure);
+  }
   const executedTests = cases - skipped;
   if (!executedTests) throw new Error('JUnit contains no executed tests');
   return { executedTests, skippedTests: skipped };

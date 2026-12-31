@@ -23,3 +23,14 @@ runs:
         # the run keeps both artifacts, and the coverage job can pick the one
         # from the failed attempt, which has no coverage file.
         overwrite: true
+    # Keep attempt history separate. A successful retry must replace its
+    # coverage receipt without erasing the original failure.
+    - name: Preserve test failure details for this attempt
+      continue-on-error: true
+      if: always() && hashFiles('packages/*/test-results/*.failure.json') != ''
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: failure-${{ github.run_attempt }}-${{ inputs.artifact-name }}
+        path: packages/*/test-results/*.failure.json
+        retention-days: 14
+        if-no-files-found: warn

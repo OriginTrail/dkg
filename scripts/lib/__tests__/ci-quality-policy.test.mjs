@@ -130,8 +130,15 @@ test('every shared JUnit runner job uploads convention-derived reports', () => {
 
   const uploadAction = parseRepositoryYaml('.github/actions/upload-vitest-junit/action.yml');
   assert.equal(uploadAction.runs.using, 'composite');
-  assert.equal(uploadAction.runs.steps.length, 1);
-  const [upload] = uploadAction.runs.steps;
+  assert.equal(uploadAction.runs.steps.length, 2);
+  const [upload, failures] = uploadAction.runs.steps;
+  assert.equal(failures.uses, upload.uses);
+  assert.equal(failures['continue-on-error'], true);
+  assert.equal(upload['continue-on-error'] ?? false, false);
+  assert.equal(failures.with.name, 'failure-${{ github.run_attempt }}-${{ inputs.artifact-name }}');
+  assert.equal(failures.with.path, 'packages/*/test-results/*.failure.json');
+  assert.equal(failures.if, `always() && hashFiles('${failures.with.path}') != ''`);
+  assert.equal(failures.with.overwrite, undefined);
   assert.match(upload.uses, /^actions\/upload-artifact@[0-9a-f]{40}$/);
   assert.deepEqual(upload.with, {
     name: '${{ inputs.artifact-name }}',
@@ -153,7 +160,10 @@ test('every shared JUnit runner job uploads convention-derived reports', () => {
 
 test('shared JUnit runner creates reports and propagates child failures', (t) => {
   const reportPath = path.join(REPO_ROOT, 'packages/rdf-utils/test-results/rdf-utils.xml');
-  t.after(() => fs.rmSync(reportPath, { force: true }));
+  t.after(() => {
+    fs.rmSync(reportPath, { force: true });
+    fs.rmSync(reportPath.replace(/\.xml$/, '.failure.json'), { force: true });
+  });
 
   const passed = runVitestJunit([
     '--lane', 'rdf-utils', '--', 'test/rdf-literal.test.ts',
