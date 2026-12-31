@@ -29,10 +29,11 @@
  * async-lift-store-rejection-retry-2940.
  * Shared fixtures: test/_helpers/store-rejection-2940.ts.
  */
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { Logger } from '@origintrail-official/dkg-core';
 import { StoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
 import type { ActiveLiftJobClaim } from '../src/index.js';
-import { executePublishWithWriteAhead } from '../src/async-lift-write-ahead.js';
+import { executeKnowledgeAssetVmPublishWithWriteAhead, executePublishWithWriteAhead } from '../src/async-lift-write-ahead.js';
 import { TX_HASH, confirmedPublishResult, createAsyncLift2270Harness, expectFailed, scheduledDelay } from './_helpers/async-lift-2270-harness.js';
 import { seedLegacyRawLiftTestJob } from './_helpers/legacy-raw-lift.js';
 import { KA_VM_VALIDATION, kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
@@ -517,6 +518,119 @@ describe('GH#2940 store-scheduler rejection vs transaction-submission timeout: c
   });
 
   describe('C. the execution outcome carries the caller proof', () => {
+    it.each([['raw', true], ['asset', true], ['raw', false], ['asset', false]] as const)(
+      'finalizes the %s job once and warns only for a missing durable record (recorded=%s)', async (lane, recorded) => {
+        const execute = vi.fn(async ({ publishOptions }: Parameters<RawExecutor>[0]) => {
+          const confirmed = confirmedPublishResult();
+          if (recorded) await publishOptions.onBeforeBroadcast!({ txHash: confirmed.onChainResult.txHash });
+          return confirmed;
+        });
+        const publisher = h.createPublisher({
+          ...RETRY_LANE,
+          ...(lane === 'raw' ? { publishExecutor: execute } : { knowledgeAssetVmPublishHandler: { execute } }),
+        });
+        await stage();
+        const jobId = lane === 'raw'
+          ? await seedLegacyRawLiftTestJob(h.store, rawLiftRequest(), { now: () => 1_000, idGenerator: () => 'raw-job-1' })
+          : await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
+        const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation((_ctx, message) => {
+          if (message.includes('onBeforeBroadcast')) throw new Error('log unavailable');
+        });
+        try {
+          expect(await publisher.processNext('wallet-1')).toMatchObject({ jobId, status: 'finalized' });
+          expect(await publisher.processNext('wallet-2')).toBeNull();
+          expect(execute).toHaveBeenCalledOnce();
+          const warnings = warn.mock.calls.filter(([, message]) => message.includes('onBeforeBroadcast'));
+          expect(warnings).toHaveLength(recorded ? 0 : 1);
+          expect(JSON.stringify(warnings)).not.toContain(confirmedPublishResult().onChainResult.txHash);
+        } finally { warn.mockRestore(); }
+      },
+    );
+
+    it('reports a confirmation returned before a pending hook becomes durable', async () => {
+      const pending = Promise.withResolvers<void>();
+      let write: Promise<void> | undefined;
+      const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => {});
+      try {
+        const result = await executePublishWithWriteAhead({
+          recordBeforeSend: () => pending.promise,
+          execute: async before => {
+            const confirmed = confirmedPublishResult();
+            write = before({ txHash: confirmed.onChainResult.txHash });
+            return confirmed;
+          },
+        });
+        if (result.kind !== 'succeeded') throw result.error;
+        expect(warn).toHaveBeenCalledOnce();
+        expect(warn.mock.calls[0]![1]).toContain('onBeforeBroadcast');
+      } finally {
+        pending.resolve();
+        await write;
+        warn.mockRestore();
+      }
+    });
+
+    it('keeps the confirmation-time snapshot when the hook finishes during handoff', async () => {
+      const confirmed = confirmedPublishResult();
+      const execution = Promise.withResolvers<typeof confirmed>();
+      const pending = Promise.withResolvers<undefined>();
+      let write: Promise<void> | undefined;
+      const order: string[] = [];
+      const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => {
+        // Only a hook already settled at warning time can win this race.
+        void write!.then(() => { order.push('settled'); });
+        queueMicrotask(() => order.push('checkpoint'));
+      });
+      try {
+        const result = await executePublishWithWriteAhead({
+          recordBeforeSend: () => {
+            // Let the hook subscribe to pending first. The two resolutions
+            // then queue its promise adoption and the execution snapshot.
+            queueMicrotask(() => queueMicrotask(() => {
+              pending.resolve(undefined);
+              execution.resolve(confirmed);
+            }));
+            return pending.promise;
+          },
+          execute: before => {
+            write = before({ txHash: confirmed.onChainResult.txHash });
+            return execution.promise;
+          },
+        });
+        await write;
+        expect(result).toMatchObject({ kind: 'succeeded', value: confirmed });
+        expect(warn).toHaveBeenCalledOnce();
+        expect(order).toEqual(['settled', 'checkpoint']);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('only warns on confirmed transactions with a hash and no durable record', async () => {
+      const warn = vi.spyOn(Logger.prototype, 'warn');
+      try {
+        const confirmed = confirmedPublishResult();
+        const emptyHash = { ...confirmed, onChainResult: { ...confirmed.onChainResult, txHash: '' } };
+        for (const value of [
+          { ...confirmed, status: 'tentative' },
+          { status: 'confirmed' },
+          emptyHash,
+          { ...confirmed, get onChainResult(): never { throw new Error('diagnostic unavailable'); } },
+        ] as const) {
+          const result = await executePublishWithWriteAhead({
+            recordBeforeSend: async () => {}, execute: async () => value,
+          });
+          expect(result.kind).toBe('succeeded');
+          if (result.kind === 'succeeded') expect(result.value).toBe(value);
+        }
+        const detached = await executeKnowledgeAssetVmPublishWithWriteAhead({
+          recordBeforeSend: async () => {}, execute: async () => ({ kind: 'detached' as const }),
+        });
+        expect(detached).toEqual({ kind: 'succeeded', value: { kind: 'detached' } });
+        expect(warn).not.toHaveBeenCalled();
+      } finally { warn.mockRestore(); }
+    });
+
     it.each(['not-reached', 'rolled-back-pre-send', 'recorded-durable'] as const)(
       'proves no dispatch only without a durable write-ahead (%s)', async stage => {
         const result = await executePublishWithWriteAhead({
