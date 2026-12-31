@@ -12,6 +12,8 @@ if (process.env.DKG_REQUIRE_BLAZEGRAPH === '1' && !endpoint) throw new Error('Bl
 
 const ID = `union-${randomUUID()}`;
 const MIRROR = `${ID}-mirror`;
+/** Its root graph holds nothing. */
+const ROOTLESS = `${ID}-rootless`;
 const AGENT = '0x1111111111111111111111111111111111111111';
 const uri = (id: string) => `did:dkg:context-graph:${id}`;
 const [NAME, KIND, NEXT, HAS, SECRET] = ['urn:p:name', 'urn:p:kind', 'urn:p:next', 'urn:p:has', 'urn:p:secret'];
@@ -51,6 +53,7 @@ const data: Quad[] = [
     quad('urn:published0:1', SECRET, '"outside"', graph), quad('urn:published0:2', NEXT, `urn:outside${n}:1`, graph)]),
   // One statement in the root graph and in the asset's own graph.
   ...[uri(MIRROR), `${uri(MIRROR)}/_verifiable_memory/a/1`].map(graph => quad('urn:both', NAME, '"both"', graph)),
+  quad('urn:rootless', NAME, '"rootless"', `${uri(ROOTLESS)}/_verifiable_memory/a/1`),
 ];
 
 const ROUTES: readonly { name: string; graphs: readonly string[]; options: QueryOptions }[] = [
@@ -348,6 +351,31 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
       expect(await select(`SELECT ?s WHERE { ${first} {} ${first} { ?s <${KIND}> ?o } }`, options)).toHaveLength(1);
       expect(await select(`ASK { ${first} {} }`, options)).toEqual([{ result: 'true' }]);
     });
+
+    it('names the graphs for what stands before the list that a query brings itself', async () => {
+      const [one, two] = graphs.map(graph => `<${graph}>`);
+      const asked = async (between: string) => (await select(`SELECT ?g ?more WHERE { GRAPH ?g {} ${between} VALUES ?g { ${one} ${two} ${one} } }`, options))
+        .map(row => `${row.g} ${row.more ?? '-'}`).sort();
+      // The answers for the published and the shared part are put together without repeats.
+      const rows = (first: string, second: string) =>
+        [`${graphs[0]} ${first}`, ...(options.includeSharedMemory ? [] : [`${graphs[0]} ${first}`]), `${graphs[1]} ${second}`].sort();
+      expect(await asked('BIND(?g AS ?more)')).toEqual(rows(graphs[0]!, graphs[1]!));
+      expect(await asked(`OPTIONAL { VALUES (?g ?more) { (${two} <urn:more>) } }`)).toEqual(rows('-', 'urn:more'));
+      expect(await asked(`MINUS { VALUES ?g { ${one} } }`)).toEqual([`${graphs[1]} -`]);
+    });
+  });
+
+  it.each<readonly [nothing: string, beside: string, options: QueryOptions]>([
+    [uri(ROOTLESS), `${uri(ROOTLESS)}/_verifiable_memory/a/1`, { contextGraphId: ROOTLESS }],
+    [uri(ROOTLESS), `${uri(ROOTLESS)}/_verifiable_memory/a/1`, { contextGraphId: ROOTLESS, view: 'verifiable-memory' }],
+    [`${uri(ID)}/_shared_memory`, SHARED[0]!, { view: 'shared-working-memory' }], [`${uri(ID)}/_shared_memory`, SHARED[0]!, TOGETHER.options],
+  ])('finds nothing in a graph that holds nothing (%#)', async (nothing, beside, options) => {
+    const row = `GRAPH <${beside}> { ?s <${NAME}> ?o }`;
+    expect(await select(`SELECT ?s WHERE { ${row} }`, options)).not.toEqual([]);
+    expect(await select(`SELECT * WHERE { GRAPH <${nothing}> {} }`, options)).toEqual([]);
+    expect(await select(`SELECT ?s WHERE { GRAPH <${nothing}> {} ${row} }`, options)).toEqual([]);
+    // To Oxigraph, a graph that the query's own dataset lists is there.
+    if (kind !== 'Blazegraph query text') expect(await select(`ASK { GRAPH <${nothing}> {} }`, options)).toEqual([{ result: 'false' }]);
   });
 });
 

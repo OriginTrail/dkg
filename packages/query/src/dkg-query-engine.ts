@@ -82,7 +82,7 @@ import { injectMinTrustFilter } from './sparql-min-trust.js';
 import { ExplicitGraphMembershipCheck, explicitGraphTargets, laneOverNamedGraphs,
   type ExplicitGraphMembershipCounts } from './explicit-graph-membership.js';
 import { countRowsWithoutBindings, renameMadeBlankNodes } from './sparql-blazegraph-forms.js';
-import { prepareCallerGraphAssignments, boundByGraphDataset } from './sparql-graph-dataset.js';
+import { prepareConstrainedGraphBlocks, boundByGraphDataset } from './sparql-graph-dataset.js';
 import { writeOutConstructTemplate } from './sparql-short-construct.js';
 import { CallerSparqlRejectedError } from './caller-sparql-error.js';
 import { ScopedContentGraphDiscoveryMemo, type ScopedContentGraphDiscoverySnapshot } from './scoped-content-graph-discovery-memo.js';
@@ -296,7 +296,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       ? await heldGraphSelection(candidates, catalogReads, options?.signal) : variableAllowedGraphs;
     // Explicit IRIs retain static route authority; only opted-in variables gain
     // classified same-CG content selected for this caller and sub-graph.
-    const routedScope = 'kind' in datasetGraphs ? initialGraphScope : prepareCallerGraphAssignments(this.sparqlEngine, requireGraphScopeRewrite(constrainGraphVariablesToAllowedSet(initialGraphScope,
+    const routedScope = 'kind' in datasetGraphs ? initialGraphScope : prepareConstrainedGraphBlocks(this.sparqlEngine, requireGraphScopeRewrite(constrainGraphVariablesToAllowedSet(initialGraphScope,
       datasetGraphs, { boundByDataset: boundByGraphDataset(this.sparqlEngine, initialGraphScope, datasetGraphs) })));
     const routeOptions = { discover: (prefix: string) => this.discoverGraphsByPrefix(prefix, reads), engine: this.sparqlEngine,
       selectHeld: this.sparqlEngine === 'oxigraph' && requiresHeldGraphDataset(initialGraphScope)
@@ -664,7 +664,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       effectiveScope = transitionGraphScope(constrainedScope, rewritten.value);
     }
     // Normalize caller graph assignments after the trust rewrite.
-    effectiveScope = prepareCallerGraphAssignments(this.sparqlEngine, effectiveScope);
+    effectiveScope = prepareConstrainedGraphBlocks(this.sparqlEngine, effectiveScope);
 
     if ('kind' in datasetGraphs) {
       return this.execAndNormalize(reportGraphScopeRewrite(rewriteGraphSet(effectiveScope, datasetGraphs, 'union-only', this.sparqlEngine)), reads);

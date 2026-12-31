@@ -66,6 +66,11 @@ describe('readEmptyGraphBlocks', () => {
       .toBe(`SELECT * WHERE { ${held('?g')} . ${held('?h', '0')} GRAPH ?g { ?s ?p ?o } }`);
     expect(read('PREFIX g: <urn:g:> SELECT * WHERE { GRAPH g:a {} GRAPH <urn:g> {} }'))
       .toBe(`PREFIX g: <urn:g:> SELECT * WHERE { ${held('g:a')} ${held('<urn:g>', '0')} }`);
+    // What stands between the block and the caller's own list has to know the names already.
+    const later = 'BIND(?g AS ?copy) VALUES ?g { <urn:a> <urn:b> <urn:a> }';
+    expect(read(`SELECT ?copy WHERE { GRAPH ?g {} ${later} }`)).toBe(`SELECT ?copy WHERE { VALUES ?g { <urn:a> <urn:b> } ${held('?g')} ${later} }`);
+    expect(read(`SELECT * WHERE { GRAPH $g {} OPTIONAL { VALUES ?g { <urn:c> } } VALUES ?g { <urn:a> } }`))
+      .toBe(`SELECT * WHERE { VALUES $g { <urn:a> } ${held('$g')} OPTIONAL { VALUES ?g { <urn:c> } } VALUES ?g { <urn:a> } }`);
     expect(read('ASK { GRAPH <urn:g> {} FILTER NOT EXISTS { GRAPH <urn:h> {} } }')).toBe(`ASK { GRAPH <urn:g> {} FILTER NOT EXISTS { ${held('<urn:h>')} } }`);
   });
 
