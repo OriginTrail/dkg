@@ -4,6 +4,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Fixed
+
+- With `includeSharedMemory: true` and no explicit `GRAPH`, `ORDER BY`, `LIMIT`
+  and `OFFSET` now apply once across published and shared results. To page each
+  layer separately, query published data first and use `graphSuffix: "_shared_memory"`
+  for the shared page without setting `includeSharedMemory`. (#4471)
+
 ## [10.2.9] - 2026-12-31
 
 Larger marketplace calls, fixes and improvements after 10.2.8. Nothing changes on

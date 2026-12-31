@@ -1,5 +1,6 @@
 import { graphCandidates, graphCandidateIris, mergeGraphCandidates, type GraphCandidate } from './graph-candidates.js';
 import type { SparqlEngineFamily } from '@origintrail-official/dkg-storage';
+import { adaptCombinedAsk } from './sparql-solution-set-modifiers.js';
 import { reportGraphScopeRewrite } from './query-scope-meters.js';
 import { rewriteGraphRoute, rewriteGraphSet, type GraphRouteSelection, type PreparedGraphScope } from './sparql-graph-scope.js';
 
@@ -52,13 +53,14 @@ export async function resolveLegacyRouteScope(scope: PreparedGraphScope, {
 }
 
 /**
- * Read published data and shared memory in one query, for a query without GRAPH that aggregates. It
+ * Read published data and shared memory in one query, for a query without GRAPH that groups, sorts or slices. It
  * reads the graphs that the two separate reads cover, and takes a match that several of them hold once
  * where equal rows are known to be one match. A pattern still matches inside one graph at a time.
  */
 export async function resolveCombinedRouteScope(
   scope: PreparedGraphScope, targets: readonly RouteTarget[], options: RouteGraphOptions,
 ): Promise<PreparedGraphScope> {
-  return reportGraphScopeRewrite(
+  const routed = reportGraphScopeRewrite(
     rewriteGraphSet(scope, await selectRouteGraphs(targets, options), 'distinct-values-union', options.engine));
+  return adaptCombinedAsk(routed, options.engine === 'blazegraph');
 }

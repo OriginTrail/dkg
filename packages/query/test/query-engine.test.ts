@@ -2072,6 +2072,29 @@ describe('DKGQueryEngine', () => {
 
     expect(result.bindings.map((row) => row['name'])).toEqual(['"ImageBot"', '"Workspace Only"']);
     expect(result.bindings.map((row) => row['g']).sort()).toEqual([GRAPH, sharedMemoryGraph].sort());
+
+    await store.insert([
+      q('urn:ws:child', 'http://schema.org/name', '"A child"', sharedMemoryGraph + '/a/1'),
+    ]);
+    const sent = vi.spyOn(store, 'query');
+    try {
+      const page = await engine.query(
+        'SELECT ?g ?name WHERE { GRAPH ?g { ?s <http://schema.org/name> ?name } } ORDER BY DESC(?name) LIMIT 1',
+        { contextGraphId: CONTEXT_GRAPH, includeSharedMemory: true },
+      );
+      // Both legacy reads see the same authorized GRAPH dataset. The root
+      // shared-memory graph remains visible even with discovered child graphs.
+      expect(page.bindings).toEqual([{ g: sharedMemoryGraph, name: '"Workspace Only"' }]);
+      const reads = sent.mock.calls.filter(([text]) =>
+        text.includes('http://schema.org/name') && text.includes('LIMIT 1'));
+      expect(reads).toHaveLength(2);
+      for (const [text] of reads) {
+        for (const graph of [GRAPH, sharedMemoryGraph, sharedMemoryGraph + '/a/1']) {
+          expect(text).toContain(`<${graph}>`);
+        }
+        expect(text).not.toContain('other-agent-registry');
+      }
+    } finally { sent.mockRestore(); }
   });
 
   it('keeps legacy GRAPH-variable scans on the selected data graph without partition opt-in', async () => {

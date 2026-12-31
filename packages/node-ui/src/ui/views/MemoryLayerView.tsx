@@ -144,10 +144,10 @@ export function MemoryLayerView({ layer, contextGraphId, externalQuery, external
   const sparql = activeQuery || defaultSparql;
 
   const graphSuffix = layer === 'swm' ? '_shared_memory' as const : undefined;
-  const includeShared = layer === 'swm';
+  // The combined route would let published rows consume the shared page's limit.
   const queryView = layer === 'vm' ? 'verifiable-memory' as const : undefined;
   // Only the built-in WM query constrains partitions to WM lifecycle markers.
-  // Custom queries retain the daemon's default graph scope. SWM/VM use views.
+  // Custom queries retain the daemon's default graph scope. SWM uses its suffix and VM uses its view.
   // Explicit queries also retain their interactive timeout/response-size policy.
   const includePartitions = layer === 'wm' && sparql === defaultSparql;
   const interactive = !!activeQuery;
@@ -155,12 +155,11 @@ export function MemoryLayerView({ layer, contextGraphId, externalQuery, external
   const { data, loading, error, refresh } = useFetch(
     () => executeQuery(sparql, {
       contextGraphId,
-      includeSharedMemory: includeShared,
       graphSuffix,
       view: queryView,
       includeContextGraphPartitions: includePartitions,
     }, interactive ? { timeoutMs: null, maxResponseBytes: null } : {}),
-    [sparql, contextGraphId, includeShared, graphSuffix, queryView, includePartitions, interactive],
+    [sparql, contextGraphId, graphSuffix, queryView, includePartitions, interactive],
     0
   );
   useMemoryGraphEvents(contextGraphId, refresh, { layers: [layer] });
