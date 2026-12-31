@@ -367,8 +367,8 @@ describe('a registry above the fast cap without Multicall3', () => {
     adapter.resolveContextGraphIdsByNameHashes(ids.map(name), { signal });
 
   /** `graphs` graphs with a name each, on a chain whose creation logs take `pages` pages. */
-  function longRegistry(graphs: bigint, pages: number, pageReader: 'mock' | 'real' = 'mock') {
-    const scenario = historicalFixture(Array.from({ length: pages }, () => []), graphs, pageReader);
+  function longRegistry(graphs: bigint, pages: number) {
+    const scenario = historicalFixture(Array.from({ length: pages }, () => []), graphs);
     let latestId = graphs;
     const provider = scenario.adapter.providers[0];
     let atAnchor = graphs;
@@ -395,7 +395,8 @@ describe('a registry above the fast cap without Multicall3', () => {
   });
 
   it('uses slots only after both endpoints refuse history', async () => {
-    const { adapter, resolveContractDeployBlock, provider, slotReads } = longRegistry(100n, 2, 'real');
+    const { adapter, resolveContractDeployBlock, provider, slotReads, queryEventLogsPage } = longRegistry(100n, 2);
+    queryEventLogsPage.mockRestore();
     const calls: number[] = [];
     const endpoints = [0, 1].map(index => ({
       ...provider,

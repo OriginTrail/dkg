@@ -269,6 +269,19 @@ describe('queryEventLogsPage on the former default Base RPC set', () => {
 
 describe('queryEventLogsPage on the last page of a scan', () => {
   const lo = HEAD - 18_000;
+
+  it('does not classify a page ahead of every backend as a history refusal', async () => {
+    const behind = fakeLogRpc({ url: 'https://behind.example', head: () => HEAD - 1 });
+    const adapter = makeAdapter([behind.provider]);
+    const storage = new ethers.Contract(CG_STORAGE, cgInterface, behind.provider);
+    const error = await adapter.queryEventLogsPage(
+      storage, storage.filters.ContextGraphCreated(), lo, HEAD,
+      [{ provider: behind.provider, backendHead: HEAD - 2 }], new Map(), 'test page',
+    ).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(historyUnavailable(error)).toBe(false);
+    expect(behind.logRanges()).toEqual([]);
+  });
   const REFUSED = { httpStatus: 429, rpcError: { code: -32011, message: 'request limit reached' } } as const;
 
   /** The newest endpoint, and one that was two blocks short of the page when the scan read the heads. */
