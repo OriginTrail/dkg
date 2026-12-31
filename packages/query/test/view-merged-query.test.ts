@@ -5,6 +5,7 @@ import {
   readGraphStateReset, READ_GRAPH_STATE_PREDICATES, BlazegraphStore, CURRENT_READ_GRAPH_VERSIONS, OxigraphStore, sparqlEngineOf, workingMemoryIdentityRule,
   type Quad, type ReadGraphState, type ReadGraphStateRow, type TripleStore,
 } from '@origintrail-official/dkg-storage';
+import { QueryMaterializationBudget } from '../src/query-store-read-context.js';
 import { DKGQueryEngine } from '../src/dkg-query-engine.js';
 import type { QueryOptions } from '../src/query-engine.js';
 import { ScopedQueryViolationError } from '../src/scoped-query-error.js';
@@ -416,7 +417,14 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
     const unpriced = 'SELECT ?p WHERE { ?p a <urn:Product> FILTER NOT EXISTS { ?p <urn:price> ?x } }';
     // The caller's signal ends with its answer; the sample reads with its own.
     const caller = new AbortController();
-    await sampling.query(JOIN, { ...VM, signal: caller.signal });
+    const budget = new QueryMaterializationBudget(1_000_000);
+    const charges: boolean[] = [];
+    const consume = budget.consumeBytes.bind(budget);
+    vi.spyOn(budget, 'consumeBytes').mockImplementation(bytes => {
+      charges.push(holding);
+      consume(bytes);
+    });
+    await sampling.query(JOIN, { ...VM, signal: caller.signal, materializationBudget: budget });
     caller.abort();
     await sampling.query(unpriced, MERGED);
     // Merged does not apply here, so there is nothing to compare.
@@ -426,6 +434,8 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
     await sampler.idle();
     expect(publicQueries).toHaveBeenCalledTimes(4); // Samples call only the view executors.
     expect(sampleSignals).not.toContain(caller.signal);
+    expect(charges.length).toBeGreaterThan(0);
+    expect(charges).not.toContain(true); // A sample holding the lock must not charge the caller.
     expect(locked).toEqual([READ, READ]);
     expect(sampleReads.length).toBeGreaterThanOrEqual(4);
     expect(sampleReads.every(Boolean)).toBe(true);
@@ -445,7 +455,7 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
   });
 
   it('keeps the foreground answer but skips sampling when the source supplies no write lock', async () => {
-    fresh();
+    await fresh();
     const sampler = new ViewSemanticsDeltaSampler({ sampleRate: 1 });
     const sampling = new DKGQueryEngine(store, { readGraphs, viewSemanticsDelta: sampler });
     const reads = vi.spyOn(store, 'query');
