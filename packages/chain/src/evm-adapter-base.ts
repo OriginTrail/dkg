@@ -3665,7 +3665,7 @@ export class EVMChainAdapterBase {
               attemptedPage = true;
               onlyDepthRefusals &&= historyUnavailable(err);
               pageError = err;
-            } else if (!attemptedPage) pageError ??= err;
+            } else pageError ??= err;
           }
         }
         // Every eligible backend failed for this page → one error/timeout outcome.

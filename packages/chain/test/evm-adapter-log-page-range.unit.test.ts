@@ -11,7 +11,7 @@ import { ethers } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { EVMChainAdapter } from '../src/evm-adapter.js';
-import { historyUnavailable } from '../src/evm-log-range.js';
+import { EvmLogRangeUnavailableError, historyUnavailable } from '../src/evm-log-range.js';
 import { loadAbi } from '../src/evm-adapter-abi.js';
 import { RPC_READ_STALL_TIMEOUT_MS } from '../src/evm-adapter-constants.js';
 import {
@@ -89,6 +89,45 @@ const ids = (logs: ReadonlyArray<ethers.EventLog | ethers.Log>) => (
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+});
+
+describe('queryEventLogsPage refusal classification', () => {
+  function read(first: 'depth' | 'span', second: 'depth' | 'span' | 'success') {
+    const endpoints = [first, second].map((answer, i) => fakeLogRpc({
+      url: `https://rpc${i}.example`,
+      head: () => HEAD,
+      logs: () => [createdLog(HEAD, 9n)],
+      refuse: () => answer === 'success' ? undefined :
+        answer === 'depth' ? DRPC_FREE_PLAN_REFUSAL : { rpcError: { code: -32000, message: 'block range too large' } },
+    }));
+    const adapter = makeAdapter(endpoints.map(e => e.provider));
+    const storage = new ethers.Contract(CG_STORAGE, cgInterface, endpoints[0].provider);
+    const page = adapter.queryEventLogsPage(
+      storage, storage.filters.ContextGraphCreated(), HEAD, HEAD,
+      endpoints.map(({ provider }) => ({ provider, backendHead: HEAD })), new Map(), 'test page',
+    );
+    return { endpoints, page };
+  }
+
+  it.each([['span', 'depth'], ['depth', 'span']] as const)(
+    'keeps the last cause without classifying mixed %s and %s as history loss', async (first, second) => {
+      const { endpoints, page } = read(first, second);
+      const error = await page.catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(EvmLogRangeUnavailableError);
+      expect(historyUnavailable(error)).toBe(false);
+      expect(error.cause).toMatchObject({ limit: { kind: second } });
+      for (const endpoint of endpoints) expect(endpoint.logRanges()).toEqual([[HEAD, HEAD]]);
+    },
+  );
+
+  it('returns the backup page when the first provider has no history', async () => {
+    const { endpoints, page } = read('depth', 'success');
+    const result = await page;
+    expect(result.provider).toBe(endpoints[1].provider);
+    expect(ids(result.logs)).toEqual([9n]);
+    expect(endpoints[0].logRanges()).toEqual([[HEAD, HEAD]]);
+  });
 });
 
 describe('queryEventLogsPage on the former default Base RPC set', () => {
