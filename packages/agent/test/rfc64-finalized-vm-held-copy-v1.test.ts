@@ -326,6 +326,14 @@ describe('the question which proved copies are still the same', () => {
     expect(node.counted).toEqual([2, 1, 1, 2]);
   });
 
+  it.each([
+    [20, [20]], [21, [20, 1]], [40, [20, 20]], [45, [20, 20, 5]],
+  ])('counts twenty assets at most in one request (%i assets)', async (assets, counted) => {
+    const node = await proved(Array.from({ length: assets }, () => 1));
+    expect(await node.stillHeld()).toHaveLength(assets);
+    expect(node.counted).toEqual(counted);
+  });
+
   it('takes a copy without a count in the answer for one that is not held', async () => {
     const node = await proved([1, 1, 1]);
     node.answersWith(result => (result.type === 'bindings' ? { ...result, bindings: result.bindings.filter(row => !row['c1']) } : result));
@@ -364,8 +372,8 @@ describe('300 held assets of the author in another sub-graph', () => {
 
     requests = 0;
     await node.apply();
-    // Records and counts of 300 assets, and what the one row of the lane takes.
-    expect(requests).toBeLessThan(30);
+    // 3 requests for the records of 300 assets, 15 for their counts, and what the one row of the lane takes.
+    expect(requests).toBeLessThan(40);
 
     // One changed copy among them is still noticed.
     await node.store.dropGraph(contextGraphLayerUri(GRAPH, MemoryLayer.VerifiableMemory, AUTHOR, 250, 'research'));
