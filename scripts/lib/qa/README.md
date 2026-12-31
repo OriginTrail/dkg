@@ -315,6 +315,51 @@ SUITES=all TIMES=1 IN_A_ROW=true node scripts/lib/qa/devnet-suites.mjs jobs \
 The versions before this workflow have no list of suites, so it cannot test them.
 Its logs and files are public, like those of every run in this repository.
 
+### All test files on Blazegraph
+
+Most of our tests open the built-in store, while many nodes run on Blazegraph. The workflow
+**Tests on Blazegraph** (`.github/workflows/blazegraph-tests.yml`) runs the same files once
+more with an empty Blazegraph namespace wherever they open that store. So their own
+expectations check Blazegraph's answers. The nightly starts it on `testnet-canary` with all
+files, where it only warns. By hand, for a branch or tag:
+
+```bash
+gh workflow run blazegraph-tests.yml --ref main                                      # all files
+gh workflow run blazegraph-tests.yml --ref main -f machines=1 -f files=packages/query/test/query-engine.test.ts
+```
+
+- **Which files.** All of `agent`, `publisher`, `query`, `storage` and `cli`, and those of a few other packages that
+  name a store (`WHOLE` and `SOME` in `blazegraph-tests/plan.mjs`). `skip` in the list below names those that can't work
+  there. One that you name yourself runs anyway. The files of `cli` run with the newer Node that CI uses for them.
+- **The list of known cases** is `blazegraph-tests/known.json`. It says which cases are red there, sorted by why, each
+  with the beginning of its error (`#` stands for a number). It can be a short one, or several, when the text changes from
+  night to night. Most of them test something that only the built-in store has, or expect it to answer at once. Those
+  under `fault` have an issue, and nobody has looked at those under `open` yet.
+- **What counts as new.** A red case that isn't on the list with this error, stays red when its file runs a second time
+  alone, and is green on the built-in store of the same machine. When there was no time for one of these tries, the page
+  says so beside the case. It shows such cases with their first line, and next to it the files that didn't end or ran with
+  neither store. It also says when a night has far fewer files that open a store than `withStore` on the list. An error
+  that no case waited for is on the page, too, but doesn't count.
+- **After a night.** Correct the node or the test, or put the case on the list under its reason. The artifact `blazegraph-tests`
+  holds a `known.json` in which the new cases stand under `open` and those that turned green are gone, a
+  `seconds.json` with the times by which the files are shared out, and a `results.json` with every reason. Take over from
+  them what you have looked at. A file that was renamed is on the page as gone: rename it on the list, too.
+- **Tests with Blazegraph cases of their own** run those, too: every file gets the address of an empty namespace in
+  `BLAZEGRAPH_TEST_URL`. The nightly uses the image that nodes run, while the lane in `ci.yml` has an older server.
+- **A store that opens in another process** stays what the test names, for example when it starts a whole node. For those the
+  local networks have Blazegraph nodes.
+- **A control runs first on every machine** (`blazegraph-tests/works.control.mjs`). It fails when the tests would quietly
+  use the built-in store, and then nothing else runs there.
+
+To try one file on your machine, in an installed and built checkout with Docker:
+
+```bash
+docker run -d --rm --name blazegraph-tests -p 127.0.0.1:9999:8080 "$(node packages/cli/blazegraph-image-metadata.cjs blazegraph-image.json image)"
+FILES=packages/query/test/query-engine.test.ts MACHINES=1 node scripts/blazegraph-tests.mjs plan /tmp/blazegraph/plan.json
+BLAZEGRAPH_TESTS_SERVER=http://127.0.0.1:9999/bigdata node scripts/blazegraph-tests.mjs run /tmp/blazegraph/plan.json 1 /tmp/blazegraph
+node scripts/blazegraph-tests.mjs summary /tmp/blazegraph/plan.json /tmp/blazegraph/result /tmp/blazegraph/page
+```
+
 ## Verification
 
 Run the focused files and the existing tooling lane:
