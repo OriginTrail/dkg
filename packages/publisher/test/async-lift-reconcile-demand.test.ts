@@ -145,7 +145,7 @@ describe('async-lift reconciliation demand channel', () => {
       knowledgeAssetVmPublishHandler: {
         execute: async (input) => {
           await input.publishOptions.onBeforeBroadcast?.({ txHash: KA_VM_EXECUTOR_TX_HASH });
-          input.publishOptions.onBroadcastAccepted?.({ txHash: KA_VM_EXECUTOR_TX_HASH });
+          await input.publishOptions.onBroadcastAccepted?.({ txHash: KA_VM_EXECUTOR_TX_HASH });
           await executionGate;
           throw new Error('receipt polling timed out after accepted broadcast');
         },
@@ -594,7 +594,7 @@ describe('async-lift reconciliation demand channel', () => {
         execute: async (input) => {
           executions.push(input.walletId);
           await input.publishOptions.onBeforeBroadcast?.({ txHash: KA_VM_EXECUTOR_TX_HASH });
-          input.publishOptions.onBroadcastAccepted?.({ txHash: KA_VM_EXECUTOR_TX_HASH });
+          await input.publishOptions.onBroadcastAccepted?.({ txHash: KA_VM_EXECUTOR_TX_HASH });
           // Simulated receipt wait: settle shortly after acceptance, like a mined tx.
           await new Promise((resolve) => setTimeout(resolve, 20));
           throw new Error('detached executor result must not be needed for finalization');
