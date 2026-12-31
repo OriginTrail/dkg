@@ -4,12 +4,16 @@ import { quadToNQuad } from '../bounded-rdf.js';
 /**
  * Blazegraph N-Quads wire encoder.
  *
- * A focused boundary for the one structural quirk of Blazegraph's bulk-insert
- * endpoint: its N-Quads parser reads the request body BYTE-wise as ASCII (the
- * Content-Type charset is ignored), so any non-ASCII byte is replaced with
- * U+FFFD before parsing — silent stored-value corruption. Downstream, a
- * published KA carrying such a literal fails its storage-ACK merkle
- * recomputation (MERKLE_MISMATCH_IN_SWM) and the publish dies.
+ * A focused boundary for the two quirks of Blazegraph's bulk-insert endpoint:
+ *
+ *  - Its N-Quads parser takes only ASCII letters and digits in the label of a
+ *    blank node, and a letter first. One other label fails the whole insert.
+ *    (2.1.6 also takes a digit first, 2.1.5 does not.)
+ *  - It reads the request body BYTE-wise as ASCII (the Content-Type charset is
+ *    ignored), so any non-ASCII byte is replaced with U+FFFD before parsing —
+ *    silent stored-value corruption. Downstream, a published KA carrying such a
+ *    literal fails its storage-ACK merkle recomputation
+ *    (MERKLE_MISMATCH_IN_SWM) and the publish dies.
  *
  * Verified against the stock `lyrasis/blazegraph:2.1.5` image (image CI + the
  * devnet run). Kept here, separate from the adapter's transport/query/mutation
@@ -83,8 +87,23 @@ function escapeUtf16CodeUnits(s: string): string {
 }
 
 /**
+ * A blank node label as Blazegraph's parser takes it, a letter and then letters
+ * and digits: `_:my-node`, `_:a.b` and `_:0a` are all valid in RDF 1.1. Every
+ * other character, a digit at the beginning and the escape letter `Z` itself
+ * become `Z` and the four hex digits of their UTF-16 code unit, so two labels
+ * never become one and a label is the same in every line. Nothing reads the
+ * labels back: Blazegraph gives each blank node a label of its own.
+ */
+function blankNodeForBlazegraph(term: string): string {
+  if (!term.startsWith('_:')) return term;
+  return `_:${term.slice(2).replace(/^[0-9]|[^A-Ya-z0-9]/g, (unit) =>
+    `Z${unit.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}`)}`;
+}
+
+/**
  * N-Quads serializer for Blazegraph's bulk-insert wire format: a standard
- * N-Quads line ({@link quadToNQuad}) made ASCII-safe
+ * N-Quads line ({@link quadToNQuad}) with blank node labels that Blazegraph
+ * reads ({@link blankNodeForBlazegraph}), made ASCII-safe
  * ({@link toBlazegraphAsciiSafeNQuads}). This is the single serialization
  * entry point for the adapter's write path, so the Blazegraph wire-format
  * invariant lives at the serialization boundary rather than as a separate
@@ -94,5 +113,7 @@ function escapeUtf16CodeUnits(s: string): string {
  * line-level properties of the rendered N-Quads, not of an individual term.
  */
 export function quadToBlazegraphNQuad(q: Quad): string {
-  return toBlazegraphAsciiSafeNQuads(quadToNQuad(q));
+  return toBlazegraphAsciiSafeNQuads(quadToNQuad({
+    ...q, subject: blankNodeForBlazegraph(q.subject), object: blankNodeForBlazegraph(q.object),
+  }));
 }
