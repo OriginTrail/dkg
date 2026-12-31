@@ -42,16 +42,22 @@ describe('opt-in Working Memory default dataset', () => {
     }
   });
   it('reports merged semantics for VALUES with no candidates, an absent named draft or a held draft', async () => {
-    const query = 'SELECT ?x WHERE { VALUES ?x { 1 } }';
-    for (const request of [
-      { ...options, contextGraphId: `${cg}-empty` },
-      { ...options, assertionName: 'missing' },
-      options,
-    ]) {
-      expect((await engine.query(query, request)).semantics).toBe('merged');
+    const query = 'SELECT ?x WHERE { VALUES ?x { "v" } }';
+    expect(await engine.query(query, { ...options, contextGraphId: `${cg}-empty` }))
+      .toEqual({ bindings: [], semantics: 'merged' });
+    // The empty graph route has no operand, including for a pure VALUES
+    // query. An existing default dataset must still evaluate the caller's row.
+    expect(await engine.query(query, { ...options, assertionName: 'missing' }))
+      .toEqual({ bindings: [], semantics: 'merged' });
+    expect(await engine.query(query, options)).toEqual({ bindings: [{ x: '"v"' }], semantics: 'merged' });
+    expect(await engine.query(query, { ...options, assertionName: 'missing', includeContextGraphPartitions: false }))
+      .toEqual({ bindings: [], semantics: 'per-asset' });
+  });
+  it('honors an explicit per-asset request over the partition opt-in', async () => {
+    for (const contextGraphId of [cg, `${cg}-empty`]) {
+      expect(await engine.query(join, { ...options, contextGraphId, semantics: 'per-asset' }))
+        .toEqual({ bindings: [], semantics: 'per-asset' });
     }
-    expect((await engine.query(query, { ...options, assertionName: 'missing',
-      includeContextGraphPartitions: false })).semantics).toBe('per-asset');
   });
   it('joins KAs with DISTINCT and paginates only authorized WM content', async () => {
     expect(await engine.query(join, options)).toEqual({ bindings: [{ name: '"A"' }, { name: '"B"' }], semantics: 'merged' });

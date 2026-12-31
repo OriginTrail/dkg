@@ -391,9 +391,11 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       await this.readGraphs?.refreshReadyState?.(plan.readGraph, { signal: options.signal, priority: options.priority });
       plan = planViewDataset(view, contextGraphId, options, this.readGraphs);
     }
-    const result = await this.queryWithView(scope, view, contextGraphId, options, reads, catalogReads);
+    const mergedWorkingMemory = view === 'working-memory' && options.semantics !== 'per-asset'
+      && options.includeContextGraphPartitions === true && !scope.hasGraphClause;
+    const result = await this.queryWithView(scope, view, contextGraphId, options, reads, catalogReads, mergedWorkingMemory);
     this.offerViewSemanticsSample(scope, options);
-    return { ...result, semantics: result.semantics ?? plan.kind };
+    return { ...result, semantics: mergedWorkingMemory ? 'merged' : plan.kind };
   }
 
   /** Offer an answered view query to the semantic-delta sampler, when it could be answered merged. */
@@ -592,6 +594,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     options: QueryOptions,
     reads: StoreReadLane,
     catalogReads: StoreReadLane,
+    mergedWorkingMemory = false,
   ): Promise<QueryResult> {
     const sparql = initialScope.source;
     const facts = await this.readViewRoutingFacts(view, contextGraphId, options, catalogReads);
@@ -604,8 +607,6 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
         async (listing, catalog) => graphCandidateIris(await this.collectViewGraphs(view, contextGraphId, options, facts, listing, catalog)));
     }
 
-    const mergedWorkingMemory = view === 'working-memory'
-      && options.includeContextGraphPartitions === true && !initialScope.hasGraphClause;
     if (allGraphs.length === 0) {
       reportRoutedGraphs([]);
       // PR #239 / r17-2: a zero-graph resolution (e.g. a `verifiable-memory`
@@ -615,8 +616,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       // for an ASK would look like a SELECT result and break clients that
       // rely on ASK's boolean binding; CONSTRUCT/DESCRIBE must carry
       // `quads: []`. Delegate to the shared kind-aware empty-result helper.
-      const empty = emptyResultForSparql(sparql);
-      return mergedWorkingMemory ? { ...empty, semantics: 'merged' } : empty;
+      return emptyResultForSparql(sparql);
     }
 
     assertExplicitGraphIrisAllowed(initialScope, allGraphs);
@@ -669,20 +669,18 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     if ('kind' in datasetGraphs) {
       // A presence check may find no held graphs even for a named draft.
       // Preserve the matching policy and execute the empty dataset for VALUES and ASK.
-      const result = await this.execAndNormalize(
+      return this.execAndNormalize(
         reportGraphScopeRewrite(rewriteGraphSet(effectiveScope, datasetGraphs, 'union-only', this.sparqlEngine)), reads,
       );
-      return mergedWorkingMemory ? { ...result, semantics: 'merged' } : result;
     }
 
     // A catalog can opt into a single WM dataset so joins may span KAs.
     // Resolution above still selects only this Context Graph and agent's WM.
     // Explicit GRAPH queries retain their existing allow-set enforcement.
     if (mergedWorkingMemory) {
-      const result = await this.execAndNormalize(
+      return this.execAndNormalize(
         reportGraphScopeRewrite(mergeDefaultGraphDataset(effectiveScope, datasetGraphs)), reads,
       );
-      return { ...result, semantics: 'merged' };
     }
 
     if (datasetGraphs.length === 1) {
