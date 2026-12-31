@@ -271,6 +271,31 @@ function assertReads(requested) {
   assert.deepEqual(requested.filter((request) => request.startsWith('contents/')).sort(), expected.sort());
 }
 
+test('the inspector limits Markdown rows while preserving all omissions and ABI guidance', async t => {
+  const paths = [...Array.from({ length: 100 }, (_, i) => 'packages/cli/src/fixture-' + i + '.ts'), abi];
+  const plans = Object.fromEntries(paths.map(file => [file, {}]));
+  const { status, checks, summary } = await audit(t, endpoint => {
+    const file = 'scripts/lib/ci-delta.mjs';
+    if (endpoint === `contents/${file}?ref=${pin}`) return blob(file, plannerFixture(plans));
+    if (endpoint === `contents/${file}?ref=${commit}`) {
+      const current = Object.fromEntries(paths.map(path => [path,
+        path === abi ? { abiFreshnessRelevant: true } : { lanes: ['bura_cli'] }]));
+      return blob(file, plannerFixture(current));
+    }
+    return fixture(endpoint, { paths });
+  });
+  assert.equal(status, 0);
+  assert.equal(checks.routes.status, 'fail');
+  const { omissions } = checks.routes.details;
+  assert.deepEqual(omissions.map(entry => entry.file), paths);
+  assert.deepEqual(omissions.at(-1), { file: abi, missing: ['abi-freshness'] });
+  assert.equal(summary.split('\n').filter(line => line.startsWith('| `packages/cli/src/fixture-')).length, 100);
+  assert.ok(!summary.includes(abi));
+  assert.match(summary, /101 paths would miss checks/);
+  assert.match(summary, /Showing the first 100 paths/);
+  assert.match(summary, /full CI manually on the affected commit for Solidity coverage and ABI freshness/);
+});
+
 test('the inspector uses one protected revision and one read per file for freshness and replay', async (t) => {
   const { status, checks, requested, summary } = await audit(t);
   assert.equal(status, 0);
