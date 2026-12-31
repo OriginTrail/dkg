@@ -1,22 +1,33 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DKGQueryEngine } from '@origintrail-official/dkg-query';
+import { OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
 import { DiscoveryClient } from '../src/discovery.js';
 import { buildAgentProfile } from '../src/profile.js';
 import { MAX_AGENT_PEER_PAGE_SIZE } from '../src/agent-peer-discovery.js';
 import { MAX_CONTEXT_GRAPH_PARTICIPANT_AGENTS } from '../src/dkg-agent-constants.js';
-import { openLaneStore, type LaneStore } from './_helpers/lane-store.js';
+import { openLaneStore } from './_helpers/lane-store.js';
 
 describe('DiscoveryClient curator peer pagination', () => {
-  const lanes: LaneStore[] = [];
-  afterEach(async () => { await Promise.all(lanes.splice(0).map(lane => lane.close())); });
-  async function fixture() {
+  const opened: { close(): Promise<unknown> }[] = [];
+  afterEach(async () => { await Promise.all(opened.splice(0).map(one => one.close())); });
+  const over = (store: TripleStore) => {
+    const engine = new DKGQueryEngine(store);
+    return { store, engine, discovery: new DiscoveryClient(engine) };
+  };
+  /** For cases that make up the answers themselves, or never ask. */
+  function fixture() {
+    const store = new OxigraphStore();
+    opened.push(store);
+    return over(store);
+  }
+  /** For cases with stored profiles: these also run on Blazegraph. */
+  async function storedFixture() {
     const lane = await openLaneStore();
-    lanes.push(lane);
-    const engine = new DKGQueryEngine(lane.store);
-    return { store: lane.store, engine, discovery: new DiscoveryClient(engine) };
+    opened.push(lane);
+    return over(lane.store);
   }
   it('queries distinct peer IDs in deterministic exclusive-cursor order', async () => {
-    const { engine, discovery } = await fixture();
+    const { engine, discovery } = fixture();
     const query = vi.spyOn(engine, 'query').mockResolvedValue({
       bindings: [
         { peerId: '"peer-011"' },
@@ -38,7 +49,7 @@ describe('DiscoveryClient curator peer pagination', () => {
   });
 
   it('pages real agent-registry data without duplicate profile rows', async () => {
-    const { store, discovery } = await fixture();
+    const { store, discovery } = await storedFixture();
     const curator = '0x00000000000000000000000000000000000000ab';
     const first = buildAgentProfile({
       peerId: 'peer-001', name: 'First', agentAddress: curator, skills: [],
@@ -57,7 +68,7 @@ describe('DiscoveryClient curator peer pagination', () => {
   });
 
   it('matches legacy mixed-case EVM wallet rows case-insensitively', async () => {
-    const { store, discovery } = await fixture();
+    const { store, discovery } = await storedFixture();
     const lowerAddress = '0xabcdef00000000000000000000000000000000ab';
     const mixedAddress = '0xAbCdEf00000000000000000000000000000000aB';
     const profile = buildAgentProfile({
@@ -75,7 +86,7 @@ describe('DiscoveryClient curator peer pagination', () => {
   });
   it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, MAX_AGENT_PEER_PAGE_SIZE + 1])(
     'rejects invalid limit %s before a store query', async limit => {
-      const { engine, discovery } = await fixture();
+      const { engine, discovery } = fixture();
       const query = vi.spyOn(engine, 'query');
       await expect(discovery.findAgentPeerPageByAddress('curator', { limit })).rejects.toThrow(RangeError);
       expect(query).not.toHaveBeenCalled();
@@ -83,7 +94,7 @@ describe('DiscoveryClient curator peer pagination', () => {
   );
 
   it('bounds every page despite optional-profile multiplicity and RDF peer-ID aliases', async () => {
-    const { store, engine, discovery } = await fixture();
+    const { store, engine, discovery } = await storedFixture();
     const wallet = '0x00000000000000000000000000000000000000ab';
     const expected = Array.from({ length: MAX_CONTEXT_GRAPH_PARTICIPANT_AGENTS + 17 }, (_, i) => `peer-${String(i).padStart(4, '0')}`);
     await store.insert(expected.flatMap((peerId) => {
@@ -116,7 +127,7 @@ describe('DiscoveryClient curator peer pagination', () => {
   });
 
   it('cancels before querying and rejects late query results after cancellation', async () => {
-    const { engine, discovery } = await fixture();
+    const { engine, discovery } = fixture();
     const controller = new AbortController();
     const query = vi.spyOn(engine, 'query');
     controller.abort();
@@ -135,7 +146,7 @@ describe('DiscoveryClient curator peer pagination', () => {
   });
 
   it('snapshots a caller-owned page request before awaiting the query', async () => {
-    const { engine, discovery } = await fixture();
+    const { engine, discovery } = fixture();
     let settle!: (value: { bindings: Array<Record<string, string>> }) => void;
     vi.spyOn(engine, 'query').mockImplementation(() => new Promise(resolve => { settle = resolve; }));
     const request = { limit: 1 };
@@ -146,7 +157,7 @@ describe('DiscoveryClient curator peer pagination', () => {
   });
 
   it('rejects a query engine that returns more than the requested lookahead bound', async () => {
-    const { engine, discovery } = await fixture();
+    const { engine, discovery } = fixture();
     vi.spyOn(engine, 'query').mockResolvedValue({ bindings: [
       { peerId: 'peer-001' }, { peerId: 'peer-002' }, { peerId: 'peer-003' },
     ] });
@@ -154,7 +165,7 @@ describe('DiscoveryClient curator peer pagination', () => {
   });
 
   it('preserves the published optional-limit array API on real registry data', async () => {
-    const { store, discovery } = await fixture();
+    const { store, discovery } = await storedFixture();
     const wallet = '0x00000000000000000000000000000000000000ab';
     for (const peerId of ['peer-001', 'peer-002', 'peer-003']) {
       await store.insert(buildAgentProfile({ peerId, name: peerId, agentAddress: wallet, skills: [] }).quads);
@@ -165,7 +176,7 @@ describe('DiscoveryClient curator peer pagination', () => {
   });
 
   it('preserves legacy limits larger than a page without issuing an oversized page request', async () => {
-    const { discovery } = await fixture();
+    const { discovery } = fixture();
     const ids = Array.from({ length: MAX_AGENT_PEER_PAGE_SIZE + 100 }, (_, i) => `peer-${String(i).padStart(4, '0')}`);
     const page = vi.spyOn(discovery, 'findAgentPeerPageByAddress').mockImplementation(async (_wallet, request) => {
       const after = request.afterPeerId ? ids.indexOf(request.afterPeerId) + 1 : 0;
