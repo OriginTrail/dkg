@@ -58,7 +58,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { rememberBounded } from './bounded-map.js';
 import { isBoundedOperationTimeoutError, runBoundedOperation, throwIfOperationAborted } from './bounded-operation.js';
 import { stripLiteral } from './dkg-agent-utils.js';
-import { shouldTriggerDhtWalk } from './p2p/messenger.js';
+import { isAddressResolutionFailure } from './transport-failure.js';
 import { ownerNodesByWallet, resolutionPeers, type SubGraphLookupOwnership, type SubGraphLookupPeersAgent } from './sub-graph-lookup-peers.js';
 import { connectToGraphOwner, type GraphOwnerConnectionPorts } from './swm/relay-only-share-routes.js';
 import { runSyncSingleFlight, syncSingleFlightKey } from './sync-single-flight.js';
@@ -688,10 +688,7 @@ async function askPeers(lookup: PeerLookup, peerIds: readonly string[], until: n
  */
 function answerBrokeOff(error: unknown): boolean {
   if (isSyncResponderSessionInvalidError(error) || isSyncResponderPlanChangedError(error)) return true;
-  // The failures that start the messenger's DHT walk are the ones in which
-  // the dialer found no address for the peer.
-  return isKnownRetryableSyncTransportInterruption(error)
-    && !shouldTriggerDhtWalk(error instanceof Error ? error.message : String(error));
+  return isKnownRetryableSyncTransportInterruption(error) && !isAddressResolutionFailure(error);
 }
 
 /** The wait before round `round` (1 and up) of a lookup asks again the peers whose answer broke off. */

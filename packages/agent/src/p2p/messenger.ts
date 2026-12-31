@@ -1,3 +1,4 @@
+import { isAddressResolutionFailure } from '../transport-failure.js';
 import type { SendReliableOpts, RequestOwnedSendOpts } from './messenger-send-options.js';
 export type { SendReliableOpts, RequestOwnedSendOpts } from './messenger-send-options.js';
 import { randomUUID } from 'node:crypto';
@@ -82,42 +83,6 @@ export const DHT_WALK_TIMEOUT_MS = 10_000;
  */
 export const DHT_WALK_RATE_LIMIT_MS = 5 * 60 * 1000;
 
-/**
- * Error-message substrings that indicate "the dialer couldn't find
- * an address for the peer" — exactly the failure class the DHT walk
- * is designed to heal. Match is case-insensitive `.includes` so we
- * catch both libp2p's "The dial request has no valid addresses for
- * peer" and the shorter "no valid addresses" + the relay-specific
- * "NO_RESERVATION" surfaces from the soak data.
- *
- * Other recoverable errors (stream reset, ECONNRESET, etc.) don't
- * trigger the walk because they don't mean address-resolution
- * failed — they mean a known address went bad mid-flight, which a
- * DHT walk doesn't help with.
- */
-const DHT_WALK_TRIGGER_ERRORS = [
-  'no valid addresses',
-  'no_reservation',
-  // libp2p surfaces "All multiaddr dials failed" when every
-  // candidate address for the peer fails in a single dial attempt
-  // (instantaneous routing-table miss — typically peerStore briefly
-  // empty after restart, or every cached relay addr dead). This
-  // means the peer's addresses are stale on OUR side; a DHT walk is
-  // exactly the right recovery (re-resolve against the routing
-  // layer + identify cache + agent registry), not just a passive
-  // outbox backoff that would keep retrying the same dead address
-  // until TTL. Codex PR #567 review caught this — adding it to the
-  // classifier (PR #567 main change) made it recoverable, but
-  // without this list entry the retry path back-off-but-doesn't-
-  // re-resolve.
-  'all multiaddr dials failed',
-];
-
-export function shouldTriggerDhtWalk(errMsg: string): boolean {
-  const lower = errMsg.toLowerCase();
-  return DHT_WALK_TRIGGER_ERRORS.some((needle) => lower.includes(needle));
-}
-
 class MessengerResponseRejectedError extends Error {
   constructor(protocolId: string, reason: string) {
     super(`[Messenger] invalid response on ${protocolId}: ${reason}`);
@@ -128,7 +93,7 @@ class MessengerResponseRejectedError extends Error {
 function isRecoverableMessengerSendError(err: unknown, errMsg: string): boolean {
   return err instanceof MessengerResponseRejectedError ||
     isRecoverableSendError(err) ||
-    shouldTriggerDhtWalk(errMsg);
+    isAddressResolutionFailure(errMsg);
 }
 
 export interface MessengerDeps {
@@ -1070,7 +1035,7 @@ export class Messenger {
     sloK: string, signal?: AbortSignal,
   ): Promise<void> {
     this.firstAttemptAt.delete(sloK);
-    if (!shouldTriggerDhtWalk(errMsg)) return;
+    if (!isAddressResolutionFailure(errMsg)) return;
     await resolveWithinAbort(() => this.resolvePeerOnce(peerId, 'after a request-owned address failure'), signal);
     signal?.throwIfAborted();
   }
@@ -1109,7 +1074,7 @@ export class Messenger {
     attempts: number,
     errMsg: string,
   ): void {
-    if (attempts < OUTBOX_STALL_THRESHOLD || !shouldTriggerDhtWalk(errMsg)) return;
+    if (attempts < OUTBOX_STALL_THRESHOLD || !isAddressResolutionFailure(errMsg)) return;
     void this.resolvePeerOnce(peerId, `after ${attempts} stalled outbox attempts`);
   }
 
