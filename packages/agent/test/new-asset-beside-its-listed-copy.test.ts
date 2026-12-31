@@ -131,9 +131,12 @@ describe('a newly published asset whose listed copy still lies in shared memory'
     });
   }, 60_000);
 
-  it('is stored from the copy, without a peer, when the chain confirms it', async () => {
+  it.each([1, 2, 3, 4, 5, 6, 7, 8])('is stored from the copy, without a peer, when the chain confirms it %i', async (round) => {
+    console.log(`TRACE round ${round} begins ${Date.now()}`);
     const pass = await reader.agent.runVmReconcileForCg(graph);
 
-    expect({ fetched, open: pass.unresolvedOrdinals, layers: await layers() }).toEqual({ fetched: [], open: 0, layers: [MemoryLayer.VerifiableMemory] });
+    const found = { fetched, open: pass.unresolvedOrdinals, layers: await layers() };
+    console.log(`TRACE round ${round} ends ${Date.now()} ${JSON.stringify(found)} ${JSON.stringify(pass)}`);
+    expect(found).toEqual({ fetched: [], open: 0, layers: [MemoryLayer.VerifiableMemory] });
   }, 60_000);
 });

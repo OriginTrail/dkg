@@ -29,6 +29,7 @@ export default {
     pool: 'forks',
     ...(replaced ? { execArgv: [...(test.execArgv ?? []), '--import', new URL('./node-own.mjs', import.meta.url).href] } : {}),
     isolate: true,
+    disableConsoleIntercept: true,
     allowOnly: false,
     passWithNoTests: true,
     reporters: [new Report()],
