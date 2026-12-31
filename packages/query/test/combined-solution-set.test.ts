@@ -375,6 +375,17 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await rows(text)).toEqual([{ key: `urn:item:${name}` }]);
   });
 
+  it.each([['ASC', 'a', 0], ['DESC', 'b', 0], ['DESC', 'a', 1]] as const)(
+    'binds a projected alias before ranking it with a hidden input (%s, %s, offset %i)', async (order, name, offset) => {
+      const text = `SELECT ?key WHERE {
+        { SELECT (STR(?s) AS ?key) WHERE { ?s <${SIZE}> ?size }
+          ORDER BY ${order}(STRLEN(?key) + ?size) LIMIT 1 OFFSET ${offset} }
+        { SELECT ?key WHERE { ?t <${NAME}> ?n BIND(STR(?t) AS ?key) } }
+      }`;
+      expect(await rows(text)).toEqual([{ key: `urn:item:${name}` }]);
+    },
+  );
+
   it('slices computed aliases before restoring their matching graphs', async () => {
     const text = `SELECT ?key WHERE {
       { SELECT (STR(?s) AS ?key) WHERE { ?s <${NAME}> ?n } ORDER BY ?s LIMIT 1 OFFSET 5 }

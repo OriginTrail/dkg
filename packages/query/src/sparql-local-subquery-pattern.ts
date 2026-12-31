@@ -133,22 +133,31 @@ function replayOrder(entry: SolutionSelect, names: string[]): string {
   return ` ${entry.orderTokenIndex !== undefined ? '' : 'ORDER BY '}${keys.join(' ')} `;
 }
 
-interface OriginSort { bindings: string; aggregates: string; order: string }
+type OriginSort = { kind: 'visible' } | {
+  kind: 'hidden'; start: number; from: number; to: number; descending: boolean;
+  inputs: string[];
+};
 
-/** ORDER precedes projection. When a group has several hidden sort
- * values, use the first value in the requested direction. */
-function originSort(scope: PreparedSparqlQuery, select: ResolvedSelect, order: SourceSpan, allocate: VariableAllocator): OriginSort | undefined {
-  const { source } = scope;
-  const { start, end } = order;
-  const plain = { bindings: '', aggregates: '', order: source.slice(start, end) };
+function originSort(scope: PreparedSparqlQuery, select: ResolvedSelect): OriginSort | undefined {
   const visible = new Set(select.outputs.map(output => output.logicalName));
-  let hidden: { start: number; from: number; to: number; descending: boolean } | undefined;
+  let hidden: OriginSort | undefined;
   for (const { variables, expression } of orderExpressions(scope, select.entry)) {
-    if (variables.every(name => visible.has(name))) continue;
+    const hiddenNames = variables.filter(name => !visible.has(name));
+    if (!hiddenNames.length) continue;
     if (hidden || !expression) return;
-    hidden = expression;
+    // Mixed expressions can depend on projection aliases. Carry the other
+    // inputs through the projection before evaluating that sort key.
+    const inputs = hiddenNames.length === variables.length ? [] : [...new Set(hiddenNames)].map(name => '?' + name);
+    hidden = { kind: 'hidden', ...expression, inputs };
   }
-  if (!hidden) return plain;
+  return hidden ?? { kind: 'visible' };
+}
+
+/** ORDER precedes DISTINCT. The first hidden value in the requested
+ * direction determines the position of each projected group. */
+function renderOriginSort(source: string, order: SourceSpan, hidden: OriginSort, allocate: VariableAllocator) {
+  const { start, end } = order;
+  if (hidden.kind === 'visible') return { bindings: '', aggregates: '', order: source.slice(start, end) };
   const { from, to, descending } = hidden;
   const value = allocate('__dkgSortValue');
   const key = allocate('__dkgOrder');
@@ -170,11 +179,11 @@ function originSort(scope: PreparedSparqlQuery, select: ResolvedSelect, order: S
 
 /** Keep the active graph in sibling joins, hidden from the final projection. */
 export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, allocate: VariableAllocator, access: GraphAccess): string | undefined {
-  const plan = planLocalSubqueries(scope, allocate);
+  const plan = planLocalSubqueries(scope);
   return plan && renderLocalSubqueries(plan, scope, graph, allocate, access);
 }
 
-function planLocalSubqueries(scope: PreparedSparqlQuery, allocate: VariableAllocator): ScopePlan | undefined {
+function planLocalSubqueries(scope: PreparedSparqlQuery): ScopePlan | undefined {
   if (!scope.where || hasAggregation(scope)) return;
   const { source, prepared: { tokens } } = scope;
   const { openEnd, close, openingTokenIndex, closingTokenIndex } = scope.where;
@@ -222,9 +231,11 @@ function planLocalSubqueries(scope: PreparedSparqlQuery, allocate: VariableAlloc
     const order = { start: closing.end, end: slice };
     const deferred = sliced && local.calls.length === 1 ? deferredOutput(scope, select, local.calls[0]!) : undefined;
     const sort = sliced && !willReplay && !select.children.length && names.length && !deferred
-      ? originSort(scope, select, order, allocate) : undefined;
-    const kind = !sliced ? 'direct' : sort ? 'once' : 'page';
-    const children = select.children.map(child => planOperand(child, willReplay || kind === 'page'));
+      ? originSort(scope, select) : undefined;
+    const strategy = !sliced ? { kind: 'direct' as const, projection }
+      : sort ? { kind: 'once' as const, sort, names, projection, labeledBlank: local.labeledBlank }
+      : { kind: 'page' as const };
+    const children = select.children.map(child => planOperand(child, willReplay || strategy.kind === 'page'));
     const descendant = children.some(child => child.kind !== 'omit' && child.plan.volatile);
     const volatile = local.volatile || descendant;
     const layout: SelectLayout = {
@@ -236,9 +247,8 @@ function planLocalSubqueries(scope: PreparedSparqlQuery, allocate: VariableAlloc
       slice: { start: slice, end: trailing },
       trailing: { start: trailing, end: to },
     };
-    if (kind === 'direct') return { ...layout, kind, projection, volatile };
+    if (strategy.kind !== 'page') return { ...layout, ...strategy, volatile };
     if (descendant) throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
-    if (sort) return { ...layout, kind: 'once', names, projection, sort, volatile, labeledBlank: local.labeledBlank };
     if (local.calls.length && !deferred && !willReplay) {
       throw new ScopedQueryViolationError(!children.length && names.length
         ? 'unsupported compound hidden ordering on a volatile nested page'
@@ -246,7 +256,7 @@ function planLocalSubqueries(scope: PreparedSparqlQuery, allocate: VariableAlloc
     }
     const page = pageProjection(select, deferred);
     const tieBreak = willReplay && page.keys.length ? replayOrder(entry, page.keys) : '';
-    return { ...layout, kind: 'page', volatile, page, tieBreak };
+    return { ...layout, ...strategy, volatile, page, tieBreak };
   }
 
   return { start: openEnd, end: close, children: top.map(entry =>
@@ -316,7 +326,7 @@ function renderLocalSubqueries(
       const origins = allocate('__dkgOrigins');
       const outputs = names.join(' ');
       const origin = allocate('__dkgOrigin');
-      const { bindings, aggregates, order } = sort;
+      const { bindings, aggregates, order } = renderOriginSort(source, plan.order, sort, allocate);
       // Some stores intern BNODE(label) across all input solutions.
       // Preserve argument errors and allocate once per occurrence. Multiple
       // calls may share a label within a solution and must stay together.
@@ -327,9 +337,14 @@ function renderLocalSubqueries(
           + source.slice(call.end, span.end);
       };
       const matches = original(plan.prefix) + ' ' + access.origins(original(plan.body), origin) + ' ' + part(plan.closing);
+      const ranked = sort.kind === 'hidden' && sort.inputs.length
+        ? `SELECT ${origin} ${outputs} ${bindings} WHERE {
+            { ${head}${origin} ${sort.inputs.join(' ')} ${projection}${matches} ${trailing} }
+          }`
+        : `${head}${origin} ${bindings} ${projection}${matches} ${trailing}`;
       return `{ SELECT ${graph} ${outputs} WHERE {
         { SELECT ${outputs} ${aggregates} (GROUP_CONCAT(DISTINCT STR(${origin}); SEPARATOR=" ") AS ${origins}) WHERE {
-          { ${head}${origin} ${bindings} ${projection}${matches} ${trailing} }
+          { ${ranked} }
         } GROUP BY ${outputs} ${order}${slice} }
         ${access.expand(graph)}
         FILTER(CONTAINS(CONCAT(" ", ${origins}, " "), CONCAT(" ", STR(${graph}), " ")))
