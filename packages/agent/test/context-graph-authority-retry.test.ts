@@ -1176,12 +1176,15 @@ describe('Context Graph subscription authority retry', () => {
 
     expect(targetAttempts).toBeGreaterThanOrEqual(2);
     expect(reverse.mock.calls.some(([nameHash]) => nameHash === targetNameHash)).toBe(false);
-    expect(rows.get(contextGraphId)).toMatchObject({ onChainId: '7' });
-    expect(agent.getContextGraphSubscriptionRehydrationStatus()).toMatchObject({
-      activated: 1,
-      dormant: 0,
-      dormantReasons: { authorityUnavailable: [] },
-    });
+    // Both follow the activation a moment later.
+    await vi.waitFor(() => {
+      expect(rows.get(contextGraphId)).toMatchObject({ onChainId: '7' });
+      expect(agent!.getContextGraphSubscriptionRehydrationStatus()).toMatchObject({
+        activated: 1,
+        dormant: 0,
+        dormantReasons: { authorityUnavailable: [] },
+      });
+    }, { timeout: 2_000 });
   }, 15_000);
 
   it.each([false, true])('retries a transient startup policy failure with inactive legacy rows=%s', async includeInactive => {
@@ -1244,13 +1247,13 @@ describe('Context Graph subscription authority retry', () => {
       expect(rows.get(inactiveId)).toMatchObject({ subscribed: false, coreHosted: false });
       expect(agent.getSubscribedContextGraphs().get(inactiveId)?.subscribed).not.toBe(true);
     }
-    expect(targetPolicyAttempts).toBe(2);
-    expect(reverse.mock.calls.some(([nameHash]) => nameHash === targetNameHash)).toBe(false);
-    expect(agent.getContextGraphSubscriptionRehydrationStatus()).toMatchObject({
+    await vi.waitFor(() => expect(agent!.getContextGraphSubscriptionRehydrationStatus()).toMatchObject({
       activated: 1,
       dormant: 0,
       dormantReasons: { authorityUnavailable: [] },
-    });
+    }), { timeout: 2_000 });
+    expect(targetPolicyAttempts).toBe(2);
+    expect(reverse.mock.calls.some(([nameHash]) => nameHash === targetNameHash)).toBe(false);
   }, 15_000);
 
   it.each([
@@ -2271,11 +2274,11 @@ describe('Context Graph subscription rehydration startup authority budget (#2815
         subscribed: true,
         onChainId: '13',
       });
+      expect(agent!.getContextGraphSubscriptionRehydrationStatus()).toMatchObject({
+        dormant: 0,
+        dormantReasons: { authorityUnavailable: [] },
+      });
     }, { timeout: 10_000, interval: 50 });
-    expect(agent.getContextGraphSubscriptionRehydrationStatus()).toMatchObject({
-      dormant: 0,
-      dormantReasons: { authorityUnavailable: [] },
-    });
   }, 20_000);
 
   it('waits for every row during startup when the budget is 0', async () => {
