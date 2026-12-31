@@ -81,6 +81,11 @@ it('seals one value that is given in two spellings', async () => {
     expect(sealed.map(exactStoredTripleKey)).toEqual([exactStoredTripleKey(quad(typed('1.5', 'decimal')))]);
   } finally { await f.close(); }
 });
+it('seals large texts that are full of quotation marks', async () => {
+  const lists = Array.from({ length: 10 }, (_, n) => JSON.stringify(Array.from({ length: 800 }, (_, i) => `${n}-${i}`)));
+  const f = await fixture(...lists.map(list => JSON.stringify(list)));
+  try { expect((await f.run()).status).toBe('succeeded'); } finally { await f.close(); }
+});
 it.each([
   ['1.50', '1.5', 'decimal', true], ['1.50', '1.51', 'decimal', false], ['01', '1', 'integer', true], ['01', '10', 'integer', false],
   ['1.50', '1.5', 'double', true], ['1.50', '1.51', 'double', false], ['1', 'true', 'boolean', true], ['1', 'false', 'boolean', false],
@@ -94,6 +99,11 @@ it.each([
   ['2026-11-03+01:00', '2026-11-02', 'date', false], ['---03+00:00', '---03Z', 'gDay', true], ['---03Z', '---03', 'gDay', false],
 ] as const)('takes %s and %s (%s) as the same: %s', (one, other, type, same) => {
   expect(exactStoredTripleKey(quad(typed(one, type))) === exactStoredTripleKey(quad(typed(other, type)))).toBe(same);
+});
+it('compares a time with very many digits in one pass', () => {
+  const key = (digits: string) => exactStoredTripleKey(quad(dt(`2026-11-03T10:40:28.${digits}Z`))), zeros = '0'.repeat(200_000);
+  expect(key(`${zeros}1${zeros}`)).toBe(key(`${zeros}1`));
+  expect(key(`${zeros}1`)).not.toBe(key(zeros));
 });
 const [moment, price] = [dt('2026-11-03T10:40:28.300Z'), typed('1.50', 'decimal')];
 it.each([
