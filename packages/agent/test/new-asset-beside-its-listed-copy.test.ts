@@ -131,9 +131,24 @@ describe('a newly published asset whose listed copy still lies in shared memory'
     });
   }, 60_000);
 
-  it('is stored from the copy, without a peer, when the chain confirms it', async () => {
+  it.each([1, 2, 3, 4, 5, 6, 7, 8])('is stored from the copy, without a peer, when the chain confirms it %i', async (round) => {
+    console.log(`TRACE round ${round} begins ${Date.now()}`);
+    const handlerStore = Reflect.get((reader.agent as unknown as { getOrCreateFinalizationHandler(): object }).getOrCreateFinalizationHandler(), 'store') as typeof reader.agent.store;
+    const stores = new Set([reader.agent.store, handlerStore]);
+    console.log(`TRACE stores ${stores.size} ${[...stores].map(store => store.constructor.name).join(' ')}`);
+    let told = 0;
+    for (const store of stores) {
+      const ask = store.query.bind(store) as (...args: unknown[]) => Promise<unknown>;
+      vi.spyOn(store, 'query').mockImplementation((async (...args: unknown[]) => {
+        const at = performance.now(), n = ++told;
+        const say = (text: string) => { if (n <= 60) console.log(`TRACE ask ${n} ${(performance.now() - at).toFixed(0)} ms ${(args[1] as { source?: string } | undefined)?.source ?? '-'} ${text} ${String(args[0]).replace(/\s+/g, ' ').slice(0, 900)}`); };
+        try { const answer = await ask(...args); say(JSON.stringify(answer).slice(0, 260)); return answer; } catch (error) { say(`FAILED ${String(error).slice(0, 200)}`); throw error; }
+      }) as never);
+    }
     const pass = await reader.agent.runVmReconcileForCg(graph);
 
-    expect({ fetched, open: pass.unresolvedOrdinals, layers: await layers() }).toEqual({ fetched: [], open: 0, layers: [MemoryLayer.VerifiableMemory] });
+    const found = { fetched, open: pass.unresolvedOrdinals, layers: await layers() };
+    console.log(`TRACE round ${round} ends ${Date.now()} ${JSON.stringify(found)} ${JSON.stringify(pass)}`);
+    expect(found).toEqual({ fetched: [], open: 0, layers: [MemoryLayer.VerifiableMemory] });
   }, 60_000);
 });
