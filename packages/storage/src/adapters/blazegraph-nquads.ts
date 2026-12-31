@@ -6,8 +6,9 @@ import { quadToNQuad } from '../bounded-rdf.js';
  *
  * A focused boundary for the two quirks of Blazegraph's bulk-insert endpoint:
  *
- *  - Its N-Quads parser takes ASCII letters and digits only in the label of a
- *    blank node. One other label fails the whole insert.
+ *  - Its N-Quads parser takes only ASCII letters and digits in the label of a
+ *    blank node, and a letter first. One other label fails the whole insert.
+ *    (2.1.6 also takes a digit first, 2.1.5 does not.)
  *  - It reads the request body BYTE-wise as ASCII (the Content-Type charset is
  *    ignored), so any non-ASCII byte is replaced with U+FFFD before parsing —
  *    silent stored-value corruption. Downstream, a published KA carrying such a
@@ -86,16 +87,16 @@ function escapeUtf16CodeUnits(s: string): string {
 }
 
 /**
- * A blank node label in the letters and digits that Blazegraph's parser takes:
- * `_:my-node`, `_:my_node` and `_:a.b` are all valid in RDF 1.1. Every other
- * character, and the escape letter `Z` itself, becomes `Z` and the four hex
- * digits of its UTF-16 code unit, so two labels never become one and a label is
- * the same in every line. Nothing reads the labels back: Blazegraph gives each
- * blank node a label of its own.
+ * A blank node label as Blazegraph's parser takes it, a letter and then letters
+ * and digits: `_:my-node`, `_:a.b` and `_:0a` are all valid in RDF 1.1. Every
+ * other character, a digit at the beginning and the escape letter `Z` itself
+ * become `Z` and the four hex digits of their UTF-16 code unit, so two labels
+ * never become one and a label is the same in every line. Nothing reads the
+ * labels back: Blazegraph gives each blank node a label of its own.
  */
 function blankNodeForBlazegraph(term: string): string {
   if (!term.startsWith('_:')) return term;
-  return `_:${term.slice(2).replace(/[^A-Ya-z0-9]/g, (unit) =>
+  return `_:${term.slice(2).replace(/^[0-9]|[^A-Ya-z0-9]/g, (unit) =>
     `Z${unit.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}`)}`;
 }
 
