@@ -476,6 +476,22 @@ describe('walletOwnerActionSubmitter action shapes', () => {
     });
   });
 
+  it('never submits a top-up after a cancellation replaces the approval', async () => {
+    const h = makeHarness({ allowanceQueue: [0n, parseEther('10')] });
+    h.waitForTransactionReceipt.mockImplementationOnce(async request => {
+      const params = request as { onReplaced?: (details: unknown) => void };
+      params.onReplaced?.({
+        reason: 'cancelled',
+        replacedTransaction: { to: TOKEN, input: '0xab', value: 0n, hash: APPROVE_HASH },
+        transaction: { to: OWNER, input: '0x', value: 0n, hash: SECOND_ACTION_HASH },
+      });
+      return receipt(SECOND_ACTION_HASH);
+    });
+    await expect(h.submitter.topUp('7', '10')).rejects.toBeInstanceOf(WalletTxStepError);
+    expect(h.writeContract).toHaveBeenCalledTimes(1);
+    expect(h.writeContract.mock.calls[0]![0]).toMatchObject({ functionName: 'approve' });
+  });
+
   it('topUp returns the top-up action hash, not the approve hash, and does not parse a mint', async () => {
     const amount = parseEther('10');
     const h = makeHarness({

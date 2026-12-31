@@ -1777,13 +1777,11 @@ describe('changing a PCA primary node', () => {
   });
   it('retains all 72 bits and returns the receipt', async () => {
     const node = ((1n << 72n) - 1n).toString();
-    const { res, done } = runCtx('POST', '/api/pca/7/primary-node', {
-      async setPublishingConvictionPrimaryNode(accountId: bigint, selected: bigint) {
-        expect([accountId, selected]).toEqual([7n, BigInt(node)]);
-        return { hash: '0xabc', blockNumber: 3 };
-      },
-    }, { node });
+    const setPublishingConvictionPrimaryNode = vi.fn().mockResolvedValue({ hash: '0xabc', blockNumber: 3 });
+    const { res, done } = runCtx('POST', '/api/pca/7/primary-node', { setPublishingConvictionPrimaryNode }, { node });
     await done;
+    expect(res.statusCode).toBe(200);
+    expect(setPublishingConvictionPrimaryNode).toHaveBeenCalledExactlyOnceWith(7n, BigInt(node));
     expect(JSON.parse(res.body)).toEqual({ accountId: '7', primaryNode: node, txHash: '0xabc', blockNumber: 3 });
   });
   it.each([
