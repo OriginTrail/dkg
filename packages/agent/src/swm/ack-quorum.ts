@@ -77,6 +77,7 @@
  */
 
 import type { CGMemberEnumeration } from './enumerate-cg-members.js';
+import { DeclinedShareTriesV1, shareTryMessageIdV1 } from '../internal/declined-share-tries.js';
 import { SWM_FANOUT_PEER_NEGATIVE_TTL_MS } from './swm-fanout-peer-selection.js';
 
 /**
@@ -304,6 +305,8 @@ export interface SwmAckQuorum {
    * one of its expected members is not noted. Undefined if the record is unknown.
    */
   declinedForNowNoter(shareOperationId: string): ((peerId: string) => void) | undefined;
+  /** The message id of the next top-up of this member: a new one after each answer "retryable" ({@link shareTryMessageIdV1}). */
+  topUpMessageId(shareOperationId: string, peerId: string): string;
 }
 
 /** Read-only snapshot returned by {@link SwmAckQuorum.inspect}. */
@@ -353,6 +356,7 @@ interface TrackedRecord {
   carriedByCatalog: boolean;
   /** Members that answered the share "retryable"; see {@link SwmAckQuorum.declinedForNowNoter}. */
   declinedForNow: Set<string>;
+  tries: DeclinedShareTriesV1;
   onAcked?: (peerId: string) => void;
   onEnded?: (missingPeers: readonly string[], declinedForNow: readonly string[]) => void;
 }
@@ -421,7 +425,9 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
 
   /** A member's answer "retryable": kept for the end report, or, once the record ended, reported on its own, once. */
   function noteDeclinedForNow(record: TrackedRecord, peerId: string): void {
-    if (!record.expectedMembers.has(peerId) || record.acked.has(peerId) || record.declinedForNow.has(peerId)) return;
+    if (!record.expectedMembers.has(peerId) || record.acked.has(peerId)) return;
+    record.tries.declined(peerId, now());
+    if (record.declinedForNow.has(peerId)) return;
     record.declinedForNow.add(peerId);
     if (records.get(record.shareOperationId) !== record) safeInvoke(() => record.onEnded?.([peerId], [peerId]));
   }
@@ -503,6 +509,7 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
         directMembers: (input.directMembers ?? []).filter((peerId) => expectedMembers.has(peerId)),
         carriedByCatalog: input.carriedByCatalog === true,
         declinedForNow: new Set<string>(),
+        tries: new DeclinedShareTriesV1(startedAtMs),
         ...(input.onAcked === undefined ? {} : { onAcked: input.onAcked }),
         ...(input.onEnded === undefined ? {} : { onEnded: input.onEnded }),
       };
@@ -633,6 +640,10 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
     declinedForNowNoter(shareOperationId: string): ((peerId: string) => void) | undefined {
       const record = records.get(shareOperationId);
       return record === undefined ? undefined : (peerId) => noteDeclinedForNow(record, peerId);
+    },
+
+    topUpMessageId(shareOperationId: string, peerId: string): string {
+      return shareTryMessageIdV1(shareOperationId, peerId, records.get(shareOperationId)?.tries);
     },
   };
 }
