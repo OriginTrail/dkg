@@ -6,7 +6,7 @@ import {
 import {
   computeFlatKCRootV10, generateGraphKnowledgeAssetMetadata, workspacePublicQuadsDigest, type WorkspacePublicSnapshotStore,
 } from '@origintrail-official/dkg-publisher';
-import { OxigraphStore, type ChangelogReader, type ChangeRecord, type Quad } from '@origintrail-official/dkg-storage';
+import type { ChangelogReader, ChangeRecord, Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { createRemoteQueryHandler } from '../src/remote-query-handler.js';
 import { createBoundedExactAssetExportCache } from '../src/sync/responder/exact-asset-export-cache.js';
 import { processDurableBatchForWire, parseAndFilterNQuads } from '../src/sync-verify-worker-impl.js';
@@ -14,6 +14,7 @@ import { createGraphScopedDurableManifestPlan } from '../src/sync/durable-integr
 import { readChangelogDeltaPage } from '../src/sync/responder/graph-plan.js';
 import { createSyncResponderSnapshotBudget } from '../src/sync/responder/snapshot-budget.js';
 import { createSnapshotMembership } from '../src/sync/responder/snapshot-membership.js';
+import { openLaneStore, type LaneStore } from './_helpers/lane-store.js';
 import {
   DKG_NS, lineGraphsFromNquads, registerTestSyncHandler, subGraphRegistrationQuads, workspaceOpQuads,
 } from './_helpers/sync-responder.js';
@@ -30,17 +31,17 @@ const NOW = '2026-06-01T00:00:00.000Z';
 const row = (graph: string, value: string): Quad =>
   ({ graph, subject: `urn:row:${value}`, predicate: 'http://schema.org/name', object: JSON.stringify(value) });
 
-const stores: OxigraphStore[] = [];
-async function storeWith(...quads: Quad[]): Promise<OxigraphStore> {
-  const store = new OxigraphStore();
-  stores.push(store);
-  await store.insert(quads);
-  return store;
+const lanes: LaneStore[] = [];
+async function storeWith(...quads: Quad[]): Promise<TripleStore> {
+  const lane = await openLaneStore();
+  lanes.push(lane);
+  await lane.store.insert(quads);
+  return lane.store;
 }
-afterEach(async () => { await Promise.all(stores.splice(0).map(store => store.close())); });
+afterEach(async () => { await Promise.all(lanes.splice(0).map(lane => lane.close())); });
 
 /** The bounded export runs on stores that count response bytes before parsing. */
-function exportCache(store: OxigraphStore, keepsContextGraphId: (id: string) => boolean) {
+function exportCache(store: TripleStore, keepsContextGraphId: (id: string) => boolean) {
   Object.defineProperty(store, 'queryResponseLimitMode', { value: 'pre-materialization' });
   const budget = createSyncResponderSnapshotBudget({ maxRows: 1_000_000, maxBytesEstimate: 1024 ** 3,
     maxSnapshotRows: 1_000_000, maxSnapshotBytesEstimate: 512 * 1024 ** 2 });
