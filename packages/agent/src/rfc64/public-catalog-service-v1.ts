@@ -196,7 +196,7 @@ export interface FetchRfc64UnregisteredAuthorityFromPeersInputV1
   /** Candidate providers; self is removed and the list is capped at the fan-out bound. */
   readonly peerIds: readonly string[];
   /** Distinct dispatches can be fewer than the offered candidates when a sibling succeeds. */
-  readonly contactedPeers?: Set<string>;
+  readonly onDispatch?: (peerId: string) => void;
   /** Send to each peer once, without the router's retries. */
   readonly singleAttempt?: boolean;
   readonly signal?: AbortSignal;
@@ -896,7 +896,7 @@ export class Rfc64PublicCatalogServiceV1 {
       async (remotePeerId, _index, siblingSignal) => {
         const askedAtMs = Date.now();
         try {
-          input.contactedPeers?.add(remotePeerId);
+          input.onDispatch?.(remotePeerId);
           const seed = await transport.fetchUnregisteredAuthority(remotePeerId, scope, {
             timeoutMs: perPeerTimeoutMs,
             signal: siblingSignal,

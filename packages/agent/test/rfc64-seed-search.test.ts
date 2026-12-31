@@ -265,6 +265,11 @@ describe('the search for the settings of a public graph that is not registered o
 
     const { outcome, ms } = await node.subscribe();
     expect(outcome).toBe('fetched');
+    const contacted = new Set(node.attempts.map(({ peerId }) => peerId));
+    expect(contacted.has(ownerNode)).toBe(true);
+    expect(cores.some(id => contacted.has(id))).toBe(true);
+    expect(node.info).toHaveBeenCalledWith(expect.anything(), expect.stringContaining(
+      `RFC-64 subscribe settings graph=${GRAPH} result=fetched peers=${contacted.size} tookMs=`));
     expect(node.dialled.map(({ peerId }) => peerId)).toEqual([ownerNode]);
     expect(ms).toBeLessThan(3_000);
     expect(node.stored).toEqual([seed]);

@@ -369,18 +369,17 @@ export class Rfc64SeedFetchMethods extends DKGAgentBase {
     }
 
     const started = performance.now();
-    const contactedPeers = new Set<string>();
-    const { outcome } = await searchSeed(this, {
+    const { outcome, askedPeers } = await searchSeed(this, {
       contextGraphId: scope.contextGraphId,
       ownerAddress: options.connectToOwner === true
         ? rfc64UnregisteredAuthorityOwnerV1(scope.contextGraphId) ?? undefined
         : undefined,
       maxPeers: RFC64_UNREGISTERED_AUTHORITY_FETCH_MAX_PEERS_V1,
-      fetch: (peerIds, { signal: searchSignal, once }) => service.fetchUnregisteredAuthorityFromPeers({
+      fetch: (peerIds, { signal: searchSignal, once, onDispatch }) => service.fetchUnregisteredAuthorityFromPeers({
         networkId: scope.networkId,
         contextGraphId: scope.contextGraphId,
         peerIds,
-        signal: searchSignal, contactedPeers,
+        signal: searchSignal, onDispatch,
         ...(once ? { singleAttempt: true } : {}),
       }),
       store: async (fetched) => {
@@ -401,12 +400,12 @@ export class Rfc64SeedFetchMethods extends DKGAgentBase {
     });
     if (options.connectToOwner) {
       this.log.info(createOperationContext('system'),
-        `RFC-64 subscribe settings graph=${contextGraphId} result=${outcome} peers=${contactedPeers.size} tookMs=${Math.round(performance.now() - started)}`);
+        `RFC-64 subscribe settings graph=${contextGraphId} result=${outcome} peers=${askedPeers} tookMs=${Math.round(performance.now() - started)}`);
     }
     if (outcome !== 'fetched' && outcome !== 'no-connected-peers') {
       this.log.debug(
         createOperationContext('system'),
-        `RFC-64 unregistered authority seed for ${contextGraphId}: none of ${contactedPeers.size} connected peer(s) served it`
+        `RFC-64 unregistered authority seed for ${contextGraphId}: none of ${askedPeers} connected peer(s) served it`
         + (outcome === 'not-found' ? '' : `, nor did a node of the graph's owner (${outcome})`),
       );
     }
