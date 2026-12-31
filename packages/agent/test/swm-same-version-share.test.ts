@@ -165,13 +165,16 @@ describe('a share that comes back under a version number that is in use again', 
       expect(await holds(a, one)).toEqual(await holds(b, one));
     });
 
-    it('brings the new content to a member that still has the old one', async () => {
-      const old = shared(1, 'old', FIRST);
-      const next = shared(1, 'next', LATER);
+    it.each([1, 2])('replaces draft v%i and refuses replay of the abandoned share', async (version) => {
+      const old = shared(version, 'old', FIRST);
+      const next = shared(version, 'next', LATER);
       const member = await nodeWith(old);
 
       await sync(member, next);
-
+      expect(await holds(member, next)).toEqual(only(next));
+      // A member that was offline still serves its earlier view.
+      // Exercise replay on the receiver that actually applied the change.
+      await sync(member, old);
       expect(await holds(member, next)).toEqual(only(next));
     });
 
