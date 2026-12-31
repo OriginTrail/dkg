@@ -46,7 +46,7 @@ import type {
   PeerConnectOpts,
 } from './network.js';
 import { createBoundedKeyedLimiter } from '../bounded-denial-logger.js';
-import { DEFAULT_CANDIDATE_TIMEOUT_MS, DialHistory, PeerConnectionUnresolvedError, type PeerDialHistory } from './network.js';
+import { MAX_REFRESH_DIAL_MS, refreshCandidateTimeout, DialHistory, PeerConnectionUnresolvedError, type PeerDialHistory } from './network.js';
 import { startRequestAbortLifecycle } from '../request-abort-lifecycle.js';
 import { resolveWithinAbort } from '../abort-boundary.js';
 import type { NetworkStateRegistry } from './network-state-registry.js';
@@ -192,13 +192,7 @@ export interface ConnectOpts extends ResolveOpts {
   };
 }
 
-interface ConnectionPlan {
-  network?: PeerConnectionNetwork;
-  dialContext: PeerDialHistory;
-  fallback: NonNullable<PeerConnectOpts['fallback']>;
-  allowResolvedPrivateDirect?: boolean;
-  signal?: AbortSignal;
-}
+type DialOptions = PeerConnectOpts & Required<Pick<PeerConnectOpts, 'dialContext' | 'fallback'>>;
 
 export type PeerConnectionOutcome =
   | { status: 'connected'; resolvedAddresses: Address[] }
@@ -228,10 +222,6 @@ function supportsPeerConnection(network: Network): network is PeerConnectionNetw
 
 /** Below 2 s, so that a caller with 10 s for several peers keeps the 8 s it needs to try the next one (`OWNER_SEARCH_CONNECT_MIN_MS`). */
 const MAX_REFRESH_LOOKUP_MS = 1_500;
-/** For the dials to all addresses of a fresh lookup together: the answer may name many, and the caller may have no limit of its own. */
-const MAX_REFRESH_DIAL_MS = 10_000;
-/** The addresses share that time, so that silent ones leave some for a later one, but none gets less than this. */
-const MIN_REFRESH_CANDIDATE_MS = 2_000;
 
 export class PeerResolver {
   private readonly network: Network;
@@ -467,13 +457,13 @@ export class PeerResolver {
    */
   async connect(peerId: NodeIdentity, opts: ConnectOpts = {}): Promise<PeerConnectionOutcome> {
     const network = supportsPeerConnection(this.network) ? this.network : undefined;
-    const plan: ConnectionPlan = {
-      network, signal: opts.signal, fallback: 'all',
+    const dial: DialOptions = {
+      signal: opts.signal, fallback: 'all', log: opts.log, candidateTimeoutMs: opts.candidateTimeoutMs,
       dialContext: network?.createDialHistory?.(peerId) ?? new DialHistory(),
     };
     return opts.recovery
-      ? this.connectWithRecovery(peerId, opts, opts.recovery, plan)
-      : this.resolveAndConnect(peerId, opts, plan);
+      ? this.connectWithRecovery(peerId, opts, opts.recovery, network, dial)
+      : this.resolveAndConnect(peerId, opts, network, dial);
   }
 
   /** The recovery strategy owns its ordered fast paths and final deadline. */
@@ -481,12 +471,13 @@ export class PeerResolver {
     peerId: NodeIdentity,
     opts: ConnectOpts,
     recovery: NonNullable<ConnectOpts['recovery']>,
-    plan: ConnectionPlan,
+    network: PeerConnectionNetwork | undefined,
+    options: DialOptions,
   ): Promise<PeerConnectionOutcome> {
-    const { network, dialContext } = plan;
+    const { dialContext, signal, log } = options;
     const recoveryNetwork = network?.tryConnectRecoveryStage;
     if (network && recoveryNetwork) {
-      if (opts.signal?.aborted) throw new DOMException('Peer connection aborted', 'AbortError');
+      if (signal?.aborted) throw new DOMException('Peer connection aborted', 'AbortError');
       if (this.network.getConnections(peerId).length > 0) {
         return { status: 'connected', resolvedAddresses: [] };
       }
@@ -495,33 +486,33 @@ export class PeerResolver {
       ): Promise<boolean> => {
         try {
           const succeeded = await recoveryNetwork.call(network, peerId, stage);
-          if (opts.signal?.aborted) throw new DOMException('Peer connection aborted', 'AbortError');
+          if (signal?.aborted) throw new DOMException('Peer connection aborted', 'AbortError');
           return succeeded && this.network.getConnections(peerId).length > 0;
         } catch {
-          if (opts.signal?.aborted) throw new DOMException('Peer connection aborted', 'AbortError');
+          if (signal?.aborted) throw new DOMException('Peer connection aborted', 'AbortError');
           return false;
         }
       };
       if (recovery.verifiedInitialAddress && await tryStage({
         kind: 'hint',
         address: recovery.verifiedInitialAddress, dialContext,
-        signal: opts.signal,
+        signal,
         timeoutMs: recovery.initialTimeoutMs ?? 5_000,
-        log: opts.log,
+        log,
       })) return { status: 'connected', resolvedAddresses: [] };
       if (await tryStage({
         kind: 'cached', dialContext,
-        signal: opts.signal,
+        signal,
         timeoutMs: recovery.cachedTimeoutMs ?? 5_000,
-        log: opts.log,
+        log,
       })) return { status: 'connected', resolvedAddresses: [] };
 
-      if (opts.signal?.aborted) throw new DOMException('Peer connection aborted', 'AbortError');
+      if (signal?.aborted) throw new DOMException('Peer connection aborted', 'AbortError');
     }
     const lifecycle = startRequestAbortLifecycle(recovery.resolverTimeoutMs ?? 15_000, [opts.signal]);
     try {
-      const outcome = await this.resolveAndConnect(peerId, opts, {
-        ...plan, signal: lifecycle.signal,
+      const outcome = await this.resolveAndConnect(peerId, opts, network, {
+        ...options, phase: 'initial', signal: lifecycle.signal,
         ...(recoveryNetwork ? { fallback: 'relays', allowResolvedPrivateDirect: true } : {}),
       });
       if (lifecycle.signal.aborted) throw lifecycle.signal.reason;
@@ -577,66 +568,86 @@ export class PeerResolver {
         ? opts.perStepTimeoutMs : this.defaultPerStepTimeoutMs;
       const timeoutMs = Math.min(perStepMs, MAX_REFRESH_LOOKUP_MS);
       const find = network.findPeer.bind(network);
-      return await resolveWithinAbort(async step => {
-        const routes = await find(peerId, { signal: step, timeoutMs, useCache: false });
-        return this.primeRoutes(peerId, history.fresh(routes ?? []), 'fresh DHT', step);
-      }, lookupSignal(signal, timeoutMs)) ?? [];
+      const lookup = startRequestAbortLifecycle(timeoutMs, [signal]);
+      try {
+        return await resolveWithinAbort(async step => {
+          const routes = await find(peerId, { signal: step, timeoutMs, useCache: false });
+          const fresh = history.fresh(routes ?? []);
+          const prime = (batch: Address[]) => this.primeRoutes(peerId, batch, 'fresh DHT', step);
+          return network.prepareFreshRoutes ? network.prepareFreshRoutes(fresh, prime) : prime(fresh);
+        }, lookup.signal) ?? [];
+      } finally {
+        lookup.release();
+      }
     } catch (error) {
       this.logger.debug?.(`Fresh peer lookup for ${peerId} failed: ${errMsg(error)}`);
       return [];
     }
   }
 
+  private async refreshConnection(
+    peerId: NodeIdentity,
+    opts: ConnectOpts,
+    options: DialOptions,
+    dial: (routes: Address[], policy: DialOptions) => Promise<PeerConnectionOutcome>,
+    error: unknown,
+  ): Promise<PeerConnectionOutcome | undefined> {
+    const { signal } = options;
+    const fresh = await this.freshRoutes(peerId, options.dialContext, opts, signal);
+    signal?.throwIfAborted();
+    if (fresh.length) {
+      const attempt = startRequestAbortLifecycle(MAX_REFRESH_DIAL_MS, [signal]);
+      const deadline = attempt.signal;
+      try {
+        const result = await resolveWithinAbort(() => dial(fresh, {
+          ...options, phase: 'refresh', fallback: 'none', signal: deadline,
+          candidateTimeoutMs: supportsPeerConnection(this.network) && this.network.plansRefreshTimeouts
+            ? options.candidateTimeoutMs : refreshCandidateTimeout(fresh.length, options.candidateTimeoutMs),
+        }), deadline);
+        if (!result) throw deadline.reason;
+        return result;
+      } catch (retry) {
+        // Our own limit is not the caller's: say why the peer could not be reached.
+        if (attempt.deadline.aborted && !signal?.aborted) {
+          throw Object.assign(new Error(`None of the addresses found for ${peerId} answered in time`, {
+            cause: error,
+          }), { name: 'TimeoutError' });
+        }
+        // Filtered or already-tried routes do not replace the original
+        // transport error, including an honest empty-resolution outcome.
+        if (signal?.aborted || !(retry instanceof PeerConnectionUnresolvedError)) throw retry;
+      } finally {
+        attempt.release();
+      }
+    }
+    return undefined;
+  }
+
   /** Shared resolution, transport call, and unresolved-error mapping. */
   private async resolveAndConnect(
     peerId: NodeIdentity,
     opts: ConnectOpts,
-    plan: ConnectionPlan,
+    network: PeerConnectionNetwork | undefined,
+    options: DialOptions,
   ): Promise<PeerConnectionOutcome> {
-    const { network, signal, dialContext, allowResolvedPrivateDirect } = plan;
+    const { signal } = options;
     const addresses = await this.resolve(peerId, { ...opts, signal });
     if (signal?.aborted) throw new DOMException('Peer connection aborted', 'AbortError');
     if (!network) throw new Error('Network transport does not implement the peer-connection capability');
-    const dial = async (
-      routes: Address[], fallback: ConnectionPlan['fallback'],
-      limits: Pick<PeerConnectOpts, 'signal' | 'candidateTimeoutMs'> = { signal, candidateTimeoutMs: opts.candidateTimeoutMs },
-    ): Promise<PeerConnectionOutcome> => {
-      await network.connectPeer(peerId, routes, {
-        ...limits, log: opts.log, dialContext,
-        allowResolvedPrivateDirect, fallback,
-        // Third-party transports may still implement only the original flag.
-        ...(fallback === 'all' ? {} : { skipIdentityFallback: true }),
-      });
+    const dial = async (routes: Address[], policy: DialOptions): Promise<PeerConnectionOutcome> => {
+      // Third-party transports may still implement only the original flag.
+      await network.connectPeer(peerId, routes, policy.fallback === 'all'
+        ? policy : { ...policy, skipIdentityFallback: true });
       return { status: 'connected', resolvedAddresses: routes };
     };
     try {
-      return await dial(addresses, plan.fallback);
+      return await dial(addresses, options);
     } catch (error) {
       if (signal?.aborted) throw error;
-      // Transports can also report implicit attempts (configured relays).
-      for (const address of addresses) dialContext.excludeFromRefresh(address);
-      const fresh = await this.freshRoutes(peerId, dialContext, opts, signal);
-      signal?.throwIfAborted();
-      if (fresh.length) {
-        const limit = AbortSignal.timeout(MAX_REFRESH_DIAL_MS);
-        const share = Math.max(MIN_REFRESH_CANDIDATE_MS, Math.floor(MAX_REFRESH_DIAL_MS / fresh.length));
-        try {
-          return await dial(fresh, 'none', {
-            signal: signal ? AbortSignal.any([limit, signal]) : limit,
-            candidateTimeoutMs: Math.min(share, opts.candidateTimeoutMs ?? DEFAULT_CANDIDATE_TIMEOUT_MS),
-          });
-        } catch (retry) {
-          // Our own limit is not the caller's: say why the peer could not be reached.
-          if (limit.aborted && !signal?.aborted) {
-            throw error instanceof PeerConnectionUnresolvedError
-              ? new Error(`None of the addresses found for ${peerId} answered in time`, { cause: retry }) : error;
-          }
-          // Filtered or already-tried routes do not replace the original
-          // transport error, including an honest empty-resolution outcome.
-          if (signal?.aborted || !(retry instanceof PeerConnectionUnresolvedError)) throw retry;
-        }
-      }
-      if (addresses.length === 0 && error instanceof PeerConnectionUnresolvedError) {
+      for (const address of addresses) options.dialContext.excludeFromRefresh(address);
+      const refreshed = await this.refreshConnection(peerId, opts, options, dial, error);
+      if (refreshed) return refreshed;
+      if (!addresses.length && error instanceof PeerConnectionUnresolvedError) {
         return { status: 'unresolved', resolvedAddresses: [] };
       }
       throw error;

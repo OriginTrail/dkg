@@ -3,7 +3,7 @@ import type { PeerId } from '@libp2p/interface';
 import { multiaddr, type Component, type Multiaddr } from '@multiformats/multiaddr';
 import { isPublicLikeAddress, isUnspecifiedAddress } from './address-policy.js';
 import type { Address, NodeIdentity, PeerConnectOpts, PeerRecoveryStageOpts } from './network.js';
-import { DEFAULT_CANDIDATE_TIMEOUT_MS, DialHistory, PeerConnectionUnresolvedError } from './network.js';
+import { DEFAULT_CANDIDATE_TIMEOUT_MS, refreshCandidateTimeout, DialHistory, PeerConnectionUnresolvedError } from './network.js';
 import { canonicalPeerIdString, type CanonicalPeerId } from './peer-id.js';
 import type { ConfiguredRelayTarget } from './relay-target.js';
 import { startRequestAbortLifecycle } from '../request-abort-lifecycle.js';
@@ -15,7 +15,7 @@ export class Libp2pDialHistory extends DialHistory {
   constructor(peerId: NodeIdentity) {
     const suffix = `/p2p/${peerId}`;
     super(address => address.includes('/p2p-circuit/') || !address.endsWith(suffix)
-      ? address : address.slice(0, -suffix.length));
+      ? address : address.slice(0, -suffix.length), address => address.endsWith(suffix));
   }
 }
 
@@ -54,10 +54,10 @@ function trimTrailingSlashes(value: string): string {
   return end === value.length ? value : value.slice(0, end);
 }
 
-export interface Libp2pPeerConnectOpts extends PeerConnectOpts {
+export type Libp2pPeerConnectOpts = PeerConnectOpts & {
   /** Canonical relay targets owned by the libp2p transport. */
   configuredRelayTargets?: readonly ConfiguredRelayTarget[];
-}
+};
 
 function targetPeerId(components: readonly Component[], start = 0): string | undefined {
   return components
@@ -343,6 +343,38 @@ export async function tryConnectLibp2pRecoveryStage(
   }
 }
 
+function dialPlan(
+  host: Libp2pConnectHost, canonicalPeerId: string, resolvedAddresses: readonly Address[], options: Libp2pPeerConnectOpts,
+) {
+  // The initial walk already considered configured relays and identity.
+  const refresh = options.phase === 'refresh';
+  const fallbackPolicy = refresh
+    ? 'none' : options.fallback ?? (options.skipIdentityFallback ? 'relays' : 'all');
+  const { candidates: planned, relayFallbackFrom } = planLibp2pPeerConnectionCandidates(
+    canonicalPeerId,
+    resolvedAddresses,
+    fallbackPolicy === 'none' ? [] : options.configuredRelayTargets,
+    options.allowResolvedPrivateDirect,
+    new Set(host.getConnections().map((connection) => connection.remotePeer.toString())),
+  );
+
+  // Only usable, distinct fresh routes participate in the time split.
+  // A short-lived hint is not a full attempt at the resolver's budget.
+  // Before phase was introduced, fallback:none plus history meant a
+  // filtered retry. An explicit initial walk still handles its own history.
+  const history = refresh || (options.phase === undefined && fallbackPolicy === 'none')
+    ? options.dialContext : undefined;
+  const candidates = history ? planned.filter(candidate => history.canRefresh(candidate.address)) : planned;
+  const candidateTimeoutMs = refresh
+    ? refreshCandidateTimeout(candidates.length, options.candidateTimeoutMs)
+    : options.candidateTimeoutMs ?? DEFAULT_CANDIDATE_TIMEOUT_MS;
+  // Reserve all configured circuits, even those skipped by the relay budget.
+  if (!refresh && options.dialContext) {
+    for (const candidate of planned) options.dialContext.excludeFromRefresh(candidate.address);
+  }
+  return { candidates, relayFallbackFrom, candidateTimeoutMs, fallbackPolicy };
+}
+
 /**
  * Canonical libp2p implementation of PeerConnectionNetwork.connectPeer(). Resolver output is
  * attempted in order, with private direct addresses normally left in the peer
@@ -367,30 +399,12 @@ export async function connectLibp2pPeer(
     return;
   }
 
-  const fallbackPolicy = options.fallback ?? (options.skipIdentityFallback ? 'relays' : 'all');
-  const { candidates, relayFallbackFrom } = planLibp2pPeerConnectionCandidates(
-    canonicalPeerId,
-    resolvedAddresses,
-    fallbackPolicy === 'none' ? [] : options.configuredRelayTargets,
-    options.allowResolvedPrivateDirect,
-    new Set(host.getConnections().map((connection) => connection.remotePeer.toString())),
-  );
-
-  const candidateTimeoutMs = options.candidateTimeoutMs ?? DEFAULT_CANDIDATE_TIMEOUT_MS;
-  const context = options.dialContext;
-  // A single walk owns all configured circuits, including the ones it
-  // cannot reach before its deadline. Never reclassify them as fresh.
-  if (context && fallbackPolicy !== 'none') {
-    // Include canonicalized candidates as well as the raw resolver inputs.
-    for (const candidate of candidates) context.excludeFromRefresh(candidate.address);
-  }
+  const { candidates, relayFallbackFrom, candidateTimeoutMs, fallbackPolicy } =
+    dialPlan(host, canonicalPeerId, resolvedAddresses, options);
   let relayFallbackBudgetMs = RELAY_FALLBACK_BUDGET_IN_CANDIDATE_TIMEOUTS * candidateTimeoutMs;
   let lastCandidateError: unknown;
   for (const [index, candidate] of candidates.entries()) {
     throwIfAborted(options.signal);
-    // A fresh peer lookup must not restart the configured-relay walk.
-    // A short hint timeout is not a full attempt at the resolver's budget.
-    if (fallbackPolicy === 'none' && context && !context.canRefresh(candidate.address)) continue;
     const relayFallback = index >= relayFallbackFrom;
     if (relayFallback && relayFallbackBudgetMs <= 0) break;
     const startedAt = Date.now();
@@ -400,7 +414,7 @@ export async function connectLibp2pPeer(
         signal: options.signal,
         timeoutMs: relayFallback
           ? Math.min(candidateTimeoutMs, relayFallbackBudgetMs)
-          : options.candidateTimeoutMs,
+          : candidateTimeoutMs,
         log: options.log,
       });
       return;
