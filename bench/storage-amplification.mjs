@@ -41,7 +41,7 @@ function makeStageQuads(stage, cardinality, retainedAssets) {
   for (let asset = 0; asset < retainedAssets; asset += 1) {
     const subject = uri(`asset/${stage.name}/${asset}`);
     for (let slot = 0; slot < stage.triplesPerAsset; slot += 1) {
-      const suffix = cardinality === 'repeated-vocabulary' ? String(slot) : `${asset}/${slot}`;
+      const suffix = cardinality === 'repeated-vocabulary' ? String(slot) : `${stage.name}/${asset}/${slot}`;
       quads.push({
         subject,
         predicate: uri(`predicate/${suffix}`),
@@ -62,6 +62,37 @@ async function assertSettledDirectory(path, persistPath) {
   const bytes = (await stat(persistPath)).size;
   if (bytes === 0) throw new Error('persisted store is empty after a non-empty benchmark stage');
   return bytes;
+}
+
+async function verifyRecovery(workDir, persistPath, cardinality, size, logicalTriples) {
+  const reopened = new OxigraphStore(persistPath);
+  const reopenedTripleCount = await reopened.countQuads();
+  if (reopenedTripleCount !== logicalTriples) {
+    throw new Error(`${cardinality}/${size}: restart lost triples (${reopenedTripleCount}/${logicalTriples})`);
+  }
+  // A clean flush is a no-op. Dirty the store without changing the final dataset.
+  const marker = makeStageQuads({ name: 'rewrite', triplesPerAsset: 1 }, cardinality, 1);
+  const original = await stat(persistPath, { bigint: true });
+  await reopened.insert(marker);
+  await reopened.delete(marker);
+  await reopened.flush();
+  const rewritten = await stat(persistPath, { bigint: true });
+  if (original.ino === rewritten.ino) throw new Error('reopened snapshot was not replaced');
+  await new Promise((resolve) => setTimeout(resolve, SETTLE_MS));
+  await reopened.close();
+  const steadyStateBytes = await assertSettledDirectory(workDir, persistPath);
+  const recovered = new OxigraphStore(persistPath);
+  const recoveredTripleCount = await recovered.countQuads();
+  await recovered.close();
+  if (recoveredTripleCount !== logicalTriples) throw new Error('rewritten snapshot triple count drifted');
+  return {
+    verified: true,
+    snapshotReplaced: true,
+    recoveredTripleCount,
+    mode: 'close-reopen-canonical-snapshot',
+    steadyStateBytes,
+    reopenedTripleCount,
+  };
 }
 
 async function runScenario(size, cardinality) {
@@ -98,6 +129,7 @@ async function runScenario(size, cardinality) {
         retainedAssets: size,
         logicalTriples,
         uniqueTerms: terms.size,
+        logicalBytes,
         physicalBytes: currentFileBytes,
         transientPeakBytes,
         cumulativeFlushBytes,
@@ -108,42 +140,15 @@ async function runScenario(size, cardinality) {
 
     await store.close();
     await assertSettledDirectory(workDir, persistPath);
-    const reopened = new OxigraphStore(persistPath);
-    const { logicalTriples } = totals;
-    const reopenedTripleCount = await reopened.countQuads();
-    if (reopenedTripleCount !== logicalTriples) {
-      throw new Error(`${cardinality}/${size}: restart lost triples (${reopenedTripleCount}/${logicalTriples})`);
-    }
-    // A clean flush is a no-op. Dirty the store without changing the final dataset.
-    const marker = makeStageQuads({ name: 'rewrite', triplesPerAsset: 1 }, cardinality, 1);
-    const original = await stat(persistPath, { bigint: true });
-    await reopened.insert(marker);
-    await reopened.delete(marker);
-    await reopened.flush();
-    const rewritten = await stat(persistPath, { bigint: true });
-    if (original.ino === rewritten.ino) throw new Error('reopened snapshot was not replaced');
-    await new Promise((resolve) => setTimeout(resolve, SETTLE_MS));
-    await reopened.close();
-    const steadyStateBytes = await assertSettledDirectory(workDir, persistPath);
-    const recovered = new OxigraphStore(persistPath);
-    const recoveredTripleCount = await recovered.countQuads();
-    await recovered.close();
-    if (recoveredTripleCount !== logicalTriples) throw new Error('rewritten snapshot triple count drifted');
-    peakDirectoryBytes = Math.max(peakDirectoryBytes, previousDirectoryBytes + steadyStateBytes);
+    const compactionRecovery = await verifyRecovery(workDir, persistPath, cardinality, size, totals.logicalTriples);
+    peakDirectoryBytes = Math.max(peakDirectoryBytes, previousDirectoryBytes + compactionRecovery.steadyStateBytes);
 
     return {
       size,
       cardinality,
       measurements,
       peakDirectoryBytes,
-      compactionRecovery: {
-        verified: true,
-        snapshotReplaced: original.ino !== rewritten.ino,
-        recoveredTripleCount,
-        mode: 'close-reopen-canonical-snapshot',
-        steadyStateBytes,
-        reopenedTripleCount,
-      },
+      compactionRecovery,
     };
   } finally {
     await rm(workDir, { recursive: true, force: true });
