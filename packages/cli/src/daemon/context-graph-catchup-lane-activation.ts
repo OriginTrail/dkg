@@ -30,7 +30,7 @@ export function activateCatchupLane(agent: DKGAgent, contextGraphId: string, rep
     } catch {
       if (isPending()) agent.scheduleRfc64CatalogResponsibilityReconciliationV1?.(contextGraphId);
     } finally {
-      report?.(Math.round(performance.now() - started));
+      report?.(performance.now() - started);
     }
   })().catch(() => undefined);
 }

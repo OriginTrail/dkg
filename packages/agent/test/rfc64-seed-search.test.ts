@@ -244,10 +244,13 @@ describe('the search for the settings of a public graph that is not registered o
       registry: [ownerEntry(ownerNode)],
     });
 
-    const { outcome, ms } = await node.subscribe();
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => Date.now());
+    const { outcome, ms } = await node.subscribe().finally(() => clock.mockRestore());
     expect(outcome).toBe('fetched');
     expect(node.askedOnce().slice(0, 4)).toContain(ownerNode);
-    expect(node.info).toHaveBeenCalledWith(expect.anything(), expect.stringMatching(/subscribe settings .*result=fetched peers=\d+ tookMs=\d+/));
+    expect(ms).toBe(200);
+    expect(node.info).toHaveBeenCalledWith(expect.anything(),
+      `RFC-64 subscribe settings graph=${GRAPH} result=fetched peers=${node.askedOnce().length} tookMs=200`);
     expect(ms).toBeLessThan(1_000);
     expect(node.stored).toEqual([seed]);
     expect(node.dialled).toEqual([]);

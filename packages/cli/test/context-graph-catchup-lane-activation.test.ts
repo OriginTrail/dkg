@@ -18,6 +18,7 @@ interface JobOptions {
   readonly includeSharedMemory?: boolean;
   /** What the first selection does. */
   readonly first?: () => Promise<void>;
+  readonly advance?: (ms: number) => void;
   /** The lane a graph has: a private one has none of its own here. */
   readonly lane?: 'selected-public' | 'ordinary-private';
   /** The id the graph gets while the job runs. */
@@ -51,12 +52,14 @@ describe('the start of a catch-up job', () => {
     };
     agent.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1 = async () => {
       await new Promise((resolve) => setImmediate(resolve));
+      options.advance?.(30);
       steps.push('pull');
       return 'already-confirmed';
     };
     const activeAtRun: boolean[] = [];
     daemonState.catchupRunner = {
       run: async ({ contextGraphId }) => {
+        options.advance?.(50);
         steps.push(`run ${contextGraphId}`);
         activeAtRun.push(lanes.has(contextGraphId));
         if (options.resolvesTo !== undefined) member.node.aliases.set(CG, options.resolvesTo);
@@ -81,12 +84,19 @@ describe('the start of a catch-up job', () => {
 
   it('times receiver selection separately from metadata and the first peer walk', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    let now = 100;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
     try {
-      const { job } = await runJob();
-      for (const stage of ['receiver-selection', 'metadata', 'first-walk']) {
-        expect(log).toHaveBeenCalledWith(expect.stringContaining(`job=${job.jobId} contextGraph=${CG} stage=${stage} tookMs=`));
+      const { job } = await runJob({
+        first: async () => { await Promise.resolve(); now += 10; },
+        advance: ms => { now += ms; },
+      });
+      // The first ten milliseconds of metadata overlap the receiver selection.
+      for (const [stage, ms] of [['receiver-selection', 10], ['metadata', 40], ['first-walk', 50]]) {
+        expect(log).toHaveBeenCalledWith(`[catchup] job=${job.jobId} contextGraph=${CG} stage=${stage} tookMs=${ms}`);
       }
     } finally {
+      clock.mockRestore();
       log.mockRestore();
     }
   });
