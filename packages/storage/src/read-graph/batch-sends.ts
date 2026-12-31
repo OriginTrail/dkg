@@ -26,6 +26,10 @@ export function mayGoAgain(error: unknown, serialUpdates: boolean): boolean {
   return isStoreOperationTimeoutError(error) && (serialUpdates || isStoreOperationNotStarted(error, 'update'));
 }
 
+export function expiredUnsentQuery(error: unknown): boolean {
+  return expiredInStoreQueue(error) && isStoreOperationNotStarted(error, 'query');
+}
+
 /** The wait before a batch goes again after its send number `attempt`: it doubles with each further send. */
 export async function waitToGoAgain(attempt: number, batching: ReadGraphBatching, signal: AbortSignal | undefined): Promise<void> {
   await sleep(batching.retryDelayMs * 2 ** (attempt - 1), undefined, signal ? { signal } : undefined);
