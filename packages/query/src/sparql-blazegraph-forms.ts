@@ -79,25 +79,30 @@ export function countRowsWithoutBindings(scope: PreparedSparqlQuery): PreparedSp
  * error. So the block asks for any triple there, which takes as long as reading these graphs. The list stays: it is
  * what limits the names. A caller's own list may come after the block. Then the block names those graphs itself, so
  * that what stands between the two knows them, or it stays as it is when it can't. A block with a fixed name in an
- * ASK's own group is right as it is, and faster.
+ * ASK's own group is right as it is, and faster. Inside an EXISTS any triple will do, except in a sub-select there: that
+ * one can count, so it gets one row.
  */
 export function readEmptyGraphBlocks(scope: PreparedSparqlQuery): PreparedSparqlQuery {
   const { tokens } = scope.prepared;
   const { is, closing } = symbolsOf(scope);
-  const inExists = (index: number) => tokens.some((_token, open) => open < index && is(open, '{') && isSparqlKeyword(tokens, open - 1, 'EXISTS') && closing(open) > index);
+  /** The groups that this place stands in, the innermost first. */
+  const groupsAround = (index: number) => tokens.flatMap((_token, open) => (open < index && is(open, '{') && closing(open) > index ? [open] : [])).reverse();
   const allocate = createVariableAllocator(scope);
   return edited(scope, scope.graphTargets.flatMap(({ kind, keywordTokenIndex, targetTokenIndex, braceDepth }) => {
     if (kind === 'invalid' || (kind === 'iri' && scope.operation === 'ASK' && braceDepth === 1)) return [];
     if (!is(targetTokenIndex + 1, '{') || !is(targetTokenIndex + 2, '}')) return [];
     const triple = ['Subject', 'Predicate', 'Object'].map(term => allocate(`__dkgHeld${term}`)).join(' ');
     const name = scope.source.slice(tokens[targetTokenIndex].start, tokens[targetTokenIndex].end);
-    const exists = kind === 'iri' && inExists(keywordTokenIndex);
-    if (exists && scope.operation !== 'ASK') return [];
+    const groups = kind === 'iri' ? groupsAround(keywordTokenIndex) : [];
+    const exists = groups.findIndex(open => isSparqlKeyword(tokens, open - 1, 'EXISTS'));
+    if (exists >= 0 && scope.operation !== 'ASK') return [];
     const block = `GRAPH ${name} { ${triple} }`;
+    const inExists = groups.slice(0, exists + 1).some(open => isSubqueryGroup(scope, open))
+      ? `{ SELECT (1 AS ${allocate('__dkgHeld')}) WHERE { ${block} } LIMIT 1 }` : block;
     const names = kind === 'variable' ? laterList(scope, targetTokenIndex, braceDepth) : '';
     if (names === null) return [];
     return [{ start: tokens[keywordTokenIndex].start, end: tokens[targetTokenIndex + 2].end,
-      text: exists ? block : `${names}FILTER EXISTS { ${block} }` }];
+      text: exists >= 0 ? inExists : `${names}FILTER EXISTS { ${block} }` }];
   }));
 }
 

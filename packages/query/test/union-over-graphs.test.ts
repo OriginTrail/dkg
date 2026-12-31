@@ -371,6 +371,10 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
       const either = `${first} { ?s <${KIND}> ?o } FILTER(?s = <urn:nothing> || EXISTS { ${first} {} })`;
       expect(await select(`SELECT ?s WHERE { ${either} }`, options)).toHaveLength(1);
       expect(await select(`ASK { ${either} }`, options)).toEqual([{ result: 'true' }]);
+      // The first graph holds several statements, and the block gives one row for it.
+      const counted = (n: number) => `EXISTS { { SELECT (COUNT(*) AS ?n) WHERE { ${first} {} } } FILTER(?n = ${n}) }`;
+      expect(await select(`ASK { FILTER ${counted(1)} }`, options)).toEqual([{ result: 'true' }]);
+      expect(await select(`ASK { FILTER(1 = 2 || ${counted(1)}) FILTER(!${counted(2)}) }`, options)).toEqual([{ result: 'true' }]);
     });
 
     it('names the graphs for what stands before the list that a query brings itself', async () => {
@@ -403,6 +407,9 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await select(`SELECT ?s WHERE { ${row} }`, options)).not.toEqual([]);
     expect(await select(`SELECT * WHERE { GRAPH <${nothing}> {} }`, options)).toEqual([]);
     expect(await select(`SELECT ?s WHERE { GRAPH <${nothing}> {} ${row} }`, options)).toEqual([]);
+    // A caller's own list may name such a graph, too.
+    const listed = `SELECT ?g ?copy WHERE { GRAPH ?g {} BIND(?g AS ?copy) VALUES ?g { <${nothing}> <${beside}> } }`;
+    expect(new Set((await select(listed, options)).map(({ g, copy }) => `${g} ${copy}`))).toEqual(new Set([`${beside} ${beside}`]));
     // To Oxigraph, a graph that the query's own dataset lists is there.
     if (kind !== 'Blazegraph query text') expect(await select(`ASK { GRAPH <${nothing}> {} }`, options)).toEqual([{ result: 'false' }]);
   });

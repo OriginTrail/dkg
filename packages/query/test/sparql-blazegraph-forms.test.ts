@@ -87,6 +87,18 @@ describe('readEmptyGraphBlocks', () => {
       .toBe('ASK { GRAPH <urn:g> {} FILTER(1 = 2 || EXISTS { GRAPH <urn:h> { ?__dkgHeldSubject ?__dkgHeldPredicate ?__dkgHeldObject } }) }');
   });
 
+  it('gives one row to a sub-select inside an EXISTS, however many triples the graph holds', () => {
+    const block = 'GRAPH <urn:g> { ?__dkgHeldSubject ?__dkgHeldPredicate ?__dkgHeldObject }';
+    const one = `{ SELECT (1 AS ?__dkgHeld) WHERE { ${block} } LIMIT 1 }`;
+    const inside = (graph: string) => `{ SELECT (COUNT(*) AS ?n) WHERE { ${graph} } } FILTER(?n = 1)`;
+    for (const whole of [(graph: string) => `ASK { FILTER EXISTS { ${inside(graph)} } }`, (graph: string) => `ASK { FILTER(1 = 2 || !EXISTS { ${inside(graph)} }) }`,
+      (graph: string) => `ASK { FILTER EXISTS { SELECT ?n WHERE { { ${graph} } } OFFSET 1 } }`]) expect(read(whole('GRAPH <urn:g> {}'))).toBe(whole(one));
+    // The nearest of the two around the block decides.
+    const nearest = (graph: string) => `ASK { FILTER EXISTS { SELECT * WHERE { FILTER EXISTS { ${graph} } } } }`;
+    expect(read(nearest('GRAPH <urn:g> {}'))).toBe(nearest(block));
+    expect(read(`ASK { ${inside('GRAPH <urn:g> {}')} }`)).toBe(`ASK { ${inside(held('<urn:g>'))} }`);
+  });
+
   it('takes no name of the caller', () => {
     expect(read('SELECT ?__dkgHeldSubject WHERE { GRAPH ?__dkgHeldSubject {} }')).toBe(
       'SELECT ?__dkgHeldSubject WHERE { FILTER EXISTS { GRAPH ?__dkgHeldSubject { ?__dkgHeldSubject0 ?__dkgHeldPredicate ?__dkgHeldObject } } }');
