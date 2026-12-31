@@ -3605,8 +3605,7 @@ export class EVMChainAdapterBase {
         // block or two on a fast chain. Once the eligible ones refuse, they may have it.
         const behind = scanProviders.filter(({ backendHead }) => backendHead < hi);
         let pageError: unknown;
-        let attemptedPage = false;
-        let onlyDepthRefusals = true;
+        let refusal: 'none' | 'depth' | 'other' = 'none';
         for (const { provider: candidate, backendHead } of [...ordered, ...behind]) {
           let hasPage = backendHead >= hi;
           try {
@@ -3662,8 +3661,7 @@ export class EVMChainAdapterBase {
             // Keep the last eligible provider's diagnostics independent
             // of the all-provider decision to allow a slot fallback.
             if (hasPage) {
-              attemptedPage = true;
-              onlyDepthRefusals &&= historyUnavailable(err);
+              if (refusal !== 'other') refusal = historyUnavailable(err) ? 'depth' : 'other';
               pageError = err;
             } else pageError ??= err;
           }
@@ -3680,7 +3678,7 @@ export class EVMChainAdapterBase {
         const message = `${label}: no configured RPC could serve the log range [${lo}, ${hi}]` +
           `${pageError ? `: ${hostOnlyRpcText(errorMessage(pageError))}` : ''}.`;
         const options = pageError ? { cause: pageError } : undefined;
-        if (attemptedPage && onlyDepthRefusals) throw new EvmLogRangeUnavailableError(message, { kind: 'depth' }, options);
+        if (refusal === 'depth') throw new EvmLogRangeUnavailableError(message, { kind: 'depth' }, options);
         throw new Error(message, options);
       },
       {
