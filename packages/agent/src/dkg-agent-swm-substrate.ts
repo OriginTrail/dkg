@@ -1748,38 +1748,36 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     //     publisher) would tighten this further; out of scope for this PR — see PR #582 comments / follow-up issue.
     let rearmCount = 0;
     await Promise.allSettled(topUpPeers.map(async (peerId: string) => {
+      let classified: FanOutPeerRecord;
       try {
         const sendResult = await this.messenger.sendReliable(peerId, PROTOCOL_SWM_UPDATE, payload, {
           messageId: `swm-topup-${shareOperationId}-${peerId}`,
           timeoutMs: DKGAgentBase.SWM_SUBSTRATE_FANOUT_TIMEOUT_MS,
         });
-        const classified = classifySendResult(peerId, sendResult);
-        if (quorumRecord?.enumerationSource === 'topic-subscribers' && !direct.has(peerId)) {
-          this.recordSwmFanoutPeerRecord(cgId, classified, { stage: 'watchdog', carriedByCatalog: quorumRecord.carriedByCatalog });
-        }
-        switch (classified.outcome) {
-          case 'delivered':
-            this.swmAckQuorum?.onAck(shareOperationId, peerId);
-            break;
-          case 'rejected':
-          case 'failed':
-            if (classified.outcome === 'rejected') this.swmAckQuorum?.noteRefused(shareOperationId, peerId);
-            this.swmAckQuorum?.dropPeer(shareOperationId, peerId);
-            break;
-          case 'retryable':
-          case 'queued':
-          case 'inFlight':
-            if (classified.outcome === 'retryable') noteDeclinedForNow?.(peerId);
-            rearmCount += 1;
-            break;
-        }
+        classified = classifySendResult(peerId, sendResult);
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
-        if (quorumRecord?.enumerationSource === 'topic-subscribers' && !direct.has(peerId)) {
-          this.recordSwmFanoutPeerOutcome(cgId, peerId, 'failed');
-        }
-        this.swmAckQuorum?.dropPeer(shareOperationId, peerId);
         this.log.warn(ctx, `SWM top-up to ${peerId} failed: ${reason}`);
+        classified = { peerId, outcome: 'failed', attempts: 0, messageId: '', error: reason };
+      }
+      if (quorumRecord?.enumerationSource === 'topic-subscribers' && !direct.has(peerId)) {
+        this.recordSwmFanoutPeerRecord(cgId, classified, { stage: 'watchdog', carriedByCatalog: quorumRecord.carriedByCatalog });
+      }
+      switch (classified.outcome) {
+        case 'delivered':
+          this.swmAckQuorum?.onAck(shareOperationId, peerId);
+          break;
+        case 'rejected':
+        case 'failed':
+          if (classified.outcome === 'rejected') this.swmAckQuorum?.noteRefused(shareOperationId, peerId);
+          this.swmAckQuorum?.dropPeer(shareOperationId, peerId);
+          break;
+        case 'retryable':
+        case 'queued':
+        case 'inFlight':
+          if (classified.outcome === 'retryable') noteDeclinedForNow?.(peerId);
+          rearmCount += 1;
+          break;
       }
     }));
     if (rearmCount > 0) {
