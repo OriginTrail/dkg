@@ -14,6 +14,7 @@ import {
 } from '../src/index.js';
 import { AsyncLiftWalletPersistence } from '../src/async-lift-wallet-persistence.js';
 import { TripleStoreAsyncPromoteQueue } from '../src/async-promote-queue-impl.js';
+import { DEFAULT_PROMOTE_CONTROL_GRAPH_URI, PROMOTE_STATE, jobSubject } from '../src/async-promote-queue-utils.js';
 import type { AsyncPromoteQueueConfig } from '../src/async-promote-queue-types.js';
 import {
   KA_VM_VALIDATION,
@@ -110,6 +111,27 @@ describe('share queue lease recovery figures', () => {
     const states = (await Promise.all(jobIds.map((id) => queue.getStatus(id)))).map((job) => job?.state).sort();
     expect(states).toEqual(ambiguous ? ['failed', 'running'] : ['queued', 'running']);
     expect(asyncAdmissionUsage.take()).toMatchObject({ shareReclaimed: counted.reclaimed, shareAbandoned: counted.abandoned });
+  });
+
+  it('counts an expired lease with conflicting states exactly once', async () => {
+    const queue = createQueue();
+    const id = await queue.enqueue(request('conflict'));
+    const claimed = await queue.claimNext('worker-1');
+    await queue.recordCommitMarker(id, claimed!.lease!.claimToken, 'swmInserted');
+    await store.insert([{
+      graph: DEFAULT_PROMOTE_CONTROL_GRAPH_URI, subject: jobSubject(id),
+      predicate: PROMOTE_STATE, object: '"failed"',
+    }]);
+    now += 10_001;
+    expect(await queue.recoverOnStartup()).toMatchObject({
+      reclaimed: 0, abandoned: 1,
+      inspection: [{ subject: jobSubject(id), reason: 'conflicting-states' }],
+    });
+    const counted = { shareReclaimed: 0, shareAbandoned: 1 };
+    expect(asyncAdmissionUsage.take()).toMatchObject(counted);
+    expect(await queue.recoverOnStartup()).toMatchObject({ reclaimed: 0, abandoned: 0 });
+    // Lease counters are cumulative. A second sweep must leave them unchanged.
+    expect(asyncAdmissionUsage.take()).toMatchObject(counted);
   });
 
   it('adds nothing when no lease expired', async () => {
