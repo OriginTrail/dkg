@@ -11,7 +11,7 @@ const NAMESPACES = fileURLToPath(new URL('./namespaces.mjs', import.meta.url));
 const STORE = fileURLToPath(new URL('./store.mjs', import.meta.url));
 const HERE = dirname(NAMESPACES);
 const MARK = '\0blazegraph-tests:';
-const ADAPTER = /^(.*\/packages\/storage\/(?:src|dist)\/adapters)\/(oxigraph|oxigraph-worker)\.(?:js|ts)$/;
+const ADAPTER = /^(.*\/packages\/storage\/dist\/adapters)\/(oxigraph|oxigraph-worker)\.(?:js|ts)$/;
 const ASKS = /\/packages\/storage\/(?:src|dist)\/adapters\/[^/]+\.(?:js|ts)$/;
 const READS = /\/packages\/storage\/(?:src|dist)\/sparql-tsv-query-result\.(?:js|ts)$/;
 
