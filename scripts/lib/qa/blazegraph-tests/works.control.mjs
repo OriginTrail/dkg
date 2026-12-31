@@ -18,14 +18,14 @@ const named = async (store, asked) => {
 };
 
 it('opens the store that was asked for, each one with a content of its own', async () => {
-  const one = new OxigraphStore();
-  const two = await createTripleStore({ backend: 'oxigraph' });
-  const three = await createTripleStore({ backend: 'oxigraph-worker' });
+  // The storage package's own tests load its sources, and all others what is built from them.
+  const { OxigraphStore: FromSource } = await import('../../../../packages/storage/src/index.ts');
+  const stores = [new OxigraphStore(), await createTripleStore({ backend: 'oxigraph' }), await createTripleStore({ backend: 'oxigraph-worker' }), new FromSource()];
   try {
-    expect([one, two, three].map(sparqlEngineOf)).toEqual([STORE, STORE, STORE]);
-    await one.insert([quad(graphs[0])]);
-    expect([await one.countQuads(), await two.countQuads(), await three.countQuads()]).toEqual([1, 0, 0]);
-  } finally { await Promise.all([one, two, three].map((store) => store.close())); }
+    expect(stores.map(sparqlEngineOf)).toEqual([STORE, STORE, STORE, STORE]);
+    await stores[0].insert([quad(graphs[0])]);
+    expect(await Promise.all(stores.map((store) => store.countQuads()))).toEqual([1, 0, 0, 0]);
+  } finally { await Promise.all(stores.map((store) => store.close())); }
 });
 
 it('finds one graph by its name', async () => {
