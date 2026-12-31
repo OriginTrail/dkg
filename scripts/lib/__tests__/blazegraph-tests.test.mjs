@@ -18,7 +18,8 @@ const known = JSON.parse(read('scripts/lib/qa/blazegraph-tests/known.json'));
 const A = 'packages/query/test/a.test.ts';
 const B = 'packages/storage/test/b.test.ts';
 const list = (red = {}, skip = {}) => ({ why: { clock: 'Moves time.' }, skip, red });
-const tried = (red = {}, cases = 10) => ({ cases, red, seconds: 1 });
+/** A try with these red cases, and with these others that passed. */
+const tried = (red = {}, passed = []) => ({ cases: 10, red, seconds: 1, others: Object.fromEntries(passed.map((name) => [name, 'passed'])) });
 
 test('every entry of the list has a group that there is, and the beginning of its reason', () => {
   const files = Object.keys(known.red);
@@ -189,6 +190,11 @@ test('one try is read from what the reporter noted', () => {
   assert.deepEqual(readTry({ ...report, cases: [], errors: ['Error: cannot load'] }).red, { [WHOLE_FILE]: 'Error: cannot load' });
   assert.deepEqual(readTry({ ...report, cases: [one('g > a', 'skipped')], groups: [{ name: 'g', errors: ['Error: no server'] }] }), { cases: 0, red: { [`g${GROUP}`]: 'Error: no server' }, seconds: 2.5 });
   assert.deepEqual(readTry({ ...report, strays: ['Error: late 1', 'Error: late 1'] }).strays, ['Error: late 1']);
+  // The state of others is noted when somebody asks. A name that isn't there has none.
+  assert.deepEqual(readTry(report, ['a', 'b', 'c', 'gone', WHOLE_FILE]).others, { a: 'passed', c: 'skipped', [WHOLE_FILE]: 'passed' });
+  // A group has passed when one of its cases got to run, also when that one failed.
+  const group = (...cases) => readTry({ ...report, cases }, [`g${GROUP}`]).others;
+  assert.deepEqual([group(one('g > a', 'failed', 'no')), group(one('g > a', 'skipped')), group(one('g 2 > a', 'passed'))], [{ [`g${GROUP}`]: 'passed' }, { [`g${GROUP}`]: 'skipped' }, {}]);
   // The process ended before its cases did: that is no result, however many of them were green.
   assert.equal(readTry({ ...report, cases: [one('a', 'passed'), one('b', 'pending')] }), undefined);
   assert.equal(readTry({ ...report, state: 'queued', cases: [] }), undefined);
@@ -196,7 +202,7 @@ test('one try is read from what the reporter noted', () => {
 
 test('a red case is new when it is not on the list for that reason, stays red, and is green on Oxigraph', () => {
   const first = tried({ a: 'one 1', b: 'two', c: 'three', d: 'four' });
-  const file = { first, second: tried({ a: 'one 2', b: 'later', c: 'three' }), oxigraph: tried({ c: 'three' }) };
+  const file = { first, second: tried({ a: 'one 2', b: 'later', c: 'three' }, ['d']), oxigraph: tried({ c: 'three' }, ['a', 'b']) };
   const nothing = { fresh: [], known: [], green: [], once: [], everywhere: [], strays: [] };
   assert.deepEqual(judge(A, file, list({ [A]: { clock: { a: 'one #', gone: 'x' } } })), {
     ...nothing, fresh: [{ name: 'b', reason: 'later' }], known: [{ name: 'a', why: 'clock', reason: 'one 1' }], green: [{ name: 'gone', why: 'clock' }],
@@ -211,7 +217,17 @@ test('a red case is new when it is not on the list for that reason, stays red, a
   assert.deepEqual(names({ first, second: tried({ [WHOLE_FILE]: 'no' }) }), ['a', 'b', 'c', 'd']);
   assert.deepEqual(names({ first: tried({ 'g > a': 'no' }), second: tried({ [`g${GROUP}`]: 'no' }) }), ['g > a']);
   // The group `g` says nothing about a group whose name only begins like it.
-  assert.deepEqual(names({ first: tried({ 'g 2 > a': 'no' }), second: tried({ [`g${GROUP}`]: 'no' }) }), []);
+  assert.deepEqual(names({ first: tried({ 'g 2 > a': 'no' }), second: tried({ [`g${GROUP}`]: 'no' }, ['g 2 > a']) }), []);
+  // A case that is skipped in the second try, or not there under its name, has not recovered, and Oxigraph proves nothing then either.
+  const skipped = { ...tried(), others: { a: 'skipped' } };
+  for (const other of [skipped, tried()]) {
+    assert.deepEqual([names({ first: tried({ a: 'one' }), second: other }), without({ first: tried({ a: 'one' }), second: other, oxigraph: other })], [['a'], ['a second try and a try on Oxigraph']]);
+  }
+  // Its group failed first, so it is red now for the first time that it runs. The group itself has recovered.
+  const late = judge(A, { first: tried({ [`g${GROUP}`]: 'no' }), second: tried({ 'g > a': 'one' }, [`g${GROUP}`]), oxigraph: tried({}, ['g > a']) }, list());
+  assert.deepEqual([late.fresh, late.once], [[{ name: 'g > a', reason: 'one' }], [{ name: `g${GROUP}`, reason: 'no' }]]);
+  // A case that is only red in the second try is on the page, too.
+  assert.deepEqual(judge(A, { first: tried({ a: 'one' }), second: tried({ b: 'two' }, ['a']) }, list()).once, [{ name: 'a', reason: 'one' }, { name: 'b', reason: 'two' }]);
   assert.deepEqual(names({ first, second: first, oxigraph: tried({ [WHOLE_FILE]: 'no' }) }), []);
   assert.equal(judge(A, {}, list()).missing, true);
   assert.deepEqual(judge(A, { first: { ...tried(), strays: ['Error: late'] } }, list()), { ...nothing, strays: [{ name: 'outside of its cases', reason: 'Error: late' }] });
@@ -223,7 +239,7 @@ test('a case on the list that is red for another reason is new again', () => {
   const names = list({ [A]: { clock: { a: 'one #' } } });
   const other = tried({ a: 'an error' });
   assert.equal(needsAnotherTry(other, names, A), true);
-  assert.deepEqual(judge(A, { first: other, second: other, oxigraph: tried() }, names).fresh, [{ name: 'a', reason: 'an error', listed: 'one #' }]);
+  assert.deepEqual(judge(A, { first: other, second: other, oxigraph: tried({}, ['a']) }, names).fresh, [{ name: 'a', reason: 'an error', listed: 'one #' }]);
   const { known: usual, once } = judge(A, { first: other, second: tried({ a: 'one 3' }) }, names);
   assert.deepEqual([usual, once], [[{ name: 'a', why: 'clock', reason: 'one 3' }], [{ name: 'a', reason: 'an error', listed: 'one #' }]]);
   // It fails as usual first, and for another reason in the try that was made for another case: the page shows both.
@@ -232,11 +248,13 @@ test('a case on the list that is red for another reason is new again', () => {
   assert.deepEqual(judge(A, { first: tried({ a: 'one 3 is late' }) }, names).fresh, []);
   // A case that didn't get to run isn't green.
   assert.deepEqual(judge(A, { first: tried({ [WHOLE_FILE]: 'no' }) }, names).green, []);
+  assert.deepEqual(judge(A, { first: { ...tried(), others: { a: 'skipped' } } }, names).green, []);
+  assert.deepEqual(judge(A, { first: tried({ b: 'no' }, ['a']), second: tried({ a: 'one 3' }, ['b']) }, names).green, []);
 });
 
 const plan = [{ machine: 1, files: [{ file: A }] }, { machine: 2, files: [{ file: B }] }];
 const page = (machines, names = list(), more = {}) => nightPage({ commit: 'abc', image: 'server:1@sha256:0', plan, machines, known: names, ...more });
-const good = [{ machine: 1, control: true, files: { [A]: { first: tried(), namespaces: 3 } } }, { machine: 2, control: true, files: { [B]: { first: tried({}, 1), namespaces: 0 } } }];
+const good = [{ machine: 1, control: true, files: { [A]: { first: tried(), namespaces: 3 } } }, { machine: 2, control: true, files: { [B]: { first: { ...tried(), cases: 1 }, namespaces: 0 } } }];
 
 test('a night without anything new passes', () => {
   const { text, problems } = page(good, list({}, { 'packages/storage/test/oxigraph-*.test.ts': '' }));
@@ -258,7 +276,7 @@ test('a night tells what is new, what did not run, and which machine is missing'
 });
 
 test('a night tells when a file ran with neither store, when fewer files open one, and which files are gone', () => {
-  const broken = tried({ [WHOLE_FILE]: 'Error: no module' }, 0);
+  const broken = { ...tried({ [WHOLE_FILE]: 'Error: no module' }), cases: 0 };
   const files = { [A]: { first: broken, second: broken, oxigraph: broken, namespaces: 0 } };
   assert.deepEqual(page([{ machine: 1, control: true, files }, good[1]]).problems, ['1 file did not run as a whole with either store.']);
   const names = { ...list({ [A]: { clock: { a: 'one' } } }), withStore: 3 };
@@ -270,16 +288,22 @@ test('a night tells when a file ran with neither store, when fewer files open on
 });
 
 test('the next list takes the new cases with their reasons and drops those that are not red any more', () => {
-  const before = list({ [A]: { clock: { a: 'one', gone: 'x', other: 'y' } }, [B]: { clock: { b: 'z' } } });
-  const judged = new Map([[A, judge(A, { first: tried({ a: 'one', c: 'seen 3 times', other: 'an error' }) }, before)], [B, judge(B, { first: tried() }, before)]]);
-  assert.deepEqual(nextList(before, judged).red, { [A]: { clock: { a: 'one' }, open: { c: 'seen # times', other: ['y', 'an error'] } } });
-  assert.deepEqual(Object.keys(before.red[A].clock), ['a', 'gone', 'other']);
+  const before = list({ [A]: { clock: { a: 'one', gone: 'x', left: 'w', other: 'y' } }, [B]: { clock: { b: 'z' } } });
+  const first = { ...tried({ a: 'one', c: 'seen 3 times', other: 'an error' }), others: { left: 'skipped' } };
+  const judged = new Map([[A, judge(A, { first }, before)], [B, judge(B, { first: tried({}, ['b']) }, before)]]);
+  // One that was skipped stays on the list.
+  assert.deepEqual(nextList(before, judged).red, { [A]: { clock: { a: 'one', left: 'w' }, open: { c: 'seen # times', other: ['y', 'an error'] } } });
+  assert.deepEqual(Object.keys(before.red[A].clock), ['a', 'gone', 'left', 'other']);
 });
 
 test('the nightly starts all files, only warns, and waits longer than all of it can take', () => {
-  const { jobs } = parse(read('.github/workflows/blazegraph-tests.yml'));
+  const { on: started, jobs } = parse(read('.github/workflows/blazegraph-tests.yml'));
   const { jobs: ci } = parse(read('.github/workflows/ci.yml'));
   assert.deepEqual(ci['nightly-blazegraph'].with, { advisory: true });
+  // What it doesn't say comes from here. Started by hand, a run can also fail.
+  const { workflow_call: called, workflow_dispatch: byHand } = started;
+  assert.deepEqual([called.inputs.files.default, byHand.inputs.files.default, called.inputs.advisory.default, byHand.inputs.advisory], ['all', 'all', false, undefined]);
+  assert.equal(jobs.build.steps.find(({ name }) => name === 'Plan the machines').env.FILES, '${{ inputs.files }}');
   assert.equal(ci['nightly-blazegraph'].if, ci['nightly-devnet'].if);
   for (const { needs } of Object.values(ci)) assert.ok(![needs].flat().includes('nightly-blazegraph'), 'no job waits for it');
   const all = [jobs.build, jobs.tests, jobs.summary];

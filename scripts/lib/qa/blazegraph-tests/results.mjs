@@ -16,22 +16,36 @@ export const kindOf = (reason) => reason.replace(/^(?:(?:Assertion)?Error: )+/, 
   .replace(/\b0x[0-9a-f]+\b|\b[0-9a-f]{8,}\b|(?<!failed \(\d*)\d+(?:\.\d+)?/gi, '#').slice(0, 60).trim() || 'no text';
 
 /**
- * One try of one file, from what `report.mjs` wrote: how many cases ran, and what is red with its reason. Nothing when the
- * test process ended before the cases did.
+ * One try of one file, from what `report.mjs` wrote: how many cases ran, and what is red with its reason. `asked`: names
+ * whose state is noted under `others` when they aren't red: passed or skipped. A name that isn't there has none. Nothing
+ * when the test process ended before the cases did.
  */
-export function readTry({ state: ended, cases, errors, groups, strays, seconds }) {
+export function readTry({ state: ended, cases, errors, groups, strays, seconds }, asked = []) {
   if (['queued', 'pending'].includes(ended) || cases.some(({ state }) => state === 'pending')) return undefined;
   const red = {};
   const count = new Map();
+  const states = new Map();
   for (const { name, state, message } of cases) {
     // A second case with the same name is another one.
     count.set(name, (count.get(name) ?? 0) + 1);
-    if (state === 'failed') red[count.get(name) > 1 ? `${name} (${count.get(name)})` : name] = reasonOf(message);
+    const own = count.get(name) > 1 ? `${name} (${count.get(name)})` : name;
+    states.set(own, state);
+    if (state === 'failed') red[own] = reasonOf(message);
   }
   for (const { name, errors: own } of groups) red[`${name}${GROUP}`] = reasonOf(own[0]);
   if (errors.length) red[WHOLE_FILE] = reasonOf(errors[0]);
-  return { cases: cases.filter(({ state }) => state !== 'skipped').length, red, seconds, ...(strays.length ? { strays: [...new Set(strays.map(reasonOf))].slice(0, 5) } : {}) };
+  const others = {};
+  for (const name of asked) {
+    // A group or a file has passed when one of its cases got to run.
+    const own = [...states].filter(([one]) => name === one || name === WHOLE_FILE || isIn(name, one)).map(([, state]) => state);
+    if (!(name in red) && own.length) others[name] = own.some((state) => state !== 'skipped') ? 'passed' : 'skipped';
+  }
+  return { cases: cases.filter(({ state }) => state !== 'skipped').length, red, seconds, ...(asked.length ? { others } : {}),
+    ...(strays.length ? { strays: [...new Set(strays.map(reasonOf))].slice(0, 5) } : {}) };
 }
+
+/** Whether `name` stands for a failed group, and the case belongs to it. */
+const isIn = (name, one) => name.endsWith(GROUP) && one.startsWith(`${name.slice(0, -GROUP.length)} > `);
 
 /** The list by file: name of the case → its group on the list, and the beginnings of the reasons it is red for. */
 export function listed(known, file) {
@@ -48,34 +62,36 @@ export function needsAnotherTry(first, known, file) {
 }
 
 /** Whether a case is red in this try, or did not get to run because its file or group failed before it. */
-const isRed = ({ red }, name) => name in red || WHOLE_FILE in red
-  || Object.keys(red).some((one) => one.endsWith(GROUP) && name.startsWith(`${one.slice(0, -GROUP.length)} > `));
+const isRed = ({ red }, name) => name in red || WHOLE_FILE in red || Object.keys(red).some((one) => isIn(one, name));
+/** Whether it ran in this try and passed. A case that was skipped, or that isn't there under its name, shows nothing. */
+const hasPassed = (one, name) => !isRed(one, name) && one.others?.[name] === 'passed';
 
 /**
  * Judges one file. A red case counts as new when it isn't on the list with that reason, is red in the second try as well,
- * which runs alone, and is green on Oxigraph on the same machine. A try that left no result excuses nothing.
+ * which runs alone, and is green on Oxigraph on the same machine. A try that left no result for it excuses nothing.
  */
 export function judge(file, { first, second, oxigraph }, known) {
   const names = listed(known, file);
   const found = { fresh: [], known: [], green: [], once: [], everywhere: [], strays: [] };
   if (!first) return { ...found, missing: true };
-  for (const [name, reason] of Object.entries(first.red)) {
+  const tries = second ? [first, second] : [first];
+  for (const name of new Set(tries.flatMap(({ red }) => Object.keys(red)))) {
     const entry = names.get(name);
-    const again = second?.red[name];
-    if (asListed(entry, reason)) {
-      found.known.push({ name, why: entry.why, reason });
-      if (again !== undefined && !asListed(entry, again)) found.once.push({ name, reason: again, listed: entry.kinds[0] });
-    } else if (asListed(entry, again)) {
-      found.known.push({ name, why: entry.why, reason: again });
-      found.once.push({ name, reason, listed: entry.kinds[0] });
-    } else if (second && !isRed(second, name)) found.once.push({ name, reason });
-    else if (oxigraph && isRed(oxigraph, name)) found.everywhere.push({ name, reason });
+    const reasons = tries.map(({ red }) => red[name]).filter((reason) => reason !== undefined);
+    const usual = reasons.find((reason) => asListed(entry, reason));
+    const other = reasons.find((reason) => !asListed(entry, reason));
+    if (usual !== undefined) {
+      found.known.push({ name, why: entry.why, reason: usual });
+      if (other !== undefined) found.once.push({ name, reason: other, listed: entry.kinds[0] });
+    } else if (name in first.red ? second && hasPassed(second, name) : !isRed(first, name)) found.once.push({ name, reason: other });
+    else if (oxigraph && isRed(oxigraph, name)) found.everywhere.push({ name, reason: other });
     else {
-      const without = [...(second ? [] : ['a second try']), ...(oxigraph ? [] : ['a try on Oxigraph'])].join(' and ');
-      found.fresh.push({ name, reason: again ?? reason, ...(entry ? { listed: entry.kinds[0] } : {}), ...(without ? { without } : {}) });
+      const ran = (one) => one && (isRed(one, name) || hasPassed(one, name));
+      const without = [...(ran(second) ? [] : ['a second try']), ...(ran(oxigraph) ? [] : ['a try on Oxigraph'])].join(' and ');
+      found.fresh.push({ name, reason: reasons.at(-1), ...(entry ? { listed: entry.kinds[0] } : {}), ...(without ? { without } : {}) });
     }
   }
-  for (const [name, { why }] of names) if (!isRed(first, name)) found.green.push({ name, why });
+  for (const [name, { why }] of names) if (!tries.some((one) => isRed(one, name)) && first.others?.[name] !== 'skipped') found.green.push({ name, why });
   for (const reason of first.strays ?? []) found.strays.push({ name: 'outside of its cases', reason });
   return found;
 }

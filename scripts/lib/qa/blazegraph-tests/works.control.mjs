@@ -1,6 +1,7 @@
 /**
  * Shows on every machine that the tests really ask Blazegraph: three cases have to pass and the last one has to fail, by
- * an answer that only Blazegraph gives. `run.mjs` starts no test file otherwise.
+ * an answer that only Blazegraph gives. So it also shows that a failure gets from here into the results. `run.mjs` starts
+ * no test file otherwise.
  */
 import { createTripleStore, OxigraphStore, sparqlEngineOf } from '@origintrail-official/dkg-storage';
 import { expect, it, vi } from 'vitest';
@@ -17,9 +18,10 @@ const named = async (store, asked) => {
 it('opens a namespace of its own for every store', async () => {
   const one = new OxigraphStore();
   const two = await createTripleStore({ backend: 'oxigraph' });
-  expect([sparqlEngineOf(one), sparqlEngineOf(two)]).toEqual(['blazegraph', 'blazegraph']);
+  const three = await createTripleStore({ backend: 'oxigraph-worker' });
+  expect([one, two, three].map(sparqlEngineOf)).toEqual(['blazegraph', 'blazegraph', 'blazegraph']);
   await one.insert([quad(graphs[0])]);
-  expect([await one.countQuads(), await two.countQuads()]).toEqual([1, 0]);
+  expect([await one.countQuads(), await two.countQuads(), await three.countQuads()]).toEqual([1, 0, 0]);
 });
 
 it('finds one graph by its name', async () => {
