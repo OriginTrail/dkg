@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -172,7 +173,36 @@ test('store cells keep raw controls, surrogate pairs, and text datatype semantic
   }
   assert.deepEqual(literalOf(`"${BS}uD83D${BS}uDE00"`), { value: String.fromCodePoint(0x1f600), datatype: null });
   assert.equal(literalOf(`"${BS}U00110000"`), null);
-  for (const cell of [{ datatype: XSD + 'string' }, { 'xml:lang': 'en' }]) {
+  const datatype = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#langString';
+  for (const cell of [{ datatype: XSD + 'string' }, { 'xml:lang': 'en', datatype }, { lang: 'en', datatype }]) {
     assert.deepEqual(literalOf({ type: 'literal', value: 'x', ...cell }), { value: 'x', datatype: null });
   }
+});
+
+test('reports a changed receiver value without retrying it as missing', () => {
+  // Run the actual observation loop without starting a devnet.
+  const gate = readFileSync(new URL('../../devnet-test-issue-3198-content-shapes.sh', import.meta.url), 'utf8');
+  const workflow = gate.slice(gate.indexOf('observe_shape() {'), gate.indexOf('# run_graph <'));
+  const result = spawnSync('bash', ['-c', `
+    set -eu
+    STAMP=1 AUTH=test ARRIVAL_SECS=10 MISSED_FIRST=""
+    ${workflow}
+    ok() { echo "unexpected success"; exit 1; }
+    bad() { echo "$*"; }
+    store_label() { echo "node$1"; }
+    node_port() { echo "$1"; }
+    json() { echo scope; }
+    share_shape() { date +%s; }
+    devnet_query_api_settling() { echo "$1"; }
+    shapes() {
+      if [ "$1" = describe ]; then echo plain; return; fi
+      read -r node
+      if [[ "$node" = *:2 ]]; then echo 'different changed'; return 4; fi
+    }
+    sleep() { echo 'unexpected retry'; exit 1; }
+    share_and_expect core 1 cg '' plain 2
+  `], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Another value on node2: changed/);
+  assert.doesNotMatch(result.stdout, /NOT in shared memory/);
 });

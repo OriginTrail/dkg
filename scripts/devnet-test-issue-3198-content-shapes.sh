@@ -236,9 +236,9 @@ share_and_expect() {
   local label="$1" author="$2" cg="$3" sub="$4" key="$5"; shift 5
   local receivers="$*" where="root" name subject started shared_at
   [ -z "$sub" ] || where="sub-graph"
-  name="i3198-${STAMP}-${label}-${where}-${key}"
-  name="$(printf '%s' "$name" | tr 'A-Z' 'a-z')"
-  subject="urn:issue3198:${STAMP}:${label}:${where}:${key}"
+  local identity="${STAMP}:${label}:${where}:${key}"
+  name="$(printf 'i3198-%s' "${identity//:/-}" | tr 'A-Z' 'a-z')"
+  subject="urn:issue3198:${identity}"
   local what="$label author $(store_label "$author"), $where, $key ($(shapes describe "$key"))"
 
   if ! shared_at="$(share_shape "$author" "$cg" "$sub" "$key" "$name" "$subject")"; then

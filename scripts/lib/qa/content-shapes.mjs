@@ -107,7 +107,7 @@ export function literalOf(cell) {
   // A query result can contain a raw control character from a store.
   // The TSV grammar accepts those controls, but reserves tabs as delimiters.
   const term = parseRdfLiteralTerm(cell, options)
-    ?? (/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(cell) ? parseSparqlTsvLiteralTerm(cell.replaceAll(TAB, BS + 't'), options) : null);
+    ?? (Array.from(cell).some(ch => ch.charCodeAt(0) < 32 && !['\t', '\n', '\r'].includes(ch)) ? parseSparqlTsvLiteralTerm(cell.replaceAll(TAB, BS + 't'), options) : null);
   if (!term) return null;
   return { value: term.value, datatype: term.kind === 'typed' && term.datatype !== XSD + 'string' ? term.datatype : null };
 }
