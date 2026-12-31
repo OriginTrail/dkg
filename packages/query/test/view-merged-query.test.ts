@@ -458,8 +458,10 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
     await fresh();
     const sampler = new ViewSemanticsDeltaSampler({ sampleRate: 1 });
     const sampling = new DKGQueryEngine(store, { readGraphs, viewSemanticsDelta: sampler });
+    const unsampled = await new DKGQueryEngine(store, { readGraphs }).query(JOIN, VM);
+    expect(unsampled.bindings).toEqual([]);
     const reads = vi.spyOn(store, 'query');
-    expect(await sampling.query(JOIN, VM)).toEqual({ bindings: [] });
+    expect(await sampling.query(JOIN, VM)).toEqual(unsampled);
     const foregroundReads = reads.mock.calls.length;
     await sampler.idle();
     expect(reads).toHaveBeenCalledTimes(foregroundReads);
