@@ -165,3 +165,68 @@ test('the command line answers with the exit codes the shell script reads', () =
   assert.equal(run(['check', 'no-such-shape', ROOT], '[]').status, 2);
   assert.equal(run(['body', 'plain']).status, 2);
 });
+
+test('store cells keep raw controls, surrogate pairs, and text datatype semantics', () => {
+  for (const value of [SOH, TAB, TAB + SOH, 'Ž']) {
+    assert.deepEqual(literalOf(`"${value}"`), { value, datatype: null });
+  }
+  assert.deepEqual(literalOf(`"${BS}uD83D${BS}uDE00"`), { value: String.fromCodePoint(0x1f600), datatype: null });
+  assert.equal(literalOf(`"${BS}U00110000"`), null);
+  const datatype = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#langString';
+  for (const cell of [{ datatype: XSD + 'string' }, { 'xml:lang': 'en', datatype }, { lang: 'en', datatype }]) {
+    assert.deepEqual(literalOf({ type: 'literal', value: 'x', ...cell }), { value: 'x', datatype: null });
+  }
+});
+
+function runWorkflow(failure) {
+  const graph = 'did:dkg:context-graph:cg/_shared_memory';
+  const workflow = fileURLToPath(new URL('../qa/content-shapes.sh', import.meta.url));
+  return spawnSync('bash', ['-c', `
+    set -eu
+    STAMP=1 AUTH=test ARRIVAL_SECS=10 JOB_SECS=10 MISSED_FIRST=""
+    exec 3>&2
+    . "$WORKFLOW"
+    ok() { echo "unexpected success"; exit 1; }
+    bad() { echo "$*"; }
+    store_label() { echo "node$1"; }
+    node_port() { echo "$1"; }
+    json() { echo scope; }
+    api() { echo response; }
+    code_of() { echo 200; }
+    body_of() { echo body; }
+    field() {
+      case "$2" in
+        jobId) echo job ;;
+        state) echo "$END_STATE" ;;
+        lastError) echo rejected ;;
+      esac
+    }
+    devnet_query_api_settling() {
+      echo "observed $1" >&3
+      if [[ "$1" = *:2 ]]; then echo "$CHANGED"; else echo "$RIGHT"; fi
+    }
+    shapes() { node "$CLI" "$@"; }
+    sleep() { echo 'unexpected retry'; exit 1; }
+    share_and_expect core 1 cg '' plain 2
+  `], { encoding: 'utf8', env: {
+    ...process.env, WORKFLOW: workflow, CLI: cli, END_STATE: failure ? 'failed' : 'succeeded',
+    RIGHT: JSON.stringify(rowsOf('plain', graph)),
+    CHANGED: JSON.stringify(rowsOf('plain', graph).map(row => ({ ...row, o: '"changed"' }))),
+  } });
+}
+
+test('reports a changed receiver value without retrying it as missing', () => {
+  const result = runWorkflow(false);
+  assert.deepEqual(result.stderr.match(/observed [^\n]+/g), ['observed http://127.0.0.1:1', 'observed http://127.0.0.1:2']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Another value on node2: .*changed/);
+  assert.doesNotMatch(result.stdout, /NOT in shared memory/);
+});
+
+test('reports a failed share job before observing the receiving nodes', () => {
+  const result = runWorkflow(true);
+  assert.doesNotMatch(result.stderr, /observed /);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /share job ended 'failed'.*rejected/);
+  assert.doesNotMatch(result.stdout, /Another value|NOT in shared memory/);
+});

@@ -25,7 +25,13 @@
 //       sub-graph the asset was shared into; its assets live in graphs below it.
 //       Exit 0 present, 1 absent or partial (ask again), 4 present with another value.
 
+import { tsImport } from 'tsx/esm/api';
 import { startedDirectly } from '../started-directly.mjs';
+
+// Keep this standalone devnet checker runnable before the workspace build.
+const { parseRdfLiteralTerm, parseSparqlTsvLiteralTerm } = await tsImport(
+  '../../../packages/rdf-utils/src/index.ts', import.meta.url,
+);
 
 const XSD = 'http://www.w3.org/2001/XMLSchema#';
 const BS = String.fromCharCode(92);
@@ -98,33 +104,17 @@ export function assetBody(key, contextGraphId, name, subject, subGraphName) {
 export function literalOf(cell) {
   if (cell !== null && typeof cell === 'object') {
     if (typeof cell.value !== 'string' || cell.type === 'uri' || cell.type === 'bnode') return null;
-    return { value: cell.value, datatype: typeof cell.datatype === 'string' ? cell.datatype : null };
+    const datatype = cell['xml:lang'] || cell.lang || cell.datatype === XSD + 'string' ? null : cell.datatype;
+    return { value: cell.value, datatype: typeof datatype === 'string' ? datatype : null };
   }
   if (typeof cell !== 'string' || cell[0] !== '"') return null;
-  let value = '';
-  let i = 1;
-  for (; i < cell.length && cell[i] !== '"'; i++) {
-    if (cell[i] !== BS) { value += cell[i]; continue; }
-    const escape = cell[++i];
-    const hex = escape === 'u' ? 4 : escape === 'U' ? 8 : 0;
-    if (hex) {
-      const digits = cell.slice(i + 1, i + 1 + hex);
-      if (!new RegExp(`^[0-9A-Fa-f]{${hex}}$`).test(digits)) return null;
-      value += String.fromCodePoint(Number.parseInt(digits, 16));
-      i += hex;
-    } else {
-      const simple = { t: TAB, n: String.fromCharCode(10), r: String.fromCharCode(13), b: String.fromCharCode(8), f: String.fromCharCode(12), '"': '"', "'": "'" }[escape];
-      if (simple !== undefined) value += simple;
-      else if (escape === BS) value += BS;
-      else return null;
-    }
-  }
-  if (cell[i] !== '"') return null;
-  const rest = cell.slice(i + 1);
-  if (rest === '' || rest[0] === '@') return { value, datatype: null };
-  const datatype = /^\^\^<([^<>]+)>$/.exec(rest);
-  if (!datatype) return null;
-  return { value, datatype: datatype[1] === XSD + 'string' ? null : datatype[1] };
+  const options = { combineSurrogatePairs: true };
+  // A query result can contain a raw control character from a store.
+  // The TSV grammar accepts those controls, but reserves tabs as delimiters.
+  const term = parseRdfLiteralTerm(cell, options)
+    ?? (Array.from(cell).some(ch => ch.charCodeAt(0) < 32 && !['\t', '\n', '\r'].includes(ch)) ? parseSparqlTsvLiteralTerm(cell.replaceAll(TAB, BS + 't'), options) : null);
+  if (!term) return null;
+  return { value: term.value, datatype: term.kind === 'typed' && term.datatype !== XSD + 'string' ? term.datatype : null };
 }
 
 function durationSeconds(lexical) {
