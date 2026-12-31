@@ -1,3 +1,4 @@
+import { isRecoveryOperationId } from './promote-operation-intent.js';
 import {
   CanonicalGraphScopedAuthorSealError, computeCanonicalGraphScopedAuthorSealDigestV1, assertCanonicalGraphScopedAuthorSealV1, canonicalGraphScopedAuthorSealFromAssertionSealV1,
   type AssertionSeal, type CanonicalGraphScopedAuthorSealV1,
@@ -27,7 +28,7 @@ export function readShareCompletionEvidence(value: unknown): ShareCompletionEvid
   }
   if (v.version !== 1 || v.entities !== 'all'
     || (v.subGraphName !== undefined && (typeof v.subGraphName !== 'string' || !v.subGraphName || v.subGraphName.length > 2048))
-    || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(v.shareOperationId as string))
+    || !isRecoveryOperationId(v.shareOperationId))
     throw new Error('Unsupported share completion evidence');
   assertCanonicalGraphScopedAuthorSealV1(v.seal);
   return Object.freeze({ version: 1, contextGraphId: v.contextGraphId as string,

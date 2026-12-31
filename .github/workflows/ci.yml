@@ -445,7 +445,9 @@ jobs:
       - name: Test share recovery evidence reducers
         run: |
           node --test scripts/testnet-share-recovery/*.test.mjs
-          python3 -m unittest discover -s scripts/testnet-share-recovery -p test_payload_evidence.py
+          # The restored publisher build supplies the Node codec used by the evidence bridge.
+          test -f packages/publisher/dist/promote-operation-intent.js
+          python3 -m unittest discover -s scripts/testnet-share-recovery -p 'test_*.py'
       - name: Verify every test has an execution route
         run: pnpm test:inventory
       - name: Upload test execution inventory
