@@ -92,6 +92,16 @@ test('the rehearsal reuses the PR shards, RPC assertions and three required devn
   assert.equal(network.if, 'always()');
   assert.equal(network.with.name, 'network-tests-table');
   assert.equal(network.with.path, '${{ runner.temp }}/reports');
+  const producer = workflow(jobs.network.uses);
+  const table = producer.jobs.summary.steps.find(s => s.uses?.startsWith('actions/upload-artifact@')
+    && s.with.name === network.with.name);
+  assert.equal(table.if, 'always()');
+  assert.ok(table.with.path.trim().split(/\r?\n/).includes('network-tests.json'));
+  const rpc = workflow(jobs.transport.uses);
+  assert.equal(rpc.on.workflow_call.outputs.evidence.value, '${{ jobs.transport.outputs.evidence }}');
+  assert.equal(rpc.jobs.transport.outputs.evidence, '${{ steps.transport.outputs.evidence }}');
+  const transport = rpc.jobs.transport.steps.find(s => s.id === 'transport');
+  assert.match(transport.run, /^node scripts\/ci\/run-chain-rpc-node26\.mjs /);
   assert.equal(upload['if-no-files-found'], 'error');
   assert.equal(download['merge-multiple'] ?? false, false);
   assert.equal(download.path, '${{ runner.temp }}/reports');
@@ -224,12 +234,9 @@ function cliFixture(t) {
   const cli = () => {
     saveTable(table);
     const summary = join(temporary(t), 'summary.md');
-    const env = Object.fromEntries(Object.entries(summaryStep.env)
-      .filter(([, expression]) => expression === '${{ toJSON(needs) }}')
-      .map(([key]) => [key, JSON.stringify(needs)]));
     const result = spawnSync('bash', ['-e', '-c', summaryStep.run], {
       cwd: REPO_ROOT, encoding: 'utf8', env: { ...process.env, GITHUB_SHA: head, GITHUB_RUN_ATTEMPT: '2',
-        GITHUB_STEP_SUMMARY: summary, RUNNER_TEMP: runnerTemp, ...env },
+        GITHUB_STEP_SUMMARY: summary, RUNNER_TEMP: runnerTemp, NEEDS_JSON: JSON.stringify(needs) },
     });
     assert.equal(readFileSync(summary, 'utf8'), result.stdout.trimEnd() + '\n');
     return result;
