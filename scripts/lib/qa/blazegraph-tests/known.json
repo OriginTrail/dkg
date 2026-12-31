@@ -6,7 +6,7 @@
   "scope": "Asks without a context graph. Only the built-in store answers that; with a server the node refuses it.",
   "requests": "Counts or compares the requests that the node sends to its store. They differ on purpose.",
   "race": "Depends on which of two things ends first, and a server takes longer. Or two parts of the test wait for the same places at the store, for example the node and a server of the test's own.",
-  "clock": "Moves or measures time, and expects a store that answers at once.",
+  "clock": "Moves or measures time, or asks so often that its own time limit comes first: it expects a store that answers at once.",
   "built-in": "Uses a part that only the built-in store has: its file, its worker, its write counter, its class or its names for blank nodes.",
   "open": "Nobody has looked at it yet."
  },
@@ -533,8 +533,10 @@
   },
   "packages/cli/test/semantic-runtime-native-assets.test.ts": {
    "fault": {
-    "compares owned partial writes by exact typed value: \"2026-11-03T10:40:28.300Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>, stored \"2026-11-03T10:40:28.3001Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>": "promise resolved \"{ status: 'succeeded', …(#) }\" instead of",
     "seals typed-date .3001 with non-default executor and recovers a committed write across reopen": "ASSET_CONTENT_CONFLICT"
+   },
+   "values": {
+    "compares owned partial writes by exact typed value: \"2026-11-03T10:40:28.300Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>, stored \"2026-11-03T10:40:28.3001Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>": "promise resolved \"{ status: 'succeeded', …(#) }\" instead of"
    }
   },
   "packages/cli/test/semantic-runtime-receipt-lifecycle.test.ts": {
