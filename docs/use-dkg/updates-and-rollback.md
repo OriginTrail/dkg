@@ -203,7 +203,7 @@ is.
     A seller serves only while its node is a Core Node.
   - Sellers publish their offers to the Verifiable Memory of the
     Marketplace Context Graph, and buyers read them there. Publishing an
-    offer is a publish on chain and costs TRAC; until an offer is listed,
+    offer is a publish on chain and costs TRAC and gas; until an offer is listed,
     its offering's `listing` in `GET /api/marketplace/seller` says why. A
     testnet node uses the testnet Marketplace Context Graph,
     `testnet-marketplace`, by default; set `marketplace.contextGraphId`

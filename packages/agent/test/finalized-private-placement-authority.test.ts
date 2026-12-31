@@ -42,6 +42,7 @@ function selectionHost(n: ReturnType<typeof node>, explicit: boolean, authorElig
       receiverChanged: true, recoveryChanged: false, nextReceiverActive: t.nextSubscribed,
     }),
     resolveRfc64CatalogReceiverAuthorityV1: catalog.resolveRfc64ResponsibilityAuthorityWithRefreshFenceV1,
+    isRfc64CatalogAuthorityUnsettledV1: catalog.isRfc64CatalogAuthorityUnsettledV1,
   } as unknown as import('../src/dkg-agent.js').DKGAgent;
   bindRfc64SwmCatalogProjectionOwnerV1(host, n.owner);
   const commit = (reason: 'private-membership' | null) =>

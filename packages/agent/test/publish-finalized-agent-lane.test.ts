@@ -112,6 +112,7 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
     const warnings: string[] = [];
 
     const agent = Object.create(DKGAgent.prototype) as any;
+    agent.writeLocks = new Map();
     agent.store = store;
     agent.config = confirmedPublicationCatalogConfigV1();
     agent.chain = {};
@@ -218,6 +219,7 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
     await store.insert(buildGraphSeal(assertionUri));
 
     const agent = Object.create(DKGAgent.prototype) as any;
+    agent.writeLocks = new Map();
     agent.store = store;
     agent.config = confirmedPublicationCatalogConfigV1();
     agent.chain = {};
@@ -271,6 +273,7 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
 
     let publishCalls = 0;
     const agent = Object.create(DKGAgent.prototype) as any;
+    agent.writeLocks = new Map();
     agent.store = store;
     agent.config = confirmedPublicationCatalogConfigV1();
     agent.chain = {};
@@ -318,6 +321,7 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
     const cleanupCalls: any[][] = [];
     const updateCalls: any[][] = [];
     const agent = Object.create(DKGAgent.prototype) as any;
+    agent.writeLocks = new Map();
     agent.store = store;
     agent.config = confirmedPublicationCatalogConfigV1();
     agent.chain = {};
@@ -389,6 +393,7 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
     let swmLoads = 0;
     let publishes = 0;
     const agent = Object.create(DKGAgent.prototype) as any;
+    agent.writeLocks = new Map();
     agent.store = store;
     agent.config = confirmedPublicationCatalogConfigV1();
     agent.chain = {};

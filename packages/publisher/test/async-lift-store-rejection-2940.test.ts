@@ -17,11 +17,16 @@
  *   B. anything that may have been dispatched keeps its chain-proof behaviour — held, never reset;
  *   C. each conjunct of the new proof is load-bearing (a solo-removal row per conjunct);
  *   D. the neighbouring classifications — a genuine RPC timeout, scheduler PROSE with no typed
- *      contract, an indeterminate store timeout — are unchanged, so the fix cannot be a relabel.
+ *      contract, an indeterminate store timeout outside the write-ahead — are unchanged, so the fix
+ *      cannot be a relabel;
+ *   E. a failed write-ahead is pre-send whatever its cause: the adapter awaits the hook before the
+ *      send. Its other outcomes (rollback fails, late write, lost claim) are in
+ *      async-lift-write-ahead-failure.
  *
- * This file: pre-dispatch classification (A), caller-proof independence (C) and the neighbouring
- * classifications that must not move (D). Post-dispatch holds and chain-proof recovery are in
- * async-lift-store-rejection-recovery-2940; retry-lane controls in async-lift-store-rejection-retry-2940.
+ * This file: pre-dispatch classification (A), caller-proof independence (C), the neighbouring
+ * classifications that must not move (D) and the failed write-ahead (E). Post-dispatch holds and
+ * chain-proof recovery are in async-lift-store-rejection-recovery-2940; retry-lane controls in
+ * async-lift-store-rejection-retry-2940.
  * Shared fixtures: test/_helpers/store-rejection-2940.ts.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -466,7 +471,7 @@ describe('GH#2940 store-scheduler rejection vs transaction-submission timeout: c
       expect(failed.failure.message).toContain('chain:writeahead hook failed before publish broadcast');
     });
 
-    it('does not take an untyped write-ahead failure as a store rejection, even with the proof', async () => {
+    it('takes a write-ahead failure with an untyped cause as pre-send: the wrapper is the statement', async () => {
       const publisher = h.createPublisher(RETRY_LANE);
       const session = await validatedSession(publisher);
 
@@ -476,8 +481,8 @@ describe('GH#2940 store-scheduler rejection vs transaction-submission timeout: c
         { neverDispatched: true },
       ));
 
-      expect(failed.failure.failedFromState).toBe('broadcast');
-      expect(failed.failure.code).not.toBe('workspace_unavailable');
+      expect(failed.failure.failedFromState).toBe('validated');
+      expect(failed.failure.code).toBe('workspace_unavailable');
     });
 
     it('unwraps the cause ONLY from the write-ahead wrapper, never from an arbitrary cause chain', async () => {
@@ -507,7 +512,8 @@ describe('GH#2940 store-scheduler rejection vs transaction-submission timeout: c
 
       const failed = expectFailed(await session.recordExecutionFailure('broadcast', hostile, { neverDispatched: true }));
 
-      expect(failed.failure.failedFromState).toBe('broadcast');
+      // The wrapper's own code decides; the cause is only read to rule out a lost claim.
+      expect(failed.failure.failedFromState).toBe('validated');
     });
   });
 
@@ -646,51 +652,6 @@ describe('GH#2940 store-scheduler rejection vs transaction-submission timeout: c
       },
     );
 
-    // The write-ahead leg has its own typed gate: a flush that fails for any other reason rolls
-    // back exactly as before and keeps today's classification — only the storage layer's own
-    // `not_started` statement earns the retry lane.
-    const FLUSH_FAILURES: ReadonlyArray<readonly [string, () => Error]> = [
-      ['an untyped flush failure', () => new Error('ENOSPC: no space left on device')],
-      ['an INDETERMINATE store timeout during the write-ahead', () => new StoreOperationTimeoutError({
-        backend: 'managed-oxigraph', operation: 'flush', outcome: 'indeterminate',
-      })],
-    ];
-
-    it.each(FLUSH_FAILURES)(
-      'keeps %s on the legacy broadcast-origin classification after a clean rollback',
-      async (_label, make) => {
-        let flushes = 0;
-        (h.store as unknown as FlushableStore).flush = async () => {
-          flushes += 1;
-          if (flushes === 1) throw make();
-        };
-        const publisher = h.createPublisher({
-          ...RETRY_LANE,
-          knowledgeAssetVmPublishHandler: {
-            execute: async (input) => {
-              try {
-                await input.publishOptions.onBeforeBroadcast?.({ txHash: TX_HASH, nonce: 7 });
-              } catch (hookError) {
-                throw adapterRewrap(hookError);
-              }
-              throw new Error('unreachable: send after a failed write-ahead');
-            },
-          },
-        });
-        await stage();
-        const jobId = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
-
-        const failed = expectFailed(await publisher.processNext('wallet-1'));
-
-        expect(flushes).toBe(1);
-        expect(failed.failure.failedFromState).toBe('broadcast');
-        expect(failed.failure.code).not.toBe('workspace_unavailable');
-        expect(failed.timestamps.nextRetryAt).toBeUndefined();
-        // Rolled back: no phantom broadcast record, so no evidence and no hold.
-        expect((await publisher.getStatus(jobId))?.broadcast).toBeUndefined();
-      },
-    );
-
     it('still records a genuine RPC timeout as tx_submit_timeout with check-chain timeout metadata', async () => {
       const publisher = h.createPublisher({
         ...RETRY_LANE,
@@ -714,5 +675,62 @@ describe('GH#2940 store-scheduler rejection vs transaction-submission timeout: c
       });
       expect(failed.failure.timeout?.handling).toBe('check_chain_then_finalize_or_reset');
     });
+  });
+
+  // ---------------------------------------------------------------------------------------------
+  // E. A failed write-ahead is pre-send whatever its cause: position, not the store's statement.
+  // ---------------------------------------------------------------------------------------------
+  describe('E. a write-ahead that failed for any other reason', () => {
+    const FLUSH_FAILURES: ReadonlyArray<readonly [string, () => Error]> = [
+      ['an untyped flush failure', () => new Error('ENOSPC: no space left on device')],
+      ['an INDETERMINATE store timeout during the write-ahead', () => new StoreOperationTimeoutError({
+        backend: 'managed-oxigraph', operation: 'flush', outcome: 'indeterminate',
+      })],
+    ];
+
+    it.each(FLUSH_FAILURES)(
+      'records %s from validated after a clean rollback, and tries the same job again',
+      async (_label, make) => {
+        let flushes = 0;
+        let sends = 0;
+        (h.store as unknown as FlushableStore).flush = async () => {
+          flushes += 1;
+          if (flushes === 1) throw make();
+        };
+        const publisher = h.createPublisher({
+          ...RETRY_LANE,
+          knowledgeAssetVmPublishHandler: {
+            execute: async (input) => {
+              try {
+                await input.publishOptions.onBeforeBroadcast?.({ txHash: TX_HASH, nonce: 7 });
+              } catch (hookError) {
+                throw adapterRewrap(hookError);
+              }
+              sends += 1;
+              const result = confirmedPublishResult();
+              return { ...result, onChainResult: { ...result.onChainResult, txHash: TX_HASH } };
+            },
+          },
+        });
+        await stage();
+        const jobId = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
+
+        const failed = expectFailed(await publisher.processNext('wallet-1'));
+
+        expect(flushes).toBe(1);
+        expectRecordedAsPreDispatchStoreRejection(failed, make());
+        expect(scheduledDelay(failed)).toBe(100);
+        // Rolled back: no phantom broadcast record, so no evidence and no hold.
+        expect((await publisher.getStatus(jobId))?.broadcast).toBeUndefined();
+        expect(sends).toBe(0);
+
+        h.advance(100);
+        const finalized = await publisher.processNext('wallet-2');
+
+        expect(finalized).toMatchObject({ jobId, status: 'finalized', broadcast: { txHash: TX_HASH }, retries: { retryCount: 1 } });
+        expect(flushes).toBe(2);
+        expect(sends).toBe(1);
+      },
+    );
   });
 });

@@ -153,7 +153,7 @@ describe('a call through the gateway', () => {
 
   it('is served by the routed seller, its receipt checked and kept, and the answer is OpenAI-shaped', async () => {
     await setUp();
-    expect(body(await gateway.models())).toEqual({ object: 'list', data: [{ id: MODEL, object: 'model', owned_by: 'dkg-marketplace', service_id: SERVICE }] });
+    expect(body(await gateway.models())).toEqual({ object: 'list', data: [{ id: MODEL, object: 'model', owned_by: 'dkg-marketplace', service_id: SERVICE, max_request_bytes: 516_096 }] });
     const answer = await call();
     expect(answer.status).toBe(200);
     expect(body(answer)).toMatchObject({

@@ -368,7 +368,7 @@ describe('an extension whose answer was lost', () => {
     const s = await restarted(11n);
     expect(published).toHaveLength(before + 1);
     expect(s.offers!.publishedOf(A)!.offer.pricePerUnit).toBe(11n);
-    expect(await listing(s)).toMatchObject({ listed: true, problem: 'error', message: 'insufficient funds for gas', retryAt: expect.any(Number) });
+    expect(await listing(s)).toMatchObject({ listed: true, problem: 'no-gas', message: 'insufficient funds for gas', retryAt: expect.any(Number) });
     Object.assign(chain, { rebroadcastReceiptBatch: async () => { throw 'refused'; } });
     await nextRun(s);
     expect(await listing(s)).toMatchObject({ problem: 'error', message: 'refused' });

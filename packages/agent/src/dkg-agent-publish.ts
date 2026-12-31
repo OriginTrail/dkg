@@ -13,7 +13,7 @@ import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publi
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { repairPublishedDescriptor, type PublishedDescriptorRepairInput } from './published-descriptor-repair.js';
 import { incompleteNamedKaLifecycleOwner } from './incomplete-named-ka-lifecycle.js';
-import { tryWithKeyedLocks, assertionLifecycleWriteLockKey, whileVmPublishRuns, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
+import { tryWithKeyedLocks, assertionLifecycleWriteLockKey, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
 
 import { createPromoteRetryableFailure, rejectUserAuthoredProtocolMetadata } from '@origintrail-official/dkg-publisher';
 import { isTransientInventorySignerFailure } from './internal/promote/share-inventory-signing-capability.js';
@@ -21,9 +21,10 @@ import { resolvePromoteRecipientsWithinBound } from './internal/promote/assertio
 import { clearSharedCopyAfterConfirmedUpdate, noteVersionBesideNewerContent, retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
 import { namedAccessOf, ualOfKnowledgeAssetId, type DirectUpdateRequest } from './late-direct-update.js';
 import { keepPrivatePartOfDraft } from './internal/draft-beside-update.js';
-import { NoDraftLeft, afterOpenPublish, numberOfSealedDraft, renumberSeal } from './internal/open-publish-wait.js';
+import { NoDraftLeft, afterClearOfShares, afterOpenPublish, numberOfSealedDraft, renumberSeal } from './internal/open-publish-wait.js';
+import { whileOwnPublishRuns } from './internal/left-to-own-publish.js';
 import { announceOnChainChange } from './announce-on-chain-change.js';
-import { closeDirectUpdate, publishKeepingTransactions, runQueuedPublish, settleBeforeDirectUpdate } from './late-publish-record.js';
+import { closeDirectUpdate, hasOpenPublish, publishKeepingTransactions, runQueuedPublish, settleBeforeDirectUpdate } from './late-publish-record.js';
 
 /**
  * Publish / share write-pipeline extracted from dkg-agent.ts as a mixin
@@ -1542,7 +1543,7 @@ export class PublishMethods extends DKGAgentBase {
     // the complete RDF set once, assigns the UAL and materializes the exact WM graph; promote moves
     // that graph to SWM and persists the immutable operation snapshot consumed by the queue.
     await withExpiredShareReleased(
-      { publisher: this.publisher, store: this.store, config: this.config, contextGraphId, name: assertionName, agentAddress: lifecycleAgentAddress, subGraphName: opts?.subGraphName,
+      { publisher: this.publisher, hasOpenPublish: kaUal => hasOpenPublish(this, kaUal), config: this.config, contextGraphId, name: assertionName, agentAddress: lifecycleAgentAddress, subGraphName: opts?.subGraphName,
         finishConfirmedPublish: () => this.finishConfirmedPublish(contextGraphId, assertionName, { agentAddress: lifecycleAgentAddress, subGraphName: opts?.subGraphName }) },
       () => this.publisher.assertionCreate(contextGraphId, assertionName, lifecycleAgentAddress, opts?.subGraphName),
     );
@@ -1607,9 +1608,9 @@ export class PublishMethods extends DKGAgentBase {
         publisherPeerId: this.node.peerId.toString(),
         senderAgentAddress: gossipSigner?.agentAddress,
         localOnly: opts?.localOnly === true,
-        accessPolicy,
-        allowedPeers,
+        accessPolicy, allowedPeers,
         confirmBeforeCommit,
+        signShareStatement: (terms) => this.signShareStatement(terms),
       },
     );
     if (!promoted.shareOperationId) {
@@ -2030,6 +2031,8 @@ export class PublishMethods extends DKGAgentBase {
     const isDirect = opts?.[INTERNAL_ROOTLESS_UPDATE_ORIGIN] !== true;
     const ownTurn = isDirect ? ualOfKnowledgeAssetId(this.chain.chainId, kaId) : undefined;
     return withRootlessUpdateLock(contextGraphId, kaId, () => runQueuedPublish(this, ownTurn, async () => {
+    // Before its content is staged, so that the clear takes nothing of it away.
+    if (ownTurn) await afterClearOfShares(this, { contextGraphId, subGraphName: opts?.subGraphName });
     const ctx = opts?.operationCtx ?? createOperationContext('update');
     const onPhase = opts?.onPhase;
     this.log.info(ctx, `Starting update of kaId=${kaId} in context graph "${contextGraphId}" with ${quads.length} triples`);
@@ -2309,7 +2312,7 @@ export class PublishMethods extends DKGAgentBase {
         publisher.updateKnowledgeAssetFromStagedSharedWorkingMemoryV1(kaId, sendOptions);
       const result = isDirect
         ? await publishKeepingTransactions(this, { contextGraphId, name: updateScope.ual, kaUal: updateScope.ual,
-          merkleRoot: canonicalMerkleRoot, isUpdate: true, direct: request, opts: { operationCtx: ctx, onPhase } },
+          assertionVersion: request.assertionVersion, merkleRoot: canonicalMerkleRoot, isUpdate: true, direct: request, opts: { operationCtx: ctx, onPhase } },
         (keepingPhase) => send({ ...publisherUpdateOptions, onPhase: keepingPhase }))
         : await send(publisherUpdateOptions);
       if (isDirect && result.status === 'confirmed' && result.onChainResult) {
@@ -2381,7 +2384,7 @@ export class PublishMethods extends DKGAgentBase {
     }
 
     return result;
-    }));
+    }, { graph: { contextGraphId, subGraphName: opts?.subGraphName } }));
   }
 
   /**
@@ -4374,17 +4377,22 @@ export class PublishMethods extends DKGAgentBase {
     return { author: history.agentAddress, incomplete: false };
   }
 
+  /** The asset's lifecycle lock, for a recovery that says it runs and then tries once to take it. */
+  private static recoveryLifecycleKey(
+    agent: DKGAgent, { contextGraphId, name, agentAddress, subGraphName }: AsyncKnowledgeAssetVmPublishRecoveryInput['request'],
+  ): string {
+    return assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress ?? agent.defaultAgentAddress ?? agent.peerId, subGraphName);
+  }
+
   async finalizeRecoveredQueuedKnowledgeAssetVmPublish(
     this: DKGAgent,
     input: AsyncKnowledgeAssetVmPublishRecoveryInput,
   ): Promise<void> {
     // The queue job is the operation this recovery serves: every line it logs carries [from:<jobId>].
     const ctx = createOperationContext('publishFromSWM', input.job.jobId);
-    const { contextGraphId, name, agentAddress, subGraphName } = input.request;
     try {
       // It tries only once for the lifecycle lock, so nothing may take that to record the version it confirms.
-      await whileVmPublishRuns(this.publisher,
-        assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress ?? this.defaultAgentAddress ?? this.peerId, subGraphName),
+      await whileOwnPublishRuns(this, PublishMethods.recoveryLifecycleKey(this, input.request),
         () => this._finalizeRecoveredQueuedKnowledgeAssetVmPublish(input, ctx));
     } catch (error) {
       // One line when the reason appears or changes, then summaries: see the module.
@@ -4628,14 +4636,10 @@ export class PublishMethods extends DKGAgentBase {
     // `stale-target` means a still-newer local version won the race. Do not
     // regress its pointer; the exact publish receipt is nevertheless repaired.
     if (materialization !== 'stale-target') {
-      const author = request.agentAddress ?? this.defaultAgentAddress ?? this.peerId;
-      const lifecycleKey = assertionLifecycleWriteLockKey(
-        request.contextGraphId, request.name, author, request.subGraphName,
-      );
       throwIfRecoveryDeadlineReached(signal);
       // This finalizer holds the queue's global claim lock. Never wait behind
       // a lifecycle writer, which can itself need queue admission.
-      const lifecycleRepair = await tryWithKeyedLocks(this.writeLocks, [lifecycleKey], async () => {
+      const lifecycleRepair = await tryWithKeyedLocks(this.writeLocks, [PublishMethods.recoveryLifecycleKey(this, request)], async () => {
         throwIfRecoveryDeadlineReached(signal);
         const lifecycleAuthor = await this._resolveRecoveredKnowledgeAssetVmLifecycleAuthor(request);
         throwIfRecoveryDeadlineReached(signal);

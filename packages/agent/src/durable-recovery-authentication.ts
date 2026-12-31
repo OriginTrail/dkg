@@ -144,8 +144,9 @@ export async function authenticateDurableGraphScopedAsset(params: {
   deadline: number;
   signal?: AbortSignal;
   onRetry: (error: unknown, attempt: number, maxAttempts: number) => void;
+  onOtherRoot?: (latestRoot: string) => void;
 }) {
-  const { chain, asset, verifyContextGraphBinding, sharedViews, deadline, signal, onRetry } = params;
+  const { chain, asset, verifyContextGraphBinding, sharedViews, deadline, signal, onRetry, onOtherRoot } = params;
   const receivedAt = new Date();
   const deadlineError = createRpcTimeoutError(
     `Graph-scoped durable authentication for ${asset.ual} exceeded its context-graph deadline`,
@@ -186,7 +187,7 @@ export async function authenticateDurableGraphScopedAsset(params: {
               asset,
               verifyContextGraphBinding,
               receivedAt,
-              { signal: attemptController.signal, sharedViews },
+              { signal: attemptController.signal, sharedViews, onOtherRoot },
             ),
             attemptController.signal,
           );

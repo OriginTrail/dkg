@@ -18,7 +18,7 @@ import {
   swmKaWriteLockKey,
   withKeyedLocks,
   workspaceKnowledgeAssetHeadSubject,
-  workspacePublicQuadsDigest,
+  workspacePublicQuadsDigest, workspacePublicQuadsDigestAsStored,
   type PublishedKnowledgeAssetWorkspaceHead,
 } from '@origintrail-official/dkg-publisher';
 import {
@@ -393,7 +393,7 @@ async function reconcileFinalizedSwmTwinEvidence(params: {
     // confirmed assertion and private commitment before considering deletion.
     const vmQuads = await readLayer(evidence.vmGraph);
     if (!vmQuads) return 'vm-changed';
-    const vmDigest = workspacePublicQuadsDigest(vmQuads);
+    const vmDigest = workspacePublicQuadsDigest(vmQuads, evidence.expectedVmDigest);
     if (vmDigest !== evidence.expectedVmDigest) return 'vm-changed';
     const vmMetadata = await readExactVmMetadata(params.store, evidence);
     if (!vmMetadataMatchesEvidence(vmMetadata, evidence, vmQuads)) {
@@ -415,7 +415,7 @@ async function reconcileFinalizedSwmTwinEvidence(params: {
       if (swmQuads.length === 0) {
         return head.kind === 'inexact' ? 'inexact-head-without-data' : 'already-retired-finalized';
       }
-      if (workspacePublicQuadsDigest(swmQuads) !== vmDigest) return 'content-mismatch';
+      if (workspacePublicQuadsDigest(swmQuads, vmDigest) !== vmDigest) return 'content-mismatch';
       await retireAndInvalidate(params, evidence);
       return 'retired';
     }
@@ -428,7 +428,8 @@ async function reconcileFinalizedSwmTwinEvidence(params: {
       evidence,
       head.shareOperationId,
     );
-    if (!swmCommitmentMatchesEvidence(swmCommitment, evidence)) {
+    if (!swmCommitmentMatchesEvidence(swmCommitment, { ...evidence, expectedSwmCommitmentDigest:
+      workspacePublicQuadsDigestAsStored(vmQuads, evidence.expectedSwmCommitmentDigest, swmCommitment?.publicQuadsDigest) })) {
       return 'swm-commitment-mismatch';
     }
     const swmQuads = await readLayer(evidence.swmGraph);
@@ -440,7 +441,7 @@ async function reconcileFinalizedSwmTwinEvidence(params: {
       await retireAndInvalidate(params, evidence);
       return 'retired';
     }
-    if (workspacePublicQuadsDigest(swmQuads) !== vmDigest) return 'content-mismatch';
+    if (workspacePublicQuadsDigest(swmQuads, vmDigest) !== vmDigest) return 'content-mismatch';
     await retireAndInvalidate(params, evidence);
     return 'retired';
   });

@@ -11,8 +11,12 @@ const PAUSE_GRID_MS = 5_000;
 /** So many versions of one asset are remembered: an asset can be updated for years. */
 const MAX_VERSIONS = 8;
 
-interface MissingAsset extends MissingAssetSlot {
+/** A position in a graph, and the asset that is missing there. */
+interface MissingAt extends MissingAssetSlot {
   readonly kaId: string;
+}
+
+interface MissingAsset extends MissingAt {
   readonly merkleRoot: string;
 }
 
@@ -25,9 +29,7 @@ interface News {
   readonly met: readonly string[];
 }
 
-interface Rounds {
-  readonly localCgId: string;
-  readonly kaId: string;
+interface Rounds extends MissingAt {
   /** The news that these belong to: another version starts anew. */
   readonly since: number;
   /** How often every known peer was asked for the asset. */
@@ -57,7 +59,7 @@ export class VmRecoveryNewAssets {
   /** By the asset's id on chain. */
   private readonly news = new Map<string, News>();
   /** By its position in a graph: the asset that a pass found missing there last. */
-  private readonly missing = new Map<string, Omit<MissingAsset, 'merkleRoot'>>();
+  private readonly missing = new Map<string, MissingAt>();
   /** By position too. */
   private readonly rounds = new Map<string, Rounds>();
   private wake: { readonly at: number; readonly timer: ReturnType<typeof setTimeout> } | undefined;
@@ -75,7 +77,7 @@ export class VmRecoveryNewAssets {
     const known = this.news.get(kaId);
     const reported = updatedTo?.toLowerCase();
     if (reported === undefined ? known : known?.reported === reported || known?.met.includes(reported)) return [];
-    const slots = [...this.missing.values()].filter((asset) => asset.kaId === kaId);
+    const slots = [...this.known()].filter((asset) => asset.kaId === kaId);
     // A copy that is here in an older version is refreshed elsewhere.
     if (reported !== undefined && slots.length === 0) return [];
     this.remember(kaId, { since: this.options.now(), reported });
@@ -102,27 +104,31 @@ export class VmRecoveryNewAssets {
   }
 
   /** The asset is new, and nobody asks for it before its next round. */
-  waits(asset: Omit<MissingAsset, 'merkleRoot'>): boolean {
+  waits(asset: MissingAt): boolean {
     const rounds = this.rounds.get(keyOf(asset));
     return rounds !== undefined && rounds.since === this.newSince(asset.kaId) && rounds.nextAt > this.options.now();
   }
 
   /** Whether a pass for new assets leaves the position out: no asset is known to be missing there, or it is older or waits. */
   rests(slot: MissingAssetSlot): boolean {
-    // Many older ones can be found missing between two rounds, more than this node remembers.
     const kaId = (this.missing.get(keyOf(slot)) ?? this.rounds.get(keyOf(slot)))?.kaId;
     return kaId === undefined || this.newSince(kaId) === undefined || this.waits({ ...slot, kaId });
   }
 
   /** Whether a new asset of the graph is known to be missing that no pass has asked for in its present round. */
-  isDue(localCgId: string): boolean {
-    for (const asset of this.missing.values()) {
-      if (asset.localCgId === localCgId && this.newSince(asset.kaId) !== undefined && !this.waits(asset)) return true;
+  isDue({ localCgId, onChainCgId }: Omit<MissingAssetSlot, 'ordinal'>): boolean {
+    for (const asset of this.known()) {
+      // The graph can have been another one on chain before.
+      if (asset.localCgId === localCgId && asset.onChainCgId === onChainCgId
+        && this.newSince(asset.kaId) !== undefined && !this.waits(asset)) return true;
     }
     return false;
   }
 
-  /** A pass has asked for the asset, and nothing goes on at once: its pause begins, also when its round broke off. */
+  /**
+   * A pass has asked for the asset, and nothing goes on at once: its pause begins, also when its round broke off.
+   * A pause that runs already, because every known peer was asked, stays as it is.
+   */
   endRound(asset: MissingAsset): void {
     if (!this.waits(asset)) this.nextRoundAt(asset, Number.POSITIVE_INFINITY);
   }
@@ -140,7 +146,8 @@ export class VmRecoveryNewAssets {
     const pauseEnds = this.options.now() + VM_NEW_ASSET_PAUSE_MS * 2 ** (done - 1);
     const nextAt = Math.min(Math.round(pauseEnds / PAUSE_GRID_MS) * PAUSE_GRID_MS, then);
     rememberBounded(this.rounds, key, {
-      localCgId: asset.localCgId, kaId: asset.kaId, since, done, nextAt, wakes: nextAt < since + VM_NEW_ASSET_MS,
+      localCgId: asset.localCgId, onChainCgId: asset.onChainCgId, ordinal: asset.ordinal, kaId: asset.kaId,
+      since, done, nextAt, wakes: nextAt < since + VM_NEW_ASSET_MS,
     }, this.options.maxEntries);
     this.arm();
     return nextAt;
@@ -163,6 +170,12 @@ export class VmRecoveryNewAssets {
     this.missing.clear();
     this.rounds.clear();
     this.arm();
+  }
+
+  /** The assets known to be missing. Many older ones can be found missing between two rounds, more than `missing` holds. */
+  private *known(): Iterable<MissingAt> {
+    yield* this.missing.values();
+    for (const [key, rounds] of this.rounds) if (!this.missing.has(key)) yield rounds;
   }
 
   private newSince(kaId: string): number | undefined {

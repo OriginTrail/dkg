@@ -91,9 +91,9 @@ export function compileCiTopology(topology = CI_LANE_TOPOLOGY) {
         label: group.shards === 1 ? group.label ?? group.id : `${group.id} [${index + 1}/${group.shards}]`,
         sidecars: group.runner === 'agent' && AGENT_SHARD_POLICY.descriptors[index]?.reservedOverheadMs > 0,
         ...(group.runner === 'agent' ? {
-          // The longest agent shards take 13 to 14 minutes on hosted runners (2026-12),
-          // and a slow runner takes up to a third longer. The budget also has to hold
-          // setup and the upload of the coverage receipt.
+          // The longest agent shards are planned at 12 to 14 minutes (2026-12), and a
+          // slow hosted runner has taken about half as long again. The budget also has
+          // to hold setup and the upload of the coverage receipt.
           timeoutMinutes: 20,
         } : {}),
       });

@@ -67,6 +67,15 @@ async function hasShownOwner(host: OwnerPeerHost, contextGraphId: string, peerId
 }
 
 /**
+ * The peer this node knows as the owner's without asking anyone: the one that
+ * approved its join, otherwise the one the owner's wallet signed on last.
+ */
+export async function namedOwnerPeer(host: object, contextGraphId: string): Promise<string | undefined> {
+  return await approvingCuratorPeerId(host, contextGraphId)
+    ?? signedPeerWalletsOf(host).peerOf(contextGraphId, ownerOf(contextGraphId));
+}
+
+/**
  * Whether the peer has shown that it is a node of the graph's owner; asks it
  * when that is not known yet. An answer counts for as long as the proof holds.
  * Never throws: a failed question is a "no".

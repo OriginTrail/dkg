@@ -12,6 +12,8 @@ export interface DurableRootMaterializationIdentity {
   readonly kaUal: string;
   readonly assertionVersion: string;
   readonly shareOperationId: string;
+  /** The author's seal in the form that the share carried it, if the share came from another node with one. */
+  readonly authorSeal?: Uint8Array;
 }
 
 /** One metadata subject that must share the root SWM graph's atomic commit. */
@@ -19,6 +21,12 @@ export interface DurableRootAtomicCompanion {
   readonly graphUri: string;
   readonly subject: string;
   readonly quads: readonly Quad[];
+  /**
+   * Asked right before the write, when what the resolver holds already protects
+   * the answer: whether the graph with this content needs the companion's quads.
+   * If it does not, only the graph is replaced, and `settle` hears `false`.
+   */
+  readonly isNeededFor?: (quads: readonly Quad[]) => Promise<boolean>;
   /**
    * `true` is a known compound commit, `false` a clean capability refusal,
    * and `undefined` preserves conservative state after indeterminate dispatch.
@@ -63,6 +71,9 @@ export async function tryReplaceGraphWithDurableRootCompanionAtomically(
 
   let outcome: boolean | undefined = false;
   try {
+    if (companion.isNeededFor !== undefined && !await companion.isNeededFor(quads)) {
+      return await tryReplaceGraphAtomically(store, graphUri, [...quads], options);
+    }
     // Once dispatched, a rejection may describe either complete atomic
     // outcome. Only an explicit false is a proven preflight non-commit.
     outcome = undefined;

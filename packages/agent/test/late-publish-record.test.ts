@@ -1,175 +1,22 @@
-import { MockChainAdapter, RpcEndpointsExhaustedError, createRpcTimeoutError, type CanonicalFinalizationReceipt, type PublishTransactionResolution } from '@origintrail-official/dkg-chain';
-import { TypedEventBus, buildAuthorAttestationTypedData, contextGraphMetaUri, createOperationContext } from '@origintrail-official/dkg-core';
-import { TripleStoreAsyncLiftPublisher, readLocallyTrustedKnowledgeAssetControlEnvelope, type DKGPublisher } from '@origintrail-official/dkg-publisher';
-import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { RpcEndpointsExhaustedError, createRpcTimeoutError } from '@origintrail-official/dkg-chain';
+import { TripleStoreAsyncLiftPublisher, type DKGPublisher } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AssertionFinalizeResult } from '../src/assertion-finalize-types.js';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { DKGAgent } from '../src/dkg-agent.js';
 import { ConfirmedCatalogObligationErrorV1 } from '../src/confirmed-catalog-obligation-error.js';
-import { settleUnconfirmedPublishes } from '../src/late-publish-record.js';
 import { openPublishWait } from '../src/internal/open-publish-wait.js';
-import { NamedKaRecoveryPendingLog } from '../src/named-ka-recovery-pending-log.js';
-import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
-import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
-import { createPromotionAgentForTest } from './_helpers/promotion-agent.js';
-
-const contextGraphId = 'late';
-const name = 'asset';
-const wallet = new ethers.Wallet(`0x${'42'.repeat(32)}`);
-const kav10Address = `0x${'11'.repeat(20)}`;
-const txHash = `0x${'ab'.repeat(32)}`;
-const replacedBy = `0x${'ef'.repeat(32)}`;
-const MINUTE = 60_000;
-const RECORDS = 'urn:dkg:local:unconfirmed-publishes';
-
-/** The chain's answer about the publish transaction is set by each test. */
-class PublishChain extends MockChainAdapter {
-  answers = new Map<string, PublishTransactionResolution>();
-  constructor() { super('mock:31337'); }
-  override async getKnowledgeAssetsLifecycleAddress() { return kav10Address; }
-  override async resolvePublishTransaction(hash: string): Promise<PublishTransactionResolution> {
-    return this.answers.get(hash) ?? { status: 'not-found' };
-  }
-  /** The transaction is mined and final, and the asset exists on chain with `merkleRoot`. */
-  confirm(asset: AssertionFinalizeResult, merkleRoot = asset.merkleRoot, hash = txHash) {
-    const kaId = asset.reservedKaId!;
-    const receipt: CanonicalFinalizationReceipt = {
-      txHash: hash, blockNumber: 7, blockHash: `0x${'cd'.repeat(32)}`, txIndex: 0, merkleRoot,
-      publisherAddress: wallet.address, authorAddress: wallet.address, batchId: kaId, kaId, startKAId: kaId, endKAId: kaId,
-    };
-    this.readKnowledgeAssetVersionSnapshot = async () => ({ latestRoot: ethers.hexlify(merkleRoot), rootCount: 1n,
-      latestAuthor: wallet.address, latestPublisher: wallet.address, blockNumber: 7 });
-    this.getMerkleRootCount = async () => 1n;
-    this.getLatestMerkleRoot = async () => merkleRoot;
-    this.getLatestMerkleRootAuthor = async () => wallet.address;
-    this.getKAContextGraphId = async () => 5n;
-    this.isContextGraphActiveOnChain = async () => true;
-    this.getContextGraphAccessPolicy = async () => 0;
-    this.answers.set(hash, { status: 'confirmed', publish: { ...receipt, blockTimestamp: 0 }, canonicalReceipt: receipt });
-  }
-}
+import { keepTransaction, readRecords } from '../src/late-publish-store.js';
+import { MINUTE, RECORDS, contextGraphId, kav10Address, latePublishFixture, name, replacedBy, txHash, wallet } from './_helpers/late-publish.js';
+import { timerTurn } from './_helpers/timer-turn.js';
 
 describe('a first publish whose transaction is mined after the wait for it ended', () => {
-  let store: OxigraphStore;
-  let chain: PublishChain;
-  const allocator = makeTestKaNumberAllocator();
-  beforeEach(() => { store = new OxigraphStore(); chain = new PublishChain(); });
-  afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); return store.close(); });
-  const later = (ms: number) => vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + ms });
-
-  /** A node process over the same store. Its publish signs `txHash`, then the wait for the receipt ends. */
-  async function startNode() {
-    const { agent, publisher } = await createPromotionAgentForTest(store, { agentAddress: wallet.address, peerId: 'peer', chain });
-    const send = vi.fn(async (...[, , options]: Parameters<DKGAgent['publishFromSharedMemory']>): Promise<never> => {
-      // The contract refuses a second mint of the asset's id.
-      if (chain.answers.get(txHash)?.status === 'confirmed') throw new Error('KaIdAlreadyMinted');
-      await options!.onPhase?.(`chain:txsigned:tx-${txHash}`, 'start');
-      recordsAtSend.push((await records()).length);
-      throw createRpcTimeoutError(`tx ${txHash} timed out waiting for a receipt`, { txHash });
-    });
-    Object.assign(agent, {
-      kaNumberAllocator: allocator, writeLocks: new Map(), reconciledKaAuthors: new Set(), localAgents: new Map(),
-      eventBus: new TypedEventBus(), namedKaRecoveryPendingLog: new NamedKaRecoveryPendingLog(),
-      resolveFinalizedAssertionPublishAuthor: async () => wallet.address,
-      getContextGraphOnChainId: async () => '5', invalidateListContextGraphsCache: () => {}, observeRfc64ConfirmedVmV1: async () => {},
-      publishFromSharedMemory: send, node: { peerId: 'peer' },
-      publishedNamedKaVmLifecycleWriter: (input: Parameters<typeof applyPublishedNamedKaVmLifecycle>[1]) =>
-        applyPublishedNamedKaVmLifecycle(store, input),
-    });
-    return { agent: agent as DKGAgent, publisher, send,
-      publish: () => (agent as DKGAgent).publishFromFinalizedAssertion(contextGraphId, name),
-      history: () => agent.assertion.history(contextGraphId, name, { agentAddress: wallet.address }) };
-  }
-  let recordsAtSend: number[] = [];
-  const records = async () => {
-    const found = await store.query(`SELECT ?tx WHERE { GRAPH <${RECORDS}> { ?tx <${RECORDS}:record> ?r } }`);
-    return found.type === 'bindings' ? found.bindings : [];
-  };
-
-  const META = contextGraphMetaUri(contextGraphId);
-  /** The access settings that this node keeps as its own for the published version. */
-  async function ownSettings(ual: string) {
-    const rows = await store.query(`CONSTRUCT { <${ual}> ?p ?o } WHERE { GRAPH <${META}> { <${ual}> ?p ?o } }`);
-    return readLocallyTrustedKnowledgeAssetControlEnvelope(store, META, ual, rows.type === 'quads' ? rows.quads : []);
-  }
-
-  const seal = ({ agent }: { agent: DKGAgent }): Promise<AssertionFinalizeResult> =>
-    agent.assertion.finalize(contextGraphId, name, {
-      authorAgentAddress: wallet.address,
-      authorSignTypedData: async (typed: ReturnType<typeof buildAuthorAttestationTypedData>) => {
-        const signature = ethers.Signature.from(await wallet.signTypedData(typed.domain, typed.types, typed.message));
-        return { r: ethers.getBytes(signature.r), vs: ethers.getBytes(signature.yParityAndS) };
-      },
-    } as never);
-  async function sealAndShare(node: { agent: DKGAgent }) {
-    const sealed = await seal(node);
-    await node.agent.assertion.promote(contextGraphId, name);
-    return sealed;
-  }
-  const reopen = ({ agent }: { agent: DKGAgent }) =>
-    agent.assertion.pullFrom(contextGraphId, name, 'swm', { onConflict: 'replace' });
-  const writeFirst = ({ agent }: { agent: DKGAgent }, withPrivatePart: boolean) =>
-    agent.assertion.write(contextGraphId, name, { public: { '@id': 'urn:asset', 'urn:label': 'first' },
-      ...(withPrivatePart ? { private: { '@id': 'urn:asset', 'urn:secret': 'hidden' } } : {}) } as never);
-  /** The steps the answer to an edited asset names. */
-  async function restoreFirst(node: { agent: DKGAgent }, withPrivatePart: boolean) {
-    await reopen(node);
-    await node.agent.assertion.discard(contextGraphId, name);
-    // `wm/write` does this itself for a discarded asset.
-    await node.agent.assertion.create(contextGraphId, name);
-    await writeFirst(node, withPrivatePart);
-    await sealAndShare(node);
-  }
-  const edit = ({ agent }: { agent: DKGAgent }) =>
-    agent.assertion.write(contextGraphId, name, { public: { '@id': 'urn:asset', 'urn:label': 'second' } } as never);
-
-  /** The chain sweep finds the asset by itself and moves its public content to verified memory. */
-  const reconcile = async ({ agent }: { agent: DKGAgent }, sealed: AssertionFinalizeResult) => {
-    await expect(agent.getOrCreateFinalizationHandler().handleChainReconciledKC({
-      contextGraphId, onChainCgId: '5', ual: sealed.kaUal, merkleRoot: sealed.merkleRoot, publisherAddress: wallet.address,
-      kaId: sealed.reservedKaId!, batchId: sealed.reservedKaId!, versionBlock: 7, authorAddress: wallet.address,
-    }, createOperationContext('system'))).resolves.toBe('promoted');
-    await agent['workLifetime'].drain();
-  };
-
-  /** The newer draft is numbered as the second version, and the node plans its publish as an update. */
-  async function expectNextPublishIsUpdate(node: { agent: DKGAgent }, first: AssertionFinalizeResult) {
-    const second = await sealAndShare(node);
-    expect(second.merkleRoot).not.toEqual(first.merkleRoot);
-    expect(await node.agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name)).toMatchObject({
-      assertionVersion: '2', kaUal: first.kaUal, sealMerkleRoot: ethers.hexlify(second.merkleRoot),
-      vmCurrentAssertion: ethers.hexlify(first.merkleRoot).slice(2) });
-  }
-
-  async function timedOutPublish({ withPrivatePart = true } = {}) {
-    recordsAtSend = [];
-    const node = await startNode();
-    const { assertion } = node.agent;
-    await assertion.create(contextGraphId, name);
-    await writeFirst(node, withPrivatePart);
-    const sealed = await sealAndShare(node);
-    await expect(node.publish()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash });
-    expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
-    return { ...node, sealed };
-  }
-
-  async function expectRecorded({ history, publisher }: Awaited<ReturnType<typeof startNode>>, sealed: AssertionFinalizeResult) {
-    expect(await history()).toMatchObject({ state: 'published', memoryLayer: 'VM',
-      vmCurrentAssertion: ethers.hexlify(sealed.merkleRoot).slice(2) });
-    expect(await publisher.hasSwmShareComplete(contextGraphId, name, wallet.address)).toBe(false);
-    expect(await records()).toEqual([]);
-  }
-
-  /** The next recovery records the asset, and only its catalog update fails. */
-  function failCatalogUpdateOnce({ agent }: { agent: DKGAgent }) {
-    const record = vi.spyOn(agent, 'finalizeRecoveredQueuedKnowledgeAssetVmPublish');
-    const finalize = Object.getPrototypeOf(agent).finalizeRecoveredQueuedKnowledgeAssetVmPublish;
-    record.mockImplementationOnce(async (input) => {
-      await finalize.call(agent, input);
-      throw new ConfirmedCatalogObligationErrorV1({} as never, undefined, new Error('catalog is busy'));
-    });
-  }
+  const late = latePublishFixture();
+  const {
+    later, startNode, recordsAtSend, records, META, ownSettings, seal, sealAndShare, reopen, writeFirst, restoreFirst, edit,
+    reconcile, expectNextPublishIsUpdate, timedOutPublish, expectRecorded, failCatalogUpdateOnce,
+  } = late;
+  let { store, chain } = late;
+  beforeEach(() => { ({ store, chain } = late); });
 
   it('is recorded by the timer after a restart, without a second transaction', async () => {
     const { sealed } = await timedOutPublish();
@@ -177,11 +24,11 @@ describe('a first publish whose transaction is mined after the wait for it ended
     expect(recordsAtSend).toEqual([1]);
     const restarted = await startNode();
     chain.answers.set(txHash, { status: 'pending-mempool' });
-    await settleUnconfirmedPublishes(restarted.agent);
+    await timerTurn(restarted.agent);
     expect(await restarted.history()).not.toMatchObject({ state: 'published' });
 
     chain.confirm(sealed);
-    await settleUnconfirmedPublishes(restarted.agent);
+    await timerTurn(restarted.agent);
     await expectRecorded(restarted, sealed);
     // Its access settings are among the node's own, as after a publish in time.
     expect(await ownSettings(sealed.kaUal)).toEqual({ accessPolicy: 'ownerOnly', publisherPeerId: 'peer', allowedPeers: [] });
@@ -200,7 +47,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
       return outcome;
     });
     chain.confirm(sealed);
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     expect(written).toHaveBeenCalledOnce();
     await expectRecorded(node, sealed);
     expect(await ownSettings(sealed.kaUal)).toEqual({ accessPolicy: 'ownerOnly', publisherPeerId: 'peer', allowedPeers: [] });
@@ -230,36 +77,10 @@ describe('a first publish whose transaction is mined after the wait for it ended
     expect(await ownSettings(sealed.kaUal)).toEqual({ accessPolicy: 'public', publisherPeerId: 'peer', allowedPeers: [] });
   });
 
-  it.each(['is still shared', 'is a draft with other content'])(
-    'is recorded as the publish of another node when its own transaction fails later, while it %s', async (own) => {
-      const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
-      const isEdited = own !== 'is still shared';
-      if (isEdited) {
-        await reopen(node);
-        await edit(node);
-      }
-      // The version is on the chain, by another transaction. The one of this node still waits.
-      chain.confirm(sealed);
-      chain.answers.set(txHash, { status: 'pending-mempool' });
-      await reconcile(node, sealed);
-      await settleUnconfirmedPublishes(node.agent);
-      await node.agent['workLifetime'].drain();
-      expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
-
-      chain.answers.set(txHash, { status: 'reverted' });
-      await settleUnconfirmedPublishes(node.agent);
-      await node.agent['workLifetime'].drain();
-
-      expect(await records()).toEqual([]);
-      expect(node.send).toHaveBeenCalledOnce();
-      if (isEdited) await expectNextPublishIsUpdate(node, sealed);
-      else await expectRecorded(node, sealed);
-    });
-
   it('is not recorded when the transaction carries other content', async () => {
     const { sealed, ...node } = await timedOutPublish();
     chain.confirm(sealed, new Uint8Array(32).fill(9));
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     await expect(node.publish()).rejects.toThrow('does not match queued seal');
     expect(await node.history()).not.toMatchObject({ state: 'published' });
     expect(await node.publisher.hasSwmShareComplete(contextGraphId, name, wallet.address)).toBe(true);
@@ -322,13 +143,15 @@ describe('a first publish whose transaction is mined after the wait for it ended
 
     it('still keeps the hash when an earlier publish had signed the same transaction', async () => {
       const node = await timedOutPublish();
+      const earlier = await readRecords(store);
       later(3 * MINUTE);
       node.send.mockImplementationOnce(async (_graph, _selection, options) => {
         await options!.onPhase?.(`chain:txsigned:tx-${txHash}`, 'start');
+        expect(await readRecords(store)).toHaveLength(2);
         throw refusal;
       });
       await expect(node.publish()).rejects.toBe(refusal);
-      expect(await records()).not.toEqual([]);
+      expect(await readRecords(store)).toEqual(earlier);
     });
   });
 
@@ -346,7 +169,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
     await reopen(node);
     await edit(node);
     chain.confirm(sealed);
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     expect(await node.history()).toMatchObject({ vmCurrentAssertion: ethers.hexlify(sealed.merkleRoot).slice(2) });
     expect(await records()).toEqual([]);
     await expectNextPublishIsUpdate(node, sealed);
@@ -359,12 +182,17 @@ describe('a first publish whose transaction is mined after the wait for it ended
     chain.confirm(sealed);
     await reconcile(node, sealed);
     // The transaction itself is not found for a while, so the edited content is shared without waiting for it. That the
-    // version is here already is not recorded, as when the store is busy.
+    // version is here already is not recorded, because the store is busy. That does not fail the share.
     chain.answers.delete(txHash);
     later(3 * MINUTE);
-    const record = vi.spyOn(node.agent, 'recordVersionConfirmed').mockResolvedValue();
-    await sealAndShare(node);
-    record.mockRestore();
+    const written = vi.spyOn(node.agent, 'publishedNamedKaVmLifecycleWriter').mockRejectedValue(new Error('the store is busy'));
+    const warned = vi.spyOn(node.agent['log'], 'warn');
+    const edited = await sealAndShare(node);
+    expect(written).toHaveBeenCalled();
+    expect(warned).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('is not recorded as published yet: the store is busy'));
+    written.mockRestore();
+    expect(await node.history()).toMatchObject({ state: 'promoted', swmCurrentAssertion: ethers.hexlify(edited.merkleRoot).slice(2) });
+    expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
     chain.confirm(sealed);
     if (catalogFails) failCatalogUpdateOnce(node);
 
@@ -373,122 +201,11 @@ describe('a first publish whose transaction is mined after the wait for it ended
     expect(await node.history()).toMatchObject({ vmCurrentAssertion: ethers.hexlify(sealed.merkleRoot).slice(2) });
     expect(await node.publisher.hasSwmShareComplete(contextGraphId, name, wallet.address)).toBe(true);
     expect(await records()).toHaveLength(catalogFails ? 1 : 0);
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     expect(await records()).toEqual([]);
     await reopen(node);
     await expectNextPublishIsUpdate(node, sealed);
     expect(node.send).toHaveBeenCalledOnce();
-  });
-
-  it('is recorded before edited content gets its number, also while no node knows the transaction', async () => {
-    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
-    await reopen(node);
-    await edit(node);
-    chain.confirm(sealed);
-    await reconcile(node, sealed);
-    chain.answers.delete(txHash);
-    later(3 * MINUTE);
-
-    await expectNextPublishIsUpdate(node, sealed);
-
-    // It is kept, because only it brings the access settings.
-    expect(await records()).toHaveLength(1);
-    chain.confirm(sealed);
-    await settleUnconfirmedPublishes(node.agent);
-    expect(await records()).toEqual([]);
-    expect(await ownSettings(sealed.kaUal)).toEqual({ accessPolicy: 'public', publisherPeerId: 'peer', allowedPeers: [] });
-    expect(await node.agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name)).toMatchObject({ assertionVersion: '2' });
-  });
-
-  it.each([
-    ['another node publishes it', true],
-    ['the timer asks again', false],
-  ])('is recorded although its transaction is still open after a quarter of an hour, when %s, and gets its access settings once that is mined', async (_when, isPublishedLate) => {
-    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
-    chain.confirm(sealed);
-    chain.answers.set(txHash, { status: 'pending-mempool' });
-    if (isPublishedLate) later(16 * MINUTE);
-    await reconcile(node, sealed);
-    if (!isPublishedLate) {
-      // Its own transaction could still record it, so far.
-      expect(await node.history()).toMatchObject({ state: 'promoted' });
-      later(16 * MINUTE);
-      await settleUnconfirmedPublishes(node.agent);
-    }
-    expect(await node.history()).toMatchObject({ state: 'published' });
-    expect(await records()).toHaveLength(1);
-
-    chain.confirm(sealed);
-    await settleUnconfirmedPublishes(node.agent);
-    await expectRecorded(node, sealed);
-    expect(await ownSettings(sealed.kaUal)).toEqual({ accessPolicy: 'public', publisherPeerId: 'peer', allowedPeers: [] });
-  });
-
-  it('is not recorded while a second transaction for it is open, although the first one has failed', async () => {
-    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
-    chain.answers.set(txHash, { status: 'pending-mempool' });
-    later(16 * MINUTE);
-    node.send.mockImplementationOnce(async (...[, , options]) => {
-      await options!.onPhase?.(`chain:txsigned:tx-${replacedBy}`, 'start');
-      throw createRpcTimeoutError(`tx ${replacedBy} timed out waiting for a receipt`, { txHash: replacedBy });
-    });
-    await expect(node.publish()).rejects.toMatchObject({ txHash: replacedBy });
-    expect(await records()).toHaveLength(2);
-    chain.confirm(sealed);
-    chain.answers.set(txHash, { status: 'reverted' }).set(replacedBy, { status: 'pending-mempool' });
-    await reconcile(node, sealed);
-
-    await settleUnconfirmedPublishes(node.agent);
-    expect(await records()).toHaveLength(1);
-    expect(await node.history()).toMatchObject({ state: 'promoted' });
-
-    chain.answers.set(replacedBy, { status: 'reverted' });
-    await settleUnconfirmedPublishes(node.agent);
-    await expectRecorded(node, sealed);
-  });
-
-  it.each([['first', txHash, replacedBy], ['second', replacedBy, txHash]])('is not recorded while one of its two transactions is open, although no node knows the %s one', async (_which, unknown, open) => {
-    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
-    chain.answers.set(txHash, { status: 'reverted' });
-    // The repeat signs that transaction again, and later a faster one in its place.
-    node.send.mockImplementationOnce(async (...[, , options]) => {
-      await options!.onPhase?.(`chain:txsigned:tx-${txHash}`, 'start');
-      later(MINUTE);
-      await options!.onPhase?.(`chain:txreplaced:tx-${replacedBy}`, 'start');
-      throw createRpcTimeoutError(`tx ${replacedBy} timed out waiting for a receipt`, { txHash: replacedBy });
-    });
-    await expect(node.publish()).rejects.toMatchObject({ txHash: replacedBy });
-    chain.confirm(sealed);
-    chain.answers.delete(unknown);
-    chain.answers.set(open, { status: 'pending-mempool' });
-    later(5 * MINUTE);
-    await reconcile(node, sealed);
-
-    // Both stay kept: an unknown transaction can turn up again.
-    await settleUnconfirmedPublishes(node.agent);
-    expect(await records()).toHaveLength(2);
-    expect(await node.history()).toMatchObject({ state: 'promoted' });
-
-    later(15 * MINUTE);
-    await settleUnconfirmedPublishes(node.agent);
-    expect(await node.history()).toMatchObject({ state: 'published' });
-  });
-
-  it('is recorded before the recovery of its queue job, which then adds its receipt', async () => {
-    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
-    chain.confirm(sealed);
-    // What the recovery of a job gets. A job keeps no transaction beside itself.
-    const recovery = vi.spyOn(node.agent, 'finalizeRecoveredQueuedKnowledgeAssetVmPublish').mockRejectedValueOnce(new Error('stopped'));
-    await settleUnconfirmedPublishes(node.agent);
-    const [input] = recovery.mock.calls[0]!;
-    await store.deleteByPattern({ graph: RECORDS });
-    await reconcile(node, sealed);
-    expect(await node.history()).toMatchObject({ state: 'published' });
-
-    await node.agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish(input);
-
-    await expectRecorded(node, sealed);
-    expect(await store.query(`ASK { GRAPH <${META}> { ?asset ?p "${txHash}" } }`)).toMatchObject({ value: true });
   });
 
   it('holds back edited content, and is recorded once its own content, which that replaced, is shared again', async () => {
@@ -502,7 +219,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
     await expect(node.publish()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash });
 
     chain.confirm(sealed);
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     await expect(node.publish()).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE',
       message: expect.stringContaining('you need your own copy of that content') });
     expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
@@ -521,7 +238,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
     later(3 * MINUTE);
     await seal(node);
     chain.confirm(sealed);
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
     expect(await records()).toHaveLength(1);
 
@@ -545,24 +262,41 @@ describe('a first publish whose transaction is mined after the wait for it ended
     expect(await records()).toHaveLength(1);
   });
 
+  /** Transactions of other assets that are kept as well, the first one signed at `signedAtMs`. */
+  async function keepOthers(count: number, signedAtMs: number): Promise<string[]> {
+    const [own] = await readRecords(store);
+    const others = Array.from({ length: count }, (_, index) => ({ ...own!, txHash: `0x${(index + 1).toString(16).padStart(64, '0')}`,
+      signedAtMs: signedAtMs + index, request: { ...own!.request, kaUal: `${own!.request.kaUal}${index}` } }));
+    for (const other of others) await keepTransaction(store, other);
+    return others.map((other) => other.txHash);
+  }
+
+  it('is recorded in the next turn also when a whole turn of others failed, and only wait to be forgotten', async () => {
+    const { sealed, ...node } = await timedOutPublish();
+    const others = await keepOthers(20, Date.now() - 30 * MINUTE);
+    for (const hash of others) chain.answers.set(hash, { status: 'reverted' });
+    const look = vi.spyOn(node.agent, 'recordVersionConfirmed').mockResolvedValue(false); // The chain doesn't answer.
+    await timerTurn(node.agent);
+    expect(look).toHaveBeenCalledTimes(20);
+    expect(await records()).toHaveLength(21);
+
+    chain.confirm(sealed);
+    await timerTurn(node.agent);
+    expect(await node.history()).toMatchObject({ state: 'published' });
+    expect((await readRecords(store)).map((record) => record.txHash).sort(), 'the others are looked at again').toEqual(others);
+    look.mockResolvedValue(true);
+    for (let turn = 0; turn < 2; turn++) await timerTurn(node.agent);
+    expect(await records()).toEqual([]);
+  });
+
   it('gives every old transaction a turn when there are more than one turn asks about', async () => {
     const { agent } = await timedOutPublish();
-    const found = await store.query(`SELECT ?r WHERE { GRAPH <${RECORDS}> { ?tx <${RECORDS}:record> ?r } }`);
-    const first = JSON.parse(Buffer.from((found as { bindings: Record<string, string>[] }).bindings[0]!['r']!.split('"')[1]!, 'base64url').toString());
-    const hashes = Array.from({ length: 45 }, (_, index) => `0x${(index + 1).toString(16).padStart(64, '0')}`);
-    await store.insert(hashes.flatMap((hash, index) => {
-      const record = { ...first, txHash: hash, signedAtMs: Date.now() - 120 * MINUTE + index };
-      return [
-        { graph: RECORDS, subject: `${RECORDS}:${hash}`, predicate: `${RECORDS}:ual`, object: `"${first.request.kaUal}"` },
-        { graph: RECORDS, subject: `${RECORDS}:${hash}`, predicate: `${RECORDS}:record`,
-          object: `"${Buffer.from(JSON.stringify(record)).toString('base64url')}"` },
-      ];
-    }));
+    const hashes = await keepOthers(45, Date.now() - 120 * MINUTE);
     const ask = vi.spyOn(chain, 'resolvePublishTransaction');
     const asked = () => new Set(ask.mock.calls.map(([hash]) => hash));
-    await settleUnconfirmedPublishes(agent);
+    await timerTurn(agent);
     expect(asked()).toEqual(new Set(hashes.slice(0, 20)));
-    for (let turn = 1; turn <= 20; turn++) await settleUnconfirmedPublishes(agent);
+    for (let turn = 1; turn <= 20; turn++) await timerTurn(agent);
     expect(asked()).toEqual(new Set([txHash, ...hashes]));
   });
 
@@ -585,7 +319,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
     expect(recordsAtSend).toEqual([failures === 1 ? 1 : 0]);
     await vi.waitFor(async () => expect(await records()).toHaveLength(1), { timeout: 4_000 });
     chain.confirm(sealed);
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     await expectRecorded(node, sealed);
   });
 
@@ -634,10 +368,10 @@ describe('a first publish whose transaction is mined after the wait for it ended
   it('is asked about once when a timer turn starts before the last one ended', async () => {
     const { agent } = await timedOutPublish();
     const ask = vi.spyOn(chain, 'resolvePublishTransaction').mockImplementationOnce(async () => {
-      await settleUnconfirmedPublishes(agent);
+      await timerTurn(agent);
       return { status: 'pending-mempool' };
     });
-    await settleUnconfirmedPublishes(agent);
+    await timerTurn(agent);
     expect(ask).toHaveBeenCalledOnce();
   });
 
@@ -651,11 +385,11 @@ describe('a first publish whose transaction is mined after the wait for it ended
     const publish = node.publish().catch((error: Error) => error.message);
     await vi.waitFor(() => expect(node.send).toHaveBeenCalledTimes(2));
     const ask = vi.spyOn(chain, 'resolvePublishTransaction');
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     expect(ask).not.toHaveBeenCalled();
     end();
     expect(await publish).toBe('ended');
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     expect(ask).toHaveBeenCalledOnce();
   });
 
@@ -734,11 +468,11 @@ describe('a first publish whose transaction is mined after the wait for it ended
     node.send.mockImplementationOnce(async (_graph, _selection, options) => {
       await options!.onPhase?.(`chain:txreplaced:tx-${txHash}`, 'start');
       chain.confirm(sealed);
-      await settleUnconfirmedPublishes(node.agent);
+      await timerTurn(node.agent);
       throw new Error((await node.history())!.state);
     });
     await expect(node.publish()).rejects.not.toThrow('published');
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     await expectRecorded(node, sealed);
   });
 
@@ -903,7 +637,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
       await expect(node.agent.settleOpenPublish(sealed.kaUal)).resolves.toBe(true);
       expect(await node.history()).toMatchObject({ state: 'published' });
       expect(await records()).toHaveLength(1);
-      await settleUnconfirmedPublishes(node.agent);
+      await timerTurn(node.agent);
       await expectRecorded(node, sealed);
     });
 
@@ -912,7 +646,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
       await store.dropGraph(RECORDS);
       const ask = vi.spyOn(chain, 'resolvePublishTransaction');
       await expect(node.agent.settleOpenPublish(sealed.kaUal)).resolves.toBe(false);
-      await settleUnconfirmedPublishes(node.agent);
+      await timerTurn(node.agent);
       const query = vi.spyOn(store, 'query');
       await expect(node.agent.settleOpenPublish(sealed.kaUal)).resolves.toBe(false);
       expect(query).not.toHaveBeenCalled();
@@ -929,7 +663,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
         await during;
         return query(...args);
       });
-      await settleUnconfirmedPublishes(node.agent);
+      await timerTurn(node.agent);
       expect(await during).toBe('RPC_TIMEOUT');
     });
   });
@@ -987,10 +721,10 @@ describe('a first publish whose transaction is mined after the wait for it ended
     it('drops a record that stayed once a newer version is published, with one line in the log', async () => {
       const { agent, history, dropped, second } = await replacedWithRecordLeft();
       const finalize = vi.spyOn(agent, 'finalizeRecoveredQueuedKnowledgeAssetVmPublish');
-      await settleUnconfirmedPublishes(agent);
+      await timerTurn(agent);
       expect(await records()).toEqual([]);
       expect(finalize).not.toHaveBeenCalled();
-      await settleUnconfirmedPublishes(agent);
+      await timerTurn(agent);
       expect(dropped()).toHaveLength(1);
       expect(await history()).toMatchObject({ state: 'published', vmCurrentAssertion: ethers.hexlify(second.merkleRoot).slice(2) });
     });
@@ -1002,7 +736,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
     ])('keeps the record while the chain %s', async (_case, answer) => {
       const { agent, dropped, onChain } = await replacedWithRecordLeft();
       onChain(answer);
-      await settleUnconfirmedPublishes(agent);
+      await timerTurn(agent);
       expect(await records()).toHaveLength(1);
       expect(dropped()).toEqual([]);
     });
@@ -1010,9 +744,58 @@ describe('a first publish whose transaction is mined after the wait for it ended
     it('keeps the record while the node names other content without a newer version of its own', async () => {
       const { agent, dropped, sealed } = await replacedWithRecordLeft();
       await store.deleteByPattern({ subject: sealed.kaUal, predicate: 'http://dkg.io/ontology/assertionVersion' });
-      await settleUnconfirmedPublishes(agent);
+      await timerTurn(agent);
       expect(await records()).toHaveLength(1);
       expect(dropped()).toEqual([]);
     });
+  });
+});
+
+describe('a publish transaction that an earlier release has kept', () => {
+  const late = latePublishFixture();
+
+  it('is recorded and forgotten after the update of the node', async () => {
+    // What release 10.2.7 has written, field by field. It must not come from the code that writes these records now.
+    const kept = {
+      txHash: '0xabababababababababababababababababababababababababababababababab', signedAtMs: 1798580100495,
+      request: {
+        contextGraphId: 'late', name: 'asset', agentAddress: '0x17c5185167401eD00cF5F5b2fc97D9BBfDb7D025',
+        shareOperationId: 'my985jep-wnurj3', catalogObligationRequired: false, roots: [], contentScopeVersion: 2,
+        kaUal: 'did:dkg:mock:31337/0x17c5185167401ed00cf5f5b2fc97d9bbfdb7d025/0', assertionVersion: '1',
+        publicTripleCount: 1,
+        privateMerkleRoot: '0xb7d2411c73e119cffba70a7b9e826e0caaf99a7019d235f40469f480c6612ff1',
+        privateTripleCount: 1, accessPolicy: 'public',
+        seal: {
+          merkleRoot: '0x68400fe01a2112cb27b7b91c1245ecd88f13a438366ae846b476dfc03855261d',
+          authorAddress: '0x17c5185167401eD00cF5F5b2fc97D9BBfDb7D025',
+          signature: {
+            r: '0x5d428329bf6a3d6d776033cab06eb3ec2d3bbd83cb686910eb07d0800b65ad80',
+            vs: '0x7c4113aed39c0f0d46808bcbcb905086b329baac191de70f09dd710e160f285d',
+          },
+          schemeVersion: 1,
+          reservedKaId: '10751432225718015287121902759675273838245973881466961449695858025722133086208',
+        },
+        sealChainId: '31337', sealKav10Address: '0x1111111111111111111111111111111111111111',
+        sealFinalizedAtIso: '2026-12-29T21:35:00.475Z',
+        sealMerkleRoot: '0x68400fe01a2112cb27b7b91c1245ecd88f13a438366ae846b476dfc03855261d',
+        wmCurrentAssertion: '68400fe01a2112cb27b7b91c1245ecd88f13a438366ae846b476dfc03855261d',
+        swmCurrentAssertion: '68400fe01a2112cb27b7b91c1245ecd88f13a438366ae846b476dfc03855261d', kaNumber: '0',
+        reservedUal: 'did:dkg:mock:31337/0x17c5185167401ed00cf5f5b2fc97d9bbfdb7d025/0',
+        intentKey: 'sha256:1366a867fd66d85f8f5f8e730adfc055cd2ec7a474becdcc8980e41b66a8f913',
+      },
+    };
+    const { sealed } = await late.sharedAsset();
+    expect(sealed).toMatchObject({ kaUal: kept.request.kaUal, merkleRoot: ethers.getBytes(kept.request.sealMerkleRoot) });
+    const row = { graph: 'urn:dkg:local:unconfirmed-publishes', subject: `urn:dkg:local:unconfirmed-publishes:${kept.txHash}` };
+    await late.store.insert([
+      { ...row, predicate: 'urn:dkg:local:unconfirmed-publishes:ual', object: `"${kept.request.kaUal}"` },
+      { ...row, predicate: 'urn:dkg:local:unconfirmed-publishes:record', object: `"${Buffer.from(JSON.stringify(kept)).toString('base64url')}"` },
+    ]);
+
+    const updated = await late.startNode();
+    late.chain.confirm(sealed);
+    await timerTurn(updated.agent);
+    await late.expectRecorded(updated, sealed);
+    expect(await late.store.query(`SELECT ?s WHERE { GRAPH <${row.graph}> { ?s ?p ?o } }`)).toMatchObject({ bindings: [] });
   });
 });

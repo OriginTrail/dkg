@@ -229,12 +229,13 @@ export function createMutationObservedStore(
     // truthfully up the decorator chain (callers gate on `typeof store.update
     // === 'function'`). A server-side UPDATE can create/drop named graphs and
     // mutate projected content, so it invalidates the listGraphs cache and
-    // marks the projection dirty just like insert/delete.
+    // marks the projection dirty just like insert/delete. A caller that declares
+    // the update's whole change is observed like the same insert and delete.
     update: innerStore.update
       ? (sparql, options) => invalidateAfterMutation(
         () => innerStore.update!(sparql, options),
         () => true,
-        { everything: true, writtenGraphs: options?.writtenGraphs },
+        options?.change ?? { everything: true, writtenGraphs: options?.writtenGraphs },
         'update',
       )
       : undefined,

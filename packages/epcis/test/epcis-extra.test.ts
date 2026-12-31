@@ -271,7 +271,7 @@ describe('EPCIS capture → query contract', () => {
           new URLSearchParams('from=2024-12-31T00:00:00Z&to=2024-01-01T00:00:00Z'),
           { contextGraphId: CONTEXT_GRAPH_ID, queryEngine: engine, basePath: BASE_PATH },
         ),
-      ).rejects.toMatchObject({ statusCode: 400, message: /date range/i });
+      ).rejects.toMatchObject({ statusCode: 400, message: expect.stringMatching(/date range/i) });
     });
 
     it('EpcisQueryError is a real class (not just a tagged Error)', async () => {

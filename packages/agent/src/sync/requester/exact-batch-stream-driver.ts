@@ -123,7 +123,8 @@ function exactBatchStreamSetback(error: unknown): ExactBatchStreamSetback | unde
  * Why an exchange stopped, as one log line. `origin` says where the failure
  * came from: the stream itself, a responder refusal, a local cancellation, or
  * anything else (verification, the store, a frame the window refused, or the
- * stream never opening). `lastStage` is the last stage that completed.
+ * stream never opening). `lastStage` is the last stage that completed. `late`
+ * says what went wrong after that with an asset that had already arrived.
  */
 function exactBatchFailureLine(error: unknown, fields: {
   readonly assetCount: number;
@@ -139,10 +140,11 @@ function exactBatchFailureLine(error: unknown, fields: {
         : 'other';
   const name = cause instanceof Error ? cause.name : typeof cause;
   const code = (cause as { code?: unknown } | null | undefined)?.code;
-  const detail = (cause instanceof Error ? cause.message : String(cause)).replace(/\s+/g, ' ').slice(0, 200);
+  const short = (failure: unknown) => JSON.stringify((failure instanceof Error ? failure.message : String(failure)).replace(/\s+/g, ' ').slice(0, 200));
   return `Exact batch requester failure assetCount=${fields.assetCount} committedAssets=${fields.committedAssets} `
     + `origin=${origin} lastStage=${fields.lastStage} error=${name} `
-    + `code=${typeof code === 'string' || typeof code === 'number' ? code : 'none'} detail=${JSON.stringify(detail)}`;
+    + `code=${typeof code === 'string' || typeof code === 'number' ? code : 'none'} detail=${short(cause)}`
+    + (partial?.lateFailure === undefined ? '' : ` late=${short(partial.lateFailure)}`);
 }
 
 /** Resolves true after `ms`, or false as soon as `signal` aborts. */
