@@ -11,6 +11,7 @@ export default defineConfig({
       'test/sync-responder-cut-answers.test.ts',
       'test/context-graph-lifecycle-cache.test.ts',
       'test/sync-responder-many-shares.test.ts',
+      'test/sync-responder-name-owner.test.ts',
       'test/fresh-swm-data.test.ts',
       'test/storage-ack-copy-cleanup-writer.test.ts',
       'test/swm-expiry-in-use.test.ts',
