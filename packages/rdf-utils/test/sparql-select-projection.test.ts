@@ -61,6 +61,18 @@ describe('SELECT projection and paging scope', () => {
     expect([...orderExpressions(scope, outer!)].map(term => term.variables)).toEqual([['s']]);
   });
 
+  it('recognizes constant and bare graph tests as ordering terms', () => {
+    const { scope, outer } = plan(`SELECT ?s WHERE { ?s ?p ?o }
+      ORDER BY DESC(EXISTS { <urn:a> <urn:p> 1 }) NOT EXISTS { ?s <urn:q> 2 } ?s LIMIT 2`);
+    expect([...orderExpressions(scope, outer!)].map(({ expression, variables }) => [
+      expression && scope.source.slice(expression.from, expression.to), expression?.descending, variables,
+    ])).toEqual([
+      ['EXISTS { <urn:a> <urn:p> 1 }', true, []],
+      ['NOT EXISTS { ?s <urn:q> 2 }', false, ['s']],
+      ['?s', false, ['s']],
+    ]);
+  });
+
   it('does not treat a trailing data block or unordered page as a sort key', () => {
     const { scope, nested } = plan(`SELECT * WHERE {
       { SELECT ?s WHERE { ?s ?p ?o } LIMIT 1 }

@@ -135,12 +135,12 @@ function replayOrder(entry: SolutionSelect, names: string[]): string {
 
 type OriginSort = { kind: 'visible' } | {
   kind: 'hidden'; start: number; from: number; to: number; descending: boolean;
-  inputs: string[];
+  inputs: string[]; checks: SourceSpan[];
 };
 
 // Capture whole EXISTS operands, including NOT, without inspecting text
 // inside literals or nested graph patterns.
-function projectionChecks(scope: PreparedSparqlQuery, from: number, to: number): SourceSpan[] {
+function existenceChecks(scope: PreparedSparqlQuery, from: number, to: number): SourceSpan[] {
   const { tokens } = scope.prepared;
   const checks: SourceSpan[] = [];
   for (let i = from; i < to; i++) {
@@ -156,28 +156,38 @@ function projectionChecks(scope: PreparedSparqlQuery, from: number, to: number):
 
 function originSort(scope: PreparedSparqlQuery, select: ResolvedSelect): OriginSort | { kind: 'compound' } {
   const visible = new Set(select.outputs.map(output => output.logicalName));
+  const { orderTokenIndex, sliceTokenIndex, valuesTokenIndex, endTokenIndex } = select.entry;
+  const graphChecks = orderTokenIndex === undefined ? [] :
+    existenceChecks(scope, orderTokenIndex, sliceTokenIndex ?? valuesTokenIndex ?? endTokenIndex);
   let hidden: OriginSort | undefined;
   for (const { variables, expression } of orderExpressions(scope, select.entry)) {
     const hiddenNames = variables.filter(name => !visible.has(name));
-    if (!hiddenNames.length) continue;
+    // EXISTS depends on the candidate graph even with only constants
+    // or projected variables. It cannot be reevaluated after grouping.
+    const checks = expression
+      ? graphChecks.filter(check => check.start >= expression.from && check.end <= expression.to) : [];
+    if (!hiddenNames.length && !checks.length) continue;
     if (hidden || !expression) return { kind: 'compound' };
     // Mixed expressions can depend on projection aliases. Carry the other
     // inputs through the projection before evaluating that sort key.
     const inputs = hiddenNames.length === variables.length ? [] : [...new Set(hiddenNames)].map(name => '?' + name);
-    hidden = { kind: 'hidden', ...expression, inputs };
+    hidden = { kind: 'hidden', ...expression, inputs, checks };
   }
   return hidden ?? { kind: 'visible' };
 }
 
 /** ORDER precedes DISTINCT. The first hidden value in the requested
  * direction determines the position of each projected group. */
-function renderOriginSort(source: string, order: SourceSpan, hidden: OriginSort, allocate: VariableAllocator) {
+function renderOriginSort(
+  source: string, order: SourceSpan, hidden: OriginSort, allocate: VariableAllocator,
+  expression: (span: SourceSpan, checks: SourceSpan[]) => string,
+) {
   const { start, end } = order;
   if (hidden.kind === 'visible') return { bindings: '', aggregates: '', order: source.slice(start, end) };
   const { from, to, descending } = hidden;
   const value = allocate('__dkgSortValue');
   const key = allocate('__dkgOrder');
-  const bindings = `(${source.slice(from, to)} AS ${value})`;
+  const bindings = `(${expression({ start: from, end: to }, hidden.checks)} AS ${value})`;
   if (descending) return {
     bindings, aggregates: `(MAX(${value}) AS ${key})`,
     order: source.slice(start, from) + key + source.slice(to, end),
@@ -288,7 +298,7 @@ function planLocalSubqueries(scope: PreparedSparqlQuery): ScopePlan | undefined 
         if (sort.kind !== 'compound') {
           return {
             kind: 'once' as const, sort, names, projection, labeledBlank: local.labeledBlank,
-            checks: projectionChecks(scope, entry.projectionTokenIndex, where!.openingTokenIndex),
+            checks: existenceChecks(scope, entry.projectionTokenIndex, where!.openingTokenIndex),
           };
         }
         if (local.volatile) {
@@ -391,7 +401,6 @@ function renderLocalSubqueries(
       const origins = allocate('__dkgOrigins');
       const outputs = names.join(' ');
       const origin = allocate('__dkgOrigin');
-      const { bindings, aggregates, order } = renderOriginSort(source, plan.order, sort, allocate);
       // Some stores intern BNODE(label) across all input solutions.
       // Preserve argument errors and allocate once per occurrence. Multiple
       // calls may share a label within a solution and must stay together.
@@ -404,24 +413,32 @@ function renderLocalSubqueries(
       // Blazegraph can leave an EXISTS in a SELECT expression unbound.
       // Compute its truth with a correlated left join inside the same
       // active graph. The optional marker yields at most one row.
-      let cursor = plan.prefix.start, prefix = '', predicates = '';
-      for (const check of plan.checks) {
-        const marker = allocate('__dkgExists');
-        prefix += original({ start: cursor, end: check.start }) + `(BOUND(${marker}))`;
-        predicates += ` OPTIONAL { BIND(true AS ${marker}) FILTER ${original(check)} }`;
-        cursor = check.end;
-      }
-      prefix += original({ start: cursor, end: plan.prefix.end });
+      let predicates = '';
+      const inputs = sort.kind === 'hidden' ? [...sort.inputs] : [];
+      const checked = (span: SourceSpan, checks: SourceSpan[], carry = false) => {
+        let cursor = span.start, result = '';
+        for (const check of checks) {
+          const marker = allocate('__dkgExists');
+          if (carry) inputs.push(marker);
+          result += original({ start: cursor, end: check.start }) + `(BOUND(${marker}))`;
+          predicates += ` OPTIONAL { BIND(true AS ${marker}) FILTER ${original(check)} }`;
+          cursor = check.end;
+        }
+        return result + original({ start: cursor, end: span.end });
+      };
+      const prefix = checked(plan.prefix, plan.checks);
+      const { bindings, aggregates, order } = renderOriginSort(source, plan.order, sort, allocate,
+        (span, checks) => checked(span, checks, inputs.length > 0));
       // A trailing VALUES joins the completed WHERE mappings before projection.
       // Keep it outside the original group so it cannot influence its filters.
-      const joinValues = plan.checks.length > 0 && plan.trailing.start < plan.trailing.end;
+      const joinValues = predicates.length > 0 && plan.trailing.start < plan.trailing.end;
       const body = joinValues ? `{ ${original(plan.body)} } ${trailing}
 ` : original(plan.body);
       const after = joinValues ? '' : trailing;
       const matches = prefix + ' ' + access.origins(body + predicates, origin) + ' ' + part(plan.closing);
-      const ranked = sort.kind === 'hidden' && sort.inputs.length
+      const ranked = inputs.length
         ? `SELECT ${origin} ${outputs} ${bindings} WHERE {
-            { ${head}${origin} ${sort.inputs.join(' ')} ${projection}${matches} ${after}\n}
+            { ${head}${origin} ${inputs.join(' ')} ${projection}${matches} ${after}\n}
           }`
         : `${head}${origin} ${bindings} ${projection}${matches} ${after}`;
       return `{ SELECT ${graph} ${outputs} WHERE {

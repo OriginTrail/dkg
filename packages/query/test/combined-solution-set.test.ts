@@ -238,6 +238,21 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     }]);
   });
 
+  it.each([
+    'DESC(EXISTS { ?s <urn:p:note> "end" })',
+    'DESC(EXISTS { ?s <urn:p:note> ?note })',
+    'DESC(IF(EXISTS { ?s <urn:p:note> "end" }, 1, 0))',
+    'DESC(EXISTS { <urn:item:b> <urn:p:note> "end" })',
+    'ASC(NOT EXISTS { ?s <urn:p:note> "end" })',
+    'NOT EXISTS { ?s <urn:p:note> "end" }',
+  ])('ranks the page inside the contributing graph for %s', async order => {
+    const text = `SELECT ?s ?size WHERE {
+      { SELECT ?s WHERE { ?s <${SIZE}> ?value } ORDER BY ${order} ?s LIMIT 1 }
+      ?s <${SIZE}> ?size
+    }`;
+    expect(await rows(text)).toEqual([{ s: 'urn:item:b', size: '10' }]);
+  });
+
   it('correlates projected EXISTS with the subject inside a single graph', async () => {
     const text = `SELECT ?s ?hit ?miss ?side WHERE {
       { SELECT ?s (IF(EXISTS { ?s <${NOTE}> ?note }, "yes", "no") AS ?hit)

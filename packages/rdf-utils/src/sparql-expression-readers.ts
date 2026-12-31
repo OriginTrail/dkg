@@ -35,13 +35,18 @@ export function readBindAssignment(scope: PreparedSparqlQuery, index: number) {
   return isSparqlKeyword(scope.prepared.tokens, index, 'BIND') ? readSparqlAssignment(scope, index + 1) : undefined;
 }
 
-/** Token bounds of the ORDER BY term containing a variable. Leave the
+/** Token bounds of the ORDER BY term containing a variable or EXISTS. Leave the
  * direction wrapper in place when replacing the expression it orders. */
 function readOrderTerm(scope: PreparedSparqlQuery, start: number, index: number) {
   const { tokens } = scope.prepared;
   const { depthBefore, matchingTokenIndexes } = scope.structure.parentheses;
   let first = index;
   while (first > start && depthBefore[first] !== depthBefore[start]) first--;
+  if (first === index && isSparqlKeyword(tokens, index, 'EXISTS')) {
+    const last = scope.structure.braces.matchingTokenIndexes[index + 1];
+    if (last === undefined || last <= index) return undefined;
+    return { first: isSparqlKeyword(tokens, index - 1, 'NOT') ? index - 1 : index, last, descending: false };
+  }
   if (first === index) return { first, last: index, descending: false };
   const last = matchingTokenIndexes[first];
   if (last === undefined || last < index) return undefined;
@@ -56,7 +61,7 @@ function readOrderTerm(scope: PreparedSparqlQuery, start: number, index: number)
   return { first, last, descending: false };
 }
 
-/** Yield variable-bearing ordering expressions once, excluding ASC/DESC wrappers.
+/** Yield variable- or graph-dependent ordering expressions once, excluding ASC/DESC wrappers.
  * An unreadable variable still matters to callers checking for hidden terms. */
 export function* orderExpressions(scope: PreparedSparqlQuery, entry: SolutionSelect) {
   const { orderTokenIndex: orderStart, sliceTokenIndex, valuesTokenIndex, endTokenIndex } = entry;
@@ -65,10 +70,10 @@ export function* orderExpressions(scope: PreparedSparqlQuery, entry: SolutionSel
   const stop = sliceTokenIndex ?? valuesTokenIndex ?? endTokenIndex;
   for (let i = orderStart; i < stop; i++) {
     const token = tokens[i]!;
-    if (token.kind !== 'variable') continue;
+    if (token.kind !== 'variable' && !isSparqlKeyword(tokens, i, 'EXISTS')) continue;
     const term = readOrderTerm(scope, orderStart, i);
     if (!term || term.last >= stop) {
-      yield { variables: [token.logicalValue.slice(1)], expression: undefined };
+      yield { variables: token.kind === 'variable' ? [token.logicalValue.slice(1)] : [], expression: undefined };
       continue;
     }
     const { first, last, descending } = term;
