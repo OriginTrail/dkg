@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, posix } from 'node:path';
@@ -8,6 +8,7 @@ import { parse } from 'yaml';
 import { rehearsalSummary } from '../../ci/integration-rehearsal.mjs';
 import { planJobs, readSuites } from '../qa/devnet-suites.mjs';
 import { summarizeRun } from '../qa/network-report.mjs';
+import { rehearsalNetwork } from '../qa/rehearsal-network.mjs';
 import { REPO_ROOT, node26Evidence } from './ci-plan-fixtures.mjs';
 import { fixture } from './release-evidence-fixture.mjs';
 
@@ -160,6 +161,18 @@ test('only complete evidence from the same attempt and checkout can pass the sum
     name: job.name, commit, attempt: 2, problem: null, stores,
     suites: job.suites.map(id => ({ id, result: 'PASS', notRun: 0 })),
   })), commit, 'success', [], 2);
+  const renamed = structuredClone(plan);
+  renamed[0].name = 'renamed-job';
+  const options = { plan: renamed, suites, commit, attempt: 2 };
+  assert.equal(rehearsalNetwork(table, options).passed, false);
+  const matching = structuredClone(table);
+  matching.rows[0].job = renamed[0].name;
+  assert.equal(rehearsalNetwork(matching, options).passed, true);
+  for (const change of [{ network: 'none' }, { advisory: true }, { suites: [suites[0], suites[1]] }]) {
+    const invalid = structuredClone(renamed);
+    Object.assign(invalid[0], change);
+    assert.equal(rehearsalNetwork(matching, { ...options, plan: invalid }).passed, false);
+  }
   const check = (changes = {}, network = table) => {
     writeFileSync(join(reports, 'network-tests.json'), JSON.stringify(network));
     return rehearsalSummary({ commit, head: commit, attempt: 2, needs, reports, now: 160, ...changes });
@@ -172,6 +185,32 @@ test('only complete evidence from the same attempt and checkout can pass the sum
   }
   assert.equal(check().passed, true);
   assert.match(check().summary, /60s since the identity check/);
+  // Execute the workflow command with the actual checkout and otherwise
+  // successful job metadata. Missing evidence must turn the job red.
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: REPO_ROOT, encoding: 'utf8' }).trim();
+  const cli = () => {
+    const summary = join(temporary(t), 'summary.md');
+    const actual = structuredClone(table);
+    actual.commit = head;
+    for (const row of actual.rows) row.commit = head;
+    writeFileSync(join(reports, 'network-tests.json'), JSON.stringify(actual));
+    const result = spawnSync(process.execPath, ['scripts/ci/integration-rehearsal.mjs', reports], {
+      cwd: REPO_ROOT, encoding: 'utf8', env: { ...process.env, GITHUB_SHA: head, GITHUB_RUN_ATTEMPT: '2',
+        GITHUB_STEP_SUMMARY: summary, NEEDS_JSON: JSON.stringify(needs) },
+    });
+    assert.equal(readFileSync(summary, 'utf8'), result.stdout.trimEnd() + '\n');
+    return result;
+  };
+  const green = cli();
+  assert.equal(green.status, 0, green.stderr);
+  assert.match(green.stdout, /Integration rehearsal · PASS/);
+  const first = join(reports, shardArtifact(1, 2).downloaded);
+  rmSync(first);
+  const red = cli();
+  assert.equal(red.status, 1, red.stderr);
+  assert.match(red.stdout, /INCOMPLETE OR FAILED/);
+  assert.match(red.stdout, /Hardhat 1\/4 \| FAILED OR MISSING/);
+  writeFileSync(first, JSON.stringify(report));
   for (const job of Object.keys(needs)) for (const result of ['failure', 'skipped', 'cancelled', undefined]) {
     assert.equal(check({ needs: { ...needs, [job]: { ...needs[job], result } } }).passed, false, job);
   }
@@ -192,7 +231,7 @@ test('only complete evidence from the same attempt and checkout can pass the sum
   assert.match(rpcResult.summary, /Node 26 RPC transport \| FAILED OR MISSING/);
   for (const change of [{ commit: 'other' }, { attempt: 1 }, { id: suites[1] }, { notRun: 1 },
     { job: suites[1] }, { stores: null }, { stores: { ...stores, node4: 'oxigraph-server' } },
-    { stores: { ...stores, node6: null } }, { problem: undefined },
+    { stores: { ...stores, node6: null } }, { stores: { ...stores, node7: 'extra' } }, { problem: undefined },
     { advisory: true }, { result: 'SKIPPED' }, { passed: false }, { problem: 'missing store' }]) {
     const altered = structuredClone(table);
     Object.assign(altered.rows[0], change);

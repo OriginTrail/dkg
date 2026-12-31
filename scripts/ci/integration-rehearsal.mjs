@@ -5,18 +5,11 @@ import { appendFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { validateNode26Evidence } from '../lib/ci-results.mjs';
+import { planJobs, readSuites } from '../lib/qa/devnet-suites.mjs';
+import { rehearsalNetwork } from '../lib/qa/rehearsal-network.mjs';
 import { checkMochaReport } from './check-mocha-report.mjs';
 
 const suites = ['greenfield-10min', 'node-store-persistence', 'agent-restart-gossip'];
-
-// Each rehearsal suite owns a standalone job with all six backends configured.
-const backends = ['oxigraph-server', 'oxigraph-server', 'blazegraph', 'blazegraph', 'sparql-http', 'sparql-http'];
-function completeNetworkPass(row, { suite, commit, attempt }) {
-  return row?.id === suite && row.job === suite && row.commit === commit && row.attempt === attempt
-    && row.advisory === false && row.passed === true && row.notRun === 0
-    && row.problem === null && row.result === 'PASS'
-    && backends.every((backend, i) => row.stores?.[`node${i + 1}`] === backend);
-}
 
 export function rehearsalSummary({ commit, head, attempt, needs, reports, now }) {
   const rows = [];
@@ -47,18 +40,15 @@ export function rehearsalSummary({ commit, head, attempt, needs, reports, now })
   }
   rows.push(['Node 26 RPC transport', needs.transport?.result === 'success' && rpc]);
 
-  let table;
+  let network;
   try {
-    table = read('network-tests.json');
+    const plan = planJobs(readSuites(), { selection: suites.join(' ') });
+    network = rehearsalNetwork(read('network-tests.json'), { plan, suites, commit, attempt });
   } catch {
-    // Keep the other results visible even if the network failed before reporting.
+    // Keep the other results visible even when the plan or report is unavailable.
   }
-  const network = table?.commit === commit && Array.isArray(table.rows) && table.rows.length === suites.length;
-  rows.push(['Network jobs', network && needs.network?.result === 'success'
-    && table.passed === true && table.networkResult === 'success']);
-  for (const suite of suites) {
-    rows.push([suite, network && table.rows.some(row => completeNetworkPass(row, { suite, commit, attempt }))]);
-  }
+  rows.push(['Network jobs', needs.network?.result === 'success' && network?.passed === true]);
+  rows.push(...(network?.results ?? suites.map(id => [id, false])));
   const passed = rows.every(([, ok]) => ok);
   const summary = [
     `## Integration rehearsal · ${passed ? 'PASS' : 'INCOMPLETE OR FAILED'}`,
