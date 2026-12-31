@@ -50,6 +50,24 @@ describe('whether more shared-memory rounds would prove a public graph', () => {
     expect(preview.ready()).toBe(false);
   });
 
+  it('retains a timeout committed before a preview even after clean completions', () => {
+    const rounds = folded([timedOutRound]);
+    const preview = rounds.preview();
+    const finished: SwmCatchupRound[] = [];
+    for (const round of [emptyRound(), emptyRound(true)]) {
+      finished.push(round);
+      preview.add(round);
+      const fresh = rounds.preview();
+      finished.forEach(item => fresh.add(item));
+      const actual = folded([timedOutRound, ...finished]);
+      const verdict = catchupPlaneReady(actual.completion, actual.diagnostics, { isPrivate: false });
+      expect(verdict).toBe(false);
+      expect(preview.ready()).toBe(verdict);
+      expect(fresh.ready()).toBe(verdict);
+      expect(rounds.diagnostics.timedOutPhases).toBe(1);
+    }
+  });
+
   it('proves it once the peers answered clean and empty', () => {
     expect(new SwmCatchupRounds().provenWith([emptyRound(), emptyRound()])).toBe(true);
   });
