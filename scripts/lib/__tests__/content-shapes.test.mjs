@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -179,30 +178,51 @@ test('store cells keep raw controls, surrogate pairs, and text datatype semantic
   }
 });
 
-test('reports a changed receiver value without retrying it as missing', () => {
-  // Run the actual observation loop without starting a devnet.
-  const gate = readFileSync(new URL('../../devnet-test-issue-3198-content-shapes.sh', import.meta.url), 'utf8');
-  const workflow = gate.slice(gate.indexOf('observe_shape() {'), gate.indexOf('# run_graph <'));
-  const result = spawnSync('bash', ['-c', `
+function runWorkflow(failure) {
+  const graph = 'did:dkg:context-graph:cg/_shared_memory';
+  const workflow = fileURLToPath(new URL('../qa/content-shapes.sh', import.meta.url));
+  return spawnSync('bash', ['-c', `
     set -eu
-    STAMP=1 AUTH=test ARRIVAL_SECS=10 MISSED_FIRST=""
-    ${workflow}
+    STAMP=1 AUTH=test ARRIVAL_SECS=10 JOB_SECS=10 MISSED_FIRST=""
+    . "$WORKFLOW"
     ok() { echo "unexpected success"; exit 1; }
     bad() { echo "$*"; }
     store_label() { echo "node$1"; }
     node_port() { echo "$1"; }
     json() { echo scope; }
-    share_shape() { date +%s; }
-    devnet_query_api_settling() { echo "$1"; }
-    shapes() {
-      if [ "$1" = describe ]; then echo plain; return; fi
-      read -r node
-      if [[ "$node" = *:2 ]]; then echo 'different changed'; return 4; fi
+    api() { echo response; }
+    code_of() { echo 200; }
+    body_of() { echo body; }
+    field() {
+      case "$2" in
+        jobId) echo job ;;
+        state) echo "$END_STATE" ;;
+        lastError) echo rejected ;;
+      esac
     }
+    devnet_query_api_settling() {
+      if [[ "$1" = *:2 ]]; then echo "$CHANGED"; else echo "$RIGHT"; fi
+    }
+    shapes() { node "$CLI" "$@"; }
     sleep() { echo 'unexpected retry'; exit 1; }
     share_and_expect core 1 cg '' plain 2
-  `], { encoding: 'utf8' });
+  `], { encoding: 'utf8', env: {
+    ...process.env, WORKFLOW: workflow, CLI: cli, END_STATE: failure ? 'failed' : 'succeeded',
+    RIGHT: JSON.stringify(rowsOf('plain', graph)),
+    CHANGED: JSON.stringify(rowsOf('plain', graph).map(row => ({ ...row, o: '"changed"' }))),
+  } });
+}
+
+test('reports a changed receiver value without retrying it as missing', () => {
+  const result = runWorkflow(false);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /Another value on node2: changed/);
+  assert.match(result.stdout, /Another value on node2: .*changed/);
   assert.doesNotMatch(result.stdout, /NOT in shared memory/);
+});
+
+test('reports a failed share job before observing the receiving nodes', () => {
+  const result = runWorkflow(true);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /share job ended 'failed'.*rejected/);
+  assert.doesNotMatch(result.stdout, /Another value|NOT in shared memory/);
 });
