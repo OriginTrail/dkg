@@ -1,0 +1,1669 @@
+{
+ "why": {
+  "built-in": "Uses a part that only the built-in store has: its file, its worker, its write counter or its class.",
+  "clock": "Moves or measures time, and expects a store that answers at once.",
+  "race": "Depends on which of two things ends first, and a server takes longer.",
+  "requests": "Counts or compares the requests that the node sends to its store. They differ on purpose.",
+  "scope": "Asks without a context graph. Only the built-in store answers that; with a server the node refuses it.",
+  "answers": "Compares the raw answers of a store, and the two stores answer this form differently.",
+  "values": "Blazegraph writes a value in another way: times in milliseconds and with a Z, letters as escapes, numbers and dates in their usual form.",
+  "fault": "The node or the store answers wrongly here. Each needs a correction or an issue.",
+  "open": "Nobody has looked at it yet."
+ },
+ "skip": {
+  "packages/storage/test/oxigraph-*.test.ts": "Tests of the built-in store itself.",
+  "packages/storage/test/graph-write-gen.test.ts": "Tests the built-in store's write counter.",
+  "packages/storage/test/read-graph-builder-restart.test.ts": "Stops a process while the built-in store writes its file.",
+  "packages/storage/test/read-graph-kill-at-commit.test.ts": "Stops a process while the built-in store writes its file.",
+  "packages/storage/test/read-graph-snapshot-import-restart.test.ts": "Reads a copy of the built-in store's file.",
+  "packages/cli/test/publisher-offline-read-only.test.ts": "Opens the built-in store's file for reading only.",
+  "packages/cli/test/context-graph-restored-empty-vm.evm.test.ts": "Prepares the built-in store's file for a second process."
+ },
+ "red": {
+  "packages/agent/test/agent.part-15.test.ts": {
+   "clock": [
+    "DKGAgent config — syncContextGraphs and queryAccess warning > disables the rehydration activation cap when configured with zero",
+    "DKGAgent config — syncContextGraphs and queryAccess warning > exempts coreHosted graphs from the rehydration cap so hosted graphs always restore (#997)",
+    "DKGAgent config — syncContextGraphs and queryAccess warning > keeps a persistence acknowledgement dormant until explicit subscription replaces its intent",
+    "DKGAgent config — syncContextGraphs and queryAccess warning > keeps rehydration diagnostics when a persisted subscription delete fails",
+    "DKGAgent config — syncContextGraphs and queryAccess warning > serializes a queued delete after an earlier same-context save",
+    "DKGAgent config — syncContextGraphs and queryAccess warning > serializes same-context persisted writes so the newest saved state wins",
+    "DKGAgent config — syncContextGraphs and queryAccess warning > wakes rolling promotion after another recovery owner rolls back its provisional slot"
+   ]
+  },
+  "packages/agent/test/bulk-graph-boundaries.test.ts": {
+   "race": [
+    "100 MB encoded envelope and bounded credits > with the real copies and a write after each part, ends an asset while the graph is public: true (prepares ahead: true)"
+   ]
+  },
+  "packages/agent/test/catalog-asset-vm-boundary.test.ts": {
+   "requests": [
+    "catalog VM content boundary > bounds independent reads by the undefined store lane (8)"
+   ]
+  },
+  "packages/agent/test/context-graph-authority-retry.test.ts": {
+   "race": [
+    "Context Graph subscription rehydration startup authority budget (#2815) > finishes starting at the budget and activates the unresolved rows from background recovery"
+   ]
+  },
+  "packages/agent/test/context-graph-bulk-clear-hosting-intent.test.ts": {
+   "clock": [
+    "bulk clear preserves independent saved Core hosting > owns unbound persisted activation through recover"
+   ]
+  },
+  "packages/agent/test/context-graph-meta-projection.test.ts": {
+   "values": [
+    "ContextGraphMetaProjection > projects sub-graph registrations from the context graph meta graph"
+   ]
+  },
+  "packages/agent/test/context-graph-metadata-placement.test.ts": {
+   "built-in": [
+    "bounded and interrupted relocation passes > lets a timeout signal fire while it works through the synchronous embedded store"
+   ]
+  },
+  "packages/agent/test/context-graph-names-from-peers.test.ts": {
+   "clock": [
+    "a Core that discovers a context graph > does not follow an id under a name the kept graph uses for a sub-graph, even from its wallet",
+    "a Core that discovers a context graph > does not follow one whose name the records of the outer graph turn out to use",
+    "a Core that discovers a context graph > does not take a registration for the wallet it was handed to",
+    "a Core that discovers a context graph > follows a registered id inside an unregistered one, with the outer one first",
+    "a Core that discovers a context graph > follows an id inside a graph whose records are missing only when that graph is private to others (private to others)",
+    "a Core that discovers a context graph > follows an id inside a graph whose records are missing only when that graph is private to others (public)",
+    "a Core that discovers a context graph > follows an id inside another once it holds the records of the outer one, with both registered",
+    "a Core that discovers a context graph > follows an id inside another once it holds the records of the outer one, with neither registered",
+    "a Core that discovers a context graph > follows inside a private graph whose records are here only what the wallet in the id announced",
+    "a Core that discovers a context graph > leaves the names of a registered graph to it when an id inside is only announced, with the inner one first",
+    "a Core that discovers a context graph > leaves the names of a registered graph to it when an id inside is only announced, with the outer one first",
+    "a Core that discovers a context graph > takes a deeper wallet id once the wallet has signed the announcement",
+    "a Core that discovers a context graph > takes up an id that is only a wallet address when that wallet registered it",
+    "a Core that discovers a context graph > tells ids with the address in other letters apart, and compares the wallet without case"
+   ]
+  },
+  "packages/agent/test/core-hosted-definition.test.ts": {
+   "clock": [
+    "a Core asks the owner's node that an owner-signed share ties to a hosted graph > keeps the retries on the owner's node through alternating StorageACKs of slow untied peers and of a slow tied node"
+   ]
+  },
+  "packages/agent/test/discovery-peer-pagination.test.ts": {
+   "open": [
+    "DiscoveryClient curator peer pagination > bounds every page despite optional-profile multiplicity and RDF peer-ID aliases"
+   ]
+  },
+  "packages/agent/test/durable-large-prefix-production.test.ts": {
+   "requests": [
+    "resumes a stored 100,001-row asset above the default read byte limit and settles only its suffix"
+   ]
+  },
+  "packages/agent/test/durable-recovery-held-copy.test.ts": {
+   "values": [
+    "counting an unchanged recovery write > counts an asset once when recovery reads it again and the store writes one of its values differently",
+    "recovering a graph-scoped copy this node already holds > keeps the first receive time when only this replay was received later",
+    "recovering a graph-scoped copy this node already holds > repairs a held copy that 'has a time without its zone'",
+    "recovering a graph-scoped copy this node already holds > repairs a held copy that 'has another form of one value in plac…'",
+    "recovering a graph-scoped copy this node already holds > repairs a held copy that 'has the second form of the wrong value'",
+    "recovering a graph-scoped copy this node already holds > repairs a held copy that 'lacks one of two rows that are one va…'",
+    "recovering a graph-scoped copy this node already holds > replaces a held copy that also holds 'a second form of a value', which repairs content: false",
+    "recovering a graph-scoped copy this node already holds > replaces a held copy that also holds 'a second form of a value, and another…', which repairs content: true",
+    "recovering a graph-scoped copy this node already holds > replaces a held copy that also holds 'another value', which repairs content: true",
+    "recovering a graph-scoped copy this node already holds > replaces a held copy that also holds 'both forms of a value it should not h…', which repairs content: true",
+    "recovering a graph-scoped copy this node already holds > replaces a held copy that also holds 'second forms of two values', which repairs content: false",
+    "recovering a graph-scoped copy this node already holds > replaces a held copy that also holds 'second forms of two values, and anoth…', which repairs content: true",
+    "recovering a graph-scoped copy this node already holds > replaces a held copy whose metadata 'has its receive time in two forms'",
+    "recovering a graph-scoped copy this node already holds > writes a copy again whose value this store writes differently, and adds no content: \"2026-11-19T08:00:00.000Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>"
+   ]
+  },
+  "packages/agent/test/durable-recovery-slow-store.test.ts": {
+   "requests": [
+    "recovery of a held graph on a slow store > ends a brief check in time, names what is left and reads that next (one that another kept context graph owns)",
+    "recovery of a held graph on a slow store > ends a brief check in time, names what is left and reads that next (only own assets)"
+   ]
+  },
+  "packages/agent/test/durable-sync-graph-scoped-materialization.test.ts": {
+   "clock": [
+    "durable graph-scoped KA materialization > recovers a field-sized exact KA across delayed byte pages and keeps an incomplete attempt atomic"
+   ],
+   "values": [
+    "durable graph-scoped KA materialization > adds reader-visible local metadata in no-chain mode and keeps receive time stable on replay",
+    "durable graph-scoped KA materialization > does not downgrade same-version local receipt provenance during finalized durable replay",
+    "durable graph-scoped KA materialization > replaces a poisoned v1 union with the verified v2 assertion and metadata"
+   ]
+  },
+  "packages/agent/test/exact-batch-stream-binding.test.ts": {
+   "built-in": [
+    "exact batch normal verifier/materializer binding > keeps embedded-store ordinary exact paging available without advertising the export-only stream"
+   ],
+   "race": [
+    "exact batch normal verifier/materializer binding > keeps concurrent authorized selections and operation contexts isolated in one binding"
+   ]
+  },
+  "packages/agent/test/exact-graph-content-export.test.ts": {
+   "built-in": [
+    "bounded exact graph export > asks an embedded store for the size first: a graph that fits comes in one answer, any other in small pages"
+   ]
+  },
+  "packages/agent/test/exact-graph-snapshot-batch.test.ts": {
+   "requests": [
+    "bounded exact graph snapshot batches > keeps complete sorted snapshots under pressure undefined"
+   ]
+  },
+  "packages/agent/test/expired-share-name.test.ts": {
+   "answers": [
+    "the name of an expired share > comes back with its events when a page ends between them and the record"
+   ],
+   "clock": [
+    "the name of an expired share > is usable wherever its release was cut short: 'a newer version than the published one'",
+    "the name of an expired share > is usable wherever its release was cut short: 'a version whose number an update has …'",
+    "the name of an expired share > is usable wherever its release was cut short: 'the first version'"
+   ]
+  },
+  "packages/agent/test/finalization-look-again.test.ts": {
+   "clock": [
+    "FinalizationHandler and a chain endpoint that is behind > bounds the looks for many made-up transactions and still takes the real one meanwhile"
+   ]
+  },
+  "packages/agent/test/finalized-authority-host-share-paths.test.ts": {
+   "race": [
+    "the mutable publish policy bit from the finalized authority index > dates a consumed finalized publish bit by its observation, so the local cache cannot extend its age",
+    "the mutable publish policy bit from the finalized authority index > does not admit on the host-mode gate from a publish bit the reader could not serve fresh",
+    "the mutable publish policy bit from the finalized authority index > takes only the publish bit of a projection older than the caller accepts from the current-state read"
+   ]
+  },
+  "packages/agent/test/graph-scoped-group.test.ts": {
+   "built-in": [
+    "group materialization fences and physical completion > quarantines a confirmed Blazegraph publication despite failed cleanup, before releasing locks"
+   ],
+   "clock": [
+    "prepares eight members without queueing behind itself (capacity reported=false)",
+    "prepares eight members without queueing behind itself (capacity reported=true)"
+   ]
+  },
+  "packages/agent/test/large-literal-storage.test.ts": {
+   "built-in": [
+    "DKGAgent large literal storage defaults > externalizes large SWM literals for the default persistent dataDir store"
+   ]
+  },
+  "packages/agent/test/late-publish-record.test.ts": {
+   "race": [
+    "a first publish whose transaction is mined after the wait for it ended > when a second request for the asset arrives while the first one still publishes > asks the second one to try again when it names another epochs",
+    "a first publish whose transaction is mined after the wait for it ended > when a second request for the asset arrives while the first one still publishes > asks the second one to try again when it names another pricing",
+    "a first publish whose transaction is mined after the wait for it ended > when a second request for the asset arrives while the first one still publishes > asks the second one to try again when it names another publisher identity",
+    "a first publish whose transaction is mined after the wait for it ended > when a second request for the asset arrives while the first one still publishes > asks the second one to try again when it names another wallet",
+    "a first publish whose transaction is mined after the wait for it ended > when a second request for the asset arrives while the first one still publishes > gives the second one the error of the first, after which a new request sends again"
+   ]
+  },
+  "packages/agent/test/legacy-swm-retirement-caller-wait.test.ts": {
+   "clock": [
+    "the retirement of a published asset's legacy SWM marker > holds its caller for a second at most while a lease holds its own graph, then retires the marker on its own",
+    "the retirement of a published asset's legacy SWM marker > keeps the asset fenced after its caller has left, until the retirement has ended"
+   ]
+  },
+  "packages/agent/test/local-storage-ack-cancellation.test.ts": {
+   "clock": [
+    "local StorageACK cancellation through the registered real handler > aborts publish store work and prevents late signing when the local send times out"
+   ]
+  },
+  "packages/agent/test/member-list-takes-effect.test.ts": {
+   "clock": [
+    "a changed member list of a private graph that is not registered > asks a member that still refuses once at once, and starts no new schedule"
+   ]
+  },
+  "packages/agent/test/member-readmission.integration.test.ts": {
+   "clock": [
+    "a member who is removed from a private graph and invited again > counts again on every node of an unregistered graph, where one hears of the invitation only with a refresh"
+   ]
+  },
+  "packages/agent/test/prepare-unscoped-context-graph-read-checks.test.ts": {
+   "requests": [
+    "prepared unscoped Context Graph read checks > cancels four active metadata batches and never starts queued batches after registration failure"
+   ]
+  },
+  "packages/agent/test/private-graph-owner-connection.test.ts": {
+   "race": [
+    "connecting to the owner of a private graph > reads the phonebook once for a share route and a search together"
+   ]
+  },
+  "packages/agent/test/private-graph-pass-ends.test.ts": {
+   "clock": [
+    "a pass over private graphs that are not registered > ends by itself also when a node takes longer for its answers than the asking one waits",
+    "a pass over private graphs that are not registered > is over within a minute, with every answer in time: {\"graphs\":1,\"requestsPerSecond\":10,\"atMost\":30}",
+    "a pass over private graphs that are not registered > is over within a minute, with every answer in time: {\"graphs\":1,\"requestsPerSecond\":2,\"atMost\":20}",
+    "a pass over private graphs that are not registered > is over within a minute, with every answer in time: {\"graphs\":10,\"requestsPerSecond\":10,\"atMost\":100}",
+    "a pass over private graphs that are not registered > is over within a minute, with every answer in time: {\"graphs\":10,\"requestsPerSecond\":2,\"atMost\":20}"
+   ]
+  },
+  "packages/agent/test/private-read-chain-authority.test.ts": {
+   "scope": [
+    "private read authorization uses the on-chain participant roster > authorizes unscoped candidates from the finalized index without live policy or roster reads",
+    "private read authorization uses the on-chain participant roster > binds a wire-id-keyed placeholder row to its finalized snapshot instead of re-hashing the wire id"
+   ]
+  },
+  "packages/agent/test/private-swm-recovery-asset-lock.test.ts": {
+   "requests": [
+    "the rows of an asset in a private recovery, in a sub-graph > go in before a live share can land: a new asset",
+    "the rows of an asset in a private recovery, in a sub-graph > go in before a live share can land: an asset that is here without its head",
+    "the rows of an asset in a private recovery, in the root graph > go in before a live share can land: a new asset",
+    "the rows of an asset in a private recovery, in the root graph > go in before a live share can land: an asset that is here without its head"
+   ]
+  },
+  "packages/agent/test/public-content-by-chain-root.test.ts": {
+   "values": [
+    "public content with the root of the chain, under a head with another fingerprint > becomes the confirmed copy > and leaves the share to the usual clean-up, which keeps it for its fingerprint",
+    "public content with the root of the chain, under a head with another fingerprint > becomes the confirmed copy > for a caller that asks for this version",
+    "public content with the root of the chain, under a head with another fingerprint > becomes the confirmed copy > in a sub-graph",
+    "public content with the root of the chain, under a head with another fingerprint > becomes the confirmed copy > in place of the confirmed copy of the version before",
+    "public content with the root of the chain, under a head with another fingerprint > becomes the confirmed copy > once: another pass at this block finds it confirmed, and writes nothing",
+    "public content with the root of the chain, under a head with another fingerprint > becomes the confirmed copy > with a date with a zero at the end of its milliseconds",
+    "public content with the root of the chain, under a head with another fingerprint > becomes the confirmed copy > with a date with zeros after the seconds",
+    "public content with the root of the chain, under a head with another fingerprint > stays a share > beside a copy with a transaction that is only tentative",
+    "public content with the root of the chain, under a head with another fingerprint > stays a share > beside a copy with a transaction that lost its content",
+    "public content with the root of the chain, under a head with another fingerprint > stays a share > beside a copy with a transaction whose version the chain does not tell right now",
+    "public content with the root of the chain, under a head with another fingerprint > stays a share > when a row is another one, without asking the chain",
+    "public content with the root of the chain, under a head with another fingerprint > stays a share > when a row is missing, without asking the chain",
+    "public content with the root of the chain, under a head with another fingerprint > stays a share > when a row is too many, without asking the chain",
+    "public content with the root of the chain, under a head with another fingerprint > stays a share > when another writer confirms the KA from the copy of a peer while the chain is asked",
+    "public content with the root of the chain, under a head with another fingerprint > stays a share > when another writer confirms the KA with its transaction while the chain is asked",
+    "public content with the root of the chain, under a head with another fingerprint > stays a share > when another writer confirms the KA with its transaction while this pass waits for the lock",
+    "public content with the root of the chain, under a head with another fingerprint > stays a share > when it is too large to compare with its head, which stays an error and is not read again",
+    "public content with the root of the chain, under a head with another fingerprint > stays a share > when the KA has private content too",
+    "public content with the root of the chain, under a head with another fingerprint > stays a share > when the KA names private content that the root of the chain does not cover",
+    "public content with the root of the chain, under a head with another fingerprint > stays a share > when the KA was shared for its owner only",
+    "public content with the root of the chain, under a head with another fingerprint > stays a share > when the adapter cannot ask for the policy",
+    "public content with the root of the chain, under a head with another fingerprint > stays a share > when the caller asks for another KA than the UAL names",
+    "public content with the root of the chain, under a head with another fingerprint > stays a share > when the caller asks for another version than the share has",
+    "public content with the root of the chain, under a head with another fingerprint > stays a share > when the caller brings its own evidence for the version",
+    "public content with the root of the chain, under a head with another fingerprint > stays a share > when the chain gives no answer",
+    "public content with the root of the chain, under a head with another fingerprint > stays a share > when the chain has a newer version of the same root",
+    "public content with the root of the chain, under a head with another fingerprint > stays a share > when the chain has another root by now",
+    "public content with the root of the chain, under a head with another fingerprint > stays a share > when the context graph is no longer active",
+    "public content with the root of the chain, under a head with another fingerprint > stays a share > when the context graph is not public"
+   ]
+  },
+  "packages/agent/test/public-snapshot-busy-slot.test.ts": {
+   "clock": [
+    "public snapshot job under real node admission with no queue > keeps four suppliers within two real admission slots and retries every deferred batch"
+   ],
+   "race": [
+    "public snapshot job under real node admission with no queue > skips the half an interrupted job already stored when it is started again"
+   ]
+  },
+  "packages/agent/test/public-snapshot-evidence.test.ts": {
+   "scope": [
+    "job-scoped public snapshot evidence > answers unscoped queries without the marked graph and keeps acceptance per graph"
+   ]
+  },
+  "packages/agent/test/public-snapshot-partial-persistence.test.ts": {
+   "scope": [
+    "partial public snapshot durable trust > marks before commits and retains query refusal across failure, reopen and RPC replay"
+   ]
+  },
+  "packages/agent/test/public-snapshot-unscoped-query.test.ts": {
+   "scope": [
+    "agent.query after a core-cache snapshot job marked a graph > answers unscoped queries over every other graph and keeps reads of the marked graph guarded",
+    "answers an admission inventory read over its node limit with STORE_INTERNAL_LIMIT",
+    "answers an admission policy read over its node limit with STORE_INTERNAL_LIMIT",
+    "charges an unscoped query for its result only, through real agent composition (cold catalog)",
+    "charges an unscoped query for its result only, through real agent composition (warm catalog)"
+   ]
+  },
+  "packages/agent/test/publication-terminal-before-catalog-placement.test.ts": {
+   "race": [
+    "a confirmed publication and its catalog placement > finalizes a burst in one reconciliation pass while every placement is still owed",
+    "the wait after finality, as the fixture measures it > is zero for each of six publications at once, at 20 s per placement"
+   ]
+  },
+  "packages/agent/test/publish-jsonld.test.ts": {
+   "values": [
+    "publishJsonLd > preserves typed literals in quad objects"
+   ]
+  },
+  "packages/agent/test/publish-protocol-registration.test.ts": {
+   "fault": [
+    "the legacy publish protocol > expires an interrupted recovery hold when restarted with blockchain disabled"
+   ]
+  },
+  "packages/agent/test/query-private-authority-pending.test.ts": {
+   "scope": [
+    "unscoped queries while RFC-64 private authority is pending (#2564) > allows an unscoped public query for API-created v1/root with a legal reports%FF subgraph",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > allows unscoped public-only reads without an accepted RFC-64 snapshot",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > applies public and private authority to a valid RFC64 'complete-KA' snapshot owner",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > applies public and private authority to a valid RFC64 'entity' snapshot owner",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > asks even the owner to retry when registered policy authority is unavailable",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > asks even the owner to retry when registered roster authority is unavailable",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > asks to retry unscoped reads when another possible metadata owner is unavailable but preserves scoped public reads",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > asks to retry while the authenticated metadata of a runtime graph is pending, as a scoped query does",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > checks a private graph after the first 128 stored graphs",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > checks a private legacy owner hidden among more than 512 public KA partitions",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > checks chain-private runtime candidates even when local metadata contains no policy",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a freshly registered outsider in all three row-32 probes",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a registered private graph persisted only as /_shared_memory/0x0000000000000000000000000000000000000001/3384 data",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a registered private graph persisted only as /_verifiable_memory/0x0000000000000000000000000000000000000001/3384 data",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a registered private graph persisted only as /assertion/0x0000000000000000000000000000000000000001/draft/_named_graph/dXJuOmV4YW1wbGU6bmFtZWQ data",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a registered private graph persisted only as /assertion/0x0000000000000000000000000000000000000001/legacy-working-memory data",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a registered private graph persisted only as /assertion/12D3KooWLegacyPeer/draft data",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a registered private graph persisted only as /assertion/12D3KooWLegacyPeer/draft/_named_graph/urn%3Aexample%3Anamed data",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a registered private graph persisted only as /context/7 data",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies a registered private graph persisted only as /tasks/_meta data",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies an outsider for good although other owners cannot be checked (strict: false)",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies an outsider for good although other owners cannot be checked (strict: true)",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies private 'legacy _catalog root data' even with a known public ancestor",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies private 'legacy _meta root data' even with a known public ancestor",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies private 'legacy reserved-segment root data' even with a known public ancestor",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies private 'root metadata without a self-declarat…' even with a known public ancestor",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies probe row 11 ('unfiltered graph-variable SELECT') before executing SPARQL",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies probe row 13 ('CONSTRUCT') before executing SPARQL",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies probe row 5 ('explicit private GRAPH') before executing SPARQL",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies probe row 6 ('graph variable with STRSTARTS') before executing SPARQL",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies probe row 7 ('ASK') before executing SPARQL",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies probe row 8 ('COUNT') before executing SPARQL",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > denies probe row 9 ('projection without the graph variable') before executing SPARQL",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > discovers a namespaced private graph known only by its own catalog declaration",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > discovers a persisted namespaced legacy agent gate without an explicit accessPolicy",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > discovers namespaced private _meta after subscription state is lost",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > does not execute SPARQL if graph inventory discovery fails",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > does not execute SPARQL if metadata discovery fails",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > keeps owner/private and outsider/public positive controls, and scoped outsider denial",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > keeps private discovery closed with the legacy listGraphs inventory fallback",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > keeps unscoped public reads available after 600 ordinary KA partitions",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > names the way out each time while it knows a graph that somebody else created and never registered",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > names the way out each time while it knows a graph that was deactivated on chain",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves registered-public authority over stale local private metadata",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves stable public/default dataset semantics for ASK { ?s ?p ?o }",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves stable public/default dataset semantics for CONSTRUCT { ?s ?p ?o } WHERE { GRAPH ?g { ?s ?p ?o } }",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves stable public/default dataset semantics for DESCRIBE <urn:nos:r3:default>",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves stable public/default dataset semantics for SELECT (COUNT(*) AS ?count) WHERE { { SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } } } }",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves stable public/default dataset semantics for SELECT ?g ?s WHERE { GRAPH ?g { ?s ?p ?o } }",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves stable public/default dataset semantics for SELECT ?s FROM <did:dkg:context-graph:authority-pending-public> WHERE { ?s ?p ?o }",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves stable public/default dataset semantics for SELECT ?s FROM NAMED <did:dkg:context-graph:authority-pending-public> WHERE { GRAPH ?g { ?s ?p ?o } }",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > preserves stable public/default dataset semantics for SELECT ?s WHERE { ?s ?p ?o }",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > reads a graph that its own metadata calls private under that policy beside a public registration of another wallet",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > reads a graph that its own metadata calls private under that policy beside a public registration whose owner cannot be read",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > rejects a private graph created during authority instead of releasing a stale result",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > rejects a private graph created during execution instead of releasing a stale result",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > rejects a private graph created during materialization instead of releasing a stale result",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > rejects a stale scalar miss after a fresh bulk binding with policy 0",
+    "unscoped queries while RFC-64 private authority is pending (#2564) > rejects a stale scalar miss after a fresh bulk binding with policy 1"
+   ]
+  },
+  "packages/agent/test/read-graph-partition-comparison.test.ts": {
+   "built-in": [
+    "an agent opened on a store that holds read graphs > marks them dirty and leaves them out of unscoped queries, whoever opens it"
+   ]
+  },
+  "packages/agent/test/recipient-key-route-fence.property.test.ts": {
+   "clock": [
+    "peer gate revision is sound over random wrapper operations (GH#3067) > moves whenever an operation changes the allowlist the projection builds",
+    "recipient key/route fence is sound over random wrapper operations (GH#3067) > leaves no check current whose key was removed since, however writes, scans and other checks overlap",
+    "recipient key/route fence is sound over random wrapper operations (GH#3067) > moves whenever an operation changes a key or route fact, also beside updates that time out and commit later"
+   ]
+  },
+  "packages/agent/test/registered-public-sub-graph-first-write.test.ts": {
+   "clock": [
+    "a member's first write into a sub-graph of a registered public graph (#3293) > ends a resolution that runs out of time within its budget, though the peer's fetch ignores the end, and asks again on the next write",
+    "a member's first write into a sub-graph of a registered public graph (#3293) > ends a resolution within its budget when the check after the registration does not return",
+    "a member's first write into a sub-graph of a registered public graph (#3293) > ends a resolution within its budget while a registration of the sub-graph holds the lock, and lets the write through after"
+   ]
+  },
+  "packages/agent/test/registration-left-pending.test.ts": {
+   "built-in": [
+    "the record of a sent registration > is read together with the status in one question, from a Blazegraph store too"
+   ]
+  },
+  "packages/agent/test/rfc64-catalog-applied-head-coordinator-v1.test.ts": {
+   "values": [
+    "RFC-64 catalog applied-head coordinator > rolls back every malformed finalized VM receipt set before commit or retirement"
+   ]
+  },
+  "packages/agent/test/rfc64-catalog-repair-cancellation.integration.test.ts": {
+   "requests": [
+    "catalog repair production cancellation handoff > cancels sibling exact VM reads and physically drains them before settling"
+   ]
+  },
+  "packages/agent/test/rfc64-catalog-repair-persisted-revision.integration.test.ts": {
+   "clock": [
+    "catalog repair production revision composition > wakes for its persisted signed head while retaining other scope and author cooldowns"
+   ]
+  },
+  "packages/agent/test/rfc64-dkg-agent-native-wiring.integration.test.ts": {
+   "scope": [
+    "RFC-64 DKGAgent production native catalog wiring > awaits production private retirement and reports a real finalized missing-placement path"
+   ]
+  },
+  "packages/agent/test/rfc64-finalized-row-heal.test.ts": {
+   "requests": [
+    "the sweep of rows of finalized assets (GH#3134) > bounds concurrent eligibility reads and serializes exact removals in snapshot order",
+    "the sweep of rows of finalized assets (GH#3134) > drains a cancelled eligibility batch without starting more reads or deleting any row"
+   ]
+  },
+  "packages/agent/test/rfc64-finalized-vm-agent-precommit-v1.test.ts": {
+   "values": [
+    "RFC-64 finalized VM agent precommit > rejects a roster change after private VM materialization and before head commit"
+   ]
+  },
+  "packages/agent/test/rfc64-finalized-vm-runtime-v1.test.ts": {
+   "values": [
+    "RFC-64 finalized VM runtime > atomically promotes the verified catalog projection into an exact VM graph",
+    "RFC-64 finalized VM runtime > continues rollback after one reverse restore fails and retries only that row",
+    "RFC-64 finalized VM runtime > rejects rollback over an external VM replacement and preserves the newer state",
+    "RFC-64 finalized VM runtime > restores exact non-empty predecessors when the second post-write snapshot fails"
+   ]
+  },
+  "packages/agent/test/rfc64-keep-signed-copy.test.ts": {
+   "values": [
+    "telling a signed copy from another one > still owes such a copy of an asset with a private part after a look at the chain",
+    "telling a signed copy from another one > takes a public asset over from a kept copy that the store spells in another way, and then lets the copy expire"
+   ]
+  },
+  "packages/agent/test/rfc64-legacy-swm-boundary-v1.test.ts": {
+   "built-in": [
+    "RFC-64 10.0.16 legacy SWM boundary > when the store is slow at start > asks again when a blazegraph server answers HTTP 429",
+    "RFC-64 10.0.16 legacy SWM boundary > when the store is slow at start > asks again when a blazegraph server answers HTTP 503",
+    "RFC-64 10.0.16 legacy SWM boundary > when the store is slow at start > asks again when a sparql-http server answers HTTP 503",
+    "RFC-64 10.0.16 legacy SWM boundary > when the store is slow at start > asks again when a sparql-http server answers HTTP 504",
+    "RFC-64 10.0.16 legacy SWM boundary > when the store is slow at start > fails at once when the server answers HTTP 500",
+    "RFC-64 10.0.16 legacy SWM boundary > when the store is slow at start > fails at once when the server is gone behind its proxy",
+    "RFC-64 10.0.16 legacy SWM boundary > when the store is slow at start > fails at once when the server refuses the connection"
+   ],
+   "clock": [
+    "RFC-64 10.0.16 legacy SWM boundary > GH#3052 the finalized-VM retirement fences one asset, not the graph > does not wait for the in-flight share of another asset, and does not disturb it",
+    "RFC-64 10.0.16 legacy SWM boundary > GH#3052 the finalized-VM retirement fences one asset, not the graph > releases both scopes when the outcome of a share is unknown, and keeps its witness",
+    "RFC-64 10.0.16 legacy SWM boundary > GH#3052 the finalized-VM retirement fences one asset, not the graph > releases the asset scope and the graph scope together when a share settles",
+    "RFC-64 10.0.16 legacy SWM boundary > when the store is slow at start > asks again when the node's own store queue refuses the read, and gives up on that too",
+    "RFC-64 10.0.16 legacy SWM boundary > when the store is slow at start > asks for the heads and the markers again, and keeps one capture",
+    "RFC-64 10.0.16 legacy SWM boundary > when the store is slow at start > fails at once on any other error of agent.rfc64.legacySwmBoundary.readLate"
+   ]
+  },
+  "packages/agent/test/rfc64-listed-copy-orders.test.ts": {
+   "built-in": [
+    "a round over the copies of one list > gives timers and requests a turn between two removals"
+   ]
+  },
+  "packages/agent/test/rfc64-public-catalog-durability.integration.test.ts": {
+   "built-in": [
+    "native catalog applied-head durability > persists exact SWM and VM before applied-head CAS through a store decorator",
+    "native catalog applied-head durability > waits out an older in-flight snapshot and durably captures the activated generation"
+   ]
+  },
+  "packages/agent/test/rfc64-public-catalog-native-gate1.integration.test.ts": {
+   "values": [
+    "RFC-64 Gate 1 native successor to public SWM > converges a valid two-to-one successor by removing the omitted SWM projection and seal before CAS"
+   ]
+  },
+  "packages/agent/test/rfc64-returned-expired-share.test.ts": {
+   "values": [
+    "what a list has left of an expired share > goes whatever the store makes of the time in the seal (.000Z comes back as Z)",
+    "what a list has left of an expired share > goes whatever the store makes of the time in the seal (.100Z comes back as .1Z)",
+    "what a list has left of an expired share > goes whatever the store makes of the time in the seal (.120Z comes back as .12Z)"
+   ]
+  },
+  "packages/agent/test/rfc64-rollout-authority.integration.test.ts": {
+   "race": [
+    "RFC-64 rollout authority integration > rotates the private authority generation on ordinary invite and removal",
+    "RFC-64 rollout authority integration > runs the production scheduled authority revision read in the background lane with its owner signal"
+   ]
+  },
+  "packages/agent/test/rfc64-superseded-catalog-row-v1.integration.test.ts": {
+   "race": [
+    "a reader of a private graph, after the head of an asset's former owner was applied > waits for the asset's write lock before the former owner's version is taken out"
+   ]
+  },
+  "packages/agent/test/share-during-publish.test.ts": {
+   "clock": [
+    "content that is shared while a publish of the same asset is open > can be asked for before anything is written",
+    "content that is shared while a publish of the same asset is open > is shared after a while when no node knows the transaction",
+    "content that is shared while a publish of the same asset is open > is shared after a while when the chain cannot be asked",
+    "content that is shared while a publish of the same asset is open > is shared after a while when the transaction is still not mined",
+    "content that is shared while a publish of the same asset is open > is told to try again when a question to the chain does not end, and is shared by the next call",
+    "content that is shared while a publish of the same asset is open > is told to try again when a question to the store does not end, and is shared by the next call",
+    "content that is shared while a publish of the same asset is open > is told to try again when the result takes too long, keeps its draft, and is shared later by the same call"
+   ],
+   "race": [
+    "content that is shared while a publish of the same asset is open > a version that is shared and queued, when a sync runs over the published one first > is published by its job (after a direct update: true)"
+   ]
+  },
+  "packages/agent/test/share-the-store-refuses.test.ts": {
+   "values": [
+    "an entity share of the older kind, catch-up of shared memory > with half an escape pair takes the place of the held copy, or leaves it here, as the trial write says",
+    "an entity share of the older kind, recovery of a private graph > with half an escape pair takes the place of the held copy, or leaves it here, as the trial write says"
+   ]
+  },
+  "packages/agent/test/storage-ack-ledger-timestamp-writer.test.ts": {
+   "values": [
+    "closed StorageACK ledger timestamp writer > replaces only the exact timestamp pair without moving authority: http://dkg.io/ontology/storageAckAbsentSeenAt",
+    "closed StorageACK ledger timestamp writer > replaces only the exact timestamp pair without moving authority: http://dkg.io/ontology/storageAckGrandfatheredThrough",
+    "closed StorageACK ledger timestamp writer > replaces only the exact timestamp pair without moving authority: http://dkg.io/ontology/storageAckLedgerEpoch",
+    "closed StorageACK ledger timestamp writer > replaces only the exact timestamp pair without moving authority: http://dkg.io/ontology/storageAckLedgerSeenAt",
+    "closed StorageACK ledger timestamp writer > replaces only the exact timestamp pair without moving authority: http://dkg.io/ontology/storageAckRegisteredAt",
+    "closed StorageACK ledger timestamp writer > replaces only the exact timestamp pair without moving authority: http://dkg.io/ontology/storageAckSupersededAt",
+    "closed StorageACK ledger timestamp writer > replaces only the exact timestamp pair without moving authority: http://dkg.io/ontology/storageAckUnregisteredAt"
+   ]
+  },
+  "packages/agent/test/swm-agent-gate-access.test.ts": {
+   "clock": [
+    "DKGAgent SWM agent-gate access > scopes SWM queries to the authenticated caller agent on multi-agent nodes",
+    "DKGAgent SWM agent-gate access > unsubscribes from SWM when the local agent loses its allowlist entry"
+   ]
+  },
+  "packages/agent/test/swm-expiry.test.ts": {
+   "clock": [
+    "shared-memory expiry > removes shares without going through the metadata of all others for each of them"
+   ]
+  },
+  "packages/agent/test/swm-late-joiner-deferred-gossip.test.ts": {
+   "clock": [
+    "SWM late-joiner deferred gossip subscribe (#885 Codex) > refreshMetaSyncedFlags re-queues the SWM workspace subscribe once meta lands",
+    "SWM late-joiner deferred gossip subscribe (#885 Codex) > without deferSharedMemoryGossipSubscribe, SWM workspace topic subscribes immediately when the ACL allows"
+   ]
+  },
+  "packages/agent/test/swm-materialization-witness.test.ts": {
+   "built-in": [
+    "#2079 isGraphAssetMaterialized fast path > skips the CONSTRUCT on a warm second check, and still says materialized"
+   ]
+  },
+  "packages/agent/test/swm-operation-published-at.test.ts": {
+   "values": [
+    "timestamp replacement keeps stored evidence through failed writes > reinserts the stored winner atomically with metadata after concurrent deletion (filtered incoming: false)",
+    "timestamp replacement keeps stored evidence through failed writes > reinserts the stored winner atomically with metadata after concurrent deletion (filtered incoming: true)"
+   ]
+  },
+  "packages/agent/test/swm-sender-key-pending-by-agent.test.ts": {
+   "built-in": [
+    "createAndDistributeSwmSenderKeyEpoch: missing-peerId soft success > drains every unstarted fixture store before cleanup, including an older restart boot"
+   ]
+  },
+  "packages/agent/test/swm-snapshot-materializer.test.ts": {
+   "built-in": [
+    "createSharedMemorySnapshotMaterializer against a real OxigraphStore > isGraphAssetMaterialized > evicts the oldest entries when the bounded memo reaches its limit",
+    "createSharedMemorySnapshotMaterializer against a real OxigraphStore > isGraphAssetMaterialized > fails open when the write-revision capability throws"
+   ]
+  },
+  "packages/agent/test/sync-exact-data-session.test.ts": {
+   "built-in": [
+    "exact DATA session owner boundaries > releases an unadopted response lease when the source changes during its read"
+   ],
+   "requests": [
+    "exact DATA session owner boundaries > asks for the size of an asset again when the question has failed",
+    "exact DATA session owner boundaries > keeps one retained manifest and bounded cursor reader after intrinsic snapshot fallback",
+    "exact DATA session owner boundaries > reads the assets of a page one after the other, and none beyond the one that fills it, from a store that is asked for the size",
+    "exact DATA session owner boundaries > reads the assets of a page one after the other, and none beyond the one that fills it, from a store that limits its answers"
+   ]
+  },
+  "packages/agent/test/sync-exact-restart-after-write.test.ts": {
+   "built-in": [
+    "a node that publishes while it serves one asset > serves the first page again under the same session after refusing a later one"
+   ]
+  },
+  "packages/agent/test/sync-exact-serving-recovery.test.ts": {
+   "built-in": [
+    "bounded exact DATA serving recovery > fences a same-token continuation after a local write and lets a fresh token rebuild"
+   ],
+   "requests": [
+    "adaptive exact DATA wire continuations > keeps one plan and one row order across learned 64 to 512 pages for JSON requests",
+    "adaptive exact DATA wire continuations > keeps one plan and one row order across learned 64 to 512 pages for pipe requests",
+    "bounded exact DATA serving recovery > byte-fits large UTF-8 literals and seeks from the actual emitted prefix until empty EOF",
+    "bounded exact DATA serving recovery > continues the retained exact plan after an unrelated payload write in the same Context Graph",
+    "bounded exact DATA serving recovery > halves a rejected bounded store read without restarting the plan or skipping rows",
+    "bounded exact DATA serving recovery > reads few rows at a time from an embedded store when the asset is too large for one answer",
+    "bounded exact DATA serving recovery > serves 1,200 rows in three 512-row windows and an explicit EOF using one retained plan"
+   ]
+  },
+  "packages/agent/test/sync-responder-admission-parity.test.ts": {
+   "fault": [
+    "sync responder graph admission planner > uses top-level durable meta for sinceBatchId filtering without emitting it as data"
+   ]
+  },
+  "packages/agent/test/sync-responder-concurrent-interleaving.test.ts": {
+   "fault": [
+    "sync responder pagination interleaving > falls back to store-bounded delta paging for an oversized sinceBatchId snapshot"
+   ]
+  },
+  "packages/agent/test/sync-responder-cursor.test.ts": {
+   "fault": [
+    "sync responder — Phase C sinceBatchId delta filter > does not let another CG reusing the same rootEntity IRI leak into the delta",
+    "sync responder — Phase C sinceBatchId delta filter > drops skolemized subjects of excluded KAs (root 8 child dropped when since=8)",
+    "sync responder — Phase C sinceBatchId delta filter > filters rootless graph-scoped KAs by assertion graph batchId",
+    "sync responder — Phase C sinceBatchId delta filter > honors a legacy batchId placed directly on the KA (not the KC)",
+    "sync responder — Phase C sinceBatchId delta filter > honors an UNTYPED batchId literal (legacy shape) in the delta comparison",
+    "sync responder — Phase C sinceBatchId delta filter > honors collapsed single-root KA metadata without dkg:partOf",
+    "sync responder — Phase C sinceBatchId delta filter > uses bounded store queries for caught-up delta pages",
+    "sync responder — Phase C sinceBatchId delta filter > with sinceBatchId at/over head returns no data triples (caught up)",
+    "sync responder — Phase C sinceBatchId delta filter > with sinceBatchId=5, returns only data for KCs with batchId > 5"
+   ]
+  },
+  "packages/agent/test/sync-responder-oversized-fallback.test.ts": {
+   "requests": [
+    "oversized responder fallback is store-bounded and set-equivalent > fails closed on cursor boundaries and preserves graph transitions",
+    "oversized responder fallback is store-bounded and set-equivalent > uses a session cursor after the first oversized exact-graph page"
+   ],
+   "values": [
+    "oversized responder fallback is store-bounded and set-equivalent > gets every xsd:dateTime once when each page ends between two of them",
+    "oversized responder fallback is store-bounded and set-equivalent > gets every xsd:double once when each page ends between two of them",
+    "oversized responder fallback is store-bounded and set-equivalent > gets every xsd:float once when each page ends between two of them",
+    "oversized responder fallback is store-bounded and set-equivalent > gets every xsd:time once when each page ends between two of them"
+   ]
+  },
+  "packages/agent/test/unscoped-query-consistency.test.ts": {
+   "built-in": [
+    "unscoped query execution consistency > accepts an unchanged actual store through a decorator and keeps physical default-graph reads"
+   ],
+   "scope": [
+    "unscoped query execution consistency > detects create/read/delete ABA even when the final graph inventory is identical",
+    "unscoped query execution consistency > marks a withheld result as retryable, and a store that can never serve the query as not",
+    "unscoped query execution consistency > owns admission and releases the original result only after execution is checked",
+    "unscoped query execution consistency > preserves the original admission failure",
+    "unscoped query execution consistency > preserves the original execution failure",
+    "unscoped query execution consistency > rejects a same-URI replacement while an asynchronous read is materializing",
+    "unscoped query execution consistency > rejects any graph write within the captured interval: ",
+    "unscoped query execution consistency > rejects any graph write within the captured interval: did:dkg:context-graph:private",
+    "unscoped query execution consistency > rejects any graph write within the captured interval: urn:public",
+    "unscoped query execution consistency > rejects metadata authority invalidation even without a store-generation change",
+    "unscoped query execution consistency > returns the denial shape without executing user SPARQL",
+    "unscoped query execution consistency > withholds data changed during admission",
+    "unscoped query execution consistency > withholds data changed during execution"
+   ]
+  },
+  "packages/agent/test/vm-promotion-gate.test.ts": {
+   "clock": [
+    "core VM-promotion guarantees > durable update path > signs for the sub-graph of a registered graph when an id of that name is only announced, with the outer one first"
+   ]
+  },
+  "packages/agent/test/vm-reconcile-join-budget.test.ts": {
+   "clock": [
+    "joining a graph > brings 20 assets within seconds, and sends no more requests for it",
+    "joining a graph > brings three graphs at once in turn, each sooner than one took before",
+    "joining a graph > does not ask on and on for a graph whose peer has nothing"
+   ]
+  },
+  "packages/agent/test/vm-reconcile-overtaken-pass.test.ts": {
+   "clock": [
+    "VM reconcile pass overtaken by a store of its graph's row > asks again each time while the row keeps being stored under the pass",
+    "VM reconcile pass overtaken by a store of its graph's row > does not ask again for a graph the node no longer holds",
+    "VM reconcile pass overtaken by a store of its graph's row > ends as it always did when the node is shutting down",
+    "VM reconcile pass overtaken by a store of its graph's row > gives a periodic pass the same treatment",
+    "VM reconcile pass overtaken by a store of its graph's row > is not overtaken by a subscribe request that leaves the row as it is",
+    "VM reconcile pass overtaken by a store of its graph's row > is not overtaken by what is stored about a graph while the node joins it",
+    "VM reconcile pass overtaken by a store of its graph's row > leaves an operator request the error it always got",
+    "VM reconcile pass overtaken by a store of its graph's row > starts the next pass after one delay and not at the sweep, on the row as it is now"
+   ]
+  },
+  "packages/agent/test/vm-recovery-busy-peers.test.ts": {
+   "clock": [
+    "asks 3 Cores that all stay busy no more often than before (BUSY after 0 ms)",
+    "asks a Core that is always busy a few times an hour, and one request serves all missing assets",
+    "asks a busy holder first in a pass that an operator starts during the pause",
+    "comes back to the only holder after the ordinary hold-off, once no other Core is left for the asset",
+    "fetches an asset from the last of several busy Cores",
+    "goes to the next Core after one BUSY, and nothing waits behind the asset",
+    "keeps asking busy Cores at the same pace when they stay busy for longer than half an hour"
+   ]
+  },
+  "packages/agent/test/vm-recovery-member-batch-exchange.test.ts": {
+   "requests": [
+    "an asset that does not come > stores the others when the rows of the first are not those that were published"
+   ]
+  },
+  "packages/agent/test/vm-recovery-microbatch-host.test.ts": {
+   "clock": [
+    "VM recovery microbatch host — adversarial integration > commits found members but rotates unresolved members without false absence",
+    "VM recovery microbatch host — adversarial integration > does not let a stale attempt clear a replacement lifecycle cooldown",
+    "VM recovery microbatch host — adversarial integration > does not perform optional footprint RPCs while exact recovery is cooling down",
+    "VM recovery microbatch host — adversarial integration > enriches unknown targets through the production host before batching",
+    "VM recovery microbatch host — adversarial integration > keeps slow exact recovery within the per-pass peer budget after cooldown expiry",
+    "VM recovery microbatch host — adversarial integration > re-verifies a fetched batch side by side and gives each target its own result",
+    "VM recovery microbatch host — adversarial integration > reports a batch whose lifecycle ended during re-verification as stale",
+    "VM recovery microbatch host — adversarial integration > requests one 500-triple probe and one eight-asset batch, then yields",
+    "VM recovery microbatch host — adversarial integration > requests ten 100-triple KAs as one probe followed by one nine-asset batch",
+    "VM recovery microbatch host — adversarial integration > retains no attempt evidence when stale at executor entry",
+    "VM recovery microbatch host — adversarial integration > revokes a proven-holder hint after an incomplete microbatch response",
+    "VM recovery microbatch host — adversarial integration > revokes a proven-holder hint when the reuse transport throws",
+    "VM recovery microbatch host — adversarial integration > settles every UAL in a clean-absent microbatch into backoff",
+    "VM recovery microbatch host — adversarial integration > stops after lifecycle abort without installing outcomes or starting another batch",
+    "VM recovery microbatch host — adversarial integration > stops re-verifying after a target throws and waits for the targets in flight"
+   ]
+  },
+  "packages/agent/test/vm-recovery-new-assets.test.ts": {
+   "clock": [
+    "a new asset > is asked for at once when the chain reports another version, also after a pass that found many others missing",
+    "a new asset > that nobody had for long is asked for at once when the chain reports another version of it"
+   ]
+  },
+  "packages/agent/test/vm-recovery-stream-evidence-retry-host.test.ts": {
+   "clock": [
+    "registered-public observation gating the stream wire > never reads it more often than the spacing allows",
+    "registered-public observation gating the stream wire > restores the stream wire for the later providers when the observation recovers during the pass"
+   ]
+  },
+  "packages/agent/test/vm-refresh-after-update.test.ts": {
+   "clock": [
+    "VM refresh worker (#2858) > retries an attempt that outlives its deadline instead of dropping it"
+   ]
+  },
+  "packages/cli/test/approved-member-empty-graph-first-write.test.ts": {
+   "race": [
+    "first write of an approved member into an empty registered private graph > when the metadata comes after every one-shot attempt > is synced by the repeat, without a second subscribe, and can then write"
+   ]
+  },
+  "packages/cli/test/async-promote-worker-diagnostics.test.ts": {
+   "clock": [
+    "runPromoteJob diagnostics > does not wait for an unresolved logger before queue.fail reaches terminal state"
+   ]
+  },
+  "packages/cli/test/async-promote-worker.test.ts": {
+   "clock": [
+    "createPromoteWorkerSupervisor > retains the exact 100ms fallback for durable work written through another queue instance",
+    "runPromoteJob > async admission usage figures > measures each lease renewal, and shows one still waiting as pending"
+   ]
+  },
+  "packages/cli/test/async-share-bound-recovery.test.ts": {
+   "requests": [
+    "async shares acquire durable replay authority before promotion > fences pointer 'deletion' (existing=false)",
+    "async shares acquire durable replay authority before promotion > fences pointer 'deletion' (existing=true)"
+   ]
+  },
+  "packages/cli/test/async-vm-publish-registration-funds.test.ts": {
+   "clock": [
+    "a queued publish whose graph cannot be registered for lack of funds > gives jobs that need the same registration at the same moment one attempt and one next try, and all go through after a top-up"
+   ]
+  },
+  "packages/cli/test/durable-share-snapshot-writes.test.ts": {
+   "built-in": [
+    "durable share on a persisted embedded store > finishes the share exactly once from what a crash after any of its store writes leaves on disk",
+    "durable share on a persisted embedded store > still waits for disk on every commit marker of an unbound job"
+   ]
+  },
+  "packages/cli/test/durable-synchronous-share-execution-fencing.test.ts": {
+   "clock": [
+    "durable synchronous share: execution-fencing > recovers a synchronous start-marker timeout (write committed: false) through the real worker",
+    "durable synchronous share: execution-fencing > recovers a synchronous start-marker timeout (write committed: true) through the real worker"
+   ]
+  },
+  "packages/cli/test/entity-model-identity.test.ts": {
+   "built-in": [
+    "binds index inference to the digest even when the tag changes and changes back",
+    "binds search inference to the digest even when the tag changes and changes back",
+    "does not fall back to a mutable tag when the provider cannot resolve the digest",
+    "rejects a tag replacement during index before storing or ranking vectors",
+    "rejects a tag replacement during search before storing or ranking vectors"
+   ]
+  },
+  "packages/cli/test/entity-search.test.ts": {
+   "clock": [
+    "keeps the document hydration bound out of subgraph metadata during index",
+    "keeps the document hydration bound out of subgraph metadata during search"
+   ]
+  },
+  "packages/cli/test/marketplace-offer-stopped-node.test.ts": {
+   "clock": [
+    "an offer whose renewal stopped at a store write > is renewed on the same asset, on a store with single updates",
+    "an offer whose renewal stopped at a store write > is renewed on the same asset, on a store without single updates"
+   ]
+  },
+  "packages/cli/test/marketplace-serving.evm.test.ts": {
+   "race": [
+    "serving between two nodes on Hardhat > withdraws a service its settings no longer name, by an update of its asset, and the buyer drops it"
+   ]
+  },
+  "packages/cli/test/metrics-queries.test.ts": {
+   "answers": [
+    "createStoreCountMetrics > keeps counting after a core-cache job, leaving the marked graph out as unscoped reads do"
+   ]
+  },
+  "packages/cli/test/ontology-install-route.test.ts": {
+   "built-in": [
+    "installing a starter ontology through the node routes > discards a draft, and refuses an asset of an older version without touching it",
+    "installing a starter ontology through the node routes > installs and shares the ontology in a new context graph",
+    "installing a starter ontology through the node routes > installs the ontology after an attempt that stopped behind the discard",
+    "installing a starter ontology through the node routes > replaces the ontology when it is installed again"
+   ]
+  },
+  "packages/cli/test/publisher-jobs-graph-inventory.test.ts": {
+   "built-in": [
+    "native publisher inventory through HTTP and stopped-daemon adapters > uses the canonical list through command, client and HTTP (operator=false)",
+    "native publisher inventory through HTTP and stopped-daemon adapters > uses the canonical list through command, client and HTTP (operator=true)"
+   ]
+  },
+  "packages/cli/test/query-internal-limit-route.test.ts": {
+   "scope": [
+    "classifies a real oversized catalog stream through unscoped agent admission and /api/query",
+    "classifies a real oversized result stream through unscoped agent admission and /api/query"
+   ]
+  },
+  "packages/cli/test/query-route-lifecycle.test.ts": {
+   "scope": [
+    "/api/query request lifecycle > answers an unscoped query that lost its consistency check with a retryable 503"
+   ]
+  },
+  "packages/cli/test/query-route-unheld-context-graph.test.ts": {
+   "scope": [
+    "answers an unscoped query with a 503 that names the way out while a graph cannot be checked, unless another one refuses the caller",
+    "keeps the routes answering a caller who may read the context graph",
+    "says why an unscoped ASK was not run, and never on a query that names a graph",
+    "says why an unscoped CONSTRUCT was not run, and never on a query that names a graph",
+    "says why an unscoped SELECT was not run, and never on a query that names a graph"
+   ]
+  },
+  "packages/cli/test/rollback-read-graphs.test.ts": {
+   "built-in": [
+    "opening a stopped node store for the rollback > opens the default embedded store in the data directory when none is configured",
+    "opening a stopped node store for the rollback > opens the default embedded store, with its settings, for a store section that holds only settings"
+   ]
+  },
+  "packages/cli/test/rollback-stores.test.ts": {
+   "built-in": [
+    "dkg rollback drops read-graph partitions > drops them after the inventory is held when the data directory notes them",
+    "dkg rollback drops read-graph partitions > drops them when there is no inventory to hold"
+   ]
+  },
+  "packages/cli/test/sealed-create-retry-route.test.ts": {
+   "built-in": [
+    "(the file itself)"
+   ]
+  },
+  "packages/cli/test/semantic-runtime-asset-program.test.ts": {
+   "fault": [
+    "tenant-approved asset creation through real Wasm > recovers lost committed-write against native DKG create/history/query/finalize and SQLite reopen",
+    "tenant-approved asset creation through real Wasm > recovers lost finalize against native DKG create/history/query/finalize and SQLite reopen",
+    "tenant-approved asset creation through real Wasm > recovers lost write against native DKG create/history/query/finalize and SQLite reopen"
+   ]
+  },
+  "packages/cli/test/semantic-runtime-native-assets.test.ts": {
+   "fault": [
+    "seals typed-date .3001 with non-default executor and recovers a committed write across reopen"
+   ],
+   "values": [
+    "compares owned partial writes by exact typed value: \"2026-11-03T10:40:28.3001Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>"
+   ]
+  },
+  "packages/cli/test/semantic-runtime-receipt-lifecycle.test.ts": {
+   "values": [
+    "exact receipt timestamp readback through Oxigraph > refuses changed or inexact content: \"2026-11-03T10:40:28.300\"^^<http://www.w3.org/2001/XMLSchema#dateTime>",
+    "exact receipt timestamp readback through Oxigraph > refuses changed or inexact content: \"2026-11-03T10:40:28.3001Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>"
+   ]
+  },
+  "packages/cli/test/write-preflight-coalescing-seam.test.ts": {
+   "built-in": [
+    "concurrent write preflights with the real probe > completes a fresh admission for a synced graph while an ordinary probe for the same caller is queued",
+    "concurrent write preflights with the real probe > still runs the content read of a graph that is not synced on the shared scheduler"
+   ]
+  },
+  "packages/publisher/test/assertion-write-provenance.test.ts": {
+   "answers": [
+    "assertion write provenance > records actual physical destinations for named-only/mixed writes: false",
+    "assertion write provenance > records actual physical destinations for named-only/mixed writes: true"
+   ]
+  },
+  "packages/publisher/test/async-lift-broadcast-durability.test.ts": {
+   "clock": [
+    "async lift publisher broadcast durability > awaits the broadcast fsync before the pre-send write-ahead resolves",
+    "async lift publisher broadcast durability > classifies a pre-onPhase funding failure as insufficient_funds, off the recovery track",
+    "async lift publisher broadcast durability > does not send or leave a phantom broadcast when the write-ahead fsync fails",
+    "async lift publisher broadcast durability > flush-fail rollback appends broadcast + failed but NO duplicate validated entry (#1829)",
+    "async lift publisher broadcast durability > keeps a broadcast whose outcome is unknown on the recovery track (stays broadcast, no resend)",
+    "async lift publisher broadcast durability > keeps a non-stringifiable value on the recovery track (stays broadcast, no resend)",
+    "async lift publisher broadcast durability > keeps a nonce race on the recovery track (stays broadcast, no resend)",
+    "async lift publisher broadcast durability > keeps a plain RPC timeout on the recovery track (stays broadcast, no resend)",
+    "async lift publisher broadcast durability > keeps a plain on-chain revert on the recovery track (stays broadcast, no resend)",
+    "async lift publisher broadcast durability > keeps a replacement-underpriced reject on the recovery track (stays broadcast, no resend)",
+    "async lift publisher broadcast durability > keeps a revert mentioning insufficient funds on the recovery track (stays broadcast, no resend)",
+    "async lift publisher broadcast durability > keeps a throwing code accessor on the recovery track (stays broadcast, no resend)",
+    "async lift publisher broadcast durability > keeps a throwing proxy on the recovery track (stays broadcast, no resend)",
+    "async lift publisher broadcast durability > keeps an already-known tx on the recovery track (stays broadcast, no resend)",
+    "async lift publisher broadcast durability > keeps an opaque executor error on the recovery track (stays broadcast, no resend)",
+    "async lift publisher broadcast durability > persists the BRANCH the write-ahead recorded, not only the hash [PR#2300 r3]",
+    "async lift publisher broadcast durability > persists the broadcast record across a restart (fresh store from disk)",
+    "async lift publisher broadcast durability > raw lift takes the same pre-send write-ahead [GH#2270] > does not send or leave evidence when the write-ahead fsync fails",
+    "async lift publisher broadcast durability > raw lift takes the same pre-send write-ahead [GH#2270] > finalizes normally when the send succeeds, adopting the result merkle root",
+    "async lift publisher broadcast durability > raw lift takes the same pre-send write-ahead [GH#2270] > fsyncs once at the pre-send boundary and not on the earlier transitions",
+    "async lift publisher broadcast durability > raw lift takes the same pre-send write-ahead [GH#2270] > has the txHash on disk DURING the send window, read from a second store handle",
+    "async lift publisher broadcast durability > raw lift takes the same pre-send write-ahead [GH#2270] > persists the signed txHash before the send, so the failure carries evidence",
+    "async lift publisher broadcast durability > raw lift takes the same pre-send write-ahead [GH#2270] > refuses a publish result whose tx differs from the one recorded pre-send",
+    "async lift publisher broadcast durability > records a non-custodial selected-author UPDATE as a TERMINAL authority failure, never retried",
+    "async lift publisher broadcast durability > records a non-stringifiable value before dispatch without throwing from the failure mapper",
+    "async lift publisher broadcast durability > records a throwing code accessor before dispatch without throwing from the failure mapper",
+    "async lift publisher broadcast durability > records a throwing proxy before dispatch without throwing from the failure mapper",
+    "async lift publisher broadcast durability > records an immediate insufficient_funds when the send is rejected before acceptance (#1867)"
+   ]
+  },
+  "packages/publisher/test/async-lift-chain-proof-cadence.test.ts": {
+   "clock": [
+    "GH#2270 chain-proof cadence > pass ordering and residue through the real reconciliation path (r6) > a HUNG inventory read cannot block later passes — released at EXACTLY the configured cap",
+    "GH#2270 chain-proof cadence > pass ordering and residue through the real reconciliation path (r6) > a held job cleared while its verdict is in flight releases its schedule slot",
+    "GH#2270 chain-proof cadence > pass ordering and residue through the real reconciliation path (r6) > a hung owner promotes ONE head at a time — the lease clock runs from the owner's START, not the waiter's entry"
+   ]
+  },
+  "packages/publisher/test/async-lift-chain-proof-dispatch-2270.test.ts": {
+   "clock": [
+    "GH#2270 proof-first chain dispatcher > the sweep is bounded — a held population cannot monopolize startup [r18] > a deadline never abandons a MUTATING repair mid-write [r26]",
+    "GH#2270 proof-first chain dispatcher > the sweep is bounded — a held population cannot monopolize startup [r18] > a deferred job becomes due again once its backoff has ELAPSED",
+    "GH#2270 proof-first chain dispatcher > the sweep is bounded — a held population cannot monopolize startup [r18] > a repair that COMPLETES after the deadline is kept, not discarded [followup]",
+    "GH#2270 proof-first chain dispatcher > the sweep is bounded — a held population cannot monopolize startup [r18] > a resolver that NEVER settles cannot keep recover() pending past the budget",
+    "GH#2270 proof-first chain dispatcher > the sweep is bounded — a held population cannot monopolize startup [r18] > an UNFORMABLE held job costs no batch slot, so it cannot starve the jobs behind it",
+    "GH#2270 proof-first chain dispatcher > the sweep is bounded — a held population cannot monopolize startup [r18] > two OVERLAPPING passes cannot enter the same repair [r27]"
+   ]
+  },
+  "packages/publisher/test/async-lift-funding-claims-3591.test.ts": {
+   "answers": [
+    "a registration refused for funds before the publication > ends a job whose registration is too expensive for a wallet that pays for other jobs",
+    "a registration refused for funds before the publication > keeps the job while the primary wallet is short of gas, however many other jobs are paid for, and publishes it once",
+    "a registration refused for funds before the publication > keeps the job while the primary wallet is short of the TRAC for the deposit, however many other jobs are paid for, and publishes it once",
+    "a registration refused for funds before the publication > says that TRAC is missing, and lets a queue wallet that lacks only the deposit go on with other jobs",
+    "a registration refused for funds before the publication > spends no retry for a refusal from before a restart, whatever was paid for since"
+   ]
+  },
+  "packages/publisher/test/async-lift-journal-completion-ownership.test.ts": {
+   "clock": [
+    "journal completion retains operation ownership > observes terminal primary and wallet release before the held journal, then full settlement afterward"
+   ]
+  },
+  "packages/publisher/test/async-lift-journal-context.test.ts": {
+   "built-in": [
+    "keeps async-context resources bounded across completed publisher lifetimes"
+   ]
+  },
+  "packages/publisher/test/async-lift-receipt-hint-core.test.ts": {
+   "clock": [
+    "receipt-hint lane: core and evidence > shows a receipt to another publisher instance over the same store before it is persisted"
+   ],
+   "race": [
+    "receipt-hint lane: core and evidence > frees the wallet through the receipt hint while the executor tail is still running"
+   ]
+  },
+  "packages/publisher/test/async-lift-receipt-hint-failures.test.ts": {
+   "requests": [
+    "receipt-hint lane: failure and retry > a persistently failing release escalates to the error path instead of looping silently",
+    "receipt-hint lane: failure and retry > retries a wallet release that failed after the included stamp"
+   ]
+  },
+  "packages/publisher/test/async-lift-receipt-hint-scheduling.test.ts": {
+   "requests": [
+    "receipt-hint lane: scheduling and fairness > a hint-transition overrun ends the pass instead of launching post-deadline proof reads",
+    "receipt-hint lane: scheduling and fairness > a walk-led overrun costs the hinted lane at most one pass",
+    "receipt-hint lane: scheduling and fairness > keeps a deadline-skipped hinted candidate pending when the budget went to a successful release"
+   ]
+  },
+  "packages/publisher/test/async-lift-reconcile-demand.test.ts": {
+   "clock": [
+    "async-lift reconciliation demand channel > rotates the live reconcile walk so a budget-truncated pass cannot starve the tail"
+   ]
+  },
+  "packages/publisher/test/async-lift-retention-holds.test.ts": {
+   "clock": [
+    "an admission, a claim or a clear that meets a sweep (AC7: the concurrent-admission test) > does not delete the record a bulk clear keeps for the same reason: both apply the sibling rule, whichever gets there first",
+    "an admission, a claim or a clear that meets a sweep (AC7: the concurrent-admission test) > finds a job a concurrent bulk clear removed between two slices gone, counts it as vanished, and carries on without an error",
+    "an admission, a claim or a clear that meets a sweep (AC7: the concurrent-admission test) > keeps the binding of a key when an admission between two slices reaccepts the failed job that binds it",
+    "an admission, a claim or a clear that meets a sweep (AC7: the concurrent-admission test) > never deletes a job a new admission has just made non-terminal, or the finalized record that one needs: an admission between two slices is seen by the second",
+    "an admission, a claim or a clear that meets a sweep (AC7: the concurrent-admission test) > queues a claim behind the hold, and the job it claims is untouched",
+    "an admission, a claim or a clear that meets a sweep (AC7: the concurrent-admission test) > queues an admission behind the hold that has already read its key, and then admits it against the key as the sweep left it",
+    "an admission, a claim or a clear that meets a sweep (AC7: the concurrent-admission test) > waits for an admission that is in flight, which holds the claim lock: the sweep reads nothing until it has finished",
+    "batches never overlap > skips a tick while another batch of the same store and graph is running, even from a second sweep object",
+    "fault injection between sibling deletes (AC7) > fails the run at EVERY store call of a healthy run in turn and leaves, each time and whatever the result says, an oldest-first prefix of the key gone, its newest record and live successor there, and every binding as it was; the failure is reported (online review 4396942221)",
+    "fault injection between sibling deletes (AC7) > reports a failure of a job's second delete as an unknown outcome, never as a clean batch: the job subject is gone, the request subject may remain, the next sweep ends it",
+    "what a sweep does not do to the claim machinery > runs on a paused publisher without resuming it, and leaves the wallet-lock graph alone"
+   ]
+  },
+  "packages/publisher/test/async-lift-retention-scan-records.test.ts": {
+   "answers": [
+    "subjects that are not publisher jobs cannot stall a pass (verification of online review round 1: the share scan's subject filter, P10a cdfd3448a) > in-prefix IRI subjects with astral and high BMP characters (needs a foreign writer) fail closed: anomalies, no pass completes, nothing foreign is touched"
+   ]
+  },
+  "packages/publisher/test/async-lift-work-available.test.ts": {
+   "clock": [
+    "runner accepted-work wake > wakes all idle wallets without waiting for the 12-second poll"
+   ]
+  },
+  "packages/publisher/test/async-promote-admission.test.ts": {
+   "clock": [
+    "a fresh absent status invalidates a stale positive observation after external clear",
+    "async promote admission under store pressure (#3331) > reconciles an acknowledged owner without waiting behind an unrelated locked read",
+    "bounds pending entries while a blocked mutex drains expired requests",
+    "distinguishes real scheduler rejection from admitted execution of the conflict read",
+    "does not share positive observations between independent stores",
+    "expires old observations and rechecks externally modified queue state",
+    "fences automatic-recovery behind retained uncertainty even when no new row is visible",
+    "fences explicit-recovery behind retained uncertainty even when no new row is visible",
+    "fences inline behind retained uncertainty even when no new row is visible",
+    "keeps cancellation, terminal clear and subsequent new sharing semantics",
+    "releases a persistence attempt only when the primary atomic operation proves it never started",
+    "retains the committed handle when primary persistence surfaces nested query non-start evidence",
+    "settles retained uncertainty before clearing an externally completed job",
+    "uses durable conflict exclusion with a cold coordinator after restart"
+   ]
+  },
+  "packages/publisher/test/async-promote-bounded-lookup.property.test.ts": {
+   "values": [
+    "the bounded lookup decides exactly as the previous one, candidate id MULTISETS included, on randomised stores (exact engine)"
+   ]
+  },
+  "packages/publisher/test/async-promote-bounded-lookup.test.ts": {
+   "values": [
+    "bounded promote conflict lookup > U+001F positive control (the legacy key and the default-lane key as ONE stored term) > a direct probe sees the pair match ONE stored term on the collapsing engine and two terms on the exact engine",
+    "bounded promote conflict lookup > U+001F positive control (the legacy key and the default-lane key as ONE stored term) > repeat count > 0: the unchanged query text returns A, B and D (stored under a spelling two branches reach) twice, and the product still returns every job ONCE"
+   ]
+  },
+  "packages/publisher/test/async-promote-claim-order.test.ts": {
+   "built-in": [
+    "claimNext store sequence > does not let a second store replace the first store’s idle lease deadline at the same revision",
+    "claimNext store sequence > invalidates idle coverage if a lease is written after SELECT captured the active rows",
+    "claimNext store sequence > keeps independent stores warm for the same control graph",
+    "claimNext store sequence > keeps queued dispute history when an intervening pass checks only running leases",
+    "claimNext store sequence > notices a shortened lease written through a different wrapper without a claim scan",
+    "claimNext store sequence > recovers a late-visible lease while an all-writers generation stays unstable",
+    "claimNext store sequence > recovers an earlier lease before a timed-out broad read on another control graph revision",
+    "claimNext store sequence > recovers before a timed-out broad scan can occupy the FIFO worker (warm=true)",
+    "claimNext store sequence > recovers before a warm read (different wrapper=false, timeout=false)",
+    "claimNext store sequence > recovers before a warm read (different wrapper=false, timeout=true)",
+    "claimNext store sequence > recovers before a warm read (different wrapper=true, timeout=true)",
+    "claimNext store sequence > uses one active query on a warm poll with no lease due"
+   ]
+  },
+  "packages/publisher/test/async-promote-retention.test.ts": {
+   "answers": [
+    "subjects that are not share jobs cannot stall a pass (third review of P10a: blank nodes carrying the queue's state and updatedAt triples) > in-prefix IRI subjects with astral and high BMP characters (needs a foreign writer) fail closed: anomalies, no pass completes, nothing foreign is touched"
+   ],
+   "clock": [
+    "retention scan progress (keyset cursor): rows that cannot be deleted never starve the ones that can > 5000 old undeletable rows (fatal / bound failed, newer format, corrupt, orphan index rows, index lying about the state), 2 000 of them OLDER than every deletable row and the rest interleaved with 600 deletable ones: every deletable row is gone after ceil(M / batch) calls, each row is judged exactly once, and a parked sweep does no more work"
+   ]
+  },
+  "packages/publisher/test/catalog-persistence-deadline.test.ts": {
+   "answers": [
+    "catalog persistence deadline boundary > finishes insert and flush after a non-cooperative targeted delete commits past abort"
+   ]
+  },
+  "packages/publisher/test/expired-share-release.test.ts": {
+   "clock": [
+    "releasing the name of an expired share > starts again after it was cut short at any change of the store (a first share, published without the name; record replaced in one step: false)",
+    "releasing the name of an expired share > starts again after it was cut short at any change of the store (a first share, published without the name; record replaced in one step: true)",
+    "releasing the name of an expired share > starts again after it was cut short at any change of the store (published by another node, with the head left; record replaced in one step: false)",
+    "releasing the name of an expired share > starts again after it was cut short at any change of the store (published by another node, with the head left; record replaced in one step: true)",
+    "releasing the name of an expired share > starts again after it was cut short at any change of the store (published under its name before; record replaced in one step: false)",
+    "releasing the name of an expired share > starts again after it was cut short at any change of the store (published under its name before; record replaced in one step: true)",
+    "releasing the name of an expired share > starts again after it was cut short at any change of the store (published without the name since; record replaced in one step: false)",
+    "releasing the name of an expired share > starts again after it was cut short at any change of the store (published without the name since; record replaced in one step: true)"
+   ]
+  },
+  "packages/publisher/test/lift-lifecycle.property.test.ts": {
+   "clock": [
+    "generated claim, validate, finalize and restart sequences preserve durable lifecycle state"
+   ]
+  },
+  "packages/publisher/test/local-repair-pause.test.ts": {
+   "clock": [
+    "many jobs whose repairs each use up a whole pass > all get their turn, one after the other"
+   ]
+  },
+  "packages/publisher/test/promote-job-retirement.test.ts": {
+   "built-in": [
+    "retiring one failed bound recovery owner > blocks an active or indeterminate local write outside the queue control graph",
+    "retiring one failed bound recovery owner > confirms an observed move only after a successful flush; a new store loads the same receipt"
+   ]
+  },
+  "packages/publisher/test/publish-confirmation-bound.test.ts": {
+   "clock": [
+    "publish confirmation range and journal > allows older unmatched entries to expire despite an admission during every poll",
+    "publish confirmation range and journal > does not release a newly accepted earlier publish when an older in-flight scan completes",
+    "publish confirmation range and journal > expires unmatched pending publishes on an adapter with only a conservative scan lease",
+    "publish confirmation range and journal > finishes multi-page confirmation and expiry despite unbounded admissions during every page",
+    "publish confirmation range and journal > finishes recovery through the live path when the index always lags",
+    "publish confirmation range and journal > holds recovery through a failed live-head read without acquiring an index lease",
+    "publish confirmation range and journal > keeps advancing after a chain reset below the persisted receipt bound: {\"bound\":50001,\"leased\":false,\"failedHeadRead\":false}",
+    "publish confirmation range and journal > keeps advancing after a chain reset below the persisted receipt bound: {\"bound\":50001,\"leased\":true,\"failedHeadRead\":false}",
+    "publish confirmation range and journal > keeps advancing after a chain reset below the persisted receipt bound: {\"bound\":60000,\"leased\":false,\"failedHeadRead\":false}",
+    "publish confirmation range and journal > keeps advancing after a chain reset below the persisted receipt bound: {\"bound\":60000,\"leased\":true,\"failedHeadRead\":false}",
+    "publish confirmation range and journal > keeps advancing after a chain reset below the persisted receipt bound: {\"bound\":60000,\"leased\":true,\"failedHeadRead\":true}",
+    "publish confirmation range and journal > preserves eventual expiry with the shipped headless MockChainAdapter",
+    "publish confirmation range and journal > protects a behind-cursor admission until the next sweep confirms its earlier event",
+    "publish confirmation range and journal > recovers a reset receipt hidden by a lower pending bound: lease",
+    "publish confirmation range and journal > recovers a reset receipt hidden by a lower pending bound: lease-head-failure",
+    "publish confirmation range and journal > recovers a reset receipt hidden by a lower pending bound: live",
+    "publish confirmation range and journal > releases expiration only after the current admission revision reaches the head",
+    "publish confirmation range and journal > retains a legacy publish beyond one hour until a high-block chain has been checked",
+    "publish confirmation range and journal > retains a publish beyond TTL below its receipt with live-head recovery",
+    "publish confirmation range and journal > suspends protected expiry and arms it on recovery after restarting the same handler"
+   ]
+  },
+  "packages/publisher/test/publish-confirmation-reorg.test.ts": {
+   "clock": [
+    "receipt identity across confirmation recovery > finds re-inclusion below a saved height with the head still above it: before-scan",
+    "receipt identity across confirmation recovery > finds re-inclusion below a saved height with the head still above it: during-scan",
+    "receipt identity across confirmation recovery > finds re-inclusion below a saved height with the head still above it: legacy",
+    "receipt identity across confirmation recovery > finds re-inclusion below a saved height with the head still above it: rpc-failure",
+    "receipt identity across confirmation recovery > finds re-inclusion below a saved height with the head still above it: timeout",
+    "receipt identity across confirmation recovery > finds re-inclusion below a saved height with the head still above it: unsupported",
+    "receipt identity across confirmation recovery > holds an above-head receipt when finality returns false until the endpoint catches up",
+    "receipt identity across confirmation recovery > holds an above-head receipt when finality returns true until the endpoint catches up",
+    "receipt identity across confirmation recovery > keeps a higher canonical receipt protected when another receipt forces genesis: noncanonical",
+    "receipt identity across confirmation recovery > keeps a higher canonical receipt protected when another receipt forces genesis: rpc-error",
+    "receipt identity across confirmation recovery > keeps a higher canonical receipt protected when another receipt forces genesis: timeout",
+    "receipt identity across confirmation recovery > keeps a higher canonical receipt protected when another receipt forces genesis: unsupported"
+   ]
+  },
+  "packages/publisher/test/published-snapshot-cleanup.test.ts": {
+   "clock": [
+    "published snapshot cleanup: store queries > bounds a stuck retirement lookup on the client side and still completes the cleanup"
+   ]
+  },
+  "packages/publisher/test/rootless-access.test.ts": {
+   "requests": [
+    "rootless graph-scoped private access > reads a large exact private graph in bounded ordered pages"
+   ]
+  },
+  "packages/publisher/test/sealed-create-retry.test.ts": {
+   "answers": [
+    "sealed Knowledge Asset create retry > treats a numbered-WM-only seal as active for create and both write paths"
+   ]
+  },
+  "packages/publisher/test/storage-ack-vm-promotion-gate.test.ts": {
+   "clock": [
+    "StorageACK VM-promotion finality gate > held copies the core no longer owes > releases an overwritten obligation after a non-cooperative replacement misses its deadline"
+   ]
+  },
+  "packages/publisher/test/term-canon-exhaustive.test.ts": {
+   "values": [
+    "term-canon EXHAUSTIVE > gMonthDay / gDay / gMonth validity grids",
+    "term-canon EXHAUSTIVE > month x day validity grid (leap + non-leap + century), dateTime & date",
+    "term-canon EXHAUSTIVE > numeric ±1 boundaries (i64 months, i128 seconds, 18/19 frac, derived-int i64)",
+    "term-canon EXHAUSTIVE > timezone offset grid (dateTime): Z and ±HH:MM"
+   ]
+  },
+  "packages/publisher/test/term-canon-oracle.test.ts": {
+   "values": [
+    "term-canon oracle: fuzz-hardened edge classes (#1386) > decimals canonicalize ONLY within the i128/1e18 Decimal range; beyond → verbatim",
+    "term-canon oracle: fuzz-hardened edge classes (#1386) > gMonthDay --02-29 is rejected by oxigraph (no leap-year context) → verbatim",
+    "term-canon oracle: fuzz-hardened edge classes (#1386) > integers canonicalize ONLY within i64; beyond it (or malformed) stay verbatim",
+    "term-canon oracle: fuzz-hardened edge classes (#1386) > years whose seconds-since-epoch overflow oxigraph i128/1e18 Decimal → verbatim",
+    "term-canon oracle: fuzz-hardened edge classes (#1386) > years: 4-digit or 5+-no-leading-zero canonicalize; leading-zero 5+ → verbatim; -0000 → 0000"
+   ]
+  },
+  "packages/query/test/dynamic-scoped-query.test.ts": {
+   "built-in": [
+    "fresh dynamic scoped query admission > shares a context inventory across sibling scopes without sharing their authorization"
+   ]
+  },
+  "packages/query/test/empty-merged-graph.test.ts": {
+   "answers": [
+    "preserves empty GRAPH failure and outer rows in a merged Oxigraph view"
+   ]
+  },
+  "packages/query/test/exact-context-graph-partitions.test.ts": {
+   "built-in": [
+    "typed named-graph statistics > withholds a materialized result when candidate admission metadata changes during the store read"
+   ]
+  },
+  "packages/query/test/explicit-graph-membership.test.ts": {
+   "scope": [
+    "explicit graphs on the graph catalog over the store: the membership check agrees with the enumeration > leaves queries the check does not cover alone",
+    "explicit graphs on the store: the membership check agrees with the enumeration > leaves queries the check does not cover alone"
+   ]
+  },
+  "packages/query/test/graph-list-reads.test.ts": {
+   "answers": [
+    "(the file itself)"
+   ]
+  },
+  "packages/query/test/graph-set-dedup-backend.test.ts": {
+   "answers": [
+    "graph-set deduplication on Oxigraph > modifiers and FILTERs through dataset graph access > preserves hidden-path multiplicity for ASK OFFSET 0",
+    "graph-set deduplication on Oxigraph > modifiers and FILTERs through dataset graph access > preserves hidden-path multiplicity for ASK OFFSET 1",
+    "graph-set deduplication on Oxigraph > modifiers and FILTERs through dataset graph access > preserves hidden-path multiplicity for ASK OFFSET 2",
+    "graph-set deduplication on Oxigraph > modifiers and FILTERs through dataset graph access > preserves repeated named blank-node matches without exposing helper bindings",
+    "graph-set deduplication on Oxigraph > modifiers and FILTERs through values graph access > preserves hidden-path multiplicity for ASK OFFSET 0",
+    "graph-set deduplication on Oxigraph > modifiers and FILTERs through values graph access > preserves hidden-path multiplicity for ASK OFFSET 1",
+    "graph-set deduplication on Oxigraph > modifiers and FILTERs through values graph access > preserves hidden-path multiplicity for ASK OFFSET 2",
+    "graph-set deduplication on Oxigraph > modifiers and FILTERs through values graph access > preserves repeated named blank-node matches without exposing helper bindings"
+   ]
+  },
+  "packages/query/test/graph-set-dedup-routes.test.ts": {
+   "answers": [
+    "graph-set deduplication routes > answers nothing when no selected graph matches a pattern without keys: SELECT (COUNT(*) AS ?n) WHERE { <urn:forbidden> <urn:p:value>? \"hidden\" }",
+    "graph-set deduplication routes > answers nothing when no selected graph matches a pattern without keys: SELECT * WHERE { <urn:forbidden> <urn:p:value>? \"hidden\" }",
+    "graph-set deduplication routes > matches the independently materialized authorized RDF union: PREFIX v: <urn:p:> SELECT ?s ?o WHERE { ?s v:value ?o . }",
+    "graph-set deduplication routes > matches the independently materialized authorized RDF union: SELECT (COUNT(*) AS ?count) WHERE { ?s ?p ?o }",
+    "graph-set deduplication routes > matches the independently materialized authorized RDF union: SELECT (COUNT(?s) AS ?count) WHERE { ?s <urn:p:value> ?value }",
+    "graph-set deduplication routes > matches the independently materialized authorized RDF union: SELECT (COUNT(DISTINCT ?o) AS ?count) WHERE { ?s <urn:p:value> ?o }",
+    "graph-set deduplication routes > matches the independently materialized authorized RDF union: SELECT ?o WHERE { ?s <urn:p:value> ?o FILTER(BOUND(?s) && (!BOUND(?missing) || ?missing = \"x\")) }",
+    "graph-set deduplication routes > matches the independently materialized authorized RDF union: SELECT ?o WHERE { ?s <urn:p:value> ?o }",
+    "graph-set deduplication routes > matches the independently materialized authorized RDF union: SELECT ?p (COUNT(?s) AS ?count) WHERE { ?s ?p ?o } GROUP BY ?p",
+    "graph-set deduplication routes > matches the independently materialized authorized RDF union: SELECT ?p (COUNT(?s) AS ?count) WHERE { ?s ?p ?o } GROUP BY ?p HAVING(COUNT(?s)>1)",
+    "graph-set deduplication routes > matches the independently materialized authorized RDF union: SELECT ?s ?o WHERE { # opaque triple comment\n ?s <urn:p:value> ?o . } ORDER BY ?s ?o LIMIT 3 OFFSET 1",
+    "graph-set deduplication routes > matches the independently materialized authorized RDF union: SELECT ?s WHERE \\u007B ?s <urn:p:value> ?\\u006F . \\u007D",
+    "graph-set deduplication routes > matches the independently materialized authorized RDF union: SELECT ?s WHERE { $s <urn:p:value> ?o }",
+    "graph-set deduplication routes > matches the independently materialized authorized RDF union: SELECT ?s WHERE { ?s ?p ?o . }",
+    "graph-set deduplication routes > matches the independently materialized authorized RDF union: SELECT DISTINCT ?o WHERE { ?s <urn:p:value> ?o }",
+    "graph-set deduplication routes > reads a pattern without caller variables as the materialized RDF union: SELECT (COUNT(*) AS ?n) WHERE { <urn:s:1> <urn:p:value> \"one\" }",
+    "graph-set deduplication routes > reads a pattern without caller variables as the materialized RDF union: SELECT (COUNT(*) AS ?n) WHERE { [ ] <urn:p:value> \"three\" }",
+    "graph-set deduplication routes > reads a pattern without caller variables as the materialized RDF union: SELECT (COUNT(*) AS ?n) WHERE { [] <urn:p:value> \"blank\" }",
+    "graph-set deduplication routes > reads a pattern without caller variables as the materialized RDF union: SELECT (COUNT(*) AS ?n) WHERE { [] <urn:p:value> \"one\" }",
+    "graph-set deduplication routes > reads the blank nodes of a pattern without caller variables as the materialized RDF union, whatever their syntax: SELECT (COUNT(*) AS ?n) WHERE { [ <urn:p:value> \"blank\" ] }",
+    "graph-set deduplication routes > takes the DISTINCT route when a graph matches a mapping once: <urn:s:1> <urn:p:value> ?value",
+    "graph-set deduplication routes > takes the DISTINCT route when a graph matches a mapping once: ?s <urn:p:value> ?o FILTER(NOW() = NOW())",
+    "graph-set deduplication routes > tests each row of a volatile FILTER on the DISTINCT route",
+    "graph-set deduplication routes > tests each row of a volatile FILTER on the aggregate route",
+    "graph-set deduplication routes > tests each row of a volatile FILTER on the aggregate with repeated mappings route"
+   ]
+  },
+  "packages/query/test/private-graph-presence.test.ts": {
+   "fault": [
+    "requires private data presence despite confirmed metadata through bare",
+    "requires private data presence despite confirmed metadata through changelog",
+    "requires private data presence despite confirmed metadata through index-inside",
+    "requires private data presence despite confirmed metadata through index-outside"
+   ]
+  },
+  "packages/query/test/query-engine.test.ts": {
+   "built-in": [
+    "DKGQueryEngine > coalesces bounded discovery and charges no request for its registry answer",
+    "DKGQueryEngine > does not retain a discovery crossed by a local generation change",
+    "DKGQueryEngine > keeps caller cancellation out of GraphSetIndexStore refresh flights",
+    "DKGQueryEngine > keeps caller cancellation out of shared graph-discovery flights",
+    "DKGQueryEngine > memoizes same-CG partition discovery across concurrent count scans",
+    "DKGQueryEngine > reuses completed partition discovery until the context-graph write generation changes",
+    "DKGQueryEngine > shares context discovery while keeping sub-graph authorization isolated"
+   ],
+   "requests": [
+    "DKGQueryEngine > #1596 multi-graph SWM view uses one graph-variable read, not per-graph UNION > collapses N SWM graphs into one VALUES/GRAPH query and reads every triple",
+    "DKGQueryEngine > does not re-inject the full graph allow-list when top-level VALUES already narrows GRAPH ?g",
+    "DKGQueryEngine > graph-scoped resolveKnowledgeAsset > pages exact-graph reads before materializing the resolved payload",
+    "DKGQueryEngine > retains the allow-list intersection when caller VALUES contains an out-of-scope graph"
+   ]
+  },
+  "packages/query/test/query-extra.test.ts": {
+   "answers": [
+    "[Q-1] findWhereBraceStart distinguishes IRI from comparison operator > honors minTrust on a SHORTHAND SELECT with COMPACT `?n<10&&?m>5` comparison (no whitespace)"
+   ]
+  },
+  "packages/query/test/query-scope-meters.test.ts": {
+   "fault": [
+    "the query engine > counts only held dataset graphs after presence filtering (content=true)",
+    "the query engine > meters the physical merged dataset (named graphs=true)"
+   ],
+   "requests": [
+    "the query engine > counts only held dataset graphs after presence filtering (content=false)"
+   ]
+  },
+  "packages/query/test/read-both-dedup.test.ts": {
+   "answers": [
+    "CONSTRUCT and DESCRIBE answer with every statement once > keeps blank nodes apart that the store tells apart"
+   ]
+  },
+  "packages/query/test/read-graph-partition-queries.test.ts": {
+   "built-in": [
+    "queries and read-graph partitions > answers no unscoped query on a store that cannot leave read graphs out"
+   ],
+   "fault": [
+    "queries and read-graph partitions > compares only shapes whose answer changes once the read graphs are visible"
+   ],
+   "scope": [
+    "queries and read-graph partitions > answers each unscoped shape as on a store without read graphs"
+   ]
+  },
+  "packages/query/test/sparql-empty-aggregate.test.ts": {
+   "requests": [
+    "the empty answer of a SELECT that only aggregates > answers the row when the WHERE group needs stored data, whatever stands beside its triple pattern",
+    "the empty answer of a SELECT that only aggregates > makes up no count for a WHERE group that has solutions over no data"
+   ],
+   "values": [
+    "the empty answer of a SELECT that only aggregates > is the one row the same query has over a graph that holds nothing"
+   ]
+  },
+  "packages/query/test/sparql-exists-bindings.test.ts": {
+   "answers": [
+    "correlated EXISTS binding declarations > keeps GRAPH-group answers unchanged on the reference engine",
+    "correlated EXISTS binding declarations > keeps solution bags, unbound variables and nested scope unchanged on the reference engine",
+    "correlated EXISTS binding declarations > keeps the answers of nested EXISTS unchanged on the reference engine"
+   ],
+   "built-in": [
+    "the stores whose queries get the declarations > a store that says it is Oxigraph gets the query as it is"
+   ]
+  },
+  "packages/query/test/sparql-graph-dataset.test.ts": {
+   "answers": [
+    "outer default-graph expressions (null) > keeps authorized projection, HAVING and ORDER BY matches and excludes unlisted flags",
+    "outer default-graph expressions (oxigraph) > keeps authorized projection, HAVING and ORDER BY matches and excludes unlisted flags",
+    "scoped reads on an Oxigraph store (embedded) > answers a constant graph assignment on a view with more graphs than the branches allow",
+    "scoped reads on an Oxigraph store (embedded) > answers as a store that holds only the view's graphs: an assignment beside a nested GRAPH, a volatile OPTIONAL binding",
+    "scoped reads on an Oxigraph store (embedded) > binds the graph only by the assignments that reach its block, and keeps the graph binding for other reads",
+    "scoped reads on an Oxigraph store (embedded) > leaves graphs the store does not hold out of patterns that need no triple",
+    "scoped reads on an Oxigraph store (embedded) > preserves direct subquery syntax on confirmed-empty views and legacy routes",
+    "scoped reads on an Oxigraph store (embedded) > preserves solutions outside missing GRAPH operands in an empty dataset",
+    "scoped reads on an Oxigraph store (managed server) > answers as a store that holds only the view's graphs: an assignment beside a nested GRAPH, a volatile OPTIONAL binding",
+    "scoped reads on an Oxigraph store (worker) > answers as a store that holds only the view's graphs: an assignment beside a nested GRAPH, a volatile OPTIONAL binding"
+   ],
+   "built-in": [
+    "scoped reads on an Oxigraph store (embedded) > is a store the query engine reads as Oxigraph"
+   ],
+   "fault": [
+    "scoped reads on an Oxigraph store (embedded) > checks fixed graph presence once per read and sees a newly written root on the next read",
+    "scoped reads on an Oxigraph store (embedded) > preserves native graph bindings for subqueries and caller assignments",
+    "scoped reads on an Oxigraph store (embedded) > preserves native unbound graph variables around subqueries and VALUES"
+   ],
+   "requests": [
+    "what reaches an Oxigraph store through the engine > sends a flat read and a path read with their dataset and no graph list"
+   ]
+  },
+  "packages/query/test/sparql-graph-scope.test.ts": {
+   "answers": [
+    "graph-scope engine integration > does not alias a compact-comparison caller variable to the dedup helper"
+   ]
+  },
+  "packages/query/test/union-over-graphs.test.ts": {
+   "answers": [
+    "arithmetic and repeated groups beside a count (Blazegraph query text) > answers a nested count of a repeated group over published and shared data together",
+    "arithmetic and repeated groups beside a count (Oxigraph) > answers a nested count of a repeated group over published and shared data together",
+    "arithmetic and repeated groups beside a count (no engine named) > answers a nested count of a repeated group over published and shared data together"
+   ],
+   "requests": [
+    "a UNION over several graphs (Oxigraph) > 'no view' > reads a repeated group with one query and constant graphs on Blazegraph",
+    "a UNION over several graphs (Oxigraph) > 'no view' > sends one query, over exactly the graphs of its scope",
+    "a UNION over several graphs (Oxigraph) > 'shared memory without a view' > reads a repeated group with one query and constant graphs on Blazegraph",
+    "a UNION over several graphs (Oxigraph) > 'shared memory without a view' > sends one query, over exactly the graphs of its scope",
+    "a UNION over several graphs (Oxigraph) > 'shared memory without a view' > writes a path with a step that may be left out as a plain branch for Oxigraph only (*)",
+    "a UNION over several graphs (Oxigraph) > 'shared memory without a view' > writes a path with a step that may be left out as a plain branch for Oxigraph only (?)",
+    "a UNION over several graphs (Oxigraph) > 'the shared-working-memory view' > reads a repeated group with one query and constant graphs on Blazegraph",
+    "a UNION over several graphs (Oxigraph) > 'the shared-working-memory view' > sends one query, over exactly the graphs of its scope",
+    "a UNION over several graphs (Oxigraph) > 'the verifiable-memory view' > reads a repeated group with one query and constant graphs on Blazegraph",
+    "a UNION over several graphs (Oxigraph) > 'the verifiable-memory view' > sends one query, over exactly the graphs of its scope",
+    "a UNION over several graphs (Oxigraph) > 'the working-memory view' > reads a repeated group with one query and constant graphs on Blazegraph",
+    "a UNION over several graphs (Oxigraph) > 'the working-memory view' > sends one query, over exactly the graphs of its scope"
+   ]
+  },
+  "packages/query/test/unscoped-read-graph-oracle.test.ts": {
+   "scope": [
+    "unscoped queries on oxigraph with read graphs planted > D16 one-or-more path [copies and state]",
+    "unscoped queries on oxigraph with read graphs planted > D16 one-or-more path [copies, state and a stale triple]",
+    "unscoped queries on oxigraph with read graphs planted > D16 one-or-more path [copies]",
+    "unscoped queries on oxigraph with read graphs planted > D1a all triples, analytic hint [copies and state]",
+    "unscoped queries on oxigraph with read graphs planted > D1a all triples, analytic hint [copies, state and a stale triple]",
+    "unscoped queries on oxigraph with read graphs planted > D1a all triples, analytic hint [copies]",
+    "unscoped queries on oxigraph with read graphs planted > D32 SELECT * with a blank node [copies and state]",
+    "unscoped queries on oxigraph with read graphs planted > D32 SELECT * with a blank node [copies, state and a stale triple]",
+    "unscoped queries on oxigraph with read graphs planted > D32 SELECT * with a blank node [copies]",
+    "unscoped queries on oxigraph with read graphs planted > D3a COUNT(*), analytic hint [copies and state]",
+    "unscoped queries on oxigraph with read graphs planted > D3a COUNT(*), analytic hint [copies, state and a stale triple]",
+    "unscoped queries on oxigraph with read graphs planted > D3a COUNT(*), analytic hint [copies]",
+    "unscoped queries on oxigraph with read graphs planted > D44 COUNT(DISTINCT *) with a sequence path [copies and state]",
+    "unscoped queries on oxigraph with read graphs planted > D44 COUNT(DISTINCT *) with a sequence path [copies, state and a stale triple]",
+    "unscoped queries on oxigraph with read graphs planted > D44 COUNT(DISTINCT *) with a sequence path [copies]",
+    "unscoped queries on oxigraph with read graphs planted > D9a the same, analytic hint [copies and state]",
+    "unscoped queries on oxigraph with read graphs planted > D9a the same, analytic hint [copies, state and a stale triple]",
+    "unscoped queries on oxigraph with read graphs planted > D9a the same, analytic hint [copies]",
+    "unscoped queries on oxigraph with read graphs planted > D9b the same, optimizer None [copies and state]",
+    "unscoped queries on oxigraph with read graphs planted > D9b the same, optimizer None [copies, state and a stale triple]",
+    "unscoped queries on oxigraph with read graphs planted > D9b the same, optimizer None [copies]",
+    "unscoped queries on oxigraph with read graphs planted > E1 graphs by an empty group [copies and state]",
+    "unscoped queries on oxigraph with read graphs planted > E1 graphs by an empty group [copies, state and a stale triple]",
+    "unscoped queries on oxigraph with read graphs planted > E1 graphs by an empty group [copies]",
+    "unscoped queries on oxigraph with read graphs planted > F1 COUNT(*) over one pattern beside MINUS [copies and state]",
+    "unscoped queries on oxigraph with read graphs planted > F1 COUNT(*) over one pattern beside MINUS [copies, state and a stale triple]",
+    "unscoped queries on oxigraph with read graphs planted > F1 COUNT(*) over one pattern beside MINUS [copies]",
+    "unscoped queries on oxigraph with read graphs planted > F2 COUNT(*) over one pattern beside VALUES [copies and state]",
+    "unscoped queries on oxigraph with read graphs planted > F2 COUNT(*) over one pattern beside VALUES [copies, state and a stale triple]",
+    "unscoped queries on oxigraph with read graphs planted > F2 COUNT(*) over one pattern beside VALUES [copies]",
+    "unscoped queries on oxigraph with read graphs planted > F3 COUNT(*) over one pattern beside a BIND of a constant [copies and state]",
+    "unscoped queries on oxigraph with read graphs planted > F3 COUNT(*) over one pattern beside a BIND of a constant [copies, state and a stale triple]",
+    "unscoped queries on oxigraph with read graphs planted > F3 COUNT(*) over one pattern beside a BIND of a constant [copies]",
+    "unscoped queries on oxigraph with read graphs planted > F4 COUNT(*) over one pattern beside an empty group [copies and state]",
+    "unscoped queries on oxigraph with read graphs planted > F4 COUNT(*) over one pattern beside an empty group [copies, state and a stale triple]",
+    "unscoped queries on oxigraph with read graphs planted > F4 COUNT(*) over one pattern beside an empty group [copies]",
+    "unscoped queries on oxigraph with read graphs planted > F5 a predicate variable that is also the object [copies and state]",
+    "unscoped queries on oxigraph with read graphs planted > F5 a predicate variable that is also the object [copies, state and a stale triple]",
+    "unscoped queries on oxigraph with read graphs planted > F5 a predicate variable that is also the object [copies]",
+    "unscoped queries on oxigraph with read graphs planted > F6 COUNT(*) with a predicate variable that is also the subject [copies and state]",
+    "unscoped queries on oxigraph with read graphs planted > F6 COUNT(*) with a predicate variable that is also the subject [copies, state and a stale triple]",
+    "unscoped queries on oxigraph with read graphs planted > F6 COUNT(*) with a predicate variable that is also the subject [copies]",
+    "unscoped queries on oxigraph with read graphs planted > F7 a predicate variable that is also the object, spelled with an escape [copies and state]",
+    "unscoped queries on oxigraph with read graphs planted > F7 a predicate variable that is also the object, spelled with an escape [copies, state and a stale triple]",
+    "unscoped queries on oxigraph with read graphs planted > F7 a predicate variable that is also the object, spelled with an escape [copies]",
+    "unscoped queries on oxigraph with read graphs planted > H1 a hint inside GRAPH [copies and state]",
+    "unscoped queries on oxigraph with read graphs planted > H1 a hint inside GRAPH [copies, state and a stale triple]",
+    "unscoped queries on oxigraph with read graphs planted > H1 a hint inside GRAPH [copies]",
+    "unscoped queries on oxigraph with read graphs planted > K2 an unrelated BASE [copies and state]",
+    "unscoped queries on oxigraph with read graphs planted > K2 an unrelated BASE [copies, state and a stale triple]",
+    "unscoped queries on oxigraph with read graphs planted > K2 an unrelated BASE [copies]",
+    "unscoped queries on oxigraph with read graphs planted > P1 one-or-more path in GRAPH [copies and state]",
+    "unscoped queries on oxigraph with read graphs planted > P1 one-or-more path in GRAPH [copies, state and a stale triple]",
+    "unscoped queries on oxigraph with read graphs planted > P1 one-or-more path in GRAPH [copies]",
+    "unscoped queries on oxigraph with read graphs planted > P2 zero-or-more path in GRAPH [copies and state]",
+    "unscoped queries on oxigraph with read graphs planted > P2 zero-or-more path in GRAPH [copies, state and a stale triple]",
+    "unscoped queries on oxigraph with read graphs planted > P2 zero-or-more path in GRAPH [copies]",
+    "unscoped queries on oxigraph with read graphs planted > P3 zero-or-one path in GRAPH [copies and state]",
+    "unscoped queries on oxigraph with read graphs planted > P3 zero-or-one path in GRAPH [copies, state and a stale triple]",
+    "unscoped queries on oxigraph with read graphs planted > P3 zero-or-one path in GRAPH [copies]",
+    "unscoped queries on oxigraph with read graphs planted > P5 a repeated path in FILTER(EXISTS) in GRAPH [copies and state]",
+    "unscoped queries on oxigraph with read graphs planted > P5 a repeated path in FILTER(EXISTS) in GRAPH [copies, state and a stale triple]",
+    "unscoped queries on oxigraph with read graphs planted > P5 a repeated path in FILTER(EXISTS) in GRAPH [copies]",
+    "unscoped queries on oxigraph with read graphs planted > X6 DESCRIBE over GRAPH [copies and state]",
+    "unscoped queries on oxigraph with read graphs planted > X6 DESCRIBE over GRAPH [copies, state and a stale triple]",
+    "unscoped queries on oxigraph with read graphs planted > X6 DESCRIBE over GRAPH [copies]",
+    "unscoped queries on oxigraph with read graphs planted > X9 DESCRIBE * [copies and state]",
+    "unscoped queries on oxigraph with read graphs planted > X9 DESCRIBE * [copies, state and a stale triple]",
+    "unscoped queries on oxigraph with read graphs planted > X9 DESCRIBE * [copies]"
+   ]
+  },
+  "packages/query/test/unscoped-read-graph-scope.test.ts": {
+   "requests": [
+    "DKGQueryEngine on a store that restricts its dataset > keeps leaving read graphs out by dataset, for every unscoped query"
+   ]
+  },
+  "packages/query/test/view-child-catalog-budget.test.ts": {
+   "built-in": [
+    "reads child authority larger than the caller HTTP result cap without granting child access"
+   ]
+  },
+  "packages/query/test/view-merged-query.test.ts": {
+   "answers": [
+    "view queries with semantics on Oxigraph > answers GRAPH portions that assign their graph, or hold no triple pattern of their own, as per asset"
+   ],
+   "scope": [
+    "view queries with semantics on Oxigraph > combines DESCRIBE with GRAPH where the per-asset route does, and refuses it where that route does"
+   ]
+  },
+  "packages/query/test/withheld-graph-scope.test.ts": {
+   "scope": [
+    "unscoped queries with withheld graphs > answers each shape as the same query over a store without the withheld graphs"
+   ]
+  },
+  "packages/storage/test/adapter-parity.test.ts": {
+   "built-in": [
+    "'blazegraph-http' refuses a malformed graph IRI and a line-break subject prefix, and counts them",
+    "'embedded' refuses a malformed graph IRI and a line-break subject prefix, and counts them"
+   ]
+  },
+  "packages/storage/test/atomic-asset-group-byte-bound.test.ts": {
+   "built-in": [
+    "rejects an oversized group before oxigraph dispatch"
+   ]
+  },
+  "packages/storage/test/atomic-asset-group.test.ts": {
+   "built-in": [
+    "rejects invalid groups before dispatch on oxigraph"
+   ]
+  },
+  "packages/storage/test/atomic-subject-insert.test.ts": {
+   "built-in": [
+    "atomic subject replacement with additive companions > replaces only the job and reasserts missing request rows without deleting extra rows"
+   ]
+  },
+  "packages/storage/test/atomic-subject-replace.test.ts": {
+   "built-in": [
+    "buildAtomicSubjectReplaceUpdate > OxigraphStore.replaceSubject applies the mutation as ONE transactional embedded update (not delete-then-insert)"
+   ]
+  },
+  "packages/storage/test/blazegraph-bulk-group.test.ts": {
+   "built-in": [
+    "Blazegraph confirmed bulk publication > publishes a bounded group whose native escaping exceeds the upload allowance"
+   ]
+  },
+  "packages/storage/test/bounded-query-response-capability.test.ts": {
+   "built-in": [
+    "bounded query response capability discovery > refuses embedded materialization and leaves exact reads on their bounded paged fallback"
+   ]
+  },
+  "packages/storage/test/exact-graph-single-read.test.ts": {
+   "requests": [
+    "a store that cannot limit its answers, asked for the size first > asks for half as many rows when the letters take more bytes than there are characters",
+    "a store that cannot limit its answers, asked for the size first > counts every part of a triple",
+    "a store that cannot limit its answers, asked for the size first > does not ask for a caller that has not asked for it",
+    "a store that cannot limit its answers, asked for the size first > reads 0 rows in one answer",
+    "a store that cannot limit its answers, asked for the size first > reads 1 rows in one answer",
+    "a store that cannot limit its answers, asked for the size first > reads 300 rows in one answer",
+    "a store that cannot limit its answers, asked for the size first > reads a graph at the limits in the right way",
+    "a store that cannot limit its answers, asked for the size first > reads a graph beyond one answer in pages as large as one answer, when it is small enough",
+    "a store that cannot limit its answers, asked for the size first > reads a graph with an answer that is no number in the right way",
+    "a store that cannot limit its answers, asked for the size first > reads a graph with an answer that is no table in the right way",
+    "a store that cannot limit its answers, asked for the size first > reads a graph with too many characters in the right way",
+    "a store that cannot limit its answers, asked for the size first > reads a graph with too many rows in the right way",
+    "a store that cannot limit its answers, asked for the size first > reads a graph without a sum in the right way",
+    "a store that cannot limit its answers, asked for the size first > reads blank nodes in one document",
+    "a store that cannot limit its answers, asked for the size first > reads pages when the answer is larger than its limit after all",
+    "a store that cannot limit its answers, asked for the size first > refuses a graph that grows between the question and the answer",
+    "a store that cannot limit its answers, asked for the size first > tells a caller that has its own pages whether they may be large",
+    "an exact graph whose count the caller does not know > reads pages from a store that cannot limit its answers, without another count"
+   ]
+  },
+  "packages/storage/test/external-literal-store.test.ts": {
+   "built-in": [
+    "SharedMemoryLiteralBlobStore > reopens persisted placeholders from disk and hydrates from existing blobs"
+   ]
+  },
+  "packages/storage/test/graph-catalog-limit-config.test.ts": {
+   "built-in": [
+    "the graph catalog ceiling from the store config > bounds the catalog reads inside an Oxigraph worker thread, also after the thread respawns"
+   ]
+  },
+  "packages/storage/test/graph-set-index-concurrent-writes.test.ts": {
+   "built-in": [
+    "a write whose answer is lost after the commit > deleteByPatternWithoutCount > is in a listing in flight, held after it reads the store, whatever was settled before",
+    "a write whose answer is lost after the commit > deleteByPatternWithoutCount > is in a listing in flight, held before it reads the store, whatever was settled before",
+    "a write whose answer is lost after the commit > deleteByPatternWithoutCount > is in the list the next read gets",
+    "a write whose answer is lost after the commit > deleteByPatternWithoutCount > leaves no presence read in flight with an older answer",
+    "a write whose answer is lost after the commit > deleteByPatternWithoutCount without a graph > is in a listing in flight, held after it reads the store, whatever was settled before",
+    "a write whose answer is lost after the commit > deleteByPatternWithoutCount without a graph > is in a listing in flight, held before it reads the store, whatever was settled before",
+    "a write whose answer is lost after the commit > deleteByPatternWithoutCount without a graph > is in the list the next read gets",
+    "a write whose answer is lost after the commit > deleteByPatternWithoutCount without a graph > leaves no presence read in flight with an older answer"
+   ],
+   "clock": [
+    "a full listing that writes overtake > is published although scoped writes never stop finishing",
+    "generated concurrent writes > leave the index wrong only while neither reads nor listings answer, when every write loses its answer"
+   ],
+   "requests": [
+    "generated concurrent writes > leave the index equal to the store's own listing, with quick presence reads",
+    "generated concurrent writes > leave the index equal to the store's own listing, with slow presence reads that often fail"
+   ]
+  },
+  "packages/storage/test/private-store-extra.test.ts": {
+   "built-in": [
+    "PrivateContentStore — plaintext private RDF terms [ST-2] > on-disk N-Quads dump contains the plaintext literal, not a local encryption envelope"
+   ]
+  },
+  "packages/storage/test/read-graph-build-failure.test.ts": {
+   "race": [
+    "a read-graph build whose request expires in the store queue > publishes its row after the change, and then the read that confirms it, expired, and lets a write go between two tries",
+    "a read-graph build whose request expires in the store queue > starts a rebuild from its record in one change, after each request of the start expired in turn, and lets a write go between two tries"
+   ]
+  },
+  "packages/storage/test/read-graph-build-progress.test.ts": {
+   "built-in": [
+    "a start-up after a build an earlier process left > starts the build over at a second start, when the first stopped before the store wrote to disk the marks its journal named"
+   ]
+  },
+  "packages/storage/test/read-graph-builder.test.ts": {
+   "clock": [
+    "building a read graph > waits for writes that were in flight before its row existed",
+    "the read-graph builder > runs build jobs one at a time per backend, whoever starts them"
+   ]
+  },
+  "packages/storage/test/read-graph-check.test.ts": {
+   "built-in": [
+    "read-graph checks by counting > counts on Blazegraph unless told otherwise, and elsewhere only when told to",
+    "read-graph checks under concurrent writes > lists member graphs in the form the adapter lists its graphs with, so the store narrows the list"
+   ],
+   "requests": [
+    "read-graph checks by counting > runs no anti-join over a member graph when counting, only over the head of a sampled subject",
+    "read-graph checks under concurrent writes > detects a stray triple even while view queries sample every count (counting true)",
+    "read-graph checks under concurrent writes > detects an equal-size change to a previously probed member during a later count (counting true)",
+    "read-graph checks under concurrent writes > discards a partial sum on overlap and only sizes the read graph on the clean retry (counting true)",
+    "read-graph checks under concurrent writes > holds the lock of the read graph for a sampled check, so a write waits for it",
+    "read-graph checks under concurrent writes > propagates an overlapping count timeout without marking a mismatch",
+    "read-graph checks under concurrent writes > restarts before the size query when a write overlaps the last member count (counting true)",
+    "read-graph checks under concurrent writes > skips a store without the read-graph layer and a read graph that is not ready, and counts a failed check",
+    "read-graph checks under concurrent writes > stops counting while a writer still holds the lock (counting true)",
+    "read-graph checks under concurrent writes > stops each invalidated count before its next query and exhausts the retry budget (counting true)",
+    "the read-graph check schedule > samples a few ready read graphs in turn, and goes on past a check that fails"
+   ]
+  },
+  "packages/storage/test/read-graph-layer-maintenance.test.ts": {
+   "scope": [
+    "read-graph layer on embedded Oxigraph > deletes a blank node by its identity on such an adapter, leaving a twin with the same predicate and object",
+    "read-graph layer on embedded Oxigraph > sends a pattern delete naming a blank node to such an adapter, which deletes what the engine alone would"
+   ]
+  },
+  "packages/storage/test/read-graph-partition.test.ts": {
+   "answers": [
+    "dropping read-graph partitions > drops a read graph emptied by DELETE, which the store keeps registered"
+   ],
+   "scope": [
+    "unscoped reads on embedded Oxigraph > leaves hidden graphs out of the dataset when asked with an empty withheld list"
+   ]
+  },
+  "packages/storage/test/read-graph-registry-unread.test.ts": {
+   "clock": [
+    "a registry write that got no answer > is found by the builder when it reaches the store only after all that, beside a build in progress"
+   ]
+  },
+  "packages/storage/test/read-graph-snapshot-import.test.ts": {
+   "scope": [
+    "dirties an external bulk row before deleting only the named stored blank node"
+   ]
+  },
+  "packages/storage/test/read-graph-statements.test.ts": {
+   "built-in": [
+    "read-graph statements (oxigraph) > copies a member graph in windows of its reads, by keys, blank nodes included, and counts what the read graph holds of it"
+   ]
+  },
+  "packages/storage/test/replace-subject-and-insert-capability.test.ts": {
+   "built-in": [
+    "replaceSubjectAndInsert capability and decorators > uses the complete factory stack, externalizes both groups and preserves graph/changelog membership"
+   ]
+  },
+  "packages/storage/test/rfc64-author-commit-cas.test.ts": {
+   "built-in": [
+    "RFC-64 certified author commit CAS v1 > bumps affected write generations only for a committed CAS"
+   ]
+  },
+  "packages/storage/test/sparql-engine-capability.test.ts": {
+   "built-in": [
+    "sparqlEngineOf > finds the engine through decorators",
+    "sparqlEngineOf > names Oxigraph for the embedded and worker stores",
+    "storeDefaultGraphIsGraphUnion > is false for Oxigraph, every SPARQL HTTP store, and anything that does not say",
+    "storeRestrictsQueryDataset > is true for the embedded and worker Oxigraph stores, also through decorators",
+    "unscopedDatasetPolicy > changes the visible dataset when a decorated store first holds partitions"
+   ]
+  },
+  "packages/storage/test/sparql-invalid-terms-metric.test.ts": {
+   "built-in": [
+    "dkg.store.sparql_invalid_terms_total > labels every embedded Oxigraph call site",
+    "dkg.store.sparql_invalid_terms_total > publishes a relative datatype under kind relative-iri and position datatype",
+    "dkg.store.sparql_invalid_terms_total > publishes an invalid term under the documented name and labels"
+   ]
+  },
+  "packages/storage/test/sparql-relative-iris.test.ts": {
+   "built-in": [
+    "each adapter write counts the terms it names outside its quads > oxigraph: a relative guard value of an RFC-64 author commit",
+    "each adapter write counts the terms it names outside its quads > oxigraph: an empty replaceGraph of a relative graph",
+    "each adapter write refuses a relative datatype, counted once under its own operation > embedded oxigraph insert",
+    "each adapter write refuses a relative datatype, counted once under its own operation > embedded oxigraph replaceGraph",
+    "each adapter write refuses a relative datatype, counted once under its own operation > embedded oxigraph replaceGraphAndSubject",
+    "each adapter write refuses a relative datatype, counted once under its own operation > embedded oxigraph replaceSubject",
+    "each adapter write refuses a relative datatype, counted once under its own operation > embedded oxigraph rfc64AuthorCommitCasV1"
+   ]
+  },
+  "packages/storage/test/withheld-graph-dataset.test.ts": {
+   "answers": [
+    "embedded Oxigraph query with withheld graphs > keeps a readable named graph that a delete emptied",
+    "embedded Oxigraph query with withheld graphs > runs over the default graph and the named graphs outside the withheld roots"
+   ],
+   "scope": [
+    "embedded Oxigraph query with withheld graphs > refuses an empty root"
+   ]
+  }
+ }
+}
