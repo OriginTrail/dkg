@@ -667,7 +667,12 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     effectiveScope = prepareCallerGraphAssignments(this.sparqlEngine, effectiveScope);
 
     if ('kind' in datasetGraphs) {
-      return this.execAndNormalize(reportGraphScopeRewrite(rewriteGraphSet(effectiveScope, datasetGraphs, 'union-only', this.sparqlEngine)), reads);
+      // A presence check may find no held graphs even for a named draft.
+      // Preserve the matching policy and execute the empty dataset for VALUES and ASK.
+      const result = await this.execAndNormalize(
+        reportGraphScopeRewrite(rewriteGraphSet(effectiveScope, datasetGraphs, 'union-only', this.sparqlEngine)), reads,
+      );
+      return mergedWorkingMemory ? { ...result, semantics: 'merged' } : result;
     }
 
     // A catalog can opt into a single WM dataset so joins may span KAs.

@@ -41,6 +41,18 @@ describe('opt-in Working Memory default dataset', () => {
       expect((await engine.query(graph, request)).semantics).toBe('per-asset');
     }
   });
+  it('reports merged semantics for VALUES with no candidates, an absent named draft or a held draft', async () => {
+    const query = 'SELECT ?x WHERE { VALUES ?x { 1 } }';
+    for (const request of [
+      { ...options, contextGraphId: `${cg}-empty` },
+      { ...options, assertionName: 'missing' },
+      options,
+    ]) {
+      expect((await engine.query(query, request)).semantics).toBe('merged');
+    }
+    expect((await engine.query(query, { ...options, assertionName: 'missing',
+      includeContextGraphPartitions: false })).semantics).toBe('per-asset');
+  });
   it('joins KAs with DISTINCT and paginates only authorized WM content', async () => {
     expect(await engine.query(join, options)).toEqual({ bindings: [{ name: '"A"' }, { name: '"B"' }], semantics: 'merged' });
     expect((await engine.query(join + ' LIMIT 1 OFFSET 1', options)).bindings).toEqual([{ name: '"B"' }]);
