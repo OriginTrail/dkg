@@ -124,7 +124,7 @@ describe('contract recovery never re-signs after a signer refusal', () => {
     const approvals: unknown[][] = [];
     adapter.ensureV10ApproveTrac = async (...args: unknown[]) => { approvals.push(args); };
     let preparations = 0;
-    adapter.prepareAcrossProviders = async (_contract: unknown, _method: unknown, _args: unknown, signer: unknown) => {
+    adapter.prepareWithState = async (_contract: unknown, _method: unknown, _args: unknown, signer: unknown) => {
       preparations += 1;
       if (preparations <= staleAllowanceReads) {
         throw Object.assign(new Error('execution reverted'), { revert: { name: 'TooLowAllowance' } });

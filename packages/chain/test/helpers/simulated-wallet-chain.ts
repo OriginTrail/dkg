@@ -198,7 +198,7 @@ export function simulatedWalletChain(options: {
       await adapter.ensureV10ApproveTrac(
         signer, KA, COST, 'approve', false, ctx.sendContractTransaction, method === 'publish' ? epochs : undefined);
       return adapter.signPreparedTransaction(await adapter.prepareV10WithAllowanceRecovery(
-        signer, ka, method, epochs, KA, COST, 'approve again', ctx.sendContractTransaction,
+        signer, ka, method, epochs, KA, COST, 'approve again', ctx,
       ));
     }, () => { throw new Error('null receipt'); });
   return {

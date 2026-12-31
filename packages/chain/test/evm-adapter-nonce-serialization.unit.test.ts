@@ -545,7 +545,7 @@ describe('sendContractTransaction — universal per-wallet serialization (Phase 
     (a as any).sendContractTransaction = publicSend;
     const scopedSend = recorder(async () => fakeReceipt('approve'));
     let populateCalls = 0;
-    (a as any).prepareAcrossProviders = recorder(async () => {
+    const prepare = recorder(async () => {
       populateCalls += 1;
       if (populateCalls === 1) {
         throw Object.assign(new Error('execution reverted'), { revert: { name: 'TooLowAllowance' } });
@@ -563,7 +563,7 @@ describe('sendContractTransaction — universal per-wallet serialization (Phase 
       V10_KA_ADDRESS,
       1n,
       'approve V10 publish TRAC (forced re-approve, #888)',
-      scopedSend,
+      { prepare, sendContractTransaction: scopedSend },
     );
 
     expect(result).toEqual({ transaction: { nonce: 1 }, signer });

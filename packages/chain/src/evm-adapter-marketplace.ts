@@ -522,9 +522,9 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     return this.dispatchSerializedV10Write(
       signer, kind,
       opts.onBroadcast ? (signal) => opts.onBroadcast!({ ...signal, wallet: signer.address, signedTx }) : undefined,
-      async ({ state }) => {
+      async ({ prepare }) => {
         const signed = await this.signPreparedTransaction(
-          await this.prepareAcrossProviders(contract, method, args, signer, `marketplace ${method}`, { spendsTrac: opts.spendsTrac }, state),
+          await prepare(contract, method, args, `marketplace ${method}`, { spendsTrac: opts.spendsTrac }),
         );
         signedTx = signed.signedTx;
         return signed;

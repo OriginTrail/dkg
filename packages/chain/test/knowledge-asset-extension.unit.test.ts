@@ -175,7 +175,7 @@ describe('an extension whose answer was lost, on the EVM adapter', () => {
     const prepare = vi.fn(async (..._args: unknown[]) => ({}));
     Object.assign(adapter, {
       withHubStaleRetryAny: async (send: () => Promise<unknown>) => send(),
-      prepareAcrossProviders: prepare,
+      prepareWithState: prepare,
       signPreparedTransaction: async () => ({ signedTx: '0xsigned', txHash: '0x01', nonce: NONCE }),
       broadcastSignedTransactionWithRetries: async (signedTx: string) => { steps.push(['sent', signedTx]); },
       createStuckTransactionRecovery: ({ beforeBroadcast }: { beforeBroadcast: unknown }) => beforeBroadcast,
@@ -191,7 +191,7 @@ describe('an extension whose answer was lost, on the EVM adapter', () => {
     expect(steps).toEqual([
       { kaId: '42', endEpoch: 13, tokenAmount: String(tokenAmount), signedTx: '0xsigned', txHashes: ['0x01'] }, ['sent', '0xsigned'], '0x02',
     ]);
-    expect(prepare.mock.calls[0]!.at(-1)).toEqual({ spendsTrac: tokenAmount });
+    expect(prepare.mock.calls[0]![5]).toEqual({ spendsTrac: tokenAmount });
     // It is sent only once the record is kept, and a record that cannot be kept sends nothing.
     for (const kept of [true, false]) {
       const writing = Promise.withResolvers<void>();

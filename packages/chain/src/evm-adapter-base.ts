@@ -175,6 +175,7 @@ import { EvmReceiptFinalityReader } from './evm-adapter-receipt-finality.js';
 export { CG_REGISTRY_MAX_SCAN_PAGES } from './evm-adapter-constants.js';
 
 type SerializedSignerWriteContext = {
+  prepare: (contract: Contract, method: string, args: readonly unknown[], label: string, opts?: ContractWriteOptions) => Promise<PreparedTransaction>;
   state: BoundSignerWrites;
   sendContractTransaction: ContractWriteSender;
   /** Refresh the lane-health clock after a meaningful write-stage boundary. */
@@ -1966,7 +1967,7 @@ export class EVMChainAdapterBase {
    * #888: prepare a V10 write tx (shared by publish + update) with the one-shot
    * stale-allowance recovery of `prepareV10WriteWithAllowanceRecovery`: the
    * per-endpoint preparation, and a forced `ensureV10ApproveTrac(force=true)`
-   * sent by `approvalSender`. Both write paths sign the result once, inside their
+   * sent in the same lane. Both write paths sign the result once, inside their
    * per-wallet serializer window, strictly pre-broadcast / pre-WAL.
    */
   protected async prepareV10WithAllowanceRecovery(
@@ -1977,20 +1978,20 @@ export class EVMChainAdapterBase {
     kav10Address: string,
     tokenAmount: bigint,
     reapproveLabel: string,
-    approvalSender: ContractWriteSender = this.sendContractTransaction.bind(this),
-    state?: BoundSignerWrites,
+    ctx: Pick<SerializedSignerWriteContext, 'prepare' | 'sendContractTransaction'> = {
+      prepare: (contract, name, args, label, opts) => this.prepareAcrossProviders(contract, name, args, signer, label, opts),
+      sendContractTransaction: this.sendContractTransaction.bind(this),
+    },
   ): Promise<PreparedTransaction> {
     return prepareV10WriteWithAllowanceRecovery(method, signer.address, {
-      prepare: () => this.prepareAcrossProviders(
+      prepare: () => ctx.prepare(
         kaContract,
         method,
         [methodParams],
-        signer,
         `V10 ${method}`,
         { gasLimitBufferBps: V10_WRITE_GAS_LIMIT_BUFFER_BPS, spendsTrac: effectivePublishAllowance(tokenAmount) },
-        state,
       ),
-      forceReapprove: () => this.ensureV10ApproveTrac(signer, kav10Address, tokenAmount, reapproveLabel, true, approvalSender),
+      forceReapprove: () => this.ensureV10ApproveTrac(signer, kav10Address, tokenAmount, reapproveLabel, true, ctx.sendContractTransaction),
     });
   }
 
@@ -2158,17 +2159,19 @@ export class EVMChainAdapterBase {
     signer: EvmSigner,
     label: string,
     opts?: ContractWriteOptions,
-    state?: BoundSignerWrites,
   ): Promise<PreparedTransaction> {
-    // Standalone preparation enters here without a lane. Serialized
-    // callers already own both trackers and reuse them on each retry.
-    const prepare = async ({ sent, spends }: BoundSignerWrites) => {
-      const prepared = await sent.prepare(signer.address, label, (nonceWait) =>
-        this.rpcFailover.prepareTransaction(contract, method, args, signer, label, opts, nonceWait));
-      spends.record(signer.address, prepared.transaction, opts?.spendsTrac);
-      return prepared;
-    };
-    return state ? prepare(state) : this.signerWrites.withState(prepare);
+    return this.signerWrites.withState(state =>
+      this.prepareWithState(contract, method, args, signer, label, opts, state));
+  }
+
+  private async prepareWithState(
+    contract: Contract, method: string, args: readonly unknown[], signer: EvmSigner,
+    label: string, opts: ContractWriteOptions | undefined, { sent, spends }: BoundSignerWrites,
+  ): Promise<PreparedTransaction> {
+    const prepared = await sent.prepare(signer.address, label, (nonceWait) =>
+      this.rpcFailover.prepareTransaction(contract, method, args, signer, label, opts, nonceWait));
+    spends.record(signer.address, prepared.transaction, opts?.spendsTrac);
+    return prepared;
   }
 
   /**
@@ -2214,6 +2217,8 @@ export class EVMChainAdapterBase {
       state.spends.inLane(signer.address, () => fn({
         state,
         markProgress,
+        prepare: (contract, method, args, label, opts) =>
+          this.prepareWithState(contract, method, args, signer, label, opts, state),
         sendContractTransaction: async (contract, method, args, innerSigner, label, opts) => {
           if (ethers.getAddress(innerSigner.address) !== ethers.getAddress(signer.address)) {
             throw new Error(
@@ -2270,7 +2275,7 @@ export class EVMChainAdapterBase {
         // Prepare with per-endpoint failover (shared with the V10 path), sign the
         // prepared tx once, then broadcast+confirm it. The V10 path signs the same
         // way and puts its `onBroadcast` WAL checkpoint between signing and broadcast.
-        const prepared = await this.prepareAcrossProviders(contract, method, args, signer, label, opts, state);
+        const prepared = await this.prepareWithState(contract, method, args, signer, label, opts, state);
         const { signedTx, txHash, nonce } = await this.signPreparedTransaction(prepared);
         span.setAttribute('dkg.tx_hash', txHash);
         await runBeforeBroadcast(opts?.beforeBroadcast, { txHash, from: signer.address, nonce, signedTx });
@@ -4284,8 +4289,7 @@ export class EVMChainAdapterBase {
           kaAddress,
           params.tokenAmount,
           'approve V10 publish TRAC (forced re-approve, #888)',
-          ctx.sendContractTransaction,
-          ctx.state,
+          ctx,
         ));
       },
       () => {
