@@ -13,7 +13,7 @@ import { createAssetCreationAdapter } from '../src/semantic-runtime-asset-adapte
 const graph = 'native-assets';
 const dt = (value: string) => `"${value}"^^<http://www.w3.org/2001/XMLSchema#dateTime>`;
 const quad = (object: string) => ({ subject: 'urn:asset:1', predicate: 'urn:observed', object });
-async function fixture(object: string) {
+async function fixture(...objects: string[]) {
   const dir = mkdtempSync(join(tmpdir(), 'native-assets-')), path = join(dir, 'journal.sqlite');
   let journal = new SemanticRuntimeStore(path);
   const store = new OxigraphStore(), chain = new MockChainAdapter();
@@ -37,7 +37,7 @@ async function fixture(object: string) {
   journal.prepareEffect({ effectId: 'effect', executionId: 'exec', processId: 'root', stepId: 'step', attemptId: 'attempt', idempotencyKey: 'effect', idempotencyClass: 'conditionally_idempotent', requestDigest: bytes, normalizedInput: bytes, capabilityId: 'cap', policyDecisionId: 'decision', approvalId: null, adapterId: 'dkg/asset-create', adapterVersion: '1', verb: 'create-asset', resource: graph, reconciliationRule: 'readback', compensationRule: null, budgetReservation: 0n, preparedAt: 1, authorization: { decisionId: 'decision', policyId: 'policy', policyEpoch: 1n, factsDigest: bytes, principal: executor.address, reasonCode: 'ALLOW' } });
   let allowed = true;
   const adapter = () => createAssetCreationAdapter(agent, graph, 'wm', executor.address, journal, async () => { if (!allowed) throw new Error('revoked'); });
-  const input = adapter().validateInput({ quads: [quad(object)] });
+  const input = adapter().validateInput({ quads: objects.map(quad) });
   return { assertion, executor, input, store, journal: () => journal,
     run: () => adapter().dispatch({ effectId: 'effect', requestDigest: bytes } as any, input),
     reopen() { journal.close(); journal = new SemanticRuntimeStore(path); }, revoke() { allowed = false; },
@@ -59,6 +59,34 @@ it.each(['.000', '.100', '.300', '.630', '.3001'])('seals typed-date %s with non
     expect(f.journal().effect('effect')!.requestDigest).toEqual(before);
     f.reopen(); expect(await f.run()).toEqual(result); expect(f.assertion.finalize).toHaveBeenCalledTimes(1);
     f.revoke(); await expect(f.run()).rejects.toThrow('revoked');
+  } finally { await f.close(); }
+});
+const typed = (value: string, type: string) => `"${value}"^^<http://www.w3.org/2001/XMLSchema#${type}>`;
+it.each([
+  typed('1.50', 'decimal'), typed('1.0', 'decimal'), typed('1.50', 'double'), typed('01', 'integer'), typed('7', 'int'),
+  typed('1', 'boolean'), typed('10:40:28.300Z', 'time'), typed('P0Y1M', 'duration'),
+])('seals a value that stores write in their own way: %s', async object => {
+  const f = await fixture(object);
+  try {
+    expect((await f.run()).status).toBe('succeeded');
+    expect(f.assertion.write).toHaveBeenCalledTimes(1);
+  } finally { await f.close(); }
+});
+it('seals one value that is given in two spellings', async () => {
+  const f = await fixture(typed('1.50', 'decimal'), typed('1.5', 'decimal'));
+  try { expect((await f.run()).status).toBe('succeeded'); } finally { await f.close(); }
+});
+it.each([
+  [typed('1.5', 'decimal'), true], [typed('1.51', 'decimal'), false], [typed('1.50', 'double'), false], ['"1.50"', false],
+] as const)('takes over a partial write of 1.50 only when the value is the same: %s', async (stored, equal) => {
+  const f = await fixture(typed('1.50', 'decimal'));
+  try {
+    const write = f.assertion.write.getMockImplementation();
+    f.assertion.write.mockImplementationOnce(async (g: string, n: string, _q: unknown, lane: unknown) => { await write(g, n, [quad(stored)], lane); throw new Error('lost response'); });
+    await expect(f.run()).rejects.toThrow('lost response'); f.reopen();
+    if (equal) expect((await f.run()).status).toBe('succeeded');
+    else await expect(f.run()).rejects.toThrow('ASSET_CONTENT_CONFLICT');
+    expect(f.assertion.write).toHaveBeenCalledTimes(1);
   } finally { await f.close(); }
 });
 it.each([
