@@ -21,23 +21,26 @@ type RouteFact = typeof routeFacts[number];
 const routeFact = (fact: RouteFact) => `"${fact}"`;
 const isRouteFact = (value: string): value is RouteFact => routeFacts.some(fact => fact === value);
 export type Status = 'present' | 'missing' | 'unknown';
-export type MemberCheck = { hasPrivate: boolean; shared: boolean };
+type MemberCheck = { hasPrivate: boolean; shared: boolean };
 type Route = {
-  data: string[]; replicas: string[]; meta: string[]; subGraphName?: string; marker: string; namespaceGuard: string; namespaceEstablished: boolean;
+  data: string[]; meta: string[]; subGraphName?: string; marker: string; namespaceGuard: string;
+  // Only an established namespace can authorize consuming an old share.
+  shareReplicas?: string[];
 };
 
 type Members = { status: 'check-members'; requirement: MemberCheck };
-type Discovery =
+type Settled =
   | { status: 'unknown'; reason: string }
   | { status: 'unmarked' }
-  | { status: 'present' | 'missing'; replicas: string[]; namespaceEstablished: boolean }
+  | { status: 'present' | 'missing'; shareReplicas?: string[] };
+type Discovery = Settled
   | ({ route: Route } & ({ status: 'check-public' } | Members));
 
 function union(graphs: string[], pattern: string): string {
   return graphs.map(graph => `{ GRAPH <${assertSafeIri(graph)}> { ${pattern} } }`).join(' UNION ');
 }
 
-function legacyPublishedGraphs({ contextGraphId: id, onChainCgId, subGraphName, ual }: Asset): Pick<Route, 'data' | 'replicas'> {
+function legacyPublishedGraphs({ contextGraphId: id, onChainCgId, subGraphName, ual }: Asset): { data: string[]; replicas: string[] } {
   const replicas = subGraphName ? [contextGraphSubGraphUri(id, subGraphName)]
     : [contextGraphDataUri(id), ...(onChainCgId ? [contextGraphDataUri(id, onChainCgId)] : [])];
   // A per-asset VM can still hold payload when its finalization metadata is
@@ -82,7 +85,7 @@ const directCommitment = (ual: string) => `<${ual}> <${DKG}privateMerkleRoot> ?h
 // Discover the marker, namespace and completeness in a single snapshot.
 // One missing subject wins over any number of intact subjects. Named
 // replicas, tokens and private commitments need the full guarded read.
-export async function legacyRoute(store: TripleStore, asset: Asset): Promise<Discovery> {
+async function legacyRoute(store: TripleStore, asset: Asset): Promise<Discovery> {
   const { contextGraphId: id, onChainCgId: onChain, subGraphName: hint } = asset;
   const ual = assertSafeIri(asset.ual);
   const meta = [contextGraphMetaUri(id), ...(onChain ? [contextGraphMetaUri(id, onChain)] : [])];
@@ -127,10 +130,10 @@ export async function legacyRoute(store: TripleStore, asset: Asset): Promise<Dis
   if (!facts.has('marked')) return { status: 'unmarked' };
   // A persistent label conflict will not be fixed by re-reading the
   // same metadata. Ask for recovery without trusting either namespace.
-  if (names.size > 1) return { status: 'missing', replicas: [], namespaceEstablished: false };
+  if (names.size > 1) return { status: 'missing' };
   const inferred = names.size ? stripLiteral([...names][0]!) : undefined;
   if (inferred !== undefined && !validateSubGraphName(inferred).valid) {
-    return { status: 'missing', replicas: [], namespaceEstablished: false };
+    return { status: 'missing' };
   }
   // For a named payload, a competing link must be checked against
   // its own namespace before it can force an anchor read.
@@ -139,7 +142,7 @@ export async function legacyRoute(store: TripleStore, asset: Asset): Promise<Dis
   const shared = facts.has('shared');
   if (!hasPrivate && !shared && !facts.has('detail') && inferred === undefined) {
     const complete = facts.has('held') && !facts.has('missing');
-    return { status: complete ? 'present' : 'missing', replicas: publishedGraphs.replicas, namespaceEstablished: true };
+    return { status: complete ? 'present' : 'missing', shareReplicas: publishedGraphs.replicas };
   }
   const marker = union(meta, `<${ual}> <${DKG}status> "confirmed"`);
   const labels = union(meta, `<${ual}> <${DKG}subGraphName> ?name`);
@@ -147,8 +150,11 @@ export async function legacyRoute(store: TripleStore, asset: Asset): Promise<Dis
     ? `FILTER NOT EXISTS { ${labels} }`
     : `FILTER EXISTS { ${labels} }
        FILTER NOT EXISTS { { ${labels} } FILTER(STR(?name) != ${sparqlString(inferred)}) }`;
-  const route = { marker, meta, namespaceGuard, subGraphName, namespaceEstablished: hint !== undefined || inferred === undefined,
-    ...(inferred === undefined ? publishedGraphs : legacyPublishedGraphs({ ...asset, subGraphName: inferred })) };
+  const route: Route = {
+    marker, meta, namespaceGuard, subGraphName,
+    data: inferred === undefined ? publishedGraphs.data : legacyPublishedGraphs({ ...asset, subGraphName: inferred }).data,
+    shareReplicas: inferred === undefined ? publishedGraphs.replicas : undefined,
+  };
   if (hasPrivate || (shared && !subGraphName)) {
     return { status: 'check-members', requirement: { hasPrivate, shared }, route };
   }
@@ -168,7 +174,7 @@ type PublicEvidence = Members | { status: 'present' | 'missing' } | { status: 'u
 export const SKOLEM = '/.well-known/genid/';
 type ChildScope = 'roots' | 'descendants' | ReadonlySet<string>;
 
-export function memberReader(store: TripleStore, { meta, data, marker, namespaceGuard, subGraphName }: Route, ual: string) {
+function memberReader(store: TripleStore, { meta, data, marker, namespaceGuard, subGraphName }: Route, ual: string) {
   // Both the collapsed UAL and the token + partOf layout are in use.
   // Blazegraph expands property paths to UNION. Nesting that UNION in
   // another graph alternative can fail during planning. Bind the two
@@ -370,4 +376,26 @@ function decodePrivateSnapshot(rows: readonly Record<string, string>[]): Snapsho
   return { kind: 'complete', tokenLayout, invalidAnchor, members, paired, privateRoots, anchors, neighbors, quads };
 }
 
-export type ReadSnapshot = ReturnType<typeof memberReader>['readSnapshot'];
+export interface MemberRead {
+  status: 'check-members';
+  shareReplicas?: string[];
+  hasPrivate: boolean;
+  readSnapshot(scope: ChildScope): Promise<SnapshotResult>;
+}
+
+/** Resolve routing once. Every wider member read rechecks the marker and
+ * namespace and uses the same UAL, ownership and commitment requirements. */
+export async function readLegacyPublication(store: TripleStore, asset: Asset): Promise<Settled | MemberRead> {
+  const next = await legacyRoute(store, asset);
+  if (!('route' in next)) return next;
+  const { shareReplicas } = next.route;
+  const reader = memberReader(store, next.route, asset.ual);
+  const evidence = next.status === 'check-public' ? await reader.readPublic() : next;
+  if (evidence.status === 'unknown') return evidence;
+  if (evidence.status !== 'check-members') return { status: evidence.status, shareReplicas };
+  const { requirement } = evidence;
+  return {
+    status: 'check-members', shareReplicas, hasPrivate: requirement.hasPrivate,
+    readSnapshot: scope => reader.readSnapshot(requirement, scope),
+  };
+}

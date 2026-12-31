@@ -4,8 +4,7 @@ import { ethers } from 'ethers';
 import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import {
-  legacyRoute, memberReader, SKOLEM, type Asset, type MemberCheck,
-  type PrivateSnapshot, type ReadSnapshot, type Status,
+  readLegacyPublication, SKOLEM, type Asset, type MemberRead, type PrivateSnapshot, type Status,
 } from './legacy-publication-store.js';
 
 type Skip = { mode: 'skip' };
@@ -18,33 +17,25 @@ export type Presence =
   | { status: 'missing'; oldShare: Skip | Recover }
   | { status: 'present'; oldShare: Skip | Compare };
 
-function published(status: 'present' | 'missing', graphs: readonly string[], namespaceEstablished: boolean): Presence {
+function published(status: 'present' | 'missing', graphs?: readonly string[]): Presence {
   // Only an established namespace can identify the share to consume.
-  if (status === 'missing') return { status, oldShare: { mode: namespaceEstablished ? 'recover' : 'skip' } };
-  return { status, oldShare: namespaceEstablished ? { mode: 'compare', publishedGraphs: graphs } : { mode: 'skip' } };
+  if (status === 'missing') return { status, oldShare: { mode: graphs ? 'recover' : 'skip' } };
+  return { status, oldShare: graphs ? { mode: 'compare', publishedGraphs: graphs } : { mode: 'skip' } };
 }
 
 /** A marker alone cannot settle an older asset. Check all linked subjects
  * and revalidate the routing evidence in the snapshot that decides it. */
 export async function legacyPublishedPresence(store: TripleStore, asset: Asset): Promise<Presence> {
-  let step = 'legacy route';
+  let step = 'legacy publication';
   try {
-    const next = await legacyRoute(store, asset);
+    const next = await readLegacyPublication(store, asset);
     if (next.status === 'unknown') return next;
     if (next.status === 'unmarked') return { status: 'unmarked', oldShare: { mode: 'recover' } };
-    if (next.status !== 'check-public' && next.status !== 'check-members') {
-      return published(next.status, next.replicas, next.namespaceEstablished);
-    }
-    step = 'published subjects';
-    const { replicas, namespaceEstablished } = next.route;
-    const reader = memberReader(store, next.route, asset.ual);
-    const decision = next.status === 'check-public' ? await reader.readPublic() : next;
-    if (decision.status === 'unknown') return decision;
-    if (decision.status !== 'check-members') return published(decision.status, replicas, namespaceEstablished);
+    if (next.status !== 'check-members') return published(next.status, next.shareReplicas);
     step = 'member snapshot';
-    const status = await verifyMemberSnapshot(reader.readSnapshot, decision.requirement, asset.merkleRoot);
+    const status = await verifyMemberSnapshot(next, asset.merkleRoot);
     if (status === 'unknown') return { status, reason: 'inconclusive member snapshot or anchor' };
-    return published(status, replicas, namespaceEstablished);
+    return published(status, next.shareReplicas);
   } catch (error) {
     return { status: 'unknown', reason: `${step}: ${error instanceof Error ? error.message : String(error)}` };
   }
@@ -57,10 +48,10 @@ const MAX_LINKED_READS = 4;
 // descendants on a mismatch. Hints never supply evidence: every retry
 // re-reads the marker, namespace, links, payload and anchors together.
 async function verifyMemberSnapshot(
-  readSnapshot: ReadSnapshot, requirement: MemberCheck, expected?: Uint8Array,
+  { readSnapshot, hasPrivate }: MemberRead, expected?: Uint8Array,
 ): Promise<Status> {
-  const verify = (snapshot: PrivateSnapshot) => verifyPrivateMembers(snapshot, requirement, expected);
-  const direct = await readSnapshot(requirement, 'roots');
+  const verify = (snapshot: PrivateSnapshot) => verifyPrivateMembers(snapshot, hasPrivate, expected);
+  const direct = await readSnapshot('roots');
   if (direct.kind !== 'complete') return direct.kind;
   const status = verify(direct);
   if (status !== 'mismatch') return status;
@@ -80,14 +71,14 @@ async function verifyMemberSnapshot(
       children.add(object);
     }
     if (children.size === before || bytes > MAX_CHILD_HINT_BYTES) break;
-    const linked = await readSnapshot(requirement, children);
+    const linked = await readSnapshot(children);
     if (linked.kind !== 'complete') return linked.kind;
     const linkedStatus = verify(linked);
     if (linkedStatus !== 'mismatch') return linkedStatus;
     current = linked;
   }
   // Older layouts can include disconnected or deeper skolem subjects.
-  const full = await readSnapshot(requirement, 'descendants');
+  const full = await readSnapshot('descendants');
   if (full.kind !== 'complete') return full.kind;
   const result = verify(full);
   return result === 'mismatch' ? 'missing' : result;
@@ -95,9 +86,9 @@ async function verifyMemberSnapshot(
 
 // Missing evidence cannot be repaired by fetching more child statements.
 // Only a candidate payload mismatch warrants a wider read.
-function verifyPrivateMembers(snapshot: PrivateSnapshot, requirement: MemberCheck, expected?: Uint8Array): Status | 'mismatch' {
+function verifyPrivateMembers(snapshot: PrivateSnapshot, hasPrivate: boolean, expected?: Uint8Array): Status | 'mismatch' {
   const { tokenLayout, members, paired, privateRoots, anchors } = snapshot;
-  if (!members.size || (requirement.hasPrivate && !privateRoots.size)) return 'missing';
+  if (!members.size || (hasPrivate && !privateRoots.size)) return 'missing';
   if (!expected && snapshot.invalidAnchor) return 'unknown';
   if (!expected && !privateRoots.size && !anchors.size) return 'missing';
   if (!expected && anchors.size !== 1) return 'unknown';
@@ -115,7 +106,20 @@ function verifyPrivateMembers(snapshot: PrivateSnapshot, requirement: MemberChec
   return 'mismatch';
 }
 
-const MAX_NEIGHBOR_EXCLUSIONS = 4;
+// Keep the original four checks for large snapshots. For small copies,
+// budget the additional work by payload size instead of the number of
+// owners. Include a fixed cost per member, commitment and statement so
+// even a graph consisting of very short terms cannot cause quadratic work.
+const EXTRA_EXCLUSION_BUDGET = 256 * 1024;
+function canCheckExclusions(shared: number, rows: readonly Quad[], memberCount: number, commitments: number): boolean {
+  if (shared <= 4) return true;
+  let bytes = (rows.length + memberCount + commitments) * 64;
+  for (const row of rows) {
+    bytes += Buffer.byteLength(row.subject) + Buffer.byteLength(row.predicate) + Buffer.byteLength(row.object);
+    if (bytes * shared > EXTRA_EXCLUSION_BUDGET) return false;
+  }
+  return true;
+}
 
 /** Candidate rows only. Membership and root checks are identical for every copy. */
 function* replicaCandidates({ quads, privateRoots, members, neighbors }: PrivateSnapshot):
@@ -152,8 +156,9 @@ function* replicaCandidates({ quads, privateRoots, members, neighbors }: Private
     // A statement can be owned by both assets. For a small number of
     // independently identified neighbors, exclude one neighbor at a time,
     // keeping any other shared statements. Cap extra full-copy checks.
-    if (shared.length > 1 && shared.length <= MAX_NEIGHBOR_EXCLUSIONS) {
+    if (shared.length > 1) {
       const all = [...combined.values()];
+      if (!canCheckExclusions(shared.length, all, members.size, privateRoots.size)) return;
       for (const neighbor of shared) {
         yield { rows: all.filter(row => row !== neighbor) };
       }

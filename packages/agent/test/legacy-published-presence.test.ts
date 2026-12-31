@@ -596,6 +596,27 @@ describe('legacy published presence', () => {
     await expectMissing(handler());
   });
 
+  it('retains four of five independently anchored statements when only one is extraneous', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const data = contextGraphDataUri(CG);
+    const target = Array.from({ length: 4 }, (_, i) => ({ ...ROWS[0]!, predicate: `urn:field:${i}` }));
+    const all = [...target, EXTRA];
+    const mark = (subject: string, root: Uint8Array) => [
+      { subject, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject, predicate: DKG + 'entity', object: EXTRA.subject, graph },
+      { subject, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(root)}"`, graph },
+    ];
+    chain.root = computeFlatKCRootV10(target, []);
+    await store.insert([
+      ...mark(UAL, chain.root),
+      ...all.flatMap((row, i) => mark(`urn:owner:${i}`, computeFlatKCRootV10([row], []))),
+    ]);
+    await insert(data, all);
+    await expectLegacyCopy(handler());
+    await store.delete([{ ...target[1]!, graph: data }]);
+    await expectMissing(handler());
+  });
+
   it('requests recovery when a missing row is masked by a multi-statement neighbor', async () => {
     const graph = contextGraphMetaUri(CG);
     const data = contextGraphDataUri(CG);
